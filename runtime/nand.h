@@ -1,0 +1,148 @@
+// The virtual NAND: a host directory tree that stands in for the console's volumes, and the mount
+// router that maps guest paths into it. Independent of the rest of the runtime.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <dirent.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+enum class NandStatus {
+    Ok,
+    NotFound,         // not under a mount the guest can reach
+    PermissionDenied, // a write to a read-only part of the tree
+    InvalidPath,      // contains ".."
+};
+
+// Write is anything that creates, changes or removes.
+enum class NandIntent { Read, Write };
+
+// What the router needs to know about the asking process.
+struct NandView {
+    uint64_t title_id = 0;
+    // A new FS client starts at the root: the Internet Browser opens "vol/content/initial.oma".
+    std::string cwd = "/";
+    // An IOSU process, which also sees the system volumes.
+    bool iosu = false;
+};
+
+struct NandPath {
+    NandStatus status;
+    // Host path; for an Ok status the last component need not exist.
+    std::string host;
+};
+
+class Nand {
+public:
+    // Opens the tree at root: takes its lock, empties the RAM volume (system_ram) and recreates
+    // that volume's directories. Nothing else is created. On failure returns null with the reason.
+    static std::unique_ptr<Nand> open(const std::string &root, std::string &error);
+    // /vol is one host directory (RECOMP_VOL or a bundle's vol) and every mount lies under it.
+    static std::unique_ptr<Nand> vol(const std::string &dir);
+    ~Nand();
+
+    // Maps a guest path (absolute, or relative to the view's directory) to a host path.
+    // Mounts: /vol/content (the view's title, read-only), /vol/storage_mlc01, /vol/storage_slc01
+    // and /vol/save/{common,<persistent id>} (the view's save directory); for an IOSU view also
+    // /vol/system and /vol/system_slc (both slc), /vol/system_ram (ram), /vol/compat_slc (slccmpt)
+    // and the proc directories /vol/sys/{proc,proc_slc,proc_ram}. Writes are
+    // denied under /vol/content and wherever read_only holds. Names ignore case.
+    NandPath resolve(const NandView &view, const std::string &guest, NandIntent intent);
+    // Whether a host path from resolve lies in the installed titles, which no guest may change:
+    // sys/title and usr/title of the MLC and title of the SLC, through any mount that reaches them.
+    bool read_only(const std::string &host) const;
+    bool read_only(const std::string &dir, std::string_view child) const;
+    // Whether a host path lies on the ephemeral RAM volume (system_ram), which skips fsync.
+    bool is_ephemeral(const std::string &host) const;
+    // The directory, a guest path, that ACP mounts at /vol/save for a title. Without one it is the
+    // title's usr/save/<high>/<low>/user on the MLC.
+    void set_save_directory(uint64_t title_id, const std::string &guest);
+
+    // The host directory of the SLC volume; empty for the fallback layout, which has none.
+    std::string slc_directory() const { return root_.empty() ? std::string() : root_ + "/slc"; }
+
+    // Changes to the tree go through these, so the directory caches stay right.
+    // A writable file is unbuffered: each write reaches the host file before the call returns, so
+    // stats and other readers see it, as on the console.
+    FILE *open_file(const std::string &host, const char *mode);
+    bool make_dirs(const std::string &host);
+    // Atomic: a reader sees the old or the new target, never neither. Both directories are synced
+    // to storage afterwards.
+    bool rename(const std::string &from, const std::string &to);
+    // A file or an empty directory; errno says why not.
+    bool remove(const std::string &host);
+
+private:
+    struct DirectoryCache {
+        timespec modified{};
+        // Lower case name to the name on disk.
+        std::unordered_map<std::string, std::string> names;
+    };
+
+    Nand() = default;
+    std::string content_directory(uint64_t title_id) const;
+    std::vector<std::string> save_directory(uint64_t title_id);
+    std::string system_directory(const std::string_view *parts, size_t count, size_t &first) const;
+    std::string find_name(const std::string &directory, std::string_view name);
+    void changed(const std::string &host);
+
+    std::string root_; // empty: the fallback layout
+    std::string vol_;
+    int lock_fd_ = -1;
+    std::mutex cache_lock_;
+    std::unordered_map<std::string, DirectoryCache> cache_;
+    mutable std::mutex content_lock_;
+    mutable std::unordered_map<uint64_t, std::string> content_directories_;
+    std::mutex save_lock_;
+    std::unordered_map<uint64_t, std::vector<std::string>> save_directories_;
+};
+
+// Where `rpxrecomp nand init` puts the user's NAND: ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand.
+// Empty when neither variable gives an absolute path.
+std::string nand_default_root();
+
+// The working directory after a change to path (absolute, or relative to cwd), without a trailing slash.
+std::string nand_change_dir(const std::string &cwd, const std::string &path);
+
+// Whether a fopen mode can change the file.
+bool nand_writes(const char *mode);
+
+// An open host file. Writable ones are flushed to storage when closed (unless ephemeral).
+struct NandFile {
+    FILE *file = nullptr;
+    bool writable = false;
+    // The host path, for the stat of the handle.
+    std::string host;
+    bool ephemeral = false;
+
+    void sync();
+    void close();
+};
+
+// What one guest process holds open and where it is. The runtime lock guards it.
+struct FsClientState {
+    NandView view;
+    // Handles of FS and SAVE calls share one numbering.
+    std::unordered_map<uint32_t, NandFile> files;
+    std::unordered_map<uint32_t, DIR *> directories;
+    std::unordered_map<uint32_t, std::string> directory_paths;
+    uint32_t next_handle = 1;
+    // FSA clients and open files.
+    std::unordered_set<uint32_t> fsa_clients;
+    std::unordered_map<uint32_t, NandFile> fsa_files;
+    uint32_t next_fsa_client = 0x100, next_fsa_file = 0x200;
+
+    FsClientState() = default;
+    FsClientState(const FsClientState &) = delete;
+    FsClientState &operator=(const FsClientState &) = delete;
+    ~FsClientState() { close_all(); }
+
+    void sync_all();
+    void close_all();
+};

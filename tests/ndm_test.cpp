@@ -1,0 +1,87 @@
+// nn::ndm in hle_netsvc.cpp: Initialize and Finalize count per process, and one process's
+// Finalize leaves the daemons another suspended as they are.
+#include "runtime.h"
+#include <cassert>
+#include <stdexcept>
+#include <vector>
+
+inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
+#include "../runtime/hle_netsvc.cpp"
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+void ppc_no_process(const char *) { abort(); }
+void fatal(const char *format, ...) { throw std::runtime_error(format); }
+
+namespace {
+std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
+    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
+    return types;
+}
+} // namespace
+
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    local_types().emplace_back(create, destroy);
+    return local_types().size() - 1;
+}
+Process::Process(bool) {
+    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
+}
+Process::~Process() {
+    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
+}
+
+uint32_t call(void (*function)(PPCContext *), std::initializer_list<uint32_t> args = {}) {
+    PPCContext c{};
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    function(&c);
+    return c.r[3];
+}
+
+constexpr uint32_t kStatus = 0x100, kDaemon = 2;
+
+uint32_t daemon_status() {
+    call(impl_GetDaemonStatus__Q2_2nn3ndmFPQ4_2nn3ndm7IDaemon6StatusQ4_2nn3ndm4Cafe10DaemonName, {kStatus, kDaemon});
+    return ld32(kStatus);
+}
+
+int main() {
+    uint8_t memory[0x1000] = {};
+    ppc_mem = memory;
+    Process menu, title;
+    menu.mem = title.mem = memory;
+    {
+        ProcessScope scope(&menu);
+        assert(call(impl_SuspendDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == kNdmNotInitialized);
+        assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_SuspendDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == 0);
+    }
+    {
+        ProcessScope scope(&title);
+        assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_Finalize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 0);
+    }
+    {
+        ProcessScope scope(&menu);
+        assert(daemon_status() == kNdmStatusSuspended);
+        assert(call(impl_Finalize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 1);
+        assert(call(impl_Finalize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 0);
+        bool panicked = false;
+        try {
+            call(impl_Finalize__Q2_2nn3ndmFv);
+        } catch (const std::runtime_error &) {
+            panicked = true;
+        }
+        assert(panicked);
+        assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
+        assert(call(impl_ResumeDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == 0);
+        assert(daemon_status() == kNdmStatusIdle);
+    }
+    puts("ndm_test: ok");
+}

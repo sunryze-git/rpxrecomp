@@ -1,0 +1,460 @@
+#include "nand.h"
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+bool same_name(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+std::string lower(std::string_view text) {
+    std::string out(text);
+    for (char &letter : out)
+        if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+    return out;
+}
+
+// "common" or a persistent id.
+bool is_save_user(std::string_view name) {
+    if (same_name(name, "common")) return true;
+    if (name.size() != 8) return false;
+    for (char digit : name)
+        if (!isxdigit((unsigned char)digit)) return false;
+    return true;
+}
+
+struct PartList {
+    static constexpr size_t kInline = 24;
+    size_t count = 0;
+    std::string_view inline_parts[kInline];
+    std::vector<std::string_view> overflow;
+
+    void push(std::string_view part) {
+        if (!overflow.empty()) {
+            overflow.push_back(part);
+            count = overflow.size();
+        } else if (count < kInline) {
+            inline_parts[count++] = part;
+        } else {
+            overflow.reserve(kInline * 2);
+            overflow.assign(inline_parts, inline_parts + count);
+            overflow.push_back(part);
+            count = overflow.size();
+        }
+    }
+    const std::string_view *data() const { return overflow.empty() ? inline_parts : overflow.data(); }
+    std::string_view operator[](size_t i) const { return data()[i]; }
+};
+
+// Appends the names of a path's parts as string_views; false for a path with "..".
+bool split_path_views(std::string_view path, PartList &parts) {
+    for (size_t start = 0; start <= path.size();) {
+        size_t end = path.find('/', start);
+        if (end == std::string_view::npos) end = path.size();
+        std::string_view part = path.substr(start, end - start);
+        if (part == "..") return false;
+        if (!part.empty() && part != ".") parts.push(part);
+        start = end + 1;
+    }
+    return true;
+}
+
+// The names of a path's parts; false for a path with "..".
+bool split_path(const std::string &path, std::vector<std::string> &parts) {
+    for (size_t start = 0; start <= path.size();) {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos) end = path.size();
+        std::string_view part(path.data() + start, end - start);
+        if (part == "..") return false;
+        if (!part.empty() && part != ".") parts.emplace_back(part);
+        start = end + 1;
+    }
+    return true;
+}
+
+bool is_directory(const std::string &path) {
+    struct stat info;
+    return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+std::string parent(const std::string &path) { return path.substr(0, path.find_last_of('/')); }
+
+// Writes the entries of a path's directory to storage.
+void sync_parent(const std::string &path) {
+    int fd = ::open(parent(path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    fsync(fd);
+    close(fd);
+}
+
+// The directories the console creates on its RAM volume when it starts.
+constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
+
+} // namespace
+
+bool nand_writes(const char *mode) { return strpbrk(mode, "wa+") != nullptr; }
+
+std::string nand_change_dir(const std::string &cwd, const std::string &path) {
+    std::string result = path[0] == '/' ? path : cwd + "/" + path;
+    while (result.size() > 1 && result.back() == '/') result.pop_back();
+    return result;
+}
+
+std::string nand_default_root() {
+    const char *data = getenv("XDG_DATA_HOME");
+    if (data && data[0] == '/') return std::string(data) + "/rpxrecomp/nand";
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') return std::string(home) + "/.local/share/rpxrecomp/nand";
+    return {};
+}
+
+std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
+    if (!is_directory(root + "/mlc")) {
+        error = "not a NAND tree (no mlc directory)";
+        return nullptr;
+    }
+    if (FILE *manifest = fopen((root + "/nand.json").c_str(), "r")) {
+        char head[256] = {};
+        size_t n = fread(head, 1, sizeof head - 1, manifest);
+        fclose(manifest);
+        head[n] = '\0';
+        if (const char *p = strstr(head, "\"layout\"")) {
+            p += 8;
+            while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+            unsigned long layout = strtoul(p, nullptr, 10);
+            if (layout > 0 && layout < 2) {
+                error = "layout " + std::to_string(layout) +
+                        " is out of date; run `rpxrecomp nand upgrade " + root + "`";
+                return nullptr;
+            }
+        }
+    }
+    std::unique_ptr<Nand> nand(new Nand);
+    nand->root_ = root;
+    nand->lock_fd_ = ::open((root + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (nand->lock_fd_ < 0) {
+        error = std::string("cannot create .lock: ") + strerror(errno);
+        return nullptr;
+    }
+    if (flock(nand->lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        error = "in use by another process";
+        return nullptr;
+    }
+    std::error_code removed;
+    std::filesystem::remove_all(root + "/ram", removed);
+    if (removed) {
+        error = "cannot empty ram: " + removed.message();
+        return nullptr;
+    }
+    for (const char *directory : kRamDirectories) {
+        if (!nand->make_dirs(root + "/ram/" + directory)) {
+            error = std::string("cannot create ram/") + directory;
+            return nullptr;
+        }
+    }
+    return nand;
+}
+
+std::unique_ptr<Nand> Nand::vol(const std::string &dir) {
+    std::unique_ptr<Nand> nand(new Nand);
+    nand->vol_ = dir;
+    return nand;
+}
+
+Nand::~Nand() {
+    if (lock_fd_ >= 0) close(lock_fd_);
+}
+
+// IOSU's system volumes and the binds MCP makes of them: /vol/system_slc and /vol/system_ram, and
+// /vol/system, which is the SLC on a console without SLC emulation (0x05015e40), and the vWii's
+// SLC, /vol/compat_slc (0x0500ff8a). Their proc directories are /vol/sys/proc, proc_slc and
+// proc_ram (0x05015dd0). Moves first past the mount's own components.
+std::string Nand::system_directory(const std::string_view *parts, size_t count, size_t &first) const {
+    std::string_view mount = parts[1];
+    if (same_name(mount, "system") || same_name(mount, "system_slc")) return root_ + "/slc";
+    if (same_name(mount, "system_ram")) return root_ + "/ram";
+    if (same_name(mount, "compat_slc")) return root_ + "/slccmpt";
+    if (!same_name(mount, "sys") || count < 3) return {};
+    first = 3;
+    if (same_name(parts[2], "proc") || same_name(parts[2], "proc_slc")) return root_ + "/slc/proc";
+    if (same_name(parts[2], "proc_ram")) return root_ + "/ram/proc";
+    return {};
+}
+
+void Nand::set_save_directory(uint64_t title_id, const std::string &guest) {
+    std::vector<std::string> parts;
+    if (!split_path(guest, parts) || parts.size() < 2 || !same_name(parts[0], "vol")) return;
+    std::lock_guard lock(save_lock_);
+    save_directories_[title_id] = std::move(parts);
+}
+
+std::vector<std::string> Nand::save_directory(uint64_t title_id) {
+    {
+        std::lock_guard lock(save_lock_);
+        auto found = save_directories_.find(title_id);
+        if (found != save_directories_.end()) return found->second;
+    }
+    char high[16], low[16];
+    snprintf(high, sizeof high, "%08x", (uint32_t)(title_id >> 32));
+    snprintf(low, sizeof low, "%08x", (uint32_t)title_id);
+    return {"vol", "storage_mlc01", "usr", "save", high, low, "user"};
+}
+
+std::string Nand::content_directory(uint64_t title_id) const {
+    {
+        std::lock_guard lock(content_lock_);
+        if (auto found = content_directories_.find(title_id); found != content_directories_.end()) return found->second;
+    }
+    char leaf[64];
+    snprintf(leaf, sizeof leaf, "%08x/%08x/content", (uint32_t)(title_id >> 32), (uint32_t)title_id);
+    std::string found;
+    for (const char *kind : {"sys", "usr"}) {
+        std::string directory = root_ + "/mlc/" + kind + "/title/" + leaf;
+        if (is_directory(directory)) {
+            found = std::move(directory);
+            break;
+        }
+    }
+    if (!found.empty()) {
+        std::lock_guard lock(content_lock_);
+        content_directories_.emplace(title_id, found);
+    }
+    return found;
+}
+
+NandPath Nand::resolve(const NandView &view, const std::string &guest, NandIntent intent) {
+    PartList parts;
+    if (guest.empty() || guest[0] != '/') {
+        if (!split_path_views(view.cwd, parts)) return {NandStatus::InvalidPath, {}};
+    }
+    if (!split_path_views(guest, parts)) return {NandStatus::InvalidPath, {}};
+    if (parts.count < 2 || !same_name(parts[0], "vol")) return {NandStatus::NotFound, {}};
+
+    // /vol/save/<user> is the view's save directory on the MLC.
+    std::vector<std::string> save_storage;
+    if (same_name(parts[1], "save")) {
+        if (parts.count < 3 || !is_save_user(parts[2])) return {NandStatus::NotFound, {}};
+        save_storage = save_directory(view.title_id);
+        PartList mapped;
+        for (const std::string &s : save_storage) mapped.push(s);
+        for (size_t i = 2; i < parts.count; i++) mapped.push(parts[i]);
+        parts = std::move(mapped);
+    }
+
+    std::string_view mount = parts[1];
+    if (same_name(mount, "content") && intent == NandIntent::Write) return {NandStatus::PermissionDenied, {}};
+
+    std::string host;
+    size_t first = 2;
+    if (root_.empty()) {
+        host = vol_;
+        first = 1;
+    } else if (same_name(mount, "content")) {
+        host = content_directory(view.title_id);
+    } else if (same_name(mount, "storage_mlc01")) {
+        host = root_ + "/mlc";
+    } else if (same_name(mount, "storage_slc01")) {
+        host = root_ + "/slc";
+    } else if (view.iosu) {
+        host = system_directory(parts.data(), parts.count, first);
+    }
+    if (host.empty()) return {NandStatus::NotFound, {}};
+
+    if (first < parts.count) {
+        // Fast path: stat the full path directly; if it exists, every component matched exact case.
+        size_t extra = 0;
+        for (size_t i = first; i < parts.count; i++) extra += 1 + parts[i].size();
+        std::string candidate;
+        candidate.reserve(host.size() + extra);
+        candidate.assign(host);
+        size_t last_slash = 0;
+        for (size_t i = first; i < parts.count; i++) {
+            last_slash = candidate.size();
+            candidate.push_back('/');
+            candidate.append(parts[i]);
+        }
+        struct stat info;
+        if (stat(candidate.c_str(), &info) == 0) {
+            host = std::move(candidate);
+        } else if (parts.count - first >= 2 &&
+                   (candidate[last_slash] = '\0', stat(candidate.c_str(), &info) == 0 && S_ISDIR(info.st_mode))) {
+            // Parent exists with exact case; resolve only the final component.
+            candidate.resize(last_slash);
+            std::string leaf = find_name(candidate, parts[parts.count - 1]);
+            candidate.push_back('/');
+            candidate.append(leaf);
+            host = std::move(candidate);
+        } else {
+            for (size_t i = first; i < parts.count; i++) {
+                std::string next;
+                next.reserve(host.size() + 1 + parts[i].size());
+                next.assign(host);
+                next.push_back('/');
+                next.append(parts[i]);
+                if (stat(next.c_str(), &info) != 0) {
+                    next.assign(host);
+                    next.push_back('/');
+                    next.append(find_name(host, parts[i]));
+                }
+                host = std::move(next);
+            }
+        }
+    }
+    if (intent == NandIntent::Write && read_only(host)) return {NandStatus::PermissionDenied, {}};
+    return {NandStatus::Ok, std::move(host)};
+}
+
+namespace {
+bool read_only_relative(bool vol, std::string_view rel, std::string_view child = {}) {
+    std::string_view p[3];
+    size_t count = 0;
+    auto scan = [&](std::string_view text) {
+        for (size_t pos = 0; pos < text.size() && count < 3;) {
+            while (pos < text.size() && text[pos] == '/') pos++;
+            if (pos >= text.size()) break;
+            size_t end = text.find('/', pos);
+            if (end == std::string_view::npos) end = text.size();
+            std::string_view part = text.substr(pos, end - pos);
+            if (part != ".") p[count++] = part;
+            pos = end;
+        }
+    };
+    scan(rel);
+    if (!child.empty() && count < 3) scan(child);
+    auto is = [&](size_t index, std::string_view name) { return index < count && same_name(p[index], name); };
+    // The fallback layout has every mount under its own name.
+    if (vol && is(0, "content")) return true;
+    bool mlc = is(0, vol ? "storage_mlc01" : "mlc");
+    bool slc = vol ? is(0, "storage_slc01") || is(0, "system") || is(0, "system_slc") : is(0, "slc");
+    return (mlc && (is(1, "sys") || is(1, "usr")) && is(2, "title")) || (slc && is(1, "title"));
+}
+} // namespace
+
+// Checked on the host path, since several mounts reach the SLC.
+bool Nand::read_only(const std::string &host) const {
+    const bool vol = root_.empty();
+    const std::string &base = vol ? vol_ : root_;
+    if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
+    return read_only_relative(vol, std::string_view(host.data() + base.size(), host.size() - base.size()));
+}
+
+bool Nand::read_only(const std::string &dir, std::string_view child) const {
+    const bool vol = root_.empty();
+    const std::string &base = vol ? vol_ : root_;
+    if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;
+    return read_only_relative(vol, std::string_view(dir.data() + base.size(), dir.size() - base.size()), child);
+}
+
+bool Nand::is_ephemeral(const std::string &host) const {
+    if (root_.empty()) return false;
+    size_t n = root_.size();
+    return host.size() >= n + 4 && host.compare(0, n, root_) == 0 && host.compare(n, 4, "/ram") == 0 &&
+           (host.size() == n + 4 || host[n + 4] == '/');
+}
+
+// The name in the directory that matches ignoring case, or the name as given. The listing is kept
+// until the directory's modification time changes or this class changes the directory.
+std::string Nand::find_name(const std::string &directory, std::string_view name) {
+    struct stat info;
+    if (stat(directory.c_str(), &info) != 0) return std::string(name);
+    std::lock_guard lock(cache_lock_);
+    auto [entry, created] = cache_.try_emplace(directory);
+    DirectoryCache &cache = entry->second;
+    if (created || memcmp(&cache.modified, &info.st_mtim, sizeof cache.modified) != 0) {
+        cache.modified = info.st_mtim;
+        cache.names.clear();
+        if (DIR *handle = opendir(directory.c_str())) {
+            while (dirent *item = readdir(handle))
+                if (strcmp(item->d_name, ".") != 0 && strcmp(item->d_name, "..") != 0)
+                    cache.names.emplace(lower(item->d_name), item->d_name);
+            closedir(handle);
+        }
+    }
+    auto found = cache.names.find(lower(name));
+    return found == cache.names.end() ? std::string(name) : found->second;
+}
+
+void Nand::changed(const std::string &host) {
+    std::lock_guard lock(cache_lock_);
+    cache_.erase(parent(host));
+}
+
+FILE *Nand::open_file(const std::string &host, const char *mode) {
+    FILE *file = fopen(host.c_str(), mode);
+    if (!file || !nand_writes(mode)) return file;
+    changed(host);
+    if (setvbuf(file, nullptr, _IONBF, 0) != 0) {
+        fclose(file);
+        errno = EIO;
+        return nullptr;
+    }
+    return file;
+}
+
+bool Nand::make_dirs(const std::string &host) {
+    for (size_t pos = 1; pos <= host.size(); pos++) {
+        if (pos != host.size() && host[pos] != '/') continue;
+        std::string prefix = host.substr(0, pos);
+        if (mkdir(prefix.c_str(), 0755) == 0) changed(prefix);
+    }
+    return is_directory(host);
+}
+
+bool Nand::rename(const std::string &from, const std::string &to) {
+    if (::rename(from.c_str(), to.c_str()) != 0) return false;
+    changed(from);
+    changed(to);
+    if (!is_ephemeral(from)) sync_parent(from);
+    if (parent(to) != parent(from) && !is_ephemeral(to)) sync_parent(to);
+    return true;
+}
+
+bool Nand::remove(const std::string &host) {
+    if (::remove(host.c_str()) != 0) return false;
+    changed(host);
+    return true;
+}
+
+void NandFile::sync() {
+    if (!file || !writable) return;
+    fflush(file);
+    if (!ephemeral) fsync(fileno(file));
+}
+
+void NandFile::close() {
+    if (!file) return;
+    sync();
+    fclose(file);
+    file = nullptr;
+}
+
+void FsClientState::sync_all() {
+    for (auto &[handle, file] : files) file.sync();
+    for (auto &[handle, file] : fsa_files) file.sync();
+}
+
+void FsClientState::close_all() {
+    for (auto &[handle, file] : files) file.close();
+    for (auto &[handle, file] : fsa_files) file.close();
+    for (auto &[handle, directory] : directories) closedir(directory);
+    files.clear();
+    fsa_files.clear();
+    directories.clear();
+    directory_paths.clear();
+    fsa_clients.clear();
+}

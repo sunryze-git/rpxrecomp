@@ -1,0 +1,167 @@
+// Host stand-in for the Cafe OS PowerPC kernel's process and foreground management: the system
+// calls that the recompiled coreinit makes (rpxrecomp --coreinit) for its process, title-switch and
+// driver code. Nintendo's kernel is not available as code, so what each call does is inferred from
+// coreinit's callers and the console's logs; the handlers in kernel.cpp name the code they rely on.
+//
+// One process owns the foreground, which here means the 64 MiB foreground bucket. A switch request
+// posts the release message to the owner; when all three of its cores have released, the kernel
+// hands the foreground to the target and posts it the acquire message. Kernel messages wait in a
+// mailbox per process until coreinit pulls them (system call 0x2E00) into its system message queue.
+// A program on the host coreinit makes the same requests through the functions below, and its
+// messages go straight to its system message queue (coreinit_proc.cpp).
+//
+// RECOMP_KERNEL_LOG logs every system call with its arguments and results.
+// RECOMP_COLD_BOOT=1 reports a cold boot to root instead of a warm one.
+#pragma once
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+struct PPCContext;
+struct Process;
+
+namespace kernel {
+
+// The foreground bucket (coreinit's region table at 0x1003B00C): region 0, the program's free
+// area, is the first 40 MiB; copy data, transition audio, saved frames and a control page follow.
+constexpr uint32_t kBucketBase = 0xE0000000, kBucketSize = 0x04000000;
+constexpr uint32_t kBucketFreeAreaSize = 0x02800000;
+
+// The console type word (OSGetConsoleType). __OSDeviceInit (0x02008B8C) accepts only 3 in the ASIC
+// nibble (mask 0x0F000000) and panics otherwise. The other bits are not known and stay 0.
+constexpr uint32_t kConsoleType = 0x03000000;
+
+// Kernel message codes, as coreinit's fn_0201CAE8 translates them.
+constexpr uint32_t kRelease = 0xFACEBACC, kAcquire = 0xFACEF000, kExit = 0xD1E0D1E0, kNoMessage = 0x0BADBEEF;
+
+// A bit per core: all three.
+constexpr uint32_t kAllCores = 7;
+
+// Switch targets of OSSendAppSwitchRequest. The HOME Menu returns to the Menu that opened it for
+// Notifications with target 2.
+constexpr int32_t kTargetMaster = 0, kTargetRoot = 1, kTargetMenu = 2, kTargetHomeMenu = 5, kTargetErrorDisplay = 6;
+
+// UPIDs coreinit tells apart (OSReleaseForeground 0x0201D760, __OSRecycle). The HOME Menu's is
+// sysapp's for its title (SYSGetUPIDFromTitleID, table at sysapp.rpl rodata +0x51B).
+constexpr uint32_t kUpidRoot = 1, kUpidMenu = 2, kUpidHomeMenu = 5, kUpidGame = 15;
+
+// Adds a process to the kernel. The first one owns the foreground. A delayed-start process waits
+// in coreinit's driver acquire thread until it is given the foreground. Needs the runtime lock.
+void create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start);
+
+// Completes the start of the calling thread's process before its program runs, when the program
+// was built with the recompiled coreinit: the words coreinit's own OS init would take from the
+// kernel, coreinit's foreground bucket and driver setup, then the host drivers' registration.
+// Called on the main thread with the runtime lock held, after the static libraries' entry points.
+void start_process(PPCContext *c);
+
+// A system call from recompiled code (ppc_syscall). addr is the address of the sc instruction.
+void syscall(PPCContext *c, uint32_t addr);
+
+// The foreground bucket's address and size for a process that owns the foreground, (0, 0) for
+// one in the background. Needs the runtime lock.
+std::pair<uint32_t, uint32_t> foreground_bucket(Process &process);
+
+// Blocks until the calling process has a kernel message waiting or the message queue at queue
+// (its system message queue) is not empty.
+void wait_system_message(uint32_t queue);
+
+// A host library's driver. coreinit's driver loops call it, on the core of the process's main
+// thread, when the process gives up and regains the foreground. Both run with the runtime lock.
+struct HostDriver {
+    const char *name;
+    void (*acquired_foreground)();
+    void (*released_foreground)();
+};
+
+// Registers a host driver at namespace scope, for every process built with the recompiled coreinit.
+struct HostDriverRegistration {
+    explicit HostDriverRegistration(const HostDriver &driver);
+};
+
+// The whole system: root runs as UPID 1 and starts the other titles. Without it the host runs one
+// program alone, which ends the host process when it exits.
+// The host side of the system, called with the runtime lock held. load creates a title's process
+// without starting it (null when the title has no program) and start runs its main thread. The
+// coldboot title is the one root starts first. show gives a process the screen from its next frame.
+struct TitleLoader {
+    Process *(*load)(uint64_t title_id);
+    void (*start)(Process *process);
+    uint64_t (*coldboot_title)();
+    void (*show)(Process *owner);
+};
+void boot_system(const TitleLoader &loader);
+bool system_mode();
+
+// The calling process ends (exit, or its main thread returned). In the whole system the kernel
+// hands the foreground back to root and the call does not return; alone it returns false.
+// Needs the runtime lock.
+bool exit_process();
+
+// The system calls' equivalents for a program on the host coreinit (coreinit_proc.cpp), for the
+// calling process. All need the runtime lock.
+// OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the coldboot sentinel picks the
+// coldboot title) and tells the master to exit.
+void launch_title(uint64_t title_id);
+// OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
+int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
+// The pending switch request's target, -1 when none is pending (system call 0x6900).
+int32_t switch_target();
+// OSReleaseForeground on one core (0x2800).
+void release_foreground(uint32_t core);
+// OSGetCallArgs (0x2F00): copies what the process that switched to this one passed, up to size
+// bytes, and returns that process's UPID (0 when none did).
+uint32_t get_call_args(uint8_t *buffer, uint32_t size);
+bool in_foreground();
+// The title the master process (the Menu or the application) runs, 0 when there is none.
+uint64_t master_title();
+// The host drivers' callbacks (HostDriver) for a program on the host coreinit, which has no
+// OSDriver loop to run them.
+void run_host_drivers(bool acquired);
+
+// The host coreinit's side, which the kernel calls with the process's scope entered
+// (coreinit_proc.cpp). deliver_message queues a kernel message on the process's system message
+// queue as coreinit's message pump does. The copy data lives in the foreground bucket on the
+// console, so it moves with the foreground: save_copy_data takes the releasing process's,
+// load_copy_data gives it to the acquiring one.
+void deliver_message(uint32_t code);
+std::vector<uint8_t> save_copy_data();
+void load_copy_data(const std::vector<uint8_t> &data);
+
+// A process that runs all of coreinit recompiled (rpxrecomp --coreinit all) starts at coreinit's
+// own entry point and switches its contexts through the kernel's system calls (contexts.cpp).
+// runs_coreinit says whether the calling process's program is one.
+bool runs_coreinit();
+// Maps the data area coreinit's heaps take, from `start` to the end of the process's data area,
+// and MEM1. Called at process creation in place of the host heaps.
+void map_coreinit_memory(uint32_t start);
+// Starts the calling process at coreinit's entry point on core 1. Needs the runtime lock.
+void start_cores();
+// __KernelGetInfo's other types, for a process on the recompiled coreinit: false for unknown ones.
+// Needs the runtime lock.
+bool kernel_info(uint32_t type, uint32_t buffer, uint32_t size);
+// Handles the system calls that switch contexts, take timers and interrupts and start cores;
+// false for the others. Takes the runtime lock itself, and may not return.
+bool context_syscall(PPCContext *c, uint32_t addr);
+// The context the calling host thread runs for a process on the recompiled coreinit, or null.
+PPCContext *running_context();
+// A kernel message waits for the process: its idle cores look again. Needs the runtime lock.
+void wake_cores(Process &process);
+// The process exits: each of its contexts stops when it next enters the kernel or the runtime, a
+// running one at its next loop back-edge. Needs the runtime lock.
+void end_contexts(Process &process);
+// With the runtime lock held: the calling vehicle stops for good when its process is exiting.
+void stop_context_if_exiting();
+// With the runtime lock held: waits until every vehicle of an exiting process has stopped.
+void wait_contexts_stopped(Process &process);
+// Registers the host drivers with the calling process's coreinit. Needs the runtime lock.
+void register_drivers(PPCContext *c);
+// An answer to an IPC message of the calling process's core waits for the core's IPC callback as an
+// interrupt; dropped once the core's IPC driver has closed. Needs the runtime lock.
+void complete_ipc(uint32_t core, uint32_t message);
+
+// RECOMP_KERNEL_LOG
+bool log_enabled();
+void log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+} // namespace kernel

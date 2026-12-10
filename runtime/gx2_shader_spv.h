@@ -1,0 +1,4065 @@
+// Direct R700-to-SPIR-V 1.5 binary emitter for GX2 Vulkan 1.3 shader stages.
+#pragma once
+
+#include "gx2_shader.h"
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.hpp11>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace gx2::detail {
+
+struct SpvBuilder {
+    uint32_t next_id = 1;
+    std::set<uint32_t> caps;
+    std::set<std::string> exts;
+    uint32_t glsl_ext_id = 0;
+
+    spv::ExecutionModel exec_model = spv::ExecutionModel::Vertex;
+    uint32_t main_fn_id = 0;
+    std::vector<uint32_t> entry_interfaces;
+    std::vector<uint32_t> exec_modes;
+    std::vector<uint32_t> debug_names;
+    std::vector<uint32_t> annotations;
+    std::vector<uint32_t> globals;
+    std::vector<uint32_t> functions;
+
+    uint32_t fresh() { return next_id++; }
+
+    static void push_str(std::vector<uint32_t> &dst, const char *s) {
+        size_t len = std::strlen(s) + 1;
+        size_t words = (len + 3) / 4;
+        size_t base = dst.size();
+        dst.resize(base + words, 0u);
+        std::memcpy(dst.data() + base, s, len);
+    }
+
+    template <typename... Args>
+    static void emit(std::vector<uint32_t> &dst, spv::Op op, Args... args) {
+        std::array<uint32_t, sizeof...(args)> operands{static_cast<uint32_t>(args)...};
+        uint32_t wc = static_cast<uint32_t>(1 + operands.size());
+        dst.push_back((wc << 16) | static_cast<uint32_t>(op));
+        dst.insert(dst.end(), operands.begin(), operands.end());
+    }
+
+    static void emit_vec(std::vector<uint32_t> &dst, spv::Op op, const std::vector<uint32_t> &ops) {
+        uint32_t wc = static_cast<uint32_t>(1 + ops.size());
+        dst.push_back((wc << 16) | static_cast<uint32_t>(op));
+        dst.insert(dst.end(), ops.begin(), ops.end());
+    }
+
+    void cap(spv::Capability c) { caps.insert(static_cast<uint32_t>(c)); }
+
+    void name(uint32_t id, const char *s) {
+        size_t base = debug_names.size();
+        debug_names.push_back(0);
+        debug_names.push_back(id);
+        push_str(debug_names, s);
+        uint32_t wc = static_cast<uint32_t>(debug_names.size() - base);
+        debug_names[base] = (wc << 16) | static_cast<uint32_t>(spv::Op::OpName);
+    }
+
+    void member_name(uint32_t struct_id, uint32_t member, const char *s) {
+        size_t base = debug_names.size();
+        debug_names.push_back(0);
+        debug_names.push_back(struct_id);
+        debug_names.push_back(member);
+        push_str(debug_names, s);
+        uint32_t wc = static_cast<uint32_t>(debug_names.size() - base);
+        debug_names[base] = (wc << 16) | static_cast<uint32_t>(spv::Op::OpMemberName);
+    }
+
+    template <typename... Args>
+    void decorate(uint32_t id, spv::Decoration d, Args... args) {
+        emit(annotations, spv::Op::OpDecorate, id, static_cast<uint32_t>(d), static_cast<uint32_t>(args)...);
+    }
+
+    template <typename... Args>
+    void member_decorate(uint32_t id, uint32_t m, spv::Decoration d, Args... args) {
+        emit(annotations, spv::Op::OpMemberDecorate, id, m, static_cast<uint32_t>(d), static_cast<uint32_t>(args)...);
+    }
+
+    void exec_mode(spv::ExecutionMode mode, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, unsigned count = 0) {
+        if (count == 0) emit(exec_modes, spv::Op::OpExecutionMode, main_fn_id, static_cast<uint32_t>(mode));
+        else if (count == 3) emit(exec_modes, spv::Op::OpExecutionMode, main_fn_id, static_cast<uint32_t>(mode), a, b, c);
+    }
+
+    // Deduplicated basic types and constants.
+    uint32_t t_void_id = 0, t_bool_id = 0, t_i32_id = 0, t_u32_id = 0, t_f32_id = 0;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> vec_types;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> arr_types;
+    std::map<uint32_t, uint32_t> rarr_types;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ptr_types;
+    std::map<std::vector<uint32_t>, uint32_t> fn_types;
+    std::map<uint64_t, uint32_t> u32_consts, i32_consts, f32_consts;
+    std::map<bool, uint32_t> bool_consts;
+    std::map<std::vector<uint32_t>, uint32_t> comp_consts;
+    std::map<uint32_t, uint32_t> sampled_img_types;
+
+    uint32_t t_void() {
+        if (!t_void_id) { t_void_id = fresh(); emit(globals, spv::Op::OpTypeVoid, t_void_id); }
+        return t_void_id;
+    }
+    uint32_t t_bool() {
+        if (!t_bool_id) { t_bool_id = fresh(); emit(globals, spv::Op::OpTypeBool, t_bool_id); }
+        return t_bool_id;
+    }
+    uint32_t t_i32() {
+        if (!t_i32_id) { t_i32_id = fresh(); emit(globals, spv::Op::OpTypeInt, t_i32_id, 32, 1); }
+        return t_i32_id;
+    }
+    uint32_t t_u32() {
+        if (!t_u32_id) { t_u32_id = fresh(); emit(globals, spv::Op::OpTypeInt, t_u32_id, 32, 0); }
+        return t_u32_id;
+    }
+    uint32_t t_f32() {
+        if (!t_f32_id) { t_f32_id = fresh(); emit(globals, spv::Op::OpTypeFloat, t_f32_id, 32); }
+        return t_f32_id;
+    }
+    uint32_t t_vec(uint32_t elem, uint32_t count) {
+        auto &id = vec_types[{elem, count}];
+        if (!id) { id = fresh(); emit(globals, spv::Op::OpTypeVector, id, elem, count); }
+        return id;
+    }
+    uint32_t t_v2f() { return t_vec(t_f32(), 2); }
+    uint32_t t_v3f() { return t_vec(t_f32(), 3); }
+    uint32_t t_v4f() { return t_vec(t_f32(), 4); }
+    uint32_t t_v2i() { return t_vec(t_i32(), 2); }
+    uint32_t t_v3i() { return t_vec(t_i32(), 3); }
+    uint32_t t_v4i() { return t_vec(t_i32(), 4); }
+    uint32_t t_v2u() { return t_vec(t_u32(), 2); }
+    uint32_t t_v3u() { return t_vec(t_u32(), 3); }
+    uint32_t t_v4u() { return t_vec(t_u32(), 4); }
+
+    uint32_t t_arr(uint32_t elem, uint32_t len_u32) {
+        auto &id = arr_types[{elem, len_u32}];
+        if (!id) {
+            uint32_t len_c = c_u32(len_u32);
+            id = fresh();
+            emit(globals, spv::Op::OpTypeArray, id, elem, len_c);
+        }
+        return id;
+    }
+    uint32_t t_rarr(uint32_t elem, uint32_t stride = 0) {
+        auto &id = rarr_types[elem];
+        if (!id) {
+            id = fresh();
+            emit(globals, spv::Op::OpTypeRuntimeArray, id, elem);
+            if (stride) decorate(id, spv::Decoration::ArrayStride, stride);
+        }
+        return id;
+    }
+    uint32_t t_struct(const std::vector<uint32_t> &members) {
+        uint32_t id = fresh();
+        std::vector<uint32_t> ops;
+        ops.reserve(1 + members.size());
+        ops.push_back(id);
+        ops.insert(ops.end(), members.begin(), members.end());
+        emit_vec(globals, spv::Op::OpTypeStruct, ops);
+        return id;
+    }
+    uint32_t t_ptr(spv::StorageClass sc, uint32_t pointee) {
+        auto &id = ptr_types[{static_cast<uint32_t>(sc), pointee}];
+        if (!id) { id = fresh(); emit(globals, spv::Op::OpTypePointer, id, static_cast<uint32_t>(sc), pointee); }
+        return id;
+    }
+    uint32_t t_fn(uint32_t ret, const std::vector<uint32_t> &params = {}) {
+        std::vector<uint32_t> key;
+        key.push_back(ret);
+        key.insert(key.end(), params.begin(), params.end());
+        auto &id = fn_types[key];
+        if (!id) {
+            id = fresh();
+            std::vector<uint32_t> ops;
+            ops.push_back(id);
+            ops.push_back(ret);
+            ops.insert(ops.end(), params.begin(), params.end());
+            emit_vec(globals, spv::Op::OpTypeFunction, ops);
+        }
+        return id;
+    }
+    uint32_t t_sampled_img(uint32_t img_type) {
+        auto &id = sampled_img_types[img_type];
+        if (!id) { id = fresh(); emit(globals, spv::Op::OpTypeSampledImage, id, img_type); }
+        return id;
+    }
+
+    uint32_t c_bool(bool v) {
+        auto &id = bool_consts[v];
+        if (!id) {
+            uint32_t bt = t_bool();
+            id = fresh();
+            emit(globals, v ? spv::Op::OpConstantTrue : spv::Op::OpConstantFalse, bt, id);
+        }
+        return id;
+    }
+    uint32_t c_u32(uint32_t v) {
+        auto &id = u32_consts[v];
+        if (!id) { uint32_t ut = t_u32(); id = fresh(); emit(globals, spv::Op::OpConstant, ut, id, v); }
+        return id;
+    }
+    uint32_t c_i32(int32_t v) {
+        auto &id = i32_consts[static_cast<uint32_t>(v)];
+        if (!id) { uint32_t it = t_i32(); id = fresh(); emit(globals, spv::Op::OpConstant, it, id, static_cast<uint32_t>(v)); }
+        return id;
+    }
+    uint32_t c_f32(float v) {
+        uint32_t bits = std::bit_cast<uint32_t>(v);
+        auto &id = f32_consts[bits];
+        if (!id) { uint32_t ft = t_f32(); id = fresh(); emit(globals, spv::Op::OpConstant, ft, id, bits); }
+        return id;
+    }
+    uint32_t c_comp(uint32_t type, const std::vector<uint32_t> &elems) {
+        std::vector<uint32_t> key;
+        key.push_back(type);
+        key.insert(key.end(), elems.begin(), elems.end());
+        auto &id = comp_consts[key];
+        if (!id) {
+            id = fresh();
+            std::vector<uint32_t> ops{type, id};
+            ops.insert(ops.end(), elems.begin(), elems.end());
+            emit_vec(globals, spv::Op::OpConstantComposite, ops);
+        }
+        return id;
+    }
+    uint32_t c_v4f_zero() { uint32_t z = c_f32(0.0f); return c_comp(t_v4f(), {z, z, z, z}); }
+    uint32_t c_v4i_zero() { uint32_t z = c_i32(0); return c_comp(t_v4i(), {z, z, z, z}); }
+    uint32_t c_v4u_zero() { uint32_t z = c_u32(0u); return c_comp(t_v4u(), {z, z, z, z}); }
+
+    uint32_t global_var(spv::StorageClass sc, uint32_t pointee_type, const char *var_name = nullptr) {
+        uint32_t pt = t_ptr(sc, pointee_type);
+        uint32_t id = fresh();
+        emit(globals, spv::Op::OpVariable, pt, id, static_cast<uint32_t>(sc));
+        if (var_name) name(id, var_name);
+        entry_interfaces.push_back(id);
+        return id;
+    }
+
+    std::vector<uint32_t> finalize() {
+        std::vector<uint32_t> out;
+        out.reserve(256 + caps.size() * 2 + annotations.size() + globals.size() + functions.size());
+        out.push_back(spv::MagicNumber);
+        out.push_back(0x00010500u); // SPIR-V 1.5
+        out.push_back(0u);
+        out.push_back(next_id);
+        out.push_back(0u);
+
+        for (uint32_t c : caps) emit(out, spv::Op::OpCapability, c);
+        for (const auto &e : exts) {
+            size_t base = out.size();
+            out.push_back(0);
+            push_str(out, e.c_str());
+            out[base] = (static_cast<uint32_t>(out.size() - base) << 16) | static_cast<uint32_t>(spv::Op::OpExtension);
+        }
+        if (glsl_ext_id) {
+            size_t base = out.size();
+            out.push_back(0);
+            out.push_back(glsl_ext_id);
+            push_str(out, "GLSL.std.450");
+            out[base] = (static_cast<uint32_t>(out.size() - base) << 16) | static_cast<uint32_t>(spv::Op::OpExtInstImport);
+        }
+        emit(out, spv::Op::OpMemoryModel, static_cast<uint32_t>(spv::AddressingModel::PhysicalStorageBuffer64),
+             static_cast<uint32_t>(spv::MemoryModel::GLSL450));
+        {
+            size_t base = out.size();
+            out.push_back(0);
+            out.push_back(static_cast<uint32_t>(exec_model));
+            out.push_back(main_fn_id);
+            push_str(out, "main");
+            out.insert(out.end(), entry_interfaces.begin(), entry_interfaces.end());
+            out[base] = (static_cast<uint32_t>(out.size() - base) << 16) | static_cast<uint32_t>(spv::Op::OpEntryPoint);
+        }
+        out.insert(out.end(), exec_modes.begin(), exec_modes.end());
+        out.insert(out.end(), debug_names.begin(), debug_names.end());
+        out.insert(out.end(), annotations.begin(), annotations.end());
+        out.insert(out.end(), globals.begin(), globals.end());
+        out.insert(out.end(), functions.begin(), functions.end());
+        return out;
+    }
+};
+
+struct FnBuilder {
+    SpvBuilder &m;
+    uint32_t fn_id = 0;
+    uint32_t ret_type = 0;
+    uint32_t fn_type = 0;
+    uint32_t entry_lbl = 0;
+    std::vector<uint32_t> params;
+    std::vector<uint32_t> locals;
+    std::vector<uint32_t> body;
+    bool terminated = false;
+
+    FnBuilder(SpvBuilder &mod, uint32_t ret, const std::vector<uint32_t> &param_types, const char *fn_name = nullptr)
+        : m(mod), ret_type(ret), fn_type(mod.t_fn(ret, param_types)) {
+        fn_id = m.fresh();
+        if (fn_name) m.name(fn_id, fn_name);
+        for (uint32_t pt : param_types) {
+            uint32_t pid = m.fresh();
+            params.push_back(pid);
+            (void)pt;
+        }
+        entry_lbl = m.fresh();
+    }
+
+    uint32_t local_var(uint32_t pointee_type, uint32_t init_val = 0) {
+        uint32_t pt = m.t_ptr(spv::StorageClass::Function, pointee_type);
+        uint32_t id = m.fresh();
+        SpvBuilder::emit(locals, spv::Op::OpVariable, pt, id, static_cast<uint32_t>(spv::StorageClass::Function));
+        if (init_val) SpvBuilder::emit(body, spv::Op::OpStore, id, init_val);
+        return id;
+    }
+
+    template <typename... Args>
+    void op(spv::Op opcode, Args... args) {
+        if (terminated) return;
+        SpvBuilder::emit(body, opcode, args...);
+    }
+
+    template <typename... Args>
+    uint32_t res(uint32_t type, spv::Op opcode, Args... args) {
+        uint32_t id = m.fresh();
+        if (!terminated) SpvBuilder::emit(body, opcode, type, id, args...);
+        return id;
+    }
+
+    uint32_t res_vec(uint32_t type, spv::Op opcode, const std::vector<uint32_t> &args) {
+        uint32_t id = m.fresh();
+        if (!terminated) {
+            std::vector<uint32_t> ops{type, id};
+            ops.insert(ops.end(), args.begin(), args.end());
+            SpvBuilder::emit_vec(body, opcode, ops);
+        }
+        return id;
+    }
+
+    template <typename... Args>
+    uint32_t glsl(uint32_t type, GLSLstd450 inst, Args... args) {
+        uint32_t id = m.fresh();
+        if (!terminated) SpvBuilder::emit(body, spv::Op::OpExtInst, type, id, m.glsl_ext_id, static_cast<uint32_t>(inst), args...);
+        return id;
+    }
+
+    uint32_t load(uint32_t type, uint32_t ptr) { return res(type, spv::Op::OpLoad, ptr); }
+    uint32_t load_psb(uint32_t type, uint32_t ptr, uint32_t align) {
+        return res(type, spv::Op::OpLoad, ptr, static_cast<uint32_t>(spv::MemoryAccessMask::Aligned), align);
+    }
+    void store(uint32_t ptr, uint32_t val) { op(spv::Op::OpStore, ptr, val); }
+    void store_psb(uint32_t ptr, uint32_t val, uint32_t align) {
+        op(spv::Op::OpStore, ptr, val, static_cast<uint32_t>(spv::MemoryAccessMask::Aligned), align);
+    }
+
+    template <typename... Args>
+    uint32_t ac(uint32_t ptr_type, uint32_t base, Args... indices) {
+        return res(ptr_type, spv::Op::OpAccessChain, base, indices...);
+    }
+
+    void label(uint32_t lbl) {
+        SpvBuilder::emit(body, spv::Op::OpLabel, lbl);
+        terminated = false;
+    }
+
+    void branch(uint32_t target) {
+        if (!terminated) {
+            SpvBuilder::emit(body, spv::Op::OpBranch, target);
+            terminated = true;
+        }
+    }
+
+    void branch_cond(uint32_t cond, uint32_t t_lbl, uint32_t f_lbl) {
+        if (!terminated) {
+            SpvBuilder::emit(body, spv::Op::OpBranchConditional, cond, t_lbl, f_lbl);
+            terminated = true;
+        }
+    }
+
+    void sel_merge(uint32_t merge_lbl) { op(spv::Op::OpSelectionMerge, merge_lbl, static_cast<uint32_t>(spv::SelectionControlMask::MaskNone)); }
+    void loop_merge(uint32_t merge_lbl, uint32_t cont_lbl) { op(spv::Op::OpLoopMerge, merge_lbl, cont_lbl, static_cast<uint32_t>(spv::LoopControlMask::MaskNone)); }
+    void if_cond(uint32_t cond, uint32_t merge_lbl, uint32_t t_lbl, uint32_t f_lbl) {
+        if (!terminated) {
+            sel_merge(merge_lbl);
+            branch_cond(cond, t_lbl, f_lbl);
+        }
+    }
+
+    void ret() {
+        if (!terminated) {
+            SpvBuilder::emit(body, spv::Op::OpReturn);
+            terminated = true;
+        }
+    }
+    void ret_val(uint32_t v) {
+        if (!terminated) {
+            SpvBuilder::emit(body, spv::Op::OpReturnValue, v);
+            terminated = true;
+        }
+    }
+    void kill() {
+        if (!terminated) {
+            SpvBuilder::emit(body, spv::Op::OpKill);
+            terminated = true;
+        }
+    }
+
+    void finish(const std::vector<uint32_t> &param_types) {
+        SpvBuilder::emit(m.functions, spv::Op::OpFunction, ret_type, fn_id,
+                         static_cast<uint32_t>(spv::FunctionControlMask::MaskNone), fn_type);
+        for (size_t i = 0; i < params.size(); ++i) {
+            SpvBuilder::emit(m.functions, spv::Op::OpFunctionParameter, param_types[i], params[i]);
+        }
+        SpvBuilder::emit(m.functions, spv::Op::OpLabel, entry_lbl);
+        m.functions.insert(m.functions.end(), locals.begin(), locals.end());
+        m.functions.insert(m.functions.end(), body.begin(), body.end());
+        if (!terminated) SpvBuilder::emit(m.functions, ret_type == m.t_void() ? spv::Op::OpReturn : spv::Op::OpUnreachable);
+        SpvBuilder::emit(m.functions, spv::Op::OpFunctionEnd);
+    }
+};
+
+struct DirectSpvTranslator {
+    const StageSourceSnapshot &snap;
+    const abi::VsReflection *vs_ref = nullptr;
+    const abi::PsReflection *ps_ref = nullptr;
+    const StreamCaptureKernel *cs_ref = nullptr;
+    bool is_vs = false;
+    bool is_ps = false;
+    bool is_cs = false;
+
+    SpvBuilder m;
+
+    // ABI structs and pointers.
+    uint32_t t_push = 0, v_push = 0;
+    uint32_t t_stage_data = 0, ptr_psb_stage_data = 0;
+    uint32_t t_vec4_span = 0, ptr_psb_vec4_span = 0;
+    uint32_t t_word_span = 0, ptr_psb_word_span = 0;
+    uint32_t t_word_out_span = 0, ptr_psb_word_out_span = 0;
+    uint32_t t_block_ref = 0, t_block_ref_span = 0, ptr_psb_block_ref_span = 0;
+    uint32_t t_tex_rec = 0, t_tex_rec_span = 0, ptr_psb_tex_rec_span = 0;
+    uint32_t t_fetch_rec = 0, t_fetch_rec_span = 0, ptr_psb_fetch_rec_span = 0;
+    uint32_t t_sc_job = 0, ptr_psb_sc_job = 0;
+
+    // Global state variables (Private / BuiltIn / IO / SpecConst).
+    uint32_t v_R = 0, v_PV = 0, v_PS = 0, v_gradH = 0, v_gradV = 0;
+    uint32_t v_AR = 0, v_aL = 0, v_act = 0, v_pred = 0, v_stk = 0, v_sp = 0;
+    uint32_t v_exported_pos = 0, v_cur_vert_idx = 0, v_killed = 0, v_emitted = 0;
+    uint32_t v_gl_VertexIndex = 0, v_gl_InstanceIndex = 0, v_gl_PerVertex = 0;
+    uint32_t v_gl_FragCoord = 0, v_gl_FragDepth = 0, v_gl_HelperInvocation = 0, v_gl_GlobalInvocationID = 0;
+    uint32_t c_spec_z_remap = 0, c_spec_z_clamp = 0;
+    std::array<uint32_t, 32> v_param{};
+    std::array<uint32_t, 32> v_varying{};
+    std::map<uint32_t, uint32_t> v_in_loc;
+    std::array<uint32_t, 8> v_color{};
+    std::array<uint32_t, 8> v_out_color{};
+
+    // Bindless arrays.
+    std::array<uint32_t, 18> t_img_arr{};
+    std::array<uint32_t, 18> v_img_arr{};
+    uint32_t t_sampler = 0, v_samplers = 0, v_shadow_samplers = 0;
+
+    // Helper function IDs (created on demand).
+    uint32_t fn_read_alu = 0, fn_read_block = 0, fn_read_loop = 0, fn_read_bools = 0;
+    uint32_t fn_read_tex_rec = 0, fn_map_comp = 0, fn_cube_addr = 0, fn_cube_dir = 0;
+    uint32_t fn_border_idx = 0, fn_border_tap = 0, fn_border_lvl = 0;
+    uint32_t fn_convert_fetch_lane = 0, fn_pull_attr = 0;
+    uint32_t fn_quad_active = 0, fn_alpha_passes = 0, fn_stream_word = 0;
+    uint32_t fn_fetch_attrs = 0, fn_run_vertex = 0;
+
+    // R700 decode state.
+    uint32_t push_stage_member = 0;
+    uint32_t working_regs = 1;
+    uint32_t stack_depth = 16;
+    uint32_t attribute_count = 0;
+    uint32_t kcache_bank[2]{}, kcache_addr[2]{}, kcache_mode[2]{};
+    uint32_t index_mode = 0;
+    uint32_t vk_image_array_mask = 0;
+    bool vk_uses_plain_sampler = false;
+    bool vk_uses_shadow_sampler = false;
+    bool uses_alu_constants = false;
+    bool uses_blocks = false;
+    bool uses_ring_read = false;
+    bool uses_flow_constants = false;
+    bool uses_cube_addr = false;
+    bool uses_cube_dir = false;
+    bool uses_border = false;
+    bool uses_quad_active = false;
+    bool uses_killed = false;
+    bool uses_frag_depth = false;
+    bool uses_ar = false;
+    bool uses_deriv = false;
+    bool uses_image_query = false;
+    bool dispatched = false;
+    bool defers_kill = false;
+    uint32_t params_written_mask = 0;
+    uint32_t colors_written_mask = 0;
+    uint32_t streams_written_mask = 0;
+    std::string error;
+
+    struct TextureCallSite {
+        uint32_t rec_idx = 0;
+        abi::ViewClass vc{};
+        bool compare = false;
+    };
+    std::vector<TextureCallSite> tex_sites;
+
+    explicit DirectSpvTranslator(const StageSourceSnapshot &s, const abi::VsReflection *v,
+                                 const abi::PsReflection *p, const StreamCaptureKernel *c)
+        : snap(s), vs_ref(v), ps_ref(p), cs_ref(c), is_vs(v != nullptr), is_ps(p != nullptr), is_cs(c != nullptr) {
+        push_stage_member = is_vs ? 0u : is_ps ? 1u : 2u;
+    }
+
+    uint32_t word(uint32_t index) const {
+        if (index * 4 + 4 > snap.code.size()) return 0;
+        uint32_t value = 0;
+        std::memcpy(&value, snap.code.data() + index * 4, 4);
+        return value;
+    }
+
+    abi::ViewClass resolve_view_class(uint32_t unit, bool compare) const {
+        if (unit >= abi::kMaxTextureUnits) return {};
+        if (snap.has_texture_classes) {
+            abi::ViewClass vc = snap.texture_classes[unit];
+            if (compare) {
+                vc.aspect = abi::ViewAspect::Depth;
+                vc.numeric = abi::NumericClass::Float;
+            }
+            return vc;
+        }
+        uint32_t dim = snap.has_sampler_dims ? snap.sampler_dims[unit] : kSampler2D;
+        abi::ViewClass vc{};
+        switch (dim) {
+        case kSampler2DArray: vc.dim = abi::ViewDim::D2Array; break;
+        case kSamplerCube: vc.dim = abi::ViewDim::Cube; break;
+        case kSampler3D: vc.dim = abi::ViewDim::D3; break;
+        case kSampler2DMSAA:
+        case kSampler2DMSAARead:
+            vc.dim = abi::ViewDim::D2;
+            vc.msaa = true;
+            break;
+        case kSampler2DArrayMSAA:
+            vc.dim = abi::ViewDim::D2Array;
+            vc.msaa = true;
+            break;
+        default: vc.dim = abi::ViewDim::D2; break;
+        }
+        vc.numeric = abi::NumericClass::Float;
+        vc.aspect = compare ? abi::ViewAspect::Depth : abi::ViewAspect::Color;
+        return vc;
+    }
+
+    static unsigned vk_image_array_bit(const abi::ViewClass &vc) {
+        unsigned base = 0;
+        switch (vc.dim) {
+        case abi::ViewDim::D2: base = vc.msaa ? 12 : 0; break;
+        case abi::ViewDim::D2Array: base = vc.msaa ? 15 : 3; break;
+        case abi::ViewDim::Cube: base = 6; break;
+        case abi::ViewDim::D3: base = 9; break;
+        }
+        return base + static_cast<unsigned>(vc.numeric);
+    }
+
+    uint32_t find_tex_rec_idx(uint32_t unit, uint32_t sampler_unit, const abi::ViewClass &vc, bool compare) const {
+        const auto &vec = is_vs ? vs_ref->textures : is_ps ? ps_ref->textures : cs_ref->recipe.textures;
+        for (const auto &t : vec) {
+            if (t.texture_unit == unit && t.sampler_unit == sampler_unit &&
+                t.view_class == vc && t.comparison == compare)
+                return t.record_index;
+        }
+        return 0;
+    }
+
+    static bool is_scalar_only(uint32_t op) { return op >= 0x61 && op <= 0x79 && (op < 0x70 || op > 0x72); }
+    bool whole_quad(uint32_t w) const { return snap.register_draw && !snap.is_vertex && (w & (1u << 30)); }
+    bool use_ring_fetch() const { return snap.ring_stage == RingStage::Geometry || snap.ring_stage == RingStage::Copy; }
+
+    // Pre-scan capabilities/helper usage so we declare all needed types, globals, and helper functions cleanly.
+    void prescan() {
+        const auto &caps = is_vs ? vs_ref->caps : is_ps ? ps_ref->caps : cs_ref->caps;
+        working_regs = std::max(1u, caps.working_registers);
+        uses_alu_constants = caps.uses_alu_constants;
+        uses_blocks = caps.block_mask != 0;
+        uses_ring_read = caps.uses_ring_read;
+        uses_flow_constants = caps.uses_flow_constants;
+        uses_frag_depth = caps.uses_frag_depth;
+        defers_kill = caps.uses_discard && !snap.is_vertex && snap.register_draw;
+        if (is_vs) {
+            attribute_count = static_cast<uint32_t>(vs_ref->attribute_semantics.size());
+            for (const auto &v : vs_ref->varyings) params_written_mask |= (1u << v.param);
+        } else if (is_cs) {
+            attribute_count = static_cast<uint32_t>(cs_ref->attribute_semantics.size());
+        } else if (is_ps) {
+            for (const auto &o : ps_ref->outputs) colors_written_mask |= (1u << o.guest_cb_slot);
+        }
+        const auto &texs = is_vs ? vs_ref->textures : is_ps ? ps_ref->textures : cs_ref->recipe.textures;
+        for (const auto &t : texs) {
+            vk_image_array_mask |= 1u << vk_image_array_bit(t.view_class);
+            if (!t.samplerless()) {
+                if (t.comparison) vk_uses_shadow_sampler = true;
+                else vk_uses_plain_sampler = true;
+            }
+        }
+        if (vk_image_array_mask & 1u) uses_border = true;
+        dispatched = snap.dispatched;
+        if (!dispatched && snap.register_draw) {
+            unsigned pushes = 0;
+            for (unsigned pc = 0; pc < snap.code.size() / 8; ++pc) {
+                uint32_t hi = word(pc * 2 + 1);
+                if (hi & (1u << 29)) {
+                    if (((hi >> 26) & 15) == 9) ++pushes;
+                    continue;
+                }
+                unsigned op = (hi >> 23) & 127;
+                if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
+                    (op == 0x0E && (((hi >> 8) & 3) || (hi & (1u << 22))))) {
+                    dispatched = true;
+                    break;
+                }
+                if (op == 4 || op == 6 || op == 7) ++pushes;
+                if (hi & (1u << 21)) break;
+            }
+            if (pushes > 16) dispatched = true;
+        }
+        // Scan reachable CF to determine dispatched fallback & helper flags (cube, deriv, quad_active, killed, image_query).
+        if (!dispatched && snap.register_draw) {
+            // Mirror straight_line fallback condition using dry check.
+            struct Jump { uint32_t target; };
+            struct Loop { uint32_t first, end; bool explicit_break; };
+            std::vector<Jump> jumps;
+            std::vector<Loop> loops;
+            for (uint32_t pc = 0; pc * 8 < snap.code.size(); ++pc) {
+                while (!jumps.empty() && jumps.back().target == pc) jumps.pop_back();
+                uint32_t w0 = word(pc * 2), w1 = word(pc * 2 + 1);
+                if ((w1 >> 29) & 1) {
+                    uint32_t aop = (w1 >> 26) & 15u;
+                    if (!loops.empty() && aop == 14u) loops.back().explicit_break = true;
+                    continue;
+                }
+                uint32_t op = (w1 >> 23) & 0x7F;
+                bool end = (w1 >> 21) & 1;
+                if (!((w1 >> 28) & 1)) {
+                    if (op == 4 || op == 6 || op == 7) {
+                        if (w0 <= pc + 1 || w0 > snap.code.size() / 8 ||
+                            ((word(2 * (w0 - 1) + 1) >> 23) & 127) != 5 || word(2 * (w0 - 1)) != pc + 1 ||
+                            (!loops.empty() && w0 > loops.back().end)) {
+                            dispatched = true;
+                            break;
+                        }
+                        loops.push_back({pc + 1, w0 - 1, op != 6});
+                    } else if (op == 5) {
+                        if (loops.empty() || loops.back().end != pc || loops.back().first != w0 ||
+                            (!((w1 >> 8) & 3u) && !loops.back().explicit_break)) {
+                            dispatched = true;
+                            break;
+                        }
+                        loops.pop_back();
+                    } else if (op == 8 || op == 9) {
+                        if (loops.empty() || w0 != loops.back().end) { dispatched = true; break; }
+                        if (op == 9) loops.back().explicit_break = true;
+                    } else if (op == 0x0A) {
+                        if (!(w0 > pc && w0 < snap.code.size() / 8 && (jumps.empty() || w0 <= jumps.back().target) &&
+                              (loops.empty() || w0 <= loops.back().end))) {
+                            dispatched = true;
+                            break;
+                        }
+                        jumps.push_back({w0});
+                    } else if (op == 0x0D) {
+                        if (w0 <= pc || w0 >= snap.code.size() / 8 || (!jumps.empty() && w0 > jumps.back().target) ||
+                            (!loops.empty() && w0 > loops.back().end)) {
+                            dispatched = true;
+                            break;
+                        }
+                        jumps.push_back({w0});
+                    }
+                }
+                if (end) {
+                    if (!jumps.empty() || !loops.empty()) dispatched = true;
+                    break;
+                }
+            }
+        }
+        stack_depth = dispatched ? 256u : 16u;
+
+        // Scan reachable clauses for fine-grained capabilities/helpers.
+        std::set<unsigned> todo{0}, visited;
+        while (!todo.empty()) {
+            unsigned pc = *todo.begin();
+            todo.erase(todo.begin());
+            if (!visited.insert(pc).second || pc >= snap.code.size() / 8) continue;
+            uint32_t lo = word(pc * 2), hi = word(pc * 2 + 1);
+            bool alu = (hi & (1u << 29)) != 0;
+            bool end = !alu && ((hi & (1u << 21)) != 0);
+            unsigned op = (hi >> 23) & 127u;
+            if (!end && (alu || op != 0x14)) todo.insert(pc + 1);
+            if (alu) {
+                if (whole_quad(hi)) { uses_quad_active = true; uses_deriv = true; }
+                uint32_t addr = lo & 0x3FFFFFu, count = ((hi >> 18) & 0x7Fu) + 1u;
+                if ((uint64_t(addr) + count) * 8 <= snap.code.size()) {
+                    for (uint32_t slot = 0; slot < count;) {
+                        uint32_t len = 0, lit = 0;
+                        for (;; ++len) {
+                            if (slot + len >= count) break;
+                            uint32_t v0 = word((addr + slot + len) * 2), v1 = word((addr + slot + len) * 2 + 1);
+                            bool three = ((v1 >> 15) & 7u) != 0;
+                            auto note = [&](uint32_t sel, uint32_t ch) { if (sel == 253) lit = std::max(lit, ch + 1); };
+                            note(v0 & 0x1FFu, (v0 >> 10) & 3u);
+                            note((v0 >> 13) & 0x1FFu, (v0 >> 23) & 3u);
+                            if (three) note(v1 & 0x1FFu, (v1 >> 10) & 3u);
+                            if (v0 >> 31) break;
+                        }
+                        if (slot + len >= count) break;
+                        ++len;
+                        for (uint32_t n = 0; n < len; ++n) {
+                            uint32_t v0 = word((addr + slot + n) * 2), v1 = word((addr + slot + n) * 2 + 1);
+                            bool three = ((v1 >> 15) & 7u) != 0;
+                            if ((v0 & (1u << 9)) || (v0 & (1u << 22)) || (v1 & (1u << 28)) || (three && (v1 & (1u << 9))))
+                                uses_ar = true;
+                            if (!three) {
+                                uint32_t aop = (v1 >> 7) & 0x7FFu;
+                                if (aop == 0x52) { uses_cube_addr = true; n += 3; }
+                                else if (aop == 0x50 || aop == 0x51) { n += 3; }
+                                else if (aop == 0x15 || aop == 0x16 || aop == 0x18 || aop == 0x60) uses_ar = true;
+                                else if ((aop >= 0x2C && aop <= 0x2F) || (aop >= 0x46 && aop <= 0x49)) {
+                                    if (snap.register_draw && !snap.is_vertex) uses_killed = true;
+                                }
+                            }
+                        }
+                        slot += len + (lit + 1) / 2;
+                    }
+                }
+            } else if ((hi >> 28) & 1) {
+                if (op == 0x20 || op == 0x21 || op == 0x22 || op == 0x23 || op == 0x26) {
+                    unsigned slot = (op == 0x26) ? 0u : (op - 0x20u);
+                    streams_written_mask |= (1u << slot);
+                }
+            } else {
+                if (whole_quad(hi)) { uses_quad_active = true; uses_deriv = true; }
+                if (snap.register_draw && !snap.is_vertex && (hi & (1u << 22))) uses_killed = true;
+                if (op >= 4 && op <= 0x12 && op != 5 && op != 0x0E) {
+                    if (dispatched || op == 0x0A || op == 0x0B || op == 0x0C || op == 0x0D ||
+                        op == 0x0F || op == 0x10 || op == 0x11 || op == 0x12 || op == 8 || op == 9)
+                        todo.insert(lo);
+                }
+                if (op == 0x15 || op == 0x16 || op == 0x17) streams_written_mask |= 2u;
+                if (op == 0x18 && !snap.is_vertex) uses_killed = true;
+                if (op == 1) {
+                    uint32_t cnt = (((hi >> 10) & 7u) | (snap.register_draw ? ((hi >> 16) & 8u) : 0u)) + 1u;
+                    if (uint64_t(lo) * 8 + uint64_t(cnt) * 16 <= snap.code.size()) {
+                        for (uint32_t n = 0; n < cnt; ++n) {
+                            uint32_t w0 = word((lo + n * 2) * 2), w1 = word((lo + n * 2) * 2 + 1), w2 = word((lo + n * 2) * 2 + 2);
+                            uint32_t top = w0 & 31u, unit = (w0 >> 8) & 0xFFu;
+                            if (top == 0 && unit == 159 && (snap.ring_stage == RingStage::Copy || snap.ring_stage == RingStage::Geometry)) {
+                                uses_ring_read = true;
+                                continue;
+                            }
+                            if (top == 0 && ((w0 >> 5) & 3u) == 2 && unit >= 128 && unit < 144) {
+                                uses_blocks = true;
+                                continue;
+                            }
+                            if (snap.is_vertex && unit >= 160 && unit < 176) unit -= 160;
+                            bool get_g = top == 7 || top == 8, set_g = top == 11 || top == 12;
+                            if (snap.register_draw && (get_g || set_g)) {
+                                if (get_g) uses_deriv = true;
+                                continue;
+                            }
+                            if (unit >= abi::kMaxTextureUnits) continue;
+                            bool load = top == 0x03, query = top == 0x04;
+                            bool cmp = top >= 0x18 && top <= 0x1F;
+                            abi::ViewClass vc = resolve_view_class(unit, cmp);
+                            if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
+                                vc.msaa = false;
+                            if (vc.dim == abi::ViewDim::Cube && !query && !load) uses_cube_dir = true;
+                            if (query || (!load && !((w1 >> 28) & 1) && vc.dim != abi::ViewDim::Cube) ||
+                                (snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !cmp)) {
+                                uses_image_query = true;
+                            }
+                            (void)w2;
+                        }
+                    }
+                }
+            }
+        }
+        if (uses_border) uses_image_query = true;
+        if (is_ps && !ps_ref->outputs.empty() && ps_ref->outputs[0].guest_cb_slot == 0) {
+            // alpha_passes used whenever color0 is exported
+        }
+    }
+
+    void setup_abi_and_globals() {
+        m.cap(spv::Capability::Shader);
+        m.cap(spv::Capability::PhysicalStorageBufferAddresses);
+        if (uses_image_query) m.cap(spv::Capability::ImageQuery);
+        if (uses_deriv) m.cap(spv::Capability::DerivativeControl);
+        if (vk_image_array_mask || vk_uses_plain_sampler || vk_uses_shadow_sampler)
+            m.cap(spv::Capability::RuntimeDescriptorArray);
+        if (is_ps && ps_ref->caps.uses_sample_shading) m.cap(spv::Capability::SampleRateShading);
+        m.glsl_ext_id = m.fresh();
+
+        m.exec_model = is_vs ? spv::ExecutionModel::Vertex
+                     : is_ps ? spv::ExecutionModel::Fragment : spv::ExecutionModel::GLCompute;
+        m.main_fn_id = m.fresh();
+        m.name(m.main_fn_id, "main");
+        if (is_ps) {
+            m.exec_mode(spv::ExecutionMode::OriginUpperLeft);
+            if (uses_frag_depth) m.exec_mode(spv::ExecutionMode::DepthReplacing);
+        } else if (is_cs) {
+            m.exec_mode(spv::ExecutionMode::LocalSize, 64u, 1u, 1u, 3);
+        }
+
+        if (is_vs) {
+            c_spec_z_remap = m.fresh();
+            SpvBuilder::emit(m.globals, spv::Op::OpSpecConstant, m.t_u32(), c_spec_z_remap, 0u);
+            m.name(c_spec_z_remap, "kSpecZRemap");
+            m.decorate(c_spec_z_remap, spv::Decoration::SpecId, abi::kSpecIdZRemap);
+
+            c_spec_z_clamp = m.fresh();
+            SpvBuilder::emit(m.globals, spv::Op::OpSpecConstant, m.t_u32(), c_spec_z_clamp, 0u);
+            m.name(c_spec_z_clamp, "kSpecZClamp");
+            m.decorate(c_spec_z_clamp, spv::Decoration::SpecId, abi::kSpecIdZClamp);
+        }
+
+        uint32_t u32 = m.t_u32(), i32 = m.t_i32(), uvec2 = m.t_v2u(), vec4 = m.t_v4f(), uvec4 = m.t_v4u();
+
+        // PushConstants block (checked by verify_spirv_abi via OpName "Push").
+        t_push = m.t_struct({uvec2, uvec2, uvec2, uvec2, uvec2, u32, i32, u32, u32, u32, u32});
+        m.name(t_push, "Push");
+        m.decorate(t_push, spv::Decoration::Block);
+        static constexpr const char *kPushNames[11] = {
+            "vertex_stage", "fragment_stage", "compute_stage", "fetch_records", "job_records",
+            "fetch_record_count", "base_vertex", "start_instance", "reserved0", "reserved1", "reserved2"
+        };
+        static constexpr uint32_t kPushOff[11] = {0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60};
+        for (uint32_t i = 0; i < 11; ++i) {
+            m.member_name(t_push, i, kPushNames[i]);
+            m.member_decorate(t_push, i, spv::Decoration::Offset, kPushOff[i]);
+        }
+        v_push = m.global_var(spv::StorageClass::PushConstant, t_push, "push");
+
+        // StageDataBuf
+        t_stage_data = m.t_struct({uvec2, uvec2, uvec2, uvec2, u32, u32, u32, u32, vec4, vec4});
+        m.name(t_stage_data, "StageDataBuf");
+        m.decorate(t_stage_data, spv::Decoration::Block);
+        static constexpr const char *kStNames[10] = {
+            "alu_constants", "blocks", "textures", "loops", "alu_vector_count",
+            "bool_mask", "step_rate0", "step_rate1", "alpha", "viewport"
+        };
+        static constexpr uint32_t kStOff[10] = {0, 8, 16, 24, 32, 36, 40, 44, 48, 64};
+        for (uint32_t i = 0; i < 10; ++i) {
+            m.member_name(t_stage_data, i, kStNames[i]);
+            m.member_decorate(t_stage_data, i, spv::Decoration::Offset, kStOff[i]);
+            m.member_decorate(t_stage_data, i, spv::Decoration::NonWritable);
+        }
+        ptr_psb_stage_data = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_stage_data);
+
+        // Vec4Span
+        {
+            uint32_t ra = m.t_rarr(uvec4, 16);
+            t_vec4_span = m.t_struct({ra});
+            m.name(t_vec4_span, "Vec4Span");
+            m.decorate(t_vec4_span, spv::Decoration::Block);
+            m.member_name(t_vec4_span, 0, "vecs");
+            m.member_decorate(t_vec4_span, 0, spv::Decoration::Offset, 0);
+            m.member_decorate(t_vec4_span, 0, spv::Decoration::NonWritable);
+            ptr_psb_vec4_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_vec4_span);
+        }
+
+        // WordSpan (used by pull_attribute)
+        if (attribute_count > 0) {
+            uint32_t ra = m.t_rarr(u32, 4);
+            t_word_span = m.t_struct({ra});
+            m.name(t_word_span, "WordSpan");
+            m.decorate(t_word_span, spv::Decoration::Block);
+            m.member_name(t_word_span, 0, "words");
+            m.member_decorate(t_word_span, 0, spv::Decoration::Offset, 0);
+            m.member_decorate(t_word_span, 0, spv::Decoration::NonWritable);
+            ptr_psb_word_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_word_span);
+
+            t_fetch_rec = m.t_struct({uvec2, u32, u32, u32, u32, u32, u32});
+            m.name(t_fetch_rec, "FetchRecord");
+            static constexpr const char *kFrNames[7] = {
+                "address", "byte_length", "stride", "attribute_offset", "divisor", "format", "selectors"
+            };
+            static constexpr uint32_t kFrOff[7] = {0, 8, 12, 16, 20, 24, 28};
+            for (uint32_t i = 0; i < 7; ++i) {
+                m.member_name(t_fetch_rec, i, kFrNames[i]);
+                m.member_decorate(t_fetch_rec, i, spv::Decoration::Offset, kFrOff[i]);
+            }
+            uint32_t rfr = m.t_rarr(t_fetch_rec, 32);
+            t_fetch_rec_span = m.t_struct({rfr});
+            m.name(t_fetch_rec_span, "FetchRecordSpan");
+            m.decorate(t_fetch_rec_span, spv::Decoration::Block);
+            m.member_name(t_fetch_rec_span, 0, "recs");
+            m.member_decorate(t_fetch_rec_span, 0, spv::Decoration::Offset, 0);
+            m.member_decorate(t_fetch_rec_span, 0, spv::Decoration::NonWritable);
+            ptr_psb_fetch_rec_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_fetch_rec_span);
+        }
+
+        // BlockRef & BlockRefSpan
+        if (uses_blocks || uses_ring_read) {
+            t_block_ref = m.t_struct({uvec2, u32, u32});
+            m.name(t_block_ref, "BlockRef");
+            m.member_name(t_block_ref, 0, "address");
+            m.member_decorate(t_block_ref, 0, spv::Decoration::Offset, 0);
+            m.member_name(t_block_ref, 1, "vector_count");
+            m.member_decorate(t_block_ref, 1, spv::Decoration::Offset, 8);
+            m.member_name(t_block_ref, 2, "reserved");
+            m.member_decorate(t_block_ref, 2, spv::Decoration::Offset, 12);
+            uint32_t rbr = m.t_rarr(t_block_ref, 16);
+            t_block_ref_span = m.t_struct({rbr});
+            m.name(t_block_ref_span, "BlockRefSpan");
+            m.decorate(t_block_ref_span, spv::Decoration::Block);
+            m.member_name(t_block_ref_span, 0, "refs");
+            m.member_decorate(t_block_ref_span, 0, spv::Decoration::Offset, 0);
+            m.member_decorate(t_block_ref_span, 0, spv::Decoration::NonWritable);
+            ptr_psb_block_ref_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_block_ref_span);
+        }
+
+        // TextureRecord & TextureRecordSpan
+        if (vk_image_array_mask != 0) {
+            t_tex_rec = m.t_struct({u32, u32, u32, u32, uvec4, vec4});
+            m.name(t_tex_rec, "TextureRecord");
+            static constexpr const char *kTrNames[6] = {"image_slot", "sampler_slot", "reserved0", "reserved1", "map", "border"};
+            static constexpr uint32_t kTrOff[6] = {0, 4, 8, 12, 16, 32};
+            for (uint32_t i = 0; i < 6; ++i) {
+                m.member_name(t_tex_rec, i, kTrNames[i]);
+                m.member_decorate(t_tex_rec, i, spv::Decoration::Offset, kTrOff[i]);
+            }
+            uint32_t rtr = m.t_rarr(t_tex_rec, 48);
+            t_tex_rec_span = m.t_struct({rtr});
+            m.name(t_tex_rec_span, "TextureRecordSpan");
+            m.decorate(t_tex_rec_span, spv::Decoration::Block);
+            m.member_name(t_tex_rec_span, 0, "recs");
+            m.member_decorate(t_tex_rec_span, 0, spv::Decoration::Offset, 0);
+            m.member_decorate(t_tex_rec_span, 0, spv::Decoration::NonWritable);
+            ptr_psb_tex_rec_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_tex_rec_span);
+        }
+
+        // Compute StreamCaptureJobBuf & WordOutSpan
+        if (is_cs) {
+            uint32_t ra = m.t_rarr(u32, 4);
+            t_word_out_span = m.t_struct({ra});
+            m.name(t_word_out_span, "WordOutSpan");
+            m.decorate(t_word_out_span, spv::Decoration::Block);
+            m.member_name(t_word_out_span, 0, "words");
+            m.member_decorate(t_word_out_span, 0, spv::Decoration::Offset, 0);
+            ptr_psb_word_out_span = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_word_out_span);
+
+            t_sc_job = m.t_struct({u32, u32, u32, u32, uvec2, uvec2, uvec4, uvec4, u32, u32, u32, u32});
+            m.name(t_sc_job, "StreamCaptureJobBuf");
+            m.decorate(t_sc_job, spv::Decoration::Block);
+            static constexpr const char *kScNames[12] = {
+                "kernel_id", "version", "vertex_count", "input_words_per_vertex",
+                "inputs", "capture", "start", "stride", "active_mask", "reserved0", "reserved1", "reserved2"
+            };
+            static constexpr uint32_t kScOff[12] = {0, 4, 8, 12, 16, 24, 32, 48, 64, 68, 72, 76};
+            for (uint32_t i = 0; i < 12; ++i) {
+                m.member_name(t_sc_job, i, kScNames[i]);
+                m.member_decorate(t_sc_job, i, spv::Decoration::Offset, kScOff[i]);
+                m.member_decorate(t_sc_job, i, spv::Decoration::NonWritable);
+            }
+            ptr_psb_sc_job = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_sc_job);
+        }
+
+        // Bindless descriptor arrays (set 0, binding 0 & 1).
+        for (unsigned i = 0; i < 18; ++i) {
+            if (!(vk_image_array_mask & (1u << i))) continue;
+            unsigned dim_idx = i / 3u;
+            abi::NumericClass nc = static_cast<abi::NumericClass>(i % 3u);
+            uint32_t sampled_t = (nc == abi::NumericClass::SInt) ? i32 : (nc == abi::NumericClass::UInt) ? u32 : m.t_f32();
+            spv::Dim dim = (dim_idx == 2) ? spv::Dim::Cube : (dim_idx == 3) ? spv::Dim::Dim3D : spv::Dim::Dim2D;
+            uint32_t arrayed = (dim_idx == 1 || dim_idx == 5) ? 1u : 0u;
+            uint32_t ms = (dim_idx >= 4) ? 1u : 0u;
+            uint32_t img_t = m.fresh();
+            SpvBuilder::emit(m.globals, spv::Op::OpTypeImage, img_t, sampled_t, static_cast<uint32_t>(dim),
+                             0u, arrayed, ms, 1u, static_cast<uint32_t>(spv::ImageFormat::Unknown));
+            t_img_arr[i] = img_t;
+            uint32_t ra = m.t_rarr(img_t);
+            v_img_arr[i] = m.global_var(spv::StorageClass::UniformConstant, ra);
+            m.decorate(v_img_arr[i], spv::Decoration::DescriptorSet, abi::kBindlessSet);
+            m.decorate(v_img_arr[i], spv::Decoration::Binding, abi::kBindlessImageBinding);
+        }
+        if (vk_uses_plain_sampler || vk_uses_shadow_sampler) {
+            t_sampler = m.fresh();
+            SpvBuilder::emit(m.globals, spv::Op::OpTypeSampler, t_sampler);
+            uint32_t ra = m.t_rarr(t_sampler);
+            if (vk_uses_plain_sampler) {
+                v_samplers = m.global_var(spv::StorageClass::UniformConstant, ra, "uSamplers");
+                m.decorate(v_samplers, spv::Decoration::DescriptorSet, abi::kBindlessSet);
+                m.decorate(v_samplers, spv::Decoration::Binding, abi::kBindlessSamplerBinding);
+            }
+            if (vk_uses_shadow_sampler) {
+                v_shadow_samplers = m.global_var(spv::StorageClass::UniformConstant, ra, "uShadowSamplers");
+                m.decorate(v_shadow_samplers, spv::Decoration::DescriptorSet, abi::kBindlessSet);
+                m.decorate(v_shadow_samplers, spv::Decoration::Binding, abi::kBindlessSamplerBinding);
+            }
+        }
+
+        // Private working variables.
+        v_R = m.global_var(spv::StorageClass::Private, m.t_arr(vec4, working_regs), "R");
+        v_PV = m.global_var(spv::StorageClass::Private, vec4, "PV");
+        v_PS = m.global_var(spv::StorageClass::Private, m.t_f32(), "PS");
+        v_gradH = m.global_var(spv::StorageClass::Private, vec4, "gradH");
+        v_gradV = m.global_var(spv::StorageClass::Private, vec4, "gradV");
+        v_AR = m.global_var(spv::StorageClass::Private, m.t_v4i(), "AR");
+        v_aL = m.global_var(spv::StorageClass::Private, i32, "aL");
+        v_act = m.global_var(spv::StorageClass::Private, m.t_bool(), "act");
+        v_pred = m.global_var(spv::StorageClass::Private, m.t_bool(), "pred");
+        v_stk = m.global_var(spv::StorageClass::Private, m.t_arr(m.t_bool(), stack_depth), "stk");
+        v_sp = m.global_var(spv::StorageClass::Private, i32, "sp");
+
+        if (is_vs || is_cs) {
+            v_exported_pos = m.global_var(spv::StorageClass::Private, vec4, "exported_position");
+            for (uint32_t p = 0; p < 32; ++p) {
+                if (params_written_mask & (1u << p)) v_param[p] = m.global_var(spv::StorageClass::Private, vec4);
+            }
+        }
+        if (is_vs) {
+            v_cur_vert_idx = m.global_var(spv::StorageClass::Private, i32, "current_vertex_index");
+            v_gl_VertexIndex = m.global_var(spv::StorageClass::Input, i32, "gl_VertexIndex");
+            m.decorate(v_gl_VertexIndex, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::VertexIndex));
+            v_gl_InstanceIndex = m.global_var(spv::StorageClass::Input, i32, "gl_InstanceIndex");
+            m.decorate(v_gl_InstanceIndex, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::InstanceIndex));
+
+            uint32_t t_per_vertex = m.t_struct({vec4, m.t_f32(), m.t_arr(m.t_f32(), 1), m.t_arr(m.t_f32(), 1)});
+            m.decorate(t_per_vertex, spv::Decoration::Block);
+            m.member_decorate(t_per_vertex, 0, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::Position));
+            m.member_decorate(t_per_vertex, 1, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::PointSize));
+            m.member_decorate(t_per_vertex, 2, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::ClipDistance));
+            m.member_decorate(t_per_vertex, 3, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::CullDistance));
+            v_gl_PerVertex = m.global_var(spv::StorageClass::Output, t_per_vertex);
+
+            for (const auto &v : vs_ref->varyings) {
+                v_varying[v.param] = m.global_var(spv::StorageClass::Output, vec4);
+                m.decorate(v_varying[v.param], spv::Decoration::Location, v.location);
+            }
+        } else if (is_ps) {
+            if (ps_ref->caps.uses_frag_coord || uses_frag_depth) {
+                v_gl_FragCoord = m.global_var(spv::StorageClass::Input, vec4, "gl_FragCoord");
+                m.decorate(v_gl_FragCoord, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::FragCoord));
+            }
+            if (uses_frag_depth) {
+                v_gl_FragDepth = m.global_var(spv::StorageClass::Output, m.t_f32(), "gl_FragDepth");
+                m.decorate(v_gl_FragDepth, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::FragDepth));
+            }
+            if (uses_killed) {
+                v_killed = m.global_var(spv::StorageClass::Private, m.t_bool(), "killed");
+                v_gl_HelperInvocation = m.global_var(spv::StorageClass::Input, m.t_bool(), "gl_HelperInvocation");
+                m.decorate(v_gl_HelperInvocation, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::HelperInvocation));
+            }
+            for (const auto &in : ps_ref->inputs) {
+                uint32_t iv = m.global_var(spv::StorageClass::Input, vec4);
+                m.decorate(iv, spv::Decoration::Location, in.location);
+                switch (in.interpolation) {
+                case abi::InterpolationMode::Flat: m.decorate(iv, spv::Decoration::Flat); break;
+                case abi::InterpolationMode::Linear: m.decorate(iv, spv::Decoration::NoPerspective); break;
+                case abi::InterpolationMode::PerspectiveCentroid: m.decorate(iv, spv::Decoration::Centroid); break;
+                case abi::InterpolationMode::LinearCentroid:
+                    m.decorate(iv, spv::Decoration::NoPerspective);
+                    m.decorate(iv, spv::Decoration::Centroid);
+                    break;
+                case abi::InterpolationMode::PerspectiveSample: m.decorate(iv, spv::Decoration::Sample); break;
+                case abi::InterpolationMode::LinearSample:
+                    m.decorate(iv, spv::Decoration::NoPerspective);
+                    m.decorate(iv, spv::Decoration::Sample);
+                    break;
+                default: break;
+                }
+                v_in_loc[in.location] = iv;
+            }
+            for (const auto &o : ps_ref->outputs) {
+                v_color[o.guest_cb_slot] = m.global_var(spv::StorageClass::Private, vec4);
+                uint32_t out_t = o.numeric == abi::NumericClass::SInt ? m.t_v4i()
+                               : o.numeric == abi::NumericClass::UInt ? m.t_v4u() : vec4;
+                uint32_t ov = m.global_var(spv::StorageClass::Output, out_t);
+                m.decorate(ov, spv::Decoration::Location, o.location);
+                m.decorate(ov, spv::Decoration::Index, o.index);
+                v_out_color[o.guest_cb_slot] = ov;
+            }
+        } else if (is_cs) {
+            v_emitted = m.global_var(spv::StorageClass::Private, u32, "emitted");
+            v_gl_GlobalInvocationID = m.global_var(spv::StorageClass::Input, m.t_v3u(), "gl_GlobalInvocationID");
+            m.decorate(v_gl_GlobalInvocationID, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::GlobalInvocationId));
+        }
+    }
+
+    // Inline helper: (addr.x | addr.y) != 0u
+    uint32_t emit_has_bda(FnBuilder &fn, uint32_t addr_v2u) {
+        uint32_t x = fn.res(m.t_u32(), spv::Op::OpCompositeExtract, addr_v2u, 0u);
+        uint32_t y = fn.res(m.t_u32(), spv::Op::OpCompositeExtract, addr_v2u, 1u);
+        uint32_t o = fn.res(m.t_u32(), spv::Op::OpBitwiseOr, x, y);
+        return fn.res(m.t_bool(), spv::Op::OpINotEqual, o, m.c_u32(0u));
+    }
+
+    uint32_t load_push_uvec2(FnBuilder &fn, uint32_t member_idx) {
+        uint32_t p = fn.ac(m.t_ptr(spv::StorageClass::PushConstant, m.t_v2u()), v_push, m.c_i32(int32_t(member_idx)));
+        return fn.load(m.t_v2u(), p);
+    }
+
+    // Emit only helper functions actually used by this stage.
+    uint32_t get_fn_read_alu() {
+        if (fn_read_alu) return fn_read_alu;
+        std::vector<uint32_t> ptypes{m.t_i32()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "read_alu_reg");
+        fn_read_alu = fn.fn_id;
+        uint32_t idx = fn.params[0];
+        uint32_t uidx = fn.res(m.t_u32(), spv::Op::OpBitcast, idx);
+        uint32_t oob = fn.res(m.t_bool(), spv::Op::OpUGreaterThanEqual, uidx, m.c_u32(256u));
+        uint32_t l_ok = m.fresh(), l_oob = m.fresh();
+        fn.if_cond(oob, l_oob, l_oob, l_ok);
+        fn.label(l_oob);
+        uint32_t nan_bits = m.c_u32(0x7FFFFFFFu);
+        uint32_t nan_v4u = m.c_comp(m.t_v4u(), {nan_bits, nan_bits, nan_bits, nan_bits});
+        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, nan_v4u));
+
+        fn.label(l_ok);
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t has_st = emit_has_bda(fn, st_addr);
+        uint32_t l_st = m.fresh(), l_zero = m.fresh();
+        fn.if_cond(has_st, l_zero, l_st, l_zero);
+        fn.label(l_st);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        uint32_t alu_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), st_ptr, m.c_i32(0)), 8);
+        uint32_t alu_cnt = fn.load_psb(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), st_ptr, m.c_i32(4)), 4);
+        uint32_t has_alu = emit_has_bda(fn, alu_addr);
+        uint32_t in_bounds = fn.res(m.t_bool(), spv::Op::OpULessThan, uidx, alu_cnt);
+        uint32_t valid = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, has_alu, in_bounds);
+        uint32_t l_load = m.fresh(), l_z2 = m.fresh();
+        fn.if_cond(valid, l_z2, l_load, l_z2);
+        fn.label(l_load);
+        uint32_t span = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, alu_addr);
+        uint32_t elem_ptr = fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), span, m.c_i32(0), uidx);
+        uint32_t uval = fn.load_psb(m.t_v4u(), elem_ptr, 16);
+        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, uval));
+        fn.label(l_z2);
+        fn.branch(l_zero);
+        fn.label(l_zero);
+        fn.ret_val(m.c_v4f_zero());
+        fn.finish(ptypes);
+        return fn_read_alu;
+    }
+
+    uint32_t get_fn_read_block() {
+        if (fn_read_block) return fn_read_block;
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_i32()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "read_block");
+        fn_read_block = fn.fn_id;
+        uint32_t blk = fn.params[0], idx = fn.params[1];
+        uint32_t neg = fn.res(m.t_bool(), spv::Op::OpSLessThan, idx, m.c_i32(0));
+        uint32_t b_oob = fn.res(m.t_bool(), spv::Op::OpUGreaterThanEqual, blk, m.c_u32(32u));
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t no_st = fn.res(m.t_bool(), spv::Op::OpLogicalNot, emit_has_bda(fn, st_addr));
+        uint32_t bad = fn.res(m.t_bool(), spv::Op::OpLogicalOr, fn.res(m.t_bool(), spv::Op::OpLogicalOr, neg, b_oob), no_st);
+        uint32_t l_st = m.fresh(), l_zero = m.fresh();
+        fn.if_cond(bad, l_zero, l_zero, l_st);
+        fn.label(l_st);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        uint32_t blks_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), st_ptr, m.c_i32(1)), 8);
+        uint32_t l_bref = m.fresh(), l_z2 = m.fresh();
+        fn.if_cond(emit_has_bda(fn, blks_addr), l_z2, l_bref, l_z2);
+        fn.label(l_bref);
+        uint32_t bspan = fn.res(ptr_psb_block_ref_span, spv::Op::OpBitcast, blks_addr);
+        uint32_t b_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), bspan, m.c_i32(0), blk, m.c_i32(0)), 8);
+        uint32_t b_cnt = fn.load_psb(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), bspan, m.c_i32(0), blk, m.c_i32(1)), 4);
+        uint32_t uidx = fn.res(m.t_u32(), spv::Op::OpBitcast, idx);
+        uint32_t ok = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, emit_has_bda(fn, b_addr),
+                             fn.res(m.t_bool(), spv::Op::OpULessThan, uidx, b_cnt));
+        uint32_t l_load = m.fresh(), l_z3 = m.fresh();
+        fn.if_cond(ok, l_z3, l_load, l_z3);
+        fn.label(l_load);
+        uint32_t vspan = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, b_addr);
+        uint32_t uval = fn.load_psb(m.t_v4u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0), uidx), 16);
+        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, uval));
+        fn.label(l_z3);
+        fn.branch(l_z2);
+        fn.label(l_z2);
+        fn.branch(l_zero);
+        fn.label(l_zero);
+        fn.ret_val(m.c_v4f_zero());
+        fn.finish(ptypes);
+        return fn_read_block;
+    }
+
+    uint32_t get_fn_read_loop() {
+        if (fn_read_loop) return fn_read_loop;
+        std::vector<uint32_t> ptypes{m.t_u32()};
+        FnBuilder fn(m, m.t_v4u(), ptypes, "read_loop");
+        fn_read_loop = fn.fn_id;
+        uint32_t idx = fn.params[0];
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t ok = fn.res(m.t_bool(), spv::Op::OpLogicalAnd,
+                             fn.res(m.t_bool(), spv::Op::OpULessThan, idx, m.c_u32(8u)),
+                             emit_has_bda(fn, st_addr));
+        uint32_t l_st = m.fresh(), l_zero = m.fresh();
+        fn.if_cond(ok, l_zero, l_st, l_zero);
+        fn.label(l_st);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        uint32_t l_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), st_ptr, m.c_i32(3)), 8);
+        uint32_t l_load = m.fresh(), l_z2 = m.fresh();
+        fn.if_cond(emit_has_bda(fn, l_addr), l_z2, l_load, l_z2);
+        fn.label(l_load);
+        uint32_t vspan = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, l_addr);
+        fn.ret_val(fn.load_psb(m.t_v4u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0), idx), 16));
+        fn.label(l_z2);
+        fn.branch(l_zero);
+        fn.label(l_zero);
+        fn.ret_val(m.c_v4u_zero());
+        fn.finish(ptypes);
+        return fn_read_loop;
+    }
+
+    uint32_t get_fn_read_bools() {
+        if (fn_read_bools) return fn_read_bools;
+        FnBuilder fn(m, m.t_u32(), {}, "read_bools");
+        fn_read_bools = fn.fn_id;
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t l_ok = m.fresh(), l_z = m.fresh();
+        fn.if_cond(emit_has_bda(fn, st_addr), l_z, l_ok, l_z);
+        fn.label(l_ok);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        fn.ret_val(fn.load_psb(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), st_ptr, m.c_i32(5)), 4));
+        fn.label(l_z);
+        fn.ret_val(m.c_u32(0u));
+        fn.finish({});
+        return fn_read_bools;
+    }
+
+    uint32_t get_fn_read_tex_rec() {
+        if (fn_read_tex_rec) return fn_read_tex_rec;
+        std::vector<uint32_t> ptypes{m.t_u32()};
+        FnBuilder fn(m, t_tex_rec, ptypes, "read_tex_record");
+        fn_read_tex_rec = fn.fn_id;
+        uint32_t idx = fn.params[0];
+        uint32_t def_rec = m.c_comp(t_tex_rec, {
+            m.c_u32(0u), m.c_u32(abi::kSamplerlessSlot), m.c_u32(0u), m.c_u32(0u),
+            m.c_comp(m.t_v4u(), {m.c_u32(0u), m.c_u32(1u), m.c_u32(2u), m.c_u32(3u)}),
+            m.c_v4f_zero()
+        });
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t l_ok = m.fresh(), l_def = m.fresh();
+        fn.if_cond(emit_has_bda(fn, st_addr), l_def, l_ok, l_def);
+        fn.label(l_ok);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        uint32_t t_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), st_ptr, m.c_i32(2)), 8);
+        uint32_t l_load = m.fresh(), l_d2 = m.fresh();
+        fn.if_cond(emit_has_bda(fn, t_addr), l_d2, l_load, l_d2);
+        fn.label(l_load);
+        uint32_t tspan = fn.res(ptr_psb_tex_rec_span, spv::Op::OpBitcast, t_addr);
+        uint32_t rec_ptr = fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_tex_rec), tspan, m.c_i32(0), idx);
+        fn.ret_val(fn.load_psb(t_tex_rec, rec_ptr, 16));
+        fn.label(l_d2);
+        fn.branch(l_def);
+        fn.label(l_def);
+        fn.ret_val(def_rec);
+        fn.finish(ptypes);
+        return fn_read_tex_rec;
+    }
+
+    uint32_t get_fn_map_comp() {
+        if (fn_map_comp) return fn_map_comp;
+        std::vector<uint32_t> ptypes{m.t_v4u(), m.t_v4u(), m.t_bool()};
+        FnBuilder fn(m, m.t_v4u(), ptypes, "map_components_bits");
+        fn_map_comp = fn.fn_id;
+        uint32_t color = fn.params[0], sel = fn.params[1], int_view = fn.params[2];
+        uint32_t c_arr_t = m.t_arr(m.t_u32(), 6);
+        uint32_t v_c = fn.local_var(c_arr_t);
+        uint32_t s7 = m.c_comp(m.t_v4u(), {m.c_u32(7u), m.c_u32(7u), m.c_u32(7u), m.c_u32(7u)});
+        uint32_t s5 = m.c_comp(m.t_v4u(), {m.c_u32(5u), m.c_u32(5u), m.c_u32(5u), m.c_u32(5u)});
+        uint32_t smasked = fn.res(m.t_v4u(), spv::Op::OpBitwiseAnd, sel, s7);
+        uint32_t smin = fn.glsl(m.t_v4u(), GLSLstd450UMin, smasked, s5);
+        uint32_t one_bits = fn.res(m.t_u32(), spv::Op::OpSelect, int_view, m.c_u32(1u), m.c_u32(abi::kLaneOneFloatBits));
+        uint32_t c_init = fn.res(c_arr_t, spv::Op::OpCompositeConstruct,
+                                 fn.res(m.t_u32(), spv::Op::OpCompositeExtract, color, 0u),
+                                 fn.res(m.t_u32(), spv::Op::OpCompositeExtract, color, 1u),
+                                 fn.res(m.t_u32(), spv::Op::OpCompositeExtract, color, 2u),
+                                 fn.res(m.t_u32(), spv::Op::OpCompositeExtract, color, 3u),
+                                 m.c_u32(0u), one_bits);
+        fn.store(v_c, c_init);
+        std::array<uint32_t, 4> out_c{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t si = fn.res(m.t_u32(), spv::Op::OpCompositeExtract, smin, i);
+            out_c[i] = fn.load(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_u32()), v_c, si));
+        }
+        fn.ret_val(fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, out_c[0], out_c[1], out_c[2], out_c[3]));
+        fn.finish(ptypes);
+        return fn_map_comp;
+    }
+
+    uint32_t get_fn_cube_addr() {
+        if (fn_cube_addr) return fn_cube_addr;
+        std::vector<uint32_t> ptypes{m.t_v3f()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "cube_address");
+        fn_cube_addr = fn.fn_id;
+        uint32_t d = fn.params[0];
+        uint32_t f32 = m.t_f32(), v4 = m.t_v4f();
+        uint32_t dx = fn.res(f32, spv::Op::OpCompositeExtract, d, 0u);
+        uint32_t dy = fn.res(f32, spv::Op::OpCompositeExtract, d, 1u);
+        uint32_t dz = fn.res(f32, spv::Op::OpCompositeExtract, d, 2u);
+        uint32_t a = fn.glsl(m.t_v3f(), GLSLstd450FAbs, d);
+        uint32_t ax = fn.res(f32, spv::Op::OpCompositeExtract, a, 0u);
+        uint32_t ay = fn.res(f32, spv::Op::OpCompositeExtract, a, 1u);
+        uint32_t az = fn.res(f32, spv::Op::OpCompositeExtract, a, 2u);
+        uint32_t ndx = fn.res(f32, spv::Op::OpFNegate, dx), ndy = fn.res(f32, spv::Op::OpFNegate, dy), ndz = fn.res(f32, spv::Op::OpFNegate, dz);
+        uint32_t c2 = m.c_f32(2.0f), c0 = m.c_f32(0.0f);
+        uint32_t cond_x = fn.res(m.t_bool(), spv::Op::OpLogicalAnd,
+                                 fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, ax, ay),
+                                 fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, ax, az));
+        uint32_t l_x = m.fresh(), l_nx = m.fresh(), l_done = m.fresh();
+        fn.if_cond(cond_x, l_done, l_x, l_nx);
+        fn.label(l_x);
+        {
+            uint32_t tx = fn.res(f32, spv::Op::OpFMul, c2, dx);
+            uint32_t pos = fn.res(v4, spv::Op::OpCompositeConstruct, ndy, ndz, tx, c0);
+            uint32_t neg = fn.res(v4, spv::Op::OpCompositeConstruct, ndy, dz, tx, m.c_f32(1.0f));
+            fn.ret_val(fn.res(v4, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, dx, c0), pos, neg));
+        }
+        fn.label(l_nx);
+        {
+            uint32_t cond_y = fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, ay, az);
+            uint32_t l_y = m.fresh(), l_z = m.fresh(), l_y_done = m.fresh();
+            fn.if_cond(cond_y, l_y_done, l_y, l_z);
+            fn.label(l_y);
+            {
+                uint32_t ty = fn.res(f32, spv::Op::OpFMul, c2, dy);
+                uint32_t pos = fn.res(v4, spv::Op::OpCompositeConstruct, dz, dx, ty, m.c_f32(2.0f));
+                uint32_t neg = fn.res(v4, spv::Op::OpCompositeConstruct, ndz, dx, ty, m.c_f32(3.0f));
+                fn.ret_val(fn.res(v4, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, dy, c0), pos, neg));
+            }
+            fn.label(l_z);
+            {
+                uint32_t tz = fn.res(f32, spv::Op::OpFMul, c2, dz);
+                uint32_t pos = fn.res(v4, spv::Op::OpCompositeConstruct, ndy, dx, tz, m.c_f32(4.0f));
+                uint32_t neg = fn.res(v4, spv::Op::OpCompositeConstruct, ndy, ndx, tz, m.c_f32(5.0f));
+                fn.ret_val(fn.res(v4, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, dz, c0), pos, neg));
+            }
+            fn.label(l_y_done);
+            fn.branch(l_done);
+        }
+        fn.label(l_done);
+        fn.ret_val(m.c_v4f_zero());
+        fn.finish(ptypes);
+        return fn_cube_addr;
+    }
+
+    uint32_t get_fn_cube_dir() {
+        if (fn_cube_dir) return fn_cube_dir;
+        std::vector<uint32_t> ptypes{m.t_v3f()};
+        FnBuilder fn(m, m.t_v3f(), ptypes, "cube_direction");
+        fn_cube_dir = fn.fn_id;
+        uint32_t c = fn.params[0];
+        uint32_t f32 = m.t_f32(), v3 = m.t_v3f();
+        uint32_t cx = fn.res(f32, spv::Op::OpCompositeExtract, c, 0u);
+        uint32_t cy = fn.res(f32, spv::Op::OpCompositeExtract, c, 1u);
+        uint32_t cz = fn.res(f32, spv::Op::OpCompositeExtract, c, 2u);
+        uint32_t s = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFSub, cx, m.c_f32(1.5f)), m.c_f32(2.0f));
+        uint32_t t = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFSub, cy, m.c_f32(1.5f)), m.c_f32(2.0f));
+        uint32_t face = fn.res(m.t_i32(), spv::Op::OpConvertFToS, fn.res(f32, spv::Op::OpFAdd, cz, m.c_f32(0.5f)));
+        uint32_t ns = fn.res(f32, spv::Op::OpFNegate, s), nt = fn.res(f32, spv::Op::OpFNegate, t);
+        uint32_t c1 = m.c_f32(1.0f), cm1 = m.c_f32(-1.0f);
+        uint32_t f0 = fn.res(v3, spv::Op::OpCompositeConstruct, c1, nt, ns);
+        uint32_t f1 = fn.res(v3, spv::Op::OpCompositeConstruct, cm1, nt, s);
+        uint32_t f2 = fn.res(v3, spv::Op::OpCompositeConstruct, s, c1, t);
+        uint32_t f3 = fn.res(v3, spv::Op::OpCompositeConstruct, s, cm1, nt);
+        uint32_t f4 = fn.res(v3, spv::Op::OpCompositeConstruct, s, nt, c1);
+        uint32_t f5 = fn.res(v3, spv::Op::OpCompositeConstruct, ns, nt, cm1);
+        uint32_t r = f5;
+        r = fn.res(v3, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, face, m.c_i32(4)), f4, r);
+        r = fn.res(v3, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, face, m.c_i32(3)), f3, r);
+        r = fn.res(v3, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, face, m.c_i32(2)), f2, r);
+        r = fn.res(v3, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, face, m.c_i32(1)), f1, r);
+        r = fn.res(v3, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, face, m.c_i32(0)), f0, r);
+        fn.ret_val(r);
+        fn.finish(ptypes);
+        return fn_cube_dir;
+    }
+
+    uint32_t get_fn_border_idx() {
+        if (fn_border_idx) return fn_border_idx;
+        std::vector<uint32_t> ptypes{m.t_i32(), m.t_i32(), m.t_u32()};
+        FnBuilder fn(m, m.t_i32(), ptypes, "border_index");
+        fn_border_idx = fn.fn_id;
+        uint32_t i = fn.params[0], sz = fn.params[1], mode = fn.params[2];
+        uint32_t i32 = m.t_i32();
+        uint32_t v_res = fn.local_var(i32, i);
+        uint32_t l_m0 = m.fresh(), l_n0 = m.fresh(), l_m1 = m.fresh(), l_n1 = m.fresh(), l_done = m.fresh(), l_done_n0 = m.fresh();
+        fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, mode, m.c_u32(0u)), l_done, l_m0, l_n0);
+        fn.label(l_m0);
+        {
+            uint32_t r0 = fn.res(i32, spv::Op::OpSRem, i, sz);
+            uint32_t r1 = fn.res(i32, spv::Op::OpIAdd, r0, sz);
+            fn.store(v_res, fn.res(i32, spv::Op::OpSRem, r1, sz));
+            fn.branch(l_done);
+        }
+        fn.label(l_n0);
+        {
+            fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, mode, m.c_u32(1u)), l_done_n0, l_m1, l_n1);
+            fn.label(l_m1);
+            {
+                uint32_t sz2 = fn.res(i32, spv::Op::OpIMul, m.c_i32(2), sz);
+                uint32_t p = fn.res(i32, spv::Op::OpSRem, fn.res(i32, spv::Op::OpIAdd, fn.res(i32, spv::Op::OpSRem, i, sz2), sz2), sz2);
+                uint32_t mir = fn.res(i32, spv::Op::OpISub, fn.res(i32, spv::Op::OpISub, sz2, m.c_i32(1)), p);
+                fn.store(v_res, fn.glsl(i32, GLSLstd450SMin, p, mir));
+                fn.branch(l_done_n0);
+            }
+            fn.label(l_n1);
+            {
+                uint32_t cl = fn.glsl(i32, GLSLstd450SClamp, i, m.c_i32(0), fn.res(i32, spv::Op::OpISub, sz, m.c_i32(1)));
+                fn.store(v_res, fn.res(i32, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, mode, m.c_u32(2u)), cl, i));
+                fn.branch(l_done_n0);
+            }
+            fn.label(l_done_n0);
+            fn.branch(l_done);
+        }
+        fn.label(l_done);
+        fn.ret_val(fn.load(i32, v_res));
+        fn.finish(ptypes);
+        return fn_border_idx;
+    }
+
+    uint32_t get_fn_border_tap() {
+        if (fn_border_tap) return fn_border_tap;
+        uint32_t bidx = get_fn_border_idx();
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_v2i(), m.t_v2i(), m.t_u32(), m.t_v4f(), m.t_i32()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "border_tap_vk");
+        fn_border_tap = fn.fn_id;
+        uint32_t img = fn.params[0], pos = fn.params[1], sz = fn.params[2], wrap = fn.params[3], border = fn.params[4], mip = fn.params[5];
+        uint32_t px = fn.res(m.t_i32(), spv::Op::OpCompositeExtract, pos, 0u);
+        uint32_t py = fn.res(m.t_i32(), spv::Op::OpCompositeExtract, pos, 1u);
+        uint32_t sx = fn.res(m.t_i32(), spv::Op::OpCompositeExtract, sz, 0u);
+        uint32_t sy = fn.res(m.t_i32(), spv::Op::OpCompositeExtract, sz, 1u);
+        uint32_t mx = fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, wrap, m.c_u32(7u));
+        uint32_t my = fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, fn.res(m.t_u32(), spv::Op::OpShiftRightLogical, wrap, m.c_u32(3u)), m.c_u32(7u));
+        uint32_t bx = fn.res(m.t_i32(), spv::Op::OpFunctionCall, bidx, px, sx, mx);
+        uint32_t by = fn.res(m.t_i32(), spv::Op::OpFunctionCall, bidx, py, sy, my);
+        uint32_t npos = fn.res(m.t_v2i(), spv::Op::OpCompositeConstruct, bx, by);
+        uint32_t v2b = m.t_vec(m.t_bool(), 2);
+        uint32_t lt0 = fn.res(m.t_bool(), spv::Op::OpAny, fn.res(v2b, spv::Op::OpSLessThan, npos, m.c_comp(m.t_v2i(), {m.c_i32(0), m.c_i32(0)})));
+        uint32_t gesz = fn.res(m.t_bool(), spv::Op::OpAny, fn.res(v2b, spv::Op::OpSGreaterThanEqual, npos, sz));
+        uint32_t oob = fn.res(m.t_bool(), spv::Op::OpLogicalOr, lt0, gesz);
+        uint32_t l_oob = m.fresh(), l_fetch = m.fresh(), l_done = m.fresh();
+        fn.if_cond(oob, l_done, l_oob, l_fetch);
+        fn.label(l_oob);
+        fn.ret_val(border);
+        fn.label(l_fetch);
+        uint32_t img_t = t_img_arr[0];
+        uint32_t img_ptr = fn.ac(m.t_ptr(spv::StorageClass::UniformConstant, img_t), v_img_arr[0], img);
+        uint32_t img_val = fn.load(img_t, img_ptr);
+        uint32_t texel = fn.res(m.t_v4f(), spv::Op::OpImageFetch, img_val, npos,
+                                static_cast<uint32_t>(spv::ImageOperandsMask::Lod), mip);
+        fn.ret_val(texel);
+        fn.label(l_done);
+        fn.ret_val(border);
+        fn.finish(ptypes);
+        return fn_border_tap;
+    }
+
+    uint32_t get_fn_border_lvl() {
+        if (fn_border_lvl) return fn_border_lvl;
+        uint32_t btap = get_fn_border_tap();
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_v2f(), m.t_v2i(), m.t_u32(), m.t_v4f(), m.t_i32()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "border_level_vk");
+        fn_border_lvl = fn.fn_id;
+        uint32_t img = fn.params[0], uv = fn.params[1], offset = fn.params[2], wrap = fn.params[3], border = fn.params[4], mip = fn.params[5];
+        uint32_t img_t = t_img_arr[0];
+        uint32_t img_val = fn.load(img_t, fn.ac(m.t_ptr(spv::StorageClass::UniformConstant, img_t), v_img_arr[0], img));
+        uint32_t sz = fn.res(m.t_v2i(), spv::Op::OpImageQuerySizeLod, img_val, mip);
+        uint32_t fsz = fn.res(m.t_v2f(), spv::Op::OpConvertSToF, sz);
+        uint32_t foff = fn.res(m.t_v2f(), spv::Op::OpConvertSToF, offset);
+        uint32_t p = fn.res(m.t_v2f(), spv::Op::OpFAdd, fn.res(m.t_v2f(), spv::Op::OpFMul, uv, fsz), foff);
+        uint32_t px = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, p, 0u);
+        uint32_t py = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, p, 1u);
+        uint32_t sx = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fsz, 0u);
+        uint32_t sy = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fsz, 1u);
+        uint32_t cx = fn.res(m.t_bool(), spv::Op::OpIEqual, fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, wrap, m.c_u32(7u)), m.c_u32(4u));
+        uint32_t cy = fn.res(m.t_bool(), spv::Op::OpIEqual,
+                             fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, fn.res(m.t_u32(), spv::Op::OpShiftRightLogical, wrap, m.c_u32(3u)), m.c_u32(7u)),
+                             m.c_u32(4u));
+        px = fn.res(m.t_f32(), spv::Op::OpSelect, cx, fn.glsl(m.t_f32(), GLSLstd450FClamp, px, m.c_f32(0.0f), sx), px);
+        py = fn.res(m.t_f32(), spv::Op::OpSelect, cy, fn.glsl(m.t_f32(), GLSLstd450FClamp, py, m.c_f32(0.0f), sy), py);
+        p = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, px, py);
+
+        uint32_t linear = fn.res(m.t_bool(), spv::Op::OpINotEqual, fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, wrap, m.c_u32(64u)), m.c_u32(0u));
+        uint32_t l_nn = m.fresh(), l_lin = m.fresh(), l_done = m.fresh();
+        fn.if_cond(linear, l_done, l_lin, l_nn);
+        fn.label(l_nn);
+        {
+            uint32_t ip = fn.res(m.t_v2i(), spv::Op::OpConvertFToS, fn.glsl(m.t_v2f(), GLSLstd450Floor, p));
+            fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpFunctionCall, btap, img, ip, sz, wrap, border, mip));
+        }
+        fn.label(l_lin);
+        {
+            uint32_t half = m.c_comp(m.t_v2f(), {m.c_f32(0.5f), m.c_f32(0.5f)});
+            uint32_t pm = fn.res(m.t_v2f(), spv::Op::OpFSub, p, half);
+            uint32_t fl = fn.glsl(m.t_v2f(), GLSLstd450Floor, pm);
+            uint32_t ip = fn.res(m.t_v2i(), spv::Op::OpConvertFToS, fl);
+            uint32_t fr = fn.glsl(m.t_v2f(), GLSLstd450Fract, pm);
+            uint32_t fx = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fr, 0u);
+            uint32_t fy = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fr, 1u);
+            uint32_t fx4 = fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, fx, fx, fx, fx);
+            uint32_t fy4 = fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, fy, fy, fy, fy);
+            uint32_t o10 = m.c_comp(m.t_v2i(), {m.c_i32(1), m.c_i32(0)});
+            uint32_t o01 = m.c_comp(m.t_v2i(), {m.c_i32(0), m.c_i32(1)});
+            uint32_t o11 = m.c_comp(m.t_v2i(), {m.c_i32(1), m.c_i32(1)});
+            uint32_t t00 = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, btap, img, ip, sz, wrap, border, mip);
+            uint32_t t10 = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, btap, img, fn.res(m.t_v2i(), spv::Op::OpIAdd, ip, o10), sz, wrap, border, mip);
+            uint32_t t01 = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, btap, img, fn.res(m.t_v2i(), spv::Op::OpIAdd, ip, o01), sz, wrap, border, mip);
+            uint32_t t11 = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, btap, img, fn.res(m.t_v2i(), spv::Op::OpIAdd, ip, o11), sz, wrap, border, mip);
+            uint32_t a = fn.glsl(m.t_v4f(), GLSLstd450FMix, t00, t10, fx4);
+            uint32_t b = fn.glsl(m.t_v4f(), GLSLstd450FMix, t01, t11, fx4);
+            fn.ret_val(fn.glsl(m.t_v4f(), GLSLstd450FMix, a, b, fy4));
+        }
+        fn.label(l_done);
+        fn.ret_val(border);
+        fn.finish(ptypes);
+        return fn_border_lvl;
+    }
+
+    uint32_t get_fn_convert_fetch_lane() {
+        if (fn_convert_fetch_lane) return fn_convert_fetch_lane;
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_u32(), m.t_u32(), m.t_bool()};
+        FnBuilder fn(m, m.t_u32(), ptypes, "convert_fetch_lane");
+        fn_convert_fetch_lane = fn.fn_id;
+        uint32_t raw = fn.params[0], bits = fn.params[1], num_fmt = fn.params[2], is_signed = fn.params[3];
+        uint32_t u32 = m.t_u32(), i32 = m.t_i32(), f32 = m.t_f32();
+        uint32_t sh = fn.res(u32, spv::Op::OpISub, m.c_u32(32u), bits);
+        uint32_t lt32 = fn.res(m.t_bool(), spv::Op::OpULessThan, bits, m.c_u32(32u));
+        uint32_t s_ext = fn.res(i32, spv::Op::OpShiftRightArithmetic,
+                                fn.res(i32, spv::Op::OpShiftLeftLogical, fn.res(i32, spv::Op::OpBitcast, raw), sh), sh);
+        uint32_t sv = fn.res(i32, spv::Op::OpSelect, lt32, s_ext, fn.res(i32, spv::Op::OpBitcast, raw));
+
+        uint32_t v_res = fn.local_var(u32, m.c_u32(0u));
+        uint32_t l_nf1 = m.fresh(), l_n1 = m.fresh(), l_nf2 = m.fresh(), l_nf0 = m.fresh();
+        uint32_t l_done = m.fresh(), l_done_n1 = m.fresh(), l_done_nf0 = m.fresh();
+        fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, num_fmt, m.c_u32(1u)), l_done, l_nf1, l_n1);
+        fn.label(l_nf1);
+        {
+            uint32_t c_s = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, is_signed, lt32);
+            fn.store(v_res, fn.res(u32, spv::Op::OpSelect, c_s, fn.res(u32, spv::Op::OpBitcast, sv), raw));
+            fn.branch(l_done);
+        }
+        fn.label(l_n1);
+        {
+            fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, num_fmt, m.c_u32(2u)), l_done_n1, l_nf2, l_nf0);
+            fn.label(l_nf2);
+            {
+                uint32_t fs = fn.res(f32, spv::Op::OpConvertSToF, sv);
+                uint32_t fu = fn.res(f32, spv::Op::OpConvertUToF, raw);
+                uint32_t fv = fn.res(f32, spv::Op::OpSelect, is_signed, fs, fu);
+                fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, fv));
+                fn.branch(l_done_n1);
+            }
+            fn.label(l_nf0);
+            {
+                uint32_t is_32 = fn.res(m.t_bool(), spv::Op::OpIEqual, bits, m.c_u32(32u));
+                uint32_t l_s = m.fresh(), l_u = m.fresh();
+                fn.if_cond(is_signed, l_done_nf0, l_s, l_u);
+                fn.label(l_s);
+                {
+                    uint32_t bm1 = fn.res(u32, spv::Op::OpISub, bits, m.c_u32(1u));
+                    uint32_t max_u = fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), bm1), m.c_u32(1u));
+                    uint32_t denom = fn.res(f32, spv::Op::OpSelect, is_32, m.c_f32(2147483647.0f), fn.res(f32, spv::Op::OpConvertUToF, max_u));
+                    uint32_t q = fn.res(f32, spv::Op::OpFDiv, fn.res(f32, spv::Op::OpConvertSToF, sv), denom);
+                    fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, fn.glsl(f32, GLSLstd450FMax, q, m.c_f32(-1.0f))));
+                    fn.branch(l_done_nf0);
+                }
+                fn.label(l_u);
+                {
+                    uint32_t max_u = fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), bits), m.c_u32(1u));
+                    uint32_t denom = fn.res(f32, spv::Op::OpSelect, is_32, m.c_f32(4294967295.0f), fn.res(f32, spv::Op::OpConvertUToF, max_u));
+                    uint32_t q = fn.res(f32, spv::Op::OpFDiv, fn.res(f32, spv::Op::OpConvertUToF, raw), denom);
+                    fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, q));
+                    fn.branch(l_done_nf0);
+                }
+                fn.label(l_done_nf0);
+                fn.branch(l_done_n1);
+            }
+            fn.label(l_done_n1);
+            fn.branch(l_done);
+        }
+        fn.label(l_done);
+        fn.ret_val(fn.load(u32, v_res));
+        fn.finish(ptypes);
+        return fn_convert_fetch_lane;
+    }
+
+    uint32_t get_fn_pull_attr() {
+        if (fn_pull_attr) return fn_pull_attr;
+        uint32_t conv_fn = get_fn_convert_fetch_lane();
+        std::vector<uint32_t> ptypes{t_fetch_rec, m.t_i32(), m.t_u32()};
+        FnBuilder fn(m, m.t_v4f(), ptypes, "pull_attribute");
+        fn_pull_attr = fn.fn_id;
+        uint32_t rec = fn.params[0], local_v = fn.params[1], local_inst = fn.params[2];
+        uint32_t u32 = m.t_u32(), b_t = m.t_bool();
+        uint32_t t_u2_pair = m.t_struct({u32, u32});
+
+        uint32_t rec_addr = fn.res(m.t_v2u(), spv::Op::OpCompositeExtract, rec, 0u);
+        uint32_t rec_len = fn.res(u32, spv::Op::OpCompositeExtract, rec, 1u);
+        uint32_t rec_stride = fn.res(u32, spv::Op::OpCompositeExtract, rec, 2u);
+        uint32_t rec_off = fn.res(u32, spv::Op::OpCompositeExtract, rec, 3u);
+        uint32_t rec_div = fn.res(u32, spv::Op::OpCompositeExtract, rec, 4u);
+        uint32_t rec_fmt = fn.res(u32, spv::Op::OpCompositeExtract, rec, 5u);
+        uint32_t rec_sel = fn.res(u32, spv::Op::OpCompositeExtract, rec, 6u);
+
+        uint32_t data_fmt = fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x3Fu));
+        uint32_t num_fmt = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(6u)), m.c_u32(3u));
+        uint32_t is_signed = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x100u)), m.c_u32(0u));
+        uint32_t endian_mode = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(9u)), m.c_u32(3u));
+        uint32_t fetch_endian = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x800u)), m.c_u32(0u));
+        uint32_t index_mode = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(12u)), m.c_u32(3u));
+
+        uint32_t one_bits = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, num_fmt, m.c_u32(1u)),
+                                   m.c_u32(abi::kLaneOneIntBits), m.c_u32(abi::kLaneOneFloatBits));
+        uint32_t missing_val = fn.res(m.t_v4f(), spv::Op::OpBitcast,
+                                      fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, m.c_u32(0u), m.c_u32(0u), m.c_u32(0u), one_bits));
+
+        uint32_t bad_hdr = fn.res(b_t, spv::Op::OpLogicalOr,
+                                  fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(3u)),
+                                  fn.res(b_t, spv::Op::OpLogicalNot, emit_has_bda(fn, rec_addr)));
+        auto early_ret_if = [&](uint32_t cond, uint32_t val) {
+            uint32_t l_then = m.fresh(), l_cont = m.fresh();
+            fn.if_cond(cond, l_cont, l_then, l_cont);
+            fn.label(l_then);
+            fn.ret_val(val);
+            fn.label(l_cont);
+        };
+
+        early_ret_if(bad_hdr, missing_val);
+
+        uint32_t v_elem = fn.local_var(u32, m.c_u32(0u));
+        {
+            uint32_t l_im0 = m.fresh(), l_im_other = m.fresh(), l_im1 = m.fresh(), l_im2 = m.fresh(), l_im_done = m.fresh();
+            fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(0u)), l_im_done, l_im0, l_im_other);
+            fn.label(l_im0);
+            {
+                early_ret_if(fn.res(b_t, spv::Op::OpSLessThan, local_v, m.c_i32(0)), missing_val);
+                uint32_t uv = fn.res(u32, spv::Op::OpBitcast, local_v);
+                uint32_t p_bv = fn.ac(m.t_ptr(spv::StorageClass::PushConstant, m.t_i32()), v_push, m.c_i32(6));
+                uint32_t bv = fn.load(m.t_i32(), p_bv);
+                uint32_t l_posbv = m.fresh(), l_negbv = m.fresh(), l_vdone = m.fresh();
+                fn.if_cond(fn.res(b_t, spv::Op::OpSGreaterThanEqual, bv, m.c_i32(0)), l_vdone, l_posbv, l_negbv);
+                fn.label(l_posbv);
+                {
+                    uint32_t add_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, uv, fn.res(u32, spv::Op::OpBitcast, bv));
+                    uint32_t sum = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 0u);
+                    uint32_t car = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 1u);
+                    early_ret_if(fn.res(b_t, spv::Op::OpINotEqual, car, m.c_u32(0u)), missing_val);
+                    fn.store(v_elem, sum);
+                    fn.branch(l_vdone);
+                }
+                fn.label(l_negbv);
+                {
+                    uint32_t ubv = fn.res(u32, spv::Op::OpBitcast, bv);
+                    uint32_t neg = fn.res(u32, spv::Op::OpIAdd, fn.res(u32, spv::Op::OpNot, ubv), m.c_u32(1u));
+                    early_ret_if(fn.res(b_t, spv::Op::OpULessThan, uv, neg), missing_val);
+                    fn.store(v_elem, fn.res(u32, spv::Op::OpISub, uv, neg));
+                    fn.branch(l_vdone);
+                }
+                fn.label(l_vdone);
+                fn.branch(l_im_done);
+            }
+            fn.label(l_im_other);
+            {
+                uint32_t p_si = fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(7));
+                uint32_t si = fn.load(u32, p_si);
+                uint32_t l_im_sub = m.fresh();
+                fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(1u)), l_im_sub, l_im1, l_im2);
+                fn.label(l_im1);
+                {
+                    early_ret_if(fn.res(b_t, spv::Op::OpIEqual, rec_div, m.c_u32(0u)), missing_val);
+                    uint32_t q = fn.res(u32, spv::Op::OpUDiv, local_inst, rec_div);
+                    uint32_t add_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, si, q);
+                    uint32_t sum = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 0u);
+                    uint32_t car = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 1u);
+                    early_ret_if(fn.res(b_t, spv::Op::OpINotEqual, car, m.c_u32(0u)), missing_val);
+                    fn.store(v_elem, sum);
+                    fn.branch(l_im_sub);
+                }
+                fn.label(l_im2);
+                {
+                    fn.store(v_elem, si);
+                    fn.branch(l_im_sub);
+                }
+                fn.label(l_im_sub);
+                fn.branch(l_im_done);
+            }
+            fn.label(l_im_done);
+        }
+
+        uint32_t elem = fn.load(u32, v_elem);
+        uint32_t mul_r = fn.res(t_u2_pair, spv::Op::OpUMulExtended, elem, rec_stride);
+        uint32_t prod_lo = fn.res(u32, spv::Op::OpCompositeExtract, mul_r, 0u);
+        uint32_t prod_hi = fn.res(u32, spv::Op::OpCompositeExtract, mul_r, 1u);
+        uint32_t off_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, rec_off, prod_lo);
+        uint32_t byte_off = fn.res(u32, spv::Op::OpCompositeExtract, off_c, 0u);
+        uint32_t c1 = fn.res(u32, spv::Op::OpCompositeExtract, off_c, 1u);
+        uint32_t bad_mul = fn.res(b_t, spv::Op::OpLogicalOr,
+                                  fn.res(b_t, spv::Op::OpINotEqual, prod_hi, m.c_u32(0u)),
+                                  fn.res(b_t, spv::Op::OpINotEqual, c1, m.c_u32(0u)));
+        early_ret_if(bad_mul, missing_val);
+
+        uint32_t v_comp = fn.local_var(u32, m.c_u32(0u));
+        uint32_t v_bits = fn.local_var(u32, m.c_u32(0u));
+        uint32_t v_flt = fn.local_var(b_t, m.c_bool(false));
+        uint32_t v_pck = fn.local_var(b_t, m.c_bool(false));
+
+        // Format decode switch matching gx2_shader.cpp:1885-1908
+        uint32_t l_sw_def = m.fresh(), l_sw_merge = m.fresh();
+        auto make_case = [&](uint32_t comp, uint32_t bits, bool flt, bool pck) -> uint32_t {
+            uint32_t lbl = m.fresh();
+            return lbl;
+        };
+        struct FmtCase { uint32_t fmt, comp, bits; bool flt, pck; };
+        static constexpr FmtCase kCases[] = {
+            {0x01, 1, 8, false, false}, {0x07, 2, 8, false, false}, {0x2C, 3, 8, false, false}, {0x1A, 4, 8, false, false},
+            {0x05, 1, 16, false, false}, {0x06, 1, 16, true, false}, {0x0F, 2, 16, false, false}, {0x10, 2, 16, true, false},
+            {0x2D, 3, 16, false, false}, {0x2E, 3, 16, true, false}, {0x1F, 4, 16, false, false}, {0x20, 4, 16, true, false},
+            {0x0D, 1, 32, false, false}, {0x0E, 1, 32, true, false}, {0x1D, 2, 32, false, false}, {0x1E, 2, 32, true, false},
+            {0x2F, 3, 32, false, false}, {0x30, 3, 32, true, false}, {0x22, 4, 32, false, false}, {0x23, 4, 32, true, false},
+            {0x19, 4, 32, false, true}, {0x1B, 4, 32, false, true},
+        };
+        std::vector<uint32_t> sw_ops{data_fmt, l_sw_def};
+        std::vector<uint32_t> case_lbls;
+        for (const auto &fc : kCases) {
+            uint32_t lbl = make_case(fc.comp, fc.bits, fc.flt, fc.pck);
+            case_lbls.push_back(lbl);
+            sw_ops.push_back(fc.fmt);
+            sw_ops.push_back(lbl);
+        }
+        fn.sel_merge(l_sw_merge);
+        if (!fn.terminated) {
+            SpvBuilder::emit_vec(fn.body, spv::Op::OpSwitch, sw_ops);
+            fn.terminated = true;
+        }
+        for (size_t i = 0; i < std::size(kCases); ++i) {
+            fn.label(case_lbls[i]);
+            fn.store(v_comp, m.c_u32(kCases[i].comp));
+            fn.store(v_bits, m.c_u32(kCases[i].bits));
+            fn.store(v_flt, m.c_bool(kCases[i].flt));
+            fn.store(v_pck, m.c_bool(kCases[i].pck));
+            fn.branch(l_sw_merge);
+        }
+        fn.label(l_sw_def);
+        fn.ret_val(m.c_comp(m.t_v4f(), {m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(1.0f)}));
+
+        fn.label(l_sw_merge);
+        uint32_t comp = fn.load(u32, v_comp), bits = fn.load(u32, v_bits);
+        uint32_t is_flt = fn.load(b_t, v_flt), is_pck = fn.load(b_t, v_pck);
+        uint32_t elem_bytes = fn.res(u32, spv::Op::OpSelect, is_pck, m.c_u32(4u),
+                                     fn.res(u32, spv::Op::OpUDiv, fn.res(u32, spv::Op::OpIMul, bits, comp), m.c_u32(8u)));
+        uint32_t fe_or_8 = fn.res(b_t, spv::Op::OpLogicalOr, fetch_endian, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(8u)));
+        uint32_t unit_end = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(1u)), m.c_u32(2u),
+                                   fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpUGreaterThanEqual, endian_mode, m.c_u32(2u)), m.c_u32(4u), m.c_u32(1u)));
+        uint32_t unit = fn.res(u32, spv::Op::OpSelect, fe_or_8, unit_end, m.c_u32(1u));
+        uint32_t req_bytes = fn.res(u32, spv::Op::OpBitwiseAnd,
+                                    fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpIAdd, elem_bytes, unit), m.c_u32(1u)),
+                                    fn.res(u32, spv::Op::OpNot, fn.res(u32, spv::Op::OpISub, unit, m.c_u32(1u))));
+        uint32_t bad_len = fn.res(b_t, spv::Op::OpLogicalOr,
+                                  fn.res(b_t, spv::Op::OpUGreaterThan, byte_off, rec_len),
+                                  fn.res(b_t, spv::Op::OpULessThan, fn.res(u32, spv::Op::OpISub, rec_len, byte_off), req_bytes));
+        early_ret_if(bad_len, missing_val);
+
+        uint32_t buf_ptr = fn.res(ptr_psb_word_span, spv::Op::OpBitcast, rec_addr);
+        uint32_t xmask_fe = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(1u)), m.c_u32(1u),
+                                   fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(2u)), m.c_u32(3u),
+                                          fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(3u)), m.c_u32(2u), m.c_u32(0u))));
+        uint32_t xmask_nfe = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(16u)), m.c_u32(1u), m.c_u32(3u));
+        uint32_t xor_mask = fn.res(u32, spv::Op::OpSelect, fe_or_8, xmask_fe, xmask_nfe);
+
+        auto read_byte = [&](uint32_t off) -> uint32_t {
+            uint32_t widx = fn.res(u32, spv::Op::OpShiftRightLogical, off, m.c_u32(2u));
+            uint32_t wptr = fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), buf_ptr, m.c_i32(0), widx);
+            uint32_t w = fn.load_psb(u32, wptr, 4);
+            uint32_t sh = fn.res(u32, spv::Op::OpIMul, fn.res(u32, spv::Op::OpBitwiseAnd, off, m.c_u32(3u)), m.c_u32(8u));
+            return fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, w, sh), m.c_u32(0xFFu));
+        };
+
+        uint32_t vals_t = m.t_arr(u32, 6);
+        uint32_t v_vals = fn.local_var(vals_t, m.c_comp(vals_t, {m.c_u32(0u), m.c_u32(0u), m.c_u32(0u), m.c_u32(0u), m.c_u32(0u), m.c_u32(0u)}));
+        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(3u)), one_bits);
+        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(5u)), one_bits);
+
+        uint32_t l_pck = m.fresh(), l_npck = m.fresh(), l_b32 = m.fresh(), l_nb32 = m.fresh(), l_b16 = m.fresh(), l_b8 = m.fresh();
+        uint32_t l_sel = m.fresh(), l_sel_npck = m.fresh(), l_sel_nb32 = m.fresh();
+        fn.if_cond(is_pck, l_sel, l_pck, l_npck);
+        fn.label(l_pck);
+        {
+            uint32_t p = m.c_u32(0u);
+            for (uint32_t i = 0; i < 4; ++i) {
+                uint32_t b = read_byte(fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, m.c_u32(i), xor_mask)));
+                p = fn.res(u32, spv::Op::OpBitwiseOr, p, fn.res(u32, spv::Op::OpShiftLeftLogical, b, m.c_u32(8u * i)));
+            }
+            uint32_t f0 = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, fn.res(u32, spv::Op::OpBitwiseAnd, p, m.c_u32(0x3FFu)), m.c_u32(10u), num_fmt, is_signed);
+            uint32_t f1 = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, p, m.c_u32(10u)), m.c_u32(0x3FFu)), m.c_u32(10u), num_fmt, is_signed);
+            uint32_t f2 = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, p, m.c_u32(20u)), m.c_u32(0x3FFu)), m.c_u32(10u), num_fmt, is_signed);
+            uint32_t f3 = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, fn.res(u32, spv::Op::OpShiftRightLogical, p, m.c_u32(30u)), m.c_u32(2u), num_fmt, is_signed);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(0u)), f0);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(1u)), f1);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(2u)), f2);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, m.c_u32(3u)), f3);
+            fn.branch(l_sel);
+        }
+        fn.label(l_npck);
+        {
+            fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(32u)), l_sel_npck, l_b32, l_nb32);
+            fn.label(l_b32);
+            {
+                uint32_t v_k = fn.local_var(u32, m.c_u32(0u));
+                uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
+                fn.branch(lh);
+                fn.label(lh);
+                uint32_t k = fn.load(u32, v_k);
+                uint32_t cond_k = fn.res(b_t, spv::Op::OpULessThan, k, comp);
+                fn.loop_merge(lm, lc);
+                fn.branch_cond(cond_k, lb, lm);
+                fn.label(lb);
+                uint32_t raw = m.c_u32(0u);
+                uint32_t k4 = fn.res(u32, spv::Op::OpIMul, k, m.c_u32(4u));
+                for (uint32_t i = 0; i < 4; ++i) {
+                    uint32_t off = fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, fn.res(u32, spv::Op::OpIAdd, k4, m.c_u32(i)), xor_mask));
+                    raw = fn.res(u32, spv::Op::OpBitwiseOr, raw, fn.res(u32, spv::Op::OpShiftLeftLogical, read_byte(off), m.c_u32(8u * i)));
+                }
+                uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, m.c_u32(32u), num_fmt, is_signed);
+                fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, k), fn.res(u32, spv::Op::OpSelect, is_flt, raw, cv));
+                fn.branch(lc);
+                fn.label(lc);
+                fn.store(v_k, fn.res(u32, spv::Op::OpIAdd, k, m.c_u32(1u)));
+                fn.branch(lh);
+                fn.label(lm);
+                fn.branch(l_sel_npck);
+            }
+            fn.label(l_nb32);
+            {
+                fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(16u)), l_sel_nb32, l_b16, l_b8);
+                fn.label(l_b16);
+                {
+                    uint32_t v_k = fn.local_var(u32, m.c_u32(0u));
+                    uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
+                    fn.branch(lh);
+                    fn.label(lh);
+                    uint32_t k = fn.load(u32, v_k);
+                    uint32_t cond_k = fn.res(b_t, spv::Op::OpULessThan, k, comp);
+                    fn.loop_merge(lm, lc);
+                    fn.branch_cond(cond_k, lb, lm);
+                    fn.label(lb);
+                    uint32_t k2 = fn.res(u32, spv::Op::OpIMul, k, m.c_u32(2u));
+                    uint32_t b0 = read_byte(fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, k2, xor_mask)));
+                    uint32_t b1 = read_byte(fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, fn.res(u32, spv::Op::OpIAdd, k2, m.c_u32(1u)), xor_mask)));
+                    uint32_t raw = fn.res(u32, spv::Op::OpBitwiseOr, b0, fn.res(u32, spv::Op::OpShiftLeftLogical, b1, m.c_u32(8u)));
+                    uint32_t uh = fn.res(u32, spv::Op::OpBitcast,
+                                         fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fn.glsl(m.t_v2f(), GLSLstd450UnpackHalf2x16, raw), 0u));
+                    uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, m.c_u32(16u), num_fmt, is_signed);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, k), fn.res(u32, spv::Op::OpSelect, is_flt, uh, cv));
+                    fn.branch(lc);
+                    fn.label(lc);
+                    fn.store(v_k, fn.res(u32, spv::Op::OpIAdd, k, m.c_u32(1u)));
+                    fn.branch(lh);
+                    fn.label(lm);
+                    fn.branch(l_sel_nb32);
+                }
+                fn.label(l_b8);
+                {
+                    uint32_t v_k = fn.local_var(u32, m.c_u32(0u));
+                    uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
+                    fn.branch(lh);
+                    fn.label(lh);
+                    uint32_t k = fn.load(u32, v_k);
+                    uint32_t cond_k = fn.res(b_t, spv::Op::OpULessThan, k, comp);
+                    fn.loop_merge(lm, lc);
+                    fn.branch_cond(cond_k, lb, lm);
+                    fn.label(lb);
+                    uint32_t raw = read_byte(fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, k, xor_mask)));
+                    uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, m.c_u32(8u), num_fmt, is_signed);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, k), cv);
+                    fn.branch(lc);
+                    fn.label(lc);
+                    fn.store(v_k, fn.res(u32, spv::Op::OpIAdd, k, m.c_u32(1u)));
+                    fn.branch(lh);
+                    fn.label(lm);
+                    fn.branch(l_sel_nb32);
+                }
+                fn.label(l_sel_nb32);
+                fn.branch(l_sel_npck);
+            }
+            fn.label(l_sel_npck);
+            fn.branch(l_sel);
+        }
+        fn.label(l_sel);
+        std::array<uint32_t, 4> sel_vals{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t sh = i ? fn.res(u32, spv::Op::OpShiftRightLogical, rec_sel, m.c_u32(3u * i)) : rec_sel;
+            uint32_t si = fn.glsl(u32, GLSLstd450UMin, fn.res(u32, spv::Op::OpBitwiseAnd, sh, m.c_u32(7u)), m.c_u32(5u));
+            sel_vals[i] = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::Function, u32), v_vals, si));
+        }
+        uint32_t uv4 = fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, sel_vals[0], sel_vals[1], sel_vals[2], sel_vals[3]);
+        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, uv4));
+        fn.finish(ptypes);
+        return fn_pull_attr;
+    }
+
+    uint32_t get_fn_quad_active() {
+        if (fn_quad_active) return fn_quad_active;
+        std::vector<uint32_t> ptypes{m.t_bool()};
+        FnBuilder fn(m, m.t_bool(), ptypes, "quad_active");
+        fn_quad_active = fn.fn_id;
+        uint32_t lane = fn.res(m.t_f32(), spv::Op::OpSelect, fn.params[0], m.c_f32(1.0f), m.c_f32(0.0f));
+        uint32_t dx = fn.glsl(m.t_f32(), GLSLstd450FAbs, fn.res(m.t_f32(), spv::Op::OpDPdxFine, lane));
+        uint32_t row = fn.glsl(m.t_f32(), GLSLstd450FMax, lane, dx);
+        uint32_t dy = fn.glsl(m.t_f32(), GLSLstd450FAbs, fn.res(m.t_f32(), spv::Op::OpDPdyFine, row));
+        uint32_t mxy = fn.glsl(m.t_f32(), GLSLstd450FMax, row, dy);
+        fn.ret_val(fn.res(m.t_bool(), spv::Op::OpFUnordNotEqual, mxy, m.c_f32(0.0f)));
+        fn.finish(ptypes);
+        return fn_quad_active;
+    }
+
+    uint32_t get_fn_alpha_passes() {
+        if (fn_alpha_passes) return fn_alpha_passes;
+        std::vector<uint32_t> ptypes{m.t_f32(), m.t_v4f()};
+        FnBuilder fn(m, m.t_bool(), ptypes, "alpha_passes");
+        fn_alpha_passes = fn.fn_id;
+        uint32_t a = fn.params[0], al = fn.params[1];
+        uint32_t op = fn.res(m.t_i32(), spv::Op::OpConvertFToS, fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 0u));
+        uint32_t ref = fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 1u);
+        uint32_t r = m.c_bool(true);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(6)), fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThanEqual, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(5)), fn.res(m.t_bool(), spv::Op::OpFUnordNotEqual, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(4)), fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThan, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(3)), fn.res(m.t_bool(), spv::Op::OpFOrdLessThanEqual, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(2)), fn.res(m.t_bool(), spv::Op::OpFOrdEqual, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(1)), fn.res(m.t_bool(), spv::Op::OpFOrdLessThan, a, ref), r);
+        r = fn.res(m.t_bool(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, op, m.c_i32(0)), m.c_bool(false), r);
+        fn.ret_val(r);
+        fn.finish(ptypes);
+        return fn_alpha_passes;
+    }
+
+    uint32_t get_fn_stream_word() {
+        if (fn_stream_word) return fn_stream_word;
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_u32(), m.t_u32()};
+        FnBuilder fn(m, m.t_void(), ptypes, "stream_word");
+        fn_stream_word = fn.fn_id;
+        uint32_t slot = fn.params[0], offset = fn.params[1], value = fn.params[2];
+        uint32_t u32 = m.t_u32(), b_t = m.t_bool();
+        uint32_t j_addr = load_push_uvec2(fn, 4u);
+        uint32_t ok0 = fn.res(b_t, spv::Op::OpLogicalAnd, emit_has_bda(fn, j_addr),
+                              fn.res(b_t, spv::Op::OpULessThan, slot, m.c_u32(4u)));
+        uint32_t l_job = m.fresh(), l_ret = m.fresh();
+        fn.if_cond(ok0, l_ret, l_job, l_ret);
+        fn.label(l_job);
+        {
+            uint32_t jptr = fn.res(ptr_psb_sc_job, spv::Op::OpBitcast, j_addr);
+            uint32_t mask = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(8)), 4);
+            uint32_t bit = fn.res(u32, spv::Op::OpBitwiseAnd, mask, fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), slot));
+            uint32_t vcnt = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(2)), 4);
+            uint32_t gid = fn.res(u32, spv::Op::OpCompositeExtract, fn.load(m.t_v3u(), v_gl_GlobalInvocationID), 0u);
+            uint32_t cap_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), jptr, m.c_i32(5)), 8);
+            uint32_t stride = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(7), slot), 4);
+            uint32_t ok1 = fn.res(b_t, spv::Op::OpLogicalAnd,
+                                  fn.res(b_t, spv::Op::OpINotEqual, bit, m.c_u32(0u)),
+                                  fn.res(b_t, spv::Op::OpLogicalAnd, emit_has_bda(fn, cap_addr),
+                                         fn.res(b_t, spv::Op::OpLogicalAnd,
+                                                fn.res(b_t, spv::Op::OpULessThan, gid, vcnt),
+                                                fn.res(b_t, spv::Op::OpULessThan, offset, stride))));
+            uint32_t l_wr = m.fresh(), l_d2 = m.fresh();
+            fn.if_cond(ok1, l_d2, l_wr, l_d2);
+            fn.label(l_wr);
+            uint32_t start = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(6), slot), 4);
+            uint32_t widx = fn.res(u32, spv::Op::OpIAdd, fn.res(u32, spv::Op::OpIAdd, start, fn.res(u32, spv::Op::OpIMul, gid, stride)), offset);
+            uint32_t cspan = fn.res(ptr_psb_word_out_span, spv::Op::OpBitcast, cap_addr);
+            fn.store_psb(fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), cspan, m.c_i32(0), widx), value, 4);
+            fn.branch(l_d2);
+            fn.label(l_d2);
+            fn.branch(l_ret);
+        }
+        fn.label(l_ret);
+        fn.ret();
+        fn.finish(ptypes);
+        return fn_stream_word;
+    }
+
+    uint32_t get_fn_fetch_attrs() {
+        if (fn_fetch_attrs) return fn_fetch_attrs;
+        FnBuilder fn(m, m.t_void(), {}, "fetch_attributes");
+        fn_fetch_attrs = fn.fn_id;
+        if (attribute_count > 0) {
+            uint32_t pull_fn = get_fn_pull_attr();
+            uint32_t u32 = m.t_u32(), i32 = m.t_i32(), b_t = m.t_bool();
+            uint32_t def_v4 = m.c_comp(m.t_v4f(), {m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(1.0f)});
+            uint32_t fr_addr = load_push_uvec2(fn, 3u);
+            uint32_t has_fr = emit_has_bda(fn, fr_addr);
+            if (is_vs) {
+                uint32_t fr_cnt = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(5)));
+                uint32_t l_vert = fn.load(i32, v_cur_vert_idx);
+                uint32_t l_inst = fn.res(u32, spv::Op::OpBitcast, fn.load(i32, v_gl_InstanceIndex));
+                uint32_t fr_span = fn.res(ptr_psb_fetch_rec_span, spv::Op::OpBitcast, fr_addr);
+                for (uint32_t n = 0; n < attribute_count; ++n) {
+                    uint32_t ok = fn.res(b_t, spv::Op::OpLogicalAnd, has_fr,
+                                         fn.res(b_t, spv::Op::OpULessThan, m.c_u32(n), fr_cnt));
+                    uint32_t l_pull = m.fresh(), l_def = m.fresh(), l_next = m.fresh();
+                    fn.if_cond(ok, l_next, l_pull, l_def);
+                    fn.label(l_pull);
+                    uint32_t rec = fn.load_psb(t_fetch_rec, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_fetch_rec), fr_span, m.c_i32(0), m.c_u32(n)), 16);
+                    uint32_t val = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, pull_fn, rec, l_vert, l_inst);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), val);
+                    fn.branch(l_next);
+                    fn.label(l_def);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), def_v4);
+                    fn.branch(l_next);
+                    fn.label(l_next);
+                }
+            } else {
+                // CS fetch_attributes(): FetchRecord or pre-packed job.inputs
+                uint32_t j_addr = load_push_uvec2(fn, 4u);
+                uint32_t l_fr = m.fresh(), l_nfr = m.fresh(), l_done = m.fresh();
+                fn.if_cond(has_fr, l_done, l_fr, l_nfr);
+                fn.label(l_fr);
+                {
+                    uint32_t gid = fn.res(u32, spv::Op::OpCompositeExtract, fn.load(m.t_v3u(), v_gl_GlobalInvocationID), 0u);
+                    uint32_t v_lv = fn.local_var(i32, fn.res(i32, spv::Op::OpBitcast, gid));
+                    uint32_t v_li = fn.local_var(u32, m.c_u32(0u));
+                    uint32_t l_ji = m.fresh(), l_jd = m.fresh(), l_r0d = m.fresh();
+                    fn.if_cond(emit_has_bda(fn, j_addr), l_jd, l_ji, l_jd);
+                    fn.label(l_ji);
+                    {
+                        uint32_t jptr = fn.res(ptr_psb_sc_job, spv::Op::OpBitcast, j_addr);
+                        uint32_t in_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), jptr, m.c_i32(4)), 8);
+                        uint32_t iwpv = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(3)), 4);
+                        uint32_t has_row0 = fn.res(b_t, spv::Op::OpLogicalAnd, emit_has_bda(fn, in_addr),
+                                                   fn.res(b_t, spv::Op::OpUGreaterThanEqual, iwpv, m.c_u32(4u)));
+                        uint32_t l_r0 = m.fresh();
+                        fn.if_cond(has_row0, l_r0d, l_r0, l_r0d);
+                        fn.label(l_r0);
+                        uint32_t base_vec = fn.res(u32, spv::Op::OpIMul, gid, fn.res(u32, spv::Op::OpUDiv, iwpv, m.c_u32(4u)));
+                        uint32_t vspan = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, in_addr);
+                        uint32_t row0 = fn.load_psb(m.t_v4u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0), base_vec), 16);
+                        fn.store(v_lv, fn.res(i32, spv::Op::OpBitcast, fn.res(u32, spv::Op::OpCompositeExtract, row0, 0u)));
+                        fn.store(v_li, fn.res(u32, spv::Op::OpCompositeExtract, row0, 3u));
+                        fn.branch(l_r0d);
+                        fn.label(l_r0d);
+                        fn.branch(l_jd);
+                    }
+                    fn.label(l_jd);
+                    uint32_t fr_cnt = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(5)));
+                    uint32_t fr_span = fn.res(ptr_psb_fetch_rec_span, spv::Op::OpBitcast, fr_addr);
+                    uint32_t lv = fn.load(i32, v_lv), li = fn.load(u32, v_li);
+                    for (uint32_t n = 0; n < attribute_count; ++n) {
+                        uint32_t l_p = m.fresh(), l_d = m.fresh(), l_nx = m.fresh();
+                        fn.if_cond(fn.res(b_t, spv::Op::OpULessThan, m.c_u32(n), fr_cnt), l_nx, l_p, l_d);
+                        fn.label(l_p);
+                        uint32_t rec = fn.load_psb(t_fetch_rec, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_fetch_rec), fr_span, m.c_i32(0), m.c_u32(n)), 16);
+                        uint32_t val = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, pull_fn, rec, lv, li);
+                        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), val);
+                        fn.branch(l_nx);
+                        fn.label(l_d);
+                        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), def_v4);
+                        fn.branch(l_nx);
+                        fn.label(l_nx);
+                    }
+                    fn.branch(l_done);
+                }
+                fn.label(l_nfr);
+                {
+                    uint32_t l_j = m.fresh(), l_def = m.fresh(), l_nfr_done = m.fresh();
+                    fn.if_cond(emit_has_bda(fn, j_addr), l_nfr_done, l_j, l_def);
+                    fn.label(l_j);
+                    {
+                        uint32_t gid = fn.res(u32, spv::Op::OpCompositeExtract, fn.load(m.t_v3u(), v_gl_GlobalInvocationID), 0u);
+                        uint32_t jptr = fn.res(ptr_psb_sc_job, spv::Op::OpBitcast, j_addr);
+                        uint32_t iwpv = fn.load_psb(u32, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), jptr, m.c_i32(3)), 4);
+                        uint32_t in_addr = fn.load_psb(m.t_v2u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), jptr, m.c_i32(4)), 8);
+                        uint32_t has_in = emit_has_bda(fn, in_addr);
+                        uint32_t base_vec = fn.res(u32, spv::Op::OpIMul, gid, fn.res(u32, spv::Op::OpUDiv, iwpv, m.c_u32(4u)));
+                        uint32_t vspan = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, in_addr);
+                        for (uint32_t n = 0; n < attribute_count; ++n) {
+                            uint32_t ok = fn.res(b_t, spv::Op::OpLogicalAnd, has_in,
+                                                 fn.res(b_t, spv::Op::OpUGreaterThanEqual, iwpv, m.c_u32((n + 2u) * 4u)));
+                            uint32_t l_p = m.fresh(), l_d = m.fresh(), l_nx = m.fresh();
+                            fn.if_cond(ok, l_nx, l_p, l_d);
+                            fn.label(l_p);
+                            uint32_t uv = fn.load_psb(m.t_v4u(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0),
+                                                      fn.res(u32, spv::Op::OpIAdd, base_vec, m.c_u32(1u + n))), 16);
+                            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))),
+                                     fn.res(m.t_v4f(), spv::Op::OpBitcast, uv));
+                            fn.branch(l_nx);
+                            fn.label(l_d);
+                            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), def_v4);
+                            fn.branch(l_nx);
+                            fn.label(l_nx);
+                        }
+                        fn.branch(l_nfr_done);
+                    }
+                    fn.label(l_def);
+                    {
+                        for (uint32_t n = 0; n < attribute_count; ++n) {
+                            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n + 1))), def_v4);
+                        }
+                        fn.branch(l_nfr_done);
+                    }
+                    fn.label(l_nfr_done);
+                    fn.branch(l_done);
+                }
+                fn.label(l_done);
+            }
+        }
+        fn.ret();
+        fn.finish({});
+        return fn_fetch_attrs;
+    }
+
+    // ---- R700 instruction emission helpers ----
+
+    uint32_t emit_index_offset(FnBuilder &fn, bool constant) {
+        if (!snap.register_draw) {
+            return fn.load(m.t_i32(), fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_i32()), v_AR, m.c_i32(0)));
+        }
+        if (index_mode < 4) {
+            uint32_t ch = constant ? index_mode : 0u;
+            return fn.load(m.t_i32(), fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_i32()), v_AR, m.c_i32(int32_t(ch))));
+        }
+        if (index_mode == 4) return fn.load(m.t_i32(), v_aL);
+        return m.c_i32(0);
+    }
+
+    uint32_t emit_source(FnBuilder &fn, uint32_t select, bool relative, uint32_t channel, const uint32_t *literals) {
+        uint32_t f32 = m.t_f32(), i32 = m.t_i32(), u32 = m.t_u32();
+        if (select < 128) {
+            if (!relative) {
+                return fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(select)), m.c_u32(channel)));
+            }
+            uint32_t idx = fn.res(i32, spv::Op::OpIAdd, m.c_i32(int32_t(select)), emit_index_offset(fn, false));
+            if (snap.register_draw) {
+                uint32_t ok = fn.res(m.t_bool(), spv::Op::OpULessThan, fn.res(u32, spv::Op::OpBitcast, idx), m.c_u32(128u));
+                idx = fn.res(i32, spv::Op::OpSelect, ok, idx, m.c_i32(0));
+            }
+            return fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, idx, m.c_u32(channel)));
+        }
+        if (select < 192) {
+            uint32_t set = (select - 128) / 32, entry = (select - 128) % 32;
+            uint32_t block = kcache_bank[set], mode = kcache_mode[set];
+            bool loop_window = snap.register_draw && mode == 3;
+            bool indexed = snap.register_draw && relative;
+            uint32_t eidx = m.c_i32(int32_t(entry));
+            if (indexed) {
+                uint32_t aL_v = fn.load(i32, v_aL);
+                uint32_t off = loop_window ? fn.res(i32, spv::Op::OpBitwiseAnd, aL_v, m.c_i32(15)) : aL_v;
+                eidx = fn.res(i32, spv::Op::OpIAdd, eidx, off);
+            }
+            uint32_t addr = fn.res(i32, spv::Op::OpIAdd, m.c_i32(int32_t(kcache_addr[set] * 16)), eidx);
+            if (loop_window) {
+                uint32_t hi = fn.res(i32, spv::Op::OpBitwiseAnd, fn.load(i32, v_aL), m.c_i32(~15));
+                addr = fn.res(i32, spv::Op::OpIAdd, addr, hi);
+            }
+            uint32_t rbfn = get_fn_read_block();
+            if (!(indexed || loop_window)) {
+                uint32_t v = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, rbfn, m.c_u32(block), addr);
+                return fn.res(f32, spv::Op::OpCompositeExtract, v, channel);
+            }
+            uint32_t cond = fn.res(m.t_bool(), spv::Op::OpLogicalAnd,
+                                   fn.res(m.t_bool(), spv::Op::OpULessThan, fn.res(u32, spv::Op::OpBitcast, eidx), m.c_u32(mode == 1 ? 16u : 32u)),
+                                   fn.res(m.t_bool(), spv::Op::OpULessThan, fn.res(u32, spv::Op::OpBitcast, addr), m.c_u32(4096u)));
+            uint32_t l_in = m.fresh(), l_out = m.fresh(), l_m = m.fresh();
+            uint32_t v_res = fn.local_var(f32);
+            fn.if_cond(cond, l_m, l_in, l_out);
+            fn.label(l_in);
+            uint32_t v = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, rbfn, m.c_u32(block), addr);
+            fn.store(v_res, fn.res(f32, spv::Op::OpCompositeExtract, v, channel));
+            fn.branch(l_m);
+            fn.label(l_out);
+            fn.store(v_res, m.c_f32(std::bit_cast<float>(0x7FFFFFFFu)));
+            fn.branch(l_m);
+            fn.label(l_m);
+            return fn.load(f32, v_res);
+        }
+        if (select >= 256) {
+            uint32_t addr = m.c_i32(int32_t(select - 256));
+            if (relative) addr = fn.res(i32, spv::Op::OpIAdd, addr, emit_index_offset(fn, true));
+            uint32_t v = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, get_fn_read_alu(), addr);
+            return fn.res(f32, spv::Op::OpCompositeExtract, v, channel);
+        }
+        switch (select) {
+        case 248: return m.c_f32(0.0f);
+        case 249: return m.c_f32(1.0f);
+        case 250: return m.c_f32(std::bit_cast<float>(1u));
+        case 251: return m.c_f32(std::bit_cast<float>(0xFFFFFFFFu));
+        case 252: return m.c_f32(0.5f);
+        case 253: return m.c_f32(std::bit_cast<float>(literals[channel]));
+        case 254: return fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_PV, m.c_u32(channel)));
+        case 255: return fn.load(f32, v_PS);
+        default: return m.c_f32(0.0f);
+        }
+    }
+
+    uint32_t emit_operand(FnBuilder &fn, uint32_t select, bool relative, uint32_t channel,
+                          bool negate, bool absolute, const uint32_t *literals) {
+        uint32_t v = emit_source(fn, select, relative, channel, literals);
+        if (absolute) v = fn.glsl(m.t_f32(), GLSLstd450FAbs, v);
+        if (negate) v = fn.res(m.t_f32(), spv::Op::OpFNegate, v);
+        return v;
+    }
+
+    uint32_t scale_output(FnBuilder &fn, uint32_t val, uint32_t word) {
+        switch ((word >> 5) & 3u) {
+        case 1: return fn.res(m.t_f32(), spv::Op::OpFMul, val, m.c_f32(2.0f));
+        case 2: return fn.res(m.t_f32(), spv::Op::OpFMul, val, m.c_f32(4.0f));
+        case 3: return fn.res(m.t_f32(), spv::Op::OpFMul, val, m.c_f32(0.5f));
+        default: return val;
+        }
+    }
+
+    uint32_t emit_cf_mask(FnBuilder &fn, uint32_t w1, uint32_t active_val = 0) {
+        uint32_t cur = active_val ? active_val : fn.load(m.t_bool(), v_act);
+        if (whole_quad(w1)) cur = fn.res(m.t_bool(), spv::Op::OpFunctionCall, get_fn_quad_active(), cur);
+        if (snap.register_draw && !snap.is_vertex && (w1 & (1u << 22))) {
+            uint32_t nh = fn.res(m.t_bool(), spv::Op::OpLogicalNot, fn.load(m.t_bool(), v_gl_HelperInvocation));
+            cur = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, cur, nh);
+            if (uses_killed) {
+                uint32_t nk = fn.res(m.t_bool(), spv::Op::OpLogicalNot, fn.load(m.t_bool(), v_killed));
+                cur = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, cur, nk);
+            }
+        }
+        return cur;
+    }
+
+    uint32_t emit_cf_condition(FnBuilder &fn, uint32_t w1, uint32_t active_val = 0) {
+        uint32_t cur = emit_cf_mask(fn, w1, active_val);
+        unsigned cond = (w1 >> 8) & 3u;
+        if (cond == 0u) return cur;
+        if (cond == 1u) return m.c_bool(false);
+        uint32_t bools = fn.res(m.t_u32(), spv::Op::OpFunctionCall, get_fn_read_bools());
+        uint32_t bit = fn.res(m.t_u32(), spv::Op::OpBitwiseAnd,
+                              fn.res(m.t_u32(), spv::Op::OpShiftRightLogical, bools, m.c_u32((w1 >> 3) & 31u)),
+                              m.c_u32(1u));
+        uint32_t cmp = fn.res(m.t_bool(), spv::Op::OpIEqual, bit, m.c_u32(cond == 2 ? 1u : 0u));
+        return fn.res(m.t_bool(), spv::Op::OpLogicalAnd, cur, cmp);
+    }
+
+    void emit_alu_group(FnBuilder &fn, uint32_t first, uint32_t count, const uint32_t *literals, uint32_t clause_active) {
+        struct SpvSlot {
+            uint32_t value = 0;
+            uint32_t dst = 0, channel = 0, index_mode = 0, pred_sel = 0;
+            bool write = false, to_scalar = false, relative = false;
+            bool update_pred = false, update_exec = false, write_ar = false;
+            int after_kind = 0; // 0=none, 1=pred_set(!reg), 2=kill, 3=ar_nonreg
+            uint32_t after_arg = 0;
+            bool after_update_exec = false;
+        };
+
+        uint32_t l_act = m.fresh(), l_skip = m.fresh();
+        fn.if_cond(clause_active, l_skip, l_act, l_skip);
+        fn.label(l_act);
+
+        std::vector<SpvSlot> slots;
+        bool unit_used[4]{};
+        bool any_pred_sel = false;
+        uint32_t f32 = m.t_f32(), i32 = m.t_i32(), u32 = m.t_u32(), b_t = m.t_bool();
+        uint32_t t_mul_s = m.t_struct({i32, i32}), t_mul_u = m.t_struct({u32, u32});
+
+        for (uint32_t n = 0; n < count; ++n) {
+            uint32_t w0 = word(first + 2 * n), w1 = word(first + 2 * n + 1);
+            index_mode = (w0 >> 26) & 7u;
+            bool three = ((w1 >> 15) & 7u) != 0;
+            uint32_t a = emit_operand(fn, w0 & 0x1FFu, (w0 >> 9) & 1, (w0 >> 10) & 3u, (w0 >> 12) & 1, !three && (w1 & 1), literals);
+            uint32_t b = emit_operand(fn, (w0 >> 13) & 0x1FFu, (w0 >> 22) & 1, (w0 >> 23) & 3u, (w0 >> 25) & 1, !three && (w1 & 2), literals);
+            auto to_i = [&](uint32_t v) { return fn.res(i32, spv::Op::OpBitcast, v); };
+            auto to_u = [&](uint32_t v) { return fn.res(u32, spv::Op::OpBitcast, v); };
+            auto from_i = [&](uint32_t v) { return fn.res(f32, spv::Op::OpBitcast, v); };
+            auto from_u = [&](uint32_t v) { return fn.res(f32, spv::Op::OpBitcast, v); };
+            auto b2f = [&](uint32_t bv) { return fn.res(f32, spv::Op::OpSelect, bv, m.c_f32(1.0f), m.c_f32(0.0f)); };
+            auto b2mask = [&](uint32_t bv) { return from_i(fn.res(i32, spv::Op::OpSelect, bv, m.c_i32(-1), m.c_i32(0))); };
+
+            SpvSlot slot;
+            slot.index_mode = index_mode;
+            slot.pred_sel = snap.register_draw ? ((w0 >> 29) & 3u) : 0u;
+            if (slot.pred_sel) any_pred_sel = true;
+            slot.dst = (w1 >> 21) & 0x7Fu;
+            slot.relative = (w1 >> 28) & 1;
+            slot.channel = (w1 >> 29) & 3u;
+            bool clamp = (w1 >> 31) != 0;
+
+            if (three) {
+                uint32_t c = emit_operand(fn, w1 & 0x1FFu, (w1 >> 9) & 1, (w1 >> 10) & 3u, (w1 >> 12) & 1, false, literals);
+                uint32_t op = (w1 >> 13) & 31u;
+                slot.write = true;
+                uint32_t val = m.c_f32(0.0f);
+                switch (op) {
+                case 0x10: case 0x14: val = fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c); break;
+                case 0x11: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c), m.c_f32(2.0f)); break;
+                case 0x12: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c), m.c_f32(4.0f)); break;
+                case 0x13: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c), m.c_f32(0.5f)); break;
+                case 0x18: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpFOrdEqual, a, m.c_f32(0.0f)), b, c); break;
+                case 0x19: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, m.c_f32(0.0f)), b, c); break;
+                case 0x1A: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpFOrdGreaterThanEqual, a, m.c_f32(0.0f)), b, c); break;
+                case 0x1C: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, to_i(a), m.c_i32(0)), b, c); break;
+                case 0x1D: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpSGreaterThan, to_i(a), m.c_i32(0)), b, c); break;
+                case 0x1E: val = fn.res(f32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpSGreaterThanEqual, to_i(a), m.c_i32(0)), b, c); break;
+                default: break;
+                }
+                slot.to_scalar = unit_used[slot.channel];
+                slot.value = val;
+            } else {
+                uint32_t op = (w1 >> 7) & 0x7FFu;
+                bool update_state = (w1 >> 2) & 1;
+                slot.write = (w1 >> 4) & 1;
+                auto pred_op = [&](uint32_t test) {
+                    if (snap.register_draw) {
+                        slot.update_pred = (w1 & 8u) != 0;
+                        slot.update_exec = update_state;
+                    } else {
+                        slot.after_kind = 1;
+                        slot.after_arg = test;
+                        slot.after_update_exec = update_state;
+                    }
+                    return b2f(test);
+                };
+                auto kill_op = [&](uint32_t test) {
+                    slot.after_kind = 2;
+                    slot.after_arg = test;
+                    return m.c_f32(0.0f);
+                };
+
+                if (op == 0x50 || op == 0x51) {
+                    if (n + 4 > count) { slot.value = m.c_f32(0.0f); }
+                    else {
+                        std::array<uint32_t, 4> lv{}, rv{};
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
+                            index_mode = (v0 >> 26) & 7u;
+                            lv[k] = emit_operand(fn, v0 & 0x1FFu, (v0 >> 9) & 1, (v0 >> 10) & 3u, (v0 >> 12) & 1, (v1 & 1) != 0, literals);
+                            rv[k] = emit_operand(fn, (v0 >> 13) & 0x1FFu, (v0 >> 22) & 1, (v0 >> 23) & 3u, (v0 >> 25) & 1, (v1 & 2) != 0, literals);
+                        }
+                        uint32_t dv = fn.res(f32, spv::Op::OpDot,
+                                             fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, lv[0], lv[1], lv[2], lv[3]),
+                                             fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, rv[0], rv[1], rv[2], rv[3]));
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
+                            SpvSlot part;
+                            part.index_mode = (v0 >> 26) & 7u;
+                            part.pred_sel = snap.register_draw ? ((v0 >> 29) & 3u) : 0u;
+                            if (part.pred_sel) any_pred_sel = true;
+                            part.dst = (v1 >> 21) & 0x7Fu;
+                            part.relative = (v1 >> 28) & 1;
+                            part.channel = (v1 >> 29) & 3u;
+                            part.write = (v1 >> 4) & 1;
+                            part.value = scale_output(fn, dv, v1);
+                            if (v1 >> 31) part.value = fn.glsl(f32, GLSLstd450FClamp, part.value, m.c_f32(0.0f), m.c_f32(1.0f));
+                            unit_used[part.channel] = true;
+                            slots.push_back(part);
+                        }
+                        n += 3;
+                        continue;
+                    }
+                } else if (op == 0x52) {
+                    if (n + 4 > count) { slot.value = m.c_f32(0.0f); }
+                    else {
+                        std::array<uint32_t, 4> p{};
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
+                            index_mode = (v0 >> 26) & 7u;
+                            p[k] = emit_operand(fn, v0 & 0x1FFu, (v0 >> 9) & 1, (v0 >> 10) & 3u, (v0 >> 12) & 1, (v1 & 1) != 0, literals);
+                        }
+                        uint32_t cvec = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, get_fn_cube_addr(),
+                                               fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, p[2], p[3], p[0]));
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
+                            SpvSlot part;
+                            part.index_mode = (v0 >> 26) & 7u;
+                            part.pred_sel = snap.register_draw ? ((v0 >> 29) & 3u) : 0u;
+                            if (part.pred_sel) any_pred_sel = true;
+                            part.relative = (v1 >> 28) & 1;
+                            part.channel = (v1 >> 29) & 3u;
+                            part.value = fn.res(f32, spv::Op::OpCompositeExtract, cvec, part.channel);
+                            part.dst = (v1 >> 21) & 0x7Fu;
+                            part.write = (v1 >> 4) & 1;
+                            unit_used[part.channel] = true;
+                            slots.push_back(part);
+                        }
+                        n += 3;
+                        continue;
+                    }
+                } else {
+                    uint32_t val = m.c_f32(0.0f);
+                    switch (op) {
+                    case 0x00: val = fn.res(f32, spv::Op::OpFAdd, a, b); break;
+                    case 0x01: case 0x02: val = fn.res(f32, spv::Op::OpFMul, a, b); break;
+                    case 0x03: case 0x05: val = fn.glsl(f32, GLSLstd450FMax, a, b); break;
+                    case 0x04: case 0x06: val = fn.glsl(f32, GLSLstd450FMin, a, b); break;
+                    case 0x08: val = b2f(fn.res(b_t, spv::Op::OpFOrdEqual, a, b)); break;
+                    case 0x09: val = b2f(fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, b)); break;
+                    case 0x0A: val = b2f(fn.res(b_t, spv::Op::OpFOrdGreaterThanEqual, a, b)); break;
+                    case 0x0B: val = b2f(fn.res(b_t, spv::Op::OpFUnordNotEqual, a, b)); break;
+                    case 0x0C: val = b2mask(fn.res(b_t, spv::Op::OpFOrdEqual, a, b)); break;
+                    case 0x0D: val = b2mask(fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, b)); break;
+                    case 0x0E: val = b2mask(fn.res(b_t, spv::Op::OpFOrdGreaterThanEqual, a, b)); break;
+                    case 0x0F: val = b2mask(fn.res(b_t, spv::Op::OpFUnordNotEqual, a, b)); break;
+                    case 0x10: val = fn.glsl(f32, GLSLstd450Fract, a); break;
+                    case 0x11: val = fn.glsl(f32, GLSLstd450Trunc, a); break;
+                    case 0x12: val = fn.glsl(f32, GLSLstd450Ceil, a); break;
+                    case 0x13: val = fn.glsl(f32, GLSLstd450RoundEven, a); break;
+                    case 0x14: val = fn.glsl(f32, GLSLstd450Floor, a); break;
+                    case 0x15: case 0x16: {
+                        uint32_t rnd = fn.glsl(f32, op == 0x15 ? GLSLstd450RoundEven : GLSLstd450Floor, a);
+                        uint32_t cl = fn.glsl(f32, GLSLstd450FClamp, rnd, m.c_f32(-256.0f), m.c_f32(255.0f));
+                        val = from_i(fn.res(i32, spv::Op::OpConvertFToS, cl));
+                        slot.write_ar = snap.register_draw;
+                        if (!snap.register_draw) {
+                            slot.after_kind = 3;
+                            slot.after_arg = fn.res(i32, spv::Op::OpConvertFToS, fn.glsl(f32, GLSLstd450Floor, a));
+                            val = m.c_f32(0.0f);
+                        }
+                        break;
+                    }
+                    case 0x18: case 0x60: {
+                        val = from_i(fn.glsl(i32, GLSLstd450SClamp, to_i(a), m.c_i32(-256), m.c_i32(255)));
+                        slot.write_ar = snap.register_draw;
+                        if (!snap.register_draw) { slot.after_kind = 3; slot.after_arg = to_i(a); val = m.c_f32(0.0f); }
+                        break;
+                    }
+                    case 0x19: val = a; break;
+                    case 0x1A: val = m.c_f32(0.0f); break;
+                    case 0x20: val = pred_op(fn.res(b_t, spv::Op::OpFOrdEqual, a, b)); break;
+                    case 0x21: val = pred_op(fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, b)); break;
+                    case 0x22: val = pred_op(fn.res(b_t, spv::Op::OpFOrdGreaterThanEqual, a, b)); break;
+                    case 0x23: val = pred_op(fn.res(b_t, spv::Op::OpFUnordNotEqual, a, b)); break;
+                    case 0x2C: val = kill_op(fn.res(b_t, spv::Op::OpFOrdEqual, a, b)); break;
+                    case 0x2D: val = kill_op(fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, b)); break;
+                    case 0x2E: val = kill_op(fn.res(b_t, spv::Op::OpFOrdGreaterThanEqual, a, b)); break;
+                    case 0x2F: val = kill_op(fn.res(b_t, spv::Op::OpFUnordNotEqual, a, b)); break;
+                    case 0x30: val = from_i(fn.res(i32, spv::Op::OpBitwiseAnd, to_i(a), to_i(b))); break;
+                    case 0x31: val = from_i(fn.res(i32, spv::Op::OpBitwiseOr, to_i(a), to_i(b))); break;
+                    case 0x32: val = from_i(fn.res(i32, spv::Op::OpBitwiseXor, to_i(a), to_i(b))); break;
+                    case 0x33: val = from_i(fn.res(i32, spv::Op::OpNot, to_i(a))); break;
+                    case 0x34: val = from_i(fn.res(i32, spv::Op::OpIAdd, to_i(a), to_i(b))); break;
+                    case 0x35: val = from_i(fn.res(i32, spv::Op::OpISub, to_i(a), to_i(b))); break;
+                    case 0x36: val = from_i(fn.glsl(i32, GLSLstd450SMax, to_i(a), to_i(b))); break;
+                    case 0x37: val = from_i(fn.glsl(i32, GLSLstd450SMin, to_i(a), to_i(b))); break;
+                    case 0x38: val = from_u(fn.glsl(u32, GLSLstd450UMax, to_u(a), to_u(b))); break;
+                    case 0x39: val = from_u(fn.glsl(u32, GLSLstd450UMin, to_u(a), to_u(b))); break;
+                    case 0x3A: val = b2mask(fn.res(b_t, spv::Op::OpIEqual, to_i(a), to_i(b))); break;
+                    case 0x3B: val = b2mask(fn.res(b_t, spv::Op::OpSGreaterThan, to_i(a), to_i(b))); break;
+                    case 0x3C: val = b2mask(fn.res(b_t, spv::Op::OpSGreaterThanEqual, to_i(a), to_i(b))); break;
+                    case 0x3D: val = b2mask(fn.res(b_t, spv::Op::OpINotEqual, to_i(a), to_i(b))); break;
+                    case 0x3E: val = b2mask(fn.res(b_t, spv::Op::OpUGreaterThan, to_u(a), to_u(b))); break;
+                    case 0x3F: val = b2mask(fn.res(b_t, spv::Op::OpUGreaterThanEqual, to_u(a), to_u(b))); break;
+                    case 0x42: val = pred_op(fn.res(b_t, spv::Op::OpIEqual, to_i(a), to_i(b))); break;
+                    case 0x43: val = pred_op(fn.res(b_t, spv::Op::OpSGreaterThan, to_i(a), to_i(b))); break;
+                    case 0x44: val = pred_op(fn.res(b_t, spv::Op::OpSGreaterThanEqual, to_i(a), to_i(b))); break;
+                    case 0x45: val = pred_op(fn.res(b_t, spv::Op::OpINotEqual, to_i(a), to_i(b))); break;
+                    case 0x46: val = kill_op(fn.res(b_t, spv::Op::OpIEqual, to_i(a), to_i(b))); break;
+                    case 0x47: val = kill_op(fn.res(b_t, spv::Op::OpSGreaterThan, to_i(a), to_i(b))); break;
+                    case 0x48: val = kill_op(fn.res(b_t, spv::Op::OpSGreaterThanEqual, to_i(a), to_i(b))); break;
+                    case 0x49: val = kill_op(fn.res(b_t, spv::Op::OpINotEqual, to_i(a), to_i(b))); break;
+                    case 0x61: val = fn.glsl(f32, GLSLstd450Exp2, a); break;
+                    case 0x62: case 0x63: val = fn.glsl(f32, GLSLstd450Log2, a); break;
+                    case 0x64: case 0x65: case 0x66: val = fn.res(f32, spv::Op::OpFDiv, m.c_f32(1.0f), a); break;
+                    case 0x67: case 0x68: case 0x69: val = fn.glsl(f32, GLSLstd450InverseSqrt, a); break;
+                    case 0x6A: val = fn.glsl(f32, GLSLstd450Sqrt, a); break;
+                    case 0x6B: val = from_i(fn.res(i32, spv::Op::OpConvertFToS, a)); break;
+                    case 0x6C: val = fn.res(f32, spv::Op::OpConvertSToF, to_i(a)); break;
+                    case 0x6D: val = fn.res(f32, spv::Op::OpConvertUToF, to_u(a)); break;
+                    case 0x6E: val = fn.glsl(f32, GLSLstd450Sin, a); break;
+                    case 0x6F: val = fn.glsl(f32, GLSLstd450Cos, a); break;
+                    case 0x70: val = from_i(fn.res(i32, spv::Op::OpShiftRightArithmetic, to_i(a), to_i(b))); break;
+                    case 0x71: val = from_u(fn.res(u32, spv::Op::OpShiftRightLogical, to_u(a), to_u(b))); break;
+                    case 0x72: val = from_i(fn.res(i32, spv::Op::OpShiftLeftLogical, to_i(a), to_i(b))); break;
+                    case 0x73: val = from_i(fn.res(i32, spv::Op::OpIMul, to_i(a), to_i(b))); break;
+                    case 0x74: val = from_i(fn.res(i32, spv::Op::OpCompositeExtract, fn.res(t_mul_s, spv::Op::OpSMulExtended, to_i(a), to_i(b)), 1u)); break;
+                    case 0x75: val = from_u(fn.res(u32, spv::Op::OpIMul, to_u(a), to_u(b))); break;
+                    case 0x76: val = from_u(fn.res(u32, spv::Op::OpCompositeExtract, fn.res(t_mul_u, spv::Op::OpUMulExtended, to_u(a), to_u(b)), 1u)); break;
+                    case 0x79: val = from_u(fn.res(u32, spv::Op::OpConvertFToU, a)); break;
+                    default: break;
+                    }
+                    val = scale_output(fn, val, w1);
+                    slot.to_scalar = is_scalar_only(op) || unit_used[slot.channel];
+                    slot.value = val;
+                }
+            }
+            if (clamp) slot.value = fn.glsl(f32, GLSLstd450FClamp, slot.value, m.c_f32(0.0f), m.c_f32(1.0f));
+            if (!slot.to_scalar) unit_used[slot.channel] = true;
+            slots.push_back(slot);
+        }
+
+        uint32_t old_pred = any_pred_sel ? fn.load(b_t, v_pred) : 0u;
+        for (const auto &slot : slots) {
+            uint32_t l_ps = 0, l_pe = 0;
+            if (slot.pred_sel) {
+                uint32_t pcond = slot.pred_sel == 2 ? fn.res(b_t, spv::Op::OpLogicalNot, old_pred) : old_pred;
+                l_ps = m.fresh();
+                l_pe = m.fresh();
+                fn.if_cond(pcond, l_pe, l_ps, l_pe);
+                fn.label(l_ps);
+            }
+            if (slot.write) {
+                index_mode = slot.index_mode;
+                uint32_t dest = m.c_i32(int32_t(slot.dst));
+                if (slot.relative) dest = fn.res(i32, spv::Op::OpIAdd, dest, emit_index_offset(fn, false));
+                if (snap.register_draw && slot.relative) {
+                    uint32_t l_in = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpULessThan, fn.res(u32, spv::Op::OpBitcast, dest), m.c_u32(128u)), l_ok, l_in, l_ok);
+                    fn.label(l_in);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, dest, m.c_u32(slot.channel)), slot.value);
+                    fn.branch(l_ok);
+                    fn.label(l_ok);
+                } else {
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, dest, m.c_u32(slot.channel)), slot.value);
+                }
+            }
+            if (slot.to_scalar) fn.store(v_PS, slot.value);
+            else fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_PV, m.c_u32(slot.channel)), slot.value);
+
+            if (slot.after_kind == 1) {
+                fn.store(v_pred, slot.after_arg);
+                if (slot.after_update_exec) fn.store(v_act, slot.after_arg);
+            } else if (slot.after_kind == 2) {
+                uint32_t l_k = m.fresh(), l_kd = m.fresh();
+                fn.if_cond(slot.after_arg, l_kd, l_k, l_kd);
+                fn.label(l_k);
+                if (defers_kill) fn.store(v_killed, m.c_bool(true));
+                else fn.kill();
+                fn.branch(l_kd);
+                fn.label(l_kd);
+            } else if (slot.after_kind == 3) {
+                fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, i32), v_AR, m.c_i32(0)), slot.after_arg);
+            }
+            if (slot.write_ar) {
+                fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, i32), v_AR, m.c_i32(int32_t(slot.channel))),
+                         fn.res(i32, spv::Op::OpBitcast, slot.value));
+            }
+            if (slot.update_pred) fn.store(v_pred, fn.res(b_t, spv::Op::OpFUnordNotEqual, slot.value, m.c_f32(0.0f)));
+            if (slot.update_exec) fn.store(v_act, fn.res(b_t, spv::Op::OpFUnordNotEqual, slot.value, m.c_f32(0.0f)));
+
+            if (slot.pred_sel) {
+                fn.branch(l_pe);
+                fn.label(l_pe);
+            }
+        }
+        fn.branch(l_skip);
+        fn.label(l_skip);
+    }
+
+    void emit_alu_clause(FnBuilder &fn, uint32_t w0, uint32_t w1) {
+        uint32_t addr = w0 & 0x3FFFFFu, count = ((w1 >> 18) & 0x7Fu) + 1u;
+        if ((uint64_t(addr) + count) * 8 > snap.code.size()) return;
+        kcache_bank[0] = (w0 >> 22) & 15u;
+        kcache_bank[1] = (w0 >> 26) & 15u;
+        kcache_mode[0] = w0 >> 30;
+        kcache_mode[1] = w1 & 3u;
+        kcache_addr[0] = (w1 >> 2) & 0xFFu;
+        kcache_addr[1] = (w1 >> 10) & 0xFFu;
+        uint32_t clause_act = fn.load(m.t_bool(), v_act);
+        if (snap.register_draw && whole_quad(w1)) {
+            clause_act = fn.res(m.t_bool(), spv::Op::OpFunctionCall, get_fn_quad_active(), clause_act);
+        }
+        for (uint32_t slot = 0; slot < count;) {
+            uint32_t length = 0, literal_words = 0;
+            for (;; ++length) {
+                if (slot + length >= count) return;
+                uint32_t v0 = word((addr + slot + length) * 2), v1 = word((addr + slot + length) * 2 + 1);
+                bool three = ((v1 >> 15) & 7u) != 0;
+                auto note = [&](uint32_t sel, uint32_t ch) { if (sel == 253) literal_words = std::max(literal_words, ch + 1); };
+                note(v0 & 0x1FFu, (v0 >> 10) & 3u);
+                note((v0 >> 13) & 0x1FFu, (v0 >> 23) & 3u);
+                if (three) note(v1 & 0x1FFu, (v1 >> 10) & 3u);
+                if (v0 >> 31) break;
+            }
+            ++length;
+            uint32_t literals[4]{};
+            for (uint32_t n = 0; n < literal_words; ++n) literals[n] = word((addr + slot + length) * 2 + n);
+            emit_alu_group(fn, (addr + slot) * 2, length, literals, clause_act);
+            slot += length + (literal_words + 1) / 2;
+        }
+    }
+
+    void emit_tex_clause(FnBuilder &fn, uint32_t addr, uint32_t count) {
+        if (uint64_t(addr) * 8 + uint64_t(count) * 16 > snap.code.size()) return;
+        uint32_t f32 = m.t_f32(), i32 = m.t_i32(), u32 = m.t_u32(), v4f = m.t_v4f(), v4i = m.t_v4i(), v4u = m.t_v4u();
+
+        auto store_dst_channels = [&](uint32_t dst, uint32_t w1, uint32_t t_v4f, bool query) {
+            uint32_t one = query ? fn.res(f32, spv::Op::OpBitcast, m.c_i32(1)) : m.c_f32(1.0f);
+            for (uint32_t k = 0; k < 4; ++k) {
+                uint32_t sel = (w1 >> (9 + 3 * k)) & 7u;
+                if (sel == 7) continue;
+                uint32_t v = (sel < 4) ? fn.res(f32, spv::Op::OpCompositeExtract, t_v4f, sel) : (sel == 5) ? one : m.c_f32(0.0f);
+                fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(dst)), m.c_u32(k)), v);
+            }
+        };
+
+        for (uint32_t n = 0; n < count; ++n) {
+            uint32_t w0 = word((addr + n * 2) * 2), w1 = word((addr + n * 2) * 2 + 1), w2 = word((addr + n * 2) * 2 + 2);
+            uint32_t op = w0 & 31u, unit = (w0 >> 8) & 0xFFu, src = (w0 >> 16) & 0x7Fu, dst = w1 & 0x7Fu;
+
+            if (op == 0 && unit == 159 && use_ring_fetch()) {
+                uint32_t l_act = m.fresh(), l_done = m.fresh();
+                fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_act, l_done);
+                fn.label(l_act);
+                uint32_t src_ch = (w0 >> 24) & 3u;
+                uint32_t src_f = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(src)), m.c_u32(src_ch)));
+                uint32_t base_addr = fn.res(u32, spv::Op::OpIAdd, fn.res(u32, spv::Op::OpBitcast, src_f), m.c_u32((w2 & 65535u) / 4u));
+                uint32_t rbfn = get_fn_read_block();
+                std::array<uint32_t, 4> fetched{};
+                for (uint32_t k = 0; k < 4; ++k) {
+                    uint32_t ak = fn.res(u32, spv::Op::OpIAdd, base_addr, m.c_u32(k));
+                    uint32_t v = fn.res(v4f, spv::Op::OpFunctionCall, rbfn, m.c_u32(15u),
+                                        fn.res(i32, spv::Op::OpBitcast, fn.res(u32, spv::Op::OpUDiv, ak, m.c_u32(4u))));
+                    uint32_t rem = fn.res(u32, spv::Op::OpUMod, ak, m.c_u32(4u));
+                    uint32_t v_tmp = fn.local_var(v4f, v);
+                    fetched[k] = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Function, f32), v_tmp, rem));
+                }
+                uint32_t fv4 = fn.res(v4f, spv::Op::OpCompositeConstruct, fetched[0], fetched[1], fetched[2], fetched[3]);
+                store_dst_channels(dst, w1, fv4, false);
+                fn.branch(l_done);
+                fn.label(l_done);
+                continue;
+            }
+            if (op == 0x00 && ((w0 >> 5) & 3u) == 2 && unit >= 128 && unit < 144) {
+                uint32_t block = unit - 128u + (snap.register_draw ? 16u : 0u);
+                uint32_t src_sel = (w0 >> 24) & 3u, offset = (w2 & 0xFFFFu) / 16u;
+                uint32_t l_act = m.fresh(), l_done = m.fresh();
+                fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_act, l_done);
+                fn.label(l_act);
+                uint32_t rf = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(src)), m.c_u32(src_sel)));
+                uint32_t bidx = fn.res(i32, spv::Op::OpIAdd, fn.res(i32, spv::Op::OpBitcast, rf), m.c_i32(int32_t(offset)));
+                uint32_t t = fn.res(v4f, spv::Op::OpFunctionCall, get_fn_read_block(), m.c_u32(block), bidx);
+                store_dst_channels(dst, w1, t, false);
+                fn.branch(l_done);
+                fn.label(l_done);
+                continue;
+            }
+            if (snap.is_vertex && unit >= 160 && unit < 176) unit -= 160;
+            bool get_g = op == 7 || op == 8, set_g = op == 11 || op == 12;
+            bool gradient = snap.register_draw && (get_g || set_g);
+            if (!gradient && unit >= abi::kMaxTextureUnits) continue;
+            bool load = op == 0x03, query = op == 0x04;
+            bool compare = op >= 0x18 && op <= 0x1F;
+
+            auto src_comp = [&](uint32_t k, bool integer) -> uint32_t {
+                uint32_t sel = (w2 >> (20 + 3 * k)) & 7u;
+                if (sel < 4) {
+                    uint32_t fv = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(src)), m.c_u32(sel)));
+                    return integer ? fn.res(i32, spv::Op::OpBitcast, fv) : fv;
+                }
+                if (integer) return m.c_i32(sel == 5 ? 1 : 0);
+                return m.c_f32(sel == 5 ? 1.0f : 0.0f);
+            };
+
+            if (gradient) {
+                uint32_t c0 = src_comp(0, false), c1 = src_comp(1, false), c2 = src_comp(2, false), c3 = src_comp(3, false);
+                uint32_t coords = fn.res(v4f, spv::Op::OpCompositeConstruct, c0, c1, c2, c3);
+                bool horiz = op == 7 || op == 11;
+                if (set_g) {
+                    uint32_t l_a = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(fn.load(m.t_bool(), v_act), l_d, l_a, l_d);
+                    fn.label(l_a);
+                    fn.store(horiz ? v_gradH : v_gradV, coords);
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                } else {
+                    uint32_t tv = fn.res(v4f, horiz ? spv::Op::OpDPdxFine : spv::Op::OpDPdyFine, coords);
+                    uint32_t l_a = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(fn.load(m.t_bool(), v_act), l_d, l_a, l_d);
+                    fn.label(l_a);
+                    store_dst_channels(dst, w1, tv, false);
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                }
+                continue;
+            }
+
+            abi::ViewClass vc = resolve_view_class(unit, compare);
+            if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query) vc.msaa = false;
+            uint32_t sampler_unit = abi::kSamplerlessSlot;
+            if (!load && !query) sampler_unit = snap.register_draw ? ((w2 >> 15) & 31u) : unit;
+            uint32_t rec_idx = find_tex_rec_idx(unit, sampler_unit, vc, compare);
+            unsigned arr_bit = vk_image_array_bit(vc);
+            uint32_t img_t = t_img_arr[arr_bit];
+            uint32_t img_arr_v = v_img_arr[arr_bit];
+            bool int_result = vc.numeric != abi::NumericClass::Float;
+
+            int32_t off_x = 0, off_y = 0, off_z = 0;
+            bool has_offset = false;
+            if (snap.register_draw && !query && (w2 & 0x7FFFu)) {
+                auto toff = [&](unsigned sh) { int bits = (w2 >> sh) & 31; return bits >= 16 ? bits - 32 : bits; };
+                int x = toff(0), y = toff(5), z = vc.dim == abi::ViewDim::D3 ? toff(10) : 0;
+                if (vc.dim != abi::ViewDim::Cube && !((x | y | z) & 1)) {
+                    has_offset = true;
+                    off_x = x / 2; off_y = y / 2; off_z = z / 2;
+                }
+            }
+            uint32_t const_off = 0;
+            if (has_offset) {
+                const_off = (vc.dim == abi::ViewDim::D3)
+                    ? m.c_comp(m.t_v3i(), {m.c_i32(off_x), m.c_i32(off_y), m.c_i32(off_z)})
+                    : m.c_comp(m.t_v2i(), {m.c_i32(off_x), m.c_i32(off_y)});
+            }
+
+            bool implicit = snap.register_draw && !snap.is_vertex && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+            uint32_t l_run = m.fresh(), l_done = m.fresh();
+            if (!implicit) {
+                fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_run, l_done);
+                fn.label(l_run);
+            }
+
+            uint32_t tr = fn.res(t_tex_rec, spv::Op::OpFunctionCall, get_fn_read_tex_rec(), m.c_u32(rec_idx));
+            uint32_t img_slot = fn.res(u32, spv::Op::OpCompositeExtract, tr, 0u);
+            uint32_t samp_slot = fn.res(u32, spv::Op::OpCompositeExtract, tr, 1u);
+            uint32_t tr_map = fn.res(v4u, spv::Op::OpCompositeExtract, tr, 4u);
+            uint32_t tr_border = fn.res(v4f, spv::Op::OpCompositeExtract, tr, 5u);
+            uint32_t img_val = fn.load(img_t, fn.ac(m.t_ptr(spv::StorageClass::UniformConstant, img_t), img_arr_v, img_slot));
+
+            uint32_t final_t = m.c_v4f_zero();
+
+            if (query) {
+                if (vc.msaa) {
+                    uint32_t sz_t = vc.dim == abi::ViewDim::D2Array ? m.t_v3i() : m.t_v2i();
+                    uint32_t sz = fn.res(sz_t, spv::Op::OpImageQuerySize, img_val);
+                    uint32_t sx = fn.res(i32, spv::Op::OpCompositeExtract, sz, 0u);
+                    uint32_t sy = fn.res(i32, spv::Op::OpCompositeExtract, sz, 1u);
+                    uint32_t szz = vc.dim == abi::ViewDim::D2Array ? fn.res(i32, spv::Op::OpCompositeExtract, sz, 2u) : m.c_i32(0);
+                    uint32_t iv = fn.res(v4i, spv::Op::OpCompositeConstruct, sx, sy, szz, m.c_i32(1));
+                    final_t = fn.res(v4f, spv::Op::OpBitcast, iv);
+                } else {
+                    uint32_t lvls = fn.res(i32, spv::Op::OpImageQueryLevels, img_val);
+                    uint32_t mip = fn.glsl(i32, GLSLstd450SClamp, src_comp(3, true), m.c_i32(0), fn.res(i32, spv::Op::OpISub, lvls, m.c_i32(1)));
+                    bool has_z = vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array;
+                    uint32_t sz_t = has_z ? m.t_v3i() : m.t_v2i();
+                    uint32_t sz = fn.res(sz_t, spv::Op::OpImageQuerySizeLod, img_val, mip);
+                    uint32_t sx = fn.res(i32, spv::Op::OpCompositeExtract, sz, 0u);
+                    uint32_t sy = fn.res(i32, spv::Op::OpCompositeExtract, sz, 1u);
+                    uint32_t szz = has_z ? fn.res(i32, spv::Op::OpCompositeExtract, sz, 2u) : m.c_i32(0);
+                    uint32_t iv = fn.res(v4i, spv::Op::OpCompositeConstruct, sx, sy, szz, lvls);
+                    final_t = fn.res(v4f, spv::Op::OpBitcast, iv);
+                }
+            } else {
+                uint32_t c0 = src_comp(0, load), c1 = src_comp(1, load), c2 = src_comp(2, load), c3 = src_comp(3, load);
+                uint32_t cx = c0, cy = c1;
+                if (!load && !((w1 >> 28) & 1) && vc.dim != abi::ViewDim::Cube) {
+                    uint32_t sz_t = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array) ? m.t_v3i() : m.t_v2i();
+                    uint32_t sz = vc.msaa ? fn.res(sz_t, spv::Op::OpImageQuerySize, img_val)
+                                          : fn.res(sz_t, spv::Op::OpImageQuerySizeLod, img_val, m.c_i32(0));
+                    uint32_t sx = fn.res(f32, spv::Op::OpConvertSToF, fn.res(i32, spv::Op::OpCompositeExtract, sz, 0u));
+                    uint32_t sy = fn.res(f32, spv::Op::OpConvertSToF, fn.res(i32, spv::Op::OpCompositeExtract, sz, 1u));
+                    cx = fn.res(f32, spv::Op::OpFDiv, cx, sx);
+                    cy = fn.res(f32, spv::Op::OpFDiv, cy, sy);
+                }
+
+                uint32_t coord = 0;
+                if (load) {
+                    if (vc.dim == abi::ViewDim::D2) coord = fn.res(m.t_v2i(), spv::Op::OpCompositeConstruct, cx, cy);
+                    else coord = fn.res(m.t_v3i(), spv::Op::OpCompositeConstruct, cx, cy, c2);
+                } else {
+                    if (vc.dim == abi::ViewDim::D2) coord = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
+                    else if (vc.dim == abi::ViewDim::Cube) {
+                        uint32_t cv3 = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
+                        coord = fn.res(m.t_v3f(), spv::Op::OpFunctionCall, get_fn_cube_dir(), cv3);
+                    } else {
+                        coord = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
+                    }
+                }
+
+                uint32_t raw_t = vc.numeric == abi::NumericClass::SInt ? v4i : vc.numeric == abi::NumericClass::UInt ? v4u : v4f;
+                uint32_t samp_val = 0;
+                if (!load) {
+                    uint32_t samp_arr_v = compare ? v_shadow_samplers : v_samplers;
+                    samp_val = fn.load(t_sampler, fn.ac(m.t_ptr(spv::StorageClass::UniformConstant, t_sampler), samp_arr_v, samp_slot));
+                }
+                auto make_combined = [&]() {
+                    return fn.res(m.t_sampled_img(img_t), spv::Op::OpSampledImage, img_val, samp_val);
+                };
+
+                if (op == 0x0F) {
+                    // GATHER4
+                    uint32_t sel0 = fn.glsl(u32, GLSLstd450UMin,
+                                            fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 0u), m.c_u32(7u)),
+                                            m.c_u32(5u));
+                    uint32_t v_tg = fn.local_var(raw_t);
+                    std::vector<uint32_t> case_lbls(6);
+                    for (uint32_t k = 0; k < 6; ++k) case_lbls[k] = m.fresh();
+                    uint32_t l_swm = m.fresh();
+                    std::vector<uint32_t> sw_ops{sel0, case_lbls[5]};
+                    for (uint32_t k = 0; k < 5; ++k) { sw_ops.push_back(k); sw_ops.push_back(case_lbls[k]); }
+                    fn.sel_merge(l_swm);
+                    SpvBuilder::emit_vec(fn.body, spv::Op::OpSwitch, sw_ops);
+                    fn.terminated = true;
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        fn.label(case_lbls[k]);
+                        uint32_t comb = make_combined();
+                        uint32_t g = has_offset
+                            ? fn.res(raw_t, spv::Op::OpImageGather, comb, coord, m.c_u32(k),
+                                     static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset), const_off)
+                            : fn.res(raw_t, spv::Op::OpImageGather, comb, coord, m.c_u32(k));
+                        fn.store(v_tg, g);
+                        fn.branch(l_swm);
+                    }
+                    fn.label(case_lbls[4]);
+                    {
+                        uint32_t z = int_result ? (vc.numeric == abi::NumericClass::SInt ? m.c_v4i_zero() : m.c_v4u_zero()) : m.c_v4f_zero();
+                        fn.store(v_tg, z);
+                        fn.branch(l_swm);
+                    }
+                    fn.label(case_lbls[5]);
+                    {
+                        uint32_t one = vc.numeric == abi::NumericClass::SInt ? m.c_comp(v4i, {m.c_i32(1), m.c_i32(1), m.c_i32(1), m.c_i32(1)})
+                                     : vc.numeric == abi::NumericClass::UInt ? m.c_comp(v4u, {m.c_u32(1u), m.c_u32(1u), m.c_u32(1u), m.c_u32(1u)})
+                                     : m.c_comp(v4f, {m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f)});
+                        fn.store(v_tg, one);
+                        fn.branch(l_swm);
+                    }
+                    fn.label(l_swm);
+                    uint32_t tg = fn.load(raw_t, v_tg);
+                    final_t = (raw_t == v4f) ? tg : fn.res(v4f, spv::Op::OpBitcast, tg);
+                } else {
+                    uint32_t fetched = 0;
+                    if (op == 0x03) {
+                        if (vc.msaa) {
+                            uint32_t sample = (vc.aspect == abi::ViewAspect::Depth) ? m.c_i32(0) : c3;
+                            if (has_offset) {
+                                if (vc.dim == abi::ViewDim::D2Array) {
+                                    uint32_t cxy = fn.res(m.t_v2i(), spv::Op::OpIAdd, fn.res(m.t_v2i(), spv::Op::OpCompositeConstruct, cx, cy), const_off);
+                                    coord = fn.res(m.t_v3i(), spv::Op::OpCompositeConstruct,
+                                                   fn.res(i32, spv::Op::OpCompositeExtract, cxy, 0u),
+                                                   fn.res(i32, spv::Op::OpCompositeExtract, cxy, 1u), c2);
+                                } else {
+                                    coord = fn.res(m.t_v2i(), spv::Op::OpIAdd, coord, const_off);
+                                }
+                            }
+                            fetched = fn.res(raw_t, spv::Op::OpImageFetch, img_val, coord,
+                                             static_cast<uint32_t>(spv::ImageOperandsMask::Sample), sample);
+                        } else {
+                            uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
+                                            (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
+                            fetched = has_offset
+                                ? fn.res(raw_t, spv::Op::OpImageFetch, img_val, coord, mask, c3, const_off)
+                                : fn.res(raw_t, spv::Op::OpImageFetch, img_val, coord, mask, c3);
+                        }
+                    } else if (op == 0x18 || op == 0x1B) {
+                        uint32_t dref = c3;
+                        uint32_t c_xy = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
+                        uint32_t comb = make_combined();
+                        uint32_t d = 0;
+                        if (op == 0x18) {
+                            d = has_offset
+                                ? fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, c_xy, dref,
+                                         static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset), const_off)
+                                : fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, c_xy, dref);
+                        } else {
+                            uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
+                                            (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
+                            d = has_offset
+                                ? fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, c_xy, dref, mask, m.c_f32(0.0f), const_off)
+                                : fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, c_xy, dref, mask, m.c_f32(0.0f));
+                        }
+                        fetched = fn.res(v4f, spv::Op::OpCompositeConstruct, d, d, d, d);
+                    } else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
+                        uint32_t comb = make_combined();
+                        uint32_t mask = (op == 0x12 ? static_cast<uint32_t>(spv::ImageOperandsMask::Bias) : 0u) |
+                                        (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
+                        if (mask == 0u) fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord);
+                        else if (op == 0x12 && has_offset)
+                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, c3, const_off);
+                        else if (op == 0x12)
+                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, c3);
+                        else
+                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, const_off);
+                    } else if (op == 0x14) {
+                        uint32_t comb = make_combined();
+                        uint32_t gh = fn.load(v4f, v_gradH), gv = fn.load(v4f, v_gradV);
+                        uint32_t g_t = (vc.dim == abi::ViewDim::D3) ? m.t_v3f() : m.t_v2f();
+                        auto swz = [&](uint32_t v) {
+                            return (vc.dim == abi::ViewDim::D3)
+                                ? fn.res(g_t, spv::Op::OpVectorShuffle, v, v, 0u, 1u, 2u)
+                                : fn.res(g_t, spv::Op::OpVectorShuffle, v, v, 0u, 1u);
+                        };
+                        uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Grad) |
+                                        (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
+                        fetched = has_offset
+                            ? fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, swz(gh), swz(gv), const_off)
+                            : fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, swz(gh), swz(gv));
+                    } else {
+                        uint32_t comb = make_combined();
+                        uint32_t lod_v = (op == 0x11 || (op == 0x12 && snap.is_vertex)) ? c3 : m.c_f32(0.0f);
+                        uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
+                                        (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
+                        fetched = has_offset
+                            ? fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, lod_v, const_off)
+                            : fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, lod_v);
+                    }
+
+                    uint32_t map_fn = get_fn_map_comp();
+                    if (int_result) {
+                        uint32_t mapped = fn.res(v4u, spv::Op::OpFunctionCall, map_fn,
+                                                 raw_t == v4u ? fetched : fn.res(v4u, spv::Op::OpBitcast, fetched),
+                                                 tr_map, m.c_bool(true));
+                        final_t = fn.res(v4f, spv::Op::OpBitcast, mapped);
+                    } else {
+                        uint32_t v_t = fn.local_var(v4f, fetched);
+                        if (snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
+                            uint32_t wrap = fn.res(u32, spv::Op::OpShiftRightLogical,
+                                                   fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 0u), m.c_u32(8u));
+                            uint32_t l_wrap = m.fresh(), l_wend = m.fresh();
+                            fn.if_cond(fn.res(m.t_bool(), spv::Op::OpINotEqual, wrap, m.c_u32(0u)), l_wend, l_wrap, l_wend);
+                            fn.label(l_wrap);
+                            {
+                                uint32_t blvl = get_fn_border_lvl();
+                                uint32_t lvl = m.c_f32(0.0f);
+                                if (op == 0x11 || (op == 0x12 && snap.is_vertex)) lvl = c3;
+                                else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
+                                    uint32_t ql = fn.res(m.t_v2f(), spv::Op::OpImageQueryLod, make_combined(), coord);
+                                    lvl = fn.res(f32, spv::Op::OpCompositeExtract, ql, 1u);
+                                    if (op == 0x12) lvl = fn.res(f32, spv::Op::OpFAdd, lvl, c3);
+                                } else if (op == 0x14) {
+                                    uint32_t sz = fn.res(m.t_v2f(), spv::Op::OpConvertSToF,
+                                                         fn.res(m.t_v2i(), spv::Op::OpImageQuerySizeLod, img_val, m.c_i32(0)));
+                                    uint32_t gh = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, fn.load(v4f, v_gradH), fn.load(v4f, v_gradH), 0u, 1u);
+                                    uint32_t gv = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, fn.load(v4f, v_gradV), fn.load(v4f, v_gradV), 0u, 1u);
+                                    uint32_t lh = fn.glsl(f32, GLSLstd450Length, fn.res(m.t_v2f(), spv::Op::OpFMul, gh, sz));
+                                    uint32_t lv = fn.glsl(f32, GLSLstd450Length, fn.res(m.t_v2f(), spv::Op::OpFMul, gv, sz));
+                                    lvl = fn.glsl(f32, GLSLstd450Log2, fn.glsl(f32, GLSLstd450FMax, lh, lv));
+                                }
+                                uint32_t limits = fn.res(u32, spv::Op::OpShiftRightLogical,
+                                                         fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 1u), m.c_u32(8u));
+                                uint32_t lo = fn.res(f32, spv::Op::OpFDiv,
+                                                     fn.res(f32, spv::Op::OpConvertUToF, fn.res(u32, spv::Op::OpBitwiseAnd, limits, m.c_u32(1023u))),
+                                                     m.c_f32(64.0f));
+                                uint32_t hi = fn.res(f32, spv::Op::OpFDiv,
+                                                     fn.res(f32, spv::Op::OpConvertUToF, fn.res(u32, spv::Op::OpShiftRightLogical, limits, m.c_u32(10u))),
+                                                     m.c_f32(64.0f));
+                                lvl = fn.glsl(f32, GLSLstd450FClamp, lvl, lo, fn.glsl(f32, GLSLstd450FMax, lo, hi));
+                                uint32_t max_lvl = fn.res(f32, spv::Op::OpConvertSToF,
+                                                          fn.res(i32, spv::Op::OpISub, fn.res(i32, spv::Op::OpImageQueryLevels, img_val), m.c_i32(1)));
+                                lvl = fn.glsl(f32, GLSLstd450FMin, lvl, max_lvl);
+                                uint32_t w7 = fn.res(u32, spv::Op::OpShiftRightLogical, wrap, m.c_u32(7u));
+                                lvl = fn.res(f32, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, w7, m.c_u32(1u)),
+                                             fn.glsl(f32, GLSLstd450Floor, fn.res(f32, spv::Op::OpFAdd, lvl, m.c_f32(0.5f))), lvl);
+                                lvl = fn.res(f32, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, w7, m.c_u32(0u)),
+                                             m.c_f32(0.0f), lvl);
+                                uint32_t tap = has_offset ? const_off : m.c_comp(m.t_v2i(), {m.c_i32(0), m.c_i32(0)});
+                                uint32_t c_xy = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
+                                uint32_t t_base = fn.res(v4f, spv::Op::OpFunctionCall, blvl, img_slot, c_xy, tap, wrap, tr_border,
+                                                         fn.res(i32, spv::Op::OpConvertFToS, lvl));
+                                fn.store(v_t, t_base);
+                                uint32_t fl = fn.glsl(f32, GLSLstd450Fract, lvl);
+                                uint32_t l_m = m.fresh(), l_md = m.fresh();
+                                fn.if_cond(fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThan, fl, m.c_f32(0.0f)), l_md, l_m, l_md);
+                                fn.label(l_m);
+                                uint32_t t_ceil = fn.res(v4f, spv::Op::OpFunctionCall, blvl, img_slot, c_xy, tap, wrap, tr_border,
+                                                         fn.res(i32, spv::Op::OpConvertFToS, fn.glsl(f32, GLSLstd450Ceil, lvl)));
+                                uint32_t fl4 = fn.res(v4f, spv::Op::OpCompositeConstruct, fl, fl, fl, fl);
+                                fn.store(v_t, fn.glsl(v4f, GLSLstd450FMix, t_base, t_ceil, fl4));
+                                fn.branch(l_md);
+                                fn.label(l_md);
+                                fn.branch(l_wend);
+                            }
+                            fn.label(l_wend);
+                        }
+                        uint32_t tcur = fn.load(v4f, v_t);
+                        if (!compare) {
+                            uint32_t mapped = fn.res(v4u, spv::Op::OpFunctionCall, map_fn,
+                                                     fn.res(v4u, spv::Op::OpBitcast, tcur), tr_map, m.c_bool(false));
+                            tcur = fn.res(v4f, spv::Op::OpBitcast, mapped);
+                        }
+                        final_t = tcur;
+                    }
+                }
+            }
+
+            if (implicit) {
+                uint32_t l_a = m.fresh();
+                fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_a, l_done);
+                fn.label(l_a);
+            }
+            store_dst_channels(dst, w1, final_t, query);
+            fn.branch(l_done);
+            fn.label(l_done);
+        }
+    }
+
+    void emit_export_values(FnBuilder &fn, uint32_t w0, uint32_t w1) {
+        uint32_t base = w0 & 0x1FFFu, type = (w0 >> 13) & 3u, reg = (w0 >> 15) & 0x7Fu;
+        uint32_t burst = ((w1 >> 17) & 15u) + 1u;
+        uint32_t f32 = m.t_f32(), v4f = m.t_v4f();
+        for (uint32_t n = 0; n < burst; ++n) {
+            std::array<uint32_t, 4> c{};
+            for (uint32_t k = 0; k < 4; ++k) {
+                uint32_t sel = (w1 >> (3 * k)) & 7u;
+                if (sel < 4) c[k] = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(reg + n)), m.c_u32(sel)));
+                else c[k] = m.c_f32(sel == 5 ? 1.0f : 0.0f);
+            }
+            uint32_t val = fn.res(v4f, spv::Op::OpCompositeConstruct, c[0], c[1], c[2], c[3]);
+            uint32_t index = base + n;
+            if (snap.is_vertex && type == 1 && index == 60) {
+                fn.store(v_exported_pos, val);
+            } else if (snap.is_vertex && type == 2 && index < 32 && (params_written_mask & (1u << index))) {
+                fn.store(v_param[index], val);
+            } else if (!snap.is_vertex && type == 0 && index < 8 && v_color[index]) {
+                fn.store(v_color[index], val);
+            } else if (!snap.is_vertex && type == 0 && index == 61 && v_gl_FragDepth) {
+                fn.store(v_gl_FragDepth, c[0]);
+            }
+        }
+    }
+
+    void emit_memory_export(FnBuilder &fn, unsigned op, uint32_t w0, uint32_t w1) {
+        const unsigned base = w0 & 8191u, type = (w0 >> 13) & 3u, reg = (w0 >> 15) & 127u;
+        const bool relative = (w0 & (1u << 22)) != 0;
+        const unsigned index_gpr = (w0 >> 23) & 127u, elem = (w0 >> 30) + 1u;
+        const unsigned size = (w1 & 4095u) + 1u, mask = (w1 >> 12) & 15u, burst = ((w1 >> 17) & 15u) + 1u;
+        if (!is_cs || !snap.register_draw || !snap.is_vertex || type >= 2 || elem == 3 || op == 0x24 || op == 0x25) return;
+        bool ring = op == 0x26;
+        if (ring && snap.ring_stage != RingStage::Export && snap.ring_stage != RingStage::Geometry) return;
+        unsigned slot = ring ? 0u : op - 0x20u;
+        if (!ring && (snap.ring_stage == RingStage::Export || snap.ring_stage == RingStage::Geometry)) return;
+
+        uint32_t sw_fn = get_fn_stream_word();
+        uint32_t l_act = m.fresh(), l_done = m.fresh();
+        fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_act, l_done);
+        fn.label(l_act);
+        uint32_t u32 = m.t_u32(), i32 = m.t_i32(), f32 = m.t_f32(), b_t = m.t_bool();
+        uint32_t idx = m.c_u32(0u);
+        if (type & 1u) {
+            uint32_t rf = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, m.c_i32(int32_t(index_gpr)), m.c_u32(0u)));
+            idx = fn.res(u32, spv::Op::OpBitcast, rf);
+        }
+        uint32_t first_r = m.c_i32(int32_t(reg));
+        if (relative) first_r = fn.res(i32, spv::Op::OpIAdd, first_r, fn.load(i32, v_aL));
+        for (unsigned b = 0; b < burst; ++b) {
+            if (b >= size) break;
+            uint32_t rb = fn.res(i32, spv::Op::OpIAdd, first_r, m.c_i32(int32_t(b)));
+            uint32_t cond = fn.res(b_t, spv::Op::OpLogicalAnd,
+                                   fn.res(b_t, spv::Op::OpULessThan, idx, m.c_u32(size - b)),
+                                   fn.res(b_t, spv::Op::OpULessThan, fn.res(u32, spv::Op::OpBitcast, rb), m.c_u32(working_regs)));
+            uint32_t l_in = m.fresh(), l_next = m.fresh();
+            fn.if_cond(cond, l_next, l_in, l_next);
+            fn.label(l_in);
+            for (unsigned c = 0; c < 4; ++c) {
+                if (!(mask & (1u << c)) || (b * elem + c >= size * elem)) continue;
+                uint32_t max_idx = (size * elem - b * elem - c - 1u) / elem;
+                uint32_t l_c = m.fresh(), l_cd = m.fresh();
+                fn.if_cond(fn.res(b_t, spv::Op::OpULessThanEqual, idx, m.c_u32(max_idx)), l_cd, l_c, l_cd);
+                fn.label(l_c);
+                uint32_t fv = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Private, f32), v_R, rb, m.c_u32(c)));
+                uint32_t uv = fn.res(u32, spv::Op::OpBitcast, fv);
+                uint32_t off = fn.res(u32, spv::Op::OpIAdd, m.c_u32(base + b * elem + c),
+                                      fn.res(u32, spv::Op::OpIMul, idx, m.c_u32(elem)));
+                fn.res(m.t_void(), spv::Op::OpFunctionCall, sw_fn, m.c_u32(slot), off, uv);
+                fn.branch(l_cd);
+                fn.label(l_cd);
+            }
+            fn.branch(l_next);
+            fn.label(l_next);
+        }
+        fn.branch(l_done);
+        fn.label(l_done);
+    }
+
+    void emit_emit_vertex(FnBuilder &fn, unsigned op) {
+        if (!is_cs || snap.ring_stage != RingStage::Geometry) return;
+        uint32_t sw_fn = get_fn_stream_word();
+        uint32_t l_a = m.fresh(), l_d = m.fresh();
+        fn.if_cond(fn.load(m.t_bool(), v_act), l_d, l_a, l_d);
+        fn.label(l_a);
+        if (op != 0x17) {
+            uint32_t e = fn.load(m.t_u32(), v_emitted);
+            fn.store(v_emitted, fn.res(m.t_u32(), spv::Op::OpIAdd, e, m.c_u32(1u)));
+            fn.res(m.t_void(), spv::Op::OpFunctionCall, sw_fn, m.c_u32(1u), e, m.c_u32(1u));
+        }
+        if (op != 0x15) {
+            uint32_t e = fn.load(m.t_u32(), v_emitted);
+            uint32_t l_nz = m.fresh(), l_nzd = m.fresh();
+            fn.if_cond(fn.res(m.t_bool(), spv::Op::OpINotEqual, e, m.c_u32(0u)), l_nzd, l_nz, l_nzd);
+            fn.label(l_nz);
+            fn.res(m.t_void(), spv::Op::OpFunctionCall, sw_fn, m.c_u32(1u),
+                   fn.res(m.t_u32(), spv::Op::OpISub, e, m.c_u32(1u)), m.c_u32(2u));
+            fn.branch(l_nzd);
+            fn.label(l_nzd);
+        }
+        fn.branch(l_d);
+        fn.label(l_d);
+    }
+
+    void emit_pops(FnBuilder &fn, uint32_t n, uint32_t pc_var = 0, uint32_t break_lbl = 0) {
+        if (!n) return;
+        uint32_t i32 = m.t_i32(), b_t = m.t_bool();
+        uint32_t cur_sp = fn.load(i32, v_sp);
+        uint32_t under = fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(int32_t(n)));
+        if (pc_var) {
+            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+            fn.if_cond(under, l_ok, l_bad, l_ok);
+            fn.label(l_bad);
+            fn.store(pc_var, m.c_i32(-1));
+            fn.branch(break_lbl);
+            fn.label(l_ok);
+        } else if (snap.register_draw) {
+            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+            fn.if_cond(under, l_ok, l_bad, l_ok);
+            fn.label(l_bad);
+            fn.ret();
+            fn.label(l_ok);
+        }
+        uint32_t nsp = fn.res(i32, spv::Op::OpISub, cur_sp, m.c_i32(int32_t(n)));
+        fn.store(v_sp, nsp);
+        fn.store(v_act, fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, nsp)));
+    }
+
+    void emit_cf_body(FnBuilder &fn) {
+        if (dispatched) emit_dispatch(fn);
+        else emit_straight_line(fn);
+    }
+
+    void emit_straight_line(FnBuilder &fn) {
+        struct Jump { uint32_t target, pop, else_lbl, merge_lbl; };
+        struct Loop { uint32_t first, end, hdr_lbl, body_lbl, cont_lbl, merge_lbl, old_idx, old_sp, saved_act, if_merge; };
+        std::vector<Jump> jumps;
+        std::vector<Loop> loops;
+        uint32_t i32 = m.t_i32(), b_t = m.t_bool();
+
+        for (uint32_t pc = 0; pc * 8 < snap.code.size(); ++pc) {
+            while (!jumps.empty() && jumps.back().target == pc) {
+                auto j = jumps.back();
+                jumps.pop_back();
+                if (j.pop) {
+                    if (!fn.terminated) fn.branch(j.merge_lbl);
+                    fn.label(j.else_lbl);
+                    emit_pops(fn, j.pop);
+                    if (!fn.terminated) fn.branch(j.merge_lbl);
+                } else {
+                    if (!fn.terminated) fn.branch(j.merge_lbl);
+                }
+                fn.label(j.merge_lbl);
+            }
+            uint32_t w0 = word(pc * 2), w1 = word(pc * 2 + 1);
+            if ((w1 >> 29) & 1) {
+                uint32_t op = (w1 >> 26) & 15u;
+                bool loop_alu = snap.register_draw && !loops.empty() && (op == 13 || op == 14);
+                uint32_t was_act = loop_alu ? fn.load(b_t, v_act) : 0u;
+                if (op == 9) {
+                    uint32_t spv = fn.load(i32, v_sp);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spv), fn.load(b_t, v_act));
+                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)));
+                }
+                emit_alu_clause(fn, w0, w1);
+                if (loop_alu) {
+                    uint32_t test = fn.res(b_t, spv::Op::OpLogicalAnd, was_act, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)));
+                    uint32_t l_br = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(test, l_ok, l_br, l_ok);
+                    fn.label(l_br);
+                    fn.branch(op == 14 ? loops.back().merge_lbl : loops.back().cont_lbl);
+                    fn.label(l_ok);
+                }
+                if (op == 10 || op == 11) emit_pops(fn, op - 9u);
+                if (op == 15) {
+                    emit_pops(fn, 0u);
+                    if (snap.register_draw) {
+                        uint32_t cur_sp = fn.load(i32, v_sp);
+                        uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                        fn.if_cond(fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(1)), l_ok, l_bad, l_ok);
+                        fn.label(l_bad); fn.ret(); fn.label(l_ok);
+                    }
+                    uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
+                    uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
+                    fn.store(v_act, fn.res(b_t, spv::Op::OpLogicalAnd, top, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act))));
+                }
+                continue;
+            }
+            uint32_t op = (w1 >> 23) & 0x7Fu;
+            bool end = ((w1 >> 21) & 1) != 0;
+            if ((w1 >> 28) & 1) {
+                if (op == 0x27 || op == 0x28) {
+                    if (snap.register_draw) {
+                        uint32_t l_in = m.fresh(), l_out = m.fresh();
+                        fn.if_cond(emit_cf_mask(fn, w1), l_out, l_in, l_out);
+                        fn.label(l_in);
+                        emit_export_values(fn, w0, w1);
+                        fn.branch(l_out);
+                        fn.label(l_out);
+                    } else {
+                        emit_export_values(fn, w0, w1);
+                    }
+                } else if (op >= 0x20 && op <= 0x26) {
+                    emit_memory_export(fn, op, w0, w1);
+                }
+            } else {
+                uint32_t count = (((w1 >> 10) & 7u) | (snap.register_draw ? ((w1 >> 16) & 8u) : 0u)) + 1u;
+                uint32_t pop = w1 & 7u, cf_const = (w1 >> 3) & 31u;
+                switch (op) {
+                case 0x00: break;
+                case 0x01: {
+                    bool mask = snap.register_draw && !snap.is_vertex && (w1 & ((1u << 30) | (1u << 22)));
+                    uint32_t saved = 0;
+                    if (mask) {
+                        saved = fn.load(b_t, v_act);
+                        fn.store(v_act, emit_cf_condition(fn, w1));
+                    }
+                    emit_tex_clause(fn, w0, count);
+                    if (mask) fn.store(v_act, saved);
+                    break;
+                }
+                case 0x02: case 0x03: emit_tex_clause(fn, w0, count); break;
+                case 0x15: case 0x16: case 0x17: emit_emit_vertex(fn, op); break;
+                case 0x04: case 0x06: case 0x07: {
+                    Loop lp{};
+                    lp.first = pc + 1;
+                    lp.end = w0 - 1;
+                    lp.old_idx = fn.local_var(i32, fn.load(i32, v_aL));
+                    lp.old_sp = fn.local_var(i32, fn.load(i32, v_sp));
+                    lp.saved_act = fn.local_var(b_t, fn.load(b_t, v_act));
+                    lp.if_merge = m.fresh();
+                    uint32_t l_enter = m.fresh();
+                    fn.if_cond(emit_cf_condition(fn, w1), lp.if_merge, l_enter, lp.if_merge);
+                    fn.label(l_enter);
+                    lp.hdr_lbl = m.fresh();
+                    lp.body_lbl = m.fresh();
+                    lp.cont_lbl = m.fresh();
+                    lp.merge_lbl = m.fresh();
+                    if (op == 6) {
+                        fn.branch(lp.hdr_lbl);
+                        fn.label(lp.hdr_lbl);
+                        fn.loop_merge(lp.merge_lbl, lp.cont_lbl);
+                        fn.branch(lp.body_lbl);
+                        fn.label(lp.body_lbl);
+                    } else {
+                        uint32_t lvec = fn.res(m.t_v4u(), spv::Op::OpFunctionCall, get_fn_read_loop(), m.c_u32(cf_const / 4u));
+                        uint32_t cfg = fn.res(m.t_u32(), spv::Op::OpCompositeExtract, lvec, cf_const % 4u);
+                        uint32_t limit = fn.res(i32, spv::Op::OpBitcast, fn.res(m.t_u32(), spv::Op::OpBitwiseAnd, cfg, m.c_u32(4095u)));
+                        uint32_t init_aL = fn.res(i32, spv::Op::OpBitcast, fn.res(m.t_u32(), spv::Op::OpBitwiseAnd,
+                                                  fn.res(m.t_u32(), spv::Op::OpShiftRightLogical, cfg, m.c_u32(12u)), m.c_u32(4095u)));
+                        uint32_t step = fn.res(i32, spv::Op::OpShiftRightArithmetic, fn.res(i32, spv::Op::OpBitcast, cfg), m.c_i32(24));
+                        uint32_t v_i = fn.local_var(i32, m.c_i32(0));
+                        fn.branch(lp.hdr_lbl);
+                        fn.label(lp.hdr_lbl);
+                        uint32_t i_val = fn.load(i32, v_i);
+                        uint32_t l_b_pre = m.fresh();
+                        uint32_t cond_lp = fn.res(b_t, spv::Op::OpSLessThan, i_val, limit);
+                        fn.loop_merge(lp.merge_lbl, lp.cont_lbl);
+                        fn.branch_cond(cond_lp, l_b_pre, lp.merge_lbl);
+                        fn.label(l_b_pre);
+                        if (op == 4) fn.store(v_aL, fn.res(i32, spv::Op::OpIAdd, init_aL, fn.res(i32, spv::Op::OpIMul, i_val, step)));
+                        // Cont increments i
+                        // Wait: we emit cont_lbl at loop end (case 0x05)! Store v_i in a temp? Look: we can't emit cont_lbl now, so save v_i!
+                        lp.body_lbl = v_i; // reuse field temporarily? Better: add v_iter to Loop? Wait: we only need v_i!
+                        // Let's keep Loop struct clean: use old_idx? No, add v_iter!
+                        // Actually emit cont block logic at case 0x05 using a stored lambda or v_i! Wait: v_i is a local var!
+                        // Store limit? No, limit is in hdr_lbl! Let's save v_i in lp.body_lbl!
+                    }
+                    uint32_t osp = fn.load(i32, lp.old_sp);
+                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, osp, m.c_i32(1)));
+                    fn.store(v_act, m.c_bool(true));
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, osp), m.c_bool(true));
+                    loops.push_back(lp);
+                    break;
+                }
+                case 0x05: {
+                    Loop lp = loops.back();
+                    loops.pop_back();
+                    if ((w1 >> 8) & 3u) {
+                        uint32_t l_br = m.fresh(), l_ok = m.fresh();
+                        fn.if_cond(fn.res(b_t, spv::Op::OpLogicalNot, emit_cf_condition(fn, w1)), l_ok, l_br, l_ok);
+                        fn.label(l_br);
+                        fn.branch(lp.merge_lbl);
+                        fn.label(l_ok);
+                    }
+                    if (!fn.terminated) fn.branch(lp.cont_lbl);
+                    fn.label(lp.cont_lbl);
+                    if (lp.body_lbl && ((word((lp.first - 1) * 2 + 1) >> 23) & 0x7Fu) != 6u) {
+                        uint32_t iv = fn.load(i32, lp.body_lbl);
+                        fn.store(lp.body_lbl, fn.res(i32, spv::Op::OpIAdd, iv, m.c_i32(1)));
+                    }
+                    fn.branch(lp.hdr_lbl);
+                    fn.label(lp.merge_lbl);
+                    fn.branch(lp.if_merge);
+                    fn.label(lp.if_merge);
+                    fn.store(v_sp, fn.load(i32, lp.old_sp));
+                    fn.store(v_aL, fn.load(i32, lp.old_idx));
+                    fn.store(v_act, fn.load(b_t, lp.saved_act));
+                    break;
+                }
+                case 0x08: case 0x09: {
+                    uint32_t l_br = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(emit_cf_condition(fn, w1), l_ok, l_br, l_ok);
+                    fn.label(l_br);
+                    fn.branch(op == 8 ? loops.back().cont_lbl : loops.back().merge_lbl);
+                    fn.label(l_ok);
+                    break;
+                }
+                case 0x0A:
+                    if (snap.register_draw) {
+                        uint32_t l_then = m.fresh(), l_else = pop ? m.fresh() : 0u, l_merge = m.fresh();
+                        fn.if_cond(emit_cf_condition(fn, w1), l_merge, l_then, pop ? l_else : l_merge);
+                        fn.label(l_then);
+                        jumps.push_back({w0, pop, l_else, l_merge});
+                    }
+                    break;
+                case 0x0B: {
+                    uint32_t spv = fn.load(i32, v_sp);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spv), fn.load(b_t, v_act));
+                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)));
+                    break;
+                }
+                case 0x0D:
+                    if (!snap.register_draw) {
+                        uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
+                        uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
+                        fn.store(v_act, fn.res(b_t, spv::Op::OpLogicalAnd, top, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act))));
+                    } else {
+                        emit_pops(fn, 0u);
+                        uint32_t cur_sp = fn.load(i32, v_sp);
+                        uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                        fn.if_cond(fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(1)), l_ok, l_bad, l_ok);
+                        fn.label(l_bad); fn.ret(); fn.label(l_ok);
+                        uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
+                        uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
+                        uint32_t nact = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)),
+                                               emit_cf_condition(fn, w1, top));
+                        fn.store(v_act, nact);
+                        uint32_t l_then = m.fresh(), l_else = pop ? m.fresh() : 0u, l_merge = m.fresh();
+                        fn.if_cond(nact, l_merge, l_then, pop ? l_else : l_merge);
+                        fn.label(l_then);
+                        jumps.push_back({w0, pop, l_else, l_merge});
+                    }
+                    break;
+                case 0x0E: emit_pops(fn, pop); break;
+                case 0x13: fn.res(m.t_void(), spv::Op::OpFunctionCall, get_fn_fetch_attrs()); break;
+                case 0x14: break;
+                default: break;
+                }
+            }
+            if (end) break;
+        }
+    }
+
+    void emit_dispatch(FnBuilder &fn) {
+        uint32_t i32 = m.t_i32(), u32 = m.t_u32(), b_t = m.t_bool();
+        uint32_t v_pc = fn.local_var(i32, m.c_i32(0));
+        uint32_t v_calls = fn.local_var(i32, m.c_i32(0));
+        uint32_t v_depth = fn.local_var(i32, m.c_i32(0));
+        uint32_t v_lp = fn.local_var(i32, m.c_i32(0));
+        uint32_t v_steps = fn.local_var(u32, m.c_u32(0u));
+        uint32_t t_a64_v4i = m.t_arr(m.t_v4i(), 64);
+        uint32_t t_a64_v3i = m.t_arr(m.t_v3i(), 64);
+        uint32_t v_ret = fn.local_var(t_a64_v4i);
+        uint32_t v_loopState = fn.local_var(t_a64_v4i);
+        uint32_t v_loopSave = fn.local_var(t_a64_v3i);
+
+        std::set<unsigned> todo{0}, visited;
+        while (!todo.empty()) {
+            unsigned pc = *todo.begin();
+            todo.erase(todo.begin());
+            if (!visited.insert(pc).second || pc >= snap.code.size() / 8) continue;
+            uint32_t lo = word(pc * 2), hi = word(pc * 2 + 1);
+            bool alu = (hi & (1u << 29)) != 0, end = !alu && ((hi & (1u << 21)) != 0);
+            unsigned op = (hi >> 23) & 127u;
+            if (!end && (alu || op != 0x14)) todo.insert(pc + 1);
+            if (!alu && !((hi >> 28) & 1)) {
+                if ((op >= 4 && op <= 0x12 && op != 5 && op != 0x0E)) todo.insert(lo);
+            }
+        }
+
+        uint32_t l_hdr = m.fresh(), l_body = m.fresh(), l_cont = m.fresh(), l_merge = m.fresh();
+        fn.branch(l_hdr);
+        fn.label(l_hdr);
+        uint32_t cond_loop = fn.res(b_t, spv::Op::OpLogicalAnd,
+                                    fn.res(b_t, spv::Op::OpSGreaterThanEqual, fn.load(i32, v_pc), m.c_i32(0)),
+                                    fn.res(b_t, spv::Op::OpULessThan, fn.load(u32, v_steps), m.c_u32(1048576u)));
+        fn.loop_merge(l_merge, l_cont);
+        fn.branch_cond(cond_loop, l_body, l_merge);
+
+        fn.label(l_body);
+        uint32_t l_sw_def = m.fresh(), l_sw_merge = m.fresh();
+        std::vector<std::pair<unsigned, uint32_t>> cases;
+        for (unsigned pc : visited) cases.emplace_back(pc, m.fresh());
+        std::vector<uint32_t> sw_ops{fn.load(i32, v_pc), l_sw_def};
+        for (auto [pc, lbl] : cases) { sw_ops.push_back(pc); sw_ops.push_back(lbl); }
+        fn.sel_merge(l_sw_merge);
+        SpvBuilder::emit_vec(fn.body, spv::Op::OpSwitch, sw_ops);
+        fn.terminated = true;
+
+        auto push_stk = [&]() {
+            uint32_t cur = fn.load(i32, v_sp);
+            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+            fn.if_cond(fn.res(b_t, spv::Op::OpSGreaterThanEqual, cur, m.c_i32(256)), l_ok, l_bad, l_ok);
+            fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+            fn.label(l_ok);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, cur), fn.load(b_t, v_act));
+            fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, cur, m.c_i32(1)));
+        };
+
+        auto loop_branch = [&](bool stop) {
+            uint32_t lp = fn.load(i32, v_lp);
+            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+            fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, lp, m.c_i32(0)), l_ok, l_bad, l_ok);
+            fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+            fn.label(l_ok);
+            uint32_t lm1 = fn.res(i32, spv::Op::OpISub, lp, m.c_i32(1));
+            fn.store(v_sp, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(1u))));
+            fn.store(v_act, m.c_bool(true));
+            fn.store(v_pc, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(0u))));
+            if (stop) fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(1u)), m.c_i32(1));
+        };
+
+        for (auto [pc, c_lbl] : cases) {
+            fn.label(c_lbl);
+            uint32_t lo = word(pc * 2), hi = word(pc * 2 + 1);
+            bool alu = (hi & (1u << 29)) != 0, end = !alu && ((hi & (1u << 21)) != 0);
+            unsigned op = (hi >> 23) & 127u, pop = hi & 7u, cf_const = (hi >> 3) & 31u;
+            int next = end ? -1 : int(pc + 1);
+            fn.store(v_pc, m.c_i32(next));
+
+            if (alu) {
+                unsigned a = (hi >> 26) & 15u;
+                if (a == 9) push_stk();
+                uint32_t was_act = (a == 13 || a == 14) ? fn.load(b_t, v_act) : 0u;
+                emit_alu_clause(fn, lo, hi);
+                if (a == 10 || a == 11) emit_pops(fn, a - 9u, v_pc, l_sw_merge);
+                if (a == 15) {
+                    uint32_t spv = fn.load(i32, v_sp);
+                    uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, spv, m.c_i32(0)), l_ok, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, fn.res(i32, spv::Op::OpISub, spv, m.c_i32(1))));
+                    fn.store(v_act, fn.res(b_t, spv::Op::OpLogicalAnd, top, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act))));
+                }
+                if (a == 13 || a == 14) {
+                    uint32_t cond = fn.res(b_t, spv::Op::OpLogicalAnd, was_act, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)));
+                    uint32_t l_lb = m.fresh(), l_lbd = m.fresh();
+                    fn.if_cond(cond, l_lbd, l_lb, l_lbd);
+                    fn.label(l_lb);
+                    loop_branch(a == 14);
+                    fn.branch(l_lbd);
+                    fn.label(l_lbd);
+                }
+            } else if (op >= 0x20) {
+                if (op == 0x27 || op == 0x28) {
+                    uint32_t l_in = m.fresh(), l_out = m.fresh();
+                    fn.if_cond(emit_cf_mask(fn, hi), l_out, l_in, l_out);
+                    fn.label(l_in);
+                    emit_export_values(fn, lo, hi);
+                    fn.branch(l_out);
+                    fn.label(l_out);
+                } else if (op <= 0x26) {
+                    emit_memory_export(fn, op, lo, hi);
+                }
+            } else {
+                uint32_t count = (((hi >> 10) & 7u) | ((hi >> 16) & 8u)) + 1u;
+                switch (op) {
+                case 0: break;
+                case 1: {
+                    bool mask = snap.register_draw && !snap.is_vertex && (hi & ((1u << 30) | (1u << 22)));
+                    uint32_t saved = 0;
+                    if (mask) {
+                        saved = fn.load(b_t, v_act);
+                        fn.store(v_act, emit_cf_condition(fn, hi));
+                    }
+                    emit_tex_clause(fn, lo, count);
+                    if (mask) fn.store(v_act, saved);
+                    break;
+                }
+                case 2: case 3: emit_tex_clause(fn, lo, count); break;
+                case 4: case 6: case 7: {
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t left = m.c_i32(-1), step = m.c_i32(0), cfg = 0;
+                    if (op != 6) {
+                        uint32_t lvec = fn.res(m.t_v4u(), spv::Op::OpFunctionCall, get_fn_read_loop(), m.c_u32(cf_const / 4u));
+                        cfg = fn.res(u32, spv::Op::OpCompositeExtract, lvec, cf_const % 4u);
+                        left = fn.res(i32, spv::Op::OpBitcast, fn.res(u32, spv::Op::OpBitwiseAnd, cfg, m.c_u32(4095u)));
+                        if (op != 7) step = fn.res(i32, spv::Op::OpShiftRightArithmetic, fn.res(i32, spv::Op::OpBitcast, cfg), m.c_i32(24));
+                    }
+                    uint32_t skip = fn.res(b_t, spv::Op::OpLogicalOr,
+                                           fn.res(b_t, spv::Op::OpIEqual, left, m.c_i32(0)),
+                                           fn.res(b_t, spv::Op::OpLogicalNot, cond));
+                    uint32_t l_s = m.fresh(), l_e = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(skip, l_d, l_s, l_e);
+                    fn.label(l_s);
+                    emit_pops(fn, pop, v_pc, l_sw_merge);
+                    fn.store(v_pc, m.c_i32(int32_t(lo)));
+                    fn.branch(l_d);
+                    fn.label(l_e);
+                    uint32_t lpv = fn.load(i32, v_lp), spv = fn.load(i32, v_sp);
+                    uint32_t ov = fn.res(b_t, spv::Op::OpLogicalOr,
+                                         fn.res(b_t, spv::Op::OpSGreaterThanEqual, lpv, m.c_i32(64)),
+                                         fn.res(b_t, spv::Op::OpSGreaterThanEqual, spv, m.c_i32(256)));
+                    uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(ov, l_ok, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    uint32_t actv = fn.load(b_t, v_act);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spv), actv);
+                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)));
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_v4i()), v_loopState, lpv),
+                             fn.res(m.t_v4i(), spv::Op::OpCompositeConstruct, m.c_i32(int32_t(lo - 1)), left, step, m.c_i32(0)));
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_v3i()), v_loopSave, lpv),
+                             fn.res(m.t_v3i(), spv::Op::OpCompositeConstruct, fn.load(i32, v_aL),
+                                    fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)),
+                                    fn.res(i32, spv::Op::OpSelect, actv, m.c_i32(1), m.c_i32(0))));
+                    fn.store(v_lp, fn.res(i32, spv::Op::OpIAdd, lpv, m.c_i32(1)));
+                    if (op == 4) {
+                        uint32_t na = fn.res(i32, spv::Op::OpBitcast, fn.res(u32, spv::Op::OpBitwiseAnd,
+                                             fn.res(u32, spv::Op::OpShiftRightLogical, cfg, m.c_u32(12u)), m.c_u32(4095u)));
+                        fn.store(v_aL, na);
+                    }
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 5: {
+                    uint32_t lpv = fn.load(i32, v_lp);
+                    uint32_t lm1 = fn.res(i32, spv::Op::OpISub, lpv, m.c_i32(1));
+                    uint32_t bad_lp = fn.res(b_t, spv::Op::OpIEqual, lpv, m.c_i32(0));
+                    uint32_t l_chk = m.fresh(), l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(bad_lp, l_ok, l_bad, l_chk);
+                    fn.label(l_chk);
+                    uint32_t match = fn.res(b_t, spv::Op::OpINotEqual,
+                                            fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(0u))),
+                                            m.c_i32(int32_t(pc)));
+                    fn.branch_cond(match, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    fn.store(v_sp, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(1u))));
+                    uint32_t go = emit_cf_condition(fn, hi);
+                    fn.store(v_act, m.c_bool(true));
+                    uint32_t lcnt = fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(1u)));
+                    uint32_t keep = fn.res(b_t, spv::Op::OpLogicalAnd, go, fn.res(b_t, spv::Op::OpINotEqual, lcnt, m.c_i32(1)));
+                    uint32_t l_k = m.fresh(), l_ex = m.fresh(), l_ed = m.fresh();
+                    fn.if_cond(keep, l_ed, l_k, l_ex);
+                    fn.label(l_k);
+                    {
+                        uint32_t pos_c = fn.res(b_t, spv::Op::OpSGreaterThan, lcnt, m.c_i32(0));
+                        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(1u)),
+                                 fn.res(i32, spv::Op::OpSelect, pos_c, fn.res(i32, spv::Op::OpISub, lcnt, m.c_i32(1)), lcnt));
+                        uint32_t step = fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(2u)));
+                        fn.store(v_aL, fn.res(i32, spv::Op::OpIAdd, fn.load(i32, v_aL), step));
+                        fn.store(v_pc, m.c_i32(int32_t(lo)));
+                        fn.branch(l_ed);
+                    }
+                    fn.label(l_ex);
+                    {
+                        fn.store(v_lp, lm1);
+                        fn.store(v_sp, fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1)));
+                        fn.store(v_aL, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(0u))));
+                        uint32_t sa = fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(2u)));
+                        fn.store(v_act, fn.res(b_t, spv::Op::OpINotEqual, sa, m.c_i32(0)));
+                        fn.branch(l_ed);
+                    }
+                    fn.label(l_ed);
+                    break;
+                }
+                case 8: case 9: {
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t l_go = m.fresh(), l_done = m.fresh();
+                    fn.if_cond(cond, l_done, l_go, l_done);
+                    fn.label(l_go);
+                    uint32_t lh = m.fresh(), l_c = m.fresh(), lm = m.fresh();
+                    fn.branch(lh);
+                    fn.label(lh);
+                    uint32_t lpv = fn.load(i32, v_lp);
+                    uint32_t l_chk = m.fresh(), l_unw = m.fresh();
+                    uint32_t cond_lp = fn.res(b_t, spv::Op::OpSGreaterThan, lpv, m.c_i32(0));
+                    fn.loop_merge(lm, l_c);
+                    fn.branch_cond(cond_lp, l_chk, lm);
+                    fn.label(l_chk);
+                    uint32_t lm1 = fn.res(i32, spv::Op::OpISub, lpv, m.c_i32(1));
+                    uint32_t ne = fn.res(b_t, spv::Op::OpINotEqual,
+                                         fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopState, lm1, m.c_u32(0u))),
+                                         m.c_i32(int32_t(lo)));
+                    fn.branch_cond(ne, l_unw, lm);
+                    fn.label(l_unw);
+                    fn.store(v_lp, lm1);
+                    fn.store(v_aL, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(0u))));
+                    fn.branch(l_c);
+                    fn.label(l_c);
+                    fn.branch(lh);
+                    fn.label(lm);
+                    loop_branch(op == 9);
+                    fn.branch(l_done);
+                    fn.label(l_done);
+                    break;
+                }
+                case 0x0A: case 0x0F: {
+                    if (op == 0x0F) emit_pops(fn, pop, v_pc, l_sw_merge);
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t l_t = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpLogicalNot, cond), l_d, l_t, l_d);
+                    fn.label(l_t);
+                    if (op == 0x0A) emit_pops(fn, pop, v_pc, l_sw_merge);
+                    fn.store(v_pc, m.c_i32(int32_t(lo)));
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x0B: case 0x10: {
+                    if (op == 0x10) emit_pops(fn, pop, v_pc, l_sw_merge);
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t l_t = m.fresh(), l_f = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(cond, l_d, l_t, l_f);
+                    fn.label(l_t); push_stk(); fn.branch(l_d);
+                    fn.label(l_f); if (op == 0x0B) emit_pops(fn, pop, v_pc, l_sw_merge); fn.store(v_pc, m.c_i32(int32_t(lo))); fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x0C: case 0x11: {
+                    if (op == 0x11) emit_pops(fn, pop, v_pc, l_sw_merge);
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    push_stk();
+                    uint32_t nact = fn.res(b_t, spv::Op::OpLogicalAnd, fn.load(b_t, v_act), fn.res(b_t, spv::Op::OpLogicalNot, cond));
+                    fn.store(v_act, nact);
+                    uint32_t l_t = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpLogicalNot, nact), l_d, l_t, l_d);
+                    fn.label(l_t); fn.store(v_pc, m.c_i32(int32_t(lo))); fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x0D: {
+                    uint32_t spv = fn.load(i32, v_sp);
+                    uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, spv, m.c_i32(0)), l_ok, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, fn.res(i32, spv::Op::OpISub, spv, m.c_i32(1))));
+                    uint32_t nact = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)),
+                                           emit_cf_condition(fn, hi, top));
+                    fn.store(v_act, nact);
+                    uint32_t l_t = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpLogicalNot, nact), l_d, l_t, l_d);
+                    fn.label(l_t); emit_pops(fn, pop, v_pc, l_sw_merge); fn.store(v_pc, m.c_i32(int32_t(lo))); fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x0E: {
+                    emit_pops(fn, pop, v_pc, l_sw_merge);
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    fn.store(v_act, cond);
+                    break;
+                }
+                case 0x12: {
+                    unsigned inc = (hi >> 13) & 63u;
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t dep = fn.load(i32, v_depth);
+                    uint32_t ok = fn.res(b_t, spv::Op::OpLogicalAnd, cond,
+                                         fn.res(b_t, spv::Op::OpSLessThanEqual, fn.res(i32, spv::Op::OpIAdd, dep, m.c_i32(int32_t(inc))), m.c_i32(32)));
+                    uint32_t l_c = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(ok, l_d, l_c, l_d);
+                    fn.label(l_c);
+                    uint32_t calls = fn.load(i32, v_calls);
+                    uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpSGreaterThanEqual, calls, m.c_i32(64)), l_ok, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_v4i()), v_ret, calls),
+                             fn.res(m.t_v4i(), spv::Op::OpCompositeConstruct, m.c_i32(next), dep, fn.load(i32, v_sp), fn.load(i32, v_lp)));
+                    fn.store(v_calls, fn.res(i32, spv::Op::OpIAdd, calls, m.c_i32(1)));
+                    fn.store(v_depth, fn.res(i32, spv::Op::OpIAdd, dep, m.c_i32(int32_t(inc))));
+                    fn.store(v_pc, m.c_i32(int32_t(lo)));
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x13: {
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t l_f = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(cond, l_d, l_f, l_d);
+                    fn.label(l_f);
+                    fn.res(m.t_void(), spv::Op::OpFunctionCall, get_fn_fetch_attrs());
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x14: {
+                    uint32_t calls = fn.load(i32, v_calls);
+                    uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+                    fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, calls, m.c_i32(0)), l_ok, l_bad, l_ok);
+                    fn.label(l_bad); fn.store(v_pc, m.c_i32(-1)); fn.branch(l_sw_merge);
+                    fn.label(l_ok);
+                    uint32_t cm1 = fn.res(i32, spv::Op::OpISub, calls, m.c_i32(1));
+                    fn.store(v_calls, cm1);
+                    uint32_t r = fn.load(m.t_v4i(), fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_v4i()), v_ret, cm1));
+                    fn.store(v_pc, fn.res(i32, spv::Op::OpCompositeExtract, r, 0u));
+                    fn.store(v_depth, fn.res(i32, spv::Op::OpCompositeExtract, r, 1u));
+                    fn.store(v_sp, fn.res(i32, spv::Op::OpCompositeExtract, r, 2u));
+                    uint32_t target_lp = fn.res(i32, spv::Op::OpCompositeExtract, r, 3u);
+                    uint32_t lh2 = m.fresh(), lb2 = m.fresh(), lc2 = m.fresh(), lm2 = m.fresh();
+                    fn.branch(lh2);
+                    fn.label(lh2);
+                    uint32_t lpv = fn.load(i32, v_lp);
+                    uint32_t cond_lp = fn.res(b_t, spv::Op::OpSGreaterThan, lpv, target_lp);
+                    fn.loop_merge(lm2, lc2);
+                    fn.branch_cond(cond_lp, lb2, lm2);
+                    fn.label(lb2);
+                    uint32_t lm1 = fn.res(i32, spv::Op::OpISub, lpv, m.c_i32(1));
+                    fn.store(v_lp, lm1);
+                    fn.store(v_aL, fn.load(i32, fn.ac(m.t_ptr(spv::StorageClass::Function, i32), v_loopSave, lm1, m.c_u32(0u))));
+                    fn.branch(lc2);
+                    fn.label(lc2);
+                    fn.branch(lh2);
+                    fn.label(lm2);
+                    fn.store(v_act, m.c_bool(true));
+                    break;
+                }
+                case 0x18: {
+                    uint32_t cond = emit_cf_condition(fn, hi);
+                    uint32_t l_k = m.fresh(), l_d = m.fresh();
+                    fn.if_cond(cond, l_d, l_k, l_d);
+                    fn.label(l_k);
+                    fn.store(v_killed, m.c_bool(true));
+                    fn.branch(l_d);
+                    fn.label(l_d);
+                    break;
+                }
+                case 0x15: case 0x16: case 0x17: emit_emit_vertex(fn, op); break;
+                default: break;
+                }
+            }
+            if (!fn.terminated) fn.branch(l_sw_merge);
+        }
+        fn.label(l_sw_def);
+        fn.store(v_pc, m.c_i32(-1));
+        fn.branch(l_sw_merge);
+
+        fn.label(l_sw_merge);
+        fn.branch(l_cont);
+        fn.label(l_cont);
+        fn.store(v_steps, fn.res(u32, spv::Op::OpIAdd, fn.load(u32, v_steps), m.c_u32(1u)));
+        fn.branch(l_hdr);
+        fn.label(l_merge);
+    }
+
+    void init_globals(FnBuilder &fn) {
+        fn.store(v_PV, m.c_v4f_zero());
+        fn.store(v_PS, m.c_f32(0.0f));
+        fn.store(v_gradH, m.c_v4f_zero());
+        fn.store(v_gradV, m.c_v4f_zero());
+        fn.store(v_AR, m.c_v4i_zero());
+        fn.store(v_aL, m.c_i32(0));
+        fn.store(v_act, m.c_bool(true));
+        fn.store(v_pred, m.c_bool(false));
+        fn.store(v_sp, m.c_i32(0));
+        if (v_killed) fn.store(v_killed, m.c_bool(false));
+        if (v_emitted) fn.store(v_emitted, m.c_u32(0u));
+        if (v_exported_pos) fn.store(v_exported_pos, m.c_v4f_zero());
+        if (v_cur_vert_idx) fn.store(v_cur_vert_idx, m.c_i32(0));
+        for (uint32_t p = 0; p < 32; ++p) {
+            if (v_param[p]) fn.store(v_param[p], m.c_v4f_zero());
+        }
+        for (uint32_t c = 0; c < 8; ++c) {
+            if (v_color[c]) fn.store(v_color[c], m.c_v4f_zero());
+        }
+    }
+
+    void clear_working_regs(FnBuilder &fn) {
+        uint32_t v_i = fn.local_var(m.t_i32(), m.c_i32(0));
+        uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
+        fn.branch(lh);
+        fn.label(lh);
+        uint32_t iv = fn.load(m.t_i32(), v_i);
+        uint32_t cond_clr = fn.res(m.t_bool(), spv::Op::OpSLessThan, iv, m.c_i32(int32_t(working_regs)));
+        fn.loop_merge(lm, lc);
+        fn.branch_cond(cond_clr, lb, lm);
+        fn.label(lb);
+        fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, iv), m.c_v4f_zero());
+        fn.branch(lc);
+        fn.label(lc);
+        fn.store(v_i, fn.res(m.t_i32(), spv::Op::OpIAdd, iv, m.c_i32(1)));
+        fn.branch(lh);
+        fn.label(lm);
+    }
+
+    uint32_t emit_run_vertex() {
+        std::vector<uint32_t> ptypes{m.t_i32()};
+        FnBuilder fn(m, m.t_void(), ptypes, "run_vertex");
+        uint32_t rvf = fn.fn_id;
+        fn.store(v_cur_vert_idx, fn.params[0]);
+        clear_working_regs(fn);
+        if (snap.vertex_id) {
+            uint32_t v_sr0 = fn.local_var(m.t_u32(), m.c_u32(0u));
+            uint32_t v_sr1 = fn.local_var(m.t_u32(), m.c_u32(0u));
+            uint32_t st_addr = load_push_uvec2(fn, 0u);
+            uint32_t l_st = m.fresh(), l_d = m.fresh();
+            fn.if_cond(emit_has_bda(fn, st_addr), l_d, l_st, l_d);
+            fn.label(l_st);
+            uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+            fn.store(v_sr0, fn.load_psb(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), st_ptr, m.c_i32(6)), 4));
+            fn.store(v_sr1, fn.load_psb(m.t_u32(), fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), st_ptr, m.c_i32(7)), 4));
+            fn.branch(l_d);
+            fn.label(l_d);
+
+            uint32_t sr0 = fn.load(m.t_u32(), v_sr0), sr1 = fn.load(m.t_u32(), v_sr1);
+            uint32_t id = fn.res(m.t_u32(), spv::Op::OpBitcast, fn.load(m.t_i32(), v_gl_InstanceIndex));
+            uint32_t d0 = fn.res(m.t_u32(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, sr0, m.c_u32(0u)),
+                                 m.c_u32(0u), fn.res(m.t_u32(), spv::Op::OpUDiv, id, sr0));
+            uint32_t d1 = fn.res(m.t_u32(), spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, sr1, m.c_u32(0u)),
+                                 m.c_u32(0u), fn.res(m.t_u32(), spv::Op::OpUDiv, id, sr1));
+            uint32_t r0u = fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct,
+                                  fn.res(m.t_u32(), spv::Op::OpBitcast, fn.params[0]), d0, d1, id);
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(0)),
+                     fn.res(m.t_v4f(), spv::Op::OpBitcast, r0u));
+        }
+        if (snap.ring_stage == RingStage::Copy) {
+            uint32_t off = fn.res(m.t_u32(), spv::Op::OpIMul, fn.res(m.t_u32(), spv::Op::OpBitcast, fn.params[0]), m.c_u32(snap.copy_stride));
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_f32()), v_R, m.c_i32(0), m.c_u32(0u)),
+                     fn.res(m.t_f32(), spv::Op::OpBitcast, off));
+        }
+        if (snap.rectangle) {
+            fn.store(v_AR, m.c_v4i_zero());
+            fn.store(v_sp, m.c_i32(0));
+            fn.store(v_aL, m.c_i32(0));
+            fn.store(v_act, m.c_bool(true));
+            fn.store(v_pred, m.c_bool(false));
+            fn.store(v_PV, m.c_v4f_zero());
+            fn.store(v_PS, m.c_f32(0.0f));
+        }
+        emit_cf_body(fn);
+        fn.ret();
+        fn.finish(ptypes);
+        return rvf;
+    }
+
+    std::vector<uint32_t> build() {
+        prescan();
+        setup_abi_and_globals();
+
+        if (is_vs) {
+            uint32_t run_v_fn = emit_run_vertex();
+            FnBuilder main_fn(m, m.t_void(), {});
+            main_fn.fn_id = m.main_fn_id;
+            init_globals(main_fn);
+            uint32_t vid = main_fn.load(m.t_i32(), v_gl_VertexIndex);
+            if (snap.rectangle) {
+                uint32_t base = main_fn.res(m.t_i32(), spv::Op::OpShiftRightArithmetic, vid, m.c_i32(2));
+                uint32_t corner = main_fn.res(m.t_i32(), spv::Op::OpBitwiseAnd, vid, m.c_i32(3));
+                uint32_t l_c3 = m.fresh(), l_nc3 = m.fresh(), l_d = m.fresh();
+                main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpINotEqual, corner, m.c_i32(3)), l_d, l_nc3, l_c3);
+                main_fn.label(l_nc3);
+                main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, main_fn.res(m.t_i32(), spv::Op::OpIAdd, base, corner));
+                main_fn.branch(l_d);
+                main_fn.label(l_c3);
+                {
+                    main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, base);
+                    uint32_t pos = main_fn.local_var(m.t_v4f(), main_fn.load(m.t_v4f(), v_exported_pos));
+                    std::array<uint32_t, 32> pv{};
+                    for (const auto &v : vs_ref->varyings) pv[v.param] = main_fn.local_var(m.t_v4f(), main_fn.load(m.t_v4f(), v_param[v.param]));
+                    main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, main_fn.res(m.t_i32(), spv::Op::OpIAdd, base, m.c_i32(1)));
+                    main_fn.store(pos, main_fn.res(m.t_v4f(), spv::Op::OpFSub, main_fn.load(m.t_v4f(), pos), main_fn.load(m.t_v4f(), v_exported_pos)));
+                    for (const auto &v : vs_ref->varyings)
+                        main_fn.store(pv[v.param], main_fn.res(m.t_v4f(), spv::Op::OpFSub, main_fn.load(m.t_v4f(), pv[v.param]), main_fn.load(m.t_v4f(), v_param[v.param])));
+                    main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, main_fn.res(m.t_i32(), spv::Op::OpIAdd, base, m.c_i32(2)));
+                    main_fn.store(v_exported_pos, main_fn.res(m.t_v4f(), spv::Op::OpFAdd, main_fn.load(m.t_v4f(), v_exported_pos), main_fn.load(m.t_v4f(), pos)));
+                    for (const auto &v : vs_ref->varyings)
+                        main_fn.store(v_param[v.param], main_fn.res(m.t_v4f(), spv::Op::OpFAdd, main_fn.load(m.t_v4f(), v_param[v.param]), main_fn.load(m.t_v4f(), pv[v.param])));
+                    main_fn.branch(l_d);
+                }
+                main_fn.label(l_d);
+            } else if (snap.points) {
+                main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, main_fn.res(m.t_i32(), spv::Op::OpShiftRightArithmetic, vid, m.c_i32(2)));
+            } else {
+                main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, vid);
+            }
+            for (const auto &v : vs_ref->varyings) {
+                main_fn.store(v_varying[v.param], main_fn.load(m.t_v4f(), v_param[v.param]));
+            }
+            uint32_t v_vp = main_fn.local_var(m.t_v4f(), m.c_comp(m.t_v4f(), {m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(0.0f), m.c_f32(0.0f)}));
+            uint32_t v_al = main_fn.local_var(m.t_v4f(), m.c_comp(m.t_v4f(), {m.c_f32(7.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f)}));
+            uint32_t st_addr = load_push_uvec2(main_fn, 0u);
+            uint32_t l_st = m.fresh(), l_sd = m.fresh();
+            main_fn.if_cond(emit_has_bda(main_fn, st_addr), l_sd, l_st, l_sd);
+            main_fn.label(l_st);
+            uint32_t st_ptr = main_fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+            main_fn.store(v_vp, main_fn.load_psb(m.t_v4f(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4f()), st_ptr, m.c_i32(9)), 16));
+            main_fn.store(v_al, main_fn.load_psb(m.t_v4f(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4f()), st_ptr, m.c_i32(8)), 16));
+            main_fn.branch(l_sd);
+            main_fn.label(l_sd);
+
+            uint32_t ep = main_fn.load(m.t_v4f(), v_exported_pos);
+            uint32_t vp = main_fn.load(m.t_v4f(), v_vp);
+            uint32_t epx = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 0u);
+            uint32_t epy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 1u);
+            uint32_t epz = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 2u);
+            uint32_t epw = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 3u);
+            uint32_t vpx = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, vp, 0u);
+            uint32_t vpy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, vp, 1u);
+            uint32_t vpz = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, vp, 2u);
+            uint32_t vpw = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, vp, 3u);
+            epx = main_fn.res(m.t_f32(), spv::Op::OpFAdd, main_fn.res(m.t_f32(), spv::Op::OpFMul, epx, vpx), main_fn.res(m.t_f32(), spv::Op::OpFMul, epw, vpz));
+            epy = main_fn.res(m.t_f32(), spv::Op::OpFAdd, main_fn.res(m.t_f32(), spv::Op::OpFMul, epy, vpy), main_fn.res(m.t_f32(), spv::Op::OpFMul, epw, vpw));
+            if (snap.points) {
+                uint32_t al = main_fn.load(m.t_v4f(), v_al);
+                uint32_t c_arr = m.t_arr(m.t_v2f(), 4);
+                uint32_t c_const = m.c_comp(c_arr, {
+                    m.c_comp(m.t_v2f(), {m.c_f32(-1.0f), m.c_f32(-1.0f)}),
+                    m.c_comp(m.t_v2f(), {m.c_f32(1.0f), m.c_f32(-1.0f)}),
+                    m.c_comp(m.t_v2f(), {m.c_f32(1.0f), m.c_f32(1.0f)}),
+                    m.c_comp(m.t_v2f(), {m.c_f32(-1.0f), m.c_f32(1.0f)}),
+                });
+                uint32_t v_c = main_fn.local_var(c_arr, c_const);
+                uint32_t ci = main_fn.res(m.t_i32(), spv::Op::OpBitwiseAnd, vid, m.c_i32(3));
+                uint32_t cv = main_fn.load(m.t_v2f(), main_fn.ac(m.t_ptr(spv::StorageClass::Function, m.t_v2f()), v_c, ci));
+                uint32_t cx = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, cv, 0u);
+                uint32_t cy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, cv, 1u);
+                uint32_t alzw_x = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 2u);
+                uint32_t alzw_y = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 3u);
+                epx = main_fn.res(m.t_f32(), spv::Op::OpFAdd, epx, main_fn.res(m.t_f32(), spv::Op::OpFMul, main_fn.res(m.t_f32(), spv::Op::OpFMul, cx, alzw_x), epw));
+                epy = main_fn.res(m.t_f32(), spv::Op::OpFAdd, epy, main_fn.res(m.t_f32(), spv::Op::OpFMul, main_fn.res(m.t_f32(), spv::Op::OpFMul, cy, alzw_y), epw));
+            }
+            uint32_t z_remap = main_fn.res(m.t_f32(), spv::Op::OpFMul, main_fn.res(m.t_f32(), spv::Op::OpFAdd, epz, epw), m.c_f32(0.5f));
+            epz = main_fn.res(m.t_f32(), spv::Op::OpSelect,
+                              main_fn.res(m.t_bool(), spv::Op::OpINotEqual, c_spec_z_remap, m.c_u32(0u)), z_remap, epz);
+            uint32_t z_cl = main_fn.glsl(m.t_f32(), GLSLstd450FClamp, epz, m.c_f32(0.0f), epw);
+            uint32_t do_cl = main_fn.res(m.t_bool(), spv::Op::OpLogicalAnd,
+                                         main_fn.res(m.t_bool(), spv::Op::OpINotEqual, c_spec_z_clamp, m.c_u32(0u)),
+                                         main_fn.res(m.t_bool(), spv::Op::OpFOrdGreaterThan, epw, m.c_f32(0.0f)));
+            epz = main_fn.res(m.t_f32(), spv::Op::OpSelect, do_cl, z_cl, epz);
+            uint32_t final_pos = main_fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, epx, epy, epz, epw);
+            main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Output, m.t_v4f()), v_gl_PerVertex, m.c_i32(0)), final_pos);
+            main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Output, m.t_f32()), v_gl_PerVertex, m.c_i32(1)), m.c_f32(1.0f));
+            main_fn.ret();
+            main_fn.finish({});
+        } else if (is_ps) {
+            FnBuilder main_fn(m, m.t_void(), {});
+            main_fn.fn_id = m.main_fn_id;
+            init_globals(main_fn);
+            clear_working_regs(main_fn);
+
+            uint32_t input_count = std::min<uint32_t>(snap.regs[4], abi::kMaxAttributes);
+            for (uint32_t n = 0; n < input_count; ++n) {
+                uint32_t cntl = snap.regs[5 + n];
+                uint32_t semantic = cntl & 0xFFu;
+                uint32_t loc = UINT32_MAX;
+                for (const auto &v : snap.vs_varyings) {
+                    if (v.semantic == semantic) { loc = v.location; break; }
+                }
+                uint32_t rptr = main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(n)));
+                if (loc == UINT32_MAX) {
+                    uint32_t mode = snap.register_draw ? ((cntl >> 8) & 3u) : 1u;
+                    float d0 = (mode >= 2u) ? 1.0f : 0.0f;
+                    float d3 = (mode == 1u || mode == 3u) ? 1.0f : 0.0f;
+                    main_fn.store(rptr, m.c_comp(m.t_v4f(), {m.c_f32(d0), m.c_f32(d0), m.c_f32(d0), m.c_f32(d3)}));
+                } else {
+                    main_fn.store(rptr, main_fn.load(m.t_v4f(), v_in_loc.at(loc)));
+                }
+            }
+            if (ps_ref->caps.uses_frag_coord) {
+                uint32_t dst_r = (snap.regs[2] >> 10) & 31u;
+                main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(int32_t(dst_r))),
+                              main_fn.load(m.t_v4f(), v_gl_FragCoord));
+            }
+            if (uses_frag_depth) {
+                uint32_t fcz = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Input, m.t_f32()), v_gl_FragCoord, m.c_u32(2u)));
+                main_fn.store(v_gl_FragDepth, fcz);
+            }
+            emit_cf_body(main_fn);
+            if (defers_kill && v_killed) {
+                uint32_t l_k = m.fresh(), l_d = m.fresh();
+                main_fn.if_cond(main_fn.load(m.t_bool(), v_killed), l_d, l_k, l_d);
+                main_fn.label(l_k);
+                main_fn.kill();
+                main_fn.label(l_d);
+            }
+            if (colors_written_mask & 1u) {
+                uint32_t v_al = main_fn.local_var(m.t_v4f(), m.c_comp(m.t_v4f(), {m.c_f32(7.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f)}));
+                uint32_t st_addr = load_push_uvec2(main_fn, 1u);
+                uint32_t l_st = m.fresh(), l_sd = m.fresh();
+                main_fn.if_cond(emit_has_bda(main_fn, st_addr), l_sd, l_st, l_sd);
+                main_fn.label(l_st);
+                uint32_t st_ptr = main_fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+                main_fn.store(v_al, main_fn.load_psb(m.t_v4f(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4f()), st_ptr, m.c_i32(8)), 16));
+                main_fn.branch(l_sd);
+                main_fn.label(l_sd);
+                uint32_t c0a = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_f32()), v_color[0], m.c_u32(3u)));
+                uint32_t pass = main_fn.res(m.t_bool(), spv::Op::OpFunctionCall, get_fn_alpha_passes(), c0a, main_fn.load(m.t_v4f(), v_al));
+                uint32_t l_k = m.fresh(), l_d = m.fresh();
+                main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpLogicalNot, pass), l_d, l_k, l_d);
+                main_fn.label(l_k);
+                main_fn.kill();
+                main_fn.label(l_d);
+            }
+            for (const auto &o : ps_ref->outputs) {
+                uint32_t cv = main_fn.load(m.t_v4f(), v_color[o.guest_cb_slot]);
+                if (o.numeric == abi::NumericClass::SInt)
+                    main_fn.store(v_out_color[o.guest_cb_slot], main_fn.res(m.t_v4i(), spv::Op::OpBitcast, cv));
+                else if (o.numeric == abi::NumericClass::UInt)
+                    main_fn.store(v_out_color[o.guest_cb_slot], main_fn.res(m.t_v4u(), spv::Op::OpBitcast, cv));
+                else
+                    main_fn.store(v_out_color[o.guest_cb_slot], cv);
+            }
+            main_fn.ret();
+            main_fn.finish({});
+        } else if (is_cs) {
+            FnBuilder main_fn(m, m.t_void(), {});
+            main_fn.fn_id = m.main_fn_id;
+            init_globals(main_fn);
+            uint32_t j_addr = load_push_uvec2(main_fn, 4u);
+            uint32_t l_jok = m.fresh(), l_jbad = m.fresh();
+            main_fn.if_cond(emit_has_bda(main_fn, j_addr), l_jbad, l_jok, l_jbad);
+            main_fn.label(l_jbad);
+            main_fn.ret();
+            main_fn.label(l_jok);
+            uint32_t jptr = main_fn.res(ptr_psb_sc_job, spv::Op::OpBitcast, j_addr);
+            uint32_t vcnt = main_fn.load_psb(m.t_u32(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), jptr, m.c_i32(2)), 4);
+            uint32_t gid = main_fn.res(m.t_u32(), spv::Op::OpCompositeExtract, main_fn.load(m.t_v3u(), v_gl_GlobalInvocationID), 0u);
+            uint32_t l_run = m.fresh(), l_oob = m.fresh();
+            main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpUGreaterThanEqual, gid, vcnt), l_oob, l_oob, l_run);
+            main_fn.label(l_oob);
+            main_fn.ret();
+            main_fn.label(l_run);
+
+            clear_working_regs(main_fn);
+            uint32_t in_addr = main_fn.load_psb(m.t_v2u(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u()), jptr, m.c_i32(4)), 8);
+            uint32_t iwpv = main_fn.load_psb(m.t_u32(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_u32()), jptr, m.c_i32(3)), 4);
+            uint32_t has_in = main_fn.res(m.t_bool(), spv::Op::OpLogicalAnd, emit_has_bda(main_fn, in_addr),
+                                          main_fn.res(m.t_bool(), spv::Op::OpUGreaterThanEqual, iwpv, m.c_u32(4u)));
+            uint32_t l_in = m.fresh(), l_nin = m.fresh(), l_ind = m.fresh();
+            main_fn.if_cond(has_in, l_ind, l_in, l_nin);
+            main_fn.label(l_in);
+            {
+                uint32_t vspan = main_fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, in_addr);
+                uint32_t bvec = main_fn.res(m.t_u32(), spv::Op::OpIMul, gid, main_fn.res(m.t_u32(), spv::Op::OpUDiv, iwpv, m.c_u32(4u)));
+                uint32_t r0u = main_fn.load_psb(m.t_v4u(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0), bvec), 16);
+                main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(0)), main_fn.res(m.t_v4f(), spv::Op::OpBitcast, r0u));
+                if (snap.ring_stage == RingStage::Geometry) {
+                    uint32_t l_r1 = m.fresh(), l_r1d = m.fresh();
+                    main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpUGreaterThanEqual, iwpv, m.c_u32(8u)), l_r1d, l_r1, l_r1d);
+                    main_fn.label(l_r1);
+                    uint32_t r1u = main_fn.load_psb(m.t_v4u(), main_fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u()), vspan, m.c_i32(0),
+                                                      main_fn.res(m.t_u32(), spv::Op::OpIAdd, bvec, m.c_u32(1u))), 16);
+                    main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(1)), main_fn.res(m.t_v4f(), spv::Op::OpBitcast, r1u));
+                    main_fn.branch(l_r1d);
+                    main_fn.label(l_r1d);
+                }
+                main_fn.branch(l_ind);
+            }
+            main_fn.label(l_nin);
+            if (snap.ring_stage == RingStage::Copy) {
+                uint32_t bv = main_fn.res(m.t_u32(), spv::Op::OpBitcast,
+                                          main_fn.load(m.t_i32(), main_fn.ac(m.t_ptr(spv::StorageClass::PushConstant, m.t_i32()), v_push, m.c_i32(6))));
+                uint32_t x = main_fn.res(m.t_u32(), spv::Op::OpIMul, main_fn.res(m.t_u32(), spv::Op::OpIAdd, bv, gid), m.c_u32(snap.copy_stride));
+                main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_f32()), v_R, m.c_i32(0), m.c_u32(0u)),
+                              main_fn.res(m.t_f32(), spv::Op::OpBitcast, x));
+            } else if (snap.ring_stage != RingStage::Geometry && snap.vertex_id) {
+                uint32_t r0u = main_fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, gid, m.c_u32(0u), m.c_u32(0u), m.c_u32(0u));
+                main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_v4f()), v_R, m.c_i32(0)), main_fn.res(m.t_v4f(), spv::Op::OpBitcast, r0u));
+            }
+            main_fn.branch(l_ind);
+            main_fn.label(l_ind);
+
+            emit_cf_body(main_fn);
+            main_fn.ret();
+            main_fn.finish({});
+        }
+        return m.finalize();
+    }
+};
+
+inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &snap,
+                                                     const abi::VsReflection *vs_ref,
+                                                     const abi::PsReflection *ps_ref,
+                                                     const StreamCaptureKernel *cs_ref,
+                                                     std::string &error) {
+    DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref);
+    auto spv = tr.build();
+    if (!tr.error.empty()) {
+        error = tr.error;
+        return {};
+    }
+    return spv;
+}
+
+} // namespace gx2::detail

@@ -1,0 +1,115 @@
+// Latte command processor. All queue and register access is serialized by the caller.
+#pragma once
+#include <optional>
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <set>
+#include <span>
+#include <vector>
+
+namespace latte {
+
+using Map = uint8_t *(*)(uint32_t address, uint32_t bytes);
+using Clock = uint64_t (*)();
+
+enum class Result { Idle, Busy, Waiting, Fault };
+
+struct ColorTarget {
+    uint32_t address, pitch, height, format, array_mode, number_type, component_swap, write_mask;
+};
+struct Draw {
+    uint32_t opcode = 0, primitive = 0, count = 0, instances = 0, index_type = 0, address = 0;
+    ColorTarget color{};
+    uint32_t fetch = 0, vertex = 0, pixel = 0;
+};
+
+class Processor {
+public:
+    using DrawSink = void (*)(Processor &);
+    using TextureInvalidate = void (*)(uint32_t address, uint32_t size);
+    using TextureCacheInvalidate = void (*)();
+    using WaitWork = void (*)();
+    using SampleOcclusion = std::optional<uint64_t> (*)(bool begin);
+    using SubmitWork = uint64_t (*)(bool wait);
+    using CompletedWork = uint64_t (*)();
+    Processor(Map map, Clock clock, DrawSink draw_sink = nullptr, TextureInvalidate invalidate = nullptr);
+    Processor(Map, Clock, DrawSink, TextureInvalidate, WaitWork, SampleOcclusion,
+              SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr);
+    bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
+    Result pump(unsigned budget);
+    uint32_t read(uint32_t offset) const;
+    uint32_t reg(uint32_t offset) const { return registers[offset / 4]; }
+    uint64_t batch_id() const { return batch_epoch; }
+    const uint32_t *resource(unsigned slot) const {
+        return registers.data() + 0x38000 / 4 + 7 * slot;
+    }
+    const uint32_t *sampler(unsigned slot) const {
+        return registers.data() + 0x3C000 / 4 + 3 * slot;
+    }
+    const uint32_t *alu_constants(bool vertex) const {
+        return registers.data() + (vertex ? 0x31000 : 0x30000) / 4;
+    }
+    const uint32_t *loop_constants(bool vertex) const {
+        return registers.data() + (vertex ? 0x3E280 : 0x3E200) / 4;
+    }
+    const uint32_t *border_colors(unsigned stage) const {
+        return registers.data() + (0xA400 + 0x200 * stage) / 4;
+    }
+    bool write(uint32_t offset, uint32_t value);
+    uint32_t take_interrupt();
+    void publish_completed_writes();
+    void publish_completed_writes(uint64_t done);
+    bool has_pending_writes() const { return !writebacks.empty(); }
+    ColorTarget color_target(unsigned slot) const;
+
+    uint64_t submitted = 0, retired = 0, draws = 0, syncs = 0, events = 0;
+    uint64_t stream_needed = 0, stream_written = 0;
+    Draw last_draw;
+    uint32_t fault_header = 0, fault_address = 0;
+    const char *error = nullptr;
+
+private:
+    struct Submission {
+        std::vector<uint8_t> bytes;
+        uint64_t stamp;
+        bool interrupt;
+    };
+    struct Cursor {
+        const uint8_t *data;
+        uint32_t address, words, pos;
+    };
+
+    Map map;
+    Clock clock;
+    DrawSink draw_sink;
+    TextureInvalidate invalidate;
+    WaitWork wait_work{};
+    SampleOcclusion sample_occlusion{};
+    SubmitWork submit_work{};
+    CompletedWork completed_work{};
+    TextureCacheInvalidate invalidate_texture_cache{};
+    struct Writeback {
+        uint64_t work, data;
+        uint32_t address, size, mode;
+        bool clock, interrupt;
+    };
+    std::deque<Writeback> writebacks;
+    void writeback(const Writeback &);
+    bool wait_for_writeback(uint32_t address, uint32_t bytes);
+    std::set<uint32_t> queries;
+    std::array<uint32_t, 0x40000 / 4> registers{};
+    std::deque<Submission> queue;
+    std::vector<Cursor> stack;
+    std::deque<uint32_t> interrupts;
+    uint32_t queued_words = 0, read_index = 0, write_index = 0;
+    uint32_t index_type = 0, instances = 1;
+    uint64_t sampled_clock = 0;
+    uint32_t load_enable = 0, shadow_enable = 0;
+    std::array<uint32_t, 8> shadow_base{};
+    uint64_t batch_epoch = 1;
+    Result packet(Cursor &cursor);
+    Result fail(const char *reason);
+};
+
+}

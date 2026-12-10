@@ -1,0 +1,232 @@
+// Exercise the AX aux callback interface with synthetic guest memory and an effect callback.
+#include "runtime.h"
+#include "kernel.h"
+#include <cassert>
+
+inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
+inline kernel::HostDriverRegistration::HostDriverRegistration(const HostDriver &) {}
+#include "../runtime/audio.cpp"
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+void ppc_no_process(const char *) { abort(); }
+size_t process_local_register(void *(*)(), void (*)(void *)) { return 0; }
+Process::Process(bool) {}
+Process::~Process() {}
+
+// Samples per frame the aux callback is to receive.
+int g_aux_samples = kFrameSamples;
+
+// Voice stealing: guest addresses of the interrupt functions and the drop callbacks, and what
+// the callbacks saw.
+constexpr uint32_t kDisableInterrupts = 0x3000, kRestoreInterrupts = 0x3004;
+constexpr uint32_t kDropCallback = 0x3100, kDropCallbackEx = 0x3104;
+int g_interrupt_depth = 0;
+struct DropCall {
+    uint32_t function, voice, context, reason;
+    int interrupt_depth;
+    // The voice's owner when the callback ran.
+    uint32_t owner_context, owner_priority;
+};
+std::vector<DropCall> g_drops;
+bool g_free_in_drop = false;
+
+namespace kernel {
+bool runs_coreinit() { return false; }
+} // namespace kernel
+void sched_enter() {}
+void sched_leave() {}
+uint32_t hle_address(const char *name) {
+    return strcmp(name, "OSDisableInterrupts") == 0 ? kDisableInterrupts : kRestoreInterrupts;
+}
+void log_line(const char *, ...) {}
+
+uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_t context, uint32_t reason) {
+    if (address == kDisableInterrupts) return g_interrupt_depth++ == 0;
+    if (address == kRestoreInterrupts) {
+        if (voice_addr) g_interrupt_depth = 0;
+        return 0;
+    }
+    Voice *voice = voice_at(voice_addr);
+    assert(voice);
+    g_drops.push_back({address, voice_addr, context, reason, g_interrupt_depth, voice->context, voice->priority});
+    if (g_free_in_drop) {
+        c->r[3] = voice_addr;
+        impl_AXFreeVoice(c);
+    }
+    return 0;
+}
+
+uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context,
+                    uint32_t info, uint32_t) {
+    if (address != 0x1000) return drop_call(c, address, pointers, context, info);
+    assert(context == 0x2000);
+    assert(ld32(info) == 6);
+    assert(ld32(info + 4) == (uint32_t)g_aux_samples);
+    for (int channel = 0; channel < 6; channel++) {
+        uint32_t buffer = ld32(pointers + 4 * channel);
+        assert(buffer == 128u + 576u * channel);
+        for (int sample = 0; sample < g_aux_samples; sample++) {
+            uint32_t sample_address = buffer + 4 * sample;
+            assert((int32_t)ld32(sample_address) == -100 - 10 * channel - sample);
+            st32(sample_address, 200 + 20 * channel + sample);
+        }
+        if (g_aux_samples < kOutputSamples) assert(ld32(buffer + 4 * g_aux_samples) == 0x12345678);
+    }
+    return 0;
+}
+
+// Calls a host function with a context holding the arguments.
+uint32_t call(void (*function)(PPCContext *), std::initializer_list<uint32_t> args, double f1 = 0.0) {
+    PPCContext c{};
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    c.f[1] = f1;
+    function(&c);
+    return c.r[3];
+}
+
+// The 48 kHz renderer (AXInitWithParams with renderer 1): a voice at ratio 1 consumes 144 source
+// samples a frame, the aux callbacks get 144 samples, and the main bus is the output unchanged.
+void test_48k_renderer(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    assert(call(impl_AXGetInputSamplesPerSec, {}) == 32000);
+    assert(call(impl_AXGetInputSamplesPerFrame, {}) == 96);
+    ax.frame_samples = kOutputSamples;
+    assert(call(impl_AXGetInputSamplesPerSec, {}) == 48000);
+    assert(call(impl_AXGetInputSamplesPerFrame, {}) == 144);
+
+    constexpr uint32_t kData = 3600, kSourceSamples = 200;
+    for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, (uint16_t)(n * 10));
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.data = kData;
+    voice.end_offset = kSourceSamples - 1;
+    voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    Bus buses[kDevices][kBuses] = {};
+    mix_voices(ax, buses, kOutputSamples);
+    assert(voice.current == kOutputSamples);
+    // The output trails the source by the one sample it interpolates from.
+    for (int n = 1; n < kOutputSamples; n++) assert(buses[kTv][0][0][n] == (n - 1) * 10.0f);
+
+    ax.callback_data = 16;
+    ax.bus_pointers[kTv] = 32;
+    ax.aux[kTv][1] = AuxCallback{0x1000, 0x2000, 0.0f};
+    for (int channel = 0; channel < 6; channel++) {
+        ax.bus_samples[kTv][channel] = 128 + 576 * channel;
+        st32(ax.bus_pointers[kTv] + 4 * channel, ax.bus_samples[kTv][channel]);
+        for (int sample = 0; sample < kOutputSamples; sample++) buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
+    }
+    OutputBus output[kDevices] = {};
+    g_aux_samples = kOutputSamples;
+    PPCContext c{};
+    run_effects(ax, &c, buses, output, nullptr, kOutputSamples);
+    g_aux_samples = kFrameSamples;
+    for (int n = 0; n < kOutputSamples; n++) assert(output[kTv][0][n] == buses[kTv][0][0][n]);
+}
+
+// AXSetVoiceSrcRatio as snd_core: 0 to 8 is set, above 8 sets 8 and returns -2, below 0 sets 0
+// and returns -1.
+void test_src_ratio(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 2.0) == 0);
+    assert(voice.ratio == 2.0);
+    assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, -0.5) == -1);
+    assert(voice.ratio == 0.0);
+    assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, 9.0) == -2);
+    assert(voice.ratio == 8.0);
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 0.0) == 0);
+    assert(voice.ratio == 0.0);
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 8.0) == 0);
+    assert(voice.ratio == 8.0);
+}
+
+// With every voice taken, AXAcquireVoiceEx takes the oldest voice of the lowest priority below its
+// own and runs the old owner's callbacks with interrupts disabled before handing the voice over.
+void test_voice_steal(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    // Voices 0 to 2 at priority 5 with Ex callbacks, the rest at priority 20 with plain ones.
+    for (uint32_t n = 0; n < kVoiceCount; n++) {
+        bool ex = n < 3;
+        uint32_t addr = ex ? acquire(&c, 5, 0, kDropCallbackEx, 0x7000 + n) : acquire(&c, 20, kDropCallback, 0, 0x7000 + n);
+        assert(addr == ax.voices[n].addr);
+    }
+    assert(acquire(&c, 5, 0, 0, 0) == 0);
+    assert(g_drops.empty());
+
+    // Voice 0 moves to the head of its list: voice 1 is now the oldest at priority 5.
+    call(impl_AXSetVoicePriority, {ax.voices[0].addr, 5});
+    assert(acquire(&c, 10, 0, kDropCallbackEx, 0x8000) == ax.voices[1].addr);
+    assert(g_drops.size() == 1);
+    DropCall drop = g_drops[0];
+    assert(drop.function == kDropCallbackEx && drop.voice == ax.voices[1].addr);
+    assert(drop.context == 0x7001 && drop.reason == 0 && drop.interrupt_depth == 1);
+    assert(drop.owner_context == 0x7001 && drop.owner_priority == 5);
+    assert(g_interrupt_depth == 0);
+    assert(ax.voices[1].context == 0x8000 && ax.voices[1].priority == 10 && !ax.voices[1].dropping);
+
+    // A plain callback gets only the voice. Freeing the voice from it is ignored.
+    for (uint32_t n : {0u, 1u, 2u}) call(impl_AXSetVoicePriority, {ax.voices[n].addr, 30});
+    g_drops.clear();
+    g_free_in_drop = true;
+    assert(acquire(&c, 25, kDropCallback, 0, 0x9000) == ax.voices[3].addr);
+    g_free_in_drop = false;
+    assert(g_drops.size() == 1 && g_drops[0].function == kDropCallback && g_drops[0].owner_priority == 20);
+    assert(ax.voices[3].acquired && ax.voices[3].context == 0x9000 && ax.voices[3].callback == kDropCallback);
+    g_drops.clear();
+}
+
+int main() {
+    uint8_t memory[4096] = {};
+    ppc_mem = memory;
+    test_48k_renderer(memory);
+    test_src_ratio(memory);
+    test_voice_steal(memory);
+    memset(memory, 0, sizeof memory);
+    ppc_mem = memory;
+    Ax ax;
+    ax.callback_data = 16;
+    ax.bus_pointers[kTv] = 32;
+    ax.aux[kTv][1] = AuxCallback{0x1000, 0x2000, 0.5f};
+    Bus buses[kDevices][kBuses] = {};
+    OutputBus output[kDevices] = {};
+    for (int channel = 0; channel < 6; channel++) {
+        uint32_t buffer = 128 + 576 * channel;
+        ax.bus_samples[kTv][channel] = buffer;
+        st32(ax.bus_pointers[kTv] + 4 * channel, buffer);
+        st32(buffer + 4 * 96, 0x12345678);
+        for (int sample = 0; sample < 96; sample++) {
+            buses[kTv][0][channel][sample] = 50;
+            buses[kTv][1][channel][sample] = 1000;
+            buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
+        }
+    }
+    PPCContext c{};
+    AuxRms rms;
+    run_effects(ax, &c, buses, output, &rms, kFrameSamples);
+    assert(rms.samples == 6 * 96);
+    assert(rms.changed_squares > rms.returned_squares);
+    for (int channel = 0; channel < 6; channel++) {
+        for (int sample = 0; sample < 96; sample++)
+            assert(buses[kTv][0][channel][sample] == 50 + (200 + 20 * channel + sample) * 0.5f);
+        assert(output[kTv][channel][143] == buses[kTv][0][channel][95]);
+    }
+    puts("audio_test: ok");
+}

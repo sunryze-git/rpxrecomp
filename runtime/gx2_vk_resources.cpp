@@ -1,0 +1,2445 @@
+#include "gx2_vk_resources.h"
+#include "latte_formats.h"
+#include <SDL3/SDL_timer.h>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <sys/mman.h>
+
+namespace gx2::vk {
+namespace {
+constexpr auto color_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+constexpr VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+VkImageViewType view_type(uint32_t dim) {
+    switch (dim) {
+    case 2: return VK_IMAGE_VIEW_TYPE_3D;
+    case 3: return VK_IMAGE_VIEW_TYPE_CUBE;
+    case 5: case 7: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    default: return VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+VkFormat alternate(VkFormat format) {
+    if (format == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
+    return VK_FORMAT_UNDEFINED;
+}
+ImageInfo info_for(const Surface &s, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspects) {
+    ImageInfo info{{s.width, s.height, 1}, format, usage, aspects};
+    info.type = view_type(s.dim);
+    if (info.type == VK_IMAGE_VIEW_TYPE_3D) info.extent.depth = std::max(1u, uint32_t(s.depth));
+    if (info.type == VK_IMAGE_VIEW_TYPE_CUBE) info.layers = 6;
+    if (info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) info.layers = std::max(1u, uint32_t(s.depth));
+    info.mips = std::clamp<uint32_t>(s.mip_levels, 1, std::bit_width(std::max({info.extent.width, info.extent.height, info.extent.depth})));
+    info.samples = VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u));
+    info.alternate = alternate(format);
+    return info;
+}
+bool matches(const Surface &a, const Surface &b) {
+    return a.dim == b.dim && a.width == b.width && a.height == b.height && a.depth == b.depth &&
+        a.pitch == b.pitch && a.aa == b.aa && a.tile_mode == b.tile_mode && a.swizzle == b.swizzle &&
+        a.mip_levels == b.mip_levels && a.mipmaps == b.mipmaps && a.image_size == b.image_size &&
+        a.mipmap_size == b.mipmap_size && (!a.mipmap_size || !std::memcmp(a.mip_offsets,b.mip_offsets,sizeof(a.mip_offsets))) &&
+        ((a.format == 0x1a || a.format == 0x41a) ? (b.format == 0x1a || b.format == 0x41a) : a.format == b.format);
+}
+
+bool overlaps(uint32_t a, uint32_t as, uint32_t b, uint32_t bs) {
+    return as && bs && uint64_t(a) < uint64_t(b) + bs && uint64_t(b) < uint64_t(a) + as;
+}
+
+bool overlaps(const Surface &s, uint32_t address, uint32_t bytes) {
+    return overlaps(s.image, s.image_size, address, bytes) ||
+           overlaps(s.mipmaps, s.mipmap_size, address, bytes);
+}
+
+bool same_coverage(const Surface &a, const Surface &b) {
+    return a.image == b.image && a.image_size == b.image_size &&
+        a.mipmaps == b.mipmaps && a.mipmap_size == b.mipmap_size;
+}
+
+bool same_mip_mapping(const Surface &a, const Surface &b) {
+    return a.mipmaps == b.mipmaps && a.mipmap_size == b.mipmap_size &&
+        (!a.mipmap_size || (a.tile_mode == b.tile_mode && a.swizzle == b.swizzle &&
+                            !std::memcmp(a.mip_offsets,b.mip_offsets,sizeof(a.mip_offsets))));
+}
+
+bool raw_color_transfer(const Surface &s) {
+    const uint32_t base = s.format & 63;
+    return !latte::packed_widths(base)[0] && (base < 0x2c || base > 0x2e) &&
+        base != 0x30 && base != 0x11 && base != 0x12 && base != 0x1c && !is_block_compressed(s.format);
+}
+
+TextureSpan intersect(TextureSpan plane, TextureSpan range) {
+    if (!range.size) return plane;
+    const auto start = std::max(plane.addr,range.addr);
+    const auto end = std::min(uint64_t(plane.addr)+plane.size,uint64_t(range.addr)+range.size);
+    return {start,end > start ? uint32_t(end-start) : 0};
+}
+
+// The guest bytes of one mip level, all slices.
+TextureSpan level_span(const Surface &s, uint32_t mip) {
+    if (!mip) return {s.image,s.image_size};
+    if (!s.mipmaps || mip >= s.mip_levels || mip > 13) return {};
+    const uint32_t offset = mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1]);
+    if (offset >= s.mipmap_size) return {};
+    return {s.mipmaps+offset,std::min(surface_level_info(s,mip).size,uint32_t(s.mipmap_size)-offset)};
+}
+
+// How read_level addresses one level's elements.
+LevelInfo level_addressing(const Surface &s, uint32_t mip) {
+    auto info = surface_level_info(s,mip);
+    if (!mip && info.tile_mode == 1 && s.pitch >= s.width &&
+        uint64_t(s.pitch)*info.height*info.depth*(info.bpp/8) <= s.image_size)
+        info.pitch = s.pitch;
+    return info;
+}
+
+// A scratch guest address space. Plane writes cover whole tiled levels, padding included, so stores tile
+// into it and copy only the owned bytes to guest memory, where CPU threads run concurrently.
+std::shared_ptr<uint8_t> map_shadow() {
+    void *base = mmap(nullptr,1ull << 32,PROT_READ | PROT_WRITE,MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,-1,0);
+    if (base == MAP_FAILED) throw std::runtime_error("shadow guest memory");
+    return {static_cast<uint8_t *>(base),[](uint8_t *p) { munmap(p,1ull << 32); }};
+}
+
+// Copies src over dst where dst still holds before, so a concurrent CPU write wins.
+// Returns true if any byte in dst already differed from before.
+bool copy_unchanged(uint8_t *dst, const uint8_t *src, const uint8_t *before, uint32_t size,
+                    uint8_t *baseline_dst = nullptr) {
+    bool conflicted = false;
+    auto bytes = [&](uint32_t from, uint32_t to) {
+        for (; from < to; ++from) {
+            uint8_t expected = before[from];
+            if (__atomic_compare_exchange_n(dst+from,&expected,src[from],false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
+                if (baseline_dst) baseline_dst[from] = src[from];
+            } else {
+                conflicted = true;
+            }
+        }
+    };
+    uint32_t n = std::min<uint32_t>(size,(4-uintptr_t(dst)%4)%4);
+    bytes(0,n);
+    for (; n + 4 <= size; n += 4) {
+        uint32_t expected, desired;
+        std::memcpy(&expected,before+n,4);
+        std::memcpy(&desired,src+n,4);
+        if (expected == desired) {
+            if (__atomic_load_n(reinterpret_cast<uint32_t *>(dst+n),__ATOMIC_RELAXED) != expected)
+                conflicted = true;
+            else if (baseline_dst)
+                std::memcpy(baseline_dst+n,&desired,4);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(dst+n),&expected,desired,false,
+                                         __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
+            if (baseline_dst) std::memcpy(baseline_dst+n,&desired,4);
+        } else {
+            conflicted = true;
+            bytes(n,n+4);
+        }
+    }
+    bytes(n,size);
+    return conflicted;
+}
+
+bool outside_differs_from_baseline(TextureSpan part, TextureSpan clipped, const uint8_t *part_bytes,
+                                   const uint8_t *baseline) {
+    if (!baseline) return true;
+    if (clipped.addr > part.addr &&
+        std::memcmp(part_bytes,baseline+part.addr,clipped.addr-part.addr) != 0)
+        return true;
+    const uint64_t clipped_end = uint64_t(clipped.addr)+clipped.size;
+    const uint64_t part_end = uint64_t(part.addr)+part.size;
+    if (clipped_end < part_end &&
+        std::memcmp(part_bytes+(clipped_end-part.addr),baseline+clipped_end,part_end-clipped_end) != 0)
+        return true;
+    return false;
+}
+
+// Points this thread's MEM at other memory for one scope.
+struct MemoryScope {
+    uint8_t *const saved;
+    explicit MemoryScope(uint8_t *memory) : saved(std::exchange(ppc_mem,memory)) {}
+    ~MemoryScope() { ppc_mem = saved; }
+    MemoryScope(const MemoryScope &) = delete;
+    MemoryScope &operator=(const MemoryScope &) = delete;
+};
+
+std::optional<uint64_t> guest_contents(const Surface &s) {
+    const auto *base = mapped_memory(s.image, s.image_size);
+    if (!base || !s.image_size) return {};
+    uint64_t hash = hash_bytes(base, s.image_size);
+    if (s.mipmaps && s.mipmap_size) {
+        const auto *mips = mapped_memory(s.mipmaps, s.mipmap_size);
+        if (!mips) return {};
+        hash = hash_bytes(mips, s.mipmap_size, hash);
+    }
+    return hash;
+}
+
+struct TransferBuffer {
+    Device &device;
+    VkBuffer handle{};
+    VmaAllocation allocation{};
+    TransferBuffer(Device &device, VkDeviceSize bytes) : device(device) {
+        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        ci.size = bytes;
+        ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VmaAllocationCreateInfo ai{};
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        check(vmaCreateBuffer(device.vma(), &ci, &ai, &handle, &allocation, nullptr), "allocate BC block transfer");
+    }
+    ~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
+};
+
+void copy_bc_blocks(Device &device, Recorder &r, const ImagePtr &from, const ImagePtr &to, uint32_t guest_format,
+                    BcDecoder *decoder) {
+    const auto block_bytes = format_bits(guest_format) / 8;
+    uint32_t bw = (to->extent.width + 3) / 4, bh = (to->extent.height + 3) / 4;
+    if (bw > from->extent.width || bh > from->extent.height ||
+        (block_bytes == 8 ? from->format != VK_FORMAT_R16G16B16A16_UINT : from->format != VK_FORMAT_R32G32B32A32_UINT))
+        throw std::invalid_argument("invalid integer color target for BC blocks");
+    if (to->info.block_view == from->format) {
+        const VkImageSubresourceRange sub{color_aspect,0,1,0,1};
+        const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        r.image_access(from,sub,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+        r.image_access(to,sub,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkImageSubresourceLayers plane{color_aspect,0,0,1};
+        const VkImageCopy copy{plane,{},plane,{},{bw,bh,1}};
+        vkCmdCopyImage(r.commands(),from->handle,src,to->handle,dst,1,&copy);
+        return;
+    }
+    auto buffer = std::make_shared<TransferBuffer>(device, VkDeviceSize(bw) * bh * block_bytes);
+    r.retain(buffer);
+    VkImageSubresourceRange sub{color_aspect, 0, 1, 0, 1};
+    r.image_access(from, sub, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    r.image_access(to, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {color_aspect, 0, 0, 1};
+    copy.imageExtent = {bw, bh, 1};
+    auto cmd = r.commands();
+    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer->handle, 1, &copy);
+    VkBufferMemoryBarrier2 bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    bar.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    bar.dstStageMask = decoder ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
+    bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = decoder ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : VK_ACCESS_2_TRANSFER_READ_BIT;
+    bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.buffer = buffer->handle;
+    bar.size = VK_WHOLE_SIZE;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.bufferMemoryBarrierCount = 1;
+    dep.pBufferMemoryBarriers = &bar;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    if (decoder) {
+        VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        ai.buffer = buffer->handle;
+        decoder->decode(guest_format,vkGetBufferDeviceAddress(device.logical(),&ai),bw,bw*bh*block_bytes,to,0,0);
+        return;
+    }
+    copy.imageExtent = to->info.extent;
+    vkCmdCopyBufferToImage(cmd, buffer->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+}
+
+// Copy the common pixels of an array, cube, or volume without routing them
+// through guest RAM. Each Vulkan volume mip has one layout for all its z slices.
+void copy_planes(Recorder &r, const ImagePtr &from, const ImagePtr &to) {
+    const bool src_volume = from->info.type == VK_IMAGE_VIEW_TYPE_3D;
+    const bool dst_volume = to->info.type == VK_IMAGE_VIEW_TYPE_3D;
+    for (uint32_t mip = 0; mip < std::min(from->info.mips,to->info.mips); ++mip) {
+        const auto planes = std::min(src_volume ? std::max(1u,from->info.extent.depth >> mip) : from->info.layers,
+                                     dst_volume ? std::max(1u,to->info.extent.depth >> mip) : to->info.layers);
+        const VkImageLayout src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        r.image_access(from,{color_aspect,mip,1,0,src_volume ? 1u : planes},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+        r.image_access(to,{color_aspect,mip,1,0,dst_volume ? 1u : planes},dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        std::vector<VkImageCopy> regions(planes);
+        for (uint32_t p = 0; p < planes; ++p) {
+            auto &copy = regions[p];
+            copy.srcSubresource = {color_aspect,mip,src_volume ? 0u : p,1};
+            copy.dstSubresource = {color_aspect,mip,dst_volume ? 0u : p,1};
+            if (src_volume) copy.srcOffset.z = p;
+            if (dst_volume) copy.dstOffset.z = p;
+            copy.extent = {std::max(1u,std::min(from->extent.width,to->extent.width) >> mip),
+                           std::max(1u,std::min(from->extent.height,to->extent.height) >> mip),1};
+        }
+        vkCmdCopyImage(r.commands(),from->handle,src,to->handle,dst,regions.size(),regions.data());
+    }
+}
+}
+
+std::array<TextureSpan,2> surface_spans(const Surface &s) {
+    return {TextureSpan{s.image,s.image_size},TextureSpan{s.mipmaps,s.mipmap_size}};
+}
+
+bool overlaps(TextureSpan a, TextureSpan b) {
+    return overlaps(a.addr,a.size,b.addr,b.size);
+}
+
+VkFormat guest_format(uint32_t format) {
+    const uint32_t base = format & 63;
+    const bool sign = format & 0x200, integer = format & 0x100, srgb = format & 0x400;
+    const auto rgba = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    switch (base) {
+    case 1: return integer ? (sign ? VK_FORMAT_R8_SINT : VK_FORMAT_R8_UINT) : (sign ? VK_FORMAT_R8_SNORM : VK_FORMAT_R8_UNORM);
+    case 2: case 3: case 8: case 9: case 10: case 11: case 12: case 0x2c: return rgba;
+    case 5: return integer ? (sign ? VK_FORMAT_R16_SINT : VK_FORMAT_R16_UINT) : (sign ? VK_FORMAT_R16_SNORM : VK_FORMAT_R16_UNORM);
+    case 6: return VK_FORMAT_R16_SFLOAT;
+    case 7: return integer ? (sign ? VK_FORMAT_R8G8_SINT : VK_FORMAT_R8G8_UINT) : (sign ? VK_FORMAT_R8G8_SNORM : VK_FORMAT_R8G8_UNORM);
+    case 0xd: return sign ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
+    case 0xe: return VK_FORMAT_R32_SFLOAT;
+    case 0xf: return integer ? (sign ? VK_FORMAT_R16G16_SINT : VK_FORMAT_R16G16_UINT) :
+        (sign ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_R16G16_UNORM);
+    case 0x10: return VK_FORMAT_R16G16_SFLOAT;
+    case 0x11: case 0x12: case 0x1c: case 0x1e: return VK_FORMAT_R32G32_SFLOAT;
+    case 0x16: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case 0x19: case 0x1b: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 0x1a: return integer ? (sign ? VK_FORMAT_R8G8B8A8_SINT : VK_FORMAT_R8G8B8A8_UINT) :
+        sign ? VK_FORMAT_R8G8B8A8_SNORM : rgba;
+    case 0x1f: case 0x2d: return integer ? (sign ? VK_FORMAT_R16G16B16A16_SINT : VK_FORMAT_R16G16B16A16_UINT) :
+        format & 0x800 ? VK_FORMAT_R16G16B16A16_SFLOAT : sign ? VK_FORMAT_R16G16B16A16_SNORM : VK_FORMAT_R16G16B16A16_UNORM;
+    case 0x20: case 0x2e: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 0x22: return sign ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_UINT;
+    case 0x23: case 0x30: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case 0x31: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case 0x32: return srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK;
+    case 0x33: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    case 0x34: return sign ? VK_FORMAT_BC4_SNORM_BLOCK : VK_FORMAT_BC4_UNORM_BLOCK;
+    case 0x35: return sign ? VK_FORMAT_BC5_SNORM_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK;
+    default: throw std::invalid_argument("unsupported Latte image format " + std::to_string(format));
+    }
+}
+
+abi::NumericClass numeric_class(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return abi::NumericClass::SInt;
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32B32A32_UINT: return abi::NumericClass::UInt;
+    default: return abi::NumericClass::Float;
+    }
+}
+
+abi::NumericClass numeric_class_from_guest(uint32_t format) {
+    const uint32_t base = format & 63;
+    if (base == 0xd || base == 0x22) return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+    if (format & 0x100) {
+        switch (base) {
+        case 1: case 5: case 7: case 0xf: case 0x1a: case 0x1f: case 0x2d:
+            return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+        default: break;
+        }
+    }
+    return abi::NumericClass::Float;
+}
+
+abi::ViewClass texture_class(const Texture &t) {
+    abi::ViewClass v;
+    switch (view_type(t.surface.dim)) {
+    case VK_IMAGE_VIEW_TYPE_CUBE: v.dim = abi::ViewDim::Cube; break;
+    case VK_IMAGE_VIEW_TYPE_3D: v.dim = abi::ViewDim::D3; break;
+    case VK_IMAGE_VIEW_TYPE_2D_ARRAY: v.dim = abi::ViewDim::D2Array; break;
+    default: break;
+    }
+    v.msaa = t.surface.dim == 6 || t.surface.dim == 7;
+    v.numeric = numeric_class_from_guest(t.surface.format);
+    return v;
+}
+
+uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
+    auto clear = depth_clears.find(s.image);
+    if (clear == depth_clears.end() || s.image_size > clear->second.size || drawn > clear->second.revision) return 0;
+    auto depth = depths.find(s.image);
+    if (depth != depths.end() && depth->second.revision > clear->second.revision) return 0;
+    if (clear->second.guest->changed_in_range({s.image,s.image_size},invalidation_counts.target_bytes)) {
+        depth_clears.erase(clear);
+        return 0;
+    }
+    return clear->second.word;
+}
+
+TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, const std::function<void()> &consume) {
+    auto &t = colors[s.image];
+    reload_reconciled(t,false);
+    VkFormat format = guest_format(s.format);
+    auto info = info_for(s, format, sampled | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, color_aspect);
+    if (info.type == VK_IMAGE_VIEW_TYPE_3D) {
+        info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        info.layers = std::exchange(info.extent.depth,1);
+    }
+    bool compatible = t.image && t.image->extent.width == s.width && t.image->extent.height == s.height &&
+        (t.image->format == format || t.image->info.alternate == format);
+    const bool remapped = compatible && !same_mip_mapping(t.layout,s);
+    if (remapped && t.planes.has_non_zero_mip()) {
+        if (consume) consume();
+        auto old_mips = t;
+        old_mips.planes.erase_zero_mip();
+        store_target(old_mips,old_mips.layout,false,false);
+        t.owned = std::move(old_mips.owned);
+    }
+    if (compatible) reconcile_coverage(t,s,false,consume);
+    const bool allocate = !compatible || t.image->info.samples != info.samples ||
+        t.image->info.layers < info.layers || t.image->info.mips < info.mips;
+    if (allocate) {
+        if (compatible) {
+            info.format = t.image->format;
+            info.alternate = t.image->info.alternate;
+        }
+        auto image = std::make_shared<Image>(device, info);
+        VkImageSubresourceRange all{color_aspect,0,info.mips,0,info.layers};
+        recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearColorValue initial{};
+        // This backing may contain a raw depth clear written for the color view. A replaced target of
+        // another size or format at the same address keeps no pixels, so only a draw after the clear rules it out.
+        if ((!t.revision || !compatible) && format == VK_FORMAT_R8G8B8A8_UNORM &&
+            info.type == VK_IMAGE_VIEW_TYPE_2D && info.mips == 1 && info.samples == VK_SAMPLE_COUNT_1_BIT) {
+            uint32_t word = depth_clear_color(s,t.drawn);
+            for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
+        }
+        vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        if (compatible && t.revision) {
+            if (consume) consume();
+            copy_pixels(t.image,image);
+        }
+        previous_colors.try_emplace(s.image,t);
+        auto watch = compatible && same_coverage(t.layout,s) ? t.guest : watch_target(s);
+        color_index.replace(t.layout,s);
+        ++target_coverage_epoch;
+        auto owned = compatible ? std::move(t.owned) : Intervals{};
+        const uint64_t prev_drawn = compatible ? t.drawn : 0;
+        t = {s,std::move(image),compatible ? t.revision : 0,std::move(watch),
+             compatible ? std::move(t.planes) : PlaneSet{},{}};
+        t.owned = std::move(owned);
+        t.drawn = prev_drawn;
+    } else if (!matches(t.layout,s)) {
+        previous_colors.try_emplace(s.image,t);
+        color_index.replace(t.layout,s);
+        ++target_coverage_epoch;
+        if (!same_coverage(t.layout,s)) t.guest = watch_target(s);
+        t.layout = s;
+        t.saved_hash.reset();
+    }
+    if (remapped) {
+        if (consume) consume();
+        t.planes.erase_non_zero_mip();
+        if (t.planes.empty()) t.revision = 0;
+        const bool upload = raw_color_transfer(s) && s.mipmap_size && mapped_memory(s.mipmaps,s.mipmap_size);
+        for (uint32_t level = 1; level < info.mips; ++level) {
+            if (upload) {
+                for (uint32_t slice = 0; slice < info.layers; ++slice) {
+                    uint32_t width,height;
+                    recorder.upload_plane(t.image,color_aspect,level,slice,read_level(s,level,slice,width,height));
+                }
+            } else {
+                VkImageSubresourceRange sub{color_aspect,level,1,0,info.layers};
+                constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                recorder.image_access(t.image,sub,dst,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                const VkClearColorValue clear{};
+                vkCmdClearColorImage(recorder.commands(),t.image->handle,dst,&clear,1,&sub);
+            }
+        }
+    }
+    VkImageSubresourceRange sub{color_aspect, mip, 1, layer, 1};
+    return {t.image, t.image->subview(format, VK_IMAGE_VIEW_TYPE_2D, sub), sub, format};
+}
+
+void Resources::copy_pixels(const ImagePtr &from, const ImagePtr &to) {
+    if (from->info.samples == to->info.samples) return copy_planes(recorder,from,to);
+    if (from->info.samples != VK_SAMPLE_COUNT_1_BIT && to->info.samples != VK_SAMPLE_COUNT_1_BIT)
+        throw std::invalid_argument("different multisample counts on two Latte views");
+    const bool expand = from->info.samples == VK_SAMPLE_COUNT_1_BIT;
+    const auto layers = std::min(from->info.layers,to->info.layers);
+    const VkExtent2D size{std::min(from->extent.width,to->extent.width),std::min(from->extent.height,to->extent.height)};
+    if (!expand) return recorder.resolve_color(from,to,size,layers);
+    for (unsigned layer = 0; layer < layers; ++layer) expand_color(from,to,layer,layer,size);
+}
+
+void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer,
+                             VkExtent2D size) {
+    VkImageSubresourceRange source_range{color_aspect,0,1,src_layer,1}, dest_range{color_aspect,0,1,dst_layer,1};
+    auto &pipeline = copy_pipelines[{to->format,to->info.samples}];
+    if (!pipeline) {
+        const auto numeric = numeric_class(to->format);
+        auto [it,fresh] = copy_shaders.try_emplace(numeric);
+        if (fresh) it->second = build_fullscreen_copy_recipe(numeric);
+        PipelineState state;
+        state.samples = to->info.samples;
+        state.color_count = 1;
+        state.colors[0].format = to->format;
+        state.colors[0].mask = 15;
+        pipeline = PipelineFactory(device).build(state,it->second.vs,it->second.ps,false).pipeline;
+    }
+    auto src = from->subview(from->format,VK_IMAGE_VIEW_TYPE_2D,source_range);
+    const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    auto source = device.descriptors().image(src,layout,from,recorder);
+    recorder.bind_graphics(std::span(&source,1));
+    recorder.retain(pipeline);
+    recorder.image_access(from,source_range,layout,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    recorder.image_access(to,dest_range,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = to->subview(to->format,VK_IMAGE_VIEW_TYPE_2D,dest_range);
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    info.renderArea.extent = size;
+    info.layerCount = info.colorAttachmentCount = 1;
+    info.pColorAttachments = &color;
+    abi::PushConstants push{};
+    push.copy_image_slot = source->index;
+    // Descriptor acquisition may submit the old command buffer under pressure.
+    auto cmd = recorder.commands();
+    vkCmdBeginRendering(cmd,&info);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle);
+    DrawState dynamic{};
+    dynamic.viewport = {0,0,float(size.width),float(size.height),0,1};
+    dynamic.scissor.extent = size;
+    dynamic.record(cmd);
+    vkCmdPushConstants(cmd,device.descriptors().graphics,Bindings::stages,0,sizeof(push),&push);
+    vkCmdDraw(cmd,3,1,0,0);
+    vkCmdEndRendering(cmd);
+    recorder.notify_graphics_state_dirty();
+}
+VkSampleCountFlags Resources::supported_samples(VkFormat format, VkImageUsageFlags attachment) {
+    auto [it,inserted] = sample_counts.try_emplace({format,attachment});
+    if (inserted) {
+        VkImageFormatProperties props{};
+        if (vkGetPhysicalDeviceImageFormatProperties(device.gpu(),format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+                sampled | attachment,alternate(format) == VK_FORMAT_UNDEFINED ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,&props) == VK_SUCCESS)
+            it->second = props.sampleCounts;
+    }
+    return it->second;
+}
+
+VkFormat Resources::depth_format() {
+    if (cached_depth_format == VK_FORMAT_UNDEFINED)
+        cached_depth_format = supported_samples(VK_FORMAT_D32_SFLOAT_S8_UINT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+            ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
+    return cached_depth_format;
+}
+
+TextureView Resources::depth(const Surface &s, uint32_t layer, const std::function<void()> &consume) {
+    auto &t = depths[s.image];
+    reload_reconciled(t,true);
+    bool compatible = t.image && t.layout.width == s.width && t.layout.height == s.height &&
+        t.layout.aa == s.aa;
+    if (compatible) reconcile_coverage(t,s,true,consume);
+    if (!compatible || layer >= t.image->info.layers) {
+        constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        auto info = info_for(s, depth_format(), sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspect);
+        auto next = std::make_shared<Image>(device, info);
+        VkImageSubresourceRange all{aspect,0,1,0,info.layers};
+        recorder.image_access(next,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearDepthStencilValue initial{1,0};
+        vkCmdClearDepthStencilImage(recorder.commands(),next->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        if (compatible) {
+            if (consume) consume();
+            VkImageSubresourceRange common{aspect,0,1,0,t.image->info.layers};
+            const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            recorder.image_access(t.image,common,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.image_access(next,common,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkImageCopy copies[2]{};
+            for (unsigned i=0; i<2; ++i) {
+                auto &copy = copies[i];
+                copy.srcSubresource = copy.dstSubresource = {
+                    i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,0,0,common.layerCount};
+                copy.extent = info.extent;
+            }
+            vkCmdCopyImage(recorder.commands(),t.image->handle,src,next->handle,dst,2,copies);
+        }
+        previous_depths.try_emplace(s.image,t);
+        auto watch = compatible && same_coverage(t.layout,s) ? t.guest : watch_target(s);
+        depth_index.replace(t.layout,s);
+        ++target_coverage_epoch;
+        auto owned = compatible ? std::move(t.owned) : Intervals{};
+        const uint64_t prev_drawn = compatible ? t.drawn : 0;
+        t = {s,std::move(next),compatible ? t.revision : 0,std::move(watch),
+             compatible ? std::move(t.planes) : PlaneSet{},{}};
+        t.owned = std::move(owned);
+        t.drawn = prev_drawn;
+    } else if (!matches(t.layout,s)) {
+        previous_depths.try_emplace(s.image,t);
+        if (!same_coverage(t.layout,s)) {
+            t.guest = watch_target(s);
+            depth_index.replace(t.layout,s);
+            ++target_coverage_epoch;
+        }
+        t.layout = s;
+    }
+    VkImageSubresourceRange sub{t.image->info.aspects, 0, 1, layer, 1};
+    const auto format = t.image->format;
+    return {t.image, t.image->subview(format, VK_IMAGE_VIEW_TYPE_2D, sub), sub, format};
+}
+
+void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool depth) {
+    auto &targets = depth ? depths : colors;
+    auto &previous = depth ? previous_depths : previous_colors;
+    auto it = targets.find(s.image);
+    if (it != targets.end()) {
+        auto &target = it->second;
+        const auto plane = std::pair{mip,layer};
+        const bool missing = !target.planes.contains(plane);
+        const auto span = level_span(target.layout,mip);
+        const bool claims = span.size && !target.owned.contains(span);
+        if (target.saved_hash || missing || claims || (!depth_clears.empty() && depth_clears.contains(s.image)))
+            previous.try_emplace(s.image,target);
+        if (missing) target.planes.insert(plane);
+        if (!target.revision) ++target_coverage_epoch;
+        target.revision = target.drawn = ++revision;
+        target.saved_hash.reset();
+        if (claims) claim(target,span);
+    }
+}
+
+void Resources::record_baseline(TextureSpan span) {
+    if (!span.size) return;
+    const auto *src = mapped_memory(span.addr,span.size);
+    if (!src) return;
+    if (!baseline) baseline = map_shadow();
+    std::memcpy(baseline.get()+span.addr,src,span.size);
+}
+
+// Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
+// old spans and release any owned bytes that fall outside the new surface coverage.
+void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, const std::function<void()> &consume) {
+    if (!t.image || !t.revision || same_coverage(t.layout,s)) return;
+    if (t.guest && !t.owned.ranges.empty()) {
+        std::vector<TextureSpan> written;
+        for (auto span : surface_spans(t.layout))
+            if (span.size) t.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get());
+        if (!written.empty()) {
+            for (auto part : written) t.owned.remove(part);
+            cpu_claims.insert(cpu_claims.end(),written.begin(),written.end());
+            t.saved_hash.reset();
+            if (depth) depth_clears.erase(t.layout.image);
+            if (t.image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
+                t.reload = true;
+                if (consume) consume();
+                reload_reconciled(t,depth);
+            }
+        }
+    }
+    Intervals dropped = t.owned;
+    for (auto span : surface_spans(s))
+        if (span.size) dropped.remove(span);
+    if (!dropped.ranges.empty()) {
+        const auto limits = dropped.parts();
+        if (consume) consume();
+        store_target(t,t.layout,depth,false,limits);
+        for (auto part : limits) t.owned.remove(part);
+    }
+}
+
+// The newest writer owns the bytes it drew.
+void Resources::claim(Target &owner, TextureSpan span) {
+    auto &keys = scratch_keys;
+    auto take = [&](SurfaceIndex &index, auto &targets, auto &previous) {
+        index.find(span,keys);
+        for (auto key : keys) {
+            auto &other = targets.at(key);
+            if (&other == &owner || !other.owned.overlaps(span)) continue;
+            previous.try_emplace(key,other);
+            other.owned.remove(span);
+        }
+    };
+    take(color_index,colors,previous_colors);
+    take(depth_index,depths,previous_depths);
+    if (owner.guest) {
+        // The draw replaces what the CPU wrote inside span; protect any unannounced CPU writes on
+        // shared pages of bytes owner already owned outside span before advancing those watches.
+        std::vector<TextureSpan> stale;
+        uint64_t bytes{};
+        const bool had_owned = !owner.owned.ranges.empty();
+        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr);
+        if (had_owned && !stale.empty()) {
+            bool outside = false;
+            const uint64_t s_end = uint64_t(span.addr)+span.size;
+            auto drop = [&](uint32_t a, uint64_t b) {
+                if (b <= a) return;
+                const TextureSpan piece{a,uint32_t(b-a)};
+                if (!owner.owned.overlaps(piece)) return;
+                owner.owned.remove(piece);
+                cpu_claims.push_back(piece);
+                outside = true;
+            };
+            for (auto part : stale) {
+                const uint64_t p_end = uint64_t(part.addr)+part.size;
+                if (part.addr < span.addr) drop(part.addr,std::min(p_end,uint64_t(span.addr)));
+                if (p_end > s_end) drop(uint32_t(std::max<uint64_t>(part.addr,s_end)),p_end);
+            }
+            if (outside && owner.image && owner.image->info.samples == VK_SAMPLE_COUNT_1_BIT)
+                owner.reload = true;
+        }
+    }
+    owner.owned.add(span);
+    record_baseline(span);
+}
+
+// Heap reuse can skip the invalidate, so the CPU also claims the pages it wrote since a target's last check.
+std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target *skip) {
+    std::vector<TextureSpan> claims;
+    std::vector<uint32_t> keys;
+    auto check = [&](auto &targets, const SurfaceIndex &index, bool depth) {
+        index.find(span,keys);
+        for (auto key : keys) {
+            auto &target = targets.at(key);
+            if (&target == skip || !target.guest || !target.image || target.owned.ranges.empty()) continue;
+            std::vector<TextureSpan> written;
+            target.guest->changed_in_range(span,invalidation_counts.target_bytes,false,&written,baseline.get());
+            if (written.empty()) continue;
+            for (auto part : written) target.owned.remove(part);
+            claims.insert(claims.end(),written.begin(),written.end());
+            target.saved_hash.reset();
+            if (depth) depth_clears.erase(key);
+            if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+        }
+    };
+    check(colors,color_index,false);
+    check(depths,depth_index,true);
+    cpu_claims.insert(cpu_claims.end(),claims.begin(),claims.end());
+    return claims;
+}
+
+ImagePtr Resources::drawn_color(const Surface &s) {
+    auto it = colors.find(s.image);
+    if (it == colors.end() || !it->second.revision) return nullptr;
+    if (!it->second.reload) return it->second.image;
+    store_target(it->second,it->second.layout,false,false);
+    return nullptr;
+}
+
+bool Resources::copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
+                           uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size) {
+    if (from == to && src_mip == dst_mip && src_layer == dst_layer) return true;
+    if (from->format != to->format && alternate(from->format) != to->format) return false;
+    if (from->info.samples == VK_SAMPLE_COUNT_1_BIT && to->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+        if (src_mip || from->format != to->format) {
+            auto plane = std::make_shared<Image>(device,size,to->format);
+            if (!copy_color(from,plane,src_mip,src_layer,0,0,size)) return false;
+            expand_color(plane,to,0,dst_layer,size);
+        } else {
+            expand_color(from,to,src_layer,dst_layer,size);
+        }
+        return true;
+    }
+    const bool resolve = from->info.samples != to->info.samples;
+    if (resolve && (to->info.samples != VK_SAMPLE_COUNT_1_BIT || from->format != to->format)) {
+        if (to->info.samples != VK_SAMPLE_COUNT_1_BIT) return false;
+        auto flat = std::make_shared<Image>(device,size,from->format);
+        return copy_color(from,flat,src_mip,src_layer,0,0,size) &&
+               copy_color(flat,to,0,0,dst_mip,dst_layer,size);
+    }
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const auto stage = resolve ? VK_PIPELINE_STAGE_2_RESOLVE_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
+    recorder.image_access(from,{color_aspect,src_mip,1,src_layer,1},src,stage,VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(to,{color_aspect,dst_mip,1,dst_layer,1},dst,stage,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageSubresourceLayers a{color_aspect,src_mip,src_layer,1}, b{color_aspect,dst_mip,dst_layer,1};
+    if (resolve) {
+        VkImageResolve region{a,{},b,{},{size.width,size.height,1}};
+        vkCmdResolveImage(recorder.commands(),from->handle,src,to->handle,dst,1,&region);
+    } else {
+        VkImageCopy region{a,{},b,{},{size.width,size.height,1}};
+        vkCmdCopyImage(recorder.commands(),from->handle,src,to->handle,dst,1,&region);
+    }
+    return true;
+}
+
+bool Resources::copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
+                             uint32_t dst_mip, uint32_t dst_layer) {
+    if (!from.image || !to.image || from.dim == 2 || to.dim == 2 || is_block_compressed(from.format) ||
+        is_block_compressed(to.format) || src_mip >= from.mip_levels || dst_mip >= to.mip_levels ||
+        src_mip >= 14 || dst_mip >= 14 || (src_mip && !from.mipmaps) || (dst_mip && !to.mipmaps))
+        return false;
+    VkExtent2D size{std::max(1u,uint32_t(from.width) >> src_mip),std::max(1u,uint32_t(from.height) >> src_mip)};
+    auto source = drawn_color(from);
+    if (!source && !drawn_color(to)) return false;
+    if (source && (src_mip >= source->info.mips || src_layer >= source->info.layers ||
+                   size.width > std::max(1u,source->extent.width >> src_mip) ||
+                   size.height > std::max(1u,source->extent.height >> src_mip)))
+        return false;
+    const auto format = guest_format(to.format);
+    const auto source_format = source ? source->format : guest_format(from.format);
+    if (size.width != std::max(1u,uint32_t(to.width) >> dst_mip) ||
+        size.height != std::max(1u,uint32_t(to.height) >> dst_mip) ||
+        (source_format != format && alternate(source_format) != format))
+        return false;
+    if (!source) {
+        const uint32_t base = from.format & 63;
+        if (from.aa || src_layer >= from.depth || latte::packed_widths(base)[0] ||
+            (base >= 0x2c && base <= 0x2e) || base == 0x30 || base == 0x11 || base == 0x12 || base == 0x1c)
+            return false;
+        uint32_t width, height;
+        auto rows = read_level(from,src_mip,src_layer,width,height);
+        source = std::make_shared<Image>(device,size,source_format);
+        recorder.upload_plane(source,color_aspect,0,0,rows);
+        src_mip = src_layer = 0;
+    }
+    const auto info = info_for(to,format,sampled,color_aspect);
+    if (dst_mip >= info.mips || dst_layer >= info.layers) return false;
+    auto dest = color(to,dst_mip,dst_layer);
+    if (!copy_color(source,dest.image,src_mip,src_layer,dst_mip,dst_layer,size)) return false;
+    written(to,dst_mip,dst_layer);
+    return true;
+}
+
+bool Resources::resolve_color(const Surface &from, const Surface &to, VkExtent2D size) {
+    auto source = drawn_color(from);
+    if (!source || !size.width || !size.height || size.width > std::min(source->extent.width,uint32_t(to.width)) ||
+        size.height > std::min(source->extent.height,uint32_t(to.height)))
+        return false;
+    if (from.image == to.image) return true;
+    auto dest = color(to);
+    if (!copy_color(source,dest.image,0,0,0,0,size)) return false;
+    written(to);
+    return true;
+}
+
+bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
+                           uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order, uint8_t *memory) {
+    auto found = depths.find(from.image);
+    if (found == depths.end() || !found->second.image || src_layer >= found->second.image->info.layers ||
+        found->second.image->extent.width != from.width || found->second.image->extent.height != from.height)
+        return false;
+    uint32_t format = to.format;
+    if (format != 5 && format != 0x11 && format != 0x12 && format != 0x0e && format != 0x1c) return false;
+    const bool stencil = (mode & 8) && (format == 0x11 || format == 0x12 || format == 0x1c);
+    if (!(mode & 4) && !stencil) return true;
+    reload_reconciled(found->second,true);
+    auto image = found->second.image;
+    if (image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+        auto desc = image->info;
+        desc.type = VK_IMAGE_VIEW_TYPE_2D;
+        desc.samples = VK_SAMPLE_COUNT_1_BIT;
+        desc.layers = desc.mips = 1;
+        auto flat = std::make_shared<Image>(device,desc);
+        VkImageSubresourceRange source{desc.aspects,0,1,src_layer,1}, dest{desc.aspects,0,1,0,1};
+        constexpr auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        recorder.image_access(image,source,layout,tests | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        recorder.image_access(flat,dest,layout,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        attachment.imageView = image->subview(image->format,VK_IMAGE_VIEW_TYPE_2D,source);
+        attachment.imageLayout = attachment.resolveImageLayout = layout;
+        attachment.resolveImageView = flat->view;
+        attachment.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.renderArea.extent = flat->extent;
+        rendering.layerCount = 1;
+        rendering.pDepthAttachment = rendering.pStencilAttachment = &attachment;
+        vkCmdBeginRendering(recorder.commands(),&rendering);
+        vkCmdEndRendering(recorder.commands());
+        image = std::move(flat);
+        src_layer = 0;
+    }
+    std::vector<uint8_t> depths, stencils;
+    if (mode & 4) depths = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4);
+    if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1);
+    std::optional<MemoryScope> scope;
+    if (memory) scope.emplace(memory);
+    uint32_t width, height;
+    auto rows = read_level(to,0,dst_layer,width,height,depth_order);
+    const auto stride = format_bits(format) / 8;
+    for (uint32_t y = rect[1]; y < std::min({height,image->extent.height,rect[3]}); ++y) {
+        for (uint32_t x = rect[0]; x < std::min({width,image->extent.width,rect[2]}); ++x) {
+            auto *dst = rows.data() + (size_t(y)*width + x)*stride;
+            const size_t i = size_t(y)*image->extent.width + x;
+            if (mode & 4) {
+                uint32_t value;
+                std::memcpy(&value,depths.data()+i*4,4);
+                const bool unorm = image->format == VK_FORMAT_D24_UNORM_S8_UINT;
+                const float z = unorm ? (value & 0xffffffu) / 16777215.f : std::bit_cast<float>(value);
+                const unsigned count = format == 5 ? 2u : (format == 0x11 || format == 0x12) ? 3u : 4u;
+                if (format == 0x12) value = latte::pack_depth24_float(z);
+                else if (count < 4) value = std::lround(std::clamp(double(z),0.,1.) * ((1u << (8*count))-1));
+                else value = std::bit_cast<uint32_t>(z);
+                for (unsigned n = 0; n < count; ++n) dst[n] = value >> (8*n);
+            }
+            if (stencil) dst[format == 0x1c ? 4 : 3] = stencils[i];
+        }
+    }
+    write_level(to,0,dst_layer,rows,depth_order);
+    scope.reset();
+    if (!depth_order) guest_changed(to.image,to.image_size,0,from.image,true);
+    return true;
+}
+
+bool Resources::store_target(Target &target, const Surface &s, bool depth, bool exported,
+                             std::span<const TextureSpan> limits) {
+    // An export keeps this target's bytes but must not hide the CPU's writes to other targets.
+    auto claim_spans = [&] {
+        for (auto span : surface_spans(s))
+            if (span.size) for (auto part : claim_written(span,exported ? &target : nullptr)) target.owned.remove(part);
+    };
+    claim_spans();
+    Intervals mask;
+    std::set<std::pair<uint32_t,uint32_t>> planes;
+    target.planes.for_each([&](uint32_t mip, uint32_t layer) {
+        const auto level = level_span(s,mip);
+        auto add = [&](TextureSpan within) {
+            if (!within.size) return;
+            for (auto part : target.owned.parts(within)) {
+                mask.add(part);
+                planes.emplace(mip,layer);
+            }
+        };
+        if (limits.empty()) add(level);
+        for (auto limit : limits)
+            if (limit.size) add(intersect(level,limit));
+    });
+    if (planes.empty()) return true;
+    const auto &source = target.image;
+    const bool guest_mapped = s.image_size && mapped_memory(s.image,s.image_size) &&
+        (!s.mipmap_size || mapped_memory(s.mipmaps,s.mipmap_size));
+    if (!source || !guest_mapped || source->info.type == VK_IMAGE_VIEW_TYPE_3D ||
+        source->extent.width != s.width || source->extent.height != s.height)
+        return false;
+    if (!shadow) shadow = map_shadow();
+    uint8_t *const shadow_base = shadow.get();
+    std::vector<std::vector<uint8_t>> preload;
+    for (auto part : mask.parts()) {
+        preload.emplace_back(MEM(part.addr),MEM(part.addr)+part.size);
+        std::memcpy(shadow_base+part.addr,preload.back().data(),part.size);
+    }
+    const auto base = s.format & 63;
+    if (depth) {
+        Surface packed = s;
+        packed.format = base;
+        // copy_depth reconciles its source first, which is this target.
+        const bool reload = std::exchange(target.reload,false);
+        for (auto [mip,layer] : planes) {
+            if (layer >= s.depth ||
+                !copy_depth(target.layout,layer,packed,layer,12,{0,0,s.width,s.height},true,shadow_base)) {
+                target.reload = reload;
+                return false;
+            }
+        }
+        target.reload = reload;
+    } else {
+        const auto format = guest_format(s.format);
+        if ((source->format != format && source->info.alternate != format) || !raw_color_transfer(s))
+            return false;
+        for (auto [mip,layer] : planes) {
+            if (mip >= s.mip_levels || (mip && !s.mipmaps) || layer >= s.depth) continue;
+            ImagePtr plane = source;
+            uint32_t src_layer = layer;
+            if (source->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                plane = std::make_shared<Image>(device,source->extent,source->format);
+                if (!copy_color(source,plane,mip,layer,0,0,source->extent)) return false;
+                src_layer = 0;
+            }
+            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8);
+            MemoryScope scope(shadow_base);
+            write_level(s,mip,layer,rows);
+        }
+    }
+    // The CPU may have written during the readback waits.
+    claim_spans();
+    struct WriteSlice { TextureSpan owned; const uint8_t *before; };
+    std::vector<WriteSlice> write_slices;
+    Intervals written_intervals, written_pages_set;
+    auto collect_writes = [&] {
+        write_slices.clear();
+        written_intervals = {};
+        written_pages_set = {};
+        size_t idx = 0;
+        for (auto part : mask.parts()) {
+            const auto *before = preload[idx++].data();
+            for (auto owned : target.owned.parts(part)) {
+                write_slices.push_back({owned,before+(owned.addr-part.addr)});
+                written_intervals.add(owned);
+                const uint32_t p_start = owned.addr & ~(kBlockBytes-1u);
+                const uint64_t p_end = (uint64_t(owned.addr)+owned.size+kBlockBytes-1u) & ~uint64_t(kBlockBytes-1u);
+                written_pages_set.add({p_start,uint32_t(p_end-p_start)});
+            }
+        }
+    };
+    collect_writes();
+    if (!write_slices.empty()) {
+        // Claim any pre-existing CPU writes on adjacent or overlapping targets sharing the 4 KiB pages
+        // we are about to write, before our own copy_unchanged dirties those pages.
+        for (auto page_span : written_pages_set.parts())
+            for (auto part : claim_written(page_span,exported ? &target : nullptr))
+                target.owned.remove(part);
+        collect_writes();
+    }
+    if (!write_slices.empty()) {
+        const auto written_pages = written_pages_set.parts();
+        // Scan all tracked pages overlapping written_pages so pre-existing faults are visible before snapshotting.
+        Intervals tracked_pages;
+        auto gather_tracked = [&](SurfaceIndex &index, auto &targets) {
+            for (auto page_span : written_pages) {
+                index.find(page_span,scratch_keys);
+                for (auto key : scratch_keys) {
+                    const auto &guest = targets.at(key).guest;
+                    if (!guest) continue;
+                    for (const auto &plane : guest->planes) {
+                        if (!plane.tracked) continue;
+                        const auto hit = intersect(plane.guest,page_span);
+                        if (!hit.size) continue;
+                        const uint32_t p_start = hit.addr & ~(kBlockBytes-1u);
+                        const uint64_t p_end = (uint64_t(hit.addr)+hit.size+kBlockBytes-1u) & ~uint64_t(kBlockBytes-1u);
+                        tracked_pages.add({p_start,uint32_t(p_end-p_start)});
+                    }
+                }
+            }
+        };
+        gather_tracked(color_index,colors);
+        gather_tracked(depth_index,depths);
+        const auto tracked_spans = tracked_pages.parts();
+        for (auto span : tracked_spans) writes.written(span);
+
+        auto hash_spans = [](const std::vector<TextureSpan> &spans, bool &ok) {
+            uint64_t h = 0;
+            for (auto u : spans) {
+                const auto *p = mapped_memory(u.addr,u.size);
+                if (!p) { ok = false; return uint64_t(0); }
+                h = h * 0x9E3779B97F4A7C15ull ^ hash_bytes(p,u.size);
+            }
+            return h;
+        };
+        struct CleanWatchPage {
+            TargetWatch::Plane *plane;
+            size_t index;
+            uint32_t page;
+            std::vector<TextureSpan> untouched;
+            uint64_t untouched_hash;
+        };
+        std::vector<CleanWatchPage> clean_pages;
+        auto snapshot_clean = [&](SurfaceIndex &index, auto &targets) {
+            for (auto page_span : written_pages) {
+                index.find(page_span,scratch_keys);
+                for (auto key : scratch_keys) {
+                    const auto &guest = targets.at(key).guest;
+                    if (!guest) continue;
+                    for (auto &plane : guest->planes) {
+                        const auto hit = intersect(plane.guest,page_span);
+                        if (!hit.size) continue;
+                        const auto first = hit.addr/kBlockBytes-plane.guest.addr/kBlockBytes;
+                        const auto end = uint64_t(hit.addr)+hit.size;
+                        const auto last = (end-1)/kBlockBytes-plane.guest.addr/kBlockBytes+1;
+                        for (size_t i = first; i < last; ++i) {
+                            const auto part = plane.page(i);
+                            const uint32_t page = part.addr & ~(kBlockBytes-1u);
+                            const auto *part_bytes = mapped_memory(part.addr,part.size);
+                            if (!part_bytes) continue;
+                            bool clean = false;
+                            if (plane.tracked) {
+                                clean = plane.pages[i].epoch >= writes.page_epoch(page);
+                            } else {
+                                uint64_t ignored{};
+                                clean = writes.hash_page(part,part_bytes,false,ignored) == plane.pages[i].hash;
+                            }
+                            if (!clean) continue;
+                            Intervals rem;
+                            rem.add(part);
+                            for (auto w : written_intervals.parts(part)) rem.remove(w);
+                            auto untouched = rem.parts();
+                            bool ok = true;
+                            const uint64_t h = hash_spans(untouched,ok);
+                            if (ok) clean_pages.push_back({&plane,i,page,std::move(untouched),h});
+                        }
+                    }
+                }
+            }
+        };
+        snapshot_clean(color_index,colors);
+        snapshot_clean(depth_index,depths);
+
+        std::vector<uint32_t> conflicted_pages;
+        for (const auto &slice : write_slices) {
+            uint32_t cur = slice.owned.addr, rem = slice.owned.size;
+            while (rem) {
+                const uint32_t page = cur & ~(kBlockBytes-1u);
+                const uint32_t chunk = std::min(rem,kBlockBytes-(cur-page));
+                if (copy_unchanged(MEM(cur),shadow_base+cur,slice.before+(cur-slice.owned.addr),chunk,
+                                   baseline ? baseline.get()+cur : nullptr))
+                    conflicted_pages.push_back(page);
+                cur += chunk;
+                rem -= chunk;
+            }
+        }
+        // Re-arm write-protection BEFORE re-hashing untouched bytes so any concurrent CPU write is caught
+        // either by the hash mismatch (if before scan) or by a subsequent WP fault (if after scan).
+        for (auto span : tracked_spans) writes.written(span);
+        for (const auto &entry : clean_pages) {
+            if (std::ranges::find(conflicted_pages,entry.page) != conflicted_pages.end()) continue;
+            bool ok = true;
+            if (hash_spans(entry.untouched,ok) != entry.untouched_hash || !ok) continue;
+            if (entry.plane->tracked) {
+                entry.plane->pages[entry.index].epoch = writes.page_epoch(entry.page);
+            } else {
+                const auto part = entry.plane->page(entry.index);
+                if (const auto *part_bytes = mapped_memory(part.addr,part.size)) {
+                    uint64_t ignored{};
+                    entry.plane->pages[entry.index].hash = writes.hash_page(part,part_bytes,false,ignored);
+                }
+            }
+        }
+    }
+    // The readbacks submitted the recording, so a later discard keeps this release.
+    for (auto part : mask.parts()) target.owned.remove(part);
+    for (auto span : surface_spans(s)) {
+        if (!span.size) continue;
+        invalidate(span.addr,span.size);
+    }
+    return true;
+}
+
+void Resources::store_surface(const Surface &s) {
+    auto &targets = (s.use & 4) ? depths : colors;
+    auto it = targets.find(s.image);
+    if (it == targets.end()) return;
+    // A target the CPU claimed bytes of stores the rest in its own layout, as the claim's guest bytes use it.
+    auto &target = it->second;
+    if (store_target(target,target.reload ? target.layout : s,s.use & 4,true)) target.saved_hash = guest_contents(target.layout);
+}
+
+std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t address, uint32_t bytes) {
+    auto contains = [=](uint32_t start, uint32_t size) {
+        return size && start >= address && uint64_t(start) + size <= uint64_t(address) + bytes;
+    };
+    std::vector<std::pair<Target *,bool>> saved;
+    auto collect = [&](auto &targets, bool depth) {
+        for (auto &[key,target] : targets)
+            if (target.revision && contains(key,target.layout.image_size) &&
+                (!target.layout.mipmap_size || contains(target.layout.mipmaps,target.layout.mipmap_size)))
+                saved.emplace_back(&target,depth);
+    };
+    collect(colors,false);
+    collect(depths,true);
+    std::ranges::sort(saved,{},[](auto item) { return item.first->revision; });
+    for (auto [target,depth] : saved)
+        target->saved_hash = store_target(*target,target->layout,depth,true) ? guest_contents(target->layout) : std::nullopt;
+    std::vector<MultisampleBacking> multisample;
+    for (auto [target,depth] : saved) {
+        if (!target->saved_hash || target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) continue;
+        auto backing = MultisampleBacking{
+            target->layout,std::move(target->image),target->planes.to_set(),*target->saved_hash,depth,{}
+        };
+        if (depth) {
+            if (auto raw = depth_clears.extract(backing.layout.image); !raw.empty() &&
+                raw.mapped().revision == target->revision && raw.mapped().size >= backing.layout.image_size)
+                backing.raw_depth_word = raw.mapped().word;
+        }
+        (depth ? depth_index : color_index).erase(backing.layout);
+        (depth ? depths : colors).erase(backing.layout.image);
+        ++target_coverage_epoch;
+        multisample.push_back(std::move(backing));
+    }
+    return multisample;
+}
+
+std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> backings) {
+    std::vector<Surface> imported;
+    for (auto &backing : backings) {
+        auto &s = backing.layout;
+        if (guest_contents(s) != backing.saved_hash) continue;
+        auto &target = (backing.depth ? depths : colors)[s.image];
+        (backing.depth ? depth_index : color_index).replace(target.layout,s);
+        ++target_coverage_epoch;
+        target = {s,std::move(backing.image),++revision,watch_target(s),PlaneSet::from_set(backing.planes),backing.saved_hash};
+        target.drawn = target.revision;
+        if (backing.raw_depth_word && target.guest)
+            depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,*backing.raw_depth_word,target.revision,target.guest});
+        s.use = (s.use & ~4u) | (backing.depth ? 4u : 0u);
+        imported.push_back(s);
+    }
+    return imported;
+}
+
+void Resources::reload_target(Target &target, bool depth) {
+    const auto &s = target.layout;
+    const auto &image = target.image;
+    const uint32_t format = s.format & 63;
+    target.planes.for_each([&](uint32_t mip, uint32_t layer) {
+        uint32_t width, height;
+        auto rows = read_level(s,mip,layer,width,height,depth);
+        if (!depth) {
+            recorder.upload_plane(image,color_aspect,mip,layer,rows);
+            return;
+        }
+        const size_t texels = size_t(width)*height;
+        const auto stride = format_bits(s.format) / 8;
+        std::vector<uint8_t> depth_plane(texels*4), stencil_plane(texels);
+        for (size_t i = 0; i < texels; ++i) {
+            const auto *src = rows.data()+i*stride;
+            float z;
+            switch (format) {
+            case 5: z = (src[0] | uint32_t(src[1]) << 8) / 65535.f; break;
+            case 0x11: case 0x12: {
+                const uint32_t packed = src[0] | uint32_t(src[1]) << 8 | uint32_t(src[2]) << 16;
+                z = format == 0x12 ? latte::unpack_depth24_float(packed) : packed / 16777215.f;
+                stencil_plane[i] = src[3];
+                break;
+            }
+            default:
+                std::memcpy(&z,src,4);
+                if (format == 0x1c) stencil_plane[i] = src[4];
+                break;
+            }
+            uint32_t word = std::bit_cast<uint32_t>(z);
+            if (image->format == VK_FORMAT_D24_UNORM_S8_UINT)
+                word = std::lround(std::clamp(double(z),0.,1.) * 16777215.);
+            std::memcpy(depth_plane.data()+i*4,&word,4);
+        }
+        recorder.upload_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,depth_plane);
+        if (format == 0x11 || format == 0x12 || format == 0x1c)
+            recorder.upload_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,layer,stencil_plane);
+    });
+    target.revision = ++revision;
+    if (target.guest) target.guest->refresh();
+    target.saved_hash.reset();
+}
+
+void Resources::reload_reconciled(Target &target, bool depth) {
+    if (!target.reload) return;
+    store_target(target,target.layout,depth,false);
+    (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
+    reload_target(target,depth);
+    target.reload = false;
+}
+
+void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
+    std::vector<std::pair<Target *,bool>> aliased;
+    auto collect = [&](auto &targets, bool depth) {
+        for (auto &[key,target] : targets) {
+            if (!target.revision || !std::ranges::any_of(ranges,[&](auto span) {
+                return overlaps(target.layout,span.addr,span.size);
+            })) continue;
+            if (target.image->info.samples != VK_SAMPLE_COUNT_1_BIT || target.layout.tile_mode == 3 ||
+                target.layout.tile_mode == 7) throw std::invalid_argument("stream alias sample count or tile mode");
+            aliased.emplace_back(&target,depth);
+        }
+    };
+    collect(colors,false);
+    collect(depths,true);
+    std::ranges::sort(aliased,{},[](auto item) { return item.first->revision; });
+    for (auto [target,depth] : aliased)
+        if (!store_target(*target,target->layout,depth,true)) throw std::invalid_argument("stream alias format");
+}
+
+void Resources::reload_stream(std::span<const TextureSpan> ranges) {
+    bump_batch();
+    for (auto span : ranges) if (span.size) invalidate(span.addr,span.size);
+    auto reload = [&](auto &targets, bool depth) {
+        std::vector<Target *> aliased;
+        for (auto &[key,target] : targets)
+            if (target.revision && std::ranges::any_of(ranges,[&](auto span) {
+                return overlaps(target.layout,span.addr,span.size);
+            })) aliased.push_back(&target);
+        std::ranges::sort(aliased,{},[](const Target *target) { return uint32_t(target->layout.image); });
+        for (auto *target : aliased) {
+            (depth ? previous_depths : previous_colors).try_emplace(target->layout.image,*target);
+            reload_target(*target,depth);
+            // Like a draw, the reload makes the target the owner of its planes again.
+            target->planes.for_each([&](uint32_t mip, uint32_t) {
+                if (const auto span = level_span(target->layout,mip); span.size) claim(*target,span);
+            });
+        }
+    };
+    reload(colors,false);
+    reload(depths,true);
+}
+
+TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format, VkImageAspectFlags aspect) {
+    uint32_t mip = std::min(uint32_t(t.view_first_mip), i->info.mips - 1);
+    uint32_t layer = std::min(uint32_t(t.view_first_slice), i->info.layers - 1);
+    const auto vtype = view_type(t.surface.dim);
+    VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
+                                layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
+    if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
+    const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects) ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
+    return {i, i->subview(format, vtype, sub, usage), sub, format};
+}
+
+abi::ViewClass Resources::classify(const Texture &tex) const {
+    auto result = texture_class(tex);
+    if ((tex.surface.format & 63) == 0x0e && !depths.empty() && depths.contains(tex.surface.image)) {
+        const auto color = colors.find(tex.surface.image);
+        if (color == colors.end() || !color->second.revision || color->second.image->format != VK_FORMAT_R32_SFLOAT)
+            result.aspect = abi::ViewAspect::Depth;
+    }
+    if (!result.msaa) return result;
+    const auto &sources = result.aspect == abi::ViewAspect::Depth ? depths : colors;
+    auto it = sources.find(tex.surface.image);
+    if (it != sources.end() && it->second.image && it->second.image->info.samples == VK_SAMPLE_COUNT_1_BIT)
+        result.msaa = false;
+    return result;
+}
+
+TextureView Resources::dummy(abi::ViewClass type) {
+    if (auto it = dummy_views.find(type.pack()); it != dummy_views.end()) return it->second;
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (type.numeric == abi::NumericClass::SInt) format = VK_FORMAT_R8G8B8A8_SINT;
+    if (type.numeric == abi::NumericClass::UInt) format = VK_FORMAT_R8G8B8A8_UINT;
+    ImageInfo info{{1,1,1},format,sampled};
+    if (type.aspect == abi::ViewAspect::Depth) {
+        info.format = VK_FORMAT_D16_UNORM;
+        info.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+    } else if (type.aspect == abi::ViewAspect::Stencil) {
+        info.format = VK_FORMAT_S8_UINT;
+        info.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    if (type.dim == abi::ViewDim::D3) info.type = VK_IMAGE_VIEW_TYPE_3D;
+    if (type.dim == abi::ViewDim::D2Array) info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    if (type.dim == abi::ViewDim::Cube) {
+        info.type = VK_IMAGE_VIEW_TYPE_CUBE;
+        info.layers = 6;
+    }
+    if (type.msaa) info.samples = VK_SAMPLE_COUNT_4_BIT;
+    auto image = std::make_shared<Image>(device,info);
+    VkImageSubresourceRange range{info.aspects,0,1,0,info.layers};
+    constexpr auto layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.image_access(image,range,layout,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (type.aspect == abi::ViewAspect::Color) {
+        VkClearColorValue black{};
+        if (type.numeric == abi::NumericClass::Float) black.float32[3] = 1.f;
+        else black.uint32[3] = 1;
+        vkCmdClearColorImage(recorder.commands(),image->handle,layout,&black,1,&range);
+    } else {
+        VkClearDepthStencilValue zero{};
+        vkCmdClearDepthStencilImage(recorder.commands(),image->handle,layout,&zero,1,&range);
+    }
+    return dummy_views.emplace(type.pack(), TextureView{image,image->view,range,info.format}).first->second;
+}
+
+Resources::Resources(Device &dev, Recorder &rec) : device(dev), recorder(rec) {
+    for (auto &row : native_bc_cache) row.fill(-1);
+    recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
+}
+
+void Resources::finish_recording(bool submitted) {
+    if (!submitted) {
+        // Texture uploads and dummy clears can be reproduced on demand.
+        textures.clear();
+        texture_index = {};
+        dummy_views.clear();
+        ++target_coverage_epoch;
+        auto restore = [](auto &targets, auto &previous, auto &index) {
+            for (auto &[addr,old] : previous) {
+                auto current = targets.find(addr);
+                index.replace(current->second.layout,old.layout);
+                if (old.image) current->second = std::move(old);
+                else targets.erase(current);
+            }
+        };
+        restore(colors,previous_colors,color_index);
+        restore(depths,previous_depths,depth_index);
+        for (auto span : cpu_claims)
+            for (auto *targets : {&colors,&depths})
+                for (auto &[address,target] : *targets) {
+                    if (!target.image || !overlaps(target.layout,span.addr,span.size)) continue;
+                    target.owned.remove(span);
+                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+                }
+    } else {
+        auto retire_clear = [&](const auto &previous, const auto &targets) {
+            for (const auto &[address,old] : previous) {
+                auto clear = depth_clears.find(address);
+                auto target = targets.find(address);
+                if (clear != depth_clears.end() && target != targets.end() && target->second.drawn > clear->second.revision)
+                    depth_clears.erase(clear);
+            }
+        };
+        retire_clear(previous_depths,depths);
+        retire_clear(previous_colors,colors);
+    }
+    previous_colors.clear();
+    previous_depths.clear();
+    cpu_claims.clear();
+}
+
+Resources::~Resources() {
+    recorder.on_resource_completion({});
+    // Closing this process's userfaultfd releases every registration. The display
+    // thread can destroy the cache after the guest address space has gone away.
+    for (auto &[address,bucket] : textures) {
+        if (bucket.primary.guest) bucket.primary.guest->tracked = false;
+        for (auto &extra : bucket.extra)
+            if (extra.guest) extra.guest->tracked = false;
+    }
+    for (auto &[key,cached] : geometry)
+        if (cached.guest) cached.guest->tracked = false;
+    for (auto *targets : {&colors,&depths,&previous_colors,&previous_depths})
+        for (auto &[address,target] : *targets)
+            if (target.guest) target.guest->detach();
+    for (auto &[address,recent] : recent_watches) recent.watch->detach();
+}
+
+std::shared_ptr<Resources::TargetWatch> Resources::watch_target(const Surface &s) {
+    if (!s.image_size || !mapped_memory(s.image,s.image_size) ||
+        (s.mipmap_size && !mapped_memory(s.mipmaps,s.mipmap_size))) return {};
+    if (auto it = recent_watches.find(s.image); it != recent_watches.end() && it->second.watch.use_count() == 1) {
+        auto &w = it->second.watch;
+        if (w->planes[0].tracked && w->planes[0].guest.addr == s.image && w->planes[0].guest.size == s.image_size &&
+            w->planes[1].guest.addr == s.mipmaps && w->planes[1].guest.size == s.mipmap_size) {
+            w->refresh();
+            it->second.frame = frame;
+            return w;
+        }
+    }
+    auto watch = std::make_shared<TargetWatch>(writes,s,invalidation_counts.watch_bytes);
+    // Keep pages protected across short-lived views of the same backing.
+    if (watch->planes[0].tracked) {
+        auto [it,added] = recent_watches.try_emplace(s.image,RecentWatch{watch,frame});
+        if (!added && it->second.watch->planes[0].guest.size <= s.image_size) it->second = {watch,frame};
+    }
+    return watch;
+}
+
+void Resources::next_frame() {
+    ++frame;
+    std::erase_if(recent_watches,[this](const auto &entry) { return frame-entry.second.frame > 1; });
+}
+
+TextureSpan Resources::TargetWatch::Plane::page(size_t index) const {
+    const uint64_t aligned = (guest.addr & ~(kBlockBytes-1u)) + uint64_t(index)*kBlockBytes;
+    const auto begin = std::max(aligned,uint64_t(guest.addr));
+    const auto end = std::min(aligned+kBlockBytes,uint64_t(guest.addr)+guest.size);
+    return {uint32_t(begin),uint32_t(end-begin)};
+}
+
+Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uint64_t &hashed_bytes) : tracker(tracker) {
+    planes[0].guest = {s.image,s.image_size};
+    planes[1].guest = {s.mipmaps,s.mipmap_size};
+    for (auto &plane : planes) {
+        const auto [address,size] = plane.guest;
+        if (!size) continue;
+        uint64_t initial_epoch;
+        plane.tracked = tracker.track(plane.guest,&initial_epoch);
+        const auto count = ((address % kBlockBytes)+uint64_t(size)+kBlockBytes-1)/kBlockBytes;
+        plane.pages.resize(count);
+        if (plane.tracked) {
+            plane.checked_epoch = initial_epoch;
+            const auto base_page = address / kBlockBytes;
+            for (size_t i = 0; i < count; ++i)
+                plane.pages[i] = {0, tracker.page_epoch(uint32_t((base_page + i) * kBlockBytes))};
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                const auto part = plane.page(i);
+                plane.pages[i] = {tracker.hash_page(part,MEM(part.addr),false,hashed_bytes), 0};
+            }
+        }
+    }
+}
+
+Resources::TargetWatch::~TargetWatch() {
+    for (auto &plane : planes)
+        if (plane.tracked) tracker.untrack(plane.guest);
+}
+
+void Resources::TargetWatch::detach() {
+    for (auto &plane : planes) plane.tracked = false;
+}
+
+void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline) {
+    uint64_t bytes{};
+    changed_in_range(range,bytes,false,nullptr,baseline);
+}
+
+bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned,
+                                             std::vector<TextureSpan> *patches, const uint8_t *baseline) {
+    bool changed = false;
+    for (auto &plane : planes) {
+        const auto part_of_plane = intersect(plane.guest,range);
+        if (!part_of_plane.size) continue;
+        const auto first = part_of_plane.addr/kBlockBytes-plane.guest.addr/kBlockBytes;
+        const auto end = uint64_t(part_of_plane.addr)+part_of_plane.size;
+        const auto last = (end-1)/kBlockBytes-plane.guest.addr/kBlockBytes+1;
+        bool scan_ok = plane.tracked && scanned;
+        if (plane.tracked && !scanned) {
+            tracker.written(part_of_plane,nullptr,&scan_ok);
+        }
+        const auto base_page = plane.guest.addr/kBlockBytes;
+        bool left_dirty = false;
+        for (size_t i = first; i < last; ++i) {
+            if (scan_ok) {
+                i = tracker.next_written_page(base_page+i,base_page+last,plane.checked_epoch)-base_page;
+                if (i == last) break;
+                auto &old = plane.pages[i];
+                const auto epoch = tracker.page_epoch(uint32_t((base_page+i)*kBlockBytes));
+                if (epoch <= old.epoch) continue;
+                const auto part = plane.page(i);
+                const auto *bytes = mapped_memory(part.addr,part.size);
+                if (!bytes) return true;
+                const auto clipped = intersect(part,range);
+                const bool partial = clipped.addr != part.addr || clipped.size != part.size;
+                const bool outside = partial && outside_differs_from_baseline(part,clipped,bytes,baseline);
+                // A tracked page counts as written even when the CPU restored its old bytes.
+                if (patches) {
+                    patches->push_back(outside ? part : clipped);
+                    old.epoch = epoch;
+                } else if (!outside) {
+                    old.epoch = epoch;
+                } else {
+                    left_dirty = true;
+                }
+                changed = true;
+                continue;
+            }
+            const auto part = plane.page(i);
+            const auto *bytes = mapped_memory(part.addr,part.size);
+            if (!bytes) return true;
+            if (plane.tracked) {
+                if (patches) patches->push_back(part);
+                changed = true;
+                left_dirty = true;
+                continue;
+            }
+            auto &old = plane.pages[i];
+            const auto hash = tracker.hash_page(part,bytes,false,hashed_bytes);
+            if (hash != old.hash) {
+                const auto clipped = intersect(part,range);
+                const bool partial = clipped.addr != part.addr || clipped.size != part.size;
+                const bool outside = partial && outside_differs_from_baseline(part,clipped,bytes,baseline);
+                if (patches) {
+                    patches->push_back(outside ? part : clipped);
+                    old.hash = hash;
+                } else if (!outside) {
+                    old.hash = hash;
+                }
+                changed = true;
+            }
+        }
+        if (scan_ok && !left_dirty && !first && last == plane.pages.size()) plane.checked_epoch = tracker.current_epoch();
+    }
+    return changed;
+}
+
+bool Resources::GuestWatch::arm() {
+    if (!tracker.track(base,&seen[0])) return false;
+    if (!mips.size || tracker.track(mips,&seen[1])) return true;
+    tracker.untrack(base);
+    return false;
+}
+void Resources::GuestWatch::disarm() {
+    if (!tracked) return;
+    tracker.untrack(base);
+    tracker.untrack(mips);
+    tracked = false;
+}
+uint64_t Resources::GuestWatch::contents() const {
+    const auto h = hash_image(base.addr,base.size);
+    return mips.size ? h ^ (hash_image(mips.addr,mips.size) * 0x9E3779B97F4A7C15ull) : h;
+}
+Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint64_t frame)
+    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame,true) {}
+Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, TextureSpan mips,
+                                  uint64_t frame, bool use_pages)
+    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(use_pages && arm()) {
+    hash = contents();
+    if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
+}
+
+std::pair<Resources::Geometry &,bool> Resources::find_geometry(const GeometryKey &key) {
+    if (geometry.size() >= 16384 || geometry_bytes >= (64u << 20)) {
+        geometry.clear();
+        geometry_bytes = 0;
+    }
+    auto [it,inserted] = geometry.try_emplace(key);
+    auto &cached = it->second;
+    if (inserted && key.size) {
+        // Small shared vertex ranges are cheaper to hash than to register and
+        // scan a whole page. Larger ranges use the same tracker as textures.
+        cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},
+                                                    frame,key.size >= 2*kBlockBytes);
+    }
+    if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return {cached,false};
+    const bool changed = inserted || (cached.guest && cached.guest->changed(frame));
+    if (changed) cached.binding = {};
+    else if (batch_epoch) cached.checked_batch = batch_epoch;
+    return {cached,changed};
+}
+
+Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
+    if (encoded.size() > (64u << 20)) return recorder.upload_data(encoded,4);
+    auto [cached,changed] = find_geometry(key);
+    if (changed)
+        return recorder.upload_data(encoded,4);
+    auto &upload = cached.binding.upload;
+    if (!upload.owner) {
+        upload = recorder.immutable_data(encoded);
+        geometry_bytes += encoded.size();
+    }
+    recorder.retain(upload.owner);
+    return upload.slice;
+}
+
+void Resources::commit_index_data(IndexBinding &binding, const ConvertedIndices &indices) {
+    auto bytes = std::as_bytes(std::span(indices.data));
+    binding = {recorder.immutable_data(bytes),indices.primitive,uint32_t(indices.data.size()),indices.max_vertex};
+    geometry_bytes += bytes.size();
+}
+
+Resources::GuestWatch::~GuestWatch() { disarm(); }
+bool Resources::GuestWatch::changed(uint64_t frame) {
+    if (tracked) {
+        auto dirty = tracker.written(base,&seen[0]);
+        if (mips.size) dirty = std::max(dirty,tracker.written(mips,&seen[1]));
+        if (dirty == WriteTracker::Dirty::Image) {
+            if (++written_checks >= kWrittenChecksBeforeHashing) {
+                disarm();
+                stable_since = frame;
+            }
+        } else {
+            written_checks = 0;
+            if (dirty == WriteTracker::Dirty::Clean ||
+                edges == std::array{base.edge_hash(),mips.edge_hash()}) return false;
+        }
+    } else if (written_checks >= kWrittenChecksBeforeHashing && frame - stable_since >= kStableFramesBeforeTracking) {
+        stable_since = frame;
+        tracked = arm();
+        if (tracked) {
+            written_checks = 0;
+            edges = {base.edge_hash(),mips.edge_hash()};
+        }
+    }
+    auto current = contents();
+    if (current == hash) return false;
+    hash = current;
+    if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
+    stable_since = frame;
+    return true;
+}
+
+namespace {
+bool same_image_info(const ImageInfo &a, const ImageInfo &b) {
+    return a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.extent.depth == b.extent.depth &&
+        a.format == b.format && a.usage == b.usage && a.aspects == b.aspects &&
+        a.mips == b.mips && a.layers == b.layers && a.samples == b.samples &&
+        a.type == b.type && a.alternate == b.alternate && a.block_view == b.block_view;
+}
+
+int native_bc_slot(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return 0;
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return 1;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return 2;
+    case VK_FORMAT_BC2_SRGB_BLOCK: return 3;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return 4;
+    case VK_FORMAT_BC3_SRGB_BLOCK: return 5;
+    case VK_FORMAT_BC4_UNORM_BLOCK: return 6;
+    case VK_FORMAT_BC4_SNORM_BLOCK: return 7;
+    case VK_FORMAT_BC5_UNORM_BLOCK: return 8;
+    case VK_FORMAT_BC5_SNORM_BLOCK: return 9;
+    default: return -1;
+    }
+}
+
+int view_type_slot(VkImageViewType t) {
+    switch (t) {
+    case VK_IMAGE_VIEW_TYPE_2D: return 0;
+    case VK_IMAGE_VIEW_TYPE_2D_ARRAY: return 1;
+    case VK_IMAGE_VIEW_TYPE_CUBE: return 2;
+    case VK_IMAGE_VIEW_TYPE_3D: return 3;
+    default: return 0;
+    }
+}
+}
+
+TextureView Resources::sample(const Texture &tex, bool comparison) {
+    const Surface &s = tex.surface;
+    if (!comparison) {
+        if (auto bucket_it = textures.find(s.image); bucket_it != textures.end()) {
+            auto try_fast = [&](Cached &entry) -> bool {
+                if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || !entry.frame ||
+                    entry.layout.format != s.format || !matches(entry.layout, s))
+                    return false;
+                if (entry.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16)) return false;
+                const uint32_t mips = entry.image->info.mips;
+                const uint32_t first_mip = std::min(uint32_t(tex.view_first_mip), mips - 1);
+                const uint32_t view_levels = (1u << (first_mip + std::clamp(uint32_t(tex.view_num_mips), 1u, mips - first_mip))) -
+                    (1u << first_mip);
+                if (view_levels & ~entry.levels) return false;
+                entry.frame = frame;
+                return true;
+            };
+            if (try_fast(bucket_it->second.primary))
+                return view(bucket_it->second.primary.image, tex, bucket_it->second.primary.view_format, color_aspect);
+            for (auto &extra : bucket_it->second.extra)
+                if (try_fast(extra)) return view(extra.image, tex, extra.view_format, color_aspect);
+        }
+    }
+    auto &drawn = scratch_drawn;
+    auto &keys = scratch_keys;
+    drawn.clear();
+    const auto spans = surface_spans(s);
+    auto find = [&](auto &index, auto &targets, bool depth) {
+        for (auto span : spans) {
+            if (!span.size) continue;
+            index.find(span,keys);
+            for (auto key : keys) {
+                auto &target = targets.at(key);
+                if (!target.revision) continue;
+                const auto hit = std::pair{&target,depth};
+                if (std::ranges::find(drawn,hit) == drawn.end()) drawn.push_back(hit);
+            }
+        }
+    };
+    find(color_index,colors,false);
+    find(depth_index,depths,true);
+    const auto order = [](const auto &entry) { return entry.first->revision; };
+    const auto latest = std::ranges::max_element(drawn,{},order);
+    const bool offset_alias = latest != drawn.end() && latest->first->layout.image != s.image;
+    // Producers still own bytes this texture reads.
+    auto &producers = scratch_producers;
+    producers.clear();
+    for (auto entry : drawn)
+        if ((spans[0].size && entry.first->owned.overlaps(spans[0])) ||
+            (spans[1].size && entry.first->owned.overlaps(spans[1])))
+            producers.push_back(entry);
+    auto ds = depths.empty() ? depths.end() : depths.find(s.image);
+    if (!offset_alias && ds != depths.end() && (comparison || classify(tex).aspect == abi::ViewAspect::Depth)) {
+        reload_reconciled(ds->second,true);
+        return view(ds->second.image, tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    VkFormat format = guest_format(s.format);
+    auto rt = colors.empty() ? colors.end() : colors.find(s.image);
+    const bool rendered = !offset_alias && rt != colors.end() && rt->second.revision && !rt->second.reload;
+    const auto type = view_type(s.dim);
+    const bool color_shape = rendered && (type == rt->second.image->info.type ||
+        ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_3D) &&
+         rt->second.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+         rt->second.image->info.layers == (type == VK_IMAGE_VIEW_TYPE_CUBE ? 6u : uint32_t(s.depth))));
+    const bool color_pixels = color_shape && (format == rt->second.image->format || format == rt->second.image->info.alternate);
+    if (color_pixels && type == VK_IMAGE_VIEW_TYPE_2D && !s.aa) {
+        if (auto alias = textures.find(s.image); alias != textures.end()) {
+            auto check_alias = [&](const Cached &entry) -> bool {
+                return entry.revision == rt->second.revision && entry.image &&
+                    entry.image->info.block_view == format &&
+                    entry.image->extent.width == 4u*s.width && entry.image->extent.height == 4u*s.height;
+            };
+            if (check_alias(alias->second.primary)) return view(alias->second.primary.image,tex,format,color_aspect);
+            for (const auto &extra : alias->second.extra)
+                if (check_alias(extra)) return view(extra.image,tex,format,color_aspect);
+        }
+    }
+    if (color_pixels && type == rt->second.image->info.type &&
+        rt->second.image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa),3u)) &&
+        s.width == rt->second.layout.width && s.height == rt->second.layout.height &&
+        (s.depth <= rt->second.image->info.layers || type == VK_IMAGE_VIEW_TYPE_3D))
+        return view(rt->second.image, tex, format, color_aspect);
+    const bool compressed = is_block_compressed(s.format);
+    const bool bc_alias = rendered && compressed;
+    bool decode_bc = false;
+    if (compressed) {
+        const int bc_idx = native_bc_slot(format), vt_idx = view_type_slot(type);
+        bool supported = false;
+        if (bc_idx >= 0) {
+            auto &slot = native_bc_cache[bc_idx][vt_idx];
+            if (slot < 0) {
+                bool ok = false;
+                if (device.enabled.textureCompressionBC) {
+                    VkImageFormatProperties props{};
+                    ok = vkGetPhysicalDeviceImageFormatProperties(device.gpu(),format,
+                        type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+                        sampled,type == VK_IMAGE_VIEW_TYPE_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,&props) == VK_SUCCESS;
+                }
+                slot = ok ? 1 : 0;
+            }
+            supported = slot > 0;
+        }
+        decode_bc = !supported;
+        if (decode_bc) format = s.format & 0x200 ? VK_FORMAT_R16G16B16A16_SFLOAT :
+            s.format & 0x400 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    }
+    // Keep the producer's encoding through the resolve. The sampled view
+    // below selects the descriptor's UNORM or sRGB interpretation.
+    const auto storage_format = color_pixels ? rt->second.image->format : format;
+    auto &bucket = textures[s.image];
+    Cached *slot = nullptr;
+    auto slot_matches = [&](const Cached &c) {
+        return c.image && matches(c.layout, s) && c.image->format == storage_format;
+    };
+    if (slot_matches(bucket.primary)) slot = &bucket.primary;
+    else {
+        for (auto &extra : bucket.extra) {
+            if (slot_matches(extra)) { slot = &extra; break; }
+        }
+    }
+    if (!slot) {
+        if (!bucket.primary.image) {
+            slot = &bucket.primary;
+        } else if (bucket.extra.size() < 4) {
+            slot = &bucket.extra.emplace_back();
+        } else {
+            auto victim = std::ranges::min_element(bucket.extra,{},&Cached::frame);
+            texture_index.erase(victim->layout);
+            *victim = {};
+            slot = &*victim;
+        }
+    }
+    auto &cached = *slot;
+    const bool gpu_pixels = bc_alias || color_pixels;
+    const bool reinterpret = !gpu_pixels && latest != drawn.end();
+    const auto alias_revision = reinterpret ? latest->first->revision : 0;
+    const auto mips = info_for(s,storage_format,sampled,color_aspect).mips;
+    const uint32_t first_mip = std::min(uint32_t(tex.view_first_mip),mips-1);
+    const uint32_t view_levels = (1u << (first_mip+std::clamp(uint32_t(tex.view_num_mips),1u,mips-first_mip))) -
+        (1u << first_mip);
+    // Render to mip: a level whose only owner was drawn as its own target at the level's address,
+    // with the level's addressing, is copied on the GPU. Levels without an owner come from guest memory.
+    std::array<const Target *, 16> level_targets{};
+    uint32_t gpu_levels = 0;
+    const bool flat = reinterpret && type == VK_IMAGE_VIEW_TYPE_2D && s.depth <= 1 && !s.aa && !compressed && mips <= level_targets.size();
+    for (uint32_t level = 0; flat && level < mips; ++level) {
+        const auto span = level_span(s,level);
+        const std::pair<Target *,bool> *owner = nullptr;
+        unsigned owners = 0;
+        for (const auto &producer : producers) {
+            if (!producer.first->owned.overlaps(span)) continue;
+            owner = &producer;
+            ++owners;
+        }
+        // A mip level that producers only overlap, none drawn at its address, keeps guest memory like an
+        // unowned level. Storing them would read back whole scene targets every frame.
+        if (!owners || (level && std::ranges::none_of(producers,[&](const auto &producer) {
+                return producer.first->layout.image == span.addr && producer.first->owned.overlaps(span);
+            }))) {
+            gpu_levels |= 1u << level;
+            continue;
+        }
+        const auto &[target,depth] = *owner;
+        const auto &image = *target->image;
+        const auto want = level_addressing(s,level), drawn_addr = level_addressing(target->layout,0);
+        const bool macro = want.tile_mode >= 4 && want.tile_mode != 16;
+        if (owners > 1 || depth || target->reload || target->layout.image != span.addr ||
+            !target->planes.contains({0,0}) || image.info.samples != VK_SAMPLE_COUNT_1_BIT ||
+            image.info.type != VK_IMAGE_VIEW_TYPE_2D || (image.format != format && image.info.alternate != format) ||
+            drawn_addr.tile_mode != want.tile_mode || drawn_addr.bpp != want.bpp || drawn_addr.pitch != want.pitch ||
+            (macro && ((target->layout.swizzle ^ s.swizzle) & 0x700)) ||
+            image.extent.width < std::max(1u,uint32_t(s.width) >> level) ||
+            image.extent.height < std::max(1u,uint32_t(s.height) >> level)) continue;
+        level_targets[level] = target;
+        gpu_levels |= 1u << level;
+    }
+    const bool by_level = flat && !(view_levels & ~gpu_levels);
+    bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
+    if (reinterpret && !by_level && changed) {
+        // Store only the producers' bytes this texture reads.
+        std::ranges::sort(producers,{},order);
+        for (auto [target,depth] : producers)
+            if (!store_target(*target,target->layout,depth,false,spans))
+                throw std::invalid_argument("unsupported render target reinterpretation");
+    }
+    bool guest_dirty = false;
+    if (gpu_pixels) {
+        changed |= cached.revision != rt->second.revision || bool(cached.guest);
+        cached.guest.reset();
+    } else if (!cached.guest) {
+        cached.guest = std::make_unique<GuestWatch>(writes,s,frame);
+        changed = true;
+        guest_dirty = true;
+    } else if (!cached.frame || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
+        guest_dirty = cached.guest->changed(frame);
+        changed |= guest_dirty;
+    }
+    if (changed) {
+        auto info = info_for(s, storage_format, sampled, color_aspect);
+        if (bc_alias) info.mips = 1;
+        if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
+            !(info.extent.width % 4) && !(info.extent.height % 4)) {
+            const auto block = rt->second.image->format;
+            const uint64_t bv_key = (uint64_t(uint32_t(info.format)) << 32) | uint32_t(block);
+            auto [bv_it, bv_inserted] = block_view_cache.try_emplace(bv_key, false);
+            if (bv_inserted && (device.optimal_features(block) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+                std::array formats{info.format,block};
+                VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+                list.viewFormatCount = formats.size();
+                list.pViewFormats = formats.data();
+                VkPhysicalDeviceImageFormatInfo2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,&list};
+                query.format = info.format;
+                query.type = VK_IMAGE_TYPE_2D;
+                query.tiling = VK_IMAGE_TILING_OPTIMAL;
+                query.usage = info.usage;
+                query.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+                VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+                bv_it->second = vkGetPhysicalDeviceImageFormatProperties2(device.gpu(),&query,&properties) == VK_SUCCESS;
+            }
+            if (bv_it->second) info.block_view = block;
+        }
+        if (color_pixels) {
+            // CP targets can have fewer levels and a smaller logical extent
+            // than the sampled descriptor. Expose only the copied pixels.
+            const auto &source = *rt->second.image;
+            info.extent.width = std::min(info.extent.width,source.extent.width);
+            info.extent.height = std::min(info.extent.height,source.extent.height);
+            info.mips = std::min(info.mips,source.info.mips);
+        }
+        const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
+        ImagePtr image;
+        if (reuse_image) {
+            if (before_texture_overwrite) before_texture_overwrite();
+            image = cached.image;
+            if (guest_dirty) cached.guest_levels = 0;
+        } else {
+            cached.image.reset();
+            cached.level_revisions = {};
+            cached.guest_levels = 0;
+            cached.levels = 0;
+            image = std::make_shared<Image>(device, info);
+        }
+        if (bc_alias) {
+            copy_bc_blocks(device, recorder, rt->second.image, image, s.format, decode_bc ? &bc : nullptr);
+        } else if (color_pixels) {
+            copy_pixels(rt->second.image,image);
+        } else {
+            const bool need_level0_guest = !by_level || ((gpu_levels & 1) && !level_targets[0] &&
+                (!reuse_image || !(cached.guest_levels & 1u) || !(cached.levels & 1u)));
+            const bool detiled = !compressed && need_level0_guest && detile(s,image);
+            if (detiled) {
+                cached.guest_levels |= 1u;
+                cached.level_revisions[0] = 0;
+            }
+            for (uint32_t mip = detiled ? 1u : 0u; mip < info.mips; ++mip) {
+                const auto width = std::max(1u, info.extent.width >> mip), height = std::max(1u, info.extent.height >> mip);
+                if (by_level && !(gpu_levels >> mip & 1)) continue;
+                if (by_level && level_targets[mip]) {
+                    if (reuse_image && (cached.levels & (1u << mip)) &&
+                        cached.level_revisions[mip] == level_targets[mip]->revision)
+                        continue;
+                    if (!copy_color(level_targets[mip]->image,image,0,0,mip,0,{width,height}))
+                        throw std::invalid_argument("render target mip copy");
+                    cached.level_revisions[mip] = level_targets[mip]->revision;
+                    cached.guest_levels &= ~(1u << mip);
+                    continue;
+                }
+                if (by_level && reuse_image && (cached.levels & (1u << mip)) && (cached.guest_levels & (1u << mip)))
+                    continue;
+                uint32_t slices = info.type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, info.extent.depth >> mip) : info.layers;
+                VkImageSubresourceRange sub{color_aspect, mip, 1, 0, info.layers};
+                recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                for (uint32_t slice = 0; slice < slices; ++slice) {
+                    uint32_t cols, rows;
+                    auto data = read_level(s, mip, slice, cols, rows);
+                    if (decode_bc) {
+                        auto blocks = recorder.upload_data(std::as_bytes(std::span(data)),4);
+                        bc.decode(s.format,blocks.address,cols,data.size(),image,mip,slice);
+                        continue;
+                    }
+                    auto base = s.format & 63;
+                    if (latte::packed_widths(base)[0]) data = latte::expand_packed(data, base);
+                    if ((base >= 0x2c && base <= 0x2e) || base == 0x30) data = latte::expand_rgb(data, base);
+                    if (base == 0x11 || base == 0x12 || base == 0x1c) {
+                        size_t stride = base == 0x1c ? 8 : 4;
+                        std::vector<uint8_t> floats(data.size() / stride * 8);
+                        for (size_t k = 0; k < data.size() / stride; ++k) {
+                            const auto *p = data.data() + k * stride;
+                            float rg[2];
+                            if (stride == 8) std::memcpy(rg, p, 4);
+                            else {
+                                uint32_t z = p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16;
+                                rg[0] = base == 0x12 ? latte::unpack_depth24_float(z) : z / 16777215.f;
+                            }
+                            rg[1] = p[stride == 8 ? 4 : 3] / 255.f;
+                            std::memcpy(floats.data() + 8*k, rg, 8);
+                        }
+                        data = std::move(floats);
+                    }
+                    // All supported texel blocks divide 16. The driver's preferred
+                    // copy alignment can be larger than the BDA arena's type alignment.
+                    auto upload = recorder.upload_copy_data(std::as_bytes(std::span(data)));
+                    VkBufferImageCopy copy{};
+                    copy.bufferOffset = upload.offset;
+                    copy.imageSubresource = {color_aspect, mip, info.type == VK_IMAGE_VIEW_TYPE_3D ? 0 : slice, 1};
+                    if (info.type == VK_IMAGE_VIEW_TYPE_3D) copy.imageOffset.z = slice;
+                    copy.imageExtent = {width, height, 1};
+                    vkCmdCopyBufferToImage(recorder.commands(), upload.buffer, image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                }
+                if (mip < 16) {
+                    cached.guest_levels |= 1u << mip;
+                    cached.level_revisions[mip] = 0;
+                }
+            }
+        }
+        cached.image = std::move(image);
+        texture_index.replace(cached.layout,s);
+        cached.layout = s;
+        cached.revision = gpu_pixels ? rt->second.revision : alias_revision;
+        cached.levels = by_level ? gpu_levels : ~0u;
+    }
+    cached.view_format = format;
+    cached.no_overlap_epoch = (!comparison && drawn.empty() && ds == depths.end() && rt == colors.end() &&
+                               !gpu_pixels && !reinterpret) ? target_coverage_epoch : 0;
+    cached.frame = frame;
+    return view(cached.image, tex, format, color_aspect);
+}
+
+struct Resources::DetileKernel {
+    Device &device;
+    VkPipeline pipeline{};
+    explicit DetileKernel(Device &device) : device(device) {
+        const auto recipe = build_conversion_kernel(abi::KernelId::DetileToLinear);
+        if (!recipe.error.empty()) throw std::invalid_argument(recipe.error);
+        Module module(device.logical(),recipe.spirv);
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.layout = device.descriptors().compute;
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module.handle;
+        ci.stage.pName = "main";
+        check(vkCreateComputePipelines(device.logical(),{},1,&ci,nullptr,&pipeline),"create GX2 detile pipeline");
+    }
+    ~DetileKernel() { vkDestroyPipeline(device.logical(),pipeline,nullptr); }
+};
+
+bool Resources::detile(const Surface &s, const ImagePtr &image) {
+    static const char *mode = std::getenv("RECOMP_VK_GPU_DETILE");
+    const bool enabled = !mode || std::string_view(mode) == "1";
+    if (!enabled || s.dim != 1 || s.aa || !raw_color_transfer(s) || s.image_size < (1u << 20)) return false;
+    const auto level = surface_level_info(s,0);
+    if (!(level.tile_mode == 2 || (level.tile_mode >= 4 && level.tile_mode <= 6)) ||
+        level.bpp < 32 || level.size > s.image_size) return false;
+    const auto *input = mapped_memory(s.image,level.size);
+    const uint64_t bytes = uint64_t(s.width)*s.height*(level.bpp/8);
+    if (!input || bytes > UINT32_MAX) return false;
+    if (!detile_kernel) detile_kernel = std::make_shared<DetileKernel>(device);
+    auto output = std::make_shared<TransferBuffer>(device,bytes);
+    VkBufferDeviceAddressInfo output_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    output_info.buffer = output->handle;
+    const auto source = recorder.upload_data(std::as_bytes(std::span(input,level.size)),4);
+    const auto dispatch = pack_conversion_dispatch(abi::KernelId::DetileToLinear,s.width,s.height,0,s.format,s.format,
+        level.bpp,level.pitch,s.width,level.tile_mode,s.swizzle,level.height,0,level.size,bytes,source.address,
+        vkGetBufferDeviceAddress(device.logical(),&output_info));
+    if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
+    const auto job = recorder.upload_data(std::as_bytes(std::span(&dispatch.job,1)),alignof(abi::ConversionJobRecord));
+    recorder.retain(output);
+    recorder.retain(detile_kernel);
+    VkCommandBuffer cmd = recorder.bind_compute({});
+    const auto layout = device.descriptors().compute;
+    const auto address = abi::make_bda(job.address);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,detile_kernel->pipeline);
+    vkCmdPushConstants(cmd,layout,Bindings::stages,offsetof(abi::PushConstants,job_records),sizeof(address),&address);
+    const auto &groups = dispatch.recipe.group_count;
+    vkCmdDispatch(cmd,groups[0],groups[1],groups[2]);
+    VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = output->handle;
+    barrier.size = bytes;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.bufferMemoryBarrierCount = 1;
+    dependency.pBufferMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd,&dependency);
+    const VkImageSubresourceRange range{color_aspect,0,1,0,1};
+    const auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.image_access(image,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {color_aspect,0,0,1};
+    copy.imageExtent = image->info.extent;
+    vkCmdCopyBufferToImage(cmd,output->handle,image->handle,dst,1,&copy);
+    return true;
+}
+
+TextureView Resources::snapshot(const TextureView &from,const Texture &texture) {
+    const auto &info = from.image->info;
+    auto image = std::make_shared<Image>(device,info);
+    const auto range = from.range;
+    const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.image_access(from.image,range,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(image,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    for (uint32_t n=0; n<range.levelCount; ++n) {
+        const auto mip = range.baseMipLevel+n;
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {range.aspectMask,mip,range.baseArrayLayer,range.layerCount};
+        copy.extent = {std::max(1u,info.extent.width >> mip),std::max(1u,info.extent.height >> mip),
+                       std::max(1u,info.extent.depth >> mip)};
+        vkCmdCopyImage(recorder.commands(),from.image->handle,src,image->handle,dst,1,&copy);
+    }
+    auto format = guest_format(texture.surface.format);
+    if (format != info.alternate) format = info.format;
+    return {image,image->subview(format,view_type(texture.surface.dim),range),range,format};
+}
+Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : device(device) {
+    check(vkCreateSampler(device.logical(), &info, nullptr, &handle), "create Latte sampler");
+}
+Resources::Sampler::~Sampler() { vkDestroySampler(device.logical(), handle, nullptr); }
+
+std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const uint32_t words[3], bool linear_allowed, bool compare) {
+    const std::array<uint32_t, 3> key{words[0], words[1], uint32_t(linear_allowed) | uint32_t(compare) << 1};
+    if (last_sampler && key == last_sampler_key) return {last_sampler->handle, last_sampler};
+    auto &s = samplers[key];
+    if (!s) {
+        const uint32_t mode = words[0], lod = words[1], mip_filter = mode >> 17 & 3;
+        auto wrap = [](uint32_t v) { return v == 0 ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
+            v == 1 ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; };
+        VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.addressModeU = wrap(mode & 7);
+        ci.addressModeV = wrap(mode >> 3 & 7);
+        ci.addressModeW = wrap(mode >> 6 & 7);
+        ci.magFilter = linear_allowed && (mode >> 9 & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        ci.minFilter = linear_allowed && (mode >> 12 & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        ci.mipmapMode = linear_allowed && mip_filter > 1 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.minLod = (lod & 1023) / 64.f;
+        ci.maxLod = mip_filter ? std::max(ci.minLod, ((lod >> 10) & 1023) / 64.f) : ci.minLod;
+        float limit = device.properties.limits.maxSamplerLodBias;
+        ci.mipLodBias = std::clamp((int32_t(lod) >> 20) / 64.f, -limit, limit);
+        ci.compareEnable = compare;
+        ci.compareOp = VkCompareOp(mode >> 26 & 7);
+        s = std::make_shared<Sampler>(device, ci);
+    }
+    last_sampler_key = key;
+    last_sampler = s;
+    return {s->handle, s};
+}
+
+void Resources::Intervals::add(TextureSpan span) {
+    if (!span.size) return;
+    uint64_t start = span.addr, end = start+span.size;
+    auto first = std::ranges::lower_bound(ranges,start,{},&std::pair<uint32_t,uint64_t>::second);
+    auto last = first;
+    for (; last != ranges.end() && last->first <= end; ++last) {
+        start = std::min<uint64_t>(start,last->first);
+        end = std::max(end,last->second);
+    }
+    ranges.insert(ranges.erase(first,last),{uint32_t(start),end});
+}
+
+void Resources::Intervals::remove(TextureSpan span) {
+    if (!span.size) return;
+    const uint64_t start = span.addr, end = start+span.size;
+    auto it = std::ranges::upper_bound(ranges,start,{},&std::pair<uint32_t,uint64_t>::second);
+    while (it != ranges.end() && it->first < end) {
+        if (it->first < start && it->second > end) {
+            const std::pair<uint32_t,uint64_t> tail{uint32_t(end),it->second};
+            it->second = start;
+            ranges.insert(it+1,tail);
+            return;
+        }
+        if (it->first < start) {
+            it->second = start;
+            ++it;
+        } else if (it->second > end) {
+            it->first = uint32_t(end);
+            return;
+        } else {
+            it = ranges.erase(it);
+        }
+    }
+}
+
+bool Resources::Intervals::contains(TextureSpan span) const {
+    if (ranges.empty()) return false;
+    const uint64_t end = uint64_t(span.addr) + span.size;
+    if (ranges.size() == 1) return ranges[0].first <= span.addr && ranges[0].second >= end;
+    auto it = std::ranges::upper_bound(ranges,uint64_t(span.addr),{},&std::pair<uint32_t,uint64_t>::second);
+    return it != ranges.end() && it->first <= span.addr && it->second >= end;
+}
+
+bool Resources::Intervals::overlaps(TextureSpan span) const {
+    if (!span.size || ranges.empty()) return false;
+    const uint64_t end = uint64_t(span.addr) + span.size;
+    if (ranges.size() == 1) return ranges[0].first < end && ranges[0].second > span.addr;
+    auto it = std::ranges::upper_bound(ranges,uint64_t(span.addr),{},&std::pair<uint32_t,uint64_t>::second);
+    return it != ranges.end() && it->first < end;
+}
+
+std::vector<TextureSpan> Resources::Intervals::parts(TextureSpan within) const {
+    std::vector<TextureSpan> out;
+    const uint64_t start = within.size ? within.addr : 0, end = within.size ? start+within.size : UINT64_MAX;
+    for (auto it = std::ranges::upper_bound(ranges,start,{},&std::pair<uint32_t,uint64_t>::second);
+         it != ranges.end() && it->first < end; ++it) {
+        const auto first = std::max<uint64_t>(it->first,start), last = std::min(it->second,end);
+        out.push_back({uint32_t(first),uint32_t(last-first)});
+    }
+    return out;
+}
+
+void Resources::SurfaceIndex::insert(const Surface &s) {
+    auto add = [&](uint32_t start, uint32_t size) {
+        if (!size) return;
+        largest_span = std::max(largest_span,size);
+        auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
+        entries.insert(it,{start,s.image,uint64_t(start)+size});
+    };
+    add(s.image,s.image_size);
+    add(s.mipmaps,s.mipmap_size);
+}
+
+void Resources::SurfaceIndex::erase(const Surface &s) {
+    bool shrunk = false;
+    auto remove = [&](uint32_t start, uint32_t size) {
+        if (!size) return;
+        auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
+        for (; it != entries.end() && it->start == start; ++it) {
+            if (it->key == s.image && it->end == uint64_t(start)+size) {
+                if (size == largest_span) shrunk = true;
+                entries.erase(it);
+                return;
+            }
+        }
+    };
+    remove(s.image,s.image_size);
+    remove(s.mipmaps,s.mipmap_size);
+    if (shrunk) {
+        largest_span = 0;
+        for (const auto &e : entries) largest_span = std::max(largest_span, uint32_t(e.end - e.start));
+    }
+}
+
+void Resources::SurfaceIndex::replace(const Surface &old, const Surface &next) {
+    if (same_coverage(old,next)) return;
+    erase(old);
+    insert(next);
+}
+
+void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &keys) const {
+    keys.clear();
+    if (entries.empty()) return;
+    const auto start = range.addr > largest_span ? range.addr-largest_span : 0;
+    const auto end = uint64_t(range.addr)+range.size;
+    auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
+    for (; it != entries.end() && it->start < end; ++it)
+        if (it->end > range.addr) keys.push_back(it->key);
+    if (keys.size() > 1) {
+        std::ranges::sort(keys);
+        keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
+    }
+}
+
+void Resources::invalidate(uint32_t address, uint32_t bytes) {
+    bump_batch();
+    if (!bytes) {
+        for (auto &[key,bucket] : textures) {
+            bucket.primary.frame = 0;
+            for (auto &extra : bucket.extra) extra.frame = 0;
+        }
+        return;
+    }
+    texture_index.find({address,bytes},changed_textures);
+    for (auto key : changed_textures) {
+        auto &bucket = textures.at(key);
+        bucket.primary.frame = 0;
+        for (auto &extra : bucket.extra) extra.frame = 0;
+    }
+}
+
+bool Resources::scan_target_writes(TextureSpan range, uint32_t keep_color, uint32_t keep_depth) {
+    auto &ranges = target_scan_ranges;
+    ranges.clear();
+    auto collect = [&](const auto &targets, const auto &keys, uint32_t keep) {
+        for (auto address : keys) {
+            if (address == keep) continue;
+            const auto &target = targets.at(address);
+            if (!target.guest) continue;
+            for (const auto &plane : target.guest->planes) {
+                if (!plane.tracked) continue;
+                const auto overlap = intersect(plane.guest,range);
+                if (!overlap.size) continue;
+                const uint64_t start = overlap.addr & ~(kBlockBytes-1u);
+                const auto end = (uint64_t(overlap.addr)+overlap.size+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+                ranges.emplace_back(start,end);
+            }
+        }
+    };
+    collect(colors,changed_colors,keep_color);
+    collect(depths,changed_depths,keep_depth);
+    std::sort(ranges.begin(),ranges.end());
+    for (size_t i = 0; i < ranges.size();) {
+        auto [start,end] = ranges[i++];
+        while (i < ranges.size() && ranges[i].first <= end && ranges[i].second-start <= UINT32_MAX)
+            end = std::max(end,ranges[i++].second);
+        if (end-start > UINT32_MAX) return false;
+        bool scanned;
+        writes.written({uint32_t(start),uint32_t(end-start)},nullptr,&scanned);
+        if (!scanned) return false;
+    }
+    return true;
+}
+
+void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color, uint32_t keep_depth,
+                              bool published, const std::function<void()> &consume) {
+    const uint64_t start = profile ? SDL_GetTicksNS() : 0;
+    const auto scans = writes.scan_count();
+    invalidate(address,bytes);
+    const TextureSpan range{address,bytes};
+    if (bytes) {
+        color_index.find(range,changed_colors);
+        depth_index.find(range,changed_depths);
+        if (changed_colors.empty() && changed_depths.empty() && !keep_color && !keep_depth) {
+            ++invalidation_counts.calls;
+            invalidation_counts.requested_bytes += bytes;
+            if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
+            return;
+        }
+    } else {
+        auto all = [](const auto &targets, auto &keys) {
+            keys.clear();
+            for (const auto &[key,target] : targets) keys.push_back(key);
+        };
+        all(colors,changed_colors);
+        all(depths,changed_depths);
+    }
+    const bool scanned = scan_target_writes(range,keep_color,keep_depth);
+    // The CPU claims a published range outright and the written pages of any other range.
+    std::vector<TextureSpan> claims;
+    auto find_claims = [&](auto &targets, const auto &keys, uint32_t keep) {
+        for (const auto base : keys) {
+            if (base == keep) continue;
+            auto &target = targets.at(base);
+            if (published) {
+                for (auto span : surface_spans(target.layout)) {
+                    const auto part = intersect(span,range);
+                    if (part.size && mapped_memory(part.addr,part.size)) claims.push_back(part);
+                }
+                // Claim any unannounced CPU writes on dirty pages partially covered by range before advancing watches.
+                if (target.guest) {
+                    uint64_t ignored{};
+                    target.guest->changed_in_range(range,ignored,scanned,&claims,baseline.get());
+                }
+            } else if (target.guest) {
+                target.guest->changed_in_range(range,invalidation_counts.target_bytes,scanned,&claims,baseline.get());
+            }
+        }
+    };
+    find_claims(colors,changed_colors,keep_color);
+    find_claims(depths,changed_depths,keep_depth);
+    std::ranges::sort(claims,{},&TextureSpan::addr);
+    size_t unique = 0;
+    for (size_t i = 0; i < claims.size();) {
+        auto [begin,size] = claims[i++];
+        uint64_t end = uint64_t(begin)+size;
+        while (i < claims.size() && claims[i].addr <= end) {
+            end = std::max(end,uint64_t(claims[i].addr)+claims[i].size);
+            ++i;
+        }
+        claims[unique++] = {begin,uint32_t(end-begin)};
+    }
+    claims.resize(unique);
+    auto claimed = [&](TextureSpan span) {
+        auto it = std::ranges::upper_bound(claims,uint64_t(span.addr),{},[](TextureSpan c) { return uint64_t(c.addr)+c.size; });
+        return std::span(it,std::find_if(it,claims.end(),[&](TextureSpan c) { return uint64_t(c.addr) >= uint64_t(span.addr)+span.size; }));
+    };
+    const auto covers = [&](TextureSpan span) {
+        const auto parts = claimed(span);
+        return !span.size || (parts.size() == 1 && parts[0].addr <= span.addr &&
+                              uint64_t(parts[0].addr)+parts[0].size >= uint64_t(span.addr)+span.size);
+    };
+    struct Changed { uint32_t base; Target *target; bool depth; };
+    std::vector<Changed> changed;
+    auto collect = [&](auto &targets, const auto &keys, uint32_t keep, bool depth) {
+        for (const auto base : keys) {
+            auto &target = targets.at(base);
+            if (base != keep && std::ranges::any_of(surface_spans(target.layout),[&](TextureSpan span) {
+                return span.size && !claimed(span).empty();
+            })) changed.push_back({base,&target,depth});
+        }
+    };
+    collect(colors,changed_colors,keep_color,false);
+    collect(depths,changed_depths,keep_depth,true);
+    if (!changed.empty()) cpu_claims.insert(cpu_claims.end(),claims.begin(),claims.end());
+    if (published && keep_depth) depth_clears.erase(keep_depth);
+    std::ranges::sort(changed,{},[](const auto &item) { return item.target->revision; });
+    bool consumed = false;
+    for (auto [base,target,depth] : changed) {
+        const auto &s = target->layout;
+        for (auto span : surface_spans(s))
+            if (span.size) for (auto part : claimed(span)) target->owned.remove(part);
+        if (depth) depth_clears.erase(base);
+        target->saved_hash.reset();
+        const bool covered = covers({s.image,s.image_size}) && covers({s.mipmaps,s.mipmap_size});
+        // Draws recorded before this write must reach the images before a reload or store uses them.
+        if (!covered && consume && !std::exchange(consumed,true)) consume();
+        if (!covered && target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
+            target->reload = true;
+            continue;
+        }
+        // A multisample image cannot load guest memory. Store what it still owns and drop it.
+        if (!covered) store_target(*target,s,depth,false);
+        (depth ? previous_depths : previous_colors).erase(base);
+        (depth ? depth_index : color_index).erase(s);
+        (depth ? depths : colors).erase(base);
+        ++target_coverage_epoch;
+    }
+    for (auto [targets,keep] : {std::pair{&colors,keep_color},std::pair{&depths,keep_depth}})
+        if (auto it = targets->find(keep); it != targets->end()) {
+            for (auto span : surface_spans(it->second.layout))
+                if (const auto part = intersect(span,range); part.size) record_baseline(part);
+            if (it->second.guest) it->second.guest->refresh(range,baseline.get());
+        }
+    ++invalidation_counts.calls;
+    invalidation_counts.scans += writes.scan_count()-scans;
+    invalidation_counts.requested_bytes += bytes;
+    if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
+}
+
+void Resources::depth_words_written(const Surface &s, uint32_t word) {
+    guest_changed(s.image,s.image_size,0,s.image,true);
+    auto &target = depths.at(s.image);
+    // Guest memory holds the cleared words.
+    target.owned.remove({s.image,s.image_size});
+    cpu_claims.push_back({s.image,s.image_size});
+    if (target.guest) depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,word,target.revision,target.guest});
+}
+
+void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
+    bump_batch();
+    auto in_bucket = [&](const auto &kv) { return overlaps(kv.second.layout,address,bytes); };
+    std::erase_if(depth_clears,[&](const auto &entry) {
+        return overlaps(entry.first,entry.second.size,address,bytes);
+    });
+    std::erase_if(recent_watches,[&](const auto &entry) {
+        return std::ranges::any_of(entry.second.watch->planes,[&](const auto &plane) {
+            return overlaps(plane.guest.addr,plane.guest.size,address,bytes);
+        });
+    });
+    for (auto it = textures.begin(); it != textures.end(); ) {
+        auto &bucket = it->second;
+        std::erase_if(bucket.extra,[&](const Cached &c) {
+            if (!overlaps(c.layout,address,bytes)) return false;
+            texture_index.erase(c.layout);
+            return true;
+        });
+        if (overlaps(bucket.primary.layout,address,bytes)) {
+            texture_index.erase(bucket.primary.layout);
+            if (!bucket.extra.empty()) {
+                bucket.primary = std::move(bucket.extra.back());
+                bucket.extra.pop_back();
+                ++it;
+            } else {
+                it = textures.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    auto superseded = [&](const auto &entry) {
+        const auto &target = entry.second;
+        return in_bucket(entry) && (!target.saved_hash || target.saved_hash != guest_contents(target.layout));
+    };
+    auto discard = [&](auto &targets, SurfaceIndex &index) {
+        const size_t erased = std::erase_if(targets,[&](const auto &entry) {
+            if (!superseded(entry)) return false;
+            index.erase(entry.second.layout);
+            return true;
+        });
+        if (erased) ++target_coverage_epoch;
+        for (auto &[key,target] : targets)
+            if (overlaps(target.layout,address,bytes) && target.guest) target.guest->refresh();
+    };
+    discard(colors,color_index);
+    discard(depths,depth_index);
+    std::erase_if(previous_colors, in_bucket);
+    std::erase_if(previous_depths, in_bucket);
+    std::erase_if(geometry, [&](const auto &entry) {
+        const auto &key = entry.first;
+        if (!overlaps(key.address,key.size,address,bytes)) return false;
+        const size_t n = entry.second.binding.upload.owner
+            ? (key.count ? size_t(entry.second.binding.count) * 4 : size_t(key.size)) : 0;
+        geometry_bytes -= std::min(geometry_bytes, n);
+        return true;
+    });
+}
+}

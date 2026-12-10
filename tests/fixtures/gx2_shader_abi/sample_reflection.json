@@ -1,0 +1,125 @@
+{
+  "abi_version": 2,
+  "bindings": {
+    "bindless_set": 0,
+    "bindless_image_binding": 0,
+    "bindless_sampler_binding": 1,
+    "conversion_set": 1,
+    "conversion_source_binding": 0,
+    "conversion_dest_binding": 1,
+    "samplerless_sentinel": 4294967295
+  },
+  "specialization_ids": {
+    "z_remap": 0,
+    "z_clamp": 1
+  },
+  "vs": {
+    "module": "sample_vs.spv",
+    "entry_point": "main",
+    "attribute_semantics": [0, 1],
+    "varyings": [
+      { "param": 0, "semantic": 0, "location": 0 },
+      { "param": 2, "semantic": 5, "location": 1 }
+    ],
+    "textures": [],
+    "capabilities": {
+      "alu_vector_count": 1,
+      "working_registers": 5,
+      "block_mask": 1,
+      "uses_alu_constants": true,
+      "uses_vertex_id": true,
+      "uses_instance_id": true,
+      "declared_varying_components": 8,
+      "built_in_components": 8
+    }
+  },
+  "ps": {
+    "module": "sample_ps.spv",
+    "entry_point": "main",
+    "inputs": [
+      { "semantic": 0, "location": 0, "numeric": "Float", "interpolation": "Perspective" },
+      { "semantic": 5, "location": 1, "numeric": "Float", "interpolation": "Flat" }
+    ],
+    "outputs": [
+      { "guest_cb_slot": 0, "location": 0, "index": 0, "numeric": "Float" },
+      { "guest_cb_slot": 2, "location": 2, "index": 0, "numeric": "UInt" }
+    ],
+    "attachment_count": 3,
+    "textures": [
+      {
+        "record_index": 0,
+        "texture_unit": 0,
+        "sampler_unit": 0,
+        "view_class": { "dim": "D2", "numeric": "Float", "aspect": "Color", "msaa": false },
+        "comparison": false,
+        "non_uniform": false
+      }
+    ],
+    "capabilities": {
+      "working_registers": 6,
+      "uses_frag_coord": true,
+      "uses_frag_depth": true,
+      "uses_discard": true,
+      "uses_alpha_test": true,
+      "declared_varying_components": 8,
+      "built_in_components": 4
+    }
+  },
+  "packed_records": {
+    "file": "sample_records.bin",
+    "total_bytes": 848,
+    "offsets": {
+      "push_constants": 0,
+      "vs_stage": 64,
+      "ps_stage": 144,
+      "vs_blocks": 224,
+      "ps_textures": 736,
+      "fetch_records": 784
+    },
+    "push_constants": {
+      "vertex_stage": "0x0000000100000040",
+      "fragment_stage": "0x0000000100000090",
+      "compute_stage": "0x0000000000000000",
+      "fetch_records": "0x0000000100000310",
+      "job_records": "0x0000000000000000",
+      "fetch_record_count": 2,
+      "base_vertex": -4,
+      "start_instance": 2
+    },
+    "fetch_records": [
+      {
+        "index": 0,
+        "data_format": "0x1E",
+        "num_format": "Normalized",
+        "signed": false,
+        "endian_mode": 2,
+        "fetch_endian": true,
+        "index_mode": "Vertex",
+        "stride": 8,
+        "byte_length": 64,
+        "attribute_offset": 0,
+        "divisor": 0,
+        "selectors": [0, 1, 4, 5]
+      },
+      {
+        "index": 1,
+        "data_format": "0x1A",
+        "num_format": "Normalized",
+        "signed": false,
+        "endian_mode": 2,
+        "fetch_endian": true,
+        "index_mode": "InstanceDivided",
+        "stride": 4,
+        "byte_length": 32,
+        "attribute_offset": 0,
+        "divisor": 2,
+        "selectors": [0, 1, 2, 3]
+      }
+    ]
+  },
+  "negative_fixture": {
+    "module": "negative_mismatched_offset.spv",
+    "mutation": "FetchRecord member 2 (stride) OpMemberDecorate Offset changed from 12 to 16",
+    "expected_result": "fail"
+  }
+}

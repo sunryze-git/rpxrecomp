@@ -1,0 +1,1010 @@
+//! PowerPC (Espresso) instruction decoding and translation to C statements.
+//!
+//! Statements name the registers r0-r31, f0-f31 and ps0-ps31 (the second paired-single slot),
+//! cr0-cr7, ctr, and XER's ca and so. The emitter decides which of them are C locals.
+
+use std::fmt::Write as _;
+
+fn sext(value: u32, bits: u32) -> u32 {
+    let shift = 32 - bits;
+    (((value << shift) as i32) >> shift) as u32
+}
+
+#[derive(Clone, Copy)]
+pub struct Insn(pub u32);
+
+impl Insn {
+    pub fn op(self) -> u32 {
+        self.0 >> 26
+    }
+    fn d(self) -> u32 {
+        (self.0 >> 21) & 31
+    }
+    fn a(self) -> u32 {
+        (self.0 >> 16) & 31
+    }
+    fn b(self) -> u32 {
+        (self.0 >> 11) & 31
+    }
+    fn c(self) -> u32 {
+        (self.0 >> 6) & 31
+    }
+    fn xo(self) -> u32 {
+        (self.0 >> 1) & 0x3FF
+    }
+    fn rc(self) -> bool {
+        self.0 & 1 != 0
+    }
+    fn simm(self) -> u32 {
+        sext(self.0 & 0xFFFF, 16)
+    }
+    fn uimm(self) -> u32 {
+        self.0 & 0xFFFF
+    }
+    fn crf(self) -> u32 {
+        (self.0 >> 23) & 7
+    }
+    fn spr(self) -> u32 {
+        ((self.0 >> 16) & 31) | ((self.0 >> 6) & 0x3E0)
+    }
+    pub fn bo(self) -> u32 {
+        self.d()
+    }
+    pub fn bi(self) -> u32 {
+        self.a()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    Next,
+    Jump(u32),
+    CondJump(u32),
+    Call(u32),
+    CondCall(u32),
+    Return,
+    CondReturn,
+    /// bctr
+    IndirectJump,
+    CondIndirectJump,
+    /// bctrl, blrl and their conditional forms
+    IndirectCall,
+}
+
+pub const BCTR: u32 = 0x4E80_0420;
+
+pub fn flow(word: u32, addr: u32) -> Flow {
+    let insn = Insn(word);
+    let always = insn.bo() & 0x14 == 0x14;
+    let link = word & 1 != 0;
+    let base = if word & 2 != 0 { 0 } else { addr };
+    match insn.op() {
+        18 => {
+            let target = base.wrapping_add(sext(word & 0x03FF_FFFC, 26));
+            if link {
+                Flow::Call(target)
+            } else {
+                Flow::Jump(target)
+            }
+        }
+        16 => {
+            let target = base.wrapping_add(sext(word & 0xFFFC, 16));
+            match (always, link) {
+                (true, true) => Flow::Call(target),
+                (true, false) => Flow::Jump(target),
+                (false, true) => Flow::CondCall(target),
+                (false, false) => Flow::CondJump(target),
+            }
+        }
+        19 if insn.xo() == 16 || insn.xo() == 528 => match (link, insn.xo() == 16, always) {
+            (true, _, _) => Flow::IndirectCall,
+            (false, true, true) => Flow::Return,
+            (false, true, false) => Flow::CondReturn,
+            (false, false, true) => Flow::IndirectJump,
+            (false, false, false) => Flow::CondIndirectJump,
+        },
+        _ => Flow::Next,
+    }
+}
+
+/// C expression for a conditional branch's condition, or None when it always branches.
+pub fn branch_condition(insn: Insn) -> Option<String> {
+    // Only the conditional forms carry BO and BI. In `b` and `bl` those bits are displacement.
+    if insn.op() == 18 {
+        return None;
+    }
+    let bo = insn.bo();
+    let mut terms = Vec::new();
+    if bo & 4 == 0 {
+        let test = if bo & 2 != 0 { "==" } else { "!=" };
+        terms.push(format!("--ctr {test} 0"));
+    }
+    if bo & 0x10 == 0 {
+        let field = insn.bi() >> 2;
+        let mask = 8 >> (insn.bi() & 3);
+        let negate = if bo & 8 != 0 { "" } else { "!" };
+        terms.push(format!("{negate}(cr{field} & {mask})"));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" && "))
+    }
+}
+
+/// The register `mflr rD` copies LR into.
+pub fn mflr(word: u32) -> Option<u32> {
+    (word & 0xFC1F_FFFF == 0x7C08_02A6).then_some(Insn(word).d())
+}
+
+/// The register `stw rS, d(r3)` stores into the buffer r3 points to.
+pub fn stores_to_r3(word: u32) -> Option<u32> {
+    let insn = Insn(word);
+    (insn.op() == 36 && insn.a() == 3).then_some(insn.d())
+}
+
+/// `lwz r1, d(rA)` with a base other than r1: the stack pointer comes from memory, as in longjmp.
+/// Epilogues take it from the stack itself.
+pub fn loads_stack_pointer(word: u32) -> bool {
+    let insn = Insn(word);
+    insn.op() == 32 && insn.d() == 1 && insn.a() > 1
+}
+
+fn mask(mb: u32, me: u32) -> u32 {
+    let head = 0xFFFF_FFFFu32 >> mb;
+    let tail = 0xFFFF_FFFFu32 << (31 - me);
+    if mb <= me { head & tail } else { head | tail }
+}
+
+fn r(n: u32) -> String {
+    format!("r{n}")
+}
+
+fn f(n: u32) -> String {
+    format!("f{n}")
+}
+
+fn p(n: u32) -> String {
+    format!("ps{n}")
+}
+
+/// Start of the per-core area, which the kernel maps separately on each core and coreinit reaches
+/// with absolute addresses (`lwz r3,-0x20(0)` is the core's current thread).
+const CORE_AREA: u32 = 0xFFFF_FF00;
+
+fn ea_d(insn: Insn) -> String {
+    match insn.a() {
+        0 if insn.simm() >= CORE_AREA => format!("ppc_core_ea(c, {:#x}u)", insn.simm()),
+        0 => format!("{:#x}u", insn.simm()),
+        a => format!("r{a} + {:#x}u", insn.simm()),
+    }
+}
+
+fn ea_x(insn: Insn) -> String {
+    match insn.a() {
+        0 => r(insn.b()),
+        a => format!("r{a} + r{}", insn.b()),
+    }
+}
+
+fn record(insn: Insn, reg: u32) -> String {
+    if insn.rc() {
+        format!(" {}", record_cr0(reg))
+    } else {
+        String::new()
+    }
+}
+
+fn record_cr0(reg: u32) -> String {
+    format!("cr0 = cmps_(r{reg}, 0) | so;")
+}
+
+/// A single-precision result, written to both paired-single slots as on Espresso.
+fn single_result(d: u32, expr: &str) -> String {
+    format!("f{d} = ps{d} = (double)(float)({expr});")
+}
+
+fn pair(d: u32, x: &str, y: &str) -> String {
+    format!(
+        "{{ double s0_ = (double)(float)({x}), s1_ = (double)(float)({y}); f{d} = s0_; ps{d} = s1_; }}"
+    )
+}
+
+/// Paired-single moves, merges and sign changes copy their lanes without rounding them.
+fn pair_bits(d: u32, x: &str, y: &str) -> String {
+    format!("{{ double s0_ = {x}, s1_ = {y}; f{d} = s0_; ps{d} = s1_; }}")
+}
+
+/// lfs: the loaded single goes to both paired-single slots unchanged.
+fn load_single(d: u32, ea: &str) -> String {
+    format!("f{d} = ps{d} = ldf32({ea});")
+}
+
+/// A call into the runtime, which reads and writes the context. The emitter replaces SAVE and
+/// LOAD with the stores and loads of the registers the function keeps in locals.
+fn runtime_call(call: &str) -> String {
+    format!("{{ {SAVE} {call} {LOAD} }}")
+}
+
+pub const SAVE: &str = "@save";
+pub const LOAD: &str = "@load";
+
+fn cr_bit(bit: u32) -> String {
+    format!("((cr{} >> {}) & 1)", bit >> 2, 3 - (bit & 3))
+}
+
+/// A memory access at `ea`, optionally writing the address back to register `update`.
+fn access(ea: String, update: Option<u32>, access: impl Fn(&str) -> String) -> String {
+    match update {
+        None => access(&ea),
+        Some(a) => format!("{{ uint32_t ea = {ea}; {} r{a} = ea; }}", access("ea")),
+    }
+}
+
+/// Translates one non-branch instruction. Returns None for instructions that are not supported.
+pub fn translate(word: u32, addr: u32) -> Option<String> {
+    let i = Insn(word);
+    let (d, a, b) = (i.d(), i.a(), i.b());
+    let simm = i.simm();
+    let uimm = i.uimm();
+    let text = match i.op() {
+        3 => format!(
+            "if (tw_({d}, r{a}, {simm:#x}u)) {}",
+            runtime_call(&format!("ppc_trap(c, {addr:#x});"))
+        ),
+        4 => return paired(i),
+        7 => format!("r{d} = r{a} * {simm:#x}u;"),
+        8 => format!("r{d} = subfc_(&ca, r{a}, {simm:#x}u);"),
+        10 => format!("cr{} = cmpl_(r{a}, {uimm:#x}u) | so;", i.crf()),
+        11 => format!("cr{} = cmps_(r{a}, {simm:#x}u) | so;", i.crf()),
+        12 => format!("r{d} = addc_(&ca, r{a}, {simm:#x}u);"),
+        13 => format!("r{d} = addc_(&ca, r{a}, {simm:#x}u); {}", record_cr0(d)),
+        14 if a == 0 => format!("r{d} = {simm:#x}u;"),
+        14 => format!("r{d} = r{a} + {simm:#x}u;"),
+        15 if a == 0 => format!("r{d} = {:#x}u;", uimm << 16),
+        15 => format!("r{d} = r{a} + {:#x}u;", uimm << 16),
+        17 => runtime_call(&format!("ppc_syscall(c, {addr:#x});")),
+        19 => return cr_op(i),
+        20 => {
+            let m = mask(i.c(), i.xo() & 31);
+            format!(
+                "r{a} = (rotl32(r{d}, {b}) & {m:#x}u) | (r{a} & {:#x}u);{}",
+                !m,
+                record(i, a)
+            )
+        }
+        21 => {
+            let m = mask(i.c(), i.xo() & 31);
+            format!("r{a} = rotl32(r{d}, {b}) & {m:#x}u;{}", record(i, a))
+        }
+        23 => {
+            let m = mask(i.c(), i.xo() & 31);
+            format!("r{a} = rotl32(r{d}, r{b} & 31) & {m:#x}u;{}", record(i, a))
+        }
+        24 if word == 0x6000_0000 => ";".to_string(),
+        24 => format!("r{a} = r{d} | {uimm:#x}u;"),
+        25 => format!("r{a} = r{d} | {:#x}u;", uimm << 16),
+        26 => format!("r{a} = r{d} ^ {uimm:#x}u;"),
+        27 => format!("r{a} = r{d} ^ {:#x}u;", uimm << 16),
+        28 => format!("r{a} = r{d} & {uimm:#x}u; {}", record_cr0(a)),
+        29 => format!("r{a} = r{d} & {:#x}u; {}", uimm << 16, record_cr0(a)),
+        31 => return extended(i, addr),
+        32..=47 => return integer_memory(i),
+        48..=55 => return float_memory(i),
+        56 | 57 | 60 | 61 => {
+            let w = (word >> 15) & 1;
+            let gqr = (word >> 12) & 7;
+            let disp = sext(word & 0xFFF, 12);
+            let ea = match a {
+                0 => format!("{disp:#x}u"),
+                a => format!("r{a} + {disp:#x}u"),
+            };
+            let update = (i.op() & 1 != 0).then_some(a);
+            access(ea, update, |ea| quantized(i.op() < 60, d, ea, w, gqr))
+        }
+        59 | 63 => {
+            let mut text = float_op(i)?;
+            if i.rc() {
+                text.push_str(" cr1 = c->fpscr >> 28;");
+            }
+            text
+        }
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// A paired-single quantized load or store of register `d`, scaled by GQR `gqr`.
+fn quantized(load: bool, d: u32, ea: &str, w: u32, gqr: u32) -> String {
+    if load {
+        format!("psq_l_(&f{d}, &ps{d}, {ea}, {w}, c->gqr[{gqr}]);")
+    } else {
+        format!("psq_st_(f{d}, ps{d}, {ea}, {w}, c->gqr[{gqr}]);")
+    }
+}
+
+fn cr_op(i: Insn) -> Option<String> {
+    let (d, a, b) = (i.d(), i.a(), i.b());
+    let field = d >> 2;
+    let mask = 8 >> (d & 3);
+    let logic = |expr: &str| {
+        Some(format!(
+            "cr{field} = (uint8_t)((cr{field} & {:#x}) | (({expr}) & 1 ? {mask} : 0));",
+            !mask & 0xF
+        ))
+    };
+    let (x, y) = (cr_bit(a), cr_bit(b));
+    match i.xo() {
+        0 => Some(format!("cr{} = cr{};", d >> 2, a >> 2)),
+        33 => logic(&format!("!({x} | {y})")),
+        129 => logic(&format!("{x} & !{y}")),
+        // isync
+        150 => Some("ppc_barrier();".to_string()),
+        193 => logic(&format!("{x} ^ {y}")),
+        225 => logic(&format!("!({x} & {y})")),
+        257 => logic(&format!("{x} & {y}")),
+        289 => logic(&format!("!({x} ^ {y})")),
+        417 => logic(&format!("{x} | !{y}")),
+        449 => logic(&format!("{x} | {y}")),
+        _ => None,
+    }
+}
+
+fn integer_memory(i: Insn) -> Option<String> {
+    let (d, a) = (i.d(), i.a());
+    let op = i.op();
+    if op == 46 || op == 47 {
+        let mut text = format!("{{ uint32_t ea = {};", ea_d(i));
+        for reg in d..32 {
+            let offset = 4 * (reg - d);
+            if op == 46 {
+                write!(text, " r{reg} = ld32(ea + {offset:#x}u);").unwrap();
+            } else {
+                write!(text, " st32(ea + {offset:#x}u, r{reg});").unwrap();
+            }
+        }
+        text.push_str(" }");
+        return Some(text);
+    }
+    let update = (op & 1 != 0).then_some(a);
+    let body: fn(u32, &str) -> String = match op & !1 {
+        32 => |d, ea| format!("r{d} = ld32({ea});"),
+        34 => |d, ea| format!("r{d} = ld8({ea});"),
+        36 => |d, ea| format!("st32({ea}, r{d});"),
+        38 => |d, ea| format!("st8({ea}, r{d});"),
+        40 => |d, ea| format!("r{d} = ld16({ea});"),
+        42 => |d, ea| format!("r{d} = (uint32_t)(int16_t)ld16({ea});"),
+        44 => |d, ea| format!("st16({ea}, r{d});"),
+        _ => return None,
+    };
+    Some(access(ea_d(i), update, |ea| body(d, ea)))
+}
+
+fn float_memory(i: Insn) -> Option<String> {
+    let (d, a) = (i.d(), i.a());
+    let update = (i.op() & 1 != 0).then_some(a);
+    let body: fn(u32, &str) -> String = match i.op() & !1 {
+        48 => load_single,
+        50 => |d, ea| format!("f{d} = ldf64({ea});"),
+        52 => |d, ea| format!("stf32({ea}, f{d});"),
+        54 => |d, ea| format!("stf64({ea}, f{d});"),
+        _ => return None,
+    };
+    Some(access(ea_d(i), update, |ea| body(d, ea)))
+}
+
+fn extended(i: Insn, addr: u32) -> Option<String> {
+    let (d, a, b) = (i.d(), i.a(), i.b());
+    let (rd, ra, rb) = (r(d), r(a), r(b));
+    let arith = |expr: String, overflow: String| {
+        // Read both operands and the incoming carry before the instruction overwrites them.
+        let flags = if i.xo() & 0x200 != 0 {
+            format!("c->ov = {overflow}; so = so | c->ov; ")
+        } else {
+            String::new()
+        };
+        Some(format!("{flags}r{d} = {expr};{}", record(i, d)))
+    };
+    let logic = |expr: String| Some(format!("r{a} = {expr};{}", record(i, a)));
+    let update = |xo: u32| (xo & 32 != 0).then_some(a);
+    let sum = |lhs: &str, rhs: &str, carry: &str| format!("add_overflow_({lhs}, {rhs}, {carry})");
+    let not_a = format!("~{ra}");
+    match i.xo() & 0x1FF {
+        8 => return arith(format!("subfc_(&ca, {ra}, {rb})"), sum(&not_a, &rb, "1")),
+        10 => return arith(format!("addc_(&ca, {ra}, {rb})"), sum(&ra, &rb, "0")),
+        40 => return arith(format!("{rb} - {ra}"), sum(&not_a, &rb, "1")),
+        104 => return arith(format!("0u - {ra}"), format!("{ra} == 0x80000000u")),
+        136 => return arith(format!("adde_(&ca, ~{ra}, {rb})"), sum(&not_a, &rb, "ca")),
+        138 => return arith(format!("adde_(&ca, {ra}, {rb})"), sum(&ra, &rb, "ca")),
+        200 => return arith(format!("adde_(&ca, ~{ra}, 0)"), sum(&not_a, "0", "ca")),
+        202 => return arith(format!("adde_(&ca, {ra}, 0)"), sum(&ra, "0", "ca")),
+        232 => {
+            return arith(
+                format!("adde_(&ca, ~{ra}, 0xFFFFFFFFu)"),
+                sum(&not_a, "UINT32_MAX", "ca"),
+            );
+        }
+        234 => {
+            return arith(
+                format!("adde_(&ca, {ra}, 0xFFFFFFFFu)"),
+                sum(&ra, "UINT32_MAX", "ca"),
+            );
+        }
+        235 => {
+            return arith(
+                format!("{ra} * {rb}"),
+                format!("word_overflow_((int64_t)(int32_t){ra} * (int32_t){rb})"),
+            );
+        }
+        266 => return arith(format!("{ra} + {rb}"), sum(&ra, &rb, "0")),
+        459 => return arith(format!("divwu_({ra}, {rb})"), format!("{rb} == 0")),
+        491 => {
+            return arith(
+                format!("divw_({ra}, {rb})"),
+                format!("{rb} == 0 || ({ra} == 0x80000000u && {rb} == UINT32_MAX)"),
+            );
+        }
+        _ => {}
+    }
+    let xo = i.xo();
+    let string_base = if a == 0 { "0" } else { ra.as_str() };
+    let text = match xo {
+        0 => format!("cr{} = cmps_({ra}, {rb}) | so;", i.crf()),
+        4 => format!(
+            "if (tw_({d}, {ra}, {rb})) {}",
+            runtime_call(&format!("ppc_trap(c, {addr:#x});"))
+        ),
+        11 => format!(
+            "{rd} = (uint32_t)(((uint64_t){ra} * {rb}) >> 32);{}",
+            record(i, d)
+        ),
+        19 => format!("{rd} = mfcr_(cr0, cr1, cr2, cr3, cr4, cr5, cr6, cr7);"),
+        20 => format!("{rd} = lwarx_(c, {});", ea_x(i)),
+        23 | 55 => access(ea_x(i), update(xo), |ea| format!("{rd} = ld32({ea});")),
+        24 => return logic(format!("slw_({rd}, {rb})")),
+        26 => return logic(format!("cntlzw_({rd})")),
+        28 => return logic(format!("{rd} & {rb}")),
+        32 => format!("cr{} = cmpl_({ra}, {rb}) | so;", i.crf()),
+        54 | 86 | 246 | 278 | 470 | 982 => ";".to_string(),
+        // sync and eieio
+        598 | 854 => "ppc_barrier();".to_string(),
+        60 => return logic(format!("{rd} & ~{rb}")),
+        75 => format!(
+            "{rd} = (uint32_t)(((int64_t)(int32_t){ra} * (int32_t){rb}) >> 32);{}",
+            record(i, d)
+        ),
+        87 | 119 => access(ea_x(i), update(xo), |ea| format!("{rd} = ld8({ea});")),
+        124 => return logic(format!("~({rd} | {rb})")),
+        144 => {
+            let fields = (i.0 >> 12) & 0xFF;
+            let mut text = String::new();
+            for field in (0..8).filter(|field| fields & (0x80 >> field) != 0) {
+                write!(text, "cr{field} = ({rd} >> {}) & 15; ", 28 - 4 * field).unwrap();
+            }
+            text.trim_end().to_string()
+        }
+        150 => format!("cr0 = (stwcx_(c, {}, {rd}) ? 2 : 0) | so;", ea_x(i)),
+        151 | 183 => access(ea_x(i), update(xo), |ea| format!("st32({ea}, {rd});")),
+        215 | 247 => access(ea_x(i), update(xo), |ea| format!("st8({ea}, {rd});")),
+        279 | 311 => access(ea_x(i), update(xo), |ea| format!("{rd} = ld16({ea});")),
+        284 => return logic(format!("~({rd} ^ {rb})")),
+        316 => return logic(format!("{rd} ^ {rb}")),
+        339 => match i.spr() {
+            1 => format!("{rd} = mfxer_(c, so, ca);"),
+            8 => format!("{rd} = c->lr;"),
+            9 => format!("{rd} = ctr;"),
+            // 896 to 903 are the user-mode copies of the GQRs.
+            spr @ 896..=903 => format!("{rd} = c->gqr[{}];", spr - 896),
+            spr @ 912..=919 => format!("{rd} = c->gqr[{}];", spr - 912),
+            // UHID2: its DMA queue length reads 0, since locked cache DMA completes at once here.
+            904 => format!("{rd} = 0;"),
+            905 => format!("{rd} = ppc_gather_status(c->core);"),
+            // UMMCR0, UPMC1-4, USIA and UMMCR1: the performance monitor never runs.
+            936..=942 => format!("{rd} = 0;"),
+            1007 => format!("{rd} = c->core;"),
+            _ => return None,
+        },
+        343 | 375 => access(ea_x(i), update(xo), |ea| {
+            format!("{rd} = (uint32_t)(int16_t)ld16({ea});")
+        }),
+        371 => match i.spr() {
+            268 => format!("{rd} = (uint32_t)ppc_timebase();"),
+            269 => format!("{rd} = (uint32_t)(ppc_timebase() >> 32);"),
+            _ => return None,
+        },
+        407 | 439 => access(ea_x(i), update(xo), |ea| format!("st16({ea}, {rd});")),
+        412 => return logic(format!("{rd} | ~{rb}")),
+        444 => return logic(format!("{rd} | {rb}")),
+        467 => match i.spr() {
+            1 => format!("so = ({rd} >> 31) & 1; ca = ({rd} >> 29) & 1; mtxer_(c, {rd});"),
+            8 => format!("c->lr = {rd};"),
+            9 => format!("ctr = {rd};"),
+            spr @ 896..=903 => format!("c->gqr[{}] = {rd};", spr - 896),
+            spr @ 912..=919 => format!("c->gqr[{}] = {rd};", spr - 912),
+            _ => return None,
+        },
+        476 => return logic(format!("~({rd} & {rb})")),
+        512 => format!(
+            "cr{} = (uint8_t)((so << 3) | (c->ov << 2) | (ca << 1)); so = c->ov = ca = 0;",
+            i.crf()
+        ),
+        534 => format!("{rd} = __builtin_bswap32(ld32({}));", ea_x(i)),
+        535 | 567 => access(ea_x(i), update(xo), |ea| load_single(d, ea)),
+        536 => return logic(format!("srw_({rd}, {rb})")),
+        597 => runtime_call(&format!("lswi_(c, {d}, {string_base}, {b});")),
+        599 | 631 => access(ea_x(i), update(xo), |ea| format!("f{d} = ldf64({ea});")),
+        662 => format!("st32({}, __builtin_bswap32({rd}));", ea_x(i)),
+        663 | 695 => access(ea_x(i), update(xo), |ea| format!("stf32({ea}, f{d});")),
+        725 => runtime_call(&format!("stswi_(c, {d}, {string_base}, {b});")),
+        727 | 759 => access(ea_x(i), update(xo), |ea| format!("stf64({ea}, f{d});")),
+        790 => format!("{rd} = __builtin_bswap16(ld16({}));", ea_x(i)),
+        792 => return logic(format!("sraw_(&ca, {rd}, {rb})")),
+        824 => return logic(format!("sraw_(&ca, {rd}, {b})")),
+        918 => format!("st16({}, __builtin_bswap16({rd}));", ea_x(i)),
+        922 => return logic(format!("(uint32_t)(int16_t){rd}")),
+        954 => return logic(format!("(uint32_t)(int8_t){rd}")),
+        983 => format!("st32({}, (uint32_t)f64_bits(f{d}));", ea_x(i)),
+        1014 => format!("dcbz_({});", ea_x(i)),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// An FPSCR write. One that can change RN also changes the host's rounding mode, so it is a runtime
+/// call: the registers kept in locals are stored before it and loaded after it, and no arithmetic
+/// moves across it.
+fn fpscr_write(call: String, rounding: bool) -> String {
+    if rounding { runtime_call(&call) } else { call }
+}
+
+fn float_op(i: Insn) -> Option<String> {
+    let (d, a, b, cc) = (i.d(), i.a(), i.b(), i.c());
+    let (fa, fb, fc) = (f(a), f(b), f(cc));
+    let single = i.op() == 59;
+    let result = |expr: String| {
+        Some(if single {
+            single_result(d, &expr)
+        } else {
+            format!("f{d} = {expr};")
+        })
+    };
+    match i.xo() & 31 {
+        18 => return result(format!("{fa} / {fb}")),
+        20 => return result(format!("{fa} - {fb}")),
+        21 => return result(format!("{fa} + {fb}")),
+        22 => return result(format!("sqrt({fb})")),
+        24 if single => return result(format!("1.0 / {fb}")),
+        25 => return result(format!("{fa} * {fc}")),
+        28 => return result(format!("fma({fa}, {fc}, -{fb})")),
+        29 => return result(format!("fma({fa}, {fc}, {fb})")),
+        30 => return result(format!("-fma({fa}, {fc}, -{fb})")),
+        31 => return result(format!("-fma({fa}, {fc}, {fb})")),
+        _ => {}
+    }
+    if single {
+        return None;
+    }
+    let text = match i.xo() {
+        0 | 32 => format!("cr{} = fcmp_({fa}, {fb});", i.crf()),
+        12 => single_result(d, &fb),
+        14 => format!("f{d} = fctiw_({fb});"),
+        15 => format!("f{d} = fctiwz_({fb});"),
+        38 => fpscr_write(format!("mtfsb1_(c, {:#x}u);", 0x8000_0000u32 >> d), d >= 30),
+        40 => format!("f{d} = -{fb};"),
+        64 => {
+            let source = (i.0 >> 18) & 7;
+            let shift = 28 - 4 * source;
+            format!(
+                "cr{} = (c->fpscr >> {shift}) & 15; mtfpscr_(c, c->fpscr & {:#x}u);",
+                i.crf(),
+                !(0x9FF8_0700u32 & 0xF << shift)
+            )
+        }
+        70 => fpscr_write(
+            format!("mtfpscr_(c, c->fpscr & {:#x}u);", !(0x8000_0000u32 >> d)),
+            d >= 30,
+        ),
+        134 => {
+            let shift = 28 - 4 * i.crf();
+            let call = format!(
+                "mtfpscr_(c, (c->fpscr & {:#x}u) | {:#x}u);",
+                !(0xFu32 << shift),
+                (i.0 >> 12 & 0xF) << shift
+            );
+            fpscr_write(call, i.crf() == 7)
+        }
+        72 => format!("f{d} = {fb};"),
+        136 => format!("f{d} = -fabs({fb});"),
+        264 => format!("f{d} = fabs({fb});"),
+        583 => format!("f{d} = bits_f64(0xFFF8000000000000ull | c->fpscr);"),
+        711 => {
+            let fm = (i.0 >> 17) & 0xff;
+            let mut mask = 0u32;
+            for field in 0..8 {
+                if fm & (1 << field) != 0 {
+                    mask |= 0xf << (4 * field);
+                }
+            }
+            let call = format!(
+                "mtfpscr_(c, (c->fpscr & {:#x}u) | ((uint32_t)f64_bits({fb}) & {mask:#x}u));",
+                !mask
+            );
+            fpscr_write(call, mask & 3 != 0)
+        }
+        _ if i.xo() & 31 == 23 => format!("f{d} = {fa} >= 0.0 ? {fc} : {fb};"),
+        _ if i.xo() & 31 == 26 => format!("f{d} = 1.0 / sqrt({fb});"),
+        _ => return None,
+    };
+    Some(text)
+}
+
+fn paired(i: Insn) -> Option<String> {
+    let (d, a, b, cc) = (i.d(), i.a(), i.b(), i.c());
+    let (a0, b0, c0) = (f(a), f(b), f(cc));
+    let (a1, b1, c1) = (p(a), p(b), p(cc));
+    let pair = |x: String, y: String| Some(pair(d, &x, &y));
+    let bits = |x: String, y: String| Some(pair_bits(d, &x, &y));
+    let lanes = |op: &str| pair(format!("{a0} {op} {b0}"), format!("{a1} {op} {b1}"));
+    let times = |lo: &str, hi: &str| pair(format!("{a0} * {lo}"), format!("{a1} * {hi}"));
+    // fma(a, c, b) per lane, with optional negation of b and of the result.
+    let fused = |neg: &str, sub: &str, lo: &str, hi: &str| {
+        pair(
+            format!("{neg}fma({a0}, {lo}, {sub}{b0})"),
+            format!("{neg}fma({a1}, {hi}, {sub}{b1})"),
+        )
+    };
+    match i.xo() & 31 {
+        10 => return pair(format!("{a0} + {b1}"), c1),
+        11 => return pair(c0, format!("{a0} + {b1}")),
+        12 => return times(&c0, &c0),
+        13 => return times(&c1, &c1),
+        14 => return fused("", "", &c0, &c0),
+        15 => return fused("", "", &c1, &c1),
+        18 => return lanes("/"),
+        20 => return lanes("-"),
+        21 => return lanes("+"),
+        23 => {
+            return pair(
+                format!("{a0} >= 0.0 ? {c0} : {b0}"),
+                format!("{a1} >= 0.0 ? {c1} : {b1}"),
+            );
+        }
+        24 => return pair(format!("1.0 / {b0}"), format!("1.0 / {b1}")),
+        25 => return times(&c0, &c1),
+        26 => return pair(format!("1.0 / sqrt({b0})"), format!("1.0 / sqrt({b1})")),
+        28 => return fused("", "-", &c0, &c1),
+        29 => return fused("", "", &c0, &c1),
+        30 => return fused("-", "-", &c0, &c1),
+        31 => return fused("-", "", &c0, &c1),
+        _ => {}
+    }
+    // Indexed quantized loads and stores use a 6-bit opcode.
+    let indexed = |load: bool, update: bool| {
+        let w = (i.0 >> 10) & 1;
+        let gqr = (i.0 >> 7) & 7;
+        Some(access(ea_x(i), update.then_some(a), |ea| {
+            quantized(load, d, ea, w, gqr)
+        }))
+    };
+    match i.xo() & 63 {
+        6 => return indexed(true, false),
+        7 => return indexed(false, false),
+        38 => return indexed(true, true),
+        39 => return indexed(false, true),
+        _ => {}
+    }
+    match i.xo() {
+        0 | 32 => Some(format!("cr{} = fcmp_({a0}, {b0});", i.crf())),
+        64 | 96 => Some(format!("cr{} = fcmp_({a1}, {b1});", i.crf())),
+        40 => bits(format!("-{b0}"), format!("-{b1}")),
+        72 => bits(b0, b1),
+        136 => bits(format!("-fabs({b0})"), format!("-fabs({b1})")),
+        264 => bits(format!("fabs({b0})"), format!("fabs({b1})")),
+        528 => bits(a0, b0),
+        560 => bits(a0, b1),
+        592 => bits(a1, b0),
+        624 => bits(a1, b1),
+        1014 => Some(format!("dcbz_({});", ea_x(i))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    fn run_c(name: &str, body: &str) {
+        let dir = std::env::temp_dir().join(format!("rpxrecomp-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("test.c");
+        let binary = dir.join("test");
+        fs::write(&source, format!("#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n#define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\nint main(void) {{ PPCContext ctx = {{0}}, *c = &ctx;\n{body}\n}}\n")).unwrap();
+        let compile = Command::new("cc")
+            .args([
+                "-std=gnu2x",
+                "-O2",
+                "-I",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"),
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .arg("-lm")
+            .status()
+            .unwrap();
+        assert!(compile.success());
+        let status = Command::new(&binary).status().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(status.success(), "{name} failed case {:?}", status.code());
+    }
+
+    #[test]
+    fn overflow_enabled_arithmetic() {
+        // r3 is both the destination and the first operand.
+        let mut body = String::from("uint32_t r3, r4; uint8_t so, ca, cr0;");
+        let max = i32::MAX as u32;
+        let min = i32::MIN as u32;
+        let cases = [
+            // XO, RA, RB, incoming CA, result, overflow
+            (8, 1, min, 0, max, 1),
+            (10, max, 1, 0, min, 1),
+            (40, min, 0, 0, min, 1),
+            (104, min, 0, 0, min, 1),
+            (136, 0, min, 0, max, 1),
+            (138, max, 0, 1, min, 1),
+            (200, max, 0, 0, min, 0),
+            (202, max, 0, 1, min, 1),
+            (232, max, 0, 0, max, 1),
+            (234, min, 0, 0, max, 1),
+            (235, min, u32::MAX, 0, min, 1),
+            (266, max, 1, 0, min, 1),
+            (459, 1, 0, 0, 0, 1),
+            (459, min, 2, 0, min / 2, 0),
+            (491, min, u32::MAX, 0, 0, 1),
+            (491, 1, 0, 0, 0, 1),
+            (266, min, max, 0, u32::MAX, 0),
+            (138, min, u32::MAX, 1, min, 0),
+        ];
+        for (n, (xo, a, b, carry, expected, ov)) in cases.into_iter().enumerate() {
+            let rb = if matches!(xo, 104 | 200 | 202 | 232 | 234) {
+                0
+            } else {
+                4
+            };
+            let word = (31 << 26) | (3 << 21) | (3 << 16) | (rb << 11) | (xo << 1) | 1;
+            for oe in [0, 1] {
+                let emitted = translate(word | (oe << 10), 0).unwrap();
+                let expected_ov = if oe == 1 { ov } else { 1 - ov };
+                writeln!(
+                    body,
+                    "for (int old_so = 0; old_so <= 1; old_so++) {{
+                    r3 = {a}u; r4 = {b}u; ca = {carry}; so = old_so; c->ov = {};
+                    {emitted}
+                    int expected_so = old_so | {};
+                    if (r3 != {expected}u || c->ov != {expected_ov} || so != expected_so ||
+                        cr0 != (cmps_(r3, 0) | expected_so)) return {};
+                }}",
+                    1 - ov,
+                    oe * ov,
+                    n + 1
+                )
+                .unwrap();
+            }
+        }
+        run_c("overflow", &body);
+    }
+
+    #[test]
+    fn mtfsf_selects_fields_and_records_cr1() {
+        let mut body = String::from("double f4 = bits_f64(0xfff80000abcdef01ull); uint8_t cr1;");
+        // 0x12345678 has OX with OE set and VX causes, so every write sets FEX and VX.
+        for (n, (fm, rc, expected, cr)) in [
+            (0, 1, 0x72345678u32, 7),
+            (0x81, 1, 0xa2345671, 10),
+            (0x24, 0, 0x72c45f78, 7),
+            (0xff, 1, 0xabcdef01, 10),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let word = (63 << 26) | (fm << 17) | (4 << 11) | (711 << 1) | rc;
+            let emitted = translate(word, 0).unwrap().replace(SAVE, "").replace(LOAD, "");
+            writeln!(body, "c->fpscr = 0x12345678u; cr1 = 7;\n{emitted}\nif (c->fpscr != {expected}u || cr1 != {cr}) return {};", n + 1).unwrap();
+        }
+        run_c("mtfsf", &body);
+    }
+
+    fn x_form(op: u32, d: u32, a: u32, b: u32, xo: u32) -> u32 {
+        (op << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1)
+    }
+
+    /// C text for each instruction word, named by the `$n` that stands for it in `body`.
+    fn with_insns(body: &str, words: &[u32]) -> String {
+        let mut text = body.to_string();
+        for (n, &word) in words.iter().enumerate().rev() {
+            text = text.replace(&format!("${n}"), &translate(word, 0).unwrap());
+        }
+        text
+    }
+
+    #[test]
+    fn fpscr_control_sets_bits_summaries_and_rounding() {
+        let mtfsfi = |field: u32, imm: u32| (63 << 26) | (field << 23) | (imm << 12) | (134 << 1);
+        let body = with_insns(
+            "double f1, f2, f3; uint8_t cr2;
+            // Operands the compiler cannot fold, since it would fold them in round-to-nearest.
+            volatile double minus_one = -1.0, tiny = -ldexp(1, -60);
+            c->fpscr = 0;
+            $0 if (c->fpscr != 1) return 1;
+            f2 = 2.7; $1 if ((uint32_t)f64_bits(f1) != 2) return 2;
+            f2 = -2.7; $1 if ((uint32_t)f64_bits(f1) != (uint32_t)-2) return 3;
+            $2 if (c->fpscr != 3) return 4;
+            f2 = -2.2; $1 if ((uint32_t)f64_bits(f1) != (uint32_t)-3) return 5;
+            f2 = minus_one; f3 = tiny; $3 if (f1 != nextafter(-1.0, -2.0)) return 6;
+            $4 if (c->fpscr != 0) return 7;
+            $3 if (f1 != -1.0) return 8;
+            f2 = 2.5; $1 if ((uint32_t)f64_bits(f1) != 2) return 9;
+            $5 if (c->fpscr != 0x90000000u) return 10;
+            $6 if (c->fpscr != 0xD0000040u) return 11;
+            $7 if (cr2 != 0xD || c->fpscr != 0x40u) return 12;
+            $5 $8 if (c->fpscr != 0x80000040u) return 13;
+            return 0;",
+            &[
+                // mtfsb1 31; fctiw f1,f2; mtfsfi 7,3; fadd f1,f2,f3; mtfsfi 7,0
+                x_form(63, 31, 0, 0, 38),
+                x_form(63, 1, 0, 2, 14),
+                mtfsfi(7, 3),
+                x_form(63, 1, 2, 3, 21),
+                mtfsfi(7, 0),
+                // mtfsb1 3 (OX); mtfsb1 25 (OE); mcrfs cr2,cr0; mtfsb0 3
+                x_form(63, 3, 0, 0, 38),
+                x_form(63, 25, 0, 0, 38),
+                (63 << 26) | (2 << 23) | (64 << 1),
+                x_form(63, 3, 0, 0, 70),
+            ],
+        );
+        // Registers move through the context around a rounding change, as the emitter has them.
+        let body = body
+            .replace(SAVE, "c->f[2] = f2; c->f[3] = f3;")
+            .replace(LOAD, "f2 = c->f[2]; f3 = c->f[3];");
+        run_c("fpscr", &body);
+    }
+
+    #[test]
+    fn single_loads_and_stores_keep_their_bits() {
+        let body = with_insns(
+            "uint32_t r3 = 0x100; double f1, ps1;
+            f1 = 1.0 + ldexp(1, -24) + ldexp(1, -30); $0 if (ld32(0x100) != 0x3F800000u) return 1;
+            f1 = ldexp(1, -130); $0 if (ld32(0x100) != 0x00080000u) return 2;
+            f1 = -ldexp(1, -1074); $0 if (ld32(0x100) != 0x80000000u) return 3;
+            f1 = 1e300; $0 if (ld32(0x100) != 0x71BF21E4u) return 4;
+            st32(0x100, 0x7F800001u); $1 $2 if (ld32(0x104) != 0x7F800001u || f64_bits(ps1) != 0x7FF0000020000000ull) return 5;
+            c->gqr[0] = 0; f1 = ldexp(1, -130); ps1 = -0.0; $3 if (ld32(0x100) != 0 || ld32(0x104) != 0x80000000u) return 6;
+            st32(0x100, 0xFF800002u); st32(0x104, 0x00000001u); $4
+            if (f64_bits(f1) != 0xFFF0000040000000ull || f64_bits(ps1) != f64_bits(ldexp(1, -149))) return 7;
+            return 0;",
+            &[
+                // stfs f1,0(r3); lfs f1,0(r3); stfs f1,4(r3); psq_st f1,0(r3),0,0; psq_l f1,0(r3),0,0
+                (52 << 26) | (1 << 21) | (3 << 16),
+                (48 << 26) | (1 << 21) | (3 << 16),
+                (52 << 26) | (1 << 21) | (3 << 16) | 4,
+                (60 << 26) | (1 << 21) | (3 << 16),
+                (56 << 26) | (1 << 21) | (3 << 16),
+            ],
+        );
+        run_c("single", &body);
+    }
+
+    #[test]
+    fn paired_moves_copy_their_lanes() {
+        let body = with_insns(
+            "double f1, ps1, f2, ps2, f3, ps3;
+            f2 = 0.1; ps2 = bits_f64(0x7FF0000020000000ull); f3 = 0.2; ps3 = -0.3;
+            $0 if (f1 != 0.1 || f64_bits(ps1) != 0x7FF0000020000000ull) return 1;
+            $1 if (f64_bits(f1) != 0x7FF0000020000000ull || ps1 != 0.2) return 2;
+            $2 if (f1 != -0.1 || f64_bits(ps1) != 0xFFF0000020000000ull) return 3;
+            $3 if (f1 != -0.1 || f64_bits(ps1) != 0xFFF0000020000000ull) return 4;
+            $4 if (f1 != 0.2 || ps1 != 0.3) return 5;
+            return 0;",
+            &[
+                // ps_mr f1,f2; ps_merge10 f1,f2,f3; ps_neg f1,f2; ps_nabs f1,f2; ps_abs f1,f3
+                x_form(4, 1, 0, 2, 72),
+                x_form(4, 1, 2, 3, 592),
+                x_form(4, 1, 0, 2, 40),
+                x_form(4, 1, 0, 2, 136),
+                x_form(4, 1, 0, 3, 264),
+            ],
+        );
+        run_c("paired", &body);
+    }
+
+    #[test]
+    fn another_store_conditional_cancels_a_reservation() {
+        let body = with_insns(
+            "uint32_t r3, r4 = 0x300, r5; uint8_t cr0, so = 0; PPCContext other = {0};
+            st32(0x300, 5);
+            $0
+            {
+                PPCContext *c = &other; uint32_t r3, r5; uint8_t cr0;
+                $0 r5 = 7; $1 if (!(cr0 & 2)) return 1;
+                $0 r5 = 5; $1 if (!(cr0 & 2)) return 2;
+            }
+            r5 = 9; $1 if ((cr0 & 2) || ld32(0x300) != 5) return 3;
+            $0 r5 = 9; $1 if (!(cr0 & 2) || ld32(0x300) != 9) return 4;
+            return 0;",
+            // lwarx r3,0,r4; stwcx. r5,0,r4
+            &[x_form(31, 3, 0, 4, 20), x_form(31, 5, 0, 4, 150) | 1],
+        );
+        run_c("reservation", &body);
+    }
+
+    #[test]
+    fn unconditional_call_has_no_condition() {
+        // bl 0x24678f8 from 0x205da00: its displacement bits must not be read as BO and BI.
+        let word = 0x4840_9EF9;
+        assert_eq!(flow(word, 0x0205_DA00), Flow::Call(0x0246_78F8));
+        assert_eq!(branch_condition(Insn(word)), None);
+    }
+
+    #[test]
+    fn conditional_branches_decode_their_condition() {
+        // beq- cr0 and bdnz
+        assert_eq!(
+            branch_condition(Insn(0x4182_0010)).as_deref(),
+            Some("(cr0 & 2)")
+        );
+        assert_eq!(
+            branch_condition(Insn(0x4200_FFF0)).as_deref(),
+            Some("--ctr != 0")
+        );
+        assert_eq!(flow(0x4200_FFF0, 0x1010), Flow::CondJump(0x1000));
+        assert_eq!(flow(0x4E80_0020, 0), Flow::Return);
+    }
+
+    #[test]
+    fn rotate_masks_wrap() {
+        assert_eq!(mask(0, 31), 0xFFFF_FFFF);
+        assert_eq!(mask(24, 31), 0x0000_00FF);
+        assert_eq!(mask(30, 1), 0xC000_0003);
+    }
+
+    #[test]
+    fn translates_common_instructions() {
+        assert_eq!(translate(0x3860_0001, 0).as_deref(), Some("r3 = 0x1u;"));
+        assert_eq!(
+            translate(0x9421_FFE8, 0).as_deref(),
+            Some("{ uint32_t ea = r1 + 0xffffffe8u; st32(ea, r1); r1 = ea; }")
+        );
+        assert_eq!(translate(0x0000_0000, 0), None);
+    }
+
+    #[test]
+    fn per_core_area_is_reached_through_the_core() {
+        // lwz r3,-0x1c(0) and stw r0,-0x1c(0): the interrupt-enable word of the running core.
+        assert_eq!(
+            translate(0x8060_FFE4, 0).as_deref(),
+            Some("r3 = ld32(ppc_core_ea(c, 0xffffffe4u));")
+        );
+        assert_eq!(
+            translate(0x9000_FFE4, 0).as_deref(),
+            Some("st32(ppc_core_ea(c, 0xffffffe4u), r0);")
+        );
+        // lwz r3,-0x200(0) is below the area and stays absolute.
+        assert_eq!(
+            translate(0x8060_FE00, 0).as_deref(),
+            Some("r3 = ld32(0xfffffe00u);")
+        );
+    }
+
+    #[test]
+    fn user_monitor_registers_read_zero() {
+        // mfspr r4,0x388 (LCGetDMAQueueLength) and mfspr r4,0x3a9 (OSSaveContext)
+        assert_eq!(translate(0x7C88_E2A6, 0).as_deref(), Some("r4 = 0;"));
+        assert_eq!(
+            translate(0x7C89_E2A6, 0).as_deref(),
+            Some("r4 = ppc_gather_status(c->core);")
+        );
+        assert_eq!(translate(0x7C89_EAA6, 0).as_deref(), Some("r4 = 0;"));
+    }
+}

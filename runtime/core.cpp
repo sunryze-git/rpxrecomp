@@ -1,0 +1,859 @@
+// Guest memory, import binding, diagnostics and process startup.
+#include "display.h"
+#include "fs.h"
+#include "gx2.h"
+#include "iosu.h"
+#include "kernel.h"
+#include "runtime.h"
+#include "ucdb.h"
+#include <algorithm>
+#include <cinttypes>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <strings.h>
+#include <ctime>
+#include <filesystem>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <memory>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+
+void threads_run_main(uint32_t entry);
+const char *thread_label();
+
+namespace {
+
+std::vector<Process *> g_processes;
+// Host functions by the guest addresses hle_address gave out. They are the same in every process.
+constexpr uint32_t kHleBase = 0xC8000000;
+constexpr uint32_t kMaxHleSlots = 16384;
+std::atomic<ppc_func_t *> g_hle_table[kMaxHleSlots];
+std::unordered_map<uint32_t, ppc_func_t *> g_hle_functions;
+std::unordered_map<std::string, uint32_t> g_hle_addresses;
+uint32_t g_next_hle_address = kHleBase;
+// Guards the addresses given to host functions and stubs. Guest code on any thread looks them up
+// (ppc_lookup_slow) without the runtime lock while others are still being given out.
+std::shared_mutex g_hle_lock;
+
+// Gives the next host function address to a name. Needs g_hle_lock exclusively.
+uint32_t new_hle_address(const char *name) {
+    uint32_t addr = g_next_hle_address;
+    g_next_hle_address += 4;
+    g_hle_addresses[name] = addr;
+    return addr;
+}
+
+// RECOMP_TRACE logs every import call: from the start, or with a frame number above 1 from that
+// frame of the program on the screen.
+std::atomic<bool> g_trace;
+uint32_t g_trace_frame;
+const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
+timespec g_boot_time;
+
+auto &function_registry() {
+    static std::unordered_map<std::string, ppc_func_t *> registry;
+    return registry;
+}
+
+auto &data_registry() {
+    static std::unordered_map<std::string, void (*)(uint32_t)> registry;
+    return registry;
+}
+
+struct ProcessLocalType {
+    void *(*create)();
+    void (*destroy)(void *);
+};
+
+auto &process_local_types() {
+    static std::vector<ProcessLocalType> types;
+    return types;
+}
+
+void print_import_summary(const Process &process) {
+    const RecompImport *imports = process.bundle->imports;
+    std::vector<uint32_t> order;
+    for (uint32_t i = 0; i < process.bundle->import_count; i++)
+        if (process.imports[i].calls) order.push_back(i);
+    std::sort(order.begin(), order.end(), [imports](uint32_t a, uint32_t b) {
+        int libs = strcmp(imports[a].lib, imports[b].lib);
+        return libs ? libs < 0 : strcmp(imports[a].name, imports[b].name) < 0;
+    });
+    fprintf(stderr, "\nimports called:\n");
+    for (uint32_t i : order)
+        fprintf(stderr, "%10llu  %s::%s%s\n", (unsigned long long)process.imports[i].calls, imports[i].lib,
+                imports[i].name, process.imports[i].fn ? "" : "  [unimplemented]");
+}
+
+void print_import_summaries() {
+    for (const Process *process : g_processes) print_import_summary(*process);
+}
+
+// The address space the generated code was built for.
+uint8_t *reserve_guest_memory(uint64_t at) {
+    void *base = mmap((void *)at, 1ull << 32, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (base != (void *)at) fatal("cannot reserve the guest address space at %#llx", (unsigned long long)at);
+    return (uint8_t *)base;
+}
+
+void map_sections(const RecompBundle &bundle) {
+    for (uint32_t i = 0; i < bundle.section_count; i++) mem_commit(bundle.sections[i].addr, bundle.sections[i].size);
+    for (uint32_t module = 0; module < bundle.module_count; module++) module_load_image(module);
+}
+
+void build_code_table(Process &process) {
+    const RecompBundle &bundle = *process.bundle;
+    uint32_t low = UINT32_MAX, high = 0;
+    for (uint32_t i = 0; i < bundle.func_count; i++) {
+        low = std::min(low, bundle.funcs[i].addr);
+        high = std::max(high, bundle.funcs[i].addr);
+    }
+    process.code_base = low;
+    process.code_size = high - low + 4;
+    process.code_table = (ppc_func_t **)calloc(process.code_size / 4, sizeof(ppc_func_t *));
+    for (uint32_t i = 0; i < bundle.func_count; i++)
+        process.code_table[(bundle.funcs[i].addr - low) / 4] = bundle.funcs[i].fn;
+    *bundle.code_table = process.code_table;
+    *bundle.code_base = process.code_base;
+    *bundle.code_size = process.code_size;
+}
+
+// The address a recompiled module exports under this name, or 0.
+uint32_t module_export(const RecompBundle &bundle, int module, const char *name, bool is_func) {
+    for (uint32_t n = 0; n < bundle.export_count; n++) {
+        const RecompExport &e = bundle.exports[n];
+        if ((int)e.module == module && (bool)e.is_func == is_func && strcmp(e.name, name) == 0) return e.addr;
+    }
+    return 0;
+}
+
+// Writes the host values (HleData) of a module's data imports into its import section.
+void bind_data_imports(const RecompBundle &bundle, uint32_t module) {
+    for (uint32_t i = 0; i < bundle.import_count; i++) {
+        const RecompImport &import = bundle.imports[i];
+        if (import.is_func || import.module != module) continue;
+        if (auto found = data_registry().find(import.name); found != data_registry().end()) found->second(import.addr);
+    }
+}
+
+// Functions a recompiled module exports are called directly; the rest go to host functions.
+void bind_imports(Process &process) {
+    const RecompBundle &bundle = *process.bundle;
+    process.imports.resize(bundle.import_count);
+    for (uint32_t i = 0; i < bundle.import_count; i++) {
+        const RecompImport &import = bundle.imports[i];
+        if (import.is_func) {
+            if (uint32_t addr = module_export(bundle, module_by_name(import.lib), import.name, true)) {
+                process.imports[i].fn = ppc_lookup(addr);
+            } else if (auto found = function_registry().find(import.name); found != function_registry().end()) {
+                process.imports[i].fn = found->second;
+            }
+            process.host_functions[import.addr] = import.thunk;
+        } else if (!data_registry().count(import.name)) {
+            log_line("unimplemented data import %s::%s", import.lib, import.name);
+        }
+    }
+    for (uint32_t module = 0; module < bundle.module_count; module++) bind_data_imports(bundle, module);
+}
+
+uint32_t data_end(const RecompBundle &bundle) {
+    uint32_t end = 0x10000000;
+    for (uint32_t i = 0; i < bundle.section_count; i++) {
+        const RecompSection &section = bundle.sections[i];
+        if (section.addr >= 0x10000000 && section.addr < 0x50000000) end = std::max(end, section.addr + section.size);
+    }
+    return end;
+}
+
+bool is_mapped_string(uint32_t addr) {
+    const RecompBundle &bundle = current_bundle();
+    for (uint32_t i = 0; i < bundle.section_count; i++) {
+        const RecompSection &section = bundle.sections[i];
+        if (addr >= section.addr && addr - section.addr < section.size) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+int module_by_name(const char *text) {
+    std::string name = text;
+    if (size_t slash = name.find_last_of("/\\"); slash != std::string::npos) name.erase(0, slash + 1);
+    if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".rpl") == 0) name.resize(name.size() - 4);
+    const RecompBundle &bundle = current_bundle();
+    for (uint32_t n = 0; n < bundle.module_count; n++)
+        if (strcasecmp(bundle.modules[n].name, name.c_str()) == 0) return (int)n;
+    return -1;
+}
+
+// The image includes the module's import sections, so its data imports are bound again.
+void module_load_image(uint32_t module) {
+    const RecompBundle &bundle = current_bundle();
+    for (uint32_t i = 0; i < bundle.section_count; i++) {
+        const RecompSection &section = bundle.sections[i];
+        if (section.module != module) continue;
+        memset(MEM(section.addr), 0, section.size);
+        if (section.data) memcpy(MEM(section.addr), section.data, section.data_size);
+    }
+    bind_data_imports(bundle, module);
+}
+
+void memory_init(uint32_t mem2_base);
+
+Process::Process(bool iosu) : iosu(iosu) {
+    const auto &types = process_local_types();
+    for (size_t i = 0; i < types.size(); i++) locals[i] = types[i].create();
+    if (!iosu) g_processes.push_back(this);
+}
+
+Process::~Process() {
+    std::erase(g_processes, this);
+    const auto &types = process_local_types();
+    for (size_t i = 0; i < types.size(); i++) types[i].destroy(locals[i]);
+    free(code_table);
+}
+
+const std::vector<Process *> &processes() { return g_processes; }
+
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    auto &types = process_local_types();
+    if (!g_processes.empty() || types.size() == Process::kMaxLocals) fatal("cannot add process state");
+    types.push_back({create, destroy});
+    return types.size() - 1;
+}
+
+void ppc_no_process(const char *caller) { fatal("%s runs on a host thread that has no guest process", caller); }
+
+uint32_t bundle_link_or_zero(const char *name) {
+    const RecompBundle &bundle = current_bundle();
+    for (uint32_t i = 0; i < bundle.link_count; i++)
+        if (strcmp(bundle.links[i].name, name) == 0) return bundle.links[i].addr;
+    return 0;
+}
+
+uint32_t bundle_link(const char *name) {
+    uint32_t addr = bundle_link_or_zero(name);
+    if (!addr) fatal("the program was recompiled without the coreinit function %s", name);
+    return addr;
+}
+
+const char *guest_string(uint32_t addr) { return addr ? (const char *)MEM(addr) : "(null)"; }
+
+const std::string &vol_root() {
+    static const std::string root = [] {
+        if (const char *text = getenv("RECOMP_VOL")) return std::string(text);
+        Dl_info info{};
+        if (!dladdr(&current_bundle(), &info) || !info.dli_fname) return std::string("vol");
+        std::string path = info.dli_fname;
+        return path.substr(0, path.find_last_of('/') + 1) + "vol";
+    }();
+    return root;
+}
+
+// RECOMP_NAND, else RECOMP_VOL, else the user's NAND when it exists, else the vol beside the program.
+Nand &nand() {
+    // Never destroyed: it holds the tree's lock until the process exits.
+    static Nand *instance = [] {
+        std::string root;
+        if (const char *text = getenv("RECOMP_NAND")) {
+            root = text;
+        } else if (!getenv("RECOMP_VOL")) {
+            struct stat info;
+            std::string user = nand_default_root();
+            if (!user.empty() && stat(user.c_str(), &info) == 0 && S_ISDIR(info.st_mode)) root = user;
+        }
+        if (root.empty()) return Nand::vol(vol_root()).release();
+        std::string error;
+        std::unique_ptr<Nand> opened = Nand::open(root, error);
+        if (!opened) fatal("NAND %s: %s", root.c_str(), error.c_str());
+        return opened.release();
+    }();
+    return *instance;
+}
+
+uint64_t title_id() {
+    static const auto override_id = []() -> std::pair<bool, uint64_t> {
+        if (const char *text = getenv("RECOMP_TITLE_ID")) return {true, strtoull(text, nullptr, 16)};
+        return {false, 0};
+    }();
+    return override_id.first ? override_id.second : current_bundle().title_id;
+}
+
+void log_line(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    fprintf(stderr, "[%s] ", thread_label());
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
+    va_end(args);
+}
+
+void fatal(const char *format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    crash_report(message);
+    exit(1);
+}
+
+namespace {
+using RangeList = std::vector<std::pair<uint64_t, uint64_t>>;
+struct Mappings {
+    std::mutex lock;
+    std::map<uint64_t, uint64_t> ranges;
+    // Lock-free sorted snapshot published on every mem_commit; retired snapshots are freed with Mappings.
+    std::atomic<const RangeList *> snapshot{nullptr};
+    std::vector<std::unique_ptr<const RangeList>> retired;
+};
+ProcessLocal<Mappings> g_mappings;
+}
+
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    const RangeList *snap = g_mappings->snapshot.load(std::memory_order_acquire);
+    if (!snap || snap->empty()) return nullptr;
+    uint64_t key = addr;
+    auto after = std::upper_bound(snap->begin(), snap->end(), key,
+                                  [](uint64_t a, const std::pair<uint64_t, uint64_t> &r) { return a < r.first; });
+    if (after == snap->begin() || key + size > std::prev(after)->second) return nullptr;
+    return MEM(addr);
+}
+
+void mem_commit(uint32_t addr, uint32_t size) {
+    uint64_t start = addr & ~0xFFFull;
+    uint64_t end = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;
+    if (mprotect(MEM(0) + start, end - start, PROT_READ | PROT_WRITE) != 0)
+        fatal("cannot commit guest memory at %08X", addr);
+    Mappings &memory = *g_mappings;
+    std::lock_guard lock(memory.lock);
+    auto it = memory.ranges.lower_bound(start);
+    if (it != memory.ranges.begin() && std::prev(it)->second >= start) --it;
+    while (it != memory.ranges.end() && it->first <= end) {
+        start = std::min(start, it->first);
+        end = std::max(end, it->second);
+        it = memory.ranges.erase(it);
+    }
+    memory.ranges.emplace(start, end);
+    auto next = std::make_unique<RangeList>(memory.ranges.begin(), memory.ranges.end());
+    const RangeList *raw = next.get();
+    memory.retired.push_back(std::move(next));
+    memory.snapshot.store(raw, std::memory_order_release);
+}
+
+// Place the guest's codegen pages between the loader area and MMIO, around the
+// bundle's existing mappings. The process has no running threads at this point.
+uint32_t map_codegen_area(uint32_t size) {
+    constexpr uint32_t limit = 0x0C000000;
+    uint64_t addr = 0x01800000;
+    if (!size || (size & 0xFFF)) return 0;
+    for (auto [start, end] : g_mappings->ranges) {
+        if (addr + size <= start) break;
+        addr = std::max(addr, end);
+    }
+    if (addr + size > limit) return 0;
+    mem_commit(uint32_t(addr), size);
+    return uint32_t(addr);
+}
+
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { function_registry()[name] = fn; }
+HleData::HleData(const char *name, void (*init)(uint32_t)) { data_registry()[name] = init; }
+
+uint32_t hle_address(const char *name) {
+    uint32_t addr = hle_address_or_zero(name);
+    if (!addr) fatal("no host implementation of %s", name);
+    return addr;
+}
+
+uint32_t hle_address_or_zero(const char *name) {
+    std::unique_lock lock(g_hle_lock);
+    auto existing = g_hle_addresses.find(name);
+    if (existing != g_hle_addresses.end()) return existing->second;
+    auto found = function_registry().find(name);
+    if (found == function_registry().end()) return 0;
+    uint32_t addr = new_hle_address(name);
+    uint32_t slot = (addr - kHleBase) >> 2;
+    if (slot < kMaxHleSlots) g_hle_table[slot].store(found->second, std::memory_order_release);
+    else g_hle_functions[addr] = found->second;
+    return addr;
+}
+
+namespace {
+
+struct Stub {
+    std::string name;
+    std::atomic<bool> reported{false};
+    explicit Stub(std::string name) : name(std::move(name)) {}
+};
+std::atomic<Stub *> g_stub_table[kMaxHleSlots];
+std::unordered_map<uint32_t, Stub> g_stubs;
+thread_local Stub *tls_stub;
+
+void call_stub(PPCContext *c) {
+    if (!tls_stub->reported.exchange(true, std::memory_order_relaxed))
+        log_line("unimplemented dynamic export %s", tls_stub->name.c_str());
+    c->r[3] = 0;
+}
+
+} // namespace
+
+uint32_t hle_stub_address(const char *name) {
+    std::unique_lock lock(g_hle_lock);
+    auto existing = g_hle_addresses.find(name);
+    if (existing != g_hle_addresses.end()) return existing->second;
+    uint32_t addr = new_hle_address(name);
+    auto [it, _] = g_stubs.try_emplace(addr, name);
+    uint32_t slot = (addr - kHleBase) >> 2;
+    if (slot < kMaxHleSlots) g_stub_table[slot].store(&it->second, std::memory_order_release);
+    return addr;
+}
+
+const char *hle_name(uint32_t addr, bool &stub) {
+    // Crash reports call this; one from a thread that holds the lock reads without it.
+    std::shared_lock lock(g_hle_lock, std::try_to_lock);
+    stub = g_stubs.count(addr) != 0;
+    for (auto &[name, hle] : g_hle_addresses)
+        if (hle == addr) return name.c_str();
+    return nullptr;
+}
+
+ppc_func_t *ppc_lookup_slow(uint32_t addr) {
+    uint32_t hle_off = addr - kHleBase;
+    if ((hle_off & 3) == 0 && (hle_off >> 2) < kMaxHleSlots) {
+        uint32_t slot = hle_off >> 2;
+        if (ppc_func_t *fn = g_hle_table[slot].load(std::memory_order_acquire)) return fn;
+        if (Stub *stub = g_stub_table[slot].load(std::memory_order_acquire)) {
+            tls_stub = stub;
+            return call_stub;
+        }
+    }
+    const Process &process = current_process();
+    if (auto found = process.host_functions.find(addr); found != process.host_functions.end()) return found->second;
+    std::shared_lock lock(g_hle_lock);
+    if (auto stub = g_stubs.find(addr); stub != g_stubs.end()) {
+        tls_stub = &stub->second;
+        return call_stub;
+    }
+    auto found = g_hle_functions.find(addr);
+    if (found == g_hle_functions.end()) fatal("call to %08X, which is not a known function", addr);
+    return found->second;
+}
+
+ppc_func_t *ppc_lookup(uint32_t addr) {
+    const Process &process = current_process();
+    uint32_t offset = addr - process.code_base;
+    if (offset < process.code_size)
+        if (ppc_func_t *fn = process.code_table[offset >> 2]) return fn;
+    return ppc_lookup_slow(addr);
+}
+
+void hle_dispatch(PPCContext *c, uint32_t index) {
+    Process &process = current_process();
+    ImportState &state = process.imports[index];
+    if (GuestThread *thread = current_thread()) {
+        GuestThread::ImportCall &call = thread->recent_imports[thread->import_calls++ % GuestThread::kRecentImports];
+        call = {index, c->lr, {c->r[3], c->r[4], c->r[5], c->r[6]}};
+    }
+    if (__builtin_expect(!state.fn, 0)) {
+        const RecompImport &import = process.bundle->imports[index];
+        uint64_t prev = __atomic_fetch_add(&state.calls, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0) || prev == 0)
+            log_line("unimplemented %s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
+                     c->r[5], c->r[6], c->lr);
+        // An FS call that reported success would leave its outputs unset and post no completion.
+        c->r[3] = returns_fs_status(import.lib, import.name) ? (uint32_t)kFsStatusUnsupportedCommand : 0;
+        return;
+    }
+    if (__builtin_expect(g_summary, 0)) __atomic_fetch_add(&state.calls, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
+        const RecompImport &import = process.bundle->imports[index];
+        log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4], c->r[5],
+                 c->r[6], c->lr);
+    }
+    state.fn(c);
+    if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
+        const RecompImport &import = process.bundle->imports[index];
+        log_line("  %s -> %08X", import.name, c->r[3]);
+    }
+}
+
+uint64_t os_ticks() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t seconds = now.tv_sec - g_boot_time.tv_sec;
+    int64_t nanos = now.tv_nsec - g_boot_time.tv_nsec;
+    return (uint64_t)(seconds * (int64_t)kTicksPerSecond + nanos * (int64_t)kTicksPerSecond / 1000000000);
+}
+
+uint64_t ppc_timebase(void) { return os_ticks(); }
+
+void frame_reached(uint32_t frame) {
+    if (g_trace_frame > 1 && frame == g_trace_frame) g_trace = true;
+    // RECOMP_LAUNCH=<title>,<frame>: the program on the screen launches the title at that frame, as
+    // OSLaunchTitlel would.
+    static const auto launch = [] {
+        std::pair<uint64_t, uint32_t> request{};
+        if (const char *text = getenv("RECOMP_LAUNCH"))
+            if (sscanf(text, "%" SCNx64 ",%u", &request.first, &request.second) != 2) request = {};
+        return request;
+    }();
+    if (launch.first && frame == launch.second && kernel::system_mode()) {
+        log_line("RECOMP_LAUNCH: %016llx", (unsigned long long)launch.first);
+        kernel::launch_title(launch.first);
+    }
+}
+
+void ppc_trap(PPCContext *c, uint32_t addr) {
+    const char *file = is_mapped_string(c->r[4]) ? guest_string(c->r[4]) : "?";
+    const char *text = is_mapped_string(c->r[5]) ? guest_string(c->r[5]) : "?";
+    fatal("trap at %08X (r3=%08X r4=\"%s\" r5=\"%s\")", addr, c->r[3], file, text);
+}
+
+void ppc_syscall(PPCContext *c, uint32_t addr) { kernel::syscall(c, addr); }
+
+void ppc_unsupported(PPCContext *, uint32_t addr, uint32_t word) {
+    fatal("unsupported instruction %08X at %08X", word, addr);
+}
+
+void ppc_bad_branch(PPCContext *, uint32_t addr, uint32_t target) {
+    fatal("branch at %08X to %08X, which is outside the recompiled code", addr, target);
+}
+
+namespace {
+
+struct ArgReader {
+    PPCContext *c;
+    int gpr, fpr = 1;
+    uint32_t stack;
+
+    uint32_t word() {
+        if (gpr <= 10) return c->r[gpr++];
+        uint32_t value = ld32(stack);
+        stack += 4;
+        return value;
+    }
+    uint64_t dword() {
+        if (gpr % 2 == 0) gpr++;
+        if (gpr <= 9) {
+            uint64_t value = ((uint64_t)c->r[gpr] << 32) | c->r[gpr + 1];
+            gpr += 2;
+            return value;
+        }
+        gpr = 11;
+        stack = (stack + 7) & ~7u;
+        uint64_t value = ld64(stack);
+        stack += 8;
+        return value;
+    }
+    double real() {
+        if (fpr <= 8) return c->f[fpr++];
+        stack = (stack + 7) & ~7u;
+        double value = ldf64(stack);
+        stack += 8;
+        return value;
+    }
+};
+
+} // namespace
+
+std::string guest_format(PPCContext *c, uint32_t format, int first_reg) {
+    ArgReader args{c, first_reg, 1, c->r[1] + 8};
+    std::string out;
+    for (const char *p = guest_string(format); *p; p++) {
+        if (*p != '%') {
+            out += *p;
+            continue;
+        }
+        std::string spec = "%";
+        p++;
+        // Widths and precisions given as '*' are read from the arguments.
+        while (*p && strchr("-+ #0123456789.*", *p)) {
+            if (*p == '*') spec += std::to_string((int32_t)args.word());
+            else spec += *p;
+            p++;
+        }
+        bool wide = false;
+        while (*p && strchr("hlLzjt", *p)) {
+            if (p[0] == 'l' && p[1] == 'l') wide = true;
+            if (*p == 'L' || *p == 'j') wide = true;
+            p++;
+        }
+        if (!*p) break;
+        char buffer[512];
+        switch (*p) {
+        case '%': out += '%'; continue;
+        case 'd': case 'i':
+            spec += "lld";
+            snprintf(buffer, sizeof buffer, spec.c_str(), wide ? (long long)args.dword() : (long long)(int32_t)args.word());
+            break;
+        case 'u': case 'x': case 'X': case 'o':
+            spec += "ll";
+            spec += *p;
+            snprintf(buffer, sizeof buffer, spec.c_str(), wide ? (unsigned long long)args.dword() : (unsigned long long)args.word());
+            break;
+        case 'c':
+            spec += 'c';
+            snprintf(buffer, sizeof buffer, spec.c_str(), (int)args.word());
+            break;
+        case 'p':
+            snprintf(buffer, sizeof buffer, "%08X", args.word());
+            break;
+        case 's': {
+            spec += 's';
+            uint32_t text = args.word();
+            int length = snprintf(buffer, sizeof buffer, spec.c_str(), guest_string(text));
+            if (length >= (int)sizeof buffer) {
+                std::string large(length + 1, '\0');
+                snprintf(large.data(), large.size(), spec.c_str(), guest_string(text));
+                large.resize(length);
+                out += large;
+                continue;
+            }
+            break;
+        }
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+            spec += *p;
+            snprintf(buffer, sizeof buffer, spec.c_str(), args.real());
+            break;
+        default:
+            snprintf(buffer, sizeof buffer, "%%%c", *p);
+            break;
+        }
+        out += buffer;
+    }
+    return out;
+}
+
+void Arena::init(uint32_t new_base, uint32_t new_size) {
+    base = new_base;
+    size = new_size;
+    free_blocks.clear();
+    used_blocks.clear();
+    free_blocks[base] = size;
+}
+
+uint32_t Arena::alloc(uint32_t bytes, int32_t align) {
+    bool from_top = align < 0;
+    uint32_t alignment = std::max<uint32_t>(from_top ? -align : align, 4);
+    bytes = std::max<uint32_t>((bytes + 3) & ~3u, 4);
+    auto place = [&](uint32_t start, uint32_t length) -> uint64_t {
+        uint64_t end = (uint64_t)start + length;
+        uint64_t at = from_top ? ((end - bytes) & ~(uint64_t)(alignment - 1))
+                               : (((uint64_t)start + alignment - 1) & ~(uint64_t)(alignment - 1));
+        return bytes <= length && at >= start && at + bytes <= end ? at : UINT64_MAX;
+    };
+    auto take = [&](std::map<uint32_t, uint32_t>::iterator block, uint32_t at) {
+        uint32_t start = block->first, end = start + block->second;
+        free_blocks.erase(block);
+        if (at > start) free_blocks[start] = at - start;
+        if (at + bytes < end) free_blocks[at + bytes] = end - (at + bytes);
+        used_blocks[at] = bytes;
+        return at;
+    };
+    if (from_top) {
+        for (auto block = free_blocks.end(); block != free_blocks.begin();) {
+            --block;
+            uint64_t at = place(block->first, block->second);
+            if (at != UINT64_MAX) return take(block, (uint32_t)at);
+        }
+    } else {
+        for (auto block = free_blocks.begin(); block != free_blocks.end(); ++block) {
+            uint64_t at = place(block->first, block->second);
+            if (at != UINT64_MAX) return take(block, (uint32_t)at);
+        }
+    }
+    return 0;
+}
+
+bool Arena::free(uint32_t addr) {
+    auto used = used_blocks.find(addr);
+    if (used == used_blocks.end()) return false;
+    uint32_t start = addr, length = used->second;
+    used_blocks.erase(used);
+    auto next = free_blocks.lower_bound(start);
+    if (next != free_blocks.end() && next->first == start + length) {
+        length += next->second;
+        next = free_blocks.erase(next);
+    }
+    if (next != free_blocks.begin()) {
+        auto previous = std::prev(next);
+        if (previous->first + previous->second == start) {
+            previous->second += length;
+            return true;
+        }
+    }
+    free_blocks[start] = length;
+    return true;
+}
+
+uint32_t Arena::block_size(uint32_t addr) const {
+    auto used = used_blocks.find(addr);
+    return used == used_blocks.end() ? 0 : used->second;
+}
+
+uint32_t Arena::largest_free(int32_t align) const {
+    uint32_t alignment = std::max<uint32_t>(align < 0 ? -align : align, 4);
+    uint32_t best = 0;
+    for (auto [start, length] : free_blocks) {
+        uint32_t aligned = (start + alignment - 1) & ~(alignment - 1);
+        if (aligned - start < length) best = std::max(best, length - (aligned - start));
+    }
+    return best;
+}
+
+uint32_t Arena::total_free() const {
+    uint32_t total = 0;
+    for (auto [start, length] : free_blocks) total += length;
+    return total;
+}
+
+namespace {
+
+// The bundle's shared object: the path itself, or the one .so in a bundle directory.
+std::string program_path(const std::string &path) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    if (!fs::is_directory(path, error)) return path;
+    std::string found;
+    for (const fs::directory_entry &entry : fs::directory_iterator(path, error)) {
+        if (entry.path().extension() != ".so") continue;
+        if (!found.empty()) fatal("%s holds more than one .so; name the program", path.c_str());
+        found = entry.path().string();
+    }
+    if (found.empty()) fatal("%s holds no recompiled program (.so)", path.c_str());
+    return found;
+}
+
+// Loads a recompiled program. It stays loaded until the host exits.
+const RecompBundle *load_program(const std::string &path) {
+    void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) fatal("%s", dlerror());
+    auto bundle = (const RecompBundle *)dlsym(handle, "recomp_bundle");
+    if (!bundle) fatal("%s is not a recompiled program: %s", path.c_str(), dlerror());
+    if (bundle->abi_version != RECOMP_ABI_VERSION)
+        fatal("%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(), bundle->abi_version,
+              RECOMP_ABI_VERSION);
+    return bundle;
+}
+
+// A process for a recompiled program, mapped and bound but not started. Needs the runtime lock
+// once other processes run.
+Process *create_program(const RecompBundle *bundle) {
+    // A new process takes the address space of an ended one in its slot. Wait until its threads
+    // and contexts have stopped and release its renderer state before unmapping.
+    for (size_t i = 0; i < processes().size(); ++i) {
+        Process *old = processes()[i];
+        if (!old->exiting || old->mem != (uint8_t *)bundle->mem_base) continue;
+        wait_threads_stopped(*old);
+        kernel::wait_contexts_stopped(*old);
+        if (old->mem != (uint8_t *)bundle->mem_base) continue;
+        gx2::release_process(*old);
+        munmap(old->mem, 1ull << 32);
+        old->mem = nullptr;
+    }
+    Process *process = new Process;
+    process->bundle = bundle;
+    process->mem = reserve_guest_memory(bundle->mem_base);
+    ProcessScope scope(process);
+    map_sections(*bundle);
+    build_code_table(*process);
+    mem_commit(0xA0000000, 0x04000000);
+    mem_commit(PPC_CORE_AREA, 0x400);
+    process->system_arena.init(0xA0000000, 0x04000000);
+    uint32_t data_start = (data_end(*bundle) + 0xFFFF) & ~0xFFFFu;
+    if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
+    else memory_init(data_start);
+    bind_imports(*process);
+    return process;
+}
+
+// The whole system: root, the OS title's supervisor, and the recompiled titles it starts.
+constexpr uint64_t kOsTitle = 0x000500101000400Aull;
+std::unordered_map<uint64_t, const RecompBundle *> g_titles;
+
+// Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
+// RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
+std::string system_directory(const char *variable, const char *name) {
+    if (const char *text = getenv(variable)) return text;
+    char exe[4096];
+    ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (length <= 0) fatal("cannot find the host program's directory");
+    std::string path(exe, (size_t)length);
+    path.erase(path.find_last_of('/'));
+    return path.substr(0, path.find_last_of('/') + 1) + name;
+}
+
+void find_titles() {
+    namespace fs = std::filesystem;
+    std::string bundles = system_directory("RECOMP_BUNDLES", "bundles");
+    std::error_code error;
+    for (const fs::directory_entry &entry : fs::directory_iterator(bundles, error)) {
+        if (!entry.is_directory()) continue;
+        for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error))
+            if (file.path().extension() == ".so") {
+                const RecompBundle *bundle = load_program(file.path().string());
+                g_titles[bundle->title_id] = bundle;
+            }
+    }
+    if (g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
+}
+
+Process *load_title(uint64_t title_id) {
+    auto found = g_titles.find(title_id);
+    if (found == g_titles.end()) return nullptr;
+    return create_program(found->second);
+}
+
+// MCP starts system.xml's default_title_id; RECOMP_COLDBOOT_TITLE replaces it for a run.
+uint64_t coldboot_title() {
+    if (const char *text = getenv("RECOMP_COLDBOOT_TITLE")) return strtoull(text, nullptr, 16);
+    uint64_t title = 0;
+    for (uint8_t byte : ucdb().read("system.default_title_id", 8)) title = title << 8 | byte;
+    return title;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc > 2) {
+        fprintf(stderr, "usage: %s [bundle directory or program .so]\n"
+                        "Without one it boots root, which starts the coldboot title.\n", argv[0]);
+        return 2;
+    }
+    if (const char *text = getenv("RECOMP_TRACE")) {
+        g_trace_frame = (uint32_t)strtoul(text, nullptr, 10);
+        if (g_trace_frame <= 1) g_trace = true;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &g_boot_time);
+
+    crash_init();
+    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"));
+    bool system = argc == 1;
+    const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argv[1]));
+    if (system) {
+        find_titles();
+        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner});
+    }
+    // The process's threads run until exit, so it is never destroyed.
+    Process *process = create_program(bundle);
+    ProcessScope scope(process);
+    // root.rpx runs as root; any other program as the foreground application.
+    bool root = strcmp(bundle->modules[0].name, "root") == 0;
+    if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);
+    sched_enter();
+    kernel::create_process(process, root ? kernel::kUpidRoot : kernel::kUpidGame, root ? kOsTitle : title_id(), false);
+    sched_leave();
+    if (g_summary) atexit(print_import_summaries);
+
+    threads_run_main(bundle->entry);
+    return 0;
+}

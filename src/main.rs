@@ -1,0 +1,442 @@
+//! Static recompiler from Wii U RPX executables to C.
+
+mod analysis;
+mod arm;
+mod emit;
+mod iosu;
+mod nand;
+mod overrides;
+mod ppc;
+mod rpx;
+mod title;
+
+use overrides::Coreinit;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
+       rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
+options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+       rpxrecomp nand init | migrate | verify | upgrade
+       rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
+                      [--listing <file>]
+Defaults: titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
+--nand leaves out vol (use with rpxrecomp nand); --clean removes intermediate C/object files after linking.";
+
+const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
+
+/// Rounds up to a multiple of `align`, a power of two.
+fn align_up(value: u32, align: u32) -> u32 {
+    (value + align - 1) & !(align - 1)
+}
+
+/// Loads the executable at its link addresses and each library after the previous module. A second
+/// pass links data imports to the data exports the first pass found, leaving out coreinit's
+/// unbound exports.
+fn load(
+    inputs: &[PathBuf],
+    coreinit: Option<&Coreinit>,
+) -> Result<Vec<(String, rpx::Rpx)>, String> {
+    let unlinked = place(inputs, &rpx::DataExports::new())?;
+    let mut data_exports = rpx::DataExports::new();
+    for (name, module) in &unlinked {
+        let bound = |export: &rpx::Export| match coreinit {
+            Some(coreinit) if is_coreinit(name) => coreinit.binds(&export.name),
+            _ => true,
+        };
+        for export in module.exports.iter().filter(|e| !e.is_func && bound(e)) {
+            data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
+        }
+    }
+    if data_exports.is_empty() {
+        return Ok(unlinked);
+    }
+    place(inputs, &data_exports)
+}
+
+fn is_coreinit(module: &str) -> bool {
+    module.eq_ignore_ascii_case("coreinit")
+}
+
+fn place(
+    inputs: &[PathBuf],
+    data_exports: &rpx::DataExports,
+) -> Result<Vec<(String, rpx::Rpx)>, String> {
+    let mut modules: Vec<(String, rpx::Rpx)> = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let file = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let name = input
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut shift = rpx::Shift::default();
+        if let Some((_, previous)) = modules.last() {
+            let linked = rpx::Rpx::parse(&file, shift, data_exports)?;
+            let (code_start, _) = linked.extent(true);
+            let (data_start, _) = linked.extent(false);
+            let (_, code_end) = previous.extent(true);
+            let (_, data_end) = previous.extent(false);
+            shift.code = align_up(code_end, 0x10_0000).wrapping_sub(code_start);
+            shift.data = align_up(data_end, 0x1_0000).wrapping_sub(data_start);
+            // Import tables of up to 63 libraries fit below the runtime's host addresses at 0xC8000000.
+            shift.tables = index as u32 * 0x0020_0000;
+        }
+        let module = rpx::Rpx::parse(&file, shift, data_exports)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        modules.push((name, module));
+    }
+    Ok(modules)
+}
+
+fn run() -> Result<(), String> {
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut storage = None;
+    let mut system_libraries = None;
+    let mut build = true;
+    let mut clean = false;
+    let mut use_nand = false;
+    let mut coreinit_arg: Option<Option<Coreinit>> = None;
+    let mut gx2_arg: Option<bool> = None;
+    let mut options = emit::Options {
+        runtime: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime")),
+        trace_pc: false,
+        title_id: 0,
+        app: "app".into(),
+        slot: None,
+        interrupt_tests: false,
+        real_gx2: false,
+    };
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "nand").is_some() {
+        return nand::run(args.collect());
+    }
+    if args.next_if(|arg| arg == "iosu").is_some() {
+        return recompile_iosu(args.collect());
+    }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--trace-pc" => options.trace_pc = true,
+            "--slot" => {
+                let name = args.next().ok_or(USAGE)?;
+                options.slot = Some(emit::Slot::parse(&name).ok_or(USAGE)?);
+            }
+            "--storage" => storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--system-libs" => system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--no-build" => build = false,
+            "--clean" => clean = true,
+            "--nand" => use_nand = true,
+            "--gx2" => {
+                gx2_arg = Some(match args.next().as_deref() {
+                    Some("hle") => false,
+                    Some("real") => true,
+                    _ => return Err("--gx2 expects hle or real".into()),
+                })
+            }
+            "--coreinit" => {
+                let value = args.next().ok_or(USAGE)?;
+                coreinit_arg = Some(if value == "none" {
+                    None
+                } else {
+                    Some(Coreinit::parse(&value))
+                });
+            }
+            _ if !arg.starts_with('-') => inputs.push(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let output = output.ok_or(USAGE)?;
+    match inputs.as_slice() {
+        [] => Err(USAGE.into()),
+        [dir] if dir.is_dir() => {
+            let title = title::Title::open(dir)?;
+            let storage = storage.or_else(|| title::storage_of(dir));
+            let system_libraries = system_libraries
+                .or_else(|| storage.as_deref().and_then(title::system_libraries_of));
+            let has_real_gx2 = system_libraries
+                .as_deref()
+                .is_some_and(|d| d.join("gx2.rpl").is_file() && d.join("tcl.rpl").is_file());
+            options.real_gx2 = gx2_arg.unwrap_or(has_real_gx2);
+            let coreinit = match coreinit_arg {
+                Some(explicit) => explicit,
+                None if options.real_gx2
+                    && system_libraries
+                        .as_deref()
+                        .is_some_and(|d| d.join("coreinit.rpl").is_file()) =>
+                {
+                    Some(Coreinit::All)
+                }
+                None => None,
+            };
+            options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
+            recompile_title(
+                &title,
+                storage.as_deref(),
+                system_libraries.as_deref(),
+                &output,
+                options,
+                build,
+                clean,
+                use_nand,
+                coreinit.as_ref(),
+            )
+        }
+        _ => {
+            options.real_gx2 = gx2_arg.unwrap_or(false);
+            let coreinit = coreinit_arg.flatten();
+            options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
+            if coreinit.is_some() || options.real_gx2 {
+                let dir = system_libraries
+                    .or_else(|| inputs[0].parent().map(Path::to_path_buf))
+                    .unwrap_or_default();
+                if options.real_gx2 {
+                    title::add_graphics(&mut inputs, &dir)?;
+                }
+                if coreinit.is_some() {
+                    inputs.push(title::coreinit(&dir)?);
+                }
+            }
+            recompile(&inputs, &output, &options, coreinit.as_ref())?;
+            if !build {
+                println!("build with: make -C {} -j", output.display());
+                return Ok(());
+            }
+            run_make(&output)?;
+            if clean {
+                clean_intermediates(&output)?;
+            }
+            println!("run with: {}", output.join(&options.app).display());
+            Ok(())
+        }
+    }
+}
+
+fn run_make(dir: &Path) -> Result<(), String> {
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let status = Command::new("make")
+        .arg("-C")
+        .arg(dir)
+        .arg(format!("-j{jobs}"))
+        .status()
+        .map_err(|e| format!("make: {e}"))?;
+    if !status.success() {
+        return Err(format!("make: {status}"));
+    }
+    Ok(())
+}
+
+/// Removes intermediate generated C, assembly, section binaries, objects and Makefile from a flat
+/// build directory (such as a bare RPX or IOSU output directory), keeping only linked outputs.
+fn clean_intermediates(dir: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_intermediate = name == "Makefile"
+            || name == "decls.h"
+            || name == "recomp_funcs.h"
+            || name.ends_with(".c")
+            || name.ends_with(".o")
+            || name.ends_with(".S")
+            || name.ends_with(".bin");
+        if is_intermediate && path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.
+fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
+    let mut args = args.into_iter();
+    let (mut input, mut output, mut listing) = (None, None, None);
+    let mut runtime = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"));
+    let mut names = Vec::new();
+    let mut build = true;
+    let mut clean = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--process" => names.push(args.next().ok_or(USAGE)?),
+            "--runtime" => runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--no-build" => build = false,
+            "--clean" => clean = true,
+            _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let input = input.ok_or(USAGE)?;
+    if names.is_empty() {
+        names = DEFAULT_IOSU_PROCESSES.iter().map(|s| (*s).into()).collect();
+    }
+    let file = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let image = iosu::Image::parse(&file).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut pids = std::collections::BTreeSet::new();
+    for name in &names {
+        pids.insert(image.pid_of(name).ok_or_else(|| format!("no IOSU process {name}"))?);
+    }
+    if let Some(path) = listing {
+        let text = iosu::listing(&image, &pids);
+        return std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let output = output.ok_or(USAGE)?;
+    let stats = iosu::write(&image, &pids, &output, &runtime)?;
+    println!(
+        "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
+        stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
+    );
+    if !build {
+        println!("build with: make -C {} -j", output.display());
+        return Ok(());
+    }
+    run_make(&output)?;
+    if clean {
+        clean_intermediates(&output)?;
+    }
+    Ok(())
+}
+
+/// Recompiles a title into `output/build`, builds `output/<name>` and gives it a `vol` directory.
+#[allow(clippy::too_many_arguments)]
+fn recompile_title(
+    title: &title::Title,
+    storage: Option<&Path>,
+    system_libraries: Option<&Path>,
+    output: &Path,
+    mut options: emit::Options,
+    build: bool,
+    clean: bool,
+    use_nand: bool,
+    coreinit: Option<&Coreinit>,
+) -> Result<(), String> {
+    println!("{}: title {:016x}", title.name, title.id);
+    let mut inputs = vec![title.program.clone()];
+    inputs.extend(title.libraries.iter().cloned());
+    match system_libraries {
+        Some(dir) => {
+            let all_of_coreinit = matches!(coreinit, Some(Coreinit::All));
+            inputs.extend(title::system_libraries(dir, title, all_of_coreinit)?);
+            if options.real_gx2 {
+                title::add_graphics(&mut inputs, dir)?;
+            }
+            if coreinit.is_some() {
+                inputs.push(title::coreinit(dir)?);
+            }
+        }
+        None if options.real_gx2 => {
+            return Err("--gx2 real needs the OS title or --system-libs".into());
+        }
+        None if coreinit.is_some() => return Err("--coreinit needs the OS title".into()),
+        None => {
+            println!("warning: no OS title found, so its system libraries will not be recompiled")
+        }
+    }
+    if storage.is_none() && !use_nand {
+        println!("warning: no console storage found, so vol will hold only the title's content");
+    }
+    options.title_id = title.id;
+    options.app = format!("../{}", title.name);
+    let sources = output.join("build");
+    recompile(&inputs, &sources, &options, coreinit)?;
+
+    if use_nand {
+        println!("no vol: run with RECOMP_NAND, or with the NAND made by rpxrecomp nand init");
+    } else {
+        let vol = output.join("vol");
+        let created =
+            title::make_vol(title, storage, &vol).map_err(|e| format!("{}: {e}", vol.display()))?;
+        println!(
+            "{} {}",
+            if created {
+                "wrote"
+            } else {
+                "kept the existing"
+            },
+            vol.display()
+        );
+    }
+
+    if !build {
+        println!("build with: make -C {} -j", sources.display());
+        return Ok(());
+    }
+    run_make(&sources)?;
+    if clean {
+        std::fs::remove_dir_all(&sources).map_err(|e| format!("{}: {e}", sources.display()))?;
+    }
+    println!("run with: {}", output.join(&title.name).display());
+    Ok(())
+}
+
+/// Recompiles the modules. With `coreinit`, the module named coreinit gets its host overrides and
+/// imports bind only to the exports of it that `coreinit` names.
+fn recompile(
+    inputs: &[PathBuf],
+    output: &Path,
+    options: &emit::Options,
+    coreinit: Option<&Coreinit>,
+) -> Result<(), String> {
+    if inputs.len() > 64 {
+        return Err("at most 64 modules".into());
+    }
+
+    let loaded = load(inputs, coreinit)?;
+    let mut modules = Vec::new();
+    let mut import_base = 0;
+    for (name, rpx) in &loaded {
+        let overrides = match coreinit {
+            _ if options.real_gx2 && name.eq_ignore_ascii_case("tcl") => {
+                overrides::Overrides::tcl(rpx)?
+            }
+            Some(coreinit) if is_coreinit(name) => overrides::Overrides::coreinit(rpx, coreinit)?,
+            _ => overrides::Overrides::default(),
+        };
+        let program = analysis::Program::analyze(rpx, &overrides.entries());
+        println!(
+            "{name}: {} functions, {} jump tables, {} imports, {} exports",
+            program.functions.len(),
+            program.switches.len(),
+            rpx.imports.len(),
+            rpx.exports.len()
+        );
+        for (kind, count) in &rpx.skipped_relocs {
+            println!("warning: {name}: skipped {count} relocations of type {kind}");
+        }
+        modules.push(emit::Module {
+            name: name.clone(),
+            program,
+            import_base,
+            overrides,
+        });
+        import_base += rpx.imports.len();
+    }
+    let stats = emit::write(&modules, output, options).map_err(|e| e.to_string())?;
+
+    println!("{} instructions", stats.instructions);
+    if stats.bad_branches != 0 {
+        println!(
+            "warning: {} branches leave the known code",
+            stats.bad_branches
+        );
+    }
+    for ((op, extended), count) in &stats.unsupported {
+        println!("warning: {count} unsupported instructions with opcode {op}/{extended}");
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}

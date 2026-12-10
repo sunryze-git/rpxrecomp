@@ -1,0 +1,41 @@
+import hashlib
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+binary = pathlib.Path(sys.argv[1]).resolve()
+runtime = pathlib.Path(__file__).resolve().parents[1] / "runtime"
+sources = sorted([*runtime.glob("gx2_shader*.cpp"), *runtime.glob("gx2_shader*.h")])
+source_hashes = "".join(hashlib.sha256(source.read_bytes()).hexdigest() + "\n" for source in sources)
+emitter_id = hashlib.sha256(source_hashes.encode()).hexdigest()
+for emitter in (None, "shaderc", "direct"):
+    with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+        env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
+                   RECOMP_LATTE_SHADER_TIMES="1")
+        env.pop("RECOMP_SHADER_EMITTER", None)
+        if emitter:
+            env["RECOMP_SHADER_EMITTER"] = emitter
+
+        def run(mode):
+            result = subprocess.run([binary, mode], env=env, text=True, stderr=subprocess.PIPE)
+            if result.returncode:
+                print(result.stderr, file=sys.stderr)
+                result.check_returncode()
+            return result.stderr
+
+        cold = run("prewarm-seed")
+        assert f"Latte {emitter or 'shaderc'} VS " in cold, cold
+        recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+        assert emitter_id in recipe.name, recipe.name
+        original = recipe.read_bytes()
+        run("prewarm-hit")
+        assert recipe.read_bytes() == original
+        recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
+        cold = run("prewarm-seed")
+        assert f"Latte {emitter or 'shaderc'} VS " in cold, cold
+        assert recipe.read_bytes() == original
+        recipe.write_bytes(original[:-1])
+        run("prewarm-seed")
+        assert recipe.read_bytes() == original

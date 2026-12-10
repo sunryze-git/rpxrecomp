@@ -1,0 +1,1841 @@
+//! The virtual NAND on disk (the tree `runtime/nand.cpp` serves): creating it from console dumps,
+//! carrying saves over from the per-bundle `vol` directories, and checking it.
+//!
+//! ```text
+//! <nand>/
+//!   nand.json   layout version, the dump it came from, a sha256 of every seeded file, migrations
+//!   mlc/        /vol/storage_mlc01
+//!   slc/        /vol/storage_slc01: config (system.xml, rtc.xml, ...), proc/prefs (the UC files)
+//!               and title (the OS title)
+//!   slccmpt/    /vol/compat_slc: the vWii's SLC, empty until MCP prepares it
+//! ```
+
+use crate::title;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
+       rpxrecomp nand migrate <bundles-dir> [<nand>]
+       rpxrecomp nand verify [<nand>]
+       rpxrecomp nand upgrade [<nand>]
+<nand> defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand";
+
+/// Layout 1 kept the OS title on the MLC and had no `slccmpt`.
+const LAYOUT: u64 = 2;
+const MANIFEST: &str = "nand.json";
+const LOCK: &str = ".lock";
+const CONFLICTS: &str = "migrated-conflicts";
+
+/// What the console creates when it formats its volumes (MCP), then the system data under `usr/save`.
+const MLC_DIRECTORIES: [&str; 21] = [
+    "sys",
+    "usr",
+    "sys/title",
+    "sys/config",
+    "sys/import",
+    "sys/update",
+    "usr/title",
+    "usr/import",
+    "usr/save",
+    "usr/boss",
+    "usr/nsec",
+    "usr/packages",
+    "usr/save/system",
+    "usr/save/system/acp",
+    "usr/save/system/act",
+    "usr/save/system/boss",
+    "usr/save/system/fpd",
+    "usr/save/system/nim",
+    "usr/save/system/pdm",
+    "usr/save/system/no_delete/group",
+    "usr/save/system/no_delete/pairing",
+];
+const SLC_DIRECTORIES: [&str; 11] = [
+    "logs",
+    "rights/ticket",
+    "title",
+    "import",
+    "security",
+    "proc",
+    "proc/acp",
+    "proc/prefs",
+    "proc/usb",
+    "tmp",
+    "config",
+];
+
+/// Where the user's NAND lives unless a command names another.
+pub fn default_root() -> Result<PathBuf, String> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data = absolute("XDG_DATA_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
+        .ok_or("neither XDG_DATA_HOME nor HOME is an absolute path; name the NAND directory")?;
+    Ok(data.join("rpxrecomp/nand"))
+}
+
+pub fn run(args: Vec<String>) -> Result<(), String> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(USAGE)?;
+    let mut from = None;
+    let mut paths = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--from" if command == "init" || command == "upgrade" => {
+                from = Some(PathBuf::from(args.next().ok_or(USAGE)?))
+            }
+            _ if !arg.starts_with('-') => paths.push(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let root = |index: usize| match paths.get(index) {
+        Some(path) => Ok(path.clone()),
+        None => default_root(),
+    };
+    match (command.as_str(), paths.len()) {
+        ("init", 0 | 1) => init(&from.ok_or(USAGE)?, &root(0)?),
+        ("migrate", 1 | 2) => migrate(&paths[0], &root(1)?),
+        ("verify", 0 | 1) => verify(&root(0)?),
+        ("upgrade", 0 | 1) => upgrade(&root(0)?, from.as_deref()),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// What `nand.json` records.
+#[derive(Debug, Default, PartialEq)]
+struct Manifest {
+    /// The dumps directory the seed came from.
+    from: String,
+    /// Each file the seed holds, relative to the NAND, with its sha256.
+    files: BTreeMap<String, String>,
+    /// Files taken from a bundle's `vol`, by path in the NAND.
+    migrated: BTreeMap<String, Migrated>,
+    /// Bundle files that differ from the live one, by path in `migrated-conflicts`, with their sha256.
+    conflicts: BTreeMap<String, String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Migrated {
+    bundle: String,
+    sha256: String,
+}
+
+impl Manifest {
+    fn to_json(&self) -> json::Value {
+        use json::Value::{Number, Object, String as Text};
+        let text = |value: &str| Text(value.to_string());
+        let map = |entries: &BTreeMap<String, String>| {
+            Object(entries.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+        };
+        let migrated = self.migrated.iter().map(|(path, entry)| {
+            let fields = [("bundle", &entry.bundle), ("sha256", &entry.sha256)];
+            let fields = fields.map(|(name, value)| (name.to_string(), text(value)));
+            (path.clone(), Object(fields.into_iter().collect()))
+        });
+        Object(BTreeMap::from([
+            ("layout".into(), Number(LAYOUT)),
+            (
+                "seed".into(),
+                Object(BTreeMap::from([
+                    ("from".into(), text(&self.from)),
+                    ("files".into(), map(&self.files)),
+                ])),
+            ),
+            ("migrated".into(), Object(migrated.collect())),
+            ("conflicts".into(), map(&self.conflicts)),
+        ]))
+    }
+
+    fn from_json(value: &json::Value, expected: u64) -> Result<Manifest, String> {
+        let layout = value.field("layout")?.number()?;
+        if layout != expected {
+            let upgrade = if layout < LAYOUT {
+                "; `rpxrecomp nand upgrade` brings it up to date"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "layout {layout} is not supported (this tool writes {LAYOUT}){upgrade}"
+            ));
+        }
+        let strings = |value: &json::Value| -> Result<BTreeMap<String, String>, String> {
+            value
+                .object()?
+                .iter()
+                .map(|(key, entry)| Ok((key.clone(), entry.string()?.to_string())))
+                .collect()
+        };
+        let seed = value.field("seed")?;
+        let migrated = value
+            .field("migrated")?
+            .object()?
+            .iter()
+            .map(|(path, entry)| {
+                let migrated = Migrated {
+                    bundle: entry.field("bundle")?.string()?.to_string(),
+                    sha256: entry.field("sha256")?.string()?.to_string(),
+                };
+                Ok((path.clone(), migrated))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Manifest {
+            from: seed.field("from")?.string()?.to_string(),
+            files: strings(seed.field("files")?)?,
+            migrated,
+            conflicts: strings(value.field("conflicts")?)?,
+        })
+    }
+
+    fn load(root: &Path) -> Result<Manifest, String> {
+        Manifest::load_layout(root, LAYOUT)
+    }
+
+    fn load_layout(root: &Path, layout: u64) -> Result<Manifest, String> {
+        let path = root.join(MANIFEST);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value = json::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Manifest::from_json(&value, layout).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Replaces the file in one step.
+    fn save(&self, root: &Path) -> Result<(), String> {
+        let mut text = String::new();
+        self.to_json().write(&mut text, 0);
+        text.push('\n');
+        let path = root.join(MANIFEST);
+        let staging = root.join(format!("{MANIFEST}.tmp"));
+        fs::write(&staging, text)
+            .and_then(|()| replace(&staging, &path))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// The lock on a tree, released when dropped.
+struct Lock(File);
+
+impl Drop for Lock {
+    /// A child forked meanwhile shares the open file until it execs, and closing this one alone
+    /// would leave the tree locked for that long.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes the lock the runtime takes, so no program runs on the tree meanwhile.
+fn lock(root: &Path) -> Result<Lock, String> {
+    let path = root.join(LOCK);
+    let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.try_lock()
+        .map_err(|_| format!("{}: in use by another process", root.display()))?;
+    Ok(Lock(file))
+}
+
+fn relative(root: &Path, path: &Path) -> Result<String, String> {
+    let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+    relative
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{}: not valid UTF-8", path.display()))
+}
+
+/// Every regular file under `dir`, in path order.
+fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in title::list(dir)? {
+        if path.is_dir() {
+            files.extend(files_under(&path)?);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn create_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+/// Creates the directory and its missing parents, with their entries on disk.
+fn create_dir_durably(path: &Path) -> io::Result<()> {
+    let created = path
+        .ancestors()
+        .position(|ancestor| ancestor.is_dir())
+        .unwrap_or(0);
+    create_dir(path)?;
+    path.ancestors()
+        .skip(1)
+        .take(created)
+        .try_for_each(sync_dir)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Renames a file over another once its data is on disk, and puts the new entry on disk.
+fn replace(staging: &Path, to: &Path) -> io::Result<()> {
+    File::open(staging)?.sync_all()?;
+    fs::rename(staging, to)?;
+    sync_dir(to.parent().unwrap_or(Path::new(".")))
+}
+
+fn is_empty_dir(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// A file or the entry in a directory that a guest cannot change: the installed titles.
+fn read_only(path: &str) -> bool {
+    ["mlc/sys/title/", "mlc/usr/title/", "slc/title/"]
+        .iter()
+        .any(|titles| path.starts_with(titles))
+}
+
+/// Creates the NAND at `root` from the console copies in `from`: `storage_mlc01` (the MLC),
+/// `system/title` (the OS title), `system/config` and `system/proc/prefs` (the SLC's settings) and
+/// `system/rights` (the ES ticket store MCP checks before it launches a title).
+fn init(from: &Path, root: &Path) -> Result<(), String> {
+    let storage = from.join("storage_mlc01");
+    if !storage.join("sys/title").is_dir() {
+        return Err(format!("{}: no sys/title", storage.display()));
+    }
+    if root.join(MANIFEST).exists() {
+        return Err(format!("{}: already a NAND", root.display()));
+    }
+    if root.exists() && !is_empty_dir(root) {
+        return Err(format!("{}: not an empty directory", root.display()));
+    }
+    let name = root.file_name().ok_or("the NAND needs a directory name")?;
+    let mut staging_name = name.to_os_string();
+    staging_name.push(".partial");
+    let staging = root.with_file_name(staging_name);
+    let error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e: io::Error| format!("{}: {e}", path.display())
+    };
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(error(&staging))?;
+    }
+    if let Some(parent) = staging.parent() {
+        fs::create_dir_all(parent).map_err(error(parent))?;
+    }
+    seed(from, &storage, &staging).map_err(error(&staging))?;
+
+    let mut manifest = Manifest {
+        from: from
+            .canonicalize()
+            .map_err(error(from))?
+            .to_string_lossy()
+            .into_owned(),
+        ..Manifest::default()
+    };
+    for path in files_under(&staging).map_err(error(&staging))? {
+        let hash = sha256::file(&path).map_err(error(&path))?;
+        manifest.files.insert(relative(&staging, &path)?, hash);
+    }
+    manifest.save(&staging)?;
+    if root.exists() {
+        fs::remove_dir(root).map_err(error(root))?;
+    }
+    fs::rename(&staging, root).map_err(error(root))?;
+    println!(
+        "{}: {} files from {}",
+        root.display(),
+        manifest.files.len(),
+        manifest.from
+    );
+    Ok(())
+}
+
+fn seed(from: &Path, storage: &Path, root: &Path) -> io::Result<()> {
+    create_dir(root)?;
+    create_dir(&root.join("slccmpt"))?;
+    for (volume, directories) in [("mlc", &MLC_DIRECTORIES[..]), ("slc", &SLC_DIRECTORIES[..])] {
+        for directory in directories {
+            create_dir(&root.join(volume).join(directory))?;
+        }
+    }
+    title::copy_tree(storage, &root.join("mlc"))?;
+    // The OS title sits beside the storage in a dump of the console's system volume, the SLC.
+    let system = from.join("system");
+    if system.join("title").is_dir() {
+        title::copy_tree(&system.join("title"), &root.join("slc/title"))?;
+    }
+    for (copy, target) in [
+        ("config", "config"),
+        ("proc/prefs", "proc/prefs"),
+        ("rights", "rights"),
+    ] {
+        let copy = system.join(copy);
+        if copy.is_dir() {
+            title::copy_tree(&copy, &root.join("slc").join(target))?;
+        }
+    }
+    boot_the_menu(&root.join("mlc"), &root.join("slc/config/system.xml"))?;
+    write_defaults(&root.join("slc/proc/prefs"))?;
+    // The Menu starts System Settings' initial setup, as on a new console.
+    set_element(&root.join("slc/proc/prefs/cafe.xml"), "initial_launch", "0")?;
+    write_eula_app_xml(&root.join("mlc"))?;
+    create_common_save_dirs(&root.join("mlc"))
+}
+
+/// The version titles (JPN, USA, EUR) with app type 0x10000015, whose `content/version.bin` MCP
+/// reads for `MCP_GetSystemVersion` and whose `title_version` the Wii U Menu checks at boot.
+const VERSION_TITLES: [&str; 3] = [
+    "00050010/10041000",
+    "00050010/10041100",
+    "00050010/10041200",
+];
+
+fn has_version_title(mlc: &Path) -> bool {
+    VERSION_TITLES.iter().any(|id| {
+        let dir = mlc.join("sys/title").join(id);
+        dir.join("code/app.xml").is_file() && dir.join("content/version.bin").is_file()
+    })
+}
+
+/// Fallback `code/app.xml` for incomplete dumps that lack the real version title (`00050010/10041100`,
+/// app type 0x10000015) and overlay applets' `code/app.xml`: assigns `0005001b/10051000` app type
+/// 0x10000015 with version 0 so the Wii U Menu skips its post-update overlay applet check instead of
+/// failing with error 157-9999. Never written when a real version title is present, because a second
+/// 0x10000015 title without `content/version.bin` makes MCP `GetSystemVersion` return -196631
+/// (`FSA_STATUS_NOT_FOUND`), causing ACP `ACPGetSystemInformation` fatal error -533212544.
+const EULA_TITLE: &str = "0005001b/10051000";
+const EULA_APP_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<app type="complex" access="777">
+  <version type="unsignedInt" length="4">16</version>
+  <os_version type="hexBinary" length="8">0000000000000000</os_version>
+  <title_id type="hexBinary" length="8">0005001B10051000</title_id>
+  <title_version type="hexBinary" length="2">0000</title_version>
+  <sdk_version type="unsignedInt" length="4">0</sdk_version>
+  <app_type type="hexBinary" length="4">10000015</app_type>
+  <group_id type="hexBinary" length="4">00000000</group_id>
+  <os_mask type="hexBinary" length="32">0000000000000000000000000000000000000000000000000000000000000000</os_mask>
+  <common_id type="hexBinary" length="8">0000000000000000</common_id>
+</app>
+"#;
+
+/// Fallback `app.xml` for incomplete dumps, written unless it or a real version title exists.
+fn write_eula_app_xml(mlc: &Path) -> io::Result<Option<PathBuf>> {
+    let title = mlc.join("sys/title").join(EULA_TITLE);
+    let app = title.join("code/app.xml");
+    if !title.is_dir() || has_version_title(mlc) {
+        return Ok(None);
+    }
+    if !app.exists() {
+        let code = title.join("code");
+        create_dir_durably(&code)?;
+        fs::write(&app, EULA_APP_XML)?;
+        File::open(&app)?.sync_all()?;
+        sync_dir(&code)?;
+    }
+    Ok(Some(app))
+}
+
+/// An installed title whose meta.xml declares a common save size has its `user/common` directory;
+/// ACP only mounts it, and the Wii U Menu writes there before it creates any save directory. The dumps
+/// leave most saves out.
+fn create_common_save_dirs(mlc: &Path) -> io::Result<()> {
+    for high in title::list(&mlc.join("sys/title")).unwrap_or_default() {
+        for title in title::list(&high)? {
+            let meta = fs::read_to_string(title.join("meta/meta.xml")).unwrap_or_default();
+            if meta_number(&meta, "common_save_size").is_some_and(|size| size > 0) {
+                let save = mlc
+                    .join("usr/save")
+                    .join(high.file_name().unwrap_or_default())
+                    .join(title.file_name().unwrap_or_default());
+                create_dir(&save.join("user/common"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The hexBinary value of a meta.xml element.
+fn meta_number(meta: &str, name: &str) -> Option<u64> {
+    let start = meta.find(&format!("<{name} "))?;
+    let value = &meta[start + meta[start..].find('>')? + 1..];
+    u64::from_str_radix(&value[..value.find('<')?], 16).ok()
+}
+
+/// Aroma's coldboot setup makes Health and Safety, whose program it replaces with its payload loader,
+/// the coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does.
+fn boot_the_menu(mlc: &Path, system: &Path) -> io::Result<()> {
+    let titles = title::list(&mlc.join("sys/title/00050010")).unwrap_or_default();
+    let menu = titles.iter().find_map(|title| {
+        let low = u32::from_str_radix(&title.file_name()?.to_string_lossy(), 16).ok()?;
+        (low & !0xF00 == 0x1004_0000).then_some(low)
+    });
+    match menu {
+        Some(menu) => set_element(system, "default_title_id", &format!("00050010{menu:08X}")),
+        None => Ok(()),
+    }
+}
+
+/// Replaces the value of a config file's element, when the file has it.
+fn set_element(path: &Path, name: &str, value: &str) -> io::Result<()> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let open = format!("<{name} ");
+    let start = text
+        .find(&open)
+        .and_then(|at| Some(at + text[at..].find('>')? + 1));
+    let close = format!("</{name}>");
+    let end = start.and_then(|start| Some(start + text[start..].find(&close)?));
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(());
+    };
+    fs::write(path, format!("{}{value}{}", &text[..start], &text[end..]))
+}
+
+/// The first-run values the runtime's built-in settings hold, for dumps without the console's own.
+fn write_defaults(prefs: &Path) -> io::Result<()> {
+    // Initial setup to run, EULA accepted, English, USA; Quick Start configured.
+    let files: [(&str, &[(&str, &str, u32, u32)]); 2] = [
+        (
+            "cafe",
+            &[
+                ("language", "unsignedInt", 4, 1),
+                ("cntry_reg", "unsignedInt", 4, 49),
+                ("eula_agree", "unsignedByte", 1, 1),
+                ("initial_launch", "unsignedByte", 1, 0),
+            ],
+        ),
+        ("caffeine", &[("version", "unsignedShort", 2, 1)]),
+    ];
+    for (root, items) in files {
+        let path = prefs.join(format!("{root}.xml"));
+        if path.exists() {
+            continue;
+        }
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<{root} type=\"complex\" access=\"777\">\n"
+        );
+        for (name, kind, length, value) in items {
+            let _ = writeln!(
+                xml,
+                "  <{name} type=\"{kind}\" length=\"{length}\" access=\"777\">{value}</{name}>"
+            );
+        }
+        let _ = writeln!(xml, "</{root}>");
+        fs::write(path, xml)?;
+    }
+    Ok(())
+}
+
+/// Checks the layout and that no installed title changed. Seeded files outside the titles (saves,
+/// settings) may change or go, as programs write them.
+fn verify(root: &Path) -> Result<(), String> {
+    let manifest = Manifest::load(root)?;
+    let _lock = lock(root)?;
+    let mut problems = Vec::new();
+    let volumes = [("mlc", &MLC_DIRECTORIES[..]), ("slc", &SLC_DIRECTORIES[..])];
+    for (volume, directories) in volumes {
+        for directory in directories {
+            let path = format!("{volume}/{directory}");
+            if !root.join(&path).is_dir() {
+                problems.push(format!("{path}: missing directory"));
+            }
+        }
+    }
+    let (mut intact, mut changed, mut removed) = (0, 0, 0);
+    for (path, hash) in &manifest.files {
+        let current = match sha256::file(&root.join(path)) {
+            Ok(current) => Some(current),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        match current {
+            Some(current) if current == *hash => intact += 1,
+            Some(_) if read_only(path) => problems.push(format!("{path}: changed")),
+            None if read_only(path) => problems.push(format!("{path}: missing")),
+            Some(_) => changed += 1,
+            None => removed += 1,
+        }
+    }
+    println!(
+        "{}: {} seeded files, {intact} unchanged, {changed} changed and {removed} removed outside the titles; {} migrated, {} conflicts",
+        root.display(),
+        manifest.files.len(),
+        manifest.migrated.len(),
+        manifest.conflicts.len(),
+    );
+    if problems.is_empty() {
+        println!("ok");
+        return Ok(());
+    }
+    for problem in &problems {
+        println!("{problem}");
+    }
+    Err(format!("{} problems", problems.len()))
+}
+
+/// Brings a layout 1 NAND up to date: the titles its seed took from the dump's system volume move
+/// from `mlc/sys/title` to `slc/title`, where MCP reads the OS title, `slccmpt` is created and the
+/// EULA title gets its `code/app.xml`. Needs the dump it came from. A run that stopped before it
+/// saved the manifest can be run again.
+fn upgrade(root: &Path, from: Option<&Path>) -> Result<(), String> {
+    if let Ok(manifest) = Manifest::load(root) {
+        let _lock = lock(root)?;
+        sync_system_titles(root, manifest, from)?;
+        println!("{}: layout {LAYOUT}", root.display());
+        return Ok(());
+    }
+    let mut manifest = Manifest::load_layout(root, 1)?;
+    let _lock = lock(root)?;
+    let error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e: io::Error| format!("{}: {e}", path.display())
+    };
+    let slccmpt = root.join("slccmpt");
+    create_dir(&slccmpt).map_err(error(&slccmpt))?;
+    let seed_from = PathBuf::from(&manifest.from);
+    let system = seed_from.join("system/title");
+    let mut moved = 0;
+    for high in title::list(&system).map_err(error(&system))? {
+        for title in title::list(&high).map_err(error(&high))? {
+            let id = relative(&system, &title)?;
+            if seed_from.join("storage_mlc01/sys/title").join(&id).exists() {
+                continue;
+            }
+            let old = root.join("mlc/sys/title").join(&id);
+            let new = root.join("slc/title").join(&id);
+            let prefix = format!("mlc/sys/title/{id}/");
+            match (old.is_dir(), new.exists()) {
+                (true, false) => {
+                    let parent = new.parent().unwrap_or(root);
+                    create_dir_durably(parent).map_err(error(parent))?;
+                    fs::rename(&old, &new).map_err(error(&new))?;
+                    for path in [&old, &new] {
+                        let parent = path.parent().unwrap_or(root);
+                        sync_dir(parent).map_err(error(parent))?;
+                    }
+                }
+                // A run that stopped before saving the manifest moved this title already.
+                (false, true) => {
+                    let mut seeded = manifest
+                        .files
+                        .keys()
+                        .filter_map(|path| path.strip_prefix(&prefix))
+                        .peekable();
+                    if seeded.peek().is_none() {
+                        continue;
+                    }
+                    if let Some(rest) = seeded.find(|rest| !new.join(rest).is_file()) {
+                        return Err(format!("{}: {rest} missing", new.display()));
+                    }
+                }
+                (true, true) => {
+                    return Err(format!(
+                        "{} and {} both exist",
+                        old.display(),
+                        new.display()
+                    ));
+                }
+                (false, false) => continue,
+            }
+            let files = std::mem::take(&mut manifest.files);
+            manifest.files = files
+                .into_iter()
+                .map(|(path, hash)| match path.strip_prefix(&prefix) {
+                    Some(rest) => (format!("slc/title/{id}/{rest}"), hash),
+                    None => (path, hash),
+                })
+                .collect();
+            moved += 1;
+        }
+    }
+    let mlc = root.join("mlc");
+    if let Some(app) = write_eula_app_xml(&mlc).map_err(error(&mlc))? {
+        let hash = sha256::file(&app).map_err(error(&app))?;
+        manifest.files.insert(relative(root, &app)?, hash);
+    }
+    manifest.save(root)?;
+    sync_system_titles(root, manifest, from)?;
+    println!(
+        "{}: layout {LAYOUT}, {moved} titles moved to slc/title",
+        root.display()
+    );
+    Ok(())
+}
+
+/// Fills missing system-title files (`mlc/sys/title/<high>/<low>/...`) from the dump the NAND came
+/// from or `--from`, and replaces the synthetic `0005001b/10051000/code/app.xml` fallback once a
+/// real version title (`00050010/10041x00`, app type 0x10000015) is present. Older partial seeds
+/// lacked the version title and many overlay applets' `code/app.xml`; filling all missing system
+/// titles together keeps both MCP `GetSystemVersion` and the Wii U Menu's post-update applet check
+/// working.
+fn sync_system_titles(
+    root: &Path,
+    mut manifest: Manifest,
+    from: Option<&Path>,
+) -> Result<(), String> {
+    let dump = from
+        .unwrap_or(Path::new(&manifest.from))
+        .join("storage_mlc01/sys/title");
+    if !dump.is_dir() {
+        return Ok(());
+    }
+    let error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e: io::Error| format!("{}: {e}", path.display())
+    };
+    let mlc = root.join("mlc");
+    let target_root = mlc.join("sys/title");
+    let mut added = 0usize;
+    let mut replaced_eula = false;
+
+    for high in title::list(&dump).map_err(error(&dump))? {
+        if !high.is_dir() {
+            continue;
+        }
+        for title_dir in title::list(&high).map_err(error(&high))? {
+            if !title_dir.is_dir() {
+                continue;
+            }
+            for src in files_under(&title_dir).map_err(error(&title_dir))? {
+                let rel = relative(&dump, &src)?;
+                let dst = target_root.join(&rel);
+                if dst.exists() {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    create_dir_durably(parent).map_err(error(parent))?;
+                }
+                fs::copy(&src, &dst).map_err(error(&dst))?;
+                let hash = sha256::file(&dst).map_err(error(&dst))?;
+                manifest.files.insert(relative(root, &dst)?, hash);
+                added += 1;
+            }
+        }
+    }
+
+    let eula = target_root.join(EULA_TITLE).join("code/app.xml");
+    if has_version_title(&mlc)
+        && fs::read(&eula).is_ok_and(|bytes| bytes == EULA_APP_XML.as_bytes())
+    {
+        let real = dump.join(EULA_TITLE).join("code/app.xml");
+        let key = relative(root, &eula)?;
+        if real.is_file() {
+            fs::copy(&real, &eula).map_err(error(&eula))?;
+            File::open(&eula)
+                .and_then(|f| f.sync_all())
+                .map_err(error(&eula))?;
+            let hash = sha256::file(&eula).map_err(error(&eula))?;
+            manifest.files.insert(key, hash);
+        } else {
+            fs::remove_file(&eula).map_err(error(&eula))?;
+            manifest.files.remove(&key);
+        }
+        replaced_eula = true;
+    }
+
+    if added > 0 || replaced_eula {
+        manifest.save(root)?;
+        println!(
+            "{}: synced {added} system title file(s){}",
+            root.display(),
+            if replaced_eula {
+                ", replaced synthetic EULA app.xml"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+/// A file in a bundle's `vol` that holds data the NAND does not.
+struct Candidate {
+    bundle: String,
+    path: PathBuf,
+    sha256: String,
+    modified: std::time::SystemTime,
+}
+
+/// Carries saves a bundle's `vol` holds over to the NAND. A file the NAND lacks, or still holds as
+/// seeded, is taken from the bundle with the newest copy; other differing copies go to
+/// `migrated-conflicts/<bundle>/`. Nothing is written into a bundle, and a second run copies nothing.
+fn migrate(bundles: &Path, root: &Path) -> Result<(), String> {
+    let mut manifest = Manifest::load(root)?;
+    let _lock = lock(root)?;
+    let error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e: io::Error| format!("{}: {e}", path.display())
+    };
+
+    // Saves by path under the storage, from every bundle that has a vol.
+    let mut found: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
+    for bundle in title::list(bundles).map_err(error(bundles))? {
+        let vol = bundle.join("vol");
+        if !vol.is_dir() {
+            continue;
+        }
+        let name = bundle
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        for path in files_under(&vol).map_err(error(&vol))? {
+            let relative = relative(&vol, &path)?;
+            let Some(save) = relative
+                .strip_prefix("storage_mlc01/")
+                .filter(|p| p.starts_with("usr/") && !read_only(&format!("mlc/{p}")))
+            else {
+                if !is_copy_of_install(&relative) {
+                    println!("not migrated: {name}/vol/{relative}");
+                }
+                continue;
+            };
+            let metadata = fs::metadata(&path).map_err(error(&path))?;
+            found.entry(save.to_string()).or_default().push(Candidate {
+                bundle: name.clone(),
+                sha256: sha256::file(&path).map_err(error(&path))?,
+                modified: metadata.modified().map_err(error(&path))?,
+                path,
+            });
+        }
+    }
+
+    let (mut copied, mut conflicted) = (0, 0);
+    for (save, candidates) in found {
+        let target = root.join("mlc").join(&save);
+        let live = match sha256::file(&target) {
+            Ok(hash) => Some(hash),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        };
+        let seeded = manifest.files.get(&format!("mlc/{save}"));
+        // Copies that match the NAND or the seed carry nothing new.
+        let mut news: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| Some(&c.sha256) != live.as_ref() && Some(&c.sha256) != seeded)
+            .collect();
+        news.sort_by_key(|c| c.modified);
+        let untouched = live.is_none() || live.as_ref() == seeded;
+        let winner = if untouched { news.pop() } else { None };
+        if let Some(winner) = winner {
+            install(&winner.path, &target, winner.modified).map_err(error(&target))?;
+            manifest.migrated.insert(
+                format!("mlc/{save}"),
+                Migrated {
+                    bundle: winner.bundle.clone(),
+                    sha256: winner.sha256.clone(),
+                },
+            );
+            println!("copied {} from {}", save, winner.bundle);
+            copied += 1;
+        }
+        for other in news
+            .iter()
+            .filter(|c| Some(&c.sha256) != winner.map(|w| &w.sha256))
+        {
+            let kept = format!("{CONFLICTS}/{}/{save}", other.bundle);
+            if manifest.conflicts.get(&kept) == Some(&other.sha256) {
+                continue;
+            }
+            let destination = root.join(&kept);
+            install(&other.path, &destination, other.modified).map_err(error(&destination))?;
+            manifest
+                .conflicts
+                .insert(kept.clone(), other.sha256.clone());
+            println!("conflict: {save} from {} kept as {kept}", other.bundle);
+            conflicted += 1;
+        }
+    }
+    if copied + conflicted != 0 {
+        manifest.save(root)?;
+    }
+    println!("copied {copied} files, {conflicted} conflicts");
+    Ok(())
+}
+
+/// What the old bundles copied from the dumps into `vol`, which the NAND holds already.
+fn is_copy_of_install(relative: &str) -> bool {
+    relative.starts_with("content/")
+        || relative.starts_with("shared_fonts/")
+        || relative.starts_with("storage_mlc01/sys/")
+        || relative.starts_with("storage_mlc01/usr/title/")
+}
+
+/// Copies to a name beside the target, then renames it into place.
+fn install(from: &Path, to: &Path, modified: std::time::SystemTime) -> io::Result<()> {
+    let directory = to.parent().unwrap_or(Path::new("."));
+    create_dir_durably(directory)?;
+    let staging = directory.join(format!(
+        ".{}.migrating",
+        to.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    fs::copy(from, &staging)?;
+    File::options()
+        .write(true)
+        .open(&staging)?
+        .set_modified(modified)?;
+    replace(&staging, to)
+}
+
+mod sha256 {
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::path::Path;
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    struct State {
+        hash: [u32; 8],
+        block: [u8; 64],
+        filled: usize,
+        length: u64,
+    }
+
+    impl State {
+        fn new() -> State {
+            State {
+                hash: [
+                    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                    0x1f83d9ab, 0x5be0cd19,
+                ],
+                block: [0; 64],
+                filled: 0,
+                length: 0,
+            }
+        }
+
+        fn update(&mut self, mut data: &[u8]) {
+            self.length += data.len() as u64;
+            while !data.is_empty() {
+                let count = data.len().min(64 - self.filled);
+                self.block[self.filled..self.filled + count].copy_from_slice(&data[..count]);
+                self.filled += count;
+                data = &data[count..];
+                if self.filled == 64 {
+                    self.compress();
+                    self.filled = 0;
+                }
+            }
+        }
+
+        fn compress(&mut self) {
+            let mut w = [0u32; 64];
+            for (i, word) in self.block.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.hash;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let choose = (e & f) ^ (!e & g);
+                let t1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(choose)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let majority = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(majority);
+                (h, g, f, e, d, c, b, a) =
+                    (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+            }
+            for (state, value) in self.hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                *state = state.wrapping_add(value);
+            }
+        }
+
+        fn finish(mut self) -> String {
+            let bits = self.length * 8;
+            self.update(&[0x80]);
+            while self.filled != 56 {
+                self.update(&[0]);
+            }
+            self.update(&bits.to_be_bytes());
+            self.hash.iter().map(|word| format!("{word:08x}")).collect()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bytes(data: &[u8]) -> String {
+        let mut state = State::new();
+        state.update(data);
+        state.finish()
+    }
+
+    pub fn file(path: &Path) -> io::Result<String> {
+        let mut file = File::open(path)?;
+        let mut state = State::new();
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(state.finish());
+            }
+            state.update(&buffer[..count]);
+        }
+    }
+}
+
+/// The part of JSON `nand.json` uses: objects, strings and unsigned integers.
+mod json {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq)]
+    pub enum Value {
+        Number(u64),
+        String(String),
+        Object(BTreeMap<String, Value>),
+    }
+
+    impl Value {
+        pub fn field(&self, name: &str) -> Result<&Value, String> {
+            self.object()?
+                .get(name)
+                .ok_or_else(|| format!("no \"{name}\""))
+        }
+
+        pub fn object(&self) -> Result<&BTreeMap<String, Value>, String> {
+            match self {
+                Value::Object(entries) => Ok(entries),
+                _ => Err("expected an object".into()),
+            }
+        }
+
+        pub fn string(&self) -> Result<&str, String> {
+            match self {
+                Value::String(text) => Ok(text),
+                _ => Err("expected a string".into()),
+            }
+        }
+
+        pub fn number(&self) -> Result<u64, String> {
+            match self {
+                Value::Number(number) => Ok(*number),
+                _ => Err("expected a number".into()),
+            }
+        }
+
+        pub fn write(&self, out: &mut String, depth: usize) {
+            match self {
+                Value::Number(number) => out.push_str(&number.to_string()),
+                Value::String(text) => write_string(out, text),
+                Value::Object(entries) if entries.is_empty() => out.push_str("{}"),
+                Value::Object(entries) => {
+                    out.push_str("{\n");
+                    for (index, (key, value)) in entries.iter().enumerate() {
+                        out.push_str(&"  ".repeat(depth + 1));
+                        write_string(out, key);
+                        out.push_str(": ");
+                        value.write(out, depth + 1);
+                        out.push_str(if index + 1 < entries.len() {
+                            ",\n"
+                        } else {
+                            "\n"
+                        });
+                    }
+                    out.push_str(&"  ".repeat(depth));
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    fn write_string(out: &mut String, text: &str) {
+        out.push('"');
+        for letter in text.chars() {
+            match letter {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                letter if (letter as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", letter as u32))
+                }
+                letter => out.push(letter),
+            }
+        }
+        out.push('"');
+    }
+
+    pub fn parse(text: &str) -> Result<Value, String> {
+        let mut parser = Parser {
+            text: text.as_bytes(),
+            at: 0,
+        };
+        let value = parser.value()?;
+        parser.space();
+        if parser.at != parser.text.len() {
+            return Err(format!("unexpected text at byte {}", parser.at));
+        }
+        Ok(value)
+    }
+
+    struct Parser<'a> {
+        text: &'a [u8],
+        at: usize,
+    }
+
+    impl Parser<'_> {
+        fn space(&mut self) {
+            while self.text.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+                self.at += 1;
+            }
+        }
+
+        fn expect(&mut self, byte: u8) -> Result<(), String> {
+            self.space();
+            if self.text.get(self.at) == Some(&byte) {
+                self.at += 1;
+                Ok(())
+            } else {
+                Err(format!("expected '{}' at byte {}", byte as char, self.at))
+            }
+        }
+
+        fn value(&mut self) -> Result<Value, String> {
+            self.space();
+            match self.text.get(self.at) {
+                Some(b'{') => self.object(),
+                Some(b'"') => self.string().map(Value::String),
+                Some(b'0'..=b'9') => self.number(),
+                _ => Err(format!("unexpected text at byte {}", self.at)),
+            }
+        }
+
+        fn object(&mut self) -> Result<Value, String> {
+            self.expect(b'{')?;
+            let mut entries = BTreeMap::new();
+            self.space();
+            if self.text.get(self.at) == Some(&b'}') {
+                self.at += 1;
+                return Ok(Value::Object(entries));
+            }
+            loop {
+                self.space();
+                let key = self.string()?;
+                self.expect(b':')?;
+                entries.insert(key, self.value()?);
+                self.space();
+                match self.text.get(self.at) {
+                    Some(b',') => self.at += 1,
+                    Some(b'}') => {
+                        self.at += 1;
+                        return Ok(Value::Object(entries));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at byte {}", self.at)),
+                }
+            }
+        }
+
+        fn number(&mut self) -> Result<Value, String> {
+            let start = self.at;
+            while self.text.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            let digits = std::str::from_utf8(&self.text[start..self.at]).unwrap_or_default();
+            digits
+                .parse()
+                .map(Value::Number)
+                .map_err(|e| format!("number at byte {start}: {e}"))
+        }
+
+        fn string(&mut self) -> Result<String, String> {
+            self.expect(b'"')?;
+            let mut bytes = Vec::new();
+            loop {
+                let byte = *self.text.get(self.at).ok_or("unterminated string")?;
+                self.at += 1;
+                match byte {
+                    b'"' => return String::from_utf8(bytes).map_err(|e| e.to_string()),
+                    b'\\' => {
+                        let escape = *self.text.get(self.at).ok_or("unterminated string")?;
+                        self.at += 1;
+                        match escape {
+                            b'n' => bytes.push(b'\n'),
+                            b't' => bytes.push(b'\t'),
+                            b'"' | b'\\' | b'/' => bytes.push(escape),
+                            b'u' => {
+                                let code = self
+                                    .text
+                                    .get(self.at..self.at + 4)
+                                    .ok_or("short \\u escape")?;
+                                let code = std::str::from_utf8(code).unwrap_or_default();
+                                let letter = u32::from_str_radix(code, 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                                    .ok_or_else(|| format!("bad \\u escape at byte {}", self.at))?;
+                                bytes.extend(letter.to_string().as_bytes());
+                                self.at += 4;
+                            }
+                            _ => return Err(format!("bad escape at byte {}", self.at)),
+                        }
+                    }
+                    _ => bytes.push(byte),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A scratch directory removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("rpxrecomp-nand-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.0.join(path)
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.path(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn read(&self, path: &str) -> String {
+            fs::read_to_string(self.path(path)).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Dumps with one title, one save and the settings; `with_system` leaves the OS title and
+    /// settings out when false.
+    fn dumps(scratch: &Scratch, with_system: bool) {
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10040100/content/a.arc",
+            "arc",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10040100/meta/meta.xml",
+            "<menu><common_save_size type=\"hexBinary\" length=\"8\">0000000002C00000</common_save_size></menu>",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/0005001b/10051000/content/eula.szs",
+            "eula",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/usr/save/00050010/1004a100/user/common/stadio.sav",
+            "seed",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat",
+            "db",
+        );
+        if with_system {
+            scratch.write(
+                "dumps/system/title/00050010/1000400a/code/coreinit.rpl",
+                "rpl",
+            );
+            scratch.write(
+                "dumps/system/config/system.xml",
+                "<system><default_title_id type=\"hexBinary\" length=\"8\">000500101004E100</default_title_id></system>",
+            );
+            scratch.write("dumps/system/rights/ticket/sys/1.tik", "tik");
+            scratch.write(
+                "dumps/system/proc/prefs/cafe.xml",
+                "<cafe><initial_launch type=\"unsignedByte\">2</initial_launch></cafe>",
+            );
+        }
+    }
+
+    fn arguments(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    fn init_in(scratch: &Scratch, with_system: bool) -> PathBuf {
+        dumps(scratch, with_system);
+        let nand = scratch.path("nand");
+        run(arguments(&[
+            "init",
+            "--from",
+            scratch.path("dumps").to_str().unwrap(),
+            nand.to_str().unwrap(),
+        ]))
+        .unwrap();
+        nand
+    }
+
+    #[test]
+    fn sha256_matches_known_values() {
+        assert_eq!(
+            sha256::bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256::bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(
+            sha256::bytes(long),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256::bytes(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn json_round_trips() {
+        let manifest = Manifest {
+            from: "/dumps/with \"quotes\" and \\".into(),
+            files: BTreeMap::from([
+                ("mlc/a".into(), "00".into()),
+                ("slc/b c".into(), "11".into()),
+            ]),
+            migrated: BTreeMap::from([(
+                "mlc/x".into(),
+                Migrated {
+                    bundle: "menu".into(),
+                    sha256: "22".into(),
+                },
+            )]),
+            conflicts: BTreeMap::from([("migrated-conflicts/set/x".into(), "33".into())]),
+        };
+        let mut text = String::new();
+        manifest.to_json().write(&mut text, 0);
+        let parsed = Manifest::from_json(&json::parse(&text).unwrap(), LAYOUT).unwrap();
+        assert_eq!(parsed, manifest);
+        assert!(json::parse("{\"layout\": }").is_err());
+        let newer =
+            json::parse("{\"layout\": 3, \"seed\": {}, \"migrated\": {}, \"conflicts\": {}}")
+                .unwrap();
+        assert!(
+            Manifest::from_json(&newer, LAYOUT)
+                .unwrap_err()
+                .contains("layout 3")
+        );
+    }
+
+    #[test]
+    fn init_seeds_the_volumes() {
+        let scratch = Scratch::new("init");
+        let nand = init_in(&scratch, true);
+        let read = |path: &str| fs::read_to_string(nand.join(path)).unwrap();
+        assert_eq!(read("mlc/sys/title/00050010/10040100/content/a.arc"), "arc");
+        assert_eq!(read("slc/title/00050010/1000400a/code/coreinit.rpl"), "rpl");
+        assert_eq!(
+            read("slc/config/system.xml"),
+            "<system><default_title_id type=\"hexBinary\" length=\"8\">0005001010040100</default_title_id></system>"
+        );
+        assert_eq!(
+            read("slc/proc/prefs/cafe.xml"),
+            "<cafe><initial_launch type=\"unsignedByte\">0</initial_launch></cafe>"
+        );
+        assert!(nand.join("slc/proc/prefs/caffeine.xml").is_file());
+        assert_eq!(read("slc/rights/ticket/sys/1.tik"), "tik");
+        for directory in [
+            "mlc/usr/save/system/no_delete/pairing",
+            "mlc/sys/config",
+            "slc/rights/ticket",
+            "slc/tmp",
+            "slccmpt",
+        ] {
+            assert!(nand.join(directory).is_dir(), "{directory}");
+        }
+        // FPD creates the first account.
+        assert!(is_empty_dir(&nand.join("mlc/usr/save/system/act")));
+        assert!(
+            nand.join("mlc/usr/save/00050010/10040100/user/common")
+                .is_dir()
+        );
+        let eula = "mlc/sys/title/0005001b/10051000/code/app.xml";
+        assert!(read(eula).contains(">10000015</app_type>"));
+        let manifest = Manifest::load(&nand).unwrap();
+        assert_eq!(
+            manifest.files["mlc/sys/title/00050010/10040100/content/a.arc"],
+            sha256::bytes(b"arc")
+        );
+        assert_eq!(manifest.files[eula], sha256::bytes(EULA_APP_XML.as_bytes()));
+        assert!(!manifest.files.contains_key(MANIFEST));
+        assert!(!nand.with_file_name("nand.partial").exists());
+        assert_eq!(
+            fs::metadata(&nand).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        verify(&nand).unwrap();
+        // It is no place to seed again.
+        let again = run(arguments(&[
+            "init",
+            "--from",
+            scratch.path("dumps").to_str().unwrap(),
+            nand.to_str().unwrap(),
+        ]));
+        assert!(again.unwrap_err().contains("already a NAND"));
+    }
+
+    #[test]
+    fn init_without_console_settings_writes_defaults() {
+        let scratch = Scratch::new("defaults");
+        let nand = init_in(&scratch, false);
+        let cafe = fs::read_to_string(nand.join("slc/proc/prefs/cafe.xml")).unwrap();
+        assert!(
+            cafe.contains(
+                "<language type=\"unsignedInt\" length=\"4\" access=\"777\">1</language>"
+            )
+        );
+        assert!(cafe.contains(">49</cntry_reg>") && cafe.contains(">0</initial_launch>"));
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn init_refuses_a_directory_in_use_and_missing_dumps() {
+        let scratch = Scratch::new("refuse");
+        dumps(&scratch, true);
+        scratch.write("full/file", "x");
+        let from = scratch.path("dumps");
+        let error = init(&from, &scratch.path("full")).unwrap_err();
+        assert!(error.contains("not an empty directory"));
+        let error = init(&scratch.path("nothing"), &scratch.path("nand")).unwrap_err();
+        assert!(error.contains("no sys/title"));
+        // An empty directory is fine.
+        fs::create_dir_all(scratch.path("empty")).unwrap();
+        init(&from, &scratch.path("empty")).unwrap();
+        assert!(scratch.path("empty/mlc").is_dir());
+    }
+
+    #[test]
+    fn verify_tolerates_saves_and_rejects_changed_titles() {
+        let scratch = Scratch::new("verify");
+        let nand = init_in(&scratch, true);
+        scratch.write(
+            "nand/mlc/usr/save/00050010/1004a100/user/common/stadio.sav",
+            "played",
+        );
+        fs::remove_file(nand.join("mlc/usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat"))
+            .unwrap();
+        verify(&nand).unwrap();
+        scratch.write(
+            "nand/mlc/sys/title/00050010/10040100/content/a.arc",
+            "patched",
+        );
+        assert_eq!(verify(&nand).unwrap_err(), "1 problems");
+        fs::remove_dir(nand.join("slc/tmp")).unwrap();
+        assert_eq!(verify(&nand).unwrap_err(), "2 problems");
+    }
+
+    const OS_TITLE: &str = "title/00050010/1000400a";
+    const EULA_APP: &str = "mlc/sys/title/0005001b/10051000/code/app.xml";
+
+    /// Turns the manifest into layout 1's, which listed the OS title on the MLC and had no app.xml
+    /// for the EULA title, and returns the layout 2 one.
+    fn downgrade_manifest(scratch: &Scratch) -> String {
+        let text = scratch.read("nand/nand.json");
+        let old = text
+            .replace("\"layout\": 2", "\"layout\": 1")
+            .replace("slc/title/", "mlc/sys/title/")
+            .lines()
+            .filter(|line| !line.contains(EULA_APP))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(!old.contains(EULA_APP) && text.contains(EULA_APP));
+        scratch.write("nand/nand.json", &old);
+        text
+    }
+
+    #[test]
+    fn upgrade_moves_the_os_title_to_the_slc() {
+        let scratch = Scratch::new("upgrade");
+        let nand = init_in(&scratch, true);
+        let os = OS_TITLE;
+        fs::create_dir_all(nand.join("mlc/sys/title/00050010")).unwrap();
+        fs::rename(nand.join("slc").join(os), nand.join("mlc/sys").join(os)).unwrap();
+        fs::remove_dir(nand.join("slccmpt")).unwrap();
+        let eula = EULA_APP;
+        fs::remove_file(nand.join(eula)).unwrap();
+        let text = downgrade_manifest(&scratch);
+        assert!(verify(&nand).unwrap_err().contains("nand upgrade"));
+
+        run(arguments(&["upgrade", nand.to_str().unwrap()])).unwrap();
+        assert_eq!(
+            scratch.read("nand/slc/title/00050010/1000400a/code/coreinit.rpl"),
+            "rpl"
+        );
+        assert!(!nand.join("mlc/sys").join(os).exists());
+        assert!(nand.join("slccmpt").is_dir());
+        assert_eq!(scratch.read(&format!("nand/{eula}")), EULA_APP_XML);
+        assert_eq!(scratch.read("nand/nand.json"), text);
+        verify(&nand).unwrap();
+        upgrade(&nand, None).unwrap();
+    }
+
+    #[test]
+    fn upgrade_adds_the_version_title() {
+        let scratch = Scratch::new("version-title");
+        let nand = init_in(&scratch, true);
+        let version = "mlc/sys/title/00050010/10041100/content/version.bin";
+        let version_app = "mlc/sys/title/00050010/10041100/code/app.xml";
+        let applet_app = "mlc/sys/title/00050030/1001410a/code/app.xml";
+        let eula_app = format!("mlc/sys/title/{EULA_TITLE}/code/app.xml");
+        upgrade(&nand, None).unwrap();
+        assert!(!nand.join(version).exists());
+
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10041100/content/version.bin",
+            "VER",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10041100/code/app.xml",
+            "<app><app_type>10000015</app_type></app>",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050030/1001410a/code/app.xml",
+            "<app><app_type>D0000017</app_type></app>",
+        );
+        scratch.write(
+            &format!("dumps/storage_mlc01/sys/title/{EULA_TITLE}/code/app.xml"),
+            "<app><app_type>1800001c</app_type></app>",
+        );
+        upgrade(&nand, None).unwrap();
+        assert_eq!(scratch.read(&format!("nand/{version}")), "VER");
+        assert_eq!(
+            scratch.read(&format!("nand/{version_app}")),
+            "<app><app_type>10000015</app_type></app>"
+        );
+        assert_eq!(
+            scratch.read(&format!("nand/{applet_app}")),
+            "<app><app_type>D0000017</app_type></app>"
+        );
+        assert_eq!(
+            scratch.read(&format!("nand/{eula_app}")),
+            "<app><app_type>1800001c</app_type></app>"
+        );
+        verify(&nand).unwrap();
+
+        let saved = scratch.read("nand/nand.json");
+        upgrade(&nand, None).unwrap();
+        assert_eq!(scratch.read("nand/nand.json"), saved);
+    }
+
+    #[test]
+    fn upgrade_repairs_synthetic_eula_even_when_version_title_already_exists() {
+        let scratch = Scratch::new("repair-eula");
+        let nand = init_in(&scratch, true);
+        let eula_app = format!("mlc/sys/title/{EULA_TITLE}/code/app.xml");
+        assert_eq!(scratch.read(&format!("nand/{eula_app}")), EULA_APP_XML);
+
+        // Simulate a NAND that already received 00050010/10041100 from an earlier upgrade
+        // while keeping the synthetic EULA app.xml (colliding app_type 10000015).
+        scratch.write(
+            "nand/mlc/sys/title/00050010/10041100/content/version.bin",
+            "VER",
+        );
+        scratch.write(
+            "nand/mlc/sys/title/00050010/10041100/code/app.xml",
+            "<app><app_type>10000015</app_type></app>",
+        );
+
+        scratch.write(
+            "full/storage_mlc01/sys/title/00050010/10041100/content/version.bin",
+            "VER",
+        );
+        scratch.write(
+            "full/storage_mlc01/sys/title/00050010/10041100/code/app.xml",
+            "<app><app_type>10000015</app_type></app>",
+        );
+        scratch.write(
+            &format!("full/storage_mlc01/sys/title/{EULA_TITLE}/code/app.xml"),
+            "<app><app_type>1800001c</app_type></app>",
+        );
+        scratch.write(
+            "full/storage_mlc01/sys/title/00050030/1001310a/code/app.xml",
+            "<app><app_type>D0000002</app_type></app>",
+        );
+
+        upgrade(&nand, Some(&scratch.path("full"))).unwrap();
+        assert_eq!(
+            scratch.read(&format!("nand/{eula_app}")),
+            "<app><app_type>1800001c</app_type></app>"
+        );
+        assert_eq!(
+            scratch.read("nand/mlc/sys/title/00050030/1001310a/code/app.xml"),
+            "<app><app_type>D0000002</app_type></app>"
+        );
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn init_skips_synthetic_eula_when_version_title_exists() {
+        let scratch = Scratch::new("init-version-title");
+        dumps(&scratch, true);
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10041100/content/version.bin",
+            "VER",
+        );
+        scratch.write(
+            "dumps/storage_mlc01/sys/title/00050010/10041100/code/app.xml",
+            "<app><app_type>10000015</app_type></app>",
+        );
+        let nand = scratch.path("nand");
+        init(&scratch.path("dumps"), &nand).unwrap();
+        assert!(!nand.join(EULA_APP).exists());
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn upgrade_finishes_a_run_that_stopped_before_saving() {
+        let scratch = Scratch::new("resumed");
+        let nand = init_in(&scratch, true);
+        // The run moved the OS title and wrote the app.xml, then stopped.
+        let text = downgrade_manifest(&scratch);
+
+        upgrade(&nand, None).unwrap();
+        assert_eq!(scratch.read("nand/nand.json"), text);
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn upgrade_refuses_a_title_in_both_places_or_incomplete() {
+        let scratch = Scratch::new("ambiguous");
+        let nand = init_in(&scratch, true);
+        downgrade_manifest(&scratch);
+        let rpl = "code/coreinit.rpl";
+        scratch.write(&format!("nand/mlc/sys/{OS_TITLE}/{rpl}"), "rpl");
+        let error = upgrade(&nand, None).unwrap_err();
+        assert!(error.contains("both"), "{error}");
+
+        fs::remove_dir_all(nand.join("mlc/sys").join(OS_TITLE)).unwrap();
+        fs::remove_file(nand.join("slc").join(OS_TITLE).join(rpl)).unwrap();
+        let error = upgrade(&nand, None).unwrap_err();
+        assert!(error.contains(rpl), "{error}");
+        Manifest::load_layout(&nand, 1).unwrap();
+    }
+
+    #[test]
+    fn verify_refuses_a_tree_that_is_in_use() {
+        let scratch = Scratch::new("locked");
+        let nand = init_in(&scratch, true);
+        let held = lock(&nand).unwrap();
+        assert!(verify(&nand).unwrap_err().contains("in use"));
+        drop(held);
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn a_lock_ends_while_a_forked_child_shares_it() {
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+        let scratch = Scratch::new("forked");
+        fs::create_dir_all(scratch.path("nand")).unwrap();
+        let held = lock(&scratch.path("nand")).unwrap();
+        // The child holds a copy of every open file until it execs.
+        let mut command = std::process::Command::new("true");
+        // SAFETY: sleeping is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                Ok(())
+            });
+        }
+        let child = std::thread::spawn(move || command.status().unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        let relocked = lock(&scratch.path("nand"));
+        assert!(child.join().unwrap().success());
+        relocked.unwrap();
+    }
+
+    fn bundle_save(scratch: &Scratch, bundle: &str, path: &str, text: &str) {
+        scratch.write(&format!("bundles/{bundle}/vol/storage_mlc01/{path}"), text);
+    }
+
+    const SAVE: &str = "usr/save/00050010/1004a100/user/common/stadio.sav";
+    const ODB: &str = "usr/save/00050010/1004a100/user/common/db/FFL_ODB.dat";
+
+    fn migrate_in(scratch: &Scratch, nand: &Path) -> Result<(), String> {
+        migrate(&scratch.path("bundles"), nand)
+    }
+
+    fn tree_hashes(dir: &Path) -> Vec<(PathBuf, String)> {
+        files_under(dir)
+            .unwrap()
+            .into_iter()
+            .map(|path| {
+                let hash = sha256::file(&path).unwrap();
+                (path, hash)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn migrate_takes_changed_and_new_files_once() {
+        let scratch = Scratch::new("migrate");
+        let nand = init_in(&scratch, true);
+        // Seed copies, one played save and a file the dumps never had.
+        bundle_save(&scratch, "set", SAVE, "seed");
+        bundle_save(&scratch, "set", ODB, "db");
+        bundle_save(&scratch, "mii", SAVE, "played");
+        bundle_save(
+            &scratch,
+            "menu",
+            "usr/save/00050010/10040100/user/common/Barista.dat",
+            "grid",
+        );
+        scratch.write("bundles/menu/vol/content/Layout.arc", "arc");
+        scratch.write(
+            "bundles/menu/vol/storage_mlc01/sys/title/0005001b/10042400/content/f.ttf",
+            "font",
+        );
+        let before = tree_hashes(&scratch.path("bundles"));
+
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read(&format!("nand/mlc/{SAVE}")), "played");
+        assert_eq!(
+            scratch.read("nand/mlc/usr/save/00050010/10040100/user/common/Barista.dat"),
+            "grid"
+        );
+        assert_eq!(scratch.read(&format!("nand/mlc/{ODB}")), "db");
+        let manifest = Manifest::load(&nand).unwrap();
+        assert_eq!(manifest.migrated.len(), 2);
+        assert_eq!(manifest.migrated[&format!("mlc/{SAVE}")].bundle, "mii");
+        assert!(manifest.conflicts.is_empty());
+        assert_eq!(tree_hashes(&scratch.path("bundles")), before);
+        verify(&nand).unwrap();
+
+        let saved = scratch.read("nand/nand.json");
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read("nand/nand.json"), saved);
+        assert_eq!(scratch.read(&format!("nand/mlc/{SAVE}")), "played");
+    }
+
+    #[test]
+    fn migrate_keeps_other_copies_as_conflicts() {
+        let scratch = Scratch::new("conflicts");
+        let nand = init_in(&scratch, true);
+        bundle_save(&scratch, "mii", SAVE, "older");
+        bundle_save(&scratch, "set", SAVE, "newer");
+        let old = File::options()
+            .write(true)
+            .open(scratch.path(&format!("bundles/mii/vol/storage_mlc01/{SAVE}")))
+            .unwrap();
+        old.set_modified(std::time::UNIX_EPOCH).unwrap();
+
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read(&format!("nand/mlc/{SAVE}")), "newer");
+        assert_eq!(
+            scratch.read(&format!("nand/{CONFLICTS}/mii/{SAVE}")),
+            "older"
+        );
+        let manifest = Manifest::load(&nand).unwrap();
+        assert_eq!(manifest.migrated[&format!("mlc/{SAVE}")].bundle, "set");
+        assert_eq!(manifest.conflicts.len(), 1);
+
+        let saved = scratch.read("nand/nand.json");
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read("nand/nand.json"), saved);
+    }
+
+    #[test]
+    fn migrate_does_not_overwrite_a_file_a_program_changed() {
+        let scratch = Scratch::new("live");
+        let nand = init_in(&scratch, true);
+        scratch.write(&format!("nand/mlc/{SAVE}"), "live");
+        bundle_save(&scratch, "set", SAVE, "seed");
+        bundle_save(&scratch, "mii", SAVE, "played");
+
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read(&format!("nand/mlc/{SAVE}")), "live");
+        assert_eq!(
+            scratch.read(&format!("nand/{CONFLICTS}/mii/{SAVE}")),
+            "played"
+        );
+        assert!(
+            !scratch
+                .path(&format!("nand/{CONFLICTS}/set/{SAVE}"))
+                .exists()
+        );
+        assert!(Manifest::load(&nand).unwrap().migrated.is_empty());
+    }
+
+    #[test]
+    fn migrate_leaves_installed_titles_alone() {
+        let scratch = Scratch::new("titles");
+        let title = "usr/title/00050000/10101010/content/data.bin";
+        scratch.write(&format!("dumps/storage_mlc01/{title}"), "newer");
+        let nand = init_in(&scratch, true);
+        // A bundle made from an older dump, with a title the NAND does not have.
+        bundle_save(&scratch, "game", title, "older");
+        bundle_save(
+            &scratch,
+            "game",
+            "usr/title/00050000/10202020/content/data.bin",
+            "other",
+        );
+
+        migrate_in(&scratch, &nand).unwrap();
+        assert_eq!(scratch.read(&format!("nand/mlc/{title}")), "newer");
+        assert!(!nand.join("mlc/usr/title/00050000/10202020").exists());
+        assert!(!nand.join(CONFLICTS).exists());
+        assert!(Manifest::load(&nand).unwrap().migrated.is_empty());
+        verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn migrate_needs_a_nand() {
+        let scratch = Scratch::new("none");
+        fs::create_dir_all(scratch.path("bundles")).unwrap();
+        fs::create_dir_all(scratch.path("empty")).unwrap();
+        assert!(migrate_in(&scratch, &scratch.path("empty")).is_err());
+    }
+
+    #[test]
+    fn arguments_pick_the_default_root() {
+        // SAFETY: no other test reads these variables.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", "/data");
+            assert_eq!(default_root().unwrap(), Path::new("/data/rpxrecomp/nand"));
+            std::env::set_var("XDG_DATA_HOME", "relative");
+            std::env::set_var("HOME", "/home/user");
+            assert_eq!(
+                default_root().unwrap(),
+                Path::new("/home/user/.local/share/rpxrecomp/nand")
+            );
+        }
+        assert!(run(arguments(&["init"])).is_err());
+        assert!(run(arguments(&["frobnicate"])).is_err());
+        assert!(run(arguments(&["verify", "a", "b"])).is_err());
+    }
+}

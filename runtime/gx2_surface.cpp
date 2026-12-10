@@ -1,0 +1,340 @@
+// Surface layout: how the console's GPU sizes and aligns each mip level of a surface.
+#include "gx2.h"
+#include <algorithm>
+#include <cstring>
+
+namespace gx2 {
+namespace {
+
+enum TileMode : uint32_t {
+    kLinearGeneral = 0,
+    kLinearAligned = 1,
+    kMicroThin = 2,
+    kMicroThick = 3,
+    kMacroThin1 = 4,
+    kMacroThin2 = 5,
+    kMacroThin4 = 6,
+    kMacroThick = 7,
+    kLinearSpecial = 16,
+};
+
+constexpr uint32_t kPipeInterleaveBytes = 256, kSplitSize = 2048;
+constexpr uint32_t kMicroTile = 8, kMacroTileWidth = 32, kMacroTileHeight = 16;
+
+uint32_t next_pow2(uint32_t value) {
+    uint32_t result = 1;
+    while (result < value) result <<= 1;
+    return result;
+}
+
+uint32_t align_up(uint32_t value, uint32_t alignment) { return (value + alignment - 1) / alignment * alignment; }
+
+bool is_macro(uint32_t mode) { return mode >= kMacroThin1 && mode != kLinearSpecial; }
+uint32_t thickness(uint32_t mode) { return mode == kMicroThick || mode == kMacroThick ? 4 : 1; }
+uint32_t aspect_ratio(uint32_t mode) { return mode == kMacroThin2 ? 2 : mode == kMacroThin4 ? 4 : 1; }
+
+struct Alignments {
+    uint32_t base, pitch, height;
+};
+
+Alignments alignments(uint32_t mode, uint32_t bpp) {
+    if (mode == kLinearGeneral) return {1, bpp == 1 ? 8u : 1u, 1};
+    if (mode == kLinearAligned) return {kPipeInterleaveBytes, std::max(64u, 8 * kPipeInterleaveBytes / bpp), 1};
+    uint32_t thick = thickness(mode);
+    if (!is_macro(mode)) return {kPipeInterleaveBytes, std::max(kMicroTile, kPipeInterleaveBytes / bpp / thick), kMicroTile};
+
+    uint32_t ratio = aspect_ratio(mode);
+    uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
+    uint32_t pitch = std::max(tile_width, tile_width * (kPipeInterleaveBytes / bpp / (8 * thick)));
+    uint32_t tile_bytes = (bpp * tile_height * tile_width + 7) / 8;
+    uint32_t base = thick == 1 ? std::max(tile_bytes, (tile_height * bpp * pitch + 7) / 8)
+                               : std::max(kPipeInterleaveBytes, 4 * tile_height * bpp * pitch / 8);
+    uint32_t micro_bytes = (thick * bpp * 64 + 7) / 8;
+    if (micro_bytes >= kSplitSize) base /= micro_bytes / kSplitSize;
+    return {base, pitch, tile_height};
+}
+
+// The tile mode a mip level uses: small levels fall back from macro tiles to micro tiles.
+uint32_t level_tile_mode(uint32_t mode, uint32_t bpp, uint32_t level, uint32_t width, uint32_t height, uint32_t depth) {
+    if (mode == kLinearSpecial) return kLinearGeneral;
+    if (level == 0) return mode;
+    if (thickness(mode) > 1 && next_pow2(depth) < 4) mode = mode == kMacroThick ? kMacroThin1 : kMicroThin;
+    if (!is_macro(mode)) return mode;
+    uint32_t micro_bytes = (bpp * thickness(mode) * 64 + 7) / 8;
+    uint32_t width_factor = micro_bytes < kPipeInterleaveBytes ? std::max(1u, kPipeInterleaveBytes / micro_bytes) : 1;
+    uint32_t ratio = aspect_ratio(mode);
+    if (next_pow2(width) < width_factor * (kMacroTileWidth / ratio) || next_pow2(height) < kMacroTileHeight * ratio)
+        return thickness(mode) > 1 ? kMicroThick : kMicroThin;
+    return mode;
+}
+
+LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level) {
+    uint32_t format = surface.format;
+    uint32_t bpp = format_bits(format);
+    uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
+    uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
+    bool cube = surface.dim == 3;
+    bool volume = surface.dim == 2;
+    uint32_t depth = cube ? 6 : std::max<uint32_t>(volume ? surface.depth >> level : surface.depth, 1);
+    if (is_block_compressed(format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    if (level > 0) {
+        width = next_pow2(width);
+        height = next_pow2(height);
+        if (!cube) depth = next_pow2(depth);
+    }
+
+    uint32_t mode = level_tile_mode(base_mode, bpp, level, width, height, depth);
+    Alignments align = alignments(mode, bpp);
+    LevelInfo info{};
+    info.tile_mode = mode;
+    info.bpp = bpp;
+    info.pitch = align_up(width, align.pitch);
+    info.height = align_up(height, align.height);
+    info.depth = align_up(cube ? 8 : depth, thickness(mode));
+    info.size = (uint32_t)(((uint64_t)info.pitch * info.height * info.depth * bpp + 7) / 8);
+    info.base_align = align.base;
+    info.pitch_align = align.pitch;
+    info.height_align = align.height;
+    return info;
+}
+
+} // namespace
+
+bool is_block_compressed(uint32_t format) { return (format & 0x3F) >= 0x31 && (format & 0x3F) <= 0x35; }
+
+// Bits per pixel, or per 4x4 block for the block-compressed formats.
+uint32_t format_bits(uint32_t format) {
+    switch (format & 0x3F) {
+    case 0x01: case 0x02: case 0x03: return 8;
+    case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: return 16;
+    case 0x2C: return 24;
+    case 0x2D: case 0x2E: return 48;
+    case 0x30: return 96;
+    case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x20: return 64;
+    case 0x22: case 0x23: return 128;
+    case 0x31: case 0x34: return 64;
+    case 0x32: case 0x33: case 0x35: return 128;
+    default: return 32;
+    }
+}
+
+LevelInfo surface_level_info(const Surface &surface, uint32_t level) {
+    return level_info(surface, surface.tile_mode, level);
+}
+
+namespace {
+
+// Position of a pixel inside its 8x8 micro tile. The bit interleaving depends on the element size.
+uint32_t micro_tile_index(uint32_t x, uint32_t y, uint32_t bpp, bool depth_order) {
+    uint32_t x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1;
+    uint32_t y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
+    // ADDR_DEPTH_SAMPLE_ORDER uses Morton order at every element width.
+    if (depth_order) return x0 | y0 << 1 | x1 << 2 | y1 << 3 | x2 << 4 | y2 << 5;
+    uint32_t bits[6];
+    switch (bpp) {
+    case 8: bits[0] = x0, bits[1] = x1, bits[2] = x2, bits[3] = y1, bits[4] = y0, bits[5] = y2; break;
+    case 16: bits[0] = x0, bits[1] = x1, bits[2] = x2, bits[3] = y0, bits[4] = y1, bits[5] = y2; break;
+    case 64: bits[0] = x0, bits[1] = y0, bits[2] = x1, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    case 128: bits[0] = y0, bits[1] = x0, bits[2] = x1, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    default: bits[0] = x0, bits[1] = x1, bits[2] = y0, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    }
+    return bits[0] | bits[1] << 1 | bits[2] << 2 | bits[3] << 3 | bits[4] << 4 | bits[5] << 5;
+}
+
+} // namespace
+
+namespace {
+
+// Visits every element of one slice of a mip level with its address in guest memory.
+template <typename Visit> void for_each_element(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, uint32_t &bytes, bool depth_order, Visit visit) {
+    LevelInfo info = surface_level_info(surface, level);
+    width = std::max<uint32_t>(surface.width >> level, 1);
+    height = std::max<uint32_t>(surface.height >> level, 1);
+    if (is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    uint32_t base = level == 0 ? (uint32_t)surface.image
+                               : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+    bytes = info.bpp / 8;
+    if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+        uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+        info.pitch = surface.pitch;
+    const uint64_t slice_bytes = (uint64_t)info.pitch * info.height * bytes;
+    const uint64_t slice_offset = slice * slice_bytes;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        for (uint32_t y = 0; y < height; y++) {
+            const uint32_t row_addr = base + (uint32_t)(slice_offset + (uint64_t)y * row_stride);
+            const size_t row_idx = (size_t)y * width * bytes;
+            for (uint32_t x = 0; x < width; x++)
+                visit(row_idx + (size_t)x * bytes, row_addr + x * bytes);
+        }
+        return;
+    }
+    const uint32_t micro_bytes = 64 * bytes;
+    if (!is_macro(info.tile_mode)) {
+        const uint64_t pitch_tiles = info.pitch / 8;
+        for (uint32_t y = 0; y < height; y++) {
+            const uint64_t y_tile = (uint64_t)(y >> 3) * pitch_tiles;
+            const size_t row_idx = (size_t)y * width * bytes;
+            for (uint32_t x = 0; x < width; x++) {
+                const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
+                const uint64_t off = slice_offset + (uint64_t)micro_bytes * ((x >> 3) + y_tile) + within;
+                visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
+            }
+        }
+        return;
+    }
+    constexpr uint32_t pipes = 2, banks = 4, group_bits = 8, pipe_bits = 1, bank_bits = 2;
+    constexpr uint64_t group_mask = (1u << group_bits) - 1;
+    const uint32_t pipe_swizzle = (surface.swizzle >> 8) & 1, bank_swizzle = (surface.swizzle >> 9) & 3;
+    const uint32_t rotation = pipes * ((banks >> 1) - 1);
+    const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice * rotation;
+    const uint32_t ratio = aspect_ratio(info.tile_mode);
+    const uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
+    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * bytes;
+    const uint64_t pitch_tiles = info.pitch / tile_width;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t y3 = y >> 3, y4 = y >> 4, y5 = y >> 5;
+        const uint64_t y_tile = (uint64_t)(y / tile_height) * pitch_tiles;
+        const size_t row_idx = (size_t)y * width * bytes;
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t x3 = x >> 3, x4 = x >> 4;
+            uint32_t pipe = (y3 ^ x3) & 1;
+            uint32_t bank = ((y5 ^ x3) & 1) | (((y4 ^ x4) & 1) << 1);
+            uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor) & 7u;
+            pipe = bank_pipe & 1u;
+            bank = bank_pipe >> 1;
+            const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
+            const uint64_t tile_offset = (x / tile_width + y_tile) * tile_bytes;
+            const uint64_t total = within + ((tile_offset + slice_offset) >> (bank_bits + pipe_bits));
+            const uint64_t off = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits |
+                                 (total & group_mask) | (total & ~group_mask) << (bank_bits + pipe_bits);
+            visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
+        }
+    }
+}
+
+} // namespace
+
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height) {
+    return read_level(surface, level, slice, width, height, false);
+}
+
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, bool depth_order) {
+    LevelInfo info = surface_level_info(surface, level);
+    width = std::max<uint32_t>(surface.width >> level, 1);
+    height = std::max<uint32_t>(surface.height >> level, 1);
+    if (is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    uint32_t bytes = info.bpp / 8;
+    std::vector<uint8_t> out((size_t)width * height * bytes);
+    if (out.empty()) return out;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+            info.pitch = surface.pitch;
+        const uint32_t base = level == 0 ? (uint32_t)surface.image
+                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+        const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        const size_t row_bytes = (size_t)width * bytes;
+        const uint8_t *mem = MEM(0);
+        for (uint32_t y = 0; y < height; y++)
+            memcpy(out.data() + (size_t)y * row_bytes, mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), row_bytes);
+        return out;
+    }
+    const uint8_t *mem = MEM(0);
+    uint32_t w = 0, h = 0, b = 0;
+    for_each_element(surface, level, slice, w, h, b, depth_order, [&](size_t index, uint32_t addr) {
+        if (index + b <= out.size()) memcpy(out.data() + index, mem + addr, b);
+    });
+    return out;
+}
+
+void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data) {
+    write_level(surface, level, slice, data, false);
+}
+
+void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order) {
+    LevelInfo info = surface_level_info(surface, level);
+    uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
+    uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
+    if (is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    const uint32_t bytes = info.bpp / 8;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+            info.pitch = surface.pitch;
+        const uint32_t base = level == 0 ? (uint32_t)surface.image
+                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+        const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        const size_t row_bytes = (size_t)width * bytes;
+        uint8_t *mem = MEM(0);
+        for (uint32_t y = 0; y < height; y++) {
+            const size_t src_off = (size_t)y * row_bytes;
+            if (src_off + row_bytes <= data.size()) {
+                memcpy(mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), data.data() + src_off, row_bytes);
+            } else if (src_off < data.size()) {
+                const size_t avail = ((data.size() - src_off) / bytes) * bytes;
+                if (avail) memcpy(mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), data.data() + src_off, avail);
+            }
+        }
+        return;
+    }
+    uint8_t *mem = MEM(0);
+    uint32_t w = 0, h = 0, b = 0;
+    for_each_element(surface, level, slice, w, h, b, depth_order, [&](size_t index, uint32_t addr) {
+        if (index + b <= data.size()) memcpy(mem + addr, data.data() + index, b);
+    });
+}
+
+void calc_surface(Surface &surface) {
+    if (surface.tile_mode == 0) {
+        uint32_t mode = surface.dim == 2 ? kMacroThick : kMacroThin1;
+        LevelInfo info = level_info(surface, mode, 0);
+        uint32_t width = surface.width, height = surface.height;
+        if (is_block_compressed(surface.format)) {
+            width = (width + 3) / 4;
+            height = (height + 3) / 4;
+        }
+        if (width < info.pitch_align && height < info.height_align) mode = mode == kMacroThick ? kMicroThick : kMicroThin;
+        surface.tile_mode = mode;
+    }
+
+    LevelInfo base = surface_level_info(surface, 0);
+    surface.image_size = base.size;
+    surface.alignment = base.base_align;
+    surface.pitch = base.pitch;
+
+    uint32_t first_micro = is_macro(base.tile_mode) ? 13 : 0;
+    uint32_t previous_mode = base.tile_mode;
+    uint32_t offset = 0, previous_size = base.size;
+    for (uint32_t level = 1; level < surface.mip_levels && level < 14; level++) {
+        LevelInfo info = surface_level_info(surface, level);
+        offset = level == 1 ? 0 : align_up(offset + previous_size, info.base_align);
+        if (is_macro(previous_mode) && !is_macro(info.tile_mode)) {
+            first_micro = level;
+            // WORD3's pipe/bank bits become a byte offset in the microtiled tail.
+            if (level > 1) offset += surface.swizzle & 0xFFFF;
+        }
+        // The first entry is where the mip chain starts when it follows the base image.
+        surface.mip_offsets[level - 1] = level == 1 ? align_up(base.size, info.base_align) : offset;
+        previous_size = info.size;
+        previous_mode = info.tile_mode;
+    }
+    surface.swizzle = (surface.swizzle & ~0xFF0000u) | (first_micro << 16);
+    surface.mipmap_size = surface.mip_levels > 1 ? offset + previous_size : 0;
+}
+
+} // namespace gx2

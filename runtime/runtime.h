@@ -1,0 +1,355 @@
+// Shared declarations for the host runtime and its Cafe OS library implementations.
+#pragma once
+#include "recomp_abi.h"
+#include "latte_pipe.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// A big-endian integer stored in guest memory.
+template <typename T> struct be {
+    T raw;
+    operator T() const { return swap(raw); }
+    be &operator=(T value) {
+        raw = swap(value);
+        return *this;
+    }
+    static T swap(T value) {
+        switch (sizeof(T)) {
+        case 2: return (T)__builtin_bswap16((uint16_t)value);
+        case 4: return (T)__builtin_bswap32((uint32_t)value);
+        case 8: return (T)__builtin_bswap64((uint64_t)value);
+        default: return value;
+        }
+    }
+};
+using be16 = be<uint16_t>;
+using be32 = be<uint32_t>;
+using be64 = be<uint64_t>;
+
+template <typename T = uint8_t> T *host(uint32_t addr, const char *caller = __builtin_FUNCTION()) {
+    return (T *)(ppc_guest_mem(caller) + addr);
+}
+const char *guest_string(uint32_t addr);
+
+[[noreturn]] void fatal(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// Crash reports (crash.cpp). crash_init installs the handlers; crash_thread_init gives a host
+// thread a signal stack, so a host stack overflow is reported too.
+void crash_init();
+void crash_thread_init();
+// Writes a crash report for a fatal error on this thread.
+void crash_report(const char *reason);
+void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
+// and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
+// is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run
+// from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+std::string default_output_dir();
+void ppc_log_write(const char *text, size_t size);
+void iosu_log_write(const std::string &text);
+
+void mem_commit(uint32_t addr, uint32_t size);
+uint32_t map_codegen_area(uint32_t size);
+// Returns the host pointer only if the entire guest range is committed.
+uint8_t *mapped_memory(uint32_t addr, uint32_t size);
+// Restores a module's sections to their initial contents, as loading it would.
+void module_load_image(uint32_t module);
+// The recompiled module with this library name (path and .rpl extension ignored), or -1.
+int module_by_name(const char *name);
+// Runs the entry points of the libraries the program imports, dependencies first. Called on the
+// main thread, with the runtime lock held, before the program's entry point.
+void modules_start_static(PPCContext *c);
+// Runs the AutoInit of the OSDrivers registered so far; later registrations report the drivers
+// initialized. Needs the runtime lock.
+void drivers_auto_init(PPCContext *c);
+// A function a loaded recompiled library exports, or 0. Needs the runtime lock.
+uint32_t loaded_library_function(const char *library, const char *name);
+// A function the program exports, or 0.
+uint32_t program_export(const char *name);
+
+// The host directory that stands in for /vol: RECOMP_VOL, or vol beside the executable.
+const std::string &vol_root();
+// RECOMP_TITLE_ID, or the title ID the program was recompiled with.
+uint64_t title_id();
+// A renderer reached this frame of its program: RECOMP_TRACE=<frame> starts tracing at it, and
+// RECOMP_LAUNCH launches a title. Needs the runtime lock.
+void frame_reached(uint32_t frame);
+
+// First-fit allocator over a range of guest memory. The bookkeeping lives on the host.
+struct Arena {
+    uint32_t base = 0, size = 0;
+    std::map<uint32_t, uint32_t> free_blocks, used_blocks;
+
+    void init(uint32_t base, uint32_t size);
+    // A negative alignment allocates from the top of the arena.
+    uint32_t alloc(uint32_t size, int32_t align = 4);
+    bool free(uint32_t addr);
+    uint32_t block_size(uint32_t addr) const;
+    uint32_t largest_free(int32_t align) const;
+    uint32_t total_free() const;
+};
+
+struct ImportState {
+    ppc_func_t *fn = nullptr;
+    uint64_t calls = 0;
+};
+
+// A guest process: its address space, the code and imports of its program, and the state the
+// library implementations keep for it (ProcessLocal). Every host thread that runs guest code or
+// touches guest memory acts for one process, set with ProcessScope.
+struct Process {
+    static constexpr size_t kMaxLocals = 64;
+    uint8_t *mem = nullptr; // host address of guest address 0
+    const RecompBundle *bundle = nullptr; // the recompiled program it runs
+    uint32_t upid = 15;
+    // Guest address to recompiled function, one entry per instruction of the code range.
+    ppc_func_t **code_table = nullptr;
+    uint32_t code_base = 0, code_size = 0;
+    std::vector<ImportState> imports;
+    // Import stub addresses to the thunks that dispatch them.
+    std::unordered_map<uint32_t, ppc_func_t *> host_functions;
+    // Guest memory the runtime allocates for itself.
+    Arena system_arena;
+    // Set when the process ends: its threads stop for good the next time they enter the runtime.
+    std::atomic<bool> exiting{false};
+    GatherPipe gather[3];
+    void *locals[kMaxLocals] = {};
+    // An IOSU process to the host's devices (iosu_ipc.cpp): IOSU's memory and no PowerPC code.
+    // processes() leaves it out.
+    bool iosu = false;
+
+    explicit Process(bool iosu = false);
+    ~Process();
+    Process(const Process &) = delete;
+    Process &operator=(const Process &) = delete;
+};
+
+extern __thread Process *tls_process;
+inline Process &current_process(const char *caller = __builtin_FUNCTION()) {
+    Process *process = tls_process;
+    if (__builtin_expect(!process, 0)) ppc_no_process(caller);
+    return *process;
+}
+inline const RecompBundle &current_bundle(const char *caller = __builtin_FUNCTION()) {
+    return *current_process(caller).bundle;
+}
+// A function address rpxrecomp --coreinit named for the host, in the current process's program.
+uint32_t bundle_link(const char *name);
+// As bundle_link, but 0 when the program has no such address.
+uint32_t bundle_link_or_zero(const char *name);
+inline Arena &system_arena(const char *caller = __builtin_FUNCTION()) { return current_process(caller).system_arena; }
+// Every live process, oldest first.
+const std::vector<Process *> &processes();
+
+// Makes a process the calling thread's until the scope ends.
+class ProcessScope {
+    Process *previous;
+
+public:
+    explicit ProcessScope(Process *process) : previous(tls_process) { enter(process); }
+    ~ProcessScope() { enter(previous); }
+    ProcessScope(const ProcessScope &) = delete;
+    ProcessScope &operator=(const ProcessScope &) = delete;
+    static void enter(Process *process) {
+        tls_process = process;
+        ppc_mem = process ? process->mem : nullptr;
+    }
+};
+
+// State of type T that each process has its own of, created with the process. Declare one at
+// namespace scope where the state would otherwise be a global.
+size_t process_local_register(void *(*create)(), void (*destroy)(void *));
+template <typename T> class ProcessLocal {
+    const size_t index = process_local_register([]() -> void * { return new T(); },
+                                                 [](void *state) { delete (T *)state; });
+
+public:
+    T &of(Process &process) const { return *(T *)process.locals[index]; }
+    T &operator*() const { return of(current_process(__PRETTY_FUNCTION__)); }
+    T *operator->() const { return &of(current_process(__PRETTY_FUNCTION__)); }
+};
+
+// The runtime lock.
+void sched_enter();
+void sched_leave();
+// Nanoseconds the calling thread has spent waiting: for the lock, in blocking calls, and asleep.
+struct WaitTimes {
+    uint64_t lock = 0, blocked = 0, asleep = 0;
+};
+WaitTimes &wait_times();
+
+// Registers a host implementation of an imported function.
+struct HleFunction {
+    HleFunction(const char *name, ppc_func_t *fn);
+};
+// GamePad input, written by the window's event loop and read by the vpad functions.
+struct InputState {
+    std::atomic<uint32_t> buttons{0};
+    std::atomic<bool> touched{false};
+    // Touch position in the 1280x720 space the calibrated touch functions report.
+    std::atomic<int> touch_x{0}, touch_y{0};
+};
+extern InputState g_input;
+
+// The host implementation the calling thread runs, or null while it runs guest code (guest_call).
+// A thread on the recompiled coreinit that would wait in one stops the program instead: it would
+// keep its core from coreinit's other threads.
+extern thread_local const char *tls_host_function;
+
+// Guest threads run in parallel, except that threads pinned to the same core take turns: one
+// runs until it blocks, as on the console. A host implementation runs under the runtime lock,
+// which the blocking calls below release, together with the core, while they wait.
+#define HLE(name)                                              \
+    static void impl_##name(PPCContext *c);                    \
+    static void hle_##name(PPCContext *c) {                    \
+        const char *outer = tls_host_function;                 \
+        tls_host_function = #name;                             \
+        sched_enter();                                         \
+        impl_##name(c);                                        \
+        sched_leave();                                         \
+        tls_host_function = outer;                             \
+    }                                                          \
+    static HleFunction hle_register_##name(#name, hle_##name); \
+    static void impl_##name([[maybe_unused]] PPCContext *c)
+
+// For implementations that touch only guest memory and the calling thread: no lock is taken.
+#define HLE_UNLOCKED(name)                                     \
+    static void impl_##name(PPCContext *c);                    \
+    static void hle_##name(PPCContext *c) {                    \
+        const char *outer = tls_host_function;                 \
+        tls_host_function = #name;                             \
+        impl_##name(c);                                        \
+        tls_host_function = outer;                             \
+    }                                                          \
+    static HleFunction hle_register_##name(#name, hle_##name); \
+    static void impl_##name([[maybe_unused]] PPCContext *c)
+
+// Registers the initializer of an imported variable. It receives the variable's guest address.
+struct HleData {
+    HleData(const char *name, void (*init)(uint32_t addr));
+};
+
+// Guest address that calls the named host function, for storing in guest function pointers.
+uint32_t hle_address(const char *name);
+// As hle_address, but returns 0 when there is no host implementation.
+uint32_t hle_address_or_zero(const char *name);
+// The name of the host function or stub at an address hle_address or hle_stub_address gave out, or
+// null. stub says whether it is a stub for an unimplemented export.
+const char *hle_name(uint32_t addr, bool &stub);
+// Guest address of a stub for a function nothing implements. Calling it logs once and returns 0.
+uint32_t hle_stub_address(const char *name);
+
+#define ARG(n) (c->r[3 + (n)])
+#define RETURN(value)                \
+    do {                             \
+        c->r[3] = (uint32_t)(value); \
+        return;                      \
+    } while (0)
+inline void return_u64(PPCContext *c, uint64_t value) {
+    c->r[3] = (uint32_t)(value >> 32);
+    c->r[4] = (uint32_t)value;
+}
+inline uint64_t arg_u64(PPCContext *c, int high_reg) {
+    return ((uint64_t)c->r[high_reg] << 32) | c->r[high_reg + 1];
+}
+
+// printf-style formatting with arguments taken from the guest's variadic call.
+std::string guest_format(PPCContext *c, uint32_t format, int first_reg);
+
+// The hardware registers __OSReadRegister32Ex and __OSWriteRegister32Ex reach, by (bank, index)
+// (hle_coreinit.cpp).
+uint32_t read_register(uint32_t bank, uint32_t index);
+void write_register(uint32_t bank, uint32_t index, uint32_t value);
+
+// This console's hardware version, read from BSP's state: a Latte A5x in a retail Cafe.
+constexpr uint32_t kHardwareVersion = 0x25100028;
+
+// Timer ticks since boot, at the Wii U's timer rate.
+constexpr uint64_t kTicksPerSecond = 248625000 / 4;
+uint64_t os_ticks();
+// The console's clock (OSGetTime): timer ticks since 2000-01-01.
+uint64_t os_time();
+// Moves the clock to `time` in every process until the runtime exits.
+void set_os_time(uint64_t time);
+
+struct GuestThread {
+    Process *process = nullptr;
+    uint32_t addr = 0; // guest OSThread
+    PPCContext ctx{};
+    uint32_t entry = 0;
+    uint32_t specific[16] = {};
+    std::string name;
+    bool started = false, finished = false;
+    uint32_t suspend_count = 0;
+    uint32_t error_number = 0;
+    // Core this thread is pinned to, or -1 when it may run on any core.
+    int core = -1;
+    bool on_core = false;
+    // 0 is the highest. Threads not made by OSCreateThread use 16, the usual default.
+    uint32_t priority = 16;
+    // Nesting of OSDisableInterrupts. A thread with interrupts disabled excludes the audio callback.
+    uint32_t interrupt_depth = 0;
+    // What the thread is blocked in, for crash reports: null while it runs.
+    const char *blocked_in = nullptr;
+    const void *wait_key = nullptr;
+    // The last imports the thread called, for crash reports.
+    static constexpr uint32_t kRecentImports = 16;
+    struct ImportCall {
+        uint32_t index, lr, args[4];
+    } recent_imports[kRecentImports] = {};
+    uint32_t import_calls = 0;
+};
+// Calls visit for each guest thread with a description of what it is doing.
+void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
+// Starts a system thread, host code that calls guest code, on the given core or any at a guest
+// priority. On the host coreinit it is a host thread with a guest thread of its own. On the
+// recompiled coreinit (rpxrecomp --coreinit all) it is a coreinit thread, created through coreinit
+// on the calling context, whose argument registers it keeps. Needs the runtime lock.
+void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
+// Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its
+// core runs other threads meanwhile.
+void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration);
+// Enter and leave interrupt context: nothing that has interrupts disabled runs meanwhile, nor any
+// other thread of the calling thread's core. Threads of that core with a lower priority hand it
+// over at their next runtime call. Both need the runtime lock held.
+void interrupts_block();
+void interrupts_unblock();
+GuestThread *current_thread();
+// These need the runtime lock held. sched_wait blocks until another thread calls sched_notify
+// with the same key, or with none; callers re-check their condition in a loop. A waiter without a
+// key is woken only by notifications without one. Keys are the addresses of host-side state.
+void sched_wait(const void *key = nullptr);
+// As sched_wait, but returns false once the deadline (in os_ticks) has passed.
+bool sched_wait_until(uint64_t deadline, const void *key = nullptr);
+// As sched_wait_until without a key, for HLE functions. On the recompiled coreinit the calling
+// thread sleeps through OSSleepTicks instead, so the other threads of its core run meanwhile.
+bool hle_wait_until(PPCContext *c, uint64_t deadline);
+void sched_notify(const void *key = nullptr);
+void wake_threads_for_exit();
+void sched_sleep(uint64_t ticks);
+// With the runtime lock held: the calling thread stops for good when its process is exiting.
+void stop_thread_if_exiting();
+// With the runtime lock held: waits until every host thread of an exiting process has stopped.
+void wait_threads_stopped(Process &process);
+// Starts a process's main thread, which runs its program.
+void start_program(Process *process);
+// With the runtime lock held: whether the message queue at a guest address is empty, and a
+// sched_wait that ends when a message is sent to it.
+bool message_queue_empty(uint32_t queue);
+void message_queue_wait(uint32_t queue);
+// With the runtime lock held: creates a message queue at a guest address, and sends to one from
+// the host as a non-blocking OSSendMessage would, whatever its capacity.
+void message_queue_create(uint32_t queue, uint32_t capacity);
+void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message);
+// coreinit's own handling of a message received from the process's system message queue
+// (coreinit_proc.cpp). Called by OSReceiveMessage on every queue with the message id (+4).
+void system_message_received(PPCContext *c, uint32_t queue, uint32_t id);
+// Runs a guest function on the current thread and returns its r3.
+uint32_t guest_call(PPCContext *c, uint32_t addr, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0,
+                    uint32_t a3 = 0);

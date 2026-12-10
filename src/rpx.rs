@@ -1,0 +1,446 @@
+//! RPX/RPL loading: section inflation, symbols, imports and relocation.
+
+use std::collections::HashMap;
+use std::io::Read;
+
+pub const SHT_PROGBITS: u32 = 1;
+pub const SHT_SYMTAB: u32 = 2;
+pub const SHT_RELA: u32 = 4;
+pub const SHT_NOBITS: u32 = 8;
+const SHT_RPL_EXPORTS: u32 = 0x8000_0001;
+pub const SHT_RPL_IMPORTS: u32 = 0x8000_0002;
+const SHT_RPL_FILEINFO: u32 = 0x8000_0004;
+pub const SHF_ALLOC: u32 = 2;
+pub const SHF_EXECINSTR: u32 = 4;
+const SHF_RPL_ZLIB: u32 = 0x0800_0000;
+
+const R_PPC_NONE: u8 = 0;
+const R_PPC_ADDR32: u8 = 1;
+const R_PPC_ADDR16_LO: u8 = 4;
+const R_PPC_ADDR16_HI: u8 = 5;
+const R_PPC_ADDR16_HA: u8 = 6;
+const R_PPC_REL24: u8 = 10;
+const R_PPC_REL14: u8 = 11;
+const R_PPC_EMB_SDA21: u8 = 109;
+
+pub struct Section {
+    pub name: String,
+    pub kind: u32,
+    pub flags: u32,
+    pub addr: u32,
+    pub size: u32,
+    pub data: Vec<u8>,
+    link: u32,
+    info: u32,
+}
+
+impl Section {
+    pub fn contains(&self, addr: u32) -> bool {
+        addr >= self.addr && addr - self.addr < self.size
+    }
+
+    pub fn is_code(&self) -> bool {
+        self.kind == SHT_PROGBITS && self.flags & SHF_EXECINSTR != 0
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.flags & SHF_ALLOC != 0
+            && self.size != 0
+            && matches!(self.kind, SHT_PROGBITS | SHT_NOBITS | SHT_RPL_IMPORTS)
+    }
+}
+
+pub struct Import {
+    pub lib: String,
+    pub name: String,
+    pub addr: u32,
+    pub is_func: bool,
+}
+
+pub struct Export {
+    pub name: String,
+    pub addr: u32,
+    pub is_func: bool,
+}
+
+/// Addresses of other modules' data exports, by (library, symbol), used to link data imports.
+pub type DataExports = HashMap<(String, String), u32>;
+
+/// How far a module's sections move from their link addresses, so several modules fit in
+/// one address space. Code, data and the import and export tables move separately.
+#[derive(Clone, Copy, Default)]
+pub struct Shift {
+    pub code: u32,
+    pub data: u32,
+    pub tables: u32,
+}
+
+impl Shift {
+    fn of(&self, section: &Section) -> u32 {
+        if section.addr == 0 {
+            0
+        } else if section.addr >= 0xC000_0000 {
+            self.tables
+        } else if section.kind == SHT_PROGBITS && section.flags & SHF_EXECINSTR != 0 {
+            self.code
+        } else {
+            self.data
+        }
+    }
+}
+
+pub struct Rpx {
+    pub entry: u32,
+    pub exports: Vec<Export>,
+    pub sections: Vec<Section>,
+    pub imports: Vec<Import>,
+    /// Branch instruction address to import index.
+    pub import_branches: HashMap<u32, usize>,
+    /// Absolute addresses stored in the image by relocations.
+    pub pointers: Vec<u32>,
+    pub sda_base: u32,
+    pub sda2_base: u32,
+    pub stack_size: u32,
+    /// The Cafe SDK version the program was built with, as in 21211 for 2.12.11.
+    pub sdk_version: u32,
+    pub skipped_relocs: HashMap<u8, usize>,
+}
+
+fn be16(d: &[u8], o: usize) -> u32 {
+    u16::from_be_bytes([d[o], d[o + 1]]) as u32
+}
+
+fn be32(d: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+
+fn cstr(table: &[u8], offset: usize) -> String {
+    let tail = table.get(offset..).unwrap_or(&[]);
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    String::from_utf8_lossy(&tail[..end]).into_owned()
+}
+
+struct Symbol {
+    value: u32,
+    import: Option<usize>,
+}
+
+impl Rpx {
+    pub fn parse(file: &[u8], shift: Shift, data_exports: &DataExports) -> Result<Rpx, String> {
+        if file.len() < 0x34 || &file[..4] != b"\x7fELF" || file[4] != 1 || file[5] != 2 {
+            return Err("not a 32-bit big-endian ELF".into());
+        }
+        if be16(file, 0x12) != 20 {
+            return Err("not a PowerPC ELF".into());
+        }
+        let entry = be32(file, 0x18);
+        let shoff = be32(file, 0x20) as usize;
+        let shentsize = be16(file, 0x2E) as usize;
+        let shnum = be16(file, 0x30) as usize;
+        let shstrndx = be16(file, 0x32) as usize;
+
+        let mut sections = Vec::with_capacity(shnum);
+        let mut name_offsets = Vec::with_capacity(shnum);
+        for i in 0..shnum {
+            let h = shoff + i * shentsize;
+            if h + 40 > file.len() {
+                return Err("section header out of range".into());
+            }
+            let kind = be32(file, h + 4);
+            let flags = be32(file, h + 8);
+            let offset = be32(file, h + 16) as usize;
+            let size = be32(file, h + 20);
+            let mut data = Vec::new();
+            let mut mem_size = size;
+            if kind != SHT_NOBITS && offset != 0 && size != 0 {
+                let raw = file
+                    .get(offset..offset + size as usize)
+                    .ok_or("section data out of range")?;
+                if flags & SHF_RPL_ZLIB != 0 {
+                    mem_size = be32(raw, 0);
+                    flate2::read::ZlibDecoder::new(&raw[4..])
+                        .read_to_end(&mut data)
+                        .map_err(|e| format!("section {i}: inflate failed: {e}"))?;
+                    if data.len() != mem_size as usize {
+                        return Err(format!("section {i}: inflated size mismatch"));
+                    }
+                } else {
+                    data = raw.to_vec();
+                }
+            }
+            name_offsets.push(be32(file, h) as usize);
+            sections.push(Section {
+                name: String::new(),
+                kind,
+                flags: flags & !SHF_RPL_ZLIB,
+                addr: be32(file, h + 12),
+                size: mem_size,
+                data,
+                link: be32(file, h + 24),
+                info: be32(file, h + 28),
+            });
+        }
+        let shstrtab = sections.get(shstrndx).ok_or("bad shstrndx")?.data.clone();
+        for (section, offset) in sections.iter_mut().zip(name_offsets) {
+            section.name = cstr(&shstrtab, offset);
+        }
+        let shifts: Vec<u32> = sections.iter().map(|s| shift.of(s)).collect();
+        for (section, delta) in sections.iter_mut().zip(&shifts) {
+            section.addr = section.addr.wrapping_add(*delta);
+        }
+
+        let info = sections
+            .iter()
+            .find(|s| s.kind == SHT_RPL_FILEINFO && s.data.len() >= 0x30)
+            .map(|s| s.data.as_slice())
+            .ok_or("missing RPL file info section")?;
+        let (sda_base, sda2_base, stack_size) =
+            (be32(info, 0x24), be32(info, 0x28), be32(info, 0x2C));
+        let sdk_version = if info.len() >= 0x54 {
+            be32(info, 0x50)
+        } else {
+            0
+        };
+
+        let mut rpx = Rpx {
+            entry: entry.wrapping_add(shift.code),
+            exports: Vec::new(),
+            sda_base,
+            sda2_base,
+            stack_size,
+            sdk_version,
+            sections,
+            imports: Vec::new(),
+            import_branches: HashMap::new(),
+            pointers: Vec::new(),
+            skipped_relocs: HashMap::new(),
+        };
+        let symbols = rpx.read_symbols(&shifts, data_exports)?;
+        rpx.relocate(&symbols, &shifts)?;
+        rpx.read_exports();
+        Ok(rpx)
+    }
+
+    /// Export tables: a count, a signature, then (address, name offset) pairs.
+    fn read_exports(&mut self) {
+        for section in self.sections.iter().filter(|s| s.kind == SHT_RPL_EXPORTS) {
+            let data = &section.data;
+            if data.len() < 8 {
+                continue;
+            }
+            let count = be32(data, 0) as usize;
+            for n in 0..count {
+                let at = 8 + 8 * n;
+                if at + 8 > data.len() {
+                    break;
+                }
+                self.exports.push(Export {
+                    name: cstr(data, be32(data, at + 4) as usize),
+                    addr: be32(data, at),
+                    is_func: section.name == ".fexports",
+                });
+            }
+        }
+    }
+
+    /// Lowest and highest-plus-one addresses of the loaded code, or of the loaded data.
+    pub fn extent(&self, code: bool) -> (u32, u32) {
+        let mut low = u32::MAX;
+        let mut high = 0;
+        for section in self
+            .sections
+            .iter()
+            .filter(|s| s.is_loaded() && s.addr < 0xC000_0000)
+        {
+            if section.is_code() == code {
+                low = low.min(section.addr);
+                high = high.max(section.addr + section.size);
+            }
+        }
+        (low, high)
+    }
+
+    fn read_symbols(
+        &mut self,
+        shifts: &[u32],
+        data_exports: &DataExports,
+    ) -> Result<Vec<Symbol>, String> {
+        let Some(symtab) = self.sections.iter().find(|s| s.kind == SHT_SYMTAB) else {
+            return Ok(Vec::new());
+        };
+        let strtab = &self
+            .sections
+            .get(symtab.link as usize)
+            .ok_or("bad symtab link")?
+            .data;
+        let mut symbols = Vec::new();
+        let mut imports = Vec::new();
+        for raw in symtab.data.as_chunks::<16>().0 {
+            let name = cstr(strtab, be32(raw, 0) as usize);
+            let kind = raw[12] & 0xF;
+            let shndx = be16(raw, 14) as usize;
+            let value = be32(raw, 4).wrapping_add(shifts.get(shndx).copied().unwrap_or(0));
+            let mut import = None;
+            if let Some(section) = self.sections.get(shndx)
+                && section.kind == SHT_RPL_IMPORTS
+                && matches!(kind, 1 | 2)
+                && !name.is_empty()
+            {
+                let lib = section
+                    .name
+                    .trim_start_matches(".fimport_")
+                    .trim_start_matches(".dimport_")
+                    .trim_end_matches(".rpl");
+                // A variable another loaded module exports is linked to it directly: the code
+                // addresses the variable itself, so it cannot go through an import slot.
+                if kind == 1
+                    && let Some(&addr) = data_exports.get(&(lib.to_lowercase(), name.clone()))
+                {
+                    symbols.push(Symbol {
+                        value: addr,
+                        import: None,
+                    });
+                    continue;
+                }
+                import = Some(imports.len());
+                imports.push(Import {
+                    lib: lib.to_string(),
+                    name,
+                    addr: value,
+                    is_func: kind == 2,
+                });
+            }
+            symbols.push(Symbol { value, import });
+        }
+        self.imports = imports;
+        Ok(symbols)
+    }
+
+    fn relocate(&mut self, symbols: &[Symbol], shifts: &[u32]) -> Result<(), String> {
+        for index in 0..self.sections.len() {
+            if self.sections[index].kind != SHT_RELA {
+                continue;
+            }
+            let target = self.sections[index].info as usize;
+            let relocs = std::mem::take(&mut self.sections[index].data);
+            if target >= self.sections.len() {
+                return Err("relocation section targets a missing section".into());
+            }
+            for raw in relocs.as_chunks::<12>().0 {
+                let offset = be32(raw, 0).wrapping_add(shifts[target]);
+                let info = be32(raw, 4);
+                let addend = be32(raw, 8);
+                let kind = (info & 0xFF) as u8;
+                let symbol = symbols
+                    .get((info >> 8) as usize)
+                    .ok_or("bad relocation symbol")?;
+                let value = symbol.value.wrapping_add(addend);
+                let section = &mut self.sections[target];
+                if !section.contains(offset) {
+                    return Err(format!(
+                        "relocation at {offset:08X} is outside {}",
+                        section.name
+                    ));
+                }
+                let at = (offset - section.addr) as usize;
+                let data = &mut section.data;
+                match kind {
+                    R_PPC_NONE => {}
+                    R_PPC_ADDR32 => {
+                        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+                        self.pointers.push(value);
+                    }
+                    R_PPC_ADDR16_LO => {
+                        data[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
+                        self.pointers.push(value);
+                    }
+                    R_PPC_ADDR16_HI => {
+                        data[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_be_bytes());
+                    }
+                    R_PPC_ADDR16_HA => {
+                        let high = (value.wrapping_add(0x8000) >> 16) as u16;
+                        data[at..at + 2].copy_from_slice(&high.to_be_bytes());
+                    }
+                    R_PPC_REL24 | R_PPC_REL14 => {
+                        if let Some(import) = symbol.import {
+                            self.import_branches.insert(offset, import);
+                            continue;
+                        }
+                        let mask: u32 = if kind == R_PPC_REL24 {
+                            0x03FF_FFFC
+                        } else {
+                            0xFFFC
+                        };
+                        let word = be32(data, at);
+                        let delta = value.wrapping_sub(offset);
+                        let word = (word & !mask) | (delta & mask);
+                        data[at..at + 4].copy_from_slice(&word.to_be_bytes());
+                    }
+                    // The instruction addresses small data through r13 or r2, whichever base the
+                    // target lies within 32 KiB of; r0 means an absolute address.
+                    R_PPC_EMB_SDA21 => {
+                        let near = |base: u32| {
+                            let delta = value.wrapping_sub(base) as i32;
+                            (base != 0 && (-0x8000..0x8000).contains(&delta)).then_some(delta)
+                        };
+                        let (reg, offset) = match (near(self.sda_base), near(self.sda2_base)) {
+                            (Some(delta), _) => (13, delta as u32),
+                            (None, Some(delta)) => (2, delta as u32),
+                            _ => (0, value),
+                        };
+                        let word = be32(data, at);
+                        let word = (word & 0xFFE0_0000) | (reg << 16) | (offset & 0xFFFF);
+                        data[at..at + 4].copy_from_slice(&word.to_be_bytes());
+                    }
+                    other => *self.skipped_relocs.entry(other).or_default() += 1,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Rpx {
+    /// A program made of one code section, with its entry point at `entry`.
+    pub fn from_code(base: u32, entry: u32, words: &[u32]) -> Rpx {
+        let data: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        Rpx {
+            entry,
+            exports: Vec::new(),
+            sda_base: 0,
+            sda2_base: 0,
+            stack_size: 0,
+            sdk_version: 0,
+            sections: vec![Section {
+                name: ".text".into(),
+                kind: SHT_PROGBITS,
+                flags: SHF_ALLOC | SHF_EXECINSTR,
+                addr: base,
+                size: data.len() as u32,
+                data,
+                link: 0,
+                info: 0,
+            }],
+            imports: Vec::new(),
+            import_branches: HashMap::new(),
+            pointers: Vec::new(),
+            skipped_relocs: HashMap::new(),
+        }
+    }
+
+    /// Adds a data section of `words` at `base`.
+    pub fn add_data(&mut self, base: u32, words: &[u32]) {
+        let data: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        self.sections.push(Section {
+            name: ".data".into(),
+            kind: SHT_PROGBITS,
+            flags: SHF_ALLOC,
+            addr: base,
+            size: data.len() as u32,
+            data,
+            link: 0,
+            info: 0,
+        });
+    }
+}

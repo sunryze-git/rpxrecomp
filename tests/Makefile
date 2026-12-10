@@ -1,0 +1,247 @@
+# Host unit tests for runtime units that do not depend on the guest. Run: make -C tests check
+# (display_test needs SDL3 and a GPU driver, as in the recomp shell).
+CXX ?= c++
+.DEFAULT_GOAL := check
+BUILD ?= ../build/recomp/tests
+# The console's own configuration files (config/ and proc/prefs/); the ucdb test skips them if absent.
+UCDB_REAL_FILES ?= ../build/dumps/console/system
+CXXFLAGS := -O1 -g -std=c++20 -Wall -I../runtime
+
+.PHONY: check check-latte-menu check-vulkan
+.PHONY: check-vulkan-wsi
+check-vulkan-wsi: $(BUILD)/gx2_vk_display_test
+	python3 gx2_vk_wsi.py $< $(VK_ICDS)
+check: check-vulkan
+check-vulkan: $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_shader_abi_test
+	$(BUILD)/gx2_shader_abi_test
+	python3 gx2_vk_gate.py $(BUILD)/gx2_vk_display_test
+	python3 gx2_vk_validation_test.py $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_vk_raster_test
+
+check-vulkan: check-vulkan-raster
+.PHONY: check-vulkan-raster
+check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
+	RECOMP_VK_VALIDATION=1 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $<
+	RECOMP_VK_VALIDATION=1 $< sync-icon
+	RECOMP_VK_VALIDATION=1 $< async
+	RECOMP_VK_VALIDATION=1 $< async-full
+	RECOMP_VK_VALIDATION=1 $< surface-cache
+	RECOMP_VK_VALIDATION=1 $< bucket-cache
+	RECOMP_VK_VALIDATION=1 $< srgb-resolve
+	RECOMP_VK_VALIDATION=1 $< srgb-scan
+	RECOMP_VK_VALIDATION=1 $< cpu-target-write
+	RECOMP_VK_VALIDATION=1 $< cpu-target-same-value
+	RECOMP_VK_VALIDATION=1 $< cpu-restored-byte
+	RECOMP_VK_VALIDATION=1 $< cpu-target-rebind
+	RECOMP_VK_VALIDATION=1 $< offset-target-pending
+	RECOMP_VK_VALIDATION=1 $< offset-target-resident
+	RECOMP_VK_VALIDATION=1 $< offset-target-readback
+	RECOMP_VK_VALIDATION=1 $< offset-target-latest
+	RECOMP_VK_VALIDATION=1 $< offset-target-reverse
+	RECOMP_VK_VALIDATION=1 $< target-format-alias
+	RECOMP_VK_VALIDATION=1 $< unannounced-cpu-write
+	RECOMP_VK_VALIDATION=1 $< subpage-cpu-write
+	RECOMP_VK_VALIDATION=1 $< adjacent-target-store
+	RECOMP_VK_VALIDATION=1 $< shrunk-target-coverage
+	RECOMP_VK_VALIDATION=1 $< foreground-free-area-discard
+	RECOMP_VK_VALIDATION=1 $< release-exited-process
+	RECOMP_VK_VALIDATION=1 $< global-uniform-sync
+	RECOMP_VK_VALIDATION=1 $< guest-thread-invalidate
+	RECOMP_VK_VALIDATION=1 $< bounded-target-hash
+	RECOMP_VK_VALIDATION=1 $< coalesced-target-scan
+	RECOMP_VK_VALIDATION=1 $< replaced-target-mips
+	RECOMP_VK_VALIDATION=1 $< remapped-target-mips
+	RECOMP_VK_VALIDATION=1 $< retained-target-pages
+	RECOMP_VK_VALIDATION=1 $< render-to-mip
+	RECOMP_VK_VALIDATION=1 $< masked-target-store
+	RECOMP_VK_VALIDATION=1 $< cpu-overlap-write
+	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
+	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
+	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
+	RECOMP_VK_VALIDATION=1 $< color-resolve
+	RECOMP_VK_VALIDATION=1 $< depth-readback
+	RECOMP_VK_VALIDATION=1 $< msaa-depth-readback
+	RECOMP_VK_VALIDATION=1 $< depth-clear-words
+	RECOMP_VK_VALIDATION=1 $< foreground-depth-words
+	RECOMP_VK_VALIDATION=1 $< depth-clear-replaced-target
+	RECOMP_VK_VALIDATION=1 $< foreground-surfaces
+	RECOMP_VK_VALIDATION=1 $< foreground-msaa
+	RECOMP_VK_VALIDATION=1 $< foreground-msaa-raw-depth
+	RECOMP_VK_VALIDATION=1 $< hle-saved-frames
+	RECOMP_VK_VALIDATION=1 $< osscreen
+	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
+	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
+	RECOMP_VK_VALIDATION=1 $< stream-capture
+	RECOMP_VK_VALIDATION=1 $< stream-statistics
+	RECOMP_VK_VALIDATION=1 $< geometry-rings
+	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
+ifeq ($(shell uname -s),Linux)
+	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
+	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< pipeline-libraries
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_TEST_SMALL_CACHE=1 $< program-retention
+	python3 gx2_vk_prewarm_test.py $<
+	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< async-shader-failure
+	RECOMP_VK_VALIDATION=1 $< discarded-recording
+	RECOMP_VK_VALIDATION=1 $< discarded-ownership
+	RECOMP_VK_VALIDATION=1 $< interrupted-flush
+	RECOMP_VK_VALIDATION=1 $< completion-event
+	RECOMP_VK_VALIDATION=1 $< foreground-completion
+	RECOMP_VK_VALIDATION=1 $< occlusion-event
+	RECOMP_VK_VALIDATION=1 $< occlusion-reset
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< occlusion-unavailable
+	RECOMP_VK_VALIDATION=1 $< pending-shutdown
+	RECOMP_VK_VALIDATION=1 $< pending-shutdown-write
+	RECOMP_VK_VALIDATION=1 $< shutdown-owner
+endif
+
+VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
+    ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp
+VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
+VK_RASTER_CFLAGS = $(shell pkg-config --cflags sdl3 vulkan shaderc)
+ifeq ($(shell uname -s),Linux)
+VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE
+VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch
+endif
+$(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
+GX2_EMITTER_SOURCES := $(sort $(wildcard ../runtime/gx2_shader*.cpp ../runtime/gx2_shader*.h))
+$(BUILD)/vk-objects/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
+$(BUILD)/vk-objects/gx2_vk_prewarm.o: VK_RASTER_CFLAGS += -DGX2_EMITTER_ID='"$(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
+$(BUILD)/vk-objects/latte_gpu_test.o: latte_gpu_test.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(VK_PIPELINE_TEST_CPPFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
+	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+-include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
+
+VULKAN_SOURCES = ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
+ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
+$(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(shell pkg-config --cflags --libs shaderc vulkan)
+
+ifeq ($(shell uname -s),Linux)
+VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2
+endif
+VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
+$(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_SOURCES) $(SHADER_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(VK_WSI_TEST_FLAGS) -DGX2_ABI_FIXTURES='"$(abspath fixtures/gx2_shader_abi)"' -o $@ $(VK_FIXTURES) $(VULKAN_SOURCES) $(SHADER_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread
+
+.PHONY: check-vulkan-hle
+check-vulkan: check-vulkan-hle
+check-vulkan-hle: $(BUILD)/display_test
+	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
+	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
+
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test
+	$(BUILD)/latte_tcl_test
+	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
+	$(BUILD)/latte_test
+	$(BUILD)/nand_test
+	$(BUILD)/ios_test
+	$(BUILD)/iosu_test
+	$(BUILD)/crypto_test
+	$(BUILD)/kernel_test
+	$(BUILD)/threads_test
+	$(BUILD)/audio_test
+	UCDB_REAL_FILES=$(UCDB_REAL_FILES) $(BUILD)/ucdb_test
+	$(BUILD)/contexts_test
+	$(BUILD)/bsp_test
+	$(BUILD)/logs_test
+
+# The Menu golden needs the locally prepared real bundles and private test NAND.
+check-latte-menu:
+	python3 latte_menu_test.py run "$(abspath ../build/run-output)/latte-menu-$$(date +%s%N)"
+
+$(BUILD)/nand_test: nand_test.cpp ../runtime/nand.cpp ../runtime/nand.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ nand_test.cpp ../runtime/nand.cpp -lpthread
+
+$(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp -lpthread
+
+$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/iosu_ipc.cpp -lpthread -ldl
+
+$(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ crypto_test.cpp ../runtime/ios_crypto.cpp $(shell pkg-config --cflags --libs libcrypto)
+
+$(BUILD)/kernel_test: kernel_test.cpp ../runtime/kernel.cpp ../runtime/coreinit_proc.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h ../runtime/latte_pipe.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ kernel_test.cpp ../runtime/kernel.cpp -lpthread
+
+$(BUILD)/threads_test: threads_test.cpp ../runtime/threads.cpp ../runtime/kernel.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp -lpthread
+
+$(BUILD)/contexts_test: contexts_test.cpp ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp -lpthread
+
+$(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
+
+$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags sdl3) -lpthread
+
+DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
+$(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_geometry.h ../runtime/runtime.h Makefile
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan) -lpthread
+
+$(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp
+
+
+$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp
+
+$(BUILD)/latte_tcl_test: latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp
+
+RUNTIME := ../runtime
+
+.PHONY: check-fs
+check: check-fs
+check-fs: $(BUILD)/fs_test
+	$(BUILD)/fs_test
+
+FS_TEST_SOURCES = ../runtime/fs.cpp ../runtime/services.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp
+$(BUILD)/fs_test: fs_test.cpp $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand.h ../runtime/ucdb.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ fs_test.cpp $(FS_TEST_SOURCES) -lpthread
+
+.PHONY: check-ndm
+check: check-ndm
+check-ndm: $(BUILD)/ndm_test
+	$(BUILD)/ndm_test
+
+$(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ ndm_test.cpp
+
+$(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp

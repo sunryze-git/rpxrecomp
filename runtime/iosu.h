@@ -1,0 +1,31 @@
+// IOSU processes recompiled from ARM (rpxrecomp iosu) and the kernel stand-in they run on.
+#pragma once
+#include <cstdint>
+#include <string>
+
+struct Process;
+
+namespace iosu {
+
+// Loads an iosu.so, starts its processes and returns once MCP has started the PowerPC side. Without
+// the file the runtime has no IOSU processes.
+void start(const std::string &path);
+
+// BSP's PPC Exe attribute as MCP writes it: 1 takes the PowerPC out of reset.
+void set_ppc_execute(uint8_t value);
+
+// The PowerPC kernel's requests to MCP for each process but root: MCP prepares the title and
+// launches it into the process's RAM partition, which sets the title the process's requests carry,
+// its file system access and its policies. The launch waits for MCP with the runtime lock held and
+// returns its error; the close at the end does not wait. Without IOSU processes both do nothing.
+struct CodegenInfo {
+    uint32_t size = 0, core = 0;
+};
+int32_t launch_title(uint32_t upid, uint64_t title_id, CodegenInfo &codegen);
+void close_title(uint32_t upid);
+
+// The GamePad's HOME button, seen by the foreground process's VPADRead: reported to AUXIL's /dev/im
+// as that process's vpadbase reports it. Needs the runtime lock.
+void press_home_button(const Process &process);
+
+} // namespace iosu

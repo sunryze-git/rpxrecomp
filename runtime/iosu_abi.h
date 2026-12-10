@@ -1,0 +1,43 @@
+// Tables rpxrecomp iosu generates for the runtime: the recompiled IOSU processes.
+#pragma once
+#include "arm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// A function's address has bit 0 set for Thumb code.
+typedef struct {
+    uint32_t addr;
+    arm_func_t *fn;
+} IosuFunc;
+
+// A segment of a process, from the image's program headers; memory past `filesz` is zero.
+typedef struct {
+    uint32_t vaddr, memsz, flags, filesz;
+    const uint8_t *data;
+} IosuSegment;
+
+// A process's launch record from the image.
+typedef struct {
+    uint32_t pid;
+    const char *name;
+    uint32_t entry, priority, stack_size, stack_bottom;
+} IosuProcess;
+
+#define IOSU_ABI_VERSION 1
+
+// Everything the runtime reads from the recompiled processes, exported as iosu_bundle.
+typedef struct {
+    uint32_t abi_version;
+    const IosuProcess *processes;
+    uint32_t process_count;
+    const IosuSegment *segments;
+    uint32_t segment_count;
+    const IosuFunc *funcs;
+    uint32_t func_count;
+} IosuBundle;
+
+#ifdef __cplusplus
+}
+#endif

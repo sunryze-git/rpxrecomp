@@ -1,0 +1,172 @@
+// Host test of the window's main thread with SDL's offscreen video driver and a real GPU device:
+// injected SDL events reach the GamePad input and a quit event (what closing the window sends)
+// ends the run; scan buffers flip as a double buffer; the shown process follows the display owner
+// and the system scan buffers. With the argument "stop", checks that an exit on another thread
+// stops the main thread's use of SDL.
+//
+#include "display.h"
+#include "gx2_vk_display.h"
+#include "runtime.h"
+#include <chrono>
+#include <cstdarg>
+#include <cstring>
+#include <thread>
+#include <unistd.h>
+
+InputState g_input;
+Process::Process(bool) {}
+Process::~Process() = default;
+void log_line(const char *format, ...) {
+    va_list args;
+    va_start(args,format);
+    vfprintf(stderr,format,args);
+    va_end(args);
+    fputc('\n',stderr);
+}
+void fatal(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+    _exit(1);
+}
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(condition)                                                    \
+    do {                                                                    \
+        if (!(condition)) {                                                 \
+            fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+Process root_process, menu_process, app_process;
+Process *const root = &root_process, *const menu = &menu_process, *const app = &app_process;
+
+void test_selection() {
+    display::Selection selection;
+    CHECK(!selection.shown());
+    CHECK(selection.flipped(root, true)); // the first process that flips owns the display
+    CHECK(!selection.flipped(menu, true));
+    selection.set_owner(menu);
+    CHECK(selection.shown() == root); // the last frame stays until the new owner's first flip
+    CHECK(selection.flipped(root, true));
+    // A flip that copied nothing to a scan buffer shows no new frame.
+    CHECK(!selection.flipped(menu, false) && selection.shown() == root);
+    CHECK(selection.flipped(menu, true) && selection.shown() == menu);
+    CHECK(!selection.flipped(root, true));
+    // Root takes the foreground without drawing, then gives it to the app: the menu's frame stays.
+    selection.set_owner(root);
+    selection.set_owner(app);
+    CHECK(selection.shown() == menu);
+    CHECK(!selection.flipped(root, true) && selection.shown() == menu);
+    CHECK(selection.flipped(app, true) && selection.shown() == app);
+    CHECK(!selection.flipped(menu, true));
+}
+
+void test_scan_buffers(display::Graphics graphics) {
+    using namespace gx2::vk;
+    Recorder recorder(graphics.device);
+    Display::Producer scans(graphics.display,recorder,*app);
+    display::Frame frame = display::flip(app);
+    CHECK(!frame.images[display::kTv].texture && !frame.images[display::kDrc].texture);
+    auto first_source = std::make_shared<Image>(graphics.device,VkExtent2D{64,32});
+    recorder.clear(first_source,{1,0,0,1});
+    scans.copy_scan(display::kTv,first_source);
+    scans.copy_scan(display::kTv,first_source);
+    auto first = scans.flip().images[display::kTv];
+    frame = display::flip(app);
+    CHECK(frame.images[display::kTv].texture == first && frame.images[display::kTv].width == 64 &&
+          frame.images[display::kTv].height == 32);
+    CHECK(!frame.images[display::kDrc].texture);
+    recorder.clear(first_source,{0,1,0,1});
+    scans.copy_scan(display::kTv,first_source);
+    auto second = scans.flip().images[display::kTv];
+    CHECK(second && second != first);
+    CHECK(display::flip(app).images[display::kTv].texture == second);
+    CHECK(recorder.readback(first)[0] == 255 && recorder.readback(second)[1] == 255);
+    // A frame without a copy keeps showing the last one.
+    CHECK(scans.flip().images[display::kTv] == second);
+    auto smaller = std::make_shared<Image>(graphics.device,VkExtent2D{32,32});
+    recorder.clear(smaller,{0,0,1,1});
+    scans.copy_scan(display::kTv,smaller);
+    CHECK(display::flip(app).images[display::kTv].width == 64);
+    CHECK(scans.flip().images[display::kTv]->extent.width == 32);
+}
+
+// After test_scan_buffers: the app shows a 32x32 TV frame and no GamePad frame.
+void test_saved_frames() {
+    CHECK(!display::saved_frame(display::kTv, display::kSavedA).texture);
+    CHECK(!display::save_frame(menu, display::kTv, display::kSavedA, 1280, 720));
+    CHECK(!display::save_frame(app, display::kDrc, display::kSavedA, 1280, 720));
+    // Scaled down to fit, keeping its shape.
+    CHECK(display::save_frame(app, display::kTv, display::kSavedA, 16, 720));
+    display::Image saved = display::saved_frame(display::kTv, display::kSavedA);
+    CHECK(saved.texture && saved.width == 16 && saved.height == 16);
+    CHECK(!display::saved_frame(display::kTv, display::kSavedB).texture);
+    display::reset_saved_frame(display::kTv, display::kSavedA);
+    CHECK(!display::saved_frame(display::kTv, display::kSavedA).texture);
+}
+
+void push(const SDL_Event &event) {
+    SDL_Event copy = event;
+    CHECK(SDL_PushEvent(&copy));
+}
+
+void push_key(SDL_Keycode key, bool down) {
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.key = key;
+    event.key.down = down;
+    push(event);
+}
+
+bool buttons_become(uint32_t buttons) {
+    for (int n = 0; n < 200; n++) {
+        if (g_input.buttons == buttons) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+void test_events() {
+    push_key(SDLK_Z, true);
+    CHECK(buttons_become(0x8000));
+    push_key(SDLK_RETURN, true);
+    CHECK(buttons_become(0x8008));
+    push_key(SDLK_Z, false);
+    push_key(SDLK_RETURN, false);
+    CHECK(buttons_become(0));
+    SDL_Event quit{};
+    quit.type = SDL_EVENT_QUIT;
+    push(quit);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
+    bool stop = argc > 1 && !strcmp(argv[1], "stop");
+    test_selection();
+    std::thread worker([stop] {
+        auto graphics = display::open_vulkan();
+        if (stop) {
+            auto begin = std::chrono::steady_clock::now();
+            display::stop();
+            CHECK(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(500));
+            return;
+        }
+        test_scan_buffers(graphics);
+        test_saved_frames();
+        test_events();
+    });
+    int status = display::run();
+    worker.join();
+    CHECK(status == 0);
+    display::close();
+    fprintf(stderr, "display_test: %s\n", g_failures ? "FAILED" : "ok");
+    return g_failures ? 1 : 0;
+}

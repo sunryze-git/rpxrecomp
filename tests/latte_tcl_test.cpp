@@ -1,0 +1,295 @@
+// Drive the recompiled TCL entry points through the same guest register ABI as a bundle.
+#include "avm.h"
+#include "latte_render.h"
+#include "runtime.h"
+#include <bit>
+#include <cassert>
+#include <cstring>
+
+void latte::render_draw(Processor &) {}
+static unsigned renderer_prepares{};
+void latte::prepare_renderer() { ++renderer_prepares; }
+void latte::invalidate_textures(uint32_t, uint32_t) {}
+void latte::invalidate_texture_cache() {}
+void latte::present() {}
+void latte::present_osscreen(uint32_t) {}
+static uint64_t submitted_work{};
+static uint64_t completed_work{};
+static bool complete_after_snapshot{};
+static bool complete_on_wait{};
+static unsigned occlusion_resets{};
+uint64_t latte::submit_work(bool) { return ++submitted_work; }
+uint64_t latte::completed_work() {
+    const auto snapshot = ::completed_work;
+    if (complete_after_snapshot) {
+        complete_after_snapshot = false;
+        ::completed_work = submitted_work;
+    }
+    return snapshot;
+}
+void latte::wait_work() {
+    if (complete_on_wait) ::completed_work = submitted_work;
+}
+std::optional<uint64_t> latte::sample_occlusion(bool) { return 0; }
+void latte::reset_occlusion() { ++occlusion_resets; }
+void latte::set_work_publisher(void (*)()) {}
+void mem_commit(uint32_t, uint32_t) { abort(); }
+namespace kernel { std::pair<uint32_t, uint32_t> foreground_bucket(Process &) { return {}; } }
+
+extern "C" {
+void host_TCLGetInfo(PPCContext *);
+void host_TCLSubmitToRing(PPCContext *);
+void host_TCLReadTimestamp(PPCContext *);
+void host_TCLWaitTimestamp(PPCContext *);
+void host_TCLIHRegister(PPCContext *);
+void host_TCLIHUnregister(PPCContext *);
+void host_TCLIHEnableInterrupt(PPCContext *);
+void host_TCLReadRegister(PPCContext *);
+void host_TCLWriteRegister(PPCContext *);
+void host_TCLReset(PPCContext *);
+}
+
+namespace {
+struct Type { void *(*make)(); void (*drop)(void *); };
+std::vector<Type> &types() { static std::vector<Type> t; return t; }
+
+uint8_t ram[4096];
+uint64_t ticks = 10000;
+unsigned locked = 0;
+PPCContext cpu{}, gpu_thread{}, vsync_thread{};
+using Body = void (*)(PPCContext *);
+Body vsync;
+bool first_vblank;
+auto &functions() { static std::map<std::string, ppc_func_t *> table; return table; }
+Body service;
+std::vector<uint32_t> callbacks;
+struct TickOver {};
+
+void tick() {
+    try { service(&gpu_thread); }
+    catch (TickOver) {}
+    assert(locked == 0);
+}
+uint32_t call(ppc_func_t *fn, std::initializer_list<uint32_t> args) {
+    std::copy(args.begin(), args.end(), &cpu.r[3]);
+    fn(&cpu);
+    assert(!locked);
+    return cpu.r[3];
+}
+}
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+thread_local const char *tls_host_function;
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    types().push_back({create, destroy});
+    return types().size() - 1;
+}
+Process::Process(bool) { for (size_t i = 0; i < types().size(); i++) locals[i] = types()[i].make(); }
+Process::~Process() { for (size_t i = 0; i < types().size(); i++) types()[i].drop(locals[i]); }
+void ppc_no_process(const char *) { abort(); }
+void fatal(const char *, ...) { abort(); }
+void log_line(const char *, ...) {}
+void sched_enter() { assert(locked++ == 0); }
+void sched_leave() { assert(locked-- == 1); }
+uint64_t os_ticks() { return ticks; }
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    return addr && uint64_t(addr) + size <= sizeof ram ? ram + addr : nullptr;
+}
+void start_system_thread(const char *name, Body body, int, uint32_t) {
+    Body &thread = !strcmp(name, "vsync") ? vsync : service;
+    assert(locked && !thread);
+    thread = body;
+}
+void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds) {
+    assert(!locked);
+    if (c == &vsync_thread && first_vblank) {
+        first_vblank = false;
+        return;
+    }
+    throw TickOver{};
+}
+bool hle_wait_until(PPCContext *, uint64_t deadline) {
+    assert(locked);
+    ticks = deadline;
+    return true;
+}
+uint32_t bundle_link(const char *name) {
+    if (!strcmp(name, "AddrAlloc")) return 0x1008;
+    if (!strcmp(name, "AddrFree")) return 0x100C;
+    if (!strcmp(name, "AddrDebug")) return 0x1010;
+    assert(!strcmp(name, "AddrCreate"));
+    return 0x1004;
+}
+uint32_t guest_call(PPCContext *c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
+    assert(!locked);
+    if (fn == 0x1004) {
+        assert(c == &cpu && ld32(a0) == 0x44 && ld32(a0 + 4) == 6 && ld32(a0 + 8) == 0x51);
+        assert(ld32(a0 + 16) == 0x1008 && ld32(a0 + 20) == 0x100C && ld32(a0 + 24) == 0x1010);
+        assert(ld32(a0 + 32) == 0x44902 && ld32(a1) == 8);
+        st32(a1 + 4, 0x808);
+        return 0;
+    }
+    if (c == &vsync_thread) {
+        assert(ld32(a0) == (fn == 0x1110 ? 2u : 6u) && ld32(a0 + 4) == 3 && a1 == fn + 4);
+        avm::ScanBuffer scans[2];
+        assert(!avm::scan_buffers(scans));
+    } else {
+        assert(c == &gpu_thread && ld32(0x208) == 0x11223344 && a0 > c->r[1]);
+        assert(ld32(a0) == (fn == 0x8880 ? 181u : 177u) && ld32(a0 + 4) == 0);
+        assert(a1 == fn + 4);
+    }
+    callbacks.push_back(fn);
+    return 0;
+}
+int main() {
+    Process process;
+    process.mem = ram;
+    ProcessScope scope(&process);
+    cpu.r[1] = 0xF00;
+    gpu_thread.r[1] = 0xC00;
+    vsync_thread.r[1] = 0xA00;
+    assert(call(host_TCLGetInfo, {0x80}) == 0);
+    assert(renderer_prepares == (latte::render_enabled() ? 1u : 0u));
+    assert(cpu.r[1] == 0xF00 && ld32(0x80) == 5 && ld32(0x98) == 0x808);
+    assert(ld32(0x8C) && ld32(0x94) == 2);
+    uint32_t addr = 0x100;
+    for (uint32_t value : {0xC0053C00u, 0x13u, 0x202u, 0u, 1u, 0xFFFFFFFFu, 4u,
+                           0xC0033D00u, 0x20Au, 0x40000u, 0x11223344u, 0u, 0x304Au, 0x40000000u}) {
+        st32(addr, value);
+        addr += 4;
+    }
+    assert(call(host_TCLIHRegister, {177, 0, 0}) == 3);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(call(host_TCLIHRegister, {177, 0x5550 + 4*i, 0x5554 + 4*i}) == 0);
+    assert(call(host_TCLIHRegister, {177, 0x9990, 0x9994}) == 6);
+    for (unsigned i = 2; i < 4; ++i)
+        assert(call(host_TCLIHUnregister, {177, 0x5550 + 4*i, 0x5554 + 4*i}) == 0);
+    assert(call(host_TCLIHRegister, {181, 0x8880, 0x8884}) == 0);
+    assert(call(host_TCLIHEnableInterrupt, {181, 1}) == 0);
+    st32(0x40, 0x20000000);
+    assert(call(host_TCLSubmitToRing, {0x100, 14, 0x40, 0x48}) == 0 && ld64(0x48) == 1);
+    tick();
+    assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 0);
+    assert(call(host_TCLWaitTimestamp, {1, 0, 0, 1, 0, 5}) == 22);
+    assert(callbacks.empty() && ld32(0x208) == 0);
+    st32(0x200, 1);
+    tick();
+    if (latte::render_enabled()) {
+        assert(callbacks.empty());
+        assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 0);
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, 1, 0, 5}) == 22);
+        completed_work = submitted_work;
+        tick();
+    }
+    assert((callbacks == std::vector<uint32_t>{0x5550, 0x5554, 0x8880}));
+    assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 1);
+    assert(call(host_TCLWaitTimestamp, {1, 0, 0, 1, 0, 0}) == 0);
+    assert(call(host_TCLIHUnregister, {177, 0x5550, 0x5554}) == 0);
+    assert(call(host_TCLIHUnregister, {177, 0x5554, 0x5558}) == 0);
+    assert(call(host_TCLIHEnableInterrupt, {181, 0}) == 0);
+    assert(call(host_TCLSubmitToRing, {0x100, 14, 0x40, 0x48}) == 0);
+    tick();
+    assert(callbacks.size() == 3 && ld64(0x48) == 2);
+    assert(call(host_TCLWriteRegister, {0x3F40 / 4, 1}) == 0);
+    assert(call(host_TCLReadRegister, {0x3F38 / 4, 0x60}) == 0 && ld32(0x60) != 0);
+    assert(call(host_TCLReadRegister, {0x3F38 / 4, 1u << 24}) != 0);
+    assert(call(host_TCLReset, {}) == 0);
+    assert(occlusion_resets == (latte::render_enabled() ? 1u : 0u));
+    assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 0);
+    addr = 0x100;
+    for (uint32_t value : {0xC0044700u, 0x528u, 0x212u, 0x20000000u, 0xAABBCCDDu, 0u}) {
+        st32(addr,value);
+        addr += 4;
+    }
+    assert(call(host_TCLSubmitToRing, {0x100, 6, 0x40, 0x48}) == 0 && ld64(0x48) == 1);
+    tick();
+    if (latte::render_enabled()) {
+        assert(ld32(0x210) == 0);
+        complete_after_snapshot = true;
+        assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0);
+        assert(ld64(0x58) == 0 || ld32(0x210) == 0xAABBCCDD);
+        assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 1);
+    }
+    assert(ld32(0x210) == 0xAABBCCDD);
+    st32(0x210,0);
+    addr = 0x118;
+    for (uint32_t value : {0xC0012800u, 0x80000001u, 0u, 0xC0036000u, 0x20Cu, 0x80000000u, 1u, 1u}) {
+        st32(addr,value);
+        addr += 4;
+    }
+    complete_on_wait = true;
+    assert(call(host_TCLSubmitToRing, {0x100, 14, 0x40, 0x48}) == 0);
+    tick();
+    complete_on_wait = false;
+    assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0xAABBCCDD);
+    assert(ld32(0x210) == 0xAABBCCDD);
+    if (latte::render_enabled()) {
+        st32(0x110,0x12345678);
+        st32(0x12C,0);
+        assert(call(host_TCLSubmitToRing, {0x100, 14, 0x40, 0x48}) == 0);
+        tick();
+        assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0xAABBCCDD);
+        completed_work = submitted_work;
+        tick();
+        assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x12345678);
+
+        st32(0x10C,0x40000000);
+        st32(0x110,0x8004/4);
+        st32(0x114,0x23456789);
+        st32(0x118,0xC0023200);
+        st32(0x11C,0x210);
+        st32(0x120,0);
+        st32(0x124,2);
+        assert(call(host_TCLSubmitToRing, {0x100, 10, 0x40, 0x48}) == 0);
+        tick();
+        assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x12345678);
+        completed_work = submitted_work;
+        tick();
+        assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x23456789);
+    }
+    auto avm_call = [&](const char *name, std::initializer_list<uint32_t> args = {}) {
+        return call(functions().at(name), args);
+    };
+    assert(avm_call("AVMGetDRCScanMode", {0x70}) && !ld32(0x70));
+    avm_call("AVMSetDRCScanMode", {1});
+    assert(avm_call("AVMGetDRCScanMode", {0x70}) && ld32(0x70) == 1);
+    assert(avm_call("AVMSetTVVsyncCallback", {0x1110, 0x1114}) == 0);
+    assert(avm_call("AVMSetDRCVsyncCallback", {0x2220, 0x2224}) == 0);
+    first_vblank = true;
+    try { vsync(&vsync_thread); } catch (TickOver) {}
+    assert(callbacks.size() == 5 && callbacks[3] == 0x1110 && callbacks[4] == 0x2220);
+    assert(avm_call("AVMGetDRCCurrentEye") && !avm_call("AVMGetDRCVertCount"));
+    assert(avm_call("AVMClearTVVsyncCallback", {0x1110}) == 0);
+    assert(avm_call("AVMClearTVVsyncCallback", {0x1110}) == uint32_t(-4));
+    first_vblank = true;
+    try { vsync(&vsync_thread); } catch (TickOver) {}
+    assert(callbacks.size() == 6 && callbacks[5] == 0x2220);
+    assert(!avm_call("AVMIsTVFirstFlippDone") && !avm_call("AVMIsDRCFirstFlippDone"));
+    avm_call("AVMSetTVEnable", {1});
+    avm_call("AVMSetTVBufferAttr", {3, 1, 1536});
+    avm_call("AVMSetTVRenderAttr", {1, 1, 0, 0});
+    avm_call("AVMFlipTVScanBuffer", {1, 0, 0x12008});
+    avm_call("AVMFlipTVScanBuffer", {2, 0, 0x18000});
+    avm::ScanBuffer scans[2];
+    assert(avm::scan_buffers(scans) && scans[0].addr == 0x12000 && scans[0].flips == 1);
+    assert(scans[0].pitch == 3072 && scans[0].format_class == 1 && !scans[1].flips);
+    assert(avm_call("AVMIsTVFirstFlippDone") && !avm_call("AVMIsDRCFirstFlippDone"));
+    avm_call("AVMSetDRCEnable", {1});
+    avm_call("AVMFlipDRCScanBuffer", {1, 0, 0x15000});
+    assert(avm::scan_buffers(scans) && scans[0].addr == 0x12000 && scans[1].addr == 0x15000);
+    assert(avm_call("AVMIsDRCFirstFlippDone"));
+    for (auto getter : {"__AVMGetTVGammaDC", "__AVMGetDRCGammaDC", "__AVMGetTVGammaBias", "__AVMGetDRCGammaBias"}) {
+        st32(0x70, 0xDEADBEEF);
+        assert(avm_call(getter, {0x70}) == 1 && ld32(0x70) == 0x3F800000);
+    }
+    cpu.f[1] = 1.28f;
+    assert(avm_call("AVMSetTVGamma") == 1);
+    assert(avm_call("__AVMGetTVGammaDC", {0x70}) && ld32(0x70) == std::bit_cast<uint32_t>(0.8f));
+    assert(avm_call("__AVMGetDRCGammaDC", {0x70}) && ld32(0x70) == 0x3F800000);
+    Process other;
+    ProcessScope second(&other);
+    assert(!avm_call("AVMIsDRCFirstFlippDone"));
+    puts("latte_tcl_test: ok");
+}

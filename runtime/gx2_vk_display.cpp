@@ -1,0 +1,390 @@
+#include "gx2_vk_display.h"
+#include <SDL3/SDL_vulkan.h>
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+
+namespace gx2::vk {
+namespace {
+
+bool same(VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; }
+bool enqueued(VkResult r) {
+    return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR;
+}
+
+} // namespace
+
+Window create_window(int width, int height) {
+    Window window(SDL_CreateWindow("rpxrecomp", width, height,
+        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY), SDL_DestroyWindow);
+    if (!window) throw std::runtime_error(SDL_GetError());
+    return window;
+}
+
+struct Display::Generation {
+    struct Target {
+        ImagePtr image;
+        ImagePtr linear;
+        VkSemaphore finished{};
+        VkFence fence{};
+        bool pending = false, presented = false;
+    };
+    Device &device;
+    VkSwapchainKHR handle{};
+    VkExtent2D pixels{};
+    std::vector<Target> targets;
+    uint64_t last_submit = 0, replacement_proof = 0;
+    VkSemaphore abandoned{};
+    bool drained_acquire = false;
+    explicit Generation(Device &device) : device(device) {}
+    ~Generation() {
+        if (abandoned) vkDestroySemaphore(device.logical(), abandoned, nullptr);
+        for (auto &target : targets) {
+            if (target.fence) vkDestroyFence(device.logical(), target.fence, nullptr);
+            if (target.finished) vkDestroySemaphore(device.logical(), target.finished, nullptr);
+        }
+        if (handle) vkDestroySwapchainKHR(device.logical(), handle, nullptr);
+    }
+    void drain_acquire() {
+        if (abandoned && !drained_acquire) {
+            // A successful acquire without a consuming submit. Keep its signal
+            // owned by this generation until this wait retires on the timeline.
+            last_submit = device.submit({}, abandoned);
+            drained_acquire = true;
+        }
+    }
+    bool presentations_complete(bool wait) const {
+        for (auto &target : targets) {
+            if (!target.pending) continue;
+            VkResult r = wait ? vkWaitForFences(device.logical(), 1, &target.fence, VK_TRUE, UINT64_MAX) :
+                                vkGetFenceStatus(device.logical(), target.fence);
+            if (r == VK_NOT_READY) return false;
+            check(r, "present fence");
+        }
+        return true;
+    }
+};
+
+Display::Display(Device &device, Recorder &recorder, SDL_Window *window)
+    : device(device), recorder(recorder), window(window) {
+    if (bool(window) != bool(device.surface())) throw std::invalid_argument("window/device surface mismatch");
+}
+
+void Display::drain() {
+    if (current) retired.push_back(std::move(current));
+    if (retired.empty()) return;
+    for (auto &generation : retired) generation->drain_acquire();
+    if (device.present_fences) {
+        for (auto &generation : retired) {
+            device.wait(generation->last_submit);
+            generation->presentations_complete(true);
+        }
+    } else {
+        // At shutdown or surface loss core WSI cannot prove final presentation
+        // completion by reacquiring on a successor. Qualify idle per ICD.
+        check(device.idle(), "drain swapchains");
+    }
+    retired.clear();
+}
+
+Display::~Display() {
+    try { drain(); } catch (...) { device.idle(); }
+}
+
+void Display::collect() {
+    if (retired.empty()) return;
+    for (auto &generation : retired) generation->drain_acquire();
+    auto completed = device.completed();
+    std::erase_if(retired, [&](const auto &generation) {
+        if (generation->last_submit > completed) return false;
+        if (device.present_fences) return generation->presentations_complete(false);
+        return generation->replacement_proof && generation->replacement_proof <= completed;
+    });
+}
+
+void Display::replace(VkExtent2D pixels) {
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.gpu(), device.surface(), &caps);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return; }
+    check(r, "surface capabilities");
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        throw std::runtime_error("surface does not support transfer destination");
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        extent.width = std::clamp(pixels.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = std::clamp(pixels.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (!extent.width || !extent.height) { recreate = true; return; }
+    VkSurfaceFormatKHR format = display_format(device.gpu(), device.surface());
+    if (!format.format) throw std::runtime_error("no blit-capable SDR swapchain format");
+    auto next = std::make_unique<Generation>(device);
+    next->pixels = pixels;
+    VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    info.surface = device.surface();
+    info.minImageCount = caps.minImageCount + 1;
+    if (caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
+    info.imageFormat = format.format;
+    info.imageColorSpace = format.colorSpace;
+    info.imageExtent = extent;
+    info.imageArrayLayers = 1;
+    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    std::array families{device.family, device.present_family};
+    if (families[0] != families[1]) {
+        info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = families.size();
+        info.pQueueFamilyIndices = families.data();
+    }
+    info.preTransform = caps.currentTransform;
+    info.compositeAlpha = static_cast<VkCompositeAlphaFlagBitsKHR>(1u << std::countr_zero(caps.supportedCompositeAlpha));
+    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.clipped = VK_TRUE;
+    if (current) {
+        info.oldSwapchain = current->handle;
+        retired.push_back(std::move(current));
+    }
+    r = vkCreateSwapchainKHR(device.logical(), &info, nullptr, &next->handle);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return; }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return; }
+    check(r, "create swapchain");
+    auto images = enumerate<VkImage>([&](auto n, auto p) {
+        return vkGetSwapchainImagesKHR(device.logical(), next->handle, n, p);
+    }, "get swapchain images");
+    next->targets.resize(images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto &t = next->targets[i];
+        t.image = std::make_shared<Image>(device, extent, format.format, images[i]);
+        // Guest scan bytes are display encoded. A blit directly to an sRGB
+        // destination would encode them again. Copy the composed bytes instead.
+        if (format.format == VK_FORMAT_B8G8R8A8_SRGB || format.format == VK_FORMAT_R8G8B8A8_SRGB)
+            t.linear = std::make_shared<Image>(device, extent,
+                format.format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM);
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        check(vkCreateSemaphore(device.logical(), &si, nullptr, &t.finished), "create per-image present semaphore");
+        if (device.present_fences) {
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            check(vkCreateFence(device.logical(), &fi, nullptr, &t.fence), "create present fence");
+        }
+    }
+    current = std::move(next);
+    recreate = false;
+}
+
+void Display::restore_surface() {
+    drain();
+    device.replace_surface();
+    VkBool32 supported;
+    check(vkGetPhysicalDeviceSurfaceSupportKHR(device.gpu(), device.present_family, device.surface(), &supported),
+          "replacement surface support");
+    if (!supported) throw std::runtime_error("present queue cannot present to replacement surface");
+    recreate = true;
+}
+
+Display::Producer::Producer(Display &display, Recorder &recorder, Process &process)
+    : display(display), recorder(recorder), process(process) {
+    std::lock_guard guard(display.scan_lock);
+    display.closed_producers.erase(&process);
+    display.fronts.try_emplace(&process);
+}
+
+Display::Producer::~Producer() {
+    std::lock_guard guard(display.scan_lock);
+    display.closed_producers.insert(&process);
+    display.prune_fronts();
+}
+
+void Display::prune_fronts() {
+    Process *shown = selection.shown();
+    for (auto it = closed_producers.begin(); it != closed_producers.end(); ) {
+        if (*it != shown) {
+            fronts.erase(*it);
+            it = closed_producers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Display::Producer::copy_scan(display::Output output, const ImagePtr &from) {
+    if (!from || (output != display::kTv && output != display::kDrc))
+        throw std::invalid_argument("invalid scan source or output");
+    auto &scan = scans[output];
+    auto matches = [&](const ImagePtr &image) {
+        return image && same(image->extent, from->extent) && image->format == from->format;
+    };
+    auto target = scan.pending;
+    if (!matches(target)) {
+        target.reset();
+        std::erase_if(scan.pool, [&](const ImagePtr &p) { return !matches(p) && p.use_count() == 1; });
+        for (const auto &p : scan.pool) {
+            if (p.use_count() == 1 && matches(p)) { target = p; break; }
+        }
+        if (!target) {
+            target = std::make_shared<Image>(display.device, from->extent, from->format);
+            scan.pool.push_back(target);
+        }
+    }
+    recorder.copy(from, target);
+    recorder.scan_source(target);
+    scan.receipt = recorder.submission_receipt();
+    scan.pending = std::move(target);
+}
+
+Display::Frame Display::Producer::flip() {
+    uint64_t ready = recorder.submit();
+    std::lock_guard guard(display.scan_lock);
+    auto &frame = display.fronts.at(&process);
+    bool copied = false;
+    for (size_t i = 0; i < scans.size(); ++i) {
+        auto &scan = scans[i];
+        if (scan.receipt && *scan.receipt) {
+            frame.images[i] = std::move(scan.pending);
+            copied = true;
+        }
+        scan.pending.reset();
+        scan.receipt.reset();
+    }
+    frame.ready = ready;
+    display.selection.flipped(&process, copied);
+    display.prune_fronts();
+    return frame;
+}
+
+void Display::set_owner(Process *process) {
+    std::lock_guard guard(scan_lock);
+    selection.set_owner(process);
+    prune_fronts();
+}
+
+Display::Frame Display::snapshot() const {
+    std::lock_guard guard(scan_lock);
+    auto it = fronts.find(selection.shown());
+    return it == fronts.end() ? Frame{} : it->second;
+}
+
+Display::Frame Display::front(Process *process) const {
+    std::lock_guard guard(scan_lock);
+    auto it = fronts.find(process);
+    return it == fronts.end() ? Frame{} : it->second;
+}
+
+bool Display::save_frame(Process *process, display::Output output, unsigned set, uint32_t max_width, uint32_t max_height) {
+    auto image = front(process).images.at(output);
+    if (!image || !max_width || !max_height) return false;
+    if (image->extent.width > max_width || image->extent.height > max_height) {
+        const double scale = std::min(double(max_width)/image->extent.width,double(max_height)/image->extent.height);
+        VkExtent2D extent{uint32_t(std::max(1l,std::lround(image->extent.width*scale))),
+                          uint32_t(std::max(1l,std::lround(image->extent.height*scale)))};
+        auto scaled = std::make_shared<Image>(device,extent);
+        Recorder copy(device);
+        copy.blit(image,scaled,{{},extent});
+        copy.submit();
+        image = std::move(scaled);
+    }
+    std::lock_guard guard(scan_lock);
+    saved.at(set).at(output) = std::move(image);
+    return true;
+}
+
+void Display::reset_saved_frame(display::Output output, unsigned set) {
+    std::lock_guard guard(scan_lock);
+    saved.at(set).at(output).reset();
+}
+
+ImagePtr Display::saved_frame(display::Output output, unsigned set) const {
+    std::lock_guard guard(scan_lock);
+    return saved.at(set).at(output);
+}
+
+void Display::compose(const ImagePtr &to, float density) {
+    // Fronts were submitted to this graphics queue before publication. Taking
+    // references under the lock keeps the producer from reusing them as backs.
+    auto frame = snapshot();
+    const auto &[tv, drc] = frame.images;
+    auto size = [](const ImagePtr &im) {
+        return im ? SDL_Point{int(im->extent.width), int(im->extent.height)} : SDL_Point{};
+    };
+    layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density);
+    recorder.clear(to, {0, 0, 0, 1});
+    auto blit = [&](const ImagePtr &im, SDL_Rect r) {
+        if (im) recorder.blit(im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}});
+    };
+    blit(tv, layout.tv);
+    blit(drc, layout.drc);
+}
+
+bool Display::present() {
+    if (!window) throw std::logic_error("present on a surface-free display");
+    collect();
+    int width, height;
+    if (!SDL_GetWindowSizeInPixels(window, &width, &height)) throw std::runtime_error(SDL_GetError());
+    if (width <= 0 || height <= 0 || (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN))) {
+        recreate = true;
+        return false;
+    }
+    VkExtent2D pixels{uint32_t(width), uint32_t(height)};
+    if (recreate || !current || !same(current->pixels, pixels)) {
+        try { replace(pixels); }
+        catch (const Error &e) {
+            if (e.result != VK_ERROR_SURFACE_LOST_KHR) throw;
+            restore_surface();
+        }
+    }
+    if (recreate || !current) return false;
+    auto acquired = recorder.acquire_semaphore();
+    uint32_t index;
+    VkResult r = vkAcquireNextImageKHR(device.logical(), current->handle, 100'000'000, acquired, {}, &index);
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return false; }
+    if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return false; }
+    if (r == VK_SUBOPTIMAL_KHR) recreate = true;
+    else check(r, "acquire swapchain image");
+    auto &t = current->targets[index];
+    constexpr auto wait_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    try {
+        recorder.acquired_image(t.image, wait_stage);
+        if (t.pending) {
+            check(vkWaitForFences(device.logical(), 1, &t.fence, VK_TRUE, UINT64_MAX), "wait for previous present");
+            check(vkResetFences(device.logical(), 1, &t.fence), "reset present fence");
+            t.pending = false;
+        }
+        compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window));
+        if (t.linear) recorder.copy(t.linear, t.image);
+        recorder.to_present(t.image);
+        current->last_submit = recorder.submit(acquired, t.finished, 0, wait_stage);
+    } catch (...) {
+        recreate = true;
+        current->abandoned = recorder.abandon_acquire();
+        current->drain_acquire();
+        throw;
+    }
+    if (!device.present_fences && t.presented) {
+        // This submit consumes the reacquire. Its timeline value proves the
+        // completion of a present on the replacement, even across repeated resizes.
+        for (auto &old : retired)
+            if (!old->replacement_proof) old->replacement_proof = current->last_submit;
+    }
+    VkSwapchainPresentFenceInfoKHR fence{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR};
+    fence.swapchainCount = 1;
+    fence.pFences = &t.fence;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    if (t.fence) pi.pNext = &fence;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &t.finished;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &current->handle;
+    pi.pImageIndices = &index;
+    r = device.present(pi);
+    t.pending = t.fence && enqueued(r);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return false; }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return false; }
+    if (r == VK_SUBOPTIMAL_KHR) recreate = true;
+    else if (r != VK_SUCCESS) {
+        // An allocation failure leaves the acquired image and signal with this generation.
+        recreate = true;
+        check(r, "present swapchain image");
+    }
+    t.presented = true;
+    return true;
+}
+
+} // namespace gx2::vk

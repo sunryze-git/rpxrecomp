@@ -1,0 +1,102 @@
+# Internals and limits
+
+## Layout
+
+- `src/rpx.rs` loads the RPX: inflates sections, reads imports, applies relocations.
+- `src/analysis.rs` finds functions and jump tables. System titles carry no function symbols, so
+  entries come from the entry point, call targets and relocated code pointers.
+- `src/ppc.rs` decodes instructions and translates them to C statements.
+- `src/emit.rs` writes the C sources, the import and function tables, and the section images.
+- `src/title.rs` finds a title's program, libraries and ID, and copies its `vol` directory.
+- `src/nand.rs` creates, checks and fills the virtual NAND (`rpxrecomp nand`).
+- `src/arm.rs` decodes ARMv5TE and Thumb instructions and translates them to C. `src/iosu.rs` loads the
+  IOSU image, finds the functions and writes the bundle (`rpxrecomp iosu`).
+- `runtime/ppc.h` is the guest CPU state and the helpers the generated code calls; `runtime/arm.h` is
+  the same for IOSU code, and `runtime/iosu_abi.h` describes the IOSU bundle's tables.
+- `runtime/*.cpp` is the host runtime: guest memory, threads, heaps, filesystem, the GX2 command
+  layer (`gx2.cpp`), surface layout and untiling (`gx2_surface.cpp`), the shader translator
+  (`gx2_shader.cpp`), the Vulkan renderer (`gx2_vk_renderer.cpp`), the window (`gx2_vk_host.cpp`), audio (`audio.cpp`), input
+  (`input.cpp`) and the implemented library functions. An import with no implementation logs once and
+  returns 0.
+
+## Instruction semantics
+
+These follow the IBM PowerPC 750CL user's manual where it defines a result.
+
+- Floating point runs in host doubles. `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through
+  `mtfpscr_`, which keeps FEX and VX as summaries of the exception and enable bits and applies
+  FPSCR[RN] as the host rounding mode, so `fctiw`, single rounding and arithmetic follow it. A write
+  that can change RN is a call boundary (registers are saved before and reloaded after it), because the
+  C compiler reuses floating-point results across `fesetround` even with `-frounding-math`. NI mode
+  is ignored.
+- `lfs` and `psq_l` type 0 keep a single's bits, signaling NaNs included. `stfs` stores the
+  high bits of a double in single range, denormalizes a smaller one, and stores a signed zero for a
+  double denormal (manual table 2-44). `psq_st` type 0 stores zero where the single would be
+  denormal. `ps_mr`, `ps_neg`, `ps_abs`, `ps_nabs` and the `ps_merge` forms copy both lanes as raw
+  doubles.
+- `lwarx` reads a version from a table of 4096 counters indexed by the 32-byte reservation granule,
+  and `stwcx.` succeeds only if the version and the word are both unchanged. A `stwcx.` from another
+  thread to the granule therefore cancels the reservation even when it restores the old word.
+- The manual leaves `divw` by zero or `0x80000000 / -1` and `divwu` by zero undefined; both give 0.
+- A conditional `bcl`, `bclrl` or `bcctrl` sets LR whether or not it branches.
+
+### Guest setjmp and longjmp
+
+Guest code that saves a stack pointer and return address and later restores them unwinds several
+guest frames at once. Each guest function is a C function, so the restoring function's `return`
+would land in its own C caller. The translator handles this pattern without knowing the library:
+
+- A setjmp is a leaf function that reads LR (`mflr`) and stores it and r1 through r3. Each direct
+  call to one becomes `if (!_setjmp(buf)) { ppc_guest_setjmp(c, &buf, frame); setjmp(c); }`, with a
+  host `jmp_buf` per call site in the calling function's frame.
+- A longjmp is a function that loads r1 from memory through a register other than r1. It records
+  LR and r1 on entry, and each of its returns checks them. When either differs, `ppc_guest_longjmp`
+  looks for the newest call site recorded with that r1 and LR whose C frame is above its own on the
+  host stack, and `_longjmp`s to it. Execution continues after the setjmp call with the registers
+  the guest restored.
+- Records are per host thread and per bundle (`PPC_BUNDLE_STATE` in `recomp_tables.c`). Recording
+  a call site drops the records of deeper C frames, which have returned. If nothing matches, the
+  runtime prints a warning once and the function returns to its C caller.
+
+A jump across runtime C++ frames skips their destructors. Indirect calls to a setjmp, and coroutine
+switches to a context saved on another host stack, are not handled.
+
+## Limits
+
+- Jump tables are recognized only in the form the GHS compiler emits (a run of `b` instructions
+  after `bctr`). Other indirect jumps become indirect calls, which abort if the target is not a
+  known function.
+- `R_PPC_GHS_REL16_HI/LO` relocations are skipped, so RPX files built with devkitPPC are not
+  supported yet.
+- Guest threads run in parallel, and threads pinned to one core take turns. A thread gives up its
+  core only when it blocks, so a higher-priority thread does not preempt a running one. The one
+  exception is the audio thread, which like snd_core's AX thread runs at priority 14 on the core
+  that called `AXInit`: a lower-priority thread of that core hands it over at its next runtime
+  call and gets it back first.
+- Vertex and pixel shaders can sample tiled textures and rendered mip levels. Guest-memory
+  texture uploads include the mip chain, except for volume textures, which keep only the base
+  level. The real GX2 path emulates 2D border colors for point, bilinear and trilinear filtering.
+  Mirror-clamp and other border/filter combinations fall back to clamp-to-edge.
+  Geometry shaders and dual-source blending are unsupported, and
+  stencil uses one set of masks and a reference shared by both faces.
+- Audio mixes AX voices into the TV and GamePad buses. Each 3 ms AX frame passes 96 signed 32-bit
+  samples per channel to each registered aux callback and mixes its output back at the aux return
+  volume. The runtime upsamples to 48 kHz, runs final-mix callbacks, and folds both devices to stereo.
+  The Wii Remote speakers, interaural delay and the GamePad's virtual surround do nothing.
+  Resampling is linear where the console uses a 4-tap filter.
+- The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running;
+  otherwise only sysapp requests reach it.
+- Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
+  Miiverse and Nintendo eShop do not start and show nothing; the dumps hold no program for the eShop.
+  Only one applet can exist at a time, as they share the overlay's address space.
+- The Internet Browser reaches its start page from HOME on HLE and real GX2. The GamePad opens
+  Settings and returns to the Wii U Menu when Close is tapped. The runtime reserves
+  the code generation area requested in the title's `cos.xml` using MCP's prepare reply.
+  The static recompiler can store generated PowerPC code there but cannot execute it.
+  Network browsing remains untested..
+- System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
+  title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
+  --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show
+  `0.0.0 U`.
+- Only the GamePad is connected. Accounts are the NAND's local ones, which FPD keeps; none has a
+  network account, and requests to the account server fail. Other system services are mostly stubs.

@@ -1,0 +1,171 @@
+#pragma once
+
+#include "gx2_vk_bindings.h"
+#include <array>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <thread>
+#include <utility>
+
+namespace gx2::vk {
+
+struct ImageInfo {
+    VkExtent3D extent;
+    VkFormat format;
+    VkImageUsageFlags usage;
+    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    uint32_t mips = 1, layers = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
+    VkFormat alternate = VK_FORMAT_UNDEFINED;
+    VkFormat block_view = VK_FORMAT_UNDEFINED;
+};
+
+class Image {
+    Device &device;
+    VmaAllocation memory{};
+    struct State {
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkPipelineStageFlags2 stage{};
+        VkAccessFlags2 access{};
+    };
+    std::vector<State> committed;
+    std::mutex lock;
+    struct ViewKey {
+        VkFormat format;
+        VkImageViewType type;
+        VkImageAspectFlags aspects;
+        uint32_t mip, mips, layer, layers;
+        VkImageUsageFlags usage;
+        auto operator<=>(const ViewKey &) const = default;
+    };
+    std::map<ViewKey, VkImageView> views;
+    friend class Recorder;
+public:
+    VkImage handle{};
+    VkImageView view{};
+    VkExtent2D extent{};
+    VkFormat format{};
+    ImageInfo info{};
+    Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
+    Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
+    Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);
+    Image(Device &device, const ImageInfo &info);
+    VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range, VkImageUsageFlags usage = 0);
+    Image(const Image &) = delete;
+    Image &operator=(const Image &) = delete;
+    ~Image();
+};
+using ImagePtr = std::shared_ptr<Image>;
+
+// One recorder per recording thread. A caller sharing images between recorders
+// must order recording and submission in the same guest order.
+class Recorder {
+public:
+    struct Activity {
+        uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, readback_bytes{};
+    };
+private:
+    struct Slot;
+    struct ImmutablePage;
+    std::shared_ptr<ImmutablePage> immutable_page;
+    Device &device;
+    std::thread::id owner;
+    using Slots = std::array<std::unique_ptr<Slot>, 8>;
+    Slots frames;
+    std::map<std::thread::id, std::pair<Slots, size_t>> parked;
+    size_t index = 0;
+    uint64_t last_submission{};
+    uint64_t gfx_state_epoch{1};
+    std::vector<uint64_t> desc_image_epoch, desc_sampler_epoch;
+    uint64_t desc_epoch{};
+    const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
+    Activity activity;
+    bool recording = false;
+    bool prepared = false;
+    std::function<void()> drain_draws;
+    std::function<bool()> has_draws;
+    std::function<void()> discard_draws;
+    std::function<void(bool)> finish_resources;
+    Slot &prepare();
+    Slot &begin();
+    void discard() noexcept;
+    void validate(const ImagePtr &image) const;
+    bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
+                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0);
+    void transfer_pair(const ImagePtr &from, const ImagePtr &to);
+    VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
+    void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
+    void wait_for(uint64_t value, uint64_t &elapsed_ns);
+    void reclaim_completed(uint64_t completed);
+
+public:
+    struct BufferSlice { VkBuffer buffer; VkDeviceSize offset; VkDeviceAddress address; };
+    struct ImmutableSlice { BufferSlice slice{}; std::shared_ptr<void> owner; };
+private:
+    BufferSlice upload_bytes(std::span<const std::byte>, VkDeviceSize alignment, size_t padding = 4);
+public:
+    explicit Recorder(Device &device);
+    ~Recorder();
+    Recorder(const Recorder &) = delete;
+    Recorder &operator=(const Recorder &) = delete;
+    // Only the host scheduler may transfer a guest process between threads. It
+    // holds exclusive access to the process during the drain and pool change.
+    void enter_guest_thread(const std::function<void()> &finish);
+    uint64_t finish(bool wait);
+    Activity take_activity() { return std::exchange(activity,{}); }
+    void clear(const ImagePtr &image, const std::array<float, 4> &rgba);
+    void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);
+    void copy(const ImagePtr &from, const ImagePtr &to);
+    void resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2D size, uint32_t layers = 1);
+    void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest);
+    std::vector<uint8_t> readback(const ImagePtr &image);
+    std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
+                                        uint32_t texel_bytes);
+    VkSemaphore acquire_semaphore();
+    // Transfer ownership of an acquired signal to the failed swapchain generation.
+    VkSemaphore abandon_acquire() noexcept;
+    void acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_stage);
+    void scan_source(const ImagePtr &image);
+    std::shared_ptr<const uint64_t> submission_receipt();
+    size_t frame_count() const { return frames.size(); }
+    void to_present(const ImagePtr &image);
+    void sampled(const ImagePtr &image, VkPipelineStageFlags2 stage);
+    BufferSlice upload_data(std::span<const std::byte> bytes, VkDeviceSize alignment);
+    ImmutableSlice immutable_data(std::span<const std::byte> bytes);
+    struct StageUpload { VkDeviceAddress address; std::byte *bytes; };
+    StageUpload reserve_stage(size_t bytes);
+    BufferSlice upload_copy_data(std::span<const std::byte> bytes);
+    void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer, std::span<const uint8_t>);
+    std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
+    void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void flush_barriers();
+    VkCommandBuffer commands();
+    void retain(const std::shared_ptr<void> &resource);
+    void bind_graphics(std::span<const Bindings::Ref> descriptors);
+    void storage_output(const ImagePtr &image);
+    VkCommandBuffer bind_compute(std::span<const Bindings::Ref> resources);
+    uint64_t graphics_state_epoch() const { return gfx_state_epoch; }
+    void notify_graphics_state_dirty() { ++gfx_state_epoch; }
+    bool is_owner_thread() const { return owner == std::this_thread::get_id(); }
+    void flush_descriptors();
+    void on_descriptor_pressure(std::function<void()> drain, std::function<bool()> pending = {},
+                                std::function<void()> discard = {}) {
+        drain_draws = std::move(drain);
+        has_draws = std::move(pending);
+        discard_draws = std::move(discard);
+    }
+    void on_resource_completion(std::function<void(bool)> finish) { finish_resources = std::move(finish); }
+    uint64_t submit(VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
+                    VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    // Completed batch from the most recently recycled frame slot.
+    struct Timing { uint64_t submission; double ms; };
+    std::optional<Timing> last_timing;
+};
+
+} // namespace gx2::vk

@@ -1,0 +1,1274 @@
+//! C source generation for an analyzed program.
+
+use crate::analysis::{Function, Program};
+use crate::overrides::Overrides;
+use crate::ppc::{self, Flow, Insn, LOAD, SAVE};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const CHUNK_BYTES: usize = 1 << 20;
+
+pub struct Options {
+    pub runtime: PathBuf,
+    pub trace_pc: bool,
+    /// What `OSGetTitleID` returns unless `RECOMP_TITLE_ID` overrides it.
+    pub title_id: u64,
+    /// The executable's path, relative to the output directory.
+    pub app: String,
+    /// The guest process the program runs as; root for root.rpx and the master otherwise.
+    pub slot: Option<Slot>,
+    /// Tests for a pending interrupt at loop back-edges, for a program that runs all of coreinit.
+    pub interrupt_tests: bool,
+    pub real_gx2: bool,
+}
+
+/// The guest processes one host process can hold. Each has its own 4 GiB guest address space at
+/// `(slot + 1) << 32`, which the generated code has as a constant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slot {
+    Root,
+    Master,
+    Hbm,
+    Error,
+    Overlay,
+}
+
+impl Slot {
+    pub fn parse(text: &str) -> Option<Slot> {
+        match text {
+            "root" => Some(Slot::Root),
+            "master" => Some(Slot::Master),
+            "hbm" => Some(Slot::Hbm),
+            "error" => Some(Slot::Error),
+            "overlay" => Some(Slot::Overlay),
+            _ => None,
+        }
+    }
+
+    pub fn mem_base(self) -> u64 {
+        (self as u64 + 1) << 32
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub instructions: usize,
+    /// Untranslated instructions by (primary opcode, extended opcode).
+    pub unsupported: BTreeMap<(u32, u32), usize>,
+    pub bad_branches: usize,
+}
+
+/// One recompiled executable or library. Import indices are numbered across all modules.
+pub struct Module<'a> {
+    pub name: String,
+    pub program: Program<'a>,
+    pub import_base: usize,
+    pub overrides: Overrides,
+}
+
+struct Emitter<'a> {
+    program: &'a Program<'a>,
+    import_base: usize,
+    host_functions: &'a BTreeMap<u32, String>,
+    save_points: &'a BTreeSet<u32>,
+    jumps: GuestJumps,
+    options: &'a Options,
+    stats: Stats,
+}
+
+/// The program's guest setjmp functions and the functions that may longjmp (README "Guest setjmp
+/// and longjmp"), by entry.
+#[derive(Default)]
+struct GuestJumps {
+    setjmps: BTreeSet<u32>,
+    longjmps: BTreeSet<u32>,
+}
+
+impl GuestJumps {
+    /// A setjmp is a leaf that stores r1 and LR, through mflr, into the buffer at r3. A longjmp
+    /// takes r1 from memory other than the stack.
+    fn find(program: &Program) -> GuestJumps {
+        let mut jumps = GuestJumps::default();
+        for function in &program.functions {
+            let code = || {
+                function
+                    .body
+                    .iter()
+                    .map(|&addr| (addr, program.word(addr).unwrap()))
+            };
+            if code().any(|(_, word)| ppc::loads_stack_pointer(word)) {
+                jumps.longjmps.insert(function.entry);
+            }
+            let leaf = code().all(|(addr, word)| {
+                !matches!(
+                    ppc::flow(word, addr),
+                    Flow::Call(_) | Flow::CondCall(_) | Flow::IndirectCall
+                )
+            });
+            let stored: BTreeSet<u32> = code().filter_map(|(_, w)| ppc::stores_to_r3(w)).collect();
+            let link = code().filter_map(|(_, w)| ppc::mflr(w)).any(|r| stored.contains(&r));
+            if leaf && link && stored.contains(&1) {
+                jumps.setjmps.insert(function.entry);
+            }
+        }
+        jumps
+    }
+}
+
+/// A guest register a function keeps in a C local, as `ppc::translate` names them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Local {
+    R(u32),
+    F(u32),
+    Ps(u32),
+    Cr(u32),
+    Ctr,
+    Ca,
+    So,
+}
+
+/// A set of locals, one bit per `Local::index`.
+type Locals = u128;
+
+impl Local {
+    const COUNT: u32 = 107;
+
+    fn parse(name: &str) -> Option<Local> {
+        let index = |prefix: &str, count: u32| {
+            let digits = name.strip_prefix(prefix)?;
+            let n: u32 = digits.parse().ok()?;
+            (n < count && n.to_string() == digits).then_some(n)
+        };
+        match name {
+            "ctr" => Some(Local::Ctr),
+            "ca" => Some(Local::Ca),
+            "so" => Some(Local::So),
+            _ => index("ps", 32)
+                .map(Local::Ps)
+                .or_else(|| index("cr", 8).map(Local::Cr))
+                .or_else(|| index("r", 32).map(Local::R))
+                .or_else(|| index("f", 32).map(Local::F)),
+        }
+    }
+
+    fn index(self) -> u32 {
+        match self {
+            Local::R(n) => n,
+            Local::F(n) => 32 + n,
+            Local::Ps(n) => 64 + n,
+            Local::Cr(n) => 96 + n,
+            Local::Ctr => 104,
+            Local::Ca => 105,
+            Local::So => 106,
+        }
+    }
+
+    fn from_index(index: u32) -> Local {
+        match index {
+            0..32 => Local::R(index),
+            32..64 => Local::F(index - 32),
+            64..96 => Local::Ps(index - 64),
+            96..104 => Local::Cr(index - 96),
+            104 => Local::Ctr,
+            105 => Local::Ca,
+            _ => Local::So,
+        }
+    }
+
+    fn all(set: Locals) -> impl Iterator<Item = Local> {
+        (0..Local::COUNT)
+            .filter(move |index| set >> index & 1 != 0)
+            .map(Local::from_index)
+    }
+
+    fn name(self) -> String {
+        match self {
+            Local::R(n) => format!("r{n}"),
+            Local::F(n) => format!("f{n}"),
+            Local::Ps(n) => format!("ps{n}"),
+            Local::Cr(n) => format!("cr{n}"),
+            Local::Ctr => "ctr".into(),
+            Local::Ca => "ca".into(),
+            Local::So => "so".into(),
+        }
+    }
+
+    fn field(self) -> String {
+        match self {
+            Local::R(n) => format!("c->r[{n}]"),
+            Local::F(n) => format!("c->f[{n}]"),
+            Local::Ps(n) => format!("c->p1[{n}]"),
+            Local::Cr(n) => format!("c->cr[{n}]"),
+            Local::Ctr => "c->ctr".into(),
+            Local::Ca => "c->ca".into(),
+            Local::So => "c->so".into(),
+        }
+    }
+
+    fn c_type(self) -> &'static str {
+        match self {
+            Local::R(_) | Local::Ctr => "uint32_t",
+            Local::F(_) | Local::Ps(_) => "double",
+            Local::Cr(_) | Local::Ca | Local::So => "uint8_t",
+        }
+    }
+}
+
+/// The register names in C text, with their byte ranges. Member names after `->` or `.` are not
+/// register names.
+fn local_names(text: &str) -> impl Iterator<Item = (usize, usize, Local)> + '_ {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < bytes.len() {
+            if !(bytes[start].is_ascii_alphanumeric() || bytes[start] == b'_') {
+                start += 1;
+                continue;
+            }
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let (from, before) = (start, &text[..start]);
+            start = end;
+            let member = before.ends_with("->") || before.ends_with('.');
+            if member || !bytes[from].is_ascii_alphabetic() {
+                continue;
+            }
+            if let Some(local) = Local::parse(&text[from..end]) {
+                return Some((from, end, local));
+            }
+        }
+        None
+    })
+}
+
+/// The registers C text refers to, and those it may write: the targets of `=`, `--` and `&`.
+fn locals_in(text: &str) -> (Locals, Locals) {
+    let (mut used, mut written) = (0, 0);
+    for (start, end, local) in local_names(text) {
+        let bit = 1 << local.index();
+        used |= bit;
+        let (before, after) = (&text[..start], text[end..].trim_start());
+        let assigned = after.starts_with('=') && !after.starts_with("==");
+        let address = before.ends_with('&') && !before.ends_with("&&");
+        if assigned || address || before.ends_with("--") {
+            written |= bit;
+        }
+    }
+    (used, written)
+}
+
+/// C text with the registers that are not in `locals` read and written in the context.
+fn render(text: &str, locals: Locals) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, local) in local_names(text) {
+        if locals >> local.index() & 1 == 0 {
+            out.push_str(&text[copied..start]);
+            out.push_str(&local.field());
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The stores (`save`) or loads of a set of locals, as one C block.
+fn sync(set: Locals, save: bool) -> String {
+    if set == 0 {
+        return String::new();
+    }
+    let mut text = String::from("{ ");
+    for local in Local::all(set) {
+        if save {
+            write!(text, "{} = {}; ", local.field(), local.name()).unwrap();
+        } else {
+            write!(text, "{} = {}; ", local.name(), local.field()).unwrap();
+        }
+    }
+    text.push('}');
+    text
+}
+
+/// One instruction's C text, before the emitter fills in its stores and loads.
+struct Line {
+    addr: u32,
+    text: String,
+    /// The tail call or bad branch that follows when execution leaves the body.
+    exit: Option<String>,
+    successors: Vec<u32>,
+    /// An unconditional call: every local matches the context after it.
+    reloads: bool,
+}
+
+impl Emitter<'_> {
+    /// What a backward branch at `addr` runs before it jumps: a compiler barrier, so that loops
+    /// read guest memory again, and with interrupt tests the host's check for a pending interrupt,
+    /// which takes every register from the context and may resume with all of them changed.
+    fn back_edge(&self, addr: u32) -> String {
+        if self.options.interrupt_tests {
+            format!(
+                "ppc_barrier(); if (ppc_attention(c)) {{ {SAVE} ppc_interrupt(c, {addr:#x}); {LOAD} }} "
+            )
+        } else {
+            "ppc_barrier(); ".into()
+        }
+    }
+
+    fn jump(&mut self, function: &Function, addr: u32, target: u32) -> String {
+        if let Some(import) = self.program.rpx.import_branches.get(&addr) {
+            format!("{SAVE} TAIL imp_{}(c);", self.import_base + import)
+        } else if function.labels.contains(&target) {
+            let barrier = if target <= addr {
+                self.back_edge(addr)
+            } else {
+                String::new()
+            };
+            format!("{barrier}goto L_{target:08X};")
+        } else if self.program.entries.contains(&target) {
+            format!("{SAVE} TAIL fn_{target:08X}(c);")
+        } else {
+            self.stats.bad_branches += 1;
+            format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {target:#x}); return;")
+        }
+    }
+
+    /// A direct call, after its LR update. Empty for a call to the next instruction, which only
+    /// sets LR.
+    fn call(&mut self, addr: u32, target: u32) -> String {
+        let next = addr + 4;
+        if let Some(import) = self.program.rpx.import_branches.get(&addr) {
+            format!("{SAVE} imp_{}(c); {LOAD}", self.import_base + import)
+        } else if target == next {
+            String::new()
+        } else if self.save_points.contains(&target) {
+            format!(
+                "{SAVE} if (!_setjmp(ppc_jb)) {{ ppc_save_point(c, &ppc_jb); fn_{target:08X}(c); }} {LOAD}"
+            )
+        } else if self.jumps.setjmps.contains(&target) {
+            format!(
+                "{SAVE} if (!_setjmp(ppc_jb_{addr:08X})) {{ ppc_guest_setjmp(c, &ppc_jb_{addr:08X}, __builtin_frame_address(0)); fn_{target:08X}(c); }} {LOAD}"
+            )
+        } else if self.program.entries.contains(&target) {
+            format!("{SAVE} fn_{target:08X}(c); {LOAD}")
+        } else {
+            self.stats.bad_branches += 1;
+            format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {target:#x});")
+        }
+    }
+
+    fn switch(&self, function: &Function, addr: u32, cases: &[u32]) -> String {
+        let mut text = String::from("switch (ctr) {");
+        for &case in cases.iter().filter(|case| function.labels.contains(case)) {
+            let barrier = if case <= addr {
+                self.back_edge(addr)
+            } else {
+                String::new()
+            };
+            write!(text, " case {case:#x}: {barrier}goto L_{case:08X};").unwrap();
+        }
+        write!(text, " default: {SAVE} TAIL ppc_lookup(ctr)(c); }}").unwrap();
+        text
+    }
+
+    /// Writes the function. The registers it uses in loops live in locals, loaded at entry and
+    /// after each call; before each call and exit, the locals that may have changed are stored.
+    /// Other registers are read and written in the context, which costs less where each use
+    /// runs once. A function with a save point or a guest setjmp call keeps its jump buffers in its
+    /// frame, and its tail calls become plain calls, since a function that calls setjmp cannot
+    /// make one. A function that may longjmp keeps the LR and r1 it was entered with.
+    fn function(&mut self, function: &Function, out: &mut String) {
+        if let Some(host) = self.host_functions.get(&function.entry) {
+            writeln!(
+                out,
+                "void fn_{:08X}(PPCContext *restrict c) {{ host_{host}(c); }}\n",
+                function.entry
+            )
+            .unwrap();
+            return;
+        }
+        let mut lines = self.body(function);
+        let saves = lines.iter().any(|line| line.text.contains("_setjmp("));
+        if saves {
+            for line in &mut lines {
+                line.text = line.text.replace("TAIL ", "return ");
+                line.exit = line
+                    .exit
+                    .as_ref()
+                    .map(|exit| exit.replace("TAIL ", "return "));
+            }
+        }
+        let index: HashMap<u32, usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(n, line)| (line.addr, n))
+            .collect();
+        let accesses: Vec<(Locals, Locals)> = lines
+            .iter()
+            .map(|line| {
+                locals_in(&format!(
+                    "{} {}",
+                    line.text,
+                    line.exit.as_deref().unwrap_or("")
+                ))
+            })
+            .collect();
+
+        // Code is in address order, so a backward branch closes a loop over the lines between.
+        let mut in_loop = vec![false; lines.len()];
+        for (n, line) in lines.iter().enumerate() {
+            for successor in &line.successors {
+                let target = index[successor];
+                if target <= n {
+                    in_loop[target..=n].fill(true);
+                }
+            }
+        }
+        let locals = (0..lines.len())
+            .filter(|&n| in_loop[n])
+            .fold(0, |set, n| set | accesses[n].0);
+        let written: Vec<Locals> = accesses
+            .iter()
+            .map(|(_, written)| written & locals)
+            .collect();
+
+        // Locals that may differ from the context on entry to each line.
+        let mut dirty: Vec<Locals> = vec![0; lines.len()];
+        let mut pending: Vec<usize> = (0..lines.len()).collect();
+        while let Some(n) = pending.pop() {
+            let out = if lines[n].reloads {
+                0
+            } else {
+                dirty[n] | written[n]
+            };
+            for successor in &lines[n].successors {
+                let next = index[successor];
+                if dirty[next] | out != dirty[next] {
+                    dirty[next] |= out;
+                    pending.push(next);
+                }
+            }
+        }
+
+        writeln!(
+            out,
+            "void fn_{:08X}(PPCContext *restrict c) {{",
+            function.entry
+        )
+        .unwrap();
+        if lines.iter().any(|line| line.text.contains("ppc_save_point")) {
+            writeln!(out, "  jmp_buf ppc_jb;").unwrap();
+        }
+        for line in lines.iter().filter(|line| line.text.contains("ppc_guest_setjmp")) {
+            writeln!(out, "  jmp_buf ppc_jb_{:08X};", line.addr).unwrap();
+        }
+        if self.jumps.longjmps.contains(&function.entry) {
+            writeln!(
+                out,
+                "  const uint32_t ppc_entry_lr = c->lr, ppc_entry_r1 = c->r[1];"
+            )
+            .unwrap();
+        }
+        for local in Local::all(locals) {
+            writeln!(
+                out,
+                "  {} {} = {};",
+                local.c_type(),
+                local.name(),
+                local.field()
+            )
+            .unwrap();
+        }
+        // Code is emitted in address order, which can put a backward branch target first.
+        let entry_is_first = function.body.first() == Some(&function.entry);
+        if !entry_is_first {
+            writeln!(out, "  goto L_{:08X};", function.entry).unwrap();
+        }
+        let load = sync(locals, false);
+        for (n, line) in lines.iter().enumerate() {
+            let addr = line.addr;
+            if function.labels.contains(&addr) || (addr == function.entry && !entry_is_first) {
+                writeln!(out, "L_{addr:08X}:;").unwrap();
+            }
+            let pc = if self.options.trace_pc {
+                format!("c->pc = {addr:#x}; ")
+            } else {
+                String::new()
+            };
+            let save = sync(dirty[n] | written[n], true);
+            let text = render(&fill(&line.text, &save, &load), locals);
+            writeln!(out, "  /* {addr:08X} */ {pc}{text}").unwrap();
+            if let Some(exit) = &line.exit {
+                let save = sync(
+                    if line.reloads {
+                        0
+                    } else {
+                        dirty[n] | written[n]
+                    },
+                    true,
+                );
+                writeln!(out, "  {}", render(&fill(exit, &save, &load), locals)).unwrap();
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    fn body(&mut self, function: &Function) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let ret = if self.jumps.longjmps.contains(&function.entry) {
+            format!("{SAVE} ppc_guest_return(c, ppc_entry_lr, ppc_entry_r1); return;")
+        } else {
+            format!("{SAVE} return;")
+        };
+        for &addr in &function.body {
+            let word = self.program.word(addr).unwrap();
+            let next = addr + 4;
+            let insn = Insn(word);
+            let guard = |body: String| match ppc::branch_condition(insn) {
+                Some(condition) => format!("if ({condition}) {{ {body} }}"),
+                None => body,
+            };
+            // A call sets LR whether or not its condition holds.
+            let link = format!("c->lr = {next:#x};");
+            let linked = |body: String| {
+                if body.is_empty() {
+                    link.clone()
+                } else {
+                    format!("{link} {}", guard(body))
+                }
+            };
+            let mut falls_through = true;
+            let mut successors = Vec::new();
+            let flow = ppc::flow(word, addr);
+            let text = match flow {
+                Flow::Next => ppc::translate(word, addr).unwrap_or_else(|| {
+                    falls_through = false;
+                    let extended = if matches!(insn.op(), 4 | 19 | 31 | 59 | 63) {
+                        (word >> 1) & 0x3FF
+                    } else {
+                        0
+                    };
+                    *self
+                        .stats
+                        .unsupported
+                        .entry((insn.op(), extended))
+                        .or_default() += 1;
+                    format!("{SAVE} ppc_unsupported(c, {addr:#x}, {word:#x}u); return;")
+                }),
+                Flow::Jump(target) | Flow::CondJump(target) => {
+                    falls_through = matches!(flow, Flow::CondJump(_));
+                    let text = self.jump(function, addr, target);
+                    if text.contains("goto L_") {
+                        successors.push(target);
+                    }
+                    guard(text)
+                }
+                Flow::Call(target) | Flow::CondCall(target) => linked(self.call(addr, target)),
+                Flow::Return => {
+                    falls_through = false;
+                    ret.clone()
+                }
+                Flow::CondReturn => guard(ret.clone()),
+                Flow::IndirectJump => {
+                    falls_through = false;
+                    match self.program.switches.get(&addr) {
+                        Some(cases) => {
+                            successors
+                                .extend(cases.iter().filter(|case| function.labels.contains(case)));
+                            self.switch(function, addr, cases)
+                        }
+                        None => format!("{SAVE} TAIL ppc_lookup(ctr)(c);"),
+                    }
+                }
+                Flow::CondIndirectJump => guard(format!("{SAVE} TAIL ppc_lookup(ctr)(c);")),
+                Flow::IndirectCall if insn.0 >> 1 & 0x3FF == 16 => format!(
+                    "{{ uint32_t target = c->lr; {} }}",
+                    linked(format!("{SAVE} ppc_lookup(target)(c); {LOAD}"))
+                ),
+                Flow::IndirectCall => linked(format!("{SAVE} ppc_lookup(ctr)(c); {LOAD}")),
+            };
+            let unconditional = ppc::branch_condition(insn).is_none();
+            let reloads = unconditional
+                && matches!(flow, Flow::Call(_) | Flow::IndirectCall)
+                && text.contains(LOAD);
+            let mut exit = None;
+            if falls_through {
+                if function.body.contains(&next) {
+                    successors.push(next);
+                } else if self.program.entries.contains(&next) {
+                    exit = Some(format!("{SAVE} TAIL fn_{next:08X}(c);"));
+                } else {
+                    self.stats.bad_branches += 1;
+                    exit = Some(format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {next:#x});"));
+                }
+            }
+            self.stats.instructions += 1;
+            lines.push(Line {
+                addr,
+                text,
+                exit,
+                successors,
+                reloads,
+            });
+        }
+        lines
+    }
+}
+
+/// Replaces the SAVE and LOAD markers in an instruction's text.
+fn fill(text: &str, save: &str, load: &str) -> String {
+    let save = if save.is_empty() {
+        String::new()
+    } else {
+        format!("{save} ")
+    };
+    text.replace(&format!("{SAVE} "), &save).replace(LOAD, load)
+}
+
+fn c_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn tables<'a>(
+    modules: &'a [Module<'a>],
+    title_id: u64,
+    mem_base: u64,
+) -> (String, String, Vec<(String, &'a [u8])>) {
+    let main = modules[0].program.rpx;
+    // This file holds the bundle's state that ppc.h declares.
+    let mut text = String::from(
+        "#define PPC_BUNDLE_STATE 1\n#include \"recomp_funcs.h\"\n#include \"recomp_abi.h\"\n\n",
+    );
+    let mut image = String::from(".section .rodata\n");
+    let mut blobs = Vec::new();
+    let imports = || {
+        modules.iter().enumerate().flat_map(|(module, m)| {
+            m.program
+                .rpx
+                .imports
+                .iter()
+                .enumerate()
+                .map(move |(n, i)| (m.import_base + n, module, i))
+        })
+    };
+
+    for (index, _, _) in imports() {
+        writeln!(
+            text,
+            "void imp_{index}(PPCContext *c) {{ hle_dispatch(c, {index}); }}"
+        )
+        .unwrap();
+    }
+    text.push_str("\nstatic const RecompImport recomp_imports[] = {\n");
+    for (index, module, import) in imports() {
+        writeln!(
+            text,
+            "  {{ {module}, {}, {}, {:#x}, {}, imp_{index} }},",
+            c_string(&import.lib),
+            c_string(&import.name),
+            import.addr,
+            import.is_func as u32
+        )
+        .unwrap();
+    }
+    text.push_str("};\n\n");
+
+    text.push_str("static const RecompFunc recomp_funcs[] = {\n");
+    let mut function_count = 0;
+    for function in modules.iter().flat_map(|m| &m.program.functions) {
+        writeln!(text, "  {{ {0:#x}, fn_{0:08X} }},", function.entry).unwrap();
+        function_count += 1;
+    }
+    text.push_str("};\n\n");
+
+    text.push_str("static const RecompModule recomp_modules[] = {\n");
+    for module in modules {
+        writeln!(
+            text,
+            "  {{ {}, {:#x} }},",
+            c_string(&module.name),
+            module.overrides.start.unwrap_or(module.program.rpx.entry)
+        )
+        .unwrap();
+    }
+    text.push_str("};\n\n");
+
+    text.push_str("static const RecompExport recomp_exports[] = {\n");
+    let mut export_count = 0;
+    for (index, module) in modules.iter().enumerate() {
+        let bound = module
+            .program
+            .rpx
+            .exports
+            .iter()
+            .filter(|e| module.overrides.binds(&e.name));
+        for export in bound {
+            writeln!(
+                text,
+                "  {{ {index}, {}, {:#x}, {} }},",
+                c_string(&export.name),
+                export.addr,
+                export.is_func as u32
+            )
+            .unwrap();
+            export_count += 1;
+        }
+    }
+    // An empty initializer list is not valid C, so there is always a terminating entry.
+    text.push_str("  { 0, 0, 0, 0 },\n};\n\n");
+
+    let mut rows = String::new();
+    let mut count = 0;
+    for (module_index, module) in modules.iter().enumerate() {
+        for (index, section) in module
+            .program
+            .rpx
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_loaded())
+        {
+            let data = if section.data.is_empty() {
+                "0".to_string()
+            } else {
+                let symbol = format!("sec_{module_index}_{index}");
+                let file = format!("{symbol}.bin");
+                writeln!(text, "extern const uint8_t {symbol}_data[];").unwrap();
+                writeln!(
+                    image,
+                    ".global {symbol}_data\n.hidden {symbol}_data\n{symbol}_data: .incbin \"{file}\""
+                )
+                .unwrap();
+                blobs.push((file, section.data.as_slice()));
+                format!("{symbol}_data")
+            };
+            writeln!(
+                rows,
+                "  {{ {}, {module_index}, {:#x}, {:#x}, {:#x}, {data}, {:#x} }},",
+                c_string(&section.name),
+                section.addr,
+                section.size,
+                section.flags,
+                section.data.len()
+            )
+            .unwrap();
+            count += 1;
+        }
+    }
+    writeln!(
+        text,
+        "\nstatic const RecompSection recomp_sections[] = {{\n{rows}}};\n"
+    )
+    .unwrap();
+    text.push_str("static const RecompLink recomp_links[] = {\n");
+    let links: Vec<_> = modules.iter().flat_map(|m| &m.overrides.links).collect();
+    for (name, addr) in &links {
+        writeln!(text, "  {{ {}, {addr:#x} }},", c_string(name)).unwrap();
+    }
+    text.push_str("  { 0, 0 },\n};\n\n");
+
+    // Each bundle has its own code table, which the runtime fills in through the descriptor.
+    text.push_str(
+        "__attribute__((visibility(\"hidden\"))) ppc_func_t **ppc_code_table;\n\
+         __attribute__((visibility(\"hidden\"))) uint32_t ppc_code_base, ppc_code_size;\n\n",
+    );
+    let fields = [
+        ("abi_version", "RECOMP_ABI_VERSION".to_string()),
+        ("modules", "recomp_modules".into()),
+        ("module_count", modules.len().to_string()),
+        ("exports", "recomp_exports".into()),
+        ("export_count", export_count.to_string()),
+        ("imports", "recomp_imports".into()),
+        ("import_count", imports().count().to_string()),
+        ("funcs", "recomp_funcs".into()),
+        ("func_count", function_count.to_string()),
+        ("sections", "recomp_sections".into()),
+        ("section_count", count.to_string()),
+        ("links", "recomp_links".into()),
+        ("link_count", links.len().to_string()),
+        ("entry", format!("{:#x}", main.entry)),
+        ("sda_base", format!("{:#x}", main.sda_base)),
+        ("sda2_base", format!("{:#x}", main.sda2_base)),
+        ("stack_size", format!("{:#x}", main.stack_size)),
+        ("sdk_version", main.sdk_version.to_string()),
+        ("title_id", format!("{title_id:#x}ull")),
+        ("mem_base", format!("{mem_base:#x}ull")),
+        ("code_table", "&ppc_code_table".into()),
+        ("code_base", "&ppc_code_base".into()),
+        ("code_size", "&ppc_code_size".into()),
+    ];
+    text.push_str(
+        "__attribute__((visibility(\"default\"))) const RecompBundle recomp_bundle = {\n",
+    );
+    for (field, value) in fields {
+        writeln!(text, "  .{field} = {value},").unwrap();
+    }
+    text.push_str("};\n");
+    image.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    (text, image, blobs)
+}
+
+/// Generated files. A file whose contents did not change keeps its timestamp, so make rebuilds
+/// only what changed.
+struct Output<'a> {
+    dir: &'a Path,
+    written: HashSet<String>,
+}
+
+impl Output<'_> {
+    fn write(&mut self, name: String, contents: &[u8]) -> io::Result<()> {
+        let path = self.dir.join(&name);
+        if fs::read(&path).map_or(true, |old| old != contents) {
+            fs::write(path, contents)?;
+        }
+        self.written.insert(name);
+        Ok(())
+    }
+
+    /// Removes code and section files left from an earlier, larger program.
+    fn remove_stale(&self) -> io::Result<()> {
+        for entry in fs::read_dir(self.dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let generated =
+                name.starts_with("code_") && name.ends_with(".c") || name.starts_with("sec_");
+            if generated && !self.written.contains(&name) {
+                fs::remove_file(self.dir.join(name))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn write(modules: &[Module], out: &Path, options: &Options) -> io::Result<Stats> {
+    fs::create_dir_all(out)?;
+    let mut output = Output {
+        dir: out,
+        written: HashSet::new(),
+    };
+
+    let mut stats = Stats::default();
+    let mut chunk = String::new();
+    let mut chunks = 0;
+    let mut flush = |chunk: &mut String| -> io::Result<()> {
+        let text = format!("#include \"recomp_funcs.h\"\n\n{chunk}");
+        output.write(format!("code_{chunks:03}.c"), text.as_bytes())?;
+        chunk.clear();
+        chunks += 1;
+        Ok(())
+    };
+    for module in modules {
+        let mut emitter = Emitter {
+            program: &module.program,
+            import_base: module.import_base,
+            host_functions: &module.overrides.functions,
+            save_points: &module.overrides.save_points,
+            jumps: GuestJumps::find(&module.program),
+            options,
+            stats: Stats::default(),
+        };
+        for function in &module.program.functions {
+            emitter.function(function, &mut chunk);
+            if chunk.len() >= CHUNK_BYTES {
+                flush(&mut chunk)?;
+            }
+        }
+        stats.instructions += emitter.stats.instructions;
+        stats.bad_branches += emitter.stats.bad_branches;
+        for (key, count) in emitter.stats.unsupported {
+            *stats.unsupported.entry(key).or_default() += count;
+        }
+    }
+    if !chunk.is_empty() {
+        flush(&mut chunk)?;
+    }
+
+    // The bundle's own functions are hidden, so calls between them need no PLT. host_ functions are
+    // the runtime's.
+    let mut header = String::from("#pragma once\n");
+    if options.real_gx2 {
+        header.push_str("#define PPC_GATHER_PIPE 1\n");
+    }
+    header.push_str("#include \"ppc.h\"\n\n#pragma GCC visibility push(hidden)\n");
+    for function in modules.iter().flat_map(|m| &m.program.functions) {
+        writeln!(header, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
+    }
+    let import_count: usize = modules.iter().map(|m| m.program.rpx.imports.len()).sum();
+    for index in 0..import_count {
+        writeln!(header, "void imp_{index}(PPCContext *c);").unwrap();
+    }
+    header.push_str("#pragma GCC visibility pop\n");
+    for host in modules.iter().flat_map(|m| m.overrides.functions.values()) {
+        writeln!(header, "void host_{host}(PPCContext *c);").unwrap();
+    }
+    output.write("recomp_funcs.h".into(), header.as_bytes())?;
+
+    let slot = options
+        .slot
+        .unwrap_or(if modules[0].name.eq_ignore_ascii_case("root") {
+            Slot::Root
+        } else {
+            Slot::Master
+        });
+    let (text, image, blobs) = tables(modules, options.title_id, slot.mem_base());
+    output.write("recomp_tables.c".into(), text.as_bytes())?;
+    output.write("recomp_image.S".into(), image.as_bytes())?;
+    for (file, data) in blobs {
+        output.write(file, data)?;
+    }
+    let runtime = fs::canonicalize(&options.runtime)?;
+    let makefile = format!(
+        "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\ninclude $(RUNTIME)/recomp.mk\n",
+        runtime.display(),
+        options.app,
+        slot.mem_base()
+    );
+    output.write("Makefile".into(), makefile.as_bytes())?;
+    output.remove_stale()?;
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpx::Rpx;
+
+    fn emit_all(rpx: &Rpx) -> String {
+        emit_with(rpx, &BTreeMap::new(), &BTreeSet::new(), false)
+    }
+
+    fn emit_with_hosts(rpx: &Rpx, host_functions: &BTreeMap<u32, String>) -> String {
+        emit_with(rpx, host_functions, &BTreeSet::new(), false)
+    }
+
+    fn emit_with(
+        rpx: &Rpx,
+        host_functions: &BTreeMap<u32, String>,
+        save_points: &BTreeSet<u32>,
+        interrupt_tests: bool,
+    ) -> String {
+        let program = Program::analyze(rpx, &host_functions.keys().copied().collect());
+        let options = Options {
+            runtime: PathBuf::new(),
+            trace_pc: false,
+            title_id: 0,
+            app: String::new(),
+            slot: None,
+            interrupt_tests,
+            real_gx2: false,
+        };
+        let mut emitter = Emitter {
+            program: &program,
+            import_base: 0,
+            host_functions,
+            save_points,
+            jumps: GuestJumps::find(&program),
+            options: &options,
+            stats: Stats::default(),
+        };
+        let mut out = String::new();
+        for function in &program.functions {
+            emitter.function(function, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn function_starts_at_its_entry_when_code_precedes_it() {
+        // 0x1000: blr, 0x1004 (entry): b 0x1000
+        let out = emit_all(&Rpx::from_code(0x1000, 0x1004, &[0x4E80_0020, 0x4BFF_FFFC]));
+        let jump = out.find("goto L_00001004;").expect("jump to the entry");
+        assert!(jump < out.find("L_00001000:").unwrap());
+        assert!(out.contains("L_00001004:"));
+    }
+
+    #[test]
+    fn overridden_function_calls_its_host_function() {
+        // 0x1000 (entry): bl 0x1008, 0x1004: blr, 0x1008: li r3, 1; blr
+        let rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x4800_0009, 0x4E80_0020, 0x3860_0001, 0x4E80_0020],
+        );
+        let hosts = BTreeMap::from([(0x1008, "OSPanic".to_string())]);
+        let out = emit_with_hosts(&rpx, &hosts);
+        assert!(out.contains("void fn_00001008(PPCContext *restrict c) { host_OSPanic(c); }"));
+        assert!(!out.contains("0x1u"));
+        assert!(out.contains("c->lr = 0x1004; fn_00001008(c);"));
+    }
+
+    #[test]
+    fn tail_branch_to_an_overridden_function_calls_its_host_function() {
+        // 0x1000 (entry): b 0x1004, 0x1004: li r3, 1; blr
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[0x4800_0004, 0x3860_0001, 0x4E80_0020]);
+        let hosts = BTreeMap::from([(0x1004, "OSPanic".to_string())]);
+        let out = emit_with_hosts(&rpx, &hosts);
+        assert!(out.contains("void fn_00001004(PPCContext *restrict c) { host_OSPanic(c); }"));
+        assert!(out.contains("TAIL fn_00001004(c);"));
+        assert!(!out.contains("0x1u"));
+    }
+
+    #[test]
+    fn calls_and_tail_calls_use_function_names() {
+        // 0x1000 (entry): bl 0x1008, 0x1004: b 0x1008, 0x1008: blr
+        let out = emit_all(&Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x4800_0009, 0x4800_0004, 0x4E80_0020],
+        ));
+        assert!(out.contains("c->lr = 0x1004; fn_00001008(c);"));
+        assert!(out.contains("TAIL fn_00001008(c);"));
+    }
+
+    #[test]
+    fn calls_to_a_save_point_resume_after_the_call() {
+        // 0x1000 (entry): bl 0x1008, 0x1004: b 0x1008, 0x1008: blr
+        let out = emit_with(
+            &Rpx::from_code(0x1000, 0x1000, &[0x4800_0009, 0x4800_0004, 0x4E80_0020]),
+            &BTreeMap::new(),
+            &BTreeSet::from([0x1008]),
+            false,
+        );
+        let entry =
+            &out[out.find("void fn_00001000").unwrap()..out.find("void fn_00001008").unwrap()];
+        assert!(entry.contains("jmp_buf ppc_jb;"));
+        assert!(entry.contains(
+            "c->lr = 0x1004; if (!_setjmp(ppc_jb)) { ppc_save_point(c, &ppc_jb); fn_00001008(c); }"
+        ));
+        assert!(entry.contains("return fn_00001008(c);") && !entry.contains("TAIL"));
+        let callee = &out[out.find("void fn_00001008").unwrap()..];
+        assert!(!callee.contains("ppc_jb"));
+    }
+
+    #[test]
+    fn loop_registers_are_stored_before_calls_and_loaded_after() {
+        // 0x1000 (entry): li r3, 1; 0x1004: bl 0x1014; addi r3, r3, 1; bdnz 0x1004; blr
+        // 0x1014: blr
+        let out = emit_all(&Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x3860_0001,
+                0x4800_0011,
+                0x3863_0001,
+                0x4200_FFF8,
+                0x4E80_0020,
+                0x4E80_0020,
+            ],
+        ));
+        assert!(out.contains("uint32_t r3 = c->r[3];"));
+        assert!(out.contains(
+            "c->lr = 0x1008; { c->r[3] = r3; c->ctr = ctr; } fn_00001014(c); { r3 = c->r[3]; ctr = c->ctr; }"
+        ));
+        assert!(out.contains("r3 = r3 + 0x1u;"));
+        assert!(out.contains("if (--ctr != 0) { ppc_barrier(); goto L_00001004; }"));
+        assert!(out.contains("{ c->r[3] = r3; c->ctr = ctr; } return;"));
+        assert!(!out.contains("@"));
+    }
+
+    #[test]
+    fn back_edges_test_for_interrupts_with_every_register_in_the_context() {
+        // 0x1000 (entry): li r3, 1; 0x1004: addi r3, r3, 1; bdnz 0x1004; blr
+        let rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x3860_0001, 0x3863_0001, 0x4200_FFFC, 0x4E80_0020],
+        );
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert!(out.contains(
+            "if (--ctr != 0) { ppc_barrier(); if (ppc_attention(c)) { { c->r[3] = r3; c->ctr = ctr; } ppc_interrupt(c, 0x1008); { r3 = c->r[3]; ctr = c->ctr; } } goto L_00001004; }"
+        ));
+        assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn switches_through_a_table_of_offsets_go_to_their_cases() {
+        // 0x1000 (entry): lis r10, 0x1000; stw r10, 8(r1); cmplwi r3, 2; bgt 0x1028 or bgtlr
+        // 0x1010: lwz r10, 8(r1); slwi r9, r3, 2; lwzx r9, r10, r9; add r9, r9, r10; mtctr r9; bctr
+        // 0x1028: blr; 0x102C: li r3, 5; blr; 0x1034: li r3, 6; blr
+        // 0x10000000: offsets of 0x1034, 0x102C and 0x1034 from the table
+        for guard in [0x4181_001C, 0x4D81_0020] {
+            let mut rpx = Rpx::from_code(
+                0x1000,
+                0x1000,
+                &[
+                    0x3D40_1000,
+                    0x9141_0008,
+                    0x2803_0002,
+                    guard,
+                    0x8141_0008,
+                    0x5469_103A,
+                    0x7D2A_482E,
+                    0x7D29_5214,
+                    0x7D29_03A6,
+                    ppc::BCTR,
+                    0x4E80_0020,
+                    0x3860_0005,
+                    0x4E80_0020,
+                    0x3860_0006,
+                    0x4E80_0020,
+                ],
+            );
+            rpx.add_data(0x1000_0000, &[0xF000_1034, 0xF000_102C, 0xF000_1034]);
+            let out = emit_all(&rpx);
+            assert!(out.contains(
+                "switch (c->ctr) { case 0x102c: goto L_0000102C; case 0x1034: goto L_00001034; default:"
+            ));
+        }
+    }
+
+    #[test]
+    fn registers_outside_loops_stay_in_the_context() {
+        // 0x1000 (entry): li r3, 1; addi r3, r3, 1; blr
+        let out = emit_all(&Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x3860_0001, 0x3863_0001, 0x4E80_0020],
+        ));
+        assert!(out.contains("c->r[3] = c->r[3] + 0x1u;"));
+        assert!(out.contains("/* 00001008 */ return;"));
+    }
+
+    #[test]
+    fn locals_skip_members_and_other_names() {
+        let (used, written) =
+            locals_in("c->ctr = ctr; f64_bits(f31); ps0 = cr7; addc_(&ca, r32, r0 == 1); --ctr");
+        let names = |set| Local::all(set).map(Local::name).collect::<Vec<_>>();
+        assert_eq!(names(used), ["r0", "f31", "ps0", "cr7", "ctr", "ca"]);
+        assert_eq!(names(written), ["ps0", "ctr", "ca"]);
+    }
+
+    #[test]
+    fn only_changed_registers_are_stored() {
+        // 0x1000 (entry): bl 0x1014; mr r3, r31; bl 0x1014; bdnz 0x1000; blr; 0x1014: blr
+        let out = emit_all(&Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x4800_0015,
+                0x7FE3_FB78,
+                0x4800_000D,
+                0x4200_FFF4,
+                0x4E80_0020,
+                0x4E80_0020,
+            ],
+        ));
+        assert!(out.contains(
+            "/* 00001000 */ c->lr = 0x1004; { c->ctr = ctr; } fn_00001014(c); { r3 = c->r[3]; r31 = c->r[31]; ctr = c->ctr; }"
+        ));
+        assert!(out.contains("/* 00001008 */ c->lr = 0x100c; { c->r[3] = r3; } fn_00001014(c);"));
+        assert!(out.contains("/* 00001010 */ { c->ctr = ctr; } return;"));
+    }
+
+    #[test]
+    fn conditional_calls_set_lr_whether_or_not_they_call() {
+        // 0x1000 (entry): beql 0x1010; bnectrl; bnelrl; blr; 0x1010: blr
+        let out = emit_all(&Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x4182_0011, 0x4C82_0421, 0x4C82_0021, 0x4E80_0020, 0x4E80_0020],
+        ));
+        assert!(out.contains("c->lr = 0x1004; if ((c->cr[0] & 2)) { fn_00001010(c);  }"));
+        assert!(out.contains("c->lr = 0x1008; if (!(c->cr[0] & 2)) { ppc_lookup(c->ctr)(c);  }"));
+        assert!(out.contains(
+            "{ uint32_t target = c->lr; c->lr = 0x100c; if (!(c->cr[0] & 2)) { ppc_lookup(target)(c);  } }"
+        ));
+    }
+
+    /// A program that calls setjmp(0x100) and, when it returns 0, a function that calls
+    /// longjmp(0x100, 7) from a frame of its own. It returns what the setjmp returned last.
+    /// 0x1000 (entry): prologue; li r3,0x100; bl setjmp; cmpwi r3,0; bne 0x1028; li r3,0x100;
+    ///   bl thrower; li r3,99; 0x1028: epilogue; blr
+    /// 0x1040 setjmp: mflr r0; stw r0,0(r3); stw r1,4(r3); li r3,0; blr
+    /// 0x1054 thrower: prologue; li r4,7; bl longjmp; li r3,55; epilogue; blr
+    /// 0x1080 longjmp: lwz r0,0(r3); mtlr r0; lwz r1,4(r3); mr r3,r4; blr
+    fn setjmp_program() -> Rpx {
+        let prologue = [0x7C08_02A6, 0x9001_0004, 0x9421_FFF0];
+        let epilogue = [0x3821_0010, 0x8001_0004, 0x7C08_03A6, 0x4E80_0020];
+        let mut words = Vec::new();
+        words.extend(prologue);
+        words.extend([0x3860_0100, 0x4800_0031, 0x2C03_0000, 0x4082_0010]);
+        words.extend([0x3860_0100, 0x4800_0035, 0x3860_0063]);
+        words.extend(epilogue);
+        words.extend([0x6000_0000, 0x6000_0000]);
+        words.extend([0x7C08_02A6, 0x9003_0000, 0x9023_0004, 0x3860_0000, 0x4E80_0020]);
+        words.extend(prologue);
+        words.extend([0x3880_0007, 0x4800_001D, 0x3860_0037]);
+        words.extend(epilogue);
+        words.push(0x6000_0000);
+        words.extend([0x8003_0000, 0x7C08_03A6, 0x8023_0004, 0x7C83_2378, 0x4E80_0020]);
+        Rpx::from_code(0x1000, 0x1000, &words)
+    }
+
+    #[test]
+    fn guest_setjmp_and_longjmp_are_found() {
+        let rpx = setjmp_program();
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        let jumps = GuestJumps::find(&program);
+        assert_eq!(jumps.setjmps, BTreeSet::from([0x1040]));
+        assert_eq!(jumps.longjmps, BTreeSet::from([0x1080]));
+        let out = emit_all(&rpx);
+        assert!(out.contains("jmp_buf ppc_jb_00001010;"));
+        assert!(out.contains(
+            "c->lr = 0x1014; if (!_setjmp(ppc_jb_00001010)) { ppc_guest_setjmp(c, &ppc_jb_00001010, __builtin_frame_address(0)); fn_00001040(c); }"
+        ));
+        let longjmp = &out[out.find("void fn_00001080").unwrap()..];
+        assert!(longjmp.contains("const uint32_t ppc_entry_lr = c->lr, ppc_entry_r1 = c->r[1];"));
+        assert!(longjmp.contains("ppc_guest_return(c, ppc_entry_lr, ppc_entry_r1); return;"));
+    }
+
+    #[test]
+    fn guest_longjmp_resumes_after_its_setjmp() {
+        let rpx = setjmp_program();
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        let mut source = String::from(
+            "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
+             #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
+             ppc_func_t **ppc_code_table;\nuint32_t ppc_code_base, ppc_code_size;\n",
+        );
+        for function in &program.functions {
+            writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
+        }
+        source.push_str(&emit_all(&rpx));
+        // Twice, so the second setjmp replaces the first one's record.
+        source.push_str(
+            "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  for (int n = 0; n < 2; n++) {\n\
+             c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
+             if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0) return 1;\n  }\n  return 0;\n}\n",
+        );
+        let dir = std::env::temp_dir().join(format!("rpxrecomp-setjmp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, binary) = (dir.join("test.c"), dir.join("test"));
+        fs::write(&file, source).unwrap();
+        let compile = std::process::Command::new("cc")
+            .args(["-std=gnu2x", "-O2", "-w", "-I"])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+            .arg(&file)
+            .arg("-o")
+            .arg(&binary)
+            .arg("-lm")
+            .status()
+            .unwrap();
+        assert!(compile.success());
+        let status = std::process::Command::new(&binary).status().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn slots_have_their_own_guest_space() {
+        assert_eq!(Slot::parse("root").map(Slot::mem_base), Some(0x1_0000_0000));
+        assert_eq!(
+            Slot::parse("master").map(Slot::mem_base),
+            Some(0x2_0000_0000)
+        );
+        assert_eq!(
+            Slot::parse("overlay").map(Slot::mem_base),
+            Some(0x5_0000_0000)
+        );
+        assert_eq!(Slot::parse("game"), None);
+    }
+}

@@ -1,0 +1,454 @@
+// Host test of the IOS layer: handles, marshalling, async completion and buffer pools. It runs
+// the guest-facing functions on their own, with stand-ins for the rest of the runtime.
+//
+// c++ -std=c++20 -Wall -Iruntime tests/ios_test.cpp runtime/ios.cpp runtime/ios_nodev.cpp
+//     -o ios_test -lpthread && ./ios_test
+#include "ios.h"
+#include "runtime.h"
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <thread>
+
+// The parts of the runtime that ios.cpp uses.
+namespace {
+std::map<std::string, ppc_func_t *> g_functions;
+std::mutex g_lock;
+std::condition_variable_any g_wake;
+
+struct GuestCall {
+    uint32_t function, args[2];
+};
+std::mutex g_calls_lock;
+std::condition_variable g_calls_changed;
+std::vector<GuestCall> g_calls;
+} // namespace
+
+__thread Process *tls_process;
+__thread uint8_t *ppc_mem;
+thread_local const char *tls_host_function;
+
+namespace {
+std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
+    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
+    return types;
+}
+} // namespace
+
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    local_types().emplace_back(create, destroy);
+    return local_types().size() - 1;
+}
+Process::Process(bool) {
+    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
+}
+Process::~Process() {
+    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
+}
+void ppc_no_process(const char *caller) {
+    fprintf(stderr, "%s has no guest process\n", caller);
+    abort();
+}
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
+void log_line(const char *, ...) {}
+namespace kernel {
+void complete_ipc(uint32_t, uint32_t) {}
+} // namespace kernel
+void sched_enter() { g_lock.lock(); }
+void sched_leave() { g_lock.unlock(); }
+void sched_wait(const void *) { g_wake.wait(g_lock); }
+void sched_notify(const void *) { g_wake.notify_all(); }
+void fatal(const char *format, ...) { throw std::runtime_error(format); }
+void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t) {
+    std::thread([body, process = tls_process] {
+        ProcessScope scope(process);
+        PPCContext context{};
+        body(&context);
+    }).detach();
+}
+uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
+    std::lock_guard lock(g_calls_lock);
+    g_calls.push_back({function, {a0, a1}});
+    g_calls_changed.notify_all();
+    return 0;
+}
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(condition)                                                            \
+    do {                                                                            \
+        if (!(condition)) {                                                         \
+            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+// Calls a guest-facing function by name, as recompiled code does.
+int32_t call(const char *name, std::initializer_list<uint32_t> args) {
+    PPCContext c{};
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    g_functions.at(name)(&c);
+    return (int32_t)c.r[3];
+}
+
+int32_t open_device(const char *path, uint32_t mode = 0) {
+    constexpr uint32_t kName = 0x10000100;
+    memset(host(kName), 'x', 0x40);
+    memcpy(host(kName), path, strlen(path) + 1);
+    return call("IOS_Open", {kName, mode});
+}
+
+// Records what a device was asked and answers with result.
+class Recorder : public ios::Device {
+public:
+    int32_t result = 0;
+    int32_t opened = 0, closed = -1;
+    std::string path;
+    uint32_t mode = 0, calls = 0;
+    ios::Ioctl ioctl_request;
+    ios::Ioctlv ioctlv_request;
+
+    int32_t open(const char *open_path, uint32_t open_mode) override {
+        path = open_path;
+        mode = open_mode;
+        return opened;
+    }
+    int32_t close(int32_t fd) override {
+        closed = fd;
+        return result;
+    }
+    int32_t ioctl(int32_t, const ios::Ioctl &request) override {
+        calls++;
+        ioctl_request = request;
+        return result;
+    }
+    int32_t ioctlv(int32_t, const ios::Ioctlv &request) override {
+        calls++;
+        ioctlv_request = request;
+        return result;
+    }
+};
+
+Recorder *g_recorder, *g_special;
+
+// Keeps every ioctl, as an IOSU manager holds a request until an event answers it.
+class Keeper : public ios::Device {
+public:
+    std::vector<ios::Request> kept;
+
+    int32_t open(const char *, uint32_t) override { return 0; }
+    int32_t close(int32_t) override { return 0; }
+    int32_t ioctl(int32_t, const ios::Ioctl &) override { return keep(); }
+    int32_t ioctlv(int32_t, const ios::Ioctlv &) override { return keep(); }
+
+private:
+    int32_t keep() {
+        kept.push_back(ios::current_request());
+        return ios::kKeep;
+    }
+};
+
+Keeper *g_keeper;
+
+void test_open_and_handles() {
+    CHECK(open_device("/dev/missing") == ios::kNotFound);
+    CHECK(open_device("") == ios::kNotFound);
+    CHECK(call("IOS_Open", {0, 0}) == ios::kInvalidArgument);
+    // 0x20 bytes without a terminator do not fit the request.
+    memset(host(0x10000200), 'a', 0x20);
+    CHECK(call("IOS_Open", {0x10000200, 0}) == ios::kMax);
+
+    g_recorder->opened = 7;
+    int32_t first = open_device("/dev/test", 3);
+    CHECK(first == 0x1000); // slot 0, generation 1
+    CHECK(g_recorder->path == "/dev/test" && g_recorder->mode == 3);
+    int32_t second = open_device("/dev/test/sub");
+    CHECK(second == 0x2001); // slot 1, generation 2
+    CHECK(g_recorder->path == "/dev/test/sub");
+
+    // The longest registered prefix wins.
+    g_special->opened = 0;
+    int32_t special = open_device("/dev/test/special1");
+    CHECK(special == 0x3002 && g_special->path == "/dev/test/special1");
+
+    // A failed open takes no slot, but its generation is used: the kernel numbers the handle as it
+    // reserves the slot.
+    g_recorder->opened = ios::kInvalid;
+    CHECK(open_device("/dev/test") == ios::kInvalid);
+    g_recorder->opened = 9;
+
+    // Close frees the slot; its handle is stale and the slot comes back with a new generation.
+    g_recorder->result = 0;
+    CHECK(call("IOS_Close", {(uint32_t)first}) == 0 && g_recorder->closed == 7);
+    CHECK(call("IOS_Close", {(uint32_t)first}) == ios::kNotFound);
+    CHECK(call("IOS_Ioctl", {(uint32_t)first, 1, 0, 0, 0, 0}) == ios::kNotFound);
+    int32_t reused = open_device("/dev/test");
+    CHECK(reused == 0x5000);
+    CHECK(call("IOS_Close", {(uint32_t)reused}) == 0 && g_recorder->closed == 9);
+
+    // Bad slot numbers and negative handles are -4.
+    CHECK(call("IOS_Close", {0x1060}) == ios::kInvalid);
+    CHECK(call("IOS_Close", {(uint32_t)-1}) == ios::kInvalid);
+
+    // The service's close error is returned, but the handle is gone.
+    g_recorder->result = g_special->result = -21;
+    CHECK(call("IOS_Close", {(uint32_t)second}) == -21);
+    CHECK(call("IOS_Close", {(uint32_t)second}) == ios::kNotFound);
+    CHECK(call("IOS_Close", {(uint32_t)special}) == -21 && g_special->closed == 0);
+    g_recorder->result = g_special->result = 0;
+}
+
+void test_quota() {
+    std::vector<int32_t> handles;
+    for (int i = 0; i < 96; i++) {
+        handles.push_back(open_device("/dev/test"));
+        CHECK(handles.back() >= 0);
+    }
+    CHECK(open_device("/dev/test") == ios::kQuota);
+    CHECK(call("IOS_Close", {(uint32_t)handles[10]}) == 0);
+    int32_t again = open_device("/dev/test");
+    CHECK(again >= 0 && (again & 0xFFF) == 10 && again != handles[10]);
+    for (int32_t handle : handles)
+        if (handle != handles[10]) CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+    CHECK(call("IOS_Close", {(uint32_t)again}) == 0);
+}
+
+void test_ioctl() {
+    int32_t handle = open_device("/dev/test");
+    g_recorder->result = 5;
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 0x40, 0x10001000, 0x14, 0x10001080, 0x20}) == 5);
+    CHECK(g_recorder->ioctl_request.cmd == 0x40);
+    CHECK(g_recorder->ioctl_request.in.addr == 0x10001000 && g_recorder->ioctl_request.in.len == 0x14);
+    CHECK(g_recorder->ioctl_request.out.addr == 0x10001080 && g_recorder->ioctl_request.out.len == 0x20);
+
+    // A NULL buffer with a length is -29 and does not reach the device.
+    uint32_t before = g_recorder->calls;
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, 0, 4, 0x10001080, 0x20}) == ios::kInvalidArgument);
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, 0x10001000, 4, 0, 4}) == ios::kInvalidArgument);
+    CHECK(g_recorder->calls == before);
+    // NULL with no length is fine.
+    CHECK(call("IOS_Ioctl", {(uint32_t)handle, 1, 0, 0, 0, 0}) == 5);
+    g_recorder->result = 0;
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+}
+
+void put_vector(uint32_t array, int index, uint32_t addr, uint32_t len) {
+    st32(array + index * 12, addr);
+    st32(array + index * 12 + 4, len);
+    st32(array + index * 12 + 8, 0xDEADBEEF);
+}
+
+void test_ioctlv() {
+    int32_t handle = open_device("/dev/test");
+    constexpr uint32_t kVectors = 0x10002000;
+    put_vector(kVectors, 0, 0x10003000, 0x10);
+    put_vector(kVectors, 1, 0x10003100, 0x20);
+    put_vector(kVectors, 2, 0x10003200, 0x30);
+    g_recorder->result = 3;
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 0x77, 2, 1, kVectors}) == 3);
+    const ios::Ioctlv &request = g_recorder->ioctlv_request;
+    CHECK(request.cmd == 0x77 && request.in.size() == 2 && request.out.size() == 1);
+    CHECK(request.in[0].addr == 0x10003000 && request.in[0].len == 0x10);
+    CHECK(request.in[1].addr == 0x10003100 && request.in[1].len == 0x20);
+    CHECK(request.out[0].addr == 0x10003200 && request.out[0].len == 0x30);
+    // The guest's array is left as it was.
+    CHECK(ld32(kVectors + 8) == 0xDEADBEEF);
+
+    // Counts of zero on either side.
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0, 3, kVectors}) == 3);
+    CHECK(g_recorder->ioctlv_request.in.empty() && g_recorder->ioctlv_request.out.size() == 3);
+    CHECK(g_recorder->ioctlv_request.out[2].addr == 0x10003200);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0, 0, 0}) == 3);
+
+    // A NULL base with a length is -29, with none it passes.
+    uint32_t before = g_recorder->calls;
+    put_vector(kVectors, 1, 0, 0x20);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 2, 1, kVectors}) == ios::kInvalidArgument);
+    CHECK(g_recorder->calls == before);
+    put_vector(kVectors, 1, 0, 0);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 2, 1, kVectors}) == 3);
+    // An array that does not fit the address space.
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0x20000000, 0x20000000, kVectors}) == ios::kInvalidArgument);
+    g_recorder->result = 0;
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+}
+
+bool wait_for_calls(size_t count) {
+    std::unique_lock lock(g_calls_lock);
+    return g_calls_changed.wait_for(lock, std::chrono::seconds(5), [&] { return g_calls.size() >= count; });
+}
+
+void test_async() {
+    int32_t handle = open_device("/dev/test");
+    g_recorder->result = 11;
+    uint32_t before = g_recorder->calls;
+    CHECK(call("IOS_IoctlAsync", {(uint32_t)handle, 2, 0x10001000, 4, 0x10001080, 4, 0xCB000001, 0x1111}) == 0);
+    CHECK(wait_for_calls(1));
+    CHECK(g_calls[0].function == 0xCB000001 && g_calls[0].args[0] == 11 && g_calls[0].args[1] == 0x1111);
+    CHECK(g_recorder->calls == before + 1 && g_recorder->ioctl_request.cmd == 2);
+
+    constexpr uint32_t kVectors = 0x10002000;
+    put_vector(kVectors, 0, 0x10003000, 0x10);
+    g_recorder->result = ios::kInvalid;
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 9, 1, 0, kVectors, 0xCB000002, 0x2222}) == 0);
+    CHECK(wait_for_calls(2));
+    CHECK(g_calls[1].function == 0xCB000002 && (int32_t)g_calls[1].args[0] == ios::kInvalid &&
+          g_calls[1].args[1] == 0x2222);
+    CHECK(g_recorder->ioctlv_request.cmd == 9 && g_recorder->ioctlv_request.in.size() == 1);
+
+    // A stale handle is delivered to the callback, not returned.
+    CHECK(call("IOS_IoctlAsync", {0x7005, 2, 0, 0, 0, 0, 0xCB000003, 0x3333}) == 0);
+    CHECK(wait_for_calls(3));
+    CHECK((int32_t)g_calls[2].args[0] == ios::kNotFound);
+
+    // Arguments that are wrong are returned and nothing is delivered.
+    before = g_recorder->calls;
+    CHECK(call("IOS_IoctlAsync", {(uint32_t)handle, 2, 0, 4, 0, 0, 0xCB000004, 0}) == ios::kInvalidArgument);
+    CHECK(call("IOS_IoctlAsync", {(uint32_t)handle, 2, 0, 0, 0, 0, 0, 0}) == ios::kInvalidArgument);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 9, 1, 0, kVectors, 0, 0}) == ios::kInvalidArgument);
+    CHECK(g_recorder->calls == before);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(g_calls.size() == 3);
+    g_recorder->result = 0;
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+}
+
+// A device that keeps an asynchronous request answers it later, through the callback.
+void test_async_kept() {
+    int32_t handle = open_device("/dev/keep");
+    size_t delivered = g_calls.size();
+    CHECK(call("IOS_IoctlAsync", {(uint32_t)handle, 2, 0, 0, 0x10001080, 4, 0xCB000005, 0x5555}) == 0);
+    constexpr uint32_t kVectors = 0x10002000;
+    put_vector(kVectors, 0, 0x10003000, 0x10);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x15ff6, 0, 1, kVectors, 0xCB000006, 0x6666}) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(g_calls.size() == delivered && g_keeper->kept.size() == 2);
+    if (g_keeper->kept.size() != 2) return;
+    CHECK(g_keeper->kept[0].callback == 0xCB000005 && g_keeper->kept[0].context == 0x5555);
+    CHECK(g_keeper->kept[0].handle == handle && g_keeper->kept[0].process == tls_process);
+    // The request after an asynchronous one is not taken for it.
+    CHECK(ios::current_request().callback == 0);
+
+    sched_enter();
+    ios::answer(g_keeper->kept[1], 7);
+    ios::answer(g_keeper->kept[0], ios::kInvalid);
+    sched_leave();
+    CHECK(wait_for_calls(delivered + 2));
+    CHECK(g_calls[delivered].function == 0xCB000006 && g_calls[delivered].args[0] == 7 &&
+          g_calls[delivered].args[1] == 0x6666);
+    CHECK(g_calls[delivered + 1].function == 0xCB000005 && (int32_t)g_calls[delivered + 1].args[0] == ios::kInvalid &&
+          g_calls[delivered + 1].args[1] == 0x5555);
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+}
+
+void test_pools() {
+    constexpr uint32_t kCount = 0x10005000, kAttributes = 0x10005010;
+    // The Menu's pool for core 1 as the log of a run shows it: 0x67E bytes of 0x100-byte buffers
+    // at an address that is not a multiple of 4.
+    int32_t pool = call("IPCBufPoolCreate", {0x101666BE, 0x67E, 0x100, kCount, 1});
+    CHECK((uint32_t)pool == 0x101666C0 && ld32(kCount) == 5);
+    uint32_t buffers[5];
+    for (int i = 0; i < 5; i++) {
+        buffers[i] = call("IPCBufPoolAllocate", {(uint32_t)pool, 0x100});
+        CHECK(buffers[i] == 0x10166740u + i * 0x100);
+    }
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x100}) == 0);
+    CHECK(call("IPCBufPoolGetAttributes", {(uint32_t)pool, kAttributes}) == 0);
+    CHECK(ld32(kAttributes) == 0x100 && ld32(kAttributes + 4) == 5 && ld32(kAttributes + 8) == 0);
+    // Free buffers come back in the order they were freed; an address inside one frees it.
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[3] + 0x10}) == 0);
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[1]}) == 0);
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[0]}) == 0);
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x80}) == (int32_t)buffers[3]);
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x101}) == 0);
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x100}) == (int32_t)buffers[1]);
+    // Addresses outside the buffers and unknown pools are -4, and so is freeing into a full pool.
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, 0x10166740 - 4}) == ios::kInvalid);
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, 0x10166740 + 5 * 0x100}) == ios::kInvalid);
+    CHECK(call("IPCBufPoolFree", {0x12345678, buffers[0]}) == ios::kInvalid);
+    CHECK(call("IPCBufPoolGetAttributes", {0x12345678, kAttributes}) == ios::kInvalid);
+    CHECK(call("IPCBufPoolAllocate", {0x12345678, 4}) == 0);
+    for (int i : {3, 1, 2, 4}) CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[i]}) == 0);
+    CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[0]}) == ios::kInvalid);
+
+    // Many small buffers: the free queue takes space from the same range, and the buffers end
+    // where the range does.
+    memset(host(0x10170000), 0xAA, 0x10000);
+    pool = call("IPCBufPoolCreate", {0x10170000, 0x10000, 0x40, kCount, 0});
+    CHECK((uint32_t)pool == 0x10170000 && ld32(kCount) == 958);
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x40}) == 0x10171080);
+    CHECK(ld8(0x10170000) == 0 && ld8(0x1017FFFF) == 0);
+
+    // A range that starts on a multiple of 0x40.
+    pool = call("IPCBufPoolCreate", {0x10166040, 0x67E, 0x100, kCount, 0});
+    CHECK((uint32_t)pool == 0x10166040 && ld32(kCount) == 5);
+    CHECK(call("IPCBufPoolAllocate", {(uint32_t)pool, 0x100}) == 0x101660C0);
+
+    // Ranges that cannot hold two buffers and missing arguments.
+    st32(kCount, 99);
+    CHECK(call("IPCBufPoolCreate", {0x10190000, 0x80, 0x100, kCount, 0}) == 0 && ld32(kCount) == 0);
+    CHECK(call("IPCBufPoolCreate", {0x10190000, 0x100, 0x100, kCount, 0}) == 0);
+    CHECK(call("IPCBufPoolCreate", {0, 0x2000, 0x100, kCount, 0}) == 0);
+    CHECK(call("IPCBufPoolCreate", {0x10190000, 0, 0x100, kCount, 0}) == 0);
+    CHECK(call("IPCBufPoolCreate", {0x10190000, 0x2000, 0, kCount, 0}) == 0);
+}
+
+void test_no_devices() {
+    int32_t odm = open_device("/dev/odm");
+    CHECK(odm >= 0);
+    constexpr uint32_t kBuffer = 0x10006000;
+    for (uint32_t cmd : {4u, 5u, 7u, 0xBu}) {
+        memset(host(kBuffer), 0xFF, 0xA0);
+        CHECK(call("IOS_Ioctl", {(uint32_t)odm, cmd, kBuffer, 0x14, kBuffer + 0x80, 0x20}) == 0);
+        CHECK(ld32(kBuffer + 0x80) == 0 && ld32(kBuffer + 0x9C) == 0 && ld32(kBuffer + 0x7C) == 0xFFFFFFFF);
+    }
+    CHECK(call("IOS_Ioctl", {(uint32_t)odm, 6, kBuffer, 0x14, kBuffer + 0x80, 0x20}) == ios::kInvalid);
+    CHECK(call("IOS_Close", {(uint32_t)odm}) == 0);
+
+    CHECK(open_device("/dev/uhs") == ios::kNotFound);
+    CHECK(open_device("/dev/usb_hid") == ios::kNotFound);
+    CHECK(open_device("/dev/usb/btrm") == ios::kNotFound);
+    CHECK(open_device("/dev/ccr_uvc") == ios::kNotFound);
+}
+
+} // namespace
+
+int main() {
+    void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x300000, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (memory == MAP_FAILED) {
+        perror("mmap");
+        return 2;
+    }
+    Process process;
+    process.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    ProcessScope scope(&process);
+    auto recorder = std::make_unique<Recorder>();
+    auto special = std::make_unique<Recorder>();
+    g_recorder = recorder.get();
+    g_special = special.get();
+    auto keeper = std::make_unique<Keeper>();
+    g_keeper = keeper.get();
+    ios::register_device("/dev/keep", std::move(keeper));
+    ios::register_device("/dev/test", std::move(recorder));
+    ios::register_device("/dev/test/special", std::move(special));
+
+    test_open_and_handles();
+    test_quota();
+    test_ioctl();
+    test_ioctlv();
+    test_async();
+    test_async_kept();
+    test_pools();
+    test_no_devices();
+    if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
+    else puts("ios_test: ok");
+    // The callback thread is still waiting on the stand-in lock.
+    fflush(nullptr);
+    _Exit(g_failures ? 1 : 0);
+}

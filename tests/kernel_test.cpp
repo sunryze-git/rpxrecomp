@@ -1,0 +1,689 @@
+// Host test of the kernel layer: root's boot sequence up to the master switch (B-root 11.1 steps
+// 1 to 7) with a fake root and master process, issued as the system calls coreinit makes, then a
+// launch from the master through root's recycle (11.2). Also the host coreinit's OSDriver AutoInit.
+//
+// c++ -std=c++20 -Wall -Iruntime tests/kernel_test.cpp runtime/kernel.cpp -o kernel_test
+//     -lpthread && ./kernel_test
+#define PPC_GATHER_PIPE 1
+#include "ios.h"
+#include "iosu.h"
+#include "kernel.h"
+#include "runtime.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <string>
+#include <thread>
+
+// The program's link table, as a program built with the recompiled coreinit has it.
+uint32_t bundle_link_or_zero(const char *name) {
+    static const std::map<std::string, uint32_t> links = {
+        {"Upid", 0x10013C20},
+        {"TitleId", 0x10013C10},
+        {"ForegroundBucketInit", 0x02015C60},
+        {"DriverInit", 0x02009C70},
+        {"DriverRegister", 0x02009F9C},
+    };
+    auto found = links.find(name);
+    return found == links.end() ? 0 : found->second;
+}
+uint32_t bundle_link(const char *name) {
+    uint32_t addr = bundle_link_or_zero(name);
+    if (!addr) throw std::runtime_error(std::string("no link ") + name);
+    return addr;
+}
+
+// The parts of the runtime that kernel.cpp uses.
+namespace latte {
+void release_bucket() {}
+void acquire_bucket() {}
+}
+namespace avm { void translate_display_address(uint32_t) {} }
+namespace {
+std::recursive_mutex g_lock;
+std::condition_variable_any g_wake;
+struct GuestCall {
+    uint32_t function, args[4];
+};
+std::vector<GuestCall> g_guest_calls;
+std::map<uint32_t, int> g_queue_messages;
+std::map<std::string, ppc_func_t *> g_functions;
+std::map<std::string, uint32_t> g_addresses;
+iosu::CodegenInfo g_prepared_codegen;
+constexpr uint32_t kTestCodegenBase = 0x101D0000;
+} // namespace
+
+__thread Process *tls_process;
+__thread uint8_t *ppc_mem;
+thread_local const char *tls_host_function;
+
+namespace {
+std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
+    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
+    return types;
+}
+} // namespace
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    local_types().push_back({create, destroy});
+    return local_types().size() - 1;
+}
+Process::Process(bool) {
+    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
+}
+Process::~Process() {
+    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
+}
+void ppc_no_process(const char *caller) {
+    fprintf(stderr, "%s has no guest process\n", caller);
+    abort();
+}
+void fatal(const char *format, ...) { throw std::runtime_error(format); }
+void log_line(const char *, ...) {}
+uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
+    if (addr < 0x10000000 || uint64_t(addr) + size > 0x10200000) return nullptr;
+    return MEM(addr);
+}
+void ppc_log_write(const char *, size_t) {}
+void sched_enter() { g_lock.lock(); }
+void sched_leave() { g_lock.unlock(); }
+void sched_notify(const void *) { g_wake.notify_all(); }
+void wake_threads_for_exit() { sched_notify(); }
+void sched_wait(const void *) { g_wake.wait(g_lock); }
+bool sched_wait_until(uint64_t deadline, const void *) {
+    uint64_t now = os_ticks();
+    if (now >= deadline) return false;
+    g_wake.wait_for(g_lock, std::chrono::microseconds((deadline - now) * 1000000 / kTicksPerSecond));
+    return true;
+}
+uint64_t os_ticks() {
+    auto since = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(since).count() * kTicksPerSecond / 1000000;
+}
+uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    g_guest_calls.push_back({addr, {a0, a1, a2, a3}});
+    return 0;
+}
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
+uint32_t hle_address(const char *name) { return g_addresses.emplace(name, 0xC8000000 + 4 * g_addresses.size()).first->second; }
+const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
+bool message_queue_empty(uint32_t queue) { return g_queue_messages[queue] == 0; }
+void message_queue_wait(uint32_t) { g_wake.wait(g_lock); }
+uint32_t Arena::alloc(uint32_t bytes, int32_t) {
+    uint32_t addr = base + size;
+    size += (bytes + 3) & ~3u;
+    return addr;
+}
+
+// The host coreinit's side (coreinit_proc.cpp). The fake processes run the recompiled coreinit, so
+// no message goes to a host system queue.
+std::map<Process *, std::vector<uint8_t>> g_copy_data;
+void kernel::deliver_message(uint32_t) { throw std::runtime_error("message for a program on the host coreinit"); }
+std::vector<uint8_t> kernel::save_copy_data() { return g_copy_data[tls_process]; }
+void kernel::load_copy_data(const std::vector<uint8_t> &data) { g_copy_data[tls_process] = data; }
+
+// coreinit_proc.cpp itself, for its OSDriver functions; its own message and copy data hooks are
+// renamed out of the way of the ones above.
+namespace kernel {
+void proc_deliver_message(uint32_t);
+std::vector<uint8_t> proc_save_copy_data();
+void proc_load_copy_data(const std::vector<uint8_t> &);
+} // namespace kernel
+void message_queue_create(uint32_t, uint32_t) {}
+void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &) { g_queue_messages[queue]++; }
+#define deliver_message proc_deliver_message
+#define save_copy_data proc_save_copy_data
+#define load_copy_data proc_load_copy_data
+#include "../runtime/coreinit_proc.cpp"
+#undef deliver_message
+#undef save_copy_data
+#undef load_copy_data
+
+// The side for programs on all of coreinit (contexts.cpp). The fake processes run only coreinit's
+// exports, over the host scheduler.
+bool kernel::runs_coreinit() { return false; }
+bool kernel::kernel_info(uint32_t, uint32_t, uint32_t) { return false; }
+bool kernel::context_syscall(PPCContext *, uint32_t) { return false; }
+void kernel::wake_cores(Process &) {}
+void kernel::end_contexts(Process &) {}
+void ios::close_process() {}
+int32_t iosu::launch_title(uint32_t, uint64_t, CodegenInfo &area) {
+    area = g_prepared_codegen;
+    return 0;
+}
+uint32_t map_codegen_area(uint32_t size) {
+    if (size != 4096) throw std::runtime_error("unexpected codegen size");
+    return kTestCodegenBase;
+}
+void iosu::close_title(uint32_t) {}
+uint64_t os_time() { return os_ticks(); }
+void set_os_time(uint64_t) {}
+std::pair<uint32_t, uint32_t> shared_font(uint32_t) { throw std::runtime_error("no shared fonts"); }
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(condition)                                                            \
+    do {                                                                            \
+        if (!(condition)) {                                                         \
+            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+constexpr uint64_t kMenuTitle = 0x0005001010040100ull, kSettingsTitle = 0x0005001010047100ull;
+constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull, kDownloadManagementTitle = 0x000500301001810Aull;
+constexpr uint32_t kDownloadManagementUpid = 12;
+
+Process g_root, g_master, g_settings, g_home_menu, g_applet;
+
+bool g_driver_in_foreground = true;
+kernel::HostDriverRegistration g_driver({
+    "TestDriver",
+    [] { g_driver_in_foreground = true; },
+    [] { g_driver_in_foreground = false; },
+});
+
+// Calls a host function the kernel gave the guest, as coreinit's driver loops do.
+uint32_t call(const char *name, uint32_t arg) {
+    PPCContext c{};
+    c.r[3] = arg;
+    ProcessScope scope(&g_root);
+    g_functions.at(name)(&c);
+    return c.r[3];
+}
+constexpr uint32_t kError = 0xFFFFFFFF;
+
+// A system call by a process on a core, as coreinit's stubs make it: the number in r0 << 8.
+PPCContext sc(Process &process, uint32_t number, std::initializer_list<uint32_t> args = {}, uint32_t core = 1) {
+    ProcessScope scope(&process);
+    PPCContext c{};
+    c.r[0] = number << 8;
+    c.core = core;
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    kernel::syscall(&c, 0x0201E000);
+    return c;
+}
+uint32_t result(Process &process, uint32_t number, std::initializer_list<uint32_t> args = {}, uint32_t core = 1) {
+    return sc(process, number, args, core).r[3];
+}
+uint64_t result64(Process &process, uint32_t number) {
+    PPCContext c = sc(process, number);
+    return (uint64_t)c.r[3] << 32 | c.r[4];
+}
+
+uint32_t message(Process &process) { return result(process, 0x2E); }
+
+void release_on_three_cores(Process &process) {
+    for (uint32_t core : {0u, 2u, 1u}) CHECK(result(process, 0x28, {}, core) == 0);
+}
+
+void test_boot() {
+    // Step 1: root is the first process, so it owns the foreground.
+    sched_enter();
+    kernel::create_process(&g_root, kernel::kUpidRoot, 0, false);
+    {
+        ProcessScope scope(&g_root);
+        PPCContext c{};
+        kernel::start_process(&c);
+    }
+    sched_leave();
+    CHECK(g_root.upid == 1);
+    // coreinit's bucket and driver setup run, then the host driver registers with the real
+    // OSDriver_Register: (module, order, functions, context).
+    CHECK(g_guest_calls.size() == 3);
+    CHECK(g_guest_calls[0].function == 0x02015C60 && g_guest_calls[1].function == 0x02009C70);
+    const GuestCall &registration = g_guest_calls[2];
+    CHECK(registration.function == 0x02009F9C && registration.args[0] == 0 && registration.args[3] == 0);
+    {
+        ProcessScope scope(&g_root);
+        CHECK(ld32(0x10013C20) == 1);
+        uint32_t functions = registration.args[2];
+        CHECK(ld32(functions + 4) == 0 && ld32(functions + 0x10) == 0);
+        CHECK(ld32(functions) == hle_address("__KernelHostDriverName0"));
+        CHECK(ld32(functions + 8) == hle_address("__KernelHostDriverAcquired"));
+        CHECK(ld32(functions + 0xC) == hle_address("__KernelHostDriverReleased"));
+        // The name does not depend on the context passed.
+        CHECK(strcmp(guest_string(call("__KernelHostDriverName0", 7)), "TestDriver") == 0);
+    }
+    call("__KernelHostDriverReleased", 0);
+    CHECK(!g_driver_in_foreground);
+    call("__KernelHostDriverAcquired", 0);
+    CHECK(g_driver_in_foreground);
+
+    // Step 2: boot information for a warm boot, and the notification word.
+    constexpr uint32_t kInfo = 0x10100000;
+    {
+        ProcessScope scope(&g_root);
+        memset(MEM(kInfo), 0xFF, 0x500);
+    }
+    CHECK(result(g_root, 0x1A, {2, kInfo, 0x40C, 0}) == 0);
+    {
+        ProcessScope scope(&g_root);
+        CHECK(ld32(kInfo + 8) == 0 && ld32(kInfo + 0x408) == 0 && ld32(kInfo + 0x40C) == 0xFFFFFFFF);
+    }
+    uint32_t notify = result(g_root, 0x27);
+    CHECK(notify != 0);
+    CHECK(result(g_root, 0x27) == notify);
+    PPCContext bucket = sc(g_root, 0x29);
+    CHECK(bucket.r[3] == 0xE0000000 && bucket.r[4] == 0x04000000);
+    CHECK(result(g_root, 0x68) == 0);
+
+    // Step 3: the error display has no process; its stand-in takes the release and hands the
+    // foreground back. The error arguments are kept for it.
+    {
+        ProcessScope scope(&g_root);
+        memset(MEM(kInfo), 0x55, 0xD4);
+    }
+    CHECK(result(g_root, 0x6C, {kInfo, 0xD4}) == 0);
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, 0, 0}) == 0);
+    {
+        ProcessScope scope(&g_root);
+        CHECK(ld32(notify) == (1 | 0x70000));
+    }
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, 0, 0}) == kError);
+    PPCContext target = sc(g_root, 0x69);
+    CHECK(target.r[3] == 1 && target.r[4] == 6);
+    CHECK(message(g_root) == kernel::kRelease);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    {
+        ProcessScope scope(&g_root);
+        CHECK(ld32(notify) == 0);
+    }
+    CHECK(result(g_root, 0x49) == 0);
+    CHECK(result(g_root, 0x28, {}, 0) == 0);
+    CHECK(result(g_root, 0x28, {}, 2) == 0);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    CHECK(result(g_root, 0x28, {}, 1) == 0);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result64(g_root, 0x61) == 0);
+    CHECK(result(g_root, 0x6A) == 0);
+    CHECK(result64(g_root, 0x61) == 0x000500301001110Aull);
+    CHECK(result(g_root, 0x69) == kError);
+    CHECK(sc(g_root, 0x29).r[3] == 0xE0000000);
+
+    // The same for the HOME Menu, which root starts next on a retail console (Root_Start_HBM).
+    CHECK(result(g_root, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    release_on_three_cores(g_root);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+    CHECK(result64(g_root, 0x61) == 0x000500301001010Aull);
+
+    // Step 4: no master yet. coreinit retries ("Process 0 not found (yet)").
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, 0, 0}) == 2);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    // Releasing without a switch pending changes nothing.
+    CHECK(result(g_root, 0x28) == kError);
+}
+
+void test_master_switch() {
+    // Step 5: the master exists, not started yet. The kernel tells coreinit that no title starts
+    // delayed.
+    sched_enter();
+    kernel::create_process(&g_master, kernel::kUpidMenu, kMenuTitle, true);
+    sched_leave();
+    CHECK(result(g_master, 0x68) == 0);
+    CHECK(sc(g_master, 0x29).r[3] == 0 && sc(g_master, 0x29).r[4] == 0);
+    constexpr uint32_t kArgs = 0x10100000, kBuffer = 0x10100100;
+    {
+        ProcessScope scope(&g_root);
+        memcpy(MEM(kArgs), "ARGS", 4);
+    }
+    g_copy_data[&g_root] = {1, 2, 3};
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, kArgs, 4}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    CHECK(message(g_master) == kernel::kNoMessage);
+
+    // Step 6 and 7: root releases on its three cores; the master gets the foreground, root's
+    // arguments and the copy data.
+    release_on_three_cores(g_root);
+    CHECK(sc(g_root, 0x29).r[3] == 0);
+    CHECK(sc(g_master, 0x29).r[3] == 0xE0000000);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    CHECK(result64(g_root, 0x61) == 0);
+    CHECK(message(g_master) == kernel::kAcquire);
+    CHECK(result(g_master, 0x6A) == 0);
+    CHECK(result64(g_root, 0x61) == kMenuTitle);
+    CHECK(g_copy_data[&g_master] == std::vector<uint8_t>({1, 2, 3}));
+    PPCContext args = sc(g_master, 0x2F, {kBuffer, 8});
+    CHECK(args.r[3] == kernel::kUpidRoot && args.r[4] == 0);
+    {
+        ProcessScope scope(&g_master);
+        CHECK(memcmp(MEM(kBuffer), "ARGS", 4) == 0);
+    }
+    // Only the owner of the foreground can release it.
+    CHECK(result(g_root, 0x28) == kError);
+}
+
+void test_waits() {
+    // A blocked receive on the system queue wakes for a kernel message.
+    constexpr uint32_t kQueue = 0x10098D28;
+    std::atomic<bool> woke = false;
+    std::thread waiter([&] {
+        ProcessScope scope(&g_master);
+        kernel::wait_system_message(kQueue);
+        woke = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(!woke);
+    CHECK(result(g_master, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
+    waiter.join();
+    CHECK(woke);
+    CHECK(message(g_master) == kernel::kRelease);
+
+    // A policy request comes back to the caller.
+    CHECK(result(g_master, 0x5A, {0xCCC0FFEE}) == 0);
+    CHECK(message(g_master) == 0xCCC0FFEE);
+
+    // The kernel wait returns after a moment even with nothing to report.
+    auto start = std::chrono::steady_clock::now();
+    CHECK(result(g_root, 0x2C) == 0);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+
+    bool refused = false;
+    try {
+        sc(g_root, 0x99);
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    CHECK(refused);
+}
+
+// The whole system's loader, for the titles that have a program in these tests.
+Process *load(uint64_t title) {
+    if (title == kSettingsTitle) return &g_settings;
+    if (title == kHomeMenuTitle) return &g_home_menu;
+    if (title == kDownloadManagementTitle) return &g_applet;
+    return nullptr;
+}
+std::vector<Process *> g_started;
+void start(Process *process) { g_started.push_back(process); }
+bool started(Process &process) { return std::find(g_started.begin(), g_started.end(), &process) != g_started.end(); }
+
+void test_launch() {
+    sched_enter();
+    kernel::boot_system({load, start, [] { return kMenuTitle; }, [](Process *) {}});
+    sched_leave();
+    // test_waits left the master's switch to root pending.
+    release_on_three_cores(g_master);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+
+    // The master launches a title: the kernel prepares it and tells the master to exit.
+    sched_enter();
+    {
+        ProcessScope scope(&g_master);
+        kernel::launch_title(kSettingsTitle);
+    }
+    sched_leave();
+    CHECK(message(g_master) == kernel::kExit);
+    // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
+    CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    sched_enter();
+    bool exited;
+    {
+        ProcessScope scope(&g_master);
+        exited = kernel::exit_process();
+    }
+    sched_leave();
+    CHECK(exited);
+    CHECK(message(g_root) == 0xAAFECAAA);
+    // Root's recycle on its three cores creates the prepared title's process. Cores 0 and 2 wait
+    // in it until core 1 is in too.
+    std::atomic<int> recycled = 0;
+    std::vector<std::thread> cores;
+    for (uint32_t core : {0u, 2u})
+        cores.emplace_back([&, core] {
+            CHECK(result(g_root, 0x73, {}, core) == 0);
+            recycled++;
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(recycled == 0);
+    CHECK(result(g_root, 0x73, {}, 1) == 0);
+    for (std::thread &core : cores) core.join();
+    CHECK(recycled == 2);
+    CHECK(g_settings.upid == kernel::kUpidGame);
+}
+
+// A sysapp launch from the master (B-root 11.3): the master switches to the HOME Menu, which the
+// kernel creates as UPID 5 and which relaunches the default title. The master exits in the
+// background; the foreground then goes from the HOME Menu to root, which recycles. A title the
+// kernel created starts when it first gets the foreground, in place of an acquire.
+void test_home_menu() {
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    CHECK(!started(g_settings));
+    release_on_three_cores(g_root);
+    CHECK(started(g_settings));
+    CHECK(message(g_settings) == kernel::kNoMessage);
+
+    constexpr uint32_t kArgs = 0x10100200, kBuffer = 0x10100300;
+    {
+        ProcessScope scope(&g_settings);
+        memcpy(MEM(kArgs), "TAG4", 4);
+    }
+    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, kArgs, 4}) == 0);
+    CHECK(g_home_menu.upid == kernel::kUpidHomeMenu);
+    CHECK(message(g_settings) == kernel::kRelease);
+    release_on_three_cores(g_settings);
+    CHECK(started(g_home_menu));
+    CHECK(message(g_home_menu) == kernel::kNoMessage);
+    PPCContext args = sc(g_home_menu, 0x2F, {kBuffer, 4});
+    CHECK(args.r[3] == kernel::kUpidGame);
+    {
+        ProcessScope scope(&g_home_menu);
+        CHECK(memcmp(MEM(kBuffer), "TAG4", 4) == 0);
+    }
+
+    CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
+    CHECK(message(g_settings) == kernel::kExit);
+    CHECK(message(g_home_menu) == kernel::kNoMessage);
+    sched_enter();
+    {
+        ProcessScope scope(&g_settings);
+        kernel::exit_process();
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+    CHECK(sc(g_root, 0x2F, {kBuffer, 0}).r[3] == kernel::kUpidHomeMenu);
+    CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
+    CHECK(message(g_root) == 0xAAFECAAA);
+}
+
+// An applet the HOME Menu switches to starts as its UPID. Closed, Download Management switches back
+// and exits before it releases the foreground, which then goes to the HOME Menu.
+void test_applet() {
+    CHECK(result(g_root, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    release_on_three_cores(g_root);
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(result(g_home_menu, 0x6A) == 0);
+
+    g_prepared_codegen = {4096, 0x80000001};
+    CHECK(result(g_home_menu, 0x2A, {kDownloadManagementUpid, 0, 0}) == 0);
+    g_prepared_codegen = {};
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(started(g_applet));
+    CHECK(g_applet.upid == kDownloadManagementUpid);
+    CHECK(result64(g_applet, 0x4E) == ((uint64_t(kTestCodegenBase) << 32) | 4096));
+    CHECK(result(g_applet, 0x76) == 0x80000001);
+    CHECK(result(g_applet, 0x6E, {1}) == 0 && result(g_applet, 0x77) == 1);
+    CHECK(result64(g_home_menu, 0x4E) == 0 && result(g_home_menu, 0x77) == 0);
+    {
+        ProcessScope scope(&g_applet);
+        st32(kTestCodegenBase, 0xCAFEBABE);
+        CHECK(result(g_applet, 0x78, {kTestCodegenBase + 4092, kTestCodegenBase, 4}) == 0);
+        CHECK(ld32(kTestCodegenBase + 4092) == 0xCAFEBABE);
+        CHECK(result(g_applet, 0x78, {kTestCodegenBase + 4093, kTestCodegenBase, 4}) == kError);
+        CHECK(result(g_applet, 0x78, {kTestCodegenBase, 0xFFFFFFFC, 8}) == kError);
+    }
+
+    CHECK(result(g_applet, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_applet) == kernel::kRelease);
+    sched_enter();
+    {
+        ProcessScope scope(&g_applet);
+        kernel::exit_process();
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(message(g_root) == kernel::kNoMessage);
+}
+
+void test_switch_target_exit() {
+    CHECK(result(g_home_menu, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+
+    CHECK(result(g_root, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    CHECK(result(g_root, 0x28, {}, 0) == 0);
+    sched_enter();
+    {
+        ProcessScope scope(&g_home_menu);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    CHECK(result(g_root, 0x28, {}, 1) == 0);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    CHECK(result(g_root, 0x28, {}, 2) == 0);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+    CHECK(result64(g_root, 0x61) == kHomeMenuTitle);
+
+    CHECK(result(g_root, 0x2A, {kernel::kTargetErrorDisplay, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    CHECK(result(g_root, 0x28, {}, 1) == 0);
+    CHECK(result(g_root, 0x28, {}, 2) == 0);
+    CHECK(message(g_root) == kernel::kNoMessage);
+    CHECK(result(g_root, 0x28, {}, 0) == 0);
+    CHECK(message(g_root) == kernel::kAcquire);
+    CHECK(result(g_root, 0x6A) == 0);
+}
+
+// Drivers the static modules register run AutoInit once after their entries and are told the
+// drivers are not yet initialized; a driver registered later (a dynamic load) is told they are,
+// so it runs its own AutoInit, as nn_acp does. The flag is the process's own.
+void test_driver_auto_init() {
+    constexpr uint32_t kFunctions = 0x101E8000, kOut = 0x101E8100, kAutoInitFunction = 0x02001000;
+    Process process, other;
+    process.mem = other.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    process.system_arena.base = 0x101F0000;
+    other.system_arena.base = 0x101F8000;
+    auto register_driver = [&](Process &owner, uint32_t context) {
+        ProcessScope scope(&owner);
+        const uint32_t functions[5] = {0x02000F00, kAutoInitFunction, 0x02001100, 0x02001200, 0};
+        for (uint32_t n = 0; n < 5; n++) st32(kFunctions + 4 * n, functions[n]);
+        for (uint32_t n = 0; n < 3; n++) st32(kOut + 4 * n, 0xFFFFFFFF);
+        PPCContext c{};
+        c.r[3] = 0x02000000;
+        c.r[5] = kFunctions;
+        c.r[6] = context;
+        c.r[7] = kOut;
+        c.r[8] = kOut + 4;
+        c.r[9] = kOut + 8;
+        g_functions.at("OSDriver_Register")(&c);
+        CHECK(c.r[3] == 0 && ld32(kOut) == 0 && ld32(kOut + 4) == 0);
+        return ld32(kOut + 8);
+    };
+
+    g_guest_calls.clear();
+    CHECK(register_driver(process, 0x1234) == 0);
+    CHECK(g_guest_calls.empty());
+    {
+        ProcessScope scope(&process);
+        PPCContext c{};
+        c.r[3] = 1;
+        c.r[4] = 0x10001000;
+        sched_enter();
+        drivers_auto_init(&c);
+        sched_leave();
+        CHECK(c.r[3] == 1 && c.r[4] == 0x10001000);
+    }
+    CHECK(g_guest_calls.size() == 1 && g_guest_calls[0].function == kAutoInitFunction &&
+          g_guest_calls[0].args[0] == 0x1234);
+
+    g_guest_calls.clear();
+    CHECK(register_driver(process, 0x5678) == 1);
+    CHECK(register_driver(other, 0x9ABC) == 0);
+    CHECK(g_guest_calls.empty());
+}
+
+} // namespace
+
+int main() {
+    void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x200000, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (memory == MAP_FAILED) {
+        perror("mmap");
+        return 2;
+    }
+    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet})
+        process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    g_root.system_arena.base = 0x10180000;
+    g_master.system_arena.base = 0x10190000;
+    g_settings.system_arena.base = 0x101A0000;
+    g_home_menu.system_arena.base = 0x101B0000;
+    g_applet.system_arena.base = 0x101C0000;
+
+    // The generated store helper dispatches by window even when the offset is nonzero.
+    {
+        ProcessScope scope(&g_root);
+        PPCContext c{};
+        auto fast = [&](uint32_t id, uint32_t a = 0, uint32_t b = 0) {
+            c.r[0] = id;
+            c.r[3] = a;
+            c.r[4] = b;
+            kernel::syscall(&c, 0);
+            return c.r[3];
+        };
+        constexpr uint32_t data = 0x10000100;
+        for (c.core = 0; c.core < 2; c.core++) {
+            fast(0x13);
+            fast(0x14, data + 16 * c.core, data + 16 * (1 + c.core));
+            fast(0x15, data + 16 * c.core);
+        }
+        st32(0xFC2A0000, 0x12345678);
+        st64(0xFC2C0004, 0x0102030405060708ull);
+        CHECK(ld8(data) == 0x12 && ld8(data + 3) == 0x78 && ld64(data + 16) == 0x0102030405060708ull);
+        c.core = 1;
+        CHECK(fast(0x17) == data + 24);
+        c.core = 0;
+        CHECK(fast(0x17) == data + 4);
+        fast(0x15, data + 15);
+        st16(0xFC2A0000, 0xFFFF);
+        CHECK(ppc_gather_status(0) == 2 && !ppc_gather_status(1));
+        CHECK(fast(0x17) == data + 15);
+        st8(0xFC2A0000, 0xAB);
+        CHECK(ld8(data + 15) == 0xAB && fast(0x17) == data + 16);
+        fast(0x14, data, data + 16);
+        CHECK(!ppc_gather_status(0));
+        c.core = 0;
+        ProcessScope other(&g_master);
+        CHECK(fast(0x17) == 0);
+    }
+    test_boot();
+    test_master_switch();
+    test_waits();
+    test_launch();
+    test_home_menu();
+    test_applet();
+    test_switch_target_exit();
+    test_driver_auto_init();
+    if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
+    else puts("kernel_test: ok");
+    return g_failures ? 1 : 0;
+}

@@ -1,0 +1,334 @@
+// Host test of the coreinit FS and nn_save calls (fs.cpp, services.cpp) on a virtual NAND in a
+// temporary directory, with stand-ins for the rest of the runtime.
+#include "fs.h"
+#include "runtime.h"
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+
+namespace fsys = std::filesystem;
+
+namespace {
+std::map<std::string, ppc_func_t *> g_functions;
+// Never destroyed: the FS callback thread still waits on them when main returns.
+std::mutex &g_lock = *new std::mutex;
+std::condition_variable_any &g_wake = *new std::condition_variable_any;
+std::thread::id g_issuer;
+std::unique_ptr<Nand> g_nand;
+bool g_act_loaded = false;
+
+// Guest addresses.
+constexpr uint32_t kSendMessage = 0xF000, kGetPersistentId = 0xF100, kCallback = 0xF200;
+constexpr uint32_t kQueue = 0x100, kStack = 0x200, kAsyncData = 0x300, kHandle = 0x310, kStat = 0x400;
+constexpr uint32_t kPath = 0x500, kMode = 0x600, kOut = 0x700, kBuffer = 0x1000, kArena = 0x8000;
+uint8_t g_memory[0x10000];
+
+// A message queue of capacity one, which the issuing thread drains.
+std::mutex g_queue_lock;
+std::condition_variable g_queue_changed;
+std::deque<uint32_t> g_messages;
+struct Callback {
+    uint32_t args[4];
+    bool inline_call;
+};
+std::vector<Callback> g_callbacks;
+int g_inline_sends = 0;
+} // namespace
+
+__thread Process *tls_process;
+__thread uint8_t *ppc_mem;
+thread_local const char *tls_host_function;
+
+namespace {
+std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
+    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
+    return types;
+}
+} // namespace
+
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    local_types().emplace_back(create, destroy);
+    return local_types().size() - 1;
+}
+Process::Process(bool) {
+    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
+}
+Process::~Process() {
+    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
+}
+void ppc_no_process(const char *caller) {
+    fprintf(stderr, "%s has no guest process\n", caller);
+    abort();
+}
+uint32_t Arena::alloc(uint32_t size, int32_t) {
+    uint32_t addr = base;
+    base += (size + 15) & ~15u;
+    return addr;
+}
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
+void log_line(const char *, ...) {}
+void fatal(const char *format, ...) { throw std::runtime_error(format); }
+const char *guest_string(uint32_t addr) { return (const char *)MEM(addr); }
+void sched_enter() { g_lock.lock(); }
+void sched_leave() { g_lock.unlock(); }
+void sched_wait(const void *) { g_wake.wait(g_lock); }
+void sched_notify(const void *) { g_wake.notify_all(); }
+void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t) {
+    std::thread([body, process = tls_process] {
+        ProcessScope scope(process);
+        PPCContext context{};
+        body(&context);
+    }).detach();
+}
+uint32_t hle_address(const char *name) { return strcmp(name, "OSSendMessage") == 0 ? kSendMessage : 0; }
+uint32_t loaded_library_function(const char *library, const char *name) {
+    bool act = g_act_loaded && !strcmp(library, "nn_act") && !strcmp(name, "GetPersistentIdEx__Q2_2nn3actFUc");
+    return act ? kGetPersistentId : 0;
+}
+uint64_t title_id() { return 0x000500101004a100ull; }
+Nand &nand() { return *g_nand; }
+
+// Guest code: it may change every volatile register, as a call does.
+uint32_t guest_call(PPCContext *c, uint32_t function, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    for (int reg = 3; reg <= 12; reg++) c->r[reg] = 0xDEAD0000 | reg;
+    bool on_issuer = std::this_thread::get_id() == g_issuer;
+    if (function == kGetPersistentId) return a0 == 1 ? 0x80000003 : 0;
+    if (function == kCallback) {
+        std::lock_guard lock(g_queue_lock);
+        g_callbacks.push_back({{a0, a1, a2, a3}, on_issuer});
+        g_queue_changed.notify_all();
+        return 0;
+    }
+    if (function == kSendMessage) {
+        std::unique_lock lock(g_queue_lock);
+        // A blocking send to a full queue on the thread that drains it never returns.
+        if (on_issuer && !g_messages.empty()) {
+            g_inline_sends++;
+            return 0;
+        }
+        g_queue_changed.wait(lock, [] { return g_messages.empty(); });
+        g_messages.push_back(ld32(a1));
+        g_queue_changed.notify_all();
+        return 1;
+    }
+    throw std::runtime_error("unexpected guest call");
+}
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(condition)                                                            \
+    do {                                                                            \
+        if (!(condition)) {                                                         \
+            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+// Calls a guest-facing function by name, as recompiled code does.
+int32_t call(const char *name, std::initializer_list<uint32_t> args, uint32_t stack = 0) {
+    PPCContext c{};
+    c.r[1] = stack;
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    g_functions.at(name)(&c);
+    return (int32_t)c.r[3];
+}
+
+uint32_t text(uint32_t addr, const char *value) {
+    strcpy((char *)MEM(addr), value);
+    return addr;
+}
+
+uint32_t stat_mode() { return ld32(kStat + 4); }
+uint32_t stat_size() { return ld32(kStat + 0x10); }
+
+uint32_t open(const char *path, const char *mode) {
+    CHECK(call("FSOpenFile", {1, 2, text(kPath, path), text(kMode, mode), kHandle}) == 0);
+    return ld32(kHandle);
+}
+
+// A write is seen by the stat of the handle and of the path at once.
+void test_stat_after_write() {
+    uint32_t handle = open("/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat", "w");
+    memset(MEM(kBuffer), 's', 100);
+    CHECK(call("FSWriteFile", {1, 2, kBuffer, 1, 100, handle}) == 100);
+    CHECK(call("FSGetStatFile", {1, 2, handle, kStat}) == 0);
+    CHECK(stat_size() == 100);
+    CHECK(call("FSGetStat", {1, 2, kPath, kStat}) == 0);
+    CHECK(stat_size() == 100);
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+}
+
+// The owner may write a save but not the title's content.
+void test_stat_mode() {
+    CHECK(call("FSGetStat", {1, 2, text(kPath, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat"), kStat}) == 0);
+    CHECK(stat_mode() == 0x644);
+    uint32_t handle = open("/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/a.dat", "r");
+    CHECK(call("FSGetStatFile", {1, 2, handle, kStat}) == 0);
+    CHECK(stat_mode() == 0x644);
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+    CHECK(call("FSGetStat", {1, 2, text(kPath, "/vol/content/data.bin"), kStat}) == 0);
+    CHECK(stat_mode() == 0x444);
+    handle = open("/vol/content/data.bin", "r");
+    CHECK(call("FSGetStatFile", {1, 2, handle, kStat}) == 0);
+    CHECK(stat_mode() == 0x444);
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+}
+
+bool wait_for(const std::function<bool()> &done) {
+    std::unique_lock lock(g_queue_lock);
+    return g_queue_changed.wait_for(lock, std::chrono::seconds(5), done);
+}
+
+// FSReadFileAsync(client, block, buffer, size, count, handle, flags, error mask), FSAsyncData on the stack.
+int32_t read_async(uint32_t block, uint32_t handle, uint32_t callback, uint32_t queue) {
+    st32(kAsyncData, callback);
+    st32(kAsyncData + 4, 0x55);
+    st32(kAsyncData + 8, queue);
+    st32(kStack + 8, kAsyncData);
+    return call("FSReadFileAsync", {1, block, kBuffer, 1, 4, handle, 0, 0}, kStack);
+}
+
+// The result comes after the call returns, from another thread, so a program can issue more
+// commands than its queue holds before it drains it.
+void test_async() {
+    uint32_t handle = open("/vol/content/data.bin", "r");
+    CHECK(read_async(0x20, handle, kCallback, 0) == 0);
+    CHECK(wait_for([] { return !g_callbacks.empty(); }));
+    if (!g_callbacks.empty()) {
+        Callback done = g_callbacks[0];
+        CHECK(!done.inline_call);
+        CHECK(done.args[0] == 1 && done.args[1] == 0x20 && done.args[2] == 4 && done.args[3] == 0x55);
+    }
+
+    CHECK(read_async(0x40, handle, 0, kQueue) == 0);
+    CHECK(read_async(0x60, handle, 0, kQueue) == 0);
+    CHECK(g_inline_sends == 0);
+    std::vector<uint32_t> blocks;
+    for (int n = 0; n < 2; n++) {
+        if (!wait_for([] { return !g_messages.empty(); })) break;
+        std::lock_guard lock(g_queue_lock);
+        uint32_t result = g_messages.front();
+        g_messages.pop_front();
+        g_queue_changed.notify_all();
+        CHECK(ld32(result + 0x1C) == 1);
+        CHECK(ld32(result + 0x24) == 4);
+        blocks.push_back(ld32(result + 0x20));
+    }
+    CHECK((blocks == std::vector<uint32_t>{0x40, 0x60}));
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+}
+
+// FSIsEof(client, block, handle, error mask) is OK before the end of the file and FS_STATUS_END
+// (-2) at it, with no error mask; FSIsEofAsync delivers the same status.
+void test_is_eof() {
+    CHECK(g_functions.count("FSIsEof") && g_functions.count("FSIsEofAsync"));
+    if (!g_functions.count("FSIsEof") || !g_functions.count("FSIsEofAsync")) return;
+    uint32_t handle = open("/vol/content/data.bin", "r");
+    CHECK(call("FSIsEof", {1, 2, handle, 0}) == 0);
+    CHECK(call("FSReadFile", {1, 2, kBuffer, 1, 12, handle}) == 12);
+    CHECK(call("FSIsEof", {1, 2, handle, 0}) == -2);
+    size_t callbacks = g_callbacks.size();
+    st32(kAsyncData, kCallback);
+    st32(kAsyncData + 4, 0x66);
+    st32(kAsyncData + 8, 0);
+    CHECK(call("FSIsEofAsync", {1, 0x80, handle, 0, kAsyncData}) == 0);
+    CHECK(wait_for([&] { return g_callbacks.size() > callbacks; }));
+    if (g_callbacks.size() > callbacks) {
+        Callback done = g_callbacks[callbacks];
+        CHECK(done.args[1] == 0x80 && (int32_t)done.args[2] == -2 && done.args[3] == 0x66);
+    }
+    CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+}
+
+// SAVEOpenFile(client, block, slot, path, mode, handle out, error mask): an account's saves are in
+// its persistent ID's directory, which nn::act gives.
+void test_save_account() {
+    std::string user = g_nand->resolve({}, "/vol/storage_mlc01/usr/save/00050010/1004a100/user", NandIntent::Read).host;
+    g_act_loaded = true;
+    CHECK(call("SAVEOpenFile", {1, 2, 1, text(kPath, "slot.dat"), text(kMode, "w"), kHandle, 0}) == 0);
+    CHECK(fsys::exists(user + "/80000003/slot.dat"));
+    CHECK(!fsys::exists(user + "/80000001"));
+    CHECK(call("FSCloseFile", {1, 2, ld32(kHandle)}) == 0);
+    // No account in the slot, or no nn::act to ask.
+    CHECK(call("SAVEOpenFile", {1, 2, 2, kPath, kMode, kHandle, 0}) == -6);
+    g_act_loaded = false;
+    CHECK(call("SAVEOpenFile", {1, 2, 1, kPath, kMode, kHandle, 0}) == -6);
+    CHECK(!fsys::exists(user + "/80000001"));
+    CHECK(call("SAVEOpenFile", {1, 2, 0xFF, kPath, kMode, kHandle, 0}) == 0);
+    CHECK(fsys::exists(user + "/common/slot.dat"));
+    CHECK(call("FSCloseFile", {1, 2, ld32(kHandle)}) == 0);
+}
+
+// SAVEGetSharedSaveDataPath(title ID, path, out, out size)
+void test_shared_save_path() {
+    CHECK(call("SAVEGetSharedSaveDataPath", {0x00050010, 0x1004a000, text(kPath, "db/FFL_ODB.dat"), kOut, 0x100}) == 0);
+    CHECK(!strcmp((const char *)MEM(kOut), "/vol/storage_mlc01/usr/save/00050010/1004a000/user/common/db/FFL_ODB.dat"));
+}
+
+// Imports without an implementation fail when they return an FSStatus.
+void test_fs_status_imports() {
+    CHECK(returns_fs_status("coreinit", "FSRename"));
+    CHECK(returns_fs_status("coreinit", "FSWriteFileAsync"));
+    CHECK(returns_fs_status("coreinit", "FSMount"));
+    CHECK(returns_fs_status("nn_save", "SAVERemove"));
+    CHECK(returns_fs_status("nn_save", "SAVEOpenFileAsync"));
+    CHECK(returns_fs_status("nn_save", "SAVEFlushQuotaAsync"));
+    CHECK(!returns_fs_status("coreinit", "FSInit"));
+    CHECK(!returns_fs_status("coreinit", "FSGetVolumeState"));
+    CHECK(returns_fs_status("coreinit", "FSIsEofAsync"));
+    CHECK(!returns_fs_status("nn_save", "SAVEInit"));
+    CHECK(!returns_fs_status("nn_save", "SAVEGetSharedSaveDataPath"));
+    CHECK(!returns_fs_status("nn_act", "FSRename"));
+    CHECK(!returns_fs_status("coreinit", "OSSendMessage"));
+}
+
+} // namespace
+
+int main() {
+    const char *temp = getenv("TMPDIR");
+    std::string pattern = std::string(temp ? temp : "/tmp") + "/fs-test-XXXXXX";
+    if (!mkdtemp(pattern.data())) {
+        perror("mkdtemp");
+        return 2;
+    }
+    fsys::path vol = pattern;
+    fsys::create_directories(vol / "content");
+    FILE *data = fopen((vol / "content/data.bin").c_str(), "wb");
+    fputs("datadatadata", data);
+    fclose(data);
+    fsys::create_directories(vol / "storage_mlc01/usr/save/00050010/1004a100/user/common");
+    g_nand = Nand::vol(vol.string());
+
+    // Never destroyed: the FS callback thread keeps running.
+    Process *process = new Process;
+    process->mem = g_memory;
+    process->system_arena.base = kArena;
+    ProcessScope scope(process);
+    g_issuer = std::this_thread::get_id();
+
+    test_stat_after_write();
+    test_stat_mode();
+    test_async();
+    test_is_eof();
+    test_save_account();
+    test_shared_save_path();
+    test_fs_status_imports();
+    fsys::remove_all(vol);
+    if (g_failures) {
+        fprintf(stderr, "%d checks failed\n", g_failures);
+        return 1;
+    }
+    puts("fs_test: all checks passed");
+    return 0;
+}

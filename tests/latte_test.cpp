@@ -1,0 +1,224 @@
+// Big-endian guest packet streams, including a CPU-owned fence inside a display list.
+#include "latte_cp.h"
+#include "latte_stats.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+using latte::Result;
+namespace {
+uint8_t ram[4096];
+uint8_t *map(uint32_t address, uint32_t bytes) {
+    return uint64_t(address) + bytes <= sizeof ram ? ram + address : nullptr;
+}
+uint64_t clock_value() { return 0x1122334455667788ull; }
+uint32_t load(uint32_t addr) {
+    uint32_t v;
+    memcpy(&v, ram + addr, 4);
+    return __builtin_bswap32(v);
+}
+uint32_t put(uint32_t addr, std::initializer_list<uint32_t> words) {
+    for (uint32_t v : words) {
+        v = __builtin_bswap32(v);
+        memcpy(ram + addr, &v, 4);
+        addr += 4;
+    }
+    return words.size();
+}
+void nested_fence() {
+    latte::Processor cp(map, clock_value);
+    uint32_t size = put(0x200, {
+        0xC0026900, 2, 0xAA, 0xBB,
+        0xC0053C00, 0x13, 0x802, 0, 5, 0xFF, 10,
+        0x0000304A, 0x40000000,
+        0xC0012D00, 9, 2,
+        0xC0044700, 0x528, 0x812, 0x42000000, 0x12345678, 0xABCDEF01,
+    });
+    uint32_t outer = put(0x100, {
+        0xC0023200, 0x200, 0, size,
+        0xC0033D00, 0x822, 0x40000, 0x10014080, 0,
+    });
+    uint32_t first = put(0x40, {0xC0023200, 0x100, 0, outer});
+    uint64_t stamp = 0;
+    assert(cp.submit({ram + 0x40, first * 4}, 0x20200000, stamp) && stamp == 1);
+    // The submitting function may reuse its local array after TCLSubmitToRing returns.
+    uint32_t second = put(0x40, {0xC0044700, 0x528, 0x832, 0x60000000, 0, 0, 0x80000000});
+    assert(cp.submit({ram + 0x40, second * 4}, 0x20000000, stamp) && stamp == 2);
+    assert(cp.read(0xC114) == first + second + 12 && cp.read(0x8700) == 0);
+    assert(cp.pump(100) == Result::Waiting);
+    assert(cp.read(0x28008) == 0xAA && cp.read(0x2800C) == 0xBB);
+    assert(cp.retired == 0 && !cp.take_interrupt() && load(0x820) == 0);
+    put(0x800, {0x105});
+    // An IB is read as executed. Change the draw count while the processor is parked on WAIT.
+    put(0x200 + 14 * 4, {13});
+    assert(cp.pump(100) == Result::Idle);
+    assert(cp.draws == 1 && cp.last_draw.count == 13);
+    assert(cp.read(0x8700) == cp.read(0xC114));
+    assert(cp.retired == 2 && load(0x820) == 0x10014080);
+    assert(load(0x810) == 0x12345678 && load(0x814) == 0xABCDEF01);
+    assert(load(0x830) == 0x55667788 && load(0x834) == 0x11223344);
+    assert(cp.take_interrupt() == 177 && cp.take_interrupt() == 181 && cp.take_interrupt() == 181);
+    assert(!cp.take_interrupt());
+}
+void command_buffer_read_pointer() {
+    static unsigned waits;
+    latte::Processor cp(map,clock_value,nullptr,nullptr,[] { ++waits; },nullptr);
+    const auto list_words = put(0x200,{0xC0012D00,3,2});
+    const uint32_t end = 0x200 + 4*list_words;
+    auto send = [&](uint32_t value) {
+        const auto size = put(0x100,{0xC0023200,0x200,0,list_words,0xC0033D00,0x822,0x40000,value,0});
+        uint64_t stamp;
+        assert(cp.submit({ram+0x100,size*4},0x20000000,stamp));
+        assert(cp.pump(100) == Result::Idle);
+        assert(load(0x820) == value);
+    };
+    send(end);
+    assert(cp.draws == 1 && waits == 0);
+    send(end+4);
+    assert(cp.draws == 2 && waits == 1);
+}
+void registers_and_draws() {
+    static unsigned invalidations;
+    latte::Processor cp(map, clock_value, nullptr, [](uint32_t addr, uint32_t size) {
+        constexpr std::pair<uint32_t,uint32_t> writes[]{{0x10000,8192},{0x840,8},{0x848,8}};
+        assert(invalidations < std::size(writes) && writes[invalidations] == std::make_pair(addr,size));
+        ++invalidations;
+    });
+    auto n = put(0, {
+        0xC0001000, 0, 0xC0006900, 0x1B2,
+        0xC0002300, 0x02000003, 0xC0017400, 0x202, 0xFF,
+        0xC0002300, 0x01000003, 0xC0017400, 0x1B2, 0x16,
+        0xC0016800, (0x8958 - 0x8000) / 4, 4,
+        0xC0016900, 0x10, 0x12345,
+        0xC0016900, 0x18, (1279u << 10) | 39,
+        0xC0016900, 0x28, 0x2468,
+        0xC0016900, 0x8E, 7,
+        0xC0002A00, 1, 0xC0002F00, 3,
+        0xC0012000, 0, 0,
+        0xC0042701, 100, 0x420, 0, 6, 0,
+        0xC0034300, 0x80800000, 32, 0x100, 4,
+        0xC0053C00, 3, 0x217F, 0, 0, 0x80000000, 4,
+        0xC0004600, 0x16,
+        0xC0033D00, 0x842, 0x10000, 0, 0,
+        0xC0033D00, 0x84B, 0x10000, 0, 0,
+    });
+    uint64_t stamp;
+    assert(cp.submit({ram, n * 4}, 0, stamp));
+    assert(cp.pump(1) == Result::Busy);
+    assert(cp.pump(100) == Result::Idle);
+    assert(cp.read(0x286C8) == 0x16 && cp.read(0x28808) == 0);
+    auto &draw = cp.last_draw;
+    assert(draw.color.address == 0x1234500 && draw.color.pitch == 320 && draw.color.height == 256);
+    assert(draw.color.format == 0x1A && draw.color.array_mode == 4 && draw.color.write_mask == 7);
+    assert(draw.address == 0x420 && draw.primitive == 4 && draw.instances == 3 && draw.count == 6);
+    assert(cp.syncs == 1 && invalidations == 3 && cp.events == 1 && cp.read(0x28A90) == 0x16 && !cp.retired);
+    assert(load(0x840) == 0x55667788 && load(0x844) == 0x11223344);
+    assert(load(0x848) == 0x11223344 && load(0x84C) == 0x55667788);
+    n = put(0, {0xC0002F00, 0, 0xC0012D00, 3, 2});
+    assert(cp.submit({ram, n * 4}, 0, stamp));
+    assert(cp.pump(10) == Result::Idle && cp.last_draw.instances == 1);
+}
+void stream_offsets() {
+    latte::Processor cp(map, clock_value);
+    uint64_t stamp;
+    cp.write(0x8968, 19);
+    put(0x910, {0x01020304});
+    auto n = put(0, {0xC0043400, 0x200, 0, 0, 11, 0,
+                     0xC0043400, 0x207, 0x902, 0, 0, 0,
+                     0xC0043400, 0x104, 0, 0, 0x912, 0,
+                     0xC0043400, 0x002, 0, 0, 0, 0});
+    assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(10) == Result::Idle);
+    assert(cp.read(0x28AFC) == 11 && load(0x900) == 19);
+    assert(cp.read(0x28AEC) == 0x01020304 && cp.read(0x28ADC) == 0);
+    n = put(0, {0xC0043400, 0x202, 0, 0, 0, 0});
+    assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(10) == Result::Idle);
+    assert(cp.read(0x28AFC) == 19);
+    n = put(0, {0xC0043400, 0x205, 0x912, 0, 0x1002, 0});
+    assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(10) == Result::Fault);
+    assert(load(0x910) == 0x01020304 && cp.read(0x28AFC) == 19);
+}
+void ring_wrap() {
+    latte::Processor cp(map, clock_value);
+    std::vector<uint8_t> padding(65530 * 4);
+    for (size_t i = 0; i < padding.size(); i += 4) padding[i] = 0x80;
+    uint64_t stamp = 0;
+    assert(cp.submit(padding, 0, stamp));
+    assert(!cp.submit(padding, 0, stamp));
+    assert(cp.pump(65536) == Result::Idle);
+    put(0, {0x80000000});
+    assert(cp.submit({ram, 4}, 0x20200000, stamp) && stamp == 1);
+    assert(cp.read(0xC114) == 1 && cp.read(0x8700) == 65530);
+    assert(cp.pump(10) == Result::Idle && cp.read(0x8700) == 1);
+}
+void context_shadow() {
+    latte::Processor cp(map, clock_value);
+    uint64_t stamp;
+    put(0x310, {0x12345678, 0});
+    auto n = put(0, {0xC0012800, 0x80000002, 0x80000002,
+                     0xC0036000, 0x200, 0x80000000, 0, 0,
+                     0xC0036100, 0x300, 0, 4, 1,
+                     0xC0016900, 5, 0x87654321});
+    assert(cp.submit({ram, n * 4}, 0, stamp));
+    assert(cp.pump(100) == Result::Idle);
+    assert(cp.read(0x28010) == 0x12345678 && load(0x314) == 0x87654321);
+}
+void idle_load() {
+    static unsigned waits;
+    static uint64_t submitted, completed;
+    latte::Processor cp(map,clock_value,nullptr,nullptr,[] { ++waits; completed = submitted; },nullptr,
+                        [](bool) { return ++submitted; },[] { return completed; },nullptr);
+    uint64_t stamp;
+    // The idle request does not block on GPU work when no pending write overlaps the loaded words.
+    put(0x310,{0x12345678});
+    auto n = put(0,{0xC0012800,0x80000002,0x80000002,0xC0036100,0x300,0x80000000,4,1});
+    assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
+    assert(cp.read(0x28010) == 0x12345678 && waits == 0);
+    // A pending EOP write elsewhere stays queued while the load runs.
+    put(0x310,{0x2468});
+    n = put(0,{0xC0044700,0x528,0x402,0x20000000,0x1357,0,0xC0036100,0x300,0x80000000,4,1});
+    assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
+    assert(cp.read(0x28010) == 0x2468 && load(0x400) == 0 && waits == 0);
+    completed = submitted;
+    cp.publish_completed_writes();
+    assert(load(0x400) == 0x1357);
+    // A pending EOP write into the loaded words is waited for once, then loaded.
+    n = put(0,{0xC0044700,0x528,0x312,0x20000000,0xCAFEF00D,0,0xC0036100,0x300,0x80000000,4,1});
+    assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
+    assert(cp.read(0x28010) == 0xCAFEF00D && waits == 1);
+}
+void invalid(std::initializer_list<uint32_t> words) {
+    latte::Processor cp(map, clock_value);
+    uint64_t stamp;
+    auto n = put(0, words);
+    assert(cp.submit({ram, n * 4}, 0x20000000, stamp));
+    assert(cp.pump(100) == Result::Fault && cp.error && cp.retired == 0 && !cp.take_interrupt());
+    assert(!cp.submit({ram, n * 4}, 0, stamp));
+}
+}
+
+int main() {
+    nested_fence();
+    command_buffer_read_pointer();
+    registers_and_draws();
+    context_shadow();
+    idle_load();
+    stream_offsets();
+    ring_wrap();
+    invalid({0xC0033D00, 2}); // truncated
+    invalid({0xC0023200, 0xF00, 0, 128}); // IB crosses mapped RAM
+    invalid({0xC0023200, 0, 0, 4}); // recursive IB
+    invalid({0xC0026900, 0x3FF, 1, 2}); // register block crosses the context bank
+    invalid({0xC0044700, 0x528, 4094, 0x42000000, 7, 8}); // partial write must fault
+    invalid({0xC000FF00, 0});
+    auto &stats = latte::feature_stats();
+    assert(stats.features.at(std::make_pair(std::string("CP unsupported opcode"), 255u)) == 1);
+    latte::Processor cp(map, clock_value);
+    const uint32_t addr = 0x288BC;
+    uint64_t prior = stats.registers[addr/4];
+    assert(cp.write(addr, 0x1234) && cp.write(addr, 0));
+    assert(stats.registers[addr/4] == prior + 1);
+    auto &raster = stats.context_bits[(0x28814 - 0x28000)/4];
+    assert(cp.write(0x28814, (1u << 19) | (1u << 20)) && cp.write(0x28814, 1u << 19));
+    assert(raster[20] == 1 && raster[19] == 0);
+    puts("latte_test: ok");
+}
