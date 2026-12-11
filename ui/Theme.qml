@@ -19,9 +19,15 @@ QtObject {
     readonly property color bg: "#0e1218"
     readonly property color raised: "#151b23"
     readonly property color raised2: "#1c232d"
+    readonly property color hovered: "#252e3a"
+    readonly property color pressed: "#2b3441"
+    readonly property color selected: "#34404f"
+    readonly property color scrim: "#cc0e1218"
     readonly property color glassTint: "#0f151d"
     readonly property color hairline: "#1affffff"
     readonly property color hairlineStrong: "#33ffffff"
+    // Outline for controls with no text of their own (switch, slider), 3:1 against the panel.
+    readonly property color controlEdge: "#657184"
     readonly property color ink: "#e8edf3"
     readonly property color muted: "#aeb8c6"
     readonly property color accent: "#5bb4e0"
@@ -38,11 +44,11 @@ QtObject {
     readonly property int s6: 32
 
     // Type scale.
-    readonly property int tSmall: 12
-    readonly property int tBody: 13
-    readonly property int tLabel: 15
-    readonly property int tTitle: 18
+    readonly property int tSmall: 13
+    readonly property int tBody: 14
+    readonly property int tLabel: 16
+    readonly property int tTitle: 20
     readonly property int tDisplay: 28
 
-    readonly property int controlHeight: 40
+    readonly property int controlHeight: 44
 }

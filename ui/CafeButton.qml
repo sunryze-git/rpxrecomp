@@ -31,7 +31,7 @@ Button {
         color: control.accented
             ? (control.down ? Qt.darker(Theme.accent, 1.15) : control.hovered ? Qt.lighter(Theme.accent, 1.08) : Theme.accent)
             : control.quiet && !control.hovered && !control.down ? "transparent"
-            : (control.down ? "#2b3441" : control.hovered ? "#252e3a" : Theme.raised2)
+            : (control.down ? Theme.pressed : control.hovered ? Theme.hovered : Theme.raised2)
         Behavior on color { ColorAnimation { duration: 100 } }
 
         FocusRing { visible: control.visualFocus; radius: parent.radius }

@@ -15,6 +15,7 @@ Flickable {
         font.weight: Font.DemiBold
         topPadding: Theme.s6
         bottomPadding: Theme.s2
+        Accessible.role: Accessible.Heading
     }
 
     Column {
@@ -27,6 +28,7 @@ Flickable {
             title: "Placement"
             detail: "Show the GamePad screen beside the TV or hide it"
             Segmented {
+                label: "GamePad placement"
                 model: ["In window", "Hidden"]
                 currentIndex: Preferences.gamepad
                 onCurrentIndexChanged: Preferences.gamepad = currentIndex
@@ -36,6 +38,7 @@ Flickable {
             title: "Layout"
             detail: "How the TV and GamePad screens share the window"
             Segmented {
+                label: "Screen layout"
                 model: ["Automatic", "Side by side", "Stacked"]
                 currentIndex: Preferences.arrangement
                 onCurrentIndexChanged: Preferences.arrangement = currentIndex
@@ -46,6 +49,7 @@ Flickable {
         SettingRow {
             title: "Volume"
             CafeSlider {
+                label: "Volume"
                 value: Preferences.volume
                 onMoved: Preferences.volume = value
             }
@@ -53,6 +57,7 @@ Flickable {
         SettingRow {
             title: "Mute while the menu is open"
             CafeSwitch {
+                label: "Mute while the menu is open"
                 checked: Preferences.muteWhileMenu
                 onToggled: Preferences.muteWhileMenu = checked
             }
@@ -63,6 +68,7 @@ Flickable {
             title: "Corners"
             detail: "How round windows, tiles and controls are"
             Segmented {
+                label: "Corners"
                 model: ["Square", "Soft", "Round"]
                 currentIndex: Preferences.corners
                 onCurrentIndexChanged: Preferences.corners = currentIndex
@@ -72,6 +78,7 @@ Flickable {
             title: "Menu blur"
             detail: "How much of the game shows through the menu"
             CafeSlider {
+                label: "Menu blur"
                 from: 0.3
                 to: 1
                 value: Preferences.blur

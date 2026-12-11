@@ -48,19 +48,26 @@ Item {
         id: scroller
         x: Theme.s6 - 6
         y: Theme.s5 - 6
-        width: page.span + 12
+        width: page.span + 12 + Theme.s4
         height: Math.max(page.row, Math.floor((page.availableHeight + page.gap) / page.row) * page.row - page.gap + 12)
-        contentWidth: width
+        contentWidth: width - Theme.s4
         contentHeight: flow.height + 12
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: CafeScrollBar {}
+        ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1 }
         activeFocusOnTab: true
         Keys.onLeftPressed: page.move(-1)
         Keys.onRightPressed: page.move(1)
         Keys.onUpPressed: page.move(-page.columns)
         Keys.onDownPressed: page.move(page.columns)
         Keys.onReturnPressed: page.play()
+        Keys.onEnterPressed: page.play()
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_Home) page.move(-page.current)
+            else if (event.key === Qt.Key_End) page.move(titles.rowCount())
+            else return
+            event.accepted = true
+        }
 
         Flow {
             id: flow
@@ -79,6 +86,9 @@ Item {
                     required property int index
                     width: page.tile
                     height: page.tile + page.labelHeight
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: cell.name
+                    Accessible.selected: page.current === cell.index
 
                     Rectangle {
                         id: art
@@ -171,7 +181,6 @@ Item {
             anchors.rightMargin: Theme.s6
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
-            CafeButton { text: "Options" }
             CafeButton {
                 text: page.starting ? "Starting" : "Play"
                 primary: true

@@ -95,7 +95,7 @@ Item {
         width: hintText.implicitWidth + 2 * Theme.s4
         height: 36
         radius: height / 2
-        color: "#cc0e1218"
+        color: Theme.scrim
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0

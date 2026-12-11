@@ -49,6 +49,12 @@ Item {
                     activeFocusOnTab: true
                     Keys.onReturnPressed: nav.current = index
                     Keys.onSpacePressed: nav.current = index
+                    Keys.onLeftPressed: tabItems.itemAt(Math.max(0, index - 1)).forceActiveFocus()
+                    Keys.onRightPressed: tabItems.itemAt(Math.min(tabItems.count - 1, index + 1)).forceActiveFocus()
+                    Accessible.role: Accessible.PageTab
+                    Accessible.name: modelData
+                    Accessible.selected: selected
+                    Accessible.onPressAction: nav.current = index
 
                     Text {
                         id: label
@@ -99,11 +105,12 @@ Item {
                     width: 8
                     height: 8
                     radius: 4
+                    Accessible.ignored: true
                     color: shell.running || NandStore.exists ? Theme.good : Theme.danger
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: shell.width >= 900 || shell.running
+                    visible: shell.width >= 700 || shell.running
                     text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
                     color: Theme.muted
                     font.pixelSize: Theme.tBody

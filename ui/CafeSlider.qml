@@ -6,7 +6,9 @@ Slider {
     implicitWidth: 220
     implicitHeight: Theme.controlHeight
     padding: 0
+    property string label
     activeFocusOnTab: true
+    Accessible.name: label
 
     background: Rectangle {
         x: control.leftPadding
@@ -15,7 +17,7 @@ Slider {
         height: 4
         radius: 2
         color: Theme.raised2
-        border.color: Theme.hairline
+        border.color: Theme.controlEdge
 
         Rectangle {
             width: control.visualPosition * parent.width

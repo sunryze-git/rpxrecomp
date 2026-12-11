@@ -6,14 +6,16 @@ Switch {
     implicitWidth: 48
     implicitHeight: 28
     padding: 0
+    property string label
     activeFocusOnTab: true
+    Accessible.name: label
 
     indicator: Rectangle {
         width: control.implicitWidth
         height: control.implicitHeight
         radius: height / 2
         color: control.checked ? Theme.accent : Theme.raised2
-        border.color: control.checked ? "transparent" : Theme.hairlineStrong
+        border.color: control.checked ? "transparent" : Theme.controlEdge
         Behavior on color { ColorAnimation { duration: 140 } }
 
         Rectangle {

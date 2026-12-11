@@ -30,7 +30,7 @@ ListView {
         required property string time
         required property string text
         required property bool error
-        height: 26
+        height: 28
         spacing: Theme.s4
         Text {
             text: parent.time
