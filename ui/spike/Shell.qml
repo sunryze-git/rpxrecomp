@@ -1,0 +1,146 @@
+import QtQuick
+
+// The manager: a top bar with the sections, and the current section below it.
+Item {
+    id: shell
+    property alias page: nav.current
+    property bool running: false
+    property string runningTitle
+    signal launch(string title)
+    signal resume
+    signal stop
+
+    QtObject {
+        id: nav
+        property int current: 0
+    }
+
+    Item {
+        id: bar
+        width: parent.width
+        height: 64
+
+        Text {
+            id: brand
+            x: Theme.s6
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Cafe"
+            color: Theme.ink
+            font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
+        }
+
+        Row {
+            id: tabs
+            x: brand.x + brand.width + Theme.s5
+            height: parent.height
+            Repeater {
+                id: tabItems
+                model: ["Library", "NAND", "Settings", "Logs"]
+                delegate: Item {
+                    id: tab
+                    required property string modelData
+                    required property int index
+                    readonly property bool selected: nav.current === index
+                    width: label.implicitWidth + 2 * Theme.s4
+                    height: tabs.height
+                    activeFocusOnTab: true
+                    Keys.onReturnPressed: nav.current = index
+                    Keys.onSpacePressed: nav.current = index
+
+                    Text {
+                        id: label
+                        anchors.centerIn: parent
+                        text: tab.modelData
+                        color: tab.selected ? Theme.ink : Theme.muted
+                        font.pixelSize: Theme.tLabel
+                        font.weight: Font.Medium
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: parent.width - Theme.s2
+                        height: 36
+                        radius: Theme.rControl
+                        color: "transparent"
+                        FocusRing { visible: tab.activeFocus; radius: parent.radius }
+                    }
+                    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: { nav.current = tab.index; tab.forceActiveFocus() } }
+                }
+            }
+        }
+
+        Rectangle {
+            readonly property Item target: tabItems.itemAt(nav.current)
+            y: bar.height - 2
+            height: 2
+            radius: 1
+            color: Theme.accent
+            x: target ? tabs.x + target.x + Theme.s4 : 0
+            width: target ? target.width - 2 * Theme.s4 : 0
+            Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+        }
+
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.s6
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+
+            Row {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.s2
+                rightPadding: Theme.s2
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: Theme.good
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: shell.width >= 900 || shell.running
+                    text: shell.running ? shell.runningTitle : "NAND healthy"
+                    color: Theme.muted
+                    font.pixelSize: Theme.tBody
+                }
+            }
+            CafeButton {
+                visible: shell.running
+                text: "Resume"
+                primary: true
+                onClicked: shell.resume()
+            }
+            CafeButton {
+                visible: shell.running
+                text: "Stop"
+                danger: true
+                quiet: true
+                onClicked: shell.stop()
+            }
+        }
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Theme.hairline
+        }
+    }
+
+    Loader {
+        id: pages
+        y: bar.height
+        width: parent.width
+        height: parent.height - bar.height
+        sourceComponent: [library, nandPage, settingsPage, logsPage][nav.current]
+        onLoaded: { item.opacity = 0; fade.restart() }
+        NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
+    }
+    Component { id: library; Library { running: shell.running; onLaunch: title => shell.launch(title) } }
+    Component { id: nandPage; Nand {} }
+    Component { id: settingsPage; Settings {} }
+    Component { id: logsPage; Logs {} }
+}
