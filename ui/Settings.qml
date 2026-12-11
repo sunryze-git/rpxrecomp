@@ -26,7 +26,7 @@ Flickable {
         Group { text: "GamePad"; topPadding: Theme.s6 }
         SettingRow {
             title: "Placement"
-            detail: "Show the GamePad screen beside the TV, in a window of its own, or hide it"
+            detail: "Beside the TV, in its own window, or hidden"
             Segmented {
                 label: "GamePad placement"
                 model: ["In window", "Hidden", "Separate window"]

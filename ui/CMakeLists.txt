@@ -22,6 +22,8 @@ qt_add_qml_module(cafe_ui
         Main.qml GamePad.qml Shell.qml Library.qml Nand.qml Settings.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml
     SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h)
+qt_add_resources(cafe_ui fonts PREFIX /fonts BASE fonts FILES
+    fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)
 target_link_libraries(cafe_ui PRIVATE Qt6::Gui Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
 set(CAFE_UI_OUTPUT_DIR ${CMAKE_BINARY_DIR} CACHE PATH "Where libcafe_ui.so goes")
 set_target_properties(cafe_ui PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CAFE_UI_OUTPUT_DIR})

@@ -156,6 +156,10 @@ placement to Hidden; quitting does not change it. The layout setting (Automatic,
 applies only to the in-window placement. The SDL fallback window has no settings and keeps the GamePad
 beside the TV.
 
+The menu's typeface is Fira Sans (regular, medium and semibold, SIL Open Font License 1.1, text in
+`ui/fonts/OFL.txt`). The files are compiled into the library's resources and loaded with `QFontDatabase`
+at startup, so a machine without Fira Sans draws the same text; the Logs page keeps the system monospace.
+
 When another process takes the foreground, the window keeps the last frame until the new owner flips a
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as
 GX2's foreground release does, and the next process reads it with `GX2GetLastFrame`: the HOME Menu draws

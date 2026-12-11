@@ -6,6 +6,7 @@
 #include "session.h"
 #include "titles.h"
 #include <QFont>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -26,6 +27,7 @@
 void qml_register_types_Cafe_Ui();
 
 static void register_module() {
+    Q_INIT_RESOURCE(fonts);
     Q_INIT_RESOURCE(qmake_Cafe_Ui);
     Q_INIT_RESOURCE(qmlcache_cafe_ui);
     Q_INIT_RESOURCE(cafe_ui_raw_qml_0);
@@ -137,6 +139,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QuitWatcher watcher;
     app.installEventFilter(&watcher);
     QQuickStyle::setStyle("Basic");
+    // The menu's face comes with the library, so a machine without Fira Sans looks the same.
+    for (const char *weight : {"Regular", "Medium", "SemiBold"})
+        if (QFontDatabase::addApplicationFont(QString(":/fonts/FiraSans-%1.ttf").arg(weight)) < 0)
+            std::fprintf(stderr, "cafe: cannot load Fira Sans %s\n", weight);
     app.setFont(QFont("Fira Sans"));
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 
