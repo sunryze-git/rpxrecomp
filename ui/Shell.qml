@@ -8,7 +8,7 @@ Item {
     property bool running: false
     property bool starting: false
     property string runningTitle
-    signal launch(string titleId)
+    signal launch(string titleId, string name)
     signal resume
     signal stop
 
@@ -129,6 +129,11 @@ Item {
                 quiet: true
                 onClicked: shell.stop()
             }
+            CafeButton {
+                text: "Quit"
+                quiet: true
+                onClicked: Qt.quit()
+            }
         }
 
         Rectangle {
@@ -148,7 +153,7 @@ Item {
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
-    Component { id: library; Library { running: shell.running; starting: shell.starting; onLaunch: id => shell.launch(id) } }
+    Component { id: library; Library { running: shell.running; starting: shell.starting; onLaunch: (id, name) => shell.launch(id, name) } }
     Component { id: nandPage; Nand { running: shell.running || shell.starting } }
     Component { id: settingsPage; Settings {} }
     Component { id: logsPage; Logs {} }

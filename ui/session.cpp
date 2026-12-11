@@ -7,13 +7,14 @@ const CafeUiHost *host;
 
 void Session::setHost(const CafeUiHost *value) { host = value; }
 
-QString Session::title() const { return QString::fromUtf8(host->title); }
+QString Session::title() const { return launched.isEmpty() ? QString::fromUtf8(host->title) : launched; }
 
 bool Session::hasLibrary() const { return host->title_count > 0; }
 
-void Session::launch(const QString &id) {
+void Session::launch(const QString &id, const QString &name) {
     if (waiting) return;
     waiting = true;
+    launched = name;
     emit startingChanged();
     host->launch(host->user, id.toULongLong(nullptr, 16));
 }

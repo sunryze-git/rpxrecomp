@@ -7,7 +7,7 @@
 class Session : public QObject {
     Q_OBJECT
     QML_ELEMENT
-    Q_PROPERTY(QString title READ title CONSTANT)
+    Q_PROPERTY(QString title READ title NOTIFY startingChanged)
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
 
@@ -17,8 +17,8 @@ public:
     bool hasLibrary() const;
     bool starting() const { return waiting; }
 
-    // Starts the system on a title (id in hex).
-    Q_INVOKABLE void launch(const QString &id);
+    // Starts the system on a title (id in hex); its name is shown while it runs.
+    Q_INVOKABLE void launch(const QString &id, const QString &name);
     // The title's first frame is up.
     Q_INVOKABLE void started();
     // A guest is one process: stopping it restarts the application at the library.
@@ -29,4 +29,5 @@ signals:
 
 private:
     bool waiting = false;
+    QString launched;
 };

@@ -31,6 +31,11 @@ Item {
     }
 
     Shortcut {
+        sequence: StandardKey.Quit
+        onActivated: Qt.quit()
+    }
+
+    Shortcut {
         sequence: "Escape"
         enabled: root.running
         onActivated: root.menuOpen = !root.menuOpen
@@ -80,7 +85,7 @@ Item {
             running: root.running
             starting: session.starting
             runningTitle: session.title
-            onLaunch: id => session.launch(id)
+            onLaunch: (id, name) => session.launch(id, name)
             onResume: root.menuOpen = false
             onStop: session.stop()
         }

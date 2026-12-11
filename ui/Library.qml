@@ -6,7 +6,7 @@ import Cafe.Ui
 // A grid of title icons with a dock below it for the selected title.
 Item {
     id: page
-    signal launch(string titleId)
+    signal launch(string titleId, string name)
     property bool running: false
     property bool starting: false
     property int current: 0
@@ -37,6 +37,24 @@ Item {
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
     })
+
+    Column {
+        anchors.centerIn: parent
+        visible: titles.rowCount() === 0
+        spacing: Theme.s2
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "No titles to run"
+            color: Theme.ink
+            font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
+        }
+        Text {
+            text: "Build the system titles with make system, then start Cafe again."
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+        }
+    }
 
     // Shows whole rows, so the bottom edge never cuts a tile in half until the grid scrolls.
     Flickable {
@@ -139,7 +157,7 @@ Item {
     }
 
     function play() {
-        if (!running && !starting && currentTitle.titleId) launch(currentTitle.titleId)
+        if (!running && !starting && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
     }
 
     function move(step) {
