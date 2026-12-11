@@ -13,12 +13,17 @@ Item {
     property bool menuOpen: true
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen
+    Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
+
     property real veil: running && menuOpen ? 1 : 0
     Behavior on veil { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
 
     onRunningChanged: {
         menuOpen = !running
-        if (running) hint.show()
+        if (running) {
+            session.started()
+            hint.show()
+        }
     }
     onShellShownChanged: {
         if (shellShown) shell.forceActiveFocus()
@@ -73,7 +78,9 @@ Item {
             anchors.fill: parent
             focus: true
             running: root.running
+            starting: session.starting
             runningTitle: session.title
+            onLaunch: id => session.launch(id)
             onResume: root.menuOpen = false
             onStop: session.stop()
         }

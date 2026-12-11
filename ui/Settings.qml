@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import Cafe.Ui
 
 Flickable {
     id: page
@@ -21,43 +22,40 @@ Flickable {
         width: Math.min(page.width - 2 * Theme.s6, 760)
         x: Math.max(Theme.s6, (page.width - width) / 2)
 
-        Group { text: "Graphics"; topPadding: Theme.s6 }
-        SettingRow {
-            title: "Resolution scale"
-            detail: "Render at a multiple of the console's resolution"
-            Segmented { model: ["1x", "2x", "3x"]; currentIndex: 1 }
-        }
-        SettingRow {
-            title: "Vertical sync"
-            detail: "Wait for the display to refresh before showing a frame"
-            CafeSwitch { checked: true }
-        }
-        SettingRow {
-            title: "Shader cache"
-            detail: "Keep compiled shaders on disk to avoid stutter"
-            CafeSwitch { checked: true }
-        }
-
-        Group { text: "GamePad" }
+        Group { text: "GamePad"; topPadding: Theme.s6 }
         SettingRow {
             title: "Placement"
-            detail: "Show the GamePad screen in the main window or in its own"
-            Segmented { model: ["In window", "Separate window", "Hidden"]; currentIndex: 0 }
+            detail: "Show the GamePad screen beside the TV or hide it"
+            Segmented {
+                model: ["In window", "Hidden"]
+                currentIndex: Preferences.gamepad
+                onCurrentIndexChanged: Preferences.gamepad = currentIndex
+            }
         }
         SettingRow {
             title: "Layout"
             detail: "How the TV and GamePad screens share the window"
-            Segmented { model: ["Side by side", "Stacked", "Inset"]; currentIndex: 0 }
+            Segmented {
+                model: ["Automatic", "Side by side", "Stacked"]
+                currentIndex: Preferences.arrangement
+                onCurrentIndexChanged: Preferences.arrangement = currentIndex
+            }
         }
 
         Group { text: "Audio" }
         SettingRow {
             title: "Volume"
-            CafeSlider { value: 0.7 }
+            CafeSlider {
+                value: Preferences.volume
+                onMoved: Preferences.volume = value
+            }
         }
         SettingRow {
             title: "Mute while the menu is open"
-            CafeSwitch { checked: false }
+            CafeSwitch {
+                checked: Preferences.muteWhileMenu
+                onToggled: Preferences.muteWhileMenu = checked
+            }
         }
 
         Group { text: "Appearance" }
@@ -66,8 +64,8 @@ Flickable {
             detail: "How round windows, tiles and controls are"
             Segmented {
                 model: ["Square", "Soft", "Round"]
-                currentIndex: Theme.corners
-                onCurrentIndexChanged: Theme.corners = currentIndex
+                currentIndex: Preferences.corners
+                onCurrentIndexChanged: Preferences.corners = currentIndex
             }
         }
         SettingRow {
@@ -76,8 +74,8 @@ Flickable {
             CafeSlider {
                 from: 0.3
                 to: 1
-                value: Theme.glassBlur
-                onMoved: Theme.glassBlur = value
+                value: Preferences.blur
+                onMoved: Preferences.blur = value
             }
         }
     }

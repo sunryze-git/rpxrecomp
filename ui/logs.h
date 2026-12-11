@@ -1,0 +1,31 @@
+// The host program's standard error, which the runtime, the guest and the tools it runs write to.
+#pragma once
+#include <QAbstractListModel>
+#include <QQmlEngine>
+#include <deque>
+
+class LogModel : public QAbstractListModel {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+public:
+    enum Role { TimeRole = Qt::UserRole + 1, TextRole, ErrorRole };
+    Q_ENUM(Role)
+    explicit LogModel(QObject *parent = nullptr);
+    ~LogModel() override;
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    // Sends standard error through a pipe that this reads, and still writes it to the original.
+    static void capture();
+
+private:
+    struct Line {
+        QString time, text;
+        bool error;
+    };
+    Q_INVOKABLE void take();
+    std::deque<Line> lines;
+};

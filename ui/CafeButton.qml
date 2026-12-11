@@ -12,6 +12,8 @@ Button {
     leftPadding: Theme.s4
     rightPadding: Theme.s4
     activeFocusOnTab: true
+    Keys.onReturnPressed: if (enabled) clicked()
+    Keys.onEnterPressed: if (enabled) clicked()
     readonly property bool accented: primary && enabled
 
     contentItem: Text {

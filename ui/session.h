@@ -1,5 +1,6 @@
-// What the UI knows about the host program's running title.
+// What the UI knows about the host program's title, and the commands it gives it.
 #pragma once
+#include "cafe_ui.h"
 #include <QObject>
 #include <QQmlEngine>
 
@@ -7,10 +8,25 @@ class Session : public QObject {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(QString title READ title CONSTANT)
+    Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
+    Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
 
 public:
-    static void setTitle(const QString &value);
+    static void setHost(const CafeUiHost *host);
     QString title() const;
-    // A guest is one process: stopping it ends the application.
+    bool hasLibrary() const;
+    bool starting() const { return waiting; }
+
+    // Starts the system on a title (id in hex).
+    Q_INVOKABLE void launch(const QString &id);
+    // The title's first frame is up.
+    Q_INVOKABLE void started();
+    // A guest is one process: stopping it restarts the application at the library.
     Q_INVOKABLE void stop();
+
+signals:
+    void startingChanged();
+
+private:
+    bool waiting = false;
 };

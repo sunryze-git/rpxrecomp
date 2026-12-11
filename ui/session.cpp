@@ -1,12 +1,26 @@
 #include "session.h"
-#include <QGuiApplication>
+#include <utility>
 
 namespace {
-QString current;
+const CafeUiHost *host;
 }
 
-void Session::setTitle(const QString &value) { current = value; }
+void Session::setHost(const CafeUiHost *value) { host = value; }
 
-QString Session::title() const { return current; }
+QString Session::title() const { return QString::fromUtf8(host->title); }
 
-void Session::stop() { QGuiApplication::quit(); }
+bool Session::hasLibrary() const { return host->title_count > 0; }
+
+void Session::launch(const QString &id) {
+    if (waiting) return;
+    waiting = true;
+    emit startingChanged();
+    host->launch(host->user, id.toULongLong(nullptr, 16));
+}
+
+void Session::started() {
+    if (!std::exchange(waiting, false)) return;
+    emit startingChanged();
+}
+
+void Session::stop() { host->stop(host->user); }

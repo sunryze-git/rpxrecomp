@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import Cafe.Ui
 
 ListView {
     id: log
@@ -10,21 +11,29 @@ ListView {
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: CafeScrollBar {}
-    model: [
-        { time: "12:04:01", text: "root: started", error: false },
-        { time: "12:04:02", text: "mcp: launching 00050010/10041000", error: false },
-        { time: "12:04:03", text: "gx2: pipeline cache loaded, 412 entries", error: false },
-        { time: "12:04:03", text: "audio: 48000 Hz, 2 channels", error: false },
-        { time: "12:04:04", text: "fs: mounted /vol/save", error: false },
-        { time: "12:04:09", text: "gx2: 3 new shaders compiled in the background", error: false },
-        { time: "12:07:41", text: "iosu: FPD request failed, no network account", error: true },
-    ]
+    model: LogModel
+    // Follows the newest line until the reader scrolls up.
+    property bool following: true
+    onMovementEnded: following = atYEnd
+    onCountChanged: if (following) Qt.callLater(positionViewAtEnd)
+    Component.onCompleted: positionViewAtEnd()
+
+    Text {
+        anchors.centerIn: parent
+        visible: log.count === 0
+        text: "Nothing logged yet"
+        color: Theme.muted
+        font.pixelSize: Theme.tBody
+    }
+
     delegate: Row {
-        required property var modelData
+        required property string time
+        required property string text
+        required property bool error
         height: 26
         spacing: Theme.s4
         Text {
-            text: parent.modelData.time
+            text: parent.time
             width: 72
             color: Theme.muted
             opacity: 0.75
@@ -32,9 +41,9 @@ ListView {
             font.pixelSize: Theme.tBody
         }
         Text {
-            text: parent.modelData.text
+            text: parent.text
             width: log.width - log.leftMargin - log.rightMargin - 72 - Theme.s4
-            color: parent.modelData.error ? Theme.danger : Theme.ink
+            color: parent.error ? Theme.danger : Theme.ink
             font.family: "monospace"
             font.pixelSize: Theme.tBody
             elide: Text.ElideRight

@@ -1,6 +1,10 @@
 #include "cafe_ui.h"
 #include "guestview.h"
+#include "logs.h"
+#include "nandstore.h"
+#include "preferences.h"
 #include "session.h"
+#include "titles.h"
 #include <QFont>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -44,21 +48,21 @@ struct AppScope {
     }
 };
 
-// Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc,Tab,... pressed after CAFE_UI_KEYS_MS
-// (default 2000), and CAFE_UI_SHOT=file.png saved after CAFE_UI_SHOT_MS (default 4000), then exit.
+// Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc@2000,Shift+Tab@2500,... presses each key at its time
+// in milliseconds, and CAFE_UI_SHOT=file.png saves the window after CAFE_UI_SHOT_MS (default 4000), then
+// exits.
 void install_dev_hooks(QQuickView &view) {
-    if (const QString keys = qEnvironmentVariable("CAFE_UI_KEYS"); !keys.isEmpty()) {
-        QTimer::singleShot(qEnvironmentVariableIntValue("CAFE_UI_KEYS_MS") ?: 2000, &view, [&view, keys] {
-            for (const QString &name : keys.split(',')) {
-                const int key = QKeySequence::fromString(name)[0].toCombined();
-                QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
-                QCoreApplication::sendEvent(&view, &press);
-                // The guest samples input once per frame.
-                QTimer::singleShot(200, &view, [&view, key] {
-                    QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
-                    QCoreApplication::sendEvent(&view, &release);
-                });
-            }
+    for (const QString &entry : qEnvironmentVariable("CAFE_UI_KEYS").split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = entry.split('@');
+        const QKeyCombination combination = QKeySequence::fromString(parts[0])[0];
+        QTimer::singleShot(parts.value(1).toInt(), &view, [&view, combination] {
+            QKeyEvent press(QEvent::KeyPress, combination.key(), combination.keyboardModifiers());
+            QCoreApplication::sendEvent(&view, &press);
+            // The guest samples input once per frame.
+            QTimer::singleShot(200, &view, [&view, combination] {
+                QKeyEvent release(QEvent::KeyRelease, combination.key(), combination.keyboardModifiers());
+                QCoreApplication::sendEvent(&view, &release);
+            });
         });
     }
     if (const QString shot = qEnvironmentVariable("CAFE_UI_SHOT"); !shot.isEmpty()) {
@@ -89,6 +93,7 @@ extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
 }
 
 extern "C" int cafe_ui_run(const CafeUiHost *host) {
+    LogModel::capture();
     qputenv("QSG_RENDER_LOOP", "basic");
     int argc = 1;
     char name[] = "cafe";
@@ -106,7 +111,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         return 1;
     }
     GuestView::setHost(host);
-    Session::setTitle(QString::fromUtf8(host->title));
+    Session::setHost(host);
+    Preferences::setHost(host);
+    NandStore::setHost(host);
+    TitleLibrary::setTitles(host->titles, host->title_count);
 
     register_module();
     QQuickView view;
@@ -119,8 +127,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     view.setTitle("Cafe");
     const QStringList size = qEnvironmentVariable("CAFE_UI_SIZE", "1280x720").split('x');
     view.resize(size.value(0).toInt(), size.value(1).toInt());
-    view.engine()->addImportPath(":/");
-    view.setSource(QUrl("qrc:/Cafe/Ui/Main.qml"));
+    view.engine()->addImageProvider("title", new TitleIcons);
+    view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/Main.qml"));
     if (view.status() != QQuickView::Ready) {
         for (const auto &error : view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
         return 1;

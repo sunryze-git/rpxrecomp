@@ -1,6 +1,14 @@
 import QtQuick
+import Cafe.Ui
 
+// The virtual NAND. Its commands need the NAND unlocked, so they wait while a title runs.
 Item {
+    id: page
+    property bool running: false
+    property bool confirming: false
+    readonly property bool locked: running || NandStore.busy
+    readonly property bool ready: NandStore.missingTools.length === 0
+
     Column {
         y: Theme.s5
         width: Math.min(parent.width - 2 * Theme.s6, 760)
@@ -8,29 +16,65 @@ Item {
 
         SettingRow {
             title: "Location"
-            detail: "~/.local/share/rpxrecomp/nand"
-            CafeButton { text: "Show in files" }
+            detail: NandStore.path
+            CafeButton { text: "Show in files"; onClicked: NandStore.showInFiles() }
         }
         SettingRow {
             title: "Status"
-            detail: "Healthy, last verified 4 minutes ago"
-            CafeButton { text: "Verify" }
+            detail: NandStore.busy ? "Working, see Logs"
+                  : page.running ? "In use by the running title"
+                  : NandStore.result.length > 0 ? NandStore.result
+                  : NandStore.exists ? "Ready" : "Not created yet"
+            CafeButton {
+                visible: NandStore.exists
+                text: "Verify"
+                enabled: !page.locked
+                onClicked: NandStore.verify()
+            }
+            CafeButton {
+                visible: !NandStore.exists
+                text: "Create"
+                primary: true
+                enabled: !page.locked && page.ready
+                onClicked: NandStore.initialize()
+            }
         }
         SettingRow {
             title: "Titles"
-            detail: "17 of 28 built from your dump"
-            progress: 17 / 28
-            CafeButton { text: "Build the rest" }
+            detail: NandStore.titles + " installed in the NAND, " + NandStore.built + " built to run"
         }
         SettingRow {
-            title: "Saves"
-            detail: "Copy every save to a folder you choose"
-            CafeButton { text: "Back up" }
-        }
-        SettingRow {
+            visible: NandStore.exists
             title: "Reset"
-            detail: "Erase the NAND and start again from your dump"
-            CafeButton { text: "Reset…"; danger: true }
+            detail: page.confirming ? "This erases every save and setting in the NAND, then recreates it from your dump."
+                                    : "Erase the NAND and start again from your dump"
+            Row {
+                spacing: Theme.s2
+                CafeButton {
+                    visible: page.confirming
+                    text: "Cancel"
+                    onClicked: page.confirming = false
+                }
+                CafeButton {
+                    text: page.confirming ? "Erase and recreate" : "Reset…"
+                    danger: true
+                    enabled: !page.locked && page.ready
+                    onClicked: {
+                        if (!page.confirming) { page.confirming = true; return }
+                        page.confirming = false
+                        NandStore.reset()
+                    }
+                }
+            }
+        }
+        Text {
+            visible: !page.ready
+            width: parent.width
+            topPadding: Theme.s4
+            text: "Creating and resetting are unavailable: " + NandStore.missingTools + "."
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.WordWrap
         }
     }
 }

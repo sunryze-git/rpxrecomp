@@ -1,0 +1,119 @@
+#include "titles.h"
+#include <QFile>
+#include <QXmlStreamReader>
+#include <algorithm>
+
+namespace {
+
+// Uncompressed and run-length encoded true-colour TGA, as the console's iconTex.tga is.
+QImage decode_tga(const QByteArray &file) {
+    if (file.size() < 18) return {};
+    const auto *bytes = reinterpret_cast<const uchar *>(file.constData());
+    const int id_length = bytes[0], type = bytes[2], width = bytes[12] | bytes[13] << 8,
+              height = bytes[14] | bytes[15] << 8, depth = bytes[16];
+    const bool top_down = bytes[17] & 0x20;
+    if (bytes[1] != 0 || (type != 2 && type != 10) || (depth != 24 && depth != 32) || !width || !height || width > 1024 || height > 1024) return {};
+    const int pixel = depth / 8;
+    QImage image(width, height, QImage::Format_ARGB32);
+    qsizetype position = 18 + id_length;
+    const qsizetype total = qsizetype(width) * height;
+    std::vector<uchar> pixels(total * 4);
+    auto put = [&](qsizetype index, const uchar *source) {
+        uchar *out = &pixels[index * 4];
+        out[0] = source[0];
+        out[1] = source[1];
+        out[2] = source[2];
+        out[3] = pixel == 4 ? source[3] : 255;
+    };
+    for (qsizetype index = 0; index < total;) {
+        if (type == 2) {
+            if (position + pixel > file.size()) return {};
+            put(index++, bytes + position);
+            position += pixel;
+            continue;
+        }
+        if (position >= file.size()) return {};
+        const int header = bytes[position++], count = (header & 0x7f) + 1;
+        const bool run = header & 0x80;
+        for (int i = 0; i < count && index < total; ++i) {
+            if (position + pixel > file.size()) return {};
+            put(index++, bytes + position);
+            if (!run) position += pixel;
+        }
+        if (run) position += pixel;
+    }
+    for (int y = 0; y < height; ++y)
+        std::copy_n(&pixels[qsizetype(top_down ? y : height - 1 - y) * width * 4], width * 4, image.scanLine(y));
+    return image;
+}
+
+QString text_of(QXmlStreamReader &xml) { return xml.readElementText().simplified(); }
+
+} // namespace
+
+std::vector<TitleLibrary::Entry> &TitleLibrary::entries() {
+    static std::vector<Entry> list;
+    return list;
+}
+
+void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
+    auto &list = entries();
+    list.clear();
+    for (uint32_t i = 0; i < count; ++i) {
+        Entry entry{titles[i].id, {}, {}, QString::fromUtf8(titles[i].meta)};
+        if (!entry.meta.isEmpty()) {
+            QFile file(entry.meta + "/meta.xml");
+            if (file.open(QIODevice::ReadOnly)) {
+                QXmlStreamReader xml(&file);
+                while (!xml.atEnd()) {
+                    xml.readNext();
+                    if (!xml.isStartElement()) continue;
+                    if (xml.name() == u"longname_en") entry.name = text_of(xml);
+                    else if (xml.name() == u"shortname_en" && entry.name.isEmpty()) entry.name = text_of(xml);
+                    else if (xml.name() == u"product_code") entry.code = text_of(xml);
+                }
+            }
+        }
+        if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
+        list.push_back(std::move(entry));
+    }
+    std::ranges::sort(list, [](const Entry &a, const Entry &b) { return a.name.localeAwareCompare(b.name) < 0; });
+}
+
+QImage TitleLibrary::icon(uint64_t id) {
+    for (const Entry &entry : entries()) {
+        if (entry.id != id || entry.meta.isEmpty()) continue;
+        QFile file(entry.meta + "/iconTex.tga");
+        return file.open(QIODevice::ReadOnly) ? decode_tga(file.readAll()) : QImage();
+    }
+    return {};
+}
+
+TitleLibrary::TitleLibrary(QObject *parent) : QAbstractListModel(parent) {}
+
+int TitleLibrary::rowCount(const QModelIndex &parent) const {
+    return parent.isValid() ? 0 : int(entries().size());
+}
+
+QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
+    if (index.row() < 0 || index.row() >= rowCount()) return {};
+    const Entry &entry = entries()[index.row()];
+    const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
+    switch (role) {
+    case NameRole: return entry.name;
+    case CodeRole: return entry.code;
+    case IdRole: return id;
+    case IconRole: return QStringLiteral("image://title/") + id;
+    }
+    return {};
+}
+
+QHash<int, QByteArray> TitleLibrary::roleNames() const {
+    return {{NameRole, "name"}, {CodeRole, "code"}, {IdRole, "titleId"}, {IconRole, "icon"}};
+}
+
+QImage TitleIcons::requestImage(const QString &id, QSize *size, const QSize &) {
+    const QImage image = TitleLibrary::icon(id.toULongLong(nullptr, 16));
+    if (size) *size = image.size();
+    return image;
+}

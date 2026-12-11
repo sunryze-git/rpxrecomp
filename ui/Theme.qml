@@ -1,9 +1,10 @@
 pragma Singleton
 import QtQuick
+import Cafe.Ui
 
 QtObject {
     // Corner style: 0 square, 1 soft, 2 round. Every radius below is a role times this scale.
-    property int corners: 1
+    readonly property int corners: Preferences.corners
     readonly property real cornerScale: [0, 1, 1.6][corners]
     readonly property real rPanel: 24 * cornerScale
     readonly property real rTile: 14 * cornerScale
@@ -11,7 +12,7 @@ QtObject {
     readonly property real rSmall: 6 * cornerScale
 
     // Strength of the blur behind the menu, 0.3 to 1.
-    property real glassBlur: 1
+    readonly property real glassBlur: Preferences.blur
     readonly property real glassAlpha: 0.66
     readonly property real glassDim: -0.5
 

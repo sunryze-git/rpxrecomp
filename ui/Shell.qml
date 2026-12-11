@@ -1,12 +1,14 @@
 import QtQuick
+import Cafe.Ui
 
 // The manager: a top bar with the sections, and the current section below it.
 Item {
     id: shell
     property alias page: nav.current
     property bool running: false
+    property bool starting: false
     property string runningTitle
-    signal launch(string title)
+    signal launch(string titleId)
     signal resume
     signal stop
 
@@ -97,12 +99,12 @@ Item {
                     width: 8
                     height: 8
                     radius: 4
-                    color: Theme.good
+                    color: shell.running || NandStore.exists ? Theme.good : Theme.danger
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: shell.width >= 900 || shell.running
-                    text: shell.running ? shell.runningTitle : "NAND healthy"
+                    text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
                     color: Theme.muted
                     font.pixelSize: Theme.tBody
                 }
@@ -139,8 +141,8 @@ Item {
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
-    Component { id: library; Library { running: shell.running; onLaunch: title => shell.launch(title) } }
-    Component { id: nandPage; Nand {} }
+    Component { id: library; Library { running: shell.running; starting: shell.starting; onLaunch: id => shell.launch(id) } }
+    Component { id: nandPage; Nand { running: shell.running || shell.starting } }
     Component { id: settingsPage; Settings {} }
     Component { id: logsPage; Logs {} }
 }

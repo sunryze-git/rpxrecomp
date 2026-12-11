@@ -12,6 +12,11 @@ struct CafeUiFrame {
     uint32_t width, height; // in SHADER_READ_ONLY_OPTIMAL layout, owned by the host
 };
 
+struct CafeUiTitle {
+    uint64_t id;
+    const char *meta; // directory holding meta.xml and iconTex.tga, or empty
+};
+
 struct CafeUiHost {
     void *user;
     VkInstance instance;
@@ -19,6 +24,16 @@ struct CafeUiHost {
     VkDevice device;
     uint32_t queue_family;
     const char *title;
+    // The titles to offer while none runs. With none, the window shows only the running guest.
+    const CafeUiTitle *titles;
+    uint32_t title_count;
+    // Starts the system on a title. Returns at once; frames follow.
+    void (*launch)(void *user, uint64_t id);
+    // Applies a preference. Keys: "volume" 0 to 1, "gamepad" 1 shown and 0 hidden, "arrangement"
+    // 0 automatic, 1 side by side, 2 stacked.
+    void (*setting)(void *user, const char *key, double value);
+    // Ends the running title: the host restarts itself at the library.
+    void (*stop)(void *user);
     // The library holds the queue from the start of each of its frames to the end. The host's
     // submissions on the graphics queue wait meanwhile.
     void (*lock_queue)(void *user);
