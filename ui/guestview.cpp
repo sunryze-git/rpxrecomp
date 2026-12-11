@@ -7,11 +7,12 @@
 #include <QtQuick/qsgtexture_platform.h>
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 namespace {
 const CafeUiHost *host;
 std::mutex active_lock;
-GuestView *active;
+std::vector<GuestView *> views;
 std::atomic<bool> frame_pending{false};
 std::atomic<int> focused_views{0};
 } // namespace
@@ -24,12 +25,12 @@ GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
     setAcceptedMouseButtons(Qt::LeftButton);
     std::lock_guard guard(active_lock);
-    active = this;
+    views.push_back(this);
 }
 
 GuestView::~GuestView() {
     std::lock_guard guard(active_lock);
-    if (active == this) active = nullptr;
+    std::erase(views, this);
     if (focused) --focused_views;
     frame_pending = false; // a queued update for this view is dropped with it
 }
@@ -37,14 +38,16 @@ GuestView::~GuestView() {
 void GuestView::frameReady() {
     if (frame_pending.exchange(true)) return;
     std::lock_guard guard(active_lock);
-    if (!active) {
+    if (views.empty()) {
         frame_pending = false;
         return;
     }
-    QMetaObject::invokeMethod(active, [view = active] {
-        frame_pending = false;
-        view->update();
-    }, Qt::QueuedConnection);
+    // One queued update per view, the last of which clears the pending flag.
+    for (GuestView *view : views)
+        QMetaObject::invokeMethod(view, [view, last = view == views.back()] {
+            if (last) frame_pending = false;
+            view->update();
+        }, Qt::QueuedConnection);
 }
 
 // The render loop is the basic one, so these run on the thread that owns the host's recorder.
@@ -72,6 +75,13 @@ void GuestView::focusOutEvent(QFocusEvent *event) {
     QQuickItem::focusOutEvent(event);
 }
 
+void GuestView::setScreens(int value) {
+    if (value == screens_) return;
+    screens_ = value;
+    update();
+    emit screensChanged();
+}
+
 void GuestView::releaseQueue() {
     if (!std::exchange(holding, false)) return;
     host->unlock_queue(host->user);
@@ -82,7 +92,7 @@ void GuestView::compose() {
     releaseQueue();
     const qreal ratio = window()->effectiveDevicePixelRatio();
     const uint32_t width = uint32_t(qRound(this->width() * ratio)), height = uint32_t(qRound(this->height() * ratio));
-    const bool shown = width && height && host->frame(host->user, width, height, &frame);
+    const bool shown = width && height && host->frame(host->user, uint32_t(screens_), width, height, &frame);
     if (shown != has_frame) {
         has_frame = shown;
         QMetaObject::invokeMethod(this, &GuestView::liveChanged, Qt::QueuedConnection);
@@ -117,7 +127,7 @@ void GuestView::keyReleaseEvent(QKeyEvent *event) {
 }
 
 void GuestView::pointer(QMouseEvent *event, bool pressed) {
-    host->pointer(host->user, float(event->position().x()), float(event->position().y()), float(width()),
+    host->pointer(host->user, uint32_t(screens_), float(event->position().x()), float(event->position().y()), float(width()),
                   float(height()), pressed);
 }
 

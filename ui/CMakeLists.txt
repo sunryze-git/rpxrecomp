@@ -19,7 +19,7 @@ qt_add_qml_module(cafe_ui
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Cafe/Ui
     QML_FILES
-        Main.qml Shell.qml Library.qml Nand.qml Settings.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
+        Main.qml GamePad.qml Shell.qml Library.qml Nand.qml Settings.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml
     SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h)
 target_link_libraries(cafe_ui PRIVATE Qt6::Gui Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)

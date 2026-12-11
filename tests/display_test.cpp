@@ -5,6 +5,7 @@
 // stops the main thread's use of SDL.
 //
 #include "display.h"
+#include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "runtime.h"
 #include <chrono>
@@ -133,6 +134,18 @@ bool buttons_become(uint32_t buttons) {
     return false;
 }
 
+// The stylus in a window that shows the GamePad alone, and in one that shows only the TV.
+void test_pointer() {
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    display::on_pointer(gamepad, 500, 250, 1000, 500, true);
+    CHECK(g_input.touched && std::abs(g_input.touch_x - 640) <= 2 && std::abs(g_input.touch_y - 360) <= 2);
+    display::on_pointer(gamepad, 10, 10, 1000, 500, true); // in the bars beside the picture
+    CHECK(!g_input.touched);
+    const auto tv = display::screen_layout({1280, 720}, {0, 0}, 1000, 500, 1.0f);
+    display::on_pointer(tv, 500, 250, 1000, 500, true);
+    CHECK(!g_input.touched);
+}
+
 void test_events() {
     push_key(SDLK_Z, true);
     CHECK(buttons_become(0x8000));
@@ -152,6 +165,7 @@ int main(int argc, char **argv) {
     setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
     bool stop = argc > 1 && !strcmp(argv[1], "stop");
     test_selection();
+    test_pointer();
     std::thread worker([stop] {
         auto graphics = display::open_vulkan();
         if (stop) {

@@ -144,6 +144,18 @@ guest cannot be unloaded, and returns to the library. The library reaches the ho
 `~/.config/cafe` by the library. The NAND page runs `rpxrecomp nand verify|init` and erases a NAND only
 when it holds `nand.json` and `mlc/`; the Logs page shows stderr, which the library tees through a pipe.
 
+Settings > GamePad > Placement puts the GamePad screen in the window beside the TV, hides it, or shows it
+in a window of its own. The second window is another `QQuickView` of the library on the same engine,
+VkDevice and queue, so Qt owns its swapchain, resizing and pixel density and the host needs no second
+surface. Each `GuestView` tells the host which screens it shows (`CafeUiScreens`): the main window's
+asks for both, and the host leaves the GamePad out of that picture unless the placement is "In window";
+the GamePad's window asks for the GamePad alone, which the host always composes. The host keeps one
+ring of images and one `ScreenLayout` per set of screens, and `pointer` maps a touch with the layout of
+the view's own screens, so the stylus works in either window. Closing the GamePad's window sets the
+placement to Hidden; quitting does not change it. The layout setting (Automatic, Side by side, Stacked)
+applies only to the in-window placement. The SDL fallback window has no settings and keeps the GamePad
+beside the TV.
+
 When another process takes the foreground, the window keeps the last frame until the new owner flips a
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as
 GX2's foreground release does, and the next process reads it with `GX2GetLastFrame`: the HOME Menu draws

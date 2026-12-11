@@ -26,17 +26,18 @@ Flickable {
         Group { text: "GamePad"; topPadding: Theme.s6 }
         SettingRow {
             title: "Placement"
-            detail: "Show the GamePad screen beside the TV or hide it"
+            detail: "Show the GamePad screen beside the TV, in a window of its own, or hide it"
             Segmented {
                 label: "GamePad placement"
-                model: ["In window", "Hidden"]
+                model: ["In window", "Hidden", "Separate window"]
                 currentIndex: Preferences.gamepad
                 onCurrentIndexChanged: Preferences.gamepad = currentIndex
             }
         }
         SettingRow {
             title: "Layout"
-            detail: "How the TV and GamePad screens share the window"
+            detail: enabled ? "How the TV and GamePad screens share the window" : "Applies while the GamePad is in the window"
+            enabled: Preferences.gamepad === 0
             Segmented {
                 label: "Screen layout"
                 model: ["Automatic", "Side by side", "Stacked"]

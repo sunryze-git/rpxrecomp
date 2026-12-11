@@ -10,6 +10,7 @@ Item {
     default property alias control: slot.data
 
     width: parent ? parent.width : 0
+    opacity: enabled ? 1 : 0.5
     implicitHeight: 72
 
     Column {

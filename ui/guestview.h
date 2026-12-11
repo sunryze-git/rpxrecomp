@@ -1,4 +1,5 @@
-// Shows the guest's composed frame as a texture in the scene and forwards input to the host.
+// Shows the guest's composed frame as a texture in the scene and forwards input to the host. The main
+// window and the GamePad's window each have one.
 #pragma once
 #include "cafe_ui.h"
 #include <QQuickItem>
@@ -7,13 +8,20 @@ class GuestView : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(bool live READ live NOTIFY liveChanged)
+    // What the view shows: CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, or the GamePad alone.
+    Q_PROPERTY(int screens READ screens WRITE setScreens NOTIFY screensChanged)
 
 public:
+    // What a view shows, as CafeUiScreens: both together, or the GamePad alone.
+    enum Screens { Tv = CAFE_UI_SCREEN_TV, Gamepad = CAFE_UI_SCREEN_GAMEPAD };
+    Q_ENUM(Screens)
     explicit GuestView(QQuickItem *parent = nullptr);
     ~GuestView() override;
     // Ends the hold on the host's queue. A grabbed frame never reaches afterFrameEnd.
     void releaseQueue();
     bool live() const { return has_frame; }
+    int screens() const { return screens_; }
+    void setScreens(int value);
     // The host has a new frame. Any thread.
     static void frameReady();
     static void setHost(const CafeUiHost *host);
@@ -22,6 +30,7 @@ public:
 
 signals:
     void liveChanged();
+    void screensChanged();
 
 protected:
     QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override;
@@ -38,5 +47,6 @@ private:
     void compose();
     void pointer(QMouseEvent *event, bool pressed);
     CafeUiFrame frame{};
+    int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     bool has_frame = false, holding = false, focused = false;
 };

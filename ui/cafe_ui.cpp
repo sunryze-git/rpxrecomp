@@ -9,6 +9,7 @@
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QMouseEvent>
 #include <QPointer>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
@@ -49,10 +50,37 @@ struct AppScope {
     }
 };
 
+// Quitting closes every window, which a user closing the GamePad's window must be told from.
+struct QuitWatcher : QObject {
+    bool quitting = false;
+    bool eventFilter(QObject *, QEvent *event) override {
+        if (event->type() == QEvent::Quit) quitting = true;
+        return false;
+    }
+};
+
+// A grabbed frame never reaches afterFrameEnd, so the hold on the host's queue ends here for the next one.
+void release_queue(QQuickView &window) {
+    if (auto *guest = window.rootObject()->findChild<GuestView *>()) guest->releaseQueue();
+}
+
 // Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc@2000,Shift+Tab@2500,... presses each key at its time
 // in milliseconds, and CAFE_UI_SHOT=file.png saves the window after CAFE_UI_SHOT_MS (default 4000), then
-// exits.
-void install_dev_hooks(QQuickView &view) {
+// exits. CAFE_UI_GAMEPAD_SHOT=file.png saves the GamePad's window then too, and
+// CAFE_UI_TAP=x,y@ms,... taps that window at the given pixels.
+void install_dev_hooks(QQuickView &view, QQuickView &gamepad) {
+    for (const QString &entry : qEnvironmentVariable("CAFE_UI_TAP").split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = entry.split('@'), position = parts[0].split('x');
+        const QPointF point(position.value(0).toDouble(), position.value(1).toDouble());
+        QTimer::singleShot(parts.value(1).toInt(), &gamepad, [&gamepad, point] {
+            QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&gamepad, &press);
+            QTimer::singleShot(200, &gamepad, [&gamepad, point] {
+                QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(&gamepad, &release);
+            });
+        });
+    }
     for (const QString &entry : qEnvironmentVariable("CAFE_UI_KEYS").split(',', Qt::SkipEmptyParts)) {
         const QStringList parts = entry.split('@');
         const QKeyCombination combination = QKeySequence::fromString(parts[0])[0];
@@ -67,8 +95,13 @@ void install_dev_hooks(QQuickView &view) {
         });
     }
     if (const QString shot = qEnvironmentVariable("CAFE_UI_SHOT"); !shot.isEmpty()) {
-        QTimer::singleShot(qEnvironmentVariableIntValue("CAFE_UI_SHOT_MS") ?: 4000, &view, [&view, shot] {
+        QTimer::singleShot(qEnvironmentVariableIntValue("CAFE_UI_SHOT_MS") ?: 4000, &view, [&view, &gamepad, shot] {
             view.grabWindow().save(shot);
+            release_queue(view);
+            if (const QString path = qEnvironmentVariable("CAFE_UI_GAMEPAD_SHOT"); !path.isEmpty()) {
+                gamepad.grabWindow().save(path);
+                release_queue(gamepad);
+            }
             QGuiApplication::quit();
         });
     }
@@ -101,6 +134,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     char *argv[] = {name, nullptr};
     QGuiApplication app(argc, argv);
     AppScope scope(&app);
+    QuitWatcher watcher;
+    app.installEventFilter(&watcher);
     QQuickStyle::setStyle("Basic");
     app.setFont(QFont("Fira Sans"));
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
@@ -119,13 +154,19 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
 
     register_module();
     QQuickView view;
-    view.setVulkanInstance(&instance);
-    view.setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
-    QQuickGraphicsConfiguration config;
-    config.setDeviceExtensions({"VK_KHR_swapchain"});
-    view.setGraphicsConfiguration(config);
-    view.setResizeMode(QQuickView::SizeRootObjectToView);
+    // The GamePad's window shares the engine, and with it the preferences.
+    QQuickView gamepad_view(view.engine(), nullptr);
+    for (QQuickView *window : {&view, &gamepad_view}) {
+        window->setVulkanInstance(&instance);
+        window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
+        QQuickGraphicsConfiguration config;
+        config.setDeviceExtensions({"VK_KHR_swapchain"});
+        window->setGraphicsConfiguration(config);
+        window->setResizeMode(QQuickView::SizeRootObjectToView);
+    }
     view.setTitle("Cafe");
+    gamepad_view.setTitle("Cafe GamePad");
+    gamepad_view.resize(854, 480);
     const QStringList size = qEnvironmentVariable("CAFE_UI_SIZE", "1280x720").split('x');
     view.resize(size.value(0).toInt(), size.value(1).toInt());
     view.engine()->addImageProvider("title", new TitleIcons);
@@ -134,14 +175,31 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         for (const auto &error : view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
         return 1;
     }
+    gamepad_view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/GamePad.qml"));
+    if (gamepad_view.status() != QQuickView::Ready) {
+        for (const auto &error : gamepad_view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
+        return 1;
+    }
     main_view = &view;
     QObject::connect(&view, &QWindow::activeChanged, &view, [&view] { window_active = view.isActive(); });
+    // The GamePad's window is up while the preference says so, and closing it hides the GamePad.
+    auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    const auto show_gamepad = [preferences, &gamepad_view] { gamepad_view.setVisible(preferences->gamepad() == 2); };
+    QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
+    QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
+        if (!watcher.quitting) preferences->setGamepad(1);
+    });
+    // Closing the main window ends the run even while the GamePad's window is open.
+    app.setQuitOnLastWindowClosed(false);
+    QObject::connect(&view, &QQuickWindow::closing, &app, &QCoreApplication::quit);
+    show_gamepad();
     view.show();
-    install_dev_hooks(view);
+    install_dev_hooks(view, gamepad_view);
     if (quit_requested) return 0;
     const int status = app.exec();
     window_active = false;
-    if (auto *guest = view.rootObject()->findChild<GuestView *>()) guest->releaseQueue();
+    release_queue(view);
+    release_queue(gamepad_view);
     return status;
 }
 

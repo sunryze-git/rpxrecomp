@@ -74,9 +74,10 @@ struct Session {
     Display display{device, presenter, window.get()};
     pad::Gamepads pads;
     pad::Router router;
-    // The application window shows one of these at a time. Qt may still read the previous ones.
-    std::array<ImagePtr, 4> ring;
-    size_t ring_next = 0;
+    // Each view of the interface shows one of the images of its ring at a time, and Qt may still read the
+    // previous ones. The rings are indexed by the screens they show.
+    std::array<std::array<ImagePtr, 4>, 4> rings;
+    std::array<size_t, 4> ring_next{};
 
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
@@ -99,16 +100,19 @@ struct Session {
         on_pad(router.update(pads.state(), target, SDL_GetTicks(), keys));
         for (const auto &key : keys) send(key);
     }
-    // Composes the shown scan buffers into an image of the given size. False before the first flip.
-    bool compose_for_ui(uint32_t width, uint32_t height, CafeUiFrame &out) {
+    // Composes the given screens (CafeUiScreens) of the shown scan buffers into an image of the given
+    // size. False before the first flip.
+    bool compose_for_ui(unsigned screens, uint32_t width, uint32_t height, CafeUiFrame &out) {
         const auto front = display.snapshot();
-        if (!front.images[kTv] && !front.images[kDrc]) return false;
+        if (!(screens & 3) || !((screens & (1u << kTv) && front.images[kTv]) || (screens & (1u << kDrc) && front.images[kDrc])))
+            return false;
+        auto &ring = rings[screens & 3];
         if (!ring[0] || ring[0]->extent.width != width || ring[0]->extent.height != height) {
             device.idle();
             for (auto &image : ring) image = std::make_shared<gx2::vk::Image>(device, VkExtent2D{width, height});
         }
-        const auto &target = ring[ring_next++ % ring.size()];
-        display.compose_offscreen(target);
+        const auto &target = ring[ring_next[screens & 3]++ % ring.size()];
+        display.compose_offscreen(target, screens);
         presenter.sampled(target, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
         presenter.submit();
         out = {target->handle, width, height};
@@ -190,7 +194,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         auto &display = static_cast<Session *>(user)->display;
         const std::string_view name = key;
         if (name == "volume") audio_set_volume(float(value));
-        else if (name == "gamepad") display.show_gamepad(value != 0);
+        else if (name == "gamepad") display.show_gamepad(value == 1);
         else if (name == "arrangement") display.set_arrangement(Arrangement(int(value)));
         frame_ready();
     };
@@ -209,17 +213,17 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.title = "Running";
     host.lock_queue = [](void *user) { static_cast<Session *>(user)->device.lock_queue(); };
     host.unlock_queue = [](void *user) { static_cast<Session *>(user)->device.unlock_queue(); };
-    host.frame = [](void *user, uint32_t width, uint32_t height, CafeUiFrame *out) {
+    host.frame = [](void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out) {
         try {
-            return static_cast<Session *>(user)->compose_for_ui(width, height, *out);
+            return static_cast<Session *>(user)->compose_for_ui(screens, width, height, *out);
         } catch (const std::exception &e) {
             log_line("Frame composition failed: %s", e.what());
             return false;
         }
     };
     host.key = [](void *, int key, bool down) { on_qt_key(key, down); };
-    host.pointer = [](void *user, float x, float y, float width, float height, bool pressed) {
-        on_pointer(static_cast<Session *>(user)->display.layout, x, y, width, height, pressed);
+    host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
+        on_pointer(static_cast<Session *>(user)->display.layout_for(screens), x, y, width, height, pressed);
     };
     PadThread pads(session, ui);
     return ui.run(&host);

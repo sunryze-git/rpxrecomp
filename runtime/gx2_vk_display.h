@@ -57,7 +57,8 @@ private:
     void drain();
     void replace(VkExtent2D pixels);
     void restore_surface();
-    void compose(const ImagePtr &to, float density);
+    display::ScreenLayout compose(const ImagePtr &to, float density, unsigned screens);
+    std::array<display::ScreenLayout, 4> ui_layouts;
 
 public:
     // The main thread reserves this recorder for presentation and display composition.
@@ -70,13 +71,18 @@ public:
     void set_owner(Process *process);
     // Any thread; takes effect on the next composition.
     void set_arrangement(display::Arrangement value) { arrangement = value; }
+    // Whether the GamePad shares the window with the TV rather than being hidden or in a window of its own.
     void show_gamepad(bool shown) { gamepad = shown; }
     Frame snapshot() const;
     Frame front(Process *process) const;
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);
     void reset_saved_frame(display::Output, unsigned set);
     ImagePtr saved_frame(display::Output, unsigned set) const;
-    void compose_offscreen(const ImagePtr &target) { compose(target, 1); }
+    // screens holds the bits 1 << display::kTv and 1 << display::kDrc. Both, the main window's, draw
+    // the GamePad only while it is in the window (show_gamepad); the GamePad alone always draws it.
+    void compose_offscreen(const ImagePtr &target, unsigned screens = 3) { ui_layouts[screens & 3] = compose(target, 1, screens); }
+    // Where compose_offscreen last put the screens of that set.
+    const display::ScreenLayout &layout_for(unsigned screens) const { return ui_layouts[screens & 3]; }
     // Returns false while hidden/minimized, on acquire timeout, or during surface recovery.
     bool present();
     display::ScreenLayout layout{};

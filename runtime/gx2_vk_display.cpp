@@ -295,22 +295,24 @@ ImagePtr Display::saved_frame(display::Output output, unsigned set) const {
     return saved.at(set).at(output);
 }
 
-void Display::compose(const ImagePtr &to, float density) {
+display::ScreenLayout Display::compose(const ImagePtr &to, float density, unsigned screens) {
     // Fronts were submitted to this graphics queue before publication. Taking
     // references under the lock keeps the producer from reusing them as backs.
     auto frame = snapshot();
-    const auto &tv = frame.images[display::kTv];
-    const auto drc = gamepad ? frame.images[display::kDrc] : ImagePtr{};
+    const ImagePtr tv = screens & (1u << display::kTv) ? frame.images[display::kTv] : ImagePtr{};
+    const bool gamepad_shown = screens == 1u << display::kDrc || (screens & (1u << display::kDrc) && gamepad);
+    const ImagePtr drc = gamepad_shown ? frame.images[display::kDrc] : ImagePtr{};
     auto size = [](const ImagePtr &im) {
         return im ? SDL_Point{int(im->extent.width), int(im->extent.height)} : SDL_Point{};
     };
-    layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density, arrangement);
+    auto layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density, arrangement);
     recorder.clear(to, {0, 0, 0, 1});
     auto blit = [&](const ImagePtr &im, SDL_Rect r) {
         if (im) recorder.blit(im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}});
     };
     blit(tv, layout.tv);
     blit(drc, layout.drc);
+    return layout;
 }
 
 bool Display::present() {
@@ -348,7 +350,7 @@ bool Display::present() {
             check(vkResetFences(device.logical(), 1, &t.fence), "reset present fence");
             t.pending = false;
         }
-        compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window));
+        layout = compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window), 3);
         if (t.linear) recorder.copy(t.linear, t.image);
         recorder.to_present(t.image);
         current->last_submit = recorder.submit(acquired, t.finished, 0, wait_stage);

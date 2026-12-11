@@ -12,7 +12,7 @@ Preferences::Preferences(QObject *parent)
       volume_(std::clamp(settings.value("audio/volume", 1.0).toDouble(), 0.0, 1.0)),
       blur_(std::clamp(settings.value("appearance/blur", 1.0).toDouble(), 0.3, 1.0)),
       mute_while_menu(settings.value("audio/muteWhileMenu", false).toBool()),
-      gamepad_(std::clamp(settings.value("display/gamepad", 0).toInt(), 0, 1)),
+      gamepad_(std::clamp(settings.value("display/gamepad", 0).toInt(), 0, 2)),
       arrangement_(std::clamp(settings.value("display/arrangement", 0).toInt(), 0, 2)),
       corners_(std::clamp(settings.value("appearance/corners", 1).toInt(), 0, 2)),
       theme_(std::clamp(settings.value("appearance/theme", 0).toInt(), 0, 3)) {
@@ -21,7 +21,9 @@ Preferences::Preferences(QObject *parent)
 
 void Preferences::apply() {
     host->setting(host->user, "volume", mute_while_menu && menu_open ? 0.0 : volume_);
-    host->setting(host->user, "gamepad", gamepad_ == 0 ? 1 : 0);
+    // In window, hidden, separate window.
+    constexpr double placement[] = {1, 0, 2};
+    host->setting(host->user, "gamepad", placement[gamepad_]);
     host->setting(host->user, "arrangement", arrangement_);
 }
 

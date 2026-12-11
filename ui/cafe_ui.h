@@ -7,6 +7,8 @@
 
 extern "C" {
 
+enum CafeUiScreens { CAFE_UI_SCREEN_TV = 1, CAFE_UI_SCREEN_GAMEPAD = 2 };
+
 struct CafeUiFrame {
     VkImage image;
     uint32_t width, height; // in SHADER_READ_ONLY_OPTIMAL layout, owned by the host
@@ -29,8 +31,9 @@ struct CafeUiHost {
     uint32_t title_count;
     // Starts the system on a title. Returns at once; frames follow.
     void (*launch)(void *user, uint64_t id);
-    // Applies a preference. Keys: "volume" 0 to 1, "gamepad" 1 shown and 0 hidden, "arrangement"
-    // 0 automatic, 1 side by side, 2 stacked.
+    // Applies a preference. Keys: "volume" 0 to 1, "gamepad" 0 hidden, 1 in the window with the TV and 2
+    // in a window of its own (a view of the GamePad alone shows it whatever this says), "arrangement"
+    // 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).
     void (*setting)(void *user, const char *key, double value);
     // Ends the running title: the host restarts itself at the library.
     void (*stop)(void *user);
@@ -39,12 +42,15 @@ struct CafeUiHost {
     void (*lock_queue)(void *user);
     void (*unlock_queue)(void *user);
     // Main thread, before the library draws a frame. Composes the shown scan buffers into an image
-    // of this size. False while no guest frame exists.
-    bool (*frame)(void *user, uint32_t width, uint32_t height, CafeUiFrame *out);
+    // of this size. False while no guest frame exists. screens says what the view shows: the TV and
+    // the GamePad together (CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, which leaves the GamePad out
+    // while it is hidden or in a window of its own) or the GamePad alone.
+    bool (*frame)(void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window.
     void (*key)(void *user, int qt_key, bool down);
-    void (*pointer)(void *user, float x, float y, float width, float height, bool pressed);
+    // The same screens as the last frame of this view.
+    void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
 };
 
 // Instance extensions the library needs on the host's VkInstance.

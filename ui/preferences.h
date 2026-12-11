@@ -11,6 +11,7 @@ class Preferences : public QObject {
     QML_SINGLETON
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY changed)
     Q_PROPERTY(bool muteWhileMenu READ muteWhileMenu WRITE setMuteWhileMenu NOTIFY changed)
+    // Where the GamePad screen is: 0 in the window, 1 hidden, 2 in a window of its own.
     Q_PROPERTY(int gamepad READ gamepad WRITE setGamepad NOTIFY changed)
     Q_PROPERTY(int arrangement READ arrangement WRITE setArrangement NOTIFY changed)
     Q_PROPERTY(int corners READ corners WRITE setCorners NOTIFY changed)
