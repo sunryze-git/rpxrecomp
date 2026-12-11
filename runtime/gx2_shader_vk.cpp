@@ -342,13 +342,17 @@ void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options)
             return;
         }
         stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, &stage.reflection, nullptr, nullptr, stage.error);
-        return;
+    } else {
+        if (stage.glsl.empty()) {
+            stage.error = "empty VS GLSL";
+            return;
+        }
+        stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_vertex_shader, "GX2_VS", options, stage.error);
     }
-    if (stage.glsl.empty()) {
-        stage.error = "empty VS GLSL";
-        return;
+    if (!stage.spirv.empty()) {
+        stage.spirv_hash = hash_spirv_words(stage.spirv);
+        stage.has_spirv_hash = true;
     }
-    stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_vertex_shader, "GX2_VS", options, stage.error);
 }
 
 void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options) {
@@ -361,13 +365,17 @@ void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options)
             return;
         }
         stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, nullptr, &stage.reflection, nullptr, stage.error);
-        return;
+    } else {
+        if (stage.glsl.empty()) {
+            stage.error = "empty PS GLSL";
+            return;
+        }
+        stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_fragment_shader, "GX2_PS", options, stage.error);
     }
-    if (stage.glsl.empty()) {
-        stage.error = "empty PS GLSL";
-        return;
+    if (!stage.spirv.empty()) {
+        stage.spirv_hash = hash_spirv_words(stage.spirv);
+        stage.has_spirv_hash = true;
     }
-    stage.spirv = compile_glsl_to_spv(stage.glsl, shaderc_fragment_shader, "GX2_PS", options, stage.error);
 }
 
 void compile_stage(StreamCaptureKernel &kernel, const abi::StageCompileOptions &options) {
@@ -949,6 +957,117 @@ std::vector<uint32_t> make_stage_module_key(std::string_view glsl, const abi::St
         out.push_back(w);
     }
     return out;
+}
+
+namespace {
+void append_code_words(std::vector<uint32_t> &out, const std::vector<uint8_t> &code) {
+    out.push_back(static_cast<uint32_t>(code.size()));
+    const size_t full = code.size() / 4;
+    const size_t base = out.size();
+    out.resize(base + (code.size() + 3) / 4, 0u);
+    if (full) std::memcpy(out.data() + base, code.data(), full * 4);
+    for (size_t b = full * 4; b < code.size(); ++b) {
+        out[base + full] |= static_cast<uint32_t>(code[b]) << (8u * (b - full * 4));
+    }
+}
+
+void append_used_textures(std::vector<uint32_t> &out, const StageSourceSnapshot &snap,
+                          const std::vector<abi::TextureUseDesc> &textures) {
+    uint32_t sampler_mask = 0;
+    out.push_back(static_cast<uint32_t>(textures.size()));
+    for (const auto &t : textures) {
+        if (t.texture_unit < abi::kMaxTextureUnits) sampler_mask |= 1u << t.texture_unit;
+        out.push_back(t.record_index);
+        out.push_back(t.texture_unit);
+        out.push_back(t.sampler_unit);
+        out.push_back(t.view_class.pack());
+        out.push_back(t.comparison ? 1u : 0u);
+    }
+    out.push_back(sampler_mask);
+    out.push_back(snap.has_texture_classes ? 2u : snap.has_sampler_dims ? 1u : 0u);
+    for (uint32_t u = 0; u < abi::kMaxTextureUnits; ++u) {
+        if (!(sampler_mask & (1u << u))) continue;
+        if (snap.has_texture_classes) out.push_back(snap.texture_classes[u].pack());
+        else if (snap.has_sampler_dims) out.push_back(snap.sampler_dims[u]);
+    }
+}
+} // namespace
+
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, const abi::StageCompileOptions &options) {
+    abi::StageCompileOptions resolved = options;
+    resolved.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
+    if (resolved.emitter != abi::SpirvEmitter::Direct || !stage.source_snapshot) {
+        return hash_spirv_words(make_stage_module_key(stage.glsl, resolved));
+    }
+    const auto &snap = *stage.source_snapshot;
+    std::vector<uint32_t> out;
+    out.reserve(64 + (snap.code.size() + 3) / 4);
+    out.push_back(0x53505631u);
+    resolved.serialize(out);
+    const uint32_t flags = (snap.is_vertex ? 1u : 0u) | (snap.register_draw ? 2u : 0u) | (snap.dispatched ? 4u : 0u) |
+                           (snap.vertex_id ? 8u : 0u) | (snap.rectangle ? 16u : 0u) | (snap.points ? 32u : 0u) |
+                           (static_cast<uint32_t>(snap.ring_stage) << 6u);
+    out.push_back(flags);
+    out.push_back(snap.copy_stride);
+    const auto &caps = stage.reflection.caps;
+    out.push_back(caps.working_registers);
+    out.push_back(caps.block_mask);
+    out.push_back((caps.uses_alu_constants ? 1u : 0u) | (caps.uses_ring_read ? 2u : 0u) |
+                  (caps.uses_flow_constants ? 4u : 0u));
+    out.push_back(static_cast<uint32_t>(stage.reflection.attribute_semantics.size()));
+    out.push_back(static_cast<uint32_t>(stage.reflection.varyings.size()));
+    for (const auto &v : stage.reflection.varyings) {
+        out.push_back((v.param << 16u) | v.location);
+    }
+    append_used_textures(out, snap, stage.reflection.textures);
+    append_code_words(out, snap.code);
+    return hash_spirv_words(out);
+}
+
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, const abi::StageCompileOptions &options) {
+    abi::StageCompileOptions resolved = options;
+    resolved.emitter = resolve_emitter(options, stage.source_snapshot != nullptr);
+    if (resolved.emitter != abi::SpirvEmitter::Direct || !stage.source_snapshot) {
+        return hash_spirv_words(make_stage_module_key(stage.glsl, resolved));
+    }
+    const auto &snap = *stage.source_snapshot;
+    std::vector<uint32_t> out;
+    out.reserve(96 + (snap.code.size() + 3) / 4);
+    out.push_back(0x53505632u);
+    resolved.serialize(out);
+    const uint32_t flags = (snap.register_draw ? 2u : 0u) | (snap.dispatched ? 4u : 0u) |
+                           (snap.sample_shading ? 8u : 0u);
+    out.push_back(flags);
+    const auto &caps = stage.reflection.caps;
+    out.push_back(caps.working_registers);
+    out.push_back(caps.block_mask);
+    out.push_back((caps.uses_alu_constants ? 1u : 0u) | (caps.uses_flow_constants ? 2u : 0u) |
+                  (caps.uses_frag_coord ? 4u : 0u) | (caps.uses_frag_depth ? 8u : 0u) |
+                  (caps.uses_discard ? 16u : 0u) | (caps.uses_sample_shading ? 32u : 0u));
+    if (caps.uses_frag_coord) out.push_back((snap.regs[2] >> 10u) & 31u);
+    const uint32_t input_count = std::min<uint32_t>(snap.regs[4], abi::kMaxAttributes);
+    out.push_back(input_count);
+    for (uint32_t n = 0; n < input_count; ++n) {
+        const uint32_t cntl = snap.regs[5 + n];
+        const uint32_t semantic = cntl & 0xFFu;
+        uint32_t loc = UINT32_MAX;
+        for (const auto &v : snap.vs_varyings) {
+            if (v.semantic == semantic) { loc = v.location; break; }
+        }
+        out.push_back(loc);
+        if (loc == UINT32_MAX) out.push_back(snap.register_draw ? ((cntl >> 8u) & 3u) : 1u);
+    }
+    out.push_back(static_cast<uint32_t>(stage.reflection.inputs.size()));
+    for (const auto &in : stage.reflection.inputs) {
+        out.push_back((in.location << 8u) | static_cast<uint32_t>(in.interpolation));
+    }
+    out.push_back(static_cast<uint32_t>(stage.reflection.outputs.size()));
+    for (const auto &o : stage.reflection.outputs) {
+        out.push_back((o.guest_cb_slot << 16u) | (o.location << 8u) | (o.index << 4u) | static_cast<uint32_t>(o.numeric));
+    }
+    append_used_textures(out, snap, stage.reflection.textures);
+    append_code_words(out, snap.code);
+    return hash_spirv_words(out);
 }
 
 std::array<uint32_t, 8> hash_spirv_words(std::span<const uint32_t> words) {

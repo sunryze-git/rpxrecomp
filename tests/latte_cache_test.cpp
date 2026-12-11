@@ -19,5 +19,36 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     const auto loaded = archive.load();
     assert(loaded.size() == 1 && loaded[0].key == recipe.key);
     assert(loaded[0].vertex.spirv == recipe.vertex.spirv && loaded[0].fragment.spirv == recipe.fragment.spirv);
+    assert(loaded[0].vertex.has_spirv_hash && loaded[0].fragment.has_spirv_hash);
     assert(another_title.load().empty());
+
+    // Deduplicated GXP2 archive supports well over 96 recipes sharing stages.
+    PipelineArchive dedup_archive(device,3);
+    std::vector<WarmPipelineRecipe> many;
+    many.reserve(120);
+    for (uint32_t i = 0; i < 120; ++i) {
+        WarmPipelineRecipe r{};
+        const uint32_t vs_id = i % 4u;
+        const uint32_t ps_id = (i / 4u) % 4u;
+        r.key.vertex[0] = uint8_t(10 + vs_id);
+        r.key.fragment[0] = uint8_t(20 + ps_id);
+        r.key.state.primitive = (i & 1u) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        r.key.state.remap_z = (i & 2u) != 0;
+        r.key.state.color_count = 1;
+        r.key.state.colors[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+        r.key.state.colors[0].mask = uint8_t(1 + (i % 15u));
+        r.fragment.reflection.outputs.push_back({0, 0, 0, gx2::abi::NumericClass::Float});
+        r.vertex.spirv = {0x07230203u, 0x00010500u, 0u, 1u + vs_id, 0u};
+        r.fragment.spirv = {0x07230203u, 0x00010500u, 0u, 100u + ps_id, 0u};
+        many.push_back(std::move(r));
+    }
+    dedup_archive.store(many);
+    const auto reloaded = dedup_archive.load();
+    assert(reloaded.size() == many.size());
+    for (size_t i = 0; i < many.size(); ++i) {
+        assert(reloaded[i].key == many[i].key);
+        assert(reloaded[i].vertex.spirv == many[i].vertex.spirv);
+        assert(reloaded[i].fragment.spirv == many[i].fragment.spirv);
+        assert(reloaded[i].vertex.has_spirv_hash && reloaded[i].fragment.has_spirv_hash);
+    }
 }

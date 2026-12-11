@@ -6,52 +6,121 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <future>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
 namespace gx2::vk {
 namespace {
-class Compiler {
-    std::mutex lock;
-    std::condition_variable ready;
-    std::deque<std::packaged_task<void()>> tasks;
-    std::deque<std::packaged_task<void()>> optimizations;
-    bool stopping{};
-    std::vector<std::thread> workers;
-public:
-    Compiler() {
-        const unsigned hw = std::thread::hardware_concurrency();
-        const unsigned count = std::clamp(hw / 2, 2u, 4u);
-        workers.reserve(count);
-        for (unsigned i = 0; i < count; ++i) {
-            workers.emplace_back([this] {
-                std::unique_lock guard(lock);
-                for (;;) {
-                    ready.wait(guard, [&] { return !tasks.empty() || !optimizations.empty() || stopping; });
-                    auto &queue = tasks.empty() ? optimizations : tasks;
-                    if (queue.empty()) return;
-                    auto task = std::move(queue.front());
-                    queue.pop_front();
-                    guard.unlock();
-                    task();
-                    guard.lock();
-                }
-            });
+std::atomic<bool (*)()> g_sched_unlock_raw{nullptr};
+std::atomic<void (*)(bool)> g_sched_relock_raw{nullptr};
+
+struct SchedUnlockGuard {
+    void (*relock)(bool) = nullptr;
+    bool had_lock = false;
+    SchedUnlockGuard() {
+        auto unlock = g_sched_unlock_raw.load(std::memory_order_acquire);
+        auto rel = g_sched_relock_raw.load(std::memory_order_acquire);
+        if (unlock && rel) {
+            had_lock = unlock();
+            if (had_lock) relock = rel;
         }
     }
-    ~Compiler() {
-        { std::lock_guard guard(lock); stopping = true; }
-        ready.notify_all();
-        for (auto &w : workers) w.join();
+    ~SchedUnlockGuard() {
+        if (had_lock && relock) relock(true);
     }
-    template<class F> auto schedule(F function, bool optimize = false) {
-        std::packaged_task<std::invoke_result_t<F>()> task(std::move(function));
-        auto future = task.get_future().share();
-        { std::lock_guard guard(lock); (optimize ? optimizations : tasks).emplace_back(std::move(task)); }
-        ready.notify_one();
+    SchedUnlockGuard(const SchedUnlockGuard &) = delete;
+    SchedUnlockGuard &operator=(const SchedUnlockGuard &) = delete;
+};
+
+class Compiler {
+    struct Pool {
+        std::mutex lock;
+        std::condition_variable ready;
+        std::deque<std::function<void()>> queue;
+        bool stopping{};
+        std::vector<std::thread> workers;
+        explicit Pool(unsigned count) {
+            workers.reserve(count);
+            for (unsigned i = 0; i < count; ++i) {
+                workers.emplace_back([this] {
+                    std::unique_lock guard(lock);
+                    for (;;) {
+                        ready.wait(guard, [&] { return !queue.empty() || stopping; });
+                        if (queue.empty()) return;
+                        auto task = std::move(queue.front());
+                        queue.pop_front();
+                        guard.unlock();
+                        task();
+                        guard.lock();
+                    }
+                });
+            }
+        }
+        ~Pool() {
+            { std::lock_guard guard(lock); stopping = true; }
+            ready.notify_all();
+            for (auto &w : workers) w.join();
+        }
+        void post(std::function<void()> fn) {
+            { std::lock_guard guard(lock); queue.emplace_back(std::move(fn)); }
+            ready.notify_one();
+        }
+    };
+    Pool fast_pool;
+    Pool bg_pool;
+public:
+    Compiler()
+        : fast_pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u)),
+          bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u) {}
+
+    void post(std::function<void()> fn, bool background = false) {
+        (background ? bg_pool : fast_pool).post(std::move(fn));
+    }
+    template<class F> auto schedule(F function, bool background = false) {
+        using R = std::invoke_result_t<F>;
+        auto promise = std::make_shared<std::promise<R>>();
+        auto future = promise->get_future().share();
+        post([fn = std::move(function), promise = std::move(promise)]() mutable {
+            try {
+                if constexpr (std::is_void_v<R>) { fn(); promise->set_value(); }
+                else { promise->set_value(fn()); }
+            } catch (...) {
+                promise->set_exception(std::current_exception());
+            }
+        }, background);
         return future;
+    }
+};
+
+template<typename Stage>
+struct StageTask {
+    std::mutex lock;
+    bool done{};
+    std::shared_future<Stage> future;
+    std::vector<std::function<void()>> continuations;
+
+    void complete() {
+        std::vector<std::function<void()>> cbs;
+        {
+            std::lock_guard guard(lock);
+            done = true;
+            cbs.swap(continuations);
+        }
+        for (auto &cb : cbs) cb();
+    }
+
+    void on_complete(std::function<void()> cb) {
+        bool already_done = false;
+        {
+            std::lock_guard guard(lock);
+            if (done) already_done = true;
+            else continuations.push_back(std::move(cb));
+        }
+        if (already_done) cb();
     }
 };
 
@@ -73,13 +142,15 @@ struct PipelineSlot {
     Future future;
     PipelinePtr ready;
     bool settled{};
+    uint64_t last_used{};
 };
 struct Program {
     TranslatedVs vs;
     TranslatedPs ps;
-    std::shared_future<TranslatedVs> compiled_vs;
-    std::shared_future<TranslatedPs> compiled_ps;
+    std::shared_ptr<StageTask<TranslatedVs>> compiled_vs;
+    std::shared_ptr<StageTask<TranslatedPs>> compiled_ps;
     std::map<PipelineState, PipelineSlot> pipelines;
+    uint64_t pipeline_epoch{};
     PipelineState last_state{};
     PipelineSlot *last_slot{};
     uint16_t vs_tex_mask{}, ps_tex_mask{};
@@ -91,10 +162,34 @@ struct Program {
 struct WarmArchive {
     PipelineArchive file;
     std::mutex lock;
-    std::map<WarmPipelineKey,std::shared_ptr<PipelineChoice>> ready;
+    std::mutex save_lock;
+    std::map<WarmPipelineKey,Future> ready;
+    std::map<StageDigest,TranslatedVs> prewarmed_vs;
+    std::map<StageDigest,TranslatedPs> prewarmed_ps;
+    std::set<WarmPipelineKey> recipe_keys;
     std::vector<WarmPipelineRecipe> recipes;
     bool dirty{};
+    size_t dirty_since_save{};
+    bool save_pending{};
     WarmArchive(Device &device, uint64_t title) : file(device,title) {}
+    void save_snapshot(Device &device) {
+        std::vector<WarmPipelineRecipe> snapshot;
+        {
+            std::lock_guard guard(lock);
+            save_pending = false;
+            if (!dirty) return;
+            snapshot = recipes;
+            dirty = false;
+            dirty_since_save = 0;
+        }
+        std::lock_guard io_guard(save_lock);
+        try {
+            file.store(snapshot);
+            device.save_pipeline_cache();
+        } catch (const std::exception &e) {
+            log_line("Vulkan recipe cache save failed: %s",e.what());
+        }
+    }
     ~WarmArchive() {
         if (!dirty) return;
         try { file.store(recipes); }
@@ -102,10 +197,14 @@ struct WarmArchive {
     }
 };
 
+bool use_direct_emitter() {
+    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
+    return !emitter || std::string_view(emitter) != "shaderc";
+}
+
 abi::StageCompileOptions compile_options(bool has_snapshot) {
     abi::StageCompileOptions options;
-    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
-    if (has_snapshot && emitter && std::string_view(emitter) == "direct")
+    if (has_snapshot && use_direct_emitter())
         options.emitter = abi::SpirvEmitter::Direct;
     return options;
 }
@@ -114,9 +213,9 @@ struct CaptureProgram {
     Device &device;
     StreamCaptureKernel kernel;
     VkPipeline pipeline{};
-    CaptureProgram(Device &device, const VsTranslateInput &input) : device(device), kernel(translate_stream_capture_glsl(input)) {
+    CaptureProgram(Device &device, const VsTranslateInput &input)
+        : device(device), kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
-        for (const auto &name : kernel.unsupported) latte::count_feature(name);
         if (!kernel.recipe.active_stream_mask) return;
         compile_stage(kernel,compile_options(bool(kernel.source_snapshot)));
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
@@ -140,62 +239,153 @@ template<class T> void append(std::string &key, const T &value) {
     static_assert(std::is_trivially_copyable_v<T>);
     key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
+struct BytecodeMasks {
+    uint16_t tex_mask{};
+    uint8_t color_mask{};
+    uint32_t param_mask{};
+};
+
+BytecodeMasks scan_bytecode_masks(std::string_view code, bool is_vertex, bool register_draw) {
+    BytecodeMasks m{};
+    auto word = [&](uint32_t idx) -> uint32_t {
+        if (size_t(idx) * 4 + 4 > code.size()) return 0;
+        uint32_t v = 0;
+        std::memcpy(&v, code.data() + size_t(idx) * 4, 4);
+        return v;
+    };
+    const uint32_t max_pc = uint32_t(code.size() / 8);
+    if (!max_pc) return m;
+    std::vector<uint8_t> seen(max_pc, 0);
+    std::vector<uint32_t> stack;
+    stack.reserve(32);
+    stack.push_back(0);
+    while (!stack.empty()) {
+        const uint32_t pc = stack.back();
+        stack.pop_back();
+        if (pc >= max_pc || seen[pc]) continue;
+        seen[pc] = 1;
+        const uint32_t lo = word(pc * 2), hi = word(pc * 2 + 1);
+        const bool alu = (hi & (1u << 29)) != 0;
+        const bool end = !alu && ((hi & (1u << 21)) != 0);
+        const uint32_t op = (hi >> 23) & 0x7Fu;
+        if (!end && (alu || op != 0x14)) stack.push_back(pc + 1);
+        if (alu) continue;
+        if ((hi >> 28) & 1u) {
+            if (op == 0x27 || op == 0x28) {
+                const uint32_t base = lo & 0x1FFFu, type = (lo >> 13) & 3u;
+                const uint32_t burst = ((hi >> 17) & 15u) + 1u;
+                for (uint32_t n = 0; n < burst; ++n) {
+                    const uint32_t idx = base + n;
+                    if (is_vertex && type == 2 && idx < 32) m.param_mask |= (1u << idx);
+                    else if (!is_vertex && type == 0 && idx < 8) m.color_mask |= uint8_t(1u << idx);
+                }
+            }
+        } else {
+            if (op >= 4 && op <= 0x12 && op != 5 && op != 0x0E) stack.push_back(lo);
+            if (op == 1 || op == 2 || op == 3) {
+                const uint32_t count = (((hi >> 10) & 7u) | (register_draw ? ((hi >> 16) & 8u) : 0u)) + 1u;
+                if (uint64_t(lo) * 8 + uint64_t(count) * 16 <= code.size()) {
+                    for (uint32_t n = 0; n < count; ++n) {
+                        const uint32_t w0 = word((lo + n * 2) * 2);
+                        const uint32_t top = w0 & 31u;
+                        uint32_t unit = (w0 >> 8) & 0xFFu;
+                        if (top == 0 && (unit == 159 || (((w0 >> 5) & 3u) == 2 && unit >= 128 && unit < 144))) continue;
+                        if (is_vertex && unit >= 160 && unit < 176) unit -= 160;
+                        if (register_draw && (top == 7 || top == 8 || top == 11 || top == 12)) continue;
+                        if (unit < 16) m.tex_mask |= uint16_t(1u << unit);
+                    }
+                }
+            }
+        }
+    }
+    return m;
+}
+
+void canonicalize_vs_regs(std::array<uint32_t, 52> &regs, RingStage ring_stage, uint32_t param_mask) {
+    std::array<uint32_t, 52> out{};
+    for (uint32_t p = 0; p < 32; ++p) {
+        if (!(param_mask & (1u << p))) continue;
+        const uint32_t shift = 8u * (p % 4u);
+        out[4 + p / 4] |= (regs[4 + p / 4] & (0xFFu << shift));
+    }
+    const uint32_t attr_count = (ring_stage == RingStage::Geometry || ring_stage == RingStage::Copy)
+        ? 0u : std::min<uint32_t>(regs[16], abi::kMaxAttributes);
+    out[16] = attr_count;
+    for (uint32_t n = 0; n < attr_count; ++n) out[17 + n] = regs[17 + n] & 0xFFu;
+    regs = out;
+}
+
+void canonicalize_ps_regs(std::array<uint32_t, 52> &regs) {
+    std::array<uint32_t, 52> out{};
+    out[2] = regs[2] & ((1u << 8) | (31u << 10));
+    const uint32_t input_count = std::min<uint32_t>(regs[4], abi::kMaxAttributes);
+    out[4] = input_count;
+    for (uint32_t n = 0; n < input_count; ++n) out[5 + n] = regs[5 + n] & 0x3FFFFu;
+    regs = out;
+}
+
+struct ShaderBlob {
+    std::string bytes;
+    std::array<std::optional<BytecodeMasks>, 4> masks;
+    BytecodeMasks usage(bool is_vertex, bool register_draw) {
+        const size_t idx = (is_vertex ? 2u : 0u) | (register_draw ? 1u : 0u);
+        if (!masks[idx]) masks[idx] = scan_bytecode_masks(bytes, is_vertex, register_draw);
+        return *masks[idx];
+    }
+};
+
 struct StageInput {
     uint32_t address{};
-    std::shared_ptr<const std::string> code;
+    std::shared_ptr<ShaderBlob> code;
     std::array<uint32_t, 52> regs{};
     std::array<abi::ViewClass, 16> views{};
     bool matches(const StageInput &other) const {
-        return (code == other.code || *code == *other.code) && regs == other.regs && views == other.views;
+        return (code == other.code || code->bytes == other.code->bytes) && regs == other.regs && views == other.views;
     }
 };
 struct ShaderBytes {
     struct BoundEntry {
         uint32_t size{};
         uint64_t batch{};
-        std::shared_ptr<const std::string> code;
+        std::shared_ptr<ShaderBlob> code;
     };
     std::unordered_map<uint32_t,BoundEntry> bound;
-    std::unordered_map<std::string,std::shared_ptr<const std::string>> contents;
+    std::unordered_map<std::string_view,std::shared_ptr<ShaderBlob>> contents;
     size_t content_bytes{};
-    std::shared_ptr<const std::string> get(uint32_t address, uint32_t size, uint64_t batch = 0) {
+    std::shared_ptr<ShaderBlob> intern(std::string_view guest) {
+        if (auto found = contents.find(guest); found != contents.end()) return found->second;
+        if (contents.size() >= 4096 || content_bytes + guest.size() > (64u << 20)) {
+            contents.clear();
+            content_bytes = 0;
+        }
+        auto blob = std::make_shared<ShaderBlob>();
+        blob->bytes.assign(guest);
+        content_bytes += guest.size();
+        contents.emplace(std::string_view(blob->bytes), blob);
+        return blob;
+    }
+    std::shared_ptr<ShaderBlob> get(uint32_t address, uint32_t size, uint64_t batch = 0) {
         if (auto at = bound.find(address); at != bound.end()) {
             if (batch && at->second.batch == batch && at->second.size == size && at->second.code)
                 return at->second.code;
             auto *bytes = mapped_memory(address,size);
             if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
             std::string_view guest(reinterpret_cast<const char *>(bytes),size);
-            if (at->second.code && *at->second.code == guest) {
+            if (at->second.code && at->second.code->bytes == guest) {
                 at->second.batch = batch;
                 return at->second.code;
             }
-            if (contents.size() >= 2048 || content_bytes + size > (64u << 20)) {
-                contents.clear();
-                content_bytes = 0;
-            }
-            auto [found,inserted] = contents.try_emplace(std::string(guest));
-            if (inserted) {
-                content_bytes += size;
-                found->second = std::make_shared<const std::string>(found->first);
-            }
-            at->second = {size, batch, found->second};
-            return found->second;
+            auto blob = intern(guest);
+            at->second = {size, batch, blob};
+            return blob;
         }
         auto *bytes = mapped_memory(address,size);
         if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
         std::string_view guest(reinterpret_cast<const char *>(bytes),size);
-        if (bound.size() >= 4096) bound.clear();
-        if (contents.size() >= 2048 || content_bytes + size > (64u << 20)) {
-            contents.clear();
-            content_bytes = 0;
-        }
-        auto [found,inserted] = contents.try_emplace(std::string(guest));
-        if (inserted) {
-            content_bytes += size;
-            found->second = std::make_shared<const std::string>(found->first);
-        }
-        bound.emplace(address, BoundEntry{size, batch, found->second});
-        return found->second;
+        if (bound.size() >= 8192) bound.clear();
+        auto blob = intern(guest);
+        bound.emplace(address, BoundEntry{size, batch, blob});
+        return blob;
     }
 };
 StageInput stage_input(const State &s, Resources &resources, ShaderBytes &bytes, bool vertex) {
@@ -293,7 +483,7 @@ ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_
 
 struct FetchInputs {
     struct Layout {
-        std::shared_ptr<const std::string> code;
+        std::shared_ptr<ShaderBlob> code;
         std::array<uint32_t,2> rates{};
         std::vector<Stream> streams;
     };
@@ -445,8 +635,13 @@ struct Raster::Impl {
     Resources &resources;
     PipelineFactory pipeline_factory;
     WarmArchive archive;
+    struct CaptureEntry {
+        std::shared_ptr<CaptureProgram> program;
+        uint64_t last_used{};
+    };
     std::map<std::string, Program> programs;
-    std::map<std::string,std::shared_ptr<CaptureProgram>> capture_programs;
+    std::map<std::string, CaptureEntry> capture_programs;
+    uint64_t capture_epoch{};
     ShaderBytes shader_bytes;
     FetchInputs fetch_inputs;
     struct Selected {
@@ -456,10 +651,15 @@ struct Raster::Impl {
         Program *value{};
     };
     std::unordered_map<uint64_t,std::vector<Selected>> selected;
-    std::map<std::vector<uint32_t>,std::shared_future<TranslatedVs>> vertex_modules;
-    std::map<std::vector<uint32_t>,std::shared_future<TranslatedPs>> pixel_modules;
+    template<typename Stage> struct ModuleCacheEntry {
+        std::shared_ptr<StageTask<Stage>> task;
+        uint64_t last_used{};
+    };
+    std::map<StageDigest,ModuleCacheEntry<TranslatedVs>> vertex_modules;
+    std::map<StageDigest,ModuleCacheEntry<TranslatedPs>> pixel_modules;
+    uint64_t module_epoch{};
     uint64_t program_epoch{};
-    const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 512;
+    const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
     std::vector<Packet> pending;
     std::vector<Packet::TextureUse> pending_textures, draw_textures;
     std::vector<abi::TextureRecord> vs_tex_records, ps_tex_records;
@@ -513,31 +713,45 @@ struct Raster::Impl {
             pending_writes.clear();
         });
         resources.on_texture_overwrite([this] { flush(); });
-        if (archive.file.enabled()) compiler.schedule([this] {
-            for (auto &saved : archive.file.load()) {
-                WarmPipelineRecipe copy;
-                {
-                    std::lock_guard lock(archive.lock);
-                    if (archive.recipes.size() >= PipelineArchive::limit) break;
-                    if (std::ranges::any_of(archive.recipes,[&](const auto &recipe) { return recipe.key == saved.key; })) continue;
-                    copy = saved;
-                    archive.recipes.push_back(std::move(saved));
-                }
-                compiler.schedule([this,recipe=std::move(copy)] {
+        if (archive.file.enabled()) {
+            auto loaded = archive.file.load();
+            for (auto &saved : loaded) {
+                if (archive.recipes.size() >= PipelineArchive::limit) break;
+                if (!archive.recipe_keys.insert(saved.key).second) continue;
+                archive.prewarmed_vs.try_emplace(saved.key.vertex, saved.vertex);
+                archive.prewarmed_ps.try_emplace(saved.key.fragment, saved.fragment);
+                WarmPipelineRecipe copy = saved;
+                archive.recipes.push_back(std::move(saved));
+                auto key = copy.key;
+                auto fut = compiler.schedule([this,recipe=std::move(copy)] {
                     try {
-                        auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                        return build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                    } catch (...) {
                         std::lock_guard lock(archive.lock);
-                        archive.ready.emplace(recipe.key,std::move(choice));
-                    } catch (const std::exception &) {
-                        // An obsolete recipe is rebuilt when requested.
+                        archive.ready.erase(recipe.key);
+                        throw;
                     }
-                },true);
+                });
+                archive.ready.emplace(key, std::move(fut));
             }
-        },true);
+        }
     }
     ~Impl() {
         resources.on_texture_overwrite({});
         r.on_descriptor_pressure({});
+    }
+
+    void maybe_save_caches() {
+        if (!archive.file.enabled()) return;
+        bool trigger = false;
+        {
+            std::lock_guard lock(archive.lock);
+            if (archive.dirty && !archive.save_pending) {
+                archive.save_pending = true;
+                trigger = true;
+            }
+        }
+        if (trigger) compiler.post([this] { archive.save_snapshot(device); }, true);
     }
 
     std::shared_ptr<PipelineChoice> build_pipeline(const PipelineState &state,
@@ -552,25 +766,67 @@ struct Raster::Impl {
         return choice;
     }
 
-    template<typename Stage,typename Cache> auto compile(const Stage &source, Cache &cache) {
+    template<typename Stage,typename Cache,typename Prewarmed>
+    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, Prewarmed &prewarmed) {
         const auto options = compile_options(bool(source.source_snapshot));
-        auto [it,new_module] = cache.try_emplace(make_stage_module_key(source.glsl,options));
+        const auto digest = make_stage_module_digest(source,options);
+        auto [it,new_module] = cache.try_emplace(digest);
+        it->second.last_used = ++module_epoch;
         if (new_module) {
+            const size_t cap = std::max<size_t>(4096, 2 * program_limit);
+            if (cache.size() > cap) {
+                auto victim = cache.end();
+                for (auto cur = cache.begin(); cur != cache.end(); ++cur) {
+                    if (cur == it) continue;
+                    if (victim == cache.end() || cur->second.last_used < victim->second.last_used) victim = cur;
+                }
+                if (victim != cache.end()) cache.erase(victim);
+            }
+            auto task = std::make_shared<StageTask<Stage>>();
+            it->second.task = task;
+            if (archive.file.enabled()) {
+                std::optional<Stage> reused;
+                {
+                    std::lock_guard lock(archive.lock);
+                    if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
+                        Stage merged = source;
+                        merged.spirv = found->second.spirv;
+                        merged.spirv_hash = found->second.spirv_hash;
+                        merged.has_spirv_hash = found->second.has_spirv_hash;
+                        merged.compile_options = options;
+                        reused = std::move(merged);
+                    }
+                }
+                if (reused) {
+                    std::promise<Stage> promise;
+                    promise.set_value(std::move(*reused));
+                    task->future = promise.get_future().share();
+                    task->done = true;
+                    return task;
+                }
+            }
             ++counts.stages;
-            if (cache.size() > 2*program_limit) cache.erase(cache.begin() == it ? std::next(it) : cache.begin());
-            it->second = compiler.schedule([stage=source,options,measure=shader_times]() mutable {
-                const auto start = measure ? SDL_GetTicksNS() : 0;
-                compile_stage(stage,options);
-                if (!stage.error.empty()) throw std::invalid_argument(stage.error);
-                if (measure)
-                    std::fprintf(stderr,"Latte %s %s bytes=%zu ms=%.3f\n",
-                                 options.emitter == abi::SpirvEmitter::Direct ? "direct" : "shaderc",
-                                 std::is_same_v<Stage,TranslatedVs> ? "VS" : "PS",stage.glsl.size(),
-                                 (SDL_GetTicksNS()-start)/1e6);
-                return std::move(stage);
+            auto promise = std::make_shared<std::promise<Stage>>();
+            task->future = promise->get_future().share();
+            compiler.post([stage=source,options,measure=shader_times,promise,task]() mutable {
+                try {
+                    const auto start = measure ? SDL_GetTicksNS() : 0;
+                    compile_stage(stage,options);
+                    if (!stage.error.empty()) throw std::invalid_argument(stage.error);
+                    if (measure)
+                        std::fprintf(stderr,"Latte %s %s bytes=%zu ms=%.3f\n",
+                                     options.emitter == abi::SpirvEmitter::Direct ? "direct" : "shaderc",
+                                     std::is_same_v<Stage,TranslatedVs> ? "VS" : "PS",
+                                     stage.glsl.empty() ? stage.spirv.size() * sizeof(uint32_t) : stage.glsl.size(),
+                                     (SDL_GetTicksNS()-start)/1e6);
+                    promise->set_value(std::move(stage));
+                } catch (...) {
+                    promise->set_exception(std::current_exception());
+                }
+                task->complete();
             });
         }
-        return it->second;
+        return it->second.task;
     }
 
     Future request_pipeline(Program &program,const PipelineState &state) {
@@ -578,40 +834,76 @@ struct Raster::Impl {
         if (archive.file.enabled()) {
             if (!program.digests) {
                 auto digest = [](const auto &stage) {
-                    return hash_spirv_words(make_stage_module_key(stage.glsl,compile_options(bool(stage.source_snapshot))));
+                    return make_stage_module_digest(stage,compile_options(bool(stage.source_snapshot)));
                 };
                 program.digests = std::pair{digest(program.vs),digest(program.ps)};
             }
             key = WarmPipelineKey{program.digests->first,program.digests->second,state};
             std::lock_guard lock(archive.lock);
-            if (auto found = archive.ready.extract(*key); !found.empty()) {
-                std::promise<std::shared_ptr<PipelineChoice>> promise;
-                promise.set_value(std::move(found.mapped()));
-                return promise.get_future().share();
+            if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
+                return found->second;
             }
         }
-        if (!program.compiled_vs.valid()) program.compiled_vs = compile(program.vs,vertex_modules);
-        if (!program.compiled_ps.valid()) program.compiled_ps = compile(program.ps,pixel_modules);
-        return compiler.schedule([this,state,key,vertex=program.compiled_vs,fragment=program.compiled_ps] {
-            const auto &vs = vertex.get();
-            const auto &ps = fragment.get();
-            auto choice = build_pipeline(state,vs,ps);
-            if (key) {
-                std::lock_guard lock(archive.lock);
-                if (archive.recipes.size() < PipelineArchive::limit &&
-                    std::ranges::none_of(archive.recipes,[&](const auto &recipe) { return recipe.key == *key; })) {
-                    WarmPipelineRecipe recipe{};
-                    recipe.key = *key;
-                    recipe.vertex.spirv = vs.spirv;
-                    recipe.vertex.reflection = vs.reflection;
-                    recipe.fragment.spirv = ps.spirv;
-                    recipe.fragment.reflection = ps.reflection;
-                    archive.recipes.push_back(std::move(recipe));
-                    archive.dirty = true;
+        if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
+        if (!program.compiled_ps) program.compiled_ps = compile(program.ps,pixel_modules,archive.prewarmed_ps);
+        auto pipe_promise = std::make_shared<std::promise<std::shared_ptr<PipelineChoice>>>();
+        auto pipe_future = pipe_promise->get_future().share();
+        if (key) {
+            std::lock_guard lock(archive.lock);
+            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future);
+            if (!inserted) return it->second;
+        }
+        auto remaining = std::make_shared<std::atomic<int>>(2);
+        auto vs_task = program.compiled_vs;
+        auto ps_task = program.compiled_ps;
+        auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining]() mutable {
+            if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+            compiler.post([this,state,key,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
+                           pipe_promise=std::move(pipe_promise)]() mutable {
+                try {
+                    const auto &vs = vs_task->future.get();
+                    const auto &ps = ps_task->future.get();
+                    auto choice = build_pipeline(state,vs,ps);
+                    bool trigger_save = false;
+                    if (key) {
+                        std::lock_guard lock(archive.lock);
+                        if (archive.recipes.size() < PipelineArchive::limit &&
+                            archive.recipe_keys.insert(*key).second) {
+                            WarmPipelineRecipe recipe{};
+                            recipe.key = *key;
+                            recipe.vertex.spirv = vs.spirv;
+                            recipe.vertex.spirv_hash = vs.spirv_hash;
+                            recipe.vertex.has_spirv_hash = vs.has_spirv_hash;
+                            recipe.vertex.reflection = vs.reflection;
+                            recipe.fragment.spirv = ps.spirv;
+                            recipe.fragment.spirv_hash = ps.spirv_hash;
+                            recipe.fragment.has_spirv_hash = ps.has_spirv_hash;
+                            recipe.fragment.reflection = ps.reflection;
+                            archive.recipes.push_back(std::move(recipe));
+                            archive.dirty = true;
+                            ++archive.dirty_since_save;
+                            if (archive.dirty_since_save >= 16 && !archive.save_pending) {
+                                archive.save_pending = true;
+                                trigger_save = true;
+                            }
+                        }
+                    }
+                    pipe_promise->set_value(std::move(choice));
+                    if (trigger_save) {
+                        compiler.post([this] { archive.save_snapshot(device); }, true);
+                    }
+                } catch (...) {
+                    if (key) {
+                        std::lock_guard lock(archive.lock);
+                        archive.ready.erase(*key);
+                    }
+                    pipe_promise->set_exception(std::current_exception());
                 }
-            }
-            return choice;
-        });
+            });
+        };
+        vs_task->on_complete(on_stage);
+        ps_task->on_complete(on_stage);
+        return pipe_future;
     }
 
     Program &program(const State &s) {
@@ -620,9 +912,9 @@ struct Raster::Impl {
             throw std::invalid_argument("unsupported GX2 dual-source draw");
         auto regs = s.shader_regs;
         const uint32_t copy_stride = regs && regs->ring_stage == RingStage::Copy ? regs->geometry->vertex_stride : 0;
+        const RingStage ring_stage = copy_stride ? RingStage::Copy : RingStage::None;
         const uint32_t flags = dual | (uint32_t(regs != nullptr)<<1) | (uint32_t(regs && regs->rectangle)<<2) |
-            (uint32_t(regs && regs->points)<<3) | (uint32_t(regs && regs->clip_disabled)<<4) |
-            (uint32_t(regs && regs->zero_to_one)<<5) | (copy_stride << 8);
+            (uint32_t(regs && regs->points)<<3) | (copy_stride << 8);
         const uint32_t vs_addr = regs ? s.vertex_shader : ld32(s.vertex_shader + 0xd4);
         const uint32_t ps_addr = regs ? s.pixel_shader : ld32(s.pixel_shader + 0xa8);
         const auto address_key = (uint64_t(vs_addr)<<32) | ps_addr;
@@ -632,24 +924,24 @@ struct Raster::Impl {
             const uint64_t batch = resources.current_batch();
             auto vs_code = shader_bytes.get(vs_addr, vs_size, batch);
             auto ps_code = shader_bytes.get(ps_addr, ps_size, batch);
-            std::array<uint32_t,52> vs_reg_buf;
-            std::array<uint32_t,41> ps_reg_buf;
-            const uint32_t *vs_words = regs ? regs->vs : nullptr;
-            const uint32_t *ps_words = regs ? regs->ps : nullptr;
-            if (!vs_words) {
+            const auto vs_masks = vs_code->usage(true, regs != nullptr);
+            std::array<uint32_t,52> vs_reg_buf{};
+            std::array<uint32_t,52> ps_reg_buf{};
+            if (regs) {
+                std::copy_n(regs->vs, 52, vs_reg_buf.begin());
+                std::copy_n(regs->ps, 41, ps_reg_buf.begin());
+            } else {
                 for (unsigned i = 0; i < 52; ++i) vs_reg_buf[i] = ld32(s.vertex_shader + i*4);
-                vs_words = vs_reg_buf.data();
-            }
-            if (!ps_words) {
                 for (unsigned i = 0; i < 41; ++i) ps_reg_buf[i] = ld32(s.pixel_shader + i*4);
-                ps_words = ps_reg_buf.data();
             }
+            canonicalize_vs_regs(vs_reg_buf, ring_stage, vs_masks.param_mask);
+            canonicalize_ps_regs(ps_reg_buf);
             for (const auto &last : it->second) {
                 if (last.flags != flags) continue;
-                if (last.vs.code != vs_code && *last.vs.code != *vs_code) continue;
-                if (last.ps.code != ps_code && *last.ps.code != *ps_code) continue;
-                if (std::memcmp(last.vs.regs.data(), vs_words, 52 * sizeof(uint32_t)) != 0) continue;
-                if (std::memcmp(last.ps.regs.data(), ps_words, 41 * sizeof(uint32_t)) != 0) continue;
+                if (last.vs.code != vs_code && last.vs.code->bytes != vs_code->bytes) continue;
+                if (last.ps.code != ps_code && last.ps.code->bytes != ps_code->bytes) continue;
+                if (last.vs.regs != vs_reg_buf) continue;
+                if (last.ps.regs != ps_reg_buf) continue;
                 bool ok = true;
                 for (uint32_t om = last.value->ps_output_mask; om; om &= om - 1) {
                     const unsigned i = std::countr_zero(om);
@@ -675,14 +967,24 @@ struct Raster::Impl {
         }
         auto vs = stage_input(s,resources,shader_bytes,true);
         auto ps = stage_input(s,resources,shader_bytes,false);
+        const auto vs_masks = vs.code->usage(true, regs != nullptr);
+        const auto ps_masks = ps.code->usage(false, regs != nullptr);
+        canonicalize_vs_regs(vs.regs, ring_stage, vs_masks.param_mask);
+        canonicalize_ps_regs(ps.regs);
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!(vs_masks.tex_mask & (1u << i))) vs.views[i] = {};
+            if (!(ps_masks.tex_mask & (1u << i))) ps.views[i] = {};
+        }
         std::array<abi::NumericClass, 8> numeric{};
+        const uint8_t color_mask = uint8_t(ps_masks.color_mask | (dual ? 1u : 0u));
         for (unsigned i = 0; i < 8; ++i)
-            if (s.color_set[i]) numeric[i] = numeric_class(guest_format(s.color_buffers[i].surface.format));
+            if ((color_mask & (1u << i)) && s.color_set[i])
+                numeric[i] = numeric_class(guest_format(s.color_buffers[i].surface.format));
         std::string key;
         key.reserve(640);
         for (auto *input : {&vs,&ps}) {
-            append(key,input->code->size());
-            key.append(*input->code);
+            append(key,input->code->bytes.size());
+            key.append(input->code->bytes);
             append(key,input->regs);
             for (auto view : input->views) append(key,view.pack());
         }
@@ -691,24 +993,30 @@ struct Raster::Impl {
         auto &out = it->second;
         out.last_used = ++program_epoch;
         if (programs.size() > program_limit) {
-            selected.clear();
-            programs.erase(std::ranges::min_element(programs,{},[](const auto &entry) { return entry.second.last_used; }));
+            auto victim = std::ranges::min_element(programs,{},[](const auto &entry) { return entry.second.last_used; });
+            const Program *victim_ptr = &victim->second;
+            for (auto sit = selected.begin(); sit != selected.end(); ) {
+                auto &vec = sit->second;
+                std::erase_if(vec,[&](const Selected &entry) { return entry.value == victim_ptr; });
+                if (vec.empty()) sit = selected.erase(sit);
+                else ++sit;
+            }
+            programs.erase(victim);
         }
         auto vd = sampler_dims(vs), pd = sampler_dims(ps);
-        auto code = [](const StageInput &input) { return reinterpret_cast<const uint8_t *>(input.code->data()); };
-        VsTranslateInput v{code(vs), uint32_t(vs.code->size()), vs.regs.data(), 52, vd.data(), vs.views.data()};
+        auto code = [](const StageInput &input) { return reinterpret_cast<const uint8_t *>(input.code->bytes.data()); };
+        VsTranslateInput v{code(vs), uint32_t(vs.code->bytes.size()), vs.regs.data(), 52, vd.data(), vs.views.data()};
         v.vertex_id = v.register_draw = regs != nullptr;
         v.rectangle = regs && regs->rectangle;
         v.points = regs && regs->points;
-        v.clip_disabled = regs && regs->clip_disabled;
-        v.zero_to_one = regs && regs->zero_to_one;
         if (copy_stride) { v.ring_stage = RingStage::Copy; v.copy_stride = copy_stride; }
         if (fresh) {
             ++counts.programs;
-            out.vs = translate_vs_glsl(v);
-            PsTranslateInput f{code(ps),uint32_t(ps.code->size()),ps.regs.data(),41,out.vs.reflection.varyings,
+            const bool emit_glsl = !use_direct_emitter();
+            out.vs = translate_vs_glsl(v, emit_glsl);
+            PsTranslateInput f{code(ps),uint32_t(ps.code->bytes.size()),ps.regs.data(),41,out.vs.reflection.varyings,
                                pd.data(),ps.views.data(),numeric.data(),regs != nullptr,false,dual};
-            out.ps = translate_ps_glsl(f);
+            out.ps = translate_ps_glsl(f, emit_glsl);
             if (dual && out.ps.error.empty() && !out.ps.reflection.caps.uses_dual_source_blend)
                 out.ps.error = "GX2 dual-source draw lacks a second fragment export";
             for (const auto *list : {&out.vs.unsupported,&out.ps.unsupported})
@@ -720,14 +1028,15 @@ struct Raster::Impl {
                     if (u.texture_unit < 16) out.ps_tex_mask |= uint16_t(1u << u.texture_unit);
                 for (const auto &o : out.ps.reflection.outputs)
                     if (o.guest_cb_slot < 8) out.ps_output_mask |= uint8_t(1u << o.guest_cb_slot);
+                if (dual) out.ps_output_mask |= 1u;
             } else {
                 out.vs_tex_mask = out.ps_tex_mask = 0xFFFFu;
                 out.ps_output_mask = 0xFFu;
             }
         }
-        if (selected.size() >= 4096) selected.clear();
+        if (selected.size() >= 8192) selected.clear();
         auto &bucket = selected[address_key];
-        if (bucket.size() >= 4) bucket.erase(bucket.begin());
+        if (bucket.size() >= 8) bucket.erase(bucket.begin());
         bucket.push_back(Selected{std::move(vs),std::move(ps),numeric,flags,&out});
         return out;
     }
@@ -735,24 +1044,39 @@ struct Raster::Impl {
     std::shared_ptr<CaptureProgram> capture_program(const State &s) {
         auto stage = stage_input(s,resources,shader_bytes,true);
         const auto &regs = *s.shader_regs;
+        const auto masks = stage.code->usage(true, true);
+        canonicalize_vs_regs(stage.regs, regs.ring_stage, masks.param_mask);
+        for (unsigned i = 0; i < 16; ++i)
+            if (!(masks.tex_mask & (1u << i))) stage.views[i] = {};
         auto dimensions = sampler_dims(stage);
-        auto *bytes = reinterpret_cast<const uint8_t *>(stage.code->data());
-        VsTranslateInput input{bytes,uint32_t(stage.code->size()),stage.regs.data(),52,dimensions.data(),stage.views.data()};
+        auto *bytes = reinterpret_cast<const uint8_t *>(stage.code->bytes.data());
+        VsTranslateInput input{bytes,uint32_t(stage.code->bytes.size()),stage.regs.data(),52,dimensions.data(),stage.views.data()};
         input.vertex_id = input.register_draw = true;
         input.ring_stage = regs.ring_stage;
         if (input.ring_stage == RingStage::Copy) input.copy_stride = regs.geometry->vertex_stride;
         std::string key;
         append(key,abi::kShaderAbiVersion);
-        append(key,stage.code->size());
-        key.append(*stage.code);
+        append(key,stage.code->bytes.size());
+        key.append(stage.code->bytes);
         append(key,stage.regs);
         for (auto view : stage.views) append(key,view.pack());
         append(key,input.ring_stage);
         append(key,input.copy_stride);
-        if (auto it = capture_programs.find(key); it != capture_programs.end()) return it->second;
-        if (capture_programs.size() >= 256) capture_programs.erase(capture_programs.begin());
-        auto program = std::make_shared<CaptureProgram>(device,input);
-        return capture_programs.emplace(std::move(key),std::move(program)).first->second;
+        if (auto it = capture_programs.find(key); it != capture_programs.end()) {
+            it->second.last_used = ++capture_epoch;
+            return it->second.program;
+        }
+        if (capture_programs.size() >= 256) {
+            auto victim = std::ranges::min_element(capture_programs,{},[](const auto &e) { return e.second.last_used; });
+            capture_programs.erase(victim);
+        }
+        std::shared_ptr<CaptureProgram> program;
+        {
+            SchedUnlockGuard unlock;
+            program = std::make_shared<CaptureProgram>(device,input);
+        }
+        for (const auto &name : program->kernel.unsupported) latte::count_feature(name);
+        return capture_programs.emplace(std::move(key),CaptureEntry{std::move(program),++capture_epoch}).first->second.program;
     }
     void issue(std::span<Packet> group, std::span<const Packet::TextureUse> all_textures) {
         auto &slots = issue_slots;
@@ -761,6 +1085,21 @@ struct Raster::Impl {
             std::ranges::fill(image_scope,0);
             std::ranges::fill(sampler_scope,0);
             ++scope;
+        }
+        bool any_unready = false;
+        for (const auto &draw : group) {
+            if (!draw.ready_pipeline && draw.pipeline.valid() &&
+                draw.pipeline.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                any_unready = true;
+                break;
+            }
+        }
+        if (any_unready) {
+            SchedUnlockGuard unlock;
+            for (const auto &draw : group) {
+                if (!draw.ready_pipeline && draw.pipeline.valid())
+                    draw.pipeline.wait();
+            }
         }
         bool active = false;
         for (auto &draw : group) {
@@ -853,7 +1192,7 @@ struct Raster::Impl {
                 last_ib_off = indices.offset;
             }
             vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, 0, sizeof(draw.push), &draw.push);
-            draw.dynamic.record(cmd, has_last_dynamic ? &last_dynamic : nullptr);
+            draw.dynamic.record(device, cmd, has_last_dynamic ? &last_dynamic : nullptr);
             last_dynamic = draw.dynamic;
             has_last_dynamic = true;
             vkCmdDrawIndexed(cmd, draw.count, draw.instances, 0, 0, 0);
@@ -1371,7 +1710,7 @@ struct Raster::Impl {
         state.clamp_z = regs && regs->clip_disabled;
         state.logic = s.logic_op;
         state.sample_shading = prog.ps.reflection.caps.uses_sample_shading;
-        state.color_count = p.color_count = prog.ps.reflection.attachment_count();
+        state.color_count = p.color_count = p.dynamic.color_count = prog.ps.reflection.attachment_count();
         auto aa = regs ? regs->sample_log2 : 0u;
         if (aa) {
             const auto requested = 1u << std::min(aa,3u);
@@ -1388,6 +1727,7 @@ struct Raster::Impl {
             if (!aa && latte::count_feature("single-sample attachment fallback",requested) == 1)
                 log_line("Vulkan uses single-sample backing for unsupported %ux attachment combination",requested);
         }
+        bool any_color_write = false;
         for (const auto &output : prog.ps.reflection.outputs) {
             unsigned i = output.location, slot = output.guest_cb_slot;
             if (output.index || !s.color_set[slot] || !s.color_write || !(s.channel_masks[slot] & 15)) continue;
@@ -1407,18 +1747,29 @@ struct Raster::Impl {
             auto &c = state.colors[i];
             c.format = guest_format(cb.surface.format);
             c.mask = s.color_write ? s.channel_masks[slot] : 0;
+            if (c.mask) any_color_write = true;
+            p.dynamic.color_write_mask[i] = c.mask & 0xFu;
             if (s.blend_enable_mask & (1u<<slot)) {
                 c.blend_enable = device.optimal_features(c.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
                 if (slot && c.blend_enable && uses_second_source(b))
                     throw std::invalid_argument("GX2 dual-source blending outside CB0");
-                if (c.blend_enable)
+                if (c.blend_enable) {
                     c.blend = {b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
                                b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
+                    p.dynamic.color_blend_enable[i] = VK_TRUE;
+                    p.dynamic.color_blend_equation[i] = make_blend_equation(c.blend);
+                }
             }
         }
         // The logic op only acts on written color; without one the key must not ask for it.
-        if (std::none_of(state.colors.begin(),state.colors.end(),[](const ColorState &c) { return c.mask; }))
-            state.logic = 0xcc;
+        if (!any_color_write) state.logic = 0xcc;
+        if (state.logic != 0xcc && !device.enabled.logicOp)
+            throw std::invalid_argument("unsupported GX2 logic operation or sample shading");
+        p.dynamic.logic_op_enable = state.logic != 0xcc;
+        p.dynamic.logic_op = make_logic_op(state.logic);
+        p.dynamic.depth_clamp = state.clamp_z && device.enabled.depthClamp;
+        p.dynamic.provoking_last = state.provoking_last;
+        state = canonicalize_pipeline_state(device, state);
         if (s.depth_set && (s.depth_test || s.stencil_test)) {
             auto layout = s.depth_buffer.surface;
             if (regs) layout.aa = aa;
@@ -1436,12 +1787,19 @@ struct Raster::Impl {
         PipelineSlot *slot_ptr = (prog.last_slot && prog.last_state == state) ? prog.last_slot : nullptr;
         if (!slot_ptr) {
             auto &slot = prog.pipelines[state];
+            slot.last_used = ++prog.pipeline_epoch;
             if (!slot.future.valid()) {
-                if (prog.pipelines.size() > 64) {
-                    auto oldest = prog.pipelines.begin();
-                    if (&oldest->second == &slot) ++oldest;
-                    if (prog.last_slot == &oldest->second) prog.last_slot = nullptr;
-                    prog.pipelines.erase(oldest);
+                if (prog.pipelines.size() > 256) {
+                    auto oldest = prog.pipelines.end();
+                    for (auto cur = prog.pipelines.begin(); cur != prog.pipelines.end(); ++cur) {
+                        if (&cur->second == &slot) continue;
+                        if (oldest == prog.pipelines.end() || cur->second.last_used < oldest->second.last_used)
+                            oldest = cur;
+                    }
+                    if (oldest != prog.pipelines.end()) {
+                        if (prog.last_slot == &oldest->second) prog.last_slot = nullptr;
+                        prog.pipelines.erase(oldest);
+                    }
                 }
                 ++counts.pipelines;
                 slot.future = request_pipeline(prog,state);
@@ -1449,6 +1807,8 @@ struct Raster::Impl {
             prog.last_state = state;
             prog.last_slot = &slot;
             slot_ptr = &slot;
+        } else {
+            slot_ptr->last_used = ++prog.pipeline_epoch;
         }
         auto &slot = *slot_ptr;
         if (slot.settled && slot.ready) {
@@ -1485,6 +1845,10 @@ struct Raster::Impl {
         p.count = index.count;
         if (!slot.settled) {
             if (sync) {
+                if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    SchedUnlockGuard unlock;
+                    slot.future.wait();
+                }
                 auto choice = slot.future.get();
                 auto ready = choice->get();
                 if (choice->is_settled()) {
@@ -1540,10 +1904,20 @@ struct Raster::Impl {
     }
 };
 
+void set_sched_lock_hooks(SchedLockHooks hooks) {
+    g_sched_relock_raw.store(hooks.relock_raw, std::memory_order_release);
+    g_sched_unlock_raw.store(hooks.unlock_raw, std::memory_order_release);
+}
+SchedLockHooks sched_lock_hooks() {
+    return {g_sched_unlock_raw.load(std::memory_order_acquire),
+            g_sched_relock_raw.load(std::memory_order_acquire)};
+}
+
 Raster::Raster(Device &device, Recorder &r, Resources &resources,uint64_t title)
     : impl(std::make_unique<Impl>(device,r,resources,title)) {}
 Raster::~Raster() = default;
 void Raster::flush() { impl->flush(); }
+void Raster::maybe_save_caches() { impl->maybe_save_caches(); }
 std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->sample_occlusion(begin); }
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }

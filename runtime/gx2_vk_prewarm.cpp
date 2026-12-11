@@ -6,31 +6,39 @@
 
 namespace gx2::vk {
 namespace {
-constexpr uint32_t magic = 0x47585031;
-constexpr size_t max_words = (32u << 20) / sizeof(uint32_t);
-constexpr size_t max_stage_words = (2u << 20) / sizeof(uint32_t);
+constexpr uint32_t magic = 0x47585032; // GXP2: deduplicated VS/PS stage tables + compact recipe list
+constexpr size_t max_words = (128u << 20) / sizeof(uint32_t);
+constexpr size_t max_stage_words = (4u << 20) / sizeof(uint32_t);
 
-template<typename R, typename F>
-bool transfer(R &recipe, F &io) {
-    auto &key = recipe.key;
-    for (auto &value : key.vertex) io(value);
-    for (auto &value : key.fragment) io(value);
-    auto &state = key.state;
+template<typename S, typename F>
+bool transfer_state(S &state, F &io) {
     io(state.color_count,state.logic,state.depth,state.stencil,state.samples,state.primitive,
        state.remap_z,state.clamp_z,state.provoking_last,state.sample_shading);
     for (auto &color : state.colors) {
         io(color.format,color.mask,color.blend_enable);
         for (auto &value : color.blend) io(value);
     }
-    auto &v = recipe.vertex.reflection;
-    auto &p = recipe.fragment.reflection;
-    io(v.caps.built_in_components,v.caps.declared_varying_components,v.caps.uses_clip_distance,
-       p.caps.built_in_components,p.caps.declared_varying_components,p.caps.uses_dual_source_blend,p.caps.uses_sample_shading);
+    return io.good();
+}
+
+template<typename D, typename V, typename F>
+bool transfer_vs_stage(D &digest, V &vertex, F &io) {
+    for (auto &value : digest) io(value);
+    auto &v = vertex.reflection;
+    io(v.caps.built_in_components,v.caps.declared_varying_components,v.caps.uses_clip_distance);
     io.vector(v.varyings,32,[&](auto &item) { io(item.param,item.semantic,item.location); });
+    io.vector(vertex.spirv,max_stage_words,[&](auto &item) { io(item); });
+    return io.good();
+}
+
+template<typename D, typename P, typename F>
+bool transfer_ps_stage(D &digest, P &fragment, F &io) {
+    for (auto &value : digest) io(value);
+    auto &p = fragment.reflection;
+    io(p.caps.built_in_components,p.caps.declared_varying_components,p.caps.uses_dual_source_blend,p.caps.uses_sample_shading);
     io.vector(p.inputs,32,[&](auto &item) { io(item.semantic,item.location,item.numeric,item.interpolation); });
     io.vector(p.outputs,16,[&](auto &item) { io(item.guest_cb_slot,item.location,item.index,item.numeric); });
-    io.vector(recipe.vertex.spirv,max_stage_words,[&](auto &item) { io(item); });
-    io.vector(recipe.fragment.spirv,max_stage_words,[&](auto &item) { io(item); });
+    io.vector(fragment.spirv,max_stage_words,[&](auto &item) { io(item); });
     return io.good();
 }
 
@@ -66,6 +74,10 @@ struct Decoder {
     bool good() const { return valid; }
 };
 
+bool valid_spirv(const std::vector<uint32_t> &words) {
+    return words.size() >= 5 && words.front() == 0x07230203;
+}
+
 bool valid_recipe(const WarmPipelineRecipe &recipe) {
     const auto &s = recipe.key.state;
     if (s.color_count > s.colors.size() || s.logic > 255 || s.primitive > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
@@ -76,9 +88,7 @@ bool valid_recipe(const WarmPipelineRecipe &recipe) {
         if (c.mask > 15 || c.blend[2] > 4 || c.blend[5] > 4) return false;
         for (unsigned j : {0,1,3,4}) if (c.blend[j] > 20) return false;
     }
-    for (const auto *words : {&recipe.vertex.spirv,&recipe.fragment.spirv})
-        if (words->size() < 5 || words->front() != 0x07230203) return false;
-    return true;
+    return valid_spirv(recipe.vertex.spirv) && valid_spirv(recipe.fragment.spirv);
 }
 }
 
@@ -97,8 +107,9 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
         id += hex[byte & 15];
     }
     id += "-" GX2_EMITTER_ID;
-    id += device.fast_pipeline_link ? "-gpl-" : "-mono-";
-    id += std::to_string(title);
+    id += device.fast_pipeline_link ? "-gpl" : "-mono";
+    if (device.eds3_mask()) id += "-d" + std::to_string(device.eds3_mask());
+    id += "-" + std::to_string(title);
     path = base/"vulkan"/(id+".recipes");
 }
 
@@ -107,7 +118,7 @@ std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if (!file) return {};
     const auto bytes = file.tellg();
-    if (bytes < 44 || bytes > std::streamoff(max_words*sizeof(uint32_t)) || bytes%4) return {};
+    if (bytes < 52 || bytes > std::streamoff(max_words*sizeof(uint32_t)) || bytes%4) return {};
     std::vector<uint32_t> words(bytes/4);
     file.seekg(0);
     if (!file.read(reinterpret_cast<char *>(words.data()),bytes)) return {};
@@ -115,22 +126,87 @@ std::vector<WarmPipelineRecipe> PipelineArchive::load() const {
     const auto digest = hash_spirv_words(payload);
     if (!std::equal(digest.begin(),digest.end(),words.begin())) return {};
     Decoder reader{payload};
-    uint32_t version, abi_version, count;
-    reader(version,abi_version,count);
-    if (!reader.good() || version != magic || abi_version != abi::kShaderAbiVersion || count > limit) return {};
-    std::vector<WarmPipelineRecipe> result(count);
-    for (auto &recipe : result)
-        if (!transfer(recipe,reader) || !valid_recipe(recipe)) return {};
+    uint32_t version, abi_version, vs_count, ps_count, recipe_count;
+    reader(version,abi_version,vs_count,ps_count,recipe_count);
+    if (!reader.good() || version != magic || abi_version != abi::kShaderAbiVersion ||
+        vs_count > limit || ps_count > limit || recipe_count > limit) return {};
+    std::vector<std::pair<StageDigest, TranslatedVs>> vs_table(vs_count);
+    for (auto &[stage_digest, vs] : vs_table) {
+        if (!transfer_vs_stage(stage_digest,vs,reader) || !valid_spirv(vs.spirv)) return {};
+        vs.spirv_hash = hash_spirv_words(vs.spirv);
+        vs.has_spirv_hash = true;
+    }
+    std::vector<std::pair<StageDigest, TranslatedPs>> ps_table(ps_count);
+    for (auto &[stage_digest, ps] : ps_table) {
+        if (!transfer_ps_stage(stage_digest,ps,reader) || !valid_spirv(ps.spirv)) return {};
+        ps.spirv_hash = hash_spirv_words(ps.spirv);
+        ps.has_spirv_hash = true;
+    }
+    std::vector<WarmPipelineRecipe> result(recipe_count);
+    for (auto &recipe : result) {
+        uint32_t vs_idx = 0, ps_idx = 0;
+        reader(vs_idx,ps_idx);
+        if (!reader.good() || vs_idx >= vs_count || ps_idx >= ps_count) return {};
+        if (!transfer_state(recipe.key.state,reader)) return {};
+        recipe.key.vertex = vs_table[vs_idx].first;
+        recipe.key.fragment = ps_table[ps_idx].first;
+        recipe.vertex = vs_table[vs_idx].second;
+        recipe.fragment = ps_table[ps_idx].second;
+        if (!valid_recipe(recipe)) return {};
+    }
     if (!reader.words.empty()) return {};
     return result;
 }
 
 void PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes) const {
     if (!enabled() || recipes.empty() || recipes.size() > limit) return;
+    std::vector<const WarmPipelineRecipe *> vs_table, ps_table;
+    std::map<StageDigest, std::vector<uint32_t>> vs_map, ps_map;
+    std::vector<std::pair<uint32_t, uint32_t>> indices;
+    indices.reserve(recipes.size());
+    for (const auto &recipe : recipes) {
+        uint32_t vi = UINT32_MAX;
+        auto &v_bucket = vs_map[recipe.key.vertex];
+        for (uint32_t cand : v_bucket) {
+            if (vs_table[cand]->vertex.spirv == recipe.vertex.spirv &&
+                vs_table[cand]->vertex.reflection == recipe.vertex.reflection) {
+                vi = cand;
+                break;
+            }
+        }
+        if (vi == UINT32_MAX) {
+            vi = static_cast<uint32_t>(vs_table.size());
+            vs_table.push_back(&recipe);
+            v_bucket.push_back(vi);
+        }
+        uint32_t pi = UINT32_MAX;
+        auto &p_bucket = ps_map[recipe.key.fragment];
+        for (uint32_t cand : p_bucket) {
+            if (ps_table[cand]->fragment.spirv == recipe.fragment.spirv &&
+                ps_table[cand]->fragment.reflection == recipe.fragment.reflection) {
+                pi = cand;
+                break;
+            }
+        }
+        if (pi == UINT32_MAX) {
+            pi = static_cast<uint32_t>(ps_table.size());
+            ps_table.push_back(&recipe);
+            p_bucket.push_back(pi);
+        }
+        indices.emplace_back(vi, pi);
+    }
     Encoder writer;
-    writer(magic,abi::kShaderAbiVersion,recipes.size());
-    for (const auto &recipe : recipes)
-        if (!transfer(recipe,writer) || writer.words.size() > max_words-8) return;
+    writer(magic,abi::kShaderAbiVersion,vs_table.size(),ps_table.size(),recipes.size());
+    for (const auto *recipe : vs_table) {
+        if (!transfer_vs_stage(recipe->key.vertex,recipe->vertex,writer) || writer.words.size() > max_words-8) return;
+    }
+    for (const auto *recipe : ps_table) {
+        if (!transfer_ps_stage(recipe->key.fragment,recipe->fragment,writer) || writer.words.size() > max_words-8) return;
+    }
+    for (size_t i = 0; i < recipes.size(); ++i) {
+        writer(indices[i].first,indices[i].second);
+        if (!transfer_state(recipes[i].key.state,writer) || writer.words.size() > max_words-8) return;
+    }
     const auto digest = hash_spirv_words(writer.words);
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <mutex>
 
 namespace gx2::vk {
 namespace {
@@ -51,6 +52,29 @@ std::deque<uint32_t> capture_frames() {
 }
 
 class Renderer final : public Backend {
+    struct RenderGuard {
+        std::recursive_mutex &lock;
+        bool locked = false;
+        explicit RenderGuard(std::recursive_mutex &m) : lock(m) {
+            if (!lock.try_lock()) {
+                auto hooks = sched_lock_hooks();
+                bool had = hooks.unlock_raw ? hooks.unlock_raw() : false;
+                lock.lock();
+                if (had && hooks.relock_raw) hooks.relock_raw(true);
+            }
+            locked = true;
+        }
+        void unlock() {
+            if (locked) {
+                lock.unlock();
+                locked = false;
+            }
+        }
+        ~RenderGuard() { unlock(); }
+        RenderGuard(const RenderGuard &) = delete;
+        RenderGuard &operator=(const RenderGuard &) = delete;
+    };
+    std::recursive_mutex render_lock;
     display::Graphics graphics = display::open_vulkan();
     std::map<Process *, std::unique_ptr<Context>> processes;
     Process *last_process{};
@@ -145,6 +169,7 @@ public:
         }
     }
     ~Renderer() override {
+        RenderGuard guard(render_lock);
         prepare_shutdown();
         bucket.reset();
         last_process = nullptr;
@@ -153,13 +178,18 @@ public:
         display::close();
     }
     void prepare_shutdown() override {
+        RenderGuard guard(render_lock);
         if (std::exchange(shutdown_drained,true)) return;
         try { drain(); }
         catch (const std::exception &e) { log_line("Vulkan shutdown drain failed: %s",e.what()); }
     }
-    void prepare_startup() override { context(); }
+    void prepare_startup() override {
+        RenderGuard guard(render_lock);
+        context();
+    }
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index,
               uint32_t offset, uint32_t instances) override {
+        RenderGuard guard(render_lock);
         ++draws;
         const uint64_t start = stats ? SDL_GetTicksNS() : 0, cpu = stats ? thread_time() : 0;
         context().raster.draw(s, mode, count, type, index, offset, instances);
@@ -169,6 +199,7 @@ public:
         }
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {
+        RenderGuard guard(render_lock);
         if (!buffer) return;
         const auto &cb = *host<ColorBuffer>(buffer);
         if (!cb.surface.image) return;
@@ -189,6 +220,7 @@ public:
         c.resources.written(cb.surface,cb.view_mip,cb.view_first_slice);
     }
     void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) override {
+        RenderGuard guard(render_lock);
         if (!buffer || !(mode & 3)) return;
         const auto &db = *host<DepthBuffer>(buffer);
         if (!db.surface.image) return;
@@ -197,6 +229,7 @@ public:
         clear_depth_plane(c,db.surface,db.view_first_slice,depth,stencil,mode);
     }
     void clear_depth_words(const Surface &s, uint32_t word) override {
+        RenderGuard guard(render_lock);
         auto *dest = mapped_memory(s.image,s.image_size);
         if (!dest) return;
         auto &c = context();
@@ -216,22 +249,26 @@ public:
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {
+        RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
         return c.resources.copy_depth(from,src_layer,to,dst_layer,mode,rect);
     }
     bool resolve_color(const Surface &from, const Surface &to, uint32_t width, uint32_t height) override {
+        RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
         return c.resources.resolve_color(from,to,{width,height});
     }
     void copy_to_scan(uint32_t buffer, uint32_t target) override {
+        RenderGuard guard(render_lock);
         display::Output output;
         if (!buffer || !scan_target_output(target, output)) return;
         const auto &s = host<ColorBuffer>(buffer)->surface;
         scan_surface(s, output, s.width, s.height);
     }
     void scan_surface(const Surface &s, display::Output output, uint32_t width, uint32_t height, bool cpu = false) override {
+        RenderGuard guard(render_lock);
         if (!s.image || !width || !height) return;
         auto &c = context();
         c.raster.flush();
@@ -271,11 +308,13 @@ public:
         c.scans.copy_scan(output, source);
     }
     void store_surface(const Surface &s) override {
+        RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
         c.resources.store_surface(s);
     }
     void store_surfaces(uint32_t address, uint32_t bytes) override {
+        RenderGuard guard(render_lock);
         if (!processes.contains(&current_process())) return;
         auto &c = context();
         c.raster.flush();
@@ -284,21 +323,33 @@ public:
         bucket = Bucket{address,bytes,c.resources.store_surfaces(address,bytes)};
     }
     uint64_t submit_work(bool wait) override {
+        RenderGuard guard(render_lock);
         if (!processes.contains(&current_process())) return 0;
         auto &c = context();
         c.raster.flush();
         return c.recorder.finish(wait);
     }
     uint64_t completed_work() override { return graphics.device.completed(); }
-    std::optional<uint64_t> sample_occlusion(bool begin) override { return context().raster.sample_occlusion(begin); }
-    void reset_occlusion() override { context().raster.reset_occlusion(); }
-    void set_work_publisher(void (*publish)()) override { context().publish_work = publish; }
+    std::optional<uint64_t> sample_occlusion(bool begin) override {
+        RenderGuard guard(render_lock);
+        return context().raster.sample_occlusion(begin);
+    }
+    void reset_occlusion() override {
+        RenderGuard guard(render_lock);
+        context().raster.reset_occlusion();
+    }
+    void set_work_publisher(void (*publish)()) override {
+        RenderGuard guard(render_lock);
+        context().publish_work = publish;
+    }
     void discard_surfaces(uint32_t address, uint32_t bytes) override {
+        RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
         c.resources.bucket_acquired(address,bytes);
     }
     std::vector<Surface> acquire_surfaces(uint32_t address, uint32_t bytes) override {
+        RenderGuard guard(render_lock);
         discard_surfaces(address,bytes);
         if (!bucket || bucket->address != address || bucket->bytes != bytes) return {};
         auto backings = std::move(bucket->backings);
@@ -306,6 +357,7 @@ public:
         return context().resources.import_surfaces(std::move(backings));
     }
     void release_process(Process &process) override {
+        RenderGuard guard(render_lock);
         auto it = processes.find(&process);
         if (it == processes.end()) return;
         auto &c = *it->second;
@@ -326,6 +378,7 @@ public:
     }
     void copy_surface(uint32_t src, uint32_t src_mip, uint32_t src_layer,
                       uint32_t dst, uint32_t dst_mip, uint32_t dst_layer) override {
+        RenderGuard guard(render_lock);
         if (!src || !dst) return;
         const auto &from = *host<Surface>(src), &to = *host<Surface>(dst);
         if (!to.image) return;
@@ -337,6 +390,7 @@ public:
         else if (to.mipmaps && to.mipmap_size) c.resources.guest_changed(to.mipmaps,to.mipmap_size,keep);
     }
     void invalidate(uint32_t mode, uint32_t address, uint32_t size) override {
+        RenderGuard guard(render_lock);
         if (!(mode & (kInvalidateTexture | kInvalidateCpu))) return;
         auto it = processes.find(&current_process());
         if (it == processes.end()) return;
@@ -347,28 +401,34 @@ public:
         });
     }
     void invalidate_texture_cache() override {
+        RenderGuard guard(render_lock);
         auto it = processes.find(&current_process());
         if (it != processes.end()) it->second->resources.invalidate(0,0);
     }
     void begin_batch() override {
+        RenderGuard guard(render_lock);
         if (auto it = processes.find(&current_process()); it != processes.end())
             it->second->resources.begin_batch();
     }
     void end_batch() override {
+        RenderGuard guard(render_lock);
         if (auto it = processes.find(&current_process()); it != processes.end())
             it->second->resources.end_batch();
     }
     void bump_batch() override {
+        RenderGuard guard(render_lock);
         if (auto it = processes.find(&current_process()); it != processes.end())
             it->second->resources.bump_batch();
     }
     std::vector<uint8_t> read_image(const display::Image &image) override {
+        RenderGuard guard(render_lock);
         if (!image.texture) return {};
         auto &c = context();
         c.raster.flush();
         return c.recorder.readback(image.texture);
     }
     void swap() override {
+        RenderGuard guard(render_lock);
         auto &c = context();
         c.raster.flush();
         auto shown = c.scans.flip();
@@ -404,13 +464,17 @@ public:
                 last_context = nullptr;
                 processes.clear();
                 display::close();
+                guard.unlock();
                 std::exit(display::validation_results().clean() ? 0 : 1);
             }
         }
         draws = 0;
         draw_cpu_ns = draw_ns = 0;
         c.resources.next_frame();
-        frame_reached(++frame);
+        if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
+        const uint32_t next_frame = ++frame;
+        guard.unlock();
+        frame_reached(next_frame);
         script_input();
     }
 };

@@ -64,6 +64,7 @@ void core_release() {
 
 // Where the calling host thread ends when its process exits: the bottom of its main function.
 thread_local jmp_buf *tls_stop;
+thread_local bool tls_holds_g_lock = false;
 
 void host_thread_ended(Process &process);
 
@@ -86,6 +87,7 @@ void stop_if_exiting() {
         tls_thread = nullptr;
         host_thread_ended(*thread->process);
     }
+    tls_holds_g_lock = false;
     pthread_mutex_unlock(&g_lock);
     // Whatever the skipped frames hold is abandoned with the process.
     if (stop) _longjmp(*stop, 1);
@@ -687,6 +689,7 @@ void sched_enter() {
         pthread_mutex_lock(&g_lock);
         if (g_wait_times) tls_wait_times.lock += now_ns() - begin;
     }
+    tls_holds_g_lock = true;
     stop_if_exiting();
     if (held_by_suspend(tls_thread)) {
         core_release();
@@ -695,7 +698,25 @@ void sched_enter() {
     }
     yield_to_interrupt();
 }
-void sched_leave() { pthread_mutex_unlock(&g_lock); }
+void sched_leave() {
+    tls_holds_g_lock = false;
+    pthread_mutex_unlock(&g_lock);
+}
+bool sched_unlock_raw() {
+    if (!tls_holds_g_lock) return false;
+    tls_holds_g_lock = false;
+    pthread_mutex_unlock(&g_lock);
+    return true;
+}
+void sched_relock_raw(bool was_locked) {
+    if (!was_locked) return;
+    if (pthread_mutex_trylock(&g_lock) != 0) {
+        uint64_t begin = g_wait_times ? now_ns() : 0;
+        pthread_mutex_lock(&g_lock);
+        if (g_wait_times) tls_wait_times.lock += now_ns() - begin;
+    }
+    tls_holds_g_lock = true;
+}
 
 namespace {
 // A thread blocked in sched_wait. Each has its own condition and links into a per-key list so a

@@ -1463,7 +1463,7 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     }
     draw(cp,false);
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
-    const bool shaderc = !emitter || std::string_view(emitter) != "direct";
+    const bool shaderc = emitter && std::string_view(emitter) == "shaderc";
     assert(base_pipelines_created == 1 && fixture_stage_compiles == (!warm && shaderc ? 2 : 0));
 }
 
@@ -1672,6 +1672,39 @@ void canonical_pipeline_key(latte::Processor &cp, bool async) {
     assert(render_scopes == before_scopes + 1);
     assert(async || base_pipelines_created == before_pipelines);
     submit(cp,{0x28780/4,0},false);
+
+    // EDS3 dynamic states (blend enable/equation, write mask, depth clamp, provoking vertex)
+    // must render exact pixels and create zero additional pipelines when EDS3 is enabled.
+    const auto &dev = display::open_vulkan().device;
+    const bool all_eds3 = dev.eds3_blend && dev.eds3_depth_clamp && dev.eds3_provoking_vertex && dev.eds3_logic_op;
+    // Use a single constant white pixel shader across all dynamic-state transitions.
+    gpu_word(ps+4,(0x28u << 23) | (1u << 21) | 5 | (5 << 3) | (5 << 6) | (5 << 9));
+    // Clear target to (0,0,0,0) with ZERO + ZERO blend.
+    submit(cp,{0x8958/4,4,0x28238/4,15,0x28808/4,0x00cc0100,0x28780/4,0,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    before_pipelines = base_pipelines_created.load();
+    // Disable blend, write only R (mask=1) -> expect (255,0,0,0).
+    submit(cp,{0x28808/4,0x00cc0000,0x28238/4,1,0xC0012D00,3,2});
+    auto r_only = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(r_only[0] == 255 && r_only[1] == 0 && r_only[2] == 0 && r_only[3] == 0);
+    // Enable CONSTANT_COLOR(13) + ONE(1) blend with (0, 1, 0.5, 1) -> expect (255,255,128,255).
+    submit(cp,{0x28238/4,15,0x28808/4,0x00cc0100,0x28780/4,13u | (1u << 8),
+               0x28414/4,0,0x28418/4,std::bit_cast<uint32_t>(1.f),
+               0x2841C/4,std::bit_cast<uint32_t>(0.5f),0x28420/4,std::bit_cast<uint32_t>(1.f),
+               0xC0012D00,3,2});
+    auto blended = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(blended[0] == 255 && blended[1] == 255 && (blended[2] == 127 || blended[2] == 128) && blended[3] == 255);
+    // Disable blend, write only B (mask=4) -> expect (255,255,255,255).
+    submit(cp,{0x28808/4,0x00cc0000,0x28780/4,0,0x28238/4,4,0xC0012D00,3,2});
+    auto masked = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(masked[0] == 255 && masked[1] == 255 && masked[2] == 255 && masked[3] == 255);
+    // Toggle depth clamp (clip_disabled) and provoking vertex last -> expect (255,255,255,255).
+    submit(cp,{0x28238/4,15,0x28810/4,1u<<16,0x28814/4,1u<<19,0xC0012D00,3,2});
+    auto clamped = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(clamped[0] == 255 && clamped[1] == 255 && clamped[2] == 255 && clamped[3] == 255);
+    if (!async && all_eds3) assert(base_pipelines_created == before_pipelines);
+    submit(cp,{0x28810/4,0,0x28814/4,0,0x28414/4,0,0x28418/4,0,0x2841C/4,0,0x28420/4,0},false);
+    gpu_word(ps+4,(0x28u << 23) | (1u << 21) | 5 | (4 << 3) | (4 << 6) | (5 << 9));
 
     constexpr uint32_t depth = 0x14000;
     before_scopes = render_scopes.load();

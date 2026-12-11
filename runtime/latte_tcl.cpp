@@ -46,6 +46,7 @@ struct Driver {
     bool creating = false;
     bool started = false;
     bool registered_publisher = false;
+    bool pumping = false;
     Driver() { handlers[177].enabled = true; } // GX2 registers its IB interrupt at startup.
     void collect() {
         if (retirements.empty()) {
@@ -99,7 +100,9 @@ void service(PPCContext *c) {
         sched_enter();
         auto &cp = driver->cp;
         uint64_t before = cp.retired;
+        driver->pumping = true;
         auto state = cp.pump(8192);
+        driver->pumping = false;
         if (trace && cp.retired != before)
             log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired,
                      (unsigned long long)cp.draws);
@@ -238,6 +241,7 @@ TCL(TCLIHEnableInterrupt) {
     RETURN(0);
 }
 TCL(TCLReset) {
+    while (driver->pumping) hle_wait_until(c, os_ticks() + kTicksPerSecond / 2000);
     if (render) {
         latte::wait_work();
         driver->cp.publish_completed_writes();

@@ -22,18 +22,45 @@ VkBlendOp operation(uint32_t op) {
     return values[op];
 }
 
-template<class Map, class Key, class Build>
-PipelinePtr cached_library(std::mutex &lock, Map &cache, Key &&key, Build build) {
+template<class Cache, class Build>
+PipelinePtr cached_library(std::mutex &lock, Cache &cache, std::vector<uint32_t> key, Build build) {
+    std::shared_future<PipelinePtr> future;
+    std::promise<PipelinePtr> promise;
+    bool owner = false;
     {
         std::lock_guard guard(lock);
-        if (auto it = cache.find(key); it != cache.end()) return it->second;
+        auto [it, inserted] = cache.entries.try_emplace(key);
+        it->second.last_used = ++cache.epoch;
+        if (!inserted) {
+            future = it->second.future;
+        } else {
+            future = promise.get_future().share();
+            it->second.future = future;
+            owner = true;
+            if (cache.entries.size() > 8192) {
+                auto victim = cache.entries.end();
+                for (auto cur = cache.entries.begin(); cur != cache.entries.end(); ++cur) {
+                    if (cur == it) continue;
+                    if (victim == cache.entries.end() || cur->second.last_used < victim->second.last_used)
+                        victim = cur;
+                }
+                if (victim != cache.entries.end()) cache.entries.erase(victim);
+            }
+        }
     }
-    auto pipeline = build();
-    std::lock_guard guard(lock);
-    if (auto it = cache.find(key); it != cache.end()) return it->second;
-    if (cache.size() >= 2048) cache.erase(cache.begin());
-    cache.emplace(std::forward<Key>(key), pipeline);
-    return pipeline;
+    if (!owner) return future.get();
+    try {
+        auto pipeline = build();
+        promise.set_value(pipeline);
+        return pipeline;
+    } catch (...) {
+        {
+            std::lock_guard guard(lock);
+            cache.entries.erase(key);
+        }
+        promise.set_exception(std::current_exception());
+        throw;
+    }
 }
 
 template<class Key> std::vector<uint32_t> words(const Key &key) {
@@ -69,6 +96,65 @@ bool uses_second_source(const Blend &blend) {
     return second(blend.color_src) || second(blend.color_dst) || second(blend.alpha_src) || second(blend.alpha_dst);
 }
 
+VkColorBlendEquationEXT make_blend_equation(const std::array<uint32_t, 6> &blend) {
+    VkColorBlendEquationEXT eq{};
+    eq.srcColorBlendFactor = factor(blend[0], false);
+    eq.dstColorBlendFactor = factor(blend[1], false);
+    eq.colorBlendOp = operation(blend[2]);
+    eq.srcAlphaBlendFactor = factor(blend[3], true);
+    eq.dstAlphaBlendFactor = factor(blend[4], true);
+    eq.alphaBlendOp = operation(blend[5]);
+    return eq;
+}
+
+VkLogicOp make_logic_op(uint32_t logic) {
+    // GX2 ROP3 repeats the two-input truth table in both nibbles. Vulkan names
+    // the truth table with the bit order reversed (COPY is 0xcc vs enum 3).
+    const unsigned nibble = logic & 15u;
+    return VkLogicOp((nibble & 1u) << 3 | (nibble & 2u) << 1 | (nibble & 4u) >> 1 | (nibble & 8u) >> 3);
+}
+
+PipelineState canonicalize_pipeline_state(const Device &device, PipelineState state) {
+    if (device.eds3_blend) {
+        for (auto &c : state.colors) {
+            c.mask = 0;
+            c.blend_enable = false;
+            c.blend = {};
+        }
+    }
+    if (device.eds3_logic_op) state.logic = 0xcc;
+    if (device.eds3_depth_clamp) state.clamp_z = false;
+    if (device.eds3_provoking_vertex) state.provoking_last = false;
+    return state;
+}
+
+std::shared_ptr<Module> PipelineFactory::cached_module(const std::array<uint32_t, 8> &hash,
+                                                       const std::vector<uint32_t> &spirv) {
+    {
+        std::lock_guard guard(modules_lock);
+        if (auto it = modules.find(hash); it != modules.end()) {
+            it->second.last_used = ++module_epoch;
+            return it->second.module;
+        }
+    }
+    auto mod = std::make_shared<Module>(device.logical(), spirv);
+    std::lock_guard guard(modules_lock);
+    auto [it, inserted] = modules.try_emplace(hash, ModuleEntry{mod, ++module_epoch});
+    if (!inserted) {
+        it->second.last_used = ++module_epoch;
+        return it->second.module;
+    }
+    if (modules.size() > 2048) {
+        auto victim = modules.end();
+        for (auto cur = modules.begin(); cur != modules.end(); ++cur) {
+            if (cur == it) continue;
+            if (victim == modules.end() || cur->second.last_used < victim->second.last_used) victim = cur;
+        }
+        if (victim != modules.end()) modules.erase(victim);
+    }
+    return mod;
+}
+
 PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const TranslatedVs &vs, const TranslatedPs &ps,
                                              bool allow_libraries) {
     const auto &limits = device.properties.limits;
@@ -82,6 +168,10 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         throw std::invalid_argument("unsupported GX2 dual-source draw");
     if ((s.logic != 0xcc && !device.enabled.logicOp) || (s.sample_shading && !device.enabled.sampleRateShading))
         throw std::invalid_argument("unsupported GX2 logic operation or sample shading");
+    const bool dynamic_depth_clamp = device.eds3_depth_clamp;
+    const bool dynamic_provoking = device.eds3_provoking_vertex;
+    const bool dynamic_blend = device.eds3_blend && s.color_count > 0;
+    const bool dynamic_logic = device.eds3_logic_op;
     std::array<uint32_t, 2> spec{s.remap_z, s.clamp_z && !device.enabled.depthClamp};
     VkSpecializationMapEntry offsets[] = {{abi::kSpecIdZRemap, 0, 4}, {abi::kSpecIdZClamp, 4, 4}};
     VkSpecializationInfo specialize{2, offsets, sizeof(spec), spec.data()};
@@ -96,18 +186,20 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &c = s.colors[i];
         formats[i] = c.format;
+        if (dynamic_blend) continue;
         auto &a = attachments[i];
         a.colorWriteMask = c.mask;
         if (!c.blend_enable) continue;
         if (!(device.optimal_features(c.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
             throw std::invalid_argument("GX2 requests blending on a non-blendable target");
+        const auto eq = make_blend_equation(c.blend);
         a.blendEnable = true;
-        a.srcColorBlendFactor = factor(c.blend[0], false);
-        a.dstColorBlendFactor = factor(c.blend[1], false);
-        a.colorBlendOp = operation(c.blend[2]);
-        a.srcAlphaBlendFactor = factor(c.blend[3], true);
-        a.dstAlphaBlendFactor = factor(c.blend[4], true);
-        a.alphaBlendOp = operation(c.blend[5]);
+        a.srcColorBlendFactor = eq.srcColorBlendFactor;
+        a.dstColorBlendFactor = eq.dstColorBlendFactor;
+        a.colorBlendOp = eq.colorBlendOp;
+        a.srcAlphaBlendFactor = eq.srcAlphaBlendFactor;
+        a.dstAlphaBlendFactor = eq.dstAlphaBlendFactor;
+        a.alphaBlendOp = eq.alphaBlendOp;
     }
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = s.color_count;
@@ -124,8 +216,8 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     provoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.lineWidth = 1;
-    raster.depthClampEnable = s.clamp_z && device.enabled.depthClamp;
-    if (s.provoking_last) raster.pNext = &provoking;
+    raster.depthClampEnable = !dynamic_depth_clamp && s.clamp_z && device.enabled.depthClamp;
+    if (!dynamic_provoking && s.provoking_last) raster.pNext = &provoking;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = s.samples;
     ms.sampleShadingEnable = s.sample_shading;
@@ -134,19 +226,27 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = s.color_count;
     blend.pAttachments = attachments.data();
-    blend.logicOpEnable = s.logic != 0xcc;
-    // GX2 ROP3 repeats the two-input truth table in both nibbles. Vulkan names
-    // the truth table with the bit order reversed (COPY is 0xcc vs enum 3).
-    const unsigned nibble = s.logic & 15;
-    blend.logicOp = VkLogicOp((nibble & 1) << 3 | (nibble & 2) << 1 | (nibble & 4) >> 1 | (nibble & 8) >> 3);
+    blend.logicOpEnable = !dynamic_logic && (s.logic != 0xcc);
+    blend.logicOp = dynamic_logic ? VK_LOGIC_OP_COPY : make_logic_op(s.logic);
     const std::array input_states{VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
-    const std::array vertex_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
+    std::vector<VkDynamicState> vertex_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
         VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_LINE_WIDTH};
+    if (dynamic_depth_clamp) vertex_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+    if (dynamic_provoking) vertex_states.push_back(VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT);
     const std::array fragment_states{VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-    const std::array output_states{VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    std::vector<VkDynamicState> output_states{VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    if (dynamic_blend) {
+        output_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
+        output_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
+        output_states.push_back(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+    }
+    if (dynamic_logic) {
+        output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
+        output_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
+    }
     auto make = [&](VkGraphicsPipelineCreateInfo ci, std::span<const VkDynamicState> states) {
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dynamic.dynamicStateCount = states.size();
@@ -157,15 +257,19 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     const auto layout = device.descriptors().graphics;
     const auto compatibility = check_gpl_pair_compatibility(vs.reflection,ps.reflection,device.independent_interpolation);
     if (!compatibility.interface_valid) throw std::invalid_argument(compatibility.diagnostic);
+    const auto vs_hash = vs.has_spirv_hash ? vs.spirv_hash : hash_spirv_words(vs.spirv);
+    const auto ps_hash = ps.has_spirv_hash ? ps.spirv_hash : hash_spirv_words(ps.spirv);
     if (!allow_libraries || !device.fast_pipeline_link || !compatibility.gpl_linkable) {
-        Module vertex(device.logical(), vs.spirv), pixel(device.logical(), ps.spirv);
-        stages[0].module = vertex.handle;
-        stages[1].module = pixel.handle;
-        std::array<VkDynamicState,input_states.size()+vertex_states.size()+fragment_states.size()+output_states.size()> states;
-        auto next = std::ranges::copy(input_states,states.begin()).out;
-        next = std::ranges::copy(vertex_states,next).out;
-        next = std::ranges::copy(fragment_states,next).out;
-        std::ranges::copy(output_states,next);
+        auto vertex = cached_module(vs_hash, vs.spirv);
+        auto pixel = cached_module(ps_hash, ps.spirv);
+        stages[0].module = vertex->handle;
+        stages[1].module = pixel->handle;
+        std::vector<VkDynamicState> states;
+        states.reserve(input_states.size() + vertex_states.size() + fragment_states.size() + output_states.size());
+        states.insert(states.end(), input_states.begin(), input_states.end());
+        states.insert(states.end(), vertex_states.begin(), vertex_states.end());
+        states.insert(states.end(), fragment_states.begin(), fragment_states.end());
+        states.insert(states.end(), output_states.begin(), output_states.end());
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
         ci.stageCount = 2;
         ci.pStages = stages;
@@ -200,13 +304,15 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,input_states);
     });
     PreRasterStaticState static_raster{};
-    static_raster.depth_clamp = raster.depthClampEnable;
-    static_raster.provoking_last = s.provoking_last;
-    auto pre_key = make_pre_raster_gpl_key(vs.reflection,hash_spirv_words(vs.spirv),spec[0],spec[1],
-                                          0,dynamic_mask(vertex_states.size()),static_raster);
+    static_raster.depth_clamp = dynamic_depth_clamp ? 0u : uint32_t(raster.depthClampEnable);
+    static_raster.provoking_last = dynamic_provoking ? 0u : uint32_t(s.provoking_last);
+    const uint32_t pre_dynamic_mask = dynamic_mask(7) | (dynamic_depth_clamp ? (1u << 7) : 0u) |
+                                      (dynamic_provoking ? (1u << 8) : 0u);
+    auto pre_key = make_pre_raster_gpl_key(vs.reflection,vs_hash,spec[0],spec[1],
+                                          0,pre_dynamic_mask,static_raster);
     parts[1] = cached_library(libraries_lock,libraries[1],words(pre_key),[&] {
-        Module module(device.logical(),vs.spirv);
-        stages[0].module = module.handle;
+        auto module = cached_module(vs_hash,vs.spirv);
+        stages[0].module = module->handle;
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
         ci.stageCount = 1;
         ci.pStages = &stages[0];
@@ -216,11 +322,11 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,vertex_states);
     });
     const VkSampleCountFlags fragment_samples = s.sample_shading ? s.samples : 0;
-    auto fragment_key = make_fragment_shader_gpl_key(ps.reflection,hash_spirv_words(ps.spirv),
+    auto fragment_key = make_fragment_shader_gpl_key(ps.reflection,ps_hash,
                                                       0,dynamic_mask(fragment_states.size()),0,fragment_samples);
     parts[2] = cached_library(libraries_lock,libraries[2],words(fragment_key),[&] {
-        Module module(device.logical(),ps.spirv);
-        stages[1].module = module.handle;
+        auto module = cached_module(ps_hash,ps.spirv);
+        stages[1].module = module->handle;
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
         ci.stageCount = 1;
         ci.pStages = &stages[1];
@@ -232,10 +338,13 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     std::array<abi::FragmentOutputAttachmentKey,abi::kMaxColorOutputs> output_attachments{};
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &color = s.colors[i];
-        output_attachments[i] = {uint32_t(color.format),color.mask,color.blend_enable,color.blend};
+        if (dynamic_blend) output_attachments[i] = {uint32_t(color.format),0u,false,{}};
+        else output_attachments[i] = {uint32_t(color.format),color.mask,color.blend_enable,color.blend};
     }
+    const uint32_t out_dynamic_mask = 1u | (dynamic_blend ? (7u << 1) : 0u) | (dynamic_logic ? (3u << 4) : 0u);
     auto output_key = make_fragment_output_gpl_key(ps.reflection,s.color_count,output_attachments,s.depth,s.stencil,
-        s.samples,s.sample_shading,ms.minSampleShading,blend.logicOpEnable,blend.logicOp,dynamic_mask(output_states.size()));
+        s.samples,s.sample_shading,ms.minSampleShading,dynamic_logic ? false : bool(blend.logicOpEnable),
+        dynamic_logic ? 0u : uint32_t(blend.logicOp),out_dynamic_mask);
     parts[3] = cached_library(libraries_lock,libraries[3],words(output_key),[&] {
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
         ci.pMultisampleState = &ms;
@@ -263,7 +372,7 @@ Pipeline::Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &ci) : dev
 
 Pipeline::~Pipeline() { vkDestroyPipeline(device.logical(), handle, nullptr); }
 
-void DrawState::record(VkCommandBuffer cmd, const DrawState *previous) const {
+void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawState *previous) const {
     auto changed = [this,previous](auto field) {
         return !previous || std::memcmp(&(this->*field), &(previous->*field), sizeof(this->*field)) != 0;
     };
@@ -290,5 +399,28 @@ void DrawState::record(VkCommandBuffer cmd, const DrawState *previous) const {
         vkCmdSetDepthBias(cmd, bias_constant, bias_clamp, bias_slope);
     if (changed(&DrawState::line_width)) vkCmdSetLineWidth(cmd, line_width);
     if (changed(&DrawState::constants)) vkCmdSetBlendConstants(cmd, constants);
+    if (device.eds3_depth_clamp && changed(&DrawState::depth_clamp))
+        device.cmd_set_depth_clamp_enable(cmd, depth_clamp ? VK_TRUE : VK_FALSE);
+    if (device.eds3_provoking_vertex && changed(&DrawState::provoking_last))
+        device.cmd_set_provoking_vertex_mode(cmd, provoking_last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                                                 : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    if (device.eds3_logic_op) {
+        if (changed(&DrawState::logic_op_enable))
+            device.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
+        if (changed(&DrawState::logic_op))
+            device.cmd_set_logic_op(cmd, logic_op);
+    }
+    if (device.eds3_blend && color_count > 0) {
+        const bool count_grew = !previous || color_count > previous->color_count;
+        if (count_grew || std::memcmp(color_blend_enable.data(), previous->color_blend_enable.data(),
+                                      color_count * sizeof(VkBool32)) != 0)
+            device.cmd_set_color_blend_enable(cmd, 0, color_count, color_blend_enable.data());
+        if (count_grew || std::memcmp(color_blend_equation.data(), previous->color_blend_equation.data(),
+                                      color_count * sizeof(VkColorBlendEquationEXT)) != 0)
+            device.cmd_set_color_blend_equation(cmd, 0, color_count, color_blend_equation.data());
+        if (count_grew || std::memcmp(color_write_mask.data(), previous->color_write_mask.data(),
+                                      color_count * sizeof(VkColorComponentFlags)) != 0)
+            device.cmd_set_color_write_mask(cmd, 0, color_count, color_write_mask.data());
+    }
 }
 }

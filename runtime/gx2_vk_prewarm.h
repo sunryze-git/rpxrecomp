@@ -20,7 +20,7 @@ struct WarmPipelineRecipe {
 class PipelineArchive {
     std::filesystem::path path;
 public:
-    static constexpr size_t limit = 96;
+    static constexpr size_t limit = 4096;
     PipelineArchive(const Device &, uint64_t title);
     bool enabled() const { return !path.empty(); }
     std::vector<WarmPipelineRecipe> load() const;

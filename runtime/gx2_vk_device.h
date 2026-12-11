@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -69,6 +70,10 @@ class Device {
     VkQueue graphics{}, present_queue{};
     VmaAllocator allocator{};
     VkPipelineCache pipelines_cache{};
+    std::filesystem::path pipeline_cache_path;
+    std::mutex pipeline_cache_lock;
+    size_t last_saved_cache_size = 0;
+    uint64_t last_saved_cache_hash = 0;
     std::unique_ptr<Bindings> bindings;
 public:
     Device(SDL_Window *window, Options options, Diagnostics &diagnostics);
@@ -86,6 +91,7 @@ public:
     }
     VmaAllocator vma() const { return allocator; }
     VkPipelineCache pipeline_cache() const { return pipelines_cache; }
+    void save_pipeline_cache();
     Bindings &descriptors() const { return *bindings; }
     VkSurfaceKHR surface() const;
     void replace_surface();
@@ -96,6 +102,21 @@ public:
     bool fast_pipeline_link = false;
     bool independent_interpolation = false;
     bool compatible_views = false;
+    bool eds3_blend = false;
+    bool eds3_depth_clamp = false;
+    bool eds3_provoking_vertex = false;
+    bool eds3_logic_op = false;
+    PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};
+    PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation{};
+    PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask{};
+    PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable{};
+    PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode{};
+    PFN_vkCmdSetLogicOpEnableEXT cmd_set_logic_op_enable{};
+    PFN_vkCmdSetLogicOpEXT cmd_set_logic_op{};
+    uint32_t eds3_mask() const {
+        return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
+               (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u);
+    }
     uint32_t timestamp_bits = 0;
     VkPhysicalDeviceProperties properties{};
 

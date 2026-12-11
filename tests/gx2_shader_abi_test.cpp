@@ -4982,6 +4982,151 @@ void write_fixtures(const fs::path &dir) {
     std::puts("gx2_shader_abi_test: wrote sample fixtures");
 }
 
+void test_direct_spv_lean_and_no_glsl_fast_path() {
+    // 1. emit_glsl=false must skip GLSL generation while keeping identical reflection and direct SPIR-V.
+    ProgramBuilder vs_pb;
+    vs_pb.add_cf(0, cf_call_fs());
+    vs_pb.add_cf(0, 0);
+    vs_pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(false, 0, 1, 2, 3));
+    vs_pb.add_cf(cf_export_lo(0, 2, 4), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> vs_alu = {
+        alu_w0(1, 0, 128, 0, false), alu_op2_w1(0x00, 3, 0),
+        alu_w0(1, 1, 128, 1, false), alu_op2_w1(0x00, 3, 1),
+        alu_w0(1, 2, 128, 2, false), alu_op2_w1(0x00, 3, 2),
+        alu_w0(1, 3, 128, 3, true),  alu_op2_w1(0x00, 3, 3),
+        alu_w0(3, 0, 128, 0, false), alu_op2_w1(0x01, 4, 0),
+        alu_w0(3, 1, 128, 1, false), alu_op2_w1(0x01, 4, 1),
+        alu_w0(3, 2, 128, 2, false), alu_op2_w1(0x01, 4, 2),
+        alu_w0(3, 3, 128, 3, true),  alu_op2_w1(0x01, 4, 3),
+    };
+    uint32_t vs_qaddr = vs_pb.append_qwords(vs_alu);
+    vs_pb.words[2] = vs_qaddr | (2u << 30);
+    vs_pb.words[3] = cf_alu(8);
+    uint32_t vs_regs[52]{};
+    vs_regs[4] = 0u;
+    vs_regs[16] = 1;
+    vs_regs[17] = 0;
+    auto vs_code = vs_pb.bytes();
+    gx2::VsTranslateInput vs_in{};
+    vs_in.code = vs_code.data();
+    vs_in.size = static_cast<uint32_t>(vs_code.size());
+    vs_in.regs = vs_regs;
+    vs_in.reg_count = 52;
+    vs_in.register_draw = true;
+    vs_in.vertex_id = true;
+
+    auto vs_with_glsl = gx2::translate_vs_glsl(vs_in, true);
+    auto vs_no_glsl = gx2::translate_vs_glsl(vs_in, false);
+    assert(vs_with_glsl.error.empty() && vs_no_glsl.error.empty());
+    assert(!vs_with_glsl.glsl.empty() && vs_no_glsl.glsl.empty());
+    assert(vs_with_glsl.reflection == vs_no_glsl.reflection);
+
+    gx2::abi::StageCompileOptions direct_opts{};
+    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::compile_stage(vs_with_glsl, direct_opts);
+    gx2::compile_stage(vs_no_glsl, direct_opts);
+    assert(vs_with_glsl.error.empty() && vs_no_glsl.error.empty());
+    assert(vs_with_glsl.spirv == vs_no_glsl.spirv);
+    assert(vs_no_glsl.has_spirv_hash && vs_no_glsl.spirv_hash == vs_with_glsl.spirv_hash);
+    run_spirv_val(vs_no_glsl.spirv, "lean_direct_vs");
+
+    ProgramBuilder ps_pb;
+    ps_pb.add_cf(0, 0);
+    ps_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(false, 0, 1, 2, 3));
+    ps_pb.add_cf(cf_export_lo(61, 0, 0), cf_export_hi(true, 0, 4, 4, 4));
+    std::vector<uint32_t> ps_alu = {
+        alu_w0(0, 0, 128, 0, false), alu_op2_w1(0x00, 2, 0),
+        alu_w0(0, 1, 128, 1, false), alu_op2_w1(0x00, 2, 1),
+        alu_w0(0, 2, 128, 2, false), alu_op2_w1(0x00, 2, 2),
+        alu_w0(0, 3, 128, 3, true),  alu_op2_w1(0x00, 2, 3),
+    };
+    uint32_t ps_qaddr = ps_pb.append_qwords(ps_alu);
+    ps_pb.words[0] = ps_qaddr | (2u << 30);
+    ps_pb.words[1] = cf_alu(4);
+    uint32_t ps_regs[41]{};
+    ps_regs[4] = 1;
+    ps_regs[5] = 0u;
+    auto ps_code = ps_pb.bytes();
+    gx2::PsTranslateInput ps_in{};
+    ps_in.code = ps_code.data();
+    ps_in.size = static_cast<uint32_t>(ps_code.size());
+    ps_in.regs = ps_regs;
+    ps_in.reg_count = 41;
+    ps_in.vs_varyings = vs_no_glsl.reflection.varyings;
+    ps_in.register_draw = true;
+
+    auto ps_with_glsl = gx2::translate_ps_glsl(ps_in, true);
+    auto ps_no_glsl = gx2::translate_ps_glsl(ps_in, false);
+    assert(ps_with_glsl.error.empty() && ps_no_glsl.error.empty());
+    assert(!ps_with_glsl.glsl.empty() && ps_no_glsl.glsl.empty());
+    assert(ps_with_glsl.reflection == ps_no_glsl.reflection);
+    assert(ps_no_glsl.reflection.caps.uses_frag_depth);
+
+    gx2::compile_stage(ps_with_glsl, direct_opts);
+    gx2::compile_stage(ps_no_glsl, direct_opts);
+    assert(ps_with_glsl.error.empty() && ps_no_glsl.error.empty());
+    assert(ps_with_glsl.spirv == ps_no_glsl.spirv);
+    assert(ps_no_glsl.has_spirv_hash && ps_no_glsl.spirv_hash == ps_with_glsl.spirv_hash);
+    run_spirv_val(ps_no_glsl.spirv, "lean_direct_ps");
+
+    // 2. Straight-line direct SPIR-V must not spam OpTypeStruct or per-group OpSelectionMerge inside main,
+    //    and should coalesce the 8 scalar kcache0[0] reads in VS into a single vec4 block read call.
+    auto scan_direct = [](const std::vector<uint32_t> &spv) {
+        constexpr uint16_t kOpEntryPoint = 15, kOpTypeStruct = 30, kOpFunction = 54,
+                           kOpFunctionEnd = 56, kOpFunctionCall = 57, kOpSelectionMerge = 247;
+        uint32_t main_id = 0, cur_fn = 0;
+        uint32_t structs = 0, main_merges = 0, main_calls = 0;
+        for (size_t pos = 5; pos < spv.size();) {
+            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            uint16_t wc = static_cast<uint16_t>(spv[pos] >> 16);
+            if (wc == 0) break;
+            if (op == kOpEntryPoint && wc >= 4) main_id = spv[pos + 2];
+            else if (op == kOpTypeStruct) ++structs;
+            else if (op == kOpFunction && wc >= 3) cur_fn = spv[pos + 2];
+            else if (op == kOpFunctionEnd) cur_fn = 0;
+            else if (cur_fn && cur_fn == main_id) {
+                if (op == kOpSelectionMerge) ++main_merges;
+                else if (op == kOpFunctionCall) ++main_calls;
+            }
+            pos += wc;
+        }
+        return std::tuple{structs, main_merges, main_calls};
+    };
+    auto [vs_structs, vs_merges, vs_calls] = scan_direct(vs_no_glsl.spirv);
+    auto [ps_structs, ps_merges, ps_calls] = scan_direct(ps_no_glsl.spirv);
+    assert(vs_structs <= 14 && ps_structs <= 14);
+    assert(vs_merges <= 2 && ps_merges <= 3);
+    // VS has 1 vertex attribute fetch call + 1 cached block ref call + 1 cached vec4 load call (shared across all ALU groups).
+    assert(vs_calls <= 3);
+    // PS has 1 cached block ref call + 1 cached vec4 load call (for all 4 channels) + 1 alpha_passes call.
+    assert(ps_calls <= 3);
+    // Adding more ALU groups must not emit additional OpTypeStruct types or selection merges.
+    ProgramBuilder vs_big_pb;
+    vs_big_pb.add_cf(0, cf_call_fs());
+    vs_big_pb.add_cf(0, 0);
+    vs_big_pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> big_alu;
+    for (int g = 0; g < 8; ++g) {
+        big_alu.push_back(alu_w0(1, 0, 128, 0, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 0));
+        big_alu.push_back(alu_w0(1, 1, 128, 1, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 1));
+        big_alu.push_back(alu_w0(1, 2, 128, 2, false)); big_alu.push_back(alu_op2_w1(0x00, 3, 2));
+        big_alu.push_back(alu_w0(1, 3, 128, 3, true));  big_alu.push_back(alu_op2_w1(0x00, 3, 3));
+    }
+    uint32_t big_qaddr = vs_big_pb.append_qwords(big_alu);
+    vs_big_pb.words[2] = big_qaddr | (2u << 30);
+    vs_big_pb.words[3] = cf_alu(32);
+    auto vs_big_code = vs_big_pb.bytes();
+    vs_in.code = vs_big_code.data();
+    vs_in.size = static_cast<uint32_t>(vs_big_code.size());
+    auto vs_big = gx2::translate_vs_glsl(vs_in, false);
+    gx2::compile_stage(vs_big, direct_opts);
+    assert(vs_big.error.empty());
+    run_spirv_val(vs_big.spirv, "lean_direct_vs_8groups");
+    auto [big_structs, big_merges, big_calls] = scan_direct(vs_big.spirv);
+    assert(big_structs == vs_structs && big_merges == vs_merges && big_calls == vs_calls);
+    std::puts("gx2_shader_abi_test: lean direct SPIR-V and emit_glsl=false fast path passed");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5015,6 +5160,7 @@ int main(int argc, char **argv) {
     test_filtered_msaa_depth_sample_is_rejected();
     test_direct_step_rate_division_is_guarded();
     test_export_burst_past_last_register_is_rejected();
+    test_direct_spv_lean_and_no_glsl_fast_path();
     test_negative_mismatched_offset(fixtures_dir);
 
     if (fs::exists(fixtures_dir / "sample_vs.spv") && fs::exists(fixtures_dir / "sample_ps.spv")) {

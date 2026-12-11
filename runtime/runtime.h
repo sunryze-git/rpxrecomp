@@ -178,6 +178,11 @@ public:
 // The runtime lock.
 void sched_enter();
 void sched_leave();
+// Temporarily release/reacquire the raw runtime mutex without running exit/suspend
+// checks (so C++ RAII guards cannot be skipped by _longjmp). Returns whether the
+// calling thread held the lock.
+bool sched_unlock_raw();
+void sched_relock_raw(bool was_locked);
 // Nanoseconds the calling thread has spent waiting: for the lock, in blocking calls, and asleep.
 struct WaitTimes {
     uint64_t lock = 0, blocked = 0, asleep = 0;

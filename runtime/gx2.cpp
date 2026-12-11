@@ -1,5 +1,6 @@
 // gx2: surface layout, frame pacing, and the state and draw commands with their display lists.
 #include "gx2.h"
+#include "gx2_vk_raster.h"
 #include "kernel.h"
 #include <algorithm>
 #include <cmath>
@@ -217,6 +218,7 @@ std::unique_ptr<Backend> g_backend;
 
 Backend &backend() {
     if (!g_backend) {
+        gx2::vk::set_sched_lock_hooks({sched_unlock_raw, sched_relock_raw});
         g_backend.reset(create_gpu_backend());
         // Release the device before exit handlers in the graphics libraries it loaded.
         std::atexit([] { shutdown_renderer(g_backend); });

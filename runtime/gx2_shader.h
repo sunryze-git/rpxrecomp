@@ -122,6 +122,8 @@ struct StageSourceSnapshot {
 
 struct TranslatedVs {
     std::vector<uint32_t> spirv;
+    std::array<uint32_t, 8> spirv_hash{};
+    bool has_spirv_hash = false;
     std::string glsl;
     abi::VsReflection reflection{};
     abi::StageCompileOptions compile_options{};
@@ -132,6 +134,8 @@ struct TranslatedVs {
 
 struct TranslatedPs {
     std::vector<uint32_t> spirv;
+    std::array<uint32_t, 8> spirv_hash{};
+    bool has_spirv_hash = false;
     std::string glsl;
     abi::PsReflection reflection{};
     abi::StageCompileOptions compile_options{};
@@ -161,9 +165,9 @@ struct StreamCapturePlan {
 };
 
 // Stage GLSL + reflection builders (no shaderc dependency; implemented in gx2_shader.cpp).
-TranslatedVs translate_vs_glsl(const VsTranslateInput &input);
-TranslatedPs translate_ps_glsl(const PsTranslateInput &input);
-StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input);
+TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl = true);
+TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl = true);
+StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input, bool emit_glsl = true);
 std::string translate_stream_compute_glsl(const VsTranslateInput &input, abi::KernelRecipe &recipe);
 
 // Stream capture dispatch layout and guest publication targets (host-side metadata).
@@ -242,6 +246,8 @@ FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = ab
 
 // Versioned module key, hash, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).
 std::vector<uint32_t> make_stage_module_key(std::string_view glsl, const abi::StageCompileOptions &options = {});
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, const abi::StageCompileOptions &options = {});
+std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, const abi::StageCompileOptions &options = {});
 std::array<uint32_t, 8> hash_spirv_words(std::span<const uint32_t> words);
 abi::StreamCaptureJobRecord pack_stream_capture_job(uint32_t vertex_count, uint32_t input_words_per_vertex,
                                                     uint64_t inputs_bda, uint64_t capture_bda,

@@ -1,6 +1,7 @@
 #pragma once
 #include "gx2.h"
 #include "gx2_vk_recorder.h"
+#include <future>
 #include <map>
 
 namespace gx2::vk {
@@ -24,6 +25,9 @@ struct PipelineState {
 
 bool uses_second_source(const Blend &blend);
 VkPrimitiveTopology topology_class(VkPrimitiveTopology topology);
+VkColorBlendEquationEXT make_blend_equation(const std::array<uint32_t, 6> &blend);
+VkLogicOp make_logic_op(uint32_t logic);
+PipelineState canonicalize_pipeline_state(const Device &device, PipelineState state);
 class Module {
     VkDevice device;
 public:
@@ -48,8 +52,24 @@ using PipelineLibraries = std::array<PipelinePtr, 4>;
 
 class PipelineFactory {
     Device &device;
+    struct LibraryEntry {
+        std::shared_future<PipelinePtr> future;
+        uint64_t last_used{};
+    };
+    struct LibraryCache {
+        std::map<std::vector<uint32_t>, LibraryEntry> entries;
+        uint64_t epoch{};
+    };
+    struct ModuleEntry {
+        std::shared_ptr<Module> module;
+        uint64_t last_used{};
+    };
     std::mutex libraries_lock;
-    std::array<std::map<std::vector<uint32_t>,PipelinePtr>,4> libraries;
+    std::array<LibraryCache, 4> libraries;
+    std::mutex modules_lock;
+    std::map<std::array<uint32_t, 8>, ModuleEntry> modules;
+    uint64_t module_epoch{};
+    std::shared_ptr<Module> cached_module(const std::array<uint32_t, 8> &hash, const std::vector<uint32_t> &spirv);
 public:
     explicit PipelineFactory(Device &device) : device(device) {}
     struct Build { PipelinePtr pipeline; PipelineLibraries libraries; };
@@ -67,6 +87,14 @@ struct DrawState {
     VkCompareOp depth_compare{};
     VkStencilOpState front{}, back{};
     float constants[4]{}, bias_constant{}, bias_clamp{}, bias_slope{}, line_width = 1;
-    void record(VkCommandBuffer cmd, const DrawState *previous = nullptr) const;
+    uint32_t color_count{};
+    std::array<VkBool32, abi::kMaxColorOutputs> color_blend_enable{};
+    std::array<VkColorBlendEquationEXT, abi::kMaxColorOutputs> color_blend_equation{};
+    std::array<VkColorComponentFlags, abi::kMaxColorOutputs> color_write_mask{};
+    bool depth_clamp{};
+    bool provoking_last{};
+    bool logic_op_enable{};
+    VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    void record(const Device &device, VkCommandBuffer cmd, const DrawState *previous = nullptr) const;
 };
 }

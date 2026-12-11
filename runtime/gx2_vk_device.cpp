@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 
 namespace gx2::vk {
 
@@ -87,6 +89,7 @@ struct Candidate {
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     VkPhysicalDeviceHostImageCopyFeaturesEXT hic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
     std::vector<VkExtensionProperties> extensions;
     uint32_t graphics = UINT32_MAX, present = UINT32_MAX, timestamp_bits = 0;
@@ -104,7 +107,8 @@ struct Candidate {
         provoking.pNext = &maintenance;
         maintenance.pNext = &gpl;
         gpl.pNext = &eds;
-        eds.pNext = &hic;
+        eds.pNext = &eds2;
+        eds2.pNext = &hic;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         uint32_t n = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
@@ -170,6 +174,47 @@ struct Candidate {
         return result;
     }
 };
+
+std::filesystem::path resolve_pipeline_cache_path(const VkPhysicalDeviceProperties &properties) {
+    std::filesystem::path base;
+    if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) base = override_dir;
+    else if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg == '/')
+        base = std::filesystem::path(xdg) / "rpxrecomp" / "latte";
+    else if (const char *home = std::getenv("HOME"); home && *home)
+        base = std::filesystem::path(home) / ".cache" / "rpxrecomp" / "latte";
+    if (base.empty()) return {};
+    std::string id;
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : properties.pipelineCacheUUID) {
+        id += hex[byte >> 4];
+        id += hex[byte & 15];
+    }
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), "-%04x-%04x.vkcache", properties.vendorID, properties.deviceID);
+    return base / "vulkan" / (id + suffix);
+}
+
+uint64_t hash_cache_bytes(const std::vector<uint8_t> &bytes) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint8_t b : bytes) {
+        h ^= b;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+std::vector<uint8_t> load_pipeline_cache_file(const std::filesystem::path &path) {
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return {};
+    const auto bytes = file.tellg();
+    constexpr std::streamoff max_bytes = 128ll << 20;
+    if (bytes < 16 || bytes > max_bytes) return {};
+    std::vector<uint8_t> data(static_cast<size_t>(bytes));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char *>(data.data()), bytes)) return {};
+    return data;
+}
 
 } // namespace
 
@@ -335,6 +380,10 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     enabled.independentBlend = enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     if (!options.disable_optional) {
         compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
         enabled.textureCompressionBC = available_features.textureCompressionBC;
@@ -366,6 +415,43 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             fast_pipeline_link = true;
             independent_interpolation = selected.gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration;
         }
+        const bool allow_eds3 = !std::getenv("RECOMP_VK_DISABLE_EDS3");
+        if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            if (selected.eds.extendedDynamicState3ColorBlendEnable &&
+                selected.eds.extendedDynamicState3ColorBlendEquation &&
+                selected.eds.extendedDynamicState3ColorWriteMask) {
+                eds3_features.extendedDynamicState3ColorBlendEnable = VK_TRUE;
+                eds3_features.extendedDynamicState3ColorBlendEquation = VK_TRUE;
+                eds3_features.extendedDynamicState3ColorWriteMask = VK_TRUE;
+                eds3_blend = true;
+            }
+            if (enabled.depthClamp && selected.eds.extendedDynamicState3DepthClampEnable) {
+                eds3_features.extendedDynamicState3DepthClampEnable = VK_TRUE;
+                eds3_depth_clamp = true;
+            }
+            if (provoking_last && selected.eds.extendedDynamicState3ProvokingVertexMode) {
+                eds3_features.extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+                eds3_provoking_vertex = true;
+            }
+            if (enabled.logicOp && selected.eds.extendedDynamicState3LogicOpEnable &&
+                selected.eds2.extendedDynamicState2LogicOp &&
+                extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
+                eds3_features.extendedDynamicState3LogicOpEnable = VK_TRUE;
+                eds2_features.extendedDynamicState2 = VK_TRUE;
+                eds2_features.extendedDynamicState2LogicOp = VK_TRUE;
+                eds3_logic_op = true;
+            }
+            if (eds3_mask()) {
+                extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+                eds3_features.pNext = f13.pNext;
+                f13.pNext = &eds3_features;
+            }
+            if (eds3_logic_op) {
+                extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+                eds2_features.pNext = f13.pNext;
+                f13.pNext = &eds2_features;
+            }
+        }
     }
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     di.pEnabledFeatures = &enabled;
@@ -375,6 +461,32 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     di.enabledExtensionCount = extensions.size();
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
+    if (eds3_blend) {
+        cmd_set_color_blend_enable = reinterpret_cast<PFN_vkCmdSetColorBlendEnableEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetColorBlendEnableEXT"));
+        cmd_set_color_blend_equation = reinterpret_cast<PFN_vkCmdSetColorBlendEquationEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetColorBlendEquationEXT"));
+        cmd_set_color_write_mask = reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetColorWriteMaskEXT"));
+        if (!cmd_set_color_blend_enable || !cmd_set_color_blend_equation || !cmd_set_color_write_mask) eds3_blend = false;
+    }
+    if (eds3_depth_clamp) {
+        cmd_set_depth_clamp_enable = reinterpret_cast<PFN_vkCmdSetDepthClampEnableEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetDepthClampEnableEXT"));
+        if (!cmd_set_depth_clamp_enable) eds3_depth_clamp = false;
+    }
+    if (eds3_provoking_vertex) {
+        cmd_set_provoking_vertex_mode = reinterpret_cast<PFN_vkCmdSetProvokingVertexModeEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetProvokingVertexModeEXT"));
+        if (!cmd_set_provoking_vertex_mode) eds3_provoking_vertex = false;
+    }
+    if (eds3_logic_op) {
+        cmd_set_logic_op_enable = reinterpret_cast<PFN_vkCmdSetLogicOpEnableEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetLogicOpEnableEXT"));
+        cmd_set_logic_op = reinterpret_cast<PFN_vkCmdSetLogicOpEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetLogicOpEXT"));
+        if (!cmd_set_logic_op_enable || !cmd_set_logic_op) eds3_logic_op = false;
+    }
     vkGetDeviceQueue(handle, family, 0, &graphics);
     vkGetDeviceQueue(handle, present_family, 0, &present_queue);
     VmaAllocatorCreateInfo ai{};
@@ -388,16 +500,59 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     check(vkCreateSemaphore(handle, &si, nullptr, &timeline), "create queue timeline");
+    pipeline_cache_path = resolve_pipeline_cache_path(properties);
+    std::vector<uint8_t> initial_cache = load_pipeline_cache_file(pipeline_cache_path);
     VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    check(vkCreatePipelineCache(handle, &pci, nullptr, &pipelines_cache), "create pipeline cache");
+    pci.initialDataSize = initial_cache.size();
+    pci.pInitialData = initial_cache.empty() ? nullptr : initial_cache.data();
+    if (vkCreatePipelineCache(handle, &pci, nullptr, &pipelines_cache) != VK_SUCCESS) {
+        pci.initialDataSize = 0;
+        pci.pInitialData = nullptr;
+        initial_cache.clear();
+        check(vkCreatePipelineCache(handle, &pci, nullptr, &pipelines_cache), "create pipeline cache");
+    }
+    last_saved_cache_size = initial_cache.size();
+    last_saved_cache_hash = hash_cache_bytes(initial_cache);
     bindings = std::make_unique<Bindings>(*this, descriptor_capacity(selected.limits));
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
 }
 
+void Device::save_pipeline_cache() {
+    std::lock_guard lock(pipeline_cache_lock);
+    if (!handle || !pipelines_cache || pipeline_cache_path.empty()) return;
+    size_t size = 0;
+    if (vkGetPipelineCacheData(handle, pipelines_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
+    constexpr size_t max_bytes = 128u << 20;
+    if (size > max_bytes) return;
+    std::vector<uint8_t> data(size);
+    if (vkGetPipelineCacheData(handle, pipelines_cache, &size, data.data()) != VK_SUCCESS || size == 0) return;
+    data.resize(size);
+    const uint64_t digest = hash_cache_bytes(data);
+    if (data.size() == last_saved_cache_size && digest == last_saved_cache_hash) return;
+    std::error_code ec;
+    std::filesystem::create_directories(pipeline_cache_path.parent_path(), ec);
+    if (ec) return;
+    std::string tmp = pipeline_cache_path.string() + ".XXXXXX";
+    int fd = mkstemp(tmp.data());
+    if (fd < 0) return;
+    if (auto *file = fdopen(fd, "wb")) {
+        const bool wrote = std::fwrite(data.data(), 1, data.size(), file) == data.size();
+        if (std::fclose(file) == 0 && wrote && std::rename(tmp.c_str(), pipeline_cache_path.c_str()) == 0) {
+            last_saved_cache_size = data.size();
+            last_saved_cache_hash = digest;
+            return;
+        }
+    } else {
+        close(fd);
+    }
+    std::remove(tmp.c_str());
+}
+
 Device::~Device() {
     if (handle) idle();
     bindings.reset();
+    try { save_pipeline_cache(); } catch (...) {}
     if (pipelines_cache) vkDestroyPipelineCache(handle, pipelines_cache, nullptr);
     if (timeline) vkDestroySemaphore(handle, timeline, nullptr);
     if (allocator) vmaDestroyAllocator(allocator);

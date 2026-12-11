@@ -26,15 +26,18 @@ for emitter in (None, "shaderc", "direct"):
             return result.stderr
 
         cold = run("prewarm-seed")
-        assert f"Latte {emitter or 'shaderc'} VS " in cold, cold
+        assert f"Latte {emitter or 'direct'} VS " in cold, cold
         recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
         assert emitter_id in recipe.name, recipe.name
+        vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
+        assert vkcache.stat().st_size > 0, vkcache
         original = recipe.read_bytes()
         run("prewarm-hit")
         assert recipe.read_bytes() == original
+        assert vkcache.stat().st_size > 0, vkcache
         recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
         cold = run("prewarm-seed")
-        assert f"Latte {emitter or 'shaderc'} VS " in cold, cold
+        assert f"Latte {emitter or 'direct'} VS " in cold, cold
         assert recipe.read_bytes() == original
         recipe.write_bytes(original[:-1])
         run("prewarm-seed")

@@ -508,7 +508,10 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     DrawState dynamic{};
     dynamic.viewport = {0,0,float(size.width),float(size.height),0,1};
     dynamic.scissor.extent = size;
-    dynamic.record(cmd);
+    dynamic.color_count = 1;
+    dynamic.color_write_mask[0] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    dynamic.record(device, cmd);
     vkCmdPushConstants(cmd,device.descriptors().graphics,Bindings::stages,0,sizeof(push),&push);
     vkCmdDraw(cmd,3,1,0,0);
     vkCmdEndRendering(cmd);
@@ -2011,7 +2014,7 @@ struct Resources::DetileKernel {
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         ci.stage.module = module.handle;
         ci.stage.pName = "main";
-        check(vkCreateComputePipelines(device.logical(),{},1,&ci,nullptr,&pipeline),"create GX2 detile pipeline");
+        check(vkCreateComputePipelines(device.logical(),device.pipeline_cache(),1,&ci,nullptr,&pipeline),"create GX2 detile pipeline");
     }
     ~DetileKernel() { vkDestroyPipeline(device.logical(),pipeline,nullptr); }
 };
