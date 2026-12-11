@@ -126,6 +126,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     view.setTitle("Cafe");
     const QStringList size = qEnvironmentVariable("CAFE_UI_SIZE", "1280x720").split('x');
     view.resize(size.value(0).toInt(), size.value(1).toInt());
+    // Qt.quit() only emits this signal; a QQuickView does not quit by itself.
+    QObject::connect(view.engine(), &QQmlEngine::quit, &app, &QCoreApplication::quit);
     view.engine()->addImageProvider("title", new TitleIcons);
     view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/Main.qml"));
     if (view.status() != QQuickView::Ready) {
