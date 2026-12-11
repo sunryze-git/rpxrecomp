@@ -5,6 +5,9 @@
 #include <iterator>
 #include <unordered_map>
 #include <vector>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 #ifdef __linux__
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -20,9 +23,15 @@ constexpr uint32_t kBlockBytes = 4096;
 constexpr uint32_t kWrittenChecksBeforeHashing = 4;
 constexpr uint32_t kStableFramesBeforeTracking = 32;
 
-// A quick hash of guest memory, eight bytes at a time. Four independent lanes keep the multiplies
-// from waiting on each other: whole textures are hashed again after each texture invalidation.
-inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0) {
+namespace hash_impl {
+
+// Eight 64-bit lanes per 64-byte stripe. The AVX2 kernel keeps lanes 0-3 and 4-7 in two registers.
+constexpr uint64_t kLaneKeys[8] = {0x27D4EB2F165667C5ull, 0x165667B19E3779F9ull, 0xC2B2AE3D27D4EB4Full, 0x9E3779B97F4A7C15ull,
+                                   0x94D049BB133111EBull, 0xC4CEB9FE1A85EC53ull, 0xFF51AFD7ED558CCDull, 0x85EBCA77C2B2AE63ull};
+constexpr uint64_t kStripeStep = 0x9E3779B97F4A7C15ull;
+
+// Four independent lanes keep the multiplies from waiting on each other.
+inline uint64_t hash_small(const uint8_t *data, uint32_t size, uint64_t seed) {
     auto mix = [](uint64_t hash, uint64_t word) {
         hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
         return hash ^ (hash >> 29);
@@ -46,6 +55,80 @@ inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0
     }
     for (; n < size; n++) hash = (hash ^ data[n]) * 0x100000001B3ull;
     return hash;
+}
+
+inline uint64_t fold_stripes(const uint64_t (&lanes)[8], const uint8_t *tail, uint32_t tail_size, uint32_t size) {
+    const uint64_t hash = hash_small(reinterpret_cast<const uint8_t *>(lanes),sizeof lanes,size);
+    return tail_size ? hash_small(tail,tail_size,hash) : hash;
+}
+
+// The scalar form of the AVX2 kernel: both return the same value. Each lane takes a position-dependent
+// key, so reordered stripes hash differently, and adds the product of the halves of its word and the
+// neighbor lane's word.
+inline uint64_t hash_stripes_scalar(const uint8_t *data, uint32_t size, uint64_t seed) {
+    uint64_t lanes[8], keys[8];
+    std::copy(std::begin(kLaneKeys),std::end(kLaneKeys),lanes);
+    lanes[0] ^= seed;
+    std::copy(std::begin(lanes),std::end(lanes),keys);
+    size_t n = 0;
+    for (; n + 64 <= size; n += 64) {
+        uint64_t words[8];
+        memcpy(words,data+n,64);
+        for (int i = 0; i < 8; ++i) {
+            const uint64_t x = words[i] ^ keys[i];
+            lanes[i] += uint64_t(uint32_t(x)) * (x >> 32) + words[i ^ 1];
+            keys[i] += kStripeStep;
+        }
+    }
+    return fold_stripes(lanes,data+n,size-n,size);
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+inline bool has_avx2() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2");
+}
+
+__attribute__((target("avx2"))) inline uint64_t hash_stripes_avx2(const uint8_t *data, uint32_t size, uint64_t seed) {
+    __m256i low = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(kLaneKeys)),
+                                   _mm256_set_epi64x(0,0,0,int64_t(seed)));
+    __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(kLaneKeys+4));
+    __m256i low_keys = low, high_keys = high;
+    const __m256i step = _mm256_set1_epi64x(int64_t(kStripeStep));
+    size_t n = 0;
+    for (; n + 64 <= size; n += 64) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n+32));
+        const __m256i x = _mm256_xor_si256(a,low_keys), y = _mm256_xor_si256(b,high_keys);
+        low_keys = _mm256_add_epi64(low_keys,step);
+        high_keys = _mm256_add_epi64(high_keys,step);
+        const __m256i px = _mm256_mul_epu32(x,_mm256_srli_epi64(x,32)), py = _mm256_mul_epu32(y,_mm256_srli_epi64(y,32));
+        // Swaps the two 64-bit words of each 128-bit pair.
+        low = _mm256_add_epi64(low,_mm256_add_epi64(px,_mm256_shuffle_epi32(a,_MM_SHUFFLE(1,0,3,2))));
+        high = _mm256_add_epi64(high,_mm256_add_epi64(py,_mm256_shuffle_epi32(b,_MM_SHUFFLE(1,0,3,2))));
+    }
+    uint64_t lanes[8];
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes),low);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes+4),high);
+    return fold_stripes(lanes,data+n,size-n,size);
+}
+#endif
+
+// Runs the AVX2 kernel when the CPU has it.
+inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    static const bool avx2 = has_avx2();
+    if (avx2) return hash_stripes_avx2(data,size,seed);
+#endif
+    return hash_stripes_scalar(data,size,seed);
+}
+
+}
+
+// A quick hash of guest memory: whole textures are hashed again after each texture invalidation.
+// Hash values never leave the process.
+inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0) {
+    return size < 64 ? hash_impl::hash_small(data,size,seed) : hash_impl::hash_stripes(data,size,seed);
 }
 
 inline uint64_t hash_image(uint32_t addr, uint32_t size) {
@@ -153,6 +236,20 @@ public:
         }
     }
 
+    // Drops write protection from tracked pages ahead of a bulk CPU write that would otherwise
+    // fault once per page. The next scan reports the pages as written, as after a faulting write.
+    bool unprotect(TextureSpan span) {
+        auto [addr, size] = span;
+        if (pagemap < 0 || !size || uint64_t(addr)+size > (1ull << 32)) return false;
+        const uint64_t start = page_start(addr), end = page_end(addr, size);
+        const auto first = page_number(start), last = page_number(end);
+        if (page_users.size() < last) return false;
+        for (size_t p = first; p < last; ++p)
+            if (!page_users[p]) return false;
+        uffdio_writeprotect protect{{start,end-start},0};
+        return ioctl(uffd, UFFDIO_WRITEPROTECT, &protect) == 0;
+    }
+
     uint64_t page_epoch(uint32_t addr) const { return page_write[addr / kBlockBytes]; }
     uint64_t current_epoch() const { return generation; }
     uint64_t scan_count() const { return scans; }
@@ -233,6 +330,7 @@ public:
     enum class Dirty { Clean, Edges, Image };
     bool track(TextureSpan, uint64_t * = nullptr) { return false; }
     void untrack(TextureSpan) {}
+    bool unprotect(TextureSpan) { return false; }
     uint64_t page_epoch(uint32_t) const { return 0; }
     uint64_t current_epoch() const { return 0; }
     uint64_t scan_count() const { return 0; }

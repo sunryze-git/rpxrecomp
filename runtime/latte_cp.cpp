@@ -112,6 +112,31 @@ constexpr auto context_masks() {
     return masks;
 }
 constexpr auto consumed_bits = context_masks();
+
+// Every caller holds the scheduler lock, so a load and a store replace the locked add.
+inline void bump(std::atomic<uint64_t> &counter) {
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+// Counts a nonzero write to a register or context bit the draw path does not consume.
+inline void count_unused_write(uint32_t idx, uint32_t value) {
+    if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+    if (idx >= 0x28000 / 4 && idx < 0x29000 / 4) {
+        unsigned i = idx - (0x28000 / 4);
+        uint32_t bits = value & ~consumed_bits[i];
+        if (__builtin_expect(bits != 0, 0)) {
+            auto &row = feature_stats().context_bits[i];
+            for (; bits; bits &= bits - 1)
+                bump(row[std::countr_zero(bits)]);
+        }
+    }
+}
+
+// SQ_VTX_SEMANTIC_CLEAR resets the selected SQ_VTX_SEMANTIC entries.
+inline void clear_vertex_semantics(uint32_t *registers, uint32_t mask) {
+    for (unsigned i = 0; i < 32; i++)
+        if ((mask >> i) & 1) registers[0x28380/4 + i] = 0xFF;
+}
 }
 
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate)
@@ -157,25 +182,24 @@ bool Processor::write(uint32_t offset, uint32_t value) {
     if (offset >= registers.size() * 4 || offset % 4) return false;
     const uint32_t idx = offset / 4;
     registers[idx] = value;
-    if (value) {
-        if (__builtin_expect(is_unused_draw_reg(idx), 0))
-            feature_stats().registers[idx].fetch_add(1, std::memory_order_relaxed);
-        if (offset >= 0x28000 && offset < 0x29000) {
-            unsigned i = idx - (0x28000 / 4);
-            uint32_t bits = value & ~consumed_bits[i];
-            if (__builtin_expect(bits != 0, 0)) {
-                auto &row = feature_stats().context_bits[i];
-                for (; bits; bits &= bits - 1)
-                    row[std::countr_zero(bits)].fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-    }
-    if (__builtin_expect(offset == 0x288E0, 0))
-        for (unsigned i = 0; i < 32; i++)
-            if ((value >> i) & 1) registers[0x28380/4 + i] = 0xFF;
+    if (value) count_unused_write(idx, value);
+    if (__builtin_expect(offset == 0x288E0, 0)) clear_vertex_semantics(registers.data(), value);
     if (__builtin_expect(offset == 0x3F40 && value, 0)) sampled_clock = clock();
     if (__builtin_expect(offset == 0xC128 && (value & 0x40000000), 0)) interrupts.push_back(177);
     return true;
+}
+
+// Stores big-endian words into a register range the caller has checked against its bank,
+// with the effects write() has for the registers a bank can hold.
+void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
+    uint32_t *dst = registers.data() + start_reg / 4;
+    for (uint32_t j = 0; j < n; j++) {
+        const uint32_t value = word(src + j * 4);
+        dst[j] = value;
+        if (value) count_unused_write(start_reg / 4 + j, value);
+    }
+    if (start_reg <= 0x288E0 && 0x288E0 - start_reg < n * 4)
+        clear_vertex_semantics(registers.data(), registers[0x288E0 / 4]);
 }
 
 ColorTarget Processor::color_target(unsigned slot) const {
@@ -254,13 +278,13 @@ Result Processor::packet(Cursor &cursor) {
     static const bool trace = getenv("RECOMP_LATTE_PACKETS") != nullptr;
     if (trace) fprintf(stderr, "Latte packet %08X %08X (%u words) %08X %08X\n", fault_address,
                        header, count, arg(0), count > 1 ? arg(1) : 0);
-    auto set = [&](uint32_t reg, uint32_t first) {
-        for (uint32_t n = first; n < count; n++, reg += 4) write(reg, arg(n));
+    auto set = [&](uint32_t reg) {
+        for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, arg(n));
     };
     if (type == 0) {
         uint32_t reg = (header & 0xFFFF) * 4;
         if (reg + count * 4 > registers.size() * 4) return fail("type-0 register range");
-        set(reg, 0);
+        set(reg);
     } else if (type == 3) {
         uint32_t op = (header >> 8) & 0xFF;
         switch (op) {
@@ -477,6 +501,8 @@ Result Processor::packet(Cursor &cursor) {
             if (idle) publish_completed_writes();
             uint32_t base = arg(0);
             Bank bank = banks[index];
+            // The first ranges keep their mapping for the load below.
+            const uint8_t *sources[16];
             for (uint32_t i = 2; i < count; i += 2) {
                 uint32_t offset = arg(i), n = arg(i + 1);
                 if (!n) continue;
@@ -485,6 +511,7 @@ Result Processor::packet(Cursor &cursor) {
                     return fail("LOAD range");
                 const uint8_t *memory = map(base + offset * 4, n * 4);
                 if (!memory) return fail("unmapped register shadow");
+                if (i / 2 - 1 < std::size(sources)) sources[i / 2 - 1] = memory;
                 if (wait_for_writeback(base+offset*4,n*4)) {
                     if (!idle) return Result::Waiting;
                     wait_work();
@@ -492,17 +519,19 @@ Result Processor::packet(Cursor &cursor) {
                 }
             }
             shadow_base[index] = base;
+            const uint32_t shadow_bytes = bank.end - bank.start;
+            shadow_host[index] = uint64_t(base) + shadow_bytes <= (1ull << 32) ? map(base, shadow_bytes) : nullptr;
+            shadow_len[index] = shadow_host[index] ? shadow_bytes : 0;
             for (uint32_t i = 2; i < count; i += 2) {
                 const uint32_t offset = arg(i), n = arg(i+1);
                 if (!n) continue;
-                const uint8_t *memory = map(base+offset*4,n*4);
+                const uint8_t *memory = i / 2 - 1 < std::size(sources) ? sources[i / 2 - 1] : map(base+offset*4,n*4);
                 const uint32_t start_reg = bank.start + offset * 4;
                 if (index == 2) {
                     uint32_t *dst_regs = registers.data() + start_reg / 4;
                     for (uint32_t j = 0; j < n; j++) dst_regs[j] = word(memory + j * 4);
                 } else {
-                    for (uint32_t j = 0; j < n; j++)
-                        write(start_reg + j * 4, word(memory + j * 4));
+                    write_words(start_reg, memory, n);
                 }
             }
             break;
@@ -517,9 +546,14 @@ Result Processor::packet(Cursor &cursor) {
             uint32_t offset = arg(0) * 4;
             if (shadow_enable & (1u << bank_idx)) {
                 uint32_t base = shadow_base[bank_idx];
-                if (uint64_t(base) + offset + (count - 1) * 4 > (1ull << 32)) return fail("shadow range");
-                uint8_t *dst = map(base + offset, (count - 1) * 4);
-                if (!dst) return fail("unmapped register shadow");
+                uint8_t *dst = nullptr;
+                if (uint64_t(offset) + (count - 1) * 4 <= shadow_len[bank_idx]) {
+                    dst = shadow_host[bank_idx] + offset;
+                } else {
+                    if (uint64_t(base) + offset + (count - 1) * 4 > (1ull << 32)) return fail("shadow range");
+                    dst = map(base + offset, (count - 1) * 4);
+                    if (!dst) return fail("unmapped register shadow");
+                }
                 memmove(dst, p + 8, (count - 1) * 4);
             }
             const uint32_t start_reg = bank.start + offset;
@@ -529,7 +563,7 @@ Result Processor::packet(Cursor &cursor) {
                 const uint8_t *src = p + 8;
                 for (uint32_t j = 0; j < n; ++j) dst_regs[j] = word(src + j * 4);
             } else {
-                set(start_reg, 1);
+                write_words(start_reg, p + 8, n);
             }
             break;
         }

@@ -134,6 +134,7 @@ const ALL_EXPORT_LINKS: &[&str] = &[
     "CoreInitDefaultHeap",
     "MEMSetBaseHeapHandle",
     "OSCreateThread",
+    "OSCreateThreadType",
     "OSSetThreadName",
     "OSResumeThread",
     "OSSleepTicks",

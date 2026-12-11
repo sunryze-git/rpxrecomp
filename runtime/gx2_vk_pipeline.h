@@ -23,6 +23,7 @@ struct PipelineState {
 };
 
 bool uses_second_source(const Blend &blend);
+VkPrimitiveTopology topology_class(VkPrimitiveTopology topology);
 class Module {
     VkDevice device;
 public:

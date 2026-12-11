@@ -32,8 +32,9 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 - `lfs` and `psq_l` type 0 keep a single's bits, signaling NaNs included. `stfs` stores the
   high bits of a double in single range, denormalizes a smaller one, and stores a signed zero for a
   double denormal (manual table 2-44). `psq_st` type 0 stores zero where the single would be
-  denormal. `ps_mr`, `ps_neg`, `ps_abs`, `ps_nabs` and the `ps_merge` forms copy both lanes as raw
-  doubles.
+  denormal. `ps_mr`, `ps_neg`, `ps_abs`, `ps_nabs`, `ps_sel` and the `ps_merge` forms copy both
+  lanes as raw doubles. `ps_sum0` and `ps_sum1` round their pass-through lane, as Dolphin's
+  interpreter does.
 - `lwarx` reads a version from a table of 4096 counters indexed by the 32-byte reservation granule,
   and `stwcx.` succeeds only if the version and the word are both unchanged. A `stwcx.` from another
   thread to the granule therefore cancels the reservation even when it restores the old word.
@@ -88,7 +89,9 @@ switches to a context saved on another host stack, are not handled.
   otherwise only sysapp requests reach it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
   Miiverse and Nintendo eShop do not start and show nothing; the dumps hold no program for the eShop.
-  Only one applet can exist at a time, as they share the overlay's address space.
+  Only one overlay applet runs at a time, as they share the overlay's address space; opening a
+  second overlay applet while another stays resident in the background automatically asks the parked
+  applet to exit before loading the new one.
 - The Internet Browser reaches its start page from HOME on HLE and real GX2. The GamePad opens
   Settings and returns to the Wii U Menu when Close is tapped. The runtime reserves
   the code generation area requested in the title's `cos.xml` using MCP's prepare reply.

@@ -1,0 +1,228 @@
+// OSDynLoad of the host coreinit: a library must not be handed out, or unloaded, while another
+// thread's entry point is still running. The guest threads are host threads; the runtime lock and
+// the wait are stand-ins.
+#include "kernel.h"
+#include "runtime.h"
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <csignal>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "../runtime/coreinit.cpp"
+
+using namespace std::chrono_literals;
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+void ppc_no_process(const char *) { abort(); }
+
+// Process-local state is created per test process, in registration order.
+std::vector<void *(*)()> g_local_creators;
+std::vector<void (*)(void *)> g_local_destroyers;
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    g_local_creators.push_back(create);
+    g_local_destroyers.push_back(destroy);
+    return g_local_creators.size() - 1;
+}
+Process::Process(bool) {
+    for (size_t n = 0; n < g_local_creators.size(); n++) locals[n] = g_local_creators[n]();
+}
+Process::~Process() {
+    for (size_t n = 0; n < g_local_destroyers.size(); n++) g_local_destroyers[n](locals[n]);
+}
+
+std::mutex g_runtime_lock;
+void sched_enter() { g_runtime_lock.lock(); }
+void sched_leave() { g_runtime_lock.unlock(); }
+uint64_t os_ticks() {
+    return std::chrono::steady_clock::now().time_since_epoch().count() * kTicksPerSecond / 1000000000ull;
+}
+// Counts the waits, so a test knows a thread is blocked in one.
+std::atomic<int> g_waits;
+bool hle_wait_until(PPCContext *, uint64_t deadline) {
+    if (os_ticks() >= deadline) return false;
+    g_waits++;
+    sched_leave();
+    std::this_thread::sleep_for(200us);
+    sched_enter();
+    return true;
+}
+namespace kernel {
+bool runs_coreinit() { return true; }
+bool exit_process() { return false; }
+} // namespace kernel
+void log_line(const char *, ...) {}
+
+// What the rest of coreinit.cpp links against; the test calls none of it.
+HleFunction::HleFunction(const char *, ppc_func_t *) {}
+thread_local const char *tls_host_function;
+GuestThread *current_thread() { return nullptr; }
+void stop_thread_if_exiting() {}
+void fatal(const char *, ...) { abort(); }
+const char *guest_string(uint32_t addr) { return (const char *)ppc_mem + addr; }
+std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
+void ppc_log_write(const char *, size_t) {}
+uint64_t title_id() { return 0; }
+uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
+uint32_t hle_address_or_zero(const char *) { return 0; }
+uint32_t hle_stub_address(const char *) { return 0; }
+
+// Module 1 is "X", module 2 "Y".
+constexpr uint32_t kEntryX = 0x5000;
+int module_by_name(const char *name) { return !strcmp(name, "X") ? 1 : !strcmp(name, "Y") ? 2 : -1; }
+void module_load_image(uint32_t) {}
+const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}};
+RecompBundle g_bundle = {.modules = g_modules, .module_count = 3};
+
+// Polls until `done` holds; a condition that never comes true fails the test after ten seconds.
+template <typename P> void wait_until(P done) {
+    auto limit = std::chrono::steady_clock::now() + 10s;
+    while (!done()) {
+        assert(std::chrono::steady_clock::now() < limit);
+        std::this_thread::sleep_for(100us);
+    }
+}
+
+// The entry points block until the test lets them finish.
+std::atomic<bool> g_entry_running, g_entry_release, g_unload_started;
+std::atomic<int> g_loads_done;
+std::function<void(PPCContext *)> g_in_entry;
+
+uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t handle, uint32_t reason, uint32_t, uint32_t) {
+    assert(address == kEntryX);
+    if (reason == kEntryUnloaded) {
+        g_unload_started = true;
+        return 0;
+    }
+    g_entry_running = true;
+    if (g_in_entry) g_in_entry(c);
+    wait_until([] { return g_entry_release.load(); });
+    g_loads_done++;
+    return 0;
+}
+
+// Runs `function` as a guest thread with its own context, holding the runtime lock as a host
+// implementation does.
+template <typename F> std::thread guest_thread(Process &process, F function) {
+    return std::thread([&process, function] {
+        ProcessScope scope(&process);
+        PPCContext c{};
+        sched_enter();
+        function(&c);
+        sched_leave();
+    });
+}
+
+constexpr uint32_t kNameX = 0x100, kOut = 0x200;
+
+void reset() {
+    g_entry_running = g_entry_release = g_unload_started = false;
+    g_loads_done = 0;
+    g_waits = 0;
+    g_in_entry = nullptr;
+}
+
+// Until the thread started after the first one either returned or is blocked in a wait.
+void wait_until_blocked_or(const std::atomic<bool> &returned) {
+    wait_until([&] { return returned.load() || g_waits > 0; });
+}
+
+// A second thread's OSDynLoad_Acquire waits for the first thread's entry point instead of
+// returning a handle to a library that has not finished starting.
+void test_second_acquire_waits(Process &process) {
+    reset();
+    std::atomic<bool> second_returned = false;
+    std::atomic<int> loads_at_second_return = -1;
+    std::thread first = guest_thread(process, [](PPCContext *c) {
+        c->r[3] = kNameX;
+        c->r[4] = kOut;
+        impl_OSDynLoad_Acquire(c);
+        assert(c->r[3] == 0);
+    });
+    wait_until([] { return g_entry_running.load(); });
+    std::thread second = guest_thread(process, [&](PPCContext *c) {
+        c->r[3] = kNameX;
+        c->r[4] = kOut + 4;
+        impl_OSDynLoad_Acquire(c);
+        loads_at_second_return = g_loads_done.load();
+        second_returned = true;
+    });
+    wait_until_blocked_or(second_returned);
+    bool returned_early = second_returned;
+    g_entry_release = true;
+    first.join();
+    second.join();
+    assert(!returned_early);
+    assert(loads_at_second_return == 1);
+    assert(ld32(kOut + 4) == 0xD1000001);
+    assert((*g_module_references)[1] == 2);
+}
+
+// A Release from another thread waits for the load to finish; only then may the count reach zero
+// and the unload entry run.
+void test_release_waits_for_load(Process &process) {
+    reset();
+    (*g_module_references)[1] = 0;
+    std::thread first = guest_thread(process, [](PPCContext *c) {
+        c->r[3] = kNameX;
+        c->r[4] = kOut;
+        impl_OSDynLoad_Acquire(c);
+    });
+    wait_until([] { return g_entry_running.load(); });
+    std::atomic<bool> second_returned = false;
+    std::thread second = guest_thread(process, [&](PPCContext *c) {
+        c->r[3] = 0xD1000001;
+        impl_OSDynLoad_Release(c);
+        second_returned = true;
+    });
+    wait_until_blocked_or(second_returned);
+    bool unloaded_early = g_unload_started;
+    g_entry_release = true;
+    first.join();
+    second.join();
+    assert(!unloaded_early);
+    assert(g_unload_started);
+    assert((*g_module_references)[1] == 0);
+}
+
+// An entry point that acquires its own library again does not wait for itself.
+void test_nested_acquire(Process &process) {
+    reset();
+    (*g_module_references)[1] = 0;
+    g_entry_release = true;
+    g_in_entry = [](PPCContext *c) {
+        sched_enter();
+        c->r[3] = kNameX;
+        c->r[4] = kOut + 8;
+        impl_OSDynLoad_Acquire(c);
+        sched_leave();
+    };
+    std::thread only = guest_thread(process, [](PPCContext *c) {
+        c->r[3] = kNameX;
+        c->r[4] = kOut;
+        impl_OSDynLoad_Acquire(c);
+    });
+    only.join();
+    assert(g_loads_done == 1);
+    assert(ld32(kOut + 8) == 0xD1000001);
+    assert((*g_module_references)[1] == 2);
+}
+
+int main() {
+    alarm(30);
+    static uint8_t memory[4096];
+    memcpy(memory + kNameX, "X", 2);
+    Process process;
+    process.mem = memory;
+    process.bundle = &g_bundle;
+    ProcessScope scope(&process);
+    test_second_acquire_waits(process);
+    test_release_waits_for_load(process);
+    test_nested_acquire(process);
+    puts("coreinit_test: ok");
+}

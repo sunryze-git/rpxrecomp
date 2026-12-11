@@ -25,6 +25,10 @@ VkFormat alternate(VkFormat format) {
     if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
     return VK_FORMAT_UNDEFINED;
 }
+// What a cached geometry key adds to the cache's byte budget.
+size_t geometry_upload_bytes(const GeometryKey &key, const IndexBinding &binding) {
+    return binding.upload.owner ? (key.count ? size_t(binding.count) * 4 : size_t(key.size)) : 0;
+}
 ImageInfo info_for(const Surface &s, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspects) {
     ImageInfo info{{s.width, s.height, 1}, format, usage, aspects};
     info.type = view_type(s.dim);
@@ -362,10 +366,10 @@ uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
 }
 
 TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, const std::function<void()> &consume) {
-    auto &t = colors[s.image];
-    reload_reconciled(t,false);
     VkFormat format = guest_format(s.format);
     auto info = info_for(s, format, sampled | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, color_aspect);
+    auto &t = colors[s.image];
+    reload_reconciled(t,false);
     if (info.type == VK_IMAGE_VIEW_TYPE_3D) {
         info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         info.layers = std::exchange(info.extent.depth,1);
@@ -388,7 +392,13 @@ TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, con
             info.format = t.image->format;
             info.alternate = t.image->info.alternate;
         }
-        auto image = std::make_shared<Image>(device, info);
+        std::shared_ptr<Image> image;
+        try {
+            image = std::make_shared<Image>(device, info);
+        } catch (...) {
+            if (!t.image) colors.erase(s.image);
+            throw;
+        }
         VkImageSubresourceRange all{color_aspect,0,info.mips,0,info.layers};
         recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearColorValue initial{};
@@ -531,7 +541,14 @@ TextureView Resources::depth(const Surface &s, uint32_t layer, const std::functi
     if (!compatible || layer >= t.image->info.layers) {
         constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         auto info = info_for(s, depth_format(), sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspect);
-        auto next = std::make_shared<Image>(device, info);
+        std::shared_ptr<Image> next;
+        try {
+            next = std::make_shared<Image>(device, info);
+        } catch (...) {
+            // A target without an image would crash a later sample of this address.
+            if (!t.image) depths.erase(s.image);
+            throw;
+        }
         VkImageSubresourceRange all{aspect,0,1,0,info.layers};
         recorder.image_access(next,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearDepthStencilValue initial{1,0};
@@ -601,6 +618,7 @@ void Resources::record_baseline(TextureSpan span) {
     if (!src) return;
     if (!baseline) baseline = map_shadow();
     std::memcpy(baseline.get()+span.addr,src,span.size);
+    invalidation_counts.baseline_bytes += span.size;
 }
 
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
@@ -1262,7 +1280,8 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
 
 abi::ViewClass Resources::classify(const Texture &tex) const {
     auto result = texture_class(tex);
-    if ((tex.surface.format & 63) == 0x0e && !depths.empty() && depths.contains(tex.surface.image)) {
+    const auto depth = (tex.surface.format & 63) == 0x0e && !depths.empty() ? depths.find(tex.surface.image) : depths.end();
+    if (depth != depths.end() && depth->second.image) {
         const auto color = colors.find(tex.surface.image);
         if (color == colors.end() || !color->second.revision || color->second.image->format != VK_FORMAT_R32_SFLOAT)
             result.aspect = abi::ViewAspect::Depth;
@@ -1554,8 +1573,13 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry(const GeometryKey
     }
     if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return {cached,false};
     const bool changed = inserted || (cached.guest && cached.guest->changed(frame));
-    if (changed) cached.binding = {};
-    else if (batch_epoch) cached.checked_batch = batch_epoch;
+    if (changed) {
+        const size_t dropped = geometry_upload_bytes(key,cached.binding);
+        geometry_bytes -= std::min(geometry_bytes,dropped);
+        cached.binding = {};
+    }
+    // The watch hashed the range just now, whether the key is new, changed or unchanged.
+    if (batch_epoch) cached.checked_batch = batch_epoch;
     return {cached,changed};
 }
 
@@ -1697,7 +1721,7 @@ TextureView Resources::sample(const Texture &tex, bool comparison) {
             (spans[1].size && entry.first->owned.overlaps(spans[1])))
             producers.push_back(entry);
     auto ds = depths.empty() ? depths.end() : depths.find(s.image);
-    if (!offset_alias && ds != depths.end() && (comparison || classify(tex).aspect == abi::ViewAspect::Depth)) {
+    if (!offset_alias && ds != depths.end() && ds->second.image && (comparison || classify(tex).aspect == abi::ViewAspect::Depth)) {
         reload_reconciled(ds->second,true);
         return view(ds->second.image, tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT);
     }
@@ -2366,20 +2390,53 @@ void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     for (auto [targets,keep] : {std::pair{&colors,keep_color},std::pair{&depths,keep_depth}})
         if (auto it = targets->find(keep); it != targets->end()) {
             for (auto span : surface_spans(it->second.layout))
-                if (const auto part = intersect(span,range); part.size) record_baseline(part);
+                if (const auto within = intersect(span,range); within.size)
+                    for (auto part : it->second.owned.parts(within)) record_baseline(part);
             if (it->second.guest) it->second.guest->refresh(range,baseline.get());
         }
+    // Other targets compare the rest of a shared page against the baseline, so bytes the kept target does not
+    // own, written onto pages they still own, must be current in it.
+    if (published && bytes && (keep_color || keep_depth)) {
+        const uint64_t first = address & ~uint64_t(kBlockBytes-1);
+        const uint64_t last = (uint64_t(address)+bytes+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+        const TextureSpan pages{uint32_t(first),uint32_t(last-first)};
+        Intervals shared;
+        std::vector<uint32_t> keys;
+        auto share = [&](const SurfaceIndex &index, const auto &targets, uint32_t keep) {
+            index.find(pages,keys);
+            for (auto key : keys) {
+                if (key == keep) continue;
+                for (auto part : targets.at(key).owned.parts(pages)) {
+                    const uint64_t begin = part.addr & ~uint64_t(kBlockBytes-1);
+                    const uint64_t end = (uint64_t(part.addr)+part.size+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+                    shared.add({uint32_t(begin),uint32_t(end-begin)});
+                }
+            }
+        };
+        share(color_index,colors,keep_color);
+        share(depth_index,depths,keep_depth);
+        for (auto part : shared.parts(range)) record_baseline(part);
+    }
     ++invalidation_counts.calls;
     invalidation_counts.scans += writes.scan_count()-scans;
     invalidation_counts.requested_bytes += bytes;
     if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
 }
 
+void Resources::prepare_depth_words(const Surface &s) {
+    const auto it = depths.find(s.image);
+    if (it == depths.end() || !it->second.guest) return;
+    const auto &plane = it->second.guest->planes[0];
+    if (plane.tracked && plane.guest.addr <= s.image &&
+        uint64_t(s.image)+s.image_size <= uint64_t(plane.guest.addr)+plane.guest.size)
+        writes.unprotect({s.image,s.image_size});
+}
+
 void Resources::depth_words_written(const Surface &s, uint32_t word) {
-    guest_changed(s.image,s.image_size,0,s.image,true);
     auto &target = depths.at(s.image);
-    // Guest memory holds the cleared words.
+    // Guest memory holds the cleared words, so the target owns none of them.
     target.owned.remove({s.image,s.image_size});
+    guest_changed(s.image,s.image_size,0,s.image,true);
     cpu_claims.push_back({s.image,s.image_size});
     if (target.guest) depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,word,target.revision,target.guest});
 }
@@ -2436,8 +2493,7 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     std::erase_if(geometry, [&](const auto &entry) {
         const auto &key = entry.first;
         if (!overlaps(key.address,key.size,address,bytes)) return false;
-        const size_t n = entry.second.binding.upload.owner
-            ? (key.count ? size_t(entry.second.binding.count) * 4 : size_t(key.size)) : 0;
+        const size_t n = geometry_upload_bytes(key,entry.second.binding);
         geometry_bytes -= std::min(geometry_bytes, n);
         return true;
     });

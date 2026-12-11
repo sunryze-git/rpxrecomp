@@ -177,9 +177,11 @@ int g_failures = 0;
 
 constexpr uint64_t kMenuTitle = 0x0005001010040100ull, kSettingsTitle = 0x0005001010047100ull;
 constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull, kDownloadManagementTitle = 0x000500301001810Aull;
-constexpr uint32_t kDownloadManagementUpid = 12;
+constexpr uint64_t kBrowserTitle = 0x000500301001210Aull;
+constexpr uint32_t kBrowserUpid = 8, kMiiverseUpid = 9, kDownloadManagementUpid = 12;
 
-Process g_root, g_master, g_settings, g_home_menu, g_applet;
+Process g_root, g_master, g_settings, g_home_menu, g_applet, g_browser, g_dlmgr2;
+int g_dlmgr_loads = 0;
 
 bool g_driver_in_foreground = true;
 kernel::HostDriverRegistration g_driver({
@@ -396,10 +398,15 @@ void test_waits() {
 }
 
 // The whole system's loader, for the titles that have a program in these tests.
+bool has_title(uint64_t title) {
+    return title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle ||
+           title == kBrowserTitle;
+}
 Process *load(uint64_t title) {
     if (title == kSettingsTitle) return &g_settings;
     if (title == kHomeMenuTitle) return &g_home_menu;
-    if (title == kDownloadManagementTitle) return &g_applet;
+    if (title == kBrowserTitle) return &g_browser;
+    if (title == kDownloadManagementTitle) return g_dlmgr_loads++ == 0 ? &g_applet : &g_dlmgr2;
     return nullptr;
 }
 std::vector<Process *> g_started;
@@ -408,7 +415,7 @@ bool started(Process &process) { return std::find(g_started.begin(), g_started.e
 
 void test_launch() {
     sched_enter();
-    kernel::boot_system({load, start, [] { return kMenuTitle; }, [](Process *) {}});
+    kernel::boot_system({load, start, [] { return kMenuTitle; }, [](Process *) {}, has_title});
     sched_leave();
     // test_waits left the master's switch to root pending.
     release_on_three_cores(g_master);
@@ -541,6 +548,68 @@ void test_applet() {
     CHECK(message(g_root) == kernel::kNoMessage);
 }
 
+// Overlay applets share one address space. When the HOME Menu opens a second applet while an
+// earlier one (such as the Internet Browser) stayed resident in the background, the kernel posts
+// EXIT to the background applet and returns "not found yet" until it exits, then loads the new one.
+void test_applet_eviction() {
+    CHECK(result(g_home_menu, 0x6A) == 0);
+    // Open the Browser (UPID 8) and switch back to HOME without exiting.
+    CHECK(result(g_home_menu, 0x2A, {kBrowserUpid, 0, 0}) == 0);
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(started(g_browser));
+    CHECK(g_browser.upid == kBrowserUpid);
+    CHECK(result(g_browser, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_browser) == kernel::kRelease);
+    release_on_three_cores(g_browser);
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(result(g_home_menu, 0x6A) == 0);
+
+    // Requesting an applet with no bundle must not evict the resident Browser.
+    CHECK(result(g_home_menu, 0x2A, {kMiiverseUpid, 0, 0}) == 2);
+    CHECK(message(g_browser) == kernel::kNoMessage);
+
+    // Requesting Download Management while Browser is parked posts EXIT once and waits.
+    const int loads_before = g_dlmgr_loads;
+    CHECK(result(g_home_menu, 0x2A, {kDownloadManagementUpid, 0, 0}) == 2);
+    CHECK(g_dlmgr_loads == loads_before);
+    CHECK(message(g_browser) == kernel::kExit);
+    // A retry before Browser exits must not queue a duplicate EXIT or load early.
+    CHECK(result(g_home_menu, 0x2A, {kDownloadManagementUpid, 0, 0}) == 2);
+    CHECK(g_dlmgr_loads == loads_before);
+    CHECK(message(g_browser) == kernel::kNoMessage);
+
+    // Browser exits in the background; HOME keeps the foreground.
+    sched_enter();
+    {
+        ProcessScope scope(&g_browser);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kNoMessage);
+    CHECK(message(g_root) == kernel::kNoMessage);
+
+    // The next retry now loads and switches to Download Management.
+    CHECK(result(g_home_menu, 0x2A, {kDownloadManagementUpid, 0, 0}) == 0);
+    CHECK(g_dlmgr_loads == loads_before + 1);
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(started(g_dlmgr2));
+    CHECK(g_dlmgr2.upid == kDownloadManagementUpid);
+
+    // Close Download Management back to HOME so subsequent tests keep their expected state.
+    CHECK(result(g_dlmgr2, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_dlmgr2) == kernel::kRelease);
+    sched_enter();
+    {
+        ProcessScope scope(&g_dlmgr2);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(result(g_home_menu, 0x6A) == 0);
+}
+
 void test_switch_target_exit() {
     CHECK(result(g_home_menu, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
     CHECK(message(g_home_menu) == kernel::kRelease);
@@ -631,13 +700,15 @@ int main() {
         perror("mmap");
         return 2;
     }
-    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet})
+    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2})
         process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     g_root.system_arena.base = 0x10180000;
     g_master.system_arena.base = 0x10190000;
     g_settings.system_arena.base = 0x101A0000;
     g_home_menu.system_arena.base = 0x101B0000;
     g_applet.system_arena.base = 0x101C0000;
+    g_browser.system_arena.base = 0x101C4000;
+    g_dlmgr2.system_arena.base = 0x101C8000;
 
     // The generated store helper dispatches by window even when the offset is nonzero.
     {
@@ -681,6 +752,7 @@ int main() {
     test_launch();
     test_home_menu();
     test_applet();
+    test_applet_eviction();
     test_switch_target_exit();
     test_driver_auto_init();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);

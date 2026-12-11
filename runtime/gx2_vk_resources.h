@@ -28,6 +28,19 @@ struct GeometryKey {
     uint32_t address{}, size{}, count{}, mode{}, type{}, offset{}, flags{};
     bool operator==(const GeometryKey &) const = default;
 };
+struct GeometryHash {
+    size_t operator()(const GeometryKey &key) const noexcept {
+        static_assert(sizeof key == 7*sizeof(uint32_t));
+        uint64_t hash = (uint64_t(key.address) << 32 | key.size) * 0x9E3779B97F4A7C15ull;
+        hash ^= (uint64_t(key.count) << 32 | key.mode) * 0xC2B2AE3D27D4EB4Full;
+        hash ^= (uint64_t(key.type) << 32 | key.offset) * 0x165667B19E3779F9ull;
+        hash ^= uint64_t(key.flags) * 0x27D4EB2F165667C5ull;
+        // The products only carry low bits upward: fold the high half down so every bit depends on every field.
+        hash ^= hash >> 32;
+        hash *= 0xFF51AFD7ED558CCDull;
+        return hash ^ (hash >> 29);
+    }
+};
 struct ConvertedIndices {
     std::vector<uint32_t> data;
     VkPrimitiveTopology primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -238,12 +251,6 @@ class Resources {
         IndexBinding binding;
         uint64_t checked_batch{};
     };
-    struct GeometryHash {
-        size_t operator()(const GeometryKey &key) const noexcept {
-            static_assert(sizeof key == 7*sizeof(uint32_t));
-            return hash_bytes(reinterpret_cast<const uint8_t *>(&key),sizeof key);
-        }
-    };
     std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
     size_t geometry_bytes{};
     std::pair<Geometry &,bool> find_geometry(const GeometryKey &key);
@@ -277,7 +284,7 @@ class Resources {
     uint64_t frame = 1, revision = 0;
     TextureView view(const ImagePtr &image, const Texture &texture, VkFormat format, VkImageAspectFlags aspect);
 public:
-    struct InvalidationCounts { uint64_t calls{}, target_bytes{}, requested_bytes{}, elapsed_ns{}, scans{}, watch_bytes{}; };
+    struct InvalidationCounts { uint64_t calls{}, target_bytes{}, requested_bytes{}, elapsed_ns{}, scans{}, watch_bytes{}, baseline_bytes{}; };
 private:
     const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
     InvalidationCounts invalidation_counts;
@@ -339,6 +346,8 @@ public:
     void invalidate(uint32_t address, uint32_t bytes);
     void guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
                        bool published = false, const std::function<void()> &consume = {});
+    // Call after the clear and before the fill: the fill then takes no write-protect fault per page.
+    void prepare_depth_words(const Surface &);
     void depth_words_written(const Surface &, uint32_t word);
     void bucket_acquired(uint32_t address, uint32_t bytes);
 };

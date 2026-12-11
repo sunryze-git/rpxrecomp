@@ -513,7 +513,7 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
                         File *&dirty_file) {
     dirty_file = nullptr;
     ItemName item = split(name);
-    if (!item.valid || item.path.empty() || type == UcType::None || type == UcType::Complex) return false;
+    if (!item.valid || item.path.empty() || !type_name(type) || type == UcType::None || type == UcType::Complex) return false;
     File &file = open_file(item);
     if (!file.present) create(file, item.root_key);
 
@@ -541,6 +541,7 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
 
     const std::string *length = node->attribute("length");
     std::vector<uint8_t> bytes = fit(node_type(*node), length ? (uint32_t)strtoul(length->c_str(), nullptr, 10) : 0, data, size);
+    overrides_.erase(name);
     if (!created && bytes == node_bytes(*node)) return true;
     if (created) {
         node->text = render(node_type(*node), bytes, "");
@@ -548,7 +549,6 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
     } else {
         set_value(*node, bytes);
     }
-    overrides_.erase(name);
     dirty_file = &file;
     return true;
 }
@@ -586,6 +586,9 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     removed_file = nullptr;
     ItemName item = split(name);
     if (!item.valid) return false;
+    std::erase_if(overrides_, [&](const auto &entry) {
+        return entry.first == name || entry.first.compare(0, name.size() + 1, name + ".") == 0;
+    });
     File &file = open_file(item);
     if (item.path.empty()) {
         if (!file.path.empty()) unlink(file.path.c_str());

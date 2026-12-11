@@ -189,16 +189,27 @@ impl<'a> Program<'a> {
     }
 
     /// The case count from the `cmplwi rX, N` guarding a switch. A guard is followed by a branch or
-    /// return on the compare's less-than or greater-than bit; a compare tested for equality is not
-    /// a guard.
+    /// return on the compare's own field that leaves the cases when the compare is above them:
+    /// `bge` (less-than clear) leaves N cases, `bgt` (greater-than set) N + 1. Any other condition,
+    /// a counter or an unconditional branch is not a guard.
     fn switch_bound(&self, site: u32) -> Option<u32> {
         (1..=16).find_map(|back| {
             let addr = site.checked_sub(4 * back)?;
             let word = self.word(addr)?;
             let next = self.word(addr + 4)?;
             let branch = next >> 26 == 16 || next >> 26 == 19 && next >> 1 & 0x3FF == 16;
-            let ordered = branch && (next >> 16) & 3 != 2;
-            (word >> 26 == 10 && word & 0x0020_0000 == 0 && ordered).then(|| (word & 0xFFFF) + 1)
+            let compare = word >> 26 == 10 && word & 0x0020_0000 == 0;
+            if !compare || !branch || (next >> 18) & 7 != (word >> 23) & 7 {
+                return None;
+            }
+            // BO bit 0x10 ignores the condition and 0x04 clear decrements the counter.
+            let bo = next >> 21 & 31;
+            let on_true = bo & 8 != 0;
+            match ((next >> 16) & 3, bo & 0x14 == 0x04) {
+                (0, true) if !on_true => Some(word & 0xFFFF),
+                (1, true) if on_true => Some((word & 0xFFFF) + 1),
+                _ => None,
+            }
         })
     }
 
@@ -292,5 +303,56 @@ impl<'a> Program<'a> {
             shared.extend(function.labels.iter().filter(|label| owners[label] > 1));
         }
         shared.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bound found for a `bctr` that follows `words`.
+    fn bound(words: &[u32]) -> Option<u32> {
+        let mut code = words.to_vec();
+        code.push(ppc::BCTR);
+        let rpx = Rpx::from_code(0x1000, 0x1000, &code);
+        let program = Program {
+            rpx: &rpx,
+            entries: BTreeSet::new(),
+            switches: HashMap::new(),
+            functions: Vec::new(),
+        };
+        program.switch_bound(0x1000 + 4 * words.len() as u32)
+    }
+
+    #[test]
+    fn only_the_branches_that_leave_the_cases_bound_a_switch() {
+        const CMPLWI_4: u32 = 0x2803_0004;
+        for (name, branch, expected) in [
+            ("bge", 0x4080_0008, Some(4)),
+            ("bge+", 0x40A0_0008, Some(4)),
+            ("bgt", 0x4181_0008, Some(5)),
+            ("bgelr", 0x4C80_0020, Some(4)),
+            ("bgtlr", 0x4D81_0020, Some(5)),
+            ("blt", 0x4180_0008, None),
+            ("ble", 0x4081_0008, None),
+            ("bne", 0x4082_0008, None),
+            ("beq", 0x4182_0008, None),
+            ("bge cr1", 0x4084_0008, None),
+            ("bdnz", 0x4200_0008, None),
+            ("b always", 0x4280_0008, None),
+            ("bltlr", 0x4D80_0020, None),
+            ("blelr", 0x4C81_0020, None),
+            ("blr", 0x4E80_0020, None),
+            ("bdnzlr", 0x4E00_0020, None),
+        ] {
+            assert_eq!(bound(&[CMPLWI_4, branch]), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_later_branch_that_is_no_guard_does_not_hide_the_guard() {
+        // cmplwi r3, 2; bgt; cmplwi r4, 1; bltlr; cmplwi r4, 10; blelr
+        assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_0001, 0x4D80_0020]), Some(3));
+        assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_000A, 0x4C81_0020]), Some(3));
     }
 }

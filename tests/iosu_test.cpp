@@ -1,6 +1,7 @@
 // Drive the IOSU kernel calls with one running thread and an in-memory resource manager, then
 // threads that run on host threads, each case in a child process.
 #include "../runtime/iosu.cpp"
+#include "../runtime/iosu_ipc.cpp"
 #include "ios.h"
 #include <atomic>
 #include <csignal>
@@ -14,9 +15,17 @@ void fatal(const char *, ...) { abort(); }
 void crash_thread_init() {}
 void log_line(const char *, ...) {}
 void iosu_log_write(const std::string &) {}
-void sched_enter() {}
+// What a test does in place of the host thread that would run while the runtime waits or leaves the lock.
+void (*g_wait_hook)();
+void (*g_enter_hook)();
+void sched_enter() {
+    if (auto hook = std::exchange(g_enter_hook, nullptr)) hook();
+}
 void sched_leave() {}
-void sched_wait(const void *) { abort(); }
+void sched_wait(const void *) {
+    if (!g_wait_hook) abort();
+    g_wait_hook();
+}
 void sched_notify(const void *) {}
 // The PowerPC side's devices, which the kernel registers as managers register their paths, and
 // the request they run and their answers to kept requests.
@@ -80,6 +89,18 @@ void test_vector_limit(uint32_t queue) {
     CHECK(call(0x40, {handle, 0, 8, 1, 0, queue, kMessage}) == 0);
     CHECK(call(0x10, {queue, kReceived, 1}) == 0 && ild32(kReceived) == kMessage);
     CHECK((int32_t)ild32(kMessage + 4) == iosu::kInvalidArgument);
+}
+
+// An alignment that rounds up past 32 bits finds no block and leaves the heap as it was.
+void test_heap_alignment() {
+    constexpr uint32_t kHeap = kMemory + 0x18000;
+    int32_t heap = call(0x23, {kHeap, 0x1000});
+    CHECK(heap > 0);
+    uint32_t first = call(0x27, {(uint32_t)heap, 0x40});
+    CHECK(first == kHeap + 0x20);
+    CHECK(call(0x29, {(uint32_t)heap, first}) == 0);
+    CHECK(call(0x28, {(uint32_t)heap, 0x40, 0xFFFFFFF0}) == 0);
+    CHECK(call(0x27, {(uint32_t)heap, 0x40}) == (int32_t)first);
 }
 
 // Threads A and B of the host-thread cases: A runs first, then B whenever A yields.
@@ -298,6 +319,245 @@ int run_bridge_async(uint32_t queue) {
     _exit(failures ? 1 : 0);
 }
 
+// A manager that unregisters with the HOME button's ioctlv pending ends it with -41; the kernel's
+// close of the cleared handle neither crashes nor leaves the bridge block allocated. Runs in a child
+// process: 0 when it passes.
+int run_home_button_unregister(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    static const RecompBundle bundle{};
+    Process *process = new Process;
+    process->upid = 2;
+    process->bundle = &bundle;
+    call(0x30, {kPpcClient});
+    strcpy((char *)IMEM(kPath), "/dev/im");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+
+    iosu::press_home_button(*process);
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0);
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0); // The manager accepts the open.
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0); // The ioctlv is now pending.
+    CHECK(call(0x83, {kPath}) == 1);
+    CHECK(iosu::g_bridge_heap.used.empty());
+    _exit(failures ? 1 : 0);
+}
+
+uint32_t g_hook_queue;
+void reply_to_next_request() {
+    CHECK(call(0x10, {g_hook_queue, kReceived, 1}) == 0);
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+}
+void reply_then_unregister() {
+    reply_to_next_request();
+    CHECK(call(0x83, {kPath}) == 1);
+}
+
+// MCP unregisters /dev/mcp just as the kernel's open of it is answered: that launch fails, and the next
+// one opens the manager again instead of using the cleared handle. Runs in a child process: 0 when it
+// passes.
+int run_mcp_unregistered_during_open(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    iosu::ipc_init(1u << kMcpClient);
+    g_hook_queue = queue;
+    strcpy((char *)IMEM(kPath), "/dev/mcp");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    iosu::CodegenInfo codegen;
+    g_wait_hook = reply_then_unregister;
+    CHECK(iosu::launch_title(2, 0x0005001010040100, codegen) < 0);
+
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    g_wait_hook = reply_to_next_request;
+    CHECK(iosu::launch_title(2, 0x0005001010040100, codegen) == 0);
+    _exit(failures ? 1 : 0);
+}
+
+constexpr uint32_t kOtherPath = kPath + 0x80;
+int g_waits;
+void count_wait() {
+    g_waits++;
+    reply_to_next_request();
+}
+
+// MCP unregisters between the kernel taking its handle and the request: another kernel open then
+// reuses the slot, and the title request must not go out on that handle. Runs in a child process: 0
+// when it passes.
+int run_mcp_handle_reused(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    iosu::ipc_init(1u << kMcpClient);
+    g_hook_queue = queue;
+    strcpy((char *)IMEM(kPath), "/dev/mcp");
+    strcpy((char *)IMEM(kOtherPath), "/dev/other");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    CHECK(call(0x2C, {kOtherPath, queue}) == 0);
+    iosu::Handle *mcp = iosu::kernel_open_handle(iosu::kPpcKernel, "/dev/mcp");
+    uint32_t mcp_value = mcp->value;
+    g_wait_hook = reply_to_next_request;
+    CHECK(iosu::ppc_kernel_wait(mcp, mcp_value, iosu::kOpen, iosu::kernel_open_args(*mcp, 0)) == (int32_t)mcp_value);
+    CHECK(call(0x83, {kPath}) == 1);
+    iosu::Handle *other = iosu::kernel_open_handle(iosu::kPpcKernel, "/dev/other");
+    CHECK(other == mcp);
+    g_wait_hook = reply_to_next_request;
+    CHECK(iosu::ppc_kernel_wait(other, other->value, iosu::kOpen, iosu::kernel_open_args(*other, 0)) ==
+          (int32_t)other->value);
+    g_waits = 0;
+    g_wait_hook = count_wait;
+    CHECK(iosu::ppc_kernel_wait(mcp, mcp_value, iosu::kIoctl, {iosu::kMcpLaunchTitle, 0, 0, 0, 0}) ==
+          iosu::kUnregistered);
+    CHECK(g_waits == 0);
+    _exit(failures ? 1 : 0);
+}
+
+// A kernel request chained after another, on a handle that unregistering the manager cleared in
+// between, ends with -41 instead of using the manager. Runs in a child process: 0 when it passes.
+int run_kernel_request_cleared_handle(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kMcpClient = 1;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    iosu::ipc_init(1u << kMcpClient);
+    g_hook_queue = queue;
+    strcpy((char *)IMEM(kPath), "/dev/mcp");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    iosu::Handle *handle = iosu::kernel_open_handle(iosu::kPpcKernel, "/dev/mcp");
+    g_wait_hook = reply_to_next_request;
+    CHECK(iosu::ppc_kernel_wait(handle, handle->value, iosu::kOpen, iosu::kernel_open_args(*handle, 0)) >= 0);
+    CHECK(call(0x83, {kPath}) == 1);
+    int32_t chained = 0;
+    iosu::kernel_request(iosu::kPpcKernel, handle, iosu::kIoctl, {iosu::kMcpLaunchTitle, 0, 0, 0, 0},
+                         [&](int32_t result) { chained = result; });
+    CHECK(chained == iosu::kUnregistered);
+    _exit(failures ? 1 : 0);
+}
+
+void open_other_twice() {
+    for (int i = 0; i < 2; i++) {
+        g_ppc_request = {0x10000000, 0, 0, tls_process};
+        CHECK(g_bridges.at("/dev/other")->open("/dev/other", 0) == ios::kKeep);
+    }
+}
+
+// While a manager's unregistering completes its pending requests, the lock is released at a PowerPC
+// request's completion and another open takes the cleared slots. The kernel's -41 callback must not
+// then close the new handle. Runs in a child process: 0 when it passes.
+int run_home_button_slot_reuse(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kIn = kMemory + 0x10000,
+                       kOut = kMemory + 0x10100;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    static const RecompBundle bundle{};
+    Process *process = new Process;
+    process->upid = 2;
+    process->bundle = &bundle;
+    process->mem = IMEM(0);
+    ProcessScope scope(process);
+    call(0x30, {kPpcClient});
+    strcpy((char *)IMEM(kPath), "/dev/im");
+    strcpy((char *)IMEM(kOtherPath), "/dev/other");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+    CHECK(call(0x2C, {kOtherPath, queue}) == 0);
+
+    // A bridged open and an ioctlv of the PowerPC side, then the HOME button's open and ioctlv: all
+    // four accepted or pending on /dev/im.
+    g_ppc_request = {0x10000000, 0, 0, process};
+    CHECK(g_bridges.at("/dev/im")->open("/dev/im", 0) == ios::kKeep);
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0);
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+    g_ppc_request = {0, 0, 0, process, 0x0310B37C, 0x1234};
+    CHECK(g_bridges.at("/dev/im")->ioctlv(g_ppc_answers[0].second, {0x15ff6, {{kIn, 4}}, {{kOut, 4}}}) == ios::kKeep);
+    iosu::press_home_button(*process);
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0); // The bridged ioctlv, left pending.
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0); // The HOME button's open.
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0); // The HOME button's ioctlv, left pending.
+
+    g_enter_hook = open_other_twice;
+    tls_process = process;
+    CHECK(call(0x83, {kPath}) == 2);
+    // The two opens of /dev/other are all that /dev/other was sent.
+    int received = 0;
+    while (call(0x10, {queue, kReceived, 1}) == 0 && received < 4) received++;
+    CHECK(received == 2);
+    _exit(failures ? 1 : 0);
+}
+
+// A manager that answers the HOME button's ioctlv with -41 itself, without unregistering, still gets
+// the close, so the handle and the manager's descriptor are released. Runs in a child process: 0 when
+// it passes.
+int run_home_button_manager_refuses(uint32_t queue) {
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    constexpr uint32_t kBridgeHeap = 0x30000000, kPpcClient = iosu::kProcessCount + 7, kClose = 2;
+    if (mmap(IMEM(kBridgeHeap), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+             -1, 0) == MAP_FAILED)
+        _exit(2);
+    static const RecompBundle bundle{};
+    Process *process = new Process;
+    process->upid = 2;
+    process->bundle = &bundle;
+    call(0x30, {kPpcClient});
+    strcpy((char *)IMEM(kPath), "/dev/im");
+    CHECK(call(0x2C, {kPath, queue}) == 0);
+
+    iosu::press_home_button(*process);
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0);
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0); // The open.
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0);
+    CHECK(call(0x49, {ild32(kReceived), (uint32_t)-41}) == 0); // The ioctlv.
+    CHECK(call(0x10, {queue, kReceived, 1}) == 0 && ild32(ild32(kReceived)) == kClose);
+    CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+    CHECK(iosu::g_bridge_heap.used.empty());
+    _exit(failures ? 1 : 0);
+}
+
 void test_mcp_ticket_fallback() {
     ARMContext c{};
     // Default mode: missing ticket (-262152) is allowed.
@@ -338,9 +598,34 @@ int main() {
     CHECK((int32_t)queue >= 0);
     test_timers(queue);
     test_vector_limit(queue);
+    test_heap_alignment();
     test_mcp_ticket_fallback();
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
+        failures++;
+    }
+    if (int result = run_home_button_unregister(queue)) {
+        fprintf(stderr, "HOME button with the manager unregistered: %d\n", result);
+        failures++;
+    }
+    if (int result = run_mcp_unregistered_during_open(queue)) {
+        fprintf(stderr, "MCP unregistered while the kernel opens it: %d\n", result);
+        failures++;
+    }
+    if (int result = run_mcp_handle_reused(queue)) {
+        fprintf(stderr, "MCP title request after its handle slot was reused: %d\n", result);
+        failures++;
+    }
+    if (int result = run_kernel_request_cleared_handle(queue)) {
+        fprintf(stderr, "Kernel request on a handle its manager unregistered: %d\n", result);
+        failures++;
+    }
+    if (int result = run_home_button_slot_reuse(queue)) {
+        fprintf(stderr, "HOME button callback after the slot was reused: %d\n", result);
+        failures++;
+    }
+    if (int result = run_home_button_manager_refuses(queue)) {
+        fprintf(stderr, "HOME button refused by its manager: %d\n", result);
         failures++;
     }
     if (failures) return 1;

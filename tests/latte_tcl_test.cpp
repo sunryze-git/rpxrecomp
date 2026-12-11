@@ -17,6 +17,7 @@ static uint64_t submitted_work{};
 static uint64_t completed_work{};
 static bool complete_after_snapshot{};
 static bool complete_on_wait{};
+static bool service_in_wait{};
 static unsigned occlusion_resets{};
 uint64_t latte::submit_work(bool) { return ++submitted_work; }
 uint64_t latte::completed_work() {
@@ -113,6 +114,13 @@ void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds) {
 bool hle_wait_until(PPCContext *, uint64_t deadline) {
     assert(locked);
     ticks = deadline;
+    if (service_in_wait) {
+        // The Latte CP thread runs while the guest thread waits.
+        --locked;
+        tick();
+        ++locked;
+        completed_work = submitted_work;
+    }
     return true;
 }
 uint32_t bundle_link(const char *name) {
@@ -249,6 +257,16 @@ int main() {
         tick();
         assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x23456789);
     }
+    // An unlimited timeout must not wrap the deadline: the wait lasts until the stamp retires.
+    st32(0x100, 0xC0001000);
+    st32(0x104, 0);
+    assert(call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}) == 0);
+    const uint64_t stamp = ld64(0x48);
+    assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) < stamp);
+    service_in_wait = true;
+    assert(call(host_TCLWaitTimestamp, {1, 0, uint32_t(stamp >> 32), uint32_t(stamp), UINT32_MAX, UINT32_MAX}) == 0);
+    service_in_wait = false;
+    assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == stamp);
     auto avm_call = [&](const char *name, std::initializer_list<uint32_t> args = {}) {
         return call(functions().at(name), args);
     };

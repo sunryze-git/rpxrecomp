@@ -265,8 +265,8 @@ int render_samples(Voice &voice, float *out, int samples) {
                 uint8_t byte = base[current >> 1];
                 int32_t nibble = (current & 1) ? (byte & 15) : (byte >> 4);
                 if (nibble >= 8) nibble -= 16;
-                sample = (nibble * adpcm_scale * 2048 + 1024 + adpcm_c0 * hist0 + adpcm_c1 * hist1) >> 11;
-                sample = std::clamp(sample, -32768, 32767);
+                int64_t sum = (int64_t)nibble * adpcm_scale * 2048 + 1024 + (int64_t)adpcm_c0 * hist0 + (int64_t)adpcm_c1 * hist1;
+                sample = (int32_t)std::clamp<int64_t>(sum >> 11, -32768, 32767);
                 hist1 = hist0;
                 hist0 = (int16_t)sample;
             }
@@ -823,11 +823,14 @@ uint32_t acquire(PPCContext *c, uint32_t priority, uint32_t callback, uint32_t c
         if (chosen->acquired) {
             taken = *chosen;
             chosen->dropping = true;
+            set_running(*chosen, false);
         }
         chosen->acquired = true;
     }
     if (taken.acquired) run_drop_callbacks(c, taken);
     std::lock_guard lock(g_audio_lock);
+    // AXQuit reset the voice meanwhile, and another owner may hold it now.
+    if (taken.acquired && !chosen->dropping) return 0;
     uint32_t addr = chosen->addr;
     *chosen = Voice{.addr = addr, .acquired = true, .priority = priority, .callback = callback,
                     .callback_ex = callback_ex, .context = context, .order = ax.next_order++};
@@ -1100,9 +1103,9 @@ HLE_UNLOCKED(AXSetVoiceLoop) {
 
 // As snd_core (worker 0x020124C0): a ratio above 8 is clamped to 8 and a negative one set to 0, and
 // either is still applied, with -2 or -1. NaN converts to 0 there and is accepted.
+constexpr double kMaxRatio = 8.0;
 HLE_UNLOCKED(AXSetVoiceSrcRatio) {
     constexpr int32_t kRatioNegative = -1, kRatioTooLarge = -2;
-    constexpr double kMaxRatio = 8.0;
     double ratio = c->f[1];
     int32_t result = 0;
     if (std::isnan(ratio)) ratio = 0.0;
@@ -1117,10 +1120,11 @@ HLE_UNLOCKED(AXSetVoiceSrcRatio) {
     with_voice(ARG(0), [&](Voice &voice) { voice.ratio = ratio; });
     RETURN((uint32_t)result);
 }
-// Source structure: ratio in 16.16 fixed point, then the fractional position.
+// Source structure: ratio in 16.16 fixed point, then the fractional position. The ratio is limited
+// as in AXSetVoiceSrcRatio; what snd_core's AXSetVoiceSrc does with a larger one is not known.
 HLE_UNLOCKED(AXSetVoiceSrc) {
     with_voice(ARG(0), [&](Voice &voice) {
-        voice.ratio = ld32(ARG(1)) / 65536.0;
+        voice.ratio = std::min(ld32(ARG(1)) / 65536.0, kMaxRatio);
         voice.fraction = 1.0 + ld16(ARG(1) + 4) / 65536.0;
     });
 }

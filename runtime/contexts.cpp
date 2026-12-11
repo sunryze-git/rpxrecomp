@@ -215,7 +215,10 @@ Vehicle *self(const char *what) {
         point = v->point;
         v->point = nullptr;
     }
+    uint32_t fpscr = v->ctx.fpscr;
     sched_leave();
+    // The context's rounding mode, not the one the previous context left on this host thread.
+    ppc_apply_rounding(fpscr);
     if (next == Vehicle::Next::Resume) _longjmp(*point, 1);
     _longjmp(v->base, 1);
 }
@@ -382,7 +385,9 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
         v->next = Vehicle::Next::Wait;
         jmp_buf *point = resume ? v->point : nullptr;
         if (resume) v->point = nullptr;
+        uint32_t fpscr = v->ctx.fpscr;
         sched_leave();
+        ppc_apply_rounding(fpscr);
         if (!resume) _longjmp(v->base, 1);
         _longjmp(*point, 1);
     }
@@ -694,6 +699,8 @@ void timer_call(PPCContext *c, uint32_t number) {
         }
         if (number == 0x0C) {
             *timer = Timer{};
+            core.pending &= ~(1u << (timer - core.timers));
+            if (!core.pending) st32(core_word(c->core, kWordPending), 0);
         } else if (number == 0x0D) {
             timer->deadline = (uint64_t)c->r[5] << 32 | c->r[6];
             timer->argument = c->r[9];

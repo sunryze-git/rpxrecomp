@@ -376,6 +376,12 @@ void test_pools() {
     for (int i : {3, 1, 2, 4}) CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[i]}) == 0);
     CHECK(call("IPCBufPoolFree", {(uint32_t)pool, buffers[0]}) == ios::kInvalid);
 
+    // A buffer size that rounds up to 0x100000000 is refused, with the range left alone.
+    memset(host(0x10172000), 0xAA, 0x1000);
+    st32(kCount, 0x77);
+    CHECK(call("IPCBufPoolCreate", {0x10172000, 0x1000, 0xFFFFFFE0, kCount, 0}) == 0);
+    CHECK(ld32(kCount) == 0 && ld8(0x10172000) == 0xAA);
+
     // Many small buffers: the free queue takes space from the same range, and the buffers end
     // where the range does.
     memset(host(0x10170000), 0xAA, 0x10000);
@@ -416,9 +422,24 @@ void test_no_devices() {
     CHECK(open_device("/dev/ccr_uvc") == ios::kNotFound);
 }
 
+// Registrations at namespace scope run before ios.cpp's own initializers (this file links first); the
+// second replaces the first.
+ios::Device *g_early_second;
+std::unique_ptr<ios::Device> early_device(bool second) {
+    auto device = std::make_unique<ios::Device>();
+    if (second) g_early_second = device.get();
+    return device;
+}
+const ios::Registration g_early_first("/dev/early", early_device(false));
+const ios::Registration g_early_replacement("/dev/early", early_device(true));
+
 } // namespace
 
 int main() {
+    if (ios::find_device("/dev/early") != g_early_second) {
+        fprintf(stderr, "a registration at namespace scope was lost\n");
+        return 1;
+    }
     void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x300000, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (memory == MAP_FAILED) {

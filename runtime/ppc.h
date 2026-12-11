@@ -3,6 +3,7 @@
 #include <fenv.h>
 #include <math.h>
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -29,6 +30,24 @@ typedef struct PPCContext {
     uint32_t reserve_version;
 } PPCContext;
 
+// Bundles and the host runtime are built apart and share this layout: changing it needs an ABI bump.
+#ifdef __cplusplus
+#define PPC_LAYOUT(condition) static_assert(condition, #condition)
+#else
+#define PPC_LAYOUT(condition) _Static_assert(condition, #condition)
+#endif
+PPC_LAYOUT(sizeof(PPCContext) == 0x2D0);
+PPC_LAYOUT(offsetof(PPCContext, f) == 0x080);
+PPC_LAYOUT(offsetof(PPCContext, p1) == 0x180);
+PPC_LAYOUT(offsetof(PPCContext, lr) == 0x280);
+PPC_LAYOUT(offsetof(PPCContext, gqr) == 0x28C);
+PPC_LAYOUT(offsetof(PPCContext, fpscr) == 0x2AC);
+PPC_LAYOUT(offsetof(PPCContext, core) == 0x2B0);
+PPC_LAYOUT(offsetof(PPCContext, cr) == 0x2BC);
+PPC_LAYOUT(offsetof(PPCContext, attention) == 0x2C8);
+PPC_LAYOUT(offsetof(PPCContext, reserve_version) == 0x2CC);
+#undef PPC_LAYOUT
+
 typedef void ppc_func_t(PPCContext *c);
 
 // The per-core area: the kernel maps a page of its own at the top of the address space on each
@@ -43,9 +62,9 @@ static inline uint32_t ppc_core_ea(const PPCContext *c, uint32_t ea) {
 #define PPC_DEFAULT_MEM_BASE 0x100000000ull
 #define TAIL __attribute__((musttail)) return
 
-ppc_func_t *ppc_lookup_slow(uint32_t addr);
+__attribute__((cold)) ppc_func_t *ppc_lookup_slow(uint32_t addr);
 uint64_t ppc_timebase(void);
-void ppc_trap(PPCContext *c, uint32_t addr);
+__attribute__((noreturn, cold)) void ppc_trap(PPCContext *c, uint32_t addr);
 void ppc_syscall(PPCContext *c, uint32_t addr);
 // A call to OSSaveContext (rpxrecomp --coreinit all) is emitted as
 // `if (!_setjmp(ppc_jb)) { ppc_save_point(c, &ppc_jb); call; }`: loading the context it saves
@@ -58,9 +77,9 @@ void ppc_save_point(PPCContext *c, jmp_buf *point);
 static inline int ppc_attention(const PPCContext *c) {
     return __builtin_expect(__atomic_load_n(&c->attention, __ATOMIC_RELAXED), 0);
 }
-void ppc_interrupt(PPCContext *c, uint32_t addr);
-void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word);
-void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t target);
+__attribute__((cold)) void ppc_interrupt(PPCContext *c, uint32_t addr);
+__attribute__((noreturn, cold)) void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t word);
+__attribute__((noreturn, cold)) void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t target);
 
 #ifdef __cplusplus
 // The runtime acts on the calling thread's process (runtime.h): its guest memory and code.
@@ -101,7 +120,7 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 // Returning anywhere else is a longjmp: ppc_guest_longjmp resumes the host frame of the setjmp
 // that saved this LR and r1, as that setjmp's second return.
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);
-__attribute__((visibility("hidden"))) void ppc_guest_longjmp(PPCContext *c);
+__attribute__((visibility("hidden"), cold)) void ppc_guest_longjmp(PPCContext *c);
 static inline void ppc_guest_return(PPCContext *c, uint32_t lr, uint32_t r1) {
     if (__builtin_expect(c->lr != lr || c->r[1] != r1, 0)) ppc_guest_longjmp(c);
 }
@@ -280,19 +299,25 @@ static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 #define FPSCR_EXCEPTIONS 0x9FF80700u
 #define FPSCR_VX_CAUSES 0x01F80700u
 
+// Makes the calling host thread round as fpscr's RN says. The runtime calls it where a thread starts
+// running a context whose FPSCR it loaded, since mtfpscr_ acts only when RN changes.
+static inline void ppc_apply_rounding(uint32_t fpscr) {
+    static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+    fesetround(modes[fpscr & 3]);
+}
+
 // A write by mtfsf, mtfsfi, mtfsb0, mtfsb1 or mcrfs. FEX and VX follow the other bits, since these
 // instructions cannot set them. The host rounds as FPSCR[RN] says: recompiled arithmetic and fctiw
 // round in the host's mode, which therefore changes only when RN does, at no cost to the rest. The
 // compiler assumes one mode throughout, so the barrier keeps it from reusing a result computed in
 // the old mode; the translator stores and reloads the registers it keeps in locals around it.
 static inline void mtfpscr_(PPCContext *c, uint32_t v) {
-    static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
     v &= ~0x60000000u;
     if (v & FPSCR_VX_CAUSES) v |= 0x20000000u;
     // VX, OX, UX, ZX and XX line up with their enables VE, OE, UE, ZE and XE.
     if ((v >> 25) & (v >> 3) & 0x1F) v |= 0x40000000u;
     if ((v ^ c->fpscr) & 3) {
-        fesetround(modes[v & 3]);
+        ppc_apply_rounding(v);
         __asm__ volatile("" : : "r"(c) : "memory");
     }
     c->fpscr = v;
@@ -315,42 +340,60 @@ static inline double fctiw_(double v) { return fcti_(v, 0); }
 static inline double fctiwz_(double v) { return fcti_(v, 1); }
 
 // Quantized loads and stores. The GQR selects the element type and a power-of-two scale.
-static inline double psq_scale_(uint32_t scale) { return ldexp(1.0, -((int32_t)(scale << 26) >> 26)); }
-static inline double psq_read_(uint32_t *ea, uint32_t type, uint32_t scale) {
+// 2^e exactly, for the sign-extended 6-bit scale and its negation: a multiplication by it rounds
+// the same real number as the division by 2^-e does.
+static inline double psq_pow2_(int32_t e) { return bits_f64((uint64_t)(1023 + e) << 52); }
+static inline int32_t psq_exponent_(uint32_t scale) { return (int32_t)(scale << 26) >> 26; }
+// The integer types stay out of line: nearly all quantized accesses are floats.
+static inline __attribute__((noinline, cold)) double psq_read_int_(uint32_t *ea, uint32_t type, uint32_t scale) {
     double v;
     switch (type) {
     case 4: v = ld8(*ea); *ea += 1; break;
     case 5: v = ld16(*ea); *ea += 2; break;
     case 6: v = (int8_t)ld8(*ea); *ea += 1; break;
-    case 7: v = (int16_t)ld16(*ea); *ea += 2; break;
-    default: v = ldf32(*ea); *ea += 4; return v;
+    default: v = (int16_t)ld16(*ea); *ea += 2; break;
     }
-    return v * psq_scale_(scale);
+    return v * psq_pow2_(-psq_exponent_(scale));
 }
-static inline void psq_write_(uint32_t *ea, uint32_t type, uint32_t scale, double v) {
-    if (type < 4) {
-        // The single passes through unchanged, except that a denormal stores 0.0 (750CL, p. 108).
-        uint32_t exp = (uint32_t)(f64_bits(v) >> 52) & 0x7FF;
-        st32(*ea, exp - 1 < 896 ? 0 : f32_store_(v));
-        *ea += 4;
-        return;
-    }
-    v /= psq_scale_(scale);
+static inline __attribute__((noinline, cold)) void psq_write_int_(uint32_t *ea, uint32_t type, uint32_t scale, double v) {
+    v *= psq_pow2_(psq_exponent_(scale));
     double low = type == 4 || type == 5 ? 0 : type == 6 ? -128 : -32768;
     double high = type == 4 ? 255 : type == 5 ? 65535 : type == 6 ? 127 : 32767;
     int32_t q = (int32_t)(v != v ? 0 : v < low ? low : v > high ? high : v);
     if (type == 4 || type == 6) { st8(*ea, (uint32_t)q); *ea += 1; }
     else { st16(*ea, (uint32_t)q); *ea += 2; }
 }
+// The single passes through unchanged, except that a denormal stores 0.0 (750CL, p. 108).
+static inline uint32_t psq_single_(double v) {
+    uint32_t exp = (uint32_t)(f64_bits(v) >> 52) & 0x7FF;
+    return exp - 1 < 896 ? 0 : f32_store_(v);
+}
 static inline void psq_l_(double *ps0, double *ps1, uint32_t ea, uint32_t one, uint32_t gqr) {
     uint32_t type = (gqr >> 16) & 7, scale = (gqr >> 24) & 63;
-    *ps0 = psq_read_(&ea, type, scale);
-    *ps1 = one ? 1.0 : psq_read_(&ea, type, scale);
+    if (__builtin_expect(type < 4, 1)) {
+        if (one) {
+            *ps0 = ldf32(ea);
+            *ps1 = 1.0;
+        } else {
+            uint64_t pair = ld64(ea);
+            *ps0 = f32_load_((uint32_t)(pair >> 32));
+            *ps1 = f32_load_((uint32_t)pair);
+        }
+        return;
+    }
+    *ps0 = psq_read_int_(&ea, type, scale);
+    *ps1 = one ? 1.0 : psq_read_int_(&ea, type, scale);
 }
+// The two floats are separate 4-byte stores, as the gather pipe sees them.
 static inline void psq_st_(double ps0, double ps1, uint32_t ea, uint32_t one, uint32_t gqr) {
     uint32_t type = gqr & 7, scale = (gqr >> 8) & 63;
-    psq_write_(&ea, type, scale, ps0);
-    if (!one) psq_write_(&ea, type, scale, ps1);
+    if (__builtin_expect(type < 4, 1)) {
+        st32(ea, psq_single_(ps0));
+        if (!one) st32(ea + 4, psq_single_(ps1));
+        return;
+    }
+    psq_write_int_(&ea, type, scale, ps0);
+    if (!one) psq_write_int_(&ea, type, scale, ps1);
 }
 
 #if !defined(__cplusplus) && defined(PPC_BUNDLE_STATE)

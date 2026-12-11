@@ -154,6 +154,18 @@ static void test_read_write(const fs::path &base) {
     CHECK(!db.write("bad name.x", UcType::UnsignedByte, 1, key));
     CHECK(!db.write("demo.x", UcType::Complex, 0, key));
 
+    // A type the console does not define is refused without touching the file.
+    const std::string before_types = slurp(slc / "proc/prefs/demo.xml");
+    const std::vector<uint8_t> one = bytes_of(1, 4);
+    for (uint32_t bad_type : {9u, 0xFFFFFFFFu}) {
+        CHECK(!db.write("demo.newitem", (UcType)bad_type, 4, one.data()));
+        UcDb::WriteOp op{"demo.newitem", (UcType)bad_type, 4, one.data()};
+        bool result = true;
+        db.write_batch(&op, 1, &result);
+        CHECK(!result);
+    }
+    CHECK(slurp(slc / "proc/prefs/demo.xml") == before_types);
+
     // New items, also below a new complex node, follow the file's indentation and attributes.
     CHECK(db.write("demo.added", UcType::UnsignedShort, 2, bytes_of(0x1234, 2).data()));
     CHECK(db.write("demo.group.sub.value", UcType::UnsignedByte, 1, bytes_of(9, 1).data()));
@@ -246,6 +258,23 @@ static void test_defaults_and_overrides(const fs::path &base) {
     CHECK(be(other.read("cafe.language", 4)) == 9);
     other.set_u32("cafe.language", 3);
     CHECK(be(other.read("cafe.language", 4)) == 3);
+
+    // Writing the value the file already holds ends an override too, and so does deleting the item.
+    other.apply_overrides("cafe.language=0,0,0,9");
+    CHECK(be(other.read("cafe.language", 4)) == 9);
+    other.set_u32("cafe.language", 3);
+    CHECK(be(other.read("cafe.language", 4)) == 3);
+    other.apply_overrides("cafe.language=0,0,0,9");
+    CHECK(other.remove("cafe.language"));
+    CHECK(be(other.read("cafe.language", 4)) == 1);
+
+    // Deleting a node ends the overrides below it, and only those.
+    other.apply_overrides("cafe.language=0,0,0,9;caffeine.version=0,2");
+    CHECK(other.remove("cafe.lang"));
+    CHECK(be(other.read("cafe.language", 4)) == 9);
+    CHECK(other.remove("cafe"));
+    CHECK(be(other.read("cafe.language", 4)) == 0);
+    CHECK(other.read("caffeine.version", 2) == (std::vector<uint8_t>{0, 2}));
 }
 
 static void test_bad_files(const fs::path &base) {

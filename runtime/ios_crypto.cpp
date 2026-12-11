@@ -132,7 +132,10 @@ int32_t generate_hash(const ios::Ioctlv &request) {
     const EVP_MD *algorithm = (flags & 0xFF00) == 0 ? EVP_sha1() : (flags & 0xFF00) == 0x100 ? EVP_sha256() : nullptr;
     if (context.len != 0x70) return kInvalidSize;
     if (!algorithm || (part == 2 && !hash.addr)) return kInvalid;
-    if (part == 2 && hash.len < (uint32_t)EVP_MD_get_size(algorithm)) return kInvalidSize;
+    // A later part finishes the hash the first part began, whatever algorithm its own flags name.
+    auto running = g_hashes.find(context.addr);
+    const EVP_MD *finishing = part != 0 && running != g_hashes.end() ? EVP_MD_CTX_get0_md(running->second) : algorithm;
+    if (part == 2 && hash.len < (uint32_t)EVP_MD_get_size(finishing)) return kInvalidSize;
 
     EVP_MD_CTX *&state = g_hashes[context.addr];
     if (part == 0 || !state) {
@@ -364,10 +367,12 @@ int32_t import_certificate(const ios::Ioctlv &request) {
         return kInvalidObjectType;
 
     // The signature type, and SHA-256 from 0x10003.
+    if (certificate.len < 4) return kInvalidSize;
     uint32_t type = ld32(certificate.addr) - 0x10000;
     if (type > 5) return kInvalidFormat;
     const Signature &signature = kSignatures[type % 3];
     const EVP_MD *algorithm = type < 3 ? EVP_sha1() : EVP_sha256();
+    if (certificate.len < signature.block + 0x44) return kInvalidSize;
     uint32_t key_type = ld32(certificate.addr + signature.block + 0x40);
     if (key_type > 2 || !(signature.keys >> key_type & 1)) return kInvalidFormat;
     const CertificateKey &key = kCertificateKeys[key_type];

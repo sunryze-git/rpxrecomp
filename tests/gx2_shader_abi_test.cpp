@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -78,6 +79,11 @@ constexpr uint32_t alu_w0(uint32_t src0_sel, uint32_t src0_chan, uint32_t src1_s
 constexpr uint32_t alu_op2_w1(uint32_t op, uint32_t dst_gpr, uint32_t dst_chan, bool write = true) {
     return ((op & 0x7FFu) << 7) | (write ? (1u << 4) : 0u) |
            ((dst_gpr & 0x7Fu) << 21) | ((dst_chan & 3u) << 29);
+}
+
+// ALU OP3: dst_gpr.dst_chan = op(src0, src1, src2)
+constexpr uint32_t alu_op3_w1(uint32_t op, uint32_t src2_sel, uint32_t dst_gpr, uint32_t dst_chan) {
+    return (src2_sel & 0x1FFu) | ((op & 31u) << 13) | ((dst_gpr & 0x7Fu) << 21) | ((dst_chan & 3u) << 29);
 }
 
 // TEX instruction: 4 words (w0, w1, w2, 0)
@@ -3067,6 +3073,211 @@ void test_stream_capture_and_geometry_execution() {
         vkDestroyPipeline(dev, so_pipe, nullptr);
     }
 
+    // Runs a one-vertex stream-capture kernel whose ALU clause is `alu` and returns the captured words of
+    // registers first_reg .. first_reg+reg_count-1 (4 words each). R1 holds the fetched position and R2 the
+    // missing attribute (0,0,0,1).
+    auto run_alu_kernel = [&](int emitter, const std::vector<uint32_t> &alu, uint32_t slots, uint32_t first_reg,
+                              uint32_t reg_count, const char *label) {
+        ProgramBuilder pb;
+        pb.add_cf(0, cf_call_fs());
+        pb.add_cf(0, 0); // ALU, patched below
+        for (uint32_t k = 0; k < reg_count; ++k)
+            pb.add_cf((k * 4u) | ((first_reg + k) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
+        pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
+        pb.words[2] = pb.append_qwords(alu);
+        pb.words[3] = cf_alu(slots);
+        uint32_t regs[52]{};
+        regs[16] = 2;
+        regs[17] = 0;
+        regs[18] = 1;
+        auto code = pb.bytes();
+        gx2::VsTranslateInput vin{};
+        vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
+        vin.regs = regs; vin.reg_count = 52;
+        vin.register_draw = true; vin.vertex_id = true;
+        auto sc = gx2::translate_stream_capture_glsl(vin);
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter ? gx2::abi::SpirvEmitter::Direct : gx2::abi::SpirvEmitter::Shaderc;
+        gx2::compile_stage(sc, options);
+        if (!sc.recipe.error.empty()) std::fprintf(stderr, "%s: %s\n", label, sc.recipe.error.c_str());
+        assert(sc.recipe.error.empty());
+        run_spirv_val(sc.recipe.spirv, (std::string(label) + (emitter ? "_direct" : "_shaderc")).c_str());
+        VkPipeline pipe = make_compute_pipe(sc.recipe.spirv);
+
+        std::memset(buf_bytes, 0, 65536);
+        uint32_t kJobOff = 0, kFetchOff = 256, kInOff = 512, kVtxOff = 1024, kCapOff = 4096;
+        float vtx_xy[2] = {-1.0f, 0.5f};
+        std::memcpy(buf_bytes + kVtxOff, vtx_xy, sizeof(vtx_xy));
+        gx2::abi::FetchRecord frec{};
+        frec.address = gx2::abi::make_bda(buf_bda + kVtxOff);
+        frec.byte_length = sizeof(vtx_xy);
+        frec.stride = 8u;
+        frec.format = gx2::abi::pack_fetch_format(0x1Eu, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
+        frec.selectors = gx2::abi::pack_fetch_selectors(0, 1, 4, 5);
+        std::memcpy(buf_bytes + kFetchOff, &frec, sizeof(frec));
+        std::array<uint32_t, 4> in_row{1u, 0u, 0u, 0u};
+        std::memcpy(buf_bytes + kInOff, in_row.data(), sizeof(in_row));
+        gx2::StreamCaptureTarget target{};
+        target.active_mask = 0x1u;
+        target.start = {0u, 0u, 0u, 0u};
+        target.stride = {reg_count * 4u, 0u, 0u, 0u};
+        auto disp = gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 1u, 4u,
+                                                      buf_bda + kInOff, buf_bda + kCapOff, target);
+        std::memcpy(buf_bytes + kJobOff, &disp.job, sizeof(disp.job));
+        gx2::abi::PushConstants pc{};
+        pc.fetch_records = gx2::abi::make_bda(buf_bda + kFetchOff);
+        pc.fetch_record_count = 1u;
+        pc.base_vertex = -1;
+        pc.job_records = gx2::abi::make_bda(buf_bda + kJobOff);
+        dispatch_compute(pipe, pc, disp.recipe.group_count[0]);
+        vkDestroyPipeline(dev, pipe, nullptr);
+        const uint32_t *captured = reinterpret_cast<const uint32_t *>(buf_bytes + kCapOff);
+        return std::vector<uint32_t>(captured, captured + reg_count * 4u);
+    };
+
+    // 1b. DX9 multiply semantics: MUL, MULADD and DOT4 give 0 * x = 0 (also for x = inf), their IEEE
+    //     variants keep NaN, and the *_CLAMPED transcendentals saturate. R2 is the missing attribute (0,0,0,1).
+    for (int emitter = 0; emitter < 2; ++emitter) {
+        constexpr uint32_t kInf = 0x7F800000u;
+        const uint32_t results[6] = {3, 4, 5, 6, 7, 8};
+        std::vector<uint32_t> alu;
+        auto lit = [&](uint32_t x, uint32_t y) { alu.push_back(x); alu.push_back(y); };
+        for (uint32_t c = 0; c < 4; ++c) { // R3 = R2 * inf (MUL)
+            alu.push_back(alu_w0(2, c, 253, 0, c == 3));
+            alu.push_back(alu_op2_w1(0x01, 3, c));
+        }
+        lit(kInf, 0u);
+        for (uint32_t c = 0; c < 4; ++c) { // R4 = R2 * inf (MUL_IEEE)
+            alu.push_back(alu_w0(2, c, 253, 0, c == 3));
+            alu.push_back(alu_op2_w1(0x02, 4, c));
+        }
+        lit(kInf, 0u);
+        alu.push_back(alu_w0(2, 0, 253, 0, false)); // R5.x = MULADD(R2.x, inf, 0)
+        alu.push_back(alu_op3_w1(0x10, 248, 5, 0));
+        alu.push_back(alu_w0(2, 0, 253, 0, true)); // R5.y = MULADD_IEEE(R2.x, inf, 0)
+        alu.push_back(alu_op3_w1(0x14, 248, 5, 1));
+        lit(kInf, 0u);
+        for (uint32_t dot_op : {0x50u, 0x51u}) { // R6 / R7 = dot(R2, (inf, inf, inf, 2))
+            for (uint32_t c = 0; c < 4; ++c) {
+                alu.push_back(alu_w0(2, c, 253, c == 3 ? 1 : 0, c == 3));
+                alu.push_back(alu_op2_w1(dot_op, dot_op == 0x50 ? 6 : 7, c));
+            }
+            lit(kInf, std::bit_cast<uint32_t>(2.0f));
+        }
+        uint32_t clamped_ops[3] = {0x64, 0x62, 0x67}; // RECIP, LOG, RECIPSQRT (clamped) of R2.x = 0
+        for (uint32_t c = 0; c < 3; ++c) {
+            alu.push_back(alu_w0(2, 0, 0, 0, true));
+            alu.push_back(alu_op2_w1(clamped_ops[c], 8, c));
+        }
+        auto out_words = run_alu_kernel(emitter, alu, 4 + 1 + 4 + 1 + 2 + 1 + 4 + 1 + 4 + 1 + 3, 3, 6, "dx9_mul_exec");
+        const float *out = reinterpret_cast<const float *>(out_words.data());
+        const float inf = std::bit_cast<float>(kInf), fmax = std::numeric_limits<float>::max();
+        auto expect = [&](uint32_t reg, uint32_t chan, float want) {
+            float got = out[reg * 4u + chan];
+            bool same = std::isnan(want) ? std::isnan(got) : got == want;
+            if (!same) std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", emitter ? "direct" : "shaderc", results[reg] , "xyzw"[chan], got, want);
+            assert(same);
+        };
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        for (uint32_t c = 0; c < 3; ++c) expect(0, c, 0.0f);   // MUL: 0 * inf = 0
+        expect(0, 3, inf);
+        for (uint32_t c = 0; c < 3; ++c) expect(1, c, nan);    // MUL_IEEE: 0 * inf = NaN
+        expect(1, 3, inf);
+        expect(2, 0, 0.0f);                                    // MULADD
+        expect(2, 1, nan);                                     // MULADD_IEEE
+        for (uint32_t c = 0; c < 4; ++c) expect(3, c, 2.0f);   // DOT4 skips the 0 * inf terms
+        for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);    // DOT4_IEEE
+        expect(5, 0, fmax);                                    // RECIP_CLAMPED(0)
+        expect(5, 1, -fmax);                                   // LOG_CLAMPED(0)
+        expect(5, 2, fmax);                                    // RECIPSQRT_CLAMPED(0)
+    }
+
+    // 1c. The clamped transcendentals replace only infinities (R600/R700 ISA, external): RECIP and RECIPSQRT map
+    //     +-inf to +-FLT_MAX, LOG maps only -inf to -FLT_MAX, and NaN and out-of-domain results stay NaN.
+    for (int emitter = 0; emitter < 2; ++emitter) {
+        const float inf = std::numeric_limits<float>::infinity(), fmax = std::numeric_limits<float>::max();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        struct Row { float in, recip, log, rsq; };
+        const Row rows[] = {
+            {nan, nan, nan, nan},          {-1.0f, -1.0f, nan, nan},       {inf, 0.0f, inf, 0.0f},
+            {-inf, -0.0f, nan, nan},       {0.0f, fmax, -fmax, fmax},      {-0.0f, -fmax, -fmax, -fmax},
+            {4.0f, 0.25f, 2.0f, 0.5f},
+        };
+        constexpr uint32_t kRows = sizeof(rows) / sizeof(rows[0]);
+        // The special inputs are built at run time (constants would be folded by the compiler):
+        // R12.x = +0 (R1.x + 1.0), R12.y = +inf, R12.z = NaN (0 * inf), R12.w = -inf, R13.x = -0.
+        std::vector<uint32_t> alu = {
+            alu_w0(1, 0, 249, 0, true), alu_op2_w1(0x00, 12, 0),
+            alu_w0(12, 0, 0, 0, true), alu_op2_w1(0x66, 12, 1),
+            alu_w0(12, 0, 12, 1, false), alu_op2_w1(0x02, 12, 2),
+            alu_w0(12, 1, 0, 0, true) | (1u << 12), alu_op2_w1(0x19, 12, 3),
+            alu_w0(12, 0, 0, 0, true) | (1u << 12), alu_op2_w1(0x19, 13, 0),
+        };
+        // (register, channel) of each input row; the last row (4.0) is a literal.
+        const uint32_t sources[kRows][2] = {{12, 2}, {1, 0}, {12, 1}, {12, 3}, {12, 0}, {13, 0}, {253, 0}};
+        for (uint32_t r = 0; r < kRows; ++r) {
+            for (uint32_t c = 0; c < 3; ++c) { // R(14+r).xyz = RECIP, LOG, RECIPSQRT (clamped) of the input
+                alu.push_back(alu_w0(sources[r][0], sources[r][1], 0, 0, c == 2));
+                alu.push_back(alu_op2_w1(c == 0 ? 0x64 : c == 1 ? 0x62 : 0x67, 14 + r, c));
+            }
+        }
+        alu.push_back(std::bit_cast<uint32_t>(rows[kRows - 1].in));
+        alu.push_back(0u);
+        auto out_words = run_alu_kernel(emitter, alu, 1 + 1 + 2 + 1 + kRows * 3 + 1, 14, kRows, "clamped_exec");
+        const float *out = reinterpret_cast<const float *>(out_words.data());
+        for (uint32_t r = 0; r < kRows; ++r) {
+            const float want[3] = {rows[r].recip, rows[r].log, rows[r].rsq};
+            for (uint32_t c = 0; c < 3; ++c) {
+                float got = out[r * 4u + c];
+                bool same = std::isnan(want[c]) ? std::isnan(got) : got == want[c] || std::fabs(got - want[c]) <= std::fabs(want[c]) * 1e-6f;
+                if (!same)
+                    std::fprintf(stderr, "clamped %s: op %u of %g = %g, want %g\n", emitter ? "direct" : "shaderc", c, rows[r].in, got, want[c]);
+                assert(same);
+            }
+        }
+    }
+
+    // 1d. LSHL_INT and LSHR_INT give 0 for counts above 31 (R600/R700 ISA, external). The ISA text for ASHR_INT
+    //     is contradictory (summary: low 5 bits of the count; instruction page: 0 or -1), so ASHR keeps the mask.
+    for (int emitter = 0; emitter < 2; ++emitter) {
+        constexpr uint32_t kShiftValue = 0x80000001u;
+        const uint32_t counts[] = {0u, 31u, 32u, 33u, 0xFFFFFFFFu};
+        constexpr uint32_t kRows = sizeof(counts) / sizeof(counts[0]);
+        // Counts and value are built at run time as R12.x (= 0) + literal so the shifts are not constant folded:
+        // R20.xyzw = counts 0..3, R21.x = count 4, R21.y = value.
+        std::vector<uint32_t> alu = {
+            alu_w0(1, 0, 249, 0, true), alu_op2_w1(0x00, 12, 0),
+            alu_w0(12, 0, 253, 0, false), alu_op2_w1(0x34, 20, 0),
+            alu_w0(12, 0, 253, 1, false), alu_op2_w1(0x34, 20, 1),
+            alu_w0(12, 0, 253, 2, false), alu_op2_w1(0x34, 20, 2),
+            alu_w0(12, 0, 253, 3, true), alu_op2_w1(0x34, 20, 3),
+            counts[0], counts[1], counts[2], counts[3],
+            alu_w0(12, 0, 253, 0, false), alu_op2_w1(0x34, 21, 0),
+            alu_w0(12, 0, 253, 1, true), alu_op2_w1(0x34, 21, 1),
+            counts[4], kShiftValue,
+        };
+        for (uint32_t r = 0; r < kRows; ++r) {
+            for (uint32_t c = 0; c < 3; ++c) { // R(22+r).xyz = ASHR, LSHR, LSHL of the value by count r
+                alu.push_back(alu_w0(21, 1, r < 4 ? 20 : 21, r < 4 ? r : 0, c == 2));
+                alu.push_back(alu_op2_w1(0x70 + c, 22 + r, c));
+            }
+        }
+        auto out_words = run_alu_kernel(emitter, alu, 1 + (4 + 2) + (2 + 1) + kRows * 3, 22, kRows, "shift_exec");
+        for (uint32_t r = 0; r < kRows; ++r) {
+            uint32_t n = counts[r];
+            uint32_t want_ashr = uint32_t(int32_t(kShiftValue) >> (n & 31u));
+            uint32_t want_lshr = n > 31u ? 0u : kShiftValue >> n;
+            uint32_t want_lshl = n > 31u ? 0u : kShiftValue << n;
+            const uint32_t want[3] = {want_ashr, want_lshr, want_lshl};
+            for (uint32_t c = 0; c < 3; ++c) {
+                if (out_words[r * 4u + c] != want[c])
+                    std::fprintf(stderr, "shift %s: op %u count %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", c, n,
+                                 out_words[r * 4u + c], want[c]);
+                assert(out_words[r * 4u + c] == want[c]);
+            }
+        }
+    }
+
     // 2. Full ES -> GS -> Copy (+ Stream-Out + Graphics render pass) on Vulkan, including >64 KiB ring offsets.
     {
         VkImageCreateInfo tex_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
@@ -4392,6 +4603,44 @@ void test_direct_vs_shaderc_control_flow_parity() {
            std::abs(int(mapped[0x2702]) - 128) <= 1 && mapped[0x2703] == 255u);
     assert(std::memcmp(mapped + 0x2600, mapped + 0x2700, 4u * 4u * 4u) == 0);
 
+    // Case 5: nested DX10 loops, both left by ALU_BREAK. They share one step counter, so the three outer
+    // and nine inner iterations (12 loop steps) must all complete. The inner loop restarts R1.x each time:
+    //   outer: R2.y += 0.25 (iterations at 0.25, 0.50, 0.75), ALU_BREAK once 0.6 > R2.y is false
+    //   inner: R1.x += 0.25, R2.z += 0.0625, ALU_BREAK once 0.6 > R1.x is false (three passes per entry)
+    // Expected color: (0, 0.75, 0.5625, 1.0) -> (0, 191, 143, 255).
+    ProgramBuilder cf5_pb;
+    cf5_pb.add_cf(0u, 0u);                                                  // CF0: R2.x = 0.0, R2.w = 1.0
+    cf5_pb.add_cf(11u, (6u << 23));                                         // CF1: outer LOOP_DX10 (end=10)
+    cf5_pb.add_cf(0u, 0u);                                                  // CF2: R1.x = 0.0
+    cf5_pb.add_cf(0u, 0u);                                                  // CF3: R2.y += 0.25
+    cf5_pb.add_cf(9u, (6u << 23));                                          // CF4: inner LOOP_DX10 (end=8)
+    cf5_pb.add_cf(0u, 0u);                                                  // CF5: R1.x += 0.25
+    cf5_pb.add_cf(0u, 0u);                                                  // CF6: R2.z += 0.0625
+    cf5_pb.add_cf(0u, 0u);                                                  // CF7: ALU_BREAK (0.6 > R1.x)
+    cf5_pb.add_cf(5u, (5u << 23));                                          // CF8: inner END_LOOP (addr=5)
+    cf5_pb.add_cf(0u, 0u);                                                  // CF9: ALU_BREAK (0.6 > R2.y)
+    cf5_pb.add_cf(2u, (5u << 23));                                          // CF10: outer END_LOOP (addr=2)
+    cf5_pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));   // CF11: EXPORT_DONE COLOR0 R2
+    auto cf5_alu = [&](uint32_t cf, std::vector<uint32_t> qwords, uint32_t cf_hi_op) {
+        cf5_pb.words[2 * cf] = cf5_pb.append_qwords(qwords);
+        cf5_pb.words[2 * cf + 1] = cf_hi_op | (((uint32_t(qwords.size()) / 2u) - 1u) << 18);
+    };
+    cf5_alu(0, {alu_w0(248, 0, 248, 0, false), alu_op2_w1(0x19, 2, 0),
+                alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 3)}, 8u << 26);
+    cf5_alu(2, {alu_w0(248, 0, 248, 0, true), alu_op2_w1(0x19, 1, 0)}, 8u << 26);
+    cf5_alu(3, {alu_w0(2, 1, 253, 0, true), alu_op2_w1(0x00, 2, 1), std::bit_cast<uint32_t>(0.25f), 0u}, 8u << 26);
+    cf5_alu(5, {alu_w0(1, 0, 253, 0, true), alu_op2_w1(0x00, 1, 0), std::bit_cast<uint32_t>(0.25f), 0u}, 8u << 26);
+    cf5_alu(6, {alu_w0(2, 2, 253, 0, true), alu_op2_w1(0x00, 2, 2), std::bit_cast<uint32_t>(0.0625f), 0u}, 8u << 26);
+    cf5_alu(7, {alu_w0(253, 0, 1, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
+    cf5_alu(9, {alu_w0(253, 0, 2, 1, true), alu_op2_w1(0x21, 3, 0, false) | 4u, std::bit_cast<uint32_t>(0.60f), 0u}, 14u << 26);
+    auto [ps5_s, ps5_d] = make_ps_base(cf5_pb, "cf_nested_dx10_loops");
+    // 12 loop steps per invocation.
+    run_pair(vs_s, ps5_s, 0x2800u);
+    run_pair(vs_d, ps5_d, 0x2900u);
+    assert(mapped[0x2900] == 0u && std::abs(int(mapped[0x2901]) - 191) <= 1 &&
+           std::abs(int(mapped[0x2902]) - 143) <= 1 && mapped[0x2903] == 255u);
+    assert(std::memcmp(mapped + 0x2800, mapped + 0x2900, 4u * 4u * 4u) == 0);
+
     vkDestroyCommandPool(dev, cp, nullptr);
     vkDestroyDescriptorPool(dev, dp, nullptr);
     vkDestroyPipelineLayout(dev, pl, nullptr);
@@ -4405,6 +4654,244 @@ void test_direct_vs_shaderc_control_flow_parity() {
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(instance, nullptr);
     std::puts("gx2_shader_abi_test: Direct vs Shaderc control-flow GPU parity passed");
+}
+
+// Translates a register-draw pixel program with the Shaderc and the Direct emitter.
+struct PsPair {
+    gx2::TranslatedPs shaderc, direct;
+};
+
+PsPair translate_ps_pair(const ProgramBuilder &pb, const gx2::abi::ViewClass *views = nullptr) {
+    static uint32_t regs[41]{};
+    static gx2::abi::NumericClass classes[8]{};
+    auto code = pb.bytes();
+    gx2::PsTranslateInput in{};
+    in.code = code.data();
+    in.size = static_cast<uint32_t>(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = views;
+    in.color_output_classes = classes;
+    in.register_draw = true;
+    gx2::abi::StageCompileOptions shaderc_opts{}, direct_opts{};
+    shaderc_opts.emitter = gx2::abi::SpirvEmitter::Shaderc;
+    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
+    return {gx2::translate_ps(in, shaderc_opts), gx2::translate_ps(in, direct_opts)};
+}
+
+// Number of instructions with opcode `op` that take an integer constant equal to `value` as an operand.
+size_t spv_constant_uses(const std::vector<uint32_t> &spv, uint16_t op, uint32_t value) {
+    constexpr uint16_t kOpConstant = 43;
+    std::vector<uint32_t> ids;
+    size_t uses = 0;
+    for (size_t pos = 5; pos < spv.size();) {
+        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
+        if (wc == 0) break;
+        if (code == kOpConstant && wc == 4 && spv[pos + 3] == value) ids.push_back(spv[pos + 2]);
+        pos += wc;
+    }
+    for (size_t pos = 5; pos < spv.size();) {
+        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
+        if (wc == 0) break;
+        if (code == op)
+            for (uint16_t k = 3; k < wc; ++k)
+                if (std::find(ids.begin(), ids.end(), spv[pos + k]) != ids.end()) {
+                    ++uses;
+                    break;
+                }
+        pos += wc;
+    }
+    return uses;
+}
+
+// Number of OpStore instructions to the variable that OpName calls `name`; -1 when no such variable is named once.
+int spv_stores_to_named(const std::vector<uint32_t> &spv, const char *name) {
+    constexpr uint16_t kOpName = 5, kOpStore = 62;
+    uint32_t id = 0;
+    int named = 0;
+    for (size_t pos = 5; pos < spv.size();) {
+        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
+        if (wc == 0) break;
+        if (code == kOpName && std::strcmp(reinterpret_cast<const char *>(&spv[pos + 2]), name) == 0) {
+            id = spv[pos + 1];
+            ++named;
+        }
+        pos += wc;
+    }
+    if (named != 1) return -1;
+    int stores = 0;
+    for (size_t pos = 5; pos < spv.size();) {
+        uint16_t code = static_cast<uint16_t>(spv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(spv[pos] >> 16);
+        if (wc == 0) break;
+        if (code == kOpStore && spv[pos + 1] == id) ++stores;
+        pos += wc;
+    }
+    return stores;
+}
+
+size_t count_substr(const std::string &text, const std::string &needle) {
+    size_t n = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++n;
+    return n;
+}
+
+void test_dx10_loop_is_bounded() {
+    // LOOP_START_DX10 whose only exit (LOOP_BREAK on condition FALSE) never fires must still end:
+    // an unbounded for(;;) would hang the GPU. Both emitters keep it in straight-line form with a step cap.
+    constexpr uint16_t kOpULessThan = 176;
+    ProgramBuilder pb;
+    pb.add_cf(3, 6u << 23);
+    pb.add_cf(2, (9u << 23) | (1u << 8));
+    pb.add_cf(1, (5u << 23) | (1u << 21));
+    auto ps = translate_ps_pair(pb);
+    assert(ps.shaderc.error.empty() && ps.direct.error.empty());
+    assert(ps.shaderc.glsl.find("switch (pc)") == std::string::npos);
+    assert(ps.shaderc.glsl.find("loop_steps < 1048576u") != std::string::npos);
+    assert(spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0);
+    run_spirv_val(ps.shaderc.spirv, "dx10_loop_bound_shaderc");
+    run_spirv_val(ps.direct.spirv, "dx10_loop_bound_direct");
+
+    // Nested never-breaking loops: each loop must spend the same per-invocation step budget. A counter that
+    // restarts at every loop entry would allow 2^20 * 2^20 iterations. Checked on the generated code only;
+    // running such a shader would hang the GPU.
+    ProgramBuilder nested;
+    nested.add_cf(6, 6u << 23);                              // pc0 outer LOOP_START_DX10 -> end pc5
+    nested.add_cf(4, 6u << 23);                              // pc1 inner LOOP_START_DX10 -> end pc3
+    nested.add_cf(3, (9u << 23) | (1u << 8));                // pc2 LOOP_BREAK (condition FALSE, never taken)
+    nested.add_cf(2, 5u << 23);                              // pc3 inner END_LOOP
+    nested.add_cf(5, (9u << 23) | (1u << 8));                // pc4 LOOP_BREAK (outer, never taken)
+    nested.add_cf(1, (5u << 23) | (1u << 21));               // pc5 outer END_LOOP
+    auto nest = translate_ps_pair(nested);
+    assert(nest.shaderc.error.empty() && nest.direct.error.empty());
+    assert(nest.shaderc.glsl.find("switch (pc)") == std::string::npos);
+    assert(count_substr(nest.shaderc.glsl, "uint loop_steps") == 1);
+    assert(count_substr(nest.shaderc.glsl, "loop_steps < 1048576u") == 2);
+    assert(count_substr(nest.shaderc.glsl, "loop_steps++") == 2);
+    // One initialisation per invocation plus one increment per loop.
+    assert(spv_stores_to_named(nest.direct.spirv, "loop_steps") == 3);
+    assert(spv_constant_uses(nest.direct.spirv, kOpULessThan, 1048576u) == 2);
+    run_spirv_val(nest.shaderc.spirv, "dx10_nested_loop_bound_shaderc");
+    run_spirv_val(nest.direct.spirv, "dx10_nested_loop_bound_direct");
+    std::puts("gx2_shader_abi_test: DX10 loop step bound passed");
+}
+
+void test_export_pixel_and_quad_modes() {
+    // EXPORT_DONE with VALID_PIXEL_MODE (bit 22) or WHOLE_QUAD_MODE (bit 30) needs the helper-invocation,
+    // killed and derivative declarations that the Direct prescan only derived for non-export clauses.
+    for (uint32_t bit : {22u, 30u, 0u}) {
+        ProgramBuilder pb;
+        pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3) | (bit ? 1u << bit : 0u));
+        auto ps = translate_ps_pair(pb);
+        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
+        std::string label = "export_mode_bit" + std::to_string(bit);
+        run_spirv_val(ps.shaderc.spirv, (label + "_shaderc").c_str());
+        run_spirv_val(ps.direct.spirv, (label + "_direct").c_str());
+    }
+    std::puts("gx2_shader_abi_test: export VALID_PIXEL/WHOLE_QUAD modes passed");
+}
+
+void test_loop_crossing_jump_target_falls_back() {
+    // A loop whose body contains the target of an enclosing JUMP cannot be structured. Both emitters must
+    // fall back to the dispatch loop instead of emitting an undeclared variable (Shaderc) or a bad back-edge (Direct).
+    constexpr uint16_t kOpULessThan = 176;
+    ProgramBuilder pb;
+    pb.add_cf(2, 0x0Au << 23);                                  // pc0 JUMP -> pc2
+    pb.add_cf(4, 7u << 23);                                     // pc1 LOOP_START_NO_AL -> end at pc3
+    pb.add_cf(0, 0);                                            // pc2 NOP (the JUMP target, inside the loop)
+    pb.add_cf(2, 5u << 23);                                     // pc3 END_LOOP -> pc2
+    pb.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 1, 2, 3)); // pc4 EXPORT_DONE
+    auto ps = translate_ps_pair(pb);
+    assert(ps.shaderc.error.empty() && ps.direct.error.empty());
+    assert(ps.shaderc.glsl.find("switch (pc)") != std::string::npos);
+    assert(spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0);
+    run_spirv_val(ps.shaderc.spirv, "loop_crossing_jump_shaderc");
+    run_spirv_val(ps.direct.spirv, "loop_crossing_jump_direct");
+    std::puts("gx2_shader_abi_test: loop crossing a JUMP target falls back to dispatch");
+}
+
+void test_filtered_msaa_depth_sample_is_rejected() {
+    // A filtered SAMPLE of a 2D multisample depth view has no valid GLSL or SPIR-V form (sampler2D of an MS
+    // image); the Direct module used to contain an invalid multisample sampling instruction.
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x10, 0, 0, 0, 1);
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(1);
+    gx2::abi::ViewClass views[16]{};
+    views[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth, true};
+    auto ps = translate_ps_pair(pb, views);
+    for (const auto *stage : {&ps.shaderc, &ps.direct})
+        assert(stage->error.find("filtered multisample depth/stencil") != std::string::npos);
+
+    views[0].msaa = false; // the same sample on a single-sample view is fine
+    auto single = translate_ps_pair(pb, views);
+    assert(single.shaderc.error.empty() && single.direct.error.empty());
+    run_spirv_val(single.direct.spirv, "depth_sample_single_direct");
+    std::puts("gx2_shader_abi_test: filtered multisample depth/stencil sample rejected");
+}
+
+void test_direct_step_rate_division_is_guarded() {
+    // R0.yz of a register-draw VS hold instance_id / step_rate. SPIR-V leaves OpUDiv by zero undefined, so the
+    // divisor must be forced non-zero before the division instead of selecting the result afterwards.
+    constexpr uint16_t kOpConstant = 43, kOpLoad = 61, kOpUDiv = 134;
+    ProgramBuilder pb;
+    pb.add_cf(cf_export_lo(60, 1, 0), cf_export_hi(true, 0, 1, 2, 3));
+    uint32_t regs[52]{};
+    auto code = pb.bytes();
+    gx2::VsTranslateInput in{};
+    in.code = code.data();
+    in.size = static_cast<uint32_t>(code.size());
+    in.regs = regs;
+    in.reg_count = 52;
+    in.register_draw = true;
+    in.vertex_id = true;
+    gx2::abi::StageCompileOptions options{};
+    options.emitter = gx2::abi::SpirvEmitter::Direct;
+    auto vs = gx2::translate_vs(in, options);
+    assert(vs.error.empty());
+    run_spirv_val(vs.spirv, "step_rate_direct");
+
+    auto defining_op = [&](uint32_t id) {
+        for (size_t pos = 5; pos < vs.spirv.size();) {
+            uint16_t op = static_cast<uint16_t>(vs.spirv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(vs.spirv[pos] >> 16);
+            if (wc == 0) break;
+            if ((op == kOpConstant || op == kOpLoad || op == 169 /* OpSelect */) && wc >= 4 && vs.spirv[pos + 2] == id) return op;
+            pos += wc;
+        }
+        return uint16_t(0);
+    };
+    unsigned divisions = 0;
+    for (size_t pos = 5; pos < vs.spirv.size();) {
+        uint16_t op = static_cast<uint16_t>(vs.spirv[pos] & 0xFFFFu), wc = static_cast<uint16_t>(vs.spirv[pos] >> 16);
+        if (wc == 0) break;
+        if (op == kOpUDiv) {
+            ++divisions;
+            assert(defining_op(vs.spirv[pos + 4]) != kOpLoad);
+        }
+        pos += wc;
+    }
+    assert(divisions == 2);
+    std::puts("gx2_shader_abi_test: Direct step-rate division guard passed");
+}
+
+void test_export_burst_past_last_register_is_rejected() {
+    // R127 with a burst of 2 reads R128, past the register file (glslang: array index out of range;
+    // the Direct module indexed R[128]).
+    auto export_from = [](uint32_t gpr, uint32_t burst) {
+        ProgramBuilder pb;
+        pb.add_cf(cf_export_lo(0, 0, gpr), cf_export_hi(true, 0, 1, 2, 3) | ((burst - 1) << 17));
+        return translate_ps_pair(pb);
+    };
+    auto bad = export_from(127, 2);
+    for (const auto *stage : {&bad.shaderc, &bad.direct})
+        assert(stage->error.find("export register out of range") != std::string::npos);
+    auto ok = export_from(126, 2);
+    assert(ok.shaderc.error.empty() && ok.direct.error.empty());
+    run_spirv_val(ok.shaderc.spirv, "export_burst_r126_shaderc");
+    run_spirv_val(ok.direct.spirv, "export_burst_r126_direct");
+    std::puts("gx2_shader_abi_test: export burst past R127 rejected");
 }
 
 void write_fixtures(const fs::path &dir) {
@@ -4522,6 +5009,12 @@ int main(int argc, char **argv) {
     test_stream_capture_and_geometry_execution();
     test_direct_vs_shaderc_vulkan_parity();
     test_direct_vs_shaderc_control_flow_parity();
+    test_dx10_loop_is_bounded();
+    test_export_pixel_and_quad_modes();
+    test_loop_crossing_jump_target_falls_back();
+    test_filtered_msaa_depth_sample_is_rejected();
+    test_direct_step_rate_division_is_guarded();
+    test_export_burst_past_last_register_is_rejected();
     test_negative_mismatched_offset(fixtures_dir);
 
     if (fs::exists(fixtures_dir / "sample_vs.spv") && fs::exists(fixtures_dir / "sample_ps.spv")) {

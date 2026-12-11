@@ -72,6 +72,8 @@ struct KProcess {
     bool kernel_aware = false;
     // The main thread runs; a delayed-start title's starts with its first acquire.
     bool started = false;
+    // EXIT was posted to evict this background applet from the shared overlay slot.
+    bool exit_posted = false;
     // What the process that last switched to this one passed (system call 0x2F00).
     uint32_t caller_upid = 0;
     std::vector<uint8_t> call_args;
@@ -162,6 +164,11 @@ KProcess *find_by_upid(uint32_t wanted) { return find_upid([&](uint32_t upid) { 
 KProcess *find_master() { return find_upid([](uint32_t upid) { return upid == kUpidMenu || upid == kUpidGame; }); }
 KProcess *find_root() { return find_by_upid(kUpidRoot); }
 KProcess *find_home_menu() { return find_by_upid(kUpidHomeMenu); }
+bool is_applet(uint32_t upid) {
+    return std::any_of(std::begin(kApplets), std::end(kApplets),
+                       [upid](const auto &applet) { return applet.upid == upid; });
+}
+KProcess *find_applet() { return find_upid(is_applet); }
 
 // The Wii U Menu runs as UPID 2; games and the other system titles, such as System Settings, as 15
 // (sysapp's SYSGetUPIDFromTitleID, 0x02002748).
@@ -193,6 +200,7 @@ KProcess *create_master() {
 struct Target {
     KProcess *process = nullptr;
     uint64_t title = 0;
+    bool refused = false;
 };
 Target resolve(int32_t target) {
     Target found;
@@ -214,7 +222,22 @@ Target resolve(int32_t target) {
         for (const auto &applet : kApplets) {
             if ((int32_t)applet.upid != target) continue;
             to = find_by_upid(applet.upid);
-            if (!to && g_state.system) to = create_resident(applet.title, applet.upid);
+            if (to || !g_state.system) break;
+            if (g_state.loader.has_title && !g_state.loader.has_title(applet.title)) break;
+            // Overlay applets share one guest address space (Slot::Overlay). Evict a resident
+            // background applet with EXIT and let OSSendAppSwitchRequest retry until it is gone.
+            if (KProcess *other = find_applet()) {
+                if (other == g_state.foreground) {
+                    found.refused = true;
+                } else if (!other->exit_posted) {
+                    other->exit_posted = true;
+                    if (g_log) log("evicting applet %u for %u", other->upid, applet.upid);
+                    post(*other, kExit);
+                }
+                break;
+            }
+            to = create_resident(applet.title, applet.upid);
+            break;
         }
         break;
     }
@@ -486,7 +509,8 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
 
 // The target gets the arguments as its call arguments.
 int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size) {
-    auto [to, title] = resolve(target);
+    auto [to, title, refused] = resolve(target);
+    if (refused) return kError;
     if (!to && !title) return kSwitchNotFound;
     if (g_state.switching || to == g_state.foreground) return kError;
     g_state.switching = true;
@@ -860,6 +884,7 @@ bool exit_process() {
             g_state.switching = false;
         }
     }
+    const bool was_master = p.upid == kUpidMenu || p.upid == kUpidGame;
     std::erase_if(g_state.processes, [&](const std::unique_ptr<KProcess> &entry) { return entry.get() == &p; });
     KProcess *root = find_root();
     if (next) {
@@ -869,7 +894,7 @@ bool exit_process() {
         give_copy_data(*root);
         g_state.loader.show(root->process);
         post(*root, kAcquire);
-    } else if (root && g_state.prepared && !g_state.switching && g_state.foreground != root) {
+    } else if (was_master && root && g_state.prepared && !g_state.switching && g_state.foreground != root) {
         // The master exited in the background for a title another process (the HOME Menu)
         // prepared. Root starts the next master, so the foreground goes to it (B-root 10.2,
         // inferred: on the console the kernel posts root the acquire once the master is gone).

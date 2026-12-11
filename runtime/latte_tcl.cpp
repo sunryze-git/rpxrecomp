@@ -181,11 +181,12 @@ TCL(TCLReadTimestamp) {
 }
 TCL(TCLWaitTimestamp) {
     if (ARG(0) != 1) RETURN(kInvalid);
-    uint64_t goal = arg_u64(c, 5), deadline = os_ticks() + arg_u64(c, 7);
+    uint64_t goal = arg_u64(c, 5), start = os_ticks(), timeout = arg_u64(c, 7);
+    const uint64_t deadline = timeout > UINT64_MAX - start ? UINT64_MAX : start + timeout;
     driver->collect();
     while (driver->retired < goal) {
         uint64_t now = os_ticks();
-        if (int64_t(now) >= int64_t(deadline)) RETURN(kTimeout);
+        if (now >= deadline) RETURN(kTimeout);
         hle_wait_until(c, now + std::min<uint64_t>(deadline - now, kTicksPerSecond / 2000));
         driver->collect();
     }

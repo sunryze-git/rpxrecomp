@@ -398,9 +398,10 @@ bool draw_state(Device &dev, const State &s, Packet &p, abi::StageData &vs) {
     const float left = std::max(0.f, x), top = std::max(0.f, y);
     const float width = std::min(x+w, float(p.extent.width)) - left;
     const float height = std::min(y+h, float(p.extent.height)) - top;
-    if (width <= 0 || height <= 0) return false;
+    if (!(width > 0 && height > 0 && std::isfinite(w) && std::isfinite(h))) return false;
     auto &d = p.dynamic;
-    d.viewport = {left, top + height, width, -height, std::clamp(s.viewport[4], 0.f, 1.f), std::clamp(s.viewport[5], 0.f, 1.f)};
+    const auto unit = [](float depth) { return std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f); };
+    d.viewport = {left, top + height, width, -height, unit(s.viewport[4]), unit(s.viewport[5])};
     uint32_t sx = std::min(s.scissor[0], p.extent.width), sy = std::min(s.scissor[1], p.extent.height);
     d.scissor = {{int(sx),int(sy)}, {std::min(s.scissor[2],p.extent.width-sx),std::min(s.scissor[3],p.extent.height-sy)}};
     if (!d.scissor.extent.width || !d.scissor.extent.height) return false;
@@ -789,6 +790,7 @@ struct Raster::Impl {
         }
         if (!active) return;
         r.bind_graphics(slots);
+        slots.clear();
         auto &p = group.front();
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rendering.renderArea.extent = p.extent;
@@ -1364,7 +1366,7 @@ struct Raster::Impl {
             return indices_for(regs,mode,count,type,address,offset,last && !device.provoking_last);
         });
         if (!index.count) return;
-        state.primitive = index.primitive;
+        state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
         state.clamp_z = regs && regs->clip_disabled;
         state.logic = s.logic_op;
@@ -1409,10 +1411,14 @@ struct Raster::Impl {
                 c.blend_enable = device.optimal_features(c.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
                 if (slot && c.blend_enable && uses_second_source(b))
                     throw std::invalid_argument("GX2 dual-source blending outside CB0");
+                if (c.blend_enable)
+                    c.blend = {b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
+                               b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
             }
-            c.blend = {b.color_src,b.color_dst,b.color_op,b.separate_alpha ? b.alpha_src : b.color_src,
-                       b.separate_alpha ? b.alpha_dst : b.color_dst,b.separate_alpha ? b.alpha_op : b.color_op};
         }
+        // The logic op only acts on written color; without one the key must not ask for it.
+        if (std::none_of(state.colors.begin(),state.colors.end(),[](const ColorState &c) { return c.mask; }))
+            state.logic = 0xcc;
         if (s.depth_set && (s.depth_test || s.stencil_test)) {
             auto layout = s.depth_buffer.surface;
             if (regs) layout.aa = aa;
@@ -1426,7 +1432,7 @@ struct Raster::Impl {
         ps.alpha[0] = s.alpha_test ? s.alpha_func : 7;
         ps.alpha[1] = s.alpha_ref;
         if (!draw_state(device,s,p,vs)) return;
-        p.dynamic.primitive = state.primitive;
+        p.dynamic.primitive = index.primitive;
         PipelineSlot *slot_ptr = (prog.last_slot && prog.last_state == state) ? prog.last_slot : nullptr;
         if (!slot_ptr) {
             auto &slot = prog.pipelines[state];

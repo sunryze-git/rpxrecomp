@@ -95,6 +95,7 @@ private:
         bool clock, interrupt;
     };
     std::deque<Writeback> writebacks;
+    void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
     void writeback(const Writeback &);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
     std::set<uint32_t> queries;
@@ -107,6 +108,10 @@ private:
     uint64_t sampled_clock = 0;
     uint32_t load_enable = 0, shadow_enable = 0;
     std::array<uint32_t, 8> shadow_base{};
+    // Host mapping of each bank's whole shadow area, or null when part of it is unmapped. The
+    // caller's mappings only grow while the processor lives, so a successful map stays valid.
+    std::array<uint8_t *, 8> shadow_host{};
+    std::array<uint32_t, 8> shadow_len{};
     uint64_t batch_epoch = 1;
     Result packet(Cursor &cursor);
     Result fail(const char *reason);
