@@ -6,6 +6,10 @@ ScrollBar {
     implicitWidth: 10
     policy: size < 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
     minimumSize: 0.08
+    // Keeps the thumb off the panel's rounded bottom corners.
+    topPadding: Theme.s2
+    bottomPadding: Theme.rPanel
+    rightPadding: Theme.s2
 
     contentItem: Rectangle {
         implicitWidth: 4
