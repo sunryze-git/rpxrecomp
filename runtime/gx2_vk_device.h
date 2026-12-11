@@ -50,6 +50,10 @@ struct Options {
     bool validation = diagnostic_validation();
     bool disable_optional = false;
     bool gpu_timing = false;
+    // A host that presents through its own swapchain on this device: the device enables VK_KHR_swapchain
+    // and these instance extensions but creates no surface.
+    std::vector<const char *> host_instance_extensions;
+    bool host_swapchain = false;
 };
 
 // Owns the surface (if any), logical device, allocator and queue timeline.
@@ -80,6 +84,11 @@ public:
     ~Device();
     Device(const Device &) = delete;
     Device &operator=(const Device &) = delete;
+    VkInstance vulkan_instance() const { return instance; }
+    VkQueue graphics_queue() const { return graphics; }
+    // A host that submits to the graphics queue itself holds this around its use of the queue.
+    void lock_queue() { queue_lock.lock(); }
+    void unlock_queue() { queue_lock.unlock(); }
     VkDevice logical() const { return handle; }
     VkPhysicalDevice gpu() const { return physical; }
     VkFormatFeatureFlags optimal_features(VkFormat format) const {

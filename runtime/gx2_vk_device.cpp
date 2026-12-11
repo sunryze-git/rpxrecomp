@@ -248,6 +248,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         if (!names) throw std::runtime_error(SDL_GetError());
         extensions.assign(names, names + count);
     }
+    extensions.insert(extensions.end(), options.host_instance_extensions.begin(), options.host_instance_extensions.end());
     auto enable = [&](const char *name) {
         if (!extension(available, name)) return false;
         if (!std::ranges::any_of(extensions, [&](const char *s) { return !std::strcmp(name, s); }))
@@ -354,7 +355,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
         extension(selected.extensions, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME));
     extensions.clear();
-    if (window) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (present_fences) extensions.push_back(maintenance_ext);
     if (extension(selected.extensions, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     float priority = 1;
