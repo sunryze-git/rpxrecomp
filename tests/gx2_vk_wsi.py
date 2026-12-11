@@ -38,7 +38,7 @@ def run(executable, manifest):
     gate = Path(__file__).with_name("gx2_vk_gate.py")
     with tempfile.TemporaryDirectory(prefix="gx2-wsi-") as folder, contextlib.ExitStack() as stack:
         scratch = Path(folder)
-        env = dict(os.environ)
+        env = dict(os.environ, CAFE_UI="sdl")
         if manifest:
             env["VK_DRIVER_FILES"] = str(Path(manifest).resolve(strict=True))
         subprocess.run([sys.executable, gate, executable, "--minimize", "--wsi-errors"],

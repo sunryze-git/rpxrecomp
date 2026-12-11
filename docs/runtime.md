@@ -124,7 +124,8 @@ the offscreen video driver, the host opens a bare SDL window as before.
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
 with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Launching one runs the whole
 system with that title as the coldboot title in the same window. Stop re-executes the host, because a
-guest cannot be unloaded, and returns to the library. The library reaches the host through the
+guest cannot be unloaded, and returns to the library. Where no library is shown, such as a run with an
+explicit title, Stop quits. The library reaches the host through the
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `setting`): the `setting` keys `volume`
 (`audio_set_volume`), `gamepad` and `arrangement` take effect immediately and are stored in
 `~/.config/cafe` by the library. The NAND page runs `rpxrecomp nand verify|init` and erases a NAND only

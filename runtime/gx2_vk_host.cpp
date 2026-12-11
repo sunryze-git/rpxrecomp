@@ -37,7 +37,8 @@ struct Ui {
 };
 
 std::optional<Ui> find_ui() {
-    const char *choice = std::getenv("CAFE_UI"), *driver = std::getenv("SDL_VIDEODRIVER");
+    const char *choice = std::getenv("CAFE_UI"), *driver = std::getenv("SDL_VIDEO_DRIVER");
+    if (!driver) driver = std::getenv("SDL_VIDEODRIVER");
     if ((choice && std::string_view(choice) == "sdl") || (driver && std::string_view(driver) == "offscreen"))
         return {};
     std::error_code error;
@@ -158,6 +159,8 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.stop = [](void *) {
         if (loop.library.titles.empty()) return quit(0);
         // The guest cannot be unloaded: start over at the library.
+        // The library's log pipe dies with this process image: give the next one the real stderr.
+        if (const char *saved = std::getenv("CAFE_STDERR_FD")) dup2(std::atoi(saved), STDERR_FILENO);
         char program[] = "/proc/self/exe", *arguments[] = {program, nullptr};
         execv(program, arguments);
         quit(1);
