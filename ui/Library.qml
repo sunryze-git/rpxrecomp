@@ -16,18 +16,13 @@ Item {
     readonly property int dockHeight: height < 640 ? 80 : 96
     readonly property real availableHeight: height - dockHeight - Theme.s5 - Theme.s3 - 12
 
-    // The grid spans the same width as the bar and dock, with tiles of 120 px or more. Columns
-    // are added until two rows fit, so a short window does not show one oversized row.
+    // Icons are 128 px in the dump, so tiles stop growing there instead of upscaling them. Columns
+    // fill the width and the grid stays left aligned with the bar and dock.
     readonly property var geometry: {
-        const min = 12
-        let columns = Math.max(3, Math.floor((span + min) / (148 + min)))
-        for (; columns < 12; ++columns) {
-            const size = (span - min * (columns - 1)) / columns
-            const rows = Math.floor((availableHeight + min) / (size + labelHeight + min))
-            if (rows >= 2 || size <= 120) break
-        }
-        const size = Math.floor((span - min * (columns - 1)) / columns)
-        return { columns: columns, tile: size, gap: (span - size * columns) / (columns - 1) }
+        const gap = Theme.s4
+        const size = Math.min(128, Math.floor((span - 2 * gap) / 3))
+        const columns = Math.max(3, Math.floor((span + gap) / (size + gap)))
+        return { columns: columns, tile: size, gap: gap }
     }
     readonly property int columns: geometry.columns
     readonly property int tile: geometry.tile
