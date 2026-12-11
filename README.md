@@ -12,61 +12,60 @@
 
 rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
 runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
-shared object, which the host program `cafe` loads and runs. The runtime renders through Vulkan 1.3
-and uses SDL3 for the window, input and audio.
+shared object, which the host program `cafe` loads and runs. The runtime renders with Vulkan 1.3 and
+uses SDL3 for the window, input and audio.
 
-It goes beyond single titles. It can also recompile the console's own OS: `root`, the HOME Menu, the
-system applets, and the ARM processes of IOSU (`MCP`, `ACP`, `FPD`, `AUXIL`), running on stand-ins for
-the PowerPC and IOSU kernels.
+It also recompiles the console's own OS: `root`, the HOME Menu, the system applets and the ARM
+processes of IOSU (`MCP`, `ACP`, `FPD`, `AUXIL`), running on stand-ins for the PowerPC and IOSU
+kernels.
 
-## What is and is not in this repository
+## Status
 
-This repository holds only original source code. It contains no Nintendo code, firmware, keys or
-dumps. To use it you dump the files from your own console and build locally. The recompiled output
-is derived from your dump, so do not redistribute it.
-
-rpxrecomp is not affiliated with or endorsed by Nintendo.
+Experimental. The HOME Menu and several system applets run, other titles may not, and online services
+are not supported. [Limits](docs/internals.md#limits) lists what is known to be missing.
 
 ## Features
 
 - **Static recompiler** for PowerPC (Espresso, including paired singles) and for the ARM and Thumb
-  code of IOSU, with jump table and function discovery for RPX files that carry no symbols.
+  code of IOSU. It finds functions and jump tables in RPX files that carry no symbols.
 - **Host runtime** for coreinit, GX2, audio, input, the file system and the IOS device layer.
-- **Real GX2 mode** that runs GX2 and the GPU driver's AddrLib as recompiled code and sends the
-  hardware's command packets to a Latte command processor and a Vulkan renderer.
-- **Shader translation** from Latte shaders to SPIR-V, through GLSL and shaderc or by direct emission, with pipeline caching on disk.
-- **Virtual NAND** that holds the storage of every title, built from your dump
-  (`rpxrecomp nand`).
-- **Whole-system boot**: root starts the HOME Menu and a title, and titles launch each other
-  through MCP as on the console.
+- **Real GX2 mode**: GX2 and the GPU driver's AddrLib run as recompiled code, and the hardware's
+  command packets go to a Latte command processor and a Vulkan renderer.
+- **Shader translation** from Latte to SPIR-V, through GLSL and shaderc or by direct emission, with a
+  pipeline cache on disk.
+- **Virtual NAND** that holds the storage of every title, built from your dump (`rpxrecomp nand`).
+- **Whole-system boot**: root starts the HOME Menu and a title, and titles launch each other through
+  MCP as on the console.
 - **Crash reports** with guest and host call stacks, registers and thread states.
 
 ## Quick start
 
-You need a Linux x86_64 PC with a Vulkan 1.3 GPU, [Nix](https://nixos.org/download/) (the dev shell
-supplies every dependency), a system dump from your own Wii U (`storage_mlc01/` and `system/`), and
-the decrypted `fw.img` body from the same console.
+You need:
 
-1. Put the dump in `build/dumps/console` and the firmware body at `build/dumps/fw/fw-body.bin`.
-2. Build everything from the dump. This also creates the virtual NAND if it is missing:
+- a Linux x86_64 PC with a Vulkan 1.3 GPU
+- [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
+- a system dump from your own Wii U (`storage_mlc01/` and `system/`)
+- the decrypted `fw.img` body from the same console
 
-   ```sh
-   make system
-   ```
+```sh
+# 1. Put the dump in build/dumps/console and the firmware body in build/dumps/fw/fw-body.bin
 
-3. Boot the system:
+# 2. Build everything from the dump (also creates the virtual NAND if it is missing)
+make system
 
-   ```sh
-   make run
-   ```
+# 3. Boot the system
+make run
+```
 
-To run one title, or to use the recompiler by hand, see [Building and running](docs/usage.md).
+To run a single title, or to drive the recompiler by hand, see [Building and running](docs/usage.md).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Building and running](docs/usage.md) | Inputs, build commands, bundles and the `rpxrecomp` options |
+| [Building and running](docs/usage.md) | Inputs, make targets, bundles and the `rpxrecomp` options |
+| [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
+| [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, the pipeline cache and graphics tests |
 | [Runtime reference](docs/runtime.md) | Virtual NAND, crash reports, environment variables, IOSU processes |
 | [Internals and limits](docs/internals.md) | Source layout, instruction semantics and known limits |
 
@@ -76,18 +75,21 @@ To run one title, or to use the recompiler by hand, see [Building and running](d
 make test
 ```
 
-This runs the Rust, C++ and Vulkan tests in about a minute and needs a Vulkan driver but no dump.
-The tests that read a dump skip themselves when it is absent.
+Runs the Rust, C++ and Vulkan tests in about a minute. It needs a Vulkan driver but no dump. Tests that
+read a dump skip themselves when it is absent.
 
-## Status
+## Legal
 
-Experimental. The HOME Menu and several system applets run; other titles may not. Online services are not supported.
-[Limits](docs/internals.md#limits) lists what is known to be missing.
+This repository holds only original source code. It has no Nintendo code, firmware, keys or dumps. You
+dump the files from your own console and build locally. The recompiled output is derived from your
+dump, so do not redistribute it.
+
+rpxrecomp is not affiliated with or endorsed by Nintendo.
 
 ## Contributing
 
-Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Do not attach dumps,
-keys or other copyrighted files to an issue.
+Issues and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Do not attach dumps, keys
+or other copyrighted files to an issue.
 
 ## License
 

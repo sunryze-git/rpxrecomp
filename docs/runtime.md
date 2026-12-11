@@ -14,20 +14,26 @@ target/debug/rpxrecomp nand upgrade [--from <dumps>] [<nand>]
 `<nand>` defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand`, where the programs
 look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are the only copy.
 
-- `init` needs a directory holding `storage_mlc01` and, beside it, `system`. `mlc` is the MLC: the
-  storage's `sys` and `usr`, and the volume's other directories as the console formats them. `slc`
-  is the SLC: the OS title from `system/title`, and `config` and `proc/prefs` from `system/config`
-  and `system/proc/prefs`, which hold the console's own settings (private: the tree is created
-  owner-only). `system/rights`, if present, becomes `slc/rights`, the ES tickets MCP checks before it
-  launches a title. `slccmpt`, the vWii's SLC, starts empty. Files are copied with shared data where the
-  file system allows. Settings missing from the dump (`cafe.xml`, `caffeine.xml`) get the runtime's
-  first-run values. `usr/save/system/act` stays empty: FPD creates the first account when it finds
-  none. Each system title whose `meta.xml` declares a common save size gets its `user/common` save
-  directory, as an installed title has it. MCP lists a title by its `code/app.xml`, which the dumps
-  leave out of data titles; the EULA title (`0005001b/10051000`), whose version the Wii U Menu
-  reads, gets one with its ID and app type and the other values zero. `nand.json` records the
-  layout version, the dump and a sha256 of every file seeded. `init` refuses a directory that is
-  not empty.
+- `init` needs a directory that holds `storage_mlc01` with `system` beside it. It refuses a directory that is
+  not empty. The tree it builds:
+  - `mlc` is the MLC: the storage's `sys` and `usr`, and the volume's other directories as the console
+    formats them.
+  - `slc` is the SLC: the OS title from `system/title`, and `config` and `proc/prefs` from
+    `system/config` and `system/proc/prefs`, which hold the console's own settings. The tree is created
+    owner-only because of them.
+  - `system/rights`, if present, becomes `slc/rights`, the ES tickets MCP checks before it launches a
+    title.
+  - `slccmpt`, the vWii's SLC, starts empty.
+  - `usr/save/system/act` stays empty. FPD creates the first account when it finds none.
+  - Each system title whose `meta.xml` declares a common save size gets its `user/common` save
+    directory, as an installed title has it.
+  - MCP lists a title by its `code/app.xml`, which the dumps leave out of data titles. The EULA title
+    (`0005001b/10051000`), whose version the Wii U Menu reads, gets one with its ID and app type and the
+    other values zero.
+  - Settings missing from the dump (`cafe.xml`, `caffeine.xml`) get the runtime's first-run values.
+  - `nand.json` records the layout version, the dump and a sha256 of every file seeded.
+
+  Files are copied with shared data where the file system allows.
 - `migrate` copies saves out of the `vol` directories of the bundles in a directory. It reads
   `storage_mlc01/usr` only and never writes into a bundle. A file the NAND lacks, or still holds
   as seeded, is taken from the bundle with the newest copy. Other differing copies are kept under
@@ -93,6 +99,8 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `SDL_VIDEODRIVER=offscreen` | Run without a window, for screenshots |
 | `SDL_AUDIODRIVER=dummy` | Run without an audio device |
 
+## Window and input
+
 The TV and GamePad pictures share the same width and keep their aspect ratios. Drag the
 window edges to change the layout. The pictures sit side by side in a wide window and stack
 when that gives them more room.
@@ -109,6 +117,8 @@ When another process takes the foreground, the window keeps the last frame until
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as
 GX2's foreground release does, and the next process reads it with `GX2GetLastFrame`: the HOME Menu draws
 over the title it covers, and a title that fades in starts from the previous screen.
+
+## Storage and `/vol`
 
 The program takes its storage from `RECOMP_NAND`, else `RECOMP_VOL`, else the user's NAND at
 `${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand` if that directory exists, else `vol` beside the program's `.so`.
@@ -134,6 +144,8 @@ Nothing else exists.
 The router is `runtime/nand.cpp`; `make -C tests check` runs its host tests and those of the IOS
 layer, the kernel stand-in and the window's main thread (the last with SDL's offscreen driver and
 injected events).
+
+## System configuration
 
 On the recompiled coreinit (`--coreinit all`), UC and the input manager are recompiled AUXIL's
 `/dev/usr_cfg` and `/dev/im` ([IOSU processes](#iosu-processes)), which read and write the same files
