@@ -3,10 +3,27 @@
 # and may set APP.
 CC ?= cc
 OPT ?= -O1
+# Inline fma and nearbyint need x86-64-v3 (AVX2, FMA, BMI2). On an older CPU build with
+# MARCH=-march=x86-64.
+MARCH ?= -march=x86-64-v3
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+
+ifneq ($(findstring x86-64-v3,$(MARCH)),)
+V3_PROBE := p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("x86-64-v3");}' | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
+ifeq ($(shell $(V3_PROBE)),)
+$(error $(CC) cannot confirm that this CPU supports x86-64-v3, which MARCH=$(MARCH) needs. Build with MARCH=-march=x86-64)
+endif
+endif
+
 # Hidden symbols keep the code table and calls between functions free of GOT and PLT indirection.
-CFLAGS := $(OPT) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden \
-	-DPPC_MEM_BASE=$(MEM_BASE)ull -I$(RUNTIME) -I.
+# -fno-math-errno inlines sqrt. -frounding-math keeps the compiler from turning -fma(a, b, -c) into
+# vfnmadd, which rounds after the negation and differs under fesetround upward or downward. Never add
+# -ffast-math, -fno-signed-zeros, -ffinite-math-only or -ffp-contract=fast: they change guest-visible
+# results. -Wp,-U_FORTIFY_SOURCE undoes the -D that the Nix cc wrapper appends after these flags,
+# which slows the generated code by about 20%.
+CFLAGS := $(OPT) $(MARCH) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -fno-math-errno \
+	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE=$(MEM_BASE)ull \
+	-I$(RUNTIME) -I.
 
 CODE := $(wildcard code_*.c)
 OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o

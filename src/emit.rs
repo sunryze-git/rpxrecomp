@@ -347,7 +347,7 @@ impl Emitter<'_> {
             String::new()
         } else if self.save_points.contains(&target) {
             format!(
-                "{SAVE} if (!_setjmp(ppc_jb)) {{ ppc_save_point(c, &ppc_jb); fn_{target:08X}(c); }} {LOAD}"
+                "{SAVE} if (!_setjmp(ppc_jb_{addr:08X})) {{ ppc_save_point(c, &ppc_jb_{addr:08X}); fn_{target:08X}(c); }} {LOAD}"
             )
         } else if self.jumps.setjmps.contains(&target) {
             format!(
@@ -460,10 +460,10 @@ impl Emitter<'_> {
             function.entry
         )
         .unwrap();
-        if lines.iter().any(|line| line.text.contains("ppc_save_point")) {
-            writeln!(out, "  jmp_buf ppc_jb;").unwrap();
-        }
-        for line in lines.iter().filter(|line| line.text.contains("ppc_guest_setjmp")) {
+        let has_buffer = |line: &&Line| {
+            line.text.contains("ppc_save_point") || line.text.contains("ppc_guest_setjmp")
+        };
+        for line in lines.iter().filter(has_buffer) {
             writeln!(out, "  jmp_buf ppc_jb_{:08X};", line.addr).unwrap();
         }
         if self.jumps.longjmps.contains(&function.entry) {
@@ -1034,13 +1034,33 @@ mod tests {
         );
         let entry =
             &out[out.find("void fn_00001000").unwrap()..out.find("void fn_00001008").unwrap()];
-        assert!(entry.contains("jmp_buf ppc_jb;"));
+        assert!(entry.contains("jmp_buf ppc_jb_00001000;"));
         assert!(entry.contains(
-            "c->lr = 0x1004; if (!_setjmp(ppc_jb)) { ppc_save_point(c, &ppc_jb); fn_00001008(c); }"
+            "c->lr = 0x1004; if (!_setjmp(ppc_jb_00001000)) { ppc_save_point(c, &ppc_jb_00001000); fn_00001008(c); }"
         ));
         assert!(entry.contains("return fn_00001008(c);") && !entry.contains("TAIL"));
         let callee = &out[out.find("void fn_00001008").unwrap()..];
         assert!(!callee.contains("ppc_jb"));
+    }
+
+    #[test]
+    fn each_call_to_a_save_point_has_its_own_jump_buffer() {
+        // 0x1000 (entry): bl 0x100C; 0x1004: bl 0x100C; 0x1008: b 0x100C; 0x100C: blr
+        let out = emit_with(
+            &Rpx::from_code(0x1000, 0x1000, &[0x4800_000D, 0x4800_0009, 0x4800_0004, 0x4E80_0020]),
+            &BTreeMap::new(),
+            &BTreeSet::from([0x100C]),
+            false,
+        );
+        let entry =
+            &out[out.find("void fn_00001000").unwrap()..out.find("void fn_0000100C").unwrap()];
+        for site in ["00001000", "00001004"] {
+            assert!(entry.contains(&format!("jmp_buf ppc_jb_{site};")), "{entry}");
+            assert!(entry.contains(&format!(
+                "if (!_setjmp(ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site});"
+            )));
+        }
+        assert!(!entry.contains("ppc_jb)") && !entry.contains("ppc_jb;"));
     }
 
     #[test]
@@ -1118,6 +1138,64 @@ mod tests {
                 "switch (c->ctr) { case 0x102c: goto L_0000102C; case 0x1034: goto L_00001034; default:"
             ));
         }
+    }
+
+    #[test]
+    fn a_guard_on_the_less_than_bit_gives_one_case_per_immediate() {
+        // The offset table of the test above, with cmplwi r3, 4; bge 0x1028, and a fifth word that
+        // is not an offset to code.
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x3D40_1000,
+                0x9141_0008,
+                0x2803_0004,
+                0x4080_001C,
+                0x8141_0008,
+                0x5469_103A,
+                0x7D2A_482E,
+                0x7D29_5214,
+                0x7D29_03A6,
+                ppc::BCTR,
+                0x4E80_0020,
+                0x3860_0005,
+                0x4E80_0020,
+                0x3860_0006,
+                0x4E80_0020,
+            ],
+        );
+        rpx.add_data(0x1000_0000, &[0xF000_1034, 0xF000_102C, 0xF000_1034, 0xF000_102C, 0]);
+        let out = emit_all(&rpx);
+        assert!(out.contains(
+            "switch (c->ctr) { case 0x102c: goto L_0000102C; case 0x1034: goto L_00001034; default:"
+        ));
+    }
+
+    #[test]
+    fn a_guard_on_the_less_than_bit_excludes_the_branch_after_the_table() {
+        // 0x1000: cmplwi r3, 4; bge 0x1024; mtctr r3; bctr
+        // 0x1010: b 0x1024 (five times); 0x1024: blr
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x2803_0004,
+                0x4080_0020,
+                0x7C69_03A6,
+                ppc::BCTR,
+                0x4800_0014,
+                0x4800_0010,
+                0x4800_000C,
+                0x4800_0008,
+                0x4800_0004,
+                0x4E80_0020,
+            ],
+        );
+        rpx.pointers.push(0x1010);
+        let out = emit_all(&rpx);
+        assert!(out.contains("case 0x101c:"), "{out}");
+        assert!(!out.contains("case 0x1020:"), "{out}");
     }
 
     #[test]

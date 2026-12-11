@@ -30,12 +30,16 @@ enum Command : uint32_t { kOpen = 1, kClose, kRead, kWrite, kSeek, kIoctl, kIoct
 
 const bool g_log = getenv("RECOMP_IOS_LOG") != nullptr;
 
+// Never destroyed: an IOSU thread may still look up a device while another thread exits the process.
 auto &devices() {
-    static std::map<std::string, std::unique_ptr<Device>, std::less<>> registry;
+    static auto &registry = *new std::map<std::string, std::unique_ptr<Device>, std::less<>>;
     return registry;
 }
 // Devices another registration replaced, for the handles still open on them.
-std::vector<std::unique_ptr<Device>> g_replaced;
+auto &replaced() {
+    static auto &list = *new std::vector<std::unique_ptr<Device>>;
+    return list;
+}
 
 struct Slot {
     Device *device = nullptr;
@@ -226,7 +230,7 @@ void complete_later(uint32_t callback, int32_t result, uint32_t context) {
 
 void register_device(const char *prefix, std::unique_ptr<Device> device) {
     std::unique_ptr<Device> &registered = devices()[prefix];
-    if (registered) g_replaced.push_back(std::move(registered));
+    if (registered) replaced().push_back(std::move(registered));
     registered = std::move(device);
 }
 
@@ -424,7 +428,7 @@ Pool *find_pool(uint32_t handle) {
 HLE(IPCBufPoolCreate) {
     uint32_t range = ARG(0), size = ARG(1), buffer_size = ARG(2), count_out = ARG(3);
     if (count_out) st32(count_out, 0);
-    if (!range || !size || !buffer_size) RETURN(0);
+    if (!range || !size || !buffer_size || buffer_size > 0xFFFFFFC0) RETURN(0);
     memset(host(range), 0, size);
     uint32_t pool = align_up(range, 4);
     uint32_t queue = (pool + kPoolHeaderSize) & ~3u;

@@ -32,12 +32,18 @@ __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void crash_thread_init() {}
+namespace display {
+void quit(int) {}
+} // namespace display
 const std::vector<Process *> &processes() {
     static std::vector<Process *> none;
     return none;
 }
-PPCContext *kernel::running_context() { return nullptr; }
-bool kernel::runs_coreinit() { return false; }
+bool g_runs_coreinit = false;
+PPCContext *g_running_ctx = nullptr;
+bool g_link_create_thread_type = false;
+PPCContext *kernel::running_context() { return g_running_ctx; }
+bool kernel::runs_coreinit() { return g_runs_coreinit; }
 bool kernel::exit_process() { return false; }
 void kernel::start_process(PPCContext *) {}
 void modules_start_static(PPCContext *) {}
@@ -63,12 +69,46 @@ namespace {
 
 // Guest functions by address, for the threads and alarms the tests start.
 constexpr uint32_t kGetTime = 0x1000, kAlarmCallback = 0x1004, kSteps = 0x1008, kLockAndExit = 0x100C;
-constexpr uint32_t kLockAndReturn = 0x1010, kWaitForever = 0x1014;
+constexpr uint32_t kLockAndReturn = 0x1010, kWaitForever = 0x1014, kWaitAndCount = 0x102C;
+constexpr uint32_t kFakeCreateThread = 0x1018, kFakeCreateThreadType = 0x101C;
+constexpr uint32_t kFakeSetThreadName = 0x1020, kFakeResumeThread = 0x1024, kFakeSysEntry = 0x1028;
 constexpr uint32_t kMutexA = 0x30000000, kMutexB = 0x30000100, kMutexC = 0x30000200, kEvent = 0x30000300;
 constexpr uint32_t kAlarm = 0x30000400;
 constexpr uint64_t kGuestTime = 5000000;
-std::atomic<int> g_alarm_fires, g_steps;
+std::atomic<int> g_alarm_fires, g_steps, g_woken;
 std::atomic<bool> g_waited, g_stop_steps;
+
+struct FakeCoreinitCreate {
+    bool called_type = false;
+    uint32_t thread = 0, stack_type = 0, resumed_type = 0, resumed_eff_prio = 0, resumed_base_prio = 0;
+} g_fake_create;
+
+void fake_create_thread(PPCContext *c) {
+    uint32_t thread = c->r[3], prio = c->r[9];
+    g_fake_create.thread = thread;
+    st32(thread + 0x32C, prio + 64);
+    st32(thread + 0x330, prio + 64);
+    st32(thread + 0x5BC, 2);
+    c->r[3] = 1;
+}
+void fake_create_thread_type(PPCContext *c) {
+    uint32_t thread = c->r[3], prio = c->r[9], type = ld32(c->r[1] + 8);
+    g_fake_create.called_type = true;
+    g_fake_create.thread = thread;
+    g_fake_create.stack_type = type;
+    st32(thread + 0x32C, prio + type * 32);
+    st32(thread + 0x330, prio + type * 32);
+    st32(thread + 0x5BC, type);
+    c->r[3] = 1;
+}
+void fake_set_thread_name(PPCContext *) {}
+void fake_resume_thread(PPCContext *c) {
+    uint32_t thread = c->r[3];
+    g_fake_create.resumed_type = ld32(thread + 0x5BC);
+    g_fake_create.resumed_eff_prio = ld32(thread + 0x32C);
+    g_fake_create.resumed_base_prio = ld32(thread + 0x330);
+    c->r[3] = 1;
+}
 
 void get_time(PPCContext *c) { return_u64(c, kGuestTime); }
 void alarm_callback(PPCContext *) { g_alarm_fires++; }
@@ -87,6 +127,14 @@ void steps(PPCContext *c) {
         if (stop) return;
         usleep(1000);
     }
+}
+// Waits on kEvent and counts the wake-up.
+void wait_and_count(PPCContext *c) {
+    sched_enter();
+    c->r[3] = kEvent;
+    impl_OSWaitEvent(c);
+    g_woken++;
+    sched_leave();
 }
 void lock_and_exit(PPCContext *c) {
     sched_enter();
@@ -120,10 +168,31 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     case kLockAndExit: return lock_and_exit;
     case kLockAndReturn: return lock_and_return;
     case kWaitForever: return wait_forever;
+    case kWaitAndCount: return wait_and_count;
+    case kFakeCreateThread: return fake_create_thread;
+    case kFakeCreateThreadType: return fake_create_thread_type;
+    case kFakeSetThreadName: return fake_set_thread_name;
+    case kFakeResumeThread: return fake_resume_thread;
     }
     abort();
 }
-uint32_t hle_address(const char *name) { return strcmp(name, "OSGetTime") == 0 ? kGetTime : 0; }
+uint32_t hle_address(const char *name) {
+    if (strcmp(name, "OSGetTime") == 0) return kGetTime;
+    if (strcmp(name, "RecompSystemThreadEntry") == 0) return kFakeSysEntry;
+    return 0;
+}
+uint32_t bundle_link_or_zero(const char *name) {
+    if (strcmp(name, "OSCreateThreadType") == 0) return g_link_create_thread_type ? kFakeCreateThreadType : 0;
+    if (strcmp(name, "OSCreateThread") == 0) return kFakeCreateThread;
+    if (strcmp(name, "OSSetThreadName") == 0) return kFakeSetThreadName;
+    if (strcmp(name, "OSResumeThread") == 0) return kFakeResumeThread;
+    return 0;
+}
+uint32_t bundle_link(const char *name) {
+    uint32_t addr = bundle_link_or_zero(name);
+    if (!addr) abort();
+    return addr;
+}
 
 namespace {
 
@@ -248,6 +317,31 @@ bool test_interrupt_callback() {
     return level == 0 && kept && released;
 }
 
+// OSSetThreadAffinity of another thread to all cores leaves it on none; it must not index a core by -1 when
+// it next offers its core to an interrupt (visible under AddressSanitizer).
+bool test_affinity_of_running_thread() {
+    Process process;
+    GuestThread running;
+    running.process = &process;
+    running.core = 0;
+    running.on_core = true;
+    // The slot before g_core_interrupters is what core -1 would index. A higher priority interrupter
+    // there makes an unguarded yield_to_interrupt hand the thread's core away.
+    GuestThread interrupter;
+    interrupter.priority = 0;
+    GuestThread **before_slots = reinterpret_cast<GuestThread **>(reinterpret_cast<uintptr_t>(g_core_interrupters) - sizeof(GuestThread *));
+    GuestThread *saved = *before_slots;
+    *before_slots = &interrupter;
+    tls_thread = &running;
+    sched_enter();
+    set_affinity(&running, 7);
+    yield_to_interrupt();
+    sched_leave();
+    tls_thread = nullptr;
+    *before_slots = saved;
+    return running.core == -1 && running.on_core;
+}
+
 // A thread suspended by another stops when its wait ends and at its next runtime entry.
 bool test_suspend() {
     TestProcess &test = *new TestProcess;
@@ -287,6 +381,43 @@ bool test_suspend() {
         fprintf(stderr, "suspend: held in wait %d, resumed %d, held at entry %d, running again %d\n", held_in_wait,
                 resumed, held_at_entry, running);
     return held_in_wait && resumed && held_at_entry && running;
+}
+
+// OSSignalEventAll wakes every thread waiting on an auto-reset event, not only the first.
+bool test_signal_all_auto_reset() {
+    TestProcess &test = *new TestProcess;
+    test.enter();
+    test.main.ctx.r[4] = 0;
+    test.main.ctx.r[5] = 1;
+    test.call(impl_OSInitEvent, kEvent);
+    test.start(0x30001000, kWaitAndCount);
+    test.start(0x30002000, kWaitAndCount);
+    test.leave();
+    usleep(50000);
+    test.enter();
+    test.call(impl_OSSignalEventAll, kEvent);
+    test.leave();
+    for (int tries = 0; tries < 200 && g_woken < 2; tries++) usleep(10000);
+    if (g_woken != 2) fprintf(stderr, "signal all: %d of 2 waiters woke\n", (int)g_woken);
+    return g_woken == 2;
+}
+
+// With no waiter to wake, OSSignalEventAll leaves an auto-reset event signaled, as OSSignalEvent does.
+bool test_signal_all_without_waiters() {
+    TestProcess &test = *new TestProcess;
+    test.enter();
+    bool ok = true;
+    for (uint32_t initial = 0; initial < 2; initial++) {
+        test.main.ctx.r[4] = initial;
+        test.main.ctx.r[5] = 1;
+        test.call(impl_OSInitEvent, kEvent);
+        test.call(impl_OSSignalEventAll, kEvent);
+        bool value = g_tables->events[kEvent].value;
+        if (!value) fprintf(stderr, "signal all without waiters: initial %u left the event clear\n", initial);
+        ok = ok && value;
+    }
+    test.leave();
+    return ok;
 }
 
 // Mutexes a thread holds when it exits or returns are free for others.
@@ -378,6 +509,38 @@ bool test_exited_process_threads() {
     return running == before + 2 && after == before && !threads;
 }
 
+// On the recompiled coreinit, host system threads (Latte CP, vsync, audio) must be type 1 (App IO,
+// internal priorities 32..63) so coreinit's __OSSetMaxSchedulingBand(1) in OSDrivers_Done does not
+// freeze them while GX2Driver_OnReleaseForeground waits for timestamps and vsync.
+bool test_coreinit_system_thread_band() {
+    TestProcess &test = *new TestProcess;
+    g_runs_coreinit = true;
+    g_running_ctx = &test.main.ctx;
+    test.main.ctx.r[1] = 0x30010000;
+    uint32_t saved_args[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+    memcpy(&test.main.ctx.r[3], saved_args, sizeof saved_args);
+
+    auto check = [&](bool with_create_type) {
+        g_link_create_thread_type = with_create_type;
+        g_fake_create = {};
+        test.enter();
+        start_system_thread("Latte CP", [](PPCContext *) {}, -1, 16);
+        test.leave();
+        bool ok = g_fake_create.resumed_type == 1 && g_fake_create.resumed_eff_prio == 48 &&
+                  g_fake_create.resumed_base_prio == 48 && test.main.ctx.r[1] == 0x30010000 &&
+                  memcmp(&test.main.ctx.r[3], saved_args, sizeof saved_args) == 0 &&
+                  (!with_create_type || (g_fake_create.called_type && g_fake_create.stack_type == 1));
+        if (!ok)
+            fprintf(stderr,
+                    "coreinit system thread (with_type=%d): called_type=%d stack_type=%u resumed type=%u prio=%u/%u "
+                    "sp=%08X\n",
+                    with_create_type, g_fake_create.called_type, g_fake_create.stack_type, g_fake_create.resumed_type,
+                    g_fake_create.resumed_eff_prio, g_fake_create.resumed_base_prio, test.main.ctx.r[1]);
+        return ok;
+    };
+    return check(false) && check(true);
+}
+
 // Runs a test in a child process, so the threads one leaves behind do not affect the next.
 bool run(bool (*test)()) {
     fflush(stderr);
@@ -401,10 +564,14 @@ int main() {
         return 1;
     }
     bool interrupts = run(test_interrupt_callback);
+    bool affinity = run(test_affinity_of_running_thread);
     bool suspend = run(test_suspend);
+    bool signal_all = run(test_signal_all_auto_reset);
+    bool signal_none = run(test_signal_all_without_waiters);
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
     bool exited = run(test_exited_process_threads);
-    if (!interrupts || !suspend || !mutexes || !alarm || !exited) return 1;
+    bool band = run(test_coreinit_system_thread_band);
+    if (!interrupts || !affinity || !suspend || !signal_all || !signal_none || !mutexes || !alarm || !exited || !band) return 1;
     puts("threads_test: ok");
 }

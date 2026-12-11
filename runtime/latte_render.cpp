@@ -32,6 +32,11 @@ struct Surfaces {
     gx2::State draw_state{};
     std::array<std::array<uint32_t, 7>, 16> state_tex_words[2]{};
     bool state_tex_valid[2][16]{};
+    // Direct-mapped memo of effective_address results that cannot change.
+    struct Resolved {
+        uint32_t address = 0, size = 0, result = 0;
+    };
+    Resolved resolved[64];
 };
 ProcessLocal<Surfaces> surfaces;
 bool saved_bucket{};
@@ -42,10 +47,18 @@ void unsupported(const char *name, uint32_t value) {
 }
 
 uint32_t effective_address(uint32_t address, uint32_t size) {
+    auto &memo = surfaces->resolved[(address * 0x9E3779B1u ^ size * 0x85EBCA6Bu) >> 26];
+    if (memo.result && memo.address == address && memo.size == size) return memo.result;
+    uint32_t result;
     // MEM1 is visible to Latte at zero and to Espresso at 0xF4000000.
     if (uint64_t(address) + size <= 0x02000000 && mapped_memory(0xF4000000 + address, size))
-        return 0xF4000000 + address;
-    return address && mapped_memory(address, size) ? address : 0;
+        result = 0xF4000000 + address;
+    else
+        result = address && mapped_memory(address, size) ? address : 0;
+    // Mappings only grow, so a result stays valid. A low address that resolved to itself
+    // does not: a later MEM1 mapping can supersede it.
+    if (result && (address >= 0x02000000 || result != address)) memo = {address, size, result};
+    return result;
 }
 
 bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
@@ -176,13 +189,14 @@ void resolve_box(const Processor &cp) {
 void prepare_renderer() { gx2::renderer().prepare_startup(); }
 
 void render_draw(Processor &cp) {
-    surfaces->rendered = true;
-    if (surfaces->last_batch_id != cp.batch_id()) {
-        surfaces->last_batch_id = cp.batch_id();
+    Surfaces &sf = *surfaces;
+    sf.rendered = true;
+    if (sf.last_batch_id != cp.batch_id()) {
+        sf.last_batch_id = cp.batch_id();
         gx2::renderer().begin_batch();
     }
     const Draw &d = cp.last_draw;
-    gx2::State &s = surfaces->draw_state;
+    gx2::State &s = sf.draw_state;
     // Reset only fields actually consumed by the renderer; skip unused 8 KB legacy uniform arrays.
     std::memset(s.color_set, 0, sizeof(s.color_set));
     for (auto &m : s.channel_masks) m = 15;
@@ -281,7 +295,7 @@ void render_draw(Processor &cp) {
                                           format, layers > 1 ? 5 : 1, layers))
                 return unsupported("color layout", cp.reg(0x280A0 + 4*i));
             if (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) color.surface.aa = aa;
-            surfaces->targets[t.address] = color.surface;
+            sf.targets[t.address] = color.surface;
             color.view_first_slice = first;
             color.view_num_slices = 1;
             s.color_set[i] = true;
@@ -306,7 +320,7 @@ void render_draw(Processor &cp) {
         s.depth_buffer.view_first_slice = slice;
         s.depth_set = true;
         s.depth_buffer.surface.aa = aa;
-        if (aa) surfaces->multisample_depth.insert(cp.reg(0x2800C) << 8);
+        if (aa) sf.multisample_depth.insert(cp.reg(0x2800C) << 8);
         s.depth_test = db & 2;
         s.depth_write = db & 4;
         s.depth_func = (db >> 4) & 7;
@@ -461,10 +475,10 @@ void render_draw(Processor &cp) {
         }
         if (s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height)
             return unsupported("scissored depth clear", info);
-        if (!surfaces->logged_depth_clear && latte_log) {
+        if (!sf.logged_depth_clear && latte_log) {
             log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X",
                      uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
-            surfaces->logged_depth_clear = true;
+            sf.logged_depth_clear = true;
         }
         if (!(flags & (1 << 16))) {
             float lo = reg_float(0x282D0), hi = reg_float(0x282D4);
@@ -503,22 +517,22 @@ void render_draw(Processor &cp) {
             bool &set = stage == 2 ? gs->texture_set[i] : stage ? s.vertex_texture_set[i] : s.pixel_texture_set[i];
             if (words[6] >> 30 != 2) {
                 set = false;
-                if (stage < 2) surfaces->state_tex_valid[stage][i] = false;
+                if (stage < 2) sf.state_tex_valid[stage][i] = false;
                 continue;
             }
-            if (stage < 2 && surfaces->state_tex_valid[stage][i] &&
-                std::memcmp(surfaces->state_tex_words[stage][i].data(), words, 7 * sizeof(uint32_t)) == 0) {
+            if (stage < 2 && sf.state_tex_valid[stage][i] &&
+                std::memcmp(sf.state_tex_words[stage][i].data(), words, 7 * sizeof(uint32_t)) == 0) {
                 set = true;
                 continue;
             }
             auto &t = stage == 2 ? gs->textures[i] : stage ? s.vertex_textures[i] : s.pixel_textures[i];
-            auto &cached = surfaces->descriptors[stage][i];
+            auto &cached = sf.descriptors[stage][i];
             if (std::memcmp(cached.words.data(), words, 7 * sizeof(uint32_t)) == 0) {
                 t = cached.texture;
                 set = true;
                 if (stage < 2) {
-                    surfaces->state_tex_words[stage][i] = cached.words;
-                    surfaces->state_tex_valid[stage][i] = true;
+                    sf.state_tex_words[stage][i] = cached.words;
+                    sf.state_tex_valid[stage][i] = true;
                 }
             } else {
                 t = {};
@@ -529,19 +543,19 @@ void render_draw(Processor &cp) {
                         std::copy_n(words, cached.words.size(), cached.words.begin());
                         cached.texture = t;
                         if (stage < 2) {
-                            surfaces->state_tex_words[stage][i] = cached.words;
-                            surfaces->state_tex_valid[stage][i] = true;
+                            sf.state_tex_words[stage][i] = cached.words;
+                            sf.state_tex_valid[stage][i] = true;
                         }
                     } else if (stage < 2) {
-                        surfaces->state_tex_valid[stage][i] = false;
+                        sf.state_tex_valid[stage][i] = false;
                     }
                 } else if (stage < 2) {
-                    surfaces->state_tex_valid[stage][i] = false;
+                    sf.state_tex_valid[stage][i] = false;
                 }
             }
             if (!set) {
                 uint32_t format = cp.reg(base + 4) >> 26;
-                if (!surfaces->unsupported.contains({"texture descriptor", format}))
+                if (!sf.unsupported.contains({"texture descriptor", format}))
                     log_line("Latte resource %X: %08X %08X %08X %08X %08X %08X %08X", base,
                              cp.reg(base), cp.reg(base+4), cp.reg(base+8), cp.reg(base+12),
                              cp.reg(base+16), cp.reg(base+20), cp.reg(base+24));

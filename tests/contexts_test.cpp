@@ -30,6 +30,13 @@ __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void crash_thread_init() {}
+namespace display {
+void quit(int) {}
+} // namespace display
+const std::vector<Process *> &processes() {
+    static std::vector<Process *> none;
+    return none;
+}
 uint64_t os_ticks() { return 0; }
 uint32_t bundle_link_or_zero(const char *) { return 0; }
 ppc_func_t *ppc_lookup(uint32_t) { abort(); }
@@ -79,6 +86,26 @@ bool test_exiting_thread_vehicle(Process &process) {
     return reused && kept;
 }
 
+// Freeing a timer whose interrupt is pending takes the interrupt back, so no source is left without a callback.
+bool test_free_timer_drops_pending(Process &process) {
+    Cores &cores = g_cores.of(process);
+    PPCContext c{};
+    c.core = 1;
+    sched_enter();
+    c.r[3] = 0x02000000;
+    c.r[4] = 0x02001000;
+    c.r[5] = 0x02002000;
+    kernel::timer_call(&c, 0x0B);
+    uint32_t id = c.r[3];
+    kernel::set_pending(&process, 1, 1u << 0);
+    c.r[3] = id;
+    kernel::timer_call(&c, 0x0C);
+    uint32_t pending = cores.core[1].pending, word = ld32(kernel::core_word(1, kernel::kWordPending));
+    sched_leave();
+    if (pending || word) fprintf(stderr, "freed timer: pending sources %08x, pending word %u\n", pending, word);
+    return !pending && !word;
+}
+
 // The vehicles of an exited process end their host threads and are freed.
 bool test_exited_process_vehicles(Process &process, int before) {
     Cores &cores = g_cores.of(process);
@@ -109,9 +136,12 @@ int main() {
     process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                                   -1, 0);
     ProcessScope scope(&process);
+    // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.
+    std::thread([] {}).join();
     int before = task_count();
     bool reused = test_exiting_thread_vehicle(process);
+    bool freed = test_free_timer_drops_pending(process);
     bool ended = test_exited_process_vehicles(process, before);
-    if (!reused || !ended) return 1;
+    if (!reused || !freed || !ended) return 1;
     puts("contexts_test: ok");
 }

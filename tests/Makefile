@@ -147,7 +147,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -162,6 +162,8 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
+	$(BUILD)/geometry_test
+	$(BUILD)/coreinit_test
 
 # The Menu golden needs the locally prepared real bundles and private test NAND.
 check-latte-menu:
@@ -177,7 +179,7 @@ $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../r
 
 $(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/iosu_ipc.cpp -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp -lpthread -ldl
 
 $(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
@@ -198,6 +200,14 @@ $(BUILD)/contexts_test: contexts_test.cpp ../runtime/threads.cpp ../runtime/cont
 $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
+
+$(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/kernel.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
+
+$(BUILD)/geometry_test: geometry_test.cpp ../runtime/display_geometry.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ geometry_test.cpp $(shell pkg-config --cflags sdl3)
 
 $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
@@ -245,3 +255,67 @@ $(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../r
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp
+
+# ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
+.PHONY: check-ppc-helpers
+check: check-ppc-helpers
+check-ppc-helpers: $(BUILD)/ppc_helpers_test
+	$(BUILD)/ppc_helpers_test
+
+# The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
+$(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
+	mkdir -p $(BUILD)
+	flags="$(FLAGS_NEW)"; \
+	test -n "$$flags" || { echo "ppc_helpers_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
+	$(CC) $$flags -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 -o $@ ppc_helpers_test.c -lm
+
+# Build flags of the generated code (recomp.mk): the shipped flags must give the same bits as the flags
+# used before -march and -fno-math-errno, and leave no libm call for fma, nearbyint or sqrt.
+FLAGS_OLD := -O1 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
+FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
+
+.PHONY: check-recomp-flags
+check: check-recomp-flags
+# Always rebuilt, so a stale binary cannot skip the PLT gate. The gate only applies to x86-64-v3 flags.
+check-recomp-flags:
+	mkdir -p $(BUILD)
+	$(CC) $(FLAGS_OLD) -o $(BUILD)/recomp_flags_old recomp_flags_test.c -lm
+	flags="$(FLAGS_NEW)"; \
+	test -n "$$flags" || { echo "check-recomp-flags: recomp.mk gave no flags (its error is above)"; exit 1; }; \
+	$(CC) $$flags -o $(BUILD)/recomp_flags_new recomp_flags_test.c -lm || exit 1; \
+	case "$$flags" in \
+	*x86-64-v3*) \
+		objdump -d $(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.dis || exit 1; \
+		! grep -E '<(fma|nearbyint|sqrt)@plt>' $(BUILD)/recomp_flags_new.dis || exit 1;; \
+	*) echo "check-recomp-flags: flags are not x86-64-v3, PLT gate skipped";; \
+	esac
+	$(BUILD)/recomp_flags_old >$(BUILD)/recomp_flags_old.out
+	$(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.out
+	cmp $(BUILD)/recomp_flags_old.out $(BUILD)/recomp_flags_new.out
+
+# Scope 4: draw address lookups (latte_render.cpp), a case of gx2_vk_raster_test.
+.PHONY: check-draw-lookups
+check-vulkan: check-draw-lookups
+check-draw-lookups: $(BUILD)/gx2_vk_raster_test
+	RECOMP_VK_VALIDATION=1 $< draw-address-lookups
+
+# Vulkan resources and device (scope 6) tests.
+.PHONY: check-vulkan-resources
+check-vulkan: check-vulkan-resources
+check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
+	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
+	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
+	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap
+	RECOMP_VK_VALIDATION=1 $< depth-copy-shared-page
+	RECOMP_VK_VALIDATION=1 $< geometry-rewrites
+	RECOMP_VK_VALIDATION=1 $< geometry-key-hash
+	RECOMP_VK_VALIDATION=1 $< depth-allocation-failure
+
+.PHONY: check-hash
+check: check-hash
+check-hash: $(BUILD)/hash_test
+	$(BUILD)/hash_test
+
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp

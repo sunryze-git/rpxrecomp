@@ -386,6 +386,8 @@ int32_t open(Lock &lock, uint32_t client, const std::string &path, uint32_t path
 // A request the kernel sends itself to a manager, for a client; `next` gets the result.
 void kernel_request(uint32_t client, Handle *handle, uint32_t command, const std::array<uint32_t, 5> &args,
                     std::function<void(int32_t)> next) {
+    // A chained request may find the handle cleared by unregistering its manager, or reused.
+    if (command != kOpen && (!handle->manager || handle->state != Handle::State::Open)) return next(kUnregistered);
     Completion completion;
     completion.done = [next](Lock &, int32_t result) { next(result); };
     int32_t result = send_request(client, handle, *handle->manager, command, args, std::move(completion));
@@ -405,6 +407,13 @@ Handle *kernel_open_handle(uint32_t client, const std::string &path) {
 
 std::array<uint32_t, 5> kernel_open_args(const Handle &handle, uint32_t mode) {
     return {0, (uint32_t)handle.path.size() + 1, mode, 0xFFFFFFFF, 0xFFFFFFFF};
+}
+
+// Ends the kernel's use of a handle, then frees its block. Unregistering the manager clears the handle,
+// and another open may have taken its slot: `value` is the handle's value from when it was opened.
+void close_kernel_handle(uint32_t client, Handle *handle, uint32_t value, uint32_t block) {
+    if (handle->state != Handle::State::Open || handle->value != value) return bridge_free(block);
+    kernel_request(client, handle, kClose, {}, [block](int32_t) { bridge_free(block); });
 }
 
 // The services of the IOSU processes the host stands in for, which MCP starts with the others.
@@ -456,11 +465,11 @@ void register_host_service(const HostService &service) {
     }
     memset(IMEM(block), 0, kPmNameSize + 4);
     strncpy((char *)IMEM(block), service.path, kPmNameSize - 1);
-    uint32_t pid = service.pid;
+    uint32_t pid = service.pid, value = handle->value;
     std::string path = service.path;
-    auto fail = [pid, path, handle, block](const char *step, int32_t result) {
+    auto fail = [pid, path, handle, value, block](const char *step, int32_t result) {
         log_line("iosu: %s's %s for %s fails: %d", process_name(pid), step, path.c_str(), result);
-        kernel_request(pid, handle, kClose, {}, [block](int32_t) { bridge_free(block); });
+        close_kernel_handle(pid, handle, value, block);
     };
     kernel_request(pid, handle, kOpen, kernel_open_args(*handle, 0), [=](int32_t result) {
         if (result < 0) {
@@ -750,8 +759,8 @@ constexpr uint32_t kMcpCodegenSize = 0x68 + 0x1124, kMcpCodegenCore = 0x68 + 0x1
 Handle *g_ppc_mcp;
 
 // A request of the PowerPC kernel's client, made with the runtime lock held, which waits there for
-// the answer as forward() does.
-int32_t ppc_kernel_wait(Handle *handle, uint32_t command, const std::array<uint32_t, 5> &args) {
+// the answer as forward() does. `value` is the handle's value from when the caller took it.
+int32_t ppc_kernel_wait(Handle *handle, uint32_t value, uint32_t command, const std::array<uint32_t, 5> &args) {
     struct Answer {
         bool done = false;
         int32_t result = 0;
@@ -767,6 +776,10 @@ int32_t ppc_kernel_wait(Handle *handle, uint32_t command, const std::array<uint3
     };
     {
         Lock lock(g_kernel);
+        // Unregistering clears the handle, and another kernel open may have taken its slot.
+        if (!handle || !handle->manager || handle->value != value ||
+            (command != kOpen && handle->state != Handle::State::Open))
+            return kUnregistered;
         int32_t result = send_request(kPpcKernel, handle, *handle->manager, command, args, std::move(completion));
         if (result < 0) return settle(command, handle, result);
     }
@@ -788,16 +801,27 @@ uint32_t mcp_block(uint64_t title, uint32_t partition) {
 // The kernel's request to prepare a title or launch it, which waits for MCP. The kernel opens
 // /dev/mcp on first use.
 int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, CodegenInfo *codegen = nullptr) {
-    if (!g_ppc_mcp) {
+    Handle *mcp;
+    uint32_t mcp_value = 0;
+    {
+        Lock lock(g_kernel);
+        mcp = g_ppc_mcp;
+        if (mcp) mcp_value = mcp->value;
+    }
+    if (!mcp) {
         Handle *handle;
         {
             Lock lock(g_kernel);
             handle = kernel_open_handle(kPpcKernel, "/dev/mcp");
+            if (handle) mcp_value = handle->value;
         }
         if (!handle) return kNotFound;
-        int32_t result = ppc_kernel_wait(handle, kOpen, kernel_open_args(*handle, 0));
+        int32_t result = ppc_kernel_wait(handle, mcp_value, kOpen, kernel_open_args(*handle, 0));
         if (result < 0) return result;
-        g_ppc_mcp = handle;
+        Lock lock(g_kernel);
+        // The open's result is the handle's value; MCP may have unregistered since it answered.
+        if (handle->state != Handle::State::Open || handle->value != (uint32_t)result) return kUnregistered;
+        g_ppc_mcp = mcp = handle;
     }
     uint32_t block;
     {
@@ -808,7 +832,7 @@ int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, 
     }
     uint32_t in = command == kMcpPartitionTitles ? 0 : block;
     uint32_t out = command == kMcpPrepareTitle || command == kMcpPartitionTitles ? block : 0;
-    int32_t result = ppc_kernel_wait(g_ppc_mcp, kIoctl,
+    int32_t result = ppc_kernel_wait(mcp, mcp_value, kIoctl,
                                      {command, in, in ? kMcpBlockSize : 0, out, out ? kMcpBlockSize : 0});
     Lock lock(g_kernel);
     if (result >= 0 && codegen)
@@ -835,16 +859,17 @@ void press_home_button(const Process &process) {
     }
     const uint32_t words[] = {kImHomeButton, kImPadDrc, 0, block, kImStateSize, block};
     for (uint32_t i = 0; i < 6; i++) ist32(block + 4 * i, words[i]);
-    kernel_request(client, handle, kOpen, kernel_open_args(*handle, 0), [client, handle, block](int32_t result) {
+    uint32_t value = handle->value;
+    kernel_request(client, handle, kOpen, kernel_open_args(*handle, 0), [client, handle, value, block](int32_t result) {
         if (result < 0) {
             log_line("iosu: opening /dev/im for the HOME button fails: %d", result);
             bridge_free(block);
             return;
         }
         std::array<uint32_t, 5> args{kImSetDeviceState, 1, 0, block + kImStateSize, 0};
-        kernel_request(client, handle, kIoctlv, args, [client, handle, block](int32_t result) {
+        kernel_request(client, handle, kIoctlv, args, [client, handle, value, block](int32_t result) {
             if (result < 0) log_line("iosu: /dev/im refuses the HOME button: %d", result);
-            kernel_request(client, handle, kClose, {}, [block](int32_t) { bridge_free(block); });
+            close_kernel_handle(client, handle, value, block);
         });
     });
 }
@@ -862,7 +887,7 @@ int32_t launch_title(uint32_t upid, uint64_t title_id, CodegenInfo &codegen) {
 // requests in order, so the close is done before the partition's next launch.
 void close_title(uint32_t upid) {
     Lock lock(g_kernel);
-    uint32_t block = g_ppc_mcp ? mcp_block(0, ppc_partition(upid)) : 0;
+    uint32_t block = g_ppc_mcp && g_ppc_mcp->manager ? mcp_block(0, ppc_partition(upid)) : 0;
     if (!block) return;
     Completion completion;
     completion.done = [block](Lock &, int32_t result) {
@@ -1010,6 +1035,7 @@ bool ipc_syscall(Lock &lock, ARMContext *c, uint32_t number, int32_t &result) {
         for (auto &slots : g_handles)
             for (Handle &handle : slots)
                 if (handle.manager == &found->second) {
+                    if (&handle == g_ppc_mcp) g_ppc_mcp = nullptr;
                     handle = Handle{};
                     result++;
                 }

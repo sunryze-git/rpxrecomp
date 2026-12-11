@@ -807,6 +807,8 @@ void find_titles() {
     if (g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
 }
 
+bool has_title(uint64_t title_id) { return g_titles.contains(title_id); }
+
 Process *load_title(uint64_t title_id) {
     auto found = g_titles.find(title_id);
     if (found == g_titles.end()) return nullptr;
@@ -841,7 +843,7 @@ int main(int argc, char **argv) {
     const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argv[1]));
     if (system) {
         find_titles();
-        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner});
+        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title});
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);

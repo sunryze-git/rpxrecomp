@@ -642,8 +642,16 @@ fn paired(i: Insn) -> Option<String> {
     let (d, a, b, cc) = (i.d(), i.a(), i.b(), i.c());
     let (a0, b0, c0) = (f(a), f(b), f(cc));
     let (a1, b1, c1) = (p(a), p(b), p(cc));
-    let pair = |x: String, y: String| Some(pair(d, &x, &y));
-    let bits = |x: String, y: String| Some(pair_bits(d, &x, &y));
+    // Only these forms have an Rc bit; it is reserved in the compares, indexed loads and stores
+    // and dcbz_l.
+    let record = |mut text: String| {
+        if i.rc() {
+            text.push_str(" cr1 = c->fpscr >> 28;");
+        }
+        Some(text)
+    };
+    let pair = |x: String, y: String| record(pair(d, &x, &y));
+    let bits = |x: String, y: String| record(pair_bits(d, &x, &y));
     let lanes = |op: &str| pair(format!("{a0} {op} {b0}"), format!("{a1} {op} {b1}"));
     let times = |lo: &str, hi: &str| pair(format!("{a0} * {lo}"), format!("{a1} * {hi}"));
     // fma(a, c, b) per lane, with optional negation of b and of the result.
@@ -664,7 +672,7 @@ fn paired(i: Insn) -> Option<String> {
         20 => return lanes("-"),
         21 => return lanes("+"),
         23 => {
-            return pair(
+            return bits(
                 format!("{a0} >= 0.0 ? {c0} : {b0}"),
                 format!("{a1} >= 0.0 ? {c1} : {b1}"),
             );
@@ -899,13 +907,16 @@ mod tests {
     #[test]
     fn paired_moves_copy_their_lanes() {
         let body = with_insns(
-            "double f1, ps1, f2, ps2, f3, ps3;
+            "double f1, ps1, f2, ps2, f3, ps3, f4, ps4;
             f2 = 0.1; ps2 = bits_f64(0x7FF0000020000000ull); f3 = 0.2; ps3 = -0.3;
             $0 if (f1 != 0.1 || f64_bits(ps1) != 0x7FF0000020000000ull) return 1;
             $1 if (f64_bits(f1) != 0x7FF0000020000000ull || ps1 != 0.2) return 2;
             $2 if (f1 != -0.1 || f64_bits(ps1) != 0xFFF0000020000000ull) return 3;
             $3 if (f1 != -0.1 || f64_bits(ps1) != 0xFFF0000020000000ull) return 4;
             $4 if (f1 != 0.2 || ps1 != 0.3) return 5;
+            f2 = 1.0; ps2 = -1.0; f3 = 0.7; ps3 = 0.8; f4 = 0.1; ps4 = bits_f64(0x7FF0000020000000ull);
+            $5 if (f1 != 0.1 || ps1 != 0.8) return 6;
+            f2 = -1.0; ps2 = 1.0; $5 if (f1 != 0.7 || f64_bits(ps1) != 0x7FF0000020000000ull) return 7;
             return 0;",
             &[
                 // ps_mr f1,f2; ps_merge10 f1,f2,f3; ps_neg f1,f2; ps_nabs f1,f2; ps_abs f1,f3
@@ -914,9 +925,39 @@ mod tests {
                 x_form(4, 1, 0, 2, 40),
                 x_form(4, 1, 0, 2, 136),
                 x_form(4, 1, 0, 3, 264),
+                // ps_sel f1,f2,f3,f4
+                x_form(4, 1, 2, 3, 23) | 4 << 6,
             ],
         );
         run_c("paired", &body);
+    }
+
+    #[test]
+    fn paired_record_forms_copy_fpscr_to_cr1() {
+        let body = with_insns(
+            "double f1, ps1, f2 = 1.0, ps2 = 2.0, f3 = 3.0, ps3 = 4.0; uint8_t cr1 = 0;
+            c->fpscr = 0xF0000000u;
+            $0 if (cr1 != 0xF || f1 != 4.0 || ps1 != 6.0) return 1;
+            cr1 = 0; $1 if (cr1 != 0) return 2;
+            return 0;",
+            // ps_add. f1,f2,f3; ps_add f1,f2,f3
+            &[x_form(4, 1, 2, 3, 21) | 1, x_form(4, 1, 2, 3, 21)],
+        );
+        run_c("paired_cr1", &body);
+        // Arithmetic, move, merge and sign forms record; compares, indexed psq and dcbz_l do not.
+        let recording = [
+            10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31, 40, 72, 136, 264,
+            528, 560, 592, 624,
+        ];
+        for xo in recording {
+            let text = translate(x_form(4, 1, 2, 3, xo) | 1, 0).unwrap();
+            assert!(text.ends_with("cr1 = c->fpscr >> 28;"), "xo {xo}: {text}");
+            assert!(!translate(x_form(4, 1, 2, 3, xo), 0).unwrap().contains("cr1"), "xo {xo}");
+        }
+        for xo in [0, 32, 64, 96, 6, 7, 38, 39, 1014] {
+            let text = translate(x_form(4, 1, 2, 3, xo) | 1, 0).unwrap();
+            assert!(!text.contains("cr1 ="), "xo {xo}: {text}");
+        }
     }
 
     #[test]

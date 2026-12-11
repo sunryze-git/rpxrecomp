@@ -196,6 +196,8 @@ constexpr uint32_t kEntryLoaded = 1, kEntryUnloaded = 2;
 constexpr int32_t kModuleNotFound = (int32_t)0xBAD10017;
 constexpr int kMaxModules = 64;
 ProcessLocal<std::array<uint32_t, kMaxModules>> g_module_references;
+// The context of the thread running a module's entry point, which other threads wait for.
+ProcessLocal<std::array<const PPCContext *, kMaxModules>> g_module_busy;
 
 int find_module(const char *text) {
     int module = module_by_name(text);
@@ -219,10 +221,22 @@ uint32_t module_export(int module, bool is_data, const char *name) {
 // Runs a library's entry point. Called with the runtime lock held; guest code runs without it.
 void run_entry(PPCContext *c, int module, uint32_t reason) {
     uint32_t saved[4] = {c->r[3], c->r[4], c->r[5], c->r[6]};
+    const PPCContext *&busy = (*g_module_busy)[module];
+    const PPCContext *outer = busy;
+    busy = c;
     sched_leave();
     guest_call(c, current_bundle().modules[module].entry, kModuleHandleBase + module, reason);
     sched_enter();
+    busy = outer;
     memcpy(&c->r[3], saved, sizeof saved);
+}
+
+// Waits until no other thread is running the module's entry point. An entry point that acquires
+// its own library again does not wait for itself. The recompiled coreinit forbids blocking the
+// core in host code, so the wait sleeps in short steps. Clobbers the argument registers.
+void wait_for_entry(PPCContext *c, int module) {
+    const PPCContext *&busy = (*g_module_busy)[module];
+    while (busy && busy != c) hle_wait_until(c, os_ticks() + kTicksPerSecond / 1000);
 }
 
 // Adds the libraries `module` imports, then `module` itself, to `order`.
@@ -268,10 +282,14 @@ HLE(OSDynLoad_Acquire) {
         RETURN(0);
     }
     uint32_t out = ARG(1);
-    // The program itself is already running; a library starts on its first reference.
-    if (module > 0 && (*g_module_references)[module]++ == 0) {
-        module_load_image(module);
-        run_entry(c, module, kEntryLoaded);
+    // The program itself is already running; a library starts on its first reference, and is not
+    // handed out before its entry point has returned.
+    if (module > 0) {
+        wait_for_entry(c, module);
+        if ((*g_module_references)[module]++ == 0) {
+            module_load_image(module);
+            run_entry(c, module, kEntryLoaded);
+        }
     }
     st32(out, kModuleHandleBase + module);
     RETURN(0);
@@ -279,6 +297,7 @@ HLE(OSDynLoad_Acquire) {
 
 HLE(OSDynLoad_Release) {
     int module = module_of(ARG(0));
+    if (module > 0) wait_for_entry(c, module);
     uint32_t *references = g_module_references->data();
     if (module > 0 && references[module] && --references[module] == 0) run_entry(c, module, kEntryUnloaded);
 }

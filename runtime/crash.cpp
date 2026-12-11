@@ -298,7 +298,8 @@ void write_report(const char *kind, const char *reason, const ucontext_t *contex
     }
     emit(kFile, "\nthreads:\n");
     threads_for_each(thread_entry);
-    for (const Process *process : processes()) coreinit_threads(*process);
+    for (const Process *process : processes())
+        if (process->mem) coreinit_threads(*process);
     if (g_file >= 0) {
         close(g_file);
         g_file = -1;
@@ -326,7 +327,7 @@ const char *fault_reason(int signal, const siginfo_t *info, const ucontext_t *co
 #endif
         snprintf(text, sizeof text, "%s host address %p", access, info->si_addr);
         for (const Process *process : processes())
-            if (address - (uint64_t)process->mem < (1ull << 32))
+            if (process->mem && address - (uint64_t)process->mem < (1ull << 32))
                 snprintf(text, sizeof text, "%s guest address %08llX, which is not mapped", access,
                          (unsigned long long)(address - (uint64_t)process->mem));
     }

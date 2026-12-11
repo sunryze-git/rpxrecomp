@@ -10,9 +10,12 @@
 #include <cassert>
 #include <bit>
 #include <cstdarg>
+#include <functional>
+#include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
 #include <sys/mman.h>
+#include <sys/resource.h>
 void check_pipeline_archive(gx2::vk::Device &);
 #ifdef GX2_TEST_WRAP_PIPELINE
 #include <condition_variable>
@@ -30,6 +33,7 @@ std::atomic<unsigned> fixture_stage_compiles{};
 std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
+std::atomic<float> last_min_depth{-1.f}, last_max_depth{-1.f};
 std::set<VkQueryPool> occlusion_pools;
 unsigned allocated_occlusion_pools{};
 bool imprecise_occlusion{};
@@ -85,6 +89,8 @@ extern "C" VkResult __wrap_vmaCreateBufferWithAlignment(VmaAllocator allocator, 
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdSetViewport(VkCommandBuffer,uint32_t,uint32_t,const VkViewport *);
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetViewport(VkCommandBuffer cmd,uint32_t first,uint32_t count,const VkViewport *state) {
     ++viewports;
+    last_min_depth = state->minDepth;
+    last_max_depth = state->maxDepth;
     __real_vkCmdSetViewport(cmd,first,count,state);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice,VkFormat,VkFormatProperties *);
@@ -144,6 +150,8 @@ std::vector<Type> &types() { static std::vector<Type> t; return t; }
 std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 bool shutdown_owner_teardown{};
+std::atomic<unsigned> mapped_calls{};
+bool lookup_window{}, mem1_alias{};
 constexpr uint32_t target = 0x10000, vs = 0x1000, ps = 0x1200, fs = 0x1400, positions = 0x2000;
 alignas(4096) uint8_t low_ram[0x50000];
 uint8_t *ram = low_ram;
@@ -1000,6 +1008,14 @@ void depth_clear_words(latte::Processor &cp, bool foreground = false) {
     constexpr uint32_t raw = 0xef753213;
     MEM(target)[-1] = 0x51;
     MEM(target)[depth.image_size] = 0xb3;
+    // A uniform word and a word with varying bytes take different fill paths.
+    for (const uint32_t word : {0x3d3d3d3du,0x00ff00ffu}) {
+        gx2::renderer().clear_depth_words(depth,word);
+        if (foreground) gx2::renderer().store_surfaces(target,depth.image_size);
+        for (uint32_t i = 0; i < depth.image_size; ++i)
+            assert(MEM(target)[i] == uint8_t(word >> (8*(i % 4))));
+        assert(MEM(target)[-1] == 0x51 && MEM(target)[depth.image_size] == 0xb3);
+    }
     gx2::renderer().clear_depth_words(depth,raw);
     if (foreground) gx2::renderer().store_surfaces(target,depth.image_size);
     for (uint32_t i = 0; i < depth.image_size; ++i)
@@ -1019,6 +1035,120 @@ void depth_clear_words(latte::Processor &cp, bool foreground = false) {
         std::memcpy(&word,MEM(target),sizeof word);
         assert(word == std::bit_cast<uint32_t>(0.75f));
     }
+}
+
+// The raw fill must not take one write-protect fault per page of the surface.
+void depth_clear_faults() {
+    auto depth = fixture_surface(target,0x0e);
+    depth.width = depth.height = 256;
+    gx2::calc_surface(depth);
+    const gx2::TextureSpan probe{target,uint32_t(depth.image_size)};
+    gx2::WriteTracker tracker;
+    if (!tracker.track(probe)) return;
+    tracker.untrack(probe);
+    auto &backend = gx2::renderer();
+    constexpr uint32_t raw = 0xef753213;
+    // The first clear creates the target and its watch.
+    backend.clear_depth_words(depth,raw);
+    rusage before, after;
+    getrusage(RUSAGE_THREAD,&before);
+    backend.clear_depth_words(depth,raw ^ 1);
+    getrusage(RUSAGE_THREAD,&after);
+    const auto faults = after.ru_minflt - before.ru_minflt;
+    std::fprintf(stderr,"depth_clear_faults: %ld faults, %u pages\n",faults,depth.image_size / gx2::kBlockBytes);
+    assert(faults < depth.image_size / gx2::kBlockBytes / 4);
+    for (uint32_t i = 0; i < depth.image_size; ++i) assert(MEM(target)[i] == uint8_t((raw ^ 1) >> (8*(i % 4))));
+}
+
+// A raw clear ending inside a page that a color target still owns leaves the baseline of that page current:
+// a later CPU write to the rest of the page must not make the color target give up its own bytes.
+void depth_clear_shared_page() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    constexpr uint32_t address = 0x30000;
+    std::fill_n(MEM(address),0x4000,uint8_t(0));
+    auto color = fixture_surface(address);
+    color.width = color.height = 64;
+    gx2::calc_surface(color);
+    auto depth = fixture_surface(address,0x0e);
+    depth.width = 64;
+    depth.height = 24;
+    gx2::calc_surface(depth);
+    assert(color.image_size == 0x4000 && depth.image_size == 0x1800);
+    recorder.clear(resources.color(color).image,{1,0,0,1});
+    resources.written(color);
+    resources.depth(depth);
+    resources.written(depth,0,0,true);
+    std::fill_n(MEM(address),uint32_t(depth.image_size),uint8_t(0x3d));
+    resources.depth_words_written(depth,0x3d3d3d3d);
+    std::fill_n(MEM(address+0x1800),0x100,uint8_t(0x77));
+    resources.guest_changed(address+0x1800,0x100);
+    resources.store_surface(color);
+    for (uint32_t i = 0x1800; i < 0x1900; ++i) assert(MEM(address)[i] == 0x77);
+    for (uint32_t i = 0x1900; i < 0x4000; i += 4)
+        assert(MEM(address)[i] == 0xff && MEM(address)[i+1] == 0 && MEM(address)[i+2] == 0 && MEM(address)[i+3] == 0xff);
+    recorder.finish(true);
+}
+
+// A depth copy over bytes its source no longer owns, on a page a color target still owns, keeps the baseline
+// of that page current like a raw clear does.
+void depth_copy_shared_page() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    constexpr uint32_t address = 0x30000;
+    std::fill_n(MEM(address),0x4000,uint8_t(0));
+    auto color = fixture_surface(address);
+    color.width = color.height = 64;
+    gx2::calc_surface(color);
+    auto depth = fixture_surface(address,0x0e);
+    depth.width = 64;
+    depth.height = 24;
+    gx2::calc_surface(depth);
+    auto copy = fixture_surface(address,5);
+    copy.width = 64;
+    copy.height = 24;
+    gx2::calc_surface(copy);
+    assert(color.image_size == 0x4000 && depth.image_size == 0x1800 && copy.image_size == 0x1800);
+    recorder.clear(resources.color(color).image,{1,0,0,1});
+    resources.written(color);
+    resources.depth(depth);
+    resources.written(depth,0,0,true);
+    std::fill_n(MEM(address),uint32_t(depth.image_size),uint8_t(0x3d));
+    resources.depth_words_written(depth,0x3d3d3d3d);
+    assert(resources.copy_depth(depth,0,copy,0,4,{0,0,64,24}));
+    assert(MEM(address)[0] != 0x3d);
+    std::fill_n(MEM(address+0x1800),0x100,uint8_t(0x77));
+    resources.guest_changed(address+0x1800,0x100);
+    resources.store_surface(color);
+    for (uint32_t i = 0x1800; i < 0x1900; ++i) assert(MEM(address)[i] == 0x77);
+    for (uint32_t i = 0x1900; i < 0x4000; i += 4)
+        assert(MEM(address)[i] == 0xff && MEM(address)[i+1] == 0 && MEM(address)[i+2] == 0 && MEM(address)[i+3] == 0xff);
+    recorder.finish(true);
+}
+
+// A raw depth clear disowns the bytes it wrote, so only the claim of the next depth write copies them.
+void depth_clear_baseline(bool color_overlap) {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    constexpr uint32_t address = 0x30000, word = 0x3d3d3d3d;
+    const auto s = fixture_surface(address,0x0e);
+    if (color_overlap) {
+        const auto color = fixture_surface(address);
+        resources.color(color);
+        resources.written(color);
+    }
+    resources.depth(s);
+    resources.written(s,0,0,true);
+    resources.take_invalidations();
+    std::fill_n(MEM(address),uint32_t(s.image_size),uint8_t(0x3d));
+    resources.depth_words_written(s,word);
+    resources.written(s,0,0,true);
+    assert(resources.take_invalidations().baseline_bytes == uint32_t(s.image_size));
+    recorder.finish(true);
+    if (color_overlap) depth_clear_shared_page();
 }
 
 // The Menu draws a 192x192 Mii mask, then clears a 96x192 face at the same address through a depth alias.
@@ -1101,6 +1231,74 @@ void foreground_msaa_raw_depth() {
         assert(saved == word);
     }
     ram = outgoing;
+}
+
+// Draws only check the state they receive, so every mapped_memory call comes from the draw translation.
+struct StateBackend : gx2::Backend {
+    std::function<void(const gx2::State &)> check;
+    unsigned draws{};
+    void draw(const gx2::State &state, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {
+        ++draws;
+        check(state);
+    }
+    void clear_color(uint32_t, const float[4]) override {}
+    void clear_depth(uint32_t, float, uint32_t, uint32_t) override {}
+    void copy_to_scan(uint32_t, uint32_t) override {}
+    void copy_surface(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+    void invalidate(uint32_t, uint32_t, uint32_t) override {}
+    void swap() override {}
+    std::vector<uint8_t> read_image(const display::Image &) override { return {}; }
+};
+
+void draw_address_lookups(latte::Processor &cp) {
+    constexpr uint32_t base = 0x02100000, window_vs = base + 0x1000, window_ps = base + 0x1200,
+                       window_fs = base + 0x1400, color = base + 0x10000, depth = base + 0x20000,
+                       ubo[]{base + 0x30000, base + 0x31000}, attrib[]{base + 0x40000, base + 0x41000},
+                       image = base + 0x50000;
+    auto backend = std::make_unique<StateBackend>();
+    auto &states = *backend;
+    gpu = std::move(backend);
+    lookup_window = true;
+    uint32_t expected_vs = window_vs;
+    states.check = [&](const gx2::State &state) {
+        assert(state.vertex_shader == expected_vs && state.pixel_shader == window_ps && state.fetch_shader == window_fs);
+        assert(uint32_t(state.color_buffers[0].surface.image) == color && uint32_t(state.depth_buffer.surface.image) == depth);
+        assert(state.pixel_blocks[0].addr == ubo[0] && state.pixel_blocks[1].addr == ubo[1]);
+        assert(state.attrib_buffers[0].addr == attrib[0] && state.attrib_buffers[1].addr == attrib[1]);
+        assert(state.pixel_texture_set[0] && uint32_t(state.pixel_textures[0].surface.image) == image);
+    };
+    std::vector<uint32_t> commands;
+    auto reg = [&](uint32_t address, uint32_t value) { commands.insert(commands.end(), {address / 4, value}); };
+    reg(0x28040, color >> 8); reg(0x28060, (15 << 10) | 3); reg(0x280A0, 0x1A << 2); reg(0x28238, 0xF);
+    reg(0x28808, 0x00CC0000); reg(0x28244, (32 << 16) | 32);
+    for (uint32_t addr : {0x2843C, 0x28440, 0x28444, 0x28448}) reg(addr, std::bit_cast<uint32_t>(16.f));
+    reg(0x28894, window_fs >> 8); reg(0x28898, 4);
+    reg(0x28858, window_vs >> 8); reg(0x2885C, 2);
+    reg(0x28840, window_ps >> 8); reg(0x28844, 1);
+    reg(0x2800C, depth >> 8); reg(0x28000, (15 << 10) | 3); reg(0x28010, 2); reg(0x28800, 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        reg(0x28940 + 4*i, ubo[i] >> 8); reg(0x28140 + 4*i, 1);
+        const uint32_t fetch = 0x38000 + 28 * (320 + i);
+        reg(fetch, attrib[i]); reg(fetch + 4, 23); reg(fetch + 8, 8 << 8); reg(fetch + 24, 3u << 30);
+    }
+    reg(0x38000, 1 | ((32 / 8 - 1) << 8) | (31 << 19)); reg(0x38004, (0x1A << 26) | 31);
+    reg(0x38008, image >> 8); reg(0x38010, 0x688u << 16); reg(0x38018, 2u << 30);
+    reg(0x8958, 4);
+    commands.insert(commands.end(), {0xC0012D00, 3, 2});
+    submit(cp, commands, false);
+    submit(cp, {0xC0012D00, 3, 2}, false);
+    const unsigned before = mapped_calls;
+    constexpr unsigned draws = 200;
+    for (unsigned i = 0; i < draws; ++i) submit(cp, {0xC0012D00, 3, 2}, false);
+    const unsigned calls = mapped_calls - before;
+    std::printf("%u mapped_memory calls in %u identical draws\n", calls, draws);
+    assert(states.draws == 2 + draws && calls <= 2 * draws);
+    // A low address that resolved to itself follows the MEM1 alias once that is mapped.
+    expected_vs = 0x1000;
+    submit(cp, {0x28858 / 4, 0x1000 >> 8, 0xC0012D00, 3, 2}, false);
+    mem1_alias = true;
+    expected_vs = 0xF4001000;
+    for (unsigned i = 0; i < 2; ++i) submit(cp, {0xC0012D00, 3, 2}, false);
 }
 
 void hle_saved_frames() {
@@ -1455,6 +1653,53 @@ void consecutive_draws(latte::Processor &cp) {
     cp.write(0x28240,0);
 }
 
+#ifdef GX2_TEST_WRAP_PIPELINE
+// Strip and list draws of one program share a pipeline, and the logic op of a depth-only draw
+// does not matter (it is also unsupported with RECOMP_VK_DISABLE_OPTIONAL=1).
+void canonical_pipeline_key(latte::Processor &cp, bool async) {
+    submit_triangle(cp,false,0,target,false);
+    gx2::renderer().submit_work(true);
+    auto before_pipelines = base_pipelines_created.load(), before_scopes = render_scopes.load();
+    submit(cp,{0x8958/4,6,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    assert(render_scopes == before_scopes + 1);
+    // Background builds from earlier draws can land in the window.
+    assert(async || base_pipelines_created == before_pipelines);
+    // Blend registers of a slot with blending disabled do not change the pipeline either.
+    before_scopes = render_scopes.load();
+    submit(cp,{0x8958/4,4,0x28780/4,0x00030503,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    assert(render_scopes == before_scopes + 1);
+    assert(async || base_pipelines_created == before_pipelines);
+    submit(cp,{0x28780/4,0},false);
+
+    constexpr uint32_t depth = 0x14000;
+    before_scopes = render_scopes.load();
+    submit(cp,{0x8958/4,4,0x28238/4,0,0x28808/4,0x00880000,0x28000/4,(15 << 10) | 3,0x2800C/4,depth >> 8,
+               0x28010/4,3,0x28800/4,0x76,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    assert(render_scopes == before_scopes + 1);
+    submit(cp,{0x28238/4,15,0x28808/4,0x00cc0000,0x28800/4,0,0x2800C/4,0,0x28010/4,0},false);
+}
+
+// A NaN viewport offset drops the draw before vkCmdSetViewport, and a NaN depth range is replaced.
+void non_finite_viewport(latte::Processor &cp) {
+    constexpr uint32_t nan = 0x7fc00000;
+    submit_triangle(cp,false,0,target,false);
+    gx2::renderer().submit_work(true);
+    const auto before = viewports.load();
+    submit(cp,{0x28440/4,nan,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    assert(viewports == before);
+    // The draw still runs and both depth bounds fall back to 0.
+    submit(cp,{0x28440/4,std::bit_cast<uint32_t>(16.f),0x28818/4,0x30,0x2844C/4,nan,0xC0012D00,3,2},false);
+    gx2::renderer().submit_work(true);
+    assert(viewports == before + 1);
+    assert(last_min_depth == 0.f && last_max_depth == 0.f);
+    submit(cp,{0x28818/4,0},false);
+}
+#endif
+
 void backed_texture_view() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
@@ -1586,6 +1831,66 @@ void geometry_uploads() {
     auto first = sample(original), second = sample(changed);
     assert(recorder.readback(first)[0] == 0);
     assert(recorder.readback(second)[0] == 173);
+}
+
+// A depth target that fails to allocate must leave no image-less entry for a later sample to find.
+void depth_allocation_failure() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    const auto small = fixture_surface(0x20000,0x0e);
+    auto huge = small;
+    huge.width = 8;
+    huge.height = 1u << 16;
+    gx2::calc_surface(huge);
+    bool threw = false;
+    try {
+        resources.depth(huge);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    assert(threw);
+    gx2::Texture texture{};
+    texture.surface = small;
+    texture.view_num_mips = texture.view_num_slices = 1;
+    assert(resources.sample(texture,true).image);
+    recorder.finish(true);
+}
+
+// Aligned vertex buffers must not share a low-bit pattern, as a power-of-two bucket count would use only that.
+void geometry_key_hash() {
+    constexpr uint32_t keys = 4096;
+    std::set<size_t> low_bits;
+    for (uint32_t i = 0; i < keys; ++i)
+        low_bits.insert(gx2::vk::GeometryHash{}(gx2::vk::GeometryKey{0x10000000+i*gx2::kBlockBytes,gx2::kBlockBytes}) & 0xFFF);
+    // Random hashes would fill about 2600 of the 4096 values.
+    assert(low_bits.size() > 2200);
+}
+
+// A buffer rewritten at a fixed address must not use up the geometry cache's byte budget.
+void geometry_rewrites() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    constexpr uint32_t still = 0x10000, rewritten = 0x18000, still_length = gx2::kBlockBytes, rewritten_length = 0x30000;
+    std::fill_n(ram+still,still_length,7);
+    const GeometryKey still_key{still,still_length}, rewritten_key{rewritten,rewritten_length};
+    const auto still_bytes = std::as_bytes(std::span(ram+still,still_length));
+    const auto rewritten_bytes = std::as_bytes(std::span(ram+rewritten,rewritten_length));
+    resources.begin_batch();
+    resources.geometry_data(still_key,still_bytes);
+    const auto cached = resources.geometry_data(still_key,still_bytes);
+    // 400 rewrites of 192 KiB pass the 64 MiB limit twice if every rewrite is counted again.
+    for (unsigned i = 0; i < 400; ++i) {
+        resources.begin_batch();
+        std::fill_n(ram+rewritten,rewritten_length,uint8_t(i));
+        resources.geometry_data(rewritten_key,rewritten_bytes);
+        resources.geometry_data(rewritten_key,rewritten_bytes);
+    }
+    resources.begin_batch();
+    assert(resources.geometry_data(still_key,still_bytes).address == cached.address);
+    recorder.finish(true);
 }
 
 void dual_source(latte::Processor &cp) {
@@ -2308,7 +2613,240 @@ void cpu_scan_after_draw(latte::Processor &cp, bool reuse) {
     }
 }
 
+namespace tile_reference {
+// Frozen copy of the tiled element walk, read_level and write_level as of 619aa93.
+// The optimized versions must match it byte for byte.
+constexpr uint32_t kLinearGeneral = 0, kLinearAligned = 1, kMacroThin1 = 4, kMacroThin2 = 5, kMacroThin4 = 6,
+                   kLinearSpecial = 16, kMacroTileWidth = 32, kMacroTileHeight = 16;
+
+bool is_macro(uint32_t mode) { return mode >= kMacroThin1 && mode != kLinearSpecial; }
+uint32_t aspect_ratio(uint32_t mode) { return mode == kMacroThin2 ? 2 : mode == kMacroThin4 ? 4 : 1; }
+
+uint32_t micro_tile_index(uint32_t x, uint32_t y, uint32_t bpp, bool depth_order) {
+    uint32_t x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1;
+    uint32_t y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
+    if (depth_order) return x0 | y0 << 1 | x1 << 2 | y1 << 3 | x2 << 4 | y2 << 5;
+    uint32_t bits[6];
+    switch (bpp) {
+    case 8: bits[0] = x0, bits[1] = x1, bits[2] = x2, bits[3] = y1, bits[4] = y0, bits[5] = y2; break;
+    case 16: bits[0] = x0, bits[1] = x1, bits[2] = x2, bits[3] = y0, bits[4] = y1, bits[5] = y2; break;
+    case 64: bits[0] = x0, bits[1] = y0, bits[2] = x1, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    case 128: bits[0] = y0, bits[1] = x0, bits[2] = x1, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    default: bits[0] = x0, bits[1] = x1, bits[2] = y0, bits[3] = x2, bits[4] = y1, bits[5] = y2; break;
+    }
+    return bits[0] | bits[1] << 1 | bits[2] << 2 | bits[3] << 3 | bits[4] << 4 | bits[5] << 5;
+}
+
+template <typename Visit> void for_each_element(const gx2::Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, uint32_t &bytes, bool depth_order, Visit visit) {
+    gx2::LevelInfo info = gx2::surface_level_info(surface, level);
+    width = std::max<uint32_t>(surface.width >> level, 1);
+    height = std::max<uint32_t>(surface.height >> level, 1);
+    if (gx2::is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    uint32_t base = level == 0 ? (uint32_t)surface.image
+                               : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+    bytes = info.bpp / 8;
+    if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+        uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+        info.pitch = surface.pitch;
+    const uint64_t slice_bytes = (uint64_t)info.pitch * info.height * bytes;
+    const uint64_t slice_offset = slice * slice_bytes;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        for (uint32_t y = 0; y < height; y++) {
+            const uint32_t row_addr = base + (uint32_t)(slice_offset + (uint64_t)y * row_stride);
+            const size_t row_idx = (size_t)y * width * bytes;
+            for (uint32_t x = 0; x < width; x++)
+                visit(row_idx + (size_t)x * bytes, row_addr + x * bytes);
+        }
+        return;
+    }
+    const uint32_t micro_bytes = 64 * bytes;
+    if (!is_macro(info.tile_mode)) {
+        const uint64_t pitch_tiles = info.pitch / 8;
+        for (uint32_t y = 0; y < height; y++) {
+            const uint64_t y_tile = (uint64_t)(y >> 3) * pitch_tiles;
+            const size_t row_idx = (size_t)y * width * bytes;
+            for (uint32_t x = 0; x < width; x++) {
+                const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
+                const uint64_t off = slice_offset + (uint64_t)micro_bytes * ((x >> 3) + y_tile) + within;
+                visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
+            }
+        }
+        return;
+    }
+    constexpr uint32_t pipes = 2, banks = 4, group_bits = 8, pipe_bits = 1, bank_bits = 2;
+    constexpr uint64_t group_mask = (1u << group_bits) - 1;
+    const uint32_t pipe_swizzle = (surface.swizzle >> 8) & 1, bank_swizzle = (surface.swizzle >> 9) & 3;
+    const uint32_t rotation = pipes * ((banks >> 1) - 1);
+    const uint32_t swizzle_xor = pipe_swizzle + pipes * bank_swizzle + slice * rotation;
+    const uint32_t ratio = aspect_ratio(info.tile_mode);
+    const uint32_t tile_width = kMacroTileWidth / ratio, tile_height = kMacroTileHeight * ratio;
+    const uint64_t tile_bytes = (uint64_t)tile_width * tile_height * bytes;
+    const uint64_t pitch_tiles = info.pitch / tile_width;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t y3 = y >> 3, y4 = y >> 4, y5 = y >> 5;
+        const uint64_t y_tile = (uint64_t)(y / tile_height) * pitch_tiles;
+        const size_t row_idx = (size_t)y * width * bytes;
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t x3 = x >> 3, x4 = x >> 4;
+            uint32_t pipe = (y3 ^ x3) & 1;
+            uint32_t bank = ((y5 ^ x3) & 1) | (((y4 ^ x4) & 1) << 1);
+            uint32_t bank_pipe = ((pipe + pipes * bank) ^ swizzle_xor) & 7u;
+            pipe = bank_pipe & 1u;
+            bank = bank_pipe >> 1;
+            const uint64_t within = (uint64_t)micro_tile_index(x, y, info.bpp, depth_order) * bytes;
+            const uint64_t tile_offset = (x / tile_width + y_tile) * tile_bytes;
+            const uint64_t total = within + ((tile_offset + slice_offset) >> (bank_bits + pipe_bits));
+            const uint64_t off = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits |
+                                 (total & group_mask) | (total & ~group_mask) << (bank_bits + pipe_bits);
+            visit(row_idx + (size_t)x * bytes, base + (uint32_t)off);
+        }
+    }
+}
+
+std::vector<uint8_t> read_level(const gx2::Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, bool depth_order) {
+    gx2::LevelInfo info = gx2::surface_level_info(surface, level);
+    width = std::max<uint32_t>(surface.width >> level, 1);
+    height = std::max<uint32_t>(surface.height >> level, 1);
+    if (gx2::is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    uint32_t bytes = info.bpp / 8;
+    std::vector<uint8_t> out((size_t)width * height * bytes);
+    if (out.empty()) return out;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+            info.pitch = surface.pitch;
+        const uint32_t base = level == 0 ? (uint32_t)surface.image
+                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+        const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        const size_t row_bytes = (size_t)width * bytes;
+        const uint8_t *mem = MEM(0);
+        for (uint32_t y = 0; y < height; y++)
+            memcpy(out.data() + (size_t)y * row_bytes, mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), row_bytes);
+        return out;
+    }
+    const uint8_t *mem = MEM(0);
+    uint32_t w = 0, h = 0, b = 0;
+    for_each_element(surface, level, slice, w, h, b, depth_order, [&](size_t index, uint32_t addr) {
+        if (index + b <= out.size()) memcpy(out.data() + index, mem + addr, b);
+    });
+    return out;
+}
+
+void write_level(const gx2::Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order) {
+    gx2::LevelInfo info = gx2::surface_level_info(surface, level);
+    uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
+    uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
+    if (gx2::is_block_compressed(surface.format)) {
+        width = (width + 3) / 4;
+        height = (height + 3) / 4;
+    }
+    const uint32_t bytes = info.bpp / 8;
+    if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
+        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
+            info.pitch = surface.pitch;
+        const uint32_t base = level == 0 ? (uint32_t)surface.image
+                                         : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
+        const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
+        const uint64_t row_stride = (uint64_t)info.pitch * bytes;
+        const size_t row_bytes = (size_t)width * bytes;
+        uint8_t *mem = MEM(0);
+        for (uint32_t y = 0; y < height; y++) {
+            const size_t src_off = (size_t)y * row_bytes;
+            if (src_off + row_bytes <= data.size()) {
+                memcpy(mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), data.data() + src_off, row_bytes);
+            } else if (src_off < data.size()) {
+                const size_t avail = ((data.size() - src_off) / bytes) * bytes;
+                if (avail) memcpy(mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), data.data() + src_off, avail);
+            }
+        }
+        return;
+    }
+    uint8_t *mem = MEM(0);
+    uint32_t w = 0, h = 0, b = 0;
+    for_each_element(surface, level, slice, w, h, b, depth_order, [&](size_t index, uint32_t addr) {
+        if (index + b <= data.size()) memcpy(mem + addr, data.data() + index, b);
+    });
+}
+}
+
+// read_level and write_level against the frozen reference: every tile mode, element size, odd size,
+// swizzle, slice, mip level and sample order, with short write data.
+void tiled_level_copies() {
+    constexpr size_t kWindow = 12u << 20;
+    constexpr uint32_t kImage = 0x100000;
+    auto *guest = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,
+                                              MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
+    assert(guest != MAP_FAILED);
+    uint8_t *const saved = ppc_mem;
+    ppc_mem = guest;
+    std::vector<uint8_t> noise(1048573);
+    uint32_t state = 12345;
+    for (auto &byte : noise) byte = uint8_t((state = state * 1664525u + 1013904223u) >> 24);
+    auto fill = [&](size_t length) {
+        for (size_t at = 0; at < length; at += noise.size())
+            memcpy(guest + kImage + at,noise.data(),std::min(noise.size(),length - at));
+    };
+    // 8, 16, 24, 32, 48, 64, 96 and 128 bit elements, then BC1 and BC3.
+    const uint32_t formats[] = {0x01,0x05,0x2C,0x1A,0x2D,0x1C,0x30,0x22,0x31,0x33};
+    const uint32_t modes[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const uint32_t sizes[][2] = {{1,1},{7,7},{33,33},{130,7},{7,130},{130,33}};
+    const uint32_t swizzles[] = {0,0x100,0x700};
+    unsigned cases = 0, next = 0;
+    for (uint32_t mode : modes) for (uint32_t format : formats) for (auto size : sizes) {
+        const bool small = size[0] * size[1] <= 33 * 33;
+        for (unsigned variant = 0; variant < (small ? 12u : 3u); ++variant, ++next) {
+            gx2::Surface surface{};
+            surface.dim = mode == 3 || mode == 7 ? 2 : 1;
+            surface.width = size[0] * (gx2::is_block_compressed(format) ? 4 : 1);
+            surface.height = size[1] * (gx2::is_block_compressed(format) ? 4 : 1);
+            surface.depth = 4;
+            surface.mip_levels = 4;
+            surface.format = format;
+            surface.tile_mode = mode;
+            surface.swizzle = swizzles[next % 3];
+            gx2::calc_surface(surface);
+            surface.image = kImage;
+            surface.mipmaps = kImage + ((surface.image_size + 0xFFF) & ~0xFFFu);
+            const size_t extent = surface.mipmaps - kImage + surface.mipmap_size + 0x10000;
+            assert(extent <= kWindow);
+            const uint32_t level = next % 4, slice = next % 4;
+            const bool depth_order = (next / 4) & 1;
+            fill(extent);
+            uint32_t width = 0, height = 0, ref_width = 0, ref_height = 0;
+            const auto expected = tile_reference::read_level(surface,level,slice,ref_width,ref_height,depth_order);
+            const auto actual = gx2::read_level(surface,level,slice,width,height,depth_order);
+            assert(width == ref_width && height == ref_height && actual == expected);
+            if (next % 2) assert(gx2::read_level(surface,level,slice,width,height) ==
+                                 tile_reference::read_level(surface,level,slice,ref_width,ref_height,false));
+            std::vector<uint8_t> data(expected.size());
+            for (size_t i = 0; i < data.size(); ++i) data[i] = noise[(i * 7 + next) % noise.size()] ^ 0x5A;
+            if (next % 3 == 1) data.resize(data.size() * 3 / 5 + 1);
+            if (next % 11 == 5) data.clear();
+            std::fill_n(guest + kImage,extent,uint8_t(0xA5));
+            tile_reference::write_level(surface,level,slice,data,depth_order);
+            const std::vector<uint8_t> written(guest + kImage,guest + kImage + extent);
+            std::fill_n(guest + kImage,extent,uint8_t(0xA5));
+            gx2::write_level(surface,level,slice,data,depth_order);
+            assert(std::equal(written.begin(),written.end(),guest + kImage));
+            ++cases;
+        }
+    }
+    assert(cases > 1000);
+    ppc_mem = saved;
+    munmap(guest,uint64_t{1}<<32);
+}
+
 void formats_and_indices() {
+    tiled_level_copies();
     auto assemble = [](unsigned mode, bool last, std::vector<uint32_t> in, unsigned expected_mode,
                        const std::vector<uint32_t> &expected) {
         assert(latte::assemble_indices(in, mode, last) == expected_mode && in == expected);
@@ -3027,6 +3565,9 @@ void log_line(const char *fmt, ...) {
     va_list args; va_start(args, fmt); vfprintf(stderr, fmt, args); va_end(args); fputc('\n', stderr);
 }
 uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
+    ++mapped_calls;
+    if (lookup_window && ea >= 0x02000000 && uint64_t(ea)+size <= 0x02200000) return ram + ea;
+    if (mem1_alias && ea >= 0xF4000000 && uint64_t(ea)+size <= 0xF4100000) return ram + ea;
     if (ram != low_ram && ea >= 0xe0000000 && uint64_t(ea)+size <= 0xe0010000) return ram + ea;
     if (ram != low_ram && ea >= 0xe3500000 && uint64_t(ea)+size <= 0xe3700000) return ram + ea;
     return ea && uint64_t(ea) + size <= sizeof low_ram ? ram + ea : nullptr;
@@ -3043,7 +3584,8 @@ int main(int argc, char **argv) {
     Process process;
     if (argc == 2 && (!strcmp(argv[1],"surface-cache") || !strcmp(argv[1],"bucket-cache") ||
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||
-                     !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload"))) {
+                     !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
+                     !strcmp(argv[1],"draw-address-lookups"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }
@@ -3115,11 +3657,19 @@ int main(int argc, char **argv) {
             else if (name == "depth-readback" || name == "msaa-depth-readback") depth_readback(name == "msaa-depth-readback");
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
+            else if (name == "geometry-rewrites") geometry_rewrites();
+            else if (name == "geometry-key-hash") geometry_key_hash();
+            else if (name == "depth-allocation-failure") depth_allocation_failure();
+            else if (name == "depth-clear-faults") depth_clear_faults();
+            else if (name == "depth-clear-baseline" || name == "depth-clear-baseline-overlap")
+                depth_clear_baseline(name == "depth-clear-baseline-overlap");
+            else if (name == "depth-copy-shared-page") depth_copy_shared_page();
             else if (name == "depth-clear-replaced-target") depth_clear_replaced_target(cp);
             else if (name == "foreground-surfaces") foreground_surfaces();
             else if (name == "foreground-msaa-raw-depth") foreground_msaa_raw_depth();
             else if (name == "foreground-msaa") foreground_msaa(cp);
             else if (name == "hle-saved-frames") hle_saved_frames();
+            else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
@@ -3156,6 +3706,10 @@ int main(int argc, char **argv) {
         geometry_uploads();
         dual_source(cp);
         consecutive_draws(cp);
+#ifdef GX2_TEST_WRAP_PIPELINE
+        canonical_pipeline_key(cp,async);
+        non_finite_viewport(cp);
+#endif
         // COLOR_INVALID disables CB0 even when its channel mask and base are set.
         submit(cp, {0x28040/4, target >> 8, 0x280A0/4, 0x02007000, 0x28238/4, 15,
                     0x28800/4, 0x80, 0xC0012D00, 3, 2});

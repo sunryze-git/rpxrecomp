@@ -25,7 +25,7 @@ inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pix
         double ratio = aspect_height(tv ? tv_size : drc_size);
         int w = (int)std::min(double(pixel_width), pixel_height / ratio);
         int h = (int)(w * ratio);
-        (tv ? layout.tv : layout.drc) = {(pixel_width - w) / 2, (pixel_height - h) / 2, w, h};
+        (tv ? layout.tv : layout.drc) = SDL_Rect{(pixel_width - w) / 2, (pixel_height - h) / 2, w, h};
         return layout;
     }
 

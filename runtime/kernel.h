@@ -89,6 +89,7 @@ struct TitleLoader {
     void (*start)(Process *process);
     uint64_t (*coldboot_title)();
     void (*show)(Process *owner);
+    bool (*has_title)(uint64_t title_id) = nullptr;
 };
 void boot_system(const TitleLoader &loader);
 bool system_mode();

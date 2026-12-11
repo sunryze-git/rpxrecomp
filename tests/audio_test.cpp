@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "kernel.h"
 #include <cassert>
+#include <functional>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 inline kernel::HostDriverRegistration::HostDriverRegistration(const HostDriver &) {}
@@ -30,6 +31,8 @@ struct DropCall {
 };
 std::vector<DropCall> g_drops;
 bool g_free_in_drop = false;
+// Runs inside the drop callbacks, where the runtime lock is released.
+std::function<void(PPCContext *)> g_drop_hook;
 
 namespace kernel {
 bool runs_coreinit() { return false; }
@@ -50,6 +53,7 @@ uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_
     Voice *voice = voice_at(voice_addr);
     assert(voice);
     g_drops.push_back({address, voice_addr, context, reason, g_interrupt_depth, voice->context, voice->priority});
+    if (g_drop_hook) g_drop_hook(c);
     if (g_free_in_drop) {
         c->r[3] = voice_addr;
         impl_AXFreeVoice(c);
@@ -193,12 +197,125 @@ void test_voice_steal(uint8_t *memory) {
     g_drops.clear();
 }
 
+// Fills every voice with a running owner at priority 5 (voice 0 the oldest), each playing
+// audible samples, so the next acquire at a higher priority steals voice 0.
+void fill_running_voices(Ax &ax, PPCContext *c) {
+    constexpr uint32_t kData = 3600, kSourceSamples = 200;
+    for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, 1000);
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    for (Voice &voice : ax.voices) {
+        assert(acquire(c, 5, kDropCallback, 0, 0x7000) == voice.addr);
+        voice.running = true;
+        voice.data = kData;
+        voice.end_offset = kSourceSamples - 1;
+        voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    }
+}
+
+// The old owner's voice is silent while its drop callbacks run: the audio thread keeps mixing
+// meanwhile, since the runtime lock is released.
+void test_stolen_voice_is_silent(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    fill_running_voices(ax, &c);
+    for (Voice &voice : ax.voices) voice.mix[kTv][0][0] = Ramp{voice.addr == ax.voices[0].addr ? 1.0f : 0.0f, 0.0f};
+    int mixed_in_callback = 0;
+    g_drop_hook = [&](PPCContext *) {
+        static Bus buses[kDevices][kBuses];
+        memset(buses, 0, sizeof buses);
+        mix_voices(ax, buses, kFrameSamples);
+        for (int n = 0; n < kFrameSamples; n++) mixed_in_callback += buses[kTv][0][0][n] != 0.0f;
+    };
+    assert(acquire(&c, 10, 0, 0, 0x8000) == ax.voices[0].addr);
+    g_drop_hook = nullptr;
+    g_drops.clear();
+    assert(mixed_in_callback == 0);
+    assert(!ax.voices[0].running);
+}
+
+// AXQuit resets the voice while its drop callbacks run and another owner takes it: the first
+// acquire gives up instead of overwriting the new owner.
+void test_stolen_voice_reset_by_quit(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    fill_running_voices(ax, &c);
+    uint32_t inner = 0;
+    g_drop_hook = [&](PPCContext *hook) {
+        g_drop_hook = nullptr;
+        impl_AXQuit(hook);
+        inner = acquire(hook, 1, kDropCallback, 0, 0xB000);
+    };
+    assert(acquire(&c, 10, 0, 0, 0x8000) == 0);
+    g_drops.clear();
+    assert(inner == ax.voices[0].addr);
+    assert(ax.voices[0].acquired && ax.voices[0].context == 0xB000 && ax.voices[0].priority == 1);
+}
+
+// A source ratio is limited to 8 like AXSetVoiceSrcRatio: a corrupt 16.16 word would otherwise
+// make the next frame step the source up to 65535 times per output sample.
+void test_src_clamp(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    st32(100, 0xFFFF0000);
+    st16(104, 0);
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
+    assert(voice.ratio == 8.0);
+    st32(100, 0x00018000);
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
+    assert(voice.ratio == 1.5);
+}
+
+// The ADPCM predictor sum exceeds 32 bits with extreme coefficients and history and must clamp.
+void test_adpcm_overflow(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    constexpr uint32_t kData = 3600;
+    // Frame header 0x0F (predictor 0, scale 15), then a byte whose first nibble is 7.
+    st8(kData, 0x0F);
+    st8(kData + 1, 0x70);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.data = kData;
+    voice.format = kFormatAdpcm;
+    voice.end_offset = 15;
+    voice.current = 2;
+    voice.interpolate = false;
+    voice.pred_scale = 0x0F;
+    voice.coefficients[0] = voice.coefficients[1] = -32768;
+    voice.history[0] = voice.history[1] = -32768;
+    voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    Bus buses[kDevices][kBuses] = {};
+    mix_voices(ax, buses, 4);
+    assert(buses[kTv][0][0][0] == 32767.0f);
+}
+
 int main() {
     uint8_t memory[4096] = {};
     ppc_mem = memory;
     test_48k_renderer(memory);
     test_src_ratio(memory);
     test_voice_steal(memory);
+    test_stolen_voice_is_silent(memory);
+    test_stolen_voice_reset_by_quit(memory);
+    test_adpcm_overflow(memory);
+    test_src_clamp(memory);
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;
     Ax ax;

@@ -517,9 +517,9 @@ Heap *find_heap(uint32_t handle, uint32_t pid) {
 uint32_t heap_alloc(Heap &heap, uint32_t size, uint32_t alignment) {
     if (size > 0xFFFFFFE0) return 0;
     size = round_up(size ? size : 1, 0x20);
-    alignment = round_up(std::max(alignment, 0x20u), 0x20);
+    uint64_t aligned = ((uint64_t)std::max(alignment, 0x20u) + 0x1F) & ~0x1Full;
     for (auto [start, end] : heap.free) {
-        uint64_t user = round_up(start + kBlockHeader, alignment);
+        uint64_t user = (start + (uint64_t)kBlockHeader + aligned - 1) & ~(aligned - 1);
         if (user + size > end) continue;
         uint32_t block_end = (uint32_t)user + size;
         heap.free.erase(start);

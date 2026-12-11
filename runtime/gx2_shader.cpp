@@ -276,10 +276,11 @@ struct Translator {
                 uint32_t op = (w1 >> 13) & 31;
                 slot.write = true;
                 switch (op) {
-                case 0x10: case 0x14: value = format("(%s * %s + %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x11: value = format("((%s * %s + %s) * 2.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x12: value = format("((%s * %s + %s) * 4.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x13: value = format("((%s * %s + %s) * 0.5)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x10: value = format("(mul_dx9(%s, %s) + %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x14: value = format("(%s * %s + %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x11: value = format("((mul_dx9(%s, %s) + %s) * 2.0)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x12: value = format("((mul_dx9(%s, %s) + %s) * 4.0)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x13: value = format("((mul_dx9(%s, %s) + %s) * 0.5)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x18: value = format("((%s == 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x19: value = format("((%s > 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x1A: value = format("((%s >= 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
@@ -309,7 +310,8 @@ struct Translator {
                 };
                 switch (op) {
                 case 0x00: value = format("(%s + %s)", A, B); break;
-                case 0x01: case 0x02: value = format("(%s * %s)", A, B); break;
+                case 0x01: value = format("mul_dx9(%s, %s)", A, B); break;
+                case 0x02: value = format("(%s * %s)", A, B); break;
                 case 0x03: case 0x05: value = format("max(%s, %s)", A, B); break;
                 case 0x04: case 0x06: value = format("min(%s, %s)", A, B); break;
                 case 0x08: value = boolean(format("%s == %s", A, B)); break;
@@ -383,7 +385,7 @@ struct Translator {
                         left += (k ? ", " : "") + operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
                         right += (k ? ", " : "") + operand((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, (v0 >> 25) & 1, v1 & 2);
                     }
-                    value = "dot(vec4(" + left + "), vec4(" + right + "))";
+                    value = std::string(op == 0x50 ? "dot_dx9" : "dot") + "(vec4(" + left + "), vec4(" + right + "))";
                     // Each lane applies its output modifier to the same reduction.
                     for (uint32_t k = 0; k < 4; k++) {
                         uint32_t lane = word(first + 2 * (n + k) + 1);
@@ -435,18 +437,21 @@ struct Translator {
                     continue;
                 }
                 case 0x61: value = format("exp2(%s)", A); break;
-                case 0x62: case 0x63: value = format("log2(%s)", A); break;
-                case 0x64: case 0x65: case 0x66: value = format("(1.0 / %s)", A); break;
-                case 0x67: case 0x68: case 0x69: value = format("inversesqrt(%s)", A); break;
+                case 0x62: value = format("log_clamped(%s)", A); break;
+                case 0x63: value = format("log2(%s)", A); break;
+                case 0x64: value = format("recip_clamped(%s)", A); break;
+                case 0x65: case 0x66: value = format("(1.0 / %s)", A); break;
+                case 0x67: value = format("rsq_clamped(%s)", A); break;
+                case 0x68: case 0x69: value = format("inversesqrt(%s)", A); break;
                 case 0x6A: value = format("sqrt(%s)", A); break;
                 case 0x6B: value = from_int("int(" + a + ")"); break;
                 case 0x6C: value = "float(" + ia + ")"; break;
                 case 0x6D: value = "float(" + ua + ")"; break;
                 case 0x6E: value = format("sin(%s)", A); break;
                 case 0x6F: value = format("cos(%s)", A); break;
-                case 0x70: value = from_int(ia + " >> " + ib); break;
-                case 0x71: value = from_uint(ua + " >> " + ub); break;
-                case 0x72: value = from_int(ia + " << " + ib); break;
+                case 0x70: value = from_int(ia + " >> (" + ib + " & 31)"); break;
+                case 0x71: value = from_uint("(" + ub + " > 31u ? 0u : " + ua + " >> (" + ub + " & 31u))"); break;
+                case 0x72: value = from_int("(" + ub + " > 31u ? 0 : " + ia + " << (" + ib + " & 31))"); break;
                 case 0x73: value = from_int(ia + " * " + ib); break;
                 case 0x74: value = from_int("mul_high(" + ia + ", " + ib + ")"); break;
                 case 0x75: value = from_uint(ua + " * " + ub); break;
@@ -655,6 +660,10 @@ struct Translator {
                     vc.msaa = false;
                 if (vc.dim == abi::ViewDim::D2Array && vc.msaa && !load && !query) {
                     fail("filtered multisample array");
+                    continue;
+                }
+                if (vc.dim == abi::ViewDim::D2 && vc.msaa && !load && !query) {
+                    fail("filtered multisample depth/stencil");
                     continue;
                 }
                 if (op == 0x03 && vc.dim == abi::ViewDim::Cube) {
@@ -962,6 +971,10 @@ struct Translator {
         uint32_t base = w0 & 0x1FFF, type = (w0 >> 13) & 3, reg = (w0 >> 15) & 0x7F;
         if (w0 & (1 << 22)) approximate("relative export register");
         uint32_t burst = ((w1 >> 17) & 15) + 1;
+        if (reg + burst > 128) {
+            fail("export register out of range");
+            return;
+        }
         touch(reg + burst - 1);
         for (uint32_t n = 0; n < burst; n++) {
             std::string value = "vec4(";
@@ -1274,7 +1287,7 @@ struct Translator {
                 case 0x04: case 0x06: case 0x07: {
                     if (!register_draw || w0 <= pc+1 || w0 > size/8 ||
                         ((word(2*(w0-1)+1) >> 23) & 127) != 5 || word(2*(w0-1)) != pc+1 ||
-                        (!loops.empty() && w0 > loops.back().end)) {
+                        (!loops.empty() && w0 > loops.back().end) || (!jumps.empty() && w0 > jumps.back().target)) {
                         fail(format("unstructured loop start %02X", op));
                         break;
                     }
@@ -1282,7 +1295,7 @@ struct Translator {
                     if (pop) approximate("conditional loop entry stack pop");
                     line("{ int old_index = aL, old_sp = sp; bool saved_act = act;");
                     line("if (" + condition() + ") {");
-                    if (op == 6) line("for (;;) {");
+                    if (op == 6) line("for (; loop_steps < 1048576u; loop_steps++) {");
                     else {
                         use.flow_constants = true;
                         line(format(vulkan_abi ? "uint cfg = read_loop(%uu).%c;" : "uint cfg = Loop[%u].%c;",
@@ -1348,6 +1361,22 @@ struct Translator {
     }
 };
 
+// R700 MUL, MULADD and DOT4 treat 0 * x as 0 even for inf and NaN (the *_IEEE opcodes do not). The *_CLAMPED
+// transcendentals replace only infinities with +-FLT_MAX, and are defined here for the inputs where GLSL
+// log2 and inversesqrt are not (x <= 0).
+constexpr const char *kAluHelpers =
+    "float mul_dx9(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
+    "float dot_dx9(vec4 a, vec4 b) { return mul_dx9(a.x, b.x) + mul_dx9(a.y, b.y) + mul_dx9(a.z, b.z) + mul_dx9(a.w, b.w); }\n"
+    "float recip_clamped(float x) { float r = 1.0 / x; return isinf(r) ? (r > 0.0 ? 3.4028235e38 : -3.4028235e38) : r; }\n"
+    "float rsq_clamped(float x) {\n"
+    "    if (x == 0.0) return floatBitsToInt(x) < 0 ? -3.4028235e38 : 3.4028235e38;\n"
+    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : inversesqrt(x);\n"
+    "}\n"
+    "float log_clamped(float x) {\n"
+    "    if (x == 0.0) return -3.4028235e38;\n"
+    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : log2(x);\n"
+    "}\n";
+
 std::string preamble(uint32_t registers, bool dispatched) {
     return "#version 450 core\n#extension GL_EXT_samplerless_texture_functions : enable\n" + format("vec4 R[%u];\n", registers) +
            "vec4 PV = vec4(0.0);\n"
@@ -1357,8 +1386,10 @@ std::string preamble(uint32_t registers, bool dispatched) {
            "bool act = true, pred = false;\n"
            + format("bool stk[%u];\n", dispatched ? 256 : 16) +
            "int sp = 0;\n"
+           "uint loop_steps = 0u;\n"
            "int mul_high(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n"
-           "uint mul_high(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n"
+           "uint mul_high(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n" +
+           std::string(kAluHelpers) +
            "vec4 map_components(vec4 color, uvec4 selectors) {\n"
            "    selectors &= 7u;\n"
            "    float c[6] = float[](color.r, color.g, color.b, color.a, 0.0, 1.0);\n"
@@ -1538,7 +1569,7 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     if (vertex.ring_stage == RingStage::Copy)
         text += format("R[0].x = uintBitsToFloat(uint(index) * %uu);\n",vertex.copy_stride);
     if (vertex.rectangle)
-        text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0;\n";
+        text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0; loop_steps = 0u;\n";
     text += vs.body + "}\nvoid main() {\n";
     if (vertex.rectangle) {
         // Each generated index encodes the first guest vertex and a corner.
@@ -1737,11 +1768,13 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
                 "ivec4 AR = ivec4(0); int aL = 0;\n"
                 "bool act = true, pred = false;\n"
                 "bool stk[%u];\n"
-                "int sp = 0;\n",
+                "int sp = 0;\n"
+                "uint loop_steps = 0u;\n",
                 t.use.working_registers, t.dispatched ? 256u : 16u);
     s += "bool has_bda(uvec2 addr) { return (addr.x | addr.y) != 0u; }\n"
          "int mul_high(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n"
          "uint mul_high(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n";
+    s += kAluHelpers;
     s += format("vec4 read_alu_reg(int index) {\n"
                 "    if (uint(index) >= 256u) return uintBitsToFloat(uvec4(0x7FFFFFFFu));\n"
                 "    if (!has_bda(push.%s)) return vec4(0.0);\n"
@@ -2118,7 +2151,7 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input) {
     if (input.ring_stage == RingStage::Copy)
         text += format("    R[0].x = uintBitsToFloat(uint(index) * %uu);\n", input.copy_stride);
     if (input.rectangle)
-        text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0;\n";
+        text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0; loop_steps = 0u;\n";
     text += body + "}\nvoid main() {\n";
     if (input.rectangle) {
         text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"

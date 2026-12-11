@@ -202,8 +202,16 @@ public:
         auto &c = context();
         c.raster.flush();
         clear_depth_plane(c,s,0,std::bit_cast<float>(word),0,1);
-        for (size_t offset = 0; offset + 4 <= s.image_size; offset += 4)
-            std::memcpy(dest+offset,&word,4);
+        c.resources.prepare_depth_words(s);
+        const size_t bytes = uint32_t(s.image_size) & ~size_t(3);
+        if (word == (word & 0xff) * 0x01010101u) {
+            std::memset(dest,int(word & 0xff),bytes);
+        } else {
+            const uint64_t pair = uint64_t(word) << 32 | word;
+            size_t offset = 0;
+            for (; offset + 8 <= bytes; offset += 8) std::memcpy(dest+offset,&pair,8);
+            if (offset < bytes) std::memcpy(dest+offset,&word,4);
+        }
         c.resources.depth_words_written(s,word);
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,

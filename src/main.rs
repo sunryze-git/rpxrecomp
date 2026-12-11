@@ -63,6 +63,7 @@ fn place(
     data_exports: &rpx::DataExports,
 ) -> Result<Vec<(String, rpx::Rpx)>, String> {
     let mut modules: Vec<(String, rpx::Rpx)> = Vec::new();
+    let mut placed = Placed::default();
     for (index, input) in inputs.iter().enumerate() {
         let file = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
         let name = input
@@ -71,22 +72,98 @@ fn place(
             .to_string_lossy()
             .into_owned();
         let mut shift = rpx::Shift::default();
-        if let Some((_, previous)) = modules.last() {
+        if !modules.is_empty() {
             let linked = rpx::Rpx::parse(&file, shift, data_exports)?;
-            let (code_start, _) = linked.extent(true);
-            let (data_start, _) = linked.extent(false);
-            let (_, code_end) = previous.extent(true);
-            let (_, data_end) = previous.extent(false);
-            shift.code = align_up(code_end, 0x10_0000).wrapping_sub(code_start);
-            shift.data = align_up(data_end, 0x1_0000).wrapping_sub(data_start);
-            // Import tables of up to 63 libraries fit below the runtime's host addresses at 0xC8000000.
-            shift.tables = index as u32 * 0x0020_0000;
+            shift = placed.shift_for(&linked, index);
         }
         let module = rpx::Rpx::parse(&file, shift, data_exports)
             .map_err(|e| format!("{}: {e}", input.display()))?;
+        placed.add(&module);
         modules.push((name, module));
     }
     Ok(modules)
+}
+
+/// The highest code and data addresses the modules placed so far occupy.
+#[derive(Default)]
+struct Placed {
+    code_end: u32,
+    data_end: u32,
+}
+
+impl Placed {
+    fn add(&mut self, module: &rpx::Rpx) {
+        // A module without sections of a kind reports the extent (u32::MAX, 0).
+        for (code, end) in [(true, &mut self.code_end), (false, &mut self.data_end)] {
+            let (low, high) = module.extent(code);
+            if low != u32::MAX {
+                *end = (*end).max(high);
+            }
+        }
+    }
+
+    /// The shift that puts a module's code and data after those placed so far. A kind of section
+    /// that no module has yet stays at its link address, as the first module's does.
+    fn shift_for(&self, linked: &rpx::Rpx, index: usize) -> rpx::Shift {
+        let (code_start, _) = linked.extent(true);
+        let (data_start, _) = linked.extent(false);
+        let after = |end: u32, align: u32, start: u32| match end {
+            0 => 0,
+            _ => align_up(end, align).wrapping_sub(start),
+        };
+        rpx::Shift {
+            code: after(self.code_end, 0x10_0000, code_start),
+            data: after(self.data_end, 0x1_0000, data_start),
+            // Import tables of up to 63 libraries fit below the runtime's host addresses at 0xC8000000.
+            tables: index as u32 * 0x0020_0000,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
+        let mut code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020; 0x100]);
+        code_only.add_data(0x1000_0000, &[0; 0x4000]);
+        let mut data_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        data_only.sections.remove(0);
+        data_only.add_data(0x1001_0000, &[0; 4]);
+        let mut placed = Placed::default();
+        placed.add(&code_only);
+        placed.add(&data_only);
+        let next = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        let shift = placed.shift_for(&next, 2);
+        // Code ends at 0x02000400 in the first module, which the data-only one leaves alone.
+        assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
+        assert_eq!(shift.tables, 0x0040_0000);
+        let mut with_data = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        with_data.add_data(0x1000_0000, &[0; 4]);
+        // Data ends at 0x10010004 in the second one.
+        assert_eq!(placed.shift_for(&with_data, 2).data, 0x1002_0000 - 0x1000_0000);
+    }
+
+    #[test]
+    fn a_kind_no_earlier_module_has_stays_at_its_link_address() {
+        let mut next = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        next.add_data(0x1000_0000, &[0; 4]);
+        let code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        let mut placed = Placed::default();
+        placed.add(&code_only);
+        let shift = placed.shift_for(&next, 1);
+        assert_eq!(shift.code, 0x0210_0000 - 0x0200_0000);
+        assert_eq!(shift.data, 0);
+        let mut data_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        data_only.sections.remove(0);
+        data_only.add_data(0x1000_0000, &[0; 4]);
+        let mut placed = Placed::default();
+        placed.add(&data_only);
+        let shift = placed.shift_for(&next, 1);
+        assert_eq!(shift.code, 0);
+        assert_eq!(shift.data, 0x1001_0000 - 0x1000_0000);
+    }
 }
 
 fn run() -> Result<(), String> {

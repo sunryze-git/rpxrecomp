@@ -8,7 +8,9 @@
 using latte::Result;
 namespace {
 uint8_t ram[4096];
+unsigned map_calls;
 uint8_t *map(uint32_t address, uint32_t bytes) {
+    ++map_calls;
     return uint64_t(address) + bytes <= sizeof ram ? ram + address : nullptr;
 }
 uint64_t clock_value() { return 0x1122334455667788ull; }
@@ -162,6 +164,75 @@ void context_shadow() {
     assert(cp.pump(100) == Result::Idle);
     assert(cp.read(0x28010) == 0x12345678 && load(0x314) == 0x87654321);
 }
+// A bank whose shadow area is fully mapped is written without mapping it again for each SET.
+void shadow_cache() {
+    latte::Processor cp(map, clock_value);
+    uint64_t stamp;
+    auto run = [&](std::initializer_list<uint32_t> words) {
+        const uint32_t n = put(0, words);
+        assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(100) == Result::Idle);
+    };
+    // The loop constant bank is 0x180 bytes. SET_LOOP_CONST offsets and data are in words.
+    put(0x400, {0x11});
+    run({0xC0012800, 0x80000010, 0x80000010, 0xC0036400, 0x400, 0, 0, 1});
+    assert(cp.read(0x3E200) == 0x11);
+    const unsigned before = map_calls;
+    for (uint32_t i = 0; i < 20; i++) run({0xC0016C00, i % 4, 0x100 + i});
+    assert(map_calls == before);
+    for (uint32_t k = 0; k < 4; k++)
+        assert(load(0x400 + 4 * k) == 0x110 + k && cp.read(0x3E200 + 4 * k) == 0x110 + k);
+    // LOAD moves the shadow area between SETs.
+    put(0x800, {0x22});
+    run({0xC0036400, 0x800, 0, 0, 1, 0xC0016C00, 1, 0xBEEF});
+    assert(load(0x804) == 0xBEEF && load(0x404) == 0x111 && cp.read(0x3E204) == 0xBEEF);
+    // A shadow area that runs past mapped memory falls back to mapping each SET.
+    run({0xC0036400, 0xF00, 0, 0, 1, 0xC0016C00, 0, 7, 0xC0016C00, 0x3F, 9});
+    assert(load(0xF00) == 7 && load(0xFFC) == 9 && map_calls > before);
+    uint32_t n = put(0, {0xC0016C00, 0x40, 1});
+    assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(100) == Result::Fault);
+}
+// SET_* and LOAD_* store whole register runs with write()'s statistics and its 0x288E0 reset.
+void register_runs() {
+    auto &stats = latte::feature_stats();
+    latte::Processor cp(map, clock_value);
+    uint64_t stamp;
+    constexpr uint32_t first = 0x28380, last = 0x288E4, words = (last - first) / 4 + 1;
+    std::vector<uint32_t> context{0xC0006900 | words << 16, (first - 0x28000) / 4};
+    context.resize(2 + words);
+    auto at = [&](uint32_t reg) -> uint32_t & { return context[2 + (reg - first) / 4]; };
+    for (uint32_t i = 0; i < 4; i++) at(0x28380 + 4 * i) = 0x11 * (i + 1);
+    at(0x28814) = (1u << 19) | (1u << 20);
+    at(0x288BC) = 0x1234;
+    at(0x288E0) = 0x5;
+    for (uint32_t i = 0; i < context.size(); i++) put(i * 4, {context[i]});
+    const uint32_t resource = 0x38230, config = 0x8100, end = context.size() * 4;
+    put(end, {0xC0076D00, (resource - 0x38000) / 4, 1, 2, 3, 4, 5, 6, 7,
+              0xC0016800, (config - 0x8000) / 4, 7});
+    uint64_t before[9];
+    for (uint32_t i = 0; i < 7; i++) before[i] = stats.registers[resource / 4 + i];
+    before[7] = stats.registers[config / 4];
+    before[8] = stats.registers[0x288BC / 4];
+    const uint64_t bit19 = stats.context_bits[(0x28814 - 0x28000) / 4][19].load();
+    const uint64_t bit20 = stats.context_bits[(0x28814 - 0x28000) / 4][20].load();
+    assert(cp.submit({ram, end + 48}, 0, stamp) && cp.pump(100) == Result::Idle);
+    assert(cp.read(0x28380) == 0xFF && cp.read(0x28384) == 0x22 && cp.read(0x28388) == 0xFF && cp.read(0x2838C) == 0x44);
+    assert(cp.read(0x28814) == ((1u << 19) | (1u << 20)) && cp.read(0x288BC) == 0x1234 && cp.read(0x288E0) == 5);
+    for (uint32_t i = 0; i < 7; i++) {
+        assert(cp.read(resource + 4 * i) == i + 1);
+        assert(stats.registers[resource / 4 + i] == before[i] + 1);
+    }
+    assert(cp.read(config) == 7 && stats.registers[config / 4] == before[7] + 1);
+    assert(stats.registers[0x288BC / 4] == before[8] + 1);
+    assert(stats.context_bits[(0x28814 - 0x28000) / 4][19] == bit19 && stats.context_bits[(0x28814 - 0x28000) / 4][20] == bit20 + 1);
+    // LOAD_CONTEXT_REG goes through the same path.
+    put(0x9BC, {0x4321});
+    put(0x9E0, {0x2});
+    const uint32_t load = put(0, {0xC0012800, 0x80000002, 0x80000002,
+                                  0xC0056100, 0x100, 0, 0x22F, 1, 0x238, 1});
+    assert(cp.submit({ram, load * 4}, 0, stamp) && cp.pump(100) == Result::Idle);
+    assert(cp.read(0x288BC) == 0x4321 && stats.registers[0x288BC / 4] == before[8] + 2);
+    assert(cp.read(0x288E0) == 2 && cp.read(0x28384) == 0xFF && cp.read(0x2838C) == 0x44);
+}
 void idle_load() {
     static unsigned waits;
     static uint64_t submitted, completed;
@@ -220,5 +291,7 @@ int main() {
     auto &raster = stats.context_bits[(0x28814 - 0x28000)/4];
     assert(cp.write(0x28814, (1u << 19) | (1u << 20)) && cp.write(0x28814, 1u << 19));
     assert(raster[20] == 1 && raster[19] == 0);
+    register_runs();
+    shadow_cache();
     puts("latte_test: ok");
 }

@@ -157,6 +157,9 @@ impl Rpx {
                     .get(offset..offset + size as usize)
                     .ok_or("section data out of range")?;
                 if flags & SHF_RPL_ZLIB != 0 {
+                    if raw.len() < 4 {
+                        return Err(format!("section {i}: compressed data is too short"));
+                    }
                     mem_size = be32(raw, 0);
                     flate2::read::ZlibDecoder::new(&raw[4..])
                         .read_to_end(&mut data)
@@ -343,6 +346,17 @@ impl Rpx {
                     ));
                 }
                 let at = (offset - section.addr) as usize;
+                let width = match kind {
+                    R_PPC_ADDR32 | R_PPC_REL24 | R_PPC_REL14 | R_PPC_EMB_SDA21 => 4,
+                    R_PPC_ADDR16_LO | R_PPC_ADDR16_HI | R_PPC_ADDR16_HA => 2,
+                    _ => 0,
+                };
+                if width > 0 && at + width > section.data.len() {
+                    return Err(format!(
+                        "relocation at {offset:08X} is outside the data of {}",
+                        section.name
+                    ));
+                }
                 let data = &mut section.data;
                 match kind {
                     R_PPC_NONE => {}
@@ -442,5 +456,102 @@ impl Rpx {
             link: 0,
             info: 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compressed_section_shorter_than_its_size_field_is_an_error() {
+        // A file header, two bytes of section data, then the headers of the string table and the
+        // compressed section.
+        let mut file = vec![0u8; 0x34];
+        file[..6].copy_from_slice(b"\x7fELF\x01\x02");
+        file[0x12..0x14].copy_from_slice(&20u16.to_be_bytes());
+        file[0x20..0x24].copy_from_slice(&0x36u32.to_be_bytes());
+        file[0x2E..0x30].copy_from_slice(&40u16.to_be_bytes());
+        file[0x30..0x32].copy_from_slice(&2u16.to_be_bytes());
+        file.extend([0x78, 0x9C]);
+        file.extend([0u8; 40]);
+        let mut compressed = [0u8; 40];
+        compressed[4..8].copy_from_slice(&SHT_PROGBITS.to_be_bytes());
+        compressed[8..12].copy_from_slice(&SHF_RPL_ZLIB.to_be_bytes());
+        compressed[16..20].copy_from_slice(&0x34u32.to_be_bytes());
+        compressed[20..24].copy_from_slice(&2u32.to_be_bytes());
+        file.extend(compressed);
+        let error = Rpx::parse(&file, Shift::default(), &DataExports::new()).err();
+        assert!(error.is_some_and(|e| e.contains("section 1")));
+    }
+
+    fn relocation(kind: u8, offset: u32) -> Vec<u8> {
+        [offset, kind as u32, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn a_relocation_past_the_end_of_a_sections_data_is_an_error() {
+        let symbols = [Symbol { value: 0x1234, import: None }];
+        // (target section data, relocation offset)
+        for (kind, offset) in [(SHT_PROGBITS, 0x1006), (SHT_NOBITS, 0x2000)] {
+            let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0, 0]);
+            let target = if kind == SHT_NOBITS {
+                rpx.sections.push(Section {
+                    name: ".bss".into(),
+                    kind,
+                    flags: SHF_ALLOC,
+                    addr: 0x2000,
+                    size: 8,
+                    data: Vec::new(),
+                    link: 0,
+                    info: 0,
+                });
+                1
+            } else {
+                0
+            };
+            rpx.sections.push(Section {
+                name: ".rela".into(),
+                kind: SHT_RELA,
+                flags: 0,
+                addr: 0,
+                size: 12,
+                data: relocation(R_PPC_ADDR32, offset),
+                link: 0,
+                info: target,
+            });
+            let shifts = vec![0; rpx.sections.len()];
+            let error = rpx.relocate(&symbols, &shifts).err();
+            assert!(error.is_some_and(|e| e.contains("relocation at")), "section kind {kind}");
+        }
+    }
+
+    #[test]
+    fn relocations_that_write_nothing_are_ignored_in_a_bss() {
+        let symbols = [Symbol { value: 0x1234, import: None }];
+        for kind in [R_PPC_NONE, 200] {
+            let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0, 0]);
+            rpx.sections.push(Section {
+                name: ".bss".into(),
+                kind: SHT_NOBITS,
+                flags: SHF_ALLOC,
+                addr: 0x2000,
+                size: 8,
+                data: Vec::new(),
+                link: 0,
+                info: 0,
+            });
+            rpx.sections.push(Section {
+                name: ".rela".into(),
+                kind: SHT_RELA,
+                flags: 0,
+                addr: 0,
+                size: 12,
+                data: relocation(kind, 0x2004),
+                link: 0,
+                info: 1,
+            });
+            assert!(rpx.relocate(&symbols, &[0, 0, 0]).is_ok(), "relocation kind {kind}");
+        }
     }
 }

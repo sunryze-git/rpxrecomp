@@ -137,6 +137,12 @@ void test_hash() {
 
     CHECK(hash(0x102, "abc", 20) == -2014);
     CHECK(hash(0x202, "abc", 32) == -2002);
+
+    // A last part that names SHA-1 cannot finish a SHA-256 hash into 20 bytes.
+    memset(MEM(kHash), 0xAA, 0x20);
+    CHECK(hash(0x100, "ab", 0) == 0);
+    CHECK(hash(0x002, "c", 20) == -2014);
+    for (uint32_t i = 0; i < 0x20; i++) CHECK(*MEM(kHash + i) == 0xAA);
 }
 
 int32_t create(uint32_t type, uint32_t subtype) {
@@ -252,6 +258,17 @@ void test_certificate() {
     *MEM(kCertificate + kBody + 0x44) ^= 1;
     CHECK(create(1, 3) == 0);
     CHECK(import(ld32(kOutput)) == -2005);
+
+    // A certificate too short to hold its signature type or key type is refused before the field is read:
+    // with a bad value in the memory behind the length, an over-read would answer with a format error.
+    st32(kBlock, kRootHandle);
+    st32(kBlock + 4, handle);
+    st32(kCertificate, 0xFFFFFFFF);
+    CHECK(g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, 3}}, {}}) == -2014);
+    st32(kCertificate, 0x10003);
+    st32(kCertificate + kBody + 0x40, 7);
+    CHECK(g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, kBody + 0x43}}, {}}) == -2014);
+    CHECK(g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, kBody + 0x44}}, {}}) == -2008);
     EVP_PKEY_free(key);
     EVP_PKEY_free(root);
 }
