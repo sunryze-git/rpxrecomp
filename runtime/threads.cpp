@@ -909,14 +909,12 @@ void start_program(Process *process) {
     start_host_thread(create_main_thread(current_bundle().entry));
 }
 
-void threads_run_main(uint32_t entry) {
+void threads_start_main(uint32_t entry) {
     if (kernel::runs_coreinit()) {
         sched_enter();
         kernel::start_cores();
         sched_leave();
-        int status = display::run();
-        sched_enter();
-        exit(status);
+        return;
     }
     GuestThread *thread = create_main_thread(entry);
     sched_enter();
@@ -929,6 +927,9 @@ void threads_run_main(uint32_t entry) {
         sched_leave();
         display::quit((int)thread->ctx.r[3]);
     }).detach();
+}
+
+void threads_run_display() {
     int status = display::run();
     // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     sched_enter();

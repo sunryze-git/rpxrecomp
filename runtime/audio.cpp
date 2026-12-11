@@ -20,6 +20,10 @@
 #include <mutex>
 #include <vector>
 
+static std::atomic<float> g_master_volume{1.0f};
+
+void audio_set_volume(float volume) { g_master_volume = std::clamp(volume, 0.0f, 1.0f); }
+
 namespace {
 
 constexpr uint32_t kVoiceCount = 96, kVoiceStructSize = 0x100;
@@ -611,6 +615,8 @@ void audio_thread(PPCContext *c) {
             memset(samples, 0, sizeof samples);
         } else {
             fold_down(output, samples);
+            if (const float master = g_master_volume; master != 1.0f)
+                for (int16_t &sample : samples) sample = int16_t(sample * master);
             if (g_dump) fwrite(samples, 1, sizeof samples, g_dump);
         }
 
@@ -761,7 +767,7 @@ void SDLCALL feed_transition(void *, SDL_AudioStream *stream, int additional, in
         size_t count = 0;
         while (count + 2 <= std::size(out) && sent_bytes + count * sizeof(int16_t) < wanted_bytes &&
                t.played < t.samples.size()) {
-            for (int channel = 0; channel < 2; channel++) out[count++] = (int16_t)(t.samples[t.played++] * t.gain);
+            for (int channel = 0; channel < 2; channel++) out[count++] = (int16_t)(t.samples[t.played++] * t.gain * g_master_volume);
             if (!t.fading) continue;
             t.gain *= t.fade_rate;
             if (--t.fading == 0) t.played = t.samples.size();

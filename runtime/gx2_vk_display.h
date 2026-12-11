@@ -47,6 +47,8 @@ private:
     bool recreate = true;
     mutable std::mutex scan_lock;
     display::Selection selection;
+    std::atomic<display::Arrangement> arrangement{display::Arrangement::Auto};
+    std::atomic<bool> gamepad{true};
     std::unordered_map<Process *, Frame> fronts;
     std::unordered_set<Process *> closed_producers;
     std::array<std::array<ImagePtr,2>,2> saved;
@@ -66,6 +68,9 @@ public:
     Display &operator=(const Display &) = delete;
 
     void set_owner(Process *process);
+    // Any thread; takes effect on the next composition.
+    void set_arrangement(display::Arrangement value) { arrangement = value; }
+    void show_gamepad(bool shown) { gamepad = shown; }
     Frame snapshot() const;
     Frame front(Process *process) const;
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);

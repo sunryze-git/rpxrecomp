@@ -46,6 +46,8 @@ void crash_thread_init();
 // Writes a crash report for a fatal error on this thread.
 void crash_report(const char *reason);
 void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// The host output volume, 0 to 1, over what the guest mixes. Any thread.
+void audio_set_volume(float volume);
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run

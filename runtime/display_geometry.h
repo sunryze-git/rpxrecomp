@@ -7,13 +7,16 @@ namespace display {
 
 inline constexpr int kScreenGap = 12;
 
+// How the TV and GamePad pictures share a window: whichever fits larger, or one fixed way.
+enum class Arrangement { Auto, SideBySide, Stacked };
+
 struct ScreenLayout {
     SDL_Rect tv, drc; // drawable pixels, measured from the top left
     int pixel_width = 0, pixel_height = 0;
 };
 
 inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pixel_width, int pixel_height,
-                                  float pixel_density) {
+                                  float pixel_density, Arrangement arrangement = Arrangement::Auto) {
     ScreenLayout layout{};
     layout.pixel_width = pixel_width;
     layout.pixel_height = pixel_height;
@@ -35,7 +38,8 @@ inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pix
                               0, std::min(pixel_width, pixel_height) / 8);
     double row_width = std::min((pixel_width - gap) / 2.0, pixel_height / std::max(tv_ratio, drc_ratio));
     double stack_width = std::min(double(pixel_width), (pixel_height - gap) / (tv_ratio + drc_ratio));
-    bool side_by_side = row_width >= stack_width;
+    bool side_by_side = arrangement == Arrangement::Auto ? row_width >= stack_width
+                                                          : arrangement == Arrangement::SideBySide;
     int w = (int)(side_by_side ? row_width : stack_width);
     auto rect = [&](double ratio) {
         return SDL_Rect{0, 0, w, (int)(w * ratio)};

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <unistd.h>
 #include <utility>
 
 namespace display {
@@ -35,7 +36,7 @@ struct Ui {
     void (*frame_ready)();
 };
 
-std::optional<Ui> load_ui() {
+std::optional<Ui> find_ui() {
     const char *choice = std::getenv("CAFE_UI"), *driver = std::getenv("SDL_VIDEODRIVER");
     if ((choice && std::string_view(choice) == "sdl") || (driver && std::string_view(driver) == "offscreen"))
         return {};
@@ -51,6 +52,11 @@ std::optional<Ui> load_ui() {
           reinterpret_cast<decltype(Ui::quit)>(dlsym(library, "cafe_ui_quit")),
           reinterpret_cast<decltype(Ui::frame_ready)>(dlsym(library, "cafe_ui_frame_ready"))};
     if (!ui.extensions || !ui.run || !ui.quit || !ui.frame_ready) return {};
+    return ui;
+}
+
+const std::optional<Ui> &window_ui() {
+    static const std::optional<Ui> ui = find_ui();
     return ui;
 }
 
@@ -105,6 +111,7 @@ struct EventLoop {
     Uint32 wake_event{};
     Process *owner{};
     std::optional<Ui> ui;
+    Library library;
     Diagnostics diagnostics;
     std::unique_ptr<Session> session;
     std::exception_ptr failure;
@@ -130,8 +137,31 @@ struct EventLoop {
 
 EventLoop loop;
 
-int run_ui(Session &session, const Ui &ui) {
+int run_ui(Session &session, const Ui &ui, const Library &library) {
+    std::vector<CafeUiTitle> titles;
+    for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str()});
     CafeUiHost host{};
+    host.titles = titles.data();
+    host.title_count = uint32_t(titles.size());
+    host.launch = [](void *, uint64_t id) {
+        std::lock_guard guard(loop.mutex);
+        if (loop.library.launch) loop.library.launch(id);
+    };
+    host.setting = [](void *user, const char *key, double value) {
+        auto &display = static_cast<Session *>(user)->display;
+        const std::string_view name = key;
+        if (name == "volume") audio_set_volume(float(value));
+        else if (name == "gamepad") display.show_gamepad(value != 0);
+        else if (name == "arrangement") display.set_arrangement(Arrangement(int(value)));
+        frame_ready();
+    };
+    host.stop = [](void *) {
+        if (loop.library.titles.empty()) return quit(0);
+        // The guest cannot be unloaded: start over at the library.
+        char program[] = "/proc/self/exe", *arguments[] = {program, nullptr};
+        execv(program, arguments);
+        quit(1);
+    };
     host.user = &session;
     host.instance = session.device.vulkan_instance();
     host.gpu = session.device.gpu();
@@ -176,6 +206,13 @@ void handle(const SDL_Event &e, Session &session) {
 }
 }
 
+bool has_window() { return window_ui().has_value(); }
+
+void set_library(Library library) {
+    std::lock_guard guard(loop.mutex);
+    loop.library = std::move(library);
+}
+
 Graphics open_vulkan() {
     std::unique_lock guard(loop.mutex);
     if (loop.session) return {loop.session->device, loop.session->display};
@@ -190,7 +227,7 @@ Graphics open_vulkan() {
 int run() {
     std::unique_lock guard(loop.mutex);
     loop.main = std::this_thread::get_id();
-    loop.ui = load_ui();
+    loop.ui = window_ui();
     loop.requested = loop.ui.has_value();
     while (!loop.quit && !loop.closing) {
         if (loop.requested && !loop.session) {
@@ -212,7 +249,7 @@ int run() {
             guard.unlock();
             int status = 1;
             try {
-                status = run_ui(*loop.session, *loop.ui);
+                status = run_ui(*loop.session, *loop.ui, loop.library);
             } catch (const std::exception &e) {
                 log_line("Application window failed: %s", e.what());
             }

@@ -299,11 +299,12 @@ void Display::compose(const ImagePtr &to, float density) {
     // Fronts were submitted to this graphics queue before publication. Taking
     // references under the lock keeps the producer from reusing them as backs.
     auto frame = snapshot();
-    const auto &[tv, drc] = frame.images;
+    const auto &tv = frame.images[display::kTv];
+    const auto drc = gamepad ? frame.images[display::kDrc] : ImagePtr{};
     auto size = [](const ImagePtr &im) {
         return im ? SDL_Point{int(im->extent.width), int(im->extent.height)} : SDL_Point{};
     };
-    layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density);
+    layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density, arrangement);
     recorder.clear(to, {0, 0, 0, 1});
     auto blit = [&](const ImagePtr &im, SDL_Rect r) {
         if (im) recorder.blit(im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}});

@@ -16,6 +16,7 @@
 InputState g_input;
 Process::Process(bool) {}
 Process::~Process() = default;
+void audio_set_volume(float) {}
 void log_line(const char *format, ...) {
     va_list args;
     va_start(args,format);

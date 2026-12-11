@@ -3572,6 +3572,7 @@ InputState g_input;
 const std::vector<Process *> &processes() { return procs; }
 WaitTimes &wait_times() { static thread_local WaitTimes waits; return waits; }
 void frame_reached(uint32_t) {}
+void audio_set_volume(float) {}
 gx2::Backend &gx2::renderer() {
     if (!gpu) {
         assert(!shutdown_owner_teardown);

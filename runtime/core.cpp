@@ -20,13 +20,15 @@
 #include <unistd.h>
 #include <memory>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 
-void threads_run_main(uint32_t entry);
+void threads_start_main(uint32_t entry);
+[[noreturn]] void threads_run_display();
 const char *thread_label();
 
 namespace {
@@ -794,6 +796,7 @@ std::string system_directory(const char *variable, const char *name) {
 
 void find_titles() {
     namespace fs = std::filesystem;
+    if (!g_titles.empty()) return;
     std::string bundles = system_directory("RECOMP_BUNDLES", "bundles");
     std::error_code error;
     for (const fs::directory_entry &entry : fs::directory_iterator(bundles, error)) {
@@ -815,12 +818,63 @@ Process *load_title(uint64_t title_id) {
     return create_program(found->second);
 }
 
-// MCP starts system.xml's default_title_id; RECOMP_COLDBOOT_TITLE replaces it for a run.
+// MCP starts system.xml's default_title_id; the title chosen in the library or RECOMP_COLDBOOT_TITLE
+// replaces it for a run.
+std::atomic<uint64_t> g_coldboot_choice{0};
+
 uint64_t coldboot_title() {
+    if (uint64_t title = g_coldboot_choice) return title;
     if (const char *text = getenv("RECOMP_COLDBOOT_TITLE")) return strtoull(text, nullptr, 16);
     uint64_t title = 0;
     for (uint8_t byte : ucdb().read("system.default_title_id", 8)) title = title << 8 | byte;
     return title;
+}
+
+// Loads the program on this thread and starts it: root with the whole system, or one bundle.
+void start_console(const char *argument) {
+    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"));
+    bool system = argument == nullptr;
+    const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
+    if (system) {
+        find_titles();
+        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title});
+    }
+    // The process's threads run until exit, so it is never destroyed.
+    Process *process = create_program(bundle);
+    ProcessScope scope(process);
+    // root.rpx runs as root; any other program as the foreground application.
+    bool root = strcmp(bundle->modules[0].name, "root") == 0;
+    if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);
+    sched_enter();
+    kernel::create_process(process, root ? kernel::kUpidRoot : kernel::kUpidGame, root ? kOsTitle : title_id(), false);
+    sched_leave();
+    if (g_summary) atexit(print_import_summaries);
+    threads_start_main(bundle->entry);
+}
+
+// The directory of a title's meta.xml and iconTex.tga in the NAND, or empty.
+std::string title_meta_directory(uint64_t title_id) {
+    const char *override_root = getenv("RECOMP_NAND");
+    std::string root = override_root ? override_root : nand_default_root();
+    char path[512];
+    snprintf(path, sizeof path, "%s/mlc/sys/title/%08x/%08x/meta", root.c_str(), (uint32_t)(title_id >> 32),
+             (uint32_t)title_id);
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode) ? path : std::string();
+}
+
+// The titles of the bundles for the window's library. Choosing one boots the system on it.
+display::Library make_library() {
+    constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
+    display::Library library;
+    for (const auto &[id, bundle] : g_titles) {
+        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id)});
+    }
+    library.launch = [](uint64_t title) {
+        g_coldboot_choice = title;
+        std::thread([] { start_console(nullptr); }).detach();
+    };
+    return library;
 }
 
 } // namespace
@@ -838,24 +892,12 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &g_boot_time);
 
     crash_init();
-    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"));
-    bool system = argc == 1;
-    const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argv[1]));
-    if (system) {
+    // With the application window and nothing chosen on the command line, the library comes first.
+    if (argc == 1 && display::has_window() && !getenv("RECOMP_COLDBOOT_TITLE")) {
         find_titles();
-        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title});
+        display::set_library(make_library());
+        threads_run_display();
     }
-    // The process's threads run until exit, so it is never destroyed.
-    Process *process = create_program(bundle);
-    ProcessScope scope(process);
-    // root.rpx runs as root; any other program as the foreground application.
-    bool root = strcmp(bundle->modules[0].name, "root") == 0;
-    if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);
-    sched_enter();
-    kernel::create_process(process, root ? kernel::kUpidRoot : kernel::kUpidGame, root ? kOsTitle : title_id(), false);
-    sched_leave();
-    if (g_summary) atexit(print_import_summaries);
-
-    threads_run_main(bundle->entry);
-    return 0;
+    start_console(argc == 1 ? nullptr : argv[1]);
+    threads_run_display();
 }

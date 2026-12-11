@@ -4,11 +4,31 @@
 #pragma once
 #include "display_selection.h"
 #include <SDL3/SDL.h>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace gx2::vk { class Device; class Display; class Image; struct Diagnostics; }
 
 namespace display {
+
+// A title the application window can offer. meta is the NAND directory with its meta.xml and iconTex.tga,
+// or empty.
+struct Title {
+    uint64_t id;
+    std::string meta;
+};
+// What the application window shows before a title runs. launch starts the system on a title.
+struct Library {
+    std::vector<Title> titles;
+    std::function<void(uint64_t)> launch;
+};
+// Whether the application window (libcafe_ui.so) is available.
+bool has_window();
+// Before run: the window starts with this library instead of a running title.
+void set_library(Library library);
 
 // Runs on the main thread until quit is called, then returns the exit status. It opens the window
 // when a renderer asks for it and presents each frame the shown process flips.
