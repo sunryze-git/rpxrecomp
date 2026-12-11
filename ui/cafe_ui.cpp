@@ -69,7 +69,7 @@ void release_queue(QQuickView &window) {
 // Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc@2000,Shift+Tab@2500,... presses each key at its time
 // in milliseconds, and CAFE_UI_SHOT=file.png saves the window after CAFE_UI_SHOT_MS (default 4000), then
 // exits. CAFE_UI_GAMEPAD_SHOT=file.png saves the GamePad's window then too, and
-// CAFE_UI_TAP=x,y@ms,... taps that window at the given pixels.
+// CAFE_UI_TAP=XxY@ms,... taps that window at the given pixels.
 void install_dev_hooks(QQuickView &view, QQuickView &gamepad) {
     for (const QString &entry : qEnvironmentVariable("CAFE_UI_TAP").split(',', Qt::SkipEmptyParts)) {
         const QStringList parts = entry.split('@'), position = parts[0].split('x');

@@ -5,6 +5,7 @@
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
 #include <QtQuick/qsgtexture_platform.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -14,12 +15,14 @@ const CafeUiHost *host;
 std::mutex active_lock;
 std::vector<GuestView *> views;
 std::atomic<bool> frame_pending{false};
-std::atomic<int> focused_views{0};
 } // namespace
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
 
-bool GuestView::hasInput() { return focused_views > 0; }
+bool GuestView::hasInput() {
+    std::lock_guard guard(active_lock);
+    return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });
+}
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
@@ -31,7 +34,6 @@ GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
 GuestView::~GuestView() {
     std::lock_guard guard(active_lock);
     std::erase(views, this);
-    if (focused) --focused_views;
     frame_pending = false; // a queued update for this view is dropped with it
 }
 
@@ -66,12 +68,12 @@ void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
 }
 
 void GuestView::focusInEvent(QFocusEvent *event) {
-    if (!std::exchange(focused, true)) ++focused_views;
+    focused = true;
     QQuickItem::focusInEvent(event);
 }
 
 void GuestView::focusOutEvent(QFocusEvent *event) {
-    if (std::exchange(focused, false)) --focused_views;
+    focused = false;
     QQuickItem::focusOutEvent(event);
 }
 

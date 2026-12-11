@@ -141,6 +141,7 @@ class Router {
         int key;
         bool navigation; // repeats while held
         bool down = false;
+        bool blocked = false; // held when the menu got the controller: ignored until released
         uint64_t next_repeat = 0;
     };
     static constexpr uint64_t kRepeatDelay = 400, kRepeatInterval = 100;
@@ -149,6 +150,7 @@ class Router {
                               {kKeyEscape, false}}};
     Target target = Target::None;
     uint32_t suppressed = 0;
+    bool stick_suppressed = false;
 
     std::array<bool, 9> wanted(const PadState &state) const {
         auto direction = [&](size_t index, uint32_t button, float axis) {
@@ -164,15 +166,23 @@ class Router {
 public:
     // Returns what the guest gets and appends the menu's key events to menu.
     PadState update(const PadState &state, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
-        if (now == Target::Guest && target != Target::Guest) suppressed = state.buttons;
+        const bool sticks = state.left_x || state.left_y || state.right_x || state.right_y;
+        if (now == Target::Guest && target != Target::Guest) {
+            suppressed = state.buttons;
+            stick_suppressed = sticks;
+        }
+        const bool to_menu = now == Target::Menu && target != Target::Menu;
         target = now;
         suppressed &= state.buttons;
+        stick_suppressed &= sticks;
         auto want = wanted(state);
         for (size_t i = 0; i < keys.size(); i++) {
             Key &key = keys[i];
+            if (to_menu && i != 8) key.blocked = want[i];
+            else if (!want[i]) key.blocked = false;
             // Only the menu button works over the guest.
             const bool active = i == 8 ? target != Target::None : target == Target::Menu;
-            const bool press = want[i] && active;
+            const bool press = want[i] && active && !key.blocked;
             if (press && !key.down) {
                 menu.push_back({key.key, true, false});
                 key.next_repeat = time_ms + kRepeatDelay;
@@ -187,6 +197,7 @@ public:
         if (target != Target::Guest) return {};
         PadState guest = state;
         guest.buttons &= ~suppressed;
+        if (stick_suppressed) guest.left_x = guest.left_y = guest.right_x = guest.right_y = 0;
         return guest;
     }
 };

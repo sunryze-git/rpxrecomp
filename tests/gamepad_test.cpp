@@ -108,6 +108,7 @@ void test_menu() {
     Router router;
     PadState guest;
     PadState state;
+    step(router, state, Target::Menu, 0);
     state.buttons = kDown;
     auto keys = step(router, state, Target::Menu, 0, &guest);
     CHECK(keys.size() == 1 && has(keys, kKeyDown, true));
@@ -148,7 +149,7 @@ void test_guest() {
     state.left_y = 0.9f;
     auto keys = step(router, state, Target::Guest, 0, &guest);
     CHECK(keys.empty()); // no menu keys over the guest
-    CHECK(guest.buttons == 0 && guest.left_y == 0.9f); // A was held on arrival: wait for its release
+    CHECK(guest.buttons == 0 && guest.left_y == 0); // held on arrival: wait for the release
     state.buttons = kB;
     step(router, state, Target::Guest, 10, &guest);
     CHECK(guest.buttons == kB);
@@ -180,6 +181,29 @@ void test_guest() {
     press.buttons = kB;
     step(closing, press, Target::Guest, 30, &guest);
     CHECK(guest.buttons == kB);
+
+    // A button held in the game does not press in the menu that opens over it, and a stick held
+    // across the switch stays still for the guest until it returns to centre.
+    Router opening;
+    PadState held;
+    held.buttons = kA | kDown;
+    held.left_x = 0.9f;
+    step(opening, held, Target::Guest, 0, &guest);
+    step(opening, held, Target::Guest, 10, &guest);
+    keys = step(opening, held, Target::Menu, 20);
+    CHECK(!has(keys, kKeyReturn, true) && !has(keys, kKeyDown, true));
+    held.buttons = 0;
+    step(opening, held, Target::Menu, 30);
+    held.buttons = kA;
+    CHECK(has(step(opening, held, Target::Menu, 40), kKeyReturn, true));
+    held.buttons = 0;
+    step(opening, held, Target::Guest, 50, &guest);
+    CHECK(guest.left_x == 0);
+    held.left_x = 0;
+    step(opening, held, Target::Guest, 60, &guest);
+    held.left_x = 0.5f;
+    step(opening, held, Target::Guest, 70, &guest);
+    CHECK(guest.left_x == 0.5f);
 }
 
 // A virtual controller stands in for hardware: it shows up as a gamepad, its state is read and it

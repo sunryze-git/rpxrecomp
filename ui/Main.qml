@@ -37,6 +37,7 @@ Item {
 
     Shortcut {
         sequence: "Escape"
+        context: Qt.ApplicationShortcut
         enabled: root.running
         onActivated: root.menuOpen = !root.menuOpen
     }
