@@ -1,0 +1,254 @@
+#pragma once
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace display::pad {
+
+// The GamePad's VPAD button bits.
+inline constexpr uint32_t kA = 0x8000, kB = 0x4000, kX = 0x2000, kY = 0x1000;
+inline constexpr uint32_t kLeft = 0x0800, kRight = 0x0400, kUp = 0x0200, kDown = 0x0100;
+inline constexpr uint32_t kZL = 0x0080, kZR = 0x0040, kL = 0x0020, kR = 0x0010;
+inline constexpr uint32_t kPlus = 0x0008, kMinus = 0x0004, kHome = 0x0002;
+inline constexpr uint32_t kStickR = 0x20000, kStickL = 0x40000;
+// A stick past half its travel also holds a direction button, as the console reports it.
+inline constexpr uint32_t kLeftStickLeft = 0x40000000, kLeftStickRight = 0x20000000;
+inline constexpr uint32_t kLeftStickUp = 0x10000000, kLeftStickDown = 0x08000000;
+inline constexpr uint32_t kRightStickLeft = 0x04000000, kRightStickRight = 0x02000000;
+inline constexpr uint32_t kRightStickUp = 0x01000000, kRightStickDown = 0x00800000;
+
+inline constexpr float kDeadzone = 0.1f;
+inline constexpr float kStickPress = 0.5f, kStickRelease = 0.3f;
+
+// What a controller reports, before it is mapped. The labels are those SDL gives the four face
+// buttons by position (south, east, west, north).
+struct RawPad {
+    std::bitset<SDL_GAMEPAD_BUTTON_COUNT> down;
+    std::array<int16_t, SDL_GAMEPAD_AXIS_COUNT> axes{};
+    std::array<SDL_GamepadButtonLabel, 4> face_labels{};
+};
+
+// The Wii U GamePad as the controller drives it.
+struct PadState {
+    uint32_t buttons = 0;
+    float left_x = 0, left_y = 0, right_x = 0, right_y = 0; // up and right positive
+    bool guide = false;
+    bool operator==(const PadState &) const = default;
+};
+
+// The button a face button stands for. Letters follow the label on the controller, so A is A on
+// an Xbox and a Switch controller alike; a controller with no letters follows the Xbox layout.
+inline uint32_t face_button(SDL_GamepadButtonLabel label, int position) {
+    switch (label) {
+    case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return kA;
+    case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return kB;
+    case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return kX;
+    case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return kY;
+    default: break;
+    }
+    constexpr uint32_t xbox[] = {kA, kB, kX, kY};
+    return xbox[position];
+}
+
+// Radial dead zone with the remaining travel rescaled to the full range.
+inline void stick(int16_t raw_x, int16_t raw_y, float &x, float &y) {
+    float sx = std::max(raw_x / 32767.0f, -1.0f), sy = std::max(-raw_y / 32767.0f, -1.0f);
+    float length = std::hypot(sx, sy);
+    if (length <= kDeadzone) {
+        x = y = 0;
+        return;
+    }
+    float scale = (std::min(length, 1.0f) - kDeadzone) / (1 - kDeadzone) / length;
+    x = sx * scale;
+    y = sy * scale;
+}
+
+inline uint32_t stick_buttons(float x, float y, uint32_t left, uint32_t right, uint32_t up, uint32_t down) {
+    return (x <= -kStickPress ? left : 0) | (x >= kStickPress ? right : 0) | (y >= kStickPress ? up : 0) |
+           (y <= -kStickPress ? down : 0);
+}
+
+inline PadState translate(const RawPad &raw) {
+    PadState state;
+    auto held = [&](SDL_GamepadButton button) { return raw.down[button]; };
+    uint32_t buttons = 0;
+    constexpr SDL_GamepadButton faces[] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST,
+                                           SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH};
+    for (int i = 0; i < 4; i++)
+        if (held(faces[i])) buttons |= face_button(raw.face_labels[i], i);
+    const struct { SDL_GamepadButton button; uint32_t mask; } others[] = {
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight},
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR},
+        {SDL_GAMEPAD_BUTTON_START, kPlus}, {SDL_GAMEPAD_BUTTON_BACK, kMinus},
+        {SDL_GAMEPAD_BUTTON_LEFT_STICK, kStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kStickR},
+        {SDL_GAMEPAD_BUTTON_MISC1, kHome},
+    };
+    for (const auto &[button, mask] : others)
+        if (held(button)) buttons |= mask;
+    constexpr int16_t kTrigger = 16384;
+    if (raw.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] >= kTrigger) buttons |= kZL;
+    if (raw.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] >= kTrigger) buttons |= kZR;
+    // Few controllers have a HOME button to spare: Back and Start together are HOME.
+    if (held(SDL_GAMEPAD_BUTTON_BACK) && held(SDL_GAMEPAD_BUTTON_START)) buttons = (buttons & ~(kPlus | kMinus)) | kHome;
+    stick(raw.axes[SDL_GAMEPAD_AXIS_LEFTX], raw.axes[SDL_GAMEPAD_AXIS_LEFTY], state.left_x, state.left_y);
+    stick(raw.axes[SDL_GAMEPAD_AXIS_RIGHTX], raw.axes[SDL_GAMEPAD_AXIS_RIGHTY], state.right_x, state.right_y);
+    buttons |= stick_buttons(state.left_x, state.left_y, kLeftStickLeft, kLeftStickRight, kLeftStickUp, kLeftStickDown);
+    buttons |= stick_buttons(state.right_x, state.right_y, kRightStickLeft, kRightStickRight, kRightStickUp, kRightStickDown);
+    state.buttons = buttons;
+    state.guide = held(SDL_GAMEPAD_BUTTON_GUIDE);
+    return state;
+}
+
+// Several controllers act as one: buttons add up and the stick pushed furthest wins.
+inline PadState merge(const PadState &a, const PadState &b) {
+    auto far = [](float ax, float ay, float bx, float by, float &x, float &y) {
+        const bool first = std::hypot(ax, ay) >= std::hypot(bx, by);
+        x = first ? ax : bx;
+        y = first ? ay : by;
+    };
+    PadState result;
+    result.buttons = a.buttons | b.buttons;
+    result.guide = a.guide || b.guide;
+    far(a.left_x, a.left_y, b.left_x, b.left_y, result.left_x, result.left_y);
+    far(a.right_x, a.right_y, b.right_x, b.right_y, result.right_x, result.right_y);
+    return result;
+}
+
+// Who the controller drives: the interface's menu, the guest, or nobody while no window is active.
+enum class Target { None, Menu, Guest };
+
+// A key for the interface, as a Qt::Key value.
+struct MenuKey {
+    int key;
+    bool down, repeat;
+};
+inline constexpr int kKeyEscape = 0x01000000, kKeyReturn = 0x01000004, kKeyLeft = 0x01000012, kKeyUp = 0x01000013,
+                     kKeyRight = 0x01000014, kKeyDown = 0x01000015, kKeyPageUp = 0x01000016,
+                     kKeyPageDown = 0x01000017, kKeyBack = 0x01000061;
+
+// Turns the controller's state into what the target gets. While the menu is up its keys come from
+// the D-pad, the left stick and the buttons and the guest sees nothing; a button held when the
+// guest gets the controller back stays unpressed until released, so the press that closed the menu
+// does not reach the guest.
+class Router {
+    struct Key {
+        int key;
+        bool navigation; // repeats while held
+        bool down = false;
+        uint64_t next_repeat = 0;
+    };
+    static constexpr uint64_t kRepeatDelay = 400, kRepeatInterval = 100;
+    std::array<Key, 9> keys{{{kKeyUp, true}, {kKeyDown, true}, {kKeyLeft, true}, {kKeyRight, true},
+                              {kKeyPageUp, true}, {kKeyPageDown, true}, {kKeyReturn, false}, {kKeyBack, false},
+                              {kKeyEscape, false}}};
+    Target target = Target::None;
+    uint32_t suppressed = 0;
+
+    std::array<bool, 9> wanted(const PadState &state) const {
+        auto direction = [&](size_t index, uint32_t button, float axis) {
+            const bool was = keys[index].down;
+            return (state.buttons & button) || (was ? axis >= kStickRelease : axis >= kStickPress);
+        };
+        return {direction(0, kUp, state.left_y), direction(1, kDown, -state.left_y),
+                direction(2, kLeft, -state.left_x), direction(3, kRight, state.left_x),
+                bool(state.buttons & kL), bool(state.buttons & kR), bool(state.buttons & kA),
+                bool(state.buttons & kB), state.guide};
+    }
+
+public:
+    // Returns what the guest gets and appends the menu's key events to menu.
+    PadState update(const PadState &state, Target now, uint64_t time_ms, std::vector<MenuKey> &menu) {
+        if (now == Target::Guest && target != Target::Guest) suppressed = state.buttons;
+        target = now;
+        suppressed &= state.buttons;
+        auto want = wanted(state);
+        for (size_t i = 0; i < keys.size(); i++) {
+            Key &key = keys[i];
+            // Only the menu button works over the guest.
+            const bool active = i == 8 ? target != Target::None : target == Target::Menu;
+            const bool press = want[i] && active;
+            if (press && !key.down) {
+                menu.push_back({key.key, true, false});
+                key.next_repeat = time_ms + kRepeatDelay;
+            } else if (press && key.navigation && time_ms >= key.next_repeat) {
+                menu.push_back({key.key, true, true});
+                key.next_repeat = time_ms + kRepeatInterval;
+            } else if (!press && key.down) {
+                menu.push_back({key.key, false, false});
+            }
+            key.down = press;
+        }
+        if (target != Target::Guest) return {};
+        PadState guest = state;
+        guest.buttons &= ~suppressed;
+        return guest;
+    }
+};
+
+// The controllers SDL has opened. Use it from one thread that also pumps SDL's events.
+class Gamepads {
+    std::unordered_map<SDL_JoystickID, SDL_Gamepad *> open;
+    bool started = false;
+
+    void add(SDL_JoystickID id) {
+        if (open.contains(id)) return;
+        if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) open[id] = gamepad;
+        else SDL_Log("Cannot open the controller: %s", SDL_GetError());
+    }
+
+public:
+    Gamepads() {
+        if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+            SDL_Log("Controllers are unavailable: %s", SDL_GetError());
+            return;
+        }
+        started = true;
+        int count = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&count);
+        for (int i = 0; i < count; i++) add(ids[i]);
+        SDL_free(ids);
+    }
+    ~Gamepads() {
+        for (auto &[id, gamepad] : open) SDL_CloseGamepad(gamepad);
+        if (started) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+    Gamepads(const Gamepads &) = delete;
+    Gamepads &operator=(const Gamepads &) = delete;
+
+    bool available() const { return started; }
+    bool connected() const { return !open.empty(); }
+
+    void handle(const SDL_Event &event) {
+        if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
+            add(event.gdevice.which);
+        } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            if (auto it = open.find(event.gdevice.which); it != open.end()) {
+                SDL_CloseGamepad(it->second);
+                open.erase(it);
+            }
+        }
+    }
+
+    PadState state() const {
+        PadState result;
+        for (const auto &[id, gamepad] : open) {
+            RawPad raw;
+            for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; button++)
+                raw.down[button] = SDL_GetGamepadButton(gamepad, SDL_GamepadButton(button));
+            for (int axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; axis++)
+                raw.axes[axis] = SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis(axis));
+            for (int i = 0; i < 4; i++)
+                raw.face_labels[i] = SDL_GetGamepadButtonLabel(gamepad, SDL_GamepadButton(SDL_GAMEPAD_BUTTON_SOUTH + i));
+            result = merge(result, translate(raw));
+        }
+        return result;
+    }
+};
+
+} // namespace display::pad

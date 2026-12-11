@@ -1,4 +1,5 @@
 #pragma once
+#include "display_gamepad.h"
 #include "display_geometry.h"
 #include "runtime.h"
 
@@ -29,6 +30,15 @@ inline void on_key(SDL_Keycode key, bool down) {
     case SDLK_H: button = 0x0002; break;
     }
     on_button(button, down);
+}
+
+// The controller's buttons and sticks, which the keyboard's buttons add to.
+inline void on_pad(const pad::PadState &state) {
+    g_input.pad_buttons = state.buttons;
+    g_input.left_x = state.left_x;
+    g_input.left_y = state.left_y;
+    g_input.right_x = state.right_x;
+    g_input.right_y = state.right_y;
 }
 
 // The same keys as Qt::Key values.

@@ -1,4 +1,5 @@
 #include "guestview.h"
+#include <QFocusEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QQuickWindow>
@@ -12,9 +13,12 @@ const CafeUiHost *host;
 std::mutex active_lock;
 GuestView *active;
 std::atomic<bool> frame_pending{false};
+std::atomic<int> focused_views{0};
 } // namespace
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
+
+bool GuestView::hasInput() { return focused_views > 0; }
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
@@ -26,6 +30,7 @@ GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
 GuestView::~GuestView() {
     std::lock_guard guard(active_lock);
     if (active == this) active = nullptr;
+    if (focused) --focused_views;
     frame_pending = false; // a queued update for this view is dropped with it
 }
 
@@ -55,6 +60,16 @@ void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
         connect(window, &QQuickWindow::afterFrameEnd, this, &GuestView::releaseQueue, Qt::DirectConnection);
     }
     QQuickItem::itemChange(change, value);
+}
+
+void GuestView::focusInEvent(QFocusEvent *event) {
+    if (!std::exchange(focused, true)) ++focused_views;
+    QQuickItem::focusInEvent(event);
+}
+
+void GuestView::focusOutEvent(QFocusEvent *event) {
+    if (std::exchange(focused, false)) --focused_views;
+    QQuickItem::focusOutEvent(event);
 }
 
 void GuestView::releaseQueue() {

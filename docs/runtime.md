@@ -100,6 +100,28 @@ when that gives them more room.
 Input: the mouse over the GamePad picture is the stylus (hold the left button to touch). Arrow
 keys are the +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Enter is + and Backspace is -.
 
+Controllers: SDL3 gamepads are opened as they connect and closed as they leave
+(`runtime/display_gamepad.h`), and several act as one. Face buttons follow the letters on the
+controller (A is A on an Xbox and a Switch controller; PlayStation Cross, Circle, Square and Triangle
+are A, B, X and Y), the D-pad is the +Control Pad, the shoulder buttons are L and R, the triggers are
+ZL and ZR, Start and Back are + and -, the stick clicks are the stick clicks, and the sticks report
+their travel after a 10% radial dead zone together with the console's stick direction buttons. HOME is
+the Misc1 button (Share, Capture) or Back and Start together. The pad adds to the keyboard:
+`InputState::pad_buttons` is kept apart from `buttons`. Only the GamePad exists, so `KPADReadEx`
+still reports no controller.
+
+Qt does not see SDL's events. With the library, a thread of the host reads the controllers and asks
+`cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written
+straight into `g_input`), to the menu while the window is active and the menu has the focus, and nowhere
+while no window is active. For the menu the host calls `cafe_ui_key`, which delivers a `Qt::Key` event
+to the window like a keyboard key: the D-pad and the left stick are the arrow keys (they repeat while
+held), A is Return, B is Back, L and R are Page Up and Page Down (previous and next tab), and the
+Guide button is Escape, which opens and closes the menu over a running title. Back steps from the
+page's controls to the tab bar and from there closes the menu. A button held when the guest gets the
+controller back, such as the B that closed the menu, stays unpressed until released. Without the
+library the main loop handles the same events and drives the guest only while the SDL window has the
+focus.
+
 The host program's main thread owns the window (`runtime/gx2_vk_host.cpp`). It pumps the window's
 events and presents the scan buffers that the program's drawing thread fills with
 `GX2CopyColorBufferToScanBuffer` and flips with `GX2SwapScanBuffers`. The guest program runs on other

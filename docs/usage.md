@@ -147,8 +147,9 @@ Root draws its splash, starts the error display and the HOME Menu, and then wait
 title, which does not exist in a run of root alone. The error display does not run yet: a stand-in
 takes the foreground from root and hands it straight back.
 
-`build/recomp/host/cafe` without arguments, in a window, shows the title library (Return launches the
-selected title); without the Qt library it runs the whole system at once: root from `build/recomp/root`,
+`build/recomp/host/cafe` without arguments, in a window, shows the title library (Return or the
+controller's A launches the selected title; Escape or the Guide button opens the menu over a running
+title, and B or Escape closes it); without the Qt library it runs the whole system at once: root from `build/recomp/root`,
 and the titles of every bundle in `build/recomp/bundles`, on the user's NAND. Root starts the HOME
 Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as process 5 and then the
 coldboot title, `system.default_title_id`. Titles run on the host coreinit, whose process functions

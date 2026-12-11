@@ -2,12 +2,14 @@
 #include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "../ui/cafe_ui.h"
+#include <atomic>
 #include <condition_variable>
 #include <dlfcn.h>
 #include <exception>
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -34,6 +36,8 @@ struct Ui {
     int (*run)(const CafeUiHost *);
     void (*quit)();
     void (*frame_ready)();
+    int (*input_target)();
+    void (*key)(int, bool, bool);
 };
 
 std::optional<Ui> find_ui() {
@@ -50,8 +54,10 @@ std::optional<Ui> find_ui() {
     Ui ui{reinterpret_cast<decltype(Ui::extensions)>(dlsym(library, "cafe_ui_instance_extensions")),
           reinterpret_cast<decltype(Ui::run)>(dlsym(library, "cafe_ui_run")),
           reinterpret_cast<decltype(Ui::quit)>(dlsym(library, "cafe_ui_quit")),
-          reinterpret_cast<decltype(Ui::frame_ready)>(dlsym(library, "cafe_ui_frame_ready"))};
-    if (!ui.extensions || !ui.run || !ui.quit || !ui.frame_ready) return {};
+          reinterpret_cast<decltype(Ui::frame_ready)>(dlsym(library, "cafe_ui_frame_ready")),
+          reinterpret_cast<decltype(Ui::input_target)>(dlsym(library, "cafe_ui_input_target")),
+          reinterpret_cast<decltype(Ui::key)>(dlsym(library, "cafe_ui_key"))};
+    if (!ui.extensions || !ui.run || !ui.quit || !ui.frame_ready || !ui.input_target || !ui.key) return {};
     return ui;
 }
 
@@ -66,6 +72,8 @@ struct Session {
     Device device;
     Recorder presenter{device};
     Display display{device, presenter, window.get()};
+    pad::Gamepads pads;
+    pad::Router router;
     // The application window shows one of these at a time. Qt may still read the previous ones.
     std::array<ImagePtr, 4> ring;
     size_t ring_next = 0;
@@ -84,6 +92,12 @@ struct Session {
             result.host_swapchain = true;
         }
         return result;
+    }
+    // Hands the controller to its target: the guest's input, or keys for the menu through send.
+    template<class Send> void route_pads(pad::Target target, Send send) {
+        std::vector<pad::MenuKey> keys;
+        on_pad(router.update(pads.state(), target, SDL_GetTicks(), keys));
+        for (const auto &key : keys) send(key);
     }
     // Composes the shown scan buffers into an image of the given size. False before the first flip.
     bool compose_for_ui(uint32_t width, uint32_t height, CafeUiFrame &out) {
@@ -137,6 +151,31 @@ struct EventLoop {
 
 EventLoop loop;
 
+// Qt does not see the controllers. This thread reads them: the guest gets their input directly and
+// the menu gets key events through the library.
+class PadThread {
+    std::atomic<bool> running{true};
+    std::thread thread;
+
+public:
+    PadThread(Session &session, const Ui &ui) : thread([this, &session, &ui] {
+        const auto send = [&](const pad::MenuKey &key) { ui.key(key.key, key.down, key.repeat); };
+        while (running) {
+            SDL_Event event;
+            if (SDL_WaitEventTimeout(&event, session.pads.connected() ? 16 : 250)) {
+                session.pads.handle(event);
+                while (SDL_PollEvent(&event)) session.pads.handle(event);
+            }
+            session.route_pads(pad::Target(ui.input_target()), send);
+        }
+        on_pad({});
+    }) {}
+    ~PadThread() {
+        running = false;
+        thread.join();
+    }
+};
+
 int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str()});
@@ -182,10 +221,12 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.pointer = [](void *user, float x, float y, float width, float height, bool pressed) {
         on_pointer(static_cast<Session *>(user)->display.layout, x, y, width, height, pressed);
     };
+    PadThread pads(session, ui);
     return ui.run(&host);
 }
 
 void handle(const SDL_Event &e, Session &session) {
+    session.pads.handle(e);
     switch (e.type) {
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
     case SDL_EVENT_QUIT: quit(0); break;
@@ -274,6 +315,9 @@ int run() {
                 handle(e, session);
                 for (unsigned i = 0; i < 64 && SDL_PollEvent(&e); ++i) handle(e, session);
             }
+            // Like the keyboard, the controller drives the guest only while the window has the focus.
+            const bool focused = !session.window || (SDL_GetWindowFlags(session.window.get()) & SDL_WINDOW_INPUT_FOCUS);
+            session.route_pads(focused ? pad::Target::Guest : pad::Target::None, [](const pad::MenuKey &) {});
         } catch (const std::exception &e) {
             log_line("Vulkan presentation failed: %s", e.what());
             quit(1);

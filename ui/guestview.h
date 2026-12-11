@@ -17,6 +17,8 @@ public:
     // The host has a new frame. Any thread.
     static void frameReady();
     static void setHost(const CafeUiHost *host);
+    // Whether a view of the guest has the keyboard focus, so keys reach the guest.
+    static bool hasInput();
 
 signals:
     void liveChanged();
@@ -24,6 +26,8 @@ signals:
 protected:
     QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
+    void focusInEvent(QFocusEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -34,5 +38,5 @@ private:
     void compose();
     void pointer(QMouseEvent *event, bool pressed);
     CafeUiFrame frame{};
-    bool has_frame = false, holding = false;
+    bool has_frame = false, holding = false, focused = false;
 };

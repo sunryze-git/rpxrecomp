@@ -17,6 +17,38 @@ Item {
         property int current: 0
     }
 
+    // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
+    // tabs and then closes the menu, and L and R change tabs.
+    function inPage(item) {
+        for (let parent = item; parent; parent = parent.parent)
+            if (parent === pages) return true
+        return false
+    }
+    function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
+    function step(forward) {
+        const current = Window.window.activeFocusItem
+        const from = current && inPage(current) ? current : pages.item
+        const next = from?.nextItemInFocusChain(forward)
+        if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+        else if (!forward) focusTab()
+    }
+    function switchTab(by) {
+        nav.current = Math.max(0, Math.min(tabItems.count - 1, nav.current + by))
+        focusTab()
+    }
+    Keys.onPressed: event => {
+        event.accepted = true
+        if (event.key === Qt.Key_Down) step(true)
+        else if (event.key === Qt.Key_Up) step(false)
+        else if (event.key === Qt.Key_PageUp) switchTab(-1)
+        else if (event.key === Qt.Key_PageDown) switchTab(1)
+        else if (event.key === Qt.Key_Back) {
+            const current = Window.window.activeFocusItem
+            if (current && inPage(current)) focusTab()
+            else if (running) resume()
+        } else event.accepted = false
+    }
+
     Item {
         id: bar
         width: parent.width
@@ -49,6 +81,7 @@ Item {
                     activeFocusOnTab: true
                     Keys.onReturnPressed: nav.current = index
                     Keys.onSpacePressed: nav.current = index
+                    Keys.onDownPressed: shell.step(true)
                     Keys.onLeftPressed: tabItems.itemAt(Math.max(0, index - 1)).forceActiveFocus()
                     Keys.onRightPressed: tabItems.itemAt(Math.min(tabItems.count - 1, index + 1)).forceActiveFocus()
                     Accessible.role: Accessible.PageTab

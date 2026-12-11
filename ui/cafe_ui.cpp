@@ -9,6 +9,7 @@
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QPointer>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
 #include <QQuickStyle>
@@ -31,7 +32,8 @@ static void register_module() {
 }
 
 namespace {
-std::atomic<bool> quit_requested{false};
+std::atomic<bool> quit_requested{false}, window_active{false};
+QPointer<QQuickView> main_view;
 std::mutex app_lock;
 QCoreApplication *running_app;
 
@@ -132,10 +134,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         for (const auto &error : view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
         return 1;
     }
+    main_view = &view;
+    QObject::connect(&view, &QWindow::activeChanged, &view, [&view] { window_active = view.isActive(); });
     view.show();
     install_dev_hooks(view);
     if (quit_requested) return 0;
     const int status = app.exec();
+    window_active = false;
     if (auto *guest = view.rootObject()->findChild<GuestView *>()) guest->releaseQueue();
     return status;
 }
@@ -147,3 +152,18 @@ extern "C" void cafe_ui_quit() {
 }
 
 extern "C" void cafe_ui_frame_ready() { GuestView::frameReady(); }
+
+extern "C" int cafe_ui_input_target() {
+    if (GuestView::hasInput()) return CAFE_UI_INPUT_GUEST;
+    return window_active ? CAFE_UI_INPUT_MENU : CAFE_UI_INPUT_NONE;
+}
+
+extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
+    std::lock_guard guard(app_lock);
+    if (!running_app) return;
+    QMetaObject::invokeMethod(running_app, [key, down, repeat] {
+        if (!main_view) return;
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, QString(), repeat);
+        QCoreApplication::sendEvent(main_view, &event);
+    }, Qt::QueuedConnection);
+}

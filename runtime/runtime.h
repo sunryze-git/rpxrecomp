@@ -197,7 +197,10 @@ struct HleFunction {
 };
 // GamePad input, written by the window's event loop and read by the vpad functions.
 struct InputState {
-    std::atomic<uint32_t> buttons{0};
+    // Keyboard buttons and controller buttons are kept apart so neither releases the other's.
+    std::atomic<uint32_t> buttons{0}, pad_buttons{0};
+    // Sticks from -1 to 1 with up and right positive.
+    std::atomic<float> left_x{0}, left_y{0}, right_x{0}, right_y{0};
     std::atomic<bool> touched{false};
     // Touch position in the 1280x720 space the calibrated touch functions report.
     std::atomic<int> touch_x{0}, touch_y{0};

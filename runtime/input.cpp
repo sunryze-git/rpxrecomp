@@ -33,7 +33,7 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
-    uint32_t buttons = g_input.buttons;
+    uint32_t buttons = g_input.buttons | g_input.pad_buttons;
     uint32_t &previous = *g_previous_buttons;
     // One press reaches one process: the HOME Menu it opens must not see it again.
     bool home = buttons & kButtonHome;
@@ -42,6 +42,10 @@ HLE(VPADRead) {
     st32(status + 0, buttons);
     st32(status + 4, buttons & ~previous);
     st32(status + 8, ~buttons & previous);
+    stf32(status + 0x0C, g_input.left_x);
+    stf32(status + 0x10, g_input.left_y);
+    stf32(status + 0x14, g_input.right_x);
+    stf32(status + 0x18, g_input.right_y);
     previous = buttons;
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};
