@@ -27,7 +27,6 @@ static void register_module() {
     Q_INIT_RESOURCE(qmake_Cafe_Ui);
     Q_INIT_RESOURCE(qmlcache_cafe_ui);
     Q_INIT_RESOURCE(cafe_ui_raw_qml_0);
-    Q_INIT_RESOURCE(cafe_ui_raw_res_0);
     qml_register_types_Cafe_Ui();
 }
 

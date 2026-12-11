@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Effects
 
 // A pane that blurs what is behind it: the backdrop item's pixels under the pane are blurred,
-// dimmed and tinted, with fine grain on top and a one pixel edge.
+// dimmed and tinted, with a one pixel edge. The blur works on a quarter size copy and is skipped
+// while the pane is opaque.
 Item {
     id: glass
     property Item backdropItem
@@ -33,7 +34,8 @@ Item {
         height: glass.height
         sourceItem: glass.backdropItem
         sourceRect: glass.backdropRect
-        textureSize: Qt.size(Math.max(1, width / 2), Math.max(1, height / 2))
+        textureSize: Qt.size(Math.max(1, width / 4), Math.max(1, height / 4))
+        live: glass.glassiness > 0
         visible: false
     }
 
@@ -50,8 +52,9 @@ Item {
         MultiEffect {
             anchors.fill: parent
             source: snapshot
+            visible: glass.glassiness > 0
             blurEnabled: true
-            blurMax: 64
+            blurMax: 32
             blur: glass.blur
             saturation: 0.5
             brightness: glass.dim
@@ -59,12 +62,6 @@ Item {
         Rectangle {
             anchors.fill: parent
             color: Qt.rgba(Theme.glassTint.r, Theme.glassTint.g, Theme.glassTint.b, glass.tintAlpha)
-        }
-        Image {
-            anchors.fill: parent
-            source: "noise.png"
-            fillMode: Image.Tile
-            opacity: 0.06 * glass.glassiness
         }
     }
 
