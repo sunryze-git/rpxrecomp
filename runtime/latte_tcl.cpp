@@ -101,7 +101,7 @@ void service(PPCContext *c) {
         auto &cp = driver->cp;
         uint64_t before = cp.retired;
         driver->pumping = true;
-        auto state = cp.pump(8192);
+        auto state = cp.pump(65536);
         driver->pumping = false;
         if (trace && cp.retired != before)
             log_line("Latte retired %llu draws=%llu", (unsigned long long)cp.retired,
@@ -141,7 +141,7 @@ void service(PPCContext *c) {
             c->r[1] = old_sp;
         }
         sched_leave();
-        system_thread_sleep(c, std::chrono::microseconds(state == latte::Result::Busy ? 10 : 500));
+        system_thread_sleep(c, std::chrono::microseconds(state == latte::Result::Busy ? 1 : 100));
     }
 }
 

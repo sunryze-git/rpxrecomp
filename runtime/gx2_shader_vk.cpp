@@ -364,7 +364,8 @@ void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options)
             stage.error = "missing StageSourceSnapshot for Direct SPIR-V emission";
             return;
         }
-        stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, nullptr, &stage.reflection, nullptr, stage.error);
+        stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, nullptr, &stage.reflection, nullptr, stage.error,
+                                                      stage.compile_options.use_demote);
     } else {
         if (stage.glsl.empty()) {
             stage.error = "empty PS GLSL";
@@ -1133,12 +1134,14 @@ abi::VertexInputGplKey make_vertex_input_gpl_key(uint32_t primitive_topology_cla
 
 abi::PreRasterGplKey make_pre_raster_gpl_key(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
                                              uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask,
-                                             uint32_t dynamic_state_mask, const PreRasterStaticState &static_state) {
+                                             uint32_t dynamic_state_mask, const PreRasterStaticState &static_state,
+                                             uint32_t spec_soft_border) {
     abi::PreRasterGplKey key{};
     key.abi_version = abi::kShaderAbiVersion;
     key.vs_hash = vs_hash;
     key.spec_z_remap = spec_z_remap ? 1u : 0u;
     key.spec_z_clamp = spec_z_clamp ? 1u : 0u;
+    key.spec_soft_border = spec_soft_border ? 1u : 0u;
     key.view_mask = view_mask;
     key.dynamic_state_mask = dynamic_state_mask;
     key.static_cull_mode = static_state.cull_mode;
@@ -1155,9 +1158,10 @@ abi::PreRasterGplKey make_pre_raster_gpl_key(const abi::VsReflection &vs, const 
 
 PreRasterGplRecipe make_pre_raster_gpl_recipe(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
                                               uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask,
-                                              uint32_t dynamic_state_mask, const PreRasterStaticState &static_state) {
+                                              uint32_t dynamic_state_mask, const PreRasterStaticState &static_state,
+                                              uint32_t spec_soft_border) {
     PreRasterGplRecipe out{};
-    out.key = make_pre_raster_gpl_key(vs, vs_hash, spec_z_remap, spec_z_clamp, view_mask, dynamic_state_mask, static_state);
+    out.key = make_pre_raster_gpl_key(vs, vs_hash, spec_z_remap, spec_z_clamp, view_mask, dynamic_state_mask, static_state, spec_soft_border);
     out.view_mask = view_mask;
     out.spec_values = {out.key.spec_z_remap, out.key.spec_z_clamp};
     out.output_components = vs.caps.built_in_components + vs.caps.declared_varying_components;
@@ -1168,10 +1172,14 @@ abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &
                                                        const std::array<uint32_t, 8> &ps_hash,
                                                        uint32_t view_mask, uint32_t dynamic_state_mask,
                                                        uint32_t depth_stencil_bits,
-                                                       uint32_t multisample_samples) {
+                                                       uint32_t multisample_samples,
+                                                       uint32_t spec_alpha_test,
+                                                       uint32_t spec_soft_border) {
     abi::FragmentShaderGplKey key{};
     key.abi_version = abi::kShaderAbiVersion;
     key.ps_hash = ps_hash;
+    key.spec_alpha_test = spec_alpha_test ? 1u : 0u;
+    key.spec_soft_border = spec_soft_border ? 1u : 0u;
     key.view_mask = view_mask;
     key.dynamic_state_mask = dynamic_state_mask;
     key.depth_stencil_state_bits = depth_stencil_bits;
@@ -1186,9 +1194,12 @@ FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection 
                                                         const std::array<uint32_t, 8> &ps_hash,
                                                         uint32_t view_mask, uint32_t dynamic_state_mask,
                                                         uint32_t depth_stencil_bits,
-                                                        uint32_t multisample_samples) {
+                                                        uint32_t multisample_samples,
+                                                        uint32_t spec_alpha_test,
+                                                        uint32_t spec_soft_border) {
     FragmentShaderGplRecipe out{};
-    out.key = make_fragment_shader_gpl_key(ps, ps_hash, view_mask, dynamic_state_mask, depth_stencil_bits, multisample_samples);
+    out.key = make_fragment_shader_gpl_key(ps, ps_hash, view_mask, dynamic_state_mask, depth_stencil_bits,
+                                           multisample_samples, spec_alpha_test, spec_soft_border);
     out.view_mask = view_mask;
     out.include_multisample_state = ps.caps.uses_sample_shading;
     out.multisample_samples = out.key.multisample_samples;

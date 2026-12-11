@@ -29,9 +29,11 @@ inline constexpr uint32_t kTargetBindlessImages = 4096;
 inline constexpr uint32_t kTargetBindlessSamplers = 1024;
 inline constexpr uint32_t kMinBindlessSlots = 64;
 
-// Specialization constant IDs for vertex stage clip conventions.
+// Specialization constant IDs for vertex and fragment stages.
 inline constexpr uint32_t kSpecIdZRemap = 0;
 inline constexpr uint32_t kSpecIdZClamp = 1;
+inline constexpr uint32_t kSpecIdAlphaTest = 2;
+inline constexpr uint32_t kSpecIdSoftBorder = 3;
 
 // Sentinel in TextureRecord::sampler_slot and TextureUseDesc::sampler_unit for samplerless fetches.
 inline constexpr uint32_t kSamplerlessSlot = 0xFFFFFFFFu;
@@ -279,7 +281,7 @@ static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4, "IEEE
 static_assert(kShaderAbiVersion == 2);
 static_assert(kBindlessSet == 0 && kBindlessImageBinding == 0 && kBindlessSamplerBinding == 1);
 static_assert(kConversionSet == 1 && kConversionSourceBinding == 0 && kConversionDestBinding == 1);
-static_assert(kSpecIdZRemap == 0 && kSpecIdZClamp == 1);
+static_assert(kSpecIdZRemap == 0 && kSpecIdZClamp == 1 && kSpecIdAlphaTest == 2 && kSpecIdSoftBorder == 3);
 static_assert(kSamplerlessSlot == 0xFFFFFFFFu);
 
 static_assert(kFetchDataFormatMask == 0x0000003Fu);
@@ -587,6 +589,7 @@ struct StageCompileOptions {
     uint32_t abi_version = kShaderAbiVersion;
     ShaderOptLevel opt_level = ShaderOptLevel::Zero;
     SpirvEmitter emitter = SpirvEmitter::Shaderc;
+    bool use_demote = false;
 
     void serialize(std::vector<uint32_t> &out) const;
     constexpr bool operator==(const StageCompileOptions &) const = default;
@@ -608,6 +611,7 @@ struct PreRasterGplKey {
     std::array<uint32_t, 8> vs_hash{};
     uint32_t spec_z_remap = 0;
     uint32_t spec_z_clamp = 0;
+    uint32_t spec_soft_border = 0;
     uint32_t view_mask = 0;
     uint32_t dynamic_state_mask = 0;
     uint32_t static_cull_mode = 0;
@@ -627,6 +631,8 @@ struct PreRasterGplKey {
 struct FragmentShaderGplKey {
     uint32_t abi_version = kShaderAbiVersion;
     std::array<uint32_t, 8> ps_hash{};
+    uint32_t spec_alpha_test = 0;
+    uint32_t spec_soft_border = 0;
     uint32_t view_mask = 0;
     uint32_t dynamic_state_mask = 0;
     uint32_t depth_stencil_state_bits = 0;
@@ -789,6 +795,7 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
     append_u32(out, static_cast<uint32_t>(opt_level));
     append_u32(out, static_cast<uint32_t>(emitter));
+    if (use_demote) append_u32(out, 1u);
 }
 
 inline void VertexInputGplKey::serialize(std::vector<uint32_t> &out) const {
@@ -805,6 +812,7 @@ inline void PreRasterGplKey::serialize(std::vector<uint32_t> &out) const {
     for (uint32_t w : vs_hash) append_u32(out, w);
     append_u32(out, spec_z_remap);
     append_u32(out, spec_z_clamp);
+    append_u32(out, spec_soft_border);
     append_u32(out, view_mask);
     append_u32(out, dynamic_state_mask);
     append_u32(out, static_cull_mode);
@@ -829,6 +837,8 @@ inline void FragmentShaderGplKey::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
     append_u32(out, static_cast<uint32_t>(GplSubset::FragmentShader));
     for (uint32_t w : ps_hash) append_u32(out, w);
+    append_u32(out, spec_alpha_test);
+    append_u32(out, spec_soft_border);
     append_u32(out, view_mask);
     append_u32(out, dynamic_state_mask);
     append_u32(out, depth_stencil_state_bits);

@@ -15,6 +15,13 @@
 
 namespace gx2::vk {
 
+struct SchedLockHooks {
+    bool (*unlock_raw)() = nullptr;
+    void (*relock_raw)(bool) = nullptr;
+};
+void set_sched_lock_hooks(SchedLockHooks hooks);
+SchedLockHooks sched_lock_hooks();
+
 class Bindings;
 struct Error : std::runtime_error {
     VkResult result;
@@ -70,6 +77,9 @@ class Device {
     std::unique_ptr<Surface> surface_owner;
     VkPhysicalDevice physical{};
     std::array<VkFormatFeatureFlags, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats{};
+    std::array<VkFormatFeatureFlags2, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats2{};
+    VkFormatFeatureFlags a4b4g4r4_features{};
+    VkFormatFeatureFlags2 a4b4g4r4_features2{};
     VkDevice handle{};
     VkQueue graphics{}, present_queue{};
     VmaAllocator allocator{};
@@ -94,9 +104,22 @@ public:
     VkFormatFeatureFlags optimal_features(VkFormat format) const {
         const auto index = static_cast<uint32_t>(format);
         if (index < optimal_formats.size()) return optimal_formats[index];
+        if (format == VK_FORMAT_A4B4G4R4_UNORM_PACK16) return a4b4g4r4_features;
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(physical, format, &props);
         return props.optimalTilingFeatures;
+    }
+    bool host_transfer_supported(VkFormat format) const {
+        if (!host_image_copy || !host_copy_dst_shader_read) return false;
+        const auto index = static_cast<uint32_t>(format);
+        if (index < optimal_formats2.size())
+            return (optimal_formats2[index] & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
+        if (format == VK_FORMAT_A4B4G4R4_UNORM_PACK16)
+            return (a4b4g4r4_features2 & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
+        VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 p2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+        vkGetPhysicalDeviceFormatProperties2(physical, format, &p2);
+        return (p3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
     }
     VmaAllocator vma() const { return allocator; }
     VkPipelineCache pipeline_cache() const { return pipelines_cache; }
@@ -111,10 +134,24 @@ public:
     bool fast_pipeline_link = false;
     bool independent_interpolation = false;
     bool compatible_views = false;
+    bool custom_border_color = false;
+    bool custom_border_color_without_format = false;
+    bool border_color_swizzle_from_image = false;
+    uint32_t max_custom_border_samplers = 0;
     bool eds3_blend = false;
     bool eds3_depth_clamp = false;
     bool eds3_provoking_vertex = false;
     bool eds3_logic_op = false;
+    bool sampler_mirror_clamp = false;
+    bool shader_demote = false;
+    bool depth_clip_control = false;
+    bool eds3_depth_clip_neg1_to_1 = false;
+    bool host_image_copy = false;
+    bool host_copy_dst_shader_read = false;
+    bool format_a4b4g4r4 = false;
+    bool maintenance5 = false;
+    bool attachment_feedback_loop = false;
+    bool attachment_feedback_loop_dynamic = false;
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};
     PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation{};
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask{};
@@ -122,9 +159,15 @@ public:
     PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode{};
     PFN_vkCmdSetLogicOpEnableEXT cmd_set_logic_op_enable{};
     PFN_vkCmdSetLogicOpEXT cmd_set_logic_op{};
+    PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_neg1_to_1{};
+    PFN_vkCopyMemoryToImageEXT cmd_copy_memory_to_image{};
+    PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
+    PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT cmd_set_attachment_feedback_loop_enable{};
     uint32_t eds3_mask() const {
         return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
-               (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u);
+               (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |
+               (eds3_depth_clip_neg1_to_1 ? 16u : 0u) |
+               (attachment_feedback_loop_dynamic ? 32u : 0u);
     }
     uint32_t timestamp_bits = 0;
     VkPhysicalDeviceProperties properties{};

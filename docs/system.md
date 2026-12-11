@@ -1,0 +1,75 @@
+# System boot
+
+Besides single titles, rpxrecomp runs the console's own OS: `root`, the HOME Menu and the system
+applets, on top of a recompiled coreinit and the [IOSU processes](runtime.md#iosu-processes).
+
+## Recompiled coreinit
+
+`--coreinit <export,...>` recompiles the OS title's `coreinit.rpl` and binds the listed exports to it.
+Every other export stays a host function. `--coreinit all` binds them all. This is how coreinit's own
+process and title-switch code runs.
+
+Functions it calls that need the host scheduler, heaps or logging (`src/overrides.rs`) become calls to
+`host_*` functions in `runtime/coreinit_host.cpp`.
+
+The system calls the recompiled code makes go to a host stand-in for the PowerPC kernel
+(`runtime/kernel.cpp`). It covers:
+
+- the foreground owner and the switches between processes
+- kernel messages
+- the 64 MiB foreground bucket
+- coreinit's drivers, with the runtime's audio as one of them
+
+What each call does is inferred from coreinit's callers.
+
+To run root's boot this way:
+
+```sh
+C=build/dumps/console/system/title/00050010/1000400a/code
+target/debug/rpxrecomp $C/root.rpx -o build/recomp/root --coreinit \
+    OSGetSystemMessageQueue,OSReceiveMessage,OSSendAppSwitchRequest,OSReleaseForeground,\
+OSSavesDone_ReadyToRelease,OSGetCallArgs,OSEnableHomeButtonMenu,OSLaunchTitlel,OSGetTitleID,\
+__OSRecycle,__OSRootLoadShared,__OSZeroProcessMemory,__KernelGetInfo,__OSGetTransitionAudioBuffer,\
+__OSSetTransitionAudioSize,OSDriver_Register,OSDriver_Deregister
+```
+
+Root draws its splash, starts the error display and the HOME Menu, then waits for the master title.
+A run of root alone has no master title. The error display does not run yet: a stand-in takes
+the foreground from root and hands it straight back.
+
+## Booting the whole system
+
+`build/recomp/host/cafe` with no arguments runs root from `build/recomp/root` and the titles of every
+bundle in `build/recomp/bundles`, on the user's NAND.
+
+In a window with the Qt library, it first shows the title library and starts the system on the title
+you launch. Without the library it starts the system at once.
+
+1. Root starts the HOME Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as
+   process 5.
+2. Root then starts the coldboot title, `system.default_title_id`.
+
+Titles run on the host coreinit. Its process functions (`runtime/coreinit_proc.cpp`) make the same
+kernel requests as coreinit's own:
+
+- the system message queue
+- releasing and acquiring the foreground on all three cores, with the OSDriver callbacks
+- switch requests and call arguments
+- the copy data, which moves with the foreground as the foreground bucket does
+
+Nintendo's `proc_ui` runs on top.
+
+## Launching titles
+
+- A tile on the Menu launches its title with `OSLaunchTitlel`.
+- Every other sysapp launch (`SYSLaunchMenu`, `_SYSLaunchSettings`, `_SYSLaunchAccount` and so on)
+  packs its arguments into the copy data and switches to the HOME Menu, which relaunches the Menu with
+  them.
+- A launch tells the master title to exit. Once it has, root recycles and starts the prepared title.
+- The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers them
+  (`SYSGetUPIDFromTitleID`).
+- Applets the HOME Menu opens, such as Download Management (`000500301001810A`), share the overlay's
+  address space and RAM partition (4). Build them with `--slot overlay`. The kernel starts one the
+  first time the HOME Menu switches to it.
+- The launch sound a title plays with `AXStartTransitionAudio` has a host stream of its own. It fades
+  out as its parameters ask once the next title calls `AXInit`.

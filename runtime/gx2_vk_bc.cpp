@@ -7,14 +7,22 @@ struct BcDecoder::Kernel {
     Kernel(Device &dev, VkFormat storage_format) : device(dev.logical()) {
         auto recipe = build_conversion_kernel(abi::KernelId::BcDecode,{},storage_format);
         if (!recipe.error.empty()) throw std::runtime_error(recipe.error);
-        Module module(device,recipe.spirv);
+        std::optional<Module> module;
+        VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.layout = dev.descriptors().compute;
         info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        info.stage.module = module.handle;
         info.stage.pName = "main";
-        check(vkCreateComputePipelines(device,{},1,&info,nullptr,&pipeline),"create BC decoder");
+        if (dev.maintenance5) {
+            mod_ci.codeSize = recipe.spirv.size() * sizeof(uint32_t);
+            mod_ci.pCode = recipe.spirv.data();
+            info.stage.pNext = &mod_ci;
+        } else {
+            module.emplace(device,recipe.spirv);
+            info.stage.module = module->handle;
+        }
+        check(vkCreateComputePipelines(device,dev.pipeline_cache(),1,&info,nullptr,&pipeline),"create BC decoder");
     }
     ~Kernel() { vkDestroyPipeline(device,pipeline,nullptr); }
 };

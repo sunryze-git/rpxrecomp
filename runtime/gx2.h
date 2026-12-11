@@ -87,6 +87,7 @@ struct ShaderRegisters {
     const uint32_t *vs_loops = nullptr, *ps_loops = nullptr;
     uint32_t vs_bools = 0, ps_bools = 0;
     const uint32_t *vs_borders = nullptr, *ps_borders = nullptr;
+    uint64_t regs_gen = 0, vs_alu_gen = 0, ps_alu_gen = 0;
 };
 
 struct State {

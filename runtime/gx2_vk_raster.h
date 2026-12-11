@@ -2,13 +2,6 @@
 #include "gx2_vk_resources.h"
 
 namespace gx2::vk {
-struct SchedLockHooks {
-    bool (*unlock_raw)() = nullptr;
-    void (*relock_raw)(bool) = nullptr;
-};
-void set_sched_lock_hooks(SchedLockHooks hooks);
-SchedLockHooks sched_lock_hooks();
-
 class Raster {
     struct Impl;
     std::unique_ptr<Impl> impl;

@@ -947,25 +947,20 @@ struct Translator {
                 if (op == 0x0F) {
                     const char *gather_type = vc.numeric == abi::NumericClass::SInt ? "ivec4"
                                             : vc.numeric == abi::NumericClass::UInt ? "uvec4" : "vec4";
-                    line(format("    %s tg;\n    switch (min(tr.map.x & 7u, 5u)) {", gather_type));
-                    for (uint32_t k = 0; k < 4; k++)
-                        line(format("    case %u: tg = textureGather%s(%s%s, %u); break;",
-                                    k, suffix, args.c_str(), offset_arg.c_str(), k));
-                    if (int_result) {
-                        line(format("    case 4: tg = %s(0); break;\n    default: tg = %s(1); break;\n    }", gather_type, gather_type));
-                        line("    vec4 t = uintBitsToFloat(uvec4(tg));");
-                    } else {
-                        line("    case 4: tg = vec4(0); break;\n    default: tg = vec4(1); break;\n    }\n    vec4 t = tg;");
-                    }
+                    line(format("    %s tg = textureGather%s(%s%s, 0);", gather_type, suffix, args.c_str(), offset_arg.c_str()));
+                    if (int_result)
+                        line(vc.numeric == abi::NumericClass::SInt ? "    vec4 t = intBitsToFloat(tg);" : "    vec4 t = uintBitsToFloat(tg);");
+                    else
+                        line("    vec4 t = tg;");
                 } else if (!query) {
                     if (int_result) {
                         const char *raw_type = vc.numeric == abi::NumericClass::SInt ? "ivec4" : "uvec4";
                         line(format("    %s traw = %s;", raw_type, fetch.c_str()));
-                        line("    vec4 t = uintBitsToFloat(map_components_bits(uvec4(traw), tr.map, true));");
+                        line(vc.numeric == abi::NumericClass::SInt ? "    vec4 t = intBitsToFloat(traw);" : "    vec4 t = uintBitsToFloat(traw);");
                     } else {
                         line("    vec4 t = " + fetch + ";");
                         if (register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
-                            line("    uint wrap = tr.map.x >> 8; if (wrap != 0u) {");
+                            line("    if (kSpecSoftBorder != 0u) { uint wrap = tr.map.x >> 8; if (wrap != 0u) {");
                             std::string level = "0.0";
                             if (op == 0x11 || (op == 0x12 && vertex)) level = "c.w";
                             if ((op == 0x10 || op == 0x12) && !vertex)
@@ -980,9 +975,8 @@ struct Translator {
                             std::string tap = offset.empty() ? "ivec2(0)" : offset;
                             std::string params = "tr.image_slot, c.xy, " + tap + ", wrap, tr.border";
                             line("        t = border_level_vk(" + params + ", int(level));");
-                            line("        if (fract(level) > 0.0) t = mix(t, border_level_vk(" + params + ", int(ceil(level))), fract(level)); }");
+                            line("        if (fract(level) > 0.0) t = mix(t, border_level_vk(" + params + ", int(ceil(level))), fract(level)); } }");
                         }
-                        if (!compare) line("    t = uintBitsToFloat(map_components_bits(floatBitsToUint(t), tr.map, false));");
                     }
                 }
                 if (implicit) line("    if (act) {");
@@ -1857,7 +1851,10 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
     if (is_vs) {
         s += format("layout(constant_id = %u) const uint kSpecZRemap = 0u;\n", abi::kSpecIdZRemap);
         s += format("layout(constant_id = %u) const uint kSpecZClamp = 0u;\n", abi::kSpecIdZClamp);
+    } else if (!is_compute) {
+        s += format("layout(constant_id = %u) const uint kSpecAlphaTest = 0u;\n", abi::kSpecIdAlphaTest);
     }
+    s += format("layout(constant_id = %u) const uint kSpecSoftBorder = %uu;\n", abi::kSpecIdSoftBorder, is_compute ? 1u : 0u);
     s += "layout(push_constant, std430) uniform Push {\n"
          "    uvec2 vertex_stage;\n"
          "    uvec2 fragment_stage;\n"
@@ -2530,8 +2527,10 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     text += body;
     if (ps.defers_kill) text += "    if (killed) discard;\n";
     if (ps.use.colors & 1u) {
-        text += "    vec4 al = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).alpha : vec4(7.0, 0.0, 0.0, 0.0);\n"
-                "    if (!alpha_passes(color0.a, al)) discard;\n";
+        text += "    if (kSpecAlphaTest != 0u) {\n"
+                "        vec4 al = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).alpha : vec4(7.0, 0.0, 0.0, 0.0);\n"
+                "        if (!alpha_passes(color0.a, al)) discard;\n"
+                "    }\n";
     }
     for (const auto &o : out.reflection.outputs) {
         if (o.numeric == abi::NumericClass::SInt)

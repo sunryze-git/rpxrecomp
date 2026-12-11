@@ -41,6 +41,24 @@ public:
     uint32_t read(uint32_t offset) const;
     uint32_t reg(uint32_t offset) const { return registers[offset / 4]; }
     uint64_t batch_id() const { return batch_epoch; }
+    uint64_t instance_id() const { return cp_id; }
+
+    struct DirtyState {
+        uint16_t attrib = 0xFFFFu;
+        uint16_t tex[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
+        uint16_t sampler[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
+        uint32_t ubo[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        uint8_t cb = 0xFFu;
+        uint8_t blend = 0xFFu;
+        bool db = true;
+        bool vs_regs = true;
+        bool ps_regs = true;
+        uint64_t shader_regs_gen = 1;
+        uint64_t alu_gen[2] = {1, 1};
+        uint64_t border_gen[2] = {1, 1};
+        uint64_t loop_gen[2] = {1, 1};
+    };
+    DirtyState dirty{};
     const uint32_t *resource(unsigned slot) const {
         return registers.data() + 0x38000 / 4 + 7 * slot;
     }
@@ -96,6 +114,7 @@ private:
     };
     std::deque<Writeback> writebacks;
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
+    void mark_dirty_range(uint32_t start_reg, uint32_t n);
     void writeback(const Writeback &);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
     std::set<uint32_t> queries;
@@ -113,6 +132,7 @@ private:
     std::array<uint8_t *, 8> shadow_host{};
     std::array<uint32_t, 8> shadow_len{};
     uint64_t batch_epoch = 1;
+    uint64_t cp_id = 0;
     Result packet(Cursor &cursor);
     Result fail(const char *reason);
 };

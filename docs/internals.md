@@ -96,7 +96,7 @@ switches to a context saved on another host stack, are not handled.
   Settings and returns to the Wii U Menu when Close is tapped. The runtime reserves
   the code generation area requested in the title's `cos.xml` using MCP's prepare reply.
   The static recompiler can store generated PowerPC code there but cannot execute it.
-  Network browsing remains untested..
+  Network browsing is untested.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
   title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show

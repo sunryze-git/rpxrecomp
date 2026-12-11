@@ -145,25 +145,37 @@ Image::Image(Device &device, const ImageInfo &desc)
     view = subview(format, info.type, {info.aspects, 0, info.mips, 0, info.layers});
 }
 
-VkImageView Image::subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range, VkImageUsageFlags usage) {
-    if (view && (!usage || usage == info.usage) && fmt == format && type == info.type && range.aspectMask == info.aspects &&
-        !range.baseMipLevel && range.levelCount == info.mips && !range.baseArrayLayer && range.layerCount == info.layers)
+VkImageView Image::subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
+                           VkImageUsageFlags usage, uint32_t swizzle) {
+    if (view && swizzle == 0x00010203u && (!usage || usage == info.usage) && fmt == format && type == info.type &&
+        range.aspectMask == info.aspects && !range.baseMipLevel && range.levelCount == info.mips &&
+        !range.baseArrayLayer && range.layerCount == info.layers)
         return view;
     std::lock_guard guard(lock);
-    ViewKey key{fmt, type, range.aspectMask, range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount,usage};
-    auto &result = views[key];
-    if (result) return result;
+    const ViewKey key{fmt, type, range.aspectMask, range.baseMipLevel, range.levelCount, range.baseArrayLayer,
+                      range.layerCount, usage, swizzle};
+    for (const auto &[k, v] : views)
+        if (k == key) return v;
+    VkImageView result{};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = handle;
     vi.viewType = type;
     vi.format = fmt;
     vi.subresourceRange = range;
+    if (swizzle != 0x00010203u) {
+        static constexpr VkComponentSwizzle kSwz[6] = {
+            VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+            VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
+        vi.components = {kSwz[(swizzle >> 24) & 7u], kSwz[(swizzle >> 16) & 7u],
+                         kSwz[(swizzle >> 8) & 7u], kSwz[swizzle & 7u]};
+    }
     VkImageViewUsageCreateInfo restricted{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (usage) {
         restricted.usage = usage;
         vi.pNext = &restricted;
     }
     check(vkCreateImageView(device.logical(), &vi, nullptr, &result), "create guest image view");
+    views.emplace_back(key, result);
     return result;
 }
 
@@ -191,7 +203,8 @@ struct Recorder::Slot {
     };
     std::unordered_map<Image *, SlotImage> images;
     std::vector<std::shared_ptr<void>> resources;
-    const void *last_retained[2]{};
+    const void *last_retained[4]{};
+    uint32_t last_retained_pos{};
     std::vector<VkImageMemoryBarrier2> pending_barriers;
     bool graphics_bindless_bound{};
     bool compute_bindless_bound{};
@@ -270,7 +283,8 @@ void Recorder::reclaim_completed(uint64_t completed) {
         if (slot.submitted && slot.submitted <= completed) {
             slot.resources.clear();
             slot.images.clear();
-            slot.last_retained[0] = slot.last_retained[1] = nullptr;
+            std::ranges::fill(slot.last_retained, nullptr);
+            slot.last_retained_pos = 0;
         }
     }
 }
@@ -282,8 +296,19 @@ uint64_t Recorder::finish(bool wait) {
 }
 
 void Recorder::wait_for(uint64_t value, uint64_t &elapsed_ns) {
-    const uint64_t start = profile && value ? SDL_GetTicksNS() : 0;
-    device.wait(value);
+    if (!value) return;
+    const uint64_t start = profile ? SDL_GetTicksNS() : 0;
+    if (device.completed() < value) {
+        const auto hooks = sched_lock_hooks();
+        const bool had = hooks.unlock_raw ? hooks.unlock_raw() : false;
+        try {
+            device.wait(value);
+        } catch (...) {
+            if (had && hooks.relock_raw) hooks.relock_raw(true);
+            throw;
+        }
+        if (had && hooks.relock_raw) hooks.relock_raw(true);
+    }
     reclaim_completed(value);
     if (start) elapsed_ns += SDL_GetTicksNS()-start;
 }
@@ -349,7 +374,8 @@ Recorder::Slot &Recorder::prepare() {
         slot.submitted = 0;
         slot.images.clear();
         slot.resources.clear();
-        slot.last_retained[0] = slot.last_retained[1] = nullptr;
+        std::ranges::fill(slot.last_retained, nullptr);
+        slot.last_retained_pos = 0;
         slot.pending_barriers.clear();
         slot.graphics_bindless_bound = false;
         slot.compute_bindless_bound = false;
@@ -416,32 +442,52 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
         use_ptr = &entry.states[idx];
     }
     auto &use = *use_ptr;
-    // The first read also makes the producer visible to subsequent read stages.
-    // Track their actual stages for the eventual write-after-read dependency.
+    // Track read stages/accesses without over-scoping to ALL_COMMANDS / MEMORY_READ.
+    // On the first read after a write, make the write available and visible to the exact consumer
+    // stage/access, recording avail_stage. A later read by another stage in the same layout emits a
+    // layout-preserving visibility barrier chaining off avail_stage with srcAccessMask = 0.
     constexpr VkAccessFlags2 reads = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-    bool read = access && !(access & ~reads);
-    if (use.state.layout == layout && read && use.state.access && !(use.state.access & ~reads)) {
-        if ((stage & ~use.state.stage) || (access & ~use.state.access)) {
-            use.state.stage |= stage;
-            use.state.access |= access;
-            use.changed = true;
-            entry.dirty = true;
-        }
-        return false;
+    auto expand_stages = [](VkPipelineStageFlags2 s) {
+        if (s & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
+            s |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+                 VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        return s;
+    };
+    const bool read = access && !(access & ~reads);
+    const bool prev_read = use.state.access && !(use.state.access & ~reads);
+    if (use.state.layout == layout && read && prev_read) {
+        const bool stage_new = (stage & ~expand_stages(use.state.stage)) != 0;
+        const bool access_new = (access & ~use.state.access) != 0;
+        if (!stage_new && !access_new) return false;
+        barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = use.state.avail_stage ? use.state.avail_stage : use.state.stage;
+        barrier.srcAccessMask = 0;
+        barrier.dstStageMask = stage;
+        barrier.dstAccessMask = access;
+        barrier.oldLayout = layout;
+        barrier.newLayout = layout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image->handle;
+        barrier.subresourceRange = {image->info.aspects, mip, 1, layer_index, 1};
+        use.state.stage |= stage;
+        use.state.access |= access;
+        use.changed = true;
+        entry.dirty = true;
+        return true;
     }
     barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     barrier.srcStageMask = use.state.stage;
-    barrier.srcAccessMask = use.state.access;
-    barrier.dstStageMask = read ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : stage;
-    barrier.dstAccessMask = read ? VK_ACCESS_2_MEMORY_READ_BIT : access;
+    barrier.srcAccessMask = use.state.access & ~reads;
+    barrier.dstStageMask = stage;
+    barrier.dstAccessMask = access;
     barrier.oldLayout = use.state.layout;
     barrier.newLayout = layout;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image->handle;
     barrier.subresourceRange = {image->info.aspects, mip, 1, layer_index, 1};
-    use.state = {layout, stage, access};
+    use.state = {layout, stage, access, stage};
     use.changed = true;
     entry.dirty = true;
     return true;
@@ -525,7 +571,7 @@ void Recorder::resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2
         size.height > std::min(from->extent.height,to->extent.height))
         throw std::invalid_argument("incompatible color resolve");
     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,layers};
-    image_access(from,range,src,VK_PIPELINE_STAGE_2_RESOLVE_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+    queue_image_access(from,range,src,VK_PIPELINE_STAGE_2_RESOLVE_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     image_access(to,range,dst,VK_PIPELINE_STAGE_2_RESOLVE_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageSubresourceLayers sub{VK_IMAGE_ASPECT_COLOR_BIT,0,0,layers};
     VkImageResolve region{sub,{},sub,{},{size.width,size.height,1}};
@@ -652,6 +698,7 @@ void Recorder::acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_
     auto state = image->committed[0];
     state.stage = wait_stage;
     state.access = 0;
+    state.avail_stage = 0;
     auto &entry = slot.images[image.get()];
     entry.image = image;
     entry.single = Slot::Use{state};
@@ -756,11 +803,35 @@ void Recorder::retain(const std::shared_ptr<void> &resource) {
     if (!resource) throw std::invalid_argument("missing GPU resource");
     auto &slot = begin();
     const void *ptr = resource.get();
-    if (ptr == slot.last_retained[0] || ptr == slot.last_retained[1]) return;
-    slot.last_retained[1] = slot.last_retained[0];
-    slot.last_retained[0] = ptr;
+    if (ptr == slot.last_retained[0] || ptr == slot.last_retained[1] ||
+        ptr == slot.last_retained[2] || ptr == slot.last_retained[3]) return;
+    slot.last_retained[slot.last_retained_pos & 3u] = ptr;
+    ++slot.last_retained_pos;
     slot.resources.push_back(resource);
 }
+
+namespace {
+bool coalesce_barrier(VkImageMemoryBarrier2 &prev, const VkImageMemoryBarrier2 &next) {
+    if (prev.image != next.image || prev.oldLayout != next.oldLayout || prev.newLayout != next.newLayout ||
+        prev.srcStageMask != next.srcStageMask || prev.srcAccessMask != next.srcAccessMask ||
+        prev.dstStageMask != next.dstStageMask || prev.dstAccessMask != next.dstAccessMask ||
+        prev.subresourceRange.aspectMask != next.subresourceRange.aspectMask)
+        return false;
+    auto &a = prev.subresourceRange;
+    const auto &b = next.subresourceRange;
+    if (a.baseArrayLayer == b.baseArrayLayer && a.layerCount == b.layerCount &&
+        a.baseMipLevel + a.levelCount == b.baseMipLevel) {
+        a.levelCount += b.levelCount;
+        return true;
+    }
+    if (a.baseMipLevel == b.baseMipLevel && a.levelCount == b.levelCount &&
+        a.baseArrayLayer + a.layerCount == b.baseArrayLayer) {
+        a.layerCount += b.layerCount;
+        return true;
+    }
+    return false;
+}
+} // namespace
 
 void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange range, VkImageLayout layout,
                                   VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
@@ -771,12 +842,22 @@ void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange
         range.baseArrayLayer >= i.layers || range.layerCount > i.layers - range.baseArrayLayer)
         throw std::invalid_argument("invalid guest image subresource range");
     auto &slot = begin();
-    for (uint32_t n = 0; n < range.layerCount; ++n)
+    const size_t start_idx = slot.pending_barriers.size();
+    for (uint32_t n = 0; n < range.layerCount; ++n) {
+        const size_t layer_start = slot.pending_barriers.size();
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
-            if (transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
-                slot.pending_barriers.push_back(barrier);
+            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
+                continue;
+            if (slot.pending_barriers.size() > layer_start &&
+                coalesce_barrier(slot.pending_barriers.back(), barrier))
+                continue;
+            slot.pending_barriers.push_back(barrier);
         }
+        if (slot.pending_barriers.size() == layer_start + 1 && layer_start > start_idx &&
+            coalesce_barrier(slot.pending_barriers[layer_start - 1], slot.pending_barriers.back()))
+            slot.pending_barriers.pop_back();
+    }
 } catch (const Error &) {
     discard();
     throw;
@@ -808,21 +889,33 @@ void Recorder::image_access(const ImagePtr &image, VkImageSubresourceRange range
     uint32_t local_count = 0;
     auto &slot = begin();
     const bool has_queued = !slot.pending_barriers.empty();
-    for (uint32_t n = 0; n < range.layerCount; ++n)
+    if (has_queued) {
+        queue_image_access(image, range, layout, stages, access);
+        flush_barriers();
+        return;
+    }
+    for (uint32_t n = 0; n < range.layerCount; ++n) {
+        const uint32_t layer_start = local_count;
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
             if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
                 continue;
-            if (!has_queued && local_count < 16) {
-                local[local_count++] = barrier;
-            } else {
-                if (local_count) {
-                    slot.pending_barriers.insert(slot.pending_barriers.end(), local, local + local_count);
-                    local_count = 0;
+            if (slot.pending_barriers.empty()) {
+                if (local_count > layer_start && coalesce_barrier(local[local_count - 1], barrier)) continue;
+                if (local_count < 16) {
+                    local[local_count++] = barrier;
+                    continue;
                 }
-                slot.pending_barriers.push_back(barrier);
+                slot.pending_barriers.insert(slot.pending_barriers.end(), local, local + local_count);
+                local_count = 0;
             }
+            if (!slot.pending_barriers.empty() && coalesce_barrier(slot.pending_barriers.back(), barrier)) continue;
+            slot.pending_barriers.push_back(barrier);
         }
+        if (slot.pending_barriers.empty() && local_count == layer_start + 1 && layer_start > 0 &&
+            coalesce_barrier(local[layer_start - 1], local[layer_start]))
+            --local_count;
+    }
     if (!slot.pending_barriers.empty()) {
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = uint32_t(slot.pending_barriers.size());

@@ -1,6 +1,7 @@
 #include "latte_cp.h"
 #include "latte_stats.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 
 namespace latte {
 namespace {
+std::atomic<uint64_t> next_cp_id{1};
 
 uint32_t word(const uint8_t *p) {
     uint32_t value;
@@ -147,7 +149,7 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
                      CompletedWork completed_work, TextureCacheInvalidate invalidate_texture_cache)
     : map(map), clock(clock), draw_sink(sink), invalidate(invalidate), wait_work(wait_work),
       sample_occlusion(sample_occlusion), submit_work(submit_work), completed_work(completed_work),
-      invalidate_texture_cache(invalidate_texture_cache) {
+      invalidate_texture_cache(invalidate_texture_cache), cp_id(next_cp_id.fetch_add(1, std::memory_order_relaxed)) {
     if (getenv("RECOMP_LATTE_STATS")) feature_stats();
     for (unsigned i = 0; i < 32; i++) registers[0x28380/4 + i] = 0xFF;
     registers[0x98F0 / 4] = 0x00044902;
@@ -178,28 +180,244 @@ uint32_t Processor::read(uint32_t offset) const {
     return registers[offset / 4];
 }
 
+inline uint32_t range_bits(uint32_t s0, uint32_t s1, uint32_t base, uint32_t count) {
+    if (s1 < base || s0 >= base + count) return 0u;
+    const uint32_t lo = s0 > base ? s0 - base : 0u;
+    const uint32_t hi = std::min(count - 1u, s1 - base);
+    const uint32_t w = hi - lo + 1u;
+    return w >= 32u ? ~0u : (((1u << w) - 1u) << lo);
+}
+
+inline void mark_resource_slots(latte::Processor::DirtyState &dirty, uint32_t s0, uint32_t s1) {
+    if (s0 == s1) {
+        if (s0 < 16u) dirty.tex[0] |= uint16_t(1u << s0);
+        else if (s0 >= 128u && s0 < 144u) dirty.ubo[0] |= (1u << (16u + (s0 - 128u)));
+        else if (s0 >= 160u && s0 < 176u) dirty.tex[1] |= uint16_t(1u << (s0 - 160u));
+        else if (s0 >= 288u && s0 < 304u) dirty.ubo[1] |= (1u << (16u + (s0 - 288u)));
+        else if (s0 >= 320u && s0 < 336u) dirty.attrib |= uint16_t(1u << (s0 - 320u));
+        else if (s0 >= 336u && s0 < 352u) dirty.tex[2] |= uint16_t(1u << (s0 - 336u));
+        else if (s0 >= 464u && s0 < 480u) dirty.ubo[2] |= (1u << (16u + (s0 - 464u)));
+        return;
+    }
+    if (s0 < 16u) dirty.tex[0] |= uint16_t(range_bits(s0, s1, 0u, 16u));
+    if (s1 >= 128u && s0 < 144u) dirty.ubo[0] |= range_bits(s0, s1, 128u, 16u) << 16;
+    if (s1 >= 160u && s0 < 176u) dirty.tex[1] |= uint16_t(range_bits(s0, s1, 160u, 16u));
+    if (s1 >= 288u && s0 < 304u) dirty.ubo[1] |= range_bits(s0, s1, 288u, 16u) << 16;
+    if (s1 >= 320u && s0 < 336u) dirty.attrib |= uint16_t(range_bits(s0, s1, 320u, 16u));
+    if (s1 >= 336u && s0 < 352u) dirty.tex[2] |= uint16_t(range_bits(s0, s1, 336u, 16u));
+    if (s1 >= 464u && s0 < 480u) dirty.ubo[2] |= range_bits(s0, s1, 464u, 16u) << 16;
+}
+
+inline void mark_sampler_slots(latte::Processor::DirtyState &dirty, uint32_t s0, uint32_t s1) {
+    if (s0 == s1) {
+        if (s0 < 16u) dirty.sampler[0] |= uint16_t(1u << s0);
+        else if (s0 >= 18u && s0 < 34u) dirty.sampler[1] |= uint16_t(1u << (s0 - 18u));
+        else if (s0 >= 36u && s0 < 52u) dirty.sampler[2] |= uint16_t(1u << (s0 - 36u));
+        return;
+    }
+    if (s0 < 16u) dirty.sampler[0] |= uint16_t(range_bits(s0, s1, 0u, 16u));
+    if (s1 >= 18u && s0 < 34u) dirty.sampler[1] |= uint16_t(range_bits(s0, s1, 18u, 16u));
+    if (s1 >= 36u && s0 < 52u) dirty.sampler[2] |= uint16_t(range_bits(s0, s1, 36u, 16u));
+}
+
+const bool g_trace_packets = std::getenv("RECOMP_LATTE_PACKETS") != nullptr;
+
+void Processor::mark_dirty_range(uint32_t start_reg, uint32_t n) {
+    if (!n) return;
+    const uint32_t end_reg = start_reg + n * 4u;
+    auto span_mask = [](uint32_t lo, uint32_t hi, uint32_t base, uint32_t count) -> uint32_t {
+        const uint32_t range_end = base + 4u * count;
+        if (hi <= base || lo >= range_end) return 0u;
+        const uint32_t s0 = lo > base ? (lo - base) >> 2 : 0u;
+        const uint32_t s1 = std::min(count - 1u, (std::min(hi, range_end) - 1u - base) >> 2);
+        const uint32_t width = s1 - s0 + 1u;
+        return width >= 32u ? ~0u : (((1u << width) - 1u) << s0);
+    };
+    if (start_reg < 0xAC00u) {
+        if (end_reg > 0xA400u && start_reg < 0xA500u) ++dirty.border_gen[1];
+        if (end_reg > 0xA600u && start_reg < 0xA700u) ++dirty.border_gen[0];
+        return;
+    }
+    if (start_reg < 0x29000u) {
+        if (end_reg <= 0x28000u) return;
+        if (start_reg < 0x280C0u) {
+            if (start_reg < 0x28014u) dirty.db = true;
+            if (end_reg > 0x28040u) {
+                dirty.cb |= uint8_t(span_mask(start_reg, end_reg, 0x28040u, 8u) |
+                                    span_mask(start_reg, end_reg, 0x28060u, 8u) |
+                                    span_mask(start_reg, end_reg, 0x28080u, 8u) |
+                                    span_mask(start_reg, end_reg, 0x280A0u, 8u));
+            }
+        }
+        if (end_reg > 0x28140u && start_reg < 0x28200u) {
+            dirty.ubo[0] |= span_mask(start_reg, end_reg, 0x28140u, 16u);
+            dirty.ubo[1] |= span_mask(start_reg, end_reg, 0x28180u, 16u);
+            dirty.ubo[2] |= span_mask(start_reg, end_reg, 0x281C0u, 16u);
+        }
+        if (end_reg > 0x28380u && start_reg < 0x28400u) {
+            dirty.vs_regs = true;
+            ++dirty.shader_regs_gen;
+        }
+        if (end_reg > 0x28430u && start_reg < 0x28438u) dirty.db = true;
+        if (end_reg > 0x28614u && start_reg < 0x28634u) {
+            dirty.vs_regs = true;
+            ++dirty.shader_regs_gen;
+        }
+        if (end_reg > 0x28644u && start_reg < 0x286D0u) {
+            if (start_reg < 0x286C4u || (start_reg <= 0x286CCu && end_reg > 0x286CCu)) {
+                dirty.ps_regs = true;
+                ++dirty.shader_regs_gen;
+            }
+        }
+        if (end_reg > 0x28780u && start_reg < 0x287A0u)
+            dirty.blend |= uint8_t(span_mask(start_reg, end_reg, 0x28780u, 8u));
+        if (start_reg <= 0x28800u && end_reg > 0x28800u) dirty.db = true;
+        if (start_reg <= 0x288E0u && end_reg > 0x288E0u) {
+            dirty.vs_regs = true;
+            ++dirty.shader_regs_gen;
+        }
+        if (end_reg > 0x28940u && start_reg < 0x28A00u) {
+            dirty.ubo[0] |= span_mask(start_reg, end_reg, 0x28940u, 16u);
+            dirty.ubo[1] |= span_mask(start_reg, end_reg, 0x28980u, 16u);
+            dirty.ubo[2] |= span_mask(start_reg, end_reg, 0x289C0u, 16u);
+        }
+        if (start_reg <= 0x28C04u && end_reg > 0x28C04u) {
+            dirty.cb = 0xFFu;
+            dirty.db = true;
+        }
+        return;
+    }
+    if (start_reg < 0x32000u) {
+        if (end_reg > 0x30000u && start_reg < 0x31000u) ++dirty.alu_gen[1];
+        if (end_reg > 0x31000u && start_reg < 0x32000u) ++dirty.alu_gen[0];
+        return;
+    }
+    if (start_reg >= 0x38000u && start_reg < 0x3C000u) {
+        const uint32_t s0 = (start_reg - 0x38000u) / 28u;
+        const uint32_t s1 = n == 1u ? s0 : (std::min(end_reg, 0x3C000u) - 1u - 0x38000u) / 28u;
+        mark_resource_slots(dirty, s0, s1);
+        return;
+    }
+    if (start_reg >= 0x3C000u && start_reg < 0x3CFF0u) {
+        const uint32_t s0 = (start_reg - 0x3C000u) / 12u;
+        const uint32_t s1 = n == 1u ? s0 : (std::min(end_reg, 0x3CFF0u) - 1u - 0x3C000u) / 12u;
+        mark_sampler_slots(dirty, s0, s1);
+        return;
+    }
+    if (start_reg >= 0x3E200u && start_reg < 0x3E300u) {
+        if (start_reg < 0x3E280u) ++dirty.loop_gen[1];
+        if (end_reg > 0x3E280u) ++dirty.loop_gen[0];
+    }
+}
+
 bool Processor::write(uint32_t offset, uint32_t value) {
     if (offset >= registers.size() * 4 || offset % 4) return false;
-    const uint32_t idx = offset / 4;
+    const uint32_t idx = offset >> 2;
+    const uint32_t prev = registers[idx];
     registers[idx] = value;
+    if (offset >= 0x38000u && offset < 0x3C000u) {
+        const uint32_t s = (offset - 0x38000u) / 28u;
+        const bool consumed = (s < 16u) || (s >= 128u && s < 144u) || (s >= 160u && s < 176u) ||
+                              (s >= 288u && s < 304u) || (s >= 320u && s < 352u) || (s >= 464u && s < 480u);
+        if (__builtin_expect(!consumed && value != 0, 0)) count_unused_write(idx, value);
+        if (prev != value) mark_resource_slots(dirty, s, s);
+        return true;
+    }
+    if (offset >= 0x3C000u && offset < 0x3CFF0u) {
+        const uint32_t s = (offset - 0x3C000u) / 12u;
+        const bool consumed = (s < 16u) || (s >= 18u && s < 34u) || (s >= 36u && s < 52u);
+        if (__builtin_expect(!consumed && value != 0, 0)) count_unused_write(idx, value);
+        if (prev != value) mark_sampler_slots(dirty, s, s);
+        return true;
+    }
+    if (offset >= 0x28000u && offset < 0x29000u) {
+        if (value) {
+            if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+            const uint32_t ctx_idx = idx - 0x28000u / 4u;
+            uint32_t bits = value & ~consumed_bits[ctx_idx];
+            if (__builtin_expect(bits != 0, 0)) {
+                auto &row = feature_stats().context_bits[ctx_idx];
+                for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
+            }
+        }
+        if (prev != value) mark_dirty_range(offset, 1);
+        if (__builtin_expect(offset == 0x288E0u, 0)) clear_vertex_semantics(registers.data(), value);
+        return true;
+    }
     if (value) count_unused_write(idx, value);
-    if (__builtin_expect(offset == 0x288E0, 0)) clear_vertex_semantics(registers.data(), value);
-    if (__builtin_expect(offset == 0x3F40 && value, 0)) sampled_clock = clock();
-    if (__builtin_expect(offset == 0xC128 && (value & 0x40000000), 0)) interrupts.push_back(177);
+    if (prev != value) mark_dirty_range(offset, 1);
+    if (__builtin_expect(offset == 0x3F40u && value, 0)) sampled_clock = clock();
+    if (__builtin_expect(offset == 0xC128u && (value & 0x40000000u), 0)) interrupts.push_back(177);
     return true;
 }
 
 // Stores big-endian words into a register range the caller has checked against its bank,
 // with the effects write() has for the registers a bank can hold.
 void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
-    uint32_t *dst = registers.data() + start_reg / 4;
+    uint32_t *dst = registers.data() + (start_reg >> 2);
+    const uint32_t end_reg = start_reg + n * 4u;
+    // Fast path for resource and sampler descriptors wholly within consumed slot ranges.
+    if (start_reg >= 0x38000u && end_reg <= 0x3C000u) {
+        const uint32_t s0 = (start_reg - 0x38000u) / 28u;
+        const uint32_t s1 = (end_reg - 1u - 0x38000u) / 28u;
+        const bool consumed = (s1 < 16u) || (s0 >= 128u && s1 < 144u) || (s0 >= 160u && s1 < 176u) ||
+                              (s0 >= 288u && s1 < 304u) || (s0 >= 320u && s1 < 352u) || (s0 >= 464u && s1 < 480u);
+        if (__builtin_expect(consumed, 1)) {
+            uint32_t diff = 0;
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t v = word(src + j * 4);
+                diff |= dst[j] ^ v;
+                dst[j] = v;
+            }
+            if (diff) mark_resource_slots(dirty, s0, s1);
+            return;
+        }
+        mark_resource_slots(dirty, s0, s1);
+    } else if (start_reg >= 0x3C000u && end_reg <= 0x3CFF0u) {
+        const uint32_t s0 = (start_reg - 0x3C000u) / 12u;
+        const uint32_t s1 = (end_reg - 1u - 0x3C000u) / 12u;
+        const bool consumed = (s1 < 16u) || (s0 >= 18u && s1 < 34u) || (s0 >= 36u && s1 < 52u);
+        if (__builtin_expect(consumed, 1)) {
+            uint32_t diff = 0;
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t v = word(src + j * 4);
+                diff |= dst[j] ^ v;
+                dst[j] = v;
+            }
+            if (diff) mark_sampler_slots(dirty, s0, s1);
+            return;
+        }
+        mark_sampler_slots(dirty, s0, s1);
+    } else if (start_reg >= 0x28000u && end_reg <= 0x29000u) {
+        const uint32_t base_idx = start_reg >> 2;
+        const uint32_t ctx_base = base_idx - 0x28000u / 4u;
+        uint32_t diff = 0;
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t value = word(src + j * 4);
+            diff |= dst[j] ^ value;
+            dst[j] = value;
+            if (value) {
+                const uint32_t idx = base_idx + j;
+                if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+                uint32_t bits = value & ~consumed_bits[ctx_base + j];
+                if (__builtin_expect(bits != 0, 0)) {
+                    auto &row = feature_stats().context_bits[ctx_base + j];
+                    for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
+                }
+            }
+        }
+        if (diff) mark_dirty_range(start_reg, n);
+        if (start_reg <= 0x288E0u && 0x288E0u - start_reg < n * 4u)
+            clear_vertex_semantics(registers.data(), registers[0x288E0 / 4]);
+        return;
+    } else {
+        mark_dirty_range(start_reg, n);
+    }
     for (uint32_t j = 0; j < n; j++) {
         const uint32_t value = word(src + j * 4);
         dst[j] = value;
         if (value) count_unused_write(start_reg / 4 + j, value);
     }
-    if (start_reg <= 0x288E0 && 0x288E0 - start_reg < n * 4)
-        clear_vertex_semantics(registers.data(), registers[0x288E0 / 4]);
 }
 
 ColorTarget Processor::color_target(unsigned slot) const {
@@ -275,16 +493,15 @@ Result Processor::packet(Cursor &cursor) {
     uint32_t count = ((header >> 16) & 0x3FFF) + 1;
     if (count >= cursor.words - cursor.pos) return fail("truncated packet");
     auto arg = [&](uint32_t n) { return word(p + 4 + n * 4); };
-    static const bool trace = getenv("RECOMP_LATTE_PACKETS") != nullptr;
-    if (trace) fprintf(stderr, "Latte packet %08X %08X (%u words) %08X %08X\n", fault_address,
-                       header, count, arg(0), count > 1 ? arg(1) : 0);
-    auto set = [&](uint32_t reg) {
-        for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, arg(n));
-    };
+    if (__builtin_expect(g_trace_packets, 0))
+        fprintf(stderr, "Latte packet %08X %08X (%u words) %08X %08X\n", fault_address,
+                header, count, arg(0), count > 1 ? arg(1) : 0);
     if (type == 0) {
         uint32_t reg = (header & 0xFFFF) * 4;
         if (reg + count * 4 > registers.size() * 4) return fail("type-0 register range");
-        set(reg);
+        if (count == 1) write(reg, word(p + 4));
+        else if (reg >= 0x28000u) write_words(reg, p + 4, count);
+        else for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, arg(n));
     } else if (type == 3) {
         uint32_t op = (header >> 8) & 0xFF;
         switch (op) {
@@ -530,6 +747,7 @@ Result Processor::packet(Cursor &cursor) {
                 if (index == 2) {
                     uint32_t *dst_regs = registers.data() + start_reg / 4;
                     for (uint32_t j = 0; j < n; j++) dst_regs[j] = word(memory + j * 4);
+                    mark_dirty_range(start_reg, n);
                 } else {
                     write_words(start_reg, memory, n);
                 }
@@ -561,7 +779,13 @@ Result Processor::packet(Cursor &cursor) {
             if (bank_idx == 2) {
                 uint32_t *dst_regs = registers.data() + start_reg / 4;
                 const uint8_t *src = p + 8;
-                for (uint32_t j = 0; j < n; ++j) dst_regs[j] = word(src + j * 4);
+                uint32_t diff = 0;
+                for (uint32_t j = 0; j < n; ++j) {
+                    const uint32_t v = word(src + j * 4);
+                    diff |= dst_regs[j] ^ v;
+                    dst_regs[j] = v;
+                }
+                if (diff) mark_dirty_range(start_reg, n);
             } else {
                 write_words(start_reg, p + 8, n);
             }
@@ -590,15 +814,148 @@ Result Processor::pump(unsigned budget) {
     if (error) return Result::Fault;
     ++batch_epoch;
     publish_completed_writes();
-    while (!queue.empty() && budget--) {
+    uint32_t *const regs = registers.data();
+    while (!queue.empty() && budget) {
         const Submission &submission = queue.front();
         if (stack.empty()) stack.push_back({submission.bytes.data(), 0, (uint32_t)submission.bytes.size() / 4, 0});
-        Cursor &cursor = stack.back();
-        if (cursor.pos < cursor.words) {
-            Result result = packet(cursor);
-            if (result != Result::Busy) return result;
-            continue;
+        for (;;) {
+            Cursor &cursor = stack.back();
+            const uint8_t *const base = cursor.data;
+            uint32_t pos = cursor.pos;
+            const uint32_t words = cursor.words;
+            const size_t depth = stack.size();
+            bool depth_changed = false;
+            while (pos < words && budget) {
+                const uint32_t header = word(base + size_t(pos) * 4);
+                if (!g_trace_packets) {
+                    if ((header & 0xFFFF0000u) == 0 && pos + 1 < words) {
+                        const uint32_t idx = header;
+                        const uint32_t val = word(base + size_t(pos + 1) * 4);
+                        --budget;
+                        pos += 2;
+                        const uint32_t prev = regs[idx];
+                        regs[idx] = val;
+                        if (idx >= 0x38000u / 4u && idx < 0x3C000u / 4u) {
+                            const uint32_t s = ((idx << 2) - 0x38000u) / 28u;
+                            const bool consumed = (s < 16u) || (s >= 128u && s < 144u) || (s >= 160u && s < 176u) ||
+                                                  (s >= 288u && s < 304u) || (s >= 320u && s < 352u) || (s >= 464u && s < 480u);
+                            if (__builtin_expect(!consumed && val != 0, 0)) count_unused_write(idx, val);
+                            if (prev != val) mark_resource_slots(dirty, s, s);
+                            continue;
+                        }
+                        if (idx >= 0x30000u / 4u && idx < 0x32000u / 4u) {
+                            if (prev != val) ++dirty.alu_gen[idx < 0x31000u / 4u ? 1 : 0];
+                            continue;
+                        }
+                        if (idx >= 0x3C000u / 4u && idx < 0x3CFF0u / 4u) {
+                            const uint32_t s = ((idx << 2) - 0x3C000u) / 12u;
+                            const bool consumed = (s < 16u) || (s >= 18u && s < 34u) || (s >= 36u && s < 52u);
+                            if (__builtin_expect(!consumed && val != 0, 0)) count_unused_write(idx, val);
+                            if (prev != val) mark_sampler_slots(dirty, s, s);
+                            continue;
+                        }
+                        if (idx >= 0x28000u / 4u && idx < 0x29000u / 4u) {
+                            if (val) {
+                                if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+                                const uint32_t ctx_idx = idx - 0x28000u / 4u;
+                                uint32_t bits = val & ~consumed_bits[ctx_idx];
+                                if (__builtin_expect(bits != 0, 0)) {
+                                    auto &row = feature_stats().context_bits[ctx_idx];
+                                    for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
+                                }
+                            }
+                            if (prev != val) mark_dirty_range(idx << 2, 1);
+                            if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(regs, val);
+                            continue;
+                        }
+                        if (val) count_unused_write(idx, val);
+                        if (prev != val) mark_dirty_range(idx << 2, 1);
+                        if (__builtin_expect(idx == 0x3F40u / 4u && val, 0)) sampled_clock = clock();
+                        if (__builtin_expect(idx == 0xC128u / 4u && (val & 0x40000000u), 0)) interrupts.push_back(177);
+                        continue;
+                    }
+                    if ((header >> 30) == 2u) {
+                        --budget;
+                        ++pos;
+                        continue;
+                    }
+                    if ((header >> 30) == 3u) {
+                        const uint32_t count = ((header >> 16) & 0x3FFFu) + 1u;
+                        const uint32_t op = (header >> 8) & 0xFFu;
+                        if (pos + count < words) {
+                            if (op == 0x10u) {
+                                --budget;
+                                pos += count + 1u;
+                                continue;
+                            }
+                            if (op >= 0x69u && op <= 0x6Eu && count >= 2u) {
+                                const unsigned bank_idx = op - 0x68u;
+                                if (!(shadow_enable & (1u << bank_idx))) {
+                                    const Bank bank = banks[bank_idx];
+                                    const uint32_t off_words = word(base + size_t(pos + 1) * 4);
+                                    const uint32_t n = count - 1u;
+                                    if (uint64_t(off_words) + n <= (bank.end - bank.start) / 4) {
+                                        const uint32_t start_reg = bank.start + off_words * 4u;
+                                        const uint8_t *src = base + size_t(pos + 2) * 4;
+                                        if (bank_idx == 2u) {
+                                            uint32_t *dst_regs = regs + (start_reg >> 2);
+                                            uint32_t diff = 0;
+                                            for (uint32_t j = 0; j < n; ++j) {
+                                                const uint32_t v = word(src + j * 4);
+                                                diff |= dst_regs[j] ^ v;
+                                                dst_regs[j] = v;
+                                            }
+                                            if (diff) mark_dirty_range(start_reg, n);
+                                        } else {
+                                            write_words(start_reg, src, n);
+                                        }
+                                        --budget;
+                                        pos += count + 1u;
+                                        continue;
+                                    }
+                                }
+                            } else if (op == 0x74u && count == 2u) {
+                                const uint32_t off = word(base + size_t(pos + 1) * 4);
+                                if (off < (banks[1].end - banks[1].start) / 4) {
+                                    const uint32_t val = word(base + size_t(pos + 2) * 4);
+                                    const uint32_t idx = (banks[1].start >> 2) + off;
+                                    const uint32_t prev = regs[idx];
+                                    regs[idx] = val;
+                                    if (val) {
+                                        if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+                                        uint32_t bits = val & ~consumed_bits[off];
+                                        if (__builtin_expect(bits != 0, 0)) {
+                                            auto &row = feature_stats().context_bits[off];
+                                            for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
+                                        }
+                                    }
+                                    if (prev != val) mark_dirty_range(idx << 2, 1);
+                                    if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(regs, val);
+                                    --budget;
+                                    pos += 3u;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                cursor.pos = pos;
+                --budget;
+                Result result = packet(cursor);
+                if (result != Result::Busy) return result;
+                if (stack.size() != depth) {
+                    depth_changed = true;
+                    break;
+                }
+                pos = cursor.pos;
+            }
+            if (depth_changed) continue;
+            cursor.pos = pos;
+            if (pos < words) return Result::Busy;
+            break;
         }
+        if (!budget) return Result::Busy;
+        --budget;
         stack.pop_back();
         if (stack.empty()) {
             if (submission.stamp) retired = submission.stamp;

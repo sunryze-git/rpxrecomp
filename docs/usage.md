@@ -1,171 +1,118 @@
 # Building and running
 
-## What you need
+## Inputs
 
 | Input | Default path | Needed for |
 |---|---|---|
-| System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, and system title bundles |
-| Decrypted `fw.img` body, from your own console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
-| Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Runtime storage, saves, and settings (auto-initialized on first setup) |
+| System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, system title bundles |
+| Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
+| Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
-The host build needs SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`), and a C++20 compiler. `Makefile` and `scripts/*.sh` automatically enter `shell.nix` via `scripts/shell.sh`.
+The host build needs SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers
+and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`) and a C++20
+compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
 
-## Build and run
+## Make targets
 
 ```sh
-# Build rpxrecomp, host/cafe, IOSU, root, and all system titles into build/recomp
-# (uses local dumps; initializes ~/.local/share/rpxrecomp/nand if missing; strips build intermediates):
+# Build rpxrecomp, host/cafe, IOSU, root and every system title into build/recomp.
+# Uses the local dumps, creates the virtual NAND if it is missing, strips build intermediates.
 make system
 
-# Boot the whole system (root -> HOME Menu + coldboot title):
-make run
-# or directly:
-build/recomp/host/cafe
+# Boot the whole system (root, then the HOME Menu and the coldboot title)
+make run                     # or build/recomp/host/cafe
 
-# Run a single title directly:
+# Run one title
 build/recomp/host/cafe build/recomp/bundles/menu
 
-# Rebuild only the host binary after editing runtime/:
+# Rebuild only the host binary after editing runtime/
 make
 
-# Run Rust, C++, and Vulkan unit tests:
+# Rust, C++ and Vulkan tests
 make test
 
-# Open an interactive dev shell:
+# Dev shell
 make shell
 ```
 
-To pull fresh dumps from a live console first (explicit opt-in), run `scripts/setup.sh --pull` (add `--console <address>` if needed). To build only specific titles or keep intermediate C/object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system` (or call `scripts/setup.sh` directly).
+`scripts/setup.sh --pull` pulls fresh dumps from a live console. It never runs unless you ask for it.
+Add `--console <address>` if it needs one. To build only some titles, or to keep the C and
+object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
+or call `scripts/setup.sh` directly.
 
-## Manual `rpxrecomp` usage
+## Using `rpxrecomp` by hand
 
-Run `rpxrecomp` inside `scripts/shell.sh` (or `make shell`):
+Run it inside `scripts/shell.sh` (or `make shell`).
 
 ```sh
-# Build a single title directory (defaults to --gx2 real --coreinit all when OS title is present):
+# Build one title directory. Title directories default to --gx2 real --coreinit all
+# when the OS title is present.
 target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
     -o build/recomp/bundles/set --nand --clean
 build/recomp/bundles/set/set
-```
 
-A title bundle contains:
-
-| Path | Contents |
-|---|---|
-| `set.so` | The recompiled program, named after the RPX (title ID compiled in) |
-| `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
-| `vol` | Optional per-bundle `/vol` copy (omitted when `--nand` is passed) |
-| `build` | Generated C, section images, objects and Makefile (removed when `--clean` is passed) |
-
-The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`). The storage
-root is the directory four levels above the title (the one holding `sys/title`); `--storage <dir>`
-names another. The title's own `.rpl` files are recompiled with the program (except in the OS
-title, whose `.rpl` files are the system libraries the runtime implements), and so are
-`erreula.rpl`, `swkbd.rpl`, and `nsyskbd.rpl` from the OS title's `code` directory, found in the storage
-or beside it on the system volume (`system` in the dumps, `slc` in a virtual NAND); `--system-libs <dir>`
-names another. Libraries from there that are PowerPC code over coreinit, or whose IOSU requests go to devices the runtime emulates (`proc_ui`,
-`sysapp`, `nn_act` and the others in `src/title.rs`), are recompiled too when the title uses them.
-`snd_user.rpl` supplies AXFX effects and uses the host's AX mixer for `snd_core` imports. When `--nand` is
-not passed, an existing `vol` is kept since the program writes its saves there; delete it to copy fresh data.
-Generated files are only rewritten when they change, so running without `--clean` only recompiles changed
-objects. `--no-build` stops before `make`. On btrfs and XFS copies share data with the dump.
-
-A bare RPX works too (builds automatically unless `--no-build` is passed):
-
-```sh
+# A bare RPX works too, and builds unless you pass --no-build
 target/release/rpxrecomp path/to/title.rpx -o build/recomp/title
 build/recomp/title/app
 ```
 
-The host program holds the runtime, built once by `runtime/host.mk` into
-`build/recomp/host` (or `HOST=...`). It runs a bundle given its directory or `.so`:
-`build/recomp/host/cafe build/recomp/bundles/set`.
+### What a bundle holds
 
-Libraries the program loads with `OSDynLoad` can be recompiled with it by listing them after the
-program, for example `rpxrecomp set.rpx erreula.rpl -o out`. Each library is placed after the
-previous module, its entry point runs on first load, and its exports are found by name. A library
-that is not listed resolves to host functions or logging stubs.
+| Path | Contents |
+|---|---|
+| `set.so` | The recompiled program, named after the RPX, with the title ID compiled in |
+| `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
+| `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
+| `build` | Generated C, section images, objects and the Makefile. Removed with `--clean` |
 
-`--gx2 real` (the default for title directories when the OS title's `gx2.rpl` and `tcl.rpl` are
-present; pass `--gx2 hle` to use the HLE GX2 layer instead) runs GX2 and TCL's AddrLib on the
-recompiled PowerPC and routes TCL hardware calls to the host's Latte command processor and Vulkan
-renderer. Rendering is enabled by default; set `RECOMP_LATTE_RENDER=0` to record CP packets
-without rendering. The Vulkan renderer pulls vertex data from GPU buffers, binds sampled images by
-index and compiles shaders and pipelines on a worker. Draws retain their inputs while compilation
-is pending. A scan copy or a draw that samples those pixels waits for the earlier draw. Set
-`RECOMP_LATTE_SYNC_SHADERS=1` to wait at each draw. Both modes use bounded in-memory stage and
-program caches. On devices with fast graphics pipeline linking, the worker creates the first
-pipeline from libraries and links an optimized replacement in the background.
+The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
+(or `HOST=...`). It takes a bundle directory or a `.so`.
 
-The Vulkan fixture covers raster draws, multisampled textures, depth and stencil tests,
-geometry shaders, stream out, OSScreen, foreground surface transfers and sampling BC
-textures produced by a draw. The title cases cover the Menu plaza and grid, the root splash
-and HOME applets.
+### Title directories
 
-The renderer precompiles cached pipeline recipes during GX2 initialization. The cache
-is keyed by title, Vulkan device and emitter version under `$XDG_CACHE_HOME/rpxrecomp/latte`
-or `~/.cache/rpxrecomp/latte`. Set `RECOMP_LATTE_CACHE_DIR` to change the directory,
-or leave that variable empty to disable the disk cache.
+- The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`).
+- The storage root is the directory four levels above the title, the one that holds `sys/title`.
+  `--storage <dir>` names another.
+- The title's own `.rpl` files are recompiled with the program. The exception is the OS title, whose
+  `.rpl` files are the system libraries the runtime implements.
+- `erreula.rpl`, `swkbd.rpl` and `nsyskbd.rpl` come from the OS title's `code` directory. The build
+  looks in the storage, then beside it on the system volume (`system` in the dumps, `slc` in a virtual
+  NAND). `--system-libs <dir>` names another place.
+- Other libraries from there are recompiled when the title uses them, if they are PowerPC code over
+  coreinit or send their IOSU requests to devices the runtime emulates (`proc_ui`, `sysapp`, `nn_act`
+  and the rest of the list in `src/title.rs`).
+- `snd_user.rpl` supplies the AXFX effects and uses the host's AX mixer for `snd_core` imports.
+- Without `--nand`, an existing `vol` is kept, because the program writes its saves there. Delete it to
+  copy fresh data. On btrfs and XFS the copies share data with the dump.
+- Generated files are rewritten only when they change, so a build without `--clean` recompiles only
+  the objects that changed. `--no-build` stops before `make`.
 
-Run `make -C tests check-vulkan` in the dev shell to check shader ABI
-reflection, raster readbacks, descriptor lifetimes and both scan images offscreen.
-Set `VK_DRIVER_FILES` to one ICD manifest to test a particular driver.
-On a Wayland desktop, `make -C tests check-vulkan-wsi` exercises FIFO
-presentation, resize, minimize, error recovery and teardown on native Wayland and
-on X11 through a private Weston/Xwayland instance. Set the make variable
-`VK_ICDS` to a space-separated list of manifest paths to repeat that check on each driver.
+### Libraries loaded at run time
 
-`RECOMP_LATTE_FRAME_STATS=1` logs the flip interval, drawing-thread CPU time, elapsed draw
-time, draw count and deferred draw count per flip. Set `RECOMP_LATTE_STATS=/path/to/report`
-to save unsupported feature counts.
-
-`--trace-pc` makes the generated code record the guest address of each instruction in the context.
-
-`--slot root|master|hbm|error|overlay` picks the guest process the program runs as. Each has its own
-4 GiB guest address space at `(slot + 1) << 32` in the host process, which the generated code uses as a
-constant. The default is `root` for `root.rpx` and `master` for every other program.
-
-`--coreinit <export,...>` also recompiles the OS title's `coreinit.rpl` and binds the listed exports
-to it, every other export staying a host function. Functions it calls that need the host scheduler,
-heaps or logging (`src/overrides.rs`) become calls to `host_*` functions in
-`runtime/coreinit_host.cpp`. It is for running coreinit's own process and title-switch code.
-The system calls that code makes go to a host stand-in for the PowerPC kernel
-(`runtime/kernel.cpp`): the foreground owner and switches between processes, kernel messages,
-the 64 MiB foreground bucket and coreinit's drivers, with the runtime's audio as a driver. What
-each call does is inferred from coreinit's callers. Root runs its boot this way:
+A program that loads libraries with `OSDynLoad` can have them recompiled with it. List them after the
+program:
 
 ```sh
-C=build/dumps/console/system/title/00050010/1000400a/code
-target/debug/rpxrecomp $C/root.rpx -o build/recomp/root --coreinit \
-    OSGetSystemMessageQueue,OSReceiveMessage,OSSendAppSwitchRequest,OSReleaseForeground,\
-OSSavesDone_ReadyToRelease,OSGetCallArgs,OSEnableHomeButtonMenu,OSLaunchTitlel,OSGetTitleID,\
-__OSRecycle,__OSRootLoadShared,__OSZeroProcessMemory,__KernelGetInfo,__OSGetTransitionAudioBuffer,\
-__OSSetTransitionAudioSize,OSDriver_Register,OSDriver_Deregister
+rpxrecomp set.rpx erreula.rpl -o out
 ```
 
-Root draws its splash, starts the error display and the HOME Menu, and then waits for the master
-title, which does not exist in a run of root alone. The error display does not run yet: a stand-in
-takes the foreground from root and hands it straight back.
+Each library is placed after the previous module, its entry point runs on first load and its exports are
+found by name. A library you leave out resolves to host functions or logging stubs.
 
-`build/recomp/host/cafe` without arguments, in a window, shows the title library (Return launches the
-selected title); without the Qt library it runs the whole system at once: root from `build/recomp/root`,
-and the titles of every bundle in `build/recomp/bundles`, on the user's NAND. Root starts the HOME
-Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as process 5 and then the
-coldboot title, `system.default_title_id`. Titles run on the host coreinit, whose process functions
-(`runtime/coreinit_proc.cpp`) make the same kernel requests as coreinit's own: the system message
-queue, the release and acquire of the foreground on all three cores with the OSDriver callbacks,
-switch requests, call arguments, and the copy data, which moves with the foreground as the
-foreground bucket does. Nintendo's `proc_ui` runs on top. A tile on the Menu launches its title with
-`OSLaunchTitlel`. Every other sysapp launch (`SYSLaunchMenu`, `_SYSLaunchSettings`,
-`_SYSLaunchAccount`, ...) packs its arguments into the copy data and switches to the HOME Menu,
-which relaunches the Menu with them. A launch tells the master to exit; once it has, root recycles
-and starts the prepared title. The Wii U Menu runs as process 2 and every other title as 15, as sysapp
-numbers them (`SYSGetUPIDFromTitleID`). The applets the HOME Menu opens, such as Download Management
-(`000500301001810A`), share the overlay's address space and RAM partition, 4: build them with
-`--slot overlay`. The kernel starts one the first time the HOME Menu switches to it. The launch sound a
-title plays with `AXStartTransitionAudio` has a host stream of its own and fades out as its parameters
-ask once the next title calls `AXInit`.
+## Options
 
-The Linux host uses Vulkan for rendering and SDL3 for windows, input and audio.
-It translates guest shaders to GLSL and compiles them with shaderc.
-Set `RECOMP_SHADER_EMITTER=direct` to try direct SPIR-V emission.
+| Option | Effect |
+|---|---|
+| `--nand` | Leave out `vol`. The title runs on the virtual NAND |
+| `--clean` | Remove build intermediates when done |
+| `--no-build` | Generate the sources and stop before `make` |
+| `--storage <dir>` | Storage root, if it is not four levels above the title |
+| `--system-libs <dir>` | Where to find the OS title's libraries |
+| `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
+| `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
+| `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
+| `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
+| `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
+| `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
+
+`rpxrecomp --help` has the rest.

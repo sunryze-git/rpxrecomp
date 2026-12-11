@@ -32,6 +32,7 @@ class Image {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkPipelineStageFlags2 stage{};
         VkAccessFlags2 access{};
+        VkPipelineStageFlags2 avail_stage{};
     };
     std::vector<State> committed;
     std::mutex lock;
@@ -41,9 +42,10 @@ class Image {
         VkImageAspectFlags aspects;
         uint32_t mip, mips, layer, layers;
         VkImageUsageFlags usage;
-        auto operator<=>(const ViewKey &) const = default;
+        uint32_t swizzle;
+        bool operator==(const ViewKey &) const = default;
     };
-    std::map<ViewKey, VkImageView> views;
+    std::vector<std::pair<ViewKey, VkImageView>> views;
     friend class Recorder;
 public:
     VkImage handle{};
@@ -55,7 +57,12 @@ public:
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);
     Image(Device &device, const ImageInfo &info);
-    VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range, VkImageUsageFlags usage = 0);
+    VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
+                        VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u);
+    void set_host_layout(VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
+        std::lock_guard guard(lock);
+        for (auto &st : committed) st = {layout, stage, access, VK_PIPELINE_STAGE_2_NONE};
+    }
     Image(const Image &) = delete;
     Image &operator=(const Image &) = delete;
     ~Image();
