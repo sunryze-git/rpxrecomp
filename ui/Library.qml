@@ -105,7 +105,11 @@ Item {
                                 maskEnabled: true
                                 maskSource: ShaderEffectSource {
                                     sourceItem: Rectangle { width: art.width - 2; height: art.height - 2; radius: art.radius - 1 }
+                                    textureSize: Qt.size(2 * (art.width - 2), 2 * (art.height - 2))
+                                    smooth: true
                                 }
+                                maskThresholdMin: 0.5
+                                maskSpreadAtMin: 1
                                 brightness: hover.hovered ? 0.06 : 0
                             }
                         }
