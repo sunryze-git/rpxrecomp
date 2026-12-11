@@ -105,6 +105,14 @@ events and presents the scan buffers that the program's drawing thread fills wit
 `GX2CopyColorBufferToScanBuffer` and flips with `GX2SwapScanBuffers`. The guest program runs on other
 threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
 
+With `libcafe_ui.so` next to the program (built from `ui/` with Qt 6 by `make host`), that library owns
+the window instead. The host creates the Vulkan device with the instance extensions the library asks
+for, and the library draws its Qt Quick interface on the same device and graphics queue. Each frame the
+host composes the shown scan buffers into an image for the library, which shows it as a texture; Escape
+opens the interface over it. The library holds the host's queue lock from the start of its frame to the
+end, so its submit and present never overlap the host's. Without the library, with `CAFE_UI=sdl` or with
+the offscreen video driver, the host opens a bare SDL window as before.
+
 When another process takes the foreground, the window keeps the last frame until the new owner flips a
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as
 GX2's foreground release does, and the next process reads it with `GX2GetLastFrame`: the HOME Menu draws

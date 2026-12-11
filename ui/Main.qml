@@ -1,5 +1,5 @@
 import QtQuick
-import Cafe.Spike
+import Cafe.Ui
 
 // One scene. With nothing running the manager fills the window. While a title runs it owns the
 // window, and Escape raises the manager as a frosted pane over the live frame.
@@ -7,36 +7,28 @@ Item {
     id: root
     width: 1280
     height: 720
-    focus: true
 
     Session { id: session }
 
     property bool menuOpen: true
-    readonly property bool shellShown: !session.running || menuOpen
-    property real veil: session.running && menuOpen ? 1 : 0
+    readonly property bool running: guest.live
+    readonly property bool shellShown: !running || menuOpen
+    property real veil: running && menuOpen ? 1 : 0
     Behavior on veil { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+
+    onRunningChanged: {
+        menuOpen = !running
+        if (running) hint.show()
+    }
+    onShellShownChanged: {
+        if (shellShown) shell.forceActiveFocus()
+        else guest.forceActiveFocus()
+    }
 
     Shortcut {
         sequence: "Escape"
-        enabled: session.running
+        enabled: root.running
         onActivated: root.menuOpen = !root.menuOpen
-    }
-
-    Connections {
-        target: session
-        function onRunningChanged() {
-            root.menuOpen = !session.running
-            if (session.running) hint.show()
-        }
-    }
-
-    Component.onCompleted: {
-        shell.page = session.demoPage
-        Theme.corners = session.demoCorners
-        if (session.demo === "running" || session.demo === "overlay") {
-            session.start("Skyline Runner")
-            if (session.demo === "overlay") Qt.callLater(() => root.menuOpen = true)
-        }
     }
 
     Rectangle {
@@ -47,7 +39,6 @@ Item {
     GuestView {
         id: guest
         anchors.fill: parent
-        visible: session.running
     }
 
     Rectangle {
@@ -58,7 +49,7 @@ Item {
 
     Glass {
         id: panel
-        readonly property bool floating: session.running
+        readonly property bool floating: root.running
         anchors.fill: parent
         anchors.margins: floating ? 56 : 0
         radius: floating ? Theme.rPanel : 0
@@ -75,12 +66,14 @@ Item {
         Behavior on opacity { NumberAnimation { duration: 180 } }
         Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
 
+        MouseArea { anchors.fill: parent }
+
         Shell {
             id: shell
             anchors.fill: parent
-            running: session.running
+            focus: true
+            running: root.running
             runningTitle: session.title
-            onLaunch: title => session.start(title)
             onResume: root.menuOpen = false
             onStop: session.stop()
         }

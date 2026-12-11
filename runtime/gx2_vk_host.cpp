@@ -1,9 +1,13 @@
 #include "display.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
+#include "../ui/cafe_ui.h"
 #include <condition_variable>
+#include <dlfcn.h>
 #include <exception>
+#include <filesystem>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace display {
@@ -22,18 +26,73 @@ Window open_window() {
     return create_window(size.x, size.y);
 }
 
+// The application window, drawn by libcafe_ui.so next to the program. Without the library, or with
+// CAFE_UI=sdl or an offscreen video driver, the host opens a bare SDL window instead.
+struct Ui {
+    const char *const *(*extensions)(uint32_t *);
+    int (*run)(const CafeUiHost *);
+    void (*quit)();
+    void (*frame_ready)();
+};
+
+std::optional<Ui> load_ui() {
+    const char *choice = std::getenv("CAFE_UI"), *driver = std::getenv("SDL_VIDEODRIVER");
+    if ((choice && std::string_view(choice) == "sdl") || (driver && std::string_view(driver) == "offscreen"))
+        return {};
+    std::error_code error;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", error).parent_path() / "libcafe_ui.so";
+    void *library = error ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+        if (!error && std::filesystem::exists(path)) log_line("Cannot load %s: %s", path.c_str(), dlerror());
+        return {};
+    }
+    Ui ui{reinterpret_cast<decltype(Ui::extensions)>(dlsym(library, "cafe_ui_instance_extensions")),
+          reinterpret_cast<decltype(Ui::run)>(dlsym(library, "cafe_ui_run")),
+          reinterpret_cast<decltype(Ui::quit)>(dlsym(library, "cafe_ui_quit")),
+          reinterpret_cast<decltype(Ui::frame_ready)>(dlsym(library, "cafe_ui_frame_ready"))};
+    if (!ui.extensions || !ui.run || !ui.quit || !ui.frame_ready) return {};
+    return ui;
+}
+
 // Construct and destroy all SDL window and WSI objects on the thread running display::run.
 struct Session {
-    Window window = open_window();
+    Window window;
     Device device;
     Recorder presenter{device};
     Display display{device, presenter, window.get()};
-    explicit Session(Diagnostics &diagnostics) : device(window.get(), options(), diagnostics) {}
-    static Options options() {
+    // The application window shows one of these at a time. Qt may still read the previous ones.
+    std::array<ImagePtr, 4> ring;
+    size_t ring_next = 0;
+
+    Session(Diagnostics &diagnostics, const Ui *ui)
+        : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
+          device(window.get(), options(ui), diagnostics) {}
+    static Options options(const Ui *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
         result.disable_optional = flag && std::string_view(flag) == "1";
+        if (ui) {
+            uint32_t count;
+            const auto *names = ui->extensions(&count);
+            result.host_instance_extensions.assign(names, names + count);
+            result.host_swapchain = true;
+        }
         return result;
+    }
+    // Composes the shown scan buffers into an image of the given size. False before the first flip.
+    bool compose_for_ui(uint32_t width, uint32_t height, CafeUiFrame &out) {
+        const auto front = display.snapshot();
+        if (!front.images[kTv] && !front.images[kDrc]) return false;
+        if (!ring[0] || ring[0]->extent.width != width || ring[0]->extent.height != height) {
+            device.idle();
+            for (auto &image : ring) image = std::make_shared<gx2::vk::Image>(device, VkExtent2D{width, height});
+        }
+        const auto &target = ring[ring_next++ % ring.size()];
+        display.compose_offscreen(target);
+        presenter.sampled(target, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        presenter.submit();
+        out = {target->handle, width, height};
+        return true;
     }
 };
 
@@ -45,12 +104,14 @@ struct EventLoop {
     int status{};
     Uint32 wake_event{};
     Process *owner{};
+    std::optional<Ui> ui;
     Diagnostics diagnostics;
     std::unique_ptr<Session> session;
     std::exception_ptr failure;
 
     void wake() {
         changed.notify_all();
+        if (ui) return;
         if (wake_event) {
             SDL_Event event{};
             event.type = wake_event;
@@ -62,12 +123,37 @@ struct EventLoop {
         session.reset();
         if (Options::diagnostic_validation()) diagnostics.print();
         if (!diagnostics.clean()) status = 1;
-        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        if (!ui) SDL_QuitSubSystem(SDL_INIT_VIDEO);
         wake_event = 0;
     }
 };
 
 EventLoop loop;
+
+int run_ui(Session &session, const Ui &ui) {
+    CafeUiHost host{};
+    host.user = &session;
+    host.instance = session.device.vulkan_instance();
+    host.gpu = session.device.gpu();
+    host.device = session.device.logical();
+    host.queue_family = session.device.family;
+    host.title = "Running";
+    host.lock_queue = [](void *user) { static_cast<Session *>(user)->device.lock_queue(); };
+    host.unlock_queue = [](void *user) { static_cast<Session *>(user)->device.unlock_queue(); };
+    host.frame = [](void *user, uint32_t width, uint32_t height, CafeUiFrame *out) {
+        try {
+            return static_cast<Session *>(user)->compose_for_ui(width, height, *out);
+        } catch (const std::exception &e) {
+            log_line("Frame composition failed: %s", e.what());
+            return false;
+        }
+    };
+    host.key = [](void *, int key, bool down) { on_qt_key(key, down); };
+    host.pointer = [](void *user, float x, float y, float width, float height, bool pressed) {
+        on_pointer(static_cast<Session *>(user)->display.layout, x, y, width, height, pressed);
+    };
+    return ui.run(&host);
+}
 
 void handle(const SDL_Event &e, Session &session) {
     switch (e.type) {
@@ -104,19 +190,36 @@ Graphics open_vulkan() {
 int run() {
     std::unique_lock guard(loop.mutex);
     loop.main = std::this_thread::get_id();
+    loop.ui = load_ui();
+    loop.requested = loop.ui.has_value();
     while (!loop.quit && !loop.closing) {
         if (loop.requested && !loop.session) {
             try {
-                loop.session = std::make_unique<Session>(loop.diagnostics);
+                loop.session = std::make_unique<Session>(loop.diagnostics, loop.ui ? &*loop.ui : nullptr);
                 loop.session->display.set_owner(loop.owner);
-                loop.wake_event = SDL_RegisterEvents(1);
-                if (!loop.wake_event) throw std::runtime_error(SDL_GetError());
+                if (!loop.ui) {
+                    loop.wake_event = SDL_RegisterEvents(1);
+                    if (!loop.wake_event) throw std::runtime_error(SDL_GetError());
+                }
             } catch (...) {
                 loop.failure = std::current_exception();
                 loop.status = 1;
                 break;
             }
             loop.changed.notify_all();
+        }
+        if (loop.ui && loop.session) {
+            guard.unlock();
+            int status = 1;
+            try {
+                status = run_ui(*loop.session, *loop.ui);
+            } catch (const std::exception &e) {
+                log_line("Application window failed: %s", e.what());
+            }
+            guard.lock();
+            if (!loop.quit) loop.status = status;
+            loop.quit = true;
+            break;
         }
         if (!loop.session) {
             loop.changed.wait(guard);
@@ -157,6 +260,7 @@ void close() {
     }
     loop.closing = true;
     loop.wake();
+    if (loop.ui) loop.ui->quit();
     loop.changed.wait(guard, [] { return loop.returned; });
 }
 
@@ -165,6 +269,7 @@ void quit(int status) {
     if (!loop.quit) loop.status = status;
     loop.quit = true;
     loop.wake();
+    if (loop.ui) loop.ui->quit();
 }
 
 void stop() {
@@ -172,6 +277,7 @@ void stop() {
     if (!loop.session) return;
     loop.quit = true;
     loop.wake();
+    if (loop.ui) loop.ui->quit();
     if (std::this_thread::get_id() != loop.main)
         loop.changed.wait(guard, [] { return loop.returned; });
 }
@@ -180,6 +286,7 @@ const gx2::vk::Diagnostics &validation_results() { return loop.diagnostics; }
 
 void frame_ready() {
     std::lock_guard guard(loop.mutex);
+    if (loop.ui) return loop.ui->frame_ready();
     if (loop.redraw) return;
     loop.redraw = true;
     loop.wake();

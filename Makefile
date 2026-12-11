@@ -14,7 +14,7 @@ all: host
 help:
 	@printf '%s\n' \
 	  'Targets (run as `make <target>`):' \
-	  '  host                 Build rpxrecomp and $(HOST)/cafe (default)' \
+	  '  host                 Build rpxrecomp, $(HOST)/cafe and its window, libcafe_ui.so' \
 	  '  recompiler           Build only the Rust rpxrecomp binary' \
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
@@ -28,6 +28,8 @@ recompiler:
 
 host:
 	@$(SHELL_WRAP) $(MAKE) -f $(REPO)/runtime/host.mk HOST=$(HOST) -j$(JOBS)
+	@$(SHELL_WRAP) cmake -S $(REPO)/ui -B $(OUT)/ui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCAFE_UI_OUTPUT_DIR=$(HOST) > /dev/null
+	@$(SHELL_WRAP) cmake --build $(OUT)/ui
 
 system:
 	@$(REPO)/scripts/setup.sh --out $(OUT) $(SETUP_ARGS)

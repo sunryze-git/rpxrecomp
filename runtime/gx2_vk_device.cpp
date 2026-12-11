@@ -248,13 +248,13 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         if (!names) throw std::runtime_error(SDL_GetError());
         extensions.assign(names, names + count);
     }
-    extensions.insert(extensions.end(), options.host_instance_extensions.begin(), options.host_instance_extensions.end());
     auto enable = [&](const char *name) {
         if (!extension(available, name)) return false;
         if (!std::ranges::any_of(extensions, [&](const char *s) { return !std::strcmp(name, s); }))
             extensions.push_back(name);
         return true;
     };
+    for (auto *name : options.host_instance_extensions) enable(name);
     const bool portability = enable(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     const bool caps2 = window && !options.disable_optional && enable(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     const bool khr_maintenance = caps2 && enable(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);

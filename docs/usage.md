@@ -8,7 +8,7 @@
 | Decrypted `fw.img` body, from your own console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
 | Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Runtime storage, saves, and settings (auto-initialized on first setup) |
 
-The host build needs SDL3, the Vulkan headers and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`), and a C++20 compiler. `Makefile` and `scripts/*.sh` automatically enter `shell.nix` via `scripts/shell.sh`.
+The host build needs SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`), and a C++20 compiler. `Makefile` and `scripts/*.sh` automatically enter `shell.nix` via `scripts/shell.sh`.
 
 ## Build and run
 
