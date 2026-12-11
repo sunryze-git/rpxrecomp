@@ -14,6 +14,7 @@ class Preferences : public QObject {
     Q_PROPERTY(int gamepad READ gamepad WRITE setGamepad NOTIFY changed)
     Q_PROPERTY(int arrangement READ arrangement WRITE setArrangement NOTIFY changed)
     Q_PROPERTY(int corners READ corners WRITE setCorners NOTIFY changed)
+    Q_PROPERTY(int theme READ theme WRITE setTheme NOTIFY changed)
     Q_PROPERTY(double blur READ blur WRITE setBlur NOTIFY changed)
     // Whether the menu covers the guest. The menu can mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)
@@ -27,6 +28,7 @@ public:
     int gamepad() const { return gamepad_; }
     int arrangement() const { return arrangement_; }
     int corners() const { return corners_; }
+    int theme() const { return theme_; }
     double blur() const { return blur_; }
     bool menuOpen() const { return menu_open; }
     void setVolume(double value);
@@ -34,6 +36,7 @@ public:
     void setGamepad(int value);
     void setArrangement(int value);
     void setCorners(int value);
+    void setTheme(int value);
     void setBlur(double value);
     void setMenuOpen(bool value);
 
@@ -46,5 +49,5 @@ private:
     QSettings settings;
     double volume_, blur_;
     bool mute_while_menu, menu_open = false;
-    int gamepad_, arrangement_, corners_;
+    int gamepad_, arrangement_, corners_, theme_;
 };

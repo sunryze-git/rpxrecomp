@@ -65,6 +65,16 @@ Flickable {
 
         Group { text: "Appearance" }
         SettingRow {
+            title: "Theme"
+            detail: "The colors of the menu"
+            Segmented {
+                label: "Theme"
+                model: Theme.names
+                currentIndex: Preferences.theme
+                onCurrentIndexChanged: Preferences.theme = currentIndex
+            }
+        }
+        SettingRow {
             title: "Corners"
             detail: "How round windows, tiles and controls are"
             Segmented {

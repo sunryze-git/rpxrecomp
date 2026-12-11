@@ -14,7 +14,8 @@ Preferences::Preferences(QObject *parent)
       mute_while_menu(settings.value("audio/muteWhileMenu", false).toBool()),
       gamepad_(std::clamp(settings.value("display/gamepad", 0).toInt(), 0, 1)),
       arrangement_(std::clamp(settings.value("display/arrangement", 0).toInt(), 0, 2)),
-      corners_(std::clamp(settings.value("appearance/corners", 1).toInt(), 0, 2)) {
+      corners_(std::clamp(settings.value("appearance/corners", 1).toInt(), 0, 2)),
+      theme_(std::clamp(settings.value("appearance/theme", 0).toInt(), 0, 3)) {
     apply();
 }
 
@@ -49,6 +50,10 @@ void Preferences::setArrangement(int value) {
 
 void Preferences::setCorners(int value) {
     if (value != corners_) store("appearance/corners", corners_ = value);
+}
+
+void Preferences::setTheme(int value) {
+    if (value != theme_) store("appearance/theme", theme_ = value);
 }
 
 void Preferences::setBlur(double value) {
