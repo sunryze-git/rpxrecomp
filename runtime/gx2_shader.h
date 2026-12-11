@@ -281,21 +281,27 @@ abi::VertexInputGplKey make_vertex_input_gpl_key(uint32_t primitive_topology_cla
 abi::PreRasterGplKey make_pre_raster_gpl_key(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
                                              uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask = 0,
                                              uint32_t dynamic_state_mask = 0,
-                                             const PreRasterStaticState &static_state = {});
+                                             const PreRasterStaticState &static_state = {},
+                                             uint32_t spec_soft_border = 0);
 PreRasterGplRecipe make_pre_raster_gpl_recipe(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
                                               uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask = 0,
                                               uint32_t dynamic_state_mask = 0,
-                                              const PreRasterStaticState &static_state = {});
+                                              const PreRasterStaticState &static_state = {},
+                                              uint32_t spec_soft_border = 0);
 abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &ps,
                                                        const std::array<uint32_t, 8> &ps_hash,
                                                        uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
                                                        uint32_t depth_stencil_bits = 0,
-                                                       uint32_t multisample_samples = 0);
+                                                       uint32_t multisample_samples = 0,
+                                                       uint32_t spec_alpha_test = 0,
+                                                       uint32_t spec_soft_border = 0);
 FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
                                                         const std::array<uint32_t, 8> &ps_hash,
                                                         uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
                                                         uint32_t depth_stencil_bits = 0,
-                                                        uint32_t multisample_samples = 0);
+                                                        uint32_t multisample_samples = 0,
+                                                        uint32_t spec_alpha_test = 0,
+                                                        uint32_t spec_soft_border = 0);
 abi::FragmentOutputGplKey make_fragment_output_gpl_key(
     const abi::PsReflection &ps, uint32_t color_attachment_count,
     std::span<const abi::FragmentOutputAttachmentKey> attachments, uint32_t depth_format = 0,

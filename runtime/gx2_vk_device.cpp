@@ -12,6 +12,19 @@
 #include <unistd.h>
 
 namespace gx2::vk {
+namespace {
+std::atomic<bool (*)()> g_sched_unlock_raw{nullptr};
+std::atomic<void (*)(bool)> g_sched_relock_raw{nullptr};
+} // namespace
+
+void set_sched_lock_hooks(SchedLockHooks hooks) {
+    g_sched_relock_raw.store(hooks.relock_raw, std::memory_order_release);
+    g_sched_unlock_raw.store(hooks.unlock_raw, std::memory_order_release);
+}
+SchedLockHooks sched_lock_hooks() {
+    return {g_sched_unlock_raw.load(std::memory_order_acquire),
+            g_sched_relock_raw.load(std::memory_order_acquire)};
+}
 
 bool Options::diagnostic_validation() {
     auto *value = std::getenv("RECOMP_VK_VALIDATION");
@@ -81,6 +94,8 @@ struct Candidate {
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+    VkPhysicalDeviceCustomBorderColorPropertiesEXT border_props{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -91,6 +106,20 @@ struct Candidate {
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     VkPhysicalDeviceHostImageCopyFeaturesEXT hic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT border_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT border_swizzle{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT depth_clip_ctl{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDevice4444FormatsFeaturesEXT formats_4444{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maint5{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     std::vector<VkExtensionProperties> extensions;
     uint32_t graphics = UINT32_MAX, present = UINT32_MAX, timestamp_bits = 0;
 
@@ -100,6 +129,7 @@ struct Candidate {
         }, "enumerate device extensions");
         props.pNext = &limits;
         limits.pNext = &gpl_props;
+        gpl_props.pNext = &border_props;
         vkGetPhysicalDeviceProperties2(gpu, &props);
         features.pNext = &f12;
         f12.pNext = &f13;
@@ -109,6 +139,13 @@ struct Candidate {
         gpl.pNext = &eds;
         eds.pNext = &eds2;
         eds2.pNext = &hic;
+        hic.pNext = &border_features;
+        border_features.pNext = &border_swizzle;
+        border_swizzle.pNext = &depth_clip_ctl;
+        depth_clip_ctl.pNext = &formats_4444;
+        formats_4444.pNext = &maint5;
+        maint5.pNext = &feedback_layout;
+        feedback_layout.pNext = &feedback_dyn;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         uint32_t n = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
@@ -321,9 +358,18 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     const auto &selected = *winner;
     physical = selected.physical;
     for (uint32_t i = 1; i < optimal_formats.size(); ++i) {
-        VkFormatProperties props{};
-        vkGetPhysicalDeviceFormatProperties(physical, static_cast<VkFormat>(i), &props);
-        optimal_formats[i] = props.optimalTilingFeatures;
+        VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 p2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+        vkGetPhysicalDeviceFormatProperties2(physical, static_cast<VkFormat>(i), &p2);
+        optimal_formats[i] = p2.formatProperties.optimalTilingFeatures;
+        optimal_formats2[i] = p3.optimalTilingFeatures;
+    }
+    {
+        VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 p2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+        vkGetPhysicalDeviceFormatProperties2(physical, VK_FORMAT_A4B4G4R4_UNORM_PACK16, &p2);
+        a4b4g4r4_features = p2.formatProperties.optimalTilingFeatures;
+        a4b4g4r4_features2 = p3.optimalTilingFeatures;
     }
     properties = selected.props.properties;
     family = selected.graphics;
@@ -384,6 +430,22 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT border_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT border_swizzle{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT depth_clip_ctl{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceHostImageCopyFeaturesEXT hic_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
+    VkPhysicalDevice4444FormatsFeaturesEXT formats_4444{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maint5{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     if (!options.disable_optional) {
         compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
         enabled.textureCompressionBC = available_features.textureCompressionBC;
@@ -397,12 +459,28 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         enabled.sampleRateShading = available_features.sampleRateShading;
         enabled.occlusionQueryPrecise = available_features.occlusionQueryPrecise;
         enabled.shaderStorageImageExtendedFormats = available_features.shaderStorageImageExtendedFormats;
+        if (selected.f12.samplerMirrorClampToEdge) {
+            f12.samplerMirrorClampToEdge = VK_TRUE;
+            sampler_mirror_clamp = true;
+        }
+        if (selected.f13.shaderDemoteToHelperInvocation) {
+            f13.shaderDemoteToHelperInvocation = VK_TRUE;
+            shader_demote = true;
+        }
         if (selected.provoking.provokingVertexLast && extension(selected.extensions, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) {
             extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
             provoking.provokingVertexLast = VK_TRUE;
             provoking.pNext = f13.pNext;
             f13.pNext = &provoking;
             provoking_last = true;
+        }
+        if (enabled.depthClamp && selected.depth_clip_ctl.depthClipControl &&
+            extension(selected.extensions, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+            depth_clip_ctl.depthClipControl = VK_TRUE;
+            depth_clip_ctl.pNext = f13.pNext;
+            f13.pNext = &depth_clip_ctl;
+            depth_clip_control = true;
         }
         if (selected.gpl.graphicsPipelineLibrary && selected.gpl_props.graphicsPipelineLibraryFastLinking &&
             extension(selected.extensions,VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
@@ -441,7 +519,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                 eds2_features.extendedDynamicState2LogicOp = VK_TRUE;
                 eds3_logic_op = true;
             }
-            if (eds3_mask()) {
+            if (depth_clip_control && selected.eds.extendedDynamicState3DepthClipNegativeOneToOne) {
+                eds3_features.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
+                eds3_depth_clip_neg1_to_1 = true;
+            }
+            if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1) {
                 extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
                 eds3_features.pNext = f13.pNext;
                 f13.pNext = &eds3_features;
@@ -451,6 +533,80 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                 eds2_features.pNext = f13.pNext;
                 f13.pNext = &eds2_features;
             }
+        }
+        if (selected.border_features.customBorderColors &&
+            extension(selected.extensions, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+            border_features.customBorderColors = VK_TRUE;
+            border_features.customBorderColorWithoutFormat = selected.border_features.customBorderColorWithoutFormat;
+            border_features.pNext = f13.pNext;
+            f13.pNext = &border_features;
+            custom_border_color = true;
+            custom_border_color_without_format = selected.border_features.customBorderColorWithoutFormat;
+            max_custom_border_samplers = selected.border_props.maxCustomBorderColorSamplers;
+        }
+        if (selected.border_swizzle.borderColorSwizzle &&
+            extension(selected.extensions, VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME);
+            border_swizzle.borderColorSwizzle = VK_TRUE;
+            border_swizzle.borderColorSwizzleFromImage = selected.border_swizzle.borderColorSwizzleFromImage;
+            border_swizzle.pNext = f13.pNext;
+            f13.pNext = &border_swizzle;
+            border_color_swizzle_from_image = selected.border_swizzle.borderColorSwizzleFromImage;
+        }
+        if (selected.hic.hostImageCopy &&
+            extension(selected.extensions, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME)) {
+            VkPhysicalDeviceHostImageCopyPropertiesEXT hic_props{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hic_props};
+            vkGetPhysicalDeviceProperties2(physical, &p2);
+            std::vector<VkImageLayout> dst_layouts(hic_props.copyDstLayoutCount);
+            if (!dst_layouts.empty()) {
+                hic_props.pCopyDstLayouts = dst_layouts.data();
+                vkGetPhysicalDeviceProperties2(physical, &p2);
+                host_copy_dst_shader_read = std::ranges::any_of(dst_layouts, [](VkImageLayout l) {
+                    return l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                });
+            }
+            if (host_copy_dst_shader_read) {
+                extensions.push_back(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
+                hic_features.hostImageCopy = VK_TRUE;
+                hic_features.pNext = f13.pNext;
+                f13.pNext = &hic_features;
+                host_image_copy = true;
+            }
+        }
+        if (selected.formats_4444.formatA4B4G4R4 &&
+            extension(selected.extensions, VK_EXT_4444_FORMATS_EXTENSION_NAME) &&
+            (a4b4g4r4_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+            extensions.push_back(VK_EXT_4444_FORMATS_EXTENSION_NAME);
+            formats_4444.formatA4B4G4R4 = VK_TRUE;
+            formats_4444.pNext = f13.pNext;
+            f13.pNext = &formats_4444;
+            format_a4b4g4r4 = true;
+        }
+        if (selected.maint5.maintenance5 &&
+            extension(selected.extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+            extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+            maint5.maintenance5 = VK_TRUE;
+            maint5.pNext = f13.pNext;
+            f13.pNext = &maint5;
+            maintenance5 = true;
+        }
+        if (selected.feedback_layout.attachmentFeedbackLoopLayout &&
+            selected.feedback_dyn.attachmentFeedbackLoopDynamicState &&
+            extension(selected.extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
+            extension(selected.extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+            extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+            feedback_layout.attachmentFeedbackLoopLayout = VK_TRUE;
+            feedback_layout.pNext = f13.pNext;
+            f13.pNext = &feedback_layout;
+            feedback_dyn.attachmentFeedbackLoopDynamicState = VK_TRUE;
+            feedback_dyn.pNext = f13.pNext;
+            f13.pNext = &feedback_dyn;
+            attachment_feedback_loop = true;
+            attachment_feedback_loop_dynamic = true;
         }
     }
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -487,6 +643,26 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             vkGetDeviceProcAddr(handle, "vkCmdSetLogicOpEXT"));
         if (!cmd_set_logic_op_enable || !cmd_set_logic_op) eds3_logic_op = false;
     }
+    if (eds3_depth_clip_neg1_to_1) {
+        cmd_set_depth_clip_neg1_to_1 = reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetDepthClipNegativeOneToOneEXT"));
+        if (!cmd_set_depth_clip_neg1_to_1) eds3_depth_clip_neg1_to_1 = false;
+    }
+    if (host_image_copy) {
+        cmd_copy_memory_to_image = reinterpret_cast<PFN_vkCopyMemoryToImageEXT>(
+            vkGetDeviceProcAddr(handle, "vkCopyMemoryToImageEXT"));
+        cmd_transition_image_layout = reinterpret_cast<PFN_vkTransitionImageLayoutEXT>(
+            vkGetDeviceProcAddr(handle, "vkTransitionImageLayoutEXT"));
+        if (!cmd_copy_memory_to_image || !cmd_transition_image_layout) {
+            host_image_copy = false;
+            host_copy_dst_shader_read = false;
+        }
+    }
+    if (attachment_feedback_loop_dynamic) {
+        cmd_set_attachment_feedback_loop_enable = reinterpret_cast<PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetAttachmentFeedbackLoopEnableEXT"));
+        if (!cmd_set_attachment_feedback_loop_enable) attachment_feedback_loop_dynamic = false;
+    }
     vkGetDeviceQueue(handle, family, 0, &graphics);
     vkGetDeviceQueue(handle, present_family, 0, &present_queue);
     VmaAllocatorCreateInfo ai{};
@@ -516,6 +692,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     bindings = std::make_unique<Bindings>(*this, descriptor_capacity(selected.limits));
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
+    std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) demote=%u host_copy=%u 4444=%u "
+                 "mirror_clamp=%u maint5=%u feedback_loop=%u custom_border=%u\n",
+                 depth_clip_control, eds3_depth_clip_neg1_to_1, shader_demote, host_image_copy,
+                 format_a4b4g4r4, sampler_mirror_clamp, maintenance5, attachment_feedback_loop_dynamic,
+                 custom_border_color);
 }
 
 void Device::save_pipeline_cache() {

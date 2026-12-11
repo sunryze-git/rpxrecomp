@@ -20,7 +20,7 @@ struct Surfaces {
         std::array<uint32_t, 7> words{};
         gx2::Texture texture{};
     };
-    Descriptor descriptors[3][16];
+    Descriptor tex_cache[256];
     std::unordered_map<uint32_t, gx2::Surface> targets;
     std::unordered_set<uint32_t> multisample_depth;
     std::set<std::pair<std::string, uint32_t>> unsupported;
@@ -28,26 +28,50 @@ struct Surfaces {
     uint64_t examined_flips[2]{};
     bool rendered = false;
     uint64_t last_batch_id = 0;
+    uint64_t last_cp_id = 0;
     bool logged_depth_clear = false;
     gx2::State draw_state{};
+    gx2::ShaderRegisters draw_shaders{};
+    gx2::Geometry gs_storage{};
+    struct ProgMemo { uint32_t address = 0, qwords = 0, result = 0; };
+    ProgMemo last_prog[3]{};
+    uint32_t cached_target_mask = 0;
+    uint32_t cached_aa = ~0u;
+    bool cached_cb_active = false;
+    uint32_t cached_cb_width = 0, cached_cb_height = 0;
+    uint32_t cached_db_width = 0, cached_db_height = 0;
+    bool depth_overridden = false;
+    bool last_has_fetch = false;
+    uint16_t active_attrib_mask = 0;
     std::array<std::array<uint32_t, 7>, 16> state_tex_words[2]{};
     bool state_tex_valid[2][16]{};
     // Direct-mapped memo of effective_address results that cannot change.
     struct Resolved {
         uint32_t address = 0, size = 0, result = 0;
     };
-    Resolved resolved[64];
+    Resolved resolved[512];
 };
 ProcessLocal<Surfaces> surfaces;
 bool saved_bucket{};
+const bool g_latte_log = std::getenv("RECOMP_LATTE_LOG") != nullptr;
+
+inline bool same_7_words(const uint32_t *a, const uint32_t *b) noexcept {
+    uint64_t a0, a1, a2, b0, b1, b2;
+    std::memcpy(&a0, a, 8); std::memcpy(&b0, b, 8);
+    if (a0 != b0) return false;
+    std::memcpy(&a1, a + 2, 8); std::memcpy(&b1, b + 2, 8);
+    if (a1 != b1) return false;
+    std::memcpy(&a2, a + 4, 8); std::memcpy(&b2, b + 4, 8);
+    return a2 == b2 && a[6] == b[6];
+}
 
 void unsupported(const char *name, uint32_t value) {
     count_feature(name, value);
     if (surfaces->unsupported.emplace(name, value).second) log_line("Latte unsupported %s=%X", name, value);
 }
 
-uint32_t effective_address(uint32_t address, uint32_t size) {
-    auto &memo = surfaces->resolved[(address * 0x9E3779B1u ^ size * 0x85EBCA6Bu) >> 26];
+inline uint32_t effective_address_sf(Surfaces &sf, uint32_t address, uint32_t size) {
+    auto &memo = sf.resolved[(address * 0x9E3779B1u ^ size * 0x85EBCA6Bu) >> 23];
     if (memo.result && memo.address == address && memo.size == size) return memo.result;
     uint32_t result;
     // MEM1 is visible to Latte at zero and to Espresso at 0xF4000000.
@@ -59,6 +83,10 @@ uint32_t effective_address(uint32_t address, uint32_t size) {
     // does not: a later MEM1 mapping can supersede it.
     if (result && (address >= 0x02000000 || result != address)) memo = {address, size, result};
     return result;
+}
+
+uint32_t effective_address(uint32_t address, uint32_t size) {
+    return effective_address_sf(*surfaces, address, size);
 }
 
 bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
@@ -87,6 +115,16 @@ bool surface(gx2::Surface &s, uint32_t addr, uint32_t width, uint32_t height,
     s.pitch = info.pitch;
     s.image_size = info.size;
     return true;
+}
+
+inline uint32_t program_sf(Surfaces &sf, unsigned slot, uint32_t address, uint32_t qwords, uint32_t &size) {
+    if (!address || !qwords || qwords > 0x10000) return 0;
+    size = qwords * 8;
+    auto &memo = sf.last_prog[slot];
+    if (memo.result && memo.address == address && memo.qwords == qwords) return memo.result;
+    const uint32_t res = effective_address_sf(sf, address, size);
+    if (res && (address >= 0x02000000u || res != address)) memo = {address, qwords, res};
+    return res;
 }
 
 uint32_t program(uint32_t address, uint32_t qwords, uint32_t &size) {
@@ -195,34 +233,31 @@ void render_draw(Processor &cp) {
         sf.last_batch_id = cp.batch_id();
         gx2::renderer().begin_batch();
     }
-    const Draw &d = cp.last_draw;
     gx2::State &s = sf.draw_state;
-    // Reset only fields actually consumed by the renderer; skip unused 8 KB legacy uniform arrays.
-    std::memset(s.color_set, 0, sizeof(s.color_set));
-    for (auto &m : s.channel_masks) m = 15;
-    for (auto &b : s.blend) b = {};
-    std::memset(s.blend_constant, 0, sizeof(s.blend_constant));
-    s.depth_set = false;
-    s.depth_test = false;
-    s.depth_write = false;
-    s.depth_func = 1;
-    s.stencil_test = false;
-    s.back_stencil = false;
-    s.stencil_front[0] = 7; s.stencil_front[1] = 0; s.stencil_front[2] = 0; s.stencil_front[3] = 0;
-    s.stencil_back[0] = 7; s.stencil_back[1] = 0; s.stencil_back[2] = 0; s.stencil_back[3] = 0;
-    s.stencil_front_mask[0] = 0xFF; s.stencil_front_mask[1] = 0xFF; s.stencil_front_mask[2] = 0;
-    s.stencil_back_mask[0] = 0xFF; s.stencil_back_mask[1] = 0xFF; s.stencil_back_mask[2] = 0;
-    s.viewport[0] = 0; s.viewport[1] = 0; s.viewport[2] = 1280; s.viewport[3] = 720; s.viewport[4] = 0; s.viewport[5] = 1;
-    s.scissor[0] = 0; s.scissor[1] = 0; s.scissor[2] = 8192; s.scissor[3] = 8192;
-    s.color_write = true;
-    s.cull_front = false; s.cull_back = false; s.front_face_cw = false;
-    s.polygon_offset_front = false; s.polygon_offset_back = false;
-    std::memset(s.polygon_offset, 0, sizeof(s.polygon_offset));
-    s.line_width = 1.0f;
-    s.primitive_restart = 0xFFFFFFFF;
-    s.blend_enable_mask = 0;
-    s.logic_op = 0xCC;
-    s.alpha_test = false; s.alpha_func = 7; s.alpha_ref = 0.0f;
+    if (sf.last_cp_id != cp.instance_id()) {
+        sf.last_cp_id = cp.instance_id();
+        s = {};
+        sf.draw_shaders = {};
+        sf.cached_target_mask = 0;
+        sf.cached_aa = ~0u;
+        sf.cached_cb_active = false;
+        sf.cached_cb_width = sf.cached_cb_height = 0;
+        sf.cached_db_width = sf.cached_db_height = 0;
+        sf.depth_overridden = false;
+        sf.last_has_fetch = false;
+        sf.active_attrib_mask = 0;
+        std::memset(sf.state_tex_valid, 0, sizeof(sf.state_tex_valid));
+        cp.dirty.attrib = 0xFFFFu;
+        cp.dirty.tex[0] = cp.dirty.tex[1] = cp.dirty.tex[2] = 0xFFFFu;
+        cp.dirty.sampler[0] = cp.dirty.sampler[1] = cp.dirty.sampler[2] = 0xFFFFu;
+        cp.dirty.ubo[0] = cp.dirty.ubo[1] = cp.dirty.ubo[2] = 0xFFFFFFFFu;
+        cp.dirty.cb = 0xFFu;
+        cp.dirty.blend = 0xFFu;
+        cp.dirty.db = true;
+        cp.dirty.vs_regs = true;
+        cp.dirty.ps_regs = true;
+    }
+    const Draw &d = cp.last_draw;
     s.shader_regs = nullptr;
     s.vertex_shader = 0; s.pixel_shader = 0; s.fetch_shader = 0; s.geometry_shader = 0;
     uint32_t ctl = cp.reg(0x28808), target_width = 0, target_height = 0;
@@ -256,95 +291,189 @@ void render_draw(Processor &cp) {
         return;
     }
     if (special == 2 || special == 3 || special == 5) unsupported("color special operation", special);
-    uint32_t target_mask = cp.reg(0x28238) & cp.reg(0x2823C);
-    uint32_t shader_targets = cp.reg(0x287A0);
-    for (unsigned i = 0; i < 8; ++i)
-        if (!(shader_targets & (1u << i))) target_mask &= ~(15u << (4*i));
-    if (special != 1 && target_mask) {
-        const bool multi_rt = (target_mask & (target_mask - 1)) != 0 && (target_mask > 15u);
-        for (unsigned i = 0; i < 8; ++i) {
-            const uint32_t write_mask = (target_mask >> (4*i)) & 15;
-            if (!write_mask) continue;
-            ColorTarget t = cp.color_target(i);
-            t.write_mask = write_mask;
-            if (!t.address || !t.format) continue;
-            if (t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
-                unsupported("color number type", t.number_type);
-            if (t.component_swap) unsupported("color component swap", t.component_swap);
-            uint32_t format = t.format | (t.number_type == 6 ? 0x400 : t.number_type == 7 ? 0x800 :
-                                          t.number_type == 4 ? 0x100 : 0);
-            if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
-                format != 0x81F && format != 0x11F && format != 0x122 && format != 1 && format != 7)
-                return unsupported("color format", format);
-            auto &color = s.color_buffers[i];
-            color = {};
-            uint32_t view = cp.reg(0x28080 + 4*i);
-            uint32_t first = view & 0x7FF, last = (view >> 13) & 0x7FF;
-            uint32_t layers = last + 1;
-            // Several MRT slots may select different faces of the same image.
-            if (multi_rt) {
-                for (unsigned j = 0; j < 8; ++j) {
-                    if (j == i || !(target_mask & (15u << (j*4))) || cp.reg(0x28040 + 4*j) != t.address >> 8) continue;
-                    if (cp.reg(0x28060 + 4*j) != cp.reg(0x28060 + 4*i) ||
-                        cp.reg(0x280A0 + 4*j) != cp.reg(0x280A0 + 4*i))
-                        return unsupported("incompatible MRT alias", format);
-                    layers = std::max(layers, ((cp.reg(0x28080 + 4*j) >> 13) & 0x7FF) + 1);
+    const uint32_t shader_targets = cp.reg(0x287A0) & 0xFFu;
+    uint32_t shader_nibble_mask = 0;
+    if (shader_targets == 0xFFu) shader_nibble_mask = 0xFFFFFFFFu;
+    else if (shader_targets == 1u) shader_nibble_mask = 0xFu;
+    else {
+        for (uint32_t st = shader_targets; st; st &= st - 1)
+            shader_nibble_mask |= 15u << (4u * std::countr_zero(st));
+    }
+    const uint32_t target_mask = cp.reg(0x28238) & cp.reg(0x2823C) & shader_nibble_mask;
+    const bool aa_changed = aa != sf.cached_aa;
+    const bool cb_active = special != 1 && target_mask != 0;
+    uint8_t active_slots = 0;
+    if (cb_active) {
+        if (target_mask == 0xFu) active_slots = 1u;
+        else if (target_mask == 0xFFFu) active_slots = 7u;
+        else {
+            for (unsigned i = 0; i < 8; ++i)
+                if ((target_mask >> (4*i)) & 15u) active_slots |= uint8_t(1u << i);
+        }
+    }
+    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed) {
+        if (!cb_active) {
+            std::memset(s.color_set, 0, sizeof(s.color_set));
+            for (auto &m : s.channel_masks) m = 15;
+            sf.cached_cb_width = sf.cached_cb_height = 0;
+            sf.cached_target_mask = 0;
+            sf.cached_cb_active = false;
+        } else {
+            const bool multi_rt = (active_slots & (active_slots - 1)) != 0;
+            const uint32_t mask_diff = target_mask ^ sf.cached_target_mask;
+            uint8_t keep_cb_dirty = 0;
+            uint32_t cb_w = 0, cb_h = 0;
+            for (unsigned i = 0; i < 8; ++i) {
+                const uint32_t write_mask = (target_mask >> (4*i)) & 15;
+                if (!write_mask) {
+                    s.color_set[i] = false;
+                    s.channel_masks[i] = 15;
+                    continue;
                 }
+                const bool slot_dirty = multi_rt || aa_changed || !sf.cached_cb_active ||
+                                        ((cp.dirty.cb >> i) & 1u) || !s.color_set[i];
+                if (!slot_dirty) {
+                    if ((mask_diff >> (4*i)) & 15u) s.channel_masks[i] = write_mask;
+                    cb_w = s.color_buffers[i].surface.pitch;
+                    cb_h = s.color_buffers[i].surface.height;
+                    continue;
+                }
+                ColorTarget t = cp.color_target(i);
+                t.write_mask = write_mask;
+                if (!t.address || !t.format) {
+                    s.color_set[i] = false;
+                    s.channel_masks[i] = 15;
+                    continue;
+                }
+                if (t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
+                    unsupported("color number type", t.number_type);
+                if (t.component_swap) unsupported("color component swap", t.component_swap);
+                uint32_t format = t.format | (t.number_type == 6 ? 0x400 : t.number_type == 7 ? 0x800 :
+                                              t.number_type == 4 ? 0x100 : 0);
+                if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
+                    format != 0x81F && format != 0x11F && format != 0x122 && format != 1 && format != 7) {
+                    cp.dirty.cb |= uint8_t(1u << i);
+                    return unsupported("color format", format);
+                }
+                auto &color = s.color_buffers[i];
+                color = {};
+                uint32_t view = cp.reg(0x28080 + 4*i);
+                uint32_t first = view & 0x7FF, last = (view >> 13) & 0x7FF;
+                uint32_t layers = last + 1;
+                // Several MRT slots may select different faces of the same image.
+                if (multi_rt) {
+                    for (unsigned j = 0; j < 8; ++j) {
+                        if (j == i || !(target_mask & (15u << (j*4))) || cp.reg(0x28040 + 4*j) != t.address >> 8) continue;
+                        if (cp.reg(0x28060 + 4*j) != cp.reg(0x28060 + 4*i) ||
+                            cp.reg(0x280A0 + 4*j) != cp.reg(0x280A0 + 4*i)) {
+                            cp.dirty.cb |= uint8_t(1u << i);
+                            return unsupported("incompatible MRT alias", format);
+                        }
+                        layers = std::max(layers, ((cp.reg(0x28080 + 4*j) >> 13) & 0x7FF) + 1);
+                    }
+                }
+                if (first != last || !surface(color.surface, t.address, t.pitch, t.height, t.pitch, t.array_mode,
+                                              format, layers > 1 ? 5 : 1, layers)) {
+                    cp.dirty.cb |= uint8_t(1u << i);
+                    return unsupported("color layout", cp.reg(0x280A0 + 4*i));
+                }
+                if (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) color.surface.aa = aa;
+                sf.targets[t.address] = color.surface;
+                if (t.address < 0x02000000u && color.surface.image == (t.address ^ uint32_t(color.surface.swizzle)))
+                    keep_cb_dirty |= uint8_t(1u << i);
+                color.view_first_slice = first;
+                color.view_num_slices = 1;
+                s.color_set[i] = true;
+                s.channel_masks[i] = t.write_mask;
+                cb_w = t.pitch;
+                cb_h = t.height;
+                uint32_t blend = cp.reg(0x28780 + 4*i);
+                s.blend[i] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
+                             (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
+                cp.dirty.blend &= uint8_t(~(1u << i));
             }
-            if (first != last || !surface(color.surface, t.address, t.pitch, t.height, t.pitch, t.array_mode,
-                                          format, layers > 1 ? 5 : 1, layers))
-                return unsupported("color layout", cp.reg(0x280A0 + 4*i));
-            if (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) color.surface.aa = aa;
-            sf.targets[t.address] = color.surface;
-            color.view_first_slice = first;
-            color.view_num_slices = 1;
-            s.color_set[i] = true;
-            s.channel_masks[i] = t.write_mask;
-            target_width = t.pitch;
-            target_height = t.height;
-            uint32_t blend = cp.reg(0x28780 + 4*i);
+            // Keep dirty any disabled slots that were modified so they re-decode when later enabled.
+            cp.dirty.cb = uint8_t((cp.dirty.cb & ~active_slots) | keep_cb_dirty);
+            sf.cached_cb_width = cb_w;
+            sf.cached_cb_height = cb_h;
+            sf.cached_target_mask = target_mask;
+            sf.cached_cb_active = true;
+        }
+    }
+    if (cb_active && (cp.dirty.blend & active_slots)) {
+        uint8_t bm = uint8_t(cp.dirty.blend & active_slots);
+        for (; bm; bm &= uint8_t(bm - 1)) {
+            const unsigned i = std::countr_zero(bm);
+            if (!s.color_set[i]) continue;
+            const uint32_t blend = cp.reg(0x28780 + 4*i);
             s.blend[i] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
                          (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
         }
+        cp.dirty.blend &= uint8_t(~active_slots);
     }
+    target_width = sf.cached_cb_width;
+    target_height = sf.cached_cb_height;
+
     uint32_t db = cp.reg(0x28800), info = cp.reg(0x28010);
-    if ((db & 3) && (info & 7)) {
-        uint32_t size = cp.reg(0x28000), pitch = ((size & 1023) + 1) * 8;
-        uint32_t height = (((size >> 10) & 0xFFFFF) + 1) * 64 / pitch;
-        constexpr uint32_t formats[] = {0, 5, 0x11, 0x11, 0x12, 0x12, 0x80E, 0x81C};
-        uint32_t view = cp.reg(0x28004), slice = view & 2047;
-        s.depth_buffer = {};
-        if (((view >> 13) & 2047) != slice || !surface(s.depth_buffer.surface, cp.reg(0x2800C) << 8, pitch,
-                                    height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1))
-            return unsupported("depth layout", info);
-        s.depth_buffer.view_first_slice = slice;
-        s.depth_set = true;
-        s.depth_buffer.surface.aa = aa;
-        if (aa) sf.multisample_depth.insert(cp.reg(0x2800C) << 8);
-        s.depth_test = db & 2;
-        s.depth_write = db & 4;
-        s.depth_func = (db >> 4) & 7;
-        s.stencil_test = db & 1;
-        s.back_stencil = db & 128;
-        for (unsigned face = 0; face < 2; face++) {
-            auto *ops = face ? s.stencil_back : s.stencil_front;
-            auto *masks = face ? s.stencil_back_mask : s.stencil_front_mask;
-            uint32_t bits = db >> (8 + 12*face), mask = cp.reg(0x28430 + 4*face);
-            ops[0] = bits & 7; ops[1] = (bits >> 6) & 7;
-            ops[2] = (bits >> 9) & 7; ops[3] = (bits >> 3) & 7;
-            masks[0] = (mask >> 8) & 255; masks[1] = (mask >> 16) & 255; masks[2] = mask & 255;
+    if (cp.dirty.db || sf.depth_overridden || aa_changed) {
+        if ((db & 3) && (info & 7)) {
+            uint32_t size = cp.reg(0x28000), pitch = ((size & 1023) + 1) * 8;
+            uint32_t height = (((size >> 10) & 0xFFFFF) + 1) * 64 / pitch;
+            constexpr uint32_t formats[] = {0, 5, 0x11, 0x11, 0x12, 0x12, 0x80E, 0x81C};
+            uint32_t view = cp.reg(0x28004), slice = view & 2047;
+            uint32_t raw_db_addr = cp.reg(0x2800C) << 8;
+            s.depth_buffer = {};
+            if (((view >> 13) & 2047) != slice || !surface(s.depth_buffer.surface, raw_db_addr, pitch,
+                                        height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1)) {
+                cp.dirty.db = true;
+                return unsupported("depth layout", info);
+            }
+            s.depth_buffer.view_first_slice = slice;
+            s.depth_set = true;
+            s.depth_buffer.surface.aa = aa;
+            if (aa) sf.multisample_depth.insert(raw_db_addr);
+            s.depth_test = db & 2;
+            s.depth_write = db & 4;
+            s.depth_func = (db >> 4) & 7;
+            s.stencil_test = db & 1;
+            s.back_stencil = db & 128;
+            for (unsigned face = 0; face < 2; face++) {
+                auto *ops = face ? s.stencil_back : s.stencil_front;
+                auto *masks = face ? s.stencil_back_mask : s.stencil_front_mask;
+                uint32_t bits = db >> (8 + 12*face), mask = cp.reg(0x28430 + 4*face);
+                ops[0] = bits & 7; ops[1] = (bits >> 6) & 7;
+                ops[2] = (bits >> 9) & 7; ops[3] = (bits >> 3) & 7;
+                masks[0] = (mask >> 8) & 255; masks[1] = (mask >> 16) & 255; masks[2] = mask & 255;
+            }
+            sf.cached_db_width = pitch;
+            sf.cached_db_height = height;
+            cp.dirty.db = (raw_db_addr < 0x02000000u &&
+                           s.depth_buffer.surface.image == (raw_db_addr ^ uint32_t(s.depth_buffer.surface.swizzle)));
+        } else {
+            s.depth_set = false;
+            s.depth_test = false;
+            s.depth_write = false;
+            s.depth_func = 1;
+            s.stencil_test = false;
+            s.back_stencil = false;
+            sf.cached_db_width = sf.cached_db_height = 0;
+            cp.dirty.db = false;
         }
-        if (!target_width) { target_width = pitch; target_height = height; }
+        sf.depth_overridden = false;
     }
+    sf.cached_aa = aa;
+    if (!target_width && s.depth_set) { target_width = sf.cached_db_width; target_height = sf.cached_db_height; }
     gx2::StreamOut stream;
-    std::optional<gx2::Geometry> gs;
+    gx2::Geometry *gs = nullptr;
     bool gs_mode = cp.reg(0x28A40) & 3;
     if (gs_mode) {
-        auto &geometry = gs.emplace();
+        sf.gs_storage = {};
+        gs = &sf.gs_storage;
+        auto &geometry = *gs;
         auto ring = [&](unsigned base, unsigned stride, gx2::Binding &b) {
             uint64_t addr = uint64_t(cp.reg(base)) << 8, size = uint64_t(cp.reg(base+4)) << 8;
             if (!size || addr+size > (1ull << 32) || size > UINT32_MAX) return false;
-            b = {effective_address(addr,size),uint32_t(size),cp.reg(stride) & 0x7FFF};
+            b = {effective_address_sf(sf, addr, size),uint32_t(size),cp.reg(stride) & 0x7FFF};
             return b.addr && b.stride;
         };
         if ((cp.reg(0x28880) | cp.reg(0x2886C)) >> 24) return unsupported("geometry program address", 0);
@@ -360,7 +489,6 @@ void render_draw(Processor &cp) {
     }
     uint32_t enabled = (cp.reg(0x28AB0) & 1) ? cp.reg(0x28B20) & 15 : 0;
     stream.rasterize = target_width && !(cp.reg(0x28810) & (1u << 22));
-    static const bool latte_log = getenv("RECOMP_LATTE_LOG") != nullptr;
     if (!target_width && !enabled && !gs_mode) {
         if (!(db & 3) && !(db_render & (1u << 15))) {
             bool color_enabled = false;
@@ -369,25 +497,27 @@ void render_draw(Processor &cp) {
             }
             if (!color_enabled) return;
         }
-        if (latte_log)
+        if (g_latte_log)
             log_line("Latte draw without attachments: mask=%08X CB0=%08X info=%08X color=%08X DB=%08X depth=%08X",
                      target_mask, cp.reg(0x28040), cp.reg(0x280A0), ctl, cp.reg(0x2800C), db);
         return unsupported("no attachment", cp.reg(0x280A0));
     }
     if (!stream.rasterize && !enabled && !gs_mode) return;
-    for (unsigned i = 0; i < 4; i++) {
-        if (!(enabled & (1u << i))) continue;
-        unsigned reg = 0x28AD0 + i * 16;
-        uint32_t size = cp.reg(reg), offset = cp.reg(reg + 12);
-        uint64_t base = uint64_t(cp.reg(reg + 8)) << 8;
-        if (base + uint64_t(size) * 4 > (1ull << 32) || cp.reg(0x28B44 + i*4))
-            return unsupported("stream buffer range", i);
-        auto &b = stream.buffers[i];
-        b.stride = cp.reg(reg + 4);
-        if (offset >= size) continue;
-        b.size = (size - offset) * 4;
-        b.addr = effective_address(base + uint64_t(offset) * 4, b.size);
-        if (!b.addr) return unsupported("stream buffer mapping", i);
+    if (enabled) {
+        for (unsigned i = 0; i < 4; i++) {
+            if (!(enabled & (1u << i))) continue;
+            unsigned reg = 0x28AD0 + i * 16;
+            uint32_t size = cp.reg(reg), offset = cp.reg(reg + 12);
+            uint64_t base = uint64_t(cp.reg(reg + 8)) << 8;
+            if (base + uint64_t(size) * 4 > (1ull << 32) || cp.reg(0x28B44 + i*4))
+                return unsupported("stream buffer range", i);
+            auto &b = stream.buffers[i];
+            b.stride = cp.reg(reg + 4);
+            if (offset >= size) continue;
+            b.size = (size - offset) * 4;
+            b.addr = effective_address_sf(sf, base + uint64_t(offset) * 4, b.size);
+            if (!b.addr) return unsupported("stream buffer mapping", i);
+        }
     }
     bool adjacency = gs_mode && d.primitive >= 10 && d.primitive <= 13;
     if (!adjacency && (d.primitive < 1 || (d.primitive > 6 && (d.primitive < 0x11 || d.primitive > 0x15))))
@@ -397,21 +527,25 @@ void render_draw(Processor &cp) {
     if (d.instances > 0x10000 || uint64_t(d.instances) * d.count > 0x10000000)
         return unsupported("instance count", d.instances);
     uint32_t index_width = (d.index_type & 1) ? 4 : 2;
-    uint32_t indices = d.address ? effective_address(d.address, index_width * d.count) : 0;
+    uint32_t indices = d.address ? effective_address_sf(sf, d.address, index_width * d.count) : 0;
     if (d.address && !indices) return unsupported("index range", d.index_type);
     if (d.address && (d.index_type & ~13u)) unsupported("index type", d.index_type);
 
-    gx2::ShaderRegisters shaders;
+    gx2::ShaderRegisters &shaders = sf.draw_shaders;
     shaders.stream_out = enabled || gs_mode ? &stream : nullptr;
-    shaders.geometry = gs ? &*gs : nullptr;
+    shaders.geometry = gs;
+    shaders.ring_stage = gx2::RingStage::None;
+    shaders.primitive_vertices = 0;
+    shaders.primitive_base = 0;
+    shaders.ring_tail = {};
     shaders.sample_log2 = aa;
     shaders.base_vertex = cp.reg(0x3CFF0);
     shaders.start_instance = cp.reg(0x3CFF4);
     shaders.step_rates[0] = cp.reg(0x28AA0);
     shaders.step_rates[1] = cp.reg(0x28AA4);
-    s.vertex_shader = program(d.vertex, cp.reg(0x2885C), shaders.vs_size);
-    s.pixel_shader = program(d.pixel, cp.reg(0x28844), shaders.ps_size);
-    s.fetch_shader = program(d.fetch, cp.reg(0x28898), shaders.fs_size);
+    s.vertex_shader = program_sf(sf, 0, d.vertex, cp.reg(0x2885C), shaders.vs_size);
+    s.pixel_shader = program_sf(sf, 1, d.pixel, cp.reg(0x28844), shaders.ps_size);
+    s.fetch_shader = program_sf(sf, 2, d.fetch, cp.reg(0x28898), shaders.fs_size);
     if (!s.vertex_shader || (!s.pixel_shader && (d.pixel || (!enabled && !gs_mode) || stream.rasterize)) || (d.fetch && !s.fetch_shader))
         return unsupported("shader range", d.primitive);
     shaders.rectangle = d.primitive == 0x11;
@@ -425,18 +559,35 @@ void render_draw(Processor &cp) {
         float scale = reg_float(0x2844C), offset = reg_float(0x28450);
         s.viewport[4] = shaders.zero_to_one ? offset : offset - scale;
         s.viewport[5] = offset + scale;
+    } else {
+        s.viewport[4] = 0;
+        s.viewport[5] = 1;
     }
     s.shader_regs = &shaders;
-    for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4*i);
-    for (unsigned i = 0; i < 32; i++) {
-        shaders.vs[17 + i] = cp.reg(0x28380 + 4*i) & 255;
-        if (d.fetch && shaders.vs[17 + i] != 255) shaders.vs[16] = i + 1;
-        shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
+    const bool has_fetch = d.fetch != 0;
+    if (cp.dirty.vs_regs || has_fetch != sf.last_has_fetch) {
+        for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4*i);
+        uint32_t prev_cnt = shaders.vs[16];
+        shaders.vs[16] = 0;
+        for (unsigned i = 0; i < 32; i++) {
+            shaders.vs[17 + i] = cp.reg(0x28380 + 4*i) & 255;
+            if (has_fetch && shaders.vs[17 + i] != 255) shaders.vs[16] = i + 1;
+        }
+        if (shaders.vs[16] != prev_cnt) ++cp.dirty.shader_regs_gen;
+        cp.dirty.vs_regs = false;
     }
-    shaders.ps[2] = cp.reg(0x286CC);
-    shaders.ps[4] = shaders.ps[2] & 63;
+    if (cp.dirty.ps_regs) {
+        for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
+        shaders.ps[2] = cp.reg(0x286CC);
+        shaders.ps[4] = shaders.ps[2] & 63;
+        cp.dirty.ps_regs = false;
+    }
+    shaders.regs_gen = cp.dirty.shader_regs_gen;
+    shaders.vs_alu_gen = cp.dirty.alu_gen[0];
+    shaders.ps_alu_gen = cp.dirty.alu_gen[1];
     float xs = std::abs(reg_float(0x2843C)), ys = std::abs(reg_float(0x28444));
     if (shaders.window_xy) {
+        s.viewport[0] = 0; s.viewport[1] = 0;
         s.viewport[2] = target_width; s.viewport[3] = target_height;
     } else {
         if (stream.rasterize && (!(xs > 0 && ys > 0) || !std::isfinite(xs + ys))) return unsupported("viewport", vte);
@@ -450,6 +601,7 @@ void render_draw(Processor &cp) {
     s.scissor[3] = std::max((br >> 16) & 0x3FFF, s.scissor[1]) - s.scissor[1];
     if ((db_render & 3) && shaders.rectangle && shaders.window_xy && special == 1 && !target_mask && s.depth_set) {
         // Keep the draw's coverage. The DRC blit clears 854 pixels in a target with pitch 864.
+        sf.depth_overridden = true;
         s.depth_test = s.depth_write = db_render & 1;
         s.depth_func = 7;
         if (s.depth_write) s.viewport[4] = s.viewport[5] = reg_float(0x2802C);
@@ -475,7 +627,7 @@ void render_draw(Processor &cp) {
         }
         if (s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height)
             return unsupported("scissored depth clear", info);
-        if (!sf.logged_depth_clear && latte_log) {
+        if (!sf.logged_depth_clear && g_latte_log) {
             log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X",
                      uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
             sf.logged_depth_clear = true;
@@ -499,94 +651,181 @@ void render_draw(Processor &cp) {
     s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
     if (d.primitive == 1) s.cull_front = s.cull_back = false;
 
-    for (unsigned i = 0; i < 16; i++) {
-        uint32_t at = 0x38000 + 28 * (320 + i);
-        if (d.fetch && cp.reg(at + 24) >> 30 == 3) {
-            auto &b = s.attrib_buffers[i];
-            b = {cp.reg(at), cp.reg(at + 4) + 1, (cp.reg(at + 8) >> 8) & 0x7FF};
-            b.addr = b.size ? effective_address(b.addr, b.size) : 0;
-        } else {
-            s.attrib_buffers[i] = {};
+    // Incrementally update only dirty attribute buffers, textures, samplers, and constant blocks.
+    if (!has_fetch) {
+        for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1))
+            s.attrib_buffers[std::countr_zero(m)] = {};
+        sf.active_attrib_mask = 0;
+    } else {
+        uint16_t amask = uint16_t(cp.dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
+        uint16_t keep_attrib = 0;
+        for (; amask; amask &= uint16_t(amask - 1)) {
+            const unsigned i = std::countr_zero(amask);
+            const uint32_t at = 0x38000u + 28u * (320u + i);
+            if (cp.reg(at + 24) >> 30 == 3) {
+                auto &b = s.attrib_buffers[i];
+                const uint32_t raw_addr = cp.reg(at);
+                b = {raw_addr, cp.reg(at + 4) + 1, (cp.reg(at + 8) >> 8) & 0x7FF};
+                b.addr = b.size ? effective_address_sf(sf, raw_addr, b.size) : 0;
+                sf.active_attrib_mask |= uint16_t(1u << i);
+                if (raw_addr && raw_addr < 0x02000000u && b.addr == raw_addr)
+                    keep_attrib |= uint16_t(1u << i);
+            } else {
+                s.attrib_buffers[i] = {};
+                sf.active_attrib_mask &= uint16_t(~(1u << i));
+            }
         }
-        for (unsigned stage = 0; stage < (gs_mode ? 3u : 2u); stage++) {
-            constexpr unsigned first_resource[] = {0,160,336};
-            uint32_t base = 0x38000 + 28*(i + first_resource[stage]);
-            auto *sampler = stage == 2 ? gs->samplers[i] : stage ? s.vertex_samplers[i] : s.pixel_samplers[i];
-            std::copy_n(cp.sampler(i + stage*18), 3, sampler);
-            const uint32_t *words = cp.resource(i + first_resource[stage]);
-            bool &set = stage == 2 ? gs->texture_set[i] : stage ? s.vertex_texture_set[i] : s.pixel_texture_set[i];
-            if (words[6] >> 30 != 2) {
-                set = false;
-                if (stage < 2) sf.state_tex_valid[stage][i] = false;
-                continue;
-            }
-            if (stage < 2 && sf.state_tex_valid[stage][i] &&
-                std::memcmp(sf.state_tex_words[stage][i].data(), words, 7 * sizeof(uint32_t)) == 0) {
-                set = true;
-                continue;
-            }
-            auto &t = stage == 2 ? gs->textures[i] : stage ? s.vertex_textures[i] : s.pixel_textures[i];
-            auto &cached = sf.descriptors[stage][i];
-            if (std::memcmp(cached.words.data(), words, 7 * sizeof(uint32_t)) == 0) {
+        cp.dirty.attrib = keep_attrib;
+    }
+    sf.last_has_fetch = has_fetch;
+
+    constexpr unsigned first_tex_res[] = {0, 160, 336};
+    constexpr unsigned first_ubo_res[] = {128, 288, 464};
+    constexpr uint32_t kcache_bases[] = {0x28940u, 0x28980u, 0x289C0u};
+    constexpr uint32_t kcache_sizes[] = {0x28140u, 0x28180u, 0x281C0u};
+
+    auto update_tex_slot = [&](unsigned stage, unsigned i, gx2::Texture &t, bool &set) -> bool {
+        const uint32_t base = 0x38000u + 28u * (i + first_tex_res[stage]);
+        const uint32_t *words = cp.resource(i + first_tex_res[stage]);
+        if (words[6] >> 30 != 2) {
+            set = false;
+            if (stage < 2) sf.state_tex_valid[stage][i] = false;
+            return false;
+        }
+        if (stage < 2 && sf.state_tex_valid[stage][i] &&
+            same_7_words(sf.state_tex_words[stage][i].data(), words)) {
+            set = true;
+            return false;
+        }
+        uint32_t tex_hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
+                            (words[2] * 0xC2B2AE35u) ^ (words[4] * 0x27D4EB2Fu) ^ words[3];
+        tex_hash ^= tex_hash >> 16;
+        tex_hash *= 0x85EBCA6Bu;
+        tex_hash ^= tex_hash >> 13;
+        auto &cached = sf.tex_cache[tex_hash & 255u];
+        bool keep_dirty = false;
+        if (same_7_words(cached.words.data(), words)) {
+            if (!cached.texture.surface.mipmap_size.raw && !t.surface.mipmap_size.raw) {
+                std::memcpy(&t.surface, &cached.texture.surface, 16 * sizeof(be32));
+                t.view_first_mip = cached.texture.view_first_mip;
+                t.view_num_mips = cached.texture.view_num_mips;
+                t.view_first_slice = cached.texture.view_first_slice;
+                t.view_num_slices = cached.texture.view_num_slices;
+                t.component_map = cached.texture.component_map;
+            } else {
                 t = cached.texture;
-                set = true;
-                if (stage < 2) {
-                    sf.state_tex_words[stage][i] = cached.words;
-                    sf.state_tex_valid[stage][i] = true;
+            }
+            set = true;
+            if (stage < 2) {
+                sf.state_tex_words[stage][i] = cached.words;
+                sf.state_tex_valid[stage][i] = true;
+            }
+        } else {
+            t = {};
+            if ((set = texture(cp, base, t))) {
+                if (t.surface.image >= 0x02000000 && (!t.surface.mipmaps || t.surface.mipmaps >= 0x02000000)) {
+                    std::copy_n(words, cached.words.size(), cached.words.begin());
+                    cached.texture = t;
+                    if (stage < 2) {
+                        sf.state_tex_words[stage][i] = cached.words;
+                        sf.state_tex_valid[stage][i] = true;
+                    }
+                } else {
+                    if (stage < 2) sf.state_tex_valid[stage][i] = false;
+                    keep_dirty = true;
                 }
             } else {
-                t = {};
-                if ((set = texture(cp, base, t))) {
-                    // A later MEM1 mapping can supersede a low identity address.
-                    // All other successful mappings live for the lifetime of this process.
-                    if (t.surface.image >= 0x02000000 && (!t.surface.mipmaps || t.surface.mipmaps >= 0x02000000)) {
-                        std::copy_n(words, cached.words.size(), cached.words.begin());
-                        cached.texture = t;
-                        if (stage < 2) {
-                            sf.state_tex_words[stage][i] = cached.words;
-                            sf.state_tex_valid[stage][i] = true;
-                        }
-                    } else if (stage < 2) {
-                        sf.state_tex_valid[stage][i] = false;
-                    }
-                } else if (stage < 2) {
-                    sf.state_tex_valid[stage][i] = false;
-                }
-            }
-            if (!set) {
-                uint32_t format = cp.reg(base + 4) >> 26;
-                if (!sf.unsupported.contains({"texture descriptor", format}))
-                    log_line("Latte resource %X: %08X %08X %08X %08X %08X %08X %08X", base,
-                             cp.reg(base), cp.reg(base+4), cp.reg(base+8), cp.reg(base+12),
-                             cp.reg(base+16), cp.reg(base+20), cp.reg(base+24));
-                unsupported("texture descriptor", format);
+                if (stage < 2) sf.state_tex_valid[stage][i] = false;
+                keep_dirty = true;
             }
         }
-        auto block = [&](uint32_t base, uint32_t sizes) -> gx2::Binding {
-            uint32_t size = (cp.reg(sizes + 4*i) & 0x1FF) << 8;
-            if (!size) return {};
-            uint32_t address = cp.reg(base + 4*i) << 8;
-            return {effective_address(address, size), size, 0};
-        };
-        s.pixel_blocks[i] = block(0x28940, 0x28140);
-        s.vertex_blocks[i] = block(0x28980, 0x28180);
-        if (gs) gs->blocks[i] = block(0x289C0, 0x281C0);
-        for (unsigned stage = 0; stage < (gs ? 3u : 2u); ++stage) {
-            constexpr unsigned first[] = {128, 288, 464};
-            const uint32_t *words = cp.resource(first[stage] + i);
-            auto &resource = (stage == 2 ? gs->blocks : stage ? s.vertex_blocks : s.pixel_blocks)[16 + i];
+        if (!set) {
+            uint32_t format = cp.reg(base + 4) >> 26;
+            if (!sf.unsupported.contains({"texture descriptor", format}))
+                log_line("Latte resource %X: %08X %08X %08X %08X %08X %08X %08X", base,
+                         cp.reg(base), cp.reg(base+4), cp.reg(base+8), cp.reg(base+12),
+                         cp.reg(base+16), cp.reg(base+20), cp.reg(base+24));
+            unsupported("texture descriptor", format);
+        }
+        return keep_dirty;
+    };
+
+    for (unsigned stage = 0; stage < 2u; ++stage) {
+        if (uint16_t sm = cp.dirty.sampler[stage]) {
+            auto *samplers = stage ? s.vertex_samplers : s.pixel_samplers;
+            for (; sm; sm &= uint16_t(sm - 1)) {
+                const unsigned i = std::countr_zero(sm);
+                std::copy_n(cp.sampler(i + stage * 18u), 3, samplers[i]);
+            }
+            cp.dirty.sampler[stage] = 0;
+        }
+        if (uint16_t tm = cp.dirty.tex[stage]) {
+            auto *texs = stage ? s.vertex_textures : s.pixel_textures;
+            auto *sets = stage ? s.vertex_texture_set : s.pixel_texture_set;
+            uint16_t keep_tex = 0;
+            for (; tm; tm &= uint16_t(tm - 1)) {
+                const unsigned i = std::countr_zero(tm);
+                if (update_tex_slot(stage, i, texs[i], sets[i]))
+                    keep_tex |= uint16_t(1u << i);
+            }
+            cp.dirty.tex[stage] = keep_tex;
+        }
+        if (uint32_t um = cp.dirty.ubo[stage]) {
+            auto *blocks = stage ? s.vertex_blocks : s.pixel_blocks;
+            uint32_t keep_ubo = 0;
+            for (uint32_t km = um & 0xFFFFu; km; km &= km - 1) {
+                const unsigned i = std::countr_zero(km);
+                const uint32_t size = (cp.reg(kcache_sizes[stage] + 4*i) & 0x1FF) << 8;
+                if (!size) {
+                    blocks[i] = {};
+                } else {
+                    const uint32_t raw_addr = cp.reg(kcache_bases[stage] + 4*i) << 8;
+                    const uint32_t eff = effective_address_sf(sf, raw_addr, size);
+                    blocks[i] = {eff, size, 0};
+                    if (raw_addr < 0x02000000u && eff == raw_addr) keep_ubo |= (1u << i);
+                }
+            }
+            for (uint32_t rm = um >> 16; rm; rm &= rm - 1) {
+                const unsigned i = std::countr_zero(rm);
+                const uint32_t *words = cp.resource(first_ubo_res[stage] + i);
+                auto &resource = blocks[16 + i];
+                if (words[6] >> 30 != 3) {
+                    resource = {};
+                    continue;
+                }
+                const uint32_t size = words[1] + 1;
+                if (words[2] == 0x06201000 && words[3] == 1 && size) {
+                    const uint32_t raw_addr = words[0];
+                    const uint32_t eff = effective_address_sf(sf, raw_addr, size);
+                    resource = {eff, size, 16};
+                    if (raw_addr < 0x02000000u && eff == raw_addr) keep_ubo |= (1u << (16 + i));
+                } else {
+                    resource = {};
+                    resource.stride = words[2] ? words[2] : UINT32_MAX;
+                }
+            }
+            cp.dirty.ubo[stage] = keep_ubo;
+        }
+    }
+    if (gs) {
+        for (unsigned i = 0; i < 16; ++i) {
+            std::copy_n(cp.sampler(i + 36u), 3, gs->samplers[i]);
+            update_tex_slot(2, i, gs->textures[i], gs->texture_set[i]);
+            uint32_t size = (cp.reg(kcache_sizes[2] + 4*i) & 0x1FF) << 8;
+            gs->blocks[i] = size ? gx2::Binding{effective_address(cp.reg(kcache_bases[2] + 4*i) << 8, size), size, 0}
+                                 : gx2::Binding{};
+            const uint32_t *words = cp.resource(first_ubo_res[2] + i);
+            auto &resource = gs->blocks[16 + i];
             if (words[6] >> 30 != 3) {
                 resource = {};
-                continue;
-            }
-            uint32_t size = words[1] + 1;
-            // GX2's uniform buffer descriptor has a 16-byte stride and native
-            // GPU dwords. The fetch instruction selects the destination lanes.
-            if (words[2] == 0x06201000 && words[3] == 1 && size)
-                resource = {effective_address(words[0], size), size, 16};
-            else {
-                resource = {};
-                resource.stride = words[2] ? words[2] : UINT32_MAX;
+            } else {
+                uint32_t rsize = words[1] + 1;
+                if (words[2] == 0x06201000 && words[3] == 1 && rsize)
+                    resource = {effective_address(words[0], rsize), rsize, 16};
+                else {
+                    resource = {};
+                    resource.stride = words[2] ? words[2] : UINT32_MAX;
+                }
             }
         }
     }
@@ -600,13 +839,15 @@ void render_draw(Processor &cp) {
     shaders.ps_borders = cp.border_colors(false);
     uint32_t index_type = (d.index_type & 1) | (((d.index_type >> 2) & 3) << 2);
     gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, cp.reg(0x28408), d.instances);
-    cp.stream_needed += stream.primitives_needed;
-    cp.stream_written += stream.primitives_written;
-    for (unsigned i = 0; i < 4; i++) {
-        if (!stream.written[i]) continue;
-        uint32_t reg = 0x28ADC + i * 16, filled = cp.reg(reg) + stream.written[i];
-        cp.write(reg, filled);
-        cp.write(0x8960 + i * 4, filled);
+    if (enabled || gs_mode) {
+        cp.stream_needed += stream.primitives_needed;
+        cp.stream_written += stream.primitives_written;
+        for (unsigned i = 0; i < 4; i++) {
+            if (!stream.written[i]) continue;
+            uint32_t reg = 0x28ADC + i * 16, filled = cp.reg(reg) + stream.written[i];
+            cp.write(reg, filled);
+            cp.write(0x8960 + i * 4, filled);
+        }
     }
 }
 

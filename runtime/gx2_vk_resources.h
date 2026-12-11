@@ -21,6 +21,18 @@ struct TextureView {
         return device.optimal_features(format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     }
 };
+struct BorrowedView {
+    const ImagePtr *owner{};
+    VkImageView view{};
+    VkImageSubresourceRange range{};
+    VkFormat format{};
+    void *target_token{};
+
+    Image *image() const { return owner ? owner->get() : nullptr; }
+    bool supports_linear_filtering(const Device &device) const {
+        return device.optimal_features(format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    }
+};
 
 // count is zero for raw vertex bytes. The remaining fields distinguish the
 // assembled index streams a single guest byte range can produce.
@@ -147,6 +159,18 @@ class Resources {
             return out;
         }
     };
+    struct ViewMemo {
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
+        VkImageAspectFlags aspect = 0;
+        uint32_t mip = 0, mips = 0, layer = 0, layers = 0, swizzle = 0;
+        VkImageView handle = VK_NULL_HANDLE;
+        bool matches(VkFormat f, VkImageViewType t, VkImageAspectFlags a, uint32_t m, uint32_t mc,
+                     uint32_t l, uint32_t lc, uint32_t s) const {
+            return handle != VK_NULL_HANDLE && format == f && type == t && aspect == a &&
+                   mip == m && mips == mc && layer == l && layers == lc && swizzle == s;
+        }
+    };
     struct Target {
         Surface layout{};
         ImagePtr image;
@@ -160,6 +184,11 @@ class Resources {
         Intervals owned;
         // Last GPU draw/clear revision (unlike revision, not bumped by guest-memory reloads).
         uint64_t drawn{};
+        std::array<ViewMemo, 2> view_memos{};
+        uint8_t view_memo_pos{};
+        uint32_t cached_fmt_raw{};
+        VkFormat cached_fmt_vk = VK_FORMAT_UNDEFINED;
+        uint64_t fast_written_epoch{};
     };
     struct DepthClear {
         uint32_t size, word;
@@ -199,6 +228,11 @@ class Resources {
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;
+        std::array<ViewMemo, 2> view_memos{};
+        uint8_t view_memo_pos{};
+        uint32_t cached_fmt_raw{};
+        VkFormat cached_fmt_vk = VK_FORMAT_UNDEFINED;
+        uint64_t fast_written_epoch{};
     };
     struct TextureBucket {
         Cached primary;
@@ -244,7 +278,36 @@ class Resources {
     std::vector<std::pair<Target *,bool>> scratch_drawn, scratch_producers;
     std::vector<uint32_t> scratch_keys;
     uint64_t target_coverage_epoch = 1;
+    uint64_t target_version_epoch = 1;
+    uint64_t sample_cache_epoch = 1;
     uint64_t batch_epoch = 0, next_batch_epoch = 1;
+    struct TargetCacheSlot { uint32_t addr_raw{}; Target *target{}; };
+    std::array<TargetCacheSlot, 8> color_mru{};
+    std::array<TargetCacheSlot, 4> depth_mru{};
+    struct SampleCacheEntry {
+        uint64_t epoch{};
+        std::array<uint32_t, 16> hdr_raw{};
+        uint32_t view_first_mip_raw{}, view_num_mips_raw{}, view_first_slice_raw{}, view_num_slices_raw{}, component_map_raw{};
+        bool comparison{};
+        const Surface *cached_layout{};
+        const ImagePtr *owner{};
+        Target *rt_target{};
+        VkImageView view{};
+        VkImageSubresourceRange range{};
+        VkFormat vk_format{};
+    };
+    std::array<SampleCacheEntry, 256> sample_cache{};
+    void clear_target_mru() {
+        color_mru = {};
+        depth_mru = {};
+        ++sample_cache_epoch;
+        ++target_version_epoch;
+    }
+    void bump_target_coverage() {
+        ++target_coverage_epoch;
+        ++sample_cache_epoch;
+        ++target_version_epoch;
+    }
     std::function<void()> before_texture_overwrite;
     struct Geometry {
         std::unique_ptr<GuestWatch> guest;
@@ -252,20 +315,40 @@ class Resources {
         uint64_t checked_batch{};
     };
     std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
+    struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };
+    std::array<GeometryCacheSlot, 256> geom_cache{};
     size_t geometry_bytes{};
-    std::pair<Geometry &,bool> find_geometry(const GeometryKey &key);
+    std::pair<Geometry &,bool> find_geometry_slow(const GeometryKey &key, size_t h);
+    inline std::pair<Geometry &,bool> find_geometry(const GeometryKey &key) {
+        const size_t h = GeometryHash{}(key);
+        auto &slot = geom_cache[h & 255u];
+        if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch)
+            return {*slot.ptr, false};
+        return find_geometry_slow(key, h);
+    }
     void commit_index_data(IndexBinding &binding, const ConvertedIndices &indices);
     std::map<uint32_t, TextureView> dummy_views;
+public:
+    struct SamplerKey {
+        uint32_t w0{}, w1{}, flags{};
+        std::array<uint32_t, 4> border{};
+        bool operator==(const SamplerKey &) const = default;
+    };
     struct SamplerKeyHash {
-        size_t operator()(const std::array<uint32_t, 3> &k) const noexcept {
-            uint64_t h = (uint64_t(k[0]) << 32) ^ k[1];
-            h = (h ^ (uint64_t(k[2]) * 0x9E3779B97F4A7C15ull)) * 0xFF51AFD7ED558CCDull;
+        size_t operator()(const SamplerKey &k) const noexcept {
+            uint64_t h = (uint64_t(k.w0) << 32) ^ k.w1;
+            h = (h ^ (uint64_t(k.flags) * 0x9E3779B97F4A7C15ull)) * 0xFF51AFD7ED558CCDull;
+            h ^= (uint64_t(k.border[0]) << 32) | k.border[1];
+            h *= 0xC4CEB9FE1A85EC53ull;
+            h ^= (uint64_t(k.border[2]) << 32) | k.border[3];
             return size_t(h ^ (h >> 29));
         }
     };
-    std::unordered_map<std::array<uint32_t, 3>, std::shared_ptr<Sampler>, SamplerKeyHash> samplers;
-    std::array<uint32_t, 3> last_sampler_key{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+private:
+    std::unordered_map<SamplerKey, std::shared_ptr<Sampler>, SamplerKeyHash> samplers;
+    SamplerKey last_sampler_key{UINT32_MAX, UINT32_MAX, UINT32_MAX, {}};
     std::shared_ptr<Sampler> last_sampler;
+    uint32_t custom_border_samplers{};
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
     struct DetileKernel;
@@ -282,7 +365,13 @@ class Resources {
     void reload_target(Target &, bool depth);
     void reload_reconciled(Target &, bool depth);
     uint64_t frame = 1, revision = 0;
-    TextureView view(const ImagePtr &image, const Texture &texture, VkFormat format, VkImageAspectFlags aspect);
+    TextureView view(const ImagePtr &image, const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
+                     bool allow_swizzle = true);
+    BorrowedView view_borrowed(const ImagePtr &image, std::array<ViewMemo, 2> &memos, uint8_t &pos,
+                               const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
+                               bool allow_swizzle = true);
+    VkImageView resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos, VkFormat format,
+                             VkImageViewType vtype, VkImageSubresourceRange sub, uint32_t swizzle);
 public:
     struct InvalidationCounts { uint64_t calls{}, target_bytes{}, requested_bytes{}, elapsed_ns{}, scans{}, watch_bytes{}, baseline_bytes{}; };
 private:
@@ -292,8 +381,21 @@ public:
     Resources(Device &device, Recorder &recorder);
     ~Resources();
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {});
+    BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {});
+    BorrowedView depth_fast(const Surface &, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr);
     void written(const Surface &, uint32_t mip = 0, uint32_t layer = 0, bool depth = false);
+    inline void written_fast(void *target_token, const Surface &s, uint32_t mip = 0, uint32_t layer = 0, bool depth = false) {
+        if (target_token && !mip && depth_clears.empty()) {
+            auto &target = *static_cast<Target *>(target_token);
+            if (target.fast_written_epoch == target_version_epoch && target.planes.contains({0u, layer})) {
+                target.revision = target.drawn = ++revision;
+                return;
+            }
+        }
+        written(s, mip, layer, depth);
+    }
+    uint64_t target_version() const noexcept { return target_version_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.
     ImagePtr drawn_color(const Surface &surface);
     bool copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
@@ -334,12 +436,39 @@ public:
         }
         return binding;
     }
+    template <typename Assemble>
+    const IndexBinding *index_data_ptr(const GeometryKey &key, Assemble &&assemble) {
+        if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
+        auto [cached,changed] = find_geometry(key);
+        auto &binding = cached.binding;
+        if (!binding.upload.owner) {
+            auto indices = assemble();
+            if (indices.data.empty()) return nullptr;
+            commit_index_data(binding, indices);
+        }
+        return &binding;
+    }
     TextureView sample(const Texture &texture, bool comparison = false);
+    BorrowedView sample_fast(const Texture &texture, bool comparison = false);
     TextureView snapshot(const TextureView &,const Texture &);
     TextureView dummy(abi::ViewClass);
+    BorrowedView dummy_fast(abi::ViewClass);
+    bool has_custom_border_headroom() const {
+        return device.custom_border_color && device.custom_border_color_without_format &&
+               device.border_color_swizzle_from_image &&
+               custom_border_samplers < std::min(device.max_custom_border_samplers, 256u);
+    }
     abi::ViewClass classify(const Texture &) const;
     VkSampleCountFlags supported_samples(VkFormat, VkImageUsageFlags attachment);
     VkFormat depth_format();
+    struct SamplerResolution {
+        SamplerKey key{};
+        bool hw_border = false;
+        bool soft_border = false;
+    };
+    SamplerResolution resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int,
+                                      bool can_soft_border, uint32_t view_swizzle, const uint32_t *border_words) const;
+    std::pair<VkSampler, std::shared_ptr<void>> sampler(const SamplerKey &key);
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const uint32_t words[3], bool linear_allowed, bool compare);
     void next_frame();
     InvalidationCounts take_invalidations() { return std::exchange(invalidation_counts,{}); }

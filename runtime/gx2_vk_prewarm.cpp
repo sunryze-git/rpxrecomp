@@ -6,14 +6,15 @@
 
 namespace gx2::vk {
 namespace {
-constexpr uint32_t magic = 0x47585032; // GXP2: deduplicated VS/PS stage tables + compact recipe list
+constexpr uint32_t magic = 0x47585033; // GXP3: deduplicated VS/PS stage tables + spec flags + compact recipe list
 constexpr size_t max_words = (128u << 20) / sizeof(uint32_t);
 constexpr size_t max_stage_words = (4u << 20) / sizeof(uint32_t);
 
 template<typename S, typename F>
 bool transfer_state(S &state, F &io) {
     io(state.color_count,state.logic,state.depth,state.stencil,state.samples,state.primitive,
-       state.remap_z,state.clamp_z,state.provoking_last,state.sample_shading);
+       state.remap_z,state.clamp_z,state.provoking_last,state.sample_shading,
+       state.alpha_test,state.vs_soft_border,state.ps_soft_border);
     for (auto &color : state.colors) {
         io(color.format,color.mask,color.blend_enable);
         for (auto &value : color.blend) io(value);
@@ -35,7 +36,8 @@ template<typename D, typename P, typename F>
 bool transfer_ps_stage(D &digest, P &fragment, F &io) {
     for (auto &value : digest) io(value);
     auto &p = fragment.reflection;
-    io(p.caps.built_in_components,p.caps.declared_varying_components,p.caps.uses_dual_source_blend,p.caps.uses_sample_shading);
+    io(p.caps.built_in_components,p.caps.declared_varying_components,p.caps.uses_dual_source_blend,
+       p.caps.uses_sample_shading,p.caps.uses_alpha_test);
     io.vector(p.inputs,32,[&](auto &item) { io(item.semantic,item.location,item.numeric,item.interpolation); });
     io.vector(p.outputs,16,[&](auto &item) { io(item.guest_cb_slot,item.location,item.index,item.numeric); });
     io.vector(fragment.spirv,max_stage_words,[&](auto &item) { io(item); });
@@ -109,6 +111,7 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     id += "-" GX2_EMITTER_ID;
     id += device.fast_pipeline_link ? "-gpl" : "-mono";
     if (device.eds3_mask()) id += "-d" + std::to_string(device.eds3_mask());
+    if (device.shader_demote) id += "-dm";
     id += "-" + std::to_string(title);
     path = base/"vulkan"/(id+".recipes");
 }

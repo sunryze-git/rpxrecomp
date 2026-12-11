@@ -20,6 +20,7 @@ struct PipelineState {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkPrimitiveTopology primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool remap_z{}, clamp_z{}, provoking_last{}, sample_shading{};
+    bool alpha_test{}, vs_soft_border{}, ps_soft_border{};
     auto operator<=>(const PipelineState &) const = default;
 };
 
@@ -92,9 +93,11 @@ struct DrawState {
     std::array<VkColorBlendEquationEXT, abi::kMaxColorOutputs> color_blend_equation{};
     std::array<VkColorComponentFlags, abi::kMaxColorOutputs> color_write_mask{};
     bool depth_clamp{};
+    bool depth_clip_neg1_to_1{};
     bool provoking_last{};
     bool logic_op_enable{};
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    VkImageAspectFlags feedback_aspects{};
     void record(const Device &device, VkCommandBuffer cmd, const DrawState *previous = nullptr) const;
 };
 }
