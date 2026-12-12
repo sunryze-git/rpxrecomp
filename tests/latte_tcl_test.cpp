@@ -8,7 +8,12 @@
 #include <cstring>
 #include <thread>
 
-void latte::render_draw(Processor &) {}
+static std::atomic<bool> hold_draw{}, entered_draw{};
+void latte::render_draw(Processor &) {
+    if (!hold_draw) return;
+    entered_draw = true;
+    while (hold_draw) std::this_thread::yield();
+}
 static unsigned renderer_prepares{};
 void latte::prepare_renderer() { ++renderer_prepares; }
 void latte::invalidate_textures(uint32_t, uint32_t) {}
@@ -62,7 +67,7 @@ struct Type { void *(*make)(); void (*drop)(void *); };
 std::vector<Type> &types() { static std::vector<Type> t; return t; }
 
 uint8_t ram[4096];
-uint64_t ticks = 10000;
+std::atomic<uint64_t> ticks{10000};
 unsigned locked = 0;
 PPCContext cpu{}, gpu_thread{}, vsync_thread{};
 using Body = void (*)(PPCContext *);
@@ -144,6 +149,12 @@ bool hle_wait_until(PPCContext *, uint64_t deadline) {
         tick();
         ++locked;
         completed_work = submitted_work.load();
+    } else if (threaded && hold_draw) {
+        ticks += 2 * kTicksPerSecond;
+        hold_draw = false;
+    } else if (threaded) {
+        completed_work = submitted_work.load();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     return true;
 }
@@ -417,6 +428,20 @@ int main() {
             assert(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
+        // Wait mid-draw. Recording takes two seconds, then the fence can complete.
+        hold_draw = true;
+        st32(0x100, 0xC0012D00);
+        st32(0x104, 3);
+        st32(0x108, 2);
+        assert(call(host_TCLSubmitToRing, {0x100, 3, 0x40, 0x48}) == 0);
+        const uint32_t next = ld64(0x48);
+        while (!entered_draw) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, 0}) == 22);
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, kTicksPerSecond}) == 0);
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, next + 1, 0, 5}) == 22);
     }
     other.exiting = true;
     wake_worker(&other);

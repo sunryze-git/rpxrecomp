@@ -220,22 +220,6 @@ std::optional<uint64_t> guest_contents(const Surface &s) {
     return hash;
 }
 
-struct TransferBuffer {
-    Device &device;
-    VkBuffer handle{};
-    VmaAllocation allocation{};
-    TransferBuffer(Device &device, VkDeviceSize bytes) : device(device) {
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = bytes;
-        ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VmaAllocationCreateInfo ai{};
-        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        check(vmaCreateBuffer(device.vma(), &ci, &ai, &handle, &allocation, nullptr), "allocate BC block transfer");
-    }
-    ~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
-};
-
 void copy_bc_blocks(Device &device, Recorder &r, const ImagePtr &from, const ImagePtr &to, uint32_t guest_format,
                     BcDecoder *decoder) {
     const auto block_bytes = format_bits(guest_format) / 8;
@@ -487,6 +471,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
         }
         vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        image->initial_clear = VkClearValue{.color = initial};
         if (compatible && t.revision) {
             if (consume) consume();
             copy_pixels(t.image,image);
@@ -678,6 +663,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         recorder.image_access(next,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearDepthStencilValue initial{1,0};
         vkCmdClearDepthStencilImage(recorder.commands(),next->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        next->initial_clear = VkClearValue{.depthStencil = initial};
         if (compatible) {
             if (consume) consume();
             VkImageSubresourceRange common{aspect,0,1,0,t.image->info.layers};
@@ -1701,7 +1687,8 @@ Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(de
 
 void Resources::finish_recording(bool submitted) {
     if (!submitted) {
-        // Texture uploads and dummy clears can be reproduced on demand.
+        // A retried scaled resolve can reuse the discarded write count.
+        snapshots = {};
         textures.clear();
         texture_index = {};
         dummy_views.clear();
@@ -2060,14 +2047,14 @@ int view_type_slot(VkImageViewType t) {
 }
 }
 
-BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
+BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleCopy *queued) {
     const Surface &s = tex.surface;
     if (s.dim == 3 && s.depth > 6 && !device.enabled.imageCubeArray) {
         // Keep the array's mip addresses but expose only its first cube.
         auto first = tex;
         first.surface.depth = first.view_num_slices = 6;
         first.view_first_slice = 0;
-        return sample_fast(first,comparison);
+        return sample_fast(first,comparison,queued);
     }
     uint32_t sc_hash = (s.image.raw * 0x9E3779B1u) ^ (tex.component_map.raw * 0x85EBCA6Bu) ^
                        (s.format.raw * 0xC2B2AE35u) ^ (tex.view_first_mip.raw * 0x27D4EB2Fu) ^
@@ -2155,6 +2142,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             producers.push_back(entry);
     auto ds = depths.empty() ? depths.end() : depths.find(s.image);
     if (!offset_alias && ds != depths.end() && ds->second.image && (comparison || classify(tex).aspect == abi::ViewAspect::Depth)) {
+        if (queued && ds->second.reload) return {};
         reload_reconciled(ds->second,true);
         auto bv = view_borrowed(ds->second.image, ds->second.view_memos, ds->second.view_memo_pos,
                                 tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2230,6 +2218,20 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         if (drawn.size() <= 1 && matches(rt->second.layout, s)) store_sc(&rt->second.layout, bv, &rt->second);
         return bv;
     }
+    float scale = 1;
+    if (queued) {
+        if (!color_pixels || comparison || type != VK_IMAGE_VIEW_TYPE_2D || s.aa ||
+            rt->second.image->info.samples != VK_SAMPLE_COUNT_1_BIT || rt->second.image->info.mips != 1 ||
+            rt->second.image->info.layers != 1 || is_block_compressed(s.format)) return {};
+        queued->from = rt->second.image;
+        if (queued->scale != 1) {
+            auto copy = scaled_source(queued->from, {color_aspect,0,1,0,1});
+            if (copy && queued->from->scaled->scale == queued->scale) {
+                queued->from = std::move(copy);
+                scale = queued->scale;
+            }
+        }
+    }
     const bool compressed = is_block_compressed(s.format);
     const bool bc_alias = rendered && compressed;
     bool decode_bc = false;
@@ -2266,7 +2268,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     auto &bucket = textures[s.image];
     Cached *slot = nullptr;
     auto slot_matches = [&](const Cached &c) {
-        return c.image && matches(c.layout, s) && c.image->format == storage_format &&
+        return c.image && c.scale == scale && matches(c.layout, s) && c.image->format == storage_format &&
                c.image->info.mips == stored_mips;
     };
     if (slot_matches(bucket.primary)) slot = &bucket.primary;
@@ -2408,6 +2410,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             const auto &source = *rt->second.image;
             info.extent.width = std::min(info.extent.width,source.extent.width);
             info.extent.height = std::min(info.extent.height,source.extent.height);
+            if (scale != 1) {
+                auto extent = scale_extent({info.extent.width, info.extent.height}, scale);
+                info.extent = {extent.width, extent.height, 1};
+            }
         }
         const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
@@ -2418,7 +2424,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
         ImagePtr image;
         if (reuse_image) {
-            if (before_texture_overwrite) before_texture_overwrite();
+            if (!queued && before_texture_overwrite) before_texture_overwrite();
             image = cached.image;
             if (guest_dirty) cached.guest_levels = 0;
         } else {
@@ -2432,6 +2438,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         }
         if (bc_alias) {
             copy_bc_blocks(device, recorder, rt->second.image, image, s.format, decode_bc ? &bc : nullptr);
+        } else if (queued) {
+            queued->to = image;
         } else if (color_pixels) {
             copy_pixels(rt->second.image,image);
         } else {
@@ -2540,6 +2548,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             }
         }
         cached.image = std::move(image);
+        cached.scale = scale;
         texture_index.replace(cached.layout,s);
         cached.layout = s;
         cached.revision = gpu_pixels ? rt->second.revision : alias_revision;

@@ -819,6 +819,8 @@ struct Translator {
                     sampler_unit = unit;
                 }
             }
+            const bool native_texels = load || query || op == 0x0F || !(w1 & (1u << 28)) ||
+                                       (register_draw && (w2 & 0x7fff));
             if (!emit_glsl) {
                 if (gradient) {
                     if (!set_gradient && vertex) fail("gradient query in vertex stage");
@@ -864,7 +866,8 @@ struct Translator {
                         int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
                         if (vc.is_cube() || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
                     }
-                    record_vk_texture(unit, sampler_unit, vc, compare);
+                    const auto idx = record_vk_texture(unit, sampler_unit, vc, compare);
+                    vk_textures[idx].native_texels |= native_texels;
                     switch (op) {
                     case 0x03: case 0x04: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13:
                     case 0x18: case 0x1B:
@@ -953,6 +956,7 @@ struct Translator {
                                                              : format("ivec2(%d,%d)", x/2, y/2);
                 }
                 uint32_t rec_idx = record_vk_texture(unit, sampler_unit, vc, compare);
+                vk_textures[rec_idx].native_texels |= native_texels;
                 const char *arr = vk_image_array_name(vc);
                 std::string img_slot_expr = format("%s[tr.image_slot]", arr);
                 const char *sampler_prefix = vc.numeric == abi::NumericClass::SInt ? "isampler"

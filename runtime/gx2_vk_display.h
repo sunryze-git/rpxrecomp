@@ -15,26 +15,43 @@ Window create_window(int width, int height);
 
 class Display {
 public:
-    struct Frame { std::array<ImagePtr, 2> images{}; uint64_t ready = 0; };
+    struct Frame {
+        std::array<ImagePtr, 2> images{};
+        std::array<VkExtent2D, 2> native{};
+        uint64_t ready = 0;
+    };
 
     // One producer per guest renderer. Process and recorder are required and
     // outlive the producer. Published images stay read-only for all consumers.
     class Producer {
+        struct Snapshot {
+            ImagePtr image;
+            std::shared_ptr<const uint64_t> receipt;
+        };
+        struct Source {
+            std::weak_ptr<Image> image;
+            VkExtent2D extent;
+            uint64_t writes;
+            Snapshot prepared;
+        };
         struct Scan {
             std::vector<ImagePtr> pool;
-            ImagePtr pending;
-            std::shared_ptr<const uint64_t> receipt;
+            std::deque<Source> recent;
+            Snapshot pending;
+            VkExtent2D native{};
         };
         Display &display;
         Recorder &recorder;
         uint64_t instance;
         std::array<Scan, 2> scans;
+        Snapshot capture(Scan &, const ImagePtr &, VkExtent2D, ImagePtr reuse = {});
     public:
         Producer(Display &display, Recorder &recorder, Process &process);
         ~Producer();
         Producer(const Producer &) = delete;
         Producer &operator=(const Producer &) = delete;
-        void copy_scan(display::Output output, const ImagePtr &from);
+        void prepare_scans();
+        void copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native = {}, VkExtent2D extent = {});
         Frame flip();
     };
 private:

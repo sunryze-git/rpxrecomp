@@ -4,9 +4,7 @@
 #include "gx2_vk_recorder.h"
 #include <vector>
 
-// Internal resolution: draws go to a copy of each guest render target scaled by a fixed factor. The guest
-// sees only the native image; the copy is blitted back into it before anything else uses it, so sizes,
-// readbacks, copies and sampling stay native.
+// Internal resolution: render, sample and display scaled copies. Guest transfers use the native image.
 namespace gx2::vk {
 
 struct ScaledCopy {
@@ -14,6 +12,7 @@ struct ScaledCopy {
     float scale;
     // Native to copy, and back.
     VkFilter up, down;
+    bool compute_depth{};
     // Native writes the copy has taken in, and whether the copy holds draws the native image lacks, per
     // subresource.
     std::vector<uint64_t> synced;
@@ -31,18 +30,19 @@ float parse_render_scale(const char *text);
 
 // The scaled size of a native extent; never zero.
 VkExtent2D scale_extent(VkExtent2D extent, float scale);
+bool scale_size(VkExtent2D extent, float scale);
 
 // Viewport, scissor, line width and slope bias of a draw to scaled attachments of a native extent.
 void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent);
 
-// Whether draws to this attachment can go to a scaled copy: single-sample 2D images whose format blits
-// and whose scaled size and mip count the device allows.
+// Whether a single-sample 2D attachment can be resampled within device limits.
 bool scales(const Device &device, const Image &image, float scale);
 
-// A view of the scaled copy of an attachment subresource, first brought up to date with any native
-// writes.
-VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
-                         VkFormat format, float scale);
+// Preserve native writes unless a clear will replace the whole subresource.
+const ImagePtr &scaled_target(Device &, Recorder &, const ImagePtr &, const VkImageSubresourceRange &, float scale,
+                              bool discard = false);
+// Returns a scaled copy only if every requested subresource is current.
+ImagePtr scaled_source(const ImagePtr &, const VkImageSubresourceRange &);
 // Records that the copy holds draws to these subresources.
 void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range);
 // Blits back and drops a copy made at a scale other than this one.

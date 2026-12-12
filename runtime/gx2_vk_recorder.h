@@ -27,6 +27,17 @@ struct ImageInfo {
 
 struct ScaledCopy;
 
+struct TransferBuffer {
+    Device &device;
+    VkBuffer handle{};
+    VmaAllocation allocation{};
+    VkDeviceSize size;
+    TransferBuffer(Device &, VkDeviceSize);
+    ~TransferBuffer();
+    TransferBuffer(const TransferBuffer &) = delete;
+    TransferBuffer &operator=(const TransferBuffer &) = delete;
+};
+
 class Image {
     Device &device;
     VmaAllocation memory{};
@@ -57,6 +68,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
+    std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
@@ -87,6 +99,8 @@ public:
 private:
     struct Slot;
     struct ImmutablePage;
+    struct DepthResampler;
+    std::shared_ptr<DepthResampler> depth_resampler;
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
     std::thread::id owner;
@@ -134,6 +148,7 @@ public:
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
+    bool is_recording() const { return recording; }
     Activity take_activity();
     void clear(const ImagePtr &image, const std::array<float, 4> &rgba);
     void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);
@@ -161,6 +176,8 @@ public:
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
+    void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
+                        VkExtent2D src, VkExtent2D dst);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void flush_barriers();
     VkCommandBuffer commands();

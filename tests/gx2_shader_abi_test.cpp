@@ -282,6 +282,27 @@ void test_sample_vs_and_ps() {
     assert(ps.reflection.caps.uses_frag_coord);
     assert(ps.reflection.caps.uses_frag_depth);
 
+    auto sampled = build_sample_ps(vs.reflection, false);
+    gx2::abi::StageCompileOptions direct{};
+    direct.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty());
+    const auto with_border = gx2::make_stage_module_digest(sampled, direct);
+    const auto words = sampled.spirv.size();
+    direct.omit_soft_border = true;
+    assert(gx2::make_stage_module_digest(sampled, direct) != with_border);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv.size() < words);
+    run_spirv_val(sampled.spirv, "hardware_border_ps");
+    auto vertex = build_sample_vs(false);
+    direct.omit_soft_border = false;
+    const auto generic = gx2::make_stage_module_digest(vertex, direct);
+    direct.fetch_formats = {0x1e, 0x0e};
+    assert(gx2::make_stage_module_digest(vertex, direct) != generic);
+    gx2::compile_stage(vertex, direct);
+    assert(vertex.error.empty());
+    run_spirv_val(vertex.spirv, "fixed_fetch_vs");
+
     auto ps_mod = gx2::abi::reflect_spirv_module(ps.spirv);
     if (!gx2::abi::verify_spirv_abi(ps_mod, diag, nullptr, &ps.reflection, nullptr)) {
         std::fprintf(stderr, "PS ABI check failed: %s\n", diag.c_str());
@@ -416,9 +437,10 @@ void test_duplicate_vs_semantics_and_bindless_views() {
     push_tex_sample(tex, 0x03, 2, 0, 0, 3); // unit 2 SInt D2Array LD
     push_tex_sample(tex, 0x03, 3, 0, 0, 4); // unit 3 MSAA D2 LD
     push_tex_sample(tex, 0x18, 4, 1, 0, 5); // unit 4 Depth compare with sampler 1
+    push_tex_sample(tex, 0x0F, 5, 0, 0, 6); // unit 5 GATHER4
     uint32_t tq = ps_pb.append_qwords(tex);
     ps_pb.words[0] = tq;
-    ps_pb.words[1] = cf_tex(5, false);
+    ps_pb.words[1] = cf_tex(6, false);
 
     uint32_t ps_regs[41]{};
     gx2::abi::ViewClass vc[16]{};
@@ -427,6 +449,7 @@ void test_duplicate_vs_semantics_and_bindless_views() {
     vc[2] = {gx2::abi::ViewDim::D2Array, gx2::abi::NumericClass::SInt, gx2::abi::ViewAspect::Color, false};
     vc[3] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, true};
     vc[4] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth, false};
+    vc[5] = vc[0];
     auto ps_code = ps_pb.bytes();
     gx2::PsTranslateInput ps_in{};
     ps_in.code = ps_code.data();
@@ -437,10 +460,12 @@ void test_duplicate_vs_semantics_and_bindless_views() {
     auto ps = gx2::translate_ps(ps_in);
     assert(ps.error.empty());
     run_spirv_val(ps.spirv, "multi_viewclass_ps");
-    assert(ps.reflection.textures.size() == 5);
+    assert(ps.reflection.textures.size() == 6);
     assert(ps.reflection.textures[1].samplerless());
     assert(ps.reflection.textures[3].view_class.msaa);
     assert(ps.reflection.textures[4].comparison && ps.reflection.textures[4].sampler_unit == 1);
+    assert(!ps.reflection.textures[0].native_texels && ps.reflection.textures[1].native_texels);
+    assert(!ps.reflection.textures[4].native_texels && ps.reflection.textures[5].native_texels);
     std::string diag;
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(ps.spirv), diag, nullptr, &ps.reflection));
     std::puts("gx2_shader_abi_test: duplicate semantics and aliased bindless view classes passed");

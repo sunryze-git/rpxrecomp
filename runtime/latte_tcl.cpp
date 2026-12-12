@@ -70,6 +70,8 @@ struct Driver {
     std::atomic<bool> has_ready_interrupts{false};
     std::deque<Retirement> retirements;
     std::deque<uint32_t> ready_interrupts;
+    std::optional<uint64_t> recording_since;
+    uint64_t recording_ticks = 0;
 
     uint32_t addr_lib = 0;
     bool creating = false;
@@ -78,6 +80,26 @@ struct Driver {
     bool registered_publisher = false;
     bool pumping = false;
     Driver() { handlers[177].enabled = true; } // GX2 registers its IB interrupt at startup.
+
+    // GX2 resets the ring on timeout. Host command translation, shader compilation
+    // and readbacks can take longer than the entire guest wait budget.
+    static uint64_t now() { return guest_clock::enabled() ? guest_clock::host_ticks() : os_ticks(); }
+
+    void begin_recording() {
+        std::lock_guard guard(retire_lock);
+        recording_since = now();
+    }
+
+    void end_recording() {
+        std::lock_guard guard(retire_lock);
+        recording_ticks += now() - *recording_since;
+        recording_since.reset();
+    }
+
+    uint64_t wait_ticks() {
+        std::lock_guard guard(retire_lock);
+        return (recording_since ? *recording_since : now()) - recording_ticks;
+    }
 
     void wake() {
         flip_pending_atomic.store(true, std::memory_order_release);
@@ -251,6 +273,7 @@ void cp_worker(Process *process) {
             auto &cp = d.cp;
             const uint64_t before = cp.retired;
             d.drain_inbox_locked();
+            d.begin_recording();
             auto state = latte::Result::Idle;
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;
@@ -311,6 +334,7 @@ void cp_worker(Process *process) {
                 }
             }
         }
+        d.end_recording();
         {
             std::lock_guard guard(d.cp_lock);
             d.collect();
@@ -363,6 +387,7 @@ void service(PPCContext *c) {
         sched_enter();
         auto &cp = driver->cp;
         uint64_t before = cp.retired;
+        driver->begin_recording();
         driver->pumping = true;
         auto state = cp.pump(65536);
         driver->pumping = false;
@@ -386,6 +411,7 @@ void service(PPCContext *c) {
             driver->retirements.push_back({cp.retired, work, std::move(interrupts)});
             driver->has_retirements.store(true, std::memory_order_release);
         }
+        driver->end_recording();
         driver->collect();
         dispatch_interrupts(c, *driver);
         sched_leave();
@@ -463,14 +489,14 @@ TCL(TCLReadTimestamp) {
 TCL(TCLWaitTimestamp) {
     if (ARG(0) != 1) RETURN(kInvalid);
     const bool frame_clock = guest_clock::enabled();
-    uint64_t goal = arg_u64(c, 5), start = frame_clock ? guest_clock::host_ticks() : os_ticks(), timeout = arg_u64(c, 7);
+    const uint64_t goal = arg_u64(c, 5), start = driver->wait_ticks(), timeout = arg_u64(c, 7);
     const uint64_t deadline = timeout > UINT64_MAX - start ? UINT64_MAX : start + timeout;
     if (!driver->host_worker) driver->collect();
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
-        uint64_t now = frame_clock ? guest_clock::host_ticks() : os_ticks();
+        const uint64_t now = driver->wait_ticks();
         if (now >= deadline) RETURN(kTimeout);
         const uint64_t step = driver->host_worker ? kTicksPerSecond / 10000 : kTicksPerSecond / 2000;
-        hle_wait_until(c, frame_clock ? os_ticks() + 1 : now + std::min<uint64_t>(deadline - now, step));
+        hle_wait_until(c, os_ticks() + (frame_clock ? 1 : std::min<uint64_t>(deadline - now, step)));
         if (!driver->host_worker) driver->collect();
     }
     RETURN(0);

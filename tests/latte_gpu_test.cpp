@@ -367,6 +367,38 @@ gx2::State triangle_state(gx2::ShaderRegisters &regs) {
     return state;
 }
 
+void fetch_formats() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    // The same VS sees XY, then only X (a degenerate triangle), and finally XY again.
+    constexpr uint32_t x_only = fs+0x100;
+    std::memcpy(ram+x_only,ram+fs,regs.fs_size);
+    gpu_word(x_only+20,(0x0eu << 22) | 1 << 12 | 4 << 15 | 5 << 18);
+    std::array<ImagePtr,3> images;
+    resources.begin_batch();
+    for (unsigned i = 0; i < images.size(); ++i) {
+        state.fetch_shader = i == 1 ? x_only : fs;
+        auto &s = state.color_buffers[0].surface;
+        s = fixture_surface(target + 0x4000*i);
+        images[i] = resources.color(s).image;
+        rec.clear(images[i],{1,0,0,1});
+        resources.written(s);
+        raster.draw(state,4,3,0,0,0,1);
+    }
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(images[0]),{0,255,0,255});
+    expect_rgba(rec.readback(images[1]),{255,0,0,255});
+    expect_rgba(rec.readback(images[2]),{0,255,0,255});
+}
+
 void geometry_eviction(bool byte_limit) {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -494,7 +526,7 @@ void shadow_draws() {
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
-                  uint32_t format = 0x1a, bool adjacent = false) {
+                  uint32_t format = 0x1a, bool adjacent = false, uint32_t height = 32) {
     // LD a texel from the selected address into all four export channels.
     gpu_word(ps,2); gpu_word(ps+4,1u<<23);
     gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
@@ -502,7 +534,7 @@ void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint3
     gpu_word(ps+24,(adjacent ? 0x925u : 0x924u)<<20); gpu_word(ps+28,0);
     const uint32_t tile_mode = pitch == 32 ? 0 : 1;
     submit(cp,{0x28040/4,output>>8,0x28844/4,4,0x38000/4,1 | (tile_mode<<3) | ((pitch/8-1)<<8) | (31<<19),
-               0x38004/4,(format<<26) | 31,
+               0x38004/4,(format<<26) | (height-1),
                0x38008/4,address>>8,0x38010/4,0x688u<<16,0x38018/4,2u<<30,0xC0012D00,3,2},false);
 }
 
@@ -1449,6 +1481,49 @@ void depth_copy_layers() {
     }
 }
 
+void scaled_depth() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device, recorder);
+    constexpr uint32_t width = 13, height = 7;
+    constexpr auto aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const ImageInfo info{{width, height, 1}, resources.depth_format(),
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspects, 1, 2, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY};
+    const VkImageSubresourceRange range{aspects, 0, 1, 1, 1};
+    std::vector<uint8_t> depth(width * height * 4), stencil(width * height);
+    for (unsigned i = 0; i < stencil.size(); ++i) {
+        const uint32_t z = info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? std::bit_cast<uint32_t>(i / 128.f) : i << 15;
+        std::memcpy(&depth[4*i], &z, 4);
+        stencil[i] = uint8_t(i * 37);
+    }
+    for (float scale : {0.5f, 1.5f, 2.f}) {
+        auto image = std::make_shared<Image>(device, info);
+        assert(scales(device, *image, scale));
+        recorder.upload_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, depth);
+        recorder.upload_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, stencil);
+        // Also exercise the fallback on drivers that support depth blits.
+        scaled_target(device, recorder, image, range, scale, true);
+        image->scaled->compute_depth = true;
+        auto copy = scaled_target(device, recorder, image, range, scale);
+        scaled_drawn(image, range);
+        const auto z = recorder.readback_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 4);
+        const auto s = recorder.readback_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 1);
+        const auto round_trip = [](unsigned p, unsigned size, unsigned scaled) {
+            unsigned q = (2*p + 1) * scaled / (2*size);
+            return (2*q + 1) * size / (2*scaled);
+        };
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const auto from = round_trip(y, height, copy->extent.height) * width + round_trip(x, width, copy->extent.width);
+                const auto to = y * width + x;
+                assert(s[to] == stencil[from]);
+                assert(!std::memcmp(&z[4*to], &depth[4*from], info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 3));
+            }
+    }
+}
+
 void depth_readback(bool msaa) {
     if (!msaa) depth_copy_layers();
     constexpr uint32_t src = 0x18000, dst = 0x1e000, desc = 0x8100;
@@ -2283,6 +2358,18 @@ void shader_failure(latte::Processor &cp) {
     }));
 }
 
+void ordered_crops(latte::Processor &cp) {
+    draw(cp,false);
+    const auto before = render_scopes.load();
+    submit_triangle(cp,false,0,target,false);
+    sample_texel(cp,target,0x18000,32,0x1a,false,24);
+    submit_triangle(cp,true,0,target,false);
+    sample_texel(cp,target,0x1c000,32,0x1a,false,24);
+    assert(render_scopes == before);
+    expect_scan(fixture_surface(0x18000),{255,0,0,255});
+    expect_scan(fixture_surface(0x1c000),{0,255,0,255});
+}
+
 void interrupted_flush(latte::Processor &cp) {
     draw(cp,false);
     // Two distinct attachment groups. The first adds one quarter green to red.
@@ -2293,8 +2380,11 @@ void interrupted_flush(latte::Processor &cp) {
     fail_scope = 2;
     bool propagated = false;
     try {
-        // Sampling a pending attachment drains the older groups during draw preparation.
+        // A direct sample can stay queued. Feedback needs a snapshot of all prior writes.
+        const auto before = render_scopes.load();
         sample_texel(cp,target,0x1c000);
+        assert(render_scopes == before);
+        sample_texel(cp,target,target);
     } catch (const std::logic_error &e) {
         propagated = std::string_view(e.what()).find("fixture failure issuing queued scope") != std::string_view::npos;
     }
@@ -2317,6 +2407,12 @@ void scaled_recording() {
     auto native = cache.color(s).image;
     rec.clear(native,{1,0,0,1});
     cache.written(s);
+    gx2::Texture tex{};
+    tex.surface = s;
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    auto snapshot = [&] { return cache.snapshot(cache.sample(tex),tex).image; };
+    snapshot();
     rec.submit();
 
     auto fail = [&] {
@@ -2327,6 +2423,7 @@ void scaled_recording() {
     raster.draw(state,4,3,0,0,0,1);
     raster.flush();
     assert(native->scaled && native->scaled->pending);
+    snapshot();
     fail();
     expect_rgba(rec.readback(native),{255,0,0,255});
 
@@ -2347,6 +2444,7 @@ void scaled_recording() {
     retire_scaled(rec,native,1);
     fail();
     expect_rgba(rec.readback(native),{0,255,0,255});
+    expect_rgba(rec.readback(snapshot()),{0,255,0,255});
     set_render_scale(1);
 }
 
@@ -2949,7 +3047,11 @@ void render_scale(latte::Processor &cp) {
     cf(6,7 | (2 << 16),3 | (0x688 << 9)); cf(7,0,0);
     // Below 1x the columns next to the edge mix both sides.
     auto check = [](unsigned size, bool green, unsigned edge) {
-        const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        const auto frame = display::flip(tls_process).images[display::kTv];
+        const auto scale = gx2::vk::render_scale();
+        const auto expected = size < 128 && scale < 1 ? size : unsigned(size * scale);
+        assert(frame.texture->extent.width == expected && frame.texture->extent.height == expected);
+        const auto pixels = gx2::renderer().read_image(frame);
         assert(pixels.size() == 4*size*size);
         for (unsigned y = 0; y < size; ++y)
             for (unsigned x = 0; x < size; ++x) {
@@ -4681,6 +4783,8 @@ int main(int argc, char **argv) {
             else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);
+            else if (name == "scaled-depth") scaled_depth();
+            else if (name == "fetch-formats") fetch_formats();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {
@@ -4696,6 +4800,7 @@ int main(int argc, char **argv) {
             }
             else if (name == "discarded-ownership") discarded_ownership();
             else if (name == "interrupted-flush") interrupted_flush(cp);
+            else if (name == "ordered-crops") ordered_crops(cp);
             else if (name == "completion-event") completion_event();
             else if (name == "occlusion-event") occlusion_event(cp);
             else if (name == "async-occlusion") async_occlusion();
