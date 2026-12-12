@@ -757,13 +757,26 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     }
 }
 
-void Resources::record_baseline(TextureSpan span) {
+void Resources::record_baseline(TextureSpan span, bool scanned) {
     if (!span.size) return;
     const auto *src = mapped_memory(span.addr,span.size);
     if (!src) return;
     if (!baseline) baseline = map_shadow();
-    std::memcpy(baseline.get()+span.addr,src,span.size);
-    invalidation_counts.baseline_bytes += span.size;
+    auto copy = [&](uint32_t begin, uint32_t end) {
+        if (begin == end) return;
+        std::memcpy(baseline.get()+span.addr+begin,src+begin,end-begin);
+        invalidation_counts.baseline_bytes += end-begin;
+    };
+    if (!scanned || span.size < kBlockBytes) return copy(0,span.size);
+    // GPU aliases share the same guest baseline. Only a successful page scan can reuse it.
+    auto valid = writes.baseline_pages();
+    uint32_t begin = 0;
+    for (uint32_t pos = -span.addr & (kBlockBytes-1); pos <= span.size-kBlockBytes; pos += kBlockBytes) {
+        if (!std::exchange(valid[(span.addr+pos)/kBlockBytes],1)) continue;
+        copy(begin,pos);
+        begin = pos+kBlockBytes;
+    }
+    copy(begin,span.size);
 }
 
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
@@ -814,13 +827,14 @@ void Resources::claim(Target &owner, TextureSpan span) {
     };
     take(color_index,colors,previous_colors);
     take(depth_index,depths,previous_depths);
+    bool scanned = false;
     if (owner.guest) {
         // The draw replaces what the CPU wrote inside span; protect any unannounced CPU writes on
         // shared pages of bytes owner already owned outside span before advancing those watches.
         std::vector<TextureSpan> stale;
         uint64_t bytes{};
         const bool had_owned = !owner.owned.ranges.empty();
-        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr);
+        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr,&scanned);
         if (had_owned && !stale.empty()) {
             bool outside = false;
             const uint64_t s_end = uint64_t(span.addr)+span.size;
@@ -844,7 +858,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
         }
     }
     owner.owned.add(span);
-    record_baseline(span);
+    record_baseline(span,scanned);
 }
 
 // Heap reuse can skip the invalidate, so the CPU also claims the pages it wrote since a target's last check.
@@ -1770,7 +1784,8 @@ void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline)
 }
 
 bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned,
-                                             std::vector<TextureSpan> *patches, const uint8_t *baseline) {
+                                             std::vector<TextureSpan> *patches, const uint8_t *baseline,
+                                             bool *scanned_range) {
     bool changed = false;
     for (auto &plane : planes) {
         const auto part_of_plane = intersect(plane.guest,range);
@@ -1782,6 +1797,7 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
         if (plane.tracked && !scanned) {
             tracker.written(part_of_plane,nullptr,&scan_ok);
         }
+        if (scanned_range && scan_ok && part_of_plane.size == range.size) *scanned_range = true;
         const auto base_page = plane.guest.addr/kBlockBytes;
         bool left_dirty = false;
         for (size_t i = first; i < last; ++i) {

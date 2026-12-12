@@ -1085,7 +1085,19 @@ void retained_target_pages() {
     MEM(written)[0] = 97;
     resources.color(s);
     resources.written(s);
-    assert(resources.take_invalidations().watch_bytes == (trackable ? 0u : uint32_t(s.image_size)));
+    const auto counts = resources.take_invalidations();
+    assert(counts.watch_bytes == (trackable ? 0u : uint32_t(s.image_size)));
+    assert(counts.baseline_bytes == (trackable ? gx2::kBlockBytes : uint32_t(s.image_size)));
+    // A second view claims the same pages. The first and last are only partially covered.
+    auto alias = s;
+    alias.image = s.image+256;
+    alias.height = s.height-1;
+    alias.image_size = s.image_size-512;
+    resources.color(alias);
+    resources.written(alias);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? 2*gx2::kBlockBytes-512 : uint32_t(alias.image_size)));
+    resources.written(s);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? 0u : uint32_t(s.image_size)));
     resources.guest_changed(written,1);
     assert(resources.drawn_color(s));
     MEM(written)[0] = 71;

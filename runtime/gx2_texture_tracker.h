@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <span>
 #include <unordered_map>
 #include <vector>
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -161,6 +162,7 @@ class WriteTracker {
     static constexpr size_t pages_per_group = 64;
     int uffd = -1, pagemap = -1;
     std::vector<uint16_t> page_users;
+    std::vector<uint8_t> baseline_valid;
     std::vector<uint64_t> page_write;
     std::vector<uint64_t> group_write;
     struct Fingerprint { uint64_t epoch = UINT64_MAX, hash{}; };
@@ -197,6 +199,7 @@ public:
         size_t first = page_number(start), last = page_number(end);
         if (page_users.size() < last) {
             page_users.resize(last);
+            baseline_valid.resize(last);
             page_write.resize(last);
             group_write.resize((last+pages_per_group-1)/pages_per_group);
         }
@@ -226,7 +229,10 @@ public:
         const uint64_t start = page_start(addr);
         const auto first = page_number(start), last = page_number(page_end(addr,size));
         for (size_t p = first; p < last; ++p)
-            if (!--page_users[p]) fingerprints.erase(p);
+            if (!--page_users[p]) {
+                baseline_valid[p] = 0;
+                fingerprints.erase(p);
+            }
         for (size_t p = first; p < last;) {
             if (page_users[p]) { ++p; continue; }
             const size_t begin = p++;
@@ -253,6 +259,7 @@ public:
     uint64_t page_epoch(uint32_t addr) const { return page_write[addr / kBlockBytes]; }
     uint64_t current_epoch() const { return generation; }
     uint64_t scan_count() const { return scans; }
+    std::span<uint8_t> baseline_pages() { return baseline_valid; }
     size_t next_written_page(size_t first, size_t last, uint64_t epoch) const {
         while (first < last) {
             const auto group = first/pages_per_group;
@@ -304,6 +311,7 @@ public:
             for (long i = 0; i < found; ++i) {
                 const auto &region = regions[i];
                 const auto first = page_number(region.start), last = page_number(region.end);
+                std::fill(baseline_valid.begin()+first,baseline_valid.begin()+last,0);
                 std::fill(page_write.begin()+first,page_write.begin()+last,generation);
                 std::fill(group_write.begin()+first/pages_per_group,group_write.begin()+(last-1)/pages_per_group+1,generation);
                 if (region.start < inner_end && inner_start < region.end) dirty = Dirty::Image;
@@ -334,6 +342,7 @@ public:
     uint64_t page_epoch(uint32_t) const { return 0; }
     uint64_t current_epoch() const { return 0; }
     uint64_t scan_count() const { return 0; }
+    std::span<uint8_t> baseline_pages() { return {}; }
     size_t next_written_page(size_t, size_t last, uint64_t) const { return last; }
     uint64_t hash_page(TextureSpan part, const uint8_t *data, bool, uint64_t &hashed_bytes) {
         hashed_bytes += part.size;

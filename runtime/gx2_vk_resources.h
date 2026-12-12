@@ -91,7 +91,8 @@ class Resources {
         // Patches get the part of each written page inside the range, or the whole page when
         // unannounced CPU writes modified bytes outside the range on that same dirty page.
         bool changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned = false,
-                              std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr);
+                              std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr,
+                              bool *scanned_range = nullptr);
         void refresh(TextureSpan range = {}, const uint8_t *baseline = nullptr);
         void detach();
     };
@@ -266,7 +267,7 @@ class Resources {
     std::shared_ptr<uint8_t> shadow;
     // Guest bytes at last GPU claim, indexed by guest address (pairwise disjoint owned spans).
     std::shared_ptr<uint8_t> baseline;
-    void record_baseline(TextureSpan);
+    void record_baseline(TextureSpan, bool scanned = false);
     void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
