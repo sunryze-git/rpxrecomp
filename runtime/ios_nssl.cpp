@@ -49,6 +49,8 @@ enum Command : uint32_t {
     kGetPeerCert = 18,
     kGetCipherInfo = 19,
     kRemoveSession = 20,
+    kExportServerCert = 22,
+    kExportClientCert = 23,
 };
 
 // NSSLError, wut nsysnet/nssl.h.
@@ -73,6 +75,10 @@ enum Error : int32_t {
     kInvalidArg = -0x28001b,
     kInvalidSession = -0x28001c,
     kNoSession = -0x28001d,
+    kCertReadError = -0x280022,
+    kPrivateKeyReadError = -0x280026,
+    kInvalidPrivateKey = -0x280027,
+    kCertNotExportable = -0x28002f,
 };
 
 // CreateConnection's block: {context, options, socket, block}.
@@ -89,15 +95,21 @@ bool verify_servers() {
     return value;
 }
 
-// A server certificate of the console's store.
+// An entry of the console's certificate store.
 struct StoredCert {
-    uint32_t groups = 0;
-    std::string path;
+    uint32_t type = 0, properties = 0, groups = 0;
+    // The certificate's host path, then for a client certificate its encrypted key's.
+    std::vector<std::string> paths;
 };
+constexpr uint32_t kServerCa = 1, kClientCert = 2;
+// The entries the store lets titles export. Client certificate 8 is the WOOD one that "is not
+// exported" by the metadata's comment, and differs from the exportable 6 only in this bit.
+constexpr uint32_t kExportable = 0x2;
 
-// The store's server certificates by id, from certstore_metadata.txt: one line per certificate,
-// "id = 100; type = 1; ...; paths = scerts/X.der; pid= -4; groups= 1;". Type 1 is a server CA, and
-// groups the mask NSSLAddServerPKIGroups selects with.
+// The store's entries by id, from certstore_metadata.txt: one line per entry,
+// "id = 100; type = 1; ...; properties = 0x2; ...; paths = scerts/X.der; pid= -4; groups= 1;". Type 1 is
+// a server CA and type 2 a client certificate with its key; groups is the mask
+// NSSLAddServerPKIGroups selects with.
 const std::map<uint32_t, StoredCert> &stored_certs() {
     static const std::map<uint32_t, StoredCert> certs = [] {
         std::map<uint32_t, StoredCert> found;
@@ -125,12 +137,19 @@ const std::map<uint32_t, StoredCert> &stored_certs() {
                 };
                 fields[trim(part.substr(0, equals))] = trim(part.substr(equals + 1));
             }
-            if (fields["type"] != "1" || fields["id"].empty() || fields["paths"].empty()) continue;
-            std::string path = fields["paths"].substr(0, fields["paths"].find(','));
-            NandPath cert = nand().resolve(view, content + path, NandIntent::Read);
-            if (cert.status != NandStatus::Ok) continue;
-            found[strtoul(fields["id"].c_str(), nullptr, 10)] = {
-                (uint32_t)strtoul(fields["groups"].c_str(), nullptr, 0), cert.host};
+            if (fields["id"].empty() || fields["paths"].empty()) continue;
+            StoredCert entry{(uint32_t)strtoul(fields["type"].c_str(), nullptr, 0),
+                             (uint32_t)strtoul(fields["properties"].c_str(), nullptr, 0),
+                             (uint32_t)strtoul(fields["groups"].c_str(), nullptr, 0)};
+            std::istringstream paths(fields["paths"]);
+            std::string path;
+            while (std::getline(paths, path, ',')) {
+                NandPath resolved = nand().resolve(view, content + path, NandIntent::Read);
+                if (resolved.status != NandStatus::Ok) break;
+                entry.paths.push_back(resolved.host);
+            }
+            if (entry.paths.empty()) continue;
+            found[strtoul(fields["id"].c_str(), nullptr, 10)] = std::move(entry);
         }
         return found;
     }();
@@ -148,10 +167,51 @@ X509 *parse_cert(const uint8_t *data, size_t size) {
     return cert;
 }
 
+const StoredCert *stored_cert(uint32_t id, uint32_t type) {
+    auto found = stored_certs().find(id);
+    return found == stored_certs().end() || found->second.type != type ? nullptr : &found->second;
+}
+
 X509 *load_stored(const StoredCert &stored) {
-    std::ifstream file(stored.path, std::ios::binary);
+    std::ifstream file(stored.paths[0], std::ios::binary);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     return data.empty() ? nullptr : parse_cert(data.data(), data.size());
+}
+
+// Takes the certificate; empty for none.
+std::vector<uint8_t> der_of(X509 *cert) {
+    std::vector<uint8_t> der;
+    int size = cert ? i2d_X509(cert, nullptr) : 0;
+    if (size > 0) {
+        der.resize(size);
+        uint8_t *cursor = der.data();
+        i2d_X509(cert, &cursor);
+    }
+    X509_free(cert);
+    return der;
+}
+
+// The key a client certificate export answers. The store's keys are encrypted with a key of NSEC's,
+// so the export pairs the store's certificate with an RSA key made for the run. A server that asks
+// for that certificate refuses the connection, as with NSSLSetClientPKI.
+EVP_PKEY *stand_in_key() {
+    static EVP_PKEY *key = EVP_RSA_gen(2048);
+    return key;
+}
+
+// The stand-in key in PKCS #1 DER, the key type 0 nsysnet accepts.
+const std::vector<uint8_t> &stand_in_key_der() {
+    static const std::vector<uint8_t> der = [] {
+        std::vector<uint8_t> bytes;
+        int size = i2d_PrivateKey(stand_in_key(), nullptr);
+        if (size > 0) {
+            bytes.resize(size);
+            uint8_t *cursor = bytes.data();
+            i2d_PrivateKey(stand_in_key(), &cursor);
+        }
+        return bytes;
+    }();
+    return der;
 }
 
 bool add_cert(SSL_CTX *context, X509 *cert) {
@@ -187,6 +247,7 @@ class Nssl : public ios::Device {
     std::map<int32_t, Session> sessions;
     int32_t next_session = 0;
     std::set<uint32_t> reported;
+    bool stand_in_reported = false;
 
     void report(const char *what, uint32_t value) {
         if (reported.insert(value).second) log_line("nssl: %s 0x%x is not implemented", what, value);
@@ -238,9 +299,9 @@ class Nssl : public ios::Device {
     int32_t add_server_pki(Session &session, uint32_t handle, uint32_t id) {
         SSL_CTX *found = context(session, handle);
         if (!found) return kInvalidContext;
-        auto stored = stored_certs().find(id);
-        if (stored == stored_certs().end()) return kInvalidCertId;
-        return add_cert(found, load_stored(stored->second)) ? kOk : kInvalidCert;
+        const StoredCert *stored = stored_cert(id, kServerCa);
+        if (!stored) return kInvalidCertId;
+        return add_cert(found, load_stored(*stored)) ? kOk : kInvalidCert;
     }
 
     // Adds the store's certificates of the groups ({context, groups}); the answer gets the counts of
@@ -250,7 +311,7 @@ class Nssl : public ios::Device {
         if (!found) return kInvalidContext;
         uint32_t groups = ld32(in + 4), valid = 0, invalid = 0;
         for (const auto &[id, stored] : stored_certs()) {
-            if (!(stored.groups & groups)) continue;
+            if (stored.type != kServerCa || !(stored.groups & groups)) continue;
             add_cert(found, load_stored(stored)) ? valid++ : invalid++;
         }
         st32(out + 8, valid);
@@ -325,19 +386,70 @@ class Nssl : public ios::Device {
         return kOk;
     }
 
-    // The peer's certificate in DER, or null.
+    // The peer's certificate in DER, or empty.
     static std::vector<uint8_t> peer_cert(Connection &connection) {
-        std::vector<uint8_t> der;
-        X509 *cert = SSL_get1_peer_certificate(connection.ssl);
-        if (!cert) return der;
-        int size = i2d_X509(cert, nullptr);
-        if (size > 0) {
-            der.resize(size);
-            uint8_t *cursor = der.data();
-            i2d_X509(cert, &cursor);
+        return der_of(SSL_get1_peer_certificate(connection.ssl));
+    }
+
+    // NSSLSetClientPKIExternal (nsysnet 0x0200B3FC): the certificate and its key in DER, then {context,
+    // certificate type, key type}; nsysnet itself refuses types other than 0.
+    int32_t set_client_pki_external(Session &session, const ios::Ioctlv &request) {
+        if (request.in.size() < 3 || request.in[2].len < 0xC) return kInvalidArg;
+        SSL_CTX *found = context(session, ld32(request.in[2].addr));
+        if (!found) return kInvalidContext;
+        const ios::Buffer &key_data = request.in[1];
+        if (key_data.len == stand_in_key_der().size() &&
+            memcmp(host(key_data.addr), stand_in_key_der().data(), key_data.len) == 0) {
+            if (!stand_in_reported)
+                log_line("nssl: a client certificate with the exported stand-in key is not sent to servers");
+            stand_in_reported = true;
+            return kOk;
         }
+        X509 *cert = parse_cert(host(request.in[0].addr), request.in[0].len);
+        if (!cert) return kInvalidCert;
+        const uint8_t *cursor = host(key_data.addr);
+        EVP_PKEY *key = d2i_AutoPrivateKey(nullptr, &cursor, key_data.len);
+        int32_t result = !key                                         ? kInvalidPrivateKey
+                         : SSL_CTX_use_certificate(found, cert) != 1 ? kInvalidCert
+                         : SSL_CTX_use_PrivateKey(found, key) != 1   ? kInvalidPrivateKey
+                                                                     : kOk;
         X509_free(cert);
-        return der;
+        EVP_PKEY_free(key);
+        ERR_clear_error();
+        return result;
+    }
+
+    // NSSLExportInternalServerCertificate and NSSLExportInternalClientCertificate (nsysnet 0x0200C814,
+    // 0x0200C988): {id}, then a buffer for the certificate, for a client certificate one for its key, and
+    // the answer {type, size} for each. A buffer of size 0 asks for the sizes. Type 0 is DER, the only
+    // one nsysnet accepts back.
+    int32_t export_cert(const ios::Ioctlv &request, uint32_t type) {
+        size_t buffers = type == kClientCert ? 2 : 1;
+        if (request.in.empty() || request.in[0].len < 4 || request.out.size() < buffers + 1 ||
+            request.out[buffers].len < 8 * buffers)
+            return kInvalidArg;
+        const StoredCert *stored = stored_cert(ld32(request.in[0].addr), type);
+        if (!stored) return kInvalidCertId;
+        if (!(stored->properties & kExportable)) return kCertNotExportable;
+        std::vector<uint8_t> cert = der_of(load_stored(*stored));
+        if (cert.empty()) return kCertReadError;
+        std::vector<const std::vector<uint8_t> *> parts{&cert};
+        if (type == kClientCert) {
+            if (stand_in_key_der().empty()) return kPrivateKeyReadError;
+            parts.push_back(&stand_in_key_der());
+        }
+        for (size_t i = 0; i < parts.size(); i++) {
+            const ios::Buffer &buffer = request.out[i];
+            if (buffer.len && buffer.len < parts[i]->size()) return kInsufficientSize;
+        }
+        uint32_t answer = request.out[buffers].addr;
+        for (size_t i = 0; i < parts.size(); i++) {
+            const ios::Buffer &buffer = request.out[i];
+            if (buffer.len) memcpy(host(buffer.addr), parts[i]->data(), parts[i]->size());
+            st32(answer + i * 8, 0);
+            st32(answer + i * 8 + 4, parts[i]->size());
+        }
+        return kOk;
     }
 
     int32_t command(Session &session, const ios::Ioctl &request) {
@@ -458,7 +570,9 @@ class Nssl : public ios::Device {
             st32(request.out[1].addr, der.size());
             return kOk;
         }
-        case kSetClientPkiExternal: report("command", request.cmd); return kOk;
+        case kSetClientPkiExternal: return set_client_pki_external(session, request);
+        case kExportServerCert: return export_cert(request, kServerCa);
+        case kExportClientCert: return export_cert(request, kClientCert);
         case kGetCipherInfo: report("command", request.cmd); return kNoCipher;
         }
         report("command", request.cmd);
