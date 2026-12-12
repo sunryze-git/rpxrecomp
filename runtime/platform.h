@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 namespace platform {
 
@@ -29,6 +30,11 @@ bool read_memory(const void *at, void *out, size_t size);
 // Readies untouched pages of map_fixed's or map's memory for a system call to read or write: on
 // Windows a touch commits them, but a system call does not.
 void prepare_access(void *at, uint64_t size);
+#ifdef _WIN32
+// The addresses of the pages of reserve_fixed's memory in [at, at + size) written since the last call,
+// which Windows watches. False for other memory.
+bool take_written_pages(const void *at, uint64_t size, std::vector<uint64_t> &pages);
+#endif
 
 // Recompiled bundles: a shared object on Linux, a DLL on Windows.
 extern const char kLibrarySuffix[];

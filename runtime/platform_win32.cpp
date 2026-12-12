@@ -17,8 +17,9 @@ namespace platform {
 // Files open in binary mode, as on Linux, before any is opened. The toolchain's binmode.o is empty.
 [[gnu::constructor(101)]] void open_files_binary() { _set_fmode(_O_BINARY); }
 
+// The texture tracker asks which pages of guest memory were written (take_written_pages).
 uint8_t *reserve_fixed(uint64_t at, uint64_t size) {
-    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE, PAGE_NOACCESS);
+    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
 }
 
 namespace {
@@ -78,6 +79,18 @@ void prepare_access(void *at, uint64_t size) {
     uint64_t start = (uint64_t)at & ~(kCommitChunk - 1);
     uint64_t end = std::min((uint64_t)at + size, range->end.load(std::memory_order_relaxed));
     VirtualAlloc((void *)start, end - start, MEM_COMMIT, PAGE_READWRITE);
+}
+
+bool take_written_pages(const void *at, uint64_t size, std::vector<uint64_t> &pages) {
+    pages.resize((size + 0xFFF) >> 12);
+    ULONG_PTR count = pages.size();
+    ULONG page_size;
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)at, size, (void **)pages.data(), &count, &page_size) != 0) {
+        pages.clear();
+        return false;
+    }
+    pages.resize(count);
+    return true;
 }
 
 void unmap(void *at, uint64_t) {
