@@ -249,7 +249,7 @@ void Display::Producer::prepare_scans() {
         for (auto &source : scan.recent) {
             auto image = source.image.lock();
             if (!image || image->scaled || image->writes[0] == source.writes) continue;
-            source.prepared = capture(scan, image, source.extent, std::move(source.prepared.image));
+            source.prepared = capture(scan, image, source.extent, source.prepared.image);
             source.writes = image->writes[0];
         }
     }
@@ -260,7 +260,7 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, 
         extent.width > from->extent.width || extent.height > from->extent.height)
         throw std::invalid_argument("invalid scan source or output");
     auto &scan = scans[output];
-    scan.native = native.width ? native : from->extent;
+    if (!native.width) native = from->extent;
     if (extent.width && !from->scaled) {
         auto it = std::ranges::find_if(scan.recent, [&](auto &s) { return s.image.lock() == from; });
         if (it == scan.recent.end()) {
@@ -273,11 +273,13 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, 
             it->writes = from->writes[0];
             if (match && prepared.receipt && *prepared.receipt) {
                 scan.pending = std::move(prepared);
+                scan.native = native;
                 return;
             }
         }
     }
-    scan.pending = capture(scan, from, extent, std::move(scan.pending.image));
+    scan.pending = capture(scan, from, extent, scan.pending.image);
+    scan.native = native;
 }
 
 Display::Frame Display::Producer::flip() {

@@ -25,7 +25,7 @@ void check_graphics_layout(Device &device);
 // Acquire errors and present allocation failures do not enqueue. Out-of-date
 // and surface-lost present errors enqueue waits, so submit the real present.
 namespace {
-thread_local VkResult next_acquire = VK_SUCCESS, next_present = VK_SUCCESS, next_submit = VK_SUCCESS;
+thread_local VkResult next_acquire = VK_SUCCESS, next_present = VK_SUCCESS, next_submit = VK_SUCCESS, next_begin = VK_SUCCESS;
 thread_local unsigned beginnings = 0;
 thread_local VkImage acquired_image{};
 thread_local VkSemaphore acquired_signal{};
@@ -35,6 +35,7 @@ thread_local bool trace_acquire = false;
 extern "C" VkResult __real_vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo *);
 extern "C" VkResult __wrap_vkBeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
     ++beginnings;
+    if (next_begin != VK_SUCCESS) return std::exchange(next_begin, VK_SUCCESS);
     return __real_vkBeginCommandBuffer(cmd, info);
 }
 namespace {
@@ -324,7 +325,15 @@ void scan_receipt(Device &device, Display &display, Process &process) {
 
     const VkExtent2D size{3, 4};
     output.copy_scan(display::kTv, image, size, size);
-    output.flip();
+    producer.finish(false);
+    next_begin = VK_ERROR_OUT_OF_HOST_MEMORY;
+    try {
+        output.copy_scan(display::kTv, image);
+        throw std::runtime_error("missing scan recording failure");
+    } catch (const Error &e) { require(e.result == VK_ERROR_OUT_OF_HOST_MEMORY, "unexpected recording failure"); }
+    auto saved = output.flip();
+    require(saved.images[0] && saved.images[0]->extent.width == 3 && saved.native[0].width == 3,
+            "lost a submitted scan on a later recording failure");
     producer.clear(image, {1, 0, 0, 1});
     output.prepare_scans();
     auto ready = producer.finish(false);
