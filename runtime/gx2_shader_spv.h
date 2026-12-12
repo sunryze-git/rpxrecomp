@@ -677,26 +677,7 @@ struct DirectSpvTranslator {
             }
         }
         if (vk_image_array_mask & 1u) uses_border = true;
-        dispatched = snap.dispatched;
-        if (!dispatched && snap.register_draw) {
-            unsigned pushes = 0;
-            for (unsigned pc = 0; pc < snap.code.size() / 8; ++pc) {
-                uint32_t hi = word(pc * 2 + 1);
-                if (hi & (1u << 29)) {
-                    if (((hi >> 26) & 15) == 9) ++pushes;
-                    continue;
-                }
-                unsigned op = (hi >> 23) & 127;
-                if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
-                    (op == 0x0E && (((hi >> 8) & 3) || (hi & (1u << 22))))) {
-                    dispatched = true;
-                    break;
-                }
-                if (op == 4 || op == 6 || op == 7) ++pushes;
-                if (hi & (1u << 21)) break;
-            }
-            if (pushes > 16) dispatched = true;
-        }
+        dispatched = snap.dispatched || (snap.register_draw && shader_needs_dispatch(snap.code));
         // Scan reachable CF to determine dispatched fallback & helper flags (cube, deriv, quad_active, killed, image_query).
         if (!dispatched && snap.register_draw) {
             // Mirror straight_line fallback condition using dry check.
@@ -715,6 +696,10 @@ struct DirectSpvTranslator {
                 uint32_t op = (w1 >> 23) & 0x7F;
                 bool end = (w1 >> 21) & 1;
                 if (!((w1 >> 28) & 1)) {
+                    if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target) {
+                        uint32_t pop = w1 & 7;
+                        share_branch_pops(snap.code, jumps.back().target, w0, pop);
+                    }
                     if (op == 4 || op == 6 || op == 7) {
                         if (w0 <= pc + 1 || w0 > snap.code.size() / 8 ||
                             ((word(2 * (w0 - 1) + 1) >> 23) & 127) != 5 || word(2 * (w0 - 1)) != pc + 1 ||
@@ -3987,6 +3972,8 @@ struct DirectSpvTranslator {
             } else {
                 uint32_t count = (((w1 >> 10) & 7u) | (snap.register_draw ? ((w1 >> 16) & 8u) : 0u)) + 1u;
                 uint32_t pop = w1 & 7u, cf_const = (w1 >> 3) & 31u;
+                if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target)
+                    share_branch_pops(snap.code, jumps.back().target, w0, pop);
                 switch (op) {
                 case 0x00: break;
                 case 0x01: {

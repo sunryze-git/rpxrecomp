@@ -10,6 +10,11 @@
 #include <vector>
 
 namespace gx2 {
+namespace detail {
+bool shader_needs_dispatch(std::span<const uint8_t> code);
+void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+}
+
 enum class RingStage { None, Export, Geometry, Copy };
 
 enum SamplerDim : uint32_t { kSampler2D, kSampler2DArray, kSamplerCube, kSampler3D, kSampler2DMSAA, kSampler2DMSAARead, kSampler2DArrayMSAA, kSamplerCubeArray, kSamplerCount };
