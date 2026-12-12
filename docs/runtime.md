@@ -95,6 +95,9 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
+| `RECOMP_NETWORK` | Set to `0` to keep titles offline: socket commands fail with "network unreachable", TLS commands fail and `nn_ac` does not connect. On by default |
+| `RECOMP_NSSL_VERIFY` | Set to `0` to accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
+| `RECOMP_NET_LOG` | Log socket commands, connections, DNS lookups and TLS handshakes |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |
 | `SDL_VIDEODRIVER=offscreen` | Run without a window, for screenshots |
 | `SDL_AUDIODRIVER=dummy` | Run without an audio device |
@@ -154,7 +157,8 @@ guest cannot be unloaded, and returns to the library. For a direct boot, Stop ex
 bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
-shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). At
+shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`) and internet
+access (`RECOMP_NETWORK`). At
 startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
@@ -250,10 +254,9 @@ The processes reach the host's `/dev/fsa` and other host devices through IPC. Th
 commands they send. CRYPTO checks certificates against the root key in its read-only data, which the
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
-ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main`, `/dev/ndm`,
-`/dev/socket` and `/dev/nsec/nssl` answer as on a console that is offline (`runtime/ios_offline.cpp`).
-BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
-host exits.
+ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
+answer as on a console that is offline (`runtime/ios_offline.cpp`). BOSS keeps the news storage the
+Wii U Menu registers, which the HOME Menu's Notifications opens, until the host exits.
 
 Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP to prepare the title and
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in
@@ -271,3 +274,19 @@ MCP serves `/dev/mcp` to the recompiled coreinit this way. AUXIL serves `/dev/us
 `/dev/fpd` to the recompiled `nn_act` and `nn_fp`. The recompiled `nn_boss` reaches the offline
 `/dev/boss`. Titles on the recompiled coreinit need MCP and AUXIL, and a title that uses one of those
 libraries needs the process that serves it: without the bundle the nodes do not exist.
+
+### Network
+
+`/dev/socket` (`runtime/ios_socket.cpp`) runs the console's IPv4 sockets on the host's: TCP and UDP,
+bind, listen and accept, select, the socket options titles set, and DNS lookups through the host's
+resolver. Each open of the device is a session whose sockets are numbered from 1 to 31, as nsysnet's
+`select` masks allow, and that closes them with it. A blocking call that has to wait is kept and answered
+from a host thread, so the PowerPC core that asked keeps running other threads; IOSU callers wait on
+their own thread. `/dev/nsec/nssl` (`runtime/ios_nssl.cpp`) runs TLS on OpenSSL over those sockets. The
+server certificates of the console's certificate store title (`0005001b/10054000` on the NAND) serve
+`NSSLAddServerPKI` and `NSSLAddServerPKIGroups`, and a title's own come through
+`NSSLAddServerPKIExternal`. The store's client certificates have encrypted keys, so a server that asks
+for a client certificate refuses the connection. The HLE `nn_ac` connects when the network is on and
+reports the host's address, netmask, gateway and DNS servers, with a fixed stand-in MAC address. These
+devices serve the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay
+offline.

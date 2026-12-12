@@ -5,11 +5,17 @@
 #include "ios.h"
 #include <atomic>
 #include <csignal>
+#include <optional>
 #include <sys/wait.h>
 
 __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
-Process::Process(bool) {}
+std::vector<Process *> g_processes;
+const std::vector<Process *> &processes() { return g_processes; }
+Process::Process(bool iosu) {
+    if (!iosu) g_processes.push_back(this);
+}
+Process::~Process() { std::erase(g_processes, this); }
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void crash_thread_init() {}
@@ -316,6 +322,65 @@ int run_bridge_async(uint32_t queue) {
         CHECK(answered.callback == kCallback && answered.context == 0x1234 && !answered.message && result == 5);
     }
     CHECK(ild32(kOut) == 0xCAFEF00D);
+
+    // A new title can occupy both the partition and the old Process address before a reply.
+    std::optional<Process> title;
+    auto relaunch = [&] {
+        title.emplace();
+        title->upid = 15;
+        title->bundle = &bundle;
+        title->mem = IMEM(0);
+        iosu::g_client_titles[kPpcClient]++;
+    };
+    relaunch();
+    for (int32_t result : {-6, 37, 38, 39}) {
+        uint64_t original_title = iosu::g_client_titles[kPpcClient];
+        {
+            ProcessScope guest(&*title);
+            g_ppc_request = {kOpenMessage, 0, 0, &*title};
+            CHECK(bridge->open("/dev/test", 0) == ios::kKeep);
+        }
+        CHECK(call(0x10, {queue, kReceived, 1}) == 0);
+        uint32_t opened = ild32(kReceived);
+        title->exiting = true;
+        relaunch();
+        if (result == 38) {
+            for (uint32_t i = 0; i < 4; ++i) CHECK(call(0x0E, {queue, 100 + i, 1}) == 0);
+        } else if (result == 39) {
+            // Other clients can take every free request while finish() drops the IOSU lock.
+            g_queue = call(0x0C, {kQueueArray, iosu::kRequestCount});
+            g_enter_hook = [] {
+                static const iosu::Manager manager{1, g_queue};
+                for (uint32_t i = 0; i < iosu::kRequestCount; ++i)
+                    CHECK(iosu::send_request(1, nullptr, manager, iosu::kServiceMessage, {}, {}) == 0);
+            };
+        }
+        CHECK(call(0x49, {opened, (uint32_t)result}) == 0);
+        CHECK(g_ppc_answers.size() == 2 && iosu::g_bridge_heap.used.empty());
+        if (result == 38) {
+            CHECK(iosu::g_pending_closes.size() == 1);
+            for (uint32_t i = 0; i < 4; ++i)
+                CHECK(call(0x10, {queue, kReceived, 1}) == 0 && ild32(kReceived) == 100 + i);
+        } else if (result == 39) {
+            CHECK(iosu::g_pending_closes.size() == 1);
+            CHECK(call(0x10, {g_queue, kReceived, 1}) == 0);
+            CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+        }
+        CHECK(iosu::g_pending_closes.empty());
+        if (result >= 0) {
+            int32_t received = call(0x10, {queue, kReceived, 1});
+            CHECK(received == 0);
+            if (received != 0) _exit(1);
+            uint32_t close = ild32(kReceived);
+            CHECK(ild32(close) == iosu::kClose && ild32(close + iosu::kFd) == (uint32_t)result);
+            CHECK(ild32(close + iosu::kClientPid) == kPpcClient);
+            CHECK(ild32(close + iosu::kTitleId + 4) == (uint32_t)original_title);
+            CHECK(call(0x49, {close, 0}) == 0);
+        }
+        CHECK(call(0x10, {queue, kReceived, 1}) == iosu::kEmpty);
+        CHECK(iosu::g_handles[kPpcClient][1].state == iosu::Handle::State::Free);
+        CHECK(iosu::g_handles[kPpcClient][0].value == (uint32_t)fd);
+    }
     _exit(failures ? 1 : 0);
 }
 

@@ -4,9 +4,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
-#include <string>
 #include <mutex>
-#include <thread>
+#include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -47,16 +47,39 @@ void read_lines(int pipe_fd, int original_fd) {
 }
 } // namespace
 
-void LogModel::capture() {
+LogCapture::LogCapture() {
     // A restarted host inherits the real stderr through the environment, not our dead pipe.
     const char *inherited = getenv("CAFE_STDERR_FD");
-    int original = inherited ? atoi(inherited) : dup(STDERR_FILENO);
+    original = inherited ? atoi(inherited) : fcntl(STDERR_FILENO, F_DUPFD, 3);
+    if (original < 3 || fcntl(original, F_GETFD) < 0) return;
     int fds[2];
-    if (original < 0 || pipe2(fds, O_CLOEXEC) != 0) return;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
+        if (!inherited) close(original);
+        return;
+    }
+    if (dup2(fds[1], STDERR_FILENO) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        if (!inherited) close(original);
+        return;
+    }
+    writer = fds[1];
     if (!inherited) setenv("CAFE_STDERR_FD", std::to_string(original).c_str(), 1);
-    dup2(fds[1], STDERR_FILENO);
-    close(fds[1]);
-    std::thread(read_lines, fds[0], original).detach();
+    reader = std::thread([fd = fds[0], output = original] {
+        read_lines(fd, output);
+        close(fd);
+    });
+}
+
+LogCapture::~LogCapture() {
+    if (!reader.joinable()) return;
+    while (dup2(original, STDERR_FILENO) < 0 && errno == EINTR) {}
+    // Drain queued lines before Qt shuts down, even if another writer duplicated stderr.
+    shutdown(writer, SHUT_WR);
+    close(writer);
+    reader.join();
+    unsetenv("CAFE_STDERR_FD");
+    close(original);
 }
 
 LogModel::LogModel(QObject *parent) : QAbstractListModel(parent) {

@@ -9,6 +9,7 @@
 #include "avm.h"
 #include <cassert>
 #include <bit>
+#include <cmath>
 #include <cstdarg>
 #include <functional>
 #include <set>
@@ -38,14 +39,26 @@ std::set<VkQueryPool> occlusion_pools;
 unsigned allocated_occlusion_pools{};
 bool imprecise_occlusion{};
 std::atomic<bool> reject_fragment{};
+std::atomic<bool> reject_prewarm{}, prewarm_failure_released{};
+struct PrewarmFailure : std::invalid_argument {
+    PrewarmFailure() : std::invalid_argument("fixture prewarm failure") {}
+    ~PrewarmFailure() override { prewarm_failure_released = true; }
+};
 thread_local bool fail_staging{};
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
+thread_local unsigned sampled_depth_layers{};
 }
 extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto &barrier = info->pImageMemoryBarriers[i];
+        const auto &range = barrier.subresourceRange;
+        if ((range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            for (unsigned layer = 0; layer < 2; ++layer)
+                if (layer >= range.baseArrayLayer && layer-range.baseArrayLayer < range.layerCount)
+                    sampled_depth_layers |= 1u << layer;
+        }
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
             barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
             (barrier.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT))
@@ -121,6 +134,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDev
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache,
     uint32_t count, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
     const bool optimize = info->flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+    if (!optimize && reject_prewarm.exchange(false)) {
+        std::unique_lock lock(pipeline_mutex);
+        entered_pipeline = true;
+        pipeline_ready.notify_all();
+        assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] { return !hold_pipeline; }));
+        throw PrewarmFailure{};
+    }
     if (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ++libraries_created;
     else if (!optimize) ++base_pipelines_created;
     for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext)
@@ -301,6 +321,145 @@ void expect_rgba(const std::vector<uint8_t> &pixels, std::array<uint8_t,4> rgba)
             assert(false);
         }
     }
+}
+
+gx2::State triangle_state(gx2::ShaderRegisters &regs) {
+    regs.fs_size = 32; regs.vs_size = 16; regs.ps_size = 8;
+    regs.vs[16] = 1;
+    gx2::State state;
+    state.shader_regs = &regs;
+    state.vertex_shader = vs; state.fetch_shader = fs; state.pixel_shader = ps;
+    state.attrib_buffers[0] = {positions,24,8};
+    state.color_set[0] = true;
+    state.color_buffers[0].surface = fixture_surface(target);
+    state.viewport[2] = state.viewport[3] = 32;
+    return state;
+}
+
+void geometry_eviction(bool byte_limit) {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    // The triangle's indices hit the limit. Its first vertex upload evicts the cache.
+    if (byte_limit) {
+        constexpr unsigned count = (64u << 20)/4-3;
+        resources.index_data({0,0,count},[] { return ConvertedIndices{std::vector<uint32_t>(count)}; });
+    } else {
+        for (unsigned i = 1; i < 16384; ++i)
+            resources.index_data({0,0,i},[] { return ConvertedIndices{}; });
+    }
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{0,255,0,255});
+}
+
+void shadow_draws() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 32;
+    // SAMPLE_C compares zero against the sampled depth and exports the result.
+    gpu_word(ps,2); gpu_word(ps+4,1u<<23);
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    gpu_word(ps+16,0x18); gpu_word(ps+20,(0x688u<<9) | (0xfu<<28));
+    gpu_word(ps+24,0x924u<<20); gpu_word(ps+28,0);
+    state.pixel_texture_set[0] = true;
+    state.pixel_samplers[0][0] = VK_COMPARE_OP_LESS << 26;
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    const auto &out = state.color_buffers[0].surface;
+    auto draw = [&] { raster.draw(state,4,3,0,0,0,1); };
+    auto pixels = [&] { raster.flush(); return rec.readback(resources.drawn_color(out)); };
+    for (uint32_t format : {5u,0xeu}) {
+        tex.surface = fixture_surface(0x20000,format);
+        const uint32_t word = format == 5 ? 0x80008000u : 0x3f000000u;
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,word);
+        resources.invalidate(tex.surface.image,tex.surface.image_size);
+        auto plain = resources.sample(tex);
+        auto shadow = resources.sample(tex,true);
+        assert(plain.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+        assert(shadow.range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && shadow.image != plain.image);
+        assert(resources.sample(tex).image == plain.image);
+        draw();
+        expect_rgba(pixels(),{255,255,255,255});
+    }
+    // A copy to a tiled texture uses color addressing even when sampled with comparison.
+    auto source = fixture_surface(0x28000,0xe);
+    auto depth_view = resources.depth(source);
+    std::vector<uint8_t> depth_data(32*32*4);
+    for (unsigned i = 0; i < 32*32; ++i) {
+        const float z = (i & 2) ? 0.75f : 0.25f;
+        const uint32_t bits = depth_view.format == VK_FORMAT_D24_UNORM_S8_UINT
+            ? uint32_t(std::lround(z*16777215.f)) : std::bit_cast<uint32_t>(z);
+        std::memcpy(depth_data.data()+4*i,&bits,4);
+    }
+    rec.upload_plane(depth_view.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_data);
+    resources.written(source,0,0,true);
+    tex.surface = fixture_surface(0x2c000,0xe);
+    tex.surface.tile_mode = 4;
+    gx2::calc_surface(tex.surface);
+    assert(resources.copy_depth(source,0,tex.surface,0,4,{0,0,32,32}));
+    auto sampled = rec.readback_plane(resources.sample(tex,true).image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,4);
+    for (unsigned i = 0; i < 32*32; ++i) {
+        float z;
+        std::memcpy(&z,sampled.data()+4*i,4);
+        assert(std::abs(z - ((i & 2) ? 0.75f : 0.25f)) < 1e-6f);
+    }
+    auto &s = tex.surface;
+    s = fixture_surface(0x30000,0xe);
+    s.dim = 5;
+    s.depth = 2;
+    gx2::calc_surface(s);
+    auto clear_layer = [&](uint32_t layer) {
+        auto v = resources.depth(s,layer);
+        rec.image_access(v.image,v.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearDepthStencilValue value{float(layer),0};
+        vkCmdClearDepthStencilImage(rec.commands(),v.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&value,1,&v.range);
+        resources.written(s,0,layer,true);
+    };
+    clear_layer(0);
+    clear_layer(1);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    sampled_depth_layers = 0;
+#endif
+    for (uint32_t layer : {0u,1u}) {
+        tex.view_first_slice = layer;
+        state.scissor[0] = layer*16;
+        state.scissor[2] = 16;
+        draw();
+    }
+    auto split = pixels();
+    for (size_t i = 0; i < split.size(); ++i) assert(split[i] == (i/4%32 < 16 ? 0 : 255));
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(sampled_depth_layers == 3);
+    sampled_depth_layers = 0;
+#endif
+    // Sample layer one through a two-layer view while layer zero is bound read-only.
+    clear_layer(1);
+    gpu_word(ps+24,0x964u<<20);
+    tex.view_first_slice = 0;
+    tex.view_num_slices = 2;
+    state.scissor[0] = 0;
+    state.scissor[2] = 32;
+    state.depth_set = state.depth_test = true;
+    state.depth_func = VK_COMPARE_OP_ALWAYS;
+    state.depth_buffer.surface = s;
+    draw();
+    expect_rgba(pixels(),{255,255,255,255});
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(sampled_depth_layers == 3);
+#endif
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -804,7 +963,7 @@ void replaced_target_mips(bool compatible) {
     recorder.finish(true);
 }
 
-void cube_mips() {
+void cube_mips(bool reverse) {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
@@ -817,28 +976,34 @@ void cube_mips() {
     s.tile_mode = 4;
     gx2::calc_surface(s);
     s.mipmaps = s.image + 0x6800;
-    for (uint32_t level = 0; level < 2; ++level) {
+    auto render = [&](uint32_t level, uint32_t first_face, uint8_t extra) {
         auto t = fixture_surface(level ? s.mipmaps : s.image);
         t.dim = 5;
         t.depth = 6;
         t.width = t.height = 32 >> level;
         t.tile_mode = gx2::surface_level_info(s,level).tile_mode;
         gx2::calc_surface(t);
-        for (uint32_t face = 0; face < 6; ++face) {
+        for (uint32_t face = first_face; face < 6; ++face) {
             auto view = resources.color(t,0,face);
-            std::vector<uint8_t> pixels((32 >> level)*(32 >> level)*4,1+level*6+face);
+            std::vector<uint8_t> pixels((32 >> level)*(32 >> level)*4,1+level*6+face+extra);
             recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,pixels);
             resources.written(t,0,face);
         }
+    };
+    render(reverse,0,0);
+    render(!reverse,0,0);
+    for (bool redraw : {false,true}) {
+        if (redraw) render(0,5,20);
+        recorder.take_activity();
+        auto view = resources.sample(tex);
+        assert(view.range.levelCount == 2 && recorder.take_activity().readback_bytes == 0);
+        for (uint32_t level = 0; level < 2; ++level)
+            for (uint32_t face = 0; face < 6; ++face) {
+                auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
+                const auto expected = 1+level*6+face+(redraw && !level && face == 5 ? 20 : 0);
+                assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == expected; }));
+            }
     }
-    recorder.take_activity();
-    auto view = resources.sample(tex);
-    assert(recorder.take_activity().readback_bytes == 0);
-    for (uint32_t level = 0; level < 2; ++level)
-        for (uint32_t face = 0; face < 6; ++face) {
-            auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
-            assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == 1+level*6+face; }));
-        }
     // Partial cubemap mip chain: mips 0..1 owned by GPU targets while mips 2..3 stay in guest memory.
     gx2::Texture partial{};
     auto &ps = partial.surface;
@@ -1043,6 +1208,24 @@ void render_to_mip() {
     assert(std::all_of(MEM(s.image),MEM(end),[](uint8_t v) { return v == 0x5c; }));
     const auto level2 = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,2,0,4);
     assert(std::all_of(level2.begin(),level2.end(),[](uint8_t v) { return v == 0x5c; }));
+    // Capacity for a second mip does not imply that the base target owns its pixels.
+    s = fixture_surface(0x38000);
+    s.tile_mode = 2;
+    s.mip_levels = tex.view_num_mips = 3;
+    gx2::calc_surface(s);
+    s.mipmaps = 0x3a000;
+    draw(level_target(1),{0,1,0,1});
+    draw(s,{1,0,0,1});
+    auto last = resources.color(s,2);
+    recorder.upload_plane(last.image,VK_IMAGE_ASPECT_COLOR_BIT,2,0,std::vector<uint8_t>(8*8*4,0x72));
+    resources.written(s,2);
+    auto mixed = resources.sample(tex);
+    expect_rgba(recorder.readback_plane(mixed.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4),{255,0,0,255});
+    auto smaller = recorder.readback_plane(mixed.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    for (size_t i = 0; i < smaller.size(); i += 4)
+        assert(std::equal(colors[1].begin(),colors[1].end(),smaller.begin()+i));
+    const auto tail = recorder.readback_plane(mixed.image,VK_IMAGE_ASPECT_COLOR_BIT,2,0,4);
+    assert(std::ranges::all_of(tail,[](uint8_t v) { return v == 0x72; }));
     recorder.finish(true);
 }
 
@@ -1187,7 +1370,54 @@ void color_resolve(latte::Processor &cp) {
     expect_scan(to,{0,255,0,255});
 }
 
+void depth_copy_layers() {
+    auto &backend = gx2::renderer();
+    constexpr uint32_t desc = 0x8100;
+    auto &db = *host<gx2::DepthBuffer>(desc);
+    auto from = fixture_surface(0x18000,0x0e), to = fixture_surface(0x24000,0x0e);
+    to.dim = 5;
+    to.depth = 2;
+    to.tile_mode = 16;
+    to.use = 4;
+    gx2::calc_surface(to);
+    std::fill_n(MEM(to.image),uint32_t(to.image_size),uint8_t(0xa5));
+    db.surface = from;
+    db.view_first_slice = 0;
+    backend.clear_depth(desc,0.75f,0,1);
+    db.surface = to;
+    for (uint32_t layer : {0u,1u}) {
+        db.view_first_slice = layer;
+        backend.clear_depth(desc,layer ? 0.5f : 0.25f,0,1);
+    }
+    db.view_first_slice = 0;
+    assert(backend.copy_depth(from,0,to,1,4,{1,2,31,30}));
+    assert(MEM(to.image)[0] == 0xa5);
+    backend.store_surfaces(to.image,to.image_size);
+    for (uint32_t layer : {0u,1u}) {
+        uint32_t width, height;
+        auto rows = gx2::read_level(to,0,layer,width,height);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x) {
+                float z;
+                std::memcpy(&z,rows.data()+4*(y*width+x),4);
+                const bool inside = x >= 1 && x < 31 && y >= 2 && y < 30;
+                assert(std::abs(z - (!layer ? 0.25f : inside ? 0.75f : 0.5f)) < 1e-6f);
+            }
+    }
+    assert(backend.copy_depth(to,0,to,1,4,{0,0,32,32}));
+    auto readback = fixture_surface(0x2c000,0x0e);
+    assert(backend.copy_depth(to,1,readback,0,4,{0,0,32,32}));
+    uint32_t width, height;
+    const auto rows = gx2::read_level(readback,0,0,width,height);
+    for (size_t i = 0; i < rows.size(); i += 4) {
+        float z;
+        std::memcpy(&z,rows.data()+i,4);
+        assert(std::abs(z - 0.25f) < 1e-6f);
+    }
+}
+
 void depth_readback(bool msaa) {
+    if (!msaa) depth_copy_layers();
     constexpr uint32_t src = 0x18000, dst = 0x1e000, desc = 0x8100;
     auto &backend = gx2::renderer();
     auto &db = *host<gx2::DepthBuffer>(desc);
@@ -1235,6 +1465,22 @@ void polygon_offset(latte::Processor &cp) {
         else if (enable) assert(value > 0.5f);
         else assert(std::abs(value - 0.5f) < 0.00001f);
     }
+    const auto read_depth = [&](uint32_t enable) {
+        submit(cp,{0x28814/4,enable,0x28E0C/4,std::bit_cast<uint32_t>(-180.f),0xC0012D00,3,2},false);
+        assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
+        float value;
+        std::memcpy(&value,MEM(to.image),4);
+        return value;
+    };
+    const auto front_only = read_depth(0x800);
+    const auto both = read_depth(0x1800);
+    for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
+    const auto reverse_front_only = read_depth(0x800);
+    const auto reverse_both = read_depth(0x1800);
+    assert(std::min(front_only,reverse_front_only) == 0.5f);
+    assert(std::max(front_only,reverse_front_only) > 0.5f);
+    assert(std::min(both,reverse_both) < 0.5f && std::max(both,reverse_both) > 0.5f);
+    assert((front_only > 0.5f) == (both > 0.5f));
 }
 
 void target_array_views(bool depth) {
@@ -1285,12 +1531,17 @@ void target_array_views(bool depth) {
     recorder.finish(true);
 }
 
-void depth_clear_layers() {
+void depth_clear_layers(uint32_t mode, bool descriptor_pitch = false) {
     auto &backend = gx2::renderer();
     auto depth = fixture_surface(0x18000,0x0e), to = fixture_surface(0x20000,0x0e);
     depth.dim = 5;
     depth.depth = 2;
+    depth.tile_mode = mode;
     gx2::calc_surface(depth);
+    if (descriptor_pitch) {
+        depth.pitch = 32;
+        depth.image_size = 2*32*32*4;
+    }
     const uint32_t half = depth.image_size / 2;
     std::fill_n(MEM(depth.image),2*half,0xa5);
     backend.clear_depth_words(depth,0,2);
@@ -1298,6 +1549,9 @@ void depth_clear_layers() {
     backend.clear_depth_words(depth,0x3f800000,0);
     for (uint32_t i = half; i < 2*half; ++i) assert(MEM(depth.image)[i] == 0xa5);
     backend.clear_depth_words(depth,0,1);
+    auto invalid = depth;
+    invalid.image_size = depth.image_size - 4;
+    backend.clear_depth_words(invalid,0,0);
     for (uint32_t i = 0; i < half; ++i) {
         assert(MEM(depth.image)[i] == uint8_t(0x3f800000u >> (8*(i%4))));
         assert(MEM(depth.image)[half+i] == 0);
@@ -1311,6 +1565,13 @@ void depth_clear_layers() {
             std::memcpy(&value,rows.data()+i,4);
             assert(value == (layer ? 0u : 0x3f800000u));
         }
+    }
+    constexpr uint32_t raw = 0xffc12345;
+    backend.clear_depth_words(depth,raw,1);
+    backend.store_surfaces(depth.image,depth.image_size);
+    for (uint32_t i = 0; i < half; ++i) {
+        assert(MEM(depth.image)[i] == uint8_t(0x3f800000u >> (8*(i%4))));
+        assert(MEM(depth.image)[half+i] == uint8_t(raw >> (8*(i%4))));
     }
 }
 
@@ -1830,6 +2091,56 @@ void program_retention(latte::Processor &cp) {
     assert(before == 3 && base_pipelines_created == 4);
 }
 
+void pipeline_archive_retry(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t title = 4;
+    const auto render = [&](Raster &raster, Recorder &rec, Resources &resources, unsigned channel) {
+        gpu_word(ps,0);
+        gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (4<<6) | (5<<9) | (1u<<(3*channel)));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        std::array<uint8_t,4> expected{0,0,0,255};
+        expected[channel] = 255;
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
+    };
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        render(raster,rec,resources,0);
+    }
+    Recorder rec(device);
+    Resources resources(device,rec);
+    {
+        std::lock_guard lock(pipeline_mutex);
+        entered_pipeline = false;
+        hold_pipeline = true;
+        reject_prewarm = true;
+    }
+    setenv("RECOMP_LATTE_SYNC_SHADERS","0",1);
+    Raster raster(device,rec,resources,title);
+    setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
+    {
+        std::unique_lock lock(pipeline_mutex);
+        assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] { return entered_pipeline; }));
+    }
+    // Capture the pending future in a program slot before the compiler fails.
+    raster.draw(state,4,3,0,0,0,1);
+    {
+        std::lock_guard lock(pipeline_mutex);
+        hold_pipeline = false;
+    }
+    pipeline_ready.notify_all();
+    raster.flush();
+    assert(!prewarm_failure_released);
+    const auto before = base_pipelines_created.load();
+    for (unsigned channel : {0u,1u,2u,0u}) render(raster,rec,resources,channel);
+    assert(prewarm_failure_released);
+    assert(base_pipelines_created == before + 4);
+}
+
 void startup_precompile(latte::Processor &cp, bool warm) {
     auto &device = display::open_vulkan().device;
     const bool gpl = device.fast_pipeline_link;
@@ -1845,6 +2156,7 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
     const bool shaderc = emitter && std::string_view(emitter) == "shaderc";
     assert(base_pipelines_created == 1 && fixture_stage_compiles == (!warm && shaderc ? 2 : 0));
+    if (warm) pipeline_archive_retry(device);
 }
 
 void occlusion_reset(latte::Processor &cp) {
@@ -1946,14 +2258,7 @@ void discarded_recording() {
     std::fill_n(MEM(t.surface.image),uint32_t(t.surface.image_size),uint8_t(83));
     auto first = cache.sample(t);
     gx2::ShaderRegisters regs{};
-    regs.fs_size = 32; regs.vs_size = 16; regs.ps_size = 8;
-    regs.vs[16] = 1;
-    gx2::State state;
-    state.shader_regs = &regs;
-    state.vertex_shader = vs; state.fetch_shader = fs; state.pixel_shader = ps;
-    state.attrib_buffers[0] = {positions,24,8};
-    state.color_set[0] = true; state.color_buffers[0].surface = s;
-    state.viewport[2] = state.viewport[3] = 32;
+    auto state = triangle_state(regs);
     gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
     raster.draw(state,4,3,0,0,0,1);
     fail_staging = true;
@@ -4089,6 +4394,7 @@ int main(int argc, char **argv) {
     if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
     else setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
     setenv("RECOMP_LATTE_CACHE_DIR","",0);
+    if (argc == 2 && !strcmp(argv[1],"prewarm-hit")) setenv("RECOMP_VK_TEST_SMALL_CACHE","1",1);
     formats_and_indices();
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     Process process;
@@ -4159,11 +4465,11 @@ int main(int argc, char **argv) {
                 replaced_target_mips(name == "remapped-target-mips");
             else if (name == "retained-target-pages") retained_target_pages();
             else if (name == "render-to-mip") render_to_mip();
-            else if (name == "cube-mips") cube_mips();
+            else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
             else if (name == "cube-array") cube_array();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
-            else if (name == "depth-clear-layers") depth_clear_layers();
-            else if (name == "depth-array-views") target_array_views(true);
+            else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
+            else if (name == "depth-array-views") { target_array_views(true); shadow_draws(); }
             else if (name == "color-array-views") target_array_views(false);
             else if (name == "sparse-color-exports") sparse_color_exports(cp);
             else if (name == "polygon-offset") polygon_offset(cp);
@@ -4176,7 +4482,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-readback" || name == "msaa-depth-readback") depth_readback(name == "msaa-depth-readback");
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
-            else if (name == "geometry-rewrites") geometry_rewrites();
+            else if (name == "geometry-rewrites") { geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
             else if (name == "geometry-key-hash") geometry_key_hash();
             else if (name == "depth-allocation-failure") depth_allocation_failure();
             else if (name == "depth-clear-faults") depth_clear_faults();

@@ -96,8 +96,7 @@ inline std::atomic<bool> g_stylus{true};
 // The mouse over the GamePad picture is the stylus. x and y are in window coordinates.
 inline void on_pointer(const ScreenLayout &layout, float x, float y, float window_width,
                        float window_height, bool pressed) {
-    if (window_width <= 0 || window_height <= 0) return;
-    if (!g_stylus) {
+    if (window_width <= 0 || window_height <= 0 || !g_stylus) {
         g_input.touched = false;
         return;
     }

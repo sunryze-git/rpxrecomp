@@ -21,8 +21,9 @@ kernels.
 
 ## Status
 
-Experimental. The HOME Menu and several system applets run, other titles may not, and online services
-are not supported. [Limits](docs/internals.md#limits) lists what is known to be missing.
+Experimental. The HOME Menu and several system applets run, other titles may not, and Nintendo Network
+services are not supported, though titles can reach the internet through the host.
+[Limits](docs/internals.md#limits) lists what is known to be missing.
 
 ## Features
 

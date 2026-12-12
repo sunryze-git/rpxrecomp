@@ -1,5 +1,6 @@
 // nn::ndm in hle_netsvc.cpp: Initialize and Finalize count per process, and one process's
-// Finalize leaves the daemons another suspended as they are.
+// Finalize leaves the daemons another suspended as they are. nn::ac connects only when the host's
+// network is on.
 #include "runtime.h"
 #include <cassert>
 #include <stdexcept>
@@ -12,6 +13,15 @@ __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
+
+namespace net {
+bool g_online = false;
+bool online() { return g_online; }
+const Interface &host_interface() {
+    static const Interface found{0x0A000002, 0xFFFFFF00, 0x0A000001, {0x0A000001, 0}};
+    return found;
+}
+} // namespace net
 
 namespace {
 std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
@@ -109,6 +119,25 @@ int main() {
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_ResumeDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == 0);
         assert(daemon_status() == kNdmStatusIdle);
+    }
+    {
+        Process online;
+        online.mem = memory;
+        ProcessScope scope(&online);
+        net::g_online = true;
+        assert(!call(impl_Initialize__Q2_2nn2acFv));
+        assert(call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) == kResultNoConfig);
+        st8(0x84, 1);
+        assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && !ld8(0x84));
+        assert(!call(impl_ConnectAsync__Q2_2nn2acFv));
+        assert(!call(impl_GetConnectResult__Q2_2nn2acFPQ2_2nn6Result, {0x88}) && !ld32(0x88));
+        assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && ld8(0x84) == 1);
+        assert(!call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) && ld32(0x80) == 0x0A000002);
+        assert(!call(impl_GetAssignedSubnet__Q2_2nn2acFPUl, {0x80}) && ld32(0x80) == 0xFFFFFF00);
+        assert(!call(impl_GetAssignedGateway__Q2_2nn2acFPUl, {0x80}) && ld32(0x80) == 0x0A000001);
+        assert(!call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0x84, 0}) && ld8(0x84) == 1);
+        assert(!call(impl_Close__Q2_2nn2acFv));
+        assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && !ld8(0x84));
     }
     puts("ndm_test: ok");
 }

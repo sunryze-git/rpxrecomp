@@ -368,10 +368,27 @@ static void test_rounding(void) {
     fesetround(FE_TONEAREST);
 }
 
+uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+
+static void test_reservations(void) {
+    PPCContext ctx = {0};
+    const uint32_t ea = 0x200;
+    uint32_t *slot = reserve_slot_(ea);
+    *slot = 1; // Another core has claimed the granule but has yet to store.
+    lwarx_(&ctx, ea);
+    if (stwcx_(&ctx, ea, 5) || *slot != 1) ++failures;
+    *slot = 2;
+    lwarx_(&ctx, ea);
+    st32(ea, 7);
+    if (stwcx_(&ctx, ea, 6) || (*slot & 1)) ++failures;
+    if (lwarx_(&ctx, ea) != 7 || !stwcx_(&ctx, ea, 8) || ld32(ea) != 8) ++failures;
+}
+
 int main(void) {
     void *mem = mmap((void *)PPC_DEFAULT_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (mem != (void *)PPC_DEFAULT_MEM_BASE) { perror("mmap"); return 1; }
+    test_reservations();
     test_memory_helpers();
     test_f32_store();
     test_f32_load();

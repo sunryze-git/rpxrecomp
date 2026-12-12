@@ -210,10 +210,10 @@ impl Manifest {
         self.to_json().write(&mut text, 0);
         text.push('\n');
         let path = root.join(MANIFEST);
-        let staging = root.join(format!("{MANIFEST}.tmp"));
-        fs::write(&staging, text)
-            .and_then(|()| replace(&staging, &path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        stage_file(&path, |file| {
+            std::io::Write::write_all(file, text.as_bytes())
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -231,7 +231,12 @@ impl Drop for Lock {
 /// Takes the lock the runtime takes, so no program runs on the tree meanwhile.
 fn lock(root: &Path) -> Result<Lock, String> {
     let path = root.join(LOCK);
-    let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     file.try_lock()
         .map_err(|_| format!("{}: in use by another process", root.display()))?;
     Ok(Lock(file))
@@ -282,11 +287,32 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Renames a file over another once its data is on disk, and puts the new entry on disk.
-fn replace(staging: &Path, to: &Path) -> io::Result<()> {
-    File::open(staging)?.sync_all()?;
-    fs::rename(staging, to)?;
-    sync_dir(to.parent().unwrap_or(Path::new(".")))
+/// Sync the complete file before publishing it and its directory entry.
+fn stage_file(to: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let staging = title::Staging::new(to)?;
+    publish_file(&staging, to, write)
+}
+
+fn publish_file(
+    staging: &title::Staging,
+    to: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = to.parent().unwrap_or(Path::new("."));
+    create_dir_durably(parent)?;
+    let path = staging.path.join("file");
+    let mut file = File::create_new(&path)?;
+    write(&mut file)?;
+    file.sync_all()?;
+    fs::rename(path, to)?;
+    sync_dir(parent)
+}
+
+fn copy_file(staging: &title::Staging, from: &Path, to: &Path) -> io::Result<()> {
+    publish_file(staging, to, |file| {
+        io::copy(&mut File::open(from)?, file)?;
+        Ok(())
+    })
 }
 
 fn is_empty_dir(path: &Path) -> bool {
@@ -314,21 +340,14 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
     if root.exists() && !is_empty_dir(root) {
         return Err(format!("{}: not an empty directory", root.display()));
     }
-    let name = root.file_name().ok_or("the NAND needs a directory name")?;
-    let mut staging_name = name.to_os_string();
-    staging_name.push(".partial");
-    let staging = root.with_file_name(staging_name);
+    root.file_name().ok_or("the NAND needs a directory name")?;
     let error = |path: &Path| {
         let path = path.to_path_buf();
         move |e: io::Error| format!("{}: {e}", path.display())
     };
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(error(&staging))?;
-    }
-    if let Some(parent) = staging.parent() {
-        fs::create_dir_all(parent).map_err(error(parent))?;
-    }
-    seed(from, &storage, &staging).map_err(error(&staging))?;
+    let temp = title::Staging::new(root).map_err(error(root))?;
+    let staging = &temp.path;
+    seed(from, &storage, staging).map_err(error(staging))?;
 
     let mut manifest = Manifest {
         from: from
@@ -338,15 +357,12 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
             .into_owned(),
         ..Manifest::default()
     };
-    for path in files_under(&staging).map_err(error(&staging))? {
+    for path in files_under(staging).map_err(error(staging))? {
         let hash = sha256::file(&path).map_err(error(&path))?;
-        manifest.files.insert(relative(&staging, &path)?, hash);
+        manifest.files.insert(relative(staging, &path)?, hash);
     }
-    manifest.save(&staging)?;
-    if root.exists() {
-        fs::remove_dir(root).map_err(error(root))?;
-    }
-    fs::rename(&staging, root).map_err(error(root))?;
+    manifest.save(staging)?;
+    temp.publish(root).map_err(error(root))?;
     println!(
         "{}: {} files from {}",
         root.display(),
@@ -432,11 +448,10 @@ fn write_eula_app_xml(mlc: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     if !app.exists() {
-        let code = title.join("code");
-        create_dir_durably(&code)?;
-        fs::write(&app, EULA_APP_XML)?;
-        File::open(&app)?.sync_all()?;
-        sync_dir(&code)?;
+        let staging = title::Staging::new(&mlc.join("sys/title"))?;
+        publish_file(&staging, &app, |file| {
+            std::io::Write::write_all(file, EULA_APP_XML.as_bytes())
+        })?;
     }
     Ok(Some(app))
 }
@@ -536,8 +551,8 @@ fn write_defaults(prefs: &Path) -> io::Result<()> {
 /// Checks the layout and that no installed title changed. Seeded files outside the titles (saves,
 /// settings) may change or go, as programs write them.
 fn verify(root: &Path) -> Result<(), String> {
-    let manifest = Manifest::load(root)?;
     let _lock = lock(root)?;
+    let manifest = Manifest::load(root)?;
     let mut problems = Vec::new();
     let volumes = [("mlc", &MLC_DIRECTORIES[..]), ("slc", &SLC_DIRECTORIES[..])];
     for (volume, directories) in volumes {
@@ -563,6 +578,15 @@ fn verify(root: &Path) -> Result<(), String> {
             None => removed += 1,
         }
     }
+    let titles = root.join("mlc/sys/title");
+    if titles.is_dir() {
+        for file in files_under(&titles).map_err(|e| format!("{}: {e}", titles.display()))? {
+            let key = relative(root, &file)?;
+            if !manifest.files.contains_key(&key) {
+                problems.push(format!("{key}: unrecorded system title file"));
+            }
+        }
+    }
     println!(
         "{}: {} seeded files, {intact} unchanged, {changed} changed and {removed} removed outside the titles; {} migrated, {} conflicts",
         root.display(),
@@ -585,14 +609,13 @@ fn verify(root: &Path) -> Result<(), String> {
 /// EULA title gets its `code/app.xml`. Needs the dump it came from. A run that stopped before it
 /// saved the manifest can be run again.
 fn upgrade(root: &Path, from: Option<&Path>) -> Result<(), String> {
+    let _lock = lock(root)?;
     if let Ok(manifest) = Manifest::load(root) {
-        let _lock = lock(root)?;
         sync_system_titles(root, manifest, from)?;
         println!("{}: layout {LAYOUT}", root.display());
         return Ok(());
     }
     let mut manifest = Manifest::load_layout(root, 1)?;
-    let _lock = lock(root)?;
     let error = |path: &Path| {
         let path = path.to_path_buf();
         move |e: io::Error| format!("{}: {e}", path.display())
@@ -692,6 +715,10 @@ fn sync_system_titles(
     };
     let mlc = root.join("mlc");
     let target_root = mlc.join("sys/title");
+    // A crash can leave the temporary file behind. Keep it outside the installed titles.
+    let staging = title::Staging::new(&target_root).map_err(error(&target_root))?;
+    let eula = target_root.join(EULA_TITLE).join("code/app.xml");
+    let synthetic = sha256::bytes(EULA_APP_XML.as_bytes());
     let mut added = 0usize;
     let mut replaced_eula = false;
 
@@ -706,38 +733,56 @@ fn sync_system_titles(
             for src in files_under(&title_dir).map_err(error(&title_dir))? {
                 let rel = relative(&dump, &src)?;
                 let dst = target_root.join(&rel);
-                if dst.exists() {
-                    continue;
+                let key = relative(root, &dst)?;
+                if dst.try_exists().map_err(error(&dst))? {
+                    // The rename may have completed just before an interrupted manifest save.
+                    if let Some(old) = manifest.files.get(&key)
+                        && (dst != eula || old != &synthetic)
+                    {
+                        continue;
+                    }
+                    let hash = sha256::file(&dst).map_err(error(&dst))?;
+                    if dst == eula && hash == synthetic {
+                        continue;
+                    }
+                    if hash != sha256::file(&src).map_err(error(&src))? {
+                        return Err(format!(
+                            "{}: unrecorded contents differ from {}; left unchanged",
+                            dst.display(),
+                            src.display()
+                        ));
+                    }
+                    manifest.files.insert(key, hash);
+                } else {
+                    copy_file(&staging, &src, &dst).map_err(error(&dst))?;
+                    let hash = sha256::file(&dst).map_err(error(&dst))?;
+                    manifest.files.insert(key, hash);
                 }
-                if let Some(parent) = dst.parent() {
-                    create_dir_durably(parent).map_err(error(parent))?;
-                }
-                fs::copy(&src, &dst).map_err(error(&dst))?;
-                let hash = sha256::file(&dst).map_err(error(&dst))?;
-                manifest.files.insert(relative(root, &dst)?, hash);
                 added += 1;
             }
         }
     }
 
-    let eula = target_root.join(EULA_TITLE).join("code/app.xml");
-    if has_version_title(&mlc)
-        && fs::read(&eula).is_ok_and(|bytes| bytes == EULA_APP_XML.as_bytes())
-    {
+    if has_version_title(&mlc) {
         let real = dump.join(EULA_TITLE).join("code/app.xml");
         let key = relative(root, &eula)?;
-        if real.is_file() {
-            fs::copy(&real, &eula).map_err(error(&eula))?;
-            File::open(&eula)
-                .and_then(|f| f.sync_all())
-                .map_err(error(&eula))?;
-            let hash = sha256::file(&eula).map_err(error(&eula))?;
-            manifest.files.insert(key, hash);
-        } else {
-            fs::remove_file(&eula).map_err(error(&eula))?;
+        if fs::read(&eula).is_ok_and(|bytes| bytes == EULA_APP_XML.as_bytes()) {
+            if real.is_file() {
+                copy_file(&staging, &real, &eula).map_err(error(&eula))?;
+                let hash = sha256::file(&eula).map_err(error(&eula))?;
+                manifest.files.insert(key, hash);
+            } else {
+                fs::remove_file(&eula).map_err(error(&eula))?;
+                sync_dir(eula.parent().unwrap()).map_err(error(&eula))?;
+                manifest.files.remove(&key);
+            }
+            replaced_eula = true;
+        } else if !eula.try_exists().map_err(error(&eula))?
+            && manifest.files.get(&key) == Some(&synthetic)
+        {
             manifest.files.remove(&key);
+            replaced_eula = true;
         }
-        replaced_eula = true;
     }
 
     if added > 0 || replaced_eula {
@@ -767,8 +812,8 @@ struct Candidate {
 /// seeded, is taken from the bundle with the newest copy; other differing copies go to
 /// `migrated-conflicts/<bundle>/`. Nothing is written into a bundle, and a second run copies nothing.
 fn migrate(bundles: &Path, root: &Path) -> Result<(), String> {
-    let mut manifest = Manifest::load(root)?;
     let _lock = lock(root)?;
+    let mut manifest = Manifest::load(root)?;
     let error = |path: &Path| {
         let path = path.to_path_buf();
         move |e: io::Error| format!("{}: {e}", path.display())
@@ -870,18 +915,10 @@ fn is_copy_of_install(relative: &str) -> bool {
 
 /// Copies to a name beside the target, then renames it into place.
 fn install(from: &Path, to: &Path, modified: std::time::SystemTime) -> io::Result<()> {
-    let directory = to.parent().unwrap_or(Path::new("."));
-    create_dir_durably(directory)?;
-    let staging = directory.join(format!(
-        ".{}.migrating",
-        to.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    fs::copy(from, &staging)?;
-    File::options()
-        .write(true)
-        .open(&staging)?
-        .set_modified(modified)?;
-    replace(&staging, to)
+    stage_file(to, |file| {
+        io::copy(&mut File::open(from)?, file)?;
+        file.set_modified(modified)
+    })
 }
 
 mod sha256 {
@@ -980,7 +1017,6 @@ mod sha256 {
         }
     }
 
-    #[cfg(test)]
     pub fn bytes(data: &[u8]) -> String {
         let mut state = State::new();
         state.update(data);
@@ -1437,6 +1473,22 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_init_keeps_other_staging_directories() {
+        let scratch = Scratch::new("concurrent-init");
+        dumps(&scratch, true);
+        scratch.write("nand.partial/sentinel", "keep");
+        let from = scratch.path("dumps");
+        let nand = scratch.path("nand");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| init(&from, &nand));
+            let second = init(&from, &nand);
+            assert_ne!(first.join().unwrap().is_ok(), second.is_ok());
+        });
+        assert_eq!(scratch.read("nand.partial/sentinel"), "keep");
+        verify(&nand).unwrap();
+    }
+
+    #[test]
     fn verify_tolerates_saves_and_rejects_changed_titles() {
         let scratch = Scratch::new("verify");
         let nand = init_in(&scratch, true);
@@ -1551,6 +1603,36 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_reconciles_interrupted_title_copies_without_overwriting_changes() {
+        let scratch = Scratch::new("interrupted-copy");
+        let nand = init_in(&scratch, true);
+        let rel = "sys/title/00050030/1001410a/code/app.xml";
+        let dst = nand.join("mlc").join(rel);
+        scratch.write(&format!("dumps/storage_mlc01/{rel}"), "complete");
+        // Simulate abrupt termination before rename, without running the staging destructor.
+        let abandoned = title::Staging::new(&nand.join("mlc/sys/title")).unwrap();
+        fs::write(abandoned.path.join("file"), "part").unwrap();
+        std::mem::forget(abandoned);
+        let failed = stage_file(&dst, |file| {
+            std::io::Write::write_all(file, b"part")?;
+            Err(io::Error::other("interrupted"))
+        });
+        assert!(failed.is_err());
+        assert!(!dst.exists());
+        fs::write(&dst, "part").unwrap();
+        assert!(upgrade(&nand, None).unwrap_err().contains("differ"));
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "part");
+        assert!(verify(&nand).is_err());
+        fs::write(&dst, "complete").unwrap();
+        upgrade(&nand, None).unwrap();
+        assert_eq!(
+            Manifest::load(&nand).unwrap().files[&format!("mlc/{rel}")],
+            sha256::bytes(b"complete")
+        );
+        verify(&nand).unwrap();
+    }
+
+    #[test]
     fn upgrade_repairs_synthetic_eula_even_when_version_title_already_exists() {
         let scratch = Scratch::new("repair-eula");
         let nand = init_in(&scratch, true);
@@ -1649,7 +1731,12 @@ mod tests {
         let scratch = Scratch::new("locked");
         let nand = init_in(&scratch, true);
         let held = lock(&nand).unwrap();
+        let saved = scratch.read("nand/nand.json");
+        scratch.write("nand/nand.json", "manifest update in progress");
         assert!(verify(&nand).unwrap_err().contains("in use"));
+        assert!(upgrade(&nand, None).unwrap_err().contains("in use"));
+        assert!(migrate_in(&scratch, &nand).unwrap_err().contains("in use"));
+        scratch.write("nand/nand.json", &saved);
         drop(held);
         verify(&nand).unwrap();
     }

@@ -64,11 +64,11 @@ HLE(OSFatal) { fatal("OSFatal: %s", guest_string(ARG(0))); }
 // A title ends its process; root, or a program run alone, ends the host.
 HLE(exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();
-    exit((int)ARG(0));
+    request_host_exit((int)ARG(0));
 }
 HLE(_Exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();
-    exit((int)ARG(0));
+    request_host_exit((int)ARG(0));
 }
 
 HLE_UNLOCKED(memcpy) { memcpy(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
@@ -192,10 +192,14 @@ HLE_UNLOCKED(__gh_get_errno) { RETURN(current_thread()->error_number); }
 namespace {
 
 constexpr uint32_t kHostLibraryHandle = 0xD0000000, kModuleHandleBase = 0xD1000000;
+constexpr uint32_t kCurrentModuleHandle = UINT32_MAX;
 constexpr uint32_t kEntryLoaded = 1, kEntryUnloaded = 2;
 constexpr int32_t kModuleNotFound = (int32_t)0xBAD10017;
 constexpr int kMaxModules = 64;
 ProcessLocal<std::array<uint32_t, kMaxModules>> g_module_references;
+// Only explicit acquisitions can be released. Imports retain their own references.
+ProcessLocal<std::array<uint32_t, kMaxModules>> g_module_acquires;
+ProcessLocal<std::array<std::vector<int>, kMaxModules>> g_module_orders;
 // The context of the thread running a module's entry point, which other threads wait for.
 ProcessLocal<std::array<const PPCContext *, kMaxModules>> g_module_busy;
 
@@ -205,8 +209,9 @@ int find_module(const char *text) {
 }
 
 int module_of(uint32_t handle) {
+    if (handle == kCurrentModuleHandle) return 0;
     uint32_t index = handle - kModuleHandleBase;
-    return handle >= kModuleHandleBase && index < current_bundle().module_count ? (int)index : -1;
+    return index < kMaxModules && index < current_bundle().module_count ? (int)index : -1;
 }
 
 uint32_t module_export(int module, bool is_data, const char *name) {
@@ -240,31 +245,44 @@ void wait_for_entry(PPCContext *c, int module) {
 }
 
 // Adds the libraries `module` imports, then `module` itself, to `order`.
-void collect_static(int module, std::vector<int> &order, std::vector<bool> &visited) {
+void collect_modules(int module, std::vector<int> &order, std::array<bool, kMaxModules> &visited) {
     visited[module] = true;
     const RecompBundle &bundle = current_bundle();
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         if ((int)bundle.imports[i].module != module) continue;
         int dependency = find_module(bundle.imports[i].lib);
-        if (dependency > 0 && !visited[dependency]) collect_static(dependency, order, visited);
+        if (dependency > 0 && !visited[dependency]) collect_modules(dependency, order, visited);
     }
     order.push_back(module);
+}
+
+// Each acquisition owns one reference per reachable module, even with duplicate imports or cycles.
+const std::vector<int> &module_order(int root) {
+    auto &order = (*g_module_orders)[root];
+    if (order.empty()) {
+        std::array<bool, kMaxModules> visited{};
+        collect_modules(root, order, visited);
+    }
+    return order;
+}
+
+void acquire_modules(PPCContext *c, int root) {
+    // A recompiled coreinit that runs whole started the process itself.
+    int coreinit = kernel::runs_coreinit() ? find_module("coreinit") : -1;
+    for (int module : module_order(root)) {
+        if (!module) continue;
+        wait_for_entry(c, module);
+        if (module == root) (*g_module_acquires)[module]++;
+        if ((*g_module_references)[module]++ || module == coreinit) continue;
+        module_load_image(module);
+        run_entry(c, module, kEntryLoaded);
+    }
 }
 
 } // namespace
 
 void modules_start_static(PPCContext *c) {
-    std::vector<int> order;
-    std::vector<bool> visited(current_bundle().module_count);
-    collect_static(0, order, visited);
-    // A recompiled coreinit that runs whole started the process itself.
-    int coreinit = kernel::runs_coreinit() ? find_module("coreinit") : -1;
-    for (int module : order) {
-        if (module == 0 || module == coreinit) continue;
-        (*g_module_references)[module]++;
-        module_load_image(module);
-        run_entry(c, module, kEntryLoaded);
-    }
+    acquire_modules(c, 0);
     if (!kernel::runs_coreinit()) drivers_auto_init(c);
 }
 
@@ -284,22 +302,54 @@ HLE(OSDynLoad_Acquire) {
     uint32_t out = ARG(1);
     // The program itself is already running; a library starts on its first reference, and is not
     // handed out before its entry point has returned.
-    if (module > 0) {
-        wait_for_entry(c, module);
-        if ((*g_module_references)[module]++ == 0) {
-            module_load_image(module);
-            run_entry(c, module, kEntryLoaded);
-        }
-    }
+    if (module > 0) acquire_modules(c, module);
     st32(out, kModuleHandleBase + module);
     RETURN(0);
 }
 
+// (address, section type, out handle). Only a loaded module can own a live pointer.
+HLE(OSDynLoad_AcquireContainingModule) {
+    constexpr uint32_t kAny = 0, kCode = 1, kData = 2, kExecutable = 4;
+    constexpr uint32_t kInvalidOutput = 0xBAD10011, kInvalidAddress = 0xBAD10027, kNoOwner = 0xBAD10028;
+    uint32_t address = ARG(0), type = ARG(1), out = ARG(2);
+    if (!out) RETURN(kInvalidOutput);
+    if (!address) RETURN(kInvalidAddress);
+    const RecompBundle &bundle = current_bundle();
+    for (uint32_t i = 0; i < bundle.section_count; ++i) {
+        const RecompSection &section = bundle.sections[i];
+        if (address < section.addr || address - section.addr >= section.size) continue;
+        if (type != kAny && type != ((section.flags & kExecutable) ? kCode : kData)) continue;
+        uint32_t module = section.module;
+        if (module >= bundle.module_count || module >= kMaxModules) continue;
+        if (module) {
+            wait_for_entry(c, module);
+            if (!(*g_module_references)[module]) RETURN(kNoOwner);
+            acquire_modules(c, module);
+        }
+        st32(out, module ? kModuleHandleBase + module : kCurrentModuleHandle);
+        RETURN(0);
+    }
+    // Host OSDriver callbacks have executable addresses outside the bundle.
+    bool stub;
+    if ((type == kAny || type == kCode) && hle_name(address, stub)) {
+        st32(out, kHostLibraryHandle);
+        RETURN(0);
+    }
+    RETURN(kNoOwner);
+}
+
 HLE(OSDynLoad_Release) {
     int module = module_of(ARG(0));
-    if (module > 0) wait_for_entry(c, module);
-    uint32_t *references = g_module_references->data();
-    if (module > 0 && references[module] && --references[module] == 0) run_entry(c, module, kEntryUnloaded);
+    if (module <= 0) return;
+    wait_for_entry(c, module);
+    if (!(*g_module_acquires)[module]) return;
+    (*g_module_acquires)[module]--;
+    int coreinit = kernel::runs_coreinit() ? find_module("coreinit") : -1;
+    const auto &order = module_order(module);
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        wait_for_entry(c, *it);
+        if (--(*g_module_references)[*it] == 0 && *it != coreinit) run_entry(c, *it, kEntryUnloaded);
+    }
 }
 
 // System libraries implemented on the host count as always loaded.
