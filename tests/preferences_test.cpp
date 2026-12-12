@@ -128,6 +128,23 @@ int main() {
     assert(prefs.integer("overlayFps") && !prefs.integer("overlayLows") && !prefs.integer("overlayCorner"));
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 
+    // The debug views are off at first, go to the host at once and need no restart.
+    static double debug[4];
+    host.setting = [](void *, const char *name, double value) {
+        const char *keys[] = {"graphics.wireframe", "graphics.maskDraws", "graphics.maskFirst", "graphics.maskLast"};
+        for (unsigned i = 0; i < 4; ++i)
+            if (!std::strcmp(name, keys[i])) debug[i] = value;
+    };
+    assert(!prefs.integer("wireframe") && !prefs.integer("maskDraws") && !prefs.integer("maskFirst") &&
+           !prefs.integer("maskLast"));
+    prefs.set("wireframe", true);
+    prefs.set("maskDraws", true);
+    prefs.set("maskFirst", 12);
+    prefs.set("maskLast", 1000000);
+    assert(debug[0] == 1 && debug[1] == 1 && debug[2] == 12 && debug[3] == 100000 && !prefs.restartNeeded());
+    prefs.reset("debug");
+    assert(!debug[0] && !debug[1] && !debug[2] && !debug[3] && !prefs.integer("wireframe"));
+
     assert(!prefs.integer("asyncTrace"));
     prefs.set("asyncTrace", true);
     assert(prefs.restartNeeded() && Preferences::saved("asyncTrace").toBool());

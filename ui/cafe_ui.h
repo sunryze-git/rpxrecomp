@@ -44,6 +44,9 @@ struct CafeUiHost {
     //     bilinear, 3 bicubic, 4 AMD FSR 1 (bilinear when shrinking). RECOMP_OUTPUT_FILTER overrides it.
     //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "graphics.anisotropy": 1 (off), 2, 4, 8 or 16, the anisotropic filtering of mipmapped textures.
+    //   "graphics.wireframe": 1 draws triangles as lines. "graphics.maskDraws": 1 draws the frame's draws from
+    //     "graphics.maskFirst" to "graphics.maskLast" (0 up, inclusive) without color. RECOMP_LATTE_WIREFRAME and
+    //     RECOMP_LATTE_MASK_DRAWS override them.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.

@@ -25,7 +25,7 @@ qt_add_qml_module(cafe
     QML_FILES
         Main.qml GamePad.qml Shell.qml Library.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml SettingGroup.qml
-        ValueSlider.qml ResetRow.qml RestartRow.qml KeyBinder.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
+        ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
         ControlsSettings.qml PerformanceOverlay.qml
         AppearanceSettings.qml AdvancedSettings.qml
         ScreenPreview.qml StickPreview.qml
