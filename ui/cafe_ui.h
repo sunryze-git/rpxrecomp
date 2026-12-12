@@ -15,6 +15,7 @@ struct CafeUiFrame {
 struct CafeUiTitle {
     uint64_t id;
     const char *meta; // directory holding meta.xml and iconTex.tga, or empty
+    const char *name; // standalone RPX name, or empty
 };
 
 struct CafeUiHost {

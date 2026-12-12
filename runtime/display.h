@@ -19,8 +19,9 @@ namespace display {
 struct Title {
     uint64_t id;
     std::string meta;
+    std::string name;
 };
-// What the application window shows before a title runs. launch starts the system on a title.
+// What the application window shows before a title runs.
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;

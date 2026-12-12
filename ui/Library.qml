@@ -38,6 +38,7 @@ Item {
     readonly property var currentTitle: ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
+        standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
     })
 
@@ -134,6 +135,14 @@ Item {
                         radius: Theme.rTile
                         color: Theme.raised
                         border.color: page.current === cell.index ? "transparent" : Theme.hairline
+                        Text {
+                            anchors.centerIn: parent
+                            visible: !cell.icon
+                            text: cell.name.charAt(0).toUpperCase()
+                            font.pixelSize: page.tile / 2
+                            font.weight: Font.Medium
+                            color: Theme.muted
+                        }
                         Image {
                             id: iconImage
                             anchors.fill: parent
@@ -235,7 +244,7 @@ Item {
             CafeButton {
                 id: optionsButton
                 text: "Options"
-                enabled: page.currentTitle.titleId.length > 0
+                enabled: page.currentTitle.titleId.length > 0 && !page.currentTitle.standalone
                 onClicked: options.open()
             }
             CafeButton {

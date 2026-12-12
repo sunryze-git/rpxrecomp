@@ -206,7 +206,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
 
 int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
-    for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str()});
+    for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
     CafeUiHost host{};
     host.performance = [](bool show, char *out, uint32_t size) { frame_stats.poll(show, out, size); };
     host.titles = titles.data();

@@ -1,4 +1,5 @@
 // Guest memory, import binding, diagnostics and process startup.
+#include "avm.h"
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
@@ -191,6 +192,14 @@ void bind_data_imports(const RecompBundle &bundle, uint32_t module) {
 // Functions a recompiled module exports are called directly; the rest go to host functions.
 void bind_imports(Process &process) {
     const RecompBundle &bundle = *process.bundle;
+    // OSDynLoad_FindExport and static imports must see the same screen flip.
+    if (uint32_t flip = module_export(bundle, module_by_name("coreinit"), "OSScreenFlipBuffersEx", true)) {
+        uint32_t offset = flip - process.code_base;
+        if (offset < process.code_size) {
+            auto &fn = process.code_table[offset >> 2];
+            if (fn) fn = avm::bind_screen_flip(fn);
+        }
+    }
     process.imports.resize(bundle.import_count);
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];
@@ -870,6 +879,7 @@ Process *create_program(const RecompBundle *bundle) {
 // The whole system: root, the OS title's supervisor, and the recompiled titles it starts.
 constexpr uint64_t kOsTitle = 0x000500101000400Aull;
 std::unordered_map<uint64_t, const RecompBundle *> g_titles;
+std::vector<const RecompBundle *> g_standalone;
 
 // Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
@@ -893,7 +903,8 @@ void find_titles(bool required) {
         for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error))
             if (file.path().extension() == ".so") {
                 const RecompBundle *bundle = load_program(file.path().string());
-                g_titles[bundle->title_id] = bundle;
+                if (bundle->title_id) g_titles[bundle->title_id] = bundle;
+                else g_standalone.push_back(bundle);
             }
     }
     if (required && g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
@@ -924,11 +935,11 @@ uint64_t coldboot_title() {
 }
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
-void start_console(const char *argument) {
+void start_console(const RecompBundle *bundle) {
     iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"), ios::start_offline_processes);
-    bool system = argument == nullptr;
-    const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
+    bool system = bundle == nullptr;
     if (system) {
+        bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title, default_title});
     }
@@ -966,18 +977,27 @@ std::string title_meta_directory(uint64_t title_id) {
     return {};
 }
 
-// The titles of the bundles for the window's library. Choosing one boots the system on it.
+// Standalone programs have no NAND title ID. Their keys are local to the library.
 display::Library make_library() {
     constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
     display::Library library;
     for (const auto &[id, bundle] : g_titles) {
-        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id)});
+        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id), {}});
     }
-    library.launch = [](uint64_t title) {
-        g_coldboot_choice = title;
-        std::thread([] {
+    std::unordered_map<uint64_t, const RecompBundle *> direct;
+    uint64_t key = UINT64_MAX;
+    for (const auto *bundle : g_standalone) {
+        while (g_titles.contains(key)) --key;
+        library.titles.push_back({key, {}, bundle->modules[0].name});
+        direct.emplace(key--, bundle);
+    }
+    library.launch = [direct = std::move(direct)](uint64_t title) {
+        const auto found = direct.find(title);
+        const auto *program = found == direct.end() ? nullptr : found->second;
+        if (!program) g_coldboot_choice = title;
+        std::thread([program] {
             try {
-                start_console(nullptr);
+                start_console(program);
             } catch (const std::exception &error) {
                 fatal("cannot start the console: %s", error.what());
             }
@@ -1011,6 +1031,6 @@ int main(int argc, char **argv) {
         display::set_library(make_library());
         threads_run_display();
     }
-    start_console(argc == 1 ? nullptr : argv[1]);
+    start_console(argc == 1 ? nullptr : load_program(program_path(argv[1])));
     threads_run_display();
 }
