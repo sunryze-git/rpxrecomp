@@ -296,15 +296,20 @@ template<typename Stage> struct StageVariant {
     std::optional<StageDigest> digest;
     std::shared_ptr<StageTask<Stage>> task;
 };
-struct Program {
-    TranslatedVs vs;
-    TranslatedPs ps;
+struct PipelineSet {
+    std::vector<uint32_t> fetch_formats;
     std::array<StageVariant<TranslatedVs>,2> compiled_vs;
-    std::array<StageVariant<TranslatedPs>,2> compiled_ps;
     std::map<PipelineState, PipelineSlot> pipelines;
     uint64_t pipeline_epoch{};
     PipelineState last_state{};
     PipelineSlot *last_slot{};
+};
+struct Program {
+    TranslatedVs vs;
+    TranslatedPs ps;
+    std::array<StageVariant<TranslatedPs>,2> compiled_ps;
+    PipelineSet generic;
+    std::unique_ptr<PipelineSet> specialized;
     uint16_t vs_tex_mask{}, ps_tex_mask{};
     uint8_t ps_output_mask{};
     uint64_t last_used{};
@@ -831,14 +836,13 @@ struct FetchRecCacheEntry {
     std::array<abi::FetchRecord, 16> recs{};
 };
 
-void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, ShaderBytes &bytes,
+void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const FetchInputs::Layout *layout,
                    const State &s, const abi::VsReflection &reflection, uint32_t max_vertex,
                    abi::PushConstants &push, uint32_t instances,
                    std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch) {
     const size_t sem_count = reflection.attribute_semantics.size();
     if (!sem_count) return;
     const uint64_t batch = resources.current_batch();
-    const auto *layout = inputs.decode(s,bytes,batch);
     FetchInputs::FastFetchEntry *fast_slot = nullptr;
     uint32_t fa0 = 0, fs0 = 0, fst0 = 0, fa1 = 0, fs1 = 0, fst1 = 0;
     if (dedup_epoch && batch && layout && layout->code && !layout->any_instanced && layout->used_buf_count <= 2) {
@@ -1488,7 +1492,30 @@ struct Raster::Impl {
         return it->second.task;
     }
 
-    Future request_pipeline(Program &program,const PipelineState &state, bool &from_archive) {
+    PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout) {
+        const auto &semantics = program.vs.reflection.attribute_semantics;
+        if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16)
+            return program.generic;
+        // Specialize one layout so the driver can fold the format decoder for each attribute.
+        // The generic pipeline handles every other layout without multiplying shader variants.
+        auto &fixed = program.specialized;
+        std::array<uint32_t,16> formats;
+        for (size_t n = 0; n < semantics.size(); ++n) {
+            if (semantics[n] >= layout->by_semantic.size()) return program.generic;
+            const auto i = layout->by_semantic[semantics[n]];
+            formats[n] = i < 0 ? uint32_t(abi::IndexMode::Missing) << abi::kFetchIndexModeShift :
+                                 layout->prepared[i].packed_format;
+            if (fixed && fixed->fetch_formats[n] != formats[n]) return program.generic;
+        }
+        if (!fixed) {
+            auto set = std::make_unique<PipelineSet>();
+            set->fetch_formats.assign(formats.begin(), formats.begin() + semantics.size());
+            fixed = std::move(set);
+        }
+        return *fixed;
+    }
+
+    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, bool &from_archive) {
         from_archive = false;
         // Avoid making the driver inline the software border taps only to specialize them away.
         const auto options = [this](const auto &stage, bool border) {
@@ -1497,9 +1524,10 @@ struct Raster::Impl {
             opt.omit_soft_border = !border && opt.emitter == abi::SpirvEmitter::Direct && !stage.reflection.textures.empty();
             return opt;
         };
-        const auto vs_opt = options(program.vs, state.vs_soft_border);
+        auto vs_opt = options(program.vs, state.vs_soft_border);
+        vs_opt.fetch_formats = set.fetch_formats;
         const auto ps_opt = options(program.ps, state.ps_soft_border);
-        auto &vs = program.compiled_vs[vs_opt.omit_soft_border];
+        auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
         auto &ps = program.compiled_ps[ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
@@ -2848,7 +2876,9 @@ struct Raster::Impl {
             push.start_instance = regs.start_instance;
             abi::VsReflection fetch;
             fetch.attribute_semantics = kernel.attribute_semantics;
-            fetch_records(r,resources,fetch_inputs,shader_bytes,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
+            const auto *layout = fetch.attribute_semantics.empty() ? nullptr :
+                fetch_inputs.decode(s,shader_bytes,resources.current_batch());
+            fetch_records(r,resources,fetch_inputs,layout,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
             auto capture = r.upload_data(std::as_bytes(std::span(contents)),16);
             const auto dispatch = pack_stream_capture_dispatch(mask,n,input_words,in.address,capture.address,target);
@@ -3194,33 +3224,36 @@ struct Raster::Impl {
         ps.alpha[1] = s.alpha_ref;
         if (!draw_state(device,s,att.extent,dyn,vs)) return;
         dyn.primitive = index.primitive;
-        PipelineSlot *slot_ptr = (prog.last_slot && same_pipeline_state(prog.last_state, state, device.eds3_blend)) ? prog.last_slot : nullptr;
+        const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
+            fetch_inputs.decode(s,shader_bytes,resources.current_batch());
+        auto &set = pipelines_for(prog, layout);
+        PipelineSlot *slot_ptr = (set.last_slot && same_pipeline_state(set.last_state, state, device.eds3_blend)) ? set.last_slot : nullptr;
         if (!slot_ptr) {
-            auto &slot = prog.pipelines[state];
-            slot.last_used = ++prog.pipeline_epoch;
+            auto &slot = set.pipelines[state];
+            slot.last_used = ++set.pipeline_epoch;
             if (!slot.future.valid()) {
-                if (prog.pipelines.size() > 256) {
-                    auto oldest = prog.pipelines.end();
-                    for (auto cur = prog.pipelines.begin(); cur != prog.pipelines.end(); ++cur) {
+                if (set.pipelines.size() > 256) {
+                    auto oldest = set.pipelines.end();
+                    for (auto cur = set.pipelines.begin(); cur != set.pipelines.end(); ++cur) {
                         if (&cur->second == &slot) continue;
-                        if (oldest == prog.pipelines.end() || cur->second.last_used < oldest->second.last_used)
+                        if (oldest == set.pipelines.end() || cur->second.last_used < oldest->second.last_used)
                             oldest = cur;
                     }
-                    if (oldest != prog.pipelines.end()) {
-                        if (prog.last_slot == &oldest->second) prog.last_slot = nullptr;
-                        prog.pipelines.erase(oldest);
+                    if (oldest != set.pipelines.end()) {
+                        if (set.last_slot == &oldest->second) set.last_slot = nullptr;
+                        set.pipelines.erase(oldest);
                     }
                 }
                 ++counts.pipelines;
-                slot.future = request_pipeline(prog,state,slot.from_archive);
+                slot.future = request_pipeline(prog,set,state,slot.from_archive);
                 counts.cached += slot.from_archive;
                 if (!pending_prewarm.empty()) prewarm_next();
             }
-            prog.last_state = state;
-            prog.last_slot = &slot;
+            set.last_state = state;
+            set.last_slot = &slot;
             slot_ptr = &slot;
         } else {
-            slot_ptr->last_used = ++prog.pipeline_epoch;
+            slot_ptr->last_used = ++set.pipeline_epoch;
         }
         auto &slot = *slot_ptr;
         // A draw can retain an in-flight prewarm even after the archive drops a failed build.
@@ -3229,7 +3262,7 @@ struct Raster::Impl {
             try {
                 slot.future.get();
             } catch (...) {
-                slot.future = request_pipeline(prog,state,slot.from_archive);
+                slot.future = request_pipeline(prog,set,state,slot.from_archive);
             }
         }
         constexpr size_t max_pending_draws = 1024;
@@ -3290,7 +3323,7 @@ struct Raster::Impl {
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft);
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
-        fetch_records(r,resources,fetch_inputs,shader_bytes,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);
+        fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);
         retain_batch_owner(index.upload.owner);
         VkPipeline ready_pipe = VK_NULL_HANDLE;
         uint32_t deferred_idx = UINT32_MAX;

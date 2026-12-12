@@ -367,6 +367,30 @@ gx2::State triangle_state(gx2::ShaderRegisters &regs) {
     return state;
 }
 
+void fetch_formats() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    const auto &s = state.color_buffers[0].surface;
+    auto image = resources.color(s).image;
+    // The same VS sees XY, then only X (a degenerate triangle), and finally XY again.
+    for (uint32_t format : {0x1eu,0x0eu,0x1eu}) {
+        gpu_word(fs+20,(format << 22) | 1 << 12 | 4 << 15 | 5 << 18);
+        rec.clear(image,{1,0,0,1});
+        resources.written(s);
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        const bool xy = format == 0x1e;
+        expect_rgba(rec.readback(image),{uint8_t(xy ? 0 : 255),uint8_t(xy ? 255 : 0),0,255});
+    }
+}
+
 void geometry_eviction(bool byte_limit) {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -4734,6 +4758,7 @@ int main(int argc, char **argv) {
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);
             else if (name == "scaled-depth") scaled_depth();
+            else if (name == "fetch-formats") fetch_formats();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {

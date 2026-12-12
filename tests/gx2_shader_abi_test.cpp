@@ -294,6 +294,14 @@ void test_sample_vs_and_ps() {
     gx2::compile_stage(sampled, direct);
     assert(sampled.error.empty() && sampled.spirv.size() < words);
     run_spirv_val(sampled.spirv, "hardware_border_ps");
+    auto vertex = build_sample_vs(false);
+    direct.omit_soft_border = false;
+    const auto generic = gx2::make_stage_module_digest(vertex, direct);
+    direct.fetch_formats = {0x1e, 0x0e};
+    assert(gx2::make_stage_module_digest(vertex, direct) != generic);
+    gx2::compile_stage(vertex, direct);
+    assert(vertex.error.empty());
+    run_spirv_val(vertex.spirv, "fixed_fetch_vs");
 
     auto ps_mod = gx2::abi::reflect_spirv_module(ps.spirv);
     if (!gx2::abi::verify_spirv_abi(ps_mod, diag, nullptr, &ps.reflection, nullptr)) {

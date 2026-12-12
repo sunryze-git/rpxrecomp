@@ -530,6 +530,7 @@ struct DirectSpvTranslator {
     bool uses_cube_dir = false;
     bool uses_border = false;
     bool omit_soft_border = false;
+    std::span<const uint32_t> fetch_formats;
     bool uses_quad_active = false;
     bool uses_killed = false;
     bool uses_frag_depth = false;
@@ -2661,6 +2662,8 @@ struct DirectSpvTranslator {
                     fn.if_cond(ok, l_next, l_pull, l_def);
                     fn.label(l_pull);
                     uint32_t rec = fn.load_psb(t_fetch_rec, fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_fetch_rec), fr_span, m.c_i32(0), m.c_u32(n)), 16);
+                    if (n < fetch_formats.size())
+                        rec = fn.res(t_fetch_rec, spv::Op::OpCompositeInsert, m.c_u32(fetch_formats[n]), rec, 5u);
                     uint32_t val = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, pull_fn, rec, l_vert, l_inst);
                     fn.store(reg_vec_ptr(fn, n + 1u), val);
                     fn.branch(l_next);
@@ -4879,9 +4882,10 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
                                                      const abi::PsReflection *ps_ref,
                                                      const StreamCaptureKernel *cs_ref,
                                                      std::string &error,
-                                                     bool use_demote = false, bool omit_soft_border = false) {
-    DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref, use_demote);
-    tr.omit_soft_border = omit_soft_border;
+                                                     const abi::StageCompileOptions &options = {}) {
+    DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref, options.use_demote);
+    tr.omit_soft_border = options.omit_soft_border;
+    tr.fetch_formats = options.fetch_formats;
     auto spv = tr.build();
     if (!tr.error.empty()) {
         error = tr.error;

@@ -596,6 +596,7 @@ struct StageCompileOptions {
     SpirvEmitter emitter = SpirvEmitter::Shaderc;
     bool use_demote = false;
     bool omit_soft_border = false;
+    std::vector<uint32_t> fetch_formats;
 
     void serialize(std::vector<uint32_t> &out) const;
     constexpr bool operator==(const StageCompileOptions &) const = default;
@@ -801,7 +802,12 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
     append_u32(out, static_cast<uint32_t>(opt_level));
     append_u32(out, static_cast<uint32_t>(emitter));
-    if (use_demote || omit_soft_border) append_u32(out, (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u));
+    const uint32_t flags = (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u) | (!fetch_formats.empty() ? 4u : 0u);
+    if (flags) append_u32(out, flags);
+    if (!fetch_formats.empty()) {
+        append_u32(out, uint32_t(fetch_formats.size()));
+        out.insert(out.end(), fetch_formats.begin(), fetch_formats.end());
+    }
 }
 
 inline void VertexInputGplKey::serialize(std::vector<uint32_t> &out) const {

@@ -342,7 +342,7 @@ void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options)
             return;
         }
         stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, &stage.reflection, nullptr, nullptr,
-                                                      stage.error, false, options.omit_soft_border);
+                                                      stage.error, options);
     } else {
         if (stage.glsl.empty()) {
             stage.error = "empty VS GLSL";
@@ -366,7 +366,7 @@ void compile_stage(TranslatedPs &stage, const abi::StageCompileOptions &options)
             return;
         }
         stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, nullptr, &stage.reflection, nullptr, stage.error,
-                                                      stage.compile_options.use_demote, options.omit_soft_border);
+                                                      stage.compile_options);
     } else {
         if (stage.glsl.empty()) {
             stage.error = "empty PS GLSL";
