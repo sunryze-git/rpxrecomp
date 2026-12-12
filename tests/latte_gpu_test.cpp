@@ -1002,6 +1002,18 @@ void render_to_mip() {
     for (uint32_t level = 0; level < 3; ++level)
         draw(level_target(level),{colors[level][0]/255.f,colors[level][1]/255.f,colors[level][2]/255.f,1});
     sample(3);
+    // A cropped sample alternates between the base target and the rebuilt mip chain.
+    auto cropped = tex;
+    cropped.surface.width = 60;
+    draw(level_target(0),{1,0,0,1});
+    const auto base = resources.sample(cropped).image;
+    draw(level_target(1),{0,1,0,1});
+    const auto chain = resources.sample(cropped).image;
+    assert(base->info.mips == 1 && chain->info.mips == 3);
+    draw(level_target(0),{1,0,0,1});
+    assert(resources.sample(cropped).image == base);
+    draw(level_target(1),{0,1,0,1});
+    assert(resources.sample(cropped).image == chain);
     // A newer misaligned target over level 2 does not affect a view of levels 0 and 1.
     auto partial = level_target(2);
     partial.image = partial.image+0x100;
@@ -2156,6 +2168,30 @@ void backed_texture_view() {
         std::puts("BC1 sampled view and integer block filtering capabilities passed");
     }
     device.wait(recorder.submit());
+}
+
+void texture_alias_reuse() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto sample = [&](unsigned width) {
+        gx2::Texture texture{};
+        texture.surface = fixture_surface(0x18000);
+        texture.surface.width = width;
+        gx2::calc_surface(texture.surface);
+        texture.view_num_mips = texture.view_num_slices = 1;
+        return resources.sample(texture).image;
+    };
+    sample(32);
+    const auto recent = sample(40);
+    for (unsigned width : {48,56,64}) sample(width);
+    resources.next_frame();
+    assert(sample(40) == recent);
+    resources.invalidate(0x18000,1);
+    sample(72);
+    assert(sample(40) == recent);
+    recorder.finish(true);
 }
 
 void tiled_texture_upload() {
@@ -4179,6 +4215,7 @@ int main(int argc, char **argv) {
             return;
         }
         backed_texture_view();
+        texture_alias_reuse();
         geometry_uploads();
         dual_source(cp);
         consecutive_draws(cp);

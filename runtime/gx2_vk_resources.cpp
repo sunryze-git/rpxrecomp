@@ -2045,7 +2045,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     if (!comparison) {
         if (auto bucket_it = textures.find(s.image); bucket_it != textures.end()) {
             auto try_fast = [&](Cached &entry) -> bool {
-                if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || !entry.frame ||
+                if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || entry.invalidated ||
                     entry.layout.format != s.format || !matches(entry.layout, s))
                     return false;
                 if (entry.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16)) return false;
@@ -2181,10 +2181,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     // Keep the producer's encoding through the resolve. The sampled view
     // below selects the descriptor's UNORM or sRGB interpretation.
     const auto storage_format = color_pixels ? rt->second.image->format : format;
+    const auto mips = info_for(s,storage_format,sampled,color_aspect).mips;
+    // A level-zero copy and a later sample of a full mip chain can share the guest descriptor.
+    const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->second.image->info.mips) : mips;
     auto &bucket = textures[s.image];
     Cached *slot = nullptr;
     auto slot_matches = [&](const Cached &c) {
-        return c.image && matches(c.layout, s) && c.image->format == storage_format;
+        return c.image && matches(c.layout, s) && c.image->format == storage_format &&
+               c.image->info.mips == stored_mips;
     };
     if (slot_matches(bucket.primary)) slot = &bucket.primary;
     else {
@@ -2208,7 +2212,6 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     const bool gpu_pixels = bc_alias || color_pixels;
     const bool reinterpret = !gpu_pixels && latest != drawn.end();
     const auto alias_revision = reinterpret ? latest->first->revision : 0;
-    const auto mips = info_for(s,storage_format,sampled,color_aspect).mips;
     const uint32_t first_mip = std::min(uint32_t(tex.view_first_mip),mips-1);
     const uint32_t view_levels = (1u << (first_mip+std::clamp(uint32_t(tex.view_num_mips),1u,mips-first_mip))) -
         (1u << first_mip);
@@ -2281,13 +2284,13 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         cached.guest = std::make_unique<GuestWatch>(writes,s,frame);
         changed = true;
         guest_dirty = true;
-    } else if (!cached.frame || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
+    } else if (cached.invalidated || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
         guest_dirty = cached.guest->changed(frame);
         changed |= guest_dirty;
     }
     if (changed) {
         auto info = info_for(s, storage_format, sampled, color_aspect);
-        if (bc_alias) info.mips = 1;
+        info.mips = stored_mips;
         if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
             !(info.extent.width % 4) && !(info.extent.height % 4)) {
             const auto block = rt->second.image->format;
@@ -2315,7 +2318,6 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             const auto &source = *rt->second.image;
             info.extent.width = std::min(info.extent.width,source.extent.width);
             info.extent.height = std::min(info.extent.height,source.extent.height);
-            info.mips = std::min(info.mips,source.info.mips);
         }
         const bool allow_host_copy = !bc_alias && !color_pixels && !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
@@ -2455,6 +2457,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     cached.no_overlap_epoch = (!comparison && drawn.empty() && ds == depths.end() && rt == colors.end() &&
                                !gpu_pixels && !reinterpret) ? target_coverage_epoch : 0;
     cached.frame = frame;
+    cached.invalidated = false;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, color_aspect, !comparison);
     if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch)
         store_sc(&bucket.primary.layout, bv, nullptr);
@@ -2812,16 +2815,16 @@ void Resources::invalidate(uint32_t address, uint32_t bytes) {
     ++sample_cache_epoch;
     if (!bytes) {
         for (auto &[key,bucket] : textures) {
-            bucket.primary.frame = 0;
-            for (auto &extra : bucket.extra) extra.frame = 0;
+            bucket.primary.invalidated = true;
+            for (auto &extra : bucket.extra) extra.invalidated = true;
         }
         return;
     }
     texture_index.find({address,bytes},changed_textures);
     for (auto key : changed_textures) {
         auto &bucket = textures.at(key);
-        bucket.primary.frame = 0;
-        for (auto &extra : bucket.extra) extra.frame = 0;
+        bucket.primary.invalidated = true;
+        for (auto &extra : bucket.extra) extra.invalidated = true;
     }
 }
 

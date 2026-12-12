@@ -227,6 +227,7 @@ class Resources {
         uint64_t frame{}, revision{}, no_overlap_epoch{};
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
+        bool invalidated{};
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;
