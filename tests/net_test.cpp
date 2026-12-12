@@ -1,9 +1,11 @@
 // Host test of /dev/socket and /dev/nsec/nssl over loopback: the requests nsysnet builds, sent through
-// the IOS layer to a host peer, with stand-ins for the rest of the runtime. `net_test offline` checks
-// the devices with RECOMP_NETWORK=0.
+// the IOS layer to a host peer, with stand-ins for the rest of the runtime. Also /dev/net/ifmgr/ncl and
+// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0.
 #include "fs.h"
 #include "ios.h"
+#include "net.h"
 #include "runtime.h"
+#include "ucdb.h"
 #include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
@@ -108,6 +110,10 @@ uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, u
 Nand &nand() {
     static std::unique_ptr<Nand> instance = Nand::vol(g_vol);
     return *instance;
+}
+UcDb &ucdb() {
+    static UcDb instance(g_vol + "/slc");
+    return instance;
 }
 
 namespace {
@@ -677,6 +683,51 @@ void test_nssl(int32_t handle) {
     EVP_PKEY_free(test.key);
 }
 
+// The profiles through /dev/net/ifmgr/ncl as netconf builds its requests, and in NETCfg<n>.xml.
+void test_ncl() {
+    constexpr uint32_t kGetStartup = 8, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
+                       kIfState = 0x14, kAssignedAddress = 0x16;
+    int32_t ncl = open_device("/dev/net/ifmgr/ncl");
+    CHECK(ncl >= 0);
+    bool connected = net::connected();
+    // With nothing saved, the startup profile is the host's wired connection while connected.
+    CHECK(ioctl(ncl, kGetStartup, 0, 0) == 0);
+    put_words(kBlock, {0});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == (uint32_t)connected);
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData, 0x280) == 0 && ld16(kData + 0x92) == (uint32_t)connected);
+    put_words(kBlock, {1});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+
+    // Ethernet is the interface that is up, with the host's address.
+    st16(kBlock, 1);
+    CHECK(ioctl(ncl, kIfState, kBlock, 2, kAnswer, 8) == 0 && ld16(kAnswer + 2) == (connected ? 1u : 2u));
+    CHECK(ioctl(ncl, kAssignedAddress, kBlock, 2, kAnswer, 4) == 0 &&
+          ld32(kAnswer) == (connected ? net::host_interface().address : 0));
+    st16(kBlock, 0);
+    CHECK(ioctl(ncl, kIfState, kBlock, 2, kAnswer, 8) == 0 && ld16(kAnswer + 2) == 2);
+
+    // netconf_nv_write: the profile, then its ID. It reads back as written and is kept in the file.
+    memset(host(kData), 0, 0x286);
+    st16(kData + 2, 1);
+    st32(kData + 4, 1400);
+    memcpy(host(kData + 0x24), "network", 7);
+    st16(kData + 0x44, 7);
+    st32(kData + 0x90 + 0xC, 0xC0A80002);
+    memcpy(host(kData + 0xC0), "proxy.example", 13);
+    st16(kData + 0x280, 3);
+    CHECK(ioctl(ncl, kNvWrite, kData, 0x286) == 0);
+    put_words(kBlock, {3});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 1);
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData2, 0x280) == 0 && memcmp(host(kData), host(kData2), 0x280) == 0);
+    std::string file = ucdb().file_text("NETCfg3");
+    CHECK(file.find("<if_sate type=\"unsignedShort\" length=\"2\" access=\"777\">1</if_sate>") != std::string::npos);
+    CHECK(file.find(">proxy.example</host>") != std::string::npos);
+    CHECK(ucdb().get_u32("NETCmn.profile_state.state3") == 1);
+    CHECK(ioctl(ncl, kDelete, kBlock, 4) == 0);
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+    CHECK(call("IOS_Close", {(uint32_t)ncl}) == 0);
+}
+
 void test_offline() {
     int32_t handle = open_device("/dev/socket");
     CHECK(handle >= 0);
@@ -715,6 +766,7 @@ int main(int argc, char **argv) {
         test_dns(handle);
         test_nssl(handle);
         CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+        test_ncl();
     }
     std::filesystem::remove_all(vol);
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);

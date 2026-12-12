@@ -203,8 +203,8 @@ $(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ..
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp -lpthread -ldl
 
-NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/nand.cpp
-$(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h
+NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/ios_ncl.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp
+$(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ net_test.cpp $(NET_SOURCES) $(shell pkg-config --cflags --libs libssl libcrypto) -lpthread
 

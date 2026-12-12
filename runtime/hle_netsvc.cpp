@@ -1,13 +1,10 @@
 // netsvc: nn_ac connects to the host's network (net.h), and fails to connect when it is off. Connection
-// profiles start empty and are kept in memory for the run. The HLE curl and NSSL, for titles that do not
-// recompile nlibcurl and nsysnet, have no network: curl transfers fail with a could-not-connect error,
-// and NSS initializes.
-#include <array>
+// profiles are NET's (net.h). The HLE curl and NSSL, for titles that do not recompile nlibcurl and
+// nsysnet, have no network: curl transfers fail with a could-not-connect error, and NSS initializes.
 #include <cstring>
 
 #include "net.h"
 #include "runtime.h"
-#include "ucdb.h"
 
 namespace {
 
@@ -20,7 +17,7 @@ ProcessLocal<uint32_t> g_ac_initialize_count;
 ProcessLocal<bool> g_ac_connected;
 
 uint32_t ac_connect() {
-    if (!net::online() || !net::host_interface().address) return kResultNoConfig;
+    if (!net::connected()) return kResultNoConfig;
     *g_ac_connected = true;
     return kSuccess;
 }
@@ -37,35 +34,12 @@ uint32_t ac_assigned(uint32_t out, uint32_t value) {
 constexpr uint32_t kCurlCouldntConnect = 7;
 constexpr uint32_t kCurlHandleSize = 16;
 
-constexpr uint32_t kNetconfProfileSize = 0x280;
-// nn::ac::MacAddress is 6 bytes. Locally administered, so it matches no real device.
-constexpr uint8_t kMacAddress[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
-
 // Type bits of a CURLINFO value.
 constexpr uint32_t kCurlInfoTypeMask = 0xF00000;
 constexpr uint32_t kCurlInfoDouble = 0x300000;
 
-// The console's numbered connection profiles, 1 to 6. The saved ones on the NAND are not read: their
-// format is not known here. The startup and compatibility IDs are the NAND's (NETCmn.xml), read when
-// first asked for.
-constexpr uint32_t kConfigCount = 6;
-struct Profiles {
-    std::array<std::array<uint8_t, kNetconfProfileSize>, kConfigCount + 1> data{};
-    std::array<bool, kConfigCount + 1> exists{};
-    uint32_t startup_id = 0, compat_id = 0;
-};
-Profiles g_profiles;
-
-bool valid_id(uint32_t id) { return id >= 1 && id <= kConfigCount; }
-
-// A kept profile ID, read on first use from the system configuration, else the first profile.
-uint32_t configured_id(uint32_t &id, const char *item) {
-    if (!id) {
-        id = ucdb().get_u32(item);
-        if (!valid_id(id)) id = 1;
-    }
-    return id;
-}
+// nn_ac numbers the profiles from 1 (ConfigIdNum), NET from 0.
+bool valid_id(uint32_t id) { return id >= 1 && id <= net::kProfileCount; }
 
 } // namespace
 
@@ -122,7 +96,7 @@ HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(ac_connect()); }
 HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(ac_connect()); }
 HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
     if (!ARG(0)) RETURN(kAcInvalidPointer);
-    st8(ARG(0), net::online() && net::host_interface().address);
+    st8(ARG(0), net::connected());
     if (ARG(1)) st32(ARG(1), 0);
     RETURN(kSuccess);
 }
@@ -138,39 +112,42 @@ HLE(CheckInfraConnectionEnabled__Q2_2nn2acFPQ3_2nn2ac10InfraCheck) {
 
 // (NicType, MacAddress *)
 HLE(GetMacAddress__Q2_2nn2acFQ3_2nn2ac7NicTypePQ3_2nn2ac10MacAddress) {
-    memcpy(MEM(ARG(1)), kMacAddress, sizeof kMacAddress);
+    memcpy(MEM(ARG(1)), net::kMacAddress, sizeof net::kMacAddress);
     RETURN(kSuccess);
 }
 
 // (ConfigIdNum, bool *)
 HLE(IsConfigExisting__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPb) {
-    if (ARG(1)) st8(ARG(1), valid_id(ARG(0)) && g_profiles.exists[ARG(0)]);
+    if (ARG(1)) st8(ARG(1), valid_id(ARG(0)) && net::profile_exists(ARG(0) - 1));
     RETURN(kSuccess);
 }
 
-// (ConfigIdNum, netconf_profile *): the caller passes a 0x280 byte profile. A profile never saved reads
-// as empty: the console keeps a file for each of the six, saved or not (NETCfg0.xml to NETCfg5.xml), and
-// the Internet Browser stops when its startup profile does not read (inferred).
+// (ConfigIdNum, netconf_profile *): a profile never saved reads as empty. The console keeps a file for
+// each of the six, saved or not (NETCfg0.xml to NETCfg5.xml), and the Internet Browser stops when its
+// startup profile does not read (inferred).
 HLE(ReadConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumP16netconf_profile_) {
     if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
-    memcpy(MEM(ARG(1)), g_profiles.data[ARG(0)].data(), kNetconfProfileSize);
+    net::Profile profile = net::read_profile(ARG(0) - 1);
+    memcpy(MEM(ARG(1)), profile.data(), net::kProfileSize);
     RETURN(kSuccess);
 }
 // (ConfigIdNum, const netconf_profile *)
 HLE(WriteConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPC16netconf_profile_) {
     if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
-    memcpy(g_profiles.data[ARG(0)].data(), MEM(ARG(1)), kNetconfProfileSize);
-    g_profiles.exists[ARG(0)] = true;
+    net::Profile profile;
+    memcpy(profile.data(), MEM(ARG(1)), net::kProfileSize);
+    net::write_profile(ARG(0) - 1, profile);
     RETURN(kSuccess);
 }
 HLE(DeleteConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
     if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
-    g_profiles.data[ARG(0)].fill(0);
-    g_profiles.exists[ARG(0)] = false;
+    net::delete_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }
 HLE(SetValidFlag__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumb) {
-    RETURN(valid_id(ARG(0)) && g_profiles.exists[ARG(0)] ? kSuccess : kResultNoConfig);
+    if (!valid_id(ARG(0)) || !net::profile_exists(ARG(0) - 1)) RETURN(kResultNoConfig);
+    net::set_profile_valid(ARG(0) - 1, ARG(1) & 0xFF);
+    RETURN(kSuccess);
 }
 // The AOSS (automatic setup) settings are accepted and not kept: nothing reads them back.
 HLE(WriteAossConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPC12aoss_config_) {
@@ -178,23 +155,21 @@ HLE(WriteAossConfig__Q2_2nn2acFQ3_2nn2ac11ConfigIdNumPC12aoss_config_) {
 }
 
 HLE(GetStartupId__Q2_2nn2acFPQ3_2nn2ac11ConfigIdNum) {
-    uint32_t id = configured_id(g_profiles.startup_id, "NETCmn.default_netconf");
-    if (ARG(0)) st32(ARG(0), id);
+    if (ARG(0)) st32(ARG(0), net::startup_profile() + 1);
     RETURN(kSuccess);
 }
 HLE(SetStartupId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
     if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
-    g_profiles.startup_id = ARG(0);
+    net::set_startup_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }
 HLE(GetCompatId__Q2_2nn2acFPQ3_2nn2ac11ConfigIdNum) {
-    uint32_t id = configured_id(g_profiles.compat_id, "NETCmn.compat_default_id");
-    if (ARG(0)) st32(ARG(0), id);
+    if (ARG(0)) st32(ARG(0), net::compat_profile() + 1);
     RETURN(kSuccess);
 }
 HLE(SetCompatId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
     if (!valid_id(ARG(0))) RETURN(kResultNoConfig);
-    g_profiles.compat_id = ARG(0);
+    net::set_compat_profile(ARG(0) - 1);
     RETURN(kSuccess);
 }
 HLE(GetLastErrorCode__Q2_2nn2acFPUi) {

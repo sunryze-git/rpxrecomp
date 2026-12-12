@@ -992,6 +992,8 @@ const Interface &host_interface() {
     return found;
 }
 
+bool connected() { return online() && host_interface().address; }
+
 HostSocket::~HostSocket() {
     if (fd >= 0) ::close(fd);
 }
