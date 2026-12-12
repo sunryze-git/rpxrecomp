@@ -88,7 +88,8 @@ Item {
                     readonly property bool selected: nav.current === index
                     width: label.implicitWidth + 2 * (shell.narrow ? Theme.s3 : Theme.s4)
                     height: tabs.height
-                    activeFocusOnTab: selected
+                    // Selection changes before focus moves to the new tab.
+                    activeFocusOnTab: selected || activeFocus
                     Keys.onReturnPressed: shell.step(true)
                     Keys.onEnterPressed: shell.step(true)
                     Keys.onSpacePressed: shell.step(true)
