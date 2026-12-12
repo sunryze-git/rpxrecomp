@@ -250,6 +250,7 @@ public:
 class Aim {
     Motion pose;
     Vec3 mouse, acceleration;
+    Direction sensor_frame;
     uint64_t last_gyro = 0, last_event = 0, last_poll = 0;
     bool have_acc = false, active = false;
     MotionMode mode = MotionMode::Off;
@@ -267,13 +268,21 @@ public:
         const auto *v = event.data;
         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return;
         if (event.sensor == SDL_SENSOR_ACCEL) {
-            acceleration = Vec3{v[0], -v[1], v[2]} * (1 / SDL_STANDARD_GRAVITY);
+            Vec3 acc = Vec3{v[0], -v[1], v[2]} * (1 / SDL_STANDARD_GRAVITY);
+            if (!have_acc) {
+                // A controller resting on its grips can point below horizontal. Treat its
+                // initial pitch as the GamePad's holding pose, preserving roll and later motion.
+                if (std::abs(acc.length() - 1) > 0.15f || std::hypot(acc.y, acc.z) < 0.5f) return;
+                float pitch = std::atan2(-acc.z, -acc.y);
+                sensor_frame.rotate({(Motion::pitch - pitch) / (2 * std::numbers::pi_v<float>), 0, 0});
+            }
+            acceleration = sensor_frame.transform(acc);
             have_acc = true;
         } else if (event.sensor == SDL_SENSOR_GYRO) {
             uint64_t time = event.sensor_timestamp ? event.sensor_timestamp : event.timestamp;
             if (last_gyro && time > last_gyro && time - last_gyro <= 100'000'000) {
                 float seconds = float(time - last_gyro) * 1e-9f;
-                Vec3 rate{-v[0], v[1], -v[2]};
+                Vec3 rate = sensor_frame.transform({-v[0], v[1], -v[2]});
                 if (rate.length() < 0.01f) rate = {};
                 pose.move(rate * (seconds / (2 * std::numbers::pi_v<float>)), seconds);
             } else pose.gyro = {};

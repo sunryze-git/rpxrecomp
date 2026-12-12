@@ -138,7 +138,8 @@ are tracked separately so either can hold a button. Only the GamePad exists, so 
 still reports no controller.
 
 Settings > Controls > Motion input defaults to Auto. The first SDL gamepad with a working gyro
-supplies motion, including its accelerometer when available. Without a gyro, hold the right mouse
+supplies motion, including its accelerometer when available. Cafe uses the controller's initial
+pitch as neutral, so hold it comfortably when starting a game. Without a gyro, hold the right mouse
 button and drag over a guest view to aim. Mouse forces that behavior even with a gyro connected.
 Stick uses the right stick for motion and keeps its guest axes centered. Off holds the virtual
 GamePad still. The left mouse button remains available for the stylus.
