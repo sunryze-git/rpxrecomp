@@ -77,6 +77,8 @@ int main() {
     check_sizes(buffer,0,4200,1,avx2);
     check_sizes(buffer,1u << 20,(1u << 20)+130,1,avx2);
     check_sizes(buffer,3686400,3686400,1,avx2);
+    // Hashes from 2 MiB on are summed in runs on host workers.
+    check_sizes(buffer,(2u << 20)-64,(2u << 20)+70,1,avx2);
     check_sizes(buffer,4u << 20,4u << 20,1,avx2);
 
     check_maximum_size(avx2);

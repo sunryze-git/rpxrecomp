@@ -512,6 +512,6 @@ check-shot-diff:
 check-render-gate:
 	python3 render_gate_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h ../runtime/host_workers.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp
+	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
