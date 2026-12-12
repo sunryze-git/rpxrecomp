@@ -450,6 +450,7 @@ abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = fa
     if (has_snapshot && use_direct_emitter()) {
         options.emitter = abi::SpirvEmitter::Direct;
         options.use_demote = use_demote;
+        options.fast_math = fast_shader_math();
     }
     return options;
 }

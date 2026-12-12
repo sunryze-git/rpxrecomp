@@ -294,6 +294,18 @@ void test_sample_vs_and_ps() {
     gx2::compile_stage(sampled, direct);
     assert(sampled.error.empty() && sampled.spirv.size() < words);
     run_spirv_val(sampled.spirv, "hardware_border_ps");
+    // Fast math has its own module key, so exact and fast stages never share a cache entry.
+    const auto exact = gx2::make_stage_module_digest(sampled, direct);
+    const auto exact_words = sampled.spirv;
+    direct.fast_math = true;
+    assert(gx2::make_stage_module_digest(sampled, direct) != exact);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv != exact_words);
+    run_spirv_val(sampled.spirv, "fast_math_ps");
+    direct.fast_math = false;
+    std::vector<uint32_t> exact_key;
+    gx2::abi::StageCompileOptions{}.serialize(exact_key);
+    assert(exact_key.size() == 3);
     auto vertex = build_sample_vs(false);
     direct.omit_soft_border = false;
     const auto generic = gx2::make_stage_module_digest(vertex, direct);
@@ -3228,6 +3240,7 @@ void test_stream_capture_and_geometry_execution() {
         auto sc = gx2::translate_stream_capture_glsl(vin);
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter ? gx2::abi::SpirvEmitter::Direct : gx2::abi::SpirvEmitter::Shaderc;
+        options.fast_math = emitter == 2;
         gx2::compile_stage(sc, options);
         if (!sc.recipe.error.empty()) std::fprintf(stderr, "%s: %s\n", label, sc.recipe.error.c_str());
         assert(sc.recipe.error.empty());
@@ -3279,7 +3292,8 @@ void test_stream_capture_and_geometry_execution() {
 
     // 1b. DX9 multiply semantics: MUL, MULADD and DOT4 give 0 * x = 0 (also for x = inf), their IEEE
     //     variants keep NaN, and the *_CLAMPED transcendentals saturate. R2 is the missing attribute (0,0,0,1).
-    for (int emitter = 0; emitter < 2; ++emitter) {
+    //     Emitter 2 is the direct emitter with fast math, where every multiply follows IEEE.
+    for (int emitter = 0; emitter < 3; ++emitter) {
         constexpr uint32_t kInf = 0x7F800000u;
         const uint32_t results[6] = {3, 4, 5, 6, 7, 8};
         std::vector<uint32_t> alu;
@@ -3314,20 +3328,22 @@ void test_stream_capture_and_geometry_execution() {
         auto out_words = run_alu_kernel(emitter, alu, 4 + 1 + 4 + 1 + 2 + 1 + 4 + 1 + 4 + 1 + 3, 3, 6, "dx9_mul_exec");
         const float *out = reinterpret_cast<const float *>(out_words.data());
         const float inf = std::bit_cast<float>(kInf), fmax = std::numeric_limits<float>::max();
+        const char *names[] = {"shaderc", "direct", "direct fast"};
         auto expect = [&](uint32_t reg, uint32_t chan, float want) {
             float got = out[reg * 4u + chan];
             bool same = std::isnan(want) ? std::isnan(got) : got == want;
-            if (!same) std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", emitter ? "direct" : "shaderc", results[reg] , "xyzw"[chan], got, want);
+            if (!same) std::fprintf(stderr, "dx9 mul %s: R%u.%c = %g, want %g\n", names[emitter], results[reg], "xyzw"[chan], got, want);
             assert(same);
         };
         const float nan = std::numeric_limits<float>::quiet_NaN();
-        for (uint32_t c = 0; c < 3; ++c) expect(0, c, 0.0f);   // MUL: 0 * inf = 0
+        const float dx9_zero = emitter == 2 ? nan : 0.0f;
+        for (uint32_t c = 0; c < 3; ++c) expect(0, c, dx9_zero); // MUL: 0 * inf = 0
         expect(0, 3, inf);
         for (uint32_t c = 0; c < 3; ++c) expect(1, c, nan);    // MUL_IEEE: 0 * inf = NaN
         expect(1, 3, inf);
-        expect(2, 0, 0.0f);                                    // MULADD
+        expect(2, 0, dx9_zero);                                // MULADD
         expect(2, 1, nan);                                     // MULADD_IEEE
-        for (uint32_t c = 0; c < 4; ++c) expect(3, c, 2.0f);   // DOT4 skips the 0 * inf terms
+        for (uint32_t c = 0; c < 4; ++c) expect(3, c, emitter == 2 ? nan : 2.0f); // DOT4 skips the 0 * inf terms
         for (uint32_t c = 0; c < 4; ++c) expect(4, c, nan);    // DOT4_IEEE
         expect(5, 0, fmax);                                    // RECIP_CLAMPED(0)
         expect(5, 1, -fmax);                                   // LOG_CLAMPED(0)
