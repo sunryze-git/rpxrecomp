@@ -29,7 +29,9 @@ CafeButton {
             if (event.isAutoRepeat) return
             const modifiers = [Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_unknown]
             if (modifiers.includes(event.key)) return
-            if (event.key !== Qt.Key_Escape && !Preferences.bind(control.target, event.key)) {
+            // The controller's B arrives as Back, which cancels like Escape.
+            const cancel = event.key === Qt.Key_Escape || event.key === Qt.Key_Back
+            if (!cancel && !Preferences.bind(control.target, event.key)) {
                 control.reserved = true
                 return
             }

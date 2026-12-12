@@ -350,6 +350,49 @@ void test_adpcm_overflow(uint8_t *memory) {
     assert(buses[kTv][0][0][0] == 32767.0f);
 }
 
+void test_voice_offsets_before_data(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.interpolate = false;
+    constexpr uint32_t data = 3600, earlier = data - 8;
+    voice.data = data;
+    voice.format = kFormatAdpcm;
+    voice.streaming = voice.loop = true;
+    voice.current = voice.end_offset = 15;
+    st8(data + 7, 0x04);
+    st8(earlier + 1, 0x3E);
+    call(impl_AXSetVoiceLoopOffsetEx, {voice.addr, 2, earlier});
+    float out[3];
+    assert(render(voice, out, 3) == 3);
+    assert(out[0] == 4 && out[1] == 3 && out[2] == -2);
+    assert(voice.loop_count == 1);
+    assert(call(impl_AXGetVoiceCurrentOffsetEx, {voice.addr, earlier}) == 4);
+
+    voice.streaming = voice.loop = false;
+    st8(earlier, 1);
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, earlier});
+    assert(render(voice, out, 2) == 2);
+    assert(out[0] == 6 && out[1] == -4);
+
+    st16(data - 2, 0x127F);
+    st16(data, 0x3400);
+    voice.format = kFormatPcm16;
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, data - 2});
+    assert(render(voice, out, 2) == 2);
+    assert(out[0] == 0x127F && out[1] == 0x3400);
+    voice.format = kFormatPcm8;
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, data - 1});
+    call(impl_AXSetVoiceEndOffsetEx, {voice.addr, 0, data - 1});
+    assert(render(voice, out, 2) == 1);
+    assert(out[0] == 0x7F00 && !voice.running);
+}
+
 void test_stream_lifetime(uint8_t *memory) {
     assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
     Process process;
@@ -453,6 +496,7 @@ int main() {
     test_stolen_voice_is_silent(memory);
     test_stolen_voice_reset_by_quit(memory);
     test_adpcm_overflow(memory);
+    test_voice_offsets_before_data(memory);
     test_src_clamp(memory);
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;

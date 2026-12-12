@@ -11,7 +11,8 @@ class Preferences : public QObject {
     QML_ELEMENT
     QML_SINGLETON
     // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, sharp, fullscreen),
-    // audio, controls, keyboard ("bind.a" and so on, a Qt::Key), appearance and engine.
+    // graphics (resolutionScale, vsync, performanceOverlay), audio, controls, keyboard ("bind.a" and so on,
+    // a Qt::Key), appearance and engine.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
     // Whether the menu covers the guest. The menu can mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)
@@ -19,7 +20,7 @@ class Preferences : public QObject {
     Q_PROPERTY(bool appActive READ appActive WRITE setAppActive NOTIFY changed)
     // A key is being captured for a binding, so Escape belongs to that.
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY changed)
-    // An engine setting differs from the one this run started with, so it waits for a restart.
+    // A setting read only at start differs from the one this run started with, so it waits for a restart.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
 
 public:
@@ -27,6 +28,8 @@ public:
     static void setHost(const CafeUiHost *host);
     // The environment variables the saved engine settings stand for, read before anything else starts.
     static void exportEnvironment(void (*set)(const char *name, const char *value));
+    // A setting as saved, for what is read before the interface loads.
+    static QVariant saved(const QString &name);
 
     QVariantMap values() const { return current; }
     bool menuOpen() const { return menu_open; }
@@ -39,7 +42,7 @@ public:
 
     int integer(const QString &key) const { return current.value(key).toInt(); }
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
-    // Puts every setting of a group (display, audio, controls, keyboard, appearance, engine) back.
+    // Puts every setting of a group (display, graphics, audio, controls, keyboard, appearance, engine) back.
     Q_INVOKABLE void reset(const QString &group);
     // Binds a key to a keyboard button. A key another button holds goes to this one's old key.
     Q_INVOKABLE bool bind(const QString &button, int key);

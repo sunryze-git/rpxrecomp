@@ -7,6 +7,7 @@ Button {
     property bool danger: false
     // No fill or border until hovered, for actions that should not compete with the main one.
     property bool quiet: false
+    property int alignment: Text.AlignHCenter
 
     implicitHeight: Theme.controlHeight
     leftPadding: Theme.s4
@@ -22,7 +23,7 @@ Button {
         opacity: control.enabled ? 1 : 0.7
         font.pixelSize: Theme.tLabel
         font.weight: Font.Medium
-        horizontalAlignment: Text.AlignHCenter
+        horizontalAlignment: control.alignment
         verticalAlignment: Text.AlignVCenter
     }
     background: Rectangle {
