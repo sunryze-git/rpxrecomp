@@ -2510,7 +2510,7 @@ struct Raster::Impl {
     }
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
-                                  bool tex_soft_border = false) {
+                                  bool tex_soft_border = false, VkDeviceAddress ring_address = 0) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
         if (staged_cb_epoch != cb_epoch || staged_batch != batch) sync_cb_caches(cb_epoch, batch);
@@ -2608,6 +2608,11 @@ struct Raster::Impl {
                 auto bsize = std::min(block.size,limit);
                 if (!bsize) continue;
                 uint32_t tail_size = ring && regs ? std::min(regs->ring_tail.size,limit-bsize) : 0;
+                if (ring && ring_address && !tail_size) {
+                    blocks[i].address = abi::make_bda(ring_address);
+                    blocks[i].vector_count = bsize/16;
+                    continue;
+                }
                 const uint64_t ubo_key = (batch && !tail_size) ? ((uint64_t(block.addr) << 32) | bsize) : 0;
                 if (ubo_key) {
                     const size_t uh = ((ubo_key ^ (ubo_key >> 27)) * 0x9E3779B97F4A7C15ull) >> 54;
@@ -2807,7 +2812,8 @@ struct Raster::Impl {
     }
 
     void capture_vertices(const State &s, std::span<const uint32_t> vertices, uint32_t per,
-                          uint32_t instances, uint32_t first_instance) {
+                          uint32_t instances, uint32_t first_instance,
+                          const Recorder::ImmutableSlice &ring = {}, Recorder::ImmutableSlice *produced = nullptr) {
         if (vertices.empty() || !instances) return;
         const auto &regs = *s.shader_regs;
         auto &stream = *regs.stream_out;
@@ -2902,7 +2908,8 @@ struct Raster::Impl {
             r.flush_barriers();
             abi::PushConstants push{};
             abi::StageData cap_stage{};
-            push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft);
+            if (ring.owner) r.retain(ring.owner);
+            push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
             abi::VsReflection fetch;
@@ -2911,7 +2918,17 @@ struct Raster::Impl {
                 fetch_inputs.decode(s,shader_bytes,resources.current_batch());
             fetch_records(r,resources,fetch_inputs,layout,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
-            auto capture = r.upload_data(std::as_bytes(std::span(contents)),16);
+            const auto bytes = std::as_bytes(std::span(contents));
+            Recorder::BufferSlice capture;
+            // Only a complete, contiguous stream zero can serve as the next stage's ring.
+            if (produced && n == plan.vertex_count && ranges[0].size && !(ranges[0].size & 15) &&
+                ranges[0].size == stream.buffers[0].size) {
+                *produced = r.immutable_data(bytes,16);
+                r.retain(produced->owner);
+                capture = produced->slice;
+            } else {
+                capture = r.upload_data(bytes,16);
+            }
             const auto dispatch = pack_stream_capture_dispatch(mask,n,input_words,in.address,capture.address,target);
             if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
             for (const auto &output : dispatch.recipe.publication_ranges) {
@@ -2962,7 +2979,9 @@ struct Raster::Impl {
         es.buffers[0] = input;
         regs.stream_out = &es;
         const unsigned head = input.size/(4*input.stride);
-        capture_vertices(stage,vertices.first(head),1,1,instance);
+        Recorder::ImmutableSlice es_ring, gs_ring;
+        const bool contiguous = !tail.size && !overlaps({input.addr,input.size},{output.addr,output.size});
+        capture_vertices(stage,vertices.first(head),1,1,instance,{},contiguous ? &es_ring : nullptr);
         if (es.written[0] != input.size/4) return false;
         if (tail.size) {
             es.buffers[0] = tail;
@@ -2995,7 +3014,11 @@ struct Raster::Impl {
         auto &primitive_ids = gs_prim_ids_scratch;
         primitive_ids.resize(primitives);
         std::iota(primitive_ids.begin(),primitive_ids.end(),0);
-        capture_vertices(stage,primitive_ids,1,1,0);
+        const auto *stream = s.shader_regs->stream_out;
+        const bool aliases_output = stream && std::ranges::any_of(stream->buffers,[&](Binding buffer) {
+            return buffer.size && overlaps({buffer.addr,buffer.size},{output.addr,output.size});
+        });
+        capture_vertices(stage,primitive_ids,1,1,0,es_ring,aliases_output ? nullptr : &gs_ring);
         if (!gs.written[1]) return true;
         if (gs.written[1] != markers.size()) return false;
 
@@ -3017,7 +3040,7 @@ struct Raster::Impl {
             unsigned first = 0;
             for (unsigned i = 0; i < max_emit && markers[base+i]; ++i) {
                 if (markers[base+i] == 1 && i+1 < max_emit && markers[base+i+1]) continue;
-                draw(stage,output_modes[g.primitive],i+1-first,0,0,base+first,1);
+                draw(stage,output_modes[g.primitive],i+1-first,0,0,base+first,1,gs_ring);
                 first = i+1;
             }
         }
@@ -3053,7 +3076,7 @@ struct Raster::Impl {
     }
 
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
-              uint32_t offset, uint32_t instances) {
+              uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {}) {
         if (!count || !instances || !s.vertex_shader) return;
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
@@ -3065,7 +3088,7 @@ struct Raster::Impl {
                 const uint32_t per = mode == 1 ? 1 : mode <= 3 ? 2 : 3;
                 auto vertices = mode <= 6 ? latte::geometry_vertices(indices_for(nullptr,1,count,type,address,offset,false).data,mode)
                                           : indices_for(regs,mode,count,type,address,offset,false).data;
-                capture_vertices(s,vertices,per,instances,0);
+                capture_vertices(s,vertices,per,instances,0,ring);
                 if (!regs->stream_out->rasterize) return;
             }
         }
@@ -3350,7 +3373,8 @@ struct Raster::Impl {
             batch_draw_states.push_back(dyn);
         const uint16_t dyn_idx = uint16_t(batch_draw_states.size()-1);
         abi::PushConstants push{};
-        push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft);
+        if (ring.owner) retain_batch_owner(ring.owner);
+        push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,ring.slice.address);
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft);
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;

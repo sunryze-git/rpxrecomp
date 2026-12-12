@@ -168,7 +168,7 @@ public:
     void to_present(const ImagePtr &image);
     void sampled(const ImagePtr &image, VkPipelineStageFlags2 stage);
     BufferSlice upload_data(std::span<const std::byte> bytes, VkDeviceSize alignment);
-    ImmutableSlice immutable_data(std::span<const std::byte> bytes);
+    ImmutableSlice immutable_data(std::span<const std::byte> bytes, VkDeviceSize alignment = 4);
     struct StageUpload { VkDeviceAddress address; std::byte *bytes; };
     StageUpload reserve_stage(size_t bytes);
     BufferSlice upload_copy_data(std::span<const std::byte> bytes);

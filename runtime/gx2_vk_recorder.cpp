@@ -723,8 +723,10 @@ std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes)
     VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    // Geometry ring consumers can read the same result in later submissions.
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = input.buffer;
     barrier.offset = input.offset;
@@ -832,13 +834,13 @@ Recorder::StageUpload Recorder::reserve_stage(size_t bytes) try {
     throw;
 }
 
-Recorder::ImmutableSlice Recorder::immutable_data(std::span<const std::byte> bytes) {
+Recorder::ImmutableSlice Recorder::immutable_data(std::span<const std::byte> bytes, VkDeviceSize alignment) {
     if (bytes.empty() || bytes.size() > SIZE_MAX - 3) throw std::invalid_argument("invalid immutable upload");
     const auto padded = (bytes.size() + 3) & ~size_t(3);
     activity.upload_bytes += padded;
     VkDeviceSize offset = 0;
     if (immutable_page) {
-        const auto alignment = immutable_page->coherent ? 4 : device.properties.limits.nonCoherentAtomSize;
+        if (!immutable_page->coherent) alignment = std::max(alignment,device.properties.limits.nonCoherentAtomSize);
         offset = (immutable_page->used + alignment - 1) & ~(alignment - 1);
     }
     if (!immutable_page || offset > immutable_page->size || padded > immutable_page->size - offset) {

@@ -1,6 +1,7 @@
 // Render an oversized triangle covering a 32x32 target, then flip the AVM address.
 // The two pixel shaders differ only in their export swizzle.
 #include "gx2.h"
+#include "gx2_frame_stats.h"
 #include "latte_cp.h"
 #include "latte_formats.h"
 #include "latte_indices.h"
@@ -3340,7 +3341,9 @@ void stream_statistics(latte::Processor &cp) {
 }
 
 void geometry_rings(latte::Processor &cp, bool high = false) {
-    constexpr unsigned es = 0x1800, gs = 0x1A00, copy = 0x1C00, input = 0x9000;
+    constexpr unsigned es = 0x1800, gs = 0x1A00, copy = 0x1C00;
+    const unsigned input = high ? 0x1e000 : 0x9000, input_stride = high ? 1024 : 4;
+    const unsigned input_blocks = high ? (input_stride*4*6)/256 : 1;
     const unsigned output = high ? 0x26000 : 0xa000, stride = high ? 0x5000 : 12;
     const unsigned ring_blocks = high ? (stride*4*2)/256 : 1;
     constexpr uint32_t rgba = 0x688, eop = 1u << 21;
@@ -3369,7 +3372,7 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
     cf(copy,1,1 << 15,(0x20u << 23) | (1 << 12));
     cf(copy,2,60 | (1 << 13) | (1 << 15),(0x28u << 23) | rgba | eop);
     cf(ps,0,0,(0x28u << 23) | eop | 4 | (5 << 3) | (4 << 6) | (5 << 9));
-    memset(ram+input,0xCA,256); memset(ram+output,0xDA,ring_blocks*256); memset(ram+0xB000,0xEA,256);
+    memset(ram+input,0xCA,input_blocks*256); memset(ram+output,0xDA,ring_blocks*256); memset(ram+0xB000,0xEA,256);
     if (high) {
         std::copy_n(MEM(positions),24,MEM(positions+24));
         st32(positions+24,std::bit_cast<uint32_t>(-2.f));
@@ -3379,24 +3382,31 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
     submit(cp,{0x28A40/4,3, 0x28A6C/4,2, 0x28880/4,es >> 8, 0x28884/4,2,
                0x2886C/4,gs >> 8, 0x28870/4,23, 0x28858/4,copy >> 8, 0x2885C/4,6,
                0x289C0/4,0xC0, 0x281C0/4,1,
-               0x8C40/4,input >> 8, 0x8C44/4,1, 0x8C48/4,output >> 8, 0x8C4C/4,ring_blocks,
-               0x288A8/4,4, 0x288AC/4,stride, 0x288C8/4,4,
+               0x8C40/4,input >> 8, 0x8C44/4,input_blocks, 0x8C48/4,output >> 8, 0x8C4C/4,ring_blocks,
+               0x288A8/4,input_stride, 0x288AC/4,stride, 0x288C8/4,4,
                0x28AB0/4,1, 0x28B20/4,1, 0x28AD0/4,64, 0x28AD4/4,1, 0x28AD8/4,0xB0,
                0xC0043400,0,0,0,0,0, 0xC0012D00,high ? 6u : 3u,2});
     assert(cp.read(0x28ADC) == (high ? 6u : 3u));
     for (unsigned i = 0; i < 3; i++) {
         uint32_t xy[2];
-        memcpy(xy,ram+input+16*i,8);
+        const auto *vertex = ram+input+input_stride*4*i;
+        memcpy(xy,vertex,8);
         assert(xy[0] == ld32(positions+8*i) && xy[1] == ld32(positions+8*i+4));
         uint32_t z;
         memcpy(&z, ram+output+16*i+8, 4);
-        assert(z == depth && !memcmp(ram+input+16*i,ram+output+16*i,8));
-        assert(!memcmp(ram+input+16*i+12,ram+output+16*i+12,4) && !memcmp(ram+0xB000+4*i,xy,4));
+        assert(z == depth && !memcmp(vertex,ram+output+16*i,8));
+        assert(!memcmp(vertex+12,ram+output+16*i+12,4) && !memcmp(ram+0xB000+4*i,xy,4));
     }
     auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     assert(pixels.size() == 4096);
     for (size_t i = 0; i < pixels.size(); i += 4) assert(!pixels[i] && pixels[i+1] == 255);
     if (high) {
+        CafeUiPerformance sample{};
+        gx2::vk::frame_stats.poll(true,sample);
+        // Allow both initial rings, one marker per output vertex and less than a second input ring.
+        const auto initial = (input_blocks+ring_blocks)*256 + (stride/4)*2*4;
+        assert(sample.frames == 1 && sample.uploaded < initial + input_blocks*256);
+        assert(ld32(input+input_stride*4-4) == 0xcacacaca);
         uint32_t ring_x, stream_x;
         memcpy(&ring_x,MEM(output+stride*4),4);
         memcpy(&stream_x,MEM(0xb000+12),4);
@@ -4881,6 +4891,7 @@ int main(int argc, char **argv) {
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {
+                if (name == "geometry-high-ring") gx2::vk::frame_stats.enabled = true;
                 draw(cp,false);
                 if (name == "stream-capture") stream_capture(cp);
                 else geometry_rings(cp,name == "geometry-high-ring");
