@@ -2,6 +2,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <cstdint>
+#include "performance.h"
 
 extern "C" {
 
@@ -19,7 +20,7 @@ struct CafeUiTitle {
 };
 
 struct CafeUiHost {
-    void (*performance)(bool show, char *out, uint32_t size);
+    void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
     VkInstance instance;
     VkPhysicalDevice gpu;

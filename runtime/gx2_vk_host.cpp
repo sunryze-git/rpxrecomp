@@ -212,7 +212,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
     CafeUiHost host{};
-    host.performance = [](bool show, char *out, uint32_t size) { frame_stats.poll(show, out, size); };
+    host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
     host.titles = titles.data();
     host.title_count = uint32_t(titles.size());
     if (library.launch) host.launch = [](void *, uint64_t id) {

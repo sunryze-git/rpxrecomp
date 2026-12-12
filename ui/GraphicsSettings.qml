@@ -33,7 +33,7 @@ Column {
     SettingGroup { text: "Overlay" }
     SettingRow {
         title: "Performance overlay"
-        detail: "Show frame rate and timings while a title runs. Press F3 to toggle it."
+        detail: "Press F3 to show frame times, draw calls, transfers and shader activity."
         CafeSwitch {
             label: "Performance overlay"
             checked: values.performanceOverlay

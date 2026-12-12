@@ -78,29 +78,18 @@ Item {
         onActivated: Preferences.set("performanceOverlay", !Preferences.values.performanceOverlay)
     }
 
-    Rectangle {
+    PerformanceOverlay {
         id: performance
         visible: Preferences.values.performanceOverlay && !root.shellShown
-        onVisibleChanged: metrics.text = guest.performance(visible)
+        onVisibleChanged: stats = guest.performance(visible)
+        titleId: session.titleId || root.launchedId
         x: 12
         y: 12
-        width: metrics.implicitWidth + 24
-        height: metrics.implicitHeight + 16
-        radius: 6
-        color: "#d0101620"
-
-        Text {
-            id: metrics
-            anchors.centerIn: parent
-            font.family: "monospace"
-            font.pixelSize: 14
-            color: "white"
-        }
         Timer {
             interval: 500
             repeat: true
             running: performance.visible
-            onTriggered: metrics.text = guest.performance(true)
+            onTriggered: performance.stats = guest.performance(true)
         }
     }
 

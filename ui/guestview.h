@@ -28,7 +28,7 @@ public:
     bool live() const { return has_frame; }
     int screens() const { return screens_; }
     void setScreens(int value);
-    Q_INVOKABLE QString performance(bool show);
+    Q_INVOKABLE QVariantMap performance(bool show);
     // The host has a new frame. Any thread.
     static void frameReady();
     static void setHost(const CafeUiHost *host);

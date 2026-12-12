@@ -22,10 +22,26 @@ bool holding = false; // main thread
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
 
-QString GuestView::performance(bool show) {
-    char text[256]{};
-    if (host && host->performance) host->performance(show, text, sizeof(text));
-    return QString::fromUtf8(text);
+QVariantMap GuestView::performance(bool show) {
+    CafeUiPerformance s;
+    if (host && host->performance) host->performance(show, &s);
+    if (!show) return {};
+
+    QVariantList history;
+    for (uint32_t i = 0; i < s.count; ++i) history.append(s.intervals[i] / 1e6);
+    QVariantMap result{{"history", history}, {"capacity", int(s.capacity)},
+                       {"width", int(frame.width)}, {"height", int(frame.height)}};
+    if (!s.elapsed) return result;
+    const double frames = s.frames, ms = frames * 1e6, mib = frames * 1048576;
+    result.insert({{"fps", frames * 1e9 / s.elapsed}, {"average", s.elapsed / ms},
+                   {"longest", s.longest / 1e6}, {"draws", s.draws / frames},
+                   {"cpu", s.draw_cpu / ms}, {"drawTime", s.draw_time / ms},
+                   {"wait", s.waits / ms}, {"readback", s.readback / ms},
+                   {"submits", s.submits / frames}, {"upload", s.uploaded / mib},
+                   {"download", s.downloaded / mib}, {"stages", double(s.stages)},
+                   {"pipelines", double(s.pipelines)}, {"cached", double(s.cached)},
+                   {"deferred", double(s.deferred)}, {"frames", frames}});
+    return result;
 }
 
 bool GuestView::hasInput() {

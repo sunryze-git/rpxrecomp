@@ -10,28 +10,33 @@ using latte::Result;
 namespace {
 void performance_overlay() {
     gx2::vk::FrameStats stats;
-    char text[256];
+    CafeUiPerformance sample;
     auto flip = [&](uint64_t interval) {
-        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8);
+        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8, 1024, 512, 2);
     };
-    stats.poll(true, text, sizeof text);
+    stats.poll(true, sample);
     flip(1000000000);
     flip(10000000);
     flip(30000000);
-    stats.poll(true, text, sizeof text);
-    assert(strstr(text, "50.0 FPS   20.0 ms   max 30.0 ms"));
-    assert(strstr(text, "Draws 42   CPU 1.0 ms   wall 2.0 ms"));
-    assert(strstr(text, "Wait 3.0 ms   readback 4.0 ms   submits 5.0"));
-    assert(strstr(text, "New stages 12   pipelines 14   deferred 16"));
-    stats.poll(true, text, sizeof text);
-    assert(strstr(text, "Waiting"));
+    stats.poll(true, sample);
+    assert(sample.frames == 2 && sample.elapsed == 40000000 && sample.longest == 30000000);
+    assert(sample.draws == 84 && sample.draw_cpu == 2000000 && sample.draw_time == 4000000);
+    assert(sample.waits == 6000000 && sample.readback == 8000000 && sample.submits == 10);
+    assert(sample.stages == 12 && sample.pipelines == 14 && sample.deferred == 16);
+    assert(sample.uploaded == 2048 && sample.downloaded == 1024 && sample.cached == 4);
+    stats.poll(true, sample);
+    assert(!sample.frames && sample.count == 2 && sample.intervals[1] == 30000000);
+    for (unsigned i = 1; i <= sample.capacity + 3; ++i) flip(i);
+    stats.poll(true, sample);
+    assert(sample.count == sample.capacity && sample.frames == sample.capacity + 3);
+    for (unsigned i = 0; i < sample.count; ++i) assert(sample.intervals[i] == i + 4);
     flip(10000000);
-    stats.poll(false, text, sizeof text);
-    assert(!stats.enabled);
-    stats.poll(true, text, sizeof text);
+    stats.poll(false, sample);
+    assert(!stats.enabled && !sample.count);
+    stats.poll(true, sample);
     flip(10000000);
-    stats.poll(true, text, sizeof text);
-    assert(strstr(text, "Waiting"));
+    stats.poll(true, sample);
+    assert(!sample.frames && !sample.count);
 }
 
 uint8_t ram[4096];
