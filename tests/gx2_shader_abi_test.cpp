@@ -297,8 +297,14 @@ void test_sample_vs_and_ps() {
     auto vertex = build_sample_vs(false);
     direct.omit_soft_border = false;
     const auto generic = gx2::make_stage_module_digest(vertex, direct);
-    direct.fetch_formats = {0x1e, 0x0e};
-    assert(gx2::make_stage_module_digest(vertex, direct) != generic);
+    direct.fetch_formats = {{0xc1e, 0xb08, true}, {0xc0e, 0xb20, true}};
+    const auto aligned = gx2::make_stage_module_digest(vertex, direct);
+    assert(aligned != generic);
+    direct.fetch_formats[0].word_aligned = false;
+    assert(gx2::make_stage_module_digest(vertex, direct) != aligned);
+    direct.fetch_formats[0].word_aligned = true;
+    direct.fetch_formats[0].selectors = 0x688;
+    assert(gx2::make_stage_module_digest(vertex, direct) != aligned);
     gx2::compile_stage(vertex, direct);
     assert(vertex.error.empty());
     run_spirv_val(vertex.spirv, "fixed_fetch_vs");
@@ -4327,7 +4333,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
     frecs[1].address = gx2::abi::make_bda(bda + 0x3000);
     frecs[1].byte_length = sizeof(quad_col);
     frecs[1].stride = 4u;
-    frecs[1].format = gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, false, 0u, false, gx2::abi::IndexMode::Vertex);
+    frecs[1].format = gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, false, 0u, true, gx2::abi::IndexMode::Vertex);
     frecs[1].selectors = gx2::abi::pack_fetch_selectors(0, 1, 2, 3);
     std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
     uint8_t texels[4 * 4 * 4]{};
@@ -4421,6 +4427,30 @@ void test_direct_vs_shaderc_vulkan_parity() {
     assert(std::abs(int(px_bd[0]) - 64) <= 1 && std::abs(int(px_bd[1]) - 128) <= 1 &&
            std::abs(int(px_bd[2]) - 191) <= 1 && px_bd[3] == 255u);
     assert(std::memcmp(px_bs, px_bd, 16u * 16u * 4u) == 0);
+
+    auto compare_fetch = [&] {
+        std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
+        auto fixed = opt_d;
+        for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors, true});
+        auto stage = gx2::translate_vs(vs_a_in, fixed);
+        assert(stage.error.empty() && stage.spirv.size() < vs_a_d.spirv.size());
+        run_spirv_val(stage.spirv, "parity_vs_fixed");
+        auto pipe = make_pipe(stage.spirv, ps_a_d.spirv);
+        run_draw(pipe_a_d, 2u, 0x5000u);
+        run_draw(pipe, 2u, 0x6000u);
+        assert(std::memcmp(px_as, px_ad, 16u * 16u * 4u) == 0);
+        vkDestroyPipeline(dev, pipe, nullptr);
+    };
+    compare_fetch();
+    frecs[1].selectors = gx2::abi::pack_fetch_selectors(2, 1, 4, 5);
+    frecs[1].divisor = 1;
+    for (uint32_t format : {0x1a, 0x19, 0x1b, 0x0f, 0x10, 0x20}) {
+        frecs[1].format = gx2::abi::pack_fetch_format(format, gx2::abi::FetchNumFormat::Normalized,
+            true, format & 3, true, gx2::abi::IndexMode::InstanceDivided);
+        compare_fetch();
+    }
+    frecs[0].byte_length -= 1;
+    compare_fetch();
 
     vkDestroyPipeline(dev, pipe_b_d, nullptr);
     vkDestroyPipeline(dev, pipe_b_s, nullptr);

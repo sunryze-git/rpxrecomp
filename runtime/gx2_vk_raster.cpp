@@ -297,7 +297,7 @@ template<typename Stage> struct StageVariant {
     std::shared_ptr<StageTask<Stage>> task;
 };
 struct PipelineSet {
-    std::vector<uint32_t> fetch_formats;
+    std::vector<abi::FetchLayout> fetch_formats;
     std::array<StageVariant<TranslatedVs>,2> compiled_vs;
     std::map<PipelineState, PipelineSlot> pipelines;
     uint64_t pipeline_epoch{};
@@ -1492,19 +1492,24 @@ struct Raster::Impl {
         return it->second.task;
     }
 
-    PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout) {
+    PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout, const State &state) {
         const auto &semantics = program.vs.reflection.attribute_semantics;
         if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16)
             return program.generic;
-        // Specialize one layout so the driver can fold the format decoder for each attribute.
+        // Specialize one layout, including the alignment guaranteed by the current bindings.
         // The generic pipeline handles every other layout without multiplying shader variants.
         auto &fixed = program.specialized;
-        std::array<uint32_t,16> formats;
+        std::array<abi::FetchLayout,16> formats;
         for (size_t n = 0; n < semantics.size(); ++n) {
             if (semantics[n] >= layout->by_semantic.size()) return program.generic;
             const auto i = layout->by_semantic[semantics[n]];
-            formats[n] = i < 0 ? uint32_t(abi::IndexMode::Missing) << abi::kFetchIndexModeShift :
-                                 layout->prepared[i].packed_format;
+            if (i < 0) {
+                formats[n].format = uint32_t(abi::IndexMode::Missing) << abi::kFetchIndexModeShift;
+            } else {
+                const auto &attr = layout->prepared[i];
+                const auto stride = state.attrib_buffers[attr.buffer].stride;
+                formats[n] = {attr.packed_format, attr.packed_selectors, ((attr.offset | stride) & 3) == 0};
+            }
             if (fixed && fixed->fetch_formats[n] != formats[n]) return program.generic;
         }
         if (!fixed) {
@@ -3226,7 +3231,7 @@ struct Raster::Impl {
         dyn.primitive = index.primitive;
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,resources.current_batch());
-        auto &set = pipelines_for(prog, layout);
+        auto &set = pipelines_for(prog, layout, s);
         PipelineSlot *slot_ptr = (set.last_slot && same_pipeline_state(set.last_state, state, device.eds3_blend)) ? set.last_slot : nullptr;
         if (!slot_ptr) {
             auto &slot = set.pipelines[state];

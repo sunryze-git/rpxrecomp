@@ -590,13 +590,19 @@ enum class SpirvEmitter : uint8_t {
     Direct = 1,
 };
 
+struct FetchLayout {
+    uint32_t format{}, selectors{};
+    bool word_aligned{};
+    constexpr bool operator==(const FetchLayout &) const = default;
+};
+
 struct StageCompileOptions {
     uint32_t abi_version = kShaderAbiVersion;
     ShaderOptLevel opt_level = ShaderOptLevel::Zero;
     SpirvEmitter emitter = SpirvEmitter::Shaderc;
     bool use_demote = false;
     bool omit_soft_border = false;
-    std::vector<uint32_t> fetch_formats;
+    std::vector<FetchLayout> fetch_formats;
 
     void serialize(std::vector<uint32_t> &out) const;
     constexpr bool operator==(const StageCompileOptions &) const = default;
@@ -806,7 +812,11 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));
-        out.insert(out.end(), fetch_formats.begin(), fetch_formats.end());
+        for (const auto &fetch : fetch_formats) {
+            append_u32(out, fetch.format);
+            append_u32(out, fetch.selectors);
+            append_u32(out, fetch.word_aligned);
+        }
     }
 }
 
