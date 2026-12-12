@@ -48,6 +48,17 @@ Column {
         }
     }
 
+    SettingGroup { text: "Installed titles" }
+    SettingRow {
+        title: "Allow fake-signed titles"
+        detail: "Accept invalid ticket and title metadata signatures from homebrew installers."
+        CafeSwitch {
+            label: "Allow fake-signed titles"
+            checked: values.allowFakesigned
+            onToggled: Preferences.set("allowFakesigned", checked)
+        }
+    }
+
     SettingGroup { text: "Network" }
     SettingRow {
         title: "Internet access"

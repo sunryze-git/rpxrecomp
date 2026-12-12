@@ -8,6 +8,8 @@ struct Process;
 
 namespace iosu {
 
+constexpr uint32_t kMcpPid = 1;
+
 // Loads an iosu.so, starts its processes and returns once MCP has started the PowerPC side. Without
 // the file the runtime has no IOSU processes. Before any process runs, `before_processes` gets the
 // PIDs the bundle has, a bit each; the host stands in for the others.

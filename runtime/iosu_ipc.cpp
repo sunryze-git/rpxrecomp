@@ -270,7 +270,7 @@ int32_t call_device(Handle &handle, uint32_t pid, uint32_t command, const std::a
     case kIoctl:
         return device.ioctl(handle.fd, {args[0], {args[1], args[2]}, {args[3], args[4]}});
     case kIoctlv: {
-        ios::Ioctlv request{args[0], {}, {}};
+        ios::Ioctlv request{args[0], {}, {}, pid};
         for (uint32_t i = 0; i < args[1] + args[2]; i++) {
             uint32_t entry = args[3] + i * kVectorSize;
             (i < args[1] ? request.in : request.out).push_back({ild32(entry), ild32(entry + 4)});
@@ -782,7 +782,6 @@ std::set<std::string> &g_bridged = *new std::set<std::string>;
 
 // The PowerPC kernel's client, and its /dev/ppc_app command that waits for MCP's start.
 constexpr uint32_t kPpcKernel = kProcessCount, kPpcAppStartup = 0xB0;
-constexpr uint32_t kMcpPid = 1;
 // The PowerPC kernel's requests to MCP for a process (0xfff18370, 0xfff18820, 0xfff186f4): ioctls
 // to /dev/mcp with a 0x12D8-byte block, the title at +0 and the RAM partition at +0x18. MCP writes
 // the prepared title's cos.xml values back into the block.
