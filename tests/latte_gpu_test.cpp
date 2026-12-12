@@ -1170,13 +1170,15 @@ void render_to_mip() {
     // A cropped sample alternates between the base target and the rebuilt mip chain.
     auto cropped = tex;
     cropped.surface.width = 60;
+    auto cropped_base = cropped;
+    cropped_base.view_num_mips = 1;
     draw(level_target(0),{1,0,0,1});
-    const auto base = resources.sample(cropped).image;
+    const auto base = resources.sample(cropped_base).image;
     draw(level_target(1),{0,1,0,1});
     const auto chain = resources.sample(cropped).image;
     assert(base->info.mips == 1 && chain->info.mips == 3);
     draw(level_target(0),{0,0,1,1});
-    assert(resources.sample(cropped).image == base);
+    assert(resources.sample(cropped_base).image == base);
     const auto first = recorder.readback_plane(base,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
     assert(std::equal(colors[2].begin(),colors[2].end(),first.begin()));
     draw(level_target(1),{1,0,0,1});
