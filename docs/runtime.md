@@ -163,8 +163,9 @@ startup, the host asks `cafe_ui_environment` for the variables a non-default cho
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
 directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the
-NAND lock before resetting. Reset moves the existing tree to a sibling with the suffix `.backup`
-before creating a fresh NAND. Move any previous backup first. The Logs page shows stderr.
+NAND lock before resetting. Reset moves the existing tree to a sibling named `nand.backup <date> <time>`
+before creating a fresh NAND. Pull and Build run `scripts/setup.sh` in their own process group,
+which Cancel stops. The Logs page shows stderr.
 
 Settings > Display > Placement puts the GamePad screen in the window beside the TV, hides it, or shows it
 in a window of its own. The second window is another `QQuickView` of the library on the same engine,
