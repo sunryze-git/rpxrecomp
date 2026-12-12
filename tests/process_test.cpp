@@ -20,6 +20,7 @@ void entry(PPCContext *) {}
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
 const char *thread_label() { return "test"; }
 void memory_init(uint32_t) {}
+ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) { return flip; }
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
 bool wait_threads_stopped(Process &process) {
