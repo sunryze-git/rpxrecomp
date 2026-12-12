@@ -57,6 +57,7 @@ Item {
             parent: flick
             anchors.fill: parent
             acceptedButtons: Qt.NoButton
+            cursorShape: undefined // Let the controls underneath choose the cursor.
             scrollGestureEnabled: false
             onWheel: event => {
                 // Wayland can report both deltas for a high-resolution mouse wheel.
