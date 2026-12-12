@@ -12,8 +12,6 @@ CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pk
 
 RUNTIME_SOURCES := $(filter-out $(RUNTIME)/gx2_shader_reflect.cpp,$(wildcard $(RUNTIME)/*.cpp))
 ifdef WINDOWS
-# Sockets and TLS stay offline (net_win32.cpp) until they use Winsock.
-RUNTIME_SOURCES := $(filter-out $(RUNTIME)/ios_socket.cpp $(RUNTIME)/ios_nssl.cpp,$(RUNTIME_SOURCES))
 CXXFLAGS += -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS
 endif
 OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
@@ -29,7 +27,7 @@ host: $(HOST)/cafe.exe
 $(HOST)/cafe.exe $(HOST)/libcafe.dll.a &: $(OBJECTS)
 	$(CXX) -o $(HOST)/cafe.exe $(OBJECTS) $(LDFLAGS) \
 	    -static-libgcc -static-libstdc++ -Wl,--export-all-symbols -Wl,--out-implib,$(HOST)/libcafe.dll.a \
-	    $(filter-out -mwindows,$(shell pkg-config --libs $(RUNTIME_PACKAGES))) -lpthread
+	    $(filter-out -mwindows,$(shell pkg-config --libs $(RUNTIME_PACKAGES))) -lpthread -lws2_32 -liphlpapi
 else
 # Qt generates and links the QML resources into the same executable as the runtime.
 UI := $(abspath $(RUNTIME)/../ui)

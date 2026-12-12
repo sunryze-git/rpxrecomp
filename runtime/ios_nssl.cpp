@@ -13,8 +13,8 @@
 #include "ios.h"
 #include "nand.h"
 #include "net.h"
+#include "net_host.h"
 #include "runtime.h"
-#include <arpa/inet.h>
 #include <cstring>
 #include <fstream>
 #include <map>
