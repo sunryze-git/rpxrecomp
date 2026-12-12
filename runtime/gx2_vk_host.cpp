@@ -3,7 +3,6 @@
 #include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "../ui/cafe_ui.h"
-#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <fstream>
@@ -80,10 +79,6 @@ struct Session {
     pad::Gamepads pads;
     pad::Router router;
     pad::SharedTuning tuning;
-    // Each view of the interface shows one of the images of its ring at a time, and Qt may still read the
-    // previous ones. The rings are indexed by the screens they show.
-    std::array<std::array<ImagePtr, 4>, 4> rings;
-    std::array<size_t, 4> ring_next{};
 
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
@@ -106,24 +101,6 @@ struct Session {
         const pad::Tuning tuned = tuning.load();
         on_pad(pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned));
         for (const auto &key : keys) send(key);
-    }
-    // Composes the given screens (CafeUiScreens) of the shown scan buffers into an image of the given
-    // size. False before the first flip.
-    bool compose_for_ui(unsigned screens, uint32_t width, uint32_t height, CafeUiFrame &out) {
-        const auto front = display.snapshot();
-        if (!(screens & 3) || !((screens & (1u << kTv) && front.images[kTv]) || (screens & (1u << kDrc) && front.images[kDrc])))
-            return false;
-        auto &ring = rings[screens & 3];
-        if (!ring[0] || ring[0]->extent.width != width || ring[0]->extent.height != height) {
-            device.idle();
-            for (auto &image : ring) image = std::make_shared<gx2::vk::Image>(device, VkExtent2D{width, height});
-        }
-        const auto &target = ring[ring_next[screens & 3]++ % ring.size()];
-        display.compose_offscreen(target, screens);
-        presenter.sampled(target, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
-        presenter.submit();
-        out = {target->handle, width, height};
-        return true;
     }
 };
 
@@ -161,31 +138,6 @@ struct EventLoop {
 };
 
 EventLoop loop;
-
-// Qt does not see the controllers. This thread reads them: the guest gets their input directly and
-// the menu gets key events through the library.
-class PadThread {
-    std::atomic<bool> running{true};
-    std::thread thread;
-
-public:
-    PadThread(Session &session, const Ui &ui) : thread([this, &session, &ui] {
-        const auto send = [&](const pad::MenuKey &key) { ui.key(key.key, key.down, key.repeat); };
-        while (running) {
-            SDL_Event event;
-            if (SDL_WaitEventTimeout(&event, session.pads.connected() ? 16 : 250)) {
-                session.pads.handle(event);
-                while (SDL_PollEvent(&event)) session.pads.handle(event);
-            }
-            session.route_pads(pad::Target(ui.input_target()), send);
-        }
-        on_pad({});
-    }) {}
-    ~PadThread() {
-        running = false;
-        thread.join();
-    }
-};
 
 // Before the host starts over. The library shows stderr in its log through a pipe that dies with this
 // process, and keeps the real one in CAFE_STDERR_FD: the new process must start on the real one or its
@@ -266,7 +218,9 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.unlock_queue = [](void *user) { static_cast<Session *>(user)->device.unlock_queue(); };
     host.frame = [](void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out) {
         try {
-            return static_cast<Session *>(user)->compose_for_ui(screens, width, height, *out);
+            auto image = static_cast<Session *>(user)->display.ui_frame(screens, {width, height});
+            *out = {image, width, height};
+            return image != VK_NULL_HANDLE;
         } catch (const std::exception &e) {
             log_line("Frame composition failed: %s", e.what());
             return false;
@@ -276,8 +230,25 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
         on_pointer(static_cast<Session *>(user)->display.layout_for(screens), x, y, width, height, pressed);
     };
-    PadThread pads(session, ui);
-    return ui.run(&host);
+    host.poll_events = [](void *user) {
+        auto &session = *static_cast<Session *>(user);
+        SDL_Event event;
+        for (unsigned i = 0; i < 64 && SDL_PollEvent(&event); ++i) {
+            if (event.type == SDL_EVENT_QUIT) {
+                quit(0);
+                return 0;
+            }
+            session.pads.handle(event);
+        }
+        const auto &ui = *loop.ui;
+        session.route_pads(pad::Target(ui.input_target()), [&](const pad::MenuKey &key) {
+            ui.key(key.key, key.down, key.repeat);
+        });
+        return session.pads.connected() ? 16 : 250;
+    };
+    const int status = ui.run(&host);
+    on_pad({});
+    return status;
 }
 
 void handle(const SDL_Event &e, Session &session) {

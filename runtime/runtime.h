@@ -109,6 +109,9 @@ struct ImportState {
 // touches guest memory acts for one process, set with ProcessScope.
 struct Process {
     static constexpr size_t kMaxLocals = 64;
+    // Guest slots and host addresses can both be reused while a reply or a scan frame is pending.
+    inline static std::atomic<uint64_t> next_instance{1};
+    const uint64_t instance = next_instance.fetch_add(1, std::memory_order_relaxed);
     uint8_t *mem = nullptr; // host address of guest address 0
     const RecompBundle *bundle = nullptr; // the recompiled program it runs
     uint32_t upid = 15;
@@ -150,6 +153,12 @@ uint32_t bundle_link_or_zero(const char *name);
 inline Arena &system_arena(const char *caller = __builtin_FUNCTION()) { return current_process(caller).system_arena; }
 // Every live process, oldest first.
 const std::vector<Process *> &processes();
+// Revalidate a process after dropping the runtime lock. Its address may have been reused.
+inline Process *process_by_instance(uint64_t instance) {
+    for (Process *process : processes())
+        if (process->instance == instance) return process;
+    return nullptr;
+}
 
 // Makes a process the calling thread's until the scope ends.
 class ProcessScope {

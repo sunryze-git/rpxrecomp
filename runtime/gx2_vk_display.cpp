@@ -1,4 +1,5 @@
 #include "gx2_vk_display.h"
+#include "runtime.h"
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
 #include <bit>
@@ -180,20 +181,20 @@ void Display::restore_surface() {
 }
 
 Display::Producer::Producer(Display &display, Recorder &recorder, Process &process)
-    : display(display), recorder(recorder), process(process) {
+    : display(display), recorder(recorder), instance(process.instance) {
     std::lock_guard guard(display.scan_lock);
-    display.closed_producers.erase(&process);
-    display.fronts.try_emplace(&process);
+    display.closed_producers.erase(instance);
+    display.fronts.try_emplace(instance);
 }
 
 Display::Producer::~Producer() {
     std::lock_guard guard(display.scan_lock);
-    display.closed_producers.insert(&process);
+    display.closed_producers.insert(instance);
     display.prune_fronts();
 }
 
 void Display::prune_fronts() {
-    Process *shown = selection.shown();
+    uint64_t shown = selection.shown();
     for (auto it = closed_producers.begin(); it != closed_producers.end(); ) {
         if (*it != shown) {
             fronts.erase(*it);
@@ -232,7 +233,7 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from) 
 Display::Frame Display::Producer::flip() {
     uint64_t ready = recorder.submit();
     std::lock_guard guard(display.scan_lock);
-    auto &frame = display.fronts.at(&process);
+    auto &frame = display.fronts.at(instance);
     bool copied = false;
     for (size_t i = 0; i < scans.size(); ++i) {
         auto &scan = scans[i];
@@ -244,14 +245,14 @@ Display::Frame Display::Producer::flip() {
         scan.receipt.reset();
     }
     frame.ready = ready;
-    display.selection.flipped(&process, copied);
+    display.selection.flipped(instance, copied);
     display.prune_fronts();
     return frame;
 }
 
 void Display::set_owner(Process *process) {
     std::lock_guard guard(scan_lock);
-    selection.set_owner(process);
+    selection.set_owner(process ? process->instance : 0);
     prune_fronts();
 }
 
@@ -263,7 +264,7 @@ Display::Frame Display::snapshot() const {
 
 Display::Frame Display::front(Process *process) const {
     std::lock_guard guard(scan_lock);
-    auto it = fronts.find(process);
+    auto it = fronts.find(process ? process->instance : 0);
     return it == fronts.end() ? Frame{} : it->second;
 }
 
@@ -295,25 +296,54 @@ ImagePtr Display::saved_frame(display::Output output, unsigned set) const {
     return saved.at(set).at(output);
 }
 
-display::ScreenLayout Display::compose(const ImagePtr &to, float density, unsigned screens) {
+Display::Composition Display::composition(unsigned screens) const {
     // Fronts were submitted to this graphics queue before publication. Taking
     // references under the lock keeps the producer from reusing them as backs.
     auto frame = snapshot();
     const ImagePtr tv = screens & (1u << display::kTv) ? frame.images[display::kTv] : ImagePtr{};
-    const bool gamepad_shown = screens == 1u << display::kDrc || (screens & (1u << display::kDrc) && gamepad);
-    const ImagePtr drc = gamepad_shown ? frame.images[display::kDrc] : ImagePtr{};
+    const ImagePtr drc = screens & (1u << display::kDrc) ? frame.images[display::kDrc] : ImagePtr{};
+    const bool show_drc = screens == 1u << display::kDrc || gamepad;
+    const bool both = tv && drc && show_drc;
+    return {tv, show_drc ? drc : ImagePtr{}, both ? arrangement.load() : display::Arrangement::Auto,
+            both && swap_screens, sharp, tv || drc, both ? gamepad_scale.load() : 1.0};
+}
+
+VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
+    auto source = composition(screens);
+    if (!source.live || !extent.width || !extent.height) return {};
+    auto &ring = ui_rings[screens & 3];
+    const auto &current = ring.images[ring.current];
+    if (current && same(current->extent, extent) && ring.source == source) return current->handle;
+
+    const size_t next = (ring.current + 1) % ring.images.size();
+    auto &target = ring.images[next];
+    if (!target || !same(target->extent, extent)) {
+        // The next submission retires after Qt's earlier reads on this queue.
+        if (target) recorder.retain(target);
+        target = std::make_shared<Image>(device, extent);
+    }
+    auto layout = compose(target, 1, source);
+    recorder.sampled(target, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    recorder.submit();
+    ui_layouts[screens & 3] = layout;
+    ring.source = std::move(source);
+    ring.current = next;
+    return target->handle;
+}
+
+display::ScreenLayout Display::compose(const ImagePtr &to, float density, const Composition &source) {
     auto size = [](const ImagePtr &im) {
         return im ? SDL_Point{int(im->extent.width), int(im->extent.height)} : SDL_Point{};
     };
-    auto layout = display::screen_layout(size(tv), size(drc), to->extent.width, to->extent.height, density,
-                                         arrangement, swap_screens, gamepad_scale);
+    auto layout = display::screen_layout(size(source.tv), size(source.drc), to->extent.width, to->extent.height, density,
+                                         source.arrangement, source.swapped, source.scale);
     recorder.clear(to, {0, 0, 0, 1});
-    const VkFilter filter = sharp ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    const VkFilter filter = source.sharp ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     auto blit = [&](const ImagePtr &im, SDL_Rect r) {
         if (im) recorder.blit(im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, filter);
     };
-    blit(tv, layout.tv);
-    blit(drc, layout.drc);
+    blit(source.tv, layout.tv);
+    blit(source.drc, layout.drc);
     return layout;
 }
 
@@ -352,7 +382,7 @@ bool Display::present() {
             check(vkResetFences(device.logical(), 1, &t.fence), "reset present fence");
             t.pending = false;
         }
-        layout = compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window), 3);
+        layout = compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window), composition(3));
         if (t.linear) recorder.copy(t.linear, t.image);
         recorder.to_present(t.image);
         current->last_submit = recorder.submit(acquired, t.finished, 0, wait_stage);
