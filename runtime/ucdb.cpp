@@ -15,11 +15,7 @@ namespace {
 
 // The built-in factory state, used for items no file provides: the console as the system titles
 // expect it (set up, EULA accepted, English, USA) and the settings the runtime itself keeps.
-struct Default {
-    const char *name;
-    UcType type;
-    std::vector<uint8_t> bytes;
-};
+using Default = UcDb::Setting;
 
 const std::vector<Default> &defaults() {
     static const std::vector<Default> table = {
@@ -463,14 +459,15 @@ void UcDb::load(File &file, const std::string &root_key) {
     file.unreadable = true;
 }
 
-void UcDb::create(File &file, const std::string &root_key) {
+void UcDb::create(File &file, const std::string &root_key, const char *access, bool factory) {
     file.document = UcXml{};
     file.document.prolog = "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n";
     file.document.root.name = root_key;
-    file.document.root.attributes = {{"type", "complex"}, {"access", "777"}};
+    file.document.root.attributes = {{"type", "complex"}};
+    if (access) file.document.root.attributes.emplace_back("access", access);
     file.document.root.tail = "\n";
     file.present = true;
-    if (!file.defaulted) return;
+    if (!factory || !file.defaulted) return;
     for (const Default &entry : defaults()) {
         ItemName item = split(entry.name);
         if (item.root_key != root_key) continue;
@@ -546,12 +543,26 @@ std::vector<uint8_t> UcDb::read(const std::string &name, uint32_t size) {
     return bytes;
 }
 
+void UcDb::seed(const std::string &root, const std::vector<Setting> &items, const char *access) {
+    std::lock_guard lock(lock_);
+    ItemName key = split(root);
+    if (!key.valid || !key.path.empty()) return;
+    File &file = open_file(key);
+    if (file.unreadable) return;
+    if (!file.present) create(file, key.root_key, access, false);
+    for (const Setting &item : items) {
+        File *dirty = nullptr;
+        write_locked(root + "." + item.name, item.type, item.bytes.size(), item.bytes.data(), dirty, &file);
+    }
+    if (file.unsaved) save(file);
+}
+
 bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, const uint8_t *data,
-                        File *&dirty_file) {
+                        File *&dirty_file, File *seed) {
     dirty_file = nullptr;
     ItemName item = split(name);
     if (!item.valid || item.path.empty() || !type_name(type) || type == UcType::None || type == UcType::Complex) return false;
-    File &file = open_file(item);
+    File &file = seed ? *seed : open_file(item);
     if (!file.present) create(file, item.root_key);
 
     UcNode *node = &file.document.root;
@@ -567,7 +578,7 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
                 uint32_t width = integer_width(type);
                 child->attributes.emplace_back("length", std::to_string(width ? width : size));
             }
-            if (access) child->attributes.emplace_back("access", *access);
+            if (access && !seed) child->attributes.emplace_back("access", *access);
             created = last;
         } else if (!last ? node_type(*child) != UcType::Complex : !is_leaf(*child)) {
             return false;
@@ -576,9 +587,10 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
         node = child;
     }
 
+    if (seed && !created) return true;
     const std::string *length = node->attribute("length");
     std::vector<uint8_t> bytes = fit(node_type(*node), length ? (uint32_t)strtoul(length->c_str(), nullptr, 10) : 0, data, size);
-    overrides_.erase(name);
+    if (!seed) overrides_.erase(name);
     if (!created && bytes == node_bytes(*node)) return true;
     if (created) {
         node->text = render(node_type(*node), bytes, "");
