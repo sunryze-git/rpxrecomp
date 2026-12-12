@@ -5140,6 +5140,27 @@ void test_forward_branch_stack_depth() {
             run_spirv_val(quad.direct.spirv, "branch_depth_quad_pop");
         }
     }
+
+    // The loop occupies one entry only while its body runs. Later disjoint branches
+    // cannot overflow the stack, even if the shader has more than 16 pushes in all.
+    for (unsigned nested : {15u, 16u}) {
+        ProgramBuilder pb;
+        const uint32_t clause = nested + 6;
+        pb.add_cf(nested + 3, 6u << 23);
+        for (unsigned n = 0; n < nested; ++n) pb.add_cf(clause, 9u << 26);
+        pb.add_cf(nested + 2, 9u << 23);
+        pb.add_cf(1, 5u << 23);
+        pb.add_cf(clause, 9u << 26);
+        pb.add_cf(clause, 10u << 26);
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+        pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
+        auto ps = translate_ps_pair(pb);
+        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
+        assert((ps.shaderc.glsl.find("switch (pc)") != std::string::npos) == (nested == 16));
+        assert(spv_stores_to_named(ps.direct.spirv, "loop_steps") == (nested == 15 ? 2 : 1));
+        run_spirv_val(ps.shaderc.spirv, "loop_stack_shaderc");
+        run_spirv_val(ps.direct.spirv, "loop_stack_direct");
+    }
 }
 
 void test_loop_crossing_jump_target_falls_back() {

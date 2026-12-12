@@ -18,7 +18,6 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
         return value;
     };
     uint32_t pushes = 0, count = code.size() / 8;
-    bool loops = false;
     for (uint32_t pc = 0; pc < count; ++pc) {
         uint32_t hi = word(pc * 2 + 1);
         if (hi & (1u << 29)) {
@@ -30,14 +29,15 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
         if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
             (op == 0x0E && (hi & ((1u << 30) | (1u << 22) | (3u << 8)))) ||
             (op == 0x13 && (pc || (hi & (3u << 8))))) return true;
-        if (op == 4 || op == 6 || op == 7) { ++pushes; loops = true; }
+        if (op == 4 || op == 6 || op == 7) ++pushes;
         if (hi & (1u << 21)) { count = pc + 1; break; }
     }
     if (pushes <= 16) return false;
-    if (loops) return true;
 
     // Many disjoint branches can still fit the 16-entry stack. Bound both incoming paths at each join.
     std::vector<uint32_t> incoming(count);
+    struct Loop { uint32_t first, end, depth; };
+    std::vector<Loop> loops;
     uint32_t depth = 0;
     for (uint32_t pc = 0; pc < count; ++pc) {
         depth = std::max(depth, incoming[pc]);
@@ -52,7 +52,17 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
             continue;
         }
         uint32_t op = (hi >> 23) & 127, pop = hi & 7;
-        if (op == 0x0A || op == 0x0D) {
+        if (op == 4 || op == 6 || op == 7) {
+            uint32_t target = word(pc * 2);
+            if (pop || target <= pc + 1 || target > count || depth == 16) return true;
+            // Each iteration starts at the saved depth plus one. All exits restore it.
+            loops.push_back({pc + 1, target - 1, depth});
+            ++depth;
+        } else if (op == 5) {
+            if (loops.empty() || loops.back().end != pc || loops.back().first != word(pc * 2)) return true;
+            depth = loops.back().depth;
+            loops.pop_back();
+        } else if (op == 0x0A || op == 0x0D) {
             uint32_t target = word(pc * 2);
             if (target <= pc || target >= count || pop > depth) return true;
             incoming[target] = std::max(incoming[target], depth - pop);
@@ -61,7 +71,7 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
             depth -= pop;
         }
     }
-    return false;
+    return !loops.empty();
 }
 
 // A branch can skip the enclosing join by folding its trailing POPs into its own pop count.
