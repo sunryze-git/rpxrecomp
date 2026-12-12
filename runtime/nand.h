@@ -103,7 +103,7 @@ private:
     std::unordered_map<uint64_t, std::vector<std::string>> save_directories_;
 };
 
-// Where `rpxrecomp nand init` puts the user's NAND: ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand.
+// Where `roast nand init` puts the user's NAND: ${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand.
 // Empty when neither variable gives an absolute path.
 std::string nand_default_root();
 

@@ -1,4 +1,4 @@
-// Context switching for a process that runs all of coreinit recompiled (rpxrecomp --coreinit all):
+// Context switching for a process that runs all of coreinit recompiled (roast --coreinit all):
 // the kernel's system calls that set, save and load OSContexts, its timers and interrupt callbacks,
 // and the start of the process on its three cores (kernel.h).
 //

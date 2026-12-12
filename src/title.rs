@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn real_gx2_requires_both_libraries_and_reuses_explicit_inputs() {
-        let dir = std::env::temp_dir().join(format!("rpxrecomp-gx2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roastery-gx2-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut inputs = vec![PathBuf::from("title.rpx"), PathBuf::from("local/GX2.rpl")];
         assert!(add_graphics(&mut inputs, &dir).unwrap_err().contains("tcl.rpl"));
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn vol_has_the_account_directory() {
-        let scratch = std::env::temp_dir().join(format!("rpxrecomp-title-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("roastery-title-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let title = Title {
             name: "app".into(),

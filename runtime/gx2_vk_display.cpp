@@ -15,7 +15,7 @@ bool enqueued(VkResult r) {
 } // namespace
 
 Window create_window(int width, int height) {
-    Window window(SDL_CreateWindow("rpxrecomp", width, height,
+    Window window(SDL_CreateWindow("Roastery", width, height,
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY), SDL_DestroyWindow);
     if (!window) throw std::runtime_error(SDL_GetError());
     return window;

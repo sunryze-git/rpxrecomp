@@ -1,7 +1,11 @@
 [package]
-name = "rpxrecomp"
+name = "roastery"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "roast"
+path = "src/main.rs"
 
 [dependencies]
 flate2 = "1"

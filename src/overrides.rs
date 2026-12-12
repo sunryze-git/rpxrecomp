@@ -76,7 +76,7 @@ const COREINIT_DATA_ANCHOR: (u32, &str) = (0x1006_07B0, "__OSPlatformInfo");
 /// (fn_02003368): the system message queue init.
 const COREINIT_START: u32 = 0x0201_C948;
 
-/// With `--coreinit all`, the exports that stay on the host: the loader, whose work rpxrecomp does
+/// With `--coreinit all`, the exports that stay on the host: the loader, whose work roast does
 /// at build time, the system arena, logging, and the register accessors the host models, which on
 /// the console read the hardware directly. Everything else, the scheduler and the IPC driver
 /// included, runs as coreinit's own code.

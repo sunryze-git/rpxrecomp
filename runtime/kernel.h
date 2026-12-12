@@ -1,5 +1,5 @@
 // Host stand-in for the Cafe OS PowerPC kernel's process and foreground management: the system
-// calls that the recompiled coreinit makes (rpxrecomp --coreinit) for its process, title-switch and
+// calls that the recompiled coreinit makes (roast --coreinit) for its process, title-switch and
 // driver code. Nintendo's kernel is not available as code, so what each call does is inferred from
 // coreinit's callers and the console's logs; the handlers in kernel.cpp name the code they rely on.
 //
@@ -129,7 +129,7 @@ void deliver_message(uint32_t code);
 std::vector<uint8_t> save_copy_data();
 void load_copy_data(const std::vector<uint8_t> &data);
 
-// A process that runs all of coreinit recompiled (rpxrecomp --coreinit all) starts at coreinit's
+// A process that runs all of coreinit recompiled (roast --coreinit all) starts at coreinit's
 // own entry point and switches its contexts through the kernel's system calls (contexts.cpp).
 // runs_coreinit says whether the calling process's program is one.
 bool runs_coreinit();

@@ -14,14 +14,14 @@ use overrides::Coreinit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
-       rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
+const USAGE: &str = "usage: roast <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
+       roast <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
 options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
-       rpxrecomp nand init | migrate | verify | upgrade
-       rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
+       roast nand init | migrate | verify | upgrade
+       roast iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
                       [--listing <file>]
 Defaults: titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
---nand leaves out vol (use with rpxrecomp nand); --clean removes intermediate C/object files after linking.";
+--nand leaves out vol (use with roast nand); --clean removes intermediate C/object files after linking.";
 
 const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
 
@@ -423,7 +423,7 @@ fn recompile_title(
     recompile(&inputs, &sources, &options, coreinit)?;
 
     if use_nand {
-        println!("no vol: run with RECOMP_NAND, or with the NAND made by rpxrecomp nand init");
+        println!("no vol: run with RECOMP_NAND, or with the NAND made by roast nand init");
     } else {
         let vol = output.join("vol");
         let created =

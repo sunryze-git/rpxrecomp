@@ -1,4 +1,4 @@
-// Host side of the coreinit overrides (src/overrides.rs). With rpxrecomp --coreinit, the
+// Host side of the coreinit overrides (src/overrides.rs). With roast --coreinit, the
 // real coreinit's OSProc, OSDrivers and launch code runs recompiled, and the functions it calls
 // for scheduling, synchronization, IPC and logging come here. Most use the host implementation of
 // the export of the same name, so recompiled and host callers share one state.
@@ -58,7 +58,7 @@ FORWARD(IPCBufPoolFree)
 FORWARD(IOS_Open)
 FORWARD(IOS_Close)
 FORWARD(IOS_Ioctl)
-// The further exports that stay on the host with rpxrecomp --coreinit all.
+// The further exports that stay on the host with roast --coreinit all.
 FORWARD(IOS_Ioctlv)
 FORWARD(IOS_IoctlAsync)
 FORWARD(IOS_IoctlvAsync)

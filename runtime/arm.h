@@ -1,4 +1,4 @@
-// IOSU's ARM CPU state and the helpers that recompiled IOSU code is written in (rpxrecomp iosu).
+// IOSU's ARM CPU state and the helpers that recompiled IOSU code is written in (roast iosu).
 #pragma once
 #include <stdint.h>
 #include <string.h>

@@ -43,7 +43,7 @@ typedef struct {
     uint32_t is_func;
 } RecompExport;
 
-// A named function address in a module, for the host (rpxrecomp --coreinit).
+// A named function address in a module, for the host (roast --coreinit).
 typedef struct {
     const char *name;
     uint32_t addr;

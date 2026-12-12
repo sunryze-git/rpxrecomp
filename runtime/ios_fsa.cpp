@@ -1,5 +1,5 @@
 // /dev/fsa, IOSU's filesystem server, over the virtual NAND (nand.h). Processes that run coreinit's
-// own FS client (rpxrecomp --coreinit all) reach it; the others call the FS functions in fs.cpp.
+// own FS client (roast --coreinit all) reach it; the others call the FS functions in fs.cpp.
 // Each open is an FSA client with a working directory and its own open files and directories.
 //
 // Requests and responses have the layouts of wut's coreinit/filesystem_fsa.h: a 0x520-byte request

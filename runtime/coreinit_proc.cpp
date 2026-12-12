@@ -2,7 +2,7 @@
 // coreinit: the system message queue the kernel's messages arrive in, the release and acquire of
 // the foreground with the OSDriver callbacks, switch requests and call arguments, launches, and the
 // copy data. The kernel stand-in (kernel.cpp) keeps the processes and the foreground. Root runs
-// coreinit's own code for all of this instead (rpxrecomp --coreinit). The coreinit addresses named
+// coreinit's own code for all of this instead (roast --coreinit). The coreinit addresses named
 // here are where that code does the same.
 #include "kernel.h"
 #include "runtime.h"

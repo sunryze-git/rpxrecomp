@@ -406,11 +406,11 @@ static void test_unbuffered_writes(const fs::path &base) {
 static void test_default_root() {
     setenv("XDG_DATA_HOME", "/data", 1);
     setenv("HOME", "/home/user", 1);
-    CHECK(nand_default_root() == "/data/rpxrecomp/nand");
+    CHECK(nand_default_root() == "/data/roastery/nand");
     setenv("XDG_DATA_HOME", "", 1);
-    CHECK(nand_default_root() == "/home/user/.local/share/rpxrecomp/nand");
+    CHECK(nand_default_root() == "/home/user/.local/share/roastery/nand");
     setenv("XDG_DATA_HOME", "relative", 1);
-    CHECK(nand_default_root() == "/home/user/.local/share/rpxrecomp/nand");
+    CHECK(nand_default_root() == "/home/user/.local/share/roastery/nand");
     unsetenv("XDG_DATA_HOME");
     setenv("HOME", "", 1);
     CHECK(nand_default_root().empty());

@@ -117,9 +117,9 @@ std::string nand_change_dir(const std::string &cwd, const std::string &path) {
 
 std::string nand_default_root() {
     const char *data = getenv("XDG_DATA_HOME");
-    if (data && data[0] == '/') return std::string(data) + "/rpxrecomp/nand";
+    if (data && data[0] == '/') return std::string(data) + "/roastery/nand";
     const char *home = getenv("HOME");
-    if (home && home[0] == '/') return std::string(home) + "/.local/share/rpxrecomp/nand";
+    if (home && home[0] == '/') return std::string(home) + "/.local/share/roastery/nand";
     return {};
 }
 
@@ -139,7 +139,7 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
             unsigned long layout = strtoul(p, nullptr, 10);
             if (layout > 0 && layout < 2) {
                 error = "layout " + std::to_string(layout) +
-                        " is out of date; run `rpxrecomp nand upgrade " + root + "`";
+                        " is out of date; run `roast nand upgrade " + root + "`";
                 return nullptr;
             }
         }

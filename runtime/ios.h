@@ -134,7 +134,7 @@ int32_t ioctl(int32_t handle, const Ioctl &request);
 int32_t ioctlv(int32_t handle, uint32_t cmd, uint32_t in_count, uint32_t out_count, uint32_t vectors);
 
 // A message coreinit's own IPC driver on a core passes to the kernel with system call 0x2000
-// (rpxrecomp --coreinit all): the request runs at once and its result goes into the message.
+// (roast --coreinit all): the request runs at once and its result goes into the message.
 // Returns false when the device keeps the request.
 bool submit(uint32_t message, uint32_t core);
 

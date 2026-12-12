@@ -5,13 +5,13 @@
 One tree can hold the storage of every title instead of a `vol` per bundle:
 
 ```sh
-target/debug/rpxrecomp nand init --from build/dumps/console [<nand>]
-target/debug/rpxrecomp nand migrate build/recomp/bundles [<nand>]
-target/debug/rpxrecomp nand verify [<nand>]
-target/debug/rpxrecomp nand upgrade [--from <dumps>] [<nand>]
+target/debug/roast nand init --from build/dumps/console [<nand>]
+target/debug/roast nand migrate build/recomp/bundles [<nand>]
+target/debug/roast nand verify [<nand>]
+target/debug/roast nand upgrade [--from <dumps>] [<nand>]
 ```
 
-`<nand>` defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand`, where the programs
+`<nand>` defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand`, where the programs
 look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are the only copy.
 
 - `init` needs a directory that holds `storage_mlc01` with `system` beside it. It refuses a directory that is
@@ -68,10 +68,10 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | Variable | Effect |
 |---|---|
 | `RECOMP_VOL` | Host directory that stands in for `/vol` |
-| `RECOMP_NAND` | Host directory of a virtual NAND tree (`mlc`, `slc`, `ram`) that stands in for the console's volumes. The program takes the tree's lock and `ram` is emptied at start. `rpxrecomp nand init` creates one |
+| `RECOMP_NAND` | Host directory of a virtual NAND tree (`mlc`, `slc`, `ram`) that stands in for the console's volumes. The program takes the tree's lock and `ram` is emptied at start. `roast nand init` creates one |
 | `RECOMP_TRACE` | Log every imported function call with its arguments and result |
 | `RECOMP_SUMMARY` | Print call counts per imported function at exit |
-| `RECOMP_CRASH_DIR` | Directory for crash reports and the default IOSU log (default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |
+| `RECOMP_CRASH_DIR` | Directory for crash reports and the default IOSU log (default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/roastery/logs`) |
 | `RECOMP_TITLE_ID` | Hexadecimal title ID returned by `OSGetTitleID`, instead of the compiled-in one |
 | `RECOMP_GX2_LOG` | Log every GX2 command and surface size query |
 | `RECOMP_GX2_LISTS` | Log display lists as they are recorded and replayed |
@@ -91,8 +91,8 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_KERNEL_LOG` | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |
 | `RECOMP_COLD_BOOT` | `1` tells root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
 | `RECOMP_PPC_LOG` | File for the PowerPC side's system log (`OSReport` and the kernel's messages); default stdout, `-` for stderr |
-| `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
-| `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
+| `RECOMP_IOSU` | The `iosu.so` from `roast iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
+| `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/roastery/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
 | `RECOMP_STRICT_TICKETS` | Set to `1` to make MCP refuse launches when a title has no ES ticket in `slc/rights` (default: real tickets are verified when present, and missing tickets fall back with a log message) |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |
@@ -157,8 +157,8 @@ settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OP
 shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). At
 startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
-with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
-directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the
+with its own arguments, and Clear shader cache deletes `~/.cache/roastery/latte/vulkan` (not a
+directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `roast nand verify|init` and checks the
 NAND lock before resetting. Reset moves the existing tree to a sibling with the suffix `.backup`
 before creating a fresh NAND. Move any previous backup first. The Logs page shows stderr.
 
@@ -186,7 +186,7 @@ over the title it covers, and a title that fades in starts from the previous scr
 ## Storage and `/vol`
 
 The program takes its storage from `RECOMP_NAND`, else `RECOMP_VOL`, else the user's NAND at
-`${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand` if that directory exists, else `vol` beside the program's `.so`.
+`${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand` if that directory exists, else `vol` beside the program's `.so`.
 
 The `/vol` directory needs the title's files. A title build copies them; System Settings reads these:
 
@@ -230,7 +230,7 @@ in `build/dumps/console/system`).
 ## IOSU processes
 
 ```sh
-target/release/rpxrecomp iosu build/dumps/fw/fw-body.bin -o build/recomp/iosu --clean
+target/release/roast iosu build/dumps/fw/fw-body.bin -o build/recomp/iosu --clean
 ```
 
 reads the decrypted `fw.img` body and builds `iosu.so`, defaulting to `MCP`, `ACP`, `FPD`, and

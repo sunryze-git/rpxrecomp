@@ -1,6 +1,6 @@
 # System boot
 
-Besides single titles, rpxrecomp runs the console's own OS: `root`, the HOME Menu and the system
+Besides single titles, Roastery runs the console's own OS: `root`, the HOME Menu and the system
 applets, on top of a recompiled coreinit and the [IOSU processes](runtime.md#iosu-processes).
 
 ## Recompiled coreinit
@@ -26,7 +26,7 @@ To run root's boot this way:
 
 ```sh
 C=build/dumps/console/system/title/00050010/1000400a/code
-target/debug/rpxrecomp $C/root.rpx -o build/recomp/root --coreinit \
+target/debug/roast $C/root.rpx -o build/recomp/root --coreinit \
     OSGetSystemMessageQueue,OSReceiveMessage,OSSendAppSwitchRequest,OSReleaseForeground,\
 OSSavesDone_ReadyToRelease,OSGetCallArgs,OSEnableHomeButtonMenu,OSLaunchTitlel,OSGetTitleID,\
 __OSRecycle,__OSRootLoadShared,__OSZeroProcessMemory,__KernelGetInfo,__OSGetTransitionAudioBuffer,\

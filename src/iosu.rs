@@ -1,4 +1,4 @@
-//! IOSU processes recompiled from the retail `fw.img` body (rpxrecomp iosu).
+//! IOSU processes recompiled from the retail `fw.img` body (roast iosu).
 //!
 //! The body holds an ARM ELF at 0x604: one program header per segment, the owning process in
 //! bits 20 and up of the segment flags, and a note (type 6) with each process's launch record.

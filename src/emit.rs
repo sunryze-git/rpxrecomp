@@ -1337,7 +1337,7 @@ mod tests {
              c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
              if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0) return 1;\n  }\n  return 0;\n}\n",
         );
-        let dir = std::env::temp_dir().join(format!("rpxrecomp-setjmp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roastery-setjmp-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let (file, binary) = (dir.join("test.c"), dir.join("test"));
         fs::write(&file, source).unwrap();

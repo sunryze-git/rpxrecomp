@@ -98,9 +98,9 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     std::filesystem::path base;
     if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) base = override_dir;
     else if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg == '/')
-        base = std::filesystem::path(xdg)/"rpxrecomp"/"latte";
+        base = std::filesystem::path(xdg)/"roastery"/"latte";
     else if (const char *home = std::getenv("HOME"); home && *home)
-        base = std::filesystem::path(home)/".cache"/"rpxrecomp"/"latte";
+        base = std::filesystem::path(home)/".cache"/"roastery"/"latte";
     if (base.empty()) return;
     std::string id;
     constexpr char hex[] = "0123456789abcdef";

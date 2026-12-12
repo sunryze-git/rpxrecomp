@@ -53,7 +53,7 @@ void audio_set_device_volume(int device, float volume);
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run
-// from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/roastery/logs.
 std::string default_output_dir();
 void ppc_log_write(const char *text, size_t size);
 void iosu_log_write(const std::string &text);
@@ -143,7 +143,7 @@ inline Process &current_process(const char *caller = __builtin_FUNCTION()) {
 inline const RecompBundle &current_bundle(const char *caller = __builtin_FUNCTION()) {
     return *current_process(caller).bundle;
 }
-// A function address rpxrecomp --coreinit named for the host, in the current process's program.
+// A function address roast --coreinit named for the host, in the current process's program.
 uint32_t bundle_link(const char *name);
 // As bundle_link, but 0 when the program has no such address.
 uint32_t bundle_link_or_zero(const char *name);
@@ -321,7 +321,7 @@ struct GuestThread {
 void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
 // Starts a system thread, host code that calls guest code, on the given core or any at a guest
 // priority. On the host coreinit it is a host thread with a guest thread of its own. On the
-// recompiled coreinit (rpxrecomp --coreinit all) it is a coreinit thread, created through coreinit
+// recompiled coreinit (roast --coreinit all) it is a coreinit thread, created through coreinit
 // on the calling context, whose argument registers it keeps. Needs the runtime lock.
 void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
 // Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its

@@ -1,4 +1,4 @@
-// Tables rpxrecomp iosu generates for the runtime: the recompiled IOSU processes.
+// Tables roast iosu generates for the runtime: the recompiled IOSU processes.
 #pragma once
 #include "arm.h"
 

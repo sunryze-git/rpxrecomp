@@ -11,7 +11,7 @@
 #   --dumps <dir>        Dumps directory containing storage_mlc01/ and system/
 #   --fw <file>          Decrypted fw.img body for IOSU (default: build/dumps/fw/fw-body.bin)
 #   --out <dir>          Output tree (default: build/recomp)
-#   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/rpxrecomp/nand)
+#   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/roastery/nand)
 #   --title <name>       Build only the named bundle(s); may be repeated (e.g. --title menu)
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
@@ -29,7 +29,7 @@ cli=("${CAFE_DEBUG:-cafe-debug}")
 dumps=
 fw_body=${FW_BODY:-$repo/build/dumps/fw/fw-body.bin}
 out=$repo/build/recomp
-nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand}
+nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand}
 build=1
 clean=1
 selected_titles=()
@@ -86,13 +86,13 @@ fi
 
 [[ -d $dumps/storage_mlc01/sys/title ]] || die "$dumps/storage_mlc01/sys/title not found"
 
-echo "== rpxrecomp"
+echo "== roast"
 cargo build --release --manifest-path "$repo/Cargo.toml"
-rpxrecomp=$repo/target/release/rpxrecomp
+roast=$repo/target/release/roast
 
 if [[ -f $nand/nand.json ]]; then
     echo "== nand: checking $nand"
-    "$rpxrecomp" nand upgrade --from "$dumps" "$nand"
+    "$roast" nand upgrade --from "$dumps" "$nand"
     # Backfill sys/cert.sys if an older NAND lacks it or ES created it empty (needed for Mii Maker).
     if [[ -s $dumps/system/rights/sys/cert.sys && ! -s $nand/slc/rights/sys/cert.sys ]]; then
         mkdir -p "$nand/slc/rights/sys"
@@ -101,7 +101,7 @@ if [[ -f $nand/nand.json ]]; then
     fi
 else
     echo "== nand init ($nand)"
-    "$rpxrecomp" nand init --from "$dumps" "$nand"
+    "$roast" nand init --from "$dumps" "$nand"
 fi
 
 ((build)) || exit 0
@@ -116,13 +116,13 @@ echo "== host ($HOST/cafe)"
 make -f "$repo/runtime/host.mk" HOST="$HOST" -j"$(nproc)"
 
 echo "== iosu"
-"$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
+"$roast" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
 
 echo "== root"
-"$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
+"$roast" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
 
 titles=$dumps/storage_mlc01/sys/title
-# name:title directory:extra rpxrecomp options. HOME Menu uses slot hbm; overlay applets share slot overlay.
+# name:title directory:extra roast options. HOME Menu uses slot hbm; overlay applets share slot overlay.
 bundles=(
     "menu:00050010/10040100:"
     "set:00050010/10047100:"
@@ -158,12 +158,12 @@ for bundle in "${bundles[@]}"; do
     fi
     echo "== $name"
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${clean_flag[@]}" $options
+    "$roast" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${clean_flag[@]}" $options
 done
 
 echo
 echo "Built in $out ($(du -sh "$out" | cut -f1)); NAND at $nand."
-default_nand=${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand
+default_nand=${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand
 if [[ $nand == "$default_nand" ]]; then
     echo "Run: $out/host/cafe"
 else

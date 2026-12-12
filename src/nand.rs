@@ -18,11 +18,11 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
-       rpxrecomp nand migrate <bundles-dir> [<nand>]
-       rpxrecomp nand verify [<nand>]
-       rpxrecomp nand upgrade [<nand>]
-<nand> defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand";
+pub const USAGE: &str = "usage: roast nand init --from <dumps> [<nand>]
+       roast nand migrate <bundles-dir> [<nand>]
+       roast nand verify [<nand>]
+       roast nand upgrade [<nand>]
+<nand> defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/roastery/nand";
 
 /// Layout 1 kept the OS title on the MLC and had no `slccmpt`.
 const LAYOUT: u64 = 2;
@@ -78,7 +78,7 @@ pub fn default_root() -> Result<PathBuf, String> {
     let data = absolute("XDG_DATA_HOME")
         .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
         .ok_or("neither XDG_DATA_HOME nor HOME is an absolute path; name the NAND directory")?;
-    Ok(data.join("rpxrecomp/nand"))
+    Ok(data.join("roastery/nand"))
 }
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -157,7 +157,7 @@ impl Manifest {
         let layout = value.field("layout")?.number()?;
         if layout != expected {
             let upgrade = if layout < LAYOUT {
-                "; `rpxrecomp nand upgrade` brings it up to date"
+                "; `roast nand upgrade` brings it up to date"
             } else {
                 ""
             };
@@ -1212,7 +1212,7 @@ mod tests {
     impl Scratch {
         fn new(name: &str) -> Scratch {
             let path =
-                std::env::temp_dir().join(format!("rpxrecomp-nand-{}-{name}", std::process::id()));
+                std::env::temp_dir().join(format!("roastery-nand-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             Scratch(path)
@@ -1826,12 +1826,12 @@ mod tests {
         // SAFETY: no other test reads these variables.
         unsafe {
             std::env::set_var("XDG_DATA_HOME", "/data");
-            assert_eq!(default_root().unwrap(), Path::new("/data/rpxrecomp/nand"));
+            assert_eq!(default_root().unwrap(), Path::new("/data/roastery/nand"));
             std::env::set_var("XDG_DATA_HOME", "relative");
             std::env::set_var("HOME", "/home/user");
             assert_eq!(
                 default_root().unwrap(),
-                Path::new("/home/user/.local/share/rpxrecomp/nand")
+                Path::new("/home/user/.local/share/roastery/nand")
             );
         }
         assert!(run(arguments(&["init"])).is_err());

@@ -6,7 +6,7 @@
 |---|---|---|
 | System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, system title bundles |
 | Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
-| Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
+| Virtual NAND | `~/.local/share/roastery/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
 The host build needs CMake, Ninja, SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers
 and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`) and a C++20
@@ -15,7 +15,7 @@ compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own throu
 ## Make targets
 
 ```sh
-# Build rpxrecomp, host/cafe, IOSU, root and every system title into build/recomp.
+# Build roast, host/cafe, IOSU, root and every system title into build/recomp.
 # Uses the local dumps, creates the virtual NAND if it is missing, strips build intermediates.
 make system
 
@@ -40,7 +40,7 @@ boot the system with that title. Escape or Guide opens the menu during play. Sto
 library. When you pass a bundle or set `RECOMP_COLDBOOT_TITLE`, Cafe boots directly and Stop exits.
 Use `CAFE_UI=sdl` for a bare SDL window or `SDL_VIDEO_DRIVER=offscreen` for a headless run.
 
-The NAND page uses the release build of `rpxrecomp` and the dump in `build/dumps/console`.
+The NAND page uses the release build of `roast` and the dump in `build/dumps/console`.
 Set `CAFE_DUMPS` to use a different dump directory. If you built outside the default output
 tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
 
@@ -49,19 +49,19 @@ Add `--console <address>` if it needs one. To build only some titles, or to keep
 object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
 or call `scripts/setup.sh` directly.
 
-## Using `rpxrecomp` by hand
+## Using `roast` by hand
 
 Run it inside `scripts/shell.sh` (or `make shell`).
 
 ```sh
 # Build one title directory. Title directories default to --gx2 real --coreinit all
 # when the OS title is present.
-target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
+target/release/roast build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
     -o build/recomp/bundles/set --nand --clean
 build/recomp/bundles/set/set
 
 # A bare RPX works too, and builds unless you pass --no-build
-target/release/rpxrecomp path/to/title.rpx -o build/recomp/title
+target/release/roast path/to/title.rpx -o build/recomp/title
 build/recomp/title/app
 ```
 
@@ -102,7 +102,7 @@ A program that loads libraries with `OSDynLoad` can have them recompiled with it
 program:
 
 ```sh
-rpxrecomp set.rpx erreula.rpl -o out
+roast set.rpx erreula.rpl -o out
 ```
 
 Each library is placed after the previous module, its entry point runs on first load and its exports are
@@ -121,7 +121,7 @@ found by name. A library you leave out resolves to host functions or logging stu
 | `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
 | `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
 | `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
-| `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
-| `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
+| `--process <name> ...` | With `roast iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
+| `--listing <file>` | With `roast iosu`: write the instructions the analysis reached, and build nothing |
 
-`rpxrecomp --help` has the rest.
+`roast --help` has the rest.

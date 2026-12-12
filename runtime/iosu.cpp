@@ -1,4 +1,4 @@
-// IOSU processes recompiled from ARM (rpxrecomp iosu) and the kernel stand-in they run on: one
+// IOSU processes recompiled from ARM (roast iosu) and the kernel stand-in they run on: one
 // address space at IOS_MEM_BASE, threads that run one at a time by priority, and the kernel's
 // message queues, timers, heaps and semaphores. Resource managers and IPC are in iosu_ipc.cpp.
 //

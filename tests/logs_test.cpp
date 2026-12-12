@@ -26,12 +26,12 @@ int main() {
     assert(default_output_dir() == "build/run-output");
     assert(fs::is_directory(tmp / "repo" / "build" / "run-output"));
 
-    // 3. Outside a checkout, uses XDG_STATE_HOME/rpxrecomp/logs.
+    // 3. Outside a checkout, uses XDG_STATE_HOME/roastery/logs.
     fs::current_path(tmp / "plain");
     fs::path state_dir = tmp / "xdg-state";
     setenv("XDG_STATE_HOME", state_dir.c_str(), 1);
-    assert(default_output_dir() == (state_dir / "rpxrecomp" / "logs").string());
-    assert(fs::is_directory(state_dir / "rpxrecomp" / "logs"));
+    assert(default_output_dir() == (state_dir / "roastery" / "logs").string());
+    assert(fs::is_directory(state_dir / "roastery" / "logs"));
 
     fs::current_path(old_cwd);
     fs::remove_all(tmp);

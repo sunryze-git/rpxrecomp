@@ -8,9 +8,9 @@
 - `src/ppc.rs` decodes instructions and translates them to C statements.
 - `src/emit.rs` writes the C sources, the import and function tables, and the section images.
 - `src/title.rs` finds a title's program, libraries and ID, and copies its `vol` directory.
-- `src/nand.rs` creates, checks and fills the virtual NAND (`rpxrecomp nand`).
+- `src/nand.rs` creates, checks and fills the virtual NAND (`roast nand`).
 - `src/arm.rs` decodes ARMv5TE and Thumb instructions and translates them to C. `src/iosu.rs` loads the
-  IOSU image, finds the functions and writes the bundle (`rpxrecomp iosu`).
+  IOSU image, finds the functions and writes the bundle (`roast iosu`).
 - `runtime/ppc.h` is the guest CPU state and the helpers the generated code calls; `runtime/arm.h` is
   the same for IOSU code, and `runtime/iosu_abi.h` describes the IOSU bundle's tables.
 - `runtime/*.cpp` is the host runtime: guest memory, threads, heaps, filesystem, the GX2 command
@@ -98,7 +98,7 @@ switches to a context saved on another host stack, are not handled.
   The static recompiler can store generated PowerPC code there but cannot execute it.
   Network browsing is untested.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
-  title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
+  title (`00050010/10041100`) and full system title `code/app.xml` set (`roast nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show
   `0.0.0 U`.
 - Only the GamePad is connected. Accounts are the NAND's local ones, which FPD keeps; none has a

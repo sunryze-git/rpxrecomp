@@ -1,4 +1,4 @@
-# Builds IOSU processes recompiled by rpxrecomp iosu as iosu.so, which the host program (host.mk)
+# Builds IOSU processes recompiled by roast iosu as iosu.so, which the host program (host.mk)
 # loads. Included from the generated Makefile, which sets RUNTIME.
 CC ?= cc
 OPT ?= -O1

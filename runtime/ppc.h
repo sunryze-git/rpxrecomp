@@ -23,7 +23,7 @@ typedef struct PPCContext {
     uint8_t cr[8]; // per field: LT=8 GT=4 EQ=2 SO=1
     uint8_t so, ov, ca, xer_count;
     // Set by the kernel stand-in, from other host threads, while an interrupt is pending on the
-    // core this context runs on (rpxrecomp --coreinit all).
+    // core this context runs on (roast --coreinit all).
     uint8_t attention;
     // The granule's store-conditional count when lwarx_ took the reservation. It sits in what was
     // tail padding, so the size and every other offset stay as they were.
@@ -66,7 +66,7 @@ __attribute__((cold)) ppc_func_t *ppc_lookup_slow(uint32_t addr);
 uint64_t ppc_timebase(void);
 __attribute__((noreturn, cold)) void ppc_trap(PPCContext *c, uint32_t addr);
 void ppc_syscall(PPCContext *c, uint32_t addr);
-// A call to OSSaveContext (rpxrecomp --coreinit all) is emitted as
+// A call to OSSaveContext (roast --coreinit all) is emitted as
 // `if (!_setjmp(ppc_jb)) { ppc_save_point(c, &ppc_jb); call; }`: loading the context it saves
 // returns from that _setjmp, in the caller's frame, which stays alive meanwhile.
 void ppc_save_point(PPCContext *c, jmp_buf *point);
@@ -445,7 +445,7 @@ void ppc_guest_longjmp(PPCContext *c) {
     }
     static int warned;
     if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
-        fprintf(stderr, "rpxrecomp: a return to %08X with r1 %08X matches no live guest setjmp; it returns to "
+        fprintf(stderr, "roastery: a return to %08X with r1 %08X matches no live guest setjmp; it returns to "
                         "its C caller\n", c->lr, c->r[1]);
 }
 #endif

@@ -1,4 +1,4 @@
-// IOSU processes recompiled from ARM (rpxrecomp iosu) and the kernel stand-in they run on.
+// IOSU processes recompiled from ARM (roast iosu) and the kernel stand-in they run on.
 #pragma once
 #include <cstdint>
 #include <string>

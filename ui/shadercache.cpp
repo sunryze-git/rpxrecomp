@@ -8,7 +8,7 @@ namespace {
 QString cache_directory() {
     const QString xdg = qEnvironmentVariable("XDG_CACHE_HOME");
     const QString base = xdg.startsWith('/') ? xdg : QDir::homePath() + "/.cache";
-    return base + "/rpxrecomp/latte/vulkan";
+    return base + "/roastery/latte/vulkan";
 }
 } // namespace
 

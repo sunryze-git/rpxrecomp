@@ -723,7 +723,7 @@ mod tests {
     use std::{fs, process::Command};
 
     fn run_c(name: &str, body: &str) {
-        let dir = std::env::temp_dir().join(format!("rpxrecomp-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roastery-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("test.c");
         let binary = dir.join("test");

@@ -14,7 +14,7 @@ const CafeUiHost *host;
 QString nand_root() {
     if (qEnvironmentVariableIsSet("RECOMP_NAND")) return qEnvironmentVariable("RECOMP_NAND");
     const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
-    return data + "/rpxrecomp/nand";
+    return data + "/roastery/nand";
 }
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
@@ -26,11 +26,11 @@ void NandStore::setHost(const CafeUiHost *value) { host = value; }
 NandStore::NandStore(QObject *parent) : QObject(parent), root(QDir::cleanPath(nand_root())) {
     const QString repo = qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
     for (const char *kind : {"release", "debug"}) {
-        const QString candidate = repo + "/target/" + kind + "/rpxrecomp";
+        const QString candidate = repo + "/target/" + kind + "/roast";
         if (tool.isEmpty() && QFileInfo(candidate).isExecutable()) tool = candidate;
     }
     dumps = qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console");
-    if (tool.isEmpty()) missing = "rpxrecomp is not built (make recompiler)";
+    if (tool.isEmpty()) missing = "roast is not built (make recompiler)";
     else if (!QFileInfo(dumps + "/storage_mlc01/sys/title").isDir())
         missing = "no console dump at " + dumps + " (see scripts/setup.sh --pull)";
     refresh();
@@ -69,7 +69,7 @@ void NandStore::run(const QStringList &arguments, const QString &success, const 
         process = nullptr;
         refresh();
     });
-    report("rpxrecomp " + arguments.join(' '));
+    report("roast " + arguments.join(' '));
     outcome.clear();
     process->start(tool, arguments);
     emit changed();

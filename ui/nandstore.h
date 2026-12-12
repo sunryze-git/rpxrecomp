@@ -1,4 +1,4 @@
-// The virtual NAND on disk, and the rpxrecomp commands that create and check it.
+// The virtual NAND on disk, and the roast commands that create and check it.
 #pragma once
 #include "cafe_ui.h"
 #include <QObject>
@@ -16,7 +16,7 @@ class NandStore : public QObject {
     Q_PROPERTY(int built READ built CONSTANT)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(QString result READ result NOTIFY changed)
-    // Empty when rpxrecomp and the console dump needed to create a NAND were found.
+    // Empty when roast and the console dump needed to create a NAND were found.
     Q_PROPERTY(QString missingTools READ missingTools CONSTANT)
 
 public:

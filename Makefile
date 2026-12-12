@@ -4,7 +4,7 @@ REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 SHELL_WRAP := $(REPO)/scripts/shell.sh
 OUT ?= $(REPO)/build/recomp
 HOST := $(OUT)/host
-RPXRECOMP := $(REPO)/target/release/rpxrecomp
+ROAST := $(REPO)/target/release/roast
 JOBS ?= $(shell nproc)
 
 .PHONY: all host recompiler system run test shell clean-intermediates help
@@ -14,8 +14,8 @@ all: host
 help:
 	@printf '%s\n' \
 	  'Targets (run as `make <target>`):' \
-	  '  host                 Build rpxrecomp and the graphical host $(HOST)/cafe' \
-	  '  recompiler           Build only the Rust rpxrecomp binary' \
+	  '  host                 Build roast and the graphical host $(HOST)/cafe' \
+	  '  recompiler           Build only the Rust roast binary' \
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
