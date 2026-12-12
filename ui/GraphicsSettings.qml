@@ -53,7 +53,7 @@ Column {
     }
     SettingRow {
         title: "FPS"
-        detail: "Show how many frames the game draws each second."
+        detail: "Show how many frames the game draws each second"
         CafeSwitch {
             label: "FPS"
             checked: values.overlayFps
@@ -62,7 +62,7 @@ Column {
     }
     SettingRow {
         title: "Frame time"
-        detail: "Show the average and longest time between frames."
+        detail: "Show the average and longest time between frames"
         CafeSwitch {
             label: "Frame time"
             checked: values.overlayFrameTime
@@ -71,7 +71,7 @@ Column {
     }
     SettingRow {
         title: "1% low"
-        detail: "Show the 99th percentile frame time of the last 120 frames, and the frame rate it equals."
+        detail: "Show the 99th percentile frame time of the last 120 frames, and the frame rate it equals"
         CafeSwitch {
             label: "1% low"
             checked: values.overlayLows
@@ -80,7 +80,7 @@ Column {
     }
     SettingRow {
         title: "Frame time graph"
-        detail: "Draw the time of each of the last 120 frames."
+        detail: "Draw the time of each of the last 120 frames"
         CafeSwitch {
             label: "Frame time graph"
             checked: values.overlayGraph
@@ -98,7 +98,7 @@ Column {
     }
     SettingRow {
         title: "Details"
-        detail: "Show draw calls, transfers, shader and pipeline activity and the output size."
+        detail: "Show draw calls, transfers, shader and pipeline activity and the output size"
         CafeSwitch {
             label: "Details"
             checked: values.overlayDetails
