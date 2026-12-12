@@ -15,8 +15,9 @@
 #   --title <name>       Build the named bundle(s) and the Menu; may be repeated
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
+#   --jobs <n>           Parallel build jobs (default: $JOBS or capped by available RAM)
 #
-# Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY.
+# Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY, JOBS.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -32,6 +33,7 @@ out=$repo/build/recomp
 nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand}
 build=1
 clean=1
+jobs=${JOBS:-}
 selected_titles=()
 
 while (($#)); do
@@ -43,17 +45,40 @@ while (($#)); do
         --out) out=$2; shift 2 ;;
         --nand) nand=$2; shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
+        --jobs) jobs=$2; shift 2 ;;
         --keep-build) clean=0; shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
             sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
 die() { echo "setup: $*" >&2; exit 1; }
+
+# Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
+default_jobs() {
+    local cpus mem_kib mem_jobs
+    cpus=$(nproc)
+    mem_kib=$(awk '/^MemAvailable:/ { print $2; found=1; exit }
+                   /^MemTotal:/ { total=$2 }
+                   END { if (!found && total) print total }' /proc/meminfo 2>/dev/null || true)
+    if [[ $mem_kib =~ ^[0-9]+$ ]] && ((mem_kib > 0)); then
+        mem_jobs=$((mem_kib / 1048576))
+        ((mem_jobs < 1)) && mem_jobs=1
+        ((mem_jobs < cpus)) && cpus=$mem_jobs
+    fi
+    echo "$cpus"
+}
+
+if [[ -z $jobs ]]; then
+    jobs=$(default_jobs)
+elif [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+    die "invalid job count: $jobs"
+fi
+export JOBS=$jobs
 
 if [[ -z $dumps ]]; then
     if ((pull)) || [[ -d $repo/build/dumps/console/storage_mlc01 ]]; then
@@ -85,9 +110,9 @@ fi
 
 [[ -d $dumps/storage_mlc01/sys/title ]] || die "$dumps/storage_mlc01/sys/title not found"
 
-echo "== rpxrecomp"
+echo "== rpxrecomp (jobs: $jobs)"
 target_dir=${CARGO_TARGET_DIR:-$repo/target}
-cargo build --release --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
+cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
 rpxrecomp=$target_dir/release/rpxrecomp
 
 if [[ -f $nand/nand.json ]]; then
@@ -133,7 +158,7 @@ clean_flag=()
 ((clean)) && clean_flag=(--clean)
 
 echo "== host ($HOST/cafe)"
-make -f "$repo/runtime/host.mk" HOST="$HOST" -j"$(nproc)"
+make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
 
 echo "== iosu"
 "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
