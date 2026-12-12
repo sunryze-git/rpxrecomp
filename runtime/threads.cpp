@@ -801,6 +801,7 @@ void wait_on(const void *key, const timespec *deadline) {
     else pthread_cond_wait(&waiter.cond, &g_lock);
     if (tls_thread) tls_thread->blocked_in = nullptr;
     forget_waiter(&waiter);
+    stop_if_exiting();
     wait_while_suspended();
     core_acquire();
     if (g_wait_times) tls_wait_times.blocked += now_ns() - begin;

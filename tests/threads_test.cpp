@@ -491,6 +491,9 @@ bool test_exited_process_threads() {
     test.leave();
     usleep(50000);
     int running = task_count();
+    test.enter();
+    test.call(impl_OSSuspendThread, 0x30004000);
+    test.leave();
     sched_enter();
     test.process.exiting = true;
     wake_threads_for_exit();
