@@ -70,3 +70,35 @@ HLE_UNLOCKED(UhsQueryInterfaces) {
     if (ld32(ARG(0)) != kUhsOpen) RETURN(kUhsInvalidState);
     RETURN(ios::kNotFound);
 }
+
+// camera.rpl 0x020000C8 sizes its work area independently of device availability.
+static int32_t camera_work_size(uint32_t config) {
+    return ld32(config + 4) * ld32(config + 8) * 10 + 20 * 0x20000 + 0x5400;
+}
+HLE_UNLOCKED(CAMGetMemReq) { RETURN(ARG(0) ? camera_work_size(ARG(0)) : -1); }
+HLE_UNLOCKED(CAMInit) {
+    uint32_t config = ARG(1);
+    bool valid = !ARG(0) && config && !ld32(config) && ld32(config + 16) &&
+                 ld32(config + 24) <= 1 && ld32(config + 28) <= 1;
+    // No /dev/ccr_uvc. Return an invalid handle and the initialization error separately.
+    int error = -1;
+    if (valid) error = int32_t(ld32(config + 12)) < camera_work_size(config) ? -5 : -10;
+    if (ARG(2)) st32(ARG(2), error);
+    RETURN(-1);
+}
+HLE_UNLOCKED(CAMOpen) { RETURN(ARG(0) ? -2 : -8); }
+HLE_UNLOCKED(CAMClose) { RETURN(ARG(0) ? -2 : -8); }
+HLE_UNLOCKED(CAMExit) {} // No camera thread was started.
+HLE_UNLOCKED(CAMSubmitTargetSurface) {
+    if (ARG(0)) RETURN(-2);
+    if (!ARG(1) || !ld32(ARG(1) + 4) || int32_t(ld32(ARG(1))) <= 0) RETURN(-1);
+    RETURN(-8);
+}
+
+// A passive HID client has no attached devices to enumerate.
+HLE_UNLOCKED(HIDAddPassiveClient) {
+    if (!ARG(0)) RETURN(-1);
+    st32(ARG(0), 0);
+    st32(ARG(0) + 4, ARG(1));
+    RETURN(0);
+}

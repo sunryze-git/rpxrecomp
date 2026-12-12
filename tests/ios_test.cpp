@@ -436,6 +436,29 @@ void test_no_devices() {
     CHECK(open_device("/dev/ccr_uvc") == ios::kNotFound);
 }
 
+void test_camera_unavailable() {
+    constexpr uint32_t kBuffer = 0x10007000;
+    memset(host(kBuffer), 0, 0x100);
+    st32(kBuffer + 4, 640);
+    st32(kBuffer + 8, 480);
+    CHECK(call("CAMGetMemReq", {0}) == -1);
+    CHECK(call("CAMGetMemReq", {kBuffer}) == 640 * 480 * 10 + 0x285400);
+    constexpr uint32_t error = kBuffer + 0x80;
+    CHECK(call("CAMInit", {0, kBuffer, error}) == -1 && ld32(error) == UINT32_MAX);
+    st32(kBuffer + 16, 0x10008000);
+    CHECK(call("CAMInit", {0, kBuffer, error}) == -1 && ld32(error) == uint32_t(-5));
+    st32(kBuffer + 12, call("CAMGetMemReq", {kBuffer}));
+    CHECK(call("CAMInit", {0, kBuffer, error}) == -1 && ld32(error) == uint32_t(-10));
+    CHECK(call("CAMOpen", {0}) == -8 && call("CAMOpen", {1}) == -2);
+    CHECK(call("CAMClose", {0}) == -8 && call("CAMClose", {UINT32_MAX}) == -2);
+    call("CAMExit", {UINT32_MAX});
+    CHECK(call("CAMSubmitTargetSurface", {0, kBuffer}) == -1);
+    st32(kBuffer, 0x100);
+    CHECK(call("CAMSubmitTargetSurface", {0, kBuffer}) == -8);
+    CHECK(call("HIDAddPassiveClient", {kBuffer, 0x2800060}) == 0);
+    CHECK(!ld32(kBuffer) && ld32(kBuffer + 4) == 0x2800060);
+}
+
 // Registrations at namespace scope run before ios.cpp's own initializers (this file links first); the
 // second replaces the first.
 ios::Device *g_early_second;
@@ -481,6 +504,7 @@ int main() {
     test_async_kept();
     test_pools();
     test_no_devices();
+    test_camera_unavailable();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("ios_test: ok");
     // The callback thread is still waiting on the stand-in lock.
