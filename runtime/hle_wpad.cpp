@@ -30,7 +30,13 @@ bool valid_channel(uint32_t chan) { return chan < kChannels; }
 } // namespace
 
 HLE_UNLOCKED(WPADInit) { g_initialized.store(true, std::memory_order_relaxed); }
+HLE_UNLOCKED(WPADShutdown) {} // padscore 0x0200E00C returns immediately.
 HLE_UNLOCKED(KPADInitEx) { g_initialized.store(true, std::memory_order_relaxed); }
+HLE_UNLOCKED(KPADInit) { impl_KPADInitEx(c); }
+// KPAD restores the WPAD callbacks without clearing its own saved pointers.
+HLE_UNLOCKED(KPADShutdown) {}
+// The game's default limit (padscore 0x10003BDD), independent of connected devices.
+HLE_UNLOCKED(KPADGetGameMaxControllers) { RETURN(4); }
 HLE_UNLOCKED(WPADGetStatus) { RETURN(g_initialized.load(std::memory_order_relaxed) ? 1 : 0); }
 
 HLE_UNLOCKED(WPADRead) {

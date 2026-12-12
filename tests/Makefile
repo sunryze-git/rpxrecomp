@@ -109,6 +109,7 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPo
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2
 endif
 $(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile
 	@mkdir -p $(@D)
@@ -203,6 +204,15 @@ $(BUILD)/contexts_test: contexts_test.cpp ../runtime/threads.cpp ../runtime/cont
 $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
+
+.PHONY: check-input
+check: check-input
+check-input: $(BUILD)/input_test
+	$<
+
+$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp
 
 $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

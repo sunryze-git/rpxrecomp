@@ -26,6 +26,7 @@ constexpr const char *kDrcAudioMode = "DRCCfg.audioMode", *kDrcMessageLedMode = 
 struct DrcSettings {
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
+    std::atomic<uint16_t> notification_read_count{0};
 };
 DrcSettings g_drc;
 
@@ -73,6 +74,14 @@ HLE(CCRSysInitializeSettings) {
 }
 HLE_UNLOCKED(CCRSysCaffeineSetDRCEnableFlag) { RETURN(0); }
 HLE_UNLOCKED(CCRSysCaffeineSetEnableFlag) { RETURN(0); }
+HLE_UNLOCKED(CCRSysCaffeineGetNotificationReadCount) {
+    if (ARG(0)) st16(ARG(0), g_drc.notification_read_count.load(std::memory_order_relaxed));
+    RETURN(0);
+}
+HLE_UNLOCKED(CCRSysCaffeineSetNotificationReadCount) {
+    g_drc.notification_read_count.store((uint16_t)ARG(0), std::memory_order_relaxed);
+    RETURN(0);
+}
 HLE_UNLOCKED(CCRSysSetInitBootFlag) { RETURN(0); }
 HLE_UNLOCKED(CCRSysSetVersionCheckFlag) { RETURN(0); }
 HLE_UNLOCKED(CCRSysGetVersionCheckFlag) {

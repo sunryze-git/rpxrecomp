@@ -73,6 +73,7 @@ HLE_UNLOCKED(KPADReadEx) {
     if (ARG(3)) st32(ARG(3), (uint32_t)kNoController);
     RETURN(0);
 }
+HLE_UNLOCKED(KPADRead) { RETURN(0); }
 HLE_UNLOCKED(WPADProbe) {
     constexpr int32_t kNoController = -1;
     if (ARG(1)) st32(ARG(1), 0xFD);
