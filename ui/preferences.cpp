@@ -30,6 +30,13 @@ const std::vector<Entry> &entries() {
             {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},
             {"vsync", "graphics", false, 0, 0, nullptr, nullptr, nullptr, true},
             {"performanceOverlay", "graphics", false},
+            {"overlayFps", "graphics", true},
+            {"overlayFrameTime", "graphics", true},
+            {"overlayLows", "graphics", false},
+            {"overlayGraph", "graphics", true},
+            {"overlayGpu", "graphics", false},
+            {"overlayDetails", "graphics", true},
+            {"overlayCorner", "graphics", 0, 0, 3},
 
             {"volume", "audio", 1.0, 0, 1},
             {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},

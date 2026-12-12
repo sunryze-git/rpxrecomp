@@ -33,11 +33,74 @@ Column {
     SettingGroup { text: "Overlay" }
     SettingRow {
         title: "Performance overlay"
-        detail: "Press F3 to show frame times, draw calls, transfers and shader activity."
+        detail: "Press F3 to show it over the game. Choose what it shows below."
         CafeSwitch {
             label: "Performance overlay"
             checked: values.performanceOverlay
             onToggled: Preferences.set("performanceOverlay", checked)
+        }
+    }
+    SettingRow {
+        title: "FPS"
+        detail: "Show how many frames the game draws each second."
+        CafeSwitch {
+            label: "FPS"
+            checked: values.overlayFps
+            onToggled: Preferences.set("overlayFps", checked)
+        }
+    }
+    SettingRow {
+        title: "Frame time"
+        detail: "Show the average and longest time between frames."
+        CafeSwitch {
+            label: "Frame time"
+            checked: values.overlayFrameTime
+            onToggled: Preferences.set("overlayFrameTime", checked)
+        }
+    }
+    SettingRow {
+        title: "1% low"
+        detail: "Show the 99th percentile frame time of the last 120 frames, and the frame rate it equals."
+        CafeSwitch {
+            label: "1% low"
+            checked: values.overlayLows
+            onToggled: Preferences.set("overlayLows", checked)
+        }
+    }
+    SettingRow {
+        title: "Frame time graph"
+        detail: "Draw the time of each of the last 120 frames."
+        CafeSwitch {
+            label: "Frame time graph"
+            checked: values.overlayGraph
+            onToggled: Preferences.set("overlayGraph", checked)
+        }
+    }
+    SettingRow {
+        title: "GPU time"
+        detail: "Show how long the graphics card spends on each frame. Not every graphics card reports it."
+        CafeSwitch {
+            label: "GPU time"
+            checked: values.overlayGpu
+            onToggled: Preferences.set("overlayGpu", checked)
+        }
+    }
+    SettingRow {
+        title: "Details"
+        detail: "Show draw calls, transfers, shader and pipeline activity and the output size."
+        CafeSwitch {
+            label: "Details"
+            checked: values.overlayDetails
+            onToggled: Preferences.set("overlayDetails", checked)
+        }
+    }
+    SettingRow {
+        title: "Overlay position"
+        Segmented {
+            label: "Overlay position"
+            model: ["Top left", "Top right", "Bottom right", "Bottom left"]
+            currentIndex: values.overlayCorner
+            onActivated: index => Preferences.set("overlayCorner", index)
         }
     }
 

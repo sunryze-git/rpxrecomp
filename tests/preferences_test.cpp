@@ -90,12 +90,25 @@ int main() {
            !prefs.integer("performanceOverlay"));
     prefs.set("resolutionScale", 8);
     assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
+    // The overlay shows what it always has until the user picks otherwise.
+    for (const char *shown : {"overlayFps", "overlayFrameTime", "overlayGraph", "overlayDetails"})
+        assert(prefs.integer(shown));
+    for (const char *hidden : {"overlayLows", "overlayGpu", "overlayCorner"}) assert(!prefs.integer(hidden));
+    prefs.set("overlayCorner", 9);
+    assert(prefs.integer("overlayCorner") == 3);
+    prefs.set("overlayCorner", -2);
+    assert(prefs.integer("overlayCorner") == 0);
+    prefs.set("overlayLows", true);
+    prefs.set("overlayFps", false);
+    prefs.set("overlayCorner", 2);
+    assert(prefs.integer("overlayLows") && !prefs.integer("overlayFps") && prefs.integer("overlayCorner") == 2);
     prefs.set("performanceOverlay", true);
     assert(!prefs.restartNeeded());
     prefs.set("vsync", true);
     assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
     prefs.reset("graphics");
     assert(scale == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
+    assert(prefs.integer("overlayFps") && !prefs.integer("overlayLows") && !prefs.integer("overlayCorner"));
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 
     assert(!prefs.integer("asyncTrace"));
