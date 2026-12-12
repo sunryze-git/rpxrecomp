@@ -617,7 +617,31 @@ bool test_pause_resume_and_exit() {
         after = task_count();
     }
     guest_set_paused(false);
-    return after == before;
+    if (after != before) return false;
+    // A helper thread marked pausable (like contexts' timer thread) also parks while paused.
+    std::atomic<int> helper_ticks{0};
+    std::atomic<bool> helper_stop{false};
+    std::thread helper([&] {
+        sched_mark_pausable();
+        while (!helper_stop.load(std::memory_order_acquire)) {
+            sched_enter();
+            helper_ticks.fetch_add(1, std::memory_order_relaxed);
+            sched_leave();
+            usleep(1000);
+        }
+    });
+    for (int i = 0; i < 100 && helper_ticks < 3; i++) usleep(1000);
+    guest_set_paused(true);
+    usleep(10000);
+    const int helper_frozen = helper_ticks.load();
+    usleep(30000);
+    const bool stayed_frozen = helper_ticks.load() == helper_frozen;
+    guest_set_paused(false);
+    for (int i = 0; i < 100 && helper_ticks <= helper_frozen + 2; i++) usleep(1000);
+    const bool helper_resumed = helper_ticks.load() > helper_frozen + 2;
+    helper_stop.store(true, std::memory_order_release);
+    helper.join();
+    return stayed_frozen && helper_resumed;
 }
 
 // Runs a test in a child process, so the threads one leaves behind do not affect the next.

@@ -674,7 +674,10 @@ void audio_thread(PPCContext *c) {
                 if (ax.frame_callback) callbacks.push_back(ax.frame_callback);
             }
             for (uint32_t callback : callbacks) guest_call(c, callback);
-            if (exceed) {
+            if (const uint64_t gen = guest_pause_generation(); gen != pause_gen) {
+                pause_gen = gen;
+                clock_gettime(CLOCK_MONOTONIC, &next);
+            } else if (exceed) {
                 timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 int64_t elapsed = (now.tv_sec - next.tv_sec) * 1000000000ll + now.tv_nsec - next.tv_nsec;
@@ -899,10 +902,18 @@ void audio_on_pause(bool paused) {
             else SDL_ResumeAudioStreamDevice(ax->stream.get());
         }
     }
-    std::lock_guard tlock(g_transition_lock);
-    if (g_transition_stream) {
-        if (paused) SDL_PauseAudioStreamDevice(g_transition_stream);
-        else if (g_transition.played < g_transition.samples.size()) SDL_ResumeAudioStreamDevice(g_transition_stream);
+    // Never call SDL device lock while holding g_transition_lock: feed_transition takes g_transition_lock
+    // from SDL's audio callback thread while SDL's stream/device lock is held.
+    SDL_AudioStream *transition_stream = nullptr;
+    bool resume_transition = false;
+    {
+        std::lock_guard tlock(g_transition_lock);
+        transition_stream = g_transition_stream;
+        resume_transition = !paused && g_transition.played < g_transition.samples.size();
+    }
+    if (transition_stream) {
+        if (paused) SDL_PauseAudioStreamDevice(transition_stream);
+        else if (resume_transition) SDL_ResumeAudioStreamDevice(transition_stream);
     }
 }
 const int g_audio_pause_hook = (guest_on_pause(audio_on_pause, false), 0);
@@ -1101,14 +1112,24 @@ HLE(AXStartTransitionAudio) {
         next.fade_frames = param_word(params, fade + 4) * kOutputSamples;
         break;
     }
-    if (!g_transition_stream) g_transition_stream = open_stream(feed_transition);
-    if (!g_transition_stream || next.samples.empty()) RETURN(0);
+    SDL_AudioStream *stream = nullptr;
+    {
+        std::lock_guard lock(g_transition_lock);
+        stream = g_transition_stream;
+    }
+    if (!stream) {
+        stream = open_stream(feed_transition);
+        std::lock_guard lock(g_transition_lock);
+        g_transition_stream = stream;
+    }
+    if (!stream || next.samples.empty()) RETURN(0);
     {
         std::lock_guard lock(g_transition_lock);
         g_transition = std::move(next);
     }
-    SDL_ClearAudioStream(g_transition_stream);
-    RETURN(SDL_ResumeAudioStreamDevice(g_transition_stream));
+    SDL_ClearAudioStream(stream);
+    if (g_audio_paused.load(std::memory_order_acquire)) RETURN(1);
+    RETURN(SDL_ResumeAudioStreamDevice(stream));
 }
 
 // (callback): returns the one it replaces.

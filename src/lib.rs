@@ -22,7 +22,11 @@ fn parse_meminfo_kib(text: &str) -> Option<u64> {
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         match parts.next() {
-            Some("MemAvailable:") => return parts.next()?.parse().ok(),
+            Some("MemAvailable:") => {
+                if let Some(value) = parts.next().and_then(|v| v.parse().ok()) {
+                    return Some(value);
+                }
+            }
             Some("MemTotal:") => total = parts.next().and_then(|v| v.parse().ok()),
             _ => {}
         }
@@ -59,6 +63,7 @@ pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
         .arg("-C")
         .arg(dir)
         .args(["-f", "Makefile", target])
+        .arg(format!("JOBS={jobs}"))
         .arg(format!("-j{jobs}"))
         .status()
         .map_err(|e| format!("make: {e}"))?;

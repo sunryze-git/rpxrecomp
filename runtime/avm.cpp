@@ -113,6 +113,7 @@ void scan_flip(int output, uint32_t addr) {
 // Runs the vsync callbacks of both outputs 60 times a second, as the display interrupt would.
 void vsync_thread(PPCContext *c) {
     auto next = std::chrono::steady_clock::now();
+    uint64_t pause_gen = guest_pause_generation();
     for (;;) {
         if (guest_clock::enabled()) {
             system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
@@ -124,6 +125,10 @@ void vsync_thread(PPCContext *c) {
         if (current_process().exiting || guest_is_paused()) {
             sched_enter();
             sched_leave();
+        }
+        if (const uint64_t gen = guest_pause_generation(); gen != pause_gen) {
+            pause_gen = gen;
+            next = std::chrono::steady_clock::now();
         }
         if (g_vsync->osscreen) {
             sched_enter();
