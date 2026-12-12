@@ -19,6 +19,12 @@ std::atomic<bool> frame_pending{false};
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
 
+QString GuestView::performance(bool show) {
+    char text[256]{};
+    if (host && host->performance) host->performance(show, text, sizeof(text));
+    return QString::fromUtf8(text);
+}
+
 bool GuestView::hasInput() {
     std::lock_guard guard(active_lock);
     return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });
@@ -113,7 +119,8 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         node->setFiltering(QSGTexture::Linear);
     }
     node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(
-        frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height)));
+        frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height),
+        QQuickWindow::TextureIsOpaque));
     node->setRect(boundingRect());
     return node;
 }

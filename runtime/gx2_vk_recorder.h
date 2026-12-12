@@ -82,7 +82,7 @@ private:
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
     std::thread::id owner;
-    using Slots = std::array<std::unique_ptr<Slot>, 8>;
+    using Slots = std::array<std::unique_ptr<Slot>, 24>;
     Slots frames;
     std::map<std::thread::id, std::pair<Slots, size_t>> parked;
     size_t index = 0;
@@ -91,6 +91,7 @@ private:
     std::vector<uint64_t> desc_image_epoch, desc_sampler_epoch;
     uint64_t desc_epoch{};
     const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
+    bool collect_timings = false;
     Activity activity;
     bool recording = false;
     bool prepared = false;
@@ -170,6 +171,7 @@ public:
     void on_resource_completion(std::function<void(bool)> finish) { finish_resources = std::move(finish); }
     uint64_t submit(VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
                     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    void enable_timings();
     // Completed batch from the most recently recycled frame slot.
     struct Timing { uint64_t submission; double ms; };
     std::optional<Timing> last_timing;

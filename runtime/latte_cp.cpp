@@ -75,7 +75,8 @@ constexpr bool unused_draw_register(uint32_t r) {
     case 0x286CC: case 0x28800: case 0x28808: case 0x2880C: case 0x28810: case 0x28814:
     case 0x28818: case 0x28840: case 0x28844: case 0x28858: case 0x2885C: case 0x28894:
     case 0x28898: case 0x288E0: case 0x28A00: case 0x28A90: case 0x28AA0: case 0x28AA4: case 0x28C04:
-    case 0x28D0C: case 0x28D10: return false;
+    case 0x28D0C: case 0x28D10: case 0x28DF8: case 0x28DFC:
+    case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C: return false;
     case 0x2886C: case 0x28870: case 0x28880: case 0x28884: case 0x288A8: case 0x288AC:
     case 0x288C8: case 0x28A40: case 0x28A6C: case 0x28AB0: case 0x28B20: return false;
     default: return true;
@@ -107,15 +108,15 @@ constexpr auto context_masks() {
     set(0x28380, 0xFF, 32); set(0x28410, 0xF); set(0x28430, 0xFFFFFF, 2);
     set(0x28644, 0x4FF, 32); set(0x286CC, 0x7D3F); set(0x28780, 0x3FFF1FFF, 8);
     set(0x287A0, 0xFF);
-    set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF70); set(0x2880C, 1);
-    set(0x28810, 0x490000); set(0x28814, 0x80007); set(0x28818, 0x13F);
+    set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF78); set(0x2880C, 1);
+    set(0x28810, 0x490000); set(0x28814, 0x81807); set(0x28818, 0x13F);
     set(0x28C04, 3); set(0x28D0C, 0x76F); set(0x28D10, 0x10000);
     set(0x28004, 0xFFE7FF); set(0x28AB0, 1); set(0x28B20, 15);
     return masks;
 }
 constexpr auto consumed_bits = context_masks();
 
-// Every caller holds the scheduler lock, so a load and a store replace the locked add.
+// Diagnostic counters: relaxed load+store avoids LOCK XADD overhead on every register write.
 inline void bump(std::atomic<uint64_t> &counter) {
     counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
@@ -146,14 +147,54 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
 
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate,
                      WaitWork wait_work, SampleOcclusion sample_occlusion, SubmitWork submit_work,
-                     CompletedWork completed_work, TextureCacheInvalidate invalidate_texture_cache)
+                     CompletedWork completed_work, TextureCacheInvalidate invalidate_texture_cache,
+                     QueueOcclusion queue_occlusion)
     : map(map), clock(clock), draw_sink(sink), invalidate(invalidate), wait_work(wait_work),
       sample_occlusion(sample_occlusion), submit_work(submit_work), completed_work(completed_work),
-      invalidate_texture_cache(invalidate_texture_cache), cp_id(next_cp_id.fetch_add(1, std::memory_order_relaxed)) {
+      invalidate_texture_cache(invalidate_texture_cache), queue_occlusion(queue_occlusion),
+      cp_id(next_cp_id.fetch_add(1, std::memory_order_relaxed)) {
     if (getenv("RECOMP_LATTE_STATS")) feature_stats();
     for (unsigned i = 0; i < 32; i++) registers[0x28380/4 + i] = 0xFF;
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
+}
+
+void Processor::reset() {
+    {
+        std::lock_guard guard(wb_lock);
+        writebacks.clear();
+        wb_interrupts.clear();
+        interrupts.clear();
+        queries.clear();
+        query_samples.clear();
+        pending_writes.store(false, std::memory_order_release);
+        pending_interrupts.store(false, std::memory_order_release);
+        pending_wb_interrupts.store(false, std::memory_order_release);
+    }
+    dirty = {};
+    submitted = retired = draws = syncs = events = 0;
+    stream_needed = stream_written = 0;
+    last_draw = {};
+    fault_header = fault_address = 0;
+    error = nullptr;
+    open_queries.clear();
+    predicate = {};
+    registers.fill(0);
+    for (unsigned i = 0; i < 32; i++) registers[0x28380 / 4 + i] = 0xFF;
+    registers[0x98F0 / 4] = 0x00044902;
+    registers[0x98F4 / 4] = 0x00FC0000;
+    queue.clear();
+    stack.clear();
+    queued_words = read_index = write_index = 0;
+    index_type = 0;
+    instances = 1;
+    sampled_clock = 0;
+    load_enable = shadow_enable = 0;
+    shadow_base.fill(0);
+    shadow_host.fill(nullptr);
+    shadow_len.fill(0);
+    batch_epoch.store(1, std::memory_order_relaxed);
+    cp_id = next_cp_id.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool Processor::submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
@@ -347,7 +388,7 @@ bool Processor::write(uint32_t offset, uint32_t value) {
     if (value) count_unused_write(idx, value);
     if (prev != value) mark_dirty_range(offset, 1);
     if (__builtin_expect(offset == 0x3F40u && value, 0)) sampled_clock = clock();
-    if (__builtin_expect(offset == 0xC128u && (value & 0x40000000u), 0)) interrupts.push_back(177);
+    if (__builtin_expect(offset == 0xC128u && (value & 0x40000000u), 0)) push_interrupt(177);
     return true;
 }
 
@@ -429,54 +470,139 @@ ColorTarget Processor::color_target(unsigned slot) const {
             (info >> 8) & 15, (info >> 12) & 7, (info >> 16) & 3, (registers[0x28238 / 4] >> (slot * 4)) & 15};
 }
 
+void Processor::push_interrupt(uint32_t source) {
+    std::lock_guard guard(wb_lock);
+    interrupts.push_back(source);
+    pending_interrupts.store(true, std::memory_order_release);
+}
+
 uint32_t Processor::take_interrupt() {
-    if (interrupts.empty()) return 0;
-    uint32_t source = interrupts.front();
-    interrupts.pop_front();
+    if (pending_interrupts.load(std::memory_order_acquire)) {
+        std::lock_guard guard(wb_lock);
+        if (!interrupts.empty()) {
+            uint32_t source = interrupts.front();
+            interrupts.pop_front();
+            pending_interrupts.store(!interrupts.empty(), std::memory_order_release);
+            return source;
+        }
+        pending_interrupts.store(false, std::memory_order_release);
+    }
+    return take_writeback_interrupt();
+}
+
+uint32_t Processor::take_writeback_interrupt() {
+    if (!pending_wb_interrupts.load(std::memory_order_acquire)) return 0;
+    std::lock_guard guard(wb_lock);
+    if (wb_interrupts.empty()) {
+        pending_wb_interrupts.store(false, std::memory_order_release);
+        return 0;
+    }
+    uint32_t source = wb_interrupts.front();
+    wb_interrupts.pop_front();
+    pending_wb_interrupts.store(!wb_interrupts.empty(), std::memory_order_release);
     return source;
 }
 
-void Processor::writeback(const Writeback &write) {
-    ++batch_epoch;
-    if (write.size) {
-        if (auto *memory = map(write.address,write.size)) {
-            uint64_t data = write.clock ? clock() : write.data;
-            if (write.mode == 3) {
-                data = __builtin_bswap64(data);
-                memcpy(memory,&data,8);
-            } else {
-                uint32_t words[]{swapped(data,write.mode),swapped(data >> 32,write.mode)};
-                memcpy(memory,words,write.size);
-            }
-            if (invalidate) invalidate(write.address,write.size);
+void Processor::writeback_memory(const Writeback &write) {
+    if (!write.size) return;
+    if (auto *memory = map(write.address, write.size)) {
+        uint64_t data = write.clock ? clock() : write.data;
+        if (write.mode == 3) {
+            data = __builtin_bswap64(data);
+            memcpy(memory, &data, 8);
+        } else {
+            uint32_t words[]{swapped(data, write.mode), swapped(data >> 32, write.mode)};
+            memcpy(memory, words, write.size);
         }
     }
-    if (write.interrupt) interrupts.push_back(181);
+}
+
+void Processor::writeback(const Writeback &write) {
+    batch_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (write.size) {
+        writeback_memory(write);
+        if (invalidate && map(write.address, write.size)) invalidate(write.address, write.size);
+    }
+    if (write.interrupt) push_interrupt(181);
 }
 
 void Processor::publish_completed_writes() {
-    if (!writebacks.empty()) publish_completed_writes(completed_work());
+    if (pending_writes.load(std::memory_order_acquire)) publish_completed_writes(completed_work());
 }
 
 void Processor::publish_completed_writes(uint64_t done) {
-    while (!writebacks.empty() && writebacks.front().work <= done) {
-        writeback(writebacks.front());
-        writebacks.pop_front();
+    if (!pending_writes.load(std::memory_order_acquire)) return;
+    std::vector<Writeback> ready;
+    {
+        std::lock_guard guard(wb_lock);
+        while (!writebacks.empty() && writebacks.front().work <= done) {
+            Writeback job = std::move(writebacks.front());
+            writebacks.pop_front();
+            if (job.occlusion) {
+                const uint64_t sample = job.occ_resolve ? job.occ_resolve(job.occ_state) : job.data;
+                job.data = sample;
+                if (job.occ_begin) {
+                    queries[job.address] = sample;
+                    query_samples.erase(job.address);
+                } else {
+                    auto it = queries.find(job.address - 8);
+                    if (it != queries.end()) {
+                        query_samples[job.address - 8] = sample - it->second;
+                        queries.erase(it);
+                    }
+                }
+            }
+            writeback_memory(job);
+            if (job.interrupt) {
+                wb_interrupts.push_back(181);
+                pending_wb_interrupts.store(true, std::memory_order_release);
+            }
+            ready.push_back(std::move(job));
+        }
+        pending_writes.store(!writebacks.empty(), std::memory_order_release);
+    }
+    if (!ready.empty()) {
+        batch_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (invalidate) {
+            for (const auto &job : ready)
+                if (job.size && map(job.address, job.size)) invalidate(job.address, job.size);
+        }
     }
 }
 
 bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
-    if (writebacks.empty()) return false;
+    if (!pending_writes.load(std::memory_order_acquire)) return false;
     publish_completed_writes();
-    return std::any_of(writebacks.begin(),writebacks.end(),[=](const Writeback &write) {
-        return write.size && uint64_t(write.address) < uint64_t(address)+bytes &&
-               uint64_t(address) < uint64_t(write.address)+write.size;
+    std::lock_guard guard(wb_lock);
+    return std::any_of(writebacks.begin(), writebacks.end(), [=](const Writeback &write) {
+        return write.size && uint64_t(write.address) < uint64_t(address) + bytes &&
+               uint64_t(address) < uint64_t(write.address) + write.size;
     });
 }
 
-// A query without a result yet draws, like the hardware's no-wait hint.
-bool Processor::predicated_out() const {
+// A query without a result yet draws when the no-wait hint is set; with HINT_WAIT (bit 12), wait for it.
+bool Processor::predicated_out() {
     if (!predicate.active) return false;
+    if (pending_writes.load(std::memory_order_acquire)) {
+        publish_completed_writes();
+        if (predicate.wait_hint) {
+            bool need_wait = false;
+            {
+                std::lock_guard guard(wb_lock);
+                for (const auto &w : writebacks) {
+                    if (w.occlusion && (w.address == predicate.address || w.address == predicate.address + 8)) {
+                        need_wait = true;
+                        break;
+                    }
+                }
+            }
+            if (need_wait) {
+                if (wait_work) wait_work();
+                publish_completed_writes();
+            }
+        }
+    }
+    std::lock_guard guard(wb_lock);
     auto query = query_samples.find(predicate.address);
     return query != query_samples.end() && (query->second != 0) != predicate.draw_visible;
 }
@@ -516,7 +642,7 @@ Result Processor::packet(Cursor &cursor) {
         case 0x20: { // SET_PREDICATION, occlusion queries only
             uint32_t predicate_op = (arg(1) >> 16) & 7;
             if (count != 2 || predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
-            predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100)};
+            predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100), bool(arg(1) & 0x1000)};
             break;
         }
         case 0x23: { // PRED_EXEC, single GPU with device ID 0.
@@ -655,10 +781,13 @@ Result Processor::packet(Cursor &cursor) {
                     word(cursor.data) == 0xC0023200 &&
                     uint32_t(data) == uint64_t(word(cursor.data+4))+4ull*word(cursor.data+12);
                 if (read_pointer && wait_for_writeback(job.address,job.size)) return Result::Waiting;
-                if ((eop || counter) && submit_work && completed_work) job.work = submit_work(false);
-                if (job.work) writebacks.push_back(job);
-                else {
-                    if (wait_work && !read_pointer && !((eop || counter) && submit_work && completed_work)) wait_work();
+                if ((eop || counter || !read_pointer) && submit_work && completed_work) job.work = submit_work(false);
+                if (job.work) {
+                    std::lock_guard guard(wb_lock);
+                    writebacks.push_back(job);
+                    pending_writes.store(true, std::memory_order_release);
+                } else {
+                    if (wait_work && !read_pointer && !(submit_work && completed_work)) wait_work();
                     publish_completed_writes();
                     writeback(job);
                 }
@@ -669,7 +798,8 @@ Result Processor::packet(Cursor &cursor) {
         case 0x42: break; // PFP_SYNC_ME, a single in-order processor
         case 0x43:
             if (count != 4) return fail("SURFACE_SYNC length");
-            ++batch_epoch;
+            // Only invalidate host-side UBO/geometry caches when shader, vertex, texture or stream caches sync.
+            if (arg(0) & 0x18C00000u) ++batch_epoch;
             if (invalidate && (arg(0) & (1u << 23)) && arg(1) && arg(2) < (1u << 24)) {
                 uint64_t size = uint64_t(arg(1)) << 8;
                 // GX2Invalidate(UniformBlock, 0, -1) flushes the shader and texture caches for
@@ -687,23 +817,47 @@ Result Processor::packet(Cursor &cursor) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address,8);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
-                const auto open = address < 8 ? queries.end() : queries.find(address-8);
-                const bool begin = open == queries.end();
-                auto result = sample_occlusion ? sample_occlusion(begin) : std::optional<uint64_t>{0};
-                if (!result) return fail("precise occlusion unavailable");
-                uint64_t sample = *result;
-                if (begin) {
-                    queries[address] = sample;
-                    query_samples.erase(address);
+                const bool begin = address < 8 || !open_queries.contains(address - 8);
+                auto apply_immediate = [&](uint64_t sample) {
+                    publish_completed_writes();
+                    {
+                        std::lock_guard guard(wb_lock);
+                        if (begin) {
+                            queries[address] = sample;
+                            query_samples.erase(address);
+                        } else {
+                            auto it = queries.find(address - 8);
+                            if (it != queries.end()) {
+                                query_samples[address - 8] = sample - it->second;
+                                queries.erase(it);
+                            }
+                        }
+                    }
+                    if (mode == 3) sample = __builtin_bswap64(sample);
+                    else sample = uint64_t(swapped(sample >> 32, mode)) << 32 | swapped(sample, mode);
+                    memcpy(dst, &sample, 8);
+                    if (invalidate) invalidate(address, 8);
+                };
+                if (queue_occlusion && completed_work) {
+                    auto queued = queue_occlusion(begin);
+                    if (!queued) return fail("precise occlusion unavailable");
+                    if (begin) open_queries.insert(address);
+                    else open_queries.erase(address - 8);
+                    if (queued->work) {
+                        std::lock_guard guard(wb_lock);
+                        writebacks.push_back({queued->work, 0, address, 8, mode, false, false, true, begin,
+                                              std::move(queued->state), queued->resolve});
+                        pending_writes.store(true, std::memory_order_release);
+                    } else {
+                        apply_immediate(queued->samples);
+                    }
                 } else {
-                    query_samples[address-8] = sample - open->second;
-                    queries.erase(open);
+                    auto result = sample_occlusion ? sample_occlusion(begin) : std::optional<uint64_t>{0};
+                    if (!result) return fail("precise occlusion unavailable");
+                    if (begin) open_queries.insert(address);
+                    else open_queries.erase(address - 8);
+                    apply_immediate(*result);
                 }
-                publish_completed_writes();
-                if (mode == 3) sample = __builtin_bswap64(sample);
-                else sample = uint64_t(swapped(sample >> 32,mode)) << 32 | swapped(sample,mode);
-                memcpy(dst,&sample,8);
-                if (invalidate) invalidate(address,8);
             } else if (arg(0) == 0x320 && (count == 2 || (count == 3 && !arg(2)))) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address, 16);
@@ -888,13 +1042,54 @@ Result Processor::pump(unsigned budget) {
                         if (val) count_unused_write(idx, val);
                         if (prev != val) mark_dirty_range(idx << 2, 1);
                         if (__builtin_expect(idx == 0x3F40u / 4u && val, 0)) sampled_clock = clock();
-                        if (__builtin_expect(idx == 0xC128u / 4u && (val & 0x40000000u), 0)) interrupts.push_back(177);
+                        if (__builtin_expect(idx == 0xC128u / 4u && (val & 0x40000000u), 0)) push_interrupt(177);
                         continue;
                     }
                     if ((header >> 30) == 2u) {
                         --budget;
                         ++pos;
                         continue;
+                    }
+                    if ((header >> 30) == 3u) {
+                        const uint32_t op = (header >> 8) & 0xFFu;
+                        const uint32_t count = ((header >> 16) & 0x3FFFu) + 1u;
+                        if (op >= 0x68u && op <= 0x6Fu && pos + count < words) {
+                            const unsigned bank_idx = op - 0x68u;
+                            const Bank bank = banks[bank_idx];
+                            const uint8_t *p = base + size_t(pos) * 4u;
+                            if (count > 1u) {
+                                const uint32_t reg_off = word(p + 4);
+                                const uint32_t n = count - 1u;
+                                if (uint64_t(reg_off) + n <= (bank.end - bank.start) / 4u) {
+                                    const uint32_t byte_off = reg_off * 4u;
+                                    const bool shadowed = (shadow_enable & (1u << bank_idx)) != 0;
+                                    if (!shadowed || uint64_t(byte_off) + n * 4u <= shadow_len[bank_idx]) {
+                                        if (shadowed) memmove(shadow_host[bank_idx] + byte_off, p + 8, n * 4u);
+                                        const uint32_t start_reg = bank.start + byte_off;
+                                        if (bank_idx == 2u) {
+                                            uint32_t *dst_regs = regs + (start_reg >> 2);
+                                            const uint8_t *src = p + 8;
+                                            uint32_t diff = 0;
+                                            for (uint32_t j = 0; j < n; ++j) {
+                                                const uint32_t v = word(src + j * 4u);
+                                                diff |= dst_regs[j] ^ v;
+                                                dst_regs[j] = v;
+                                            }
+                                            if (diff) mark_dirty_range(start_reg, n);
+                                        } else {
+                                            write_words(start_reg, p + 8, n);
+                                        }
+                                        --budget;
+                                        pos += count + 1u;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                --budget;
+                                pos += 2u;
+                                continue;
+                            }
+                        }
                     }
                     if ((header >> 30) == 3u) {
                         const uint32_t count = ((header >> 16) & 0x3FFFu) + 1u;
@@ -976,7 +1171,7 @@ Result Processor::pump(unsigned budget) {
         stack.pop_back();
         if (stack.empty()) {
             if (submission.stamp) retired = submission.stamp;
-            if (submission.interrupt) interrupts.push_back(181);
+            if (submission.interrupt) push_interrupt(181);
             uint32_t words = submission.bytes.size() / 4 + (submission.stamp ? 6 : 0);
             queued_words -= words;
             read_index = (read_index + words) % kRingWords;

@@ -40,6 +40,7 @@ struct ScanOutput {
     bool enabled = true;
 };
 std::mutex g_scan_lock;
+std::atomic<void (*)()> g_flip_wake{nullptr};
 ScanOutput g_scan[2] = {{{0, 1280, 720}}, {{0, 854, 480}}};
 bool g_drh_capture = false;
 uint32_t g_drc_scan_mode = 0;
@@ -90,20 +91,23 @@ void scan_set_format(int output, uint32_t depth, uint32_t format) {
     g_scan[output].buffer.format_class = format;
 }
 void scan_flip(int output, uint32_t addr) {
-    std::lock_guard lock(g_scan_lock);
-    ScanBuffer &buffer = g_scan[output].buffer;
-    g_scan[output].owner = &current_process();
-    buffer.addr = addr & ~255u;
-    uint32_t pitch = g_scan[output].pitch_pixels;
-    if (!pitch) pitch = (buffer.width + 31) / 32 * 32;
-    buffer.pitch = pitch * (g_scan[output].depth == 1 ? 2 : 4);
-    buffer.flips++;
-    if (!g_vsync->flipped[output]) g_scan[output].dc_gamma = g_vsync->gamma[output];
-    g_vsync->flipped[output] = true;
-    static const bool latte_log = getenv("RECOMP_LATTE_LOG") != nullptr;
-    if (latte_log)
-        log_line("AVM %s flip %llu address=%08X pitch=%u", output == kTv ? "TV" : "DRC",
-                 (unsigned long long)buffer.flips, addr, buffer.pitch);
+    {
+        std::lock_guard lock(g_scan_lock);
+        ScanBuffer &buffer = g_scan[output].buffer;
+        g_scan[output].owner = &current_process();
+        buffer.addr = addr & ~255u;
+        uint32_t pitch = g_scan[output].pitch_pixels;
+        if (!pitch) pitch = (buffer.width + 31) / 32 * 32;
+        buffer.pitch = pitch * (g_scan[output].depth == 1 ? 2 : 4);
+        buffer.flips++;
+        if (!g_vsync->flipped[output]) g_scan[output].dc_gamma = g_vsync->gamma[output];
+        g_vsync->flipped[output] = true;
+        static const bool latte_log = getenv("RECOMP_LATTE_LOG") != nullptr;
+        if (latte_log)
+            log_line("AVM %s flip %llu address=%08X pitch=%u", output == kTv ? "TV" : "DRC",
+                     (unsigned long long)buffer.flips, addr, buffer.pitch);
+    }
+    if (auto wake = g_flip_wake.load(std::memory_order_acquire)) wake();
 }
 
 // Runs the vsync callbacks of both outputs 60 times a second, as the display interrupt would.
@@ -144,8 +148,11 @@ void vsync_thread(PPCContext *c) {
                 if (cb.function) guest_call(c, cb.function, entry, cb.context);
             c->r[1] = old_sp;
         }
-        std::lock_guard lock(g_scan_lock);
-        g_vsync->in_vblank = false;
+        {
+            std::lock_guard lock(g_scan_lock);
+            g_vsync->in_vblank = false;
+        }
+        if (auto wake = g_flip_wake.load(std::memory_order_acquire)) wake();
     }
 }
 
@@ -196,6 +203,10 @@ bool avm::scan_buffers(ScanBuffer (&out)[2]) {
         out[i] = pipe.enabled && pipe.owner == &current_process() ? pipe.buffer : ScanBuffer{};
     }
     return true;
+}
+
+void avm::set_flip_wake(void (*wake)()) {
+    g_flip_wake.store(wake, std::memory_order_release);
 }
 
 // The read and get functions write one value and report success.

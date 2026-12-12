@@ -89,6 +89,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL report(VkDebugUtilsMessageSeverityFlagBitsEXT sev
 }
 
 struct Candidate {
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
     VkPhysicalDevice physical{};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -146,6 +147,7 @@ struct Candidate {
         formats_4444.pNext = &maint5;
         maint5.pNext = &feedback_layout;
         feedback_layout.pNext = &feedback_dyn;
+        feedback_dyn.pNext = &bias;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         uint32_t n = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
@@ -447,9 +449,18 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
     if (!options.disable_optional) {
+        if (selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
+            extension(selected.extensions,VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+            bias.depthBiasControl = bias.floatRepresentation = VK_TRUE;
+            bias.pNext = f13.pNext;
+            f13.pNext = &bias;
+        }
         compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
         enabled.textureCompressionBC = available_features.textureCompressionBC;
+        enabled.imageCubeArray = available_features.imageCubeArray;
         enabled.depthClamp = available_features.depthClamp;
         enabled.depthBiasClamp = available_features.depthBiasClamp;
         enabled.dualSrcBlend = available_features.dualSrcBlend;
@@ -644,6 +655,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             vkGetDeviceProcAddr(handle, "vkCmdSetLogicOpEXT"));
         if (!cmd_set_logic_op_enable || !cmd_set_logic_op) eds3_logic_op = false;
     }
+    if (bias.depthBiasControl)
+        cmd_set_depth_bias2 = reinterpret_cast<PFN_vkCmdSetDepthBias2EXT>(vkGetDeviceProcAddr(handle,"vkCmdSetDepthBias2EXT"));
     if (eds3_depth_clip_neg1_to_1) {
         cmd_set_depth_clip_neg1_to_1 = reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(
             vkGetDeviceProcAddr(handle, "vkCmdSetDepthClipNegativeOneToOneEXT"));

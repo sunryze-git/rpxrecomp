@@ -464,9 +464,15 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
     if (!previous || !same_stencil(front, previous->front)) face(VK_STENCIL_FACE_FRONT_BIT, front);
     if (!previous || !same_stencil(back, previous->back)) face(VK_STENCIL_FACE_BACK_BIT, back);
     if (!previous || depth_bias != previous->depth_bias) vkCmdSetDepthBiasEnable(cmd, depth_bias);
-    if (!previous || !same_f(bias_constant, previous->bias_constant) ||
-        !same_f(bias_clamp, previous->bias_clamp) || !same_f(bias_slope, previous->bias_slope))
-        vkCmdSetDepthBias(cmd, bias_constant, bias_clamp, bias_slope);
+    if (!previous || float_bias != previous->float_bias || !same_f(bias_constant, previous->bias_constant) ||
+        !same_f(bias_clamp, previous->bias_clamp) || !same_f(bias_slope, previous->bias_slope)) {
+        if (float_bias) {
+            VkDepthBiasRepresentationInfoEXT rep{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
+            rep.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+            VkDepthBiasInfoEXT bias{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT,&rep,bias_constant,bias_clamp,bias_slope};
+            device.cmd_set_depth_bias2(cmd,&bias);
+        } else vkCmdSetDepthBias(cmd, bias_constant, bias_clamp, bias_slope);
+    }
     if (!previous || !same_f(line_width, previous->line_width)) vkCmdSetLineWidth(cmd, line_width);
     if (!previous || !same_f(constants[0], previous->constants[0]) || !same_f(constants[1], previous->constants[1]) ||
         !same_f(constants[2], previous->constants[2]) || !same_f(constants[3], previous->constants[3]))

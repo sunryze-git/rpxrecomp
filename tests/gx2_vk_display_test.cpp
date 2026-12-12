@@ -367,6 +367,7 @@ void window_cases(Device &device, Recorder &recorder, Display &display, SDL_Wind
     require(SDL_HideWindow(window), SDL_GetError());
     require(!display.present(), "presented a hidden window");
     require(SDL_ShowWindow(window), SDL_GetError());
+    recorder.enable_timings();
     for (int i = 0; i < 4; ++i) show(display);
     std::vector<double> times, gpu_times;
     for (int i = 0; i < 64; ++i) {

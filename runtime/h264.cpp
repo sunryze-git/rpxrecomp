@@ -93,7 +93,10 @@ int32_t output_frame(PPCContext *c, Decoder &d, const AVFrame &frame) {
         st32(output_addr + 4, results_addr);
         st32(output_addr + 8, ld32(d.memory + 0x18));
 
+        // The guest callback may wait for another thread that needs the runtime lock.
+        sched_leave();
         guest_call(c, callback, output_addr);
+        sched_enter();
         system_arena().free(result_addr);
     }
     return kOk;

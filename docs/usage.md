@@ -50,6 +50,17 @@ Add `--console <address>` if it needs one. To build only some titles, or to keep
 object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
 or call `scripts/setup.sh` directly.
 
+## Performance overlay
+
+Press **F3** while a title runs in the Cafe window to toggle the overlay. It samples guest
+GX2 swaps every half second. FPS, average frame time and the longest frame describe guest
+rendering, independent of the window's refresh rate.
+
+Draw count, draw-thread CPU time, elapsed draw time, recorder waits, readback waits and
+submission count are averages per frame. These timings can overlap. They measure host work
+and waits, not GPU execution time. The last row counts new shader stages, pipelines and
+deferred draws over the sampling interval. For per-frame logs, set `RECOMP_LATTE_FRAME_STATS=1`.
+
 ## Discord Rich Presence
 
 Sharing is off by default. Create an application named Cafe in the

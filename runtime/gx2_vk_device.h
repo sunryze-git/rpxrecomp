@@ -156,6 +156,7 @@ public:
     PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation{};
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask{};
     PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable{};
+    PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2{};
     PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode{};
     PFN_vkCmdSetLogicOpEnableEXT cmd_set_logic_op_enable{};
     PFN_vkCmdSetLogicOpEXT cmd_set_logic_op{};

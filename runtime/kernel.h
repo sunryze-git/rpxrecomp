@@ -33,6 +33,7 @@ constexpr uint32_t kConsoleType = 0x03000000;
 
 // Kernel message codes, as coreinit's fn_0201CAE8 translates them.
 constexpr uint32_t kRelease = 0xFACEBACC, kAcquire = 0xFACEF000, kExit = 0xD1E0D1E0, kNoMessage = 0x0BADBEEF;
+constexpr uint32_t kReleaseShutdown = 0xFACEBACD;
 
 // A bit per core: all three.
 constexpr uint32_t kAllCores = 7;
@@ -84,12 +85,14 @@ struct HostDriverRegistration {
 // The host side of the system, called with the runtime lock held. load creates a title's process
 // without starting it (null when the title has no program) and start runs its main thread. The
 // coldboot title is the one root starts first. show gives a process the screen from its next frame.
+// default_title is the configured title HOME returns to when it closes the application.
 struct TitleLoader {
     Process *(*load)(uint64_t title_id);
     void (*start)(Process *process);
     uint64_t (*coldboot_title)();
     void (*show)(Process *owner);
     bool (*has_title)(uint64_t title_id) = nullptr;
+    uint64_t (*default_title)() = nullptr;
 };
 void boot_system(const TitleLoader &loader);
 bool system_mode();
@@ -101,8 +104,8 @@ bool exit_process();
 
 // The system calls' equivalents for a program on the host coreinit (coreinit_proc.cpp), for the
 // calling process. All need the runtime lock.
-// OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the coldboot sentinel picks the
-// coldboot title) and tells the master to exit.
+// OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the default-title sentinel picks the
+// configured default title) and tells the master to exit.
 void launch_title(uint64_t title_id);
 // OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);

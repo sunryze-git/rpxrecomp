@@ -115,6 +115,7 @@ struct State {
     bool front_face_cw = false, cull_front = false, cull_back = false;
     bool polygon_offset_front = false, polygon_offset_back = false;
     float polygon_offset[5] = {};
+    int polygon_offset_exponent = 0;
     bool alpha_test = false;
     uint32_t alpha_func = 7;
     float alpha_ref = 0;
@@ -173,6 +174,13 @@ inline bool scan_target_output(uint32_t target, display::Output &output) {
     return true;
 }
 
+struct OcclusionSample {
+    uint64_t work = 0;
+    uint64_t samples = 0;
+    std::shared_ptr<void> state;
+    uint64_t (*resolve)(const std::shared_ptr<void> &) = nullptr;
+};
+
 // Implemented by the renderer.
 struct Backend {
     virtual ~Backend() = default;
@@ -201,8 +209,9 @@ struct Backend {
     virtual uint64_t completed_work() { return 0; }
     virtual void reset_occlusion() {}
     virtual std::optional<uint64_t> sample_occlusion(bool) { return {}; }
+    virtual std::optional<OcclusionSample> queue_occlusion(bool) { return {}; }
     virtual void set_work_publisher(void (*)()) {}
-    virtual void clear_depth_words(const Surface &, uint32_t) {}
+    virtual void clear_depth_words(const Surface &, uint32_t, uint32_t layer = 0) {}
     virtual void discard_surfaces(uint32_t, uint32_t) {}
     virtual std::vector<Surface> acquire_surfaces(uint32_t address, uint32_t size) {
         discard_surfaces(address,size);

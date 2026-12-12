@@ -56,6 +56,10 @@ uint32_t system_queue() {
 
 std::array<uint8_t, 16> make_message(uint32_t id) {
     std::array<uint8_t, 16> message{};
+    if (id == kernel::kReleaseShutdown) {
+        id = kernel::kRelease;
+        message[11] = 1;
+    }
     for (int n = 0; n < 4; n++) message[4 + n] = (uint8_t)(id >> (24 - 8 * n));
     return message;
 }
@@ -93,7 +97,7 @@ void drivers_auto_init(PPCContext *c) {
     memcpy(&c->r[3], saved, sizeof saved);
 }
 
-// The pump's translation (fn_0201CAE8) keeps the codes the kernel posts here as the message id. An
+// The pump's translation (fn_0201CAE8) turns a shutdown release into a release with argument 1. An
 // EXIT that arrives in the foreground waits for the release, which coreinit asks for by switching
 // to root (fn_0201CFE4).
 void kernel::deliver_message(uint32_t code) {

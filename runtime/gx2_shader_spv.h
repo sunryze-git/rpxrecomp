@@ -474,6 +474,7 @@ struct DirectSpvTranslator {
 
     // Global state variables (Private / BuiltIn / IO / SpecConst).
     uint32_t v_R = 0, v_PV = 0, v_PS = 0, v_gradH = 0, v_gradV = 0;
+    std::array<uint32_t, 16> v_cube_indices{};
     std::array<uint32_t, 128> v_R_elem{};
     uint32_t v_AR = 0, v_aL = 0, v_act = 0, v_pred = 0, v_stk = 0, v_sp = 0, v_loop_steps = 0;
     uint32_t v_exported_pos = 0, v_cur_vert_idx = 0, v_killed = 0, v_emitted = 0;
@@ -487,8 +488,8 @@ struct DirectSpvTranslator {
     std::array<uint32_t, 8> v_out_color{};
 
     // Bindless arrays.
-    std::array<uint32_t, 18> t_img_arr{};
-    std::array<uint32_t, 18> v_img_arr{};
+    std::array<uint32_t, 21> t_img_arr{};
+    std::array<uint32_t, 21> v_img_arr{};
     uint32_t t_sampler = 0, v_samplers = 0, v_shadow_samplers = 0;
 
     // Helper function IDs (created on demand).
@@ -518,6 +519,7 @@ struct DirectSpvTranslator {
     uint32_t kcache_bank[2]{}, kcache_addr[2]{}, kcache_mode[2]{};
     uint32_t index_mode = 0;
     uint32_t vk_image_array_mask = 0;
+    uint32_t cube_index_mask = 0;
     bool vk_uses_plain_sampler = false;
     bool vk_uses_shadow_sampler = false;
     bool uses_alu_constants = false;
@@ -591,6 +593,7 @@ struct DirectSpvTranslator {
         switch (dim) {
         case kSampler2DArray: vc.dim = abi::ViewDim::D2Array; break;
         case kSamplerCube: vc.dim = abi::ViewDim::Cube; break;
+        case kSamplerCubeArray: vc.dim = abi::ViewDim::CubeArray; break;
         case kSampler3D: vc.dim = abi::ViewDim::D3; break;
         case kSampler2DMSAA:
         case kSampler2DMSAARead:
@@ -614,6 +617,7 @@ struct DirectSpvTranslator {
         case abi::ViewDim::D2: base = vc.msaa ? 12 : 0; break;
         case abi::ViewDim::D2Array: base = vc.msaa ? 15 : 3; break;
         case abi::ViewDim::Cube: base = 6; break;
+        case abi::ViewDim::CubeArray: base = 18; break;
         case abi::ViewDim::D3: base = 9; break;
         }
         return base + static_cast<unsigned>(vc.numeric);
@@ -666,6 +670,7 @@ struct DirectSpvTranslator {
         const auto &texs = is_vs ? vs_ref->textures : is_ps ? ps_ref->textures : cs_ref->recipe.textures;
         for (const auto &t : texs) {
             vk_image_array_mask |= 1u << vk_image_array_bit(t.view_class);
+            if (t.view_class.dim == abi::ViewDim::CubeArray) cube_index_mask |= 1u << t.texture_unit;
             if (!t.samplerless()) {
                 if (t.comparison) vk_uses_shadow_sampler = true;
                 else vk_uses_plain_sampler = true;
@@ -864,6 +869,16 @@ struct DirectSpvTranslator {
                             uint32_t w0 = word((lo + n * 2) * 2), w1 = word((lo + n * 2) * 2 + 1), w2 = word((lo + n * 2) * 2 + 2);
                             uint32_t top = w0 & 31u, unit = (w0 >> 8) & 0xFFu;
                             uint32_t src = (w0 >> 16) & 0x7Fu, dst = w1 & 0x7Fu;
+                            if (top == 0x0E) {
+                                if (snap.is_vertex && unit >= 160 && unit < 176) unit -= 160;
+                                if (unit < abi::kMaxTextureUnits) cube_index_mask |= 1u << unit;
+                                uint32_t select = (w2 >> 20) & 7u;
+                                if (select < 4) {
+                                    mark_r(src);
+                                    if (src == 0u) r0_read_ch_mask |= 1u << select;
+                                }
+                                continue;
+                            }
                             mark_r(src);
                             mark_r(dst);
                             if (top == 0 && unit == 159 && (snap.ring_stage == RingStage::Copy || snap.ring_stage == RingStage::Geometry)) {
@@ -899,12 +914,12 @@ struct DirectSpvTranslator {
                             abi::ViewClass vc = resolve_view_class(unit, cmp);
                             if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
                                 vc.msaa = false;
-                            if (vc.dim == abi::ViewDim::Cube && !query && !load) uses_cube_dir = true;
+                            if (vc.is_cube() && !query && !load) uses_cube_dir = true;
                             if (snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !query && !cmp &&
                                 vc.numeric == abi::NumericClass::Float) {
                                 uses_border = true;
                             }
-                            if (query || (!load && !((w1 >> 28) & 1) && vc.dim != abi::ViewDim::Cube) || uses_border) {
+                            if (query || (!load && !((w1 >> 28) & 1) && !vc.is_cube()) || uses_border) {
                                 uses_image_query = true;
                             }
                         }
@@ -923,6 +938,7 @@ struct DirectSpvTranslator {
         m.cap(spv::Capability::Shader);
         m.cap(spv::Capability::PhysicalStorageBufferAddresses);
         if (uses_image_query) m.cap(spv::Capability::ImageQuery);
+        if (vk_image_array_mask & (7u << 18)) m.cap(spv::Capability::SampledCubeArray);
         if (uses_deriv) m.cap(spv::Capability::DerivativeControl);
         if (vk_image_array_mask || vk_uses_plain_sampler || vk_uses_shadow_sampler)
             m.cap(spv::Capability::RuntimeDescriptorArray);
@@ -1107,14 +1123,14 @@ struct DirectSpvTranslator {
         }
 
         // Bindless descriptor arrays (set 0, binding 0 & 1).
-        for (unsigned i = 0; i < 18; ++i) {
+        for (unsigned i = 0; i < t_img_arr.size(); ++i) {
             if (!(vk_image_array_mask & (1u << i))) continue;
             unsigned dim_idx = i / 3u;
             abi::NumericClass nc = static_cast<abi::NumericClass>(i % 3u);
             uint32_t sampled_t = (nc == abi::NumericClass::SInt) ? i32 : (nc == abi::NumericClass::UInt) ? u32 : m.t_f32();
-            spv::Dim dim = (dim_idx == 2) ? spv::Dim::Cube : (dim_idx == 3) ? spv::Dim::Dim3D : spv::Dim::Dim2D;
-            uint32_t arrayed = (dim_idx == 1 || dim_idx == 5) ? 1u : 0u;
-            uint32_t ms = (dim_idx >= 4) ? 1u : 0u;
+            spv::Dim dim = (dim_idx == 2 || dim_idx == 6) ? spv::Dim::Cube : (dim_idx == 3) ? spv::Dim::Dim3D : spv::Dim::Dim2D;
+            uint32_t arrayed = (dim_idx == 1 || dim_idx == 5 || dim_idx == 6) ? 1u : 0u;
+            uint32_t ms = (dim_idx == 4 || dim_idx == 5) ? 1u : 0u;
             uint32_t img_t = m.fresh();
             SpvBuilder::emit(m.globals, spv::Op::OpTypeImage, img_t, sampled_t, static_cast<uint32_t>(dim),
                              0u, arrayed, ms, 1u, static_cast<uint32_t>(spv::ImageFormat::Unknown));
@@ -1151,6 +1167,8 @@ struct DirectSpvTranslator {
         }
         v_PV = m.global_var(spv::StorageClass::Private, vec4, "PV");
         v_PS = m.global_var(spv::StorageClass::Private, m.t_f32(), "PS");
+        for (uint32_t unit = 0; unit < v_cube_indices.size(); ++unit)
+            if (cube_index_mask & (1u << unit)) v_cube_indices[unit] = m.global_var(spv::StorageClass::Private, m.t_f32());
         if (uses_grad) {
             v_gradH = m.global_var(spv::StorageClass::Private, vec4, "gradH");
             v_gradV = m.global_var(spv::StorageClass::Private, vec4, "gradV");
@@ -3085,6 +3103,10 @@ struct DirectSpvTranslator {
                             part.relative = (v1 >> 28) & 1;
                             part.channel = (v1 >> 29) & 3u;
                             part.value = fn.res(f32, spv::Op::OpCompositeExtract, cvec, part.channel);
+                            if (part.channel != 3) {
+                                part.value = scale_output(fn, part.value, v1);
+                                if (v1 >> 31) part.value = fn.glsl(f32, GLSLstd450FClamp, part.value, m.c_f32(0.0f), m.c_f32(1.0f));
+                            }
                             part.dst = (v1 >> 21) & 0x7Fu;
                             part.write = (v1 >> 4) & 1;
                             unit_used[part.channel] = true;
@@ -3409,6 +3431,19 @@ struct DirectSpvTranslator {
                 return m.c_f32(sel == 5 ? 1.0f : 0.0f);
             };
 
+            if (op == 0x0E) {
+                uint32_t l_done = 0;
+                if (!act_known_true) {
+                    uint32_t l_act = m.fresh();
+                    l_done = m.fresh();
+                    fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_act, l_done);
+                    fn.label(l_act);
+                }
+                fn.store(v_cube_indices[unit], src_comp(0, false));
+                if (l_done) { fn.branch(l_done); fn.label(l_done); }
+                continue;
+            }
+
             if (gradient) {
                 uint32_t c0 = src_comp(0, false), c1 = src_comp(1, false), c2 = src_comp(2, false), c3 = src_comp(3, false);
                 uint32_t coords = fn.res(v4f, spv::Op::OpCompositeConstruct, c0, c1, c2, c3);
@@ -3455,7 +3490,7 @@ struct DirectSpvTranslator {
             if (snap.register_draw && !query && (w2 & 0x7FFFu)) {
                 auto toff = [&](unsigned sh) { int bits = (w2 >> sh) & 31; return bits >= 16 ? bits - 32 : bits; };
                 int x = toff(0), y = toff(5), z = vc.dim == abi::ViewDim::D3 ? toff(10) : 0;
-                if (vc.dim != abi::ViewDim::Cube && !((x | y | z) & 1)) {
+                if (!vc.is_cube() && !((x | y | z) & 1)) {
                     has_offset = true;
                     off_x = x / 2; off_y = y / 2; off_z = z / 2;
                 }
@@ -3512,7 +3547,7 @@ struct DirectSpvTranslator {
                 } else {
                     uint32_t lvls = fn.res(i32, spv::Op::OpImageQueryLevels, img_val);
                     uint32_t mip = fn.glsl(i32, GLSLstd450SClamp, src_comp(3, true), m.c_i32(0), fn.res(i32, spv::Op::OpISub, lvls, m.c_i32(1)));
-                    bool has_z = vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array;
+                    bool has_z = vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array || vc.dim == abi::ViewDim::CubeArray;
                     uint32_t sz_t = has_z ? m.t_v3i() : m.t_v2i();
                     uint32_t sz = fn.res(sz_t, spv::Op::OpImageQuerySizeLod, img_val, mip);
                     uint32_t sx = fn.res(i32, spv::Op::OpCompositeExtract, sz, 0u);
@@ -3524,7 +3559,7 @@ struct DirectSpvTranslator {
             } else {
                 uint32_t c0 = src_comp(0, load), c1 = src_comp(1, load), c2 = src_comp(2, load), c3 = src_comp(3, load);
                 uint32_t cx = c0, cy = c1;
-                if (!load && !((w1 >> 28) & 1) && vc.dim != abi::ViewDim::Cube) {
+                if (!load && !((w1 >> 28) & 1) && !vc.is_cube()) {
                     uint32_t sz_t = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array) ? m.t_v3i() : m.t_v2i();
                     uint32_t sz = vc.msaa ? fn.res(sz_t, spv::Op::OpImageQuerySize, img_val)
                                           : fn.res(sz_t, spv::Op::OpImageQuerySizeLod, img_val, m.c_i32(0));
@@ -3540,9 +3575,11 @@ struct DirectSpvTranslator {
                     else coord = fn.res(m.t_v3i(), spv::Op::OpCompositeConstruct, cx, cy, c2);
                 } else {
                     if (vc.dim == abi::ViewDim::D2) coord = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
-                    else if (vc.dim == abi::ViewDim::Cube) {
+                    else if (vc.is_cube()) {
                         uint32_t cv3 = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
                         coord = fn.res(m.t_v3f(), spv::Op::OpFunctionCall, get_fn_cube_dir(), cv3);
+                        if (vc.dim == abi::ViewDim::CubeArray)
+                            coord = fn.res(v4f, spv::Op::OpCompositeConstruct, coord, fn.load(f32, v_cube_indices[unit]));
                     } else {
                         coord = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
                     }
@@ -3592,20 +3629,19 @@ struct DirectSpvTranslator {
                         }
                     } else if (op == 0x18 || op == 0x1B) {
                         uint32_t dref = c3;
-                        uint32_t c_xy = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
                         uint32_t comb = make_combined();
                         uint32_t d = 0;
                         if (op == 0x18) {
                             d = has_offset
-                                ? fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, c_xy, dref,
+                                ? fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, coord, dref,
                                          static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset), const_off)
-                                : fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, c_xy, dref);
+                                : fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, coord, dref);
                         } else {
                             uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
                                             (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
                             d = has_offset
-                                ? fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, c_xy, dref, mask, m.c_f32(0.0f), const_off)
-                                : fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, c_xy, dref, mask, m.c_f32(0.0f));
+                                ? fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, coord, dref, mask, m.c_f32(0.0f), const_off)
+                                : fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, coord, dref, mask, m.c_f32(0.0f));
                         }
                         fetched = fn.res(v4f, spv::Op::OpCompositeConstruct, d, d, d, d);
                     } else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
@@ -4511,6 +4547,7 @@ struct DirectSpvTranslator {
     void init_globals(FnBuilder &fn) {
         fn.store(v_PV, m.c_v4f_zero());
         fn.store(v_PS, m.c_f32(0.0f));
+        for (uint32_t index : v_cube_indices) if (index) fn.store(index, m.c_f32(0.0f));
         if (v_gradH) fn.store(v_gradH, m.c_v4f_zero());
         if (v_gradV) fn.store(v_gradV, m.c_v4f_zero());
         if (v_AR) fn.store(v_AR, m.c_v4i_zero());
@@ -4558,6 +4595,7 @@ struct DirectSpvTranslator {
     }
 
     void emit_vertex_body(FnBuilder &fn, uint32_t vert_idx, bool in_run_vertex) {
+        for (uint32_t index : v_cube_indices) if (index) fn.store(index, m.c_f32(0.0f));
         fn.store(v_cur_vert_idx, vert_idx);
         const bool write_r0 = snap.vertex_id && (uses_relative_R || (r_used_mask[0] & 1ull));
         clear_working_regs(fn, write_r0 ? 1ull : 0ull);

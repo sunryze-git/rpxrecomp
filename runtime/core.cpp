@@ -509,8 +509,11 @@ void frame_reached(uint32_t frame) {
         return request;
     }();
     if (launch.first && frame == launch.second && kernel::system_mode()) {
+        const bool lock = !sched_holds_lock();
+        if (lock) sched_enter();
         log_line("RECOMP_LAUNCH: %016llx", (unsigned long long)launch.first);
         kernel::launch_title(launch.first);
+        if (lock) sched_leave();
     }
 }
 
@@ -822,12 +825,16 @@ Process *load_title(uint64_t title_id) {
 // replaces it for a run.
 std::atomic<uint64_t> g_coldboot_choice{0};
 
-uint64_t coldboot_title() {
-    if (uint64_t title = g_coldboot_choice) return title;
-    if (const char *text = getenv("RECOMP_COLDBOOT_TITLE")) return strtoull(text, nullptr, 16);
+uint64_t default_title() {
     uint64_t title = 0;
     for (uint8_t byte : ucdb().read("system.default_title_id", 8)) title = title << 8 | byte;
     return title;
+}
+
+uint64_t coldboot_title() {
+    if (uint64_t title = g_coldboot_choice) return title;
+    if (const char *text = getenv("RECOMP_COLDBOOT_TITLE")) return strtoull(text, nullptr, 16);
+    return default_title();
 }
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
@@ -837,7 +844,7 @@ void start_console(const char *argument) {
     const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
     if (system) {
         find_titles(true);
-        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title});
+        kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title, default_title});
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);

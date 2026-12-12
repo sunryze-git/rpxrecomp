@@ -12,7 +12,7 @@
 namespace gx2 {
 enum class RingStage { None, Export, Geometry, Copy };
 
-enum SamplerDim : uint32_t { kSampler2D, kSampler2DArray, kSamplerCube, kSampler3D, kSampler2DMSAA, kSampler2DMSAARead, kSampler2DArrayMSAA, kSamplerCount };
+enum SamplerDim : uint32_t { kSampler2D, kSampler2DArray, kSamplerCube, kSampler3D, kSampler2DMSAA, kSampler2DMSAARead, kSampler2DArrayMSAA, kSamplerCubeArray, kSamplerCount };
 
 // Legacy SDL GPU path structs (kept until V5 cutover).
 struct ShaderSource {

@@ -630,6 +630,26 @@ HLE_UNLOCKED(RecompSystemThreadEntry) {
     body(c);
 }
 
+struct HostWorkerStart {
+    Process *process;
+    void (*body)(Process *);
+};
+void *host_worker_main(void *arg) {
+    std::unique_ptr<HostWorkerStart> start((HostWorkerStart *)arg);
+    ProcessScope scope(start->process);
+    crash_thread_init();
+    start->body(start->process);
+    sched_enter();
+    host_thread_ended(*start->process);
+    sched_leave();
+    return nullptr;
+}
+
+bool start_host_worker(const char *, void (*body)(Process *)) {
+    spawn_host_thread(host_worker_main, new HostWorkerStart{&current_process(), body});
+    return true;
+}
+
 void start_system_thread(const char *name, void (*body)(PPCContext *), int core, uint32_t priority) {
     if (kernel::runs_coreinit()) return start_coreinit_thread(name, body, core, priority);
     GuestThread *thread = make_system_thread(name, 0);
@@ -717,6 +737,7 @@ void sched_relock_raw(bool was_locked) {
     }
     tls_holds_g_lock = true;
 }
+bool sched_holds_lock() { return tls_holds_g_lock; }
 
 namespace {
 // A thread blocked in sched_wait. Each has its own condition and links into a per-key list so a
