@@ -810,6 +810,38 @@ void test_shutdown_release_message() {
     CHECK(g_last_system_messages[&g_root] == temporary);
 }
 
+void test_power_off() {
+    Process title;
+    title.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
+    sched_enter();
+    CHECK(!kernel::request_power_off());
+    kernel::create_process(&title, kernel::kUpidGame, kSettingsTitle, true);
+    sched_leave();
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    release_on_three_cores(g_root);
+    sched_enter();
+    CHECK(kernel::request_power_off() == &title);
+    CHECK(!kernel::request_power_off());
+    sched_leave();
+    CHECK(message(title) == kernel::kExit);
+    CHECK(message(title) == kernel::kNoMessage);
+    // coreinit holds EXIT while it switches to root.
+    CHECK(result(title, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
+    CHECK(message(title) == kernel::kReleaseShutdown);
+    constexpr uint32_t kBuffer = 0x10100100;
+    CHECK(result(title, 0x1A, {0x11, kBuffer, 8}) == 0);
+    ProcessScope scope(&title);
+    CHECK(ld32(kBuffer) == 1 && ld32(kBuffer + 4) == 0);
+    release_on_three_cores(title);
+    CHECK(!title.exiting && !kernel::in_foreground());
+    CHECK(message(g_root) == kernel::kNoMessage);
+    sched_enter();
+    CHECK(kernel::exit_process());
+    sched_leave();
+    CHECK(title.exiting && message(g_root) == kernel::kNoMessage);
+}
+
 // Drivers the static modules register run AutoInit once after their entries and are told the
 // drivers are not yet initialized; a driver registered later (a dynamic load) is told they are,
 // so it runs its own AutoInit, as nn_acp does. The flag is the process's own.
@@ -930,6 +962,7 @@ int main() {
     test_switch_target_exit();
     test_shutdown_release_message();
     test_driver_auto_init();
+    test_power_off();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("kernel_test: ok");
     return g_failures ? 1 : 0;

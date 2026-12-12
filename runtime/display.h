@@ -33,7 +33,8 @@ void set_library(Library library);
 
 // Runs on the main thread until quit is called, then returns the exit status. It opens the window
 // when a renderer asks for it and presents each frame the shown process flips.
-int run();
+// Reports window and user quits separately from guest exits and completed captures.
+int run(bool *user_quit = nullptr);
 // Makes run return this status. Any thread.
 void quit(int status);
 

@@ -1049,11 +1049,19 @@ void threads_start_main(uint32_t entry) {
 }
 
 void threads_run_display() {
-    int status = display::run();
+    bool user_quit = false;
+    int status = display::run(&user_quit);
     // Resume before taking the lock so the unlocked hooks (audio, IOSU clock) also run.
     guest_set_paused(false);
-    // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     sched_enter();
+    if (user_quit) {
+        if (Process *title = kernel::request_power_off()) {
+            const timespec deadline = deadline_time(2 * kTicksPerSecond, 0);
+            while (!title->exiting && !wait_on(title, &deadline)) {}
+            if (!title->exiting) log_line("Timed out waiting for the foreground title to exit");
+        }
+    }
+    // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     shutting_down = true;
     for (Process *process : processes()) process->exiting = true;
     while (!host_workers.empty()) {

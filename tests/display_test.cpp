@@ -356,9 +356,11 @@ int main(int argc, char **argv) {
         test_ui_frames(graphics.device);
         test_events();
     });
-    int status = display::run();
+    bool user_quit = false;
+    int status = display::run(&user_quit);
     worker.join();
     CHECK(status == 0);
+    CHECK(user_quit == !stop);
     display::close();
     CHECK(display::validation_results().clean());
     fprintf(stderr, "display_test: %s\n", g_failures ? "FAILED" : "ok");

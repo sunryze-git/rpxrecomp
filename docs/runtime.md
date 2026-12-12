@@ -150,7 +150,11 @@ focus.
 The host program's main thread owns the window (`runtime/gx2_vk_host.cpp`). It pumps the window's
 events and presents the scan buffers that the program's drawing thread fills with
 `GX2CopyColorBufferToScanBuffer` and flips with `GX2SwapScanBuffers`. The guest program runs on other
-threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
+threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0. On a user quit,
+the host resumes a paused guest and gives the foreground title up to two seconds to exit.
+As on power-off, the kernel sends EXIT. Coreinit normally holds it until the title releases the
+foreground for shutdown, then delivers it to ProcUI so the title can finish saving. The host
+does not start another title. A completed `RECOMP_GX2_SHOT` capture still stops immediately.
 
 The Qt Quick interface in `ui/` is compiled into `cafe`. It uses the host's Vulkan device and
 graphics queue. The host composes the scan buffers into a texture for Qt, which holds the queue

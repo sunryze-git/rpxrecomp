@@ -106,6 +106,7 @@ struct Launch {
 struct State {
     std::vector<std::unique_ptr<KProcess>> processes;
     KProcess *foreground = nullptr;
+    bool power_off = false;
     bool switching = false;
     Switch pending;
     std::vector<uint8_t> error_args;
@@ -310,7 +311,7 @@ void recycle_if_ready() {
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
 // (the default-title sentinel after the master exits) keeps a title another process prepared.
 int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
-    if (!g_state.system) return kError;
+    if (!g_state.system || g_state.power_off) return kError;
     const TitleLoader &loader = g_state.loader;
     const bool use_default = title == kDefaultTitleRequest || !title;
     const bool keep = use_default && g_state.prepared.title;
@@ -337,6 +338,13 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
 // The cores of the foreground process have all released it.
 void complete_release() {
     Switch &request = g_state.pending;
+    if (g_state.power_off) {
+        // The title still has its deferred EXIT to process. Root must not start another title.
+        g_state.foreground = nullptr;
+        g_state.switching = false;
+        request = {};
+        return;
+    }
     take_copy_data(*g_state.foreground);
     if (!request.to && g_log)
         log("stand-in for %016llX (target %d, %zu bytes of error display arguments) returns the foreground",
@@ -494,10 +502,11 @@ void sc_get_info(PPCContext *c, KProcess &p) {
         st32(buffer, g_state.timestamp_level);
         RETURN(0);
     }
-    // coreinit reads the shutdown reason and flags on 0xFACEBACD (0x0201CD3C).
-    // Only title changes are modeled, so report no power-management reason or flags.
+    // coreinit reads these on 0xFACEBACD (0x0201CD3C). The kernel reports reason 1 and no
+    // automatic power-down flag for a normal power-off (0xFFF157D0).
     if (id == kInfoShutdown) {
         memset(MEM(buffer), 0, std::min(size, 8u));
+        if (g_state.power_off && size >= 4) st32(buffer, 1);
         RETURN(0);
     }
     if (id != kInfoBoot && runs_coreinit() && kernel_info(id, buffer, size)) RETURN(0);
@@ -541,9 +550,12 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
 
 // The target gets the arguments as its call arguments.
 int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size, bool shutdown = false) {
+    // coreinit defers EXIT by switching to root. On power-off accept that request even when
+    // running a standalone bundle without root.
+    if (g_state.power_off && (&p != g_state.foreground || target != kTargetRoot)) return kError;
     auto [to, title, refused] = resolve(target);
     if (refused) return kError;
-    if (!to && !title) return kSwitchNotFound;
+    if (!to && !title && !g_state.power_off) return kSwitchNotFound;
     if (g_state.switching || to == g_state.foreground) return kError;
     g_state.switching = true;
     g_state.pending = {&p, to, target, title};
@@ -552,7 +564,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
         to->caller_upid = p.upid;
         to->call_args.assign(args, args + size);
     }
-    post(*g_state.foreground, shutdown ? kReleaseShutdown : kRelease);
+    post(*g_state.foreground, shutdown || g_state.power_off ? kReleaseShutdown : kRelease);
     return kSwitchAccepted;
 }
 
@@ -911,13 +923,26 @@ void boot_system(const TitleLoader &loader) {
 
 bool system_mode() { return g_state.system; }
 
+Process *request_power_off() {
+    KProcess *p = g_state.foreground;
+    if (!p || p->upid == kUpidRoot || !p->started || p->process->exiting || g_state.switching || g_state.power_off)
+        return nullptr;
+    g_state.power_off = true;
+    post(*p, kExit);
+    return p->process;
+}
+
 bool exit_process() {
-    if (!g_state.system) return false;
+    if (!g_state.system && !g_state.power_off) return false;
     KProcess &p = find(current_process());
     if (p.upid == kUpidRoot) return false;
     if (g_log) log("process %u exits", p.upid);
     p.process->exiting = true;
     end_contexts(*p.process);
+    if (g_state.power_off) {
+        wake_threads_for_exit();
+        return true;
+    }
     audio_close_stream();
     ios::close_process();
     iosu::close_title(p.upid);
