@@ -7,12 +7,14 @@ CafeButton {
     property string target
     readonly property int key: Preferences.values["bind." + target]
     property bool listening: false
+    property bool reserved: false
 
     implicitWidth: 160
-    text: listening ? "Press a key" : Preferences.keyName(key)
+    text: listening ? (reserved ? "Reserved key" : "Press a key") : Preferences.keyName(key)
     Accessible.description: listening ? "Press Escape to cancel" : "Change key binding"
     onClicked: {
         if (listening) return
+        reserved = false
         listening = true
         catcher.forceActiveFocus()
     }
@@ -27,7 +29,10 @@ CafeButton {
             if (event.isAutoRepeat) return
             const modifiers = [Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_unknown]
             if (modifiers.includes(event.key)) return
-            if (event.key !== Qt.Key_Escape) Preferences.bind(control.target, event.key)
+            if (event.key !== Qt.Key_Escape && !Preferences.bind(control.target, event.key)) {
+                control.reserved = true
+                return
+            }
             control.forceActiveFocus()
         }
     }
