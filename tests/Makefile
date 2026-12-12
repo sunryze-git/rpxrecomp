@@ -272,6 +272,15 @@ $(BUILD)/fs_test: fs_test.cpp $(FS_TEST_SOURCES) ../runtime/fs.h ../runtime/nand
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ fs_test.cpp $(FS_TEST_SOURCES) -lpthread
 
+.PHONY: check-h264
+check: check-h264
+check-h264: $(BUILD)/h264_test
+	$<
+
+$(BUILD)/h264_test: h264_test.cpp ../runtime/h264.cpp ../runtime/runtime.h ../runtime/ppc.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ h264_test.cpp ../runtime/h264.cpp $(shell pkg-config --cflags --libs libavcodec libavutil)
+
 .PHONY: check-ndm
 check: check-ndm
 check-ndm: $(BUILD)/ndm_test

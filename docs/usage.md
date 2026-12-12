@@ -9,7 +9,8 @@
 | Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
 The host build needs CMake, Ninja, SDL3, Qt 6 (Quick, Quick Controls, Network, Wayland), the Vulkan headers
-and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`) and a C++20
+and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, FFmpeg's libavcodec and
+libavutil for H.264 video decoding, Rust (`cargo`) and a C++20
 compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
 
 ## Make targets

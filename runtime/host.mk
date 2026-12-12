@@ -4,7 +4,7 @@ CXX ?= c++
 RUNTIME ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 RUNTIME := $(RUNTIME)
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
-RUNTIME_PACKAGES := sdl3 vulkan shaderc zlib libcrypto
+RUNTIME_PACKAGES := sdl3 vulkan shaderc zlib libcrypto libavcodec libavutil
 
 CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
 
