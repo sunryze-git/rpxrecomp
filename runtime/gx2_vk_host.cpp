@@ -178,7 +178,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "arrangement") display.set_arrangement(Arrangement(int(value)));
     else if (name == "swapScreens") display.swap_screen_order(value == 1);
     else if (name == "gamepadSize") display.set_gamepad_scale(value);
-    else if (name == "sharp") display.set_sharp(value == 1);
+    else if (name == "scaling") display.set_filter(Filter(std::clamp(int(value), 0, 4)));
     else if (name == "graphics.scale") gx2::vk::set_render_scale(value);
     else if (name == "stylus") g_stylus = value == 1;
     else if (name.starts_with("bind.")) {

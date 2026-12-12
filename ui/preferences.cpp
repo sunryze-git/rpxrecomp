@@ -24,7 +24,7 @@ const std::vector<Entry> &entries() {
             {"arrangement", "display", 0, 0, 2, "arrangement"},
             {"swapScreens", "display", false, 0, 0, "swapScreens"},
             {"gamepadSize", "display", 1.0, 0.4, 1, "gamepadSize"},
-            {"sharp", "display", false, 0, 0, "sharp"},
+            {"scaling", "display", 1, 0, 4, "scaling"},
             {"fullscreen", "display", false},
 
             {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},
@@ -106,6 +106,11 @@ QVariant normalized(const Entry &entry, const QVariant &value) {
 void Preferences::setHost(const CafeUiHost *value) { host = value; }
 
 Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "cafe") {
+    // Sharp scaling became the Nearest filter.
+    if (settings.contains("display/sharp")) {
+        if (!settings.contains("display/scaling")) settings.setValue("display/scaling", settings.value("display/sharp").toBool() ? 0 : 1);
+        settings.remove("display/sharp");
+    }
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
     for (const Entry &entry : entries()) send(entry.name);

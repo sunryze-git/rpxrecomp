@@ -10,7 +10,7 @@ class Preferences : public QObject {
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
-    // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, sharp, fullscreen),
+    // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, scaling, fullscreen),
     // graphics (resolutionScale, vsync, performanceOverlay), audio, controls, keyboard ("bind.a" and so on,
     // a Qt::Key), appearance and engine.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)

@@ -155,7 +155,7 @@ void test_ui_frames(gx2::vk::Device &device) {
     scans.flip();
     CHECK(display.ui_frame(2, extent) == pad);
     CHECK(display.ui_frame(3, extent) != first && presenter.take_activity().submissions == 2);
-    display.set_sharp(true);
+    display.set_filter(display::Filter::Nearest);
     pad = display.ui_frame(2, extent);
     display.ui_frame(3, extent);
     display.set_arrangement(display::Arrangement::Stacked);

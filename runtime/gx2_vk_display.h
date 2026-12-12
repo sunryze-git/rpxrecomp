@@ -2,6 +2,7 @@
 
 #include "display_selection.h"
 #include "display_geometry.h"
+#include "gx2_vk_filter.h"
 #include "gx2_vk_recorder.h"
 #include <deque>
 #include <unordered_map>
@@ -65,7 +66,9 @@ private:
     mutable std::mutex scan_lock;
     display::Selection selection;
     std::atomic<display::Arrangement> arrangement{display::Arrangement::Auto};
-    std::atomic<bool> gamepad{true}, swap_screens{false}, sharp{false};
+    std::atomic<bool> gamepad{true}, swap_screens{false};
+    std::atomic<display::Filter> filter{display::Filter::Bilinear};
+    OutputFilter output_filter{device};
     std::atomic<double> gamepad_scale{1};
     std::unordered_map<uint64_t, Frame> fronts;
     std::unordered_set<uint64_t> closed_producers;
@@ -79,7 +82,9 @@ private:
     struct Composition {
         ImagePtr tv, drc;
         display::Arrangement arrangement;
-        bool swapped, sharp, live;
+        bool swapped;
+        display::Filter filter;
+        bool live;
         double scale;
         bool operator==(const Composition &) const = default;
     };
@@ -107,10 +112,10 @@ public:
     // Whether the GamePad shares the window with the TV rather than being hidden or in a window of its own.
     void show_gamepad(bool shown) { gamepad = shown; }
     // Any thread; each takes effect on the next composition. The GamePad first, its size against the TV's
-    // (0.1 to 1), and whether scaling keeps hard pixel edges instead of smoothing them.
+    // (0.1 to 1), and the filter that scales both, unless RECOMP_OUTPUT_FILTER names one.
     void swap_screen_order(bool swapped) { swap_screens = swapped; }
     void set_gamepad_scale(double scale) { gamepad_scale = scale; }
-    void set_sharp(bool value) { sharp = value; }
+    void set_filter(display::Filter value);
     Frame snapshot() const;
     Frame front(Process *process) const;
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);

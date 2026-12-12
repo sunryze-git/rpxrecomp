@@ -4,9 +4,22 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 
 namespace gx2::vk {
 namespace {
+
+const std::optional<display::Filter> &forced_filter() {
+    static const auto filter = []() -> std::optional<display::Filter> {
+        const char *text = std::getenv("RECOMP_OUTPUT_FILTER");
+        if (!text || !*text) return {};
+        auto parsed = display::parse_filter(text);
+        if (!parsed)
+            std::fprintf(stderr, "RECOMP_OUTPUT_FILTER=%s ignored: use nearest, bilinear, sharp-bilinear, bicubic or fsr\n", text);
+        return parsed;
+    }();
+    return filter;
+}
 
 bool same(VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; }
 bool enqueued(VkResult r) {
@@ -69,6 +82,11 @@ struct Display::Generation {
 Display::Display(Device &device, Recorder &recorder, SDL_Window *window)
     : device(device), recorder(recorder), window(window) {
     if (bool(window) != bool(device.surface())) throw std::invalid_argument("window/device surface mismatch");
+    if (forced_filter()) filter = *forced_filter();
+}
+
+void Display::set_filter(display::Filter value) {
+    if (!forced_filter()) filter = value;
 }
 
 void Display::drain() {
@@ -361,7 +379,7 @@ Display::Composition Display::composition(unsigned screens) const {
     const bool show_drc = screens == 1u << display::kDrc || gamepad;
     const bool both = tv && drc && show_drc;
     return {tv, show_drc ? drc : ImagePtr{}, both ? arrangement.load() : display::Arrangement::Auto,
-            both && swap_screens, sharp, tv || drc, both ? gamepad_scale.load() : 1.0};
+            both && swap_screens, filter.load(), tv || drc, both ? gamepad_scale.load() : 1.0};
 }
 
 VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
@@ -394,12 +412,11 @@ display::ScreenLayout Display::compose(const ImagePtr &to, float density, const 
     auto layout = display::screen_layout(size(source.tv), size(source.drc), to->extent.width, to->extent.height, density,
                                          source.arrangement, source.swapped, source.scale);
     recorder.clear(to, {0, 0, 0, 1});
-    const VkFilter filter = source.sharp ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-    auto blit = [&](const ImagePtr &im, SDL_Rect r) {
-        if (im) recorder.blit(im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, filter);
+    auto draw = [&](const ImagePtr &im, SDL_Rect r) {
+        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, source.filter);
     };
-    blit(source.tv, layout.tv);
-    blit(source.drc, layout.drc);
+    draw(source.tv, layout.tv);
+    draw(source.drc, layout.drc);
     return layout;
 }
 

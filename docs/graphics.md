@@ -85,6 +85,21 @@ pixel positions, and occlusion queries count guest pixels.
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
 freed the next time the target is drawn.
 
+## Output scaling
+
+Settings > Display > Scaling picks the filter that scales the TV and GamePad pictures to their place
+in the window. A valid `RECOMP_OUTPUT_FILTER` sets the same filter and overrides the setting.
+
+- Nearest and Bilinear (the default) blit the picture straight into the window's image.
+- Sharp bilinear scales by the largest whole multiple that fits as Nearest would, then blends only
+  across pixel boundaries, so pixels stay crisp and even at any size. Bicubic uses Catmull-Rom weights.
+- FSR runs AMD FidelityFX Super Resolution 1: EASU upscales and RCAS sharpens. It only helps when the
+  picture grows; a picture shown at its size, or smaller on either axis, uses Bilinear.
+- These three run as a compute shader into a scratch image, which is then copied into the window's
+  image. Swapchain images and the interface's images need no storage support.
+
+The filter applies to the composed output only. Internal resolution changes what the guest draws.
+
 ## GX2 modes
 
 `--gx2 real` is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. GX2 and

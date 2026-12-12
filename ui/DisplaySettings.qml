@@ -4,6 +4,13 @@ import Cafe.Ui
 Column {
     readonly property var values: Preferences.values
     readonly property bool inWindow: values.gamepad === 0
+    readonly property var scalingDetails: [
+        "Keeps hard pixel edges. Pixels can look uneven between whole multiples.",
+        "Blends nearby pixels.",
+        "Keeps pixel edges crisp at any size.",
+        "Smoother than Bilinear, with slightly sharper detail.",
+        "AMD FSR 1 upscales and sharpens. A shrinking picture uses Bilinear."
+    ]
     width: parent ? parent.width : 0
 
     SettingGroup { text: "Window"; topPadding: Theme.s2 }
@@ -64,12 +71,12 @@ Column {
     SettingGroup { text: "Picture" }
     SettingRow {
         title: "Scaling"
-        detail: "Smooth blends nearby pixels. Sharp keeps pixel edges crisp."
+        detail: scalingDetails[values.scaling]
         Segmented {
             label: "Picture scaling"
-            model: ["Smooth", "Sharp"]
-            currentIndex: values.sharp ? 1 : 0
-            onActivated: index => Preferences.set("sharp", index === 1)
+            model: ["Nearest", "Bilinear", "Sharp bilinear", "Bicubic", "FSR"]
+            currentIndex: values.scaling
+            onActivated: index => Preferences.set("scaling", index)
         }
     }
 

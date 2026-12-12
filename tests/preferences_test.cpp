@@ -6,22 +6,31 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    struct State { double volume = -1, paused = -1; } state;
+    struct State { double volume = -1, paused = -1, scaling = -1; } state;
     CafeUiHost host{};
     host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
         auto &s = *static_cast<State *>(user);
         if (!std::strcmp(name, "volume")) s.volume = value;
         else if (!std::strcmp(name, "paused")) s.paused = value;
+        else if (!std::strcmp(name, "scaling")) s.scaling = value;
     };
     Preferences::setHost(&host);
     {
         QSettings saved("cafe", "cafe");
         saved.setValue("keyboard/bind.a", int(Qt::Key_F3));
         saved.setValue("keyboard/bind.b", int(Qt::Key_F11));
+        saved.setValue("display/sharp", true);
     }
     {
         Preferences prefs;
+        // Sharp scaling from before the filter choice is Nearest; the default is Bilinear.
+        assert(prefs.integer("scaling") == 0 && state.scaling == 0);
+        assert(!QSettings("cafe", "cafe").contains("display/sharp"));
+        prefs.reset("display");
+        assert(prefs.integer("scaling") == 1 && state.scaling == 1);
+        prefs.set("scaling", 9);
+        assert(prefs.integer("scaling") == 4 && state.scaling == 4);
         assert(prefs.integer("motion") == 0);
         prefs.set("motion", 2);
         assert(!prefs.integer("bind.a") && !prefs.integer("bind.b"));
