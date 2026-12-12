@@ -7,11 +7,13 @@ SettingRow {
     property bool running: false
     visible: Preferences.restartNeeded
     title: "Restart to apply"
-    detail: running ? "Stop the current title before restarting" : "Cafe will reopen in the library"
+    detail: running ? "Stop the current title before restarting"
+          : NandStore.busy ? "Wait for the NAND task to finish"
+          : "Cafe will reopen in the library"
     CafeButton {
         text: "Restart now"
         primary: true
-        enabled: !row.running
+        enabled: !row.running && !NandStore.busy
         onClicked: Preferences.restart()
     }
 }
