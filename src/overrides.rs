@@ -194,6 +194,27 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    // Only the GamePad virtual surround processor runs as guest code. AX and its hardware
+    // initialization stay with the host mixer.
+    pub fn snd_core(rpx: &Rpx) -> Result<Self, String> {
+        let mut result = Self::default();
+        result.functions.insert(rpx.entry, "SoundEntry".into());
+        let mut bound = BTreeSet::new();
+        for export in &rpx.exports {
+            if export.is_func && export.name.starts_with("DRCVS_") {
+                bound.insert(export.name.clone());
+                if matches!(export.name.as_str(), "DRCVS_Initialize" | "DRCVS_Quit") {
+                    result.links.push((export.name.clone(), export.addr));
+                }
+            }
+        }
+        if result.links.len() != 2 {
+            return Err("snd_core lacks the DRCVS lifecycle exports".into());
+        }
+        result.bound = Some(bound);
+        Ok(result)
+    }
+
     /// The addresses the host replaces or calls. Those of variables are not in the code, which
     /// leaves them out of the functions.
     pub fn entries(&self) -> BTreeSet<u32> {
@@ -379,6 +400,27 @@ mod tests {
             is_func: false,
         });
         rpx
+    }
+
+    #[test]
+    fn sound_keeps_ax_on_the_host() {
+        let mut rpx = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020]);
+        assert!(Overrides::snd_core(&rpx).is_err());
+        for (i, name) in ["AXInit", "DRCVS_Initialize", "DRCVS_Quit", "DRCVS_Process"]
+            .iter()
+            .enumerate()
+        {
+            rpx.exports.push(Export {
+                addr: 0x0200_0100 + i as u32 * 4,
+                name: (*name).into(),
+                is_func: true,
+            });
+        }
+        let sound = Overrides::snd_core(&rpx).unwrap();
+        assert_eq!(sound.functions[&rpx.entry], "SoundEntry");
+        assert!(!sound.binds("AXInit"));
+        assert!(sound.binds("DRCVS_Process"));
+        assert_eq!(sound.links.len(), 2);
     }
 
     #[test]

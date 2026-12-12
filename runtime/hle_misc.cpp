@@ -2,6 +2,8 @@
 #include "runtime.h"
 #include <bit>
 
+static HleData uvd_root_run("UVD_RootRun", [](uint32_t addr) { st32(addr, 0); });
+
 namespace {
 
 constexpr uint32_t kSystemAppCount = 5;

@@ -39,6 +39,7 @@ struct Surfaces {
     uint32_t cached_exports = 0;
     uint32_t cached_aa = ~0u;
     bool cached_cb_active = false;
+    bool cached_degamma = false;
     uint32_t cached_cb_width = 0, cached_cb_height = 0;
     uint32_t cached_db_width = 0, cached_db_height = 0;
     bool depth_overridden = false;
@@ -244,6 +245,7 @@ void render_draw(Processor &cp) {
         sf.cached_target_mask = 0;
         sf.cached_aa = ~0u;
         sf.cached_cb_active = false;
+        sf.cached_degamma = false;
         sf.cached_cb_width = sf.cached_cb_height = 0;
         sf.cached_db_width = sf.cached_db_height = 0;
         sf.depth_overridden = false;
@@ -309,6 +311,8 @@ void render_draw(Processor &cp) {
     auto export_index = [&](unsigned slot) { return std::popcount(exports & ((1u << (4*slot)) - 1)); };
     const uint32_t target_mask = cp.reg(0x28238) & shader_mask & shader_nibble_mask;
     const bool aa_changed = aa != sf.cached_aa;
+    const bool degamma = (ctl & 8u) != 0;
+    const bool degamma_changed = degamma != sf.cached_degamma;
     const bool cb_active = special != 1 && target_mask != 0;
     uint8_t active_slots = 0;
     if (cb_active) {
@@ -320,7 +324,7 @@ void render_draw(Processor &cp) {
         }
     }
     const bool reroute = exports != sf.cached_exports;
-    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || reroute) {
+    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || degamma_changed || reroute) {
         if (!cb_active) {
             std::memset(s.color_set, 0, sizeof(s.color_set));
             for (auto &m : s.channel_masks) m = 15;
@@ -342,7 +346,7 @@ void render_draw(Processor &cp) {
                     s.channel_masks[output] = 15;
                     continue;
                 }
-                const bool slot_dirty = multi_rt || aa_changed || !sf.cached_cb_active ||
+                const bool slot_dirty = multi_rt || aa_changed || degamma_changed || !sf.cached_cb_active ||
                                         ((cp.dirty.cb >> i) & 1u) || !s.color_set[output];
                 if (!slot_dirty) {
                     if ((mask_diff >> (4*i)) & 15u) s.channel_masks[output] = write_mask;
@@ -360,7 +364,8 @@ void render_draw(Processor &cp) {
                 if (t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
                     unsupported("color number type", t.number_type);
                 if (t.component_swap) unsupported("color component swap", t.component_swap);
-                uint32_t format = t.format | (t.number_type == 6 ? 0x400 : t.number_type == 7 ? 0x800 :
+                const bool srgb = t.number_type == 6 || (degamma && t.number_type == 0 && t.format == 0x1A);
+                uint32_t format = t.format | (srgb ? 0x400 : t.number_type == 7 ? 0x800 :
                                               t.number_type == 4 ? 0x100 : 0);
                 if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
                     format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 &&
@@ -411,6 +416,7 @@ void render_draw(Processor &cp) {
             sf.cached_cb_height = cb_h;
             sf.cached_target_mask = target_mask;
             sf.cached_cb_active = true;
+            sf.cached_degamma = degamma;
         }
         sf.cached_exports = exports;
     }
@@ -634,26 +640,34 @@ void render_draw(Processor &cp) {
         if (uint64_t(target_width) * target_height * 4 * depth.depth != depth.image_size)
             return unsupported("padded depth clear", info);
         uint32_t word = cp.reg(0x31008), flags = cp.reg(0x28D10);
+        bool full = true;
         for (unsigned i = 0; i < 4; ++i) {
             if (cp.reg(0x31008 + 16*i) != word) return unsupported("varying depth clear", info);
             if (reg_float(0x31000 + 16*i) != (i == 1 || i == 2 ? float(target_width) : 0.f) ||
                 reg_float(0x31004 + 16*i) != (i >= 2 ? float(target_height) : 0.f))
-                return unsupported("partial depth clear", info);
+                full = false;
         }
-        if (s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height)
-            return unsupported("scissored depth clear", info);
-        if (!sf.logged_depth_clear && g_latte_log) {
-            log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X",
-                     uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
-            sf.logged_depth_clear = true;
-        }
+        const bool scissored = s.scissor[0] || s.scissor[1] || s.scissor[2] < target_width || s.scissor[3] < target_height;
+        float clamped_z = std::bit_cast<float>(word);
         if (!(flags & (1 << 16))) {
             float lo = reg_float(0x282D0), hi = reg_float(0x282D4);
             if (!(lo <= hi)) return unsupported("depth clear range", flags);
-            word = std::bit_cast<uint32_t>(std::clamp(std::bit_cast<float>(word), lo, hi));
+            clamped_z = std::clamp(clamped_z, lo, hi);
+            word = std::bit_cast<uint32_t>(clamped_z);
         }
-        gx2::renderer().clear_depth_words(depth, word, s.depth_buffer.view_first_slice);
-        return;
+        if (full && !scissored) {
+            if (!sf.logged_depth_clear && g_latte_log) {
+                log_line("Latte depth clear %08X word=%08X override=%08X zmin=%08X zmax=%08X",
+                         uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
+                sf.logged_depth_clear = true;
+            }
+            gx2::renderer().clear_depth_words(depth, word, s.depth_buffer.view_first_slice);
+            return;
+        }
+        if (!(std::isfinite(clamped_z) && clamped_z >= 0.f && clamped_z <= 1.f))
+            return unsupported(full ? "scissored depth clear" : "partial depth clear", info);
+        // Sub-rectangle or scissored normal-range depth clear: rasterize the rectangle on the GPU.
+        s.viewport[4] = s.viewport[5] = clamped_z;
     }
     s.logic_op = (ctl >> 16) & 255;
     if (s.logic_op != 0xCC && target_mask) unsupported("color logic operation", s.logic_op);

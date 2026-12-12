@@ -470,6 +470,9 @@ void test_camera_unavailable() {
     st32(kBuffer + 4, 640);
     st32(kBuffer + 8, 480);
     CHECK(call("CAMGetMemReq", {0}) == -1);
+    CHECK(call("CAMCheckMemSegmentation", {0, 1}) == -1);
+    CHECK(call("CAMCheckMemSegmentation", {kBuffer, 0x1000}) == 0);
+    CHECK(call("CAMCheckMemSegmentation", {0xFFFFFFF0, 32}) == -15);
     CHECK(call("CAMGetMemReq", {kBuffer}) == 640 * 480 * 10 + 0x285400);
     constexpr uint32_t error = kBuffer + 0x80;
     CHECK(call("CAMInit", {0, kBuffer, error}) == -1 && ld32(error) == UINT32_MAX);

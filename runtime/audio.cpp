@@ -128,6 +128,11 @@ struct Ax {
     std::vector<uint32_t> frame_callbacks;
     // snd_core's single frame callback (AXRegisterFrameCallback), run with the app callbacks.
     uint32_t frame_callback = 0;
+    uint32_t post_mix = 0, exceed = 0;
+    uint32_t post_pointers = 0, silent_channels = 0;
+    std::atomic<uint32_t> upsample_stage[kDevices]{};
+    uint32_t dma[kDevices]{};
+    uint32_t mixed_voices = 0;
     // TV, two GamePads and four remotes. Only TV and the first GamePad are mixed.
     AuxCallback aux[7][kAuxBuses];
     uint32_t final_mix[kDevices] = {};
@@ -160,7 +165,8 @@ void update_callback_mask(Ax &ax) {
             if (ax.aux[d][a].function) mask |= 1u << (d * kAuxBuses + a);
         if (ax.final_mix[d]) mask |= 1u << (kDevices * kAuxBuses + d);
     }
-    if (ax.frame_callback || !ax.frame_callbacks.empty()) mask |= kFrameCallbackBit;
+    if (ax.frame_callback || !ax.frame_callbacks.empty() || ax.exceed) mask |= kFrameCallbackBit;
+    if (ax.post_mix) mask |= kFrameCallbackBit << 1;
     ax.callback_mask.store(mask, std::memory_order_release);
 }
 
@@ -389,11 +395,13 @@ void rebuild_mix_mask(Voice &voice) {
 void mix_voices(Ax &ax, Bus buses[kDevices][kBuses], int frame_samples, uint8_t *dirty_buses = nullptr) {
     std::lock_guard lock(g_audio_lock);
     uint8_t dirty = dirty_buses ? *dirty_buses : 0;
+    ax.mixed_voices = 0;
     for (Voice &voice : ax.voices) {
         if (!voice.acquired || !voice.running || !voice.data) continue;
         float samples[kOutputSamples];
         int count = render(voice, samples, frame_samples);
         if (!count) continue;
+        ++ax.mixed_voices;
         if (!voice.mix_mask_valid) rebuild_mix_mask(voice);
         uint64_t mask = voice.active_mix_mask;
         while (mask) {
@@ -505,24 +513,61 @@ void run_effects(Ax &ax, PPCContext *c, Bus buses[kDevices][kBuses], OutputBus o
                 }
             }
         }
-        to_output(ax, device, buses[device][0], output[device], frame_samples);
-        if (use_mask && !(cb_mask & (1u << (kDevices * kAuxBuses + device)))) continue;
-        uint32_t final_mix;
-        {
+        uint32_t final_mix = 0;
+        if (!use_mask || (cb_mask & (1u << (kDevices * kAuxBuses + device)))) {
             std::lock_guard lock(g_audio_lock);
             final_mix = ax.final_mix[device];
         }
+        bool late = final_mix && ax.upsample_stage[device] != 0 && frame_samples != kOutputSamples;
+        if (!late) to_output(ax, device, buses[device][0], output[device], frame_samples);
         if (!final_mix) continue;
-        to_guest(ax, device, output[device], kOutputSamples);
+        Bus &bus = late ? buses[device][0] : output[device];
+        int count = late ? frame_samples : kOutputSamples;
+        to_guest(ax, device, bus, count);
         // Argument: pointer to the channel pointers, channels, samples, devices, output channels.
         st32(ax.callback_data, ax.bus_pointers[device]);
         st16(ax.callback_data + 4, kChannels[device]);
-        st16(ax.callback_data + 6, kOutputSamples);
+        st16(ax.callback_data + 6, count);
         st16(ax.callback_data + 8, 1);
         st16(ax.callback_data + 10, kChannels[device]);
         guest_call(c, final_mix, ax.callback_data);
-        from_guest(ax, device, output[device], kOutputSamples);
+        from_guest(ax, device, bus, count);
+        if (late) {
+            if (dirty_buses) *dirty_buses |= 1u << (device * kBuses);
+            to_output(ax, device, bus, output[device], frame_samples);
+        }
     }
+    if (cb_mask & (kFrameCallbackBit << 1)) {
+        uint32_t callback;
+        {
+            std::lock_guard lock(g_audio_lock);
+            callback = ax.post_mix;
+        }
+        if (!callback) return;
+        uint32_t slot = ax.post_pointers;
+        for (int d = 0; d < kDevices; ++d) {
+            to_guest(ax, d, output[d], kOutputSamples);
+            for (int ch = 0; ch < kChannels[d]; ++ch, slot += 4) st32(slot, ax.bus_samples[d][ch]);
+        }
+        // The second GamePad occupies the last four channels.
+        memset(MEM(ax.silent_channels), 0, 4 * kOutputSamples * 4);
+        for (int ch = 0; ch < 4; ++ch) st32(slot + ch * 4, ax.silent_channels + ch * kOutputSamples * 4);
+        st32(ax.callback_data, ax.post_pointers);
+        st16(ax.callback_data + 4, 14);
+        st16(ax.callback_data + 6, kOutputSamples);
+        guest_call(c, callback, ax.callback_data);
+        for (int d = 0; d < kDevices; ++d) from_guest(ax, d, output[d], kOutputSamples);
+    }
+}
+
+constexpr uint32_t kDmaBytes = kOutputSamples * 2 * sizeof(int16_t);
+
+void publish_dma(Ax &ax, const OutputBus output[kDevices]) {
+    std::lock_guard lock(g_audio_lock);
+    for (int d = 0; d < kDevices; ++d)
+        for (int n = 0; n < kOutputSamples; ++n)
+            for (int ch = 0; ch < 2; ++ch)
+                st16(ax.dma[d] + 4 * n + 2 * ch, int16_t(std::clamp(output[d][ch][n], -32768.f, 32767.f)));
 }
 
 // Folds the TV's six channels (left, right, surround left, surround right, center, subwoofer)
@@ -599,14 +644,23 @@ void audio_thread(PPCContext *c) {
         mix_voices(ax, buses, frame_samples, &dirty_buses);
         bool measure_aux = report_aux && !ax.background;
         run_effects(ax, c, buses, output, measure_aux ? &aux_rms : nullptr, frame_samples, &dirty_buses);
+        publish_dma(ax, output);
         if (ax.callback_mask.load(std::memory_order_acquire) & kFrameCallbackBit) {
             callbacks.clear();
+            uint32_t exceed;
             {
                 std::lock_guard lock(g_audio_lock);
+                exceed = ax.exceed;
                 callbacks.assign(ax.frame_callbacks.begin(), ax.frame_callbacks.end());
                 if (ax.frame_callback) callbacks.push_back(ax.frame_callback);
             }
             for (uint32_t callback : callbacks) guest_call(c, callback);
+            if (exceed) {
+                timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t elapsed = (now.tv_sec - next.tv_sec) * 1000000000ll + now.tv_nsec - next.tv_nsec;
+                if (elapsed >= kFrameNanos) guest_call(c, exceed, 0);
+            }
         }
         if (host_threads) {
             sched_enter();
@@ -730,6 +784,12 @@ void start() {
         }
     }
     ax.callback_data = system_arena().alloc(16, 4);
+    ax.post_pointers = system_arena().alloc(14 * 4, 4);
+    ax.silent_channels = system_arena().alloc(4 * kOutputSamples * 4, 16);
+    for (auto &buffer : ax.dma) {
+        buffer = system_arena().alloc(kDmaBytes, 32);
+        memset(MEM(buffer), 0, kDmaBytes);
+    }
     start_stream(ax);
     int core = -1;
     if (GuestThread *caller = current_thread()) core = caller->core;
@@ -896,6 +956,13 @@ void audio_close_stream() {
     ax.reopen = true;
 }
 
+extern "C" void host_SoundEntry(PPCContext *c) {
+    // Mode zero uses the module's static work area without a locked-cache allocation.
+    if (ARG(1) == 1) RETURN(guest_call(c, bundle_link("DRCVS_Initialize"), 0));
+    if (ARG(1) == 2) guest_call(c, bundle_link("DRCVS_Quit"));
+    RETURN(0);
+}
+
 HLE(AXInit) { init(kRenderer32k); }
 // (AXInitParams *): the renderer is its first word.
 HLE(AXInitWithParams) { init(ld32(ARG(0))); }
@@ -914,6 +981,8 @@ HLE(AXQuit) {
     }
     ax.frame_callbacks.clear();
     ax.frame_callback = 0;
+    ax.post_mix = ax.exceed = ax.mixed_voices = 0;
+    for (auto &stage : ax.upsample_stage) stage = 0;
     for (auto &device : ax.aux)
         for (AuxCallback &bus : device) bus = AuxCallback{};
     for (uint32_t &callback : ax.final_mix) callback = 0;
@@ -930,6 +999,38 @@ HLE_UNLOCKED(AXVoiceIsProtected) { RETURN(0); }
 HLE_UNLOCKED(AXInitProfile) { RETURN(0); }
 HLE_UNLOCKED(AXGetSwapProfile) { RETURN(0); }
 HLE_UNLOCKED(AXGetMaxVoices) { RETURN(kVoiceCount); }
+HLE_UNLOCKED(AXGetNumVoices) {
+    std::lock_guard lock(g_audio_lock);
+    RETURN(g_ax->mixed_voices);
+}
+// The software mixer has no DSP budget and never drops a voice for exceeding it.
+HLE_UNLOCKED(AXGetDroppedVoiceCount) { RETURN(0); }
+HLE_UNLOCKED(AXGetDspLoad) { c->f[1] = 0; }
+HLE_UNLOCKED(AXSetDeviceUpsampleStage) {
+    if (ARG(0) >= kDevices) RETURN(-1);
+    g_ax->upsample_stage[ARG(0)] = ARG(1);
+    RETURN(0);
+}
+HLE_UNLOCKED(AXGetDeviceUpsampleStage) {
+    if (ARG(0) >= kDevices) RETURN(-1);
+    st32(ARG(1), g_ax->upsample_stage[ARG(0)]);
+    RETURN(0);
+}
+HLE(AIGetDMAStartAddr) { RETURN(g_ax->initialized ? g_ax->dma[0] : 0); }
+HLE(AI2GetDMAStartAddr) { RETURN(g_ax->initialized ? g_ax->dma[1] : 0); }
+HLE(AIGetDMALength) { RETURN(g_ax->initialized ? kDmaBytes : 0); }
+HLE(AI2GetDMALength) { RETURN(g_ax->initialized ? kDmaBytes : 0); }
+HLE(AXGetDeviceFinalOutput) {
+    if (ARG(0) >= kDevices) RETURN(-1);
+    std::lock_guard lock(g_audio_lock);
+    uint32_t size = g_ax->initialized ? kDmaBytes : 0;
+    if (ARG(2) < size) RETURN(-11);
+    if (size) memmove(MEM(ARG(1)), MEM(g_ax->dma[ARG(0)]), size);
+    st32(ARG(3), size / (2 * kOutputSamples));
+    st32(ARG(3) + 4, 1);
+    st32(ARG(3) + 16, size);
+    RETURN(0);
+}
 // snd_core only logs "Not yet implemented" here (0x0200B298), so the call changes nothing.
 HLE_UNLOCKED(AXSetMaxVoices) { RETURN(0); }
 HLE_UNLOCKED(AXGetMode) { RETURN(0); }
@@ -980,6 +1081,23 @@ HLE(AXRegisterFrameCallback) {
     g_ax->frame_callback = ARG(0);
     update_callback_mask(*g_ax);
     RETURN(previous);
+}
+HLE(AXRegisterCallback) { impl_AXRegisterFrameCallback(c); }
+HLE_UNLOCKED(AXRegisterPostFinalMixCallback) {
+    std::lock_guard lock(g_audio_lock);
+    g_ax->post_mix = ARG(0);
+    update_callback_mask(*g_ax);
+    RETURN(0);
+}
+HLE_UNLOCKED(AXGetPostFinalMixCallback) {
+    std::lock_guard lock(g_audio_lock);
+    st32(ARG(0), g_ax->post_mix);
+    RETURN(0);
+}
+HLE_UNLOCKED(AXRegisterExceedCallback) {
+    std::lock_guard lock(g_audio_lock);
+    g_ax->exceed = ARG(0);
+    update_callback_mask(*g_ax);
 }
 HLE(AXRegisterAppFrameCallback) {
     start();
@@ -1125,6 +1243,53 @@ void get_offsets(PPCContext *c, uint32_t base) {
 
 } // namespace
 
+HLE_UNLOCKED(AXCheckVoiceOffsets) {
+    uint32_t record = ARG(0), base = ld32(record + 16);
+    uint16_t format = ld16(record);
+    auto segment = [&](uint32_t field) {
+        uint32_t offset = ld32(record + field);
+        if (format == kFormatPcm16) offset *= 2;
+        if (format == kFormatAdpcm) offset = int32_t(offset) / 2 + (offset & 1);
+        return (base + offset) >> 29;
+    };
+    RETURN(segment(4) == segment(8) && segment(8) == segment(12));
+}
+
+// DSP ADPCM header offsets and loop positions are in nibbles, including each frame's header.
+HLE_UNLOCKED(AXDecodeAdpcmData) {
+    uint32_t src = ARG(0), header = ARG(1), count = ARG(2), dest = ARG(3);
+    if (!src || !header || int32_t(count) <= 0 || !dest) RETURN(0);
+    uint32_t samples = ld32(header), loop = ld32(header + 16), end = ld32(header + 20), pos = ld32(header + 24);
+    uint32_t nibbles = samples / 14 * 16 + (samples % 14 ? 2 + samples % 14 : 0);
+    if (!samples || ld32(header + 4) != nibbles || ld16(header + 12) > 1 || ld16(header + 14) ||
+        loop > end || pos > end || end >= nibbles) RETURN(0);
+    uint16_t predictor = ld16(header + 62);
+    int h1 = int16_t(ld16(header + 64)), h2 = int16_t(ld16(header + 66));
+    uint32_t written = 0;
+    while (written < count) {
+        if (!(pos & 15)) {
+            predictor = ld8(src + pos / 2);
+            pos += 2;
+        }
+        if (pos > end || predictor >= 128) break;
+        uint32_t coeff = header + 28 + (predictor >> 4) * 4;
+        int byte = ld8(src + pos / 2);
+        int nibble = (pos & 1) ? byte & 15 : byte >> 4;
+        int delta = ((nibble ^ 8) - 8) * int16_t(1 << (predictor & 15));
+        int64_t predicted = int64_t(int16_t(ld16(coeff))) * h1 + int64_t(int16_t(ld16(coeff + 2))) * h2;
+        h2 = h1;
+        h1 = std::clamp(delta + int((predicted + 1024) >> 11), -32768, 32767);
+        st16(dest + 2 * written++, h1);
+        if (++pos > end) {
+            if (!ld16(header + 12)) break;
+            pos = loop;
+            predictor = ld16(header + 68);
+            h1 = int16_t(ld16(header + 70));
+            h2 = int16_t(ld16(header + 72));
+        }
+    }
+    RETURN(written);
+}
 HLE_UNLOCKED(AXSetVoiceOffsets) { set_offsets(c, 0); }
 HLE_UNLOCKED(AXSetVoiceOffsetsEx) { set_offsets(c, ARG(2)); }
 HLE_UNLOCKED(AXGetVoiceOffsets) { get_offsets(c, 0); }
@@ -1198,6 +1363,17 @@ HLE_UNLOCKED(AXSetVoiceVeDelta) {
 }
 
 // (voice, device, device id, mix): per channel, four buses of (volume, delta).
+// The legacy stereo records interleave left and right ramps for each bus.
+static void stereo_mix(uint32_t address, int device, uint32_t mix, int buses) {
+    with_voice(address, [&](Voice &voice) {
+        for (int ch = 0; ch < kChannels[device]; ++ch)
+            for (int bus = 0; bus < kBuses; ++bus)
+                voice.mix[device][ch][bus] = ch < 2 && bus < buses ? read_ramp(mix + 8 * bus + 4 * ch) : Ramp{};
+        rebuild_mix_mask(voice);
+    });
+}
+HLE_UNLOCKED(AXSetVoiceMix) { stereo_mix(ARG(0), kTv, ARG(1), 4); }
+HLE_UNLOCKED(AXSetVoiceDRCMix) { stereo_mix(ARG(0), 1, ARG(1), 2); }
 HLE_UNLOCKED(AXSetVoiceDeviceMix) {
     uint32_t device = ARG(1), mix = ARG(3);
     if (device >= (uint32_t)kDevices) RETURN(0);

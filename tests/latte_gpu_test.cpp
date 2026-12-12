@@ -493,6 +493,24 @@ void srgb_msaa(latte::Processor &cp, bool scan) {
     expect_scan(scan ? s : fixture_surface(target),{137,137,137,255});
 }
 
+void degamma_srgb(latte::Processor &cp) {
+    draw(cp,false);
+    auto src = fixture_surface(0x18000,0x1a);
+    constexpr uint32_t cb = 0x8000;
+    host<gx2::ColorBuffer>(cb)->surface = src;
+    const float gray[]{0.25f,0.25f,0.25f,1.f};
+    gx2::renderer().clear_color(cb,gray);
+    // CB_COLOR_CONTROL bit 3 (DEGAMMA_ENABLE) encodes linear outputs into sRGB on UNORM COLOR_8_8_8_8.
+    cp.write(0x28808,0x00CC0008);
+    sample_texel(cp,src.image,target);
+    expect_scan(fixture_surface(target),{137,137,137,255});
+    // Clearing bit 3 returns to linear UNORM on the same target without rewriting CB_COLOR0_INFO.
+    cp.write(0x28808,0x00CC0000);
+    sample_texel(cp,src.image,target);
+    expect_scan(fixture_surface(target),{64,64,64,255});
+    assert(!latte::feature_stats().context_bits[(0x28808 - 0x28000) / 4][3]);
+}
+
 void foreground_cache(latte::Processor &cp, bool bucket) {
     constexpr uint32_t saved = 0xe3500000, alias = saved + 256;
     draw(cp,false);
@@ -986,6 +1004,79 @@ void cube_mips(bool reverse) {
                 assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == expected; }));
             }
     }
+    // Partial cubemap mip chain: mips 0..1 owned by GPU targets while mips 2..3 stay in guest memory.
+    gx2::Texture partial{};
+    auto &ps = partial.surface;
+    ps = fixture_surface(0x40000);
+    ps.dim = 3;
+    ps.depth = partial.view_num_slices = 6;
+    ps.mip_levels = partial.view_num_mips = 4;
+    ps.tile_mode = 4;
+    gx2::calc_surface(ps);
+    ps.mipmaps = ps.image + ps.mip_offsets[0];
+    for (uint32_t level = 2; level < 4; ++level)
+        for (uint32_t face = 0; face < 6; ++face)
+            gx2::write_level(ps,level,face,std::vector<uint8_t>((32 >> level)*(32 >> level)*4,40+level*6+face));
+    for (uint32_t level = 0; level < 2; ++level) {
+        auto t = fixture_surface(level ? ps.mipmaps : ps.image);
+        t.dim = 5;
+        t.depth = 6;
+        t.width = t.height = 32 >> level;
+        t.tile_mode = gx2::surface_level_info(ps,level).tile_mode;
+        gx2::calc_surface(t);
+        for (uint32_t face = 0; face < 6; ++face) {
+            auto v = resources.color(t,0,face);
+            std::vector<uint8_t> pixels((32 >> level)*(32 >> level)*4,1+level*6+face);
+            recorder.upload_plane(v.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,pixels);
+            resources.written(t,0,face);
+        }
+    }
+    recorder.take_activity();
+    auto pview = resources.sample(partial);
+    assert(recorder.take_activity().readback_bytes == 0);
+    for (uint32_t level = 0; level < 4; ++level)
+        for (uint32_t face = 0; face < 6; ++face) {
+            const uint8_t want = (level < 2 ? 1 : 40) + level*6 + face;
+            auto pixels = recorder.readback_plane(pview.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
+            assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == want; }));
+        }
+}
+
+void array_slice_2d_view() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    auto arr = fixture_surface(0x20000,0x820);
+    arr.dim = 5;
+    arr.depth = 6;
+    arr.width = arr.height = 32;
+    arr.tile_mode = 4;
+    gx2::calc_surface(arr);
+    for (uint32_t slice = 0; slice < 6; ++slice) {
+        auto v = resources.color(arr,0,slice);
+        std::vector<uint8_t> pixels(32*32*8, uint8_t(10 + slice));
+        recorder.upload_plane(v.image,VK_IMAGE_ASPECT_COLOR_BIT,0,slice,pixels);
+        resources.written(arr,0,slice);
+    }
+    gx2::Texture tex{};
+    tex.surface = fixture_surface(0x20000,0x20);
+    tex.surface.dim = 1;
+    tex.surface.depth = 1;
+    tex.surface.width = tex.surface.height = 32;
+    tex.surface.tile_mode = 4;
+    gx2::calc_surface(tex.surface);
+    tex.view_num_mips = 1;
+    tex.view_num_slices = 1;
+    for (uint32_t slice : {0u, 3u}) {
+        tex.view_first_slice = slice;
+        recorder.take_activity();
+        auto view = resources.sample(tex);
+        assert(recorder.take_activity().readback_bytes == 0);
+        assert(view.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && view.range.baseArrayLayer == slice && view.range.layerCount == 1);
+        auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,slice,8);
+        assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == uint8_t(10 + slice); }));
+    }
+    recorder.finish(true);
 }
 
 void cube_array() {
@@ -1887,6 +1978,53 @@ void occlusion_event(latte::Processor &cp) {
     submit(cp,{0xc0012000,0,0},false);
     submit_triangle(cp,false,0,target,false);
     expect_scan(fixture_surface(target),{255,0,0,255});
+}
+
+void async_occlusion() {
+    completed_eop = false;
+    const auto completed = +[] { return completed_eop ? latte::completed_work() : 0; };
+    const auto wait_and_complete = +[] {
+        latte::wait_work();
+        completed_eop = true;
+    };
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },latte::render_draw,latte::invalidate_textures,
+                        wait_and_complete,latte::sample_occlusion,latte::submit_work,completed,
+                        latte::invalidate_texture_cache,latte::queue_occlusion);
+    cp.write(0x287A0,255);
+    cp.write(0x2823C,UINT32_MAX);
+    constexpr uint32_t result = 0x5200;
+    std::fill_n(MEM(result)-1,18,uint8_t(0x6d));
+    submit(cp,{0xc0024600,0x115,result,0},false);
+    submit_triangle(cp,true,0,target,false);
+    submit(cp,{0xc0024600,0x115,result + 8,0},false);
+    // Deferred End must not write guest memory until the GPU completes.
+    cp.publish_completed_writes();
+    assert(ld64(result+8) == 0x6d6d6d6d6d6d6d6dull);
+    // NO_WAIT predication (bit 12 clear) draws unconditionally while the query is pending.
+    submit(cp,{0xc0012000,result,1u << 16},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{255,0,0,255});
+    // Completing GPU work resolves the exact sample count.
+    wait_and_complete();
+    cp.publish_completed_writes();
+    uint64_t begin, end;
+    std::memcpy(&begin,MEM(result),8);
+    std::memcpy(&end,MEM(result+8),8);
+    assert(end-begin == 32*32 && MEM(result)[-1] == 0x6d && MEM(result)[16] == 0x6d);
+    // HINT_WAIT (bit 12 set) waits for a pending query and predicates accurately.
+    completed_eop = false;
+    submit(cp,{0xc0012000,0,0},false);
+    submit(cp,{0xc0024600,0x115,result,0},false);
+    submit_triangle(cp,true,0,target,false);
+    submit(cp,{0xc0024600,0x115,result + 8,0},false);
+    submit(cp,{0xc0012000,result,(1u << 16) | 0x1000},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{0,255,0,255});
+    assert(completed_eop);
+    std::memcpy(&begin,MEM(result),8);
+    std::memcpy(&end,MEM(result+8),8);
+    assert(end-begin == 32*32);
+    submit(cp,{0xc0012000,0,0},false);
 }
 
 void pipeline_libraries(latte::Processor &cp) {
@@ -4035,6 +4173,35 @@ void rectangle(latte::Processor &cp) {
             assert(pixels[i] == expected && ram[target+i] == expected);
         }
     }
+    // Partial normal-range depth clear updates only its sub-rectangle and logs no unsupported feature.
+    {
+        auto depth = fixture_surface(target,0x0e);
+        depth.use = 4;
+        gx2::renderer().clear_depth_words(depth,std::bit_cast<uint32_t>(0.25f));
+        commands.clear();
+        reg(0x28000,(15 << 10) | 3); reg(0x2800C,target >> 8); reg(0x28010,6);
+        reg(0x280A0,0); reg(0x28800,0x76); reg(0x28808,0x00CC0010);
+        reg(0x28D10,0); reg(0x282D0,0); reg(0x282D4,std::bit_cast<uint32_t>(1.f));
+        for (unsigned i = 0; i < 4; ++i) {
+            reg(0x31000 + i*16,std::bit_cast<uint32_t>(i == 1 || i == 2 ? 16.f : 0.f));
+            reg(0x31004 + i*16,std::bit_cast<uint32_t>(i >= 2 ? 16.f : 0.f));
+            reg(0x31008 + i*16,std::bit_cast<uint32_t>(0.75f));
+        }
+        commands.insert(commands.end(),{0xC0012D00,4,2});
+        submit(cp,commands,false);
+        gx2::renderer().store_surface(depth);
+        uint32_t inside, outside;
+        memcpy(&inside,ram + target + (4*32 + 4)*4,4);
+        memcpy(&outside,ram + target + (24*32 + 24)*4,4);
+        assert(inside == std::bit_cast<uint32_t>(0.75f) && outside == std::bit_cast<uint32_t>(0.25f));
+        assert(!latte::feature_stats().features.contains({"partial depth clear",6u}));
+        commands.clear();
+        for (unsigned i = 0; i < 4; ++i) {
+            reg(0x31000 + i*16,std::bit_cast<uint32_t>(i == 1 || i == 2 ? 32.f : 0.f));
+            reg(0x31004 + i*16,std::bit_cast<uint32_t>(i >= 2 ? 32.f : 0.f));
+        }
+        submit(cp,commands,false);
+    }
 
     // Clear depth and stencil from the DB registers, then test both values.
     commands.clear();
@@ -4215,6 +4382,7 @@ int main(int argc, char **argv) {
             std::string_view name = argv[1];
             if (name == "surface-cache" || name == "bucket-cache") foreground_cache(cp,name == "bucket-cache");
             else if (name == "srgb-resolve" || name == "srgb-scan") srgb_msaa(cp,name == "srgb-scan");
+            else if (name == "degamma-srgb") degamma_srgb(cp);
             else if (name == "cpu-target-write" || name == "cpu-target-same-value")
                 cpu_target_write(cp,name == "cpu-target-same-value");
             else if (name.starts_with("offset-target-"))
@@ -4238,6 +4406,7 @@ int main(int argc, char **argv) {
             else if (name == "render-to-mip") render_to_mip();
             else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
             else if (name == "cube-array") cube_array();
+            else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
             else if (name == "depth-array-views") { target_array_views(true); shadow_draws(); }
             else if (name == "color-array-views") target_array_views(false);
@@ -4280,6 +4449,7 @@ int main(int argc, char **argv) {
             else if (name == "interrupted-flush") interrupted_flush(cp);
             else if (name == "completion-event") completion_event();
             else if (name == "occlusion-event") occlusion_event(cp);
+            else if (name == "async-occlusion") async_occlusion();
             else if (name == "pipeline-libraries") pipeline_libraries(cp);
             else if (name == "program-retention") program_retention(cp);
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");

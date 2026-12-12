@@ -29,6 +29,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< bucket-cache
 	RECOMP_VK_VALIDATION=1 $< srgb-resolve
 	RECOMP_VK_VALIDATION=1 $< srgb-scan
+	RECOMP_VK_VALIDATION=1 $< degamma-srgb
 	RECOMP_VK_VALIDATION=1 $< cpu-target-write
 	RECOMP_VK_VALIDATION=1 $< cpu-target-same-value
 	RECOMP_VK_VALIDATION=1 $< cpu-restored-byte
@@ -56,6 +57,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cube-mips
 	RECOMP_VK_VALIDATION=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
+	RECOMP_VK_VALIDATION=1 $< array-slice-2d-view
 	RECOMP_VK_VALIDATION=1 $< depth-clear-layers
 	RECOMP_VK_VALIDATION=1 $< depth-array-views
 	RECOMP_VK_VALIDATION=1 $< color-array-views
@@ -99,6 +101,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< completion-event
 	RECOMP_VK_VALIDATION=1 $< foreground-completion
 	RECOMP_VK_VALIDATION=1 $< occlusion-event
+	RECOMP_VK_VALIDATION=1 $< async-occlusion
 	RECOMP_VK_VALIDATION=1 $< occlusion-reset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< occlusion-unavailable
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown

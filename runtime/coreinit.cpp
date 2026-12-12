@@ -372,6 +372,13 @@ HLE(OSDynLoad_FindExport) {
             st32(out, addr);
             RETURN(0);
         }
+        if (!is_data && !strcasecmp(current_bundle().modules[module].name, "snd_core") &&
+            (!strncmp(name, "AX", 2) || !strncmp(name, "AI", 2))) {
+            if (uint32_t addr = hle_address_or_zero(name)) {
+                st32(out, addr);
+                RETURN(0);
+            }
+        }
         log_line("OSDynLoad_FindExport: %s has no export %s", current_bundle().modules[module].name, name);
         st32(out, 0);
         RETURN(kModuleNotFound);

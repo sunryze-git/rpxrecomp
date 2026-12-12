@@ -27,6 +27,8 @@ constexpr const char *kDrcRumble = "DRCCfg.rumble";
 constexpr uint32_t kWlWorkSize = 496;
 ProcessLocal<uint32_t> g_wl_work;
 struct DrcSettings {
+    std::atomic<bool> gyro_acc_revise{false};
+    std::atomic<uint32_t> lcd_power{1}, video_quality{0};
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
     std::atomic<uint16_t> notification_read_count{0};
@@ -54,7 +56,10 @@ HLE_UNLOCKED(VPADSetGyroDirection) {}
 HLE_UNLOCKED(VPADSetGyroZeroPlayParam) {}
 HLE_UNLOCKED(VPADSetGyroMagnification) {}
 HLE_UNLOCKED(VPADSetGyroAccReviseParam) {}
-HLE_UNLOCKED(VPADEnableGyroAccRevise) {}
+HLE_UNLOCKED(VPADEnableGyroAccRevise) { g_drc.gyro_acc_revise = true; }
+HLE_UNLOCKED(VPADDisableGyroAccRevise) { g_drc.gyro_acc_revise = false; }
+// The query returns the applied correction in f1. A stationary pad needs none.
+HLE_UNLOCKED(VPADIsEnableGyroAccRevise) { c->f[1] = g_drc.gyro_acc_revise ? 0.0 : -1.0; }
 // Stick dead zones are applied by the host input layer.
 HLE_UNLOCKED(VPADEnableStickCrossClamp) {}
 HLE_UNLOCKED(VPADSetGyroZeroDriftMode) { g_drc.gyro_zero_drift.store(ARG(1), std::memory_order_relaxed); }
@@ -66,11 +71,21 @@ HLE_UNLOCKED(VPADGetGyroZeroDriftMode) {
 HLE_UNLOCKED(VPADControlMotor) { RETURN(0); }
 HLE_UNLOCKED(VPADStopMotor) {}
 
-// Two-point raw touch calibration is unimplemented.
-HLE_UNLOCKED(VPADCalcTPCalibrationParam) { memset(MEM(ARG(0)), 0, 0xC); }
-HLE_UNLOCKED(VPADWriteTPCalibrationValueToEEPROM) { RETURN(0); }
-
 HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(0); }
+HLE_UNLOCKED(VPADSetLcdMode) {
+    if (ARG(0)) RETURN(-1);
+    g_drc.lcd_power = uint8_t(ARG(1));
+    RETURN(0);
+}
+HLE_UNLOCKED(VPADBASEGetLCDStatus) { RETURN(g_drc.lcd_power.load()); }
+HLE_UNLOCKED(VPADBASEIsInit) { RETURN(1); }
+HLE_UNLOCKED(VPADBASEGetTVMenuStatus) { RETURN(0); }
+HLE_UNLOCKED(VPADGetTVMenuStatus) { impl_VPADBASEGetTVMenuStatus(c); }
+// No tag reader is attached to the virtual GamePad.
+HLE_UNLOCKED(VPADBASEGetNFCStatus) { RETURN(0); }
+HLE_UNLOCKED(VPADBASEClearNFCEvent) {}
+HLE_UNLOCKED(VPADBASEClearNFCMode) {}
+HLE_UNLOCKED(CCRCDCPerNfcControl) { RETURN(-1); }
 
 // The nn_ccr functions return 0 on success. The program retries a call that returns -1.
 HLE_UNLOCKED(CCRSysInit) {}
@@ -93,6 +108,25 @@ HLE_UNLOCKED(CCRSysCaffeineGetNotificationReadCount) {
 }
 HLE_UNLOCKED(CCRSysCaffeineSetNotificationReadCount) {
     g_drc.notification_read_count.store((uint16_t)ARG(0), std::memory_order_relaxed);
+    RETURN(0);
+}
+// No pending background notifications or launch parameters on the offline console.
+HLE_UNLOCKED(CCRSysCaffeineGetNotificationSoundMode) {
+    if (!ARG(0)) RETURN(-1);
+    st32(ARG(0), 0);
+    RETURN(0);
+}
+HLE_UNLOCKED(CCRSysCaffeineGetAppLaunchParam) {
+    if (ARG(0)) memset(MEM(ARG(0)), 0, 255);
+}
+HLE_UNLOCKED(CCRSysCaffeineBootCheck) { RETURN(-1); }
+HLE_UNLOCKED(CCRSysCaffeineBootCheckAbort) { RETURN(-1); }
+HLE_UNLOCKED(CCRSysCaffeineDisplayNotification) { RETURN(-1); }
+HLE_UNLOCKED(CCRSysCaffeineUpdateEx) { RETURN(-1); }
+HLE_UNLOCKED(CCRSysCaffeineUpdateAbort) { RETURN(0); } // Nothing is updating.
+HLE_UNLOCKED(CCRSysSetVideoQuality) {
+    if (ARG(0) > 1) RETURN(-1);
+    g_drc.video_quality = ARG(0);
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetInitBootFlag) { RETURN(0); }
@@ -147,6 +181,33 @@ HLE(CCRSysWlUpdateCondition) {
     // nn_ccr 0x0200573C reports unavailable WLAN statistics for a failed radio query.
     RETURN(-102);
 }
+HLE(CCRSysWlChannelScan) {
+    uint32_t work = *g_wl_work;
+    if (!work) RETURN(-100);
+    if (!ARG(1)) RETURN(-101);
+    if (ld32(work)) RETURN(-104);
+    memset(MEM(work + 416), 0, 36);
+    memset(MEM(ARG(1)), 0, 184);
+    RETURN(-102);
+}
+HLE(CCRSysWlGetChannelStats) {
+    if (!*g_wl_work) RETURN(-100);
+    if (ld32(*g_wl_work)) RETURN(-104);
+    uint32_t out = ARG(0), scan = ARG(1);
+    if (!out) RETURN(-101);
+    if (!scan) RETURN(-103);
+    unsigned count = ld8(scan + 180), first = ld8(scan + 181), current = ld8(scan + 182);
+    if (count > 9 || first >= count) RETURN(-103);
+    switch (ARG(2)) {
+    case 0: current = first; break;
+    case 1: current = (current + 1) % count; break;
+    case 2: current = (current + count - 1) % count; break;
+    default: RETURN(-101);
+    }
+    st8(scan + 182, current);
+    memmove(MEM(out), MEM(scan + current * 16), 16);
+    RETURN(0);
+}
 
 HLE(CCRSysGetAudioMode) {
     if (ARG(0)) st32(ARG(0), ucdb().get_u32(kDrcAudioMode));
@@ -175,6 +236,8 @@ HLE(CCRSysSetMessageLEDMode) {
 
 // The GamePad is already paired, so pairing is never in progress.
 HLE_UNLOCKED(CCRSysStartPairing) { RETURN(0); }
+HLE_UNLOCKED(CCRSysStopPairing) { RETURN(0); }
+HLE_UNLOCKED(CCRSysInvalidatePairing) { RETURN(-1); }
 HLE_UNLOCKED(CCRSysGetPairingState) { RETURN(kPairingFinished); }
 HLE_UNLOCKED(CCRSysGetPincode) {
     if (ARG(0)) st32(ARG(0), 0);
@@ -195,6 +258,12 @@ HLE_UNLOCKED(CCRSysIsRemoteValid) {
 }
 // Unreachable while CCRSysIsRemoteValid reports no remote.
 HLE_UNLOCKED(CCRSysGetRemoteInfo) { RETURN(kNoRemoteInfo); }
+HLE_UNLOCKED(CCRSysGetTVControlId) {
+    if (!ARG(0) || !ARG(1)) RETURN(-1);
+    memset(MEM(ARG(0)), 0, 5);
+    memset(MEM(ARG(1)), 0, 5);
+    RETURN(0);
+}
 HLE_UNLOCKED(CCRSysSetRemoteInfo) { RETURN(0); }
 HLE_UNLOCKED(CCRSysTestTVControl) { RETURN(0); }
 HLE_UNLOCKED(CCRCDCPerTvRemoteTestCodesetSet) { RETURN(0); }

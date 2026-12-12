@@ -28,6 +28,8 @@ struct Context {
 void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
     if (!image) throw std::runtime_error(std::string("missing scan for ") + path);
     auto bytes = recorder.readback(image);
+    // Physical TV/DRC displays ignore scanout alpha (XRGB8888); keep captured PNGs opaque.
+    for (size_t i = 3; i < bytes.size(); i += 4) bytes[i] = 255;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
         SDL_CreateSurfaceFrom(image->extent.width, image->extent.height, SDL_PIXELFORMAT_RGBA32,
                               bytes.data(), image->extent.width * 4), SDL_DestroySurface);

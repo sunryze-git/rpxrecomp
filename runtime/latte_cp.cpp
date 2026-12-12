@@ -108,7 +108,7 @@ constexpr auto context_masks() {
     set(0x28380, 0xFF, 32); set(0x28410, 0xF); set(0x28430, 0xFFFFFF, 2);
     set(0x28644, 0x4FF, 32); set(0x286CC, 0x7D3F); set(0x28780, 0x3FFF1FFF, 8);
     set(0x287A0, 0xFF);
-    set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF70); set(0x2880C, 1);
+    set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF78); set(0x2880C, 1);
     set(0x28810, 0x490000); set(0x28814, 0x81807); set(0x28818, 0x13F);
     set(0x28C04, 3); set(0x28D0C, 0x76F); set(0x28D10, 0x10000);
     set(0x28004, 0xFFE7FF); set(0x28AB0, 1); set(0x28B20, 15);
@@ -589,24 +589,26 @@ bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     });
 }
 
-// A query without a result yet draws, like the hardware's no-wait hint.
+// A query without a result yet draws when the no-wait hint is set; with HINT_WAIT (bit 12), wait for it.
 bool Processor::predicated_out() {
     if (!predicate.active) return false;
     if (pending_writes.load(std::memory_order_acquire)) {
         publish_completed_writes();
-        bool need_wait = false;
-        {
-            std::lock_guard guard(wb_lock);
-            for (const auto &w : writebacks) {
-                if (w.occlusion && (w.address == predicate.address || w.address == predicate.address + 8)) {
-                    need_wait = true;
-                    break;
+        if (predicate.wait_hint) {
+            bool need_wait = false;
+            {
+                std::lock_guard guard(wb_lock);
+                for (const auto &w : writebacks) {
+                    if (w.occlusion && (w.address == predicate.address || w.address == predicate.address + 8)) {
+                        need_wait = true;
+                        break;
+                    }
                 }
             }
-        }
-        if (need_wait) {
-            if (wait_work) wait_work();
-            publish_completed_writes();
+            if (need_wait) {
+                if (wait_work) wait_work();
+                publish_completed_writes();
+            }
         }
     }
     std::lock_guard guard(wb_lock);
@@ -652,7 +654,7 @@ Result Processor::packet(Cursor &cursor) {
         case 0x20: { // SET_PREDICATION, occlusion queries only
             uint32_t predicate_op = (arg(1) >> 16) & 7;
             if (count != 2 || predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
-            predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100)};
+            predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100), bool(arg(1) & 0x1000)};
             break;
         }
         case 0x23: { // PRED_EXEC, single GPU with device ID 0.
@@ -791,13 +793,13 @@ Result Processor::packet(Cursor &cursor) {
                     word(cursor.data) == 0xC0023200 &&
                     uint32_t(data) == uint64_t(word(cursor.data+4))+4ull*word(cursor.data+12);
                 if (read_pointer && wait_for_writeback(job.address,job.size)) return Result::Waiting;
-                if ((eop || counter) && submit_work && completed_work) job.work = submit_work(false);
+                if ((eop || counter || !read_pointer) && submit_work && completed_work) job.work = submit_work(false);
                 if (job.work) {
                     std::lock_guard guard(wb_lock);
                     writebacks.push_back(job);
                     pending_writes.store(true, std::memory_order_release);
                 } else {
-                    if (wait_work && !read_pointer && !((eop || counter) && submit_work && completed_work)) wait_work();
+                    if (wait_work && !read_pointer && !(submit_work && completed_work)) wait_work();
                     publish_completed_writes();
                     writeback(job);
                 }

@@ -22,6 +22,8 @@ struct TvSettings {
     uint32_t port = kPortHdmi, resolution = kResolution1080p, aspect = kAspect16x9;
     uint32_t audio = kAudioStereo, underscan = 0, rca = 0, driver_mode = 0;
     uint32_t drc_audio = 0;
+    uint32_t tv_dimming = 0, drc_dimming = 0, compat_output = 0;
+    uint32_t encoding_hint = 0;
 };
 TvSettings g_tv;
 
@@ -224,6 +226,8 @@ AVM_READ(AVMGetCurrentPort, port)
 AVM_READ(AVMGetTVScanMode, resolution)
 AVM_READ(AVMGetTVAspectRatio, aspect)
 AVM_READ(AVMGetTVUnderScan, underscan)
+AVM_READ(AVMGetTVAudioMode, audio)
+AVM_READ(AVMGetDRCSystemAudioMode, drc_audio)
 AVM_READ(AVMGetRCA, rca)
 
 #define AVM_WRITE(name, field)                                                                 \
@@ -239,10 +243,37 @@ AVM_WRITE(AVMWriteSystemTVUnderScanConfig, underscan)
 AVM_WRITE(AVMWriteSystemRCAConfig, rca)
 AVM_WRITE(AVMWriteSystemDriverModeConfig, driver_mode)
 AVM_WRITE(AVMSetTVUnderScan, underscan)
+AVM_WRITE(AVMEnableTVDimming, tv_dimming)
+AVM_WRITE(AVMEnableDRCDimming, drc_dimming)
+AVM_WRITE(AVMSetTVScanResolution, resolution)
 AVM_WRITE(AVMSetRCA, rca)
 AVM_WRITE(AVMSetTVAspectRatioAsync, aspect)
 AVM_WRITE(AVMSetTVAudioModeAsync, audio)
 AVM_WRITE(AVMSetSystemDRCAudioMode, drc_audio)
+
+HLE_UNLOCKED(AVMSetTVUnderScanParam) {
+    if (ARG(0) > 20) RETURN(-1);
+    g_tv.underscan = ARG(0);
+    RETURN(0);
+}
+HLE_UNLOCKED(AVMGetTVStereoCapability) {
+    if (ARG(0)) st32(ARG(0), 0);
+    RETURN(1);
+}
+HLE_UNLOCKED(AVMSetVideoEncodingHint) {
+    g_tv.encoding_hint = (ARG(0) << 24) | (uint8_t(ARG(1)) << 16) | (uint8_t(ARG(2)) << 8) | uint8_t(ARG(3));
+    RETURN(0);
+}
+HLE_UNLOCKED(AVMSetCompatOutputSel) {
+    if (ARG(0) < 1 || ARG(0) > 3) RETURN(0);
+    g_tv.compat_output = ARG(0);
+    RETURN(1);
+}
+// There is no Wii compatibility display controller or protected HDMI link.
+HLE_UNLOCKED(AVMSet4in1WiiCompat) { RETURN(0); }
+HLE_UNLOCKED(AVMSetDCWiiCompat) { RETURN(0); }
+HLE_UNLOCKED(AVMSetHDCPEnable) { RETURN(0); }
+HLE_UNLOCKED(TVEDisableVideoOut) { scan_set_enabled(kTv, false); }
 
 // (port, resolution)
 HLE_UNLOCKED(AVMSetTVOutPortAsync) {
@@ -274,6 +305,8 @@ HLE_UNLOCKED(AVMGetAnalogDTVStatus) {
 }
 // The connected TV's EDID is not known; report none.
 HLE_UNLOCKED(AVMGetEDIDInfo) { RETURN(0); }
+HLE_UNLOCKED(AVMIsSameTV) { RETURN(-2); }
+HLE_UNLOCKED(AVMUpdateSystemEDIDInfo) { RETURN(-2); }
 HLE_UNLOCKED(AVMIsAVOutReady) { RETURN(1); }
 
 // Flip(mask, queue, physical address). Publish the primary surface for each output.

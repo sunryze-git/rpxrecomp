@@ -150,7 +150,7 @@ private:
     std::map<uint32_t, uint64_t> queries, query_samples;
     struct {
         uint32_t address;
-        bool active, draw_visible;
+        bool active, draw_visible, wait_hint;
     } predicate{};
     bool predicated_out();
     std::array<uint32_t, 0x40000 / 4> registers{};

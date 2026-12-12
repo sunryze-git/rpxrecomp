@@ -75,6 +75,10 @@ HLE_UNLOCKED(UhsQueryInterfaces) {
 static int32_t camera_work_size(uint32_t config) {
     return ld32(config + 4) * ld32(config + 8) * 10 + 20 * 0x20000 + 0x5400;
 }
+HLE_UNLOCKED(CAMCheckMemSegmentation) {
+    if (!ARG(0) || !ARG(1)) RETURN(-1);
+    RETURN(uint64_t(ARG(0)) + ARG(1) > (1ull << 32) ? -15 : 0);
+}
 HLE_UNLOCKED(CAMGetMemReq) { RETURN(ARG(0) ? camera_work_size(ARG(0)) : -1); }
 HLE_UNLOCKED(CAMInit) {
     uint32_t config = ARG(1);

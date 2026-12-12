@@ -332,6 +332,10 @@ int main() {
     assert(avm_call("AVMSetTVSurfaceMode", {0, 1}) == 0);
     assert(avm_call("AVMSetDRCSurfaceMode", {0, 1}) == 0);
     assert(!avm_call("AVMIsHDCPOn"));
+    assert(avm_call("AVMSetTVUnderScanParam", {20}) == 0);
+    assert(avm_call("AVMSetTVUnderScanParam", {21}) == UINT32_MAX);
+    assert(avm_call("AVMGetTVUnderScan", {0x84}) == 1 && ld32(0x84) == 20);
+    assert(avm_call("AVMGetTVStereoCapability", {0x84}) == 1 && ld32(0x84) == 0);
     assert(avm_call("AVMSetDRCConnectCallback", {0, 0x1234}) == 0);
     assert(avm_call("AVMSetDRCConnectCallback", {1, 0x1234}) == 0);
     assert(avm_call("AVMSetDRCConnectCallback", {0, 0x5678}) == 0x1234);

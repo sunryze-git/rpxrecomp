@@ -70,7 +70,7 @@ std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
 void ppc_log_write(const char *, size_t) {}
 uint64_t title_id() { return 0; }
 uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
-uint32_t hle_address_or_zero(const char *) { return 0; }
+uint32_t hle_address_or_zero(const char *name) { return !strcmp(name, "AXGetRendererFreq") ? 0x5200 : 0; }
 uint32_t hle_stub_address(const char *) { return 0; }
 const char *hle_name(uint32_t address, bool &) { return address == 0xC8000000 ? "callback" : nullptr; }
 
@@ -80,8 +80,9 @@ int module_by_name(const char *name) {
 }
 void module_load_image(uint32_t) {}
 void drivers_auto_init(PPCContext *) {}
-const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}, {"Z", 0x5200}};
-RecompBundle g_bundle = {.modules = g_modules, .module_count = 4};
+const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}, {"Z", 0x5200}, {"snd_core", 0x5300}};
+const RecompExport g_exports[] = {{4, "DRCVS_Process", 0x5400, 1}};
+RecompBundle g_bundle = {.modules = g_modules, .module_count = 5, .exports = g_exports, .export_count = 1};
 std::vector<int> g_entries;
 
 // Polls until `done` holds; a condition that never comes true fails the test after ten seconds.
@@ -302,6 +303,19 @@ int main() {
         ProcessScope library_scope(&libraries);
         test_dependencies();
     }
+    PPCContext cpu{};
+    auto lookup = [&](const char *name) {
+        strcpy((char *)memory + 512, name);
+        cpu.r[3] = kModuleHandleBase + 4;
+        cpu.r[4] = 0;
+        cpu.r[5] = 512;
+        cpu.r[6] = 544;
+        impl_OSDynLoad_FindExport(&cpu);
+        assert(cpu.r[3] == 0);
+        return ld32(544);
+    };
+    assert(lookup("AXGetRendererFreq") == 0x5200);
+    assert(lookup("DRCVS_Process") == 0x5400);
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);

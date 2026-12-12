@@ -60,6 +60,15 @@ int main() {
     assert(call(impl_curl_global_init, {3}) == 0);
     {
         ProcessScope scope(&menu);
+        assert(call(impl_ACClose) == kAcNotInitialized);
+        assert(!call(impl_ACInitialize) && !call(impl_Initialize__Q2_2nn2acFv));
+        call(impl_ACFinalize);
+        assert(!call(impl_ACClose));
+        assert(call(impl_ACGetAssignedAddress, {0}) == kAcInvalidPointer);
+        assert(call(impl_ACGetAssignedAddress, {0x80}) == kResultNoConfig);
+        assert(!call(impl_GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status, {0x80}) && ld32(0x80) == 0);
+        call(impl_Finalize__Q2_2nn2acFv);
+        assert(call(impl_ACClose) == kAcNotInitialized);
         assert(call(impl_NSSLInit) == 0);
         assert(call(impl_NSSLCreateContext, {1}) == UINT32_MAX);
         assert(call(impl_NSSLAddServerPKI, {0, 0x69}) == UINT32_MAX);
@@ -68,6 +77,9 @@ int main() {
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_SuspendDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == 0);
+        assert(!call(impl_SuspendDaemonsAndDisconnectIfWireless__Q2_2nn3ndmFv));
+        assert(!call(impl_ResumeDaemonsAndConnect__Q2_2nn3ndmFv));
+        assert(daemon_status() == kNdmStatusSuspended);
     }
     {
         ProcessScope scope(&title);

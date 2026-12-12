@@ -128,7 +128,8 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         node->setFiltering(QSGTexture::Linear);
     }
     node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(
-        frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height)));
+        frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height),
+        QQuickWindow::TextureIsOpaque));
     node->setRect(boundingRect());
     return node;
 }
