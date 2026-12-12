@@ -4,6 +4,7 @@
 #include <bit>
 #include <optional>
 #include <set>
+#include <utility>
 
 namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
@@ -91,7 +92,8 @@ class Resources {
         // Patches get the part of each written page inside the range, or the whole page when
         // unannounced CPU writes modified bytes outside the range on that same dirty page.
         bool changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned = false,
-                              std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr);
+                              std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr,
+                              bool *scanned_range = nullptr);
         void refresh(TextureSpan range = {}, const uint8_t *baseline = nullptr);
         void detach();
     };
@@ -209,7 +211,7 @@ class Resources {
         unsigned written_checks{};
         bool tracked{};
         GuestWatch(WriteTracker &, const Surface &, uint64_t frame);
-        GuestWatch(WriteTracker &, TextureSpan base, TextureSpan mips, uint64_t frame, bool use_pages);
+        GuestWatch(WriteTracker &, TextureSpan base, TextureSpan mips, uint64_t frame);
         ~GuestWatch();
         GuestWatch(const GuestWatch &) = delete;
         GuestWatch &operator=(const GuestWatch &) = delete;
@@ -225,6 +227,7 @@ class Resources {
         uint64_t frame{}, revision{}, no_overlap_epoch{};
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
+        bool invalidated{};
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;
@@ -266,7 +269,7 @@ class Resources {
     std::shared_ptr<uint8_t> shadow;
     // Guest bytes at last GPU claim, indexed by guest address (pairwise disjoint owned spans).
     std::shared_ptr<uint8_t> baseline;
-    void record_baseline(TextureSpan);
+    void record_baseline(TextureSpan, bool scanned = false);
     void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
@@ -312,7 +315,13 @@ class Resources {
     struct Geometry {
         std::unique_ptr<GuestWatch> guest;
         IndexBinding binding;
-        uint64_t checked_batch{};
+        uint64_t checked_batch{}, hash{};
+        bool changed(const GeometryKey &key, uint64_t frame) {
+            if (guest) return guest->changed(frame);
+            if (!key.size) return false;
+            auto current = hash_image(key.address,key.size);
+            return std::exchange(hash,current) != current;
+        }
     };
     std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
     struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };

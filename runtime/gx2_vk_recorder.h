@@ -81,6 +81,7 @@ class Recorder {
 public:
     struct Activity {
         uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, readback_bytes{};
+        uint64_t gpu_batches{};
         double gpu_ms{};
     };
 private:
@@ -159,6 +160,7 @@ public:
     void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer, std::span<const uint8_t>);
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void preserve_scaled(const ImagePtr &);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void flush_barriers();
     VkCommandBuffer commands();

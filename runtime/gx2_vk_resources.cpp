@@ -765,13 +765,26 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     }
 }
 
-void Resources::record_baseline(TextureSpan span) {
+void Resources::record_baseline(TextureSpan span, bool scanned) {
     if (!span.size) return;
     const auto *src = mapped_memory(span.addr,span.size);
     if (!src) return;
     if (!baseline) baseline = map_shadow();
-    std::memcpy(baseline.get()+span.addr,src,span.size);
-    invalidation_counts.baseline_bytes += span.size;
+    auto copy = [&](uint32_t begin, uint32_t end) {
+        if (begin == end) return;
+        std::memcpy(baseline.get()+span.addr+begin,src+begin,end-begin);
+        invalidation_counts.baseline_bytes += end-begin;
+    };
+    if (!scanned || span.size < kBlockBytes) return copy(0,span.size);
+    // GPU aliases share the same guest baseline. Only a successful page scan can reuse it.
+    auto valid = writes.baseline_pages();
+    uint32_t begin = 0;
+    for (uint32_t pos = -span.addr & (kBlockBytes-1); pos <= span.size-kBlockBytes; pos += kBlockBytes) {
+        if (!std::exchange(valid[(span.addr+pos)/kBlockBytes],1)) continue;
+        copy(begin,pos);
+        begin = pos+kBlockBytes;
+    }
+    copy(begin,span.size);
 }
 
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
@@ -822,13 +835,14 @@ void Resources::claim(Target &owner, TextureSpan span) {
     };
     take(color_index,colors,previous_colors);
     take(depth_index,depths,previous_depths);
+    bool scanned = false;
     if (owner.guest) {
         // The draw replaces what the CPU wrote inside span; protect any unannounced CPU writes on
         // shared pages of bytes owner already owned outside span before advancing those watches.
         std::vector<TextureSpan> stale;
         uint64_t bytes{};
         const bool had_owned = !owner.owned.ranges.empty();
-        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr);
+        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr,&scanned);
         if (had_owned && !stale.empty()) {
             bool outside = false;
             const uint64_t s_end = uint64_t(span.addr)+span.size;
@@ -852,7 +866,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
         }
     }
     owner.owned.add(span);
-    record_baseline(span);
+    record_baseline(span,scanned);
 }
 
 // Heap reuse can skip the invalidate, so the CPU also claims the pages it wrote since a target's last check.
@@ -1824,7 +1838,8 @@ void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline)
 }
 
 bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned,
-                                             std::vector<TextureSpan> *patches, const uint8_t *baseline) {
+                                             std::vector<TextureSpan> *patches, const uint8_t *baseline,
+                                             bool *scanned_range) {
     bool changed = false;
     for (auto &plane : planes) {
         const auto part_of_plane = intersect(plane.guest,range);
@@ -1836,6 +1851,7 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
         if (plane.tracked && !scanned) {
             tracker.written(part_of_plane,nullptr,&scan_ok);
         }
+        if (scanned_range && scan_ok && part_of_plane.size == range.size) *scanned_range = true;
         const auto base_page = plane.guest.addr/kBlockBytes;
         bool left_dirty = false;
         for (size_t i = first; i < last; ++i) {
@@ -1909,10 +1925,10 @@ uint64_t Resources::GuestWatch::contents() const {
     return mips.size ? h ^ (hash_image(mips.addr,mips.size) * 0x9E3779B97F4A7C15ull) : h;
 }
 Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint64_t frame)
-    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame,true) {}
+    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame) {}
 Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, TextureSpan mips,
-                                  uint64_t frame, bool use_pages)
-    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(use_pages && arm()) {
+                                  uint64_t frame)
+    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(arm()) {
     hash = contents();
     if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
 }
@@ -1921,7 +1937,7 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const Geomet
     auto &slot = geom_cache[h & 4095u];
     if (slot.ptr && slot.key == key) {
         auto &cached = *slot.ptr;
-        const bool changed = cached.guest && cached.guest->changed(frame);
+        const bool changed = cached.changed(key,frame);
         if (changed) {
             const size_t dropped = geometry_upload_bytes(key, cached.binding);
             geometry_bytes -= std::min(geometry_bytes, dropped);
@@ -1941,11 +1957,11 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const Geomet
     if (inserted && key.size) {
         // Small shared vertex ranges are cheaper to hash than to register and
         // scan a whole page. Larger ranges use the same tracker as textures.
-        cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},
-                                                    frame,key.size >= 2*kBlockBytes);
+        if (key.size < 4*kBlockBytes) cached.hash = hash_image(key.address,key.size);
+        else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},frame);
     }
     if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return {cached,false};
-    const bool changed = inserted || (cached.guest && cached.guest->changed(frame));
+    const bool changed = inserted || cached.changed(key,frame);
     if (changed) {
         const size_t dropped = geometry_upload_bytes(key,cached.binding);
         geometry_bytes -= std::min(geometry_bytes,dropped);
@@ -2083,7 +2099,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     if (!comparison) {
         if (auto bucket_it = textures.find(s.image); bucket_it != textures.end()) {
             auto try_fast = [&](Cached &entry) -> bool {
-                if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || !entry.frame ||
+                if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || entry.invalidated ||
                     entry.layout.format != s.format || !matches(entry.layout, s))
                     return false;
                 if (entry.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16)) return false;
@@ -2243,10 +2259,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     // Keep the producer's encoding through the resolve. The sampled view
     // below selects the descriptor's UNORM or sRGB interpretation.
     const auto storage_format = color_pixels ? rt->second.image->format : format;
+    const auto mips = info_for(s,storage_format,sampled,aspect).mips;
+    // A level-zero copy and a later sample of a full mip chain can share the guest descriptor.
+    const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->second.image->info.mips) : mips;
     auto &bucket = textures[s.image];
     Cached *slot = nullptr;
     auto slot_matches = [&](const Cached &c) {
-        return c.image && matches(c.layout, s) && c.image->format == storage_format;
+        return c.image && matches(c.layout, s) && c.image->format == storage_format &&
+               c.image->info.mips == stored_mips;
     };
     if (slot_matches(bucket.primary)) slot = &bucket.primary;
     else {
@@ -2270,7 +2290,6 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     const bool gpu_pixels = bc_alias || color_pixels;
     const bool reinterpret = !gpu_pixels && latest != drawn.end();
     const auto alias_revision = reinterpret ? latest->first->revision : 0;
-    const auto mips = info_for(s,storage_format,sampled,aspect).mips;
     const uint32_t first_mip = std::min(uint32_t(tex.view_first_mip),mips-1);
     const uint32_t view_levels = (1u << (first_mip+std::clamp(uint32_t(tex.view_num_mips),1u,mips-first_mip))) -
         (1u << first_mip);
@@ -2354,13 +2373,13 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         cached.guest = std::make_unique<GuestWatch>(writes,s,frame);
         changed = true;
         guest_dirty = true;
-    } else if (!cached.frame || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
+    } else if (cached.invalidated || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
         guest_dirty = cached.guest->changed(frame);
         changed |= guest_dirty;
     }
     if (changed) {
         auto info = info_for(s, storage_format, sampled, aspect);
-        if (bc_alias) info.mips = 1;
+        info.mips = stored_mips;
         if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
             !(info.extent.width % 4) && !(info.extent.height % 4)) {
             const auto block = rt->second.image->format;
@@ -2388,7 +2407,6 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             const auto &source = *rt->second.image;
             info.extent.width = std::min(info.extent.width,source.extent.width);
             info.extent.height = std::min(info.extent.height,source.extent.height);
-            info.mips = std::min(info.mips,source.info.mips);
         }
         const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
@@ -2530,6 +2548,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     cached.no_overlap_epoch = (!comparison && drawn.empty() && ds == depths.end() && rt == colors.end() &&
                                !gpu_pixels && !reinterpret) ? target_coverage_epoch : 0;
     cached.frame = frame;
+    cached.invalidated = false;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, aspect, !comparison);
     if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch)
         store_sc(&bucket.primary.layout, bv, nullptr);
@@ -2887,16 +2906,16 @@ void Resources::invalidate(uint32_t address, uint32_t bytes) {
     ++sample_cache_epoch;
     if (!bytes) {
         for (auto &[key,bucket] : textures) {
-            bucket.primary.frame = 0;
-            for (auto &extra : bucket.extra) extra.frame = 0;
+            bucket.primary.invalidated = true;
+            for (auto &extra : bucket.extra) extra.invalidated = true;
         }
         return;
     }
     texture_index.find({address,bytes},changed_textures);
     for (auto key : changed_textures) {
         auto &bucket = textures.at(key);
-        bucket.primary.frame = 0;
-        for (auto &extra : bucket.extra) extra.frame = 0;
+        bucket.primary.invalidated = true;
+        for (auto &extra : bucket.extra) extra.invalidated = true;
     }
 }
 

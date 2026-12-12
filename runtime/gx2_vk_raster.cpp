@@ -311,25 +311,57 @@ struct WarmArchive {
     PipelineArchive file;
     std::mutex lock;
     std::mutex save_lock;
-    std::map<WarmPipelineKey,Future> ready;
-    std::deque<WarmPipelineKey> completed;
+    struct Result {
+        Future future;
+        bool requested{};
+    };
+    using Results = std::map<WarmPipelineKey,Result>;
+    Results ready;
+    std::deque<Results::iterator> completed;
     const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
-    std::map<StageDigest,TranslatedVs> prewarmed_vs;
-    std::map<StageDigest,TranslatedPs> prewarmed_ps;
+    std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
+    std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
     std::vector<WarmPipelineRecipe> recipes;
     bool dirty{};
     size_t dirty_since_save{};
     bool save_pending{};
-    WarmArchive(Device &device, uint64_t title) : file(device,title) {}
+    WarmArchive(Device &device, uint64_t title) : file(device,title) {
+        // Workers and disk snapshots borrow immutable recipes while new ones are appended.
+        if (file.enabled()) recipes.reserve(PipelineArchive::limit);
+    }
+    bool remember(const WarmPipelineKey &key, const TranslatedVs &vs, const TranslatedPs &ps) {
+        {
+            std::lock_guard guard(lock);
+            if (recipe_keys.size() >= PipelineArchive::limit || !recipe_keys.insert(key).second) return false;
+        }
+        WarmPipelineRecipe recipe{};
+        recipe.key = key;
+        recipe.vertex.spirv = vs.spirv;
+        recipe.vertex.spirv_hash = vs.spirv_hash;
+        recipe.vertex.has_spirv_hash = vs.has_spirv_hash;
+        recipe.vertex.reflection = vs.reflection;
+        recipe.fragment.spirv = ps.spirv;
+        recipe.fragment.spirv_hash = ps.spirv_hash;
+        recipe.fragment.has_spirv_hash = ps.has_spirv_hash;
+        recipe.fragment.reflection = ps.reflection;
+        std::lock_guard guard(lock);
+        recipes.push_back(std::move(recipe));
+        dirty = true;
+        if (++dirty_since_save < 16 || save_pending) return false;
+        save_pending = true;
+        return true;
+    }
     void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
         std::lock_guard guard(lock);
-        completed.push_back(key);
+        completed.push_back(ready.find(key));
         promise.set_value(std::move(choice));
-        // In-flight builds must remain discoverable even during a burst of prewarming.
+        // A program retains its requested pipeline, even when it finishes after the next prewarm.
         if (completed.size() > completed_limit) {
-            ready.erase(completed.front());
-            completed.pop_front();
+            auto used = std::ranges::find_if(completed,[](auto it) { return it->second.requested; });
+            if (used == completed.end()) used = completed.begin();
+            ready.erase(*used);
+            completed.erase(used);
         }
     }
     void fail(const WarmPipelineKey &key, PipelinePromise &promise) {
@@ -338,7 +370,8 @@ struct WarmArchive {
         promise.set_exception(std::current_exception());
     }
     void save_snapshot(Device &device) {
-        std::vector<WarmPipelineRecipe> snapshot;
+        std::lock_guard io_guard(save_lock);
+        std::span<const WarmPipelineRecipe> snapshot;
         {
             std::lock_guard guard(lock);
             save_pending = false;
@@ -347,7 +380,6 @@ struct WarmArchive {
             dirty = false;
             dirty_since_save = 0;
         }
-        std::lock_guard io_guard(save_lock);
         try {
             file.store(snapshot);
             device.save_pipeline_cache();
@@ -1000,6 +1032,7 @@ struct Raster::Impl {
     Resources &resources;
     PipelineFactory pipeline_factory;
     WarmArchive archive;
+    std::span<const WarmPipelineRecipe> pending_prewarm;
     struct CaptureEntry {
         std::shared_ptr<CaptureProgram> program;
         uint64_t last_used{};
@@ -1331,24 +1364,34 @@ struct Raster::Impl {
             for (auto &saved : loaded) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
                 if (!archive.recipe_keys.insert(saved.key).second) continue;
-                archive.prewarmed_vs.try_emplace(saved.key.vertex, saved.vertex);
-                archive.prewarmed_ps.try_emplace(saved.key.fragment, saved.fragment);
-                WarmPipelineRecipe copy = saved;
-                archive.recipes.push_back(std::move(saved));
-                auto promise = std::make_shared<PipelinePromise>();
-                {
-                    std::lock_guard guard(archive.lock);
-                    archive.ready.emplace(copy.key,promise->get_future().share());
-                }
-                compiler.post([this,recipe=std::move(copy),promise=std::move(promise)] {
-                    try {
-                        auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
-                        archive.complete(recipe.key,*promise,std::move(choice));
-                    } catch (...) {
-                        archive.fail(recipe.key,*promise);
-                    }
-                });
+                const auto &recipe = archive.recipes.emplace_back(std::move(saved));
+                archive.prewarmed_vs.try_emplace(recipe.key.vertex,&recipe.vertex);
+                archive.prewarmed_ps.try_emplace(recipe.key.fragment,&recipe.fragment);
             }
+            // Prewarming the whole file would evict the earliest pipelines before their first draw.
+            pending_prewarm = archive.recipes;
+            const auto count = archive.completed_limit - archive.completed_limit/8;
+            for (size_t i = 0; i < count && !pending_prewarm.empty(); ++i) prewarm_next();
+        }
+    }
+    void prewarm_next() {
+        while (!pending_prewarm.empty()) {
+            const auto &recipe = pending_prewarm.front();
+            auto promise = std::make_shared<PipelinePromise>();
+            {
+                std::lock_guard guard(archive.lock);
+                pending_prewarm = pending_prewarm.subspan(1);
+                if (!archive.ready.try_emplace(recipe.key,promise->get_future().share(),false).second) continue;
+            }
+            compiler.post([this,&recipe,promise=std::move(promise)] {
+                try {
+                    auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                    archive.complete(recipe.key,*promise,std::move(choice));
+                } catch (...) {
+                    archive.fail(recipe.key,*promise);
+                }
+            });
+            break;
         }
     }
     ~Impl() {
@@ -1388,7 +1431,7 @@ struct Raster::Impl {
     }
 
     template<typename Stage,typename Cache,typename Prewarmed>
-    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, Prewarmed &prewarmed) {
+    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed) {
         const auto options = compile_options(bool(source.source_snapshot),
             std::is_same_v<Stage, TranslatedPs> && device.shader_demote);
         const auto digest = make_stage_module_digest(source,options);
@@ -1406,26 +1449,17 @@ struct Raster::Impl {
             }
             auto task = std::make_shared<StageTask<Stage>>();
             it->second.task = task;
-            if (archive.file.enabled()) {
-                std::optional<Stage> reused;
-                {
-                    std::lock_guard lock(archive.lock);
-                    if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
-                        Stage merged = source;
-                        merged.spirv = found->second.spirv;
-                        merged.spirv_hash = found->second.spirv_hash;
-                        merged.has_spirv_hash = found->second.has_spirv_hash;
-                        merged.compile_options = options;
-                        reused = std::move(merged);
-                    }
-                }
-                if (reused) {
-                    std::promise<Stage> promise;
-                    promise.set_value(std::move(*reused));
-                    task->future = promise.get_future().share();
-                    task->done = true;
-                    return task;
-                }
+            if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
+                Stage merged = source;
+                merged.spirv = found->second->spirv;
+                merged.spirv_hash = found->second->spirv_hash;
+                merged.has_spirv_hash = found->second->has_spirv_hash;
+                merged.compile_options = options;
+                std::promise<Stage> promise;
+                promise.set_value(std::move(merged));
+                task->future = promise.get_future().share();
+                task->done = true;
+                return task;
             }
             ++counts.stages;
             auto promise = std::make_shared<std::promise<Stage>>();
@@ -1467,7 +1501,8 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 from_archive = true;
-                return found->second;
+                found->second.requested = true;
+                return found->second.future;
             }
         }
         if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
@@ -1476,10 +1511,11 @@ struct Raster::Impl {
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
             std::lock_guard lock(archive.lock);
-            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future);
+            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future,true);
             if (!inserted) {
                 from_archive = true;
-                return it->second;
+                it->second.requested = true;
+                return it->second.future;
             }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);
@@ -1493,38 +1529,18 @@ struct Raster::Impl {
                     const auto &vs = vs_task->future.get();
                     const auto &ps = ps_task->future.get();
                     auto choice = build_pipeline(state,vs,ps);
-                    bool trigger_save = false;
-                    if (key) {
-                        std::lock_guard lock(archive.lock);
-                        if (archive.recipes.size() < PipelineArchive::limit &&
-                            archive.recipe_keys.insert(*key).second) {
-                            WarmPipelineRecipe recipe{};
-                            recipe.key = *key;
-                            recipe.vertex.spirv = vs.spirv;
-                            recipe.vertex.spirv_hash = vs.spirv_hash;
-                            recipe.vertex.has_spirv_hash = vs.has_spirv_hash;
-                            recipe.vertex.reflection = vs.reflection;
-                            recipe.fragment.spirv = ps.spirv;
-                            recipe.fragment.spirv_hash = ps.spirv_hash;
-                            recipe.fragment.has_spirv_hash = ps.has_spirv_hash;
-                            recipe.fragment.reflection = ps.reflection;
-                            archive.recipes.push_back(std::move(recipe));
-                            archive.dirty = true;
-                            ++archive.dirty_since_save;
-                            if (archive.dirty_since_save >= 16 && !archive.save_pending) {
-                                archive.save_pending = true;
-                                trigger_save = true;
-                            }
-                        }
-                    }
-                    if (trigger_save) {
-                        compiler.post([this] { archive.save_snapshot(device); }, true);
-                    }
                     if (key) archive.complete(*key,*pipe_promise,std::move(choice));
                     else pipe_promise->set_value(std::move(choice));
                 } catch (...) {
                     if (key) archive.fail(*key,*pipe_promise);
                     else pipe_promise->set_exception(std::current_exception());
+                    return;
+                }
+                try {
+                    if (key && archive.remember(*key,vs_task->future.get(),ps_task->future.get()))
+                        compiler.post([this] { archive.save_snapshot(device); }, true);
+                } catch (const std::exception &e) {
+                    log_line("Vulkan recipe cache update failed: %s",e.what());
                 }
             });
         };
@@ -1858,11 +1874,13 @@ struct Raster::Impl {
                 }
             }
             if (any_unready) {
+                const auto start = profile ? SDL_GetTicksNS() : 0;
                 SchedUnlockGuard unlock;
                 for (const auto &draw : group) {
                     if (draw.deferred_idx != UINT32_MAX)
                         futures[draw.deferred_idx].wait();
                 }
+                if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
             }
         }
         bool active = false;
@@ -3140,6 +3158,8 @@ struct Raster::Impl {
                 }
                 ++counts.pipelines;
                 slot.future = request_pipeline(prog,state,slot.from_archive);
+                counts.cached += slot.from_archive;
+                if (!pending_prewarm.empty()) prewarm_next();
             }
             prog.last_state = state;
             prog.last_slot = &slot;
@@ -3229,6 +3249,7 @@ struct Raster::Impl {
             auto back = dyn;
             back.cull = VK_CULL_MODE_FRONT_BIT;
             polygon_offset(device,s,back,true);
+            back.bias_slope *= att.scale;
             back_dyn_idx = uint16_t(batch_draw_states.size());
             batch_draw_states.push_back(back);
             dyn.cull = VK_CULL_MODE_BACK_BIT;
@@ -3251,8 +3272,10 @@ struct Raster::Impl {
         } else {
             if (sync) {
                 if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    const auto start = profile ? SDL_GetTicksNS() : 0;
                     SchedUnlockGuard unlock;
                     slot.future.wait();
+                    if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
                 }
                 auto choice = slot.future.get();
                 auto ready = choice->get();

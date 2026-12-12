@@ -4764,6 +4764,30 @@ void test_direct_vs_shaderc_control_flow_parity() {
         assert(false);
     }
 
+    // The inner JUMP folds the outer join's two POPs into its own count.
+    for (uint32_t skip : {0u, 1u}) {
+        ProgramBuilder pb;
+        for (unsigned i = 0; i < 3; ++i) pb.add_cf(9, (9u << 26) | (3u << 18));
+        pb.add_cf(6, (0x0Au << 23) | 1u);
+        pb.add_cf(8, (0x0Au << 23) | (skip << 8) | 3u);
+        pb.add_cf(13, 10u << 26); // Set red on fallthrough and pop one mask.
+        pb.add_cf(0, (0x0Eu << 23) | 1u);
+        pb.add_cf(0, (0x0Eu << 23) | 1u);
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+        pb.append_qwords(cf1_alu_out);
+        pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
+        auto [s, d] = make_ps_base(pb, "cf_shared_pops");
+        assert(s.glsl.find("switch (pc)") == std::string::npos);
+        run_pair(vs_s, s, 0x2200u);
+        run_pair(vs_d, d, 0x2300u);
+        assert(mapped[0x2300] == (skip ? 0 : 255) && mapped[0x2301] == 255 && mapped[0x2303] == 255);
+        assert(std::memcmp(mapped + 0x2200, mapped + 0x2300, 4u * 4u * 4u) == 0);
+
+        pb.words[13] |= 1u << 8; // A conditional POP cannot be shared.
+        auto fallback = make_ps_base(pb, "cf_conditional_pop");
+        assert(fallback.first.glsl.find("switch (pc)") != std::string::npos);
+    }
+
     // Case 3: Nested PUSH/POP + ELSE + POP_JUMP + predicated ALU.
     // CF0: ALU_PUSH_BEFORE (a=9): PRED_SETGT(1,0, upd_pred=1); pred MOV R2.x=0.5, R2.w=1.0; !pred MOV R2.x=1.0 (skipped)
     // CF1: ALU_PUSH_BEFORE (a=9): PRED_SETGT(0,1, upd_exec=1) -> pushes act=true, act=false
@@ -5064,6 +5088,33 @@ void test_export_pixel_and_quad_modes() {
         run_spirv_val(ps.direct.spirv, (label + "_direct").c_str());
     }
     std::puts("gx2_shader_abi_test: export VALID_PIXEL/WHOLE_QUAD modes passed");
+}
+
+void test_forward_branch_stack_depth() {
+    constexpr uint16_t kOpULessThan = 176;
+    for (uint32_t pop : {0u, 1u}) {
+        ProgramBuilder pb;
+        for (unsigned i = 0; i < 16; ++i) pb.add_cf(20, 9u << 26);
+        pb.add_cf(18, (0x0Au << 23) | (1u << 8) | pop);
+        pb.add_cf(0, (0x0Eu << 23) | 1u);
+        pb.add_cf(20, 9u << 26); // The taken path grows to 17 entries unless the JUMP also pops.
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+        pb.append_qwords({alu_w0(249, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
+        auto ps = translate_ps_pair(pb);
+        assert(ps.shaderc.error.empty() && ps.direct.error.empty());
+        assert((ps.shaderc.glsl.find("switch (pc)") != std::string::npos) == !pop);
+        assert((spv_constant_uses(ps.direct.spirv, kOpULessThan, 1048576u) > 0) == !pop);
+        run_spirv_val(ps.shaderc.spirv, "branch_depth_shaderc");
+        run_spirv_val(ps.direct.spirv, "branch_depth_direct");
+        if (pop) {
+            pb.words[35] |= 1u << 30; // WHOLE_QUAD_MODE reapplies a mask after popping.
+            auto quad = translate_ps_pair(pb);
+            assert(quad.shaderc.error.empty() && quad.direct.error.empty());
+            assert(quad.shaderc.glsl.find("switch (pc)") != std::string::npos);
+            assert(spv_constant_uses(quad.direct.spirv, kOpULessThan, 1048576u) > 0);
+            run_spirv_val(quad.direct.spirv, "branch_depth_quad_pop");
+        }
+    }
 }
 
 void test_loop_crossing_jump_target_falls_back() {
@@ -5434,6 +5485,7 @@ int main(int argc, char **argv) {
     test_direct_vs_shaderc_control_flow_parity();
     test_dx10_loop_is_bounded();
     test_export_pixel_and_quad_modes();
+    test_forward_branch_stack_depth();
     test_loop_crossing_jump_target_falls_back();
     test_filtered_msaa_depth_sample_is_rejected();
     test_direct_step_rate_division_is_guarded();

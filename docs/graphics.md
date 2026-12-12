@@ -109,8 +109,9 @@ drawing them.
 
 ### Pipeline cache
 
-The renderer precompiles cached pipeline recipes during GX2 initialization. The cache is keyed by title,
-Vulkan device and emitter version, and lives in `$XDG_CACHE_HOME/rpxrecomp/latte` (or
+The renderer starts precompiling cached pipeline recipes during GX2 initialization. For larger
+archives it queues more recipes as the title requests pipelines, so early results stay available.
+The cache is keyed by title, Vulkan device and emitter version, and lives in `$XDG_CACHE_HOME/rpxrecomp/latte` (or
 `~/.cache/rpxrecomp/latte`). `RECOMP_LATTE_CACHE_DIR` changes the directory. Setting it to an empty
 value turns the disk cache off.
 
@@ -118,10 +119,16 @@ value turns the disk cache off.
 
 | Variable | Effect |
 |---|---|
-| `RECOMP_LATTE_FRAME_STATS=1` | Per flip: interval, drawing-thread CPU time, elapsed draw time, completed GPU timestamp time (`gpu`), draw count and deferred draw count |
+| `RECOMP_LATTE_FRAME_STATS=1` | Per flip: interval, drawing-thread CPU time, elapsed draw time, GPU timings, waits, transfers and shader counters |
 | `RECOMP_LATTE_STATS=<file>` | Save the counts of unsupported features to a report |
 
 The other graphics variables are in the [environment table](runtime.md#environment-variables).
+
+`gpu` sums command buffer durations in milliseconds as the recorder collects completed timestamps.
+These samples lag submission. Average over a steady interval and check that `gpu_batches` tracks
+`submits`. Both GPU counters stay zero when timestamps are unavailable. `cached_pipelines` counts
+pipeline requests found in the recipe cache and `shader_wait` measures time blocked on compilation
+in milliseconds.
 
 ## Tests
 

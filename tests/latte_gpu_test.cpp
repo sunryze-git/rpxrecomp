@@ -1198,6 +1198,26 @@ void render_to_mip() {
     for (uint32_t level = 0; level < 3; ++level)
         draw(level_target(level),{colors[level][0]/255.f,colors[level][1]/255.f,colors[level][2]/255.f,1});
     sample(3);
+    // A cropped sample alternates between the base target and the rebuilt mip chain.
+    auto cropped = tex;
+    cropped.surface.width = 60;
+    auto cropped_base = cropped;
+    cropped_base.view_num_mips = 1;
+    draw(level_target(0),{1,0,0,1});
+    const auto base = resources.sample(cropped_base).image;
+    draw(level_target(1),{0,1,0,1});
+    const auto chain = resources.sample(cropped).image;
+    assert(base->info.mips == 1 && chain->info.mips == 3);
+    draw(level_target(0),{0,0,1,1});
+    assert(resources.sample(cropped_base).image == base);
+    const auto first = recorder.readback_plane(base,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    assert(std::equal(colors[2].begin(),colors[2].end(),first.begin()));
+    draw(level_target(1),{1,0,0,1});
+    assert(resources.sample(cropped).image == chain);
+    const auto second = recorder.readback_plane(chain,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    assert(std::equal(colors[0].begin(),colors[0].end(),second.begin()));
+    draw(level_target(0),{1,0,0,1});
+    draw(level_target(1),{0,1,0,1});
     // A newer misaligned target over level 2 does not affect a view of levels 0 and 1.
     auto partial = level_target(2);
     partial.image = partial.image+0x100;
@@ -1299,7 +1319,19 @@ void retained_target_pages() {
     MEM(written)[0] = 97;
     resources.color(s);
     resources.written(s);
-    assert(resources.take_invalidations().watch_bytes == (trackable ? 0u : uint32_t(s.image_size)));
+    const auto counts = resources.take_invalidations();
+    assert(counts.watch_bytes == (trackable ? 0u : uint32_t(s.image_size)));
+    assert(counts.baseline_bytes == (trackable ? gx2::kBlockBytes : uint32_t(s.image_size)));
+    // A second view claims the same pages. The first and last are only partially covered.
+    auto alias = s;
+    alias.image = s.image+256;
+    alias.height = s.height-1;
+    alias.image_size = s.image_size-512;
+    resources.color(alias);
+    resources.written(alias);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? 2*gx2::kBlockBytes-512 : uint32_t(alias.image_size)));
+    resources.written(s);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? 0u : uint32_t(s.image_size)));
     resources.guest_changed(written,1);
     assert(resources.drawn_color(s));
     MEM(written)[0] = 71;
@@ -2106,6 +2138,34 @@ void pipeline_archive_retry(gx2::vk::Device &device) {
         expected[channel] = 255;
         expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
     };
+    // Three recipes exceed the two completed pipelines retained in this fixture.
+    const auto boot = [&](std::initializer_list<unsigned> channels, bool fail = false) {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        if (fail) reject_prewarm = true;
+        Raster raster(device,rec,resources,5);
+        if (fail) {
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+            while (!prewarm_failure_released && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(prewarm_failure_released.exchange(false));
+        }
+        for (auto channel : channels) render(raster,rec,resources,channel);
+        return raster.take_counts();
+    };
+    boot({0,1});
+    boot({2});
+    const auto seeded = base_pipelines_created.load();
+    boot({});
+    assert(base_pipelines_created == seeded + 2);
+    assert(boot({0}).cached == 1);
+    assert(base_pipelines_created == seeded + 2 + 3);
+    // A miss outside the saved sequence must also queue the third recipe.
+    assert(boot({3}).cached == 0);
+    assert(base_pipelines_created == seeded + 2 + 3 + 4);
+    // The failed prewarm can also fail a second link sharing its library.
+    // A demand build for the last recipe must still prefetch the third one.
+    assert(boot({3,2},true).cached == 1);
     {
         Recorder rec(device);
         Resources resources(device,rec);
@@ -2240,6 +2300,54 @@ void interrupted_flush(latte::Processor &cp) {
     }
     assert(propagated);
     expect_scan(fixture_surface(target),{255,64,0,255});
+}
+
+void scaled_recording() {
+    using namespace gx2::vk;
+    if (std::getenv("RECOMP_LATTE_RENDER_SCALE")) return;
+    set_render_scale(2);
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources cache(dev,rec);
+    Raster raster(dev,rec,cache);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    const auto &s = state.color_buffers[0].surface;
+    auto native = cache.color(s).image;
+    rec.clear(native,{1,0,0,1});
+    cache.written(s);
+    rec.submit();
+
+    auto fail = [&] {
+        fail_staging = true;
+        try { rec.reserve_stage(2u<<20); assert(false); }
+        catch (const Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+    };
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    assert(native->scaled && native->scaled->pending);
+    fail();
+    expect_rgba(rec.readback(native),{255,0,0,255});
+
+    static std::vector<float> slopes;
+    auto bias = std::exchange(dev.cmd_set_depth_bias2, +[](VkCommandBuffer cmd, const VkDepthBiasInfoEXT *info) {
+        slopes.push_back(info->depthBiasSlopeFactor);
+        vkCmdSetDepthBias(cmd,0,0,info->depthBiasSlopeFactor);
+    });
+    state.polygon_offset_front = state.polygon_offset_back = true;
+    state.polygon_offset_exponent = -16;
+    state.polygon_offset[0] = 1;
+    state.polygon_offset[2] = 3;
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    dev.cmd_set_depth_bias2 = bias;
+    assert((slopes == std::vector<float>{2,6}));
+    rec.submit();
+    retire_scaled(rec,native,1);
+    fail();
+    expect_rgba(rec.readback(native),{0,255,0,255});
+    set_render_scale(1);
 }
 
 void discarded_recording() {
@@ -2482,6 +2590,32 @@ void backed_texture_view() {
     device.wait(recorder.submit());
 }
 
+void texture_alias_reuse() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto sample = [&](unsigned width) {
+        gx2::Texture texture{};
+        texture.surface = fixture_surface(0x18000);
+        texture.surface.width = width;
+        gx2::calc_surface(texture.surface);
+        texture.view_num_mips = texture.view_num_slices = 1;
+        return resources.sample(texture).image;
+    };
+    sample(32);
+    const auto recent = sample(40);
+    for (unsigned width : {48,56,64}) sample(width);
+    resources.next_frame();
+    assert(sample(40) == recent);
+    MEM(0x18000)[0] = 97;
+    resources.invalidate(0x18000,1);
+    sample(72);
+    assert(sample(40) == recent);
+    assert(recorder.readback(recent)[0] == 97);
+    recorder.finish(true);
+}
+
 void tiled_texture_upload() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -2617,6 +2751,9 @@ void geometry_rewrites() {
     }
     resources.begin_batch();
     assert(resources.geometry_data(still_key,still_bytes).address == cached.address);
+    ram[still+still_length-1] ^= 1;
+    resources.bump_batch();
+    assert(resources.geometry_data(still_key,still_bytes).address != cached.address);
     recorder.finish(true);
 }
 
@@ -4425,9 +4562,11 @@ uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
 
 int main(int argc, char **argv) {
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
+                             !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
-    setenv("RECOMP_LATTE_SYNC_SHADERS", async ? "0" : "1", 1);
+    if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
+    else setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
     setenv("RECOMP_LATTE_CACHE_DIR","",0);
     if (argc == 2 && !strcmp(argv[1],"prewarm-hit")) setenv("RECOMP_VK_TEST_SMALL_CACHE","1",1);
     formats_and_indices();
@@ -4541,7 +4680,10 @@ int main(int argc, char **argv) {
             }
 #ifdef GX2_TEST_WRAP_PIPELINE
             else if (name == "shader-failure" || name == "async-shader-failure") shader_failure(cp);
-            else if (name == "discarded-recording") discarded_recording();
+            else if (name == "discarded-recording") {
+                discarded_recording();
+                scaled_recording();
+            }
             else if (name == "discarded-ownership") discarded_ownership();
             else if (name == "interrupted-flush") interrupted_flush(cp);
             else if (name == "completion-event") completion_event();
@@ -4584,6 +4726,7 @@ int main(int argc, char **argv) {
             return;
         }
         backed_texture_view();
+        texture_alias_reuse();
         geometry_uploads();
         dual_source(cp);
         consecutive_draws(cp);

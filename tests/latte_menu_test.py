@@ -122,7 +122,7 @@ def capture(out, host, real, driver, sync, nand, frame_clock=True):
                "--dev-bind", "/dev/dri", "/dev/dri", "--bind", work, work, "--chdir", work, "--clearenv",
                "/usr/bin/env", "PATH=/usr/bin:/bin", "LANG=C", "DEBUGINFOD_URLS=", f"HOME={work}",
                f"XDG_RUNTIME_DIR={work}", f"XDG_CACHE_HOME={work}/mesa", f"RECOMP_LATTE_CACHE_DIR={work}/latte",
-               "SDL_VIDEO_DRIVER=offscreen", "SDL_AUDIODRIVER=dummy",
+               "SDL_VIDEO_DRIVER=offscreen", "SDL_AUDIODRIVER=dummy", "RECOMP_NETWORK=0",
                "RECOMP_LATTE_FRAME_STATS=1", f"RECOMP_GX2_SHOT={FRAME}", "RECOMP_TAP=427,190,1500",
                "RECOMP_COLDBOOT_TITLE=0005001010040100", "RECOMP_SYSCONFIG=cafe.eula_version=0,0,0,255",
                f"RECOMP_ROOT={real}/root", f"RECOMP_BUNDLES={real}/bundles", f"RECOMP_IOSU={real}/iosu/iosu.so",

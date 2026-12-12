@@ -11,6 +11,76 @@
 #include <set>
 
 namespace gx2 {
+bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
+    auto word = [&](uint32_t index) {
+        uint32_t value;
+        memcpy(&value, code.data() + index * 4, 4);
+        return value;
+    };
+    uint32_t pushes = 0, count = code.size() / 8;
+    bool loops = false;
+    for (uint32_t pc = 0; pc < count; ++pc) {
+        uint32_t hi = word(pc * 2 + 1);
+        if (hi & (1u << 29)) {
+            if (((hi >> 26) & 15) == 9) ++pushes;
+            continue;
+        }
+        uint32_t op = (hi >> 23) & 127;
+        // The structured path restores POP masks directly and fetches attributes unconditionally.
+        if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
+            (op == 0x0E && (hi & ((1u << 30) | (1u << 22) | (3u << 8)))) ||
+            (op == 0x13 && (pc || (hi & (3u << 8))))) return true;
+        if (op == 4 || op == 6 || op == 7) { ++pushes; loops = true; }
+        if (hi & (1u << 21)) { count = pc + 1; break; }
+    }
+    if (pushes <= 16) return false;
+    if (loops) return true;
+
+    // Many disjoint branches can still fit the 16-entry stack. Bound both incoming paths at each join.
+    std::vector<uint32_t> incoming(count);
+    uint32_t depth = 0;
+    for (uint32_t pc = 0; pc < count; ++pc) {
+        depth = std::max(depth, incoming[pc]);
+        uint32_t hi = word(pc * 2 + 1);
+        if (hi & (1u << 29)) {
+            uint32_t a = (hi >> 26) & 15;
+            if (a == 9 && ++depth > 16) return true;
+            if (a == 10 || a == 11) {
+                if (depth < a - 9) return true;
+                depth -= a - 9;
+            }
+            continue;
+        }
+        uint32_t op = (hi >> 23) & 127, pop = hi & 7;
+        if (op == 0x0A || op == 0x0D) {
+            uint32_t target = word(pc * 2);
+            if (target <= pc || target >= count || pop > depth) return true;
+            incoming[target] = std::max(incoming[target], depth - pop);
+        } else if (op == 0x0E) {
+            if (pop > depth) return true;
+            depth -= pop;
+        }
+    }
+    return false;
+}
+
+// A branch can skip the enclosing join by folding its trailing POPs into its own pop count.
+// Reuse those POPs on both paths to keep the branch structured.
+void detail::share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop) {
+    if (target <= join || target >= code.size() / 8 || target - join > pop) return;
+    uint32_t left = pop;
+    for (uint32_t pc = join; pc < target; ++pc) {
+        uint32_t hi;
+        memcpy(&hi, code.data() + pc * 8 + 4, 4);
+        uint32_t n = hi & 7;
+        if (((hi >> 23) & 127) != 0x0E || (hi & ((1u << 30) | (1u << 22) | (1u << 21) | (3u << 8))) ||
+            !n || n > left) return;
+        left -= n;
+    }
+    target = join;
+    pop = left;
+}
+
 namespace {
 
 std::string format(const char *text, ...) {
@@ -1402,23 +1472,7 @@ struct Translator {
     bool use_ring_fetch() const { return ring_stage == RingStage::Geometry || ring_stage == RingStage::Copy; }
 
     void run() {
-        if (register_draw) {
-            unsigned pushes = 0;
-            for (unsigned pc = 0; pc < size/8; pc++) {
-                uint32_t hi = word(pc*2+1);
-                if (hi & (1u << 29)) {
-                    unsigned a = (hi >> 26) & 15;
-                    if (a == 9) ++pushes;
-                    continue;
-                }
-                unsigned op = (hi >> 23) & 127;
-                if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
-                    (op == 0x0E && ((hi >> 8 & 3) || (hi & (1u << 22))))) return dispatch();
-                if (op == 4 || op == 6 || op == 7) ++pushes;
-                if (hi & (1u << 21)) break;
-            }
-            if (pushes > 16) return dispatch();
-        }
+        if (register_draw && detail::shader_needs_dispatch({code, size})) return dispatch();
         straight_line();
         if (register_draw && (error.find("loop") != std::string::npos || error == "unstructured ELSE" ||
             error == "JUMP outside control-flow program" ||
@@ -1481,6 +1535,8 @@ struct Translator {
                 else fail(format("export instruction %02X", op));
             } else {
                 uint32_t count = (((w1 >> 10) & 7) | (register_draw ? (w1 >> 16) & 8 : 0)) + 1, pop = w1 & 7;
+                if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target)
+                    detail::share_branch_pops({code, size}, jumps.back().target, w0, pop);
                 uint32_t cf_const = (w1 >> 3) & 31;
                 auto condition = [&]() -> std::string {
                     return cf_condition(w1);

@@ -457,6 +457,24 @@ int main(int argc, char **argv) try {
         auto start = Clock::now();
         Device device(window.get(), options, diagnostics);
         Recorder recorder(device);
+        {
+            Recorder timed(device);
+            timed.enable_timings();
+            for (size_t i = 0; i < timed.frame_count()+3; ++i) timed.submit();
+            timed.finish(true);
+            auto timings = timed.take_activity();
+            require(timings.gpu_batches == (device.timestamp_bits ? timed.frame_count()+3 : 0), "lost or duplicated GPU timings");
+            require(timed.take_activity().gpu_batches == 0, "GPU timings carried over");
+            timed.submit();
+            auto guest = std::async(std::launch::async, [&] {
+                timed.enter_guest_thread([] {});
+                timed.finish(true);
+                return timed.take_activity();
+            });
+            require(guest.get().gpu_batches == (device.timestamp_bits ? 1u : 0u), "lost the parked thread's GPU timing");
+            timed.enter_guest_thread([] {});
+            require(timed.take_activity().gpu_batches == 0, "GPU timing repeated on thread resume");
+        }
         Display display(device, recorder, window.get());
         std::printf("device/recorder setup %.3f ms\n", elapsed(start));
         Process title, overlay;
