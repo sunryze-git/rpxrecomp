@@ -20,6 +20,9 @@ namespace {
 enum Command : uint32_t { kGetHardwareVersion = 2, kDefault = 4, kRead = 5, kWrite = 6, kInitialize = 7 };
 constexpr uint32_t kEntity = 0x00, kInstance = 0x20, kAttribute = 0x24, kSize = 0x44, kPayload = 0x48;
 constexpr uint32_t kNameSize = 0x20;
+// The EEPROM (SEEPROM) is 256 halfwords, one EE instance each; the IVS seed MCP reads and counts up
+// is halfwords 0x58..0x5F and starts with the device ID.
+constexpr uint32_t kEepromHalfwords = 256, kIvsSeed = 0x58;
 // BSP's statuses for a name it does not know, an instance the entity does not have, a size that is
 // not the attribute's, an operation the attribute has no handler for and a default it does not keep.
 constexpr int32_t kNoAttribute = 2, kNoInstance = 4, kWrongSize = 0x80, kNoHandler = 0x400, kNoDefault = 0x1000;
@@ -33,7 +36,8 @@ struct Entity {
     const char *name;
     uint32_t instances;
 };
-constexpr Entity kEntities[] = {{"GPIO", 1}, {"PPC", 3}, {"RAM", 3}, {"RTC", 1}, {"SDIO", 5}, {"SMC", 1}, {"Sys", 1}};
+constexpr Entity kEntities[] = {{"GPIO", 1}, {"PPC", 3}, {"RAM", 3}, {"RTC", 1}, {"SDIO", 5}, {"SMC", 1}, {"Sys", 1},
+                                {"EE", kEepromHalfwords}};
 
 // An attribute of one instance of its entity, or of every instance (kAnyInstance). `value` is the
 // default and holds the last write; `read`, when set, gives the value instead, and `write` is told of
@@ -121,6 +125,15 @@ std::vector<Attribute> &attributes() {
                  st32(out + 4, kTimerClock);
              }},
         };
+        // The write mode MCP sets (1 or 2) before it writes the halfwords; BSP initializes it to 1.
+        list.push_back({"EE", "control", kAnyInstance, kReads | kWrites | kInitializes, word(1)});
+        std::vector<uint8_t> device_id = word(ios::kDeviceId);
+        for (uint32_t halfword = 0; halfword < kEepromHalfwords; halfword++) {
+            std::vector<uint8_t> value = zeros(2);
+            if (halfword == kIvsSeed) value.assign(device_id.begin(), device_id.begin() + 2);
+            if (halfword == kIvsSeed + 1) value.assign(device_id.begin() + 2, device_id.end());
+            list.push_back({"EE", "access", halfword, kReads | kWrites, value});
+        }
         for (uint32_t core = 0; core < 3; core++)
             list.push_back({"PPC", "CoreProperties", core, kHasDefault, core_properties(core)});
         return list;
@@ -159,7 +172,7 @@ Attribute *find_attribute(uint32_t request, int32_t &status) {
     return nullptr;
 }
 
-int32_t access(uint32_t cmd, const ios::Ioctl &request) {
+int32_t access_attribute(uint32_t cmd, const ios::Ioctl &request) {
     // An initialization without a name sets up every attribute of the entity; nothing needs it here.
     if (cmd == kInitialize && !ld8(request.in.addr + kAttribute)) return ios::kOk;
     int32_t status = kNoAttribute;
@@ -180,6 +193,18 @@ int32_t access(uint32_t cmd, const ios::Ioctl &request) {
     if (attribute->read) attribute->read(request.out.addr);
     else memcpy(MEM(request.out.addr), attribute->value.data(), size);
     return ios::kOk;
+}
+
+// Each kind of failed request is logged once.
+int32_t access(uint32_t cmd, const ios::Ioctl &request) {
+    int32_t status = access_attribute(cmd, request);
+    if (status == ios::kOk) return status;
+    static std::set<std::string> reported;
+    std::string entity(name_at(request.in.addr + kEntity)), name(name_at(request.in.addr + kAttribute));
+    if (reported.insert(entity + '.' + name + '/' + std::to_string(cmd) + '/' + std::to_string(status)).second)
+        log_line("bsp: command %u on %s.%s instance %u size %#x failed with %d", cmd, entity.c_str(), name.c_str(),
+                 ld32(request.in.addr + kInstance), ld32(request.in.addr + kSize), status);
+    return status;
 }
 
 class Bsp : public ios::Device {

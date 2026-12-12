@@ -252,9 +252,8 @@ int32_t delete_object(const ios::Ioctl &request) {
     return g_objects.erase(ld32(request.in.addr)) ? ios::kOk : kNoExists;
 }
 
-// The device ID, the data object CRYPTO has at handle 1 from console data. Its top bits are a Cafe
-// console's, which MCP's ES checks (0x05045bcc); the rest is a stand-in.
-constexpr uint32_t kDeviceIdHandle = 1, kDeviceId = 0x40000001;
+// The device ID, the data object CRYPTO has at handle 1 from console data.
+constexpr uint32_t kDeviceIdHandle = 1;
 
 // ioctlv 9, 1 in and 1 out: a data object's handle in, its four bytes out (0x04006c64, 0x0400a058).
 int32_t get_data(const ios::Ioctlv &request) {
@@ -262,7 +261,7 @@ int32_t get_data(const ios::Ioctlv &request) {
         !request.out[0].addr || request.out[0].len != 4)
         return kFailInternal;
     if (ld32(request.in[0].addr) != kDeviceIdHandle) return kInvalidObjectType;
-    st32(request.out[0].addr, kDeviceId);
+    st32(request.out[0].addr, ios::kDeviceId);
     return ios::kOk;
 }
 

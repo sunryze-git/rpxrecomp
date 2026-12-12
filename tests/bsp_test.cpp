@@ -1,4 +1,5 @@
-// Host test of /dev/bsp: an attribute write takes no more input than the request gives.
+// Host test of /dev/bsp: an attribute write takes no more input than the request gives, and the EEPROM
+// answers every halfword with the device ID in its IVS seed.
 #include "../runtime/ios_bsp.cpp"
 #include <sys/mman.h>
 
@@ -22,6 +23,16 @@ int32_t sram(uint32_t cmd, uint32_t in_len) {
     return g_device->ioctl(0, request);
 }
 
+int32_t halfword(uint32_t instance) {
+    ios::Ioctl request{kRead, {kRequest, kPayload}, {kOut, 2}};
+    memset(MEM(kRequest), 0, kPayload);
+    strcpy((char *)MEM(kRequest + kEntity), "EE");
+    strcpy((char *)MEM(kRequest + kAttribute), "access");
+    st32(kRequest + kInstance, instance);
+    st32(kRequest + kSize, 2);
+    return g_device->ioctl(0, request);
+}
+
 } // namespace
 
 int main() {
@@ -37,6 +48,13 @@ int main() {
     bool kept = ld8(kOut) == 0xAB && ld8(kOut + kSramSize - 1) == 0xAB;
     if (short_write != ios::kInvalid || write != ios::kOk || read != ios::kOk || !kept) {
         fprintf(stderr, "bsp: short write %d, write %d, read %d, kept %d\n", short_write, write, read, kept);
+        return 1;
+    }
+    int32_t seed = halfword(0x58);
+    bool device_id = (ld8(kOut) << 8 | ld8(kOut + 1)) == ios::kDeviceId >> 16;
+    int32_t last = halfword(0xFF), out_of_range = halfword(0x100);
+    if (seed != ios::kOk || !device_id || last != ios::kOk || out_of_range == ios::kOk) {
+        fprintf(stderr, "bsp: EE seed %d, last %d, out of range %d\n", seed, last, out_of_range);
         return 1;
     }
     puts("bsp_test: ok");

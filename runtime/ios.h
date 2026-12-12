@@ -25,6 +25,10 @@ constexpr int32_t kMax = -5;
 constexpr int32_t kNotFound = -6;
 constexpr int32_t kInvalidArgument = -29;
 constexpr int32_t kQuota = -40;
+
+// The console's device ID. Its top bits are a Cafe console's, which MCP's ES checks (0x05045bcc); the
+// rest is a stand-in. CRYPTO serves it and the EEPROM's IVS seed starts with it.
+constexpr uint32_t kDeviceId = 0x40000001;
 // A device's answer that keeps the request open, as IOSU keeps a request until an event answers
 // it. Only requests from coreinit's own IPC driver and the asynchronous ioctls can be kept; the
 // device answers them later.
