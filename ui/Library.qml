@@ -212,7 +212,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
-                width: dock.width - 2 * page.gutter - playButton.width - Theme.s4
+                width: dock.width - 2 * page.gutter - dockActions.width - Theme.s4
                 elide: Text.ElideRight
                 text: page.currentTitle.name
                 color: Theme.ink
@@ -227,10 +227,17 @@ Item {
             }
         }
         Row {
+            id: dockActions
             anchors.right: parent.right
             anchors.rightMargin: page.gutter
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
+            CafeButton {
+                id: optionsButton
+                text: "Options"
+                enabled: page.currentTitle.titleId.length > 0
+                onClicked: options.open()
+            }
             CafeButton {
                 id: playButton
                 text: page.canResume ? "Resume" : page.starting ? "Starting…" : "Play"
@@ -239,6 +246,64 @@ Item {
                 leftPadding: Theme.s6
                 rightPadding: Theme.s6
                 onClicked: page.play()
+            }
+        }
+    }
+
+    // What else can be done with the selected title. Up and down move, B or Escape closes.
+    component Option: CafeButton {
+        width: Math.max(implicitWidth, 220)
+        quiet: true
+        alignment: Text.AlignLeft
+        onClicked: options.close()
+    }
+    Popup {
+        id: options
+        property bool saves: false
+        parent: optionsButton
+        x: optionsButton.width - width
+        y: -height - Theme.s2
+        padding: Theme.s1
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onAboutToShow: saves = NandStore.hasSaves(page.currentTitle.titleId)
+        onOpened: (backupOption.enabled ? backupOption : folderOption).forceActiveFocus(Qt.TabFocusReason)
+        onClosed: optionsButton.forceActiveFocus(Qt.TabFocusReason)
+        background: Rectangle {
+            color: Theme.raised2
+            radius: Theme.rControl
+            border.color: Theme.hairlineStrong
+        }
+        contentItem: Column {
+            function move(step) {
+                const items = []
+                for (const item of children)
+                    if (item.enabled && item.visible) items.push(item)
+                const next = items[Math.max(0, Math.min(items.length - 1, items.findIndex(item => item.activeFocus) + step))]
+                next?.forceActiveFocus(step > 0 ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+            }
+            Keys.onUpPressed: move(-1)
+            Keys.onDownPressed: move(1)
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Back) return
+                event.accepted = true
+                options.close()
+            }
+            Option {
+                id: backupOption
+                text: "Back up saves"
+                enabled: options.saves && !page.running && !NandStore.busy
+                onClicked: NandStore.backupSaves(page.currentTitle.titleId, page.currentTitle.name)
+            }
+            Option {
+                text: "Open save folder"
+                enabled: options.saves
+                onClicked: NandStore.showSaves(page.currentTitle.titleId)
+            }
+            Option {
+                id: folderOption
+                text: "Open title folder"
+                onClicked: NandStore.showTitle(page.currentTitle.titleId)
             }
         }
     }
