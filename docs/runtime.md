@@ -101,7 +101,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
-| `RECOMP_NETWORK` | Set to `0` to keep titles offline: socket commands fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. On by default |
+| `RECOMP_NETWORK` | Set to `0` to keep titles offline: connecting, sending to an address, DNS lookups and listening fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. On by default |
 | `RECOMP_NSSL_VERIFY` | Set to `0` to accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | Log socket commands, connections, DNS lookups and TLS handshakes |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |

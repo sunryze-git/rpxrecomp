@@ -744,7 +744,8 @@ void test_ncl() {
 void test_offline() {
     int32_t handle = open_device("/dev/socket");
     CHECK(handle >= 0);
-    CHECK(guest_socket(handle, 1) == kNetUnreach);
+    int32_t fd = guest_socket(handle, 1);
+    CHECK(fd >= 0 && guest_connect(handle, fd, 80) == kNetUnreach && guest_close(handle, fd) == 0);
     int32_t nssl = open_device("/dev/nsec/nssl");
     // NSSL needs no network until a connection, which needs a socket.
     put_words(kBlock, {0});
