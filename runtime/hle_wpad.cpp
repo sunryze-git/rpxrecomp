@@ -21,6 +21,10 @@ std::atomic<uint32_t> g_speaker_volume{0}, g_motor_enabled{0};
 // The program's guest callbacks.
 struct Callbacks {
     std::atomic<uint32_t> connect[kChannels]{};
+    std::atomic<uint32_t> extension[kChannels]{};
+    std::atomic<uint8_t> mpls_mode[kChannels]{};
+    std::atomic<uint64_t> last_activity[kChannels]{};
+    std::atomic<uint8_t> sleep_minutes{0};
     std::atomic<uint32_t> sync{0};
 };
 ProcessLocal<Callbacks> g_callbacks;
@@ -49,6 +53,21 @@ HLE_UNLOCKED(WPADRead) {
     st8(status + kWpadErrorOffset, (uint8_t)kErrorNoController);
 }
 HLE_UNLOCKED(WPADGetDataFormat) { RETURN(0); } // WPAD_FMT_CORE
+HLE_UNLOCKED(WPADSetDataFormat) { RETURN(kErrorNoController); }
+HLE_UNLOCKED(WPADSetExtensionCallback) {
+    if (!valid_channel(ARG(0))) RETURN(0);
+    RETURN(g_callbacks->extension[ARG(0)].exchange(ARG(1)));
+}
+HLE_UNLOCKED(WPADSetAutoSleepTime) { g_callbacks->sleep_minutes = uint8_t(ARG(0)); }
+HLE_UNLOCKED(WPADResetAutoSleepTimeCount) {
+    if (valid_channel(ARG(0))) g_callbacks->last_activity[ARG(0)] = os_ticks();
+}
+HLE_UNLOCKED(WPADDeleteControllerOrder) { RETURN(1); }
+HLE_UNLOCKED(WPADIsMplsIntegrated) { RETURN(0); }
+HLE_UNLOCKED(WPADIsMplsAttached) {
+    if (valid_channel(ARG(0)) && ARG(2)) guest_call(c, ARG(2), ARG(0), kErrorNoController);
+    RETURN(kErrorNoController);
+}
 HLE_UNLOCKED(WPADGetBatteryLevel) { RETURN(0); }
 HLE_UNLOCKED(WPADDisconnect) {}
 HLE_UNLOCKED(WPADControlMotor) {}
@@ -120,6 +139,14 @@ HLE_UNLOCKED(KPADGetMplsZeroDriftMode) {
 // Only reached after WPADProbe succeeds. The output layout is unknown, so nothing is written.
 HLE_UNLOCKED(WPADGetCalibratedDPDObject) { RETURN(0); }
 HLE_UNLOCKED(KPADGetMplsWorkSize) { RETURN(kMplsWorkSize); }
+HLE_UNLOCKED(KPADEnableMpls) {
+    if (valid_channel(ARG(0))) g_callbacks->mpls_mode[ARG(0)] = uint8_t(ARG(1));
+}
+HLE_UNLOCKED(KPADDisableMpls) {
+    if (valid_channel(ARG(0))) g_callbacks->mpls_mode[ARG(0)] = 0;
+}
+HLE_UNLOCKED(KPADGetMplsStatus) { RETURN(0); }
+HLE_UNLOCKED(KPADIsEnableMplsDpdRevise) { c->f[1] = -1.0; }
 
 // Processing parameters for data that never arrives.
 HLE_UNLOCKED(KPADSetMplsWorkarea) {}
