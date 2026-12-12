@@ -63,6 +63,19 @@ uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_
 
 uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context,
                     uint32_t info, uint32_t) {
+    if (address == 0x1200) {
+        assert(ld16(pointers + 4) == 6 && ld16(pointers + 6) == 96);
+        st32(ld32(ld32(pointers)), 300);
+        return 0;
+    }
+    if (address == 0x1300) {
+        assert(ld16(pointers + 4) == 14 && ld16(pointers + 6) == 144);
+        uint32_t channels = ld32(pointers);
+        assert(ld32(ld32(channels) + 4) > 0);
+        assert(ld32(ld32(channels + 13 * 4)) == 0);
+        st32(ld32(channels + 6 * 4), 2000);
+        return 0;
+    }
     if (address != 0x1000) return drop_call(c, address, pointers, context, info);
     assert(context == 0x2000);
     assert(ld32(info) == 6);
@@ -337,8 +350,75 @@ void test_adpcm_overflow(uint8_t *memory) {
     assert(buses[kTv][0][0][0] == 32767.0f);
 }
 
+void test_device_output() {
+    uint8_t memory[16384]{};
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    ax.initialized = ax.started = true;
+    ax.callback_data = 16;
+    ax.post_pointers = 128;
+    ax.silent_channels = 8192;
+    for (int d = 0; d < kDevices; ++d) {
+        ax.dma[d] = 11000 + d * kDmaBytes;
+        ax.bus_pointers[d] = 32 + 32 * d;
+        for (int ch = 0; ch < kChannels[d]; ++ch)
+            ax.bus_samples[d][ch] = 256 + (d * 6 + ch) * 576;
+    }
+    assert(call(impl_AXSetDeviceUpsampleStage, {2, 1}) == UINT32_MAX);
+    assert(!call(impl_AXSetDeviceUpsampleStage, {0, 1}));
+    assert(!call(impl_AXGetDeviceUpsampleStage, {0, 96}) && ld32(96) == 1);
+    assert(!call(impl_AXRegisterDeviceFinalMixCallback, {0, 0x1200}));
+    assert(!call(impl_AXRegisterPostFinalMixCallback, {0x1300}));
+    assert(!call(impl_AXGetPostFinalMixCallback, {96}) && ld32(96) == 0x1300);
+    PPCContext cpu{};
+    Bus buses[kDevices][kBuses]{};
+    OutputBus output[kDevices]{};
+    uint8_t dirty = 0;
+    run_effects(ax, &cpu, buses, output, nullptr, kFrameSamples, &dirty);
+    assert(dirty == 1);
+    assert(output[1][0][0] == 2000);
+    publish_dma(ax, output);
+    assert(call(impl_AI2GetDMAStartAddr, {}) == ax.dma[1]);
+    assert(call(impl_AI2GetDMALength, {}) == kDmaBytes);
+    assert(call(impl_AXGetDeviceFinalOutput, {1, 13000, kDmaBytes - 1, 100}) == uint32_t(-11));
+    assert(call(impl_AXGetDeviceFinalOutput, {1, 13000, kDmaBytes, 100}) == 0);
+    assert(ld16(13000) == 2000 && ld32(100) == 2 && ld32(116) == kDmaBytes);
+}
+
+void test_decode() {
+    constexpr uint32_t hdr = 128, data = 256, out = 320;
+    st32(hdr, 2);
+    st32(hdr + 4, 4);
+    st32(hdr + 16, 2);
+    st32(hdr + 20, 3);
+    st16(data, 0x0178);
+    assert(call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}) == 2);
+    assert(ld16(out) == 14 && int16_t(ld16(out + 2)) == -16);
+    st16(hdr + 12, 1);
+    st16(hdr + 68, 2);
+    assert(call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}) == 4);
+    assert(ld16(out + 4) == 28 && int16_t(ld16(out + 6)) == -32);
+    st32(hdr + 4, 5);
+    assert(!call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}));
+    st16(hdr, kFormatPcm16);
+    st32(hdr + 4, 0);
+    st32(hdr + 8, 8);
+    st32(hdr + 12, 4);
+    st32(hdr + 16, 0x1FFFFFF0);
+    assert(!call(impl_AXCheckVoiceOffsets, {hdr}));
+    st16(hdr, kFormatPcm8);
+    assert(call(impl_AXCheckVoiceOffsets, {hdr}));
+}
+
 int main() {
     uint8_t memory[4096] = {};
+    ppc_mem = memory;
+    test_decode();
+    test_device_output();
+    memset(memory, 0, sizeof memory);
     ppc_mem = memory;
     test_48k_renderer(memory);
     test_src_ratio(memory);
