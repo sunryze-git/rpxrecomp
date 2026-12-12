@@ -2424,8 +2424,7 @@ struct Raster::Impl {
             const uint32_t max_fast_wrap = device.sampler_mirror_clamp ? 3u : 2u;
             Resources::SamplerResolution resolved{};
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
-                resolved.key = {w0, words[1],
-                    uint32_t(linear) | (uint32_t(use.comparison) << 1) | (uint32_t(is_int) << 2), {}};
+                resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int);
             } else {
                 const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim.raw == kDim1Raw &&
                     use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa && !is_int;

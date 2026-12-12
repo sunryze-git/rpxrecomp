@@ -85,6 +85,16 @@ pixel positions, and occlusion queries count guest pixels.
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
 freed the next time the target is drawn.
 
+## Anisotropic filtering
+
+Settings > Graphics > Anisotropic filtering takes up to 2, 4, 8 or 16 samples along a texture's
+slope, so floors and walls seen at an angle stay sharp. A valid `RECOMP_LATTE_ANISOTROPY` (1, 2, 4, 8
+or 16) sets the same level and overrides the setting. It applies to samplers with linear
+minification and mipmaps, and not to depth comparisons, so point-sampled text and sprites keep their
+look. The device's limit caps the level, and devices without `samplerAnisotropy` ignore it. Off
+leaves the samplers as before; it ignores the anisotropy ratio a title asks for. A change applies to
+samplers resolved from the next draw on.
+
 ## GX2 modes
 
 `--gx2 real` is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. GX2 and

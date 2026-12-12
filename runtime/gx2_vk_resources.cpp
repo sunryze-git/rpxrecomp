@@ -2835,6 +2835,18 @@ Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : d
 }
 Resources::Sampler::~Sampler() { vkDestroySampler(device.logical(), handle, nullptr); }
 
+uint32_t Resources::anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare) {
+    // Only blended minification with mips to choose from gains from more taps.
+    const bool anisotropic = linear_allowed && !compare && (mode >> 12 & 1) && (mode >> 17 & 3);
+    return anisotropic ? uint32_t(std::countr_zero(anisotropy())) << 6 : 0u;
+}
+
+Resources::SamplerKey Resources::plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare,
+                                                   bool is_int) {
+    return {words[0], words[1], uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) |
+                                    anisotropy_flags(words[0], linear_allowed, compare), {}};
+}
+
 Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare,
                                                         bool is_int, bool can_soft_border, uint32_t view_swizzle,
                                                         const uint32_t *border_words) const {
@@ -2844,6 +2856,7 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
     const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
     const bool has_border_xy = (x >= border_min || y >= border_min);
     const bool has_border_any = has_border_xy || (z >= border_min);
+    const uint32_t anisotropy_bits = anisotropy_flags(mode, linear_allowed, compare);
     uint32_t border_kind = color_mode; // 0=trans_black, 1=opaque_black, 2=opaque_white, 3=custom
     std::array<uint32_t, 4> border_bits{};
     if (has_border_any && color_mode == 3u) {
@@ -2871,7 +2884,8 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
                 hw_border = true;
             } else {
                 SamplerKey probe{words[0], words[1],
-                    uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) | (1u << 3) | (3u << 4),
+                    uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) | (1u << 3) | (3u << 4) |
+                    anisotropy_bits,
                     border_bits};
                 hw_border = samplers.contains(probe);
             }
@@ -2884,7 +2898,7 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
     out.key.w0 = words[0];
     out.key.w1 = words[1];
     out.key.flags = uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) |
-                    (uint32_t(hw_border) << 3) | (hw_border ? (border_kind << 4) : 0u);
+                    (uint32_t(hw_border) << 3) | (hw_border ? (border_kind << 4) : 0u) | anisotropy_bits;
     if (hw_border && border_kind == 3u) out.key.border = border_bits;
     return out;
 }
@@ -2919,6 +2933,10 @@ std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey 
         ci.mipLodBias = std::clamp((int32_t(lod) >> 20) / 64.f, -limit, limit);
         ci.compareEnable = compare;
         ci.compareOp = VkCompareOp(mode >> 26 & 7);
+        if (const uint32_t level = 1u << (key.flags >> 6 & 7); level > 1 && device.enabled.samplerAnisotropy) {
+            ci.anisotropyEnable = VK_TRUE;
+            ci.maxAnisotropy = std::min(float(level), device.properties.limits.maxSamplerAnisotropy);
+        }
         VkSamplerCustomBorderColorCreateInfoEXT custom{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
         if (hw_border) {
             if (border_kind == 0u)

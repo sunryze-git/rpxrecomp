@@ -42,6 +42,7 @@ struct CafeUiHost {
     //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
     //   "sharp": 1 scales the picture with hard pixel edges, 0 smooths it.
     //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
+    //   "graphics.anisotropy": 1 (off), 2, 4, 8 or 16, the anisotropic filtering of mipmapped textures.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.
