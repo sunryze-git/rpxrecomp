@@ -6,6 +6,7 @@
 //! addresses in data and literal pools, and written as C over `ARMContext` (runtime/arm.h).
 
 use crate::arm::{self, Code, Flow, Insn};
+use crate::emit;
 use crate::output::Output;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -634,16 +635,16 @@ pub fn write(
         .enumerate()
         .filter(|(_, s)| pids.contains(&s.pid()) || (Some(s.pid()) == crypto && s.flags & 7 == 4))
         .collect();
-    let mut asm = String::new();
+    let mut asm = String::from(emit::IMAGE_PROLOGUE);
     for (n, s) in &segments {
         if !s.data.is_empty() {
             let file = format!("seg_{n:02}.bin");
-            writeln!(asm, ".section .rodata\n.global seg_{n:02}\n.hidden seg_{n:02}\nseg_{n:02}: .incbin \"{file}\"").unwrap();
+            writeln!(asm, ".global seg_{n:02}\nHIDDEN(seg_{n:02})\nseg_{n:02}: .incbin \"{file}\"").unwrap();
             writeln!(tables, "extern const uint8_t seg_{n:02}[];").unwrap();
             output.blob(file, &s.data)?;
         }
     }
-    asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    asm.push_str(emit::IMAGE_EPILOGUE);
     output.write("iosu_image.S", asm.as_bytes())?;
     tables.push_str("\nstatic const IosuSegment segments[] = {\n");
     for (n, s) in &segments {
@@ -666,7 +667,7 @@ pub fn write(
     }
     writeln!(
         tables,
-        "}};\n\n__attribute__((visibility(\"default\"))) const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, processes, {}, segments, {}, funcs, {},\n}};",
+        "}};\n\nIOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, processes, {}, segments, {}, funcs, {},\n}};",
         launches.len(),
         segments.len(),
         program.entries.len()
