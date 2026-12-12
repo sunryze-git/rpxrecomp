@@ -11,13 +11,20 @@ namespace {
 
 constexpr double kMaxIndex = 100000;
 
+std::optional<bool> forced_flag(const char *name) {
+    const char *text = std::getenv(name);
+    const auto flag = parse_flag(text);
+    if (text && *text && !flag) std::fprintf(stderr, "%s=%s ignored: use 1 or 0\n", name, text);
+    return flag;
+}
+
 const std::optional<bool> &forced_wireframe() {
-    static const auto forced = [] {
-        const char *text = std::getenv("RECOMP_LATTE_WIREFRAME");
-        const auto flag = parse_wireframe(text);
-        if (text && *text && !flag) std::fprintf(stderr, "RECOMP_LATTE_WIREFRAME=%s ignored: use 1 or 0\n", text);
-        return flag;
-    }();
+    static const auto forced = forced_flag("RECOMP_LATTE_WIREFRAME");
+    return forced;
+}
+
+const std::optional<bool> &forced_fast_cube_maps() {
+    static const auto forced = forced_flag("RECOMP_LATTE_FAST_CUBE_MAPS");
     return forced;
 }
 
@@ -37,6 +44,11 @@ std::atomic<bool> &current_wireframe() {
     return on;
 }
 
+std::atomic<bool> &current_fast_cube_maps() {
+    static std::atomic<bool> on = forced_fast_cube_maps().value_or(false);
+    return on;
+}
+
 struct Mask {
     std::atomic<bool> on{};
     std::atomic<uint32_t> first{}, last{};
@@ -53,7 +65,7 @@ uint32_t to_index(double value) {
 
 } // namespace
 
-std::optional<bool> parse_wireframe(const char *text) {
+std::optional<bool> parse_flag(const char *text) {
     if (!text || !text[0] || text[1]) return {};
     if (text[0] == '1') return true;
     if (text[0] == '0') return false;
@@ -82,6 +94,13 @@ bool wireframe() { return current_wireframe().load(std::memory_order_relaxed); }
 void set_wireframe(double on) {
     if (forced_wireframe()) return;
     current_wireframe().store(on == 1, std::memory_order_relaxed);
+}
+
+bool fast_cube_maps() { return current_fast_cube_maps().load(std::memory_order_relaxed); }
+
+void set_fast_cube_maps(double on) {
+    if (forced_fast_cube_maps()) return;
+    current_fast_cube_maps().store(on == 1, std::memory_order_relaxed);
 }
 
 bool draw_masked(uint32_t index) {

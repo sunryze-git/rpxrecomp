@@ -113,6 +113,7 @@ can lose the last batch. Busy titles can write tens of MiB per second.
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
 | `RECOMP_LATTE_ANISOTROPY` | Filter mipmapped textures with up to 1, 2, 4, 8 or 16 anisotropic samples, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_WIREFRAME` | `1` draws guest triangles as lines, `0` keeps them filled, overriding the Wireframe debug setting ([debug views](graphics.md#debug-views)) |
+| `RECOMP_LATTE_FAST_CUBE_MAPS` | `1` turns the Fast cube maps hack on, `0` off, overriding the setting ([hacks](graphics.md#hacks)) |
 | `RECOMP_LATTE_MASK_DRAWS` | `<first>[-<last>]`: draw those draws of each frame, counted from 0, without color, overriding the Draw without color debug setting ([debug views](graphics.md#debug-views)) |
 | `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_OUTPUT_FILTER` | `nearest`, `bilinear`, `sharp-bilinear`, `bicubic` or `fsr`: how the TV and GamePad pictures are scaled to the window, overriding the Scaling setting ([output scaling](graphics.md#output-scaling)) |

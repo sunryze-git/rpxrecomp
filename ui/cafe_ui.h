@@ -55,6 +55,8 @@ struct CafeUiHost {
     //   "graphics.wireframe": 1 draws triangles as lines. "graphics.maskDraws": 1 draws the frame's draws from
     //     "graphics.maskFirst" to "graphics.maskLast" (0 up, inclusive) without color. RECOMP_LATTE_WIREFRAME and
     //     RECOMP_LATTE_MASK_DRAWS override them.
+    //   "graphics.fastCubeMaps": 1 copies cube maps drawn face by face on the GPU even after faces were
+    //     written back to memory (a hack that may break games). RECOMP_LATTE_FAST_CUBE_MAPS overrides it.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.

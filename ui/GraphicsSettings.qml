@@ -115,5 +115,16 @@ Column {
         }
     }
 
+    SettingGroup { text: "Hacks (may break games)" }
+    SettingRow {
+        title: "Fast cube maps"
+        detail: "Copy cube maps that games draw face by face on the GPU. Shortens loading stutters but can show stale reflections."
+        CafeSwitch {
+            label: "Fast cube maps"
+            checked: values.fastCubeMaps
+            onToggled: Preferences.set("fastCubeMaps", checked)
+        }
+    }
+
     ResetRow { group: "graphics" }
 }

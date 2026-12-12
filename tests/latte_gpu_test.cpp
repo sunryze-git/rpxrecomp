@@ -1131,6 +1131,59 @@ void cube_mips(bool reverse) {
         }
 }
 
+// A cube drawn one face at a time and sampled in between, as Splatoon and Mario Kart 8 build their
+// reflection maps. The first sample writes face 0 back to guest memory. With the fast cube map hack,
+// later samples copy every face on the GPU anyway; without it, they read the target back.
+void fast_cube_map_hack() {
+    auto &device = display::open_vulkan().device;
+    for (const bool on : {false,true}) {
+        gx2::vk::set_fast_cube_maps(on);
+        const bool fast = gx2::vk::fast_cube_maps();
+        gx2::vk::Recorder recorder(device);
+        gx2::vk::Resources resources(device,recorder);
+        gx2::Texture tex{};
+        auto &s = tex.surface;
+        s = fixture_surface(0x20000);
+        s.dim = 3;
+        s.depth = tex.view_num_slices = 6;
+        s.mip_levels = tex.view_num_mips = 2;
+        s.tile_mode = 4;
+        gx2::calc_surface(s);
+        s.mipmaps = s.image + 0x6800;
+        auto render = [&](uint32_t level, uint32_t first_face, uint32_t last_face, uint8_t extra) {
+            auto t = fixture_surface(level ? s.mipmaps : s.image);
+            t.dim = 5;
+            t.depth = 6;
+            t.width = t.height = 32 >> level;
+            t.tile_mode = gx2::surface_level_info(s,level).tile_mode;
+            gx2::calc_surface(t);
+            for (uint32_t face = first_face; face <= last_face; ++face) {
+                auto view = resources.color(t,0,face);
+                std::vector<uint8_t> pixels((32 >> level)*(32 >> level)*4,1+level*6+face+extra);
+                recorder.upload_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,face,pixels);
+                resources.written(t,0,face);
+            }
+        };
+        render(1,0,5,0);
+        render(0,0,0,0);
+        resources.sample(tex);
+        for (uint8_t extra : {0,20}) {
+            render(0,1,5,extra);
+            recorder.take_activity();
+            auto view = resources.sample(tex);
+            assert((recorder.take_activity().readback_bytes == 0) == fast);
+            for (uint32_t level = 0; level < 2; ++level)
+                for (uint32_t face = 0; face < 6; ++face) {
+                    auto pixels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,level,face,4);
+                    const auto expected = 1+level*6+face+(!level && face ? extra : 0);
+                    assert(std::ranges::all_of(pixels,[&](uint8_t v) { return v == expected; }));
+                }
+        }
+        recorder.finish(true);
+    }
+    gx2::vk::set_fast_cube_maps(0);
+}
+
 void array_slice_2d_view() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
@@ -3358,9 +3411,9 @@ std::vector<bool> lit_pixels(const std::vector<uint8_t> &pixels) {
 // can: the interior stays empty and every lit pixel is on the filled triangle's edge.
 void wireframe_view(latte::Processor &cp) {
     using namespace gx2::vk;
-    assert(parse_wireframe("1") == true && parse_wireframe("0") == false);
-    assert(!parse_wireframe(nullptr) && !parse_wireframe("") && !parse_wireframe("2") && !parse_wireframe("on") &&
-           !parse_wireframe("10"));
+    assert(parse_flag("1") == true && parse_flag("0") == false);
+    assert(!parse_flag(nullptr) && !parse_flag("") && !parse_flag("2") && !parse_flag("on") &&
+           !parse_flag("10"));
     unsigned n = 0;
     for (float v : {-0.75f,-0.75f, 0.75f,-0.75f, -0.75f,0.75f}) st32(positions+4*n++,std::bit_cast<uint32_t>(v));
     uint32_t address = 0x20000;
@@ -5123,6 +5176,7 @@ int main(int argc, char **argv) {
             else if (name == "retained-target-pages") retained_target_pages();
             else if (name == "render-to-mip") render_to_mip();
             else if (name == "cube-mips") { cube_mips(false); cube_mips(true); }
+            else if (name == "fast-cube-maps") fast_cube_map_hack();
             else if (name == "cube-array") cube_array();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
