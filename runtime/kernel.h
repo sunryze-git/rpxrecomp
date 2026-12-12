@@ -98,8 +98,12 @@ struct TitleLoader {
 void boot_system(const TitleLoader &loader);
 bool system_mode();
 
-// The calling process ends (exit, or its main thread returned). In the whole system the kernel
-// hands the foreground back to root and the call does not return; alone it returns false.
+// With the runtime lock held, request EXIT and wait on the returned process until it is exiting.
+// Returns null if a switch is in progress or no foreground title can be asked to exit.
+Process *request_power_off();
+
+// The calling process ends (exit, or its main thread returned). During power-off this wakes
+// the host. Otherwise the kernel hands control back to root or returns false for a standalone title.
 // Needs the runtime lock.
 bool exit_process();
 
