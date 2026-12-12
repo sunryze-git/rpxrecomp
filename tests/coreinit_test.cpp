@@ -69,15 +69,16 @@ std::string guest_format(PPCContext *, uint32_t, int) { return {}; }
 void ppc_log_write(const char *, size_t) {}
 uint64_t title_id() { return 0; }
 uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
-uint32_t hle_address_or_zero(const char *) { return 0; }
+uint32_t hle_address_or_zero(const char *name) { return !strcmp(name, "AXGetRendererFreq") ? 0x5200 : 0; }
 uint32_t hle_stub_address(const char *) { return 0; }
 
 // Module 1 is "X", module 2 "Y".
 constexpr uint32_t kEntryX = 0x5000;
 int module_by_name(const char *name) { return !strcmp(name, "X") ? 1 : !strcmp(name, "Y") ? 2 : -1; }
 void module_load_image(uint32_t) {}
-const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}};
-RecompBundle g_bundle = {.modules = g_modules, .module_count = 3};
+const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}, {"snd_core", 0x5300}};
+const RecompExport g_exports[] = {{3, "DRCVS_Process", 0x5400, 1}};
+RecompBundle g_bundle = {.modules = g_modules, .module_count = 4, .exports = g_exports, .export_count = 1};
 
 // Polls until `done` holds; a condition that never comes true fails the test after ten seconds.
 template <typename P> void wait_until(P done) {
@@ -221,6 +222,19 @@ int main() {
     process.mem = memory;
     process.bundle = &g_bundle;
     ProcessScope scope(&process);
+    PPCContext cpu{};
+    auto lookup = [&](const char *name) {
+        strcpy((char *)memory + 512, name);
+        cpu.r[3] = kModuleHandleBase + 3;
+        cpu.r[4] = 0;
+        cpu.r[5] = 512;
+        cpu.r[6] = 544;
+        impl_OSDynLoad_FindExport(&cpu);
+        assert(cpu.r[3] == 0);
+        return ld32(544);
+    };
+    assert(lookup("AXGetRendererFreq") == 0x5200);
+    assert(lookup("DRCVS_Process") == 0x5400);
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);

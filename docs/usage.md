@@ -104,6 +104,10 @@ The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into
   coreinit or send their IOSU requests to devices the runtime emulates (`proc_ui`, `sysapp`, `nn_act`
   and the rest of the list in `src/title.rs`).
 - `snd_user.rpl` supplies the AXFX effects and uses the host's AX mixer for `snd_core` imports.
+- With `--coreinit all`, titles can also use the OS libraries for temporary files, NFC, USB HID,
+  network sockets, curl and Wii compatibility. Network and device availability still depend on
+  the emulated IOSU services. Titles importing GamePad virtual surround use the `DRCVS_` functions
+  from `snd_core.rpl` alongside the host mixer. Rebuild existing bundles to include these libraries.
 - Without `--nand`, an existing `vol` is kept, because the program writes its saves there. Delete it to
   copy fresh data. On btrfs and XFS the copies share data with the dump.
 - Generated files are rewritten only when they change, so a build without `--clean` recompiles only

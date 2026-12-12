@@ -12,13 +12,15 @@ const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
 /// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
 /// host (runtime/ios.h) or to recompiled IOSU processes (runtime/iosu.h). Each is recompiled with a
 /// title when one of its modules imports it or names it, as `<name>` or `<name>.rpl`.
-const ON_DEMAND_LIBRARIES: [&str; 16] = [
+const ON_DEMAND_LIBRARIES: [&str; 18] = [
     "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
-    "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user",
+    "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
 ];
-/// System libraries that hand out coreinit file handles, recompiled on demand with all of coreinit,
-/// whose FS client the host stand-ins do not share.
-const REAL_COREINIT_LIBRARIES: [&str; 1] = ["nn_save"];
+/// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
+const REAL_COREINIT_LIBRARIES: [&str; 10] = [
+    "nn_save", "nn_temp", "nn_nfp", "nfc", "ntag", "nlibcurl", "nsysnet", "nsyshid", "nn_cmpt",
+    "snd_core",
+];
 const OS_TITLE: &str = "sys/title/00050010/1000400a/code";
 const SYSTEM_DATA: &str = "sys/title/0005001b";
 const SHARED_FONTS: &str = "sys/title/0005001b/10042400/content";
@@ -170,14 +172,27 @@ pub fn system_libraries(
 
 /// Whether a module imports the library or names it for `OSDynLoad_Acquire`.
 fn uses(rpx: &Rpx, library: &str) -> bool {
+    if library == "snd_core" {
+        return rpx
+            .imports
+            .iter()
+            .any(|i| library_name_matches(&i.lib, library) && i.name.starts_with("DRCVS_"));
+    }
     rpx.imports
         .iter()
-        .any(|i| i.lib.eq_ignore_ascii_case(library))
+        .any(|i| library_name_matches(&i.lib, library))
         || rpx
             .sections
             .iter()
             .filter(|section| !section.is_code())
             .any(|section| names(&section.data, library))
+}
+
+fn library_name_matches(import: &str, library: &str) -> bool {
+    import.eq_ignore_ascii_case(library)
+        || import.rsplit_once('.').is_some_and(|(name, ext)| {
+            ext.eq_ignore_ascii_case("rpl") && name.eq_ignore_ascii_case(library)
+        })
 }
 
 /// Whether `data` holds the library's name as a string, the way `OSDynLoad_Acquire` takes it:
@@ -283,6 +298,13 @@ fn id_from_path(dir: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_imports_with_rpl_suffix() {
+        assert!(library_name_matches("nfc.rpl", "nfc"));
+        assert!(library_name_matches("NTAG.RPL", "ntag"));
+        assert!(!library_name_matches("nfc.extra.rpl", "nfc"));
+    }
 
     #[test]
     fn real_gx2_requires_both_libraries_and_reuses_explicit_inputs() {

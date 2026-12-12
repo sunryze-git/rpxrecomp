@@ -276,7 +276,7 @@ fn run() -> Result<(), String> {
                     inputs.push(title::coreinit(&dir)?);
                 }
             }
-            recompile(&inputs, &output, &options, coreinit.as_ref())?;
+            recompile(&inputs, &output, &options, coreinit.as_ref(), inputs.len())?;
             if !build {
                 println!("build with: make -C {} -j", output.display());
                 return Ok(());
@@ -395,6 +395,7 @@ fn recompile_title(
     println!("{}: title {:016x}", title.name, title.id);
     let mut inputs = vec![title.program.clone()];
     inputs.extend(title.libraries.iter().cloned());
+    let first_system_module = inputs.len();
     match system_libraries {
         Some(dir) => {
             let all_of_coreinit = matches!(coreinit, Some(Coreinit::All));
@@ -420,7 +421,7 @@ fn recompile_title(
     options.title_id = title.id;
     options.app = format!("../{}", title.name);
     let sources = output.join("build");
-    recompile(&inputs, &sources, &options, coreinit)?;
+    recompile(&inputs, &sources, &options, coreinit, first_system_module)?;
 
     if use_nand {
         println!("no vol: run with RECOMP_NAND, or with the NAND made by rpxrecomp nand init");
@@ -458,6 +459,7 @@ fn recompile(
     output: &Path,
     options: &emit::Options,
     coreinit: Option<&Coreinit>,
+    first_system_module: usize,
 ) -> Result<(), String> {
     if inputs.len() > 64 {
         return Err("at most 64 modules".into());
@@ -466,8 +468,11 @@ fn recompile(
     let loaded = load(inputs, coreinit)?;
     let mut modules = Vec::new();
     let mut import_base = 0;
-    for (name, rpx) in &loaded {
+    for (index, (name, rpx)) in loaded.iter().enumerate() {
         let overrides = match coreinit {
+            _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
+                overrides::Overrides::snd_core(rpx)?
+            }
             _ if options.real_gx2 && name.eq_ignore_ascii_case("tcl") => {
                 overrides::Overrides::tcl(rpx)?
             }
