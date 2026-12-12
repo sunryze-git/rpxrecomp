@@ -3257,6 +3257,39 @@ void render_scale(latte::Processor &cp) {
     }
 }
 
+void anisotropic_samplers() {
+    using namespace gx2::vk;
+    assert(parse_anisotropy(nullptr) == 1 && parse_anisotropy("2") == 2 && parse_anisotropy("16") == 16);
+    assert(parse_anisotropy("3") == 1 && parse_anisotropy("32") == 1 && parse_anisotropy("0") == 1 &&
+           parse_anisotropy("4x") == 1);
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    // Linear minification with linear mips, the same with point minification, and a depth comparison.
+    const uint32_t trilinear[3] = {(1u << 9) | (1u << 12) | (2u << 17), 0, 0};
+    const uint32_t point[3] = {(1u << 9) | (2u << 17), 0, 0};
+    const uint32_t shadow[3] = {(1u << 9) | (1u << 12) | (2u << 17) | (VK_COMPARE_OP_LESS << 26), 0, 0};
+    // Both ways a draw resolves its samplers: wraps that need a border and wraps that do not.
+    for (const uint32_t wrap : {0u, 4u}) {
+        auto key = [&](const uint32_t *base, bool compare = false) {
+            const uint32_t words[3] = {base[0] | wrap | (wrap << 3), base[1], base[2]};
+            return wrap ? resources.resolve_sampler(words,true,compare,false,false,0x00010203u,nullptr).key
+                        : Resources::plain_sampler_key(words,true,compare,false);
+        };
+        assert(anisotropy() == 1);
+        const auto off = key(trilinear), plain = key(point), depth = key(shadow,true);
+        set_anisotropy(12);
+        assert(anisotropy() == 8);
+        const auto on = key(trilinear);
+        assert(!(on == off) && key(point) == plain && key(shadow,true) == depth);
+        // Validation checks the anisotropic sampler against the device's limits.
+        resources.sampler(on);
+        resources.sampler(off);
+        set_anisotropy(1);
+        assert(key(trilinear) == off);
+    }
+}
+
 void stream_capture(latte::Processor &cp) {
     constexpr uint32_t address = 0x8000, saved = 0x4100;
     uint32_t end = (0x28u << 23) | (1u << 21) | (1 << 3) | (4 << 6) | (5 << 9);
@@ -4961,6 +4994,7 @@ int main(int argc, char **argv) {
             else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);
+            else if (name == "anisotropy") anisotropic_samplers();
             else if (name == "scaled-depth") scaled_depth();
             else if (name == "fetch-formats") fetch_formats();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")

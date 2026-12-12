@@ -111,6 +111,7 @@ can lose the last batch. Busy titles can write tens of MiB per second.
 | `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
+| `RECOMP_LATTE_ANISOTROPY` | Filter mipmapped textures with up to 1, 2, 4, 8 or 16 anisotropic samples, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |

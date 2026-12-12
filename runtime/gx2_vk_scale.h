@@ -28,6 +28,14 @@ void set_render_scale(double value);
 // 0.5 to 4 in steps of 0.5; 1 when unset or invalid.
 float parse_render_scale(const char *text);
 
+// The anisotropy of mipmapped linear minification: 1 (off), 2, 4, 8 or 16. A valid RECOMP_LATTE_ANISOTROPY,
+// else the last set_anisotropy. Any thread; samplers resolved from then on take it up.
+uint32_t anisotropy();
+// The host's graphics.anisotropy setting, rounded down to a power of two within 1 to 16.
+void set_anisotropy(double level);
+// 1, 2, 4, 8 or 16; 1 when unset or invalid.
+uint32_t parse_anisotropy(const char *text);
+
 // The scaled size of a native extent; never zero.
 VkExtent2D scale_extent(VkExtent2D extent, float scale);
 bool scale_size(VkExtent2D extent, float scale);

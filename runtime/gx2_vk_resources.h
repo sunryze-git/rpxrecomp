@@ -380,6 +380,7 @@ public:
     };
 private:
     std::unordered_map<SamplerKey, std::shared_ptr<Sampler>, SamplerKeyHash> samplers;
+    static uint32_t anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare);
     SamplerKey last_sampler_key{UINT32_MAX, UINT32_MAX, UINT32_MAX, {}};
     std::shared_ptr<Sampler> last_sampler;
     uint32_t custom_border_samplers{};
@@ -491,6 +492,8 @@ public:
     };
     SamplerResolution resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int,
                                       bool can_soft_border, uint32_t view_swizzle, const uint32_t *border_words) const;
+    // The key of a sampler whose wraps need no border.
+    static SamplerKey plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int);
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const SamplerKey &key);
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const uint32_t words[3], bool linear_allowed, bool compare);
     void next_frame();

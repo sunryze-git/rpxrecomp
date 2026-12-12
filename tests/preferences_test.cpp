@@ -90,12 +90,20 @@ int main() {
            !prefs.integer("performanceOverlay"));
     prefs.set("resolutionScale", 8);
     assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
+    static double anisotropy = 0;
+    host.setting = [](void *user, const char *name, double value) {
+        if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
+        else if (!std::strcmp(name, "graphics.anisotropy")) anisotropy = value;
+    };
+    assert(prefs.integer("anisotropy") == 1);
+    prefs.set("anisotropy", 32);
+    assert(anisotropy == 16 && prefs.integer("anisotropy") == 16);
     prefs.set("performanceOverlay", true);
     assert(!prefs.restartNeeded());
     prefs.set("vsync", true);
     assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
     prefs.reset("graphics");
-    assert(scale == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
+    assert(scale == 1 && anisotropy == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 
     assert(!prefs.integer("asyncTrace"));

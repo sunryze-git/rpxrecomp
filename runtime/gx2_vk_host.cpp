@@ -180,6 +180,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "gamepadSize") display.set_gamepad_scale(value);
     else if (name == "sharp") display.set_sharp(value == 1);
     else if (name == "graphics.scale") gx2::vk::set_render_scale(value);
+    else if (name == "graphics.anisotropy") gx2::vk::set_anisotropy(value);
     else if (name == "stylus") g_stylus = value == 1;
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.

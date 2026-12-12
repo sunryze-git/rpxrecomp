@@ -217,6 +217,44 @@ void set_render_scale(double value) {
         std::fprintf(stderr, "Latte render scale %gx\n", scale);
 }
 
+namespace {
+
+std::optional<uint32_t> parse_level(const char *text) {
+    if (!text || !*text) return {};
+    char *end = nullptr;
+    const unsigned long value = std::strtoul(text, &end, 10);
+    if (*end || value < 1 || value > 16 || !std::has_single_bit(value)) {
+        std::fprintf(stderr, "RECOMP_LATTE_ANISOTROPY=%s ignored: use 1, 2, 4, 8 or 16\n", text);
+        return {};
+    }
+    return uint32_t(value);
+}
+
+const std::optional<uint32_t> &forced_anisotropy() {
+    static const std::optional<uint32_t> level = parse_level(std::getenv("RECOMP_LATTE_ANISOTROPY"));
+    return level;
+}
+
+std::atomic<uint32_t> &current_anisotropy() {
+    static std::atomic<uint32_t> level = forced_anisotropy().value_or(1);
+    return level;
+}
+
+} // namespace
+
+uint32_t parse_anisotropy(const char *text) {
+    return parse_level(text).value_or(1);
+}
+
+uint32_t anisotropy() {
+    return current_anisotropy().load(std::memory_order_relaxed);
+}
+
+void set_anisotropy(double level) {
+    if (forced_anisotropy() || !std::isfinite(level)) return;
+    current_anisotropy().store(std::bit_floor(uint32_t(std::clamp(level, 1.0, 16.0))), std::memory_order_relaxed);
+}
+
 VkExtent2D scale_extent(VkExtent2D extent, float scale) {
     return {std::max(1u, uint32_t(extent.width * scale)), std::max(1u, uint32_t(extent.height * scale))};
 }

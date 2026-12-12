@@ -28,6 +28,7 @@ const std::vector<Entry> &entries() {
             {"fullscreen", "display", false},
 
             {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},
+            {"anisotropy", "graphics", 1, 1, 16, "graphics.anisotropy"},
             {"vsync", "graphics", false, 0, 0, nullptr, nullptr, nullptr, true},
             {"performanceOverlay", "graphics", false},
 

@@ -27,6 +27,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=0.5 $< render-scale
+	RECOMP_VK_VALIDATION=1 $< anisotropy
 	RECOMP_VK_VALIDATION=1 $< scaled-depth
 	RECOMP_VK_VALIDATION=1 $< fetch-formats
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
