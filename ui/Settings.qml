@@ -33,12 +33,18 @@ Item {
             onPressedChanged: if (pressed) scroll.stop()
         }
 
-        NumberAnimation {
+        FrameAnimation {
             id: scroll
-            target: flick
-            property: "contentY"
-            duration: 110
-            easing.type: Easing.OutCubic
+            property real to
+            onTriggered: {
+                const distance = to - flick.contentY
+                if (Math.abs(distance) < 0.5) {
+                    flick.contentY = to
+                    stop()
+                } else {
+                    flick.contentY += distance * (1 - Math.exp(-frameTime / 0.025))
+                }
+            }
         }
         MouseArea {
             parent: flick
@@ -55,10 +61,11 @@ Item {
                 // Accumulate two rows per notch even while the previous step is animating.
                 const start = scroll.running ? scroll.to : flick.contentY
                 const end = Math.max(0, flick.contentHeight - flick.height)
-                flick.cancelFlick()
-                scroll.stop()
                 scroll.to = Math.max(0, Math.min(end, start - event.angleDelta.y * 144 / 120))
-                scroll.start()
+                if (!scroll.running) {
+                    flick.cancelFlick()
+                    scroll.start()
+                }
                 event.accepted = true
             }
         }

@@ -5,6 +5,7 @@
 #include "preferences.h"
 #include "session.h"
 #include "titles.h"
+#include <QAnimationDriver>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -16,6 +17,7 @@
 #include <QQuickGraphicsDevice>
 #include <QQuickStyle>
 #include <QQuickView>
+#include <QScreen>
 #include <QTimer>
 #include <QVulkanInstance>
 #include <atomic>
@@ -39,6 +41,34 @@ struct AppScope {
         std::lock_guard guard(app_lock);
         running_app = nullptr;
     }
+};
+
+// The basic render loop shares the guest's Vulkan queue but defaults to a 16 ms animation tick.
+class AnimationClock : public QAnimationDriver {
+    QTimer timer;
+    QMetaObject::Connection rateChanged;
+
+    void setRate(qreal hz) {
+        timer.setInterval(hz > 0 ? qMax(1, qRound(1000 / hz)) : 16);
+    }
+
+    void followScreen(QScreen *screen) {
+        disconnect(rateChanged);
+        setRate(screen ? screen->refreshRate() : 0);
+        if (screen) rateChanged = connect(screen, &QScreen::refreshRateChanged, this, &AnimationClock::setRate);
+    }
+
+public:
+    explicit AnimationClock(QWindow &window) {
+        timer.setTimerType(Qt::PreciseTimer);
+        followScreen(window.screen());
+        connect(&window, &QWindow::screenChanged, this, &AnimationClock::followScreen);
+        connect(this, &QAnimationDriver::started, &timer, [this] { timer.start(); });
+        connect(this, &QAnimationDriver::stopped, &timer, &QTimer::stop);
+        connect(&timer, &QTimer::timeout, this, &QAnimationDriver::advance);
+        install();
+    }
+    ~AnimationClock() override { uninstall(); }
 };
 
 // Quitting closes every window, which a user closing the GamePad's window must be told from.
@@ -149,6 +179,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     TitleLibrary::setTitles(host->titles, host->title_count);
 
     QQuickView view;
+    AnimationClock clock(view);
 #ifdef CAFE_QML_DIR
     view.engine()->addImportPath(QStringLiteral(CAFE_QML_DIR));
 #endif
