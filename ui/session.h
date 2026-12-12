@@ -30,10 +30,12 @@ public:
     Q_INVOKABLE void started();
     // Asks the host which title the window shows, since the guest can switch titles by itself.
     Q_INVOKABLE void refresh();
-    // A guest is one process: stopping it restarts the application at the library.
+    void returned(const QString &error);
     Q_INVOKABLE void stop();
 
 signals:
+    void launchRequested(const QString &id, const QString &name);
+    void returnedToLibrary(const QString &error);
     void startingChanged();
     void titleChanged();
 

@@ -26,7 +26,17 @@ void Session::launch(const QString &id, const QString &name) {
     launched_id = id.toULongLong(nullptr, 16);
     emit startingChanged();
     emit titleChanged();
-    host->launch(host->user, id.toULongLong(nullptr, 16));
+    if (qEnvironmentVariableIsSet("CAFE_SESSION_TITLE")) host->launch(host->user, launched_id);
+    else emit launchRequested(id, name);
+}
+
+void Session::returned(const QString &error) {
+    waiting = false;
+    launched.clear();
+    launched_id = 0;
+    emit startingChanged();
+    emit titleChanged();
+    emit returnedToLibrary(error);
 }
 
 void Session::started() {

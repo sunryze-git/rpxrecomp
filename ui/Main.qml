@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import Cafe.Ui
 
 // One scene. With nothing running the manager fills the window. While a title runs it owns the
@@ -10,6 +11,13 @@ Item {
 
     Session {
         id: session
+        onReturnedToLibrary: error => {
+            root.launchedId = ""
+            if (error) {
+                errorText.text = error
+                runtimeError.open()
+            } else shell.forceActiveFocus()
+        }
         discordId: Preferences.values.discordEnabled ? Preferences.values.discordId : ""
     }
 
@@ -131,6 +139,33 @@ Item {
             onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
             onResume: root.menuOpen = false
             onStop: session.stop()
+        }
+    }
+
+    Popup {
+        id: runtimeError
+        anchors.centerIn: parent
+        width: Math.min(480, root.width - 64)
+        padding: Theme.s5
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        onOpened: dismiss.forceActiveFocus()
+        onClosed: shell.forceActiveFocus()
+        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
+        contentItem: Column {
+            spacing: Theme.s4
+            Text { text: "Title stopped unexpectedly"; color: Theme.ink; font.pixelSize: 20 }
+            Text {
+                id: errorText
+                width: parent.width
+                color: Theme.ink
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                maximumLineCount: 8
+                elide: Text.ElideRight
+            }
+            CafeButton { id: dismiss; text: "OK"; primary: true; onClicked: runtimeError.close() }
         }
     }
 

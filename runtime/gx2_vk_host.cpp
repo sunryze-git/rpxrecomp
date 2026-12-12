@@ -239,15 +239,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         reexec_self(g_startup_exe, arguments.data());
         quit(1);
     };
-    host.stop = [](void *) {
-        if (loop.library.titles.empty()) return request_quit(0, true);
-        // The guest cannot be unloaded: start over at the library.
-        std::string program = g_startup_exe.empty() ? "/proc/self/exe" : g_startup_exe;
-        char *arguments[] = {program.data(), nullptr};
-        prepare_exec();
-        reexec_self(g_startup_exe, arguments);
-        quit(1);
-    };
+    host.stop = [](void *) { request_quit(0, true); };
     host.user = &session;
     host.instance = session.device.vulkan_instance();
     host.gpu = session.device.gpu();

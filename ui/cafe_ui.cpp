@@ -14,6 +14,8 @@
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
+#include <QProcess>
+#include <QSettings>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
 #include <QQuickStyle>
@@ -263,6 +265,64 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         if (visibility == QWindow::Windowed || visibility == QWindow::Maximized || visibility == QWindow::FullScreen)
             preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
     });
+    auto *session = view.rootObject()->findChild<Session *>();
+    QWindow::Visibility previous = view.visibility();
+    QString failure;
+    QProcess runtime;
+    if (qEnvironmentVariableIsSet("CAFE_SESSION_TITLE")) {
+        const QString id = qEnvironmentVariable("CAFE_SESSION_TITLE");
+        const auto key = id.toULongLong(nullptr, 16);
+        bool found = false;
+        for (uint32_t i = 0; i < host->title_count; ++i)
+            if (host->titles[i].id == key && qEnvironmentVariable("CAFE_SESSION_BUNDLE") == QString::fromUtf8(host->titles[i].name))
+                found = true;
+        if (!found || !host->launch) return 1;
+        session->launch(id, qEnvironmentVariable("CAFE_SESSION_NAME"));
+    } else {
+        runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
+        const auto read_errors = [&] {
+            while (runtime.canReadLine() || (runtime.state() == QProcess::NotRunning && runtime.bytesAvailable())) {
+                const auto line = runtime.readLine();
+                std::fwrite(line.constData(), 1, line.size(), stderr);
+                if (line.startsWith("fatal [") || line.startsWith("crash ["))
+                    failure = QString::fromUtf8(line.left(512)).trimmed();
+            }
+        };
+        runtime.setReadChannel(QProcess::StandardError);
+        QObject::connect(&runtime, &QProcess::readyReadStandardError, &view, read_errors);
+        const auto restore = [&](const QString &error) {
+            view.setVisibility(previous);
+            preferences->reload();
+            view.requestActivate();
+            session->returned(error);
+        };
+        QObject::connect(&runtime, &QProcess::finished, &view, [&, read_errors, restore](int code, QProcess::ExitStatus how) {
+            read_errors();
+            if (failure.isEmpty() && (code || how == QProcess::CrashExit))
+                failure = how == QProcess::CrashExit ? QStringLiteral("The runtime crashed.")
+                                                     : QStringLiteral("The runtime exited with code %1.").arg(code);
+            restore(failure);
+        });
+        QObject::connect(&runtime, &QProcess::errorOccurred, &view, [&, restore](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) restore(runtime.errorString());
+        });
+        QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &name) {
+            QSettings("cafe", "cafe").sync();
+            previous = view.visibility();
+            failure.clear();
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.remove("CAFE_STDERR_FD");
+            env.insert("CAFE_SESSION_TITLE", id);
+            env.insert("CAFE_SESSION_NAME", name);
+            for (uint32_t i = 0; i < host->title_count; ++i)
+                if (host->titles[i].id == id.toULongLong(nullptr, 16))
+                    env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->titles[i].name));
+            env.insert("CAFE_UI_SIZE", QStringLiteral("%1x%2").arg(view.width()).arg(view.height()));
+            runtime.setProcessEnvironment(env);
+            view.hide();
+            runtime.start(QCoreApplication::applicationFilePath(), {});
+        });
+    }
     install_dev_hooks(view, gamepad_view);
     if (quit_requested) return 0;
     QTimer events;
@@ -272,6 +332,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     });
     events.start(0);
     const int status = app.exec();
+    QObject::disconnect(&runtime, nullptr, &view, nullptr);
     window_active = false;
     teardown.take();
     return status;

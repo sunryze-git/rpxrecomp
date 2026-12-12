@@ -36,6 +36,7 @@ public:
     bool appActive() const { return app_active; }
     bool capturing() const { return capture; }
     bool restartNeeded() const;
+    void reload();
     void setMenuOpen(bool value);
     void setAppActive(bool value);
     void setCapturing(bool value);

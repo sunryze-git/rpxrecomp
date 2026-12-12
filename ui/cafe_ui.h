@@ -49,7 +49,7 @@ struct CafeUiHost {
     //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
     //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);
-    // Ends the running title: the host restarts itself at the library.
+    // Ends the runtime process for the running title.
     void (*stop)(void *user);
     // Starts the host over with the arguments it began with, to take up settings read at start.
     void (*restart)(void *user);

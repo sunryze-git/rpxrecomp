@@ -215,8 +215,8 @@ instantaneously on every title, including loading screens and titles that disabl
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
 with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Launching one runs the whole
-system with that title as the coldboot title in the same window. Stop re-executes the host, because a
-guest cannot be unloaded, and returns to the library. For a direct boot, Stop exits. The UI reaches the host through the
+system in a child process with its own window. The original library window stays hidden until the
+runtime exits. A crash returns to that library with an error dialog and the runtime log. For a direct boot, Stop exits. The UI reaches the host through the
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
 (volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
 controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in

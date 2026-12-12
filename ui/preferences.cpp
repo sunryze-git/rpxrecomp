@@ -157,6 +157,17 @@ void Preferences::set(const QString &key, const QVariant &value) {
     emit changed();
 }
 
+void Preferences::reload() {
+    settings.sync();
+    for (const Entry &entry : entries()) {
+        const QVariant next = normalized(entry, settings.value(path(entry), entry.fallback));
+        if (current[entry.name] == next) continue;
+        current[entry.name] = next;
+        send(entry.name);
+    }
+    emit changed();
+}
+
 void Preferences::reset(const QString &group) {
     for (const Entry &entry : entries())
         if (group == entry.group) set(entry.name, entry.fallback);
