@@ -6,11 +6,13 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    double volume = -1;
+    struct State { double volume = -1, paused = -1; } state;
     CafeUiHost host{};
-    host.user = &volume;
+    host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
-        if (!std::strcmp(name, "volume")) *static_cast<double *>(user) = value;
+        auto &s = *static_cast<State *>(user);
+        if (!std::strcmp(name, "volume")) s.volume = value;
+        else if (!std::strcmp(name, "paused")) s.paused = value;
     };
     Preferences::setHost(&host);
     {
@@ -31,41 +33,47 @@ int main() {
         assert(!prefs.integer("discordEnabled") && prefs.values()["discordId"].toString().isEmpty());
         prefs.set("discordId", "1234567890123456789");
         prefs.set("discordEnabled", true);
-        assert(volume == 1 && !prefs.integer("muteAll"));
-        assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint"));
+        assert(state.volume == 1 && !prefs.integer("muteAll"));
+        assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+        assert(state.paused == 0);
         prefs.set("muteAll", true);
-        assert(volume == 0);
+        assert(state.volume == 0);
         prefs.set("volume", 0.5);
-        assert(volume == 0);
+        assert(state.volume == 0);
         prefs.set("muteWhileMenu", true);
         prefs.setMenuOpen(true);
+        assert(state.paused == 1);
+        prefs.set("pauseWhileMenu", false);
+        assert(state.paused == 0);
         prefs.setMenuOpen(false);
-        assert(volume == 0);
+        assert(state.volume == 0 && state.paused == 0);
         prefs.set("transparentMenu", false);
         prefs.set("showMenuHint", false);
         assert(!prefs.restartNeeded());
     }
 
-    volume = -1;
+    state = {};
     Preferences prefs;
     assert(prefs.integer("discordEnabled") && prefs.values()["discordId"].toString() == "1234567890123456789");
-    assert(volume == 0 && prefs.integer("muteAll"));
-    assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint"));
+    assert(state.volume == 0 && prefs.integer("muteAll"));
+    assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));
+    assert(state.paused == 0);
     prefs.reset("appearance");
-    assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint"));
-    assert(volume == 0);
+    assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+    assert(state.volume == 0 && state.paused == 0);
     prefs.setMenuOpen(true);
+    assert(state.paused == 1);
     prefs.set("muteAll", false);
-    assert(volume == 0);
+    assert(state.volume == 0);
     prefs.set("muteInBackground", true);
     prefs.setAppActive(false);
     prefs.setMenuOpen(false);
-    assert(volume == 0);
+    assert(state.volume == 0 && state.paused == 0);
     prefs.setAppActive(true);
-    assert(volume == 0.5);
+    assert(state.volume == 0.5);
     prefs.set("muteAll", true);
     prefs.reset("audio");
-    assert(volume == 1 && !prefs.integer("muteAll"));
+    assert(state.volume == 1 && !prefs.integer("muteAll"));
 
     // Graphics: the scale goes to the host and stays in range; vsync waits for a restart.
     double scale = 0;

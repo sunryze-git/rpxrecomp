@@ -32,7 +32,18 @@ pthread_cond_t g_core_available[3] = {PTHREAD_COND_INITIALIZER, PTHREAD_COND_INI
 uint32_t g_core_waiters[3];
 pthread_cond_t g_interrupt_available = PTHREAD_COND_INITIALIZER;
 uint32_t g_interrupt_waiters = 0;
+pthread_cond_t g_pause_cond = PTHREAD_COND_INITIALIZER;
+std::atomic<bool> g_guest_paused{false};
+std::atomic<uint64_t> g_pause_generation{0};
+thread_local bool tls_pausable = false;
+
+std::vector<void (*)(bool)> &pause_hooks(bool locked) {
+    static std::vector<void (*)(bool)> locked_hooks, unlocked_hooks;
+    return locked ? locked_hooks : unlocked_hooks;
+}
+
 thread_local GuestThread *tls_thread;
+bool is_pausable_thread() { return tls_thread || kernel::running_context() || tls_pausable; }
 GuestThread *g_core_owners[3];
 // The thread waiting in interrupts_block for each core: no other thread takes the core meanwhile.
 GuestThread *g_core_interrupters[3];
@@ -729,7 +740,41 @@ bool held_by_suspend(const GuestThread *thread) {
            g_interrupt_owner != thread;
 }
 void wait_while_suspended();
+void wait_while_paused() {
+    if (!g_guest_paused.load(std::memory_order_acquire) || !is_pausable_thread()) return;
+    while (g_guest_paused.load(std::memory_order_acquire) && !shutting_down &&
+           (!tls_process || !tls_process->exiting.load(std::memory_order_acquire))) {
+        pthread_cond_wait(&g_pause_cond, &g_lock);
+    }
+    stop_if_exiting();
+}
 } // namespace
+
+void sched_mark_pausable() { tls_pausable = true; }
+bool guest_is_paused() { return g_guest_paused.load(std::memory_order_acquire); }
+uint64_t guest_pause_generation() { return g_pause_generation.load(std::memory_order_acquire); }
+
+void guest_on_pause(void (*callback)(bool paused), bool locked) {
+    pthread_mutex_lock(&g_lock);
+    pause_hooks(locked).push_back(callback);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void guest_set_paused(bool paused) {
+    std::vector<void (*)(bool)> unlocked;
+    pthread_mutex_lock(&g_lock);
+    if (shutting_down || g_guest_paused.load(std::memory_order_relaxed) == paused) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    g_guest_paused.store(paused, std::memory_order_release);
+    if (paused) g_pause_generation.fetch_add(1, std::memory_order_acq_rel);
+    for (auto fn : pause_hooks(true)) fn(paused);
+    if (!paused) pthread_cond_broadcast(&g_pause_cond);
+    unlocked = pause_hooks(false);
+    pthread_mutex_unlock(&g_lock);
+    for (auto fn : unlocked) fn(paused);
+}
 
 void sched_enter() {
     if (pthread_mutex_trylock(&g_lock) != 0) {
@@ -739,6 +784,7 @@ void sched_enter() {
     }
     tls_holds_g_lock = true;
     stop_if_exiting();
+    wait_while_paused();
     if (held_by_suspend(tls_thread)) {
         core_release();
         wait_while_suspended();
@@ -830,6 +876,7 @@ bool wait_on(const void *key, const timespec *deadline) {
     if (tls_thread) tls_thread->blocked_in = nullptr;
     forget_waiter(&waiter);
     stop_if_exiting();
+    wait_while_paused();
     wait_while_suspended();
     core_acquire();
     if (g_wait_times) tls_wait_times.blocked += now_ns() - begin;
@@ -884,6 +931,7 @@ void wake_threads_for_exit() {
     sched_notify();
     for (pthread_cond_t &available : g_core_available) pthread_cond_broadcast(&available);
     pthread_cond_broadcast(&g_interrupt_available);
+    pthread_cond_broadcast(&g_pause_cond);
 }
 
 bool sched_wait_until(uint64_t deadline, const void *key) {
@@ -1007,6 +1055,8 @@ void threads_start_main(uint32_t entry) {
 
 void threads_run_display() {
     int status = display::run();
+    // Resume before taking the lock so the unlocked hooks (audio, IOSU clock) also run.
+    guest_set_paused(false);
     // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     sched_enter();
     shutting_down = true;

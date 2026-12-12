@@ -102,6 +102,8 @@ void fatal(const char *, ...) { abort(); }
 void log_line(const char *, ...) {}
 void sched_enter() { assert(locked++ == 0); }
 void sched_leave() { assert(locked-- == 1); }
+bool guest_is_paused() { return false; }
+uint64_t guest_pause_generation() { return 0; }
 bool sched_unlock_raw() { return false; }
 void sched_relock_raw(bool) {}
 static bool threaded;

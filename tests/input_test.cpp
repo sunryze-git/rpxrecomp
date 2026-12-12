@@ -48,6 +48,12 @@ int main() {
     call(impl_VPADSetTPCalibrationParam, {0, 64});
     st32(80, (2300u << 16) | 2695);
     st32(84, 0x00010002);
+    call(impl_VPADGetTPCalibratedPointEx, {0, 0, 88, 80});
+    assert(ld16(88) == 1650 && ld16(90) == 900 && ld32(92) == 0x00010002);
+    call(impl_VPADGetTPCalibratedPointEx, {0, 1, 88, 80});
+    assert(ld16(88) == 1100 && ld16(90) == 600 && ld32(92) == 0x00010002);
+    call(impl_VPADGetTPCalibratedPointEx, {0, 2, 88, 80});
+    assert(ld16(88) == 733 && ld16(90) == 400 && ld32(92) == 0x00010002);
     call(impl_VPADGetTPCalibratedPoint, {0, 80, 80});
     assert(ld16(80) == 1100 && ld16(82) == 600 && ld32(84) == 0x00010002);
     call(impl_VPADResetTPToDefault, {0});

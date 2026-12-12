@@ -11,7 +11,11 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -20,6 +24,7 @@ Process::Process(bool) {}
 Process::~Process() = default;
 void audio_set_volume(float) {}
 void audio_set_device_volume(int, float) {}
+void guest_set_paused(bool) {}
 void log_line(const char *format, ...) {
     va_list args;
     va_start(args,format);
@@ -277,14 +282,66 @@ void test_events() {
     push(quit);
 }
 
+void test_reexec() {
+    namespace fs = std::filesystem;
+    const std::string self = display::startup_executable_path();
+    CHECK(!self.empty() && self[0] == '/');
+    const fs::path dir = fs::temp_directory_path() / ("cafe-reexec-test-" + std::to_string(getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    auto run_case = [&](const char *mode) {
+        const fs::path copy = dir / "app";
+        fs::remove(copy);
+        fs::copy_file(self, copy);
+        chmod(copy.c_str(), 0755);
+        pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            std::string prog = copy.string(), arg = mode;
+            char *argv[] = {prog.data(), arg.data(), nullptr};
+            execv(prog.c_str(), argv);
+            _exit(99);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status));
+        return WEXITSTATUS(status);
+    };
+    CHECK(run_case("reexec-replaced") == 42);
+    CHECK(run_case("reexec-deleted") == 43);
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "reexec-fallback")) return 43;
+    if (argc == 2 && (!strcmp(argv[1], "reexec-replaced") || !strcmp(argv[1], "reexec-deleted"))) {
+        const std::string path = display::startup_executable_path();
+        if (!strcmp(argv[1], "reexec-replaced")) {
+            const std::string next = path + ".new";
+            {
+                std::ofstream out(next);
+                out << "#!/bin/sh\nexit 42\n";
+            }
+            chmod(next.c_str(), 0755);
+            if (rename(next.c_str(), path.c_str()) != 0) return 91;
+            char *args[] = {argv[0], nullptr};
+            display::reexec_self(path, args);
+            return 92;
+        }
+        if (unlink(path.c_str()) != 0) return 93;
+        char fallback[] = "reexec-fallback";
+        char *args[] = {argv[0], fallback, nullptr};
+        display::reexec_self(path, args);
+        return 94;
+    }
     setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
     bool stop = argc > 1 && !strcmp(argv[1], "stop");
     test_selection();
     test_pointer();
     test_bindings();
+    if (!stop) test_reexec();
     std::thread worker([stop] {
         auto graphics = display::open_vulkan();
         if (stop) {

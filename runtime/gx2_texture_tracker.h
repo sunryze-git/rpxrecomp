@@ -159,6 +159,7 @@ struct TextureSpan {
 #ifdef __linux__
 class WriteTracker {
     static constexpr size_t pages_per_group = 64;
+    uint8_t *base = nullptr;
     int uffd = -1, pagemap = -1;
     std::vector<uint16_t> page_users;
     std::vector<uint64_t> page_write;
@@ -168,26 +169,34 @@ class WriteTracker {
     uint64_t generation{};
     uint64_t scans{};
 
-    // Host addresses in the calling thread's process.
-    static uint64_t page_start(uint32_t addr) { return (uint64_t)MEM(addr & ~0xFFFu); }
-    static uint64_t page_end(uint32_t addr, uint32_t size) { return (uint64_t)MEM(0) + (((uint64_t)addr + size + 0xFFF) & ~0xFFFull); }
-    static size_t page_number(uint64_t host) { return (host - uint64_t(MEM(0))) / kBlockBytes; }
+    // Host addresses in the tracked process's guest address space.
+    uint8_t *guest_base() const { return base ? base : MEM(0); }
+    uint64_t page_start(uint32_t addr) const { return uint64_t(guest_base()) + (addr & ~0xFFFu); }
+    uint64_t page_end(uint32_t addr, uint32_t size) const { return uint64_t(guest_base()) + (((uint64_t)addr + size + 0xFFF) & ~0xFFFull); }
+    size_t page_number(uint64_t host) const { return (host - uint64_t(guest_base())) / kBlockBytes; }
 
 public:
     enum class Dirty { Clean, Edges, Image };
-    WriteTracker() {
+    explicit WriteTracker(uint8_t *base = nullptr) : base(base) {
         uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
         uffdio_api api{UFFD_API, UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED, 0};
         if (uffd >= 0 && ioctl(uffd, UFFDIO_API, &api) == 0) pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
         if (pagemap < 0 && uffd >= 0) {
-            close(uffd);
+            ::close(uffd);
             uffd = -1;
         }
     }
-    ~WriteTracker() {
-        if (pagemap >= 0) close(pagemap);
-        if (uffd >= 0) close(uffd);
+    void close() {
+        if (pagemap >= 0) {
+            ::close(pagemap);
+            pagemap = -1;
+        }
+        if (uffd >= 0) {
+            ::close(uffd);
+            uffd = -1;
+        }
     }
+    ~WriteTracker() { close(); }
 
     // Starts tracking a range. Returns false when it cannot be tracked.
     bool track(TextureSpan span, uint64_t *seen = nullptr) {
@@ -222,7 +231,7 @@ public:
 
     void untrack(TextureSpan span) {
         auto [addr, size] = span;
-        if (!size) return;
+        if (uffd < 0 || !size) return;
         const uint64_t start = page_start(addr);
         const auto first = page_number(start), last = page_number(page_end(addr,size));
         for (size_t p = first; p < last; ++p)
@@ -292,7 +301,7 @@ public:
         scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
         Dirty dirty = Dirty::Clean;
         const auto middle = span.interior();
-        const uint64_t inner_start = uint64_t(MEM(middle.addr)), inner_end = inner_start + middle.size;
+        const uint64_t inner_start = uint64_t(guest_base()) + middle.addr, inner_end = inner_start + middle.size;
         // The scan stops when its output is full; continue so every written page is protected again.
         for (uint64_t start = page_start(addr); start < scan.end; start = scan.walk_end) {
             scan.start = start;
@@ -314,7 +323,7 @@ public:
             const auto last = page_number(scan.end);
             auto index = page_number(page_start(addr));
             while (dirty != Dirty::Image && (index = next_written_page(index,last,*seen)) < last) {
-                const auto page = uint64_t(MEM(0)) + index++ * kBlockBytes;
+                const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
                 if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
                 else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
             }
@@ -328,6 +337,8 @@ public:
 class WriteTracker {
 public:
     enum class Dirty { Clean, Edges, Image };
+    explicit WriteTracker(uint8_t * = nullptr) {}
+    void close() {}
     bool track(TextureSpan, uint64_t * = nullptr) { return false; }
     void untrack(TextureSpan) {}
     bool unprotect(TextureSpan) { return false; }

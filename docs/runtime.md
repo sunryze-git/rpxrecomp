@@ -86,7 +86,9 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
+| `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
+| `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
 | `RECOMP_PRESS` | `buttons,frame`: hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
 | `RECOMP_AUDIO_DUMP` | File to also write the mixed audio into (raw 16-bit stereo, 48 kHz) |
@@ -151,7 +153,12 @@ threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
 
 The Qt Quick interface in `ui/` is compiled into `cafe`. It uses the host's Vulkan device and
 graphics queue. The host composes the scan buffers into a texture for Qt, which holds the queue
-lock throughout its frame so submissions never overlap. Escape opens the menu over the guest.
+lock throughout its frame so submissions never overlap. Escape opens the menu over the guest and,
+by default (**Settings → Appearance → Pause while the menu is open**), pauses the guest on the host
+side: PowerPC threads park at their next runtime or interrupt check, guest time (`os_ticks`) and
+IOSU timers freeze, and SDL audio streams pause in place so resuming continues without audio or
+timing jumps. True host pause is used rather than a HOME ProcUI foreground release so it works
+instantaneously on every title, including loading screens and titles that disable the HOME button.
 `CAFE_UI=sdl` selects a bare SDL window. `SDL_VIDEO_DRIVER=offscreen` runs without a window.
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
@@ -159,8 +166,8 @@ with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Laun
 system with that title as the coldboot title in the same window. Stop re-executes the host, because a
 guest cannot be unloaded, and returns to the library. For a direct boot, Stop exits. The UI reaches the host through the
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
-(volume per device, GamePad placement, layout, order and size, scaling filter, controller tuning, key
-bindings and the stylus, all listed in the header) take effect immediately and are stored in
+(volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
+controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
 shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`) and internet

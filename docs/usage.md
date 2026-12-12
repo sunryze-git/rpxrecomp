@@ -107,6 +107,11 @@ build/recomp/title/app
 The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
 (or `HOST=...`). It takes a bundle directory or a `.so`.
 
+The generated code is built for the highest x86-64 level the building CPU runs: `x86-64-v3` (AVX2,
+FMA), `x86-64-v2` or the baseline. Every level gives the same results. To build bundles for another
+machine, set `MARCH`, for example `MARCH=-march=x86-64 make system` for any x86-64 CPU. The host
+refuses to load a program built for a level its CPU lacks.
+
 ### Title directories
 
 - The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`).
@@ -129,6 +134,30 @@ The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into
   copy fresh data. On btrfs and XFS the copies share data with the dump.
 - Generated files are rewritten only when they change, so a build without `--clean` recompiles only
   the objects that changed. `--no-build` stops before `make`.
+
+### Homebrew
+
+Build a standalone devkitPPC or wut RPX into its own bundle directory. For OSScreen, include
+the dumped coreinit library with `--coreinit all`. For programs using GX2, add `--gx2 real`.
+
+```sh
+target/release/rpxrecomp demo.rpx --coreinit all \
+    --system-libs build/dumps/console/system/title/00050010/1000400a/code \
+    -o build/recomp/bundles/demo
+build/recomp/host/cafe build/recomp/bundles/demo
+```
+
+Opening Cafe without arguments also lists these bundles by RPX name. Each starts directly
+without a NAND title installation. List extra RPLs after the RPX as described below.
+
+`cargo test --test homebrew` builds and analyzes the fixtures when devkitPPC, wut and
+`elf2rpl` are available. Otherwise the test skips. To use a separate Nix development shell
+for the toolchain and build runnable copies of the fixtures, run
+
+```sh
+scripts/shell.sh env WIIU_FLAKE="$HOME/flake#wiiu" cargo test --test homebrew
+nix develop ~/flake#wiiu --command bash tests/homebrew/build.sh build/homebrew
+```
 
 ### Libraries loaded at run time
 

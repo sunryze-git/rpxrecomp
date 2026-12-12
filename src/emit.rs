@@ -344,11 +344,21 @@ impl Emitter<'_> {
         }
     }
 
+    fn invoke(&self, addr: u32, callee: &str) -> String {
+        if let Some(&pad) = self.program.rpx.landing_pads.get(&addr) {
+            format!(
+                "{SAVE} if (ppc_guest_invoke(c, {callee}, {pad:#x})) {{ TAIL fn_{pad:08X}(c); }} {LOAD}"
+            )
+        } else {
+            format!("{SAVE} {callee}(c); {LOAD}")
+        }
+    }
+
     /// A direct call, after its LR update and any condition side effects.
     fn call(&mut self, addr: u32, target: u32) -> String {
         let next = addr + 4;
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
-            format!("{SAVE} imp_{}(c); {LOAD}", self.import_base + import)
+            self.invoke(addr, &format!("imp_{}", self.import_base + import))
         } else if target == next {
             String::new()
         } else if self.save_points.contains(&target) {
@@ -360,7 +370,7 @@ impl Emitter<'_> {
                 "{SAVE} if (!_setjmp(ppc_jb_{addr:08X})) {{ ppc_guest_setjmp(c, &ppc_jb_{addr:08X}, __builtin_frame_address(0)); fn_{target:08X}(c); }} {LOAD}"
             )
         } else if self.program.entries.contains(&target) {
-            format!("{SAVE} fn_{target:08X}(c); {LOAD}")
+            self.invoke(addr, &format!("fn_{target:08X}"))
         } else {
             self.stats.bad_branches += 1;
             format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {target:#x});")
@@ -591,7 +601,15 @@ impl Emitter<'_> {
                 Flow::Call(target) | Flow::CondCall(target) => linked(self.call(addr, target)),
                 Flow::Return => {
                     falls_through = false;
-                    ret.clone()
+                    // GCC's __builtin_eh_return adjusts the restored stack by r10.
+                    if !self.program.rpx.landing_pads.is_empty()
+                        && function.body.contains(&addr.wrapping_sub(4))
+                        && self.program.word(addr.wrapping_sub(4)) == Some(0x7C21_5214)
+                    {
+                        format!("{SAVE} ppc_guest_longjmp(c); return;")
+                    } else {
+                        ret.clone()
+                    }
                 }
                 Flow::CondReturn => guard(ret.clone()),
                 Flow::IndirectJump => {
@@ -608,9 +626,9 @@ impl Emitter<'_> {
                 Flow::CondIndirectJump => guard(self.indirect_jump(addr)),
                 Flow::IndirectCall if insn.0 >> 1 & 0x3FF == 16 => format!(
                     "{{ uint32_t target = c->lr; {} }}",
-                    linked(format!("{SAVE} ppc_lookup(target)(c); {LOAD}"))
+                    linked(self.invoke(addr, "ppc_lookup(target)"))
                 ),
-                Flow::IndirectCall => linked(format!("{SAVE} ppc_lookup(ctr)(c); {LOAD}")),
+                Flow::IndirectCall => linked(self.invoke(addr, "ppc_lookup(ctr)")),
             };
             let unconditional = ppc::branch_condition(insn).is_none();
             let reloads = unconditional
@@ -829,6 +847,10 @@ fn tables<'a>(
         writeln!(text, "  .{field} = {value},").unwrap();
     }
     text.push_str("};\n");
+    text.push_str(
+        "#ifdef RECOMP_X86_LEVEL\n__attribute__((visibility(\"default\"))) const unsigned recomp_x86_level = \
+         RECOMP_X86_LEVEL;\n#endif\n",
+    );
     image.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     (text, image, blobs)
 }

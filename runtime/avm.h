@@ -1,5 +1,6 @@
 // The scan buffers a program flipped to the TV and the GamePad, for the renderer to show.
 #pragma once
+#include "ppc.h"
 #include <cstdint>
 
 namespace avm {
@@ -19,5 +20,6 @@ void set_flip_wake(void (*wake)());
 
 constexpr uint32_t kDisplayPage = 0x0C206000;
 void translate_display_address(uint32_t address);
+ppc_func_t *bind_screen_flip(ppc_func_t *flip);
 
 } // namespace avm

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
+#define PPC_BUNDLE_STATE 1
 #include "ppc.h"
 
 // ppc_gather_store records its calls, so the sequence of gathered writes can be compared.
@@ -368,7 +369,23 @@ static void test_rounding(void) {
     fesetround(FE_TONEAREST);
 }
 
-uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+static void nested_invoke(PPCContext *c) {
+    if (c->r[1] > 0) {
+        c->r[1] -= 16;
+        if (ppc_guest_invoke(c, nested_invoke, 0x1000)) ++failures;
+        return;
+    }
+    c->r[1] = 0x1000;
+    c->lr = 0x2000;
+    ppc_guest_longjmp(c);
+}
+
+static void test_nested_invoke(void) {
+    PPCContext ctx = {0};
+    ctx.r[1] = 0x1000;
+    if (!ppc_guest_invoke(&ctx, nested_invoke, 0x2000)) ++failures;
+    if (ppc_guest_jump_count || ppc_guest_extra) ++failures;
+}
 
 static void test_reservations(void) {
     PPCContext ctx = {0};
@@ -389,6 +406,7 @@ int main(void) {
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (mem != (void *)PPC_DEFAULT_MEM_BASE) { perror("mmap"); return 1; }
     test_reservations();
+    test_nested_invoke();
     test_memory_helpers();
     test_f32_store();
     test_f32_load();

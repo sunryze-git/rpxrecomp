@@ -72,7 +72,6 @@ class Resources {
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
     VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
-    std::map<VkFormat,bool> depth_comparison_formats;
     struct GuestWatch;
     struct TargetWatch {
         struct Page { uint64_t hash{}, epoch{}; };
@@ -379,8 +378,9 @@ private:
     const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
     InvalidationCounts invalidation_counts;
 public:
-    Resources(Device &device, Recorder &recorder);
+    Resources(Device &device, Recorder &recorder, uint8_t *guest_mem = nullptr);
     ~Resources();
+    void detach_watches();
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
     BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);

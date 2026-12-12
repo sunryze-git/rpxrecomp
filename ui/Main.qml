@@ -13,7 +13,7 @@ Item {
         discordId: Preferences.values.discordEnabled ? Preferences.values.discordId : ""
     }
 
-    property bool menuOpen: true
+    property bool menuOpen: false
     property string launchedId
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen

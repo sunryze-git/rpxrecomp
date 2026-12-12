@@ -150,6 +150,28 @@ impl Builder {
     }
 }
 
+/// Alternate a normal return with a GCC EH return to a different instruction in the caller.
+fn exception_words() -> Vec<u32> {
+    vec![
+        spr_insn(11, 8, 339), // 00: mflr r11
+        b_rel(0x1c - 4, 1),   // 04: bl protected
+        d_form(14, 3, 0, 10), // 08: normal return
+        b_rel(8, 0),          // 0c: b done
+        d_form(14, 3, 0, 20), // 10: landing pad
+        spr_insn(11, 8, 467), // 14: mtlr r11
+        BLR,
+        d_form(28, 14, 9, 1),             // 1c: andi. r9,r14,1
+        0x4D82_0020,                      // 20: beqlr
+        spr_insn(9, 8, 339),              // 24: mflr r9
+        d_form(14, 9, 9, 8),              // 28: return address + 8
+        spr_insn(9, 8, 467),              // 2c: mtlr r9
+        d_form(14, 1, 1, 0xFFE0),         // 30: addi r1,r1,-32
+        d_form(14, 10, 0, 32),            // 34: li r10,32
+        xo_form(31, 1, 1, 10, 0, 266, 0), // 38: add r1,r1,r10
+        BLR,
+    ]
+}
+
 /// Builds a synthetic multi-function setjmp/longjmp program.
 /// Layout:
 ///   entry + 0x00: caller(r3=jb, r4=val, r5=throw_flag)
@@ -774,6 +796,7 @@ fn build_all_cases() -> Builder {
     b.add("setjmp_three_frame", "setjmp", setjmp_three_frame_words(), FLAG_MEM | FLAG_SETJMP);
     b.add("setjmp_repeated_loop", "setjmp", setjmp_repeated_loop_words(), FLAG_MEM | FLAG_SETJMP);
     b.add("setjmp_nested", "setjmp", setjmp_nested_words(), FLAG_MEM | FLAG_SETJMP);
+    b.add("exception_return", "unwind", exception_words(), FLAG_SETJMP);
 
     // ---- 5. Integer ----
     b.single("add", "int", xo_form(31, 3, 4, 5, 0, 266, 0), FLAG_NONE);
@@ -966,7 +989,10 @@ fn generate() -> String {
     let mut bodies = String::new();
 
     for case in &builder.cases {
-        let rpx = Rpx::from_code(case.base, case.entry, &case.words);
+        let mut rpx = Rpx::from_code(case.base, case.entry, &case.words);
+        if case.name == "exception_return" {
+            rpx.landing_pads.insert(case.entry + 4, case.entry + 0x10);
+        }
         let (entries, code) = emit::emit_program(&rpx);
         assert!(
             entries.contains(&case.entry),
