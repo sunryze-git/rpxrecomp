@@ -51,6 +51,13 @@ int main() {
     ppc_mem = memory;
     Process menu, title;
     menu.mem = title.mem = memory;
+    st32(0x80, UINT32_MAX);
+    st32(0x84, UINT32_MAX);
+    assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0x80, 0x84}) == 0);
+    assert(ld32(0x80) == 0x00FFFFFF && !ld32(0x84));
+    assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0, 0}) == 0xC0D0C980);
+    assert(call(impl_ConnectAsync__Q2_2nn2acFv) == kResultNoConfig);
+    assert(call(impl_curl_global_init, {3}) == 0);
     {
         ProcessScope scope(&menu);
         assert(call(impl_NSSLInit) == 0);

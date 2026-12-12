@@ -55,6 +55,16 @@ HLE(Connect__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
 HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(kResultNoConfig); }
 HLE(ACInitialize) { RETURN(kSuccess); }
 HLE(ACConnectAsync) { RETURN(kResultNoConfig); }
+HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
+HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
+    if (!ARG(0)) RETURN(0xC0D0C980);
+    st8(ARG(0), 0);
+    if (ARG(1)) st32(ARG(1), 0);
+    RETURN(kSuccess);
+}
+
+// Mii Maker calls the UDS static initializer. Only the absent RPL's private state is initialized.
+HLE_UNLOCKED(__sti___11_uds_Api_cpp_f5d9abb2) {}
 
 // (InfraCheck *): 0 reports no infrastructure connection; the caller maps it to status 2 (unverified).
 HLE(CheckInfraConnectionEnabled__Q2_2nn2acFPQ3_2nn2ac10InfraCheck) {
@@ -128,6 +138,7 @@ HLE(GetLastErrorCode__Q2_2nn2acFPUi) {
     RETURN(kSuccess);
 }
 
+HLE(curl_global_init) { RETURN(0); }
 HLE(curl_global_init_mem) { RETURN(0); }
 HLE(curl_global_cleanup) {}
 
