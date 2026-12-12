@@ -421,7 +421,14 @@ int run_home_button_unregister(uint32_t queue) {
 uint32_t g_hook_queue;
 void reply_to_next_request() {
     CHECK(call(0x10, {g_hook_queue, kReceived, 1}) == 0);
-    CHECK(call(0x49, {ild32(kReceived), 0}) == 0);
+    uint32_t request = ild32(kReceived);
+    if (ild32(request) == iosu::kIoctl && ild32(request + 0x24) == 0x52) {
+        uint32_t info = ild32(request + 0x30) + 0x68;
+        ist32(info + 0x1124, 0x1000);
+        ist32(info + 0x1128, 2);
+        ist32(info + 0x1130, 1);
+    }
+    CHECK(call(0x49, {request, 0}) == 0);
 }
 void reply_then_unregister() {
     reply_to_next_request();
@@ -447,13 +454,14 @@ int run_mcp_unregistered_during_open(uint32_t queue) {
     g_hook_queue = queue;
     strcpy((char *)IMEM(kPath), "/dev/mcp");
     CHECK(call(0x2C, {kPath, queue}) == 0);
-    iosu::CodegenInfo codegen;
+    iosu::TitleMemory memory;
     g_wait_hook = reply_then_unregister;
-    CHECK(iosu::launch_title(2, 0x0005001010040100, codegen) < 0);
+    CHECK(iosu::launch_title(2, 0x0005001010040100, memory) < 0);
 
     CHECK(call(0x2C, {kPath, queue}) == 0);
     g_wait_hook = reply_to_next_request;
-    CHECK(iosu::launch_title(2, 0x0005001010040100, codegen) == 0);
+    CHECK(iosu::launch_title(2, 0x0005001010040100, memory) == 0);
+    CHECK(memory.codegen_size == 0x1000 && memory.codegen_core == 2 && memory.overlay_arena);
     _exit(failures ? 1 : 0);
 }
 

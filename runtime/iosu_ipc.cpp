@@ -795,6 +795,7 @@ constexpr uint32_t kMcpPartitionTitles = 0x5A;
 constexpr uint32_t kMcpBlockSize = 0x12D8, kMcpBlockTitle = 0, kMcpBlockPartition = 0x18;
 // The prepare reply embeds MCPPPrepareTitleInfo at +0x68.
 constexpr uint32_t kMcpCodegenSize = 0x68 + 0x1124, kMcpCodegenCore = 0x68 + 0x1128;
+constexpr uint32_t kMcpOverlayArena = 0x68 + 0x1130;
 Handle *g_ppc_mcp;
 
 // A request of the PowerPC kernel's client, made with the runtime lock held, which waits there for
@@ -839,7 +840,7 @@ uint32_t mcp_block(uint64_t title, uint32_t partition) {
 
 // The kernel's request to prepare a title or launch it, which waits for MCP. The kernel opens
 // /dev/mcp on first use.
-int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, CodegenInfo *codegen = nullptr) {
+int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, TitleMemory *memory = nullptr) {
     Handle *mcp;
     uint32_t mcp_value = 0;
     {
@@ -874,8 +875,8 @@ int32_t mcp_title_request(uint32_t command, uint64_t title, uint32_t partition, 
     int32_t result = ppc_kernel_wait(mcp, mcp_value, kIoctl,
                                      {command, in, in ? kMcpBlockSize : 0, out, out ? kMcpBlockSize : 0});
     Lock lock(g_kernel);
-    if (result >= 0 && codegen)
-        *codegen = {ild32(block + kMcpCodegenSize), ild32(block + kMcpCodegenCore)};
+    if (result >= 0 && memory)
+        *memory = {ild32(block + kMcpCodegenSize), ild32(block + kMcpCodegenCore), ild32(block + kMcpOverlayArena) != 0};
     bridge_free(block);
     return result;
 }
@@ -913,12 +914,12 @@ void press_home_button(const Process &process) {
     });
 }
 
-int32_t launch_title(uint32_t upid, uint64_t title_id, CodegenInfo &codegen) {
-    codegen = {};
+int32_t launch_title(uint32_t upid, uint64_t title_id, TitleMemory &memory) {
+    memory = {};
     if (!(g_recompiled >> kMcpPid & 1)) return kOk;
     uint32_t partition = ppc_partition(upid);
     int32_t result = mcp_title_request(kMcpPartitionTitles, title_id, partition);
-    if (result >= 0) result = mcp_title_request(kMcpPrepareTitle, title_id, partition, &codegen);
+    if (result >= 0) result = mcp_title_request(kMcpPrepareTitle, title_id, partition, &memory);
     return result < 0 ? result : mcp_title_request(kMcpLaunchTitle, title_id, partition);
 }
 

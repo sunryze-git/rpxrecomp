@@ -261,7 +261,7 @@ int32_t get_data(const ios::Ioctlv &request) {
         !request.out[0].addr || request.out[0].len != 4)
         return kFailInternal;
     if (ld32(request.in[0].addr) != kDeviceIdHandle) return kInvalidObjectType;
-    st32(request.out[0].addr, ios::kDeviceId);
+    st32(request.out[0].addr, ios::device_id());
     return ios::kOk;
 }
 
