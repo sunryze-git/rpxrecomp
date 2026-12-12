@@ -26,8 +26,16 @@ Item {
         menuOpen = !running
         if (running) {
             session.started()
-            if (Preferences.values.showMenuHint) hint.show()
+            if (Preferences.values.showMenuHint) toast.show("Press Esc for the menu")
         }
+    }
+    onMenuOpenChanged: if (menuOpen && running) session.refresh()
+    // The guest can switch titles by itself, as HOME Menu does when it starts one.
+    Timer {
+        interval: 5000
+        repeat: true
+        running: root.running
+        onTriggered: session.refresh()
     }
     onShellShownChanged: {
         if (shellShown) shell.forceActiveFocus()
@@ -35,7 +43,7 @@ Item {
     }
 
     Shortcut {
-        sequence: StandardKey.Quit
+        sequences: [StandardKey.Quit]
         onActivated: Qt.quit()
     }
 
@@ -67,13 +75,12 @@ Item {
         sequence: "F3"
         context: Qt.ApplicationShortcut
         enabled: root.running && !Preferences.capturing
-        onActivated: performance.shown = !performance.shown
+        onActivated: Preferences.set("performanceOverlay", !Preferences.values.performanceOverlay)
     }
 
     Rectangle {
         id: performance
-        property bool shown: false
-        visible: shown && !root.shellShown
+        visible: Preferences.values.performanceOverlay && !root.shellShown
         onVisibleChanged: metrics.text = guest.performance(visible)
         x: 12
         y: 12
@@ -131,32 +138,43 @@ Item {
             running: root.running
             starting: session.starting || (!session.hasLibrary && !root.running)
             runningTitle: session.title
-            runningId: root.launchedId
+            runningId: session.titleId || root.launchedId
             onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
             onResume: root.menuOpen = false
             onStop: session.stop()
         }
     }
 
+    // A short message at the bottom of the window: the menu hint, and how NAND commands ended.
     Rectangle {
-        id: hint
-        function show() { opacity = 1; hide.restart() }
+        id: toast
+        function show(message) {
+            toastText.text = message
+            opacity = 1
+            hide.restart()
+        }
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Theme.s5
-        width: hintText.implicitWidth + 2 * Theme.s4
+        width: Math.min(toastText.implicitWidth, root.width - 4 * Theme.s5) + 2 * Theme.s4
         height: 36
-        radius: height / 2
+        radius: Math.min(height / 2, Theme.rControl)
         color: Theme.scrim
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 300 } }
-        Timer { id: hide; interval: 3000; onTriggered: hint.opacity = 0 }
+        Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
+        Connections {
+            target: NandStore
+            function onFinished(message) { toast.show(message) }
+        }
         Text {
-            id: hintText
+            id: toastText
             anchors.centerIn: parent
-            text: "Press Esc for the menu"
+            width: parent.width - 2 * Theme.s4
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideMiddle
             color: Theme.ink
             font.pixelSize: Theme.tBody
         }

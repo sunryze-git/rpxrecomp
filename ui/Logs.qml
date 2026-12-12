@@ -10,11 +10,23 @@ ListView {
     bottomMargin: Theme.s5
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: CafeScrollBar {}
+    ScrollBar.vertical: CafeScrollBar { focused: log.activeFocus }
     model: LogModel
     // Follows the newest line until the reader scrolls up.
     property bool following: true
     onMovementEnded: following = atYEnd
+
+    // Up and down scroll a few lines; up at the top goes back to the tabs.
+    activeFocusOnTab: count > 0
+    function scrollLines(lines) {
+        contentY = Math.max(originY - topMargin, Math.min(contentY + lines * 28, originY + contentHeight - height + bottomMargin))
+        following = atYEnd
+    }
+    Keys.onUpPressed: event => {
+        event.accepted = !atYBeginning
+        if (event.accepted) scrollLines(-3)
+    }
+    Keys.onDownPressed: scrollLines(3)
     onCountChanged: if (following) Qt.callLater(positionViewAtEnd)
     Component.onCompleted: positionViewAtEnd()
 

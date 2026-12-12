@@ -22,12 +22,15 @@ public:
     static void setTitles(const CafeUiTitle *titles, uint32_t count);
     // The title's iconTex.tga as an image, or a null image.
     static QImage icon(uint64_t id);
+    // The title's name: the library's, else its meta.xml in the NAND, else empty.
+    static QString name(uint64_t id);
 
 private:
     struct Entry {
         uint64_t id;
         QString name, code, meta;
     };
+    static Entry read(uint64_t id, const QString &meta);
     static std::vector<Entry> &entries();
 };
 

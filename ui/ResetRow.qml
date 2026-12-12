@@ -7,6 +7,7 @@ SettingRow {
     property string group
     title: ({
         display: "Restore display defaults",
+        graphics: "Restore graphics defaults",
         audio: "Restore audio defaults",
         controls: "Restore controller and mouse defaults",
         keyboard: "Restore default key bindings",

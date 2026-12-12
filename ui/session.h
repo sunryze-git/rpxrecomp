@@ -8,7 +8,9 @@
 class Session : public QObject {
     Q_OBJECT
     QML_ELEMENT
-    Q_PROPERTY(QString title READ title NOTIFY startingChanged)
+    // The shown title's name and ID (hex), or the launched one's until its first frame.
+    Q_PROPERTY(QString title READ title NOTIFY titleChanged)
+    Q_PROPERTY(QString titleId READ titleId NOTIFY titleChanged)
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
     Q_PROPERTY(QString discordId READ discordId WRITE setDiscordId)
@@ -16,6 +18,7 @@ class Session : public QObject {
 public:
     static void setHost(const CafeUiHost *host);
     QString title() const;
+    QString titleId() const;
     bool hasLibrary() const;
     bool starting() const { return waiting; }
     QString discordId() const { return discord.clientId(); }
@@ -25,14 +28,18 @@ public:
     Q_INVOKABLE void launch(const QString &id, const QString &name);
     // The title's first frame is up.
     Q_INVOKABLE void started();
+    // Asks the host which title the window shows, since the guest can switch titles by itself.
+    Q_INVOKABLE void refresh();
     // A guest is one process: stopping it restarts the application at the library.
     Q_INVOKABLE void stop();
 
 signals:
     void startingChanged();
+    void titleChanged();
 
 private:
     bool waiting = false;
-    QString launched;
+    QString launched, shown_name;
+    uint64_t shown = 0, launched_id = 0;
     DiscordPresence discord;
 };
