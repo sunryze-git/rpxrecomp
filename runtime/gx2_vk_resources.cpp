@@ -2001,18 +2001,17 @@ Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, Textu
     if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
 }
 
-std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
+Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
     auto &slot = geom_cache[h & 4095u];
     if (slot.ptr && slot.key == key) {
         auto &cached = *slot.ptr;
-        const bool changed = cached.changed(key,frame);
-        if (changed) {
+        if (cached.changed(key,frame)) {
             const size_t dropped = geometry_upload_bytes(key, cached.binding);
             geometry_bytes -= std::min(geometry_bytes, dropped);
             cached.binding = {};
         }
         if (batch_epoch) cached.checked_batch = batch_epoch;
-        return {cached, changed};
+        return cached;
     }
     if (geometry.size() >= 16384 || geometry_bytes >= (64u << 20)) {
         geometry.clear();
@@ -2028,24 +2027,20 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const Geomet
         if (key.size < 4*kBlockBytes) cached.hash = hash_image(key.address,key.size);
         else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},frame);
     }
-    if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return {cached,false};
-    const bool changed = inserted || cached.changed(key,frame);
-    if (changed) {
+    if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return cached;
+    if (!inserted && cached.changed(key,frame)) {
         const size_t dropped = geometry_upload_bytes(key,cached.binding);
         geometry_bytes -= std::min(geometry_bytes,dropped);
         cached.binding = {};
     }
     // The watch hashed the range just now, whether the key is new, changed or unchanged.
     if (batch_epoch) cached.checked_batch = batch_epoch;
-    return {cached,changed};
+    return cached;
 }
 
 Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
     if (encoded.size() > (64u << 20)) return recorder.upload_data(encoded,4);
-    auto [cached,changed] = find_geometry(key);
-    if (changed)
-        return recorder.upload_data(encoded,4);
-    auto &upload = cached.binding.upload;
+    auto &upload = find_geometry(key).binding.upload;
     if (!upload.owner) {
         upload = recorder.immutable_data(encoded);
         geometry_bytes += encoded.size();

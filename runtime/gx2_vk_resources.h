@@ -352,12 +352,12 @@ class Resources {
     struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };
     std::array<GeometryCacheSlot, 4096> geom_cache{};
     size_t geometry_bytes{};
-    std::pair<Geometry &,bool> find_geometry_slow(const GeometryKey &key, size_t h);
-    inline std::pair<Geometry &,bool> find_geometry(const GeometryKey &key) {
+    Geometry &find_geometry_slow(const GeometryKey &key, size_t h);
+    inline Geometry &find_geometry(const GeometryKey &key) {
         const size_t h = GeometryHash{}(key);
         auto &slot = geom_cache[h & 4095u];
         if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch)
-            return {*slot.ptr, false};
+            return *slot.ptr;
         return find_geometry_slow(key, h);
     }
     void commit_index_data(IndexBinding &binding, const ConvertedIndices &indices);
@@ -461,8 +461,7 @@ public:
     template <typename Assemble>
     IndexBinding index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
-        auto [cached,changed] = find_geometry(key);
-        auto &binding = cached.binding;
+        auto &binding = find_geometry(key).binding;
         if (!binding.upload.owner) {
             auto indices = assemble();
             if (indices.data.empty()) return {};

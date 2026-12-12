@@ -2864,12 +2864,18 @@ void geometry_uploads() {
     std::fill_n(ram+base,length,0);
     GeometryKey key{base,length};
     auto bytes = std::as_bytes(std::span(ram+base,length));
-    resources.geometry_data(key,bytes);
     auto original = resources.geometry_data(key,bytes);
+    recorder.finish(true);
+    auto reused = resources.geometry_data(key,bytes);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == length);
+    assert(reused.address == original.address);
     assert(resources.geometry_data(key,bytes).address == original.address);
     ram[base+gx2::kBlockBytes] = 173;
     auto changed = resources.geometry_data(key,bytes);
     assert(changed.address != original.address);
+    assert(resources.geometry_data(key,bytes).address == changed.address);
+    assert(recorder.take_activity().upload_bytes == length);
     // Record both reads after the guest write. The old buffer remains valid when
     // the cache relinquishes it, even while a delayed draw still refers to it.
     auto sample = [&](Recorder::BufferSlice slice) {
@@ -4854,7 +4860,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-readback" || name == "msaa-depth-readback") depth_readback(name == "msaa-depth-readback");
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
-            else if (name == "geometry-rewrites") { geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
+            else if (name == "geometry-rewrites") { geometry_uploads(); geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
             else if (name == "geometry-key-hash") geometry_key_hash();
             else if (name == "depth-allocation-failure") depth_allocation_failure();
             else if (name == "depth-clear-faults") depth_clear_faults();
