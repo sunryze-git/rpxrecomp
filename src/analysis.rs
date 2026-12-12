@@ -360,7 +360,9 @@ impl<'a> Program<'a> {
     }
 
     /// Labels whose code is also part of another function. Promoting them to
-    /// functions keeps each instruction in one function.
+    /// functions keeps each instruction in one function. A label branched to only from
+    /// shared code waits for a later round, since promoting the shared code's own entry
+    /// may leave it with one owner.
     fn shared_labels(&self) -> Vec<u32> {
         let mut owners: BTreeMap<u32, u32> = BTreeMap::new();
         for function in &self.functions {
@@ -369,10 +371,27 @@ impl<'a> Program<'a> {
             }
         }
         let mut shared = BTreeSet::new();
+        let mut entered = BTreeSet::new();
         for function in &self.functions {
-            shared.extend(function.labels.iter().filter(|label| owners[label] > 1));
+            let is_shared = |label: &u32| function.labels.contains(label) && owners[label] > 1;
+            shared.extend(function.labels.iter().copied().filter(is_shared));
+            for &addr in function.body.iter().filter(|addr| owners[addr] == 1) {
+                entered.extend(self.branch_targets(addr).into_iter().filter(is_shared));
+            }
         }
-        shared.into_iter().collect()
+        if entered.is_empty() { shared } else { entered }.into_iter().collect()
+    }
+
+    /// The addresses `trace` follows a branch at `addr` to.
+    fn branch_targets(&self, addr: u32) -> Vec<u32> {
+        if self.rpx.import_branches.contains_key(&addr) {
+            return Vec::new();
+        }
+        match ppc::flow(self.word(addr).unwrap(), addr) {
+            Flow::Jump(target) | Flow::CondJump(target) => vec![target],
+            Flow::IndirectJump => self.switches.get(&addr).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -406,6 +425,31 @@ mod tests {
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert!(program.switches.is_empty());
         assert!(program.entries.contains(&0x1008));
+    }
+
+    /// Two functions branch to 0x1010, whose code branches on to 0x101C: only 0x1010 becomes a
+    /// function, so a longjmp there keeps its own return.
+    #[test]
+    fn labels_reached_only_inside_shared_code_stay_labels() {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x4800_0010, // 0x1000: b 0x1010
+                0x6000_0000,
+                0x4800_0008, // 0x1008: b 0x1010
+                0x6000_0000,
+                0x2C03_0000, // 0x1010: cmpwi r3,0
+                0x4182_0008, // beq 0x101C
+                0x3860_0001, // li r3,1
+                0x4E80_0020, // 0x101C: blr
+            ],
+        );
+        rpx.functions.push(0x1008);
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1008, 0x1010]));
+        let shared = program.functions.iter().find(|f| f.entry == 0x1010).unwrap();
+        assert!(shared.body.contains(&0x101C));
     }
 
     #[test]
