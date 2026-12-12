@@ -40,6 +40,18 @@ bool imprecise_occlusion{};
 std::atomic<bool> reject_fragment{};
 thread_local bool fail_staging{};
 thread_local unsigned fail_scope{};
+thread_local unsigned sampled_copies{};
+}
+extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const auto &barrier = info->pImageMemoryBarriers[i];
+        if (barrier.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+            barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            (barrier.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT))
+            ++sampled_copies;
+    }
+    __real_vkCmdPipelineBarrier2(cmd,info);
 }
 extern "C" decltype(vkCreateQueryPool) __real_vkCreateQueryPool;
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *info,
@@ -677,6 +689,27 @@ void target_format_alias(latte::Processor &cp) {
     submit_triangle(cp,true,0,source,false);
     sample_texel(cp,source,target,32,1,true);
     expect_scan(fixture_surface(target),{255,0,0,255});
+
+    // A narrower texture needs a copy. Reusing it flushes the preceding textured draw.
+    auto wide = fixture_surface(0x20000);
+    wide.width = wide.pitch = 64;
+    wide.image_size = 64*32*4;
+    constexpr uint32_t cb = 0x8000;
+    host<gx2::ColorBuffer>(cb)->surface = wide;
+    const float red[]{1,0,0,1}, green[]{0,1,0,1};
+    gx2::renderer().clear_color(cb,red);
+    sample_texel(cp,wide.image,target,64);
+    expect_scan(fixture_surface(target),{255,0,0,255});
+    gx2::renderer().clear_color(cb,green);
+    sample_texel(cp,source,0x1c000);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto before = sampled_copies;
+#endif
+    sample_texel(cp,wide.image,target,64);
+    expect_scan(fixture_surface(target),{0,255,0,255});
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(sampled_copies == before + 1);
+#endif
 }
 
 void bounded_target_hash(bool overlap) {

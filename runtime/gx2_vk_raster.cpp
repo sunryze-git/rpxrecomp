@@ -1240,13 +1240,13 @@ struct Raster::Impl {
         batch_attachments.reserve(16);
         batch_draw_states.reserve(32);
         r.on_descriptor_pressure([this] {
-            flush();
+            flush_queued_draws();
             clear_slot_caches();
         },[this] { return !pending.empty(); },[this] {
             clear_batch_state();
             clear_slot_caches();
         });
-        resources.on_texture_overwrite([this] { flush(); });
+        resources.on_texture_overwrite([this] { flush_queued_draws(); });
         if (archive.file.enabled()) {
             auto loaded = archive.file.load();
             for (auto &saved : loaded) {
@@ -1900,6 +1900,29 @@ struct Raster::Impl {
         }
         vkCmdEndRendering(cmd);
     }
+    // Texture uploads and descriptor pressure can flush while a draw is still collecting textures.
+    // Only completed packets consume their bindings. Carry the unfinished draw into the next batch.
+    void flush_queued_draws() {
+        if (pending.empty()) return;
+        const auto &last = pending.back();
+        const size_t first = last.tex_first + last.tex_count;
+        if (first == pending_textures.size()) return flush();
+        std::vector<Packet::TextureUse> uses(pending_textures.begin() + first, pending_textures.end());
+        std::vector<ImagePtr> images;
+        std::vector<Bindings::Ref> slots;
+        for (const auto &use : uses) {
+            images.push_back(batch_images[use.view.batch_idx]);
+            for (const auto &slot : batch_slots)
+                if (slot.get() == use.image || slot.get() == use.sampler) slots.push_back(slot);
+        }
+        flush();
+        for (size_t i = 0; i < uses.size(); ++i) {
+            uses[i].view.batch_idx = retain_batch_image(images[i]);
+            pending_textures.push_back(uses[i]);
+        }
+        for (const auto &slot : slots)
+            register_batch_slot(slot, slot->binding_kind() == abi::kBindlessImageBinding);
+    }
     void flush() {
         if (pending.empty()) return;
         const auto start = profile ? SDL_GetTicksNS() : 0;
@@ -1967,39 +1990,13 @@ struct Raster::Impl {
     }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
-                         std::vector<Packet::TextureUse> &tex_out, uint32_t &tex_out_first,
+                         std::vector<Packet::TextureUse> &tex_out,
                          std::vector<Bindings::Ref> *extra_refs = nullptr,
                          std::vector<ImagePtr> *extra_images = nullptr,
                          bool depth_writes = false, VkImageAspectFlags *depth_feedback_aspects = nullptr) {
         if (uses.empty()) { records.clear(); return false; }
         records.resize(uses.size());
         bool any_soft_border = false;
-        auto save_prior_draw_refs = [&](std::vector<Packet::TextureUse> &saved_uses,
-                                        std::vector<Bindings::Ref> &saved_slots, std::vector<ImagePtr> &saved_imgs) {
-            if (extra_refs || tex_out.size() <= tex_out_first) return;
-            for (size_t k = tex_out_first; k < tex_out.size(); ++k) {
-                const auto &tu = tex_out[k];
-                saved_uses.push_back(tu);
-                saved_imgs.push_back(batch_images[tu.view.batch_idx]);
-                for (const auto &bs : batch_slots) {
-                    if (bs.get() == tu.image || (tu.sampler && bs.get() == tu.sampler))
-                        saved_slots.push_back(bs);
-                }
-            }
-        };
-        auto restore_prior_draw_refs = [&](uint64_t ep, const std::vector<Packet::TextureUse> &saved_uses,
-                                           const std::vector<Bindings::Ref> &saved_slots,
-                                           const std::vector<ImagePtr> &saved_imgs) {
-            if (extra_refs || batch_retain_epoch == ep) return;
-            tex_out_first = uint32_t(tex_out.size());
-            for (size_t k = 0; k < saved_uses.size(); ++k) {
-                auto tu = saved_uses[k];
-                tu.view.batch_idx = retain_batch_image(saved_imgs[k]);
-                tex_out.push_back(tu);
-            }
-            for (const auto &ref : saved_slots)
-                register_batch_slot(ref, ref->binding_kind() == abi::kBindlessImageBinding);
-        };
         for (const auto &use : uses) {
             const auto unit = use.texture_unit;
             const auto &texture = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
@@ -2068,14 +2065,8 @@ struct Raster::Impl {
                     ic.batch_img_idx = img_batch_idx;
                 }
             } else {
-                std::vector<Packet::TextureUse> saved_uses;
-                std::vector<Bindings::Ref> saved_slots;
-                std::vector<ImagePtr> saved_imgs;
-                const uint64_t ep = batch_retain_epoch;
-                save_prior_draw_refs(saved_uses, saved_slots, saved_imgs);
                 ImagePtr owner_copy = *v_owner;
                 auto ref = device.descriptors().image(v_handle, tex_layout, owner_copy, r);
-                restore_prior_draw_refs(ep, saved_uses, saved_slots, saved_imgs);
                 img_batch_idx = extra_images
                     ? (extra_images->push_back(owner_copy), uint32_t(extra_images->size() - 1))
                     : retain_batch_image(owner_copy);
@@ -2160,14 +2151,8 @@ struct Raster::Impl {
                 } else {
                     for (auto &fm : fast_samp_memo)
                         if (fm.cache_idx == sc_idx) fm = {};
-                    std::vector<Packet::TextureUse> saved_uses;
-                    std::vector<Bindings::Ref> saved_slots;
-                    std::vector<ImagePtr> saved_imgs;
-                    const uint64_t ep = batch_retain_epoch;
-                    save_prior_draw_refs(saved_uses, saved_slots, saved_imgs);
                     auto [sampler, owner] = resources.sampler(resolved.key);
                     auto sampler_ref = device.descriptors().sampler(sampler, std::move(owner), r);
-                    restore_prior_draw_refs(ep, saved_uses, saved_slots, saved_imgs);
                     samp_slot_ptr = sampler_ref.get();
                     sc.key = resolved.key;
                     sc.ref = std::move(sampler_ref);
@@ -2594,8 +2579,7 @@ struct Raster::Impl {
             capture_images.clear();
             (void)r.commands();
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
-            uint32_t cap_tex_first = 0;
-            const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,cap_tex_first,&refs,&capture_images);
+            const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,&refs,&capture_images);
             for (const auto &texture : capture_textures) {
                 r.queue_image_access(capture_images[texture.view.batch_idx],texture.view.range,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -3020,12 +3004,13 @@ struct Raster::Impl {
         const uint64_t draw_batch_epoch = batch_retain_epoch;
         uint32_t tex_first = uint32_t(pending_textures.size());
         VkImageAspectFlags depth_feedback_aspects = 0;
-        const bool vs_soft = texture_records(s,true,prog.vs.reflection.textures,att,vs_tex_records,pending_textures,tex_first,
+        const bool vs_soft = texture_records(s,true,prog.vs.reflection.textures,att,vs_tex_records,pending_textures,
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
-        const bool ps_soft = texture_records(s,false,prog.ps.reflection.textures,att,ps_tex_records,pending_textures,tex_first,
+        const bool ps_soft = texture_records(s,false,prog.ps.reflection.textures,att,ps_tex_records,pending_textures,
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
         att.depth_feedback = (depth_feedback_aspects != 0);
         dyn.feedback_aspects = depth_feedback_aspects;
+        if (batch_retain_epoch != draw_batch_epoch) tex_first = 0;
         const uint32_t tex_count = uint32_t(pending_textures.size()) - tex_first;
         uint16_t att_idx;
         if (!batch_attachments.empty() && batch_retain_epoch == draw_batch_epoch &&
