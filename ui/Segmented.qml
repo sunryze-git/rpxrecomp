@@ -22,7 +22,7 @@ Item {
         radius: Theme.rControl
         color: Theme.raised2
         border.color: Theme.hairline
-        FocusRing { visible: control.activeFocus; radius: parent.radius }
+        FocusRing { visible: control.activeFocus }
     }
     Rectangle {
         readonly property Item target: repeater.count > control.currentIndex ? repeater.itemAt(control.currentIndex) : null

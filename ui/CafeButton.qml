@@ -34,7 +34,7 @@ Button {
             : (control.down ? Theme.pressed : control.hovered ? Theme.hovered : Theme.raised2)
         Behavior on color { ColorAnimation { duration: 100 } }
 
-        FocusRing { visible: control.visualFocus; radius: parent.radius }
+        FocusRing { visible: control.activeFocus }
     }
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 }

@@ -35,7 +35,7 @@ Slider {
         color: Theme.ink
         scale: control.pressed ? 1.12 : 1
         Behavior on scale { NumberAnimation { duration: 100 } }
-        FocusRing { visible: control.visualFocus; radius: parent.radius }
+        FocusRing { visible: control.activeFocus }
     }
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 }

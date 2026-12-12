@@ -4,6 +4,15 @@ import Cafe.Ui
 // The manager: a top bar with the sections, and the current section below it.
 Item {
     id: shell
+    readonly property bool narrow: width < 900
+    readonly property int gutter: narrow ? Theme.s5 : Theme.s6
+    // The panel becomes visible on the first frame of its fade-in.
+    onVisibleChanged: if (visible && running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
+    onActiveFocusChanged: if (activeFocus && !running) Qt.callLater(focusIfEmpty)
+    function focusIfEmpty() {
+        if (activeFocus && visible) focusTab()
+    }
+
     property alias page: nav.current
     property bool running: false
     property bool starting: false
@@ -53,11 +62,11 @@ Item {
     Item {
         id: bar
         width: parent.width
-        height: 64
+        height: shell.height < 600 ? 60 : 68
 
         Text {
             id: brand
-            x: Theme.s6
+            x: shell.gutter
             anchors.verticalCenter: parent.verticalCenter
             text: "Cafe"
             color: Theme.ink
@@ -67,7 +76,7 @@ Item {
 
         Row {
             id: tabs
-            x: brand.x + brand.width + Theme.s5
+            x: brand.x + brand.width + (shell.narrow ? Theme.s3 : Theme.s5)
             height: parent.height
             Repeater {
                 id: tabItems
@@ -77,14 +86,18 @@ Item {
                     required property string modelData
                     required property int index
                     readonly property bool selected: nav.current === index
-                    width: label.implicitWidth + 2 * Theme.s4
+                    width: label.implicitWidth + 2 * (shell.narrow ? Theme.s3 : Theme.s4)
                     height: tabs.height
-                    activeFocusOnTab: true
-                    Keys.onReturnPressed: nav.current = index
-                    Keys.onSpacePressed: nav.current = index
+                    activeFocusOnTab: selected
+                    Keys.onReturnPressed: shell.step(true)
+                    Keys.onEnterPressed: shell.step(true)
+                    Keys.onSpacePressed: shell.step(true)
                     Keys.onDownPressed: shell.step(true)
-                    Keys.onLeftPressed: tabItems.itemAt(Math.max(0, index - 1)).forceActiveFocus()
-                    Keys.onRightPressed: tabItems.itemAt(Math.min(tabItems.count - 1, index + 1)).forceActiveFocus()
+                    Keys.onLeftPressed: shell.switchTab(-1)
+                    Keys.onRightPressed: {
+                        if (index + 1 < tabItems.count) shell.switchTab(1)
+                        else (shell.running ? resumeButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
+                    }
                     Accessible.role: Accessible.PageTab
                     Accessible.name: modelData
                     Accessible.selected: selected
@@ -94,17 +107,18 @@ Item {
                         id: label
                         anchors.centerIn: parent
                         text: tab.modelData
-                        color: tab.selected ? Theme.ink : Theme.muted
+                        color: tab.selected || hover.hovered ? Theme.ink : Theme.muted
                         font.pixelSize: Theme.tLabel
-                        font.weight: Font.Medium
+                        font.weight: tab.selected ? Font.DemiBold : Font.Medium
                     }
                     Rectangle {
                         anchors.centerIn: parent
                         width: parent.width - Theme.s2
                         height: 36
                         radius: Theme.rControl
-                        color: "transparent"
-                        FocusRing { visible: tab.activeFocus; radius: parent.radius }
+                        color: hover.hovered ? Theme.hovered : "transparent"
+                        z: -1
+                        FocusRing { visible: tab.activeFocus }
                     }
                     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: { nav.current = tab.index; tab.forceActiveFocus() } }
@@ -114,8 +128,8 @@ Item {
 
         Rectangle {
             readonly property Item target: tabItems.count > nav.current ? tabItems.itemAt(nav.current) : null
-            y: bar.height - 2
-            height: 2
+            y: bar.height - 3
+            height: 3
             radius: 1
             color: Theme.accent
             x: target ? tabs.x + target.x + Theme.s4 : 0
@@ -125,47 +139,59 @@ Item {
         }
 
         Row {
+            anchors.right: actions.left
+            anchors.rightMargin: Theme.s4
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+            visible: statusText.width >= Math.min(64, statusText.implicitWidth)
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 8
+                height: 8
+                radius: 4
+                Accessible.ignored: true
+                color: shell.running || NandStore.exists ? Theme.good : Theme.danger
+            }
+            Text {
+                id: statusText
+                width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
+                elide: Text.ElideRight
+                text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+            }
+        }
+        Row {
+            id: actions
             anchors.right: parent.right
-            anchors.rightMargin: Theme.s6
+            anchors.rightMargin: shell.gutter
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
 
-            Row {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Theme.s2
-                rightPadding: Theme.s2
-                Rectangle {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 8
-                    height: 8
-                    radius: 4
-                    Accessible.ignored: true
-                    color: shell.running || NandStore.exists ? Theme.good : Theme.danger
-                }
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Math.min(implicitWidth, Math.max(0, shell.width - tabs.x - tabs.width - (shell.running ? 310 : 150)))
-                    elide: Text.ElideRight
-                    visible: width > 40
-                    text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
-                    color: Theme.muted
-                    font.pixelSize: Theme.tBody
-                }
-            }
             CafeButton {
+                id: resumeButton
+                Keys.onLeftPressed: shell.focusTab()
+                KeyNavigation.right: stopButton
                 visible: shell.running
                 text: "Resume"
                 primary: true
                 onClicked: shell.resume()
             }
             CafeButton {
+                id: stopButton
                 visible: shell.running
+                KeyNavigation.right: quitButton
                 text: "Stop"
                 danger: true
                 quiet: true
                 onClicked: shell.stop()
             }
             CafeButton {
+                id: quitButton
+                Keys.onLeftPressed: {
+                    if (shell.running) stopButton.forceActiveFocus(Qt.BacktabFocusReason)
+                    else shell.focusTab()
+                }
                 text: "Quit"
                 quiet: true
                 onClicked: Qt.quit()

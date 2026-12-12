@@ -30,7 +30,7 @@ Switch {
             color: control.checked ? Theme.accentInk : Theme.ink
             Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
-        FocusRing { visible: control.visualFocus; radius: parent.radius }
+        FocusRing { visible: control.activeFocus }
     }
     contentItem: Item {}
     HoverHandler { cursorShape: Qt.PointingHandCursor }
