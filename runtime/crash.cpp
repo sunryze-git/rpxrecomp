@@ -148,6 +148,51 @@ void guest_registers(const Process &process, const PPCContext &ctx) {
     emit(kFile, "  fpscr %08X  core %u\n", ctx.fpscr, ctx.core);
 }
 
+// Reads up to size bytes of guest memory, stopping at the first unmapped page.
+size_t read_bytes(const Process &process, uint32_t addr, uint8_t *out, size_t size) {
+    size_t done = 0;
+    while (done < size) {
+        size_t chunk = std::min<size_t>(size - done, 0x1000 - (addr + done) % 0x1000);
+        iovec local{out + done, chunk}, remote{process.mem + addr + done, chunk};
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)chunk) break;
+        done += chunk;
+    }
+    return done;
+}
+
+// What the registers point at, with the stack: an assert's file, message and arguments are
+// strings or structures the registers address.
+void guest_memory(const Process &process, const PPCContext &ctx) {
+    constexpr size_t kBytes = 64, kStack = 256;
+    uint8_t bytes[kStack];
+    auto dump = [&](const char *name, uint32_t addr, size_t size) {
+        size_t count = read_bytes(process, addr, bytes, size);
+        if (!count) return;
+        emit(kFile, "  %s -> %08X\n", name, addr);
+        for (size_t row = 0; row < count; row += 16) {
+            emit(kFile, "    %08X ", addr + (uint32_t)row);
+            char text[17] = "";
+            for (size_t i = 0; i < 16; i++) {
+                if (row + i < count) {
+                    emit(kFile, " %02X", bytes[row + i]);
+                    text[i] = bytes[row + i] >= 0x20 && bytes[row + i] < 0x7F ? (char)bytes[row + i] : '.';
+                } else emit(kFile, "   ");
+            }
+            emit(kFile, "  %s\n", text);
+        }
+    };
+    emit(kFile, "\nguest memory at registers:\n");
+    dump("stack r1", ctx.r[1], kStack);
+    for (int i = 0; i < 32; i++) {
+        if (i == 1 || ctx.r[i] < 0x10000) continue;
+        bool seen = false;
+        for (int j = 0; j < i; j++) seen |= ctx.r[j] == ctx.r[i];
+        char name[8];
+        snprintf(name, sizeof name, "r%d", i);
+        if (!seen) dump(name, ctx.r[i], kBytes);
+    }
+}
+
 void recent_imports(const GuestThread &thread, uint32_t count, const char *indent) {
     count = std::min({count, thread.import_calls, GuestThread::kRecentImports});
     for (uint32_t n = thread.import_calls - count; n != thread.import_calls; n++) {
@@ -291,6 +336,7 @@ void write_report(const char *kind, const char *reason, const ucontext_t *contex
     if (process && ctx) {
         emit(kFile, "\nguest registers (as of the last call into the runtime):\n");
         guest_registers(*process, *ctx);
+        guest_memory(*process, *ctx);
     }
     if (thread) {
         emit(kFile, "\nlast imports called, oldest first:\n");

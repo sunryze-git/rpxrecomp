@@ -57,7 +57,8 @@ Build a title with `--nand` to leave out its `vol`; it then runs on the NAND, wh
 When the program faults, aborts, or stops on a fatal error such as `OSPanic`, the runtime prints
 the reason with the guest and host call stacks. Host frames in the program's `.so` are named by
 the recompiled function they are in (`fn_<guest address>`). It also writes
-`recomp-crash-<time>-<pid>.txt`, which adds the guest registers, the last 16 imports the thread
+`recomp-crash-<time>-<pid>.txt`, which adds the guest registers, hex dumps of the stack and of the
+memory each register points at (an `OSPanic`'s message and arguments), the last 16 imports the thread
 called, and each guest thread's state (running, sleeping, or the mutex, event or queue it waits
 on), call stack and last imports. Guest registers are as of the thread's last call into the
 runtime, since translated code keeps some in host registers in between. SIGQUIT (`Ctrl+\`)
