@@ -9,6 +9,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -142,6 +143,28 @@ struct EventLoop {
 
 EventLoop loop;
 
+std::string read_self_exe() {
+    std::string path(4096, '\0');
+    for (;;) {
+        const ssize_t n = readlink("/proc/self/exe", path.data(), path.size());
+        if (n <= 0) return {};
+        if (size_t(n) < path.size()) {
+            path.resize(size_t(n));
+            return path;
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+// Captured before main so a later rebuild replacing the binary does not leave us with " (deleted)".
+const std::string g_startup_exe = read_self_exe();
+
+bool executable_regular_file(const std::string &path) {
+    if (path.empty() || path[0] != '/') return false;
+    struct stat info{};
+    return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && access(path.c_str(), X_OK) == 0;
+}
+
 // Before the host starts over. The library shows stderr in its log through a pipe that dies with this
 // process, and keeps the real one in CAFE_STDERR_FD: the new process must start on the real one or its
 // first message is a broken pipe.
@@ -196,19 +219,21 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         std::vector<std::string> words;
         std::ifstream command("/proc/self/cmdline", std::ios::binary);
         for (std::string word; std::getline(command, word, '\0');) words.push_back(word);
+        if (words.empty()) words.push_back(g_startup_exe.empty() ? "/proc/self/exe" : g_startup_exe);
         std::vector<char *> arguments;
         for (auto &word : words) arguments.push_back(word.data());
         arguments.push_back(nullptr);
         prepare_exec();
-        execv("/proc/self/exe", arguments.data());
+        reexec_self(g_startup_exe, arguments.data());
         quit(1);
     };
     host.stop = [](void *) {
         if (loop.library.titles.empty()) return quit(0);
         // The guest cannot be unloaded: start over at the library.
-        char program[] = "/proc/self/exe", *arguments[] = {program, nullptr};
+        std::string program = g_startup_exe.empty() ? "/proc/self/exe" : g_startup_exe;
+        char *arguments[] = {program.data(), nullptr};
         prepare_exec();
-        execv(program, arguments);
+        reexec_self(g_startup_exe, arguments);
         quit(1);
     };
     host.user = &session;
@@ -360,6 +385,13 @@ int run() {
     loop.returned = true;
     loop.changed.notify_all();
     return loop.status;
+}
+
+const std::string &startup_executable_path() { return g_startup_exe; }
+
+void reexec_self(const std::string &original_path, char *const *arguments) {
+    if (executable_regular_file(original_path)) execv(original_path.c_str(), arguments);
+    execv("/proc/self/exe", arguments);
 }
 
 void close() {
