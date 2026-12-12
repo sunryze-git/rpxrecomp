@@ -187,6 +187,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // The GamePad's window shares the engine, and with it the preferences.
     QQuickView gamepad_view(view.engine(), nullptr);
     for (QQuickView *window : {&view, &gamepad_view}) {
+        // Wayland screencasts can stall the GUI thread on swap. Animations and guest flips already pace frames.
+        if (QGuiApplication::platformName().startsWith("wayland")) {
+            auto format = window->requestedFormat();
+            format.setSwapInterval(0);
+            window->setFormat(format);
+        }
         window->setVulkanInstance(&instance);
         window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
         QQuickGraphicsConfiguration config;
