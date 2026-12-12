@@ -1,13 +1,14 @@
 //! C source generation for an analyzed program.
 
 use crate::analysis::{Function, Program};
+use crate::output::Output;
 use crate::overrides::Overrides;
 use crate::ppc::{self, Flow, Insn, LOAD, SAVE};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const CHUNK_BYTES: usize = 1 << 20;
 
@@ -321,24 +322,29 @@ impl Emitter<'_> {
 
     fn jump(&mut self, function: &Function, addr: u32, target: u32) -> String {
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
-            format!("{SAVE} TAIL imp_{}(c);", self.import_base + import)
-        } else if function.labels.contains(&target) {
-            let barrier = if target <= addr {
+            let poll = if self.options.interrupt_tests {
                 self.back_edge(addr)
             } else {
                 String::new()
             };
+            return format!("{poll}{SAVE} TAIL imp_{}(c);", self.import_base + import);
+        }
+        let barrier = if target <= addr {
+            self.back_edge(addr)
+        } else {
+            String::new()
+        };
+        if function.labels.contains(&target) {
             format!("{barrier}goto L_{target:08X};")
         } else if self.program.entries.contains(&target) {
-            format!("{SAVE} TAIL fn_{target:08X}(c);")
+            format!("{barrier}{SAVE} TAIL fn_{target:08X}(c);")
         } else {
             self.stats.bad_branches += 1;
             format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {target:#x}); return;")
         }
     }
 
-    /// A direct call, after its LR update. Empty for a call to the next instruction, which only
-    /// sets LR.
+    /// A direct call, after its LR update and any condition side effects.
     fn call(&mut self, addr: u32, target: u32) -> String {
         let next = addr + 4;
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
@@ -371,8 +377,20 @@ impl Emitter<'_> {
             };
             write!(text, " case {case:#x}: {barrier}goto L_{case:08X};").unwrap();
         }
-        write!(text, " default: {SAVE} TAIL ppc_lookup(ctr)(c); }}").unwrap();
+        write!(text, " default: {} }}", self.indirect_jump(addr)).unwrap();
         text
+    }
+
+    fn indirect_jump(&self, addr: u32) -> String {
+        if self.options.interrupt_tests {
+            // Capture the target before the handler can change CTR.
+            let poll = self.back_edge(addr);
+            format!(
+                "{{ uint32_t target = ctr; if (target <= {addr:#x}u) {{ {poll}}} {SAVE} TAIL ppc_lookup(target)(c); }}"
+            )
+        } else {
+            format!("{SAVE} TAIL ppc_lookup(ctr)(c);")
+        }
     }
 
     /// Writes the function. The registers it uses in loops live in locals, loaded at entry and
@@ -535,7 +553,10 @@ impl Emitter<'_> {
             // A call sets LR whether or not its condition holds.
             let link = format!("c->lr = {next:#x};");
             let linked = |body: String| {
-                if body.is_empty() {
+                // Even when both paths lead to the next instruction, BO may decrement CTR.
+                if body.is_empty() && insn.op() == 16 && insn.bo() & 4 == 0 {
+                    format!("{link} --ctr;")
+                } else if body.is_empty() {
                     link.clone()
                 } else {
                     format!("{link} {}", guard(body))
@@ -581,10 +602,10 @@ impl Emitter<'_> {
                                 .extend(cases.iter().filter(|case| function.labels.contains(case)));
                             self.switch(function, addr, cases)
                         }
-                        None => format!("{SAVE} TAIL ppc_lookup(ctr)(c);"),
+                        None => self.indirect_jump(addr),
                     }
                 }
-                Flow::CondIndirectJump => guard(format!("{SAVE} TAIL ppc_lookup(ctr)(c);")),
+                Flow::CondIndirectJump => guard(self.indirect_jump(addr)),
                 Flow::IndirectCall if insn.0 >> 1 & 0x3FF == 16 => format!(
                     "{{ uint32_t target = c->lr; {} }}",
                     linked(format!("{SAVE} ppc_lookup(target)(c); {LOAD}"))
@@ -812,52 +833,15 @@ fn tables<'a>(
     (text, image, blobs)
 }
 
-/// Generated files. A file whose contents did not change keeps its timestamp, so make rebuilds
-/// only what changed.
-struct Output<'a> {
-    dir: &'a Path,
-    written: HashSet<String>,
-}
-
-impl Output<'_> {
-    fn write(&mut self, name: String, contents: &[u8]) -> io::Result<()> {
-        let path = self.dir.join(&name);
-        if fs::read(&path).map_or(true, |old| old != contents) {
-            fs::write(path, contents)?;
-        }
-        self.written.insert(name);
-        Ok(())
-    }
-
-    /// Removes code and section files left from an earlier, larger program.
-    fn remove_stale(&self) -> io::Result<()> {
-        for entry in fs::read_dir(self.dir)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            let generated =
-                name.starts_with("code_") && name.ends_with(".c") || name.starts_with("sec_");
-            if generated && !self.written.contains(&name) {
-                fs::remove_file(self.dir.join(name))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn write(modules: &[Module], out: &Path, options: &Options) -> io::Result<Stats> {
-    fs::create_dir_all(out)?;
-    let mut output = Output {
-        dir: out,
-        written: HashSet::new(),
-    };
-
+pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
+    output.check(&options.app)?;
+    output.check(&format!("{}.so", options.app))?;
     let mut stats = Stats::default();
     let mut chunk = String::new();
-    let mut chunks = 0;
     let mut flush = |chunk: &mut String| -> io::Result<()> {
         let text = format!("#include \"recomp_funcs.h\"\n\n{chunk}");
-        output.write(format!("code_{chunks:03}.c"), text.as_bytes())?;
+        output.chunk(text.as_bytes())?;
         chunk.clear();
-        chunks += 1;
         Ok(())
     };
     for module in modules {
@@ -904,7 +888,7 @@ pub fn write(modules: &[Module], out: &Path, options: &Options) -> io::Result<St
     for host in modules.iter().flat_map(|m| m.overrides.functions.values()) {
         writeln!(header, "void host_{host}(PPCContext *c);").unwrap();
     }
-    output.write("recomp_funcs.h".into(), header.as_bytes())?;
+    output.write("recomp_funcs.h", header.as_bytes())?;
 
     let slot = options
         .slot
@@ -914,20 +898,19 @@ pub fn write(modules: &[Module], out: &Path, options: &Options) -> io::Result<St
             Slot::Master
         });
     let (text, image, blobs) = tables(modules, options.title_id, slot.mem_base());
-    output.write("recomp_tables.c".into(), text.as_bytes())?;
-    output.write("recomp_image.S".into(), image.as_bytes())?;
+    output.write("recomp_tables.c", text.as_bytes())?;
+    output.write("recomp_image.S", image.as_bytes())?;
     for (file, data) in blobs {
-        output.write(file, data)?;
+        output.blob(file, data)?;
     }
     let runtime = fs::canonicalize(&options.runtime)?;
     let makefile = format!(
-        "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\ninclude $(RUNTIME)/recomp.mk\n",
+        "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\n",
         runtime.display(),
         options.app,
         slot.mem_base()
     );
-    output.write("Makefile".into(), makefile.as_bytes())?;
-    output.remove_stale()?;
+    output.makefile(&makefile, "recomp")?;
     Ok(stats)
 }
 
@@ -1102,6 +1085,49 @@ mod tests {
             "if (--ctr != 0) { ppc_barrier(); if (ppc_attention(c)) { { c->r[3] = r3; c->ctr = ctr; } ppc_interrupt(c, 0x1008); { r3 = c->r[3]; ctr = c->ctr; } } goto L_00001004; }"
         ));
         assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn imported_tail_transfers_poll_for_interrupts() {
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0x4800_0010]);
+        rpx.import_branches.insert(0x1000, 0);
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert!(out.find("ppc_attention(c)").unwrap() < out.find("TAIL imp_0(c)").unwrap());
+        assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn linked_fallthrough_decrements_ctr_and_a_tail_cycle_takes_attention() {
+        // bdnzl .+4, mfctr r3, then two entries branching to each other.
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x4200_0005, 0x7C69_02A6, 0x4800_0004, 0x4BFF_FFFC],
+        );
+        rpx.data_pointers.extend([0x1008, 0x100C]);
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert_eq!(out.matches("ppc_attention(c)").count(), 1, "{out}");
+        assert!(!emit_all(&rpx).contains("ppc_attention"));
+        crate::tests::run_c(&format!(
+            r#"
+#include <stdlib.h>
+#include <unistd.h>
+#define PPC_MEM_BASE 0ull
+#include "ppc.h"
+void fn_00001008(PPCContext *);
+void fn_0000100C(PPCContext *);
+void ppc_interrupt(PPCContext *c, uint32_t pc) {{
+    exit(pc != 0x100c || c->lr != 0x1004 || c->ctr != 1 || c->r[3] != 1);
+}}
+{out}
+int main(void) {{
+    PPCContext c = {{ .ctr = 2, .attention = 1 }};
+    alarm(2);
+    fn_00001000(&c);
+    return 1;
+}}
+"#
+        ));
     }
 
     #[test]
@@ -1337,23 +1363,7 @@ mod tests {
              c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\
              if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0) return 1;\n  }\n  return 0;\n}\n",
         );
-        let dir = std::env::temp_dir().join(format!("rpxrecomp-setjmp-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (file, binary) = (dir.join("test.c"), dir.join("test"));
-        fs::write(&file, source).unwrap();
-        let compile = std::process::Command::new("cc")
-            .args(["-std=gnu2x", "-O2", "-w", "-I"])
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
-            .arg(&file)
-            .arg("-o")
-            .arg(&binary)
-            .arg("-lm")
-            .status()
-            .unwrap();
-        assert!(compile.success());
-        let status = std::process::Command::new(&binary).status().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-        assert!(status.success());
+        crate::tests::run_c(&source);
     }
 
     #[test]

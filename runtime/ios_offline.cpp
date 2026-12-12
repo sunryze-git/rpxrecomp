@@ -1,14 +1,11 @@
-// Network services of a console that is offline: NIM's /dev/nim and /dev/boss, NET's /dev/ac_main,
-// /dev/ndm and /dev/socket, and NSEC's /dev/nsec/nssl.
+// Network services that stay offline: NIM's /dev/nim and /dev/boss, and NET's /dev/ac_main and
+// /dev/ndm. Sockets and TLS reach the host's network (ios_socket.cpp, ios_nssl.cpp).
 //
-// The nn::ipc devices (all but the last two) take one IOS_Ioctlv 0 whose output group holds the request
+// These nn::ipc devices take one IOS_Ioctlv 0 whose output group holds the request
 // {1, interface, 0, method, parameters} followed by the vectors of input data, and whose input group
 // holds the reply {nn::Result, value} followed by the vectors of output data (read from nn_act.rpl,
 // journal 2026-12-03). Every method succeeds and returns zeros: no connection, no tasks, no downloads.
 // BOSS also keeps the news storage the Menu registers.
-//
-// /dev/socket and /dev/nsec/nssl open, and every command fails: no socket reaches a network, and no TLS
-// library is available.
 #include "ios.h"
 #include "runtime.h"
 #include <cstring>
@@ -18,10 +15,6 @@ namespace {
 
 constexpr uint32_t kSuccess = 0;
 constexpr uint32_t kParameters = 0x10;
-// A socket error as FPD's SOShim decodes it (0xe313b300): category 0xA, the low half the errno.
-// SO_ENETUNREACH is 30 in NET's errno names (0x12301938).
-constexpr int32_t kSocketNetworkUnreachable = (int32_t)0xFFF5001E;
-constexpr int32_t kNsslGeneric = -1; // NSSL_ERROR_GENERIC, wut nsysnet/nssl.h
 
 class Offline : public ios::Device {
     const char *name;
@@ -96,27 +89,9 @@ public:
     Boss() : Offline("boss") {}
 };
 
-class Unavailable : public ios::Device {
-    const char *name;
-    int32_t error;
-    std::set<uint32_t> reported;
-
-    int32_t fail(uint32_t command) {
-        if (reported.insert(command).second) log_line("%s: command 0x%x fails, as offline", name, command);
-        return error;
-    }
-
-public:
-    Unavailable(const char *name, int32_t error) : name(name), error(error) {}
-    int32_t ioctl(int32_t, const ios::Ioctl &request) override { return fail(request.cmd); }
-    int32_t ioctlv(int32_t, const ios::Ioctlv &request) override { return fail(request.cmd); }
-};
-
 const ios::Registration g_nim("/dev/nim", std::make_unique<Offline>("nim"));
 const ios::Registration g_boss("/dev/boss", std::make_unique<Boss>());
 const ios::Registration g_ac("/dev/ac_main", std::make_unique<Offline>("ac"));
 const ios::Registration g_ndm("/dev/ndm", std::make_unique<Offline>("ndm"));
-const ios::Registration g_socket("/dev/socket", std::make_unique<Unavailable>("socket", kSocketNetworkUnreachable));
-const ios::Registration g_nssl("/dev/nsec/nssl", std::make_unique<Unavailable>("nssl", kNsslGeneric));
 
 } // namespace

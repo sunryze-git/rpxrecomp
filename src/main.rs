@@ -5,12 +5,14 @@ mod arm;
 mod emit;
 mod iosu;
 mod nand;
+mod output;
 mod overrides;
 mod ppc;
 mod rpx;
 mod title;
 
 use overrides::Coreinit;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -30,58 +32,59 @@ fn align_up(value: u32, align: u32) -> u32 {
     (value + align - 1) & !(align - 1)
 }
 
-/// Loads the executable at its link addresses and each library after the previous module. A second
-/// pass links data imports to the data exports the first pass found, leaving out coreinit's
-/// unbound exports.
+/// Place each module once. Bind imported data after all the exports have final addresses.
 fn load(
     inputs: &[PathBuf],
     coreinit: Option<&Coreinit>,
-) -> Result<Vec<(String, rpx::Rpx)>, String> {
-    let unlinked = place(inputs, &rpx::DataExports::new())?;
-    let mut data_exports = rpx::DataExports::new();
-    for (name, module) in &unlinked {
-        let bound = |export: &rpx::Export| match coreinit {
-            Some(coreinit) if is_coreinit(name) => coreinit.binds(&export.name),
-            _ => true,
-        };
-        for export in module.exports.iter().filter(|e| !e.is_func && bound(e)) {
-            data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
-        }
-    }
-    if data_exports.is_empty() {
-        return Ok(unlinked);
-    }
-    place(inputs, &data_exports)
-}
-
-fn is_coreinit(module: &str) -> bool {
-    module.eq_ignore_ascii_case("coreinit")
-}
-
-fn place(
-    inputs: &[PathBuf],
-    data_exports: &rpx::DataExports,
+    mut discovered: HashMap<PathBuf, rpx::Rpx>,
 ) -> Result<Vec<(String, rpx::Rpx)>, String> {
     let mut modules: Vec<(String, rpx::Rpx)> = Vec::new();
     let mut placed = Placed::default();
+    let mut shifts = Vec::new();
+    let mut data_exports = rpx::DataExports::new();
     for (index, input) in inputs.iter().enumerate() {
-        let file = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let mut module = match discovered.remove(input) {
+            Some(module) => module,
+            None => rpx::Rpx::read(input)?,
+        };
         let name = input
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut shift = rpx::Shift::default();
-        if !modules.is_empty() {
-            let linked = rpx::Rpx::parse(&file, shift, data_exports)?;
-            shift = placed.shift_for(&linked, index);
-        }
-        let module = rpx::Rpx::parse(&file, shift, data_exports)
-            .map_err(|e| format!("{}: {e}", input.display()))?;
+        let shift = if let Some((_, main)) = modules.first() {
+            // All guest threads start with the main executable's r13 and r2.
+            module.sda_base = main.sda_base;
+            module.sda2_base = main.sda2_base;
+            placed.shift_for(&module, index)
+        } else {
+            rpx::Shift::default()
+        };
+        shifts.push(
+            module
+                .place(shift)
+                .map_err(|e| format!("{}: {e}", input.display()))?,
+        );
         placed.add(&module);
+        let bound = |export: &rpx::Export| match coreinit {
+            Some(coreinit) if is_coreinit(&name) => coreinit.binds(&export.name),
+            _ => true,
+        };
+        for export in module.exports.iter().filter(|e| !e.is_func && bound(e)) {
+            data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
+        }
         modules.push((name, module));
     }
+    for ((input, (_, module)), shifts) in inputs.iter().zip(&mut modules).zip(shifts) {
+        module
+            .link(&shifts, &data_exports)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+    }
     Ok(modules)
+}
+
+fn is_coreinit(module: &str) -> bool {
+    module.eq_ignore_ascii_case("coreinit")
 }
 
 /// The highest code and data addresses the modules placed so far occupy.
@@ -123,6 +126,26 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(crate) fn run_c(source: &str) {
+        let scratch = title::Staging::new(&std::env::temp_dir().join("test")).unwrap();
+        let file = scratch.path.join("test.c");
+        let binary = scratch.path.join("test");
+        std::fs::write(&file, source).unwrap();
+        assert!(
+            Command::new("cc")
+                .args(["-std=gnu2x", "-O1", "-w", "-I"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+                .arg(file)
+                .arg("-o")
+                .arg(&binary)
+                .arg("-lm")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(Command::new(binary).status().unwrap().success());
+    }
 
     #[test]
     fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
@@ -276,14 +299,21 @@ fn run() -> Result<(), String> {
                     inputs.push(title::coreinit(&dir)?);
                 }
             }
-            recompile(&inputs, &output, &options, coreinit.as_ref(), inputs.len())?;
+            recompile(
+                &inputs,
+                &output,
+                &options,
+                coreinit.as_ref(),
+                HashMap::new(),
+                inputs.len(),
+            )?;
             if !build {
-                println!("build with: make -C {} -j", output.display());
+                println!("build with: make -C {} -f Makefile -j", output.display());
                 return Ok(());
             }
-            run_make(&output)?;
+            run_make(&output, "all")?;
             if clean {
-                clean_intermediates(&output)?;
+                run_make(&output, "clean-intermediates")?;
             }
             println!("run with: {}", output.join(&options.app).display());
             Ok(())
@@ -291,39 +321,17 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn run_make(dir: &Path) -> Result<(), String> {
+fn run_make(dir: &Path, target: &str) -> Result<(), String> {
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let status = Command::new("make")
         .arg("-C")
         .arg(dir)
+        .args(["-f", "Makefile", target])
         .arg(format!("-j{jobs}"))
         .status()
         .map_err(|e| format!("make: {e}"))?;
     if !status.success() {
         return Err(format!("make: {status}"));
-    }
-    Ok(())
-}
-
-/// Removes intermediate generated C, assembly, section binaries, objects and Makefile from a flat
-/// build directory (such as a bare RPX or IOSU output directory), keeping only linked outputs.
-fn clean_intermediates(dir: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_intermediate = name == "Makefile"
-            || name == "decls.h"
-            || name == "recomp_funcs.h"
-            || name.ends_with(".c")
-            || name.ends_with(".o")
-            || name.ends_with(".S")
-            || name.ends_with(".bin");
-        if is_intermediate && path.is_file() {
-            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
     }
     Ok(())
 }
@@ -363,18 +371,19 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
         return std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
     }
     let output = output.ok_or(USAGE)?;
-    let stats = iosu::write(&image, &pids, &output, &runtime)?;
+    let files = output::Output::new(&output, &[input]).map_err(|e| e.to_string())?;
+    let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
     println!(
         "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
         stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
     );
     if !build {
-        println!("build with: make -C {} -j", output.display());
+        println!("build with: make -C {} -f Makefile -j", output.display());
         return Ok(());
     }
-    run_make(&output)?;
+    run_make(&output, "all")?;
     if clean {
-        clean_intermediates(&output)?;
+        run_make(&output, "clean-intermediates")?;
     }
     Ok(())
 }
@@ -393,13 +402,19 @@ fn recompile_title(
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
+    let mut discovered = HashMap::new();
     let mut inputs = vec![title.program.clone()];
     inputs.extend(title.libraries.iter().cloned());
     let first_system_module = inputs.len();
     match system_libraries {
         Some(dir) => {
             let all_of_coreinit = matches!(coreinit, Some(Coreinit::All));
-            inputs.extend(title::system_libraries(dir, title, all_of_coreinit)?);
+            inputs.extend(title::system_libraries(
+                dir,
+                title,
+                all_of_coreinit,
+                &mut discovered,
+            )?);
             if options.real_gx2 {
                 title::add_graphics(&mut inputs, dir)?;
             }
@@ -421,7 +436,14 @@ fn recompile_title(
     options.title_id = title.id;
     options.app = format!("../{}", title.name);
     let sources = output.join("build");
-    recompile(&inputs, &sources, &options, coreinit, first_system_module)?;
+    recompile(
+        &inputs,
+        &sources,
+        &options,
+        coreinit,
+        discovered,
+        first_system_module,
+    )?;
 
     if use_nand {
         println!("no vol: run with RECOMP_NAND, or with the NAND made by rpxrecomp nand init");
@@ -441,12 +463,12 @@ fn recompile_title(
     }
 
     if !build {
-        println!("build with: make -C {} -j", sources.display());
+        println!("build with: make -C {} -f Makefile -j", sources.display());
         return Ok(());
     }
-    run_make(&sources)?;
+    run_make(&sources, "all")?;
     if clean {
-        std::fs::remove_dir_all(&sources).map_err(|e| format!("{}: {e}", sources.display()))?;
+        run_make(&sources, "clean-intermediates")?;
     }
     println!("run with: {}", output.join(&title.name).display());
     Ok(())
@@ -459,13 +481,14 @@ fn recompile(
     output: &Path,
     options: &emit::Options,
     coreinit: Option<&Coreinit>,
+    discovered: HashMap<PathBuf, rpx::Rpx>,
     first_system_module: usize,
 ) -> Result<(), String> {
     if inputs.len() > 64 {
         return Err("at most 64 modules".into());
     }
 
-    let loaded = load(inputs, coreinit)?;
+    let loaded = load(inputs, coreinit, discovered)?;
     let mut modules = Vec::new();
     let mut import_base = 0;
     for (index, (name, rpx)) in loaded.iter().enumerate() {
@@ -498,7 +521,8 @@ fn recompile(
         });
         import_base += rpx.imports.len();
     }
-    let stats = emit::write(&modules, output, options).map_err(|e| e.to_string())?;
+    let files = output::Output::new(output, inputs).map_err(|e| e.to_string())?;
+    let stats = emit::write(&modules, files, options).map_err(|e| e.to_string())?;
 
     println!("{} instructions", stats.instructions);
     if stats.bad_branches != 0 {

@@ -60,6 +60,7 @@ const std::vector<Entry> &entries() {
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1", true},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0", true},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},
+            {"network", "engine", true, 0, 0, nullptr, "RECOMP_NETWORK", "0", true},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
         const struct { const char *name; int key; } keys[] = {
@@ -83,7 +84,12 @@ const Entry *find(const QString &name) {
 
 QString path(const Entry &entry) { return QString("%1/%2").arg(entry.group, entry.name); }
 
+bool reservedKey(int key) {
+    return key == Qt::Key_Escape || key == Qt::Key_F3 || key == Qt::Key_F11;
+}
+
 QVariant normalized(const Entry &entry, const QVariant &value) {
+    if (QString(entry.group) == "keyboard" && reservedKey(value.toInt())) return 0;
     switch (entry.fallback.typeId()) {
     case QMetaType::Bool: return value.toBool();
     case QMetaType::QString: return value.toString();
@@ -146,9 +152,9 @@ void Preferences::reset(const QString &group) {
         if (group == entry.group) set(entry.name, entry.fallback);
 }
 
-void Preferences::bind(const QString &button, int key) {
+bool Preferences::bind(const QString &button, int key) {
     const QString name = "bind." + button;
-    if (!find(name)) return;
+    if (!find(name) || reservedKey(key)) return false;
     if (key == Qt::Key_Enter) key = Qt::Key_Return;
     const QVariant previous = current[name];
     if (key) {
@@ -157,6 +163,7 @@ void Preferences::bind(const QString &button, int key) {
                 set(entry.name, previous);
     }
     set(name, key);
+    return true;
 }
 
 QString Preferences::keyName(int key) const {

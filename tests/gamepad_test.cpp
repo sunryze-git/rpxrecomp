@@ -282,6 +282,16 @@ void test_virtual_controller() {
     }
     {
         Gamepads pads;
+        // Keep physical controllers out of this test's local input state.
+        int count = 0;
+        auto *ids = SDL_GetGamepads(&count);
+        for (int i = 0; i < count; ++i) {
+            SDL_Event unplug{};
+            unplug.type = SDL_EVENT_GAMEPAD_REMOVED;
+            unplug.gdevice.which = ids[i];
+            pads.handle(unplug);
+        }
+        SDL_free(ids);
         CHECK(pads.available() && !pads.connected());
         SDL_VirtualJoystickDesc desc;
         SDL_INIT_INTERFACE(&desc);
@@ -293,8 +303,14 @@ void test_virtual_controller() {
         CHECK(id != 0);
         if (id) {
             SDL_PumpEvents();
-            SDL_Event event;
-            while (SDL_PollEvent(&event)) pads.handle(event);
+            auto poll = [&] {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    if ((event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) &&
+                        event.gdevice.which == id) pads.handle(event);
+                }
+            };
+            poll();
             CHECK(pads.connected());
             SDL_Joystick *joystick = SDL_OpenJoystick(id);
             SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
@@ -306,7 +322,7 @@ void test_virtual_controller() {
             SDL_CloseJoystick(joystick);
             SDL_DetachVirtualJoystick(id);
             SDL_PumpEvents();
-            while (SDL_PollEvent(&event)) pads.handle(event);
+            poll();
             CHECK(!pads.connected() && pads.state() == PadState{});
         }
     }

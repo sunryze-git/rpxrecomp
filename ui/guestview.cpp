@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -40,6 +41,7 @@ GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
 }
 
 GuestView::~GuestView() {
+    releaseInput();
     std::lock_guard guard(active_lock);
     std::erase(views, this);
     frame_pending = false; // a queued update for this view is dropped with it
@@ -82,7 +84,14 @@ void GuestView::focusInEvent(QFocusEvent *event) {
 
 void GuestView::focusOutEvent(QFocusEvent *event) {
     focused = false;
+    releaseInput();
     QQuickItem::focusOutEvent(event);
+}
+
+void GuestView::releaseInput() {
+    for (int key : std::as_const(held_keys)) host->key(host->user, key, false);
+    held_keys.clear();
+    cancelPointer();
 }
 
 void GuestView::setScreens(int value) {
@@ -136,19 +145,34 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
 
 void GuestView::keyPressEvent(QKeyEvent *event) {
     if (event->isAutoRepeat()) return;
+    held_keys.insert(event->key());
     host->key(host->user, event->key(), true);
 }
 
 void GuestView::keyReleaseEvent(QKeyEvent *event) {
-    if (event->isAutoRepeat()) return;
+    if (event->isAutoRepeat() || !held_keys.remove(event->key())) return;
     host->key(host->user, event->key(), false);
 }
 
+void GuestView::cancelPointer() {
+    if (std::exchange(dragging, false)) host->pointer(host->user, uint32_t(screens_), 0, 0, 0, 0, false);
+}
+
+void GuestView::mouseUngrabEvent() {
+    cancelPointer();
+    QQuickItem::mouseUngrabEvent();
+}
+
 void GuestView::pointer(QMouseEvent *event, bool pressed) {
+    dragging = pressed;
     host->pointer(host->user, uint32_t(screens_), float(event->position().x()), float(event->position().y()), float(width()),
                   float(height()), pressed);
 }
 
 void GuestView::mousePressEvent(QMouseEvent *event) { pointer(event, true); }
-void GuestView::mouseMoveEvent(QMouseEvent *event) { pointer(event, event->buttons() & Qt::LeftButton); }
-void GuestView::mouseReleaseEvent(QMouseEvent *event) { pointer(event, false); }
+void GuestView::mouseMoveEvent(QMouseEvent *event) {
+    if (dragging) pointer(event, event->buttons() & Qt::LeftButton);
+}
+void GuestView::mouseReleaseEvent(QMouseEvent *event) {
+    if (dragging) pointer(event, false);
+}

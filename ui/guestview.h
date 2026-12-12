@@ -3,6 +3,7 @@
 #pragma once
 #include "cafe_ui.h"
 #include <QQuickItem>
+#include <QSet>
 #include <atomic>
 
 class GuestView : public QQuickItem {
@@ -47,10 +48,15 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
 
 private:
     void compose();
+    void releaseInput();
+    void cancelPointer();
     void pointer(QMouseEvent *event, bool pressed);
+    QSet<int> held_keys;
+    bool dragging = false;
     CafeUiFrame frame{};
     int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     std::atomic<bool> has_frame{false}, focused{false};

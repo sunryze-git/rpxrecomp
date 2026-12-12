@@ -97,6 +97,12 @@ switches to a context saved on another host stack, are not handled.
   the code generation area requested in the title's `cos.xml` using MCP's prepare reply.
   The static recompiler can store generated PowerPC code there but cannot execute it.
   Network browsing is untested.
+- Titles reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and
+  `nlibcurl` only. Nintendo Network servers are gone and need a client certificate the runtime cannot
+  present, so online features of system titles still fail. `/dev/net/ifmgr/ncl` (netconf) is not
+  served, IPv6 and raw sockets are not supported, and `/dev/ac_main` still answers as offline to IOSU
+  processes. NSSL does not read a connection's options: it always checks the server's certificate
+  chain and name, unless `RECOMP_NSSL_VERIFY=0`.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
   title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show

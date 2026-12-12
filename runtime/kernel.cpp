@@ -190,7 +190,7 @@ KProcess *create_master() {
     uint64_t title = g_state.prepared ? g_state.prepared : g_state.loader.coldboot_title();
     g_state.prepared = 0;
     KProcess *master = create_resident(title, upid_for(title));
-    if (!master) fatal("title %016llX has no recompiled program", (unsigned long long)title);
+    if (!master) log("cannot load master title %016llX", (unsigned long long)title);
     return master;
 }
 
@@ -305,15 +305,19 @@ void recycle_if_ready() {
 
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
 // (the default-title sentinel after the master exits) keeps a title another process prepared.
-void prepare(KProcess &caller, uint64_t title) {
+int32_t prepare(KProcess &caller, uint64_t title) {
+    if (!g_state.system) return kError;
+    const TitleLoader &loader = g_state.loader;
     if (title == kDefaultTitleRequest || !title) {
-        if (!g_state.prepared) {
-            const TitleLoader &loader = g_state.loader;
-            g_state.prepared = loader.default_title ? loader.default_title() : loader.coldboot_title();
-        }
-    } else {
-        g_state.prepared = title;
+        title = g_state.prepared;
+        if (!title && loader.default_title) title = loader.default_title();
+        else if (!title && loader.coldboot_title) title = loader.coldboot_title();
     }
+    if (!title || (loader.has_title && !loader.has_title(title))) {
+        log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
+        return kError;
+    }
+    g_state.prepared = title;
     if (g_log) log("process %u prepared %016llX", caller.upid, (unsigned long long)g_state.prepared);
     if (caller.upid == kUpidRoot) {
         g_state.root_awaits_recycle = true;
@@ -321,6 +325,7 @@ void prepare(KProcess &caller, uint64_t title) {
     } else if (KProcess *master = find_master()) {
         post(*master, kExit);
     }
+    return 0;
 }
 
 // The cores of the foreground process have all released it.
@@ -612,8 +617,7 @@ void sc_acquire_done(PPCContext *c, KProcess &p) {
 // (title high, title low, arguments, size) from OSLaunchTitlel (0x02119784): 0 prepared, positive
 // pending (then polled with 0x6300), negative failed.
 void sc_prepare_title(PPCContext *c, KProcess &p) {
-    prepare(p, (uint64_t)ARG(0) << 32 | ARG(1));
-    RETURN(0);
+    RETURN(prepare(p, (uint64_t)ARG(0) << 32 | ARG(1)));
 }
 
 // (path, path length, arguments, size) from OSLaunchTitleByPathl (0x02019768). The Wii U Menu's
@@ -628,8 +632,7 @@ void sc_prepare_path(PPCContext *c, KProcess &p) {
         if (g_log) log("launch by path %s refused", path.c_str());
         RETURN(kError);
     }
-    prepare(p, (uint64_t)high << 32 | low);
-    RETURN(0);
+    RETURN(prepare(p, (uint64_t)high << 32 | low));
 }
 
 // __OSRecycle on each of root's cores (0x0211E2A0): once all three are in, the prepared title gets
@@ -642,13 +645,13 @@ void sc_recycle(PPCContext *c, KProcess &) {
     if (g_state.recycle_cores == kAllCores) {
         for (uint64_t loaded = os_ticks() + g_load_delay; os_ticks() < loaded;) sched_wait_until(loaded, &g_load_delay);
         g_state.recycle_cores = 0;
-        g_state.recycles++;
         if (!find_master()) create_master();
+        g_state.recycles++;
         sched_notify(&g_state.recycles);
     } else {
         for (uint32_t recycles = g_state.recycles; g_state.recycles == recycles;) sched_wait(&g_state.recycles);
     }
-    RETURN(0);
+    RETURN(find_master() ? 0 : kError);
 }
 
 // (args, size): what root passes for the error display (0xD4 bytes from Root_Start_Master).
@@ -881,6 +884,7 @@ bool exit_process() {
     if (g_log) log("process %u exits", p.upid);
     p.process->exiting = true;
     end_contexts(*p.process);
+    audio_close_stream();
     ios::close_process();
     iosu::close_title(p.upid);
     bool owned = g_state.foreground == &p;
@@ -924,7 +928,7 @@ bool exit_process() {
     return true;
 }
 
-void launch_title(uint64_t title_id) { prepare(find(current_process()), title_id); }
+int32_t launch_title(uint64_t title_id) { return prepare(find(current_process()), title_id); }
 
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size) {
     return request_switch(find(current_process()), target, args, size);

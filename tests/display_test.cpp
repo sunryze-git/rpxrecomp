@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 
@@ -46,10 +47,11 @@ int g_failures = 0;
         }                                                                   \
     } while (0)
 
-Process root_process, menu_process, app_process;
-Process *const root = &root_process, *const menu = &menu_process, *const app = &app_process;
+Process menu_process, app_process;
+Process *const menu = &menu_process, *const app = &app_process;
 
 void test_selection() {
+    constexpr uint64_t root = 1, menu = 2, app = 3;
     display::Selection selection;
     CHECK(!selection.shown());
     CHECK(selection.flipped(root, true)); // the first process that flips owns the display
@@ -68,6 +70,30 @@ void test_selection() {
     CHECK(!selection.flipped(root, true) && selection.shown() == menu);
     CHECK(selection.flipped(app, true) && selection.shown() == app);
     CHECK(!selection.flipped(menu, true));
+}
+
+// The old scan stays visible until a replacement at the same address supplies its own frame.
+void test_reused_process(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    Recorder presenter(device), guest(device);
+    Display display(device, presenter, nullptr);
+    std::optional<Process> title(std::in_place);
+    auto source = std::make_shared<Image>(device, VkExtent2D{32, 32});
+    guest.clear(source, {1, 0, 0, 1});
+    ImagePtr old;
+    {
+        Display::Producer scans(display, guest, *title);
+        scans.copy_scan(display::kTv, source);
+        old = scans.flip().images[display::kTv];
+    }
+    title.emplace();
+    display.set_owner(&*title);
+    Display::Producer next(display, guest, *title);
+    CHECK(!next.flip().images[display::kTv]);
+    CHECK(old && display.snapshot().images[display::kTv] == old);
+    next.copy_scan(display::kTv, source);
+    CHECK(next.flip().images[display::kTv] != old);
+    CHECK(display.snapshot().images[display::kTv] != old);
 }
 
 void test_scan_buffers(display::Graphics graphics) {
@@ -98,6 +124,56 @@ void test_scan_buffers(display::Graphics graphics) {
     scans.copy_scan(display::kTv,smaller);
     CHECK(display::flip(app).images[display::kTv].width == 64);
     CHECK(scans.flip().images[display::kTv]->extent.width == 32);
+}
+
+void test_ui_frames(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    Recorder presenter(device), guest(device);
+    Display display(device, presenter, nullptr);
+    Display::Producer scans(display, guest, *app);
+    constexpr VkExtent2D extent{120, 60};
+    CHECK(!display.ui_frame(3, extent));
+    auto source = std::make_shared<Image>(device, VkExtent2D{32, 32});
+    guest.clear(source, {1, 0, 0, 1});
+    scans.copy_scan(display::kTv, source);
+    scans.copy_scan(display::kDrc, source);
+    scans.flip();
+    auto first = display.ui_frame(3, extent);
+    CHECK(first && presenter.take_activity().submissions == 1);
+    // Scene updates while the guest is paused, then a flip with no new scan copy.
+    for (int i = 0; i < 120; ++i) CHECK(display.ui_frame(3, extent) == first);
+    scans.flip();
+    CHECK(display.ui_frame(3, extent) == first && presenter.take_activity().submissions == 0);
+    auto pad = display.ui_frame(2, extent);
+    CHECK(pad && pad != first);
+    scans.copy_scan(display::kTv, source);
+    scans.flip();
+    CHECK(display.ui_frame(2, extent) == pad);
+    CHECK(display.ui_frame(3, extent) != first && presenter.take_activity().submissions == 2);
+    display.set_sharp(true);
+    pad = display.ui_frame(2, extent);
+    display.ui_frame(3, extent);
+    display.set_arrangement(display::Arrangement::Stacked);
+    display.ui_frame(3, extent);
+    display.swap_screen_order(true);
+    display.ui_frame(3, extent);
+    display.set_gamepad_scale(0.5);
+    display.ui_frame(3, extent);
+    CHECK(display.ui_frame(2, extent) == pad);
+    CHECK(presenter.take_activity().submissions == 5);
+    display.show_gamepad(false);
+    display.ui_frame(3, extent);
+    CHECK(!display.layout_for(3).drc.w);
+    scans.copy_scan(display::kDrc, source);
+    scans.flip();
+    display.ui_frame(3, extent);
+    CHECK(presenter.take_activity().submissions == 1);
+    for (uint32_t i = 1; i <= 8; ++i) {
+        const VkExtent2D resized{extent.width + i, extent.height};
+        auto image = display.ui_frame(3, resized);
+        CHECK(image && display.ui_frame(3, resized) == image);
+    }
+    CHECK(presenter.take_activity().submissions == 8);
 }
 
 // After test_scan_buffers: the app shows a 32x32 TV frame and no GamePad frame.
@@ -184,7 +260,8 @@ void test_bindings() {
     display::g_stylus = true;
     display::on_pointer(gamepad, 500, 250, 1000, 500, true);
     CHECK(g_input.touched);
-    display::on_pointer(gamepad, 500, 250, 1000, 500, false);
+    display::on_pointer(gamepad, 0, 0, 0, 0, false);
+    CHECK(!g_input.touched);
 }
 
 void test_events() {
@@ -218,12 +295,15 @@ int main(int argc, char **argv) {
         }
         test_scan_buffers(graphics);
         test_saved_frames();
+        test_reused_process(graphics.device);
+        test_ui_frames(graphics.device);
         test_events();
     });
     int status = display::run();
     worker.join();
     CHECK(status == 0);
     display::close();
+    CHECK(display::validation_results().clean());
     fprintf(stderr, "display_test: %s\n", g_failures ? "FAILED" : "ok");
     return g_failures ? 1 : 0;
 }

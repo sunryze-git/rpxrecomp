@@ -14,7 +14,20 @@ int main() {
     };
     Preferences::setHost(&host);
     {
+        QSettings saved("cafe", "cafe");
+        saved.setValue("keyboard/bind.a", int(Qt::Key_F3));
+        saved.setValue("keyboard/bind.b", int(Qt::Key_F11));
+    }
+    {
         Preferences prefs;
+        assert(!prefs.integer("bind.a") && !prefs.integer("bind.b"));
+        prefs.reset("keyboard");
+        for (int key : {Qt::Key_F3, Qt::Key_F11, Qt::Key_Escape}) {
+            assert(!prefs.bind("a", key));
+            assert(prefs.integer("bind.a") == Qt::Key_Z);
+        }
+        assert(prefs.bind("a", Qt::Key_X));
+        assert(prefs.integer("bind.a") == Qt::Key_X && prefs.integer("bind.b") == Qt::Key_Z);
         assert(!prefs.integer("discordEnabled") && prefs.values()["discordId"].toString().isEmpty());
         prefs.set("discordId", "1234567890123456789");
         prefs.set("discordEnabled", true);
