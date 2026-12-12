@@ -22,7 +22,9 @@ struct Context {
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
-          scans(graphics.display, recorder, process) {}
+          scans(graphics.display, recorder, process) {
+        if (std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
+    }
 };
 
 void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
@@ -465,8 +467,9 @@ public:
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);
         if (stats)
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
+                     activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
                      (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
                      (unsigned long long)counts.flushes,counts.flush_ns / 1e6,

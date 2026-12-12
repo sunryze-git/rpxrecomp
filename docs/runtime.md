@@ -79,7 +79,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_GX2_LISTS` | Log display lists as they are recorded and replayed |
 | `RECOMP_GX2_SHOT` | Capture both displays at a flip and exit. Written to `RECOMP_SHOT_DIR` (or the default output directory). For several captures, give increasing frame numbers separated by commas. Intermediate images use `shot_<frame>_tv.png` and `shot_<frame>_drc.png`. The final pair is `shot_tv.png` and `shot_drc.png`. |
 | `RECOMP_LATTE_RENDER` | Enabled by default for `--gx2 real` bundles; set to `0` to record Latte CP packets without rendering |
-| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU and elapsed draw time, draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
+| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |

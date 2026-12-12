@@ -287,18 +287,36 @@ Recorder::~Recorder() {
     device.descriptors().collect(last);
 }
 
+void Recorder::harvest_timing(Slot &slot) {
+    if (!slot.timestamps || !slot.submitted || !slot.timing_recorded) return;
+    uint64_t ticks[2];
+    check(vmaInvalidateAllocation(device.vma(), slot.timing_results->memory, 0, sizeof(ticks)), "invalidate timestamps");
+    std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
+    auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
+    const double ms = ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6;
+    last_timing = Timing{slot.submitted, ms};
+    activity.gpu_ms += ms;
+    slot.timing_recorded = false;
+}
+
 void Recorder::reclaim_completed(uint64_t completed) {
     if (!completed) return;
     for (size_t i = 0; i < frames.size(); ++i) {
         if (prepared && i == index) continue;
         auto &slot = *frames[i];
         if (slot.submitted && slot.submitted <= completed) {
+            harvest_timing(slot);
             slot.resources.clear();
             slot.images.clear();
             std::ranges::fill(slot.last_retained, nullptr);
             slot.last_retained_pos = 0;
         }
     }
+}
+
+Recorder::Activity Recorder::take_activity() {
+    if (collect_timings) reclaim_completed(device.completed());
+    return std::exchange(activity, {});
 }
 
 uint64_t Recorder::finish(bool wait) {
@@ -375,16 +393,7 @@ Recorder::Slot &Recorder::prepare() {
     if (!prepared) {
         wait_for(slot.submitted,activity.wait_ns);
         if (slot.submitted) device.descriptors().collect(slot.submitted);
-        if (slot.timestamps && slot.submitted) {
-            if (slot.timing_recorded) {
-                uint64_t ticks[2];
-                check(vmaInvalidateAllocation(device.vma(), slot.timing_results->memory, 0, sizeof(ticks)), "invalidate timestamps");
-                std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
-                auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
-                last_timing = Timing{slot.submitted, ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6};
-                slot.timing_recorded = false;
-            }
-        }
+        harvest_timing(slot);
         check(vkResetCommandPool(device.logical(), slot.pool, 0), "reset command pool");
         slot.submitted = 0;
         slot.images.clear();
