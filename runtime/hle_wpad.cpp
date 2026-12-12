@@ -1,6 +1,7 @@
 // padscore: KPAD and WPAD core. No Wii Remotes or Pro Controllers are ever connected, so no channel
 // ever has a controller, reads report "no controller" and commands to a controller fail.
 #include "runtime.h"
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 
@@ -16,6 +17,7 @@ constexpr uint32_t kMplsWorkSize = 0x1000;
 constexpr uint32_t kDefaultDpdSensitivity = 3;
 
 std::atomic<bool> g_initialized{false}, g_sync_busy{false};
+std::atomic<uint32_t> g_speaker_volume{0}, g_motor_enabled{0};
 // The program's guest callbacks.
 struct Callbacks {
     std::atomic<uint32_t> connect[kChannels]{};
@@ -53,6 +55,11 @@ HLE_UNLOCKED(WPADControlMotor) {}
 HLE_UNLOCKED(WPADEnableURCC) {}
 HLE_UNLOCKED(WPADControlDpd) { RETURN(kErrorNoController); }
 HLE_UNLOCKED(WPADControlSpeaker) { RETURN(kErrorNoController); }
+HLE_UNLOCKED(WPADIsSpeakerEnabled) { RETURN(0); }
+HLE_UNLOCKED(WPADGetSpeakerVolume) { RETURN(g_speaker_volume.load(std::memory_order_relaxed)); }
+HLE_UNLOCKED(WPADSetSpeakerVolume) { g_speaker_volume.store(std::min(ARG(0), 127u), std::memory_order_relaxed); }
+HLE_UNLOCKED(WPADIsMotorEnabled) { RETURN(g_motor_enabled.load(std::memory_order_relaxed)); }
+HLE_UNLOCKED(WPADEnableMotor) { g_motor_enabled.store(ARG(0), std::memory_order_relaxed); }
 HLE_UNLOCKED(WPADCanSendStreamData) { RETURN(0); }
 HLE_UNLOCKED(WPADSendStreamData) { RETURN(kErrorNoController); }
 
@@ -116,6 +123,15 @@ HLE_UNLOCKED(KPADGetMplsWorkSize) { RETURN(kMplsWorkSize); }
 
 // Processing parameters for data that never arrives.
 HLE_UNLOCKED(KPADSetMplsWorkarea) {}
+// No remote samples reach the motion filters or button repeat logic.
+HLE_UNLOCKED(KPADReset) {}
+HLE_UNLOCKED(KPADSetHoriParam) {}
+HLE_UNLOCKED(KPADSetDistParam) {}
+HLE_UNLOCKED(KPADSetAccParam) {}
+HLE_UNLOCKED(KPADSetBtnRepeat) {}
+HLE_UNLOCKED(KPADDisableMplsZeroPlay) {}
+HLE_UNLOCKED(KPADEnableMplsAccRevise) {}
+HLE_UNLOCKED(KPADSetMplsAccReviseParam) {}
 HLE_UNLOCKED(KPADEnableDPD) {}
 HLE_UNLOCKED(KPADDisableDPD) {}
 HLE_UNLOCKED(KPADEnableMplsDirRevise) {}

@@ -9,6 +9,10 @@ inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 void ppc_no_process(const char *) { abort(); }
+UcDb &ucdb() {
+    static UcDb db("");
+    return db;
+}
 
 auto &types() {
     static std::vector<std::pair<void *(*)(), void (*)(void *)>> registered;
@@ -58,4 +62,31 @@ int main() {
     assert(call(impl_CCRSysCaffeineSetNotificationReadCount, {0x1234}) == 0);
     assert(call(impl_CCRSysCaffeineGetNotificationReadCount, {0x80}) == 0);
     assert(ld32(0x80) == 0x1234FFFF);
+
+    call(impl_WPADSetSpeakerVolume, {140});
+    assert(call(impl_WPADGetSpeakerVolume) == 127);
+    call(impl_WPADSetSpeakerVolume, {60});
+    assert(call(impl_WPADGetSpeakerVolume) == 60 && !call(impl_WPADIsSpeakerEnabled));
+    call(impl_WPADEnableMotor, {1});
+    assert(call(impl_WPADIsMotorEnabled) == 1);
+    assert(call(impl_CCRSysSetLCDMode, {5}) == 0);
+    assert(call(impl_CCRSysSetCurrentLCDMode, {6}) == UINT32_MAX);
+    assert(call(impl_CCRSysGetCurrentLCDMode, {0x80}) == 0 && ld32(0x80) == 5);
+    assert(call(impl_CCRSysSetLCDCabcMode, {1}) == 0);
+    assert(call(impl_CCRSysSetLCDCabcMode, {2}) == UINT32_MAX);
+    assert(call(impl_CCRSysGetLCDCabcMode, {0x80}) == 0 && ld32(0x80) == 1);
+    assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && ld32(0x80) == 1);
+    assert(call(impl_CCRSysSetRumbleMode, {0}) == 0);
+    assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && !ld32(0x80));
+
+    assert(call(impl_CCRSysWlGetWorkSize) == 496);
+    assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));
+    memset(memory + 0x100, 0xFF, 500);
+    call(impl_CCRSysWlSetWorkarea, {0x100});
+    assert(!ld32(0x100) && !ld32(0x100 + 492) && ld32(0x100 + 496) == UINT32_MAX);
+    assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-102));
+    st32(0x100, 1);
+    assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-104));
+    call(impl_CCRSysWlSetWorkarea, {0});
+    assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));
 }

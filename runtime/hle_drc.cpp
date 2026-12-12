@@ -23,10 +23,14 @@ constexpr uint32_t kMicStateOpen = 1 << 1, kMicStateSampling = 1 << 2;
 // meaning is not documented. The audio mode and the message LED mode are items of DRCCfg; the
 // language has none there and is kept for the run.
 constexpr const char *kDrcAudioMode = "DRCCfg.audioMode", *kDrcMessageLedMode = "DRCCfg.messageLED";
+constexpr const char *kDrcRumble = "DRCCfg.rumble";
+constexpr uint32_t kWlWorkSize = 496;
+ProcessLocal<uint32_t> g_wl_work;
 struct DrcSettings {
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
     std::atomic<uint16_t> notification_read_count{0};
+    std::atomic<uint32_t> lcd_mode{1}, cabc_mode{0};
 };
 DrcSettings g_drc;
 
@@ -47,6 +51,12 @@ HLE_UNLOCKED(VPADDisableGyroDirRevise) {}
 HLE_UNLOCKED(VPADSetGyroDirReviseBase) {}
 HLE_UNLOCKED(VPADSetGyroDirReviseParam) {}
 HLE_UNLOCKED(VPADSetGyroDirection) {}
+HLE_UNLOCKED(VPADSetGyroZeroPlayParam) {}
+HLE_UNLOCKED(VPADSetGyroMagnification) {}
+HLE_UNLOCKED(VPADSetGyroAccReviseParam) {}
+HLE_UNLOCKED(VPADEnableGyroAccRevise) {}
+// Stick dead zones are applied by the host input layer.
+HLE_UNLOCKED(VPADEnableStickCrossClamp) {}
 HLE_UNLOCKED(VPADSetGyroZeroDriftMode) { g_drc.gyro_zero_drift.store(ARG(1), std::memory_order_relaxed); }
 HLE_UNLOCKED(VPADGetGyroZeroDriftMode) {
     if (ARG(1)) st32(ARG(1), g_drc.gyro_zero_drift.load(std::memory_order_relaxed));
@@ -68,6 +78,9 @@ HLE_UNLOCKED(CCRSysExit) {}
 HLE(CCRSysInitializeSettings) {
     g_drc.gyro_zero_drift.store(kGyroZeroDriftStandard, std::memory_order_relaxed);
     g_drc.language.store(1, std::memory_order_relaxed);
+    g_drc.lcd_mode = 1;
+    g_drc.cabc_mode = 0;
+    ucdb().set_u32(kDrcRumble, 1);
     ucdb().set_u32(kDrcAudioMode, 1);
     ucdb().set_u32(kDrcMessageLedMode, 0);
     RETURN(0);
@@ -93,6 +106,47 @@ HLE_UNLOCKED(CCRSysNeedsDRCFWUpdate) {
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetSystemTime) { RETURN(0); }
+
+// The simulated GamePad keeps its LCD settings for the run, without a separate EEPROM.
+HLE_UNLOCKED(CCRSysGetCurrentLCDMode) {
+    if (ARG(0)) st32(ARG(0), g_drc.lcd_mode);
+    RETURN(0);
+}
+HLE_UNLOCKED(CCRSysSetCurrentLCDMode) {
+    if (ARG(0) < 1 || ARG(0) > 5) RETURN(-1);
+    g_drc.lcd_mode = ARG(0);
+    RETURN(0);
+}
+HLE_UNLOCKED(CCRSysSetLCDMode) { impl_CCRSysSetCurrentLCDMode(c); }
+HLE_UNLOCKED(CCRSysGetLCDCabcMode) {
+    if (ARG(0)) st32(ARG(0), g_drc.cabc_mode);
+    RETURN(0);
+}
+HLE_UNLOCKED(CCRSysSetLCDCabcMode) {
+    if (ARG(0) > 1) RETURN(-1);
+    g_drc.cabc_mode = ARG(0);
+    RETURN(0);
+}
+HLE(CCRSysGetRumbleMode) {
+    if (ARG(0)) st32(ARG(0), ucdb().get_u32(kDrcRumble));
+    RETURN(0);
+}
+HLE(CCRSysSetRumbleMode) {
+    ucdb().set_u32(kDrcRumble, ARG(0));
+    RETURN(0);
+}
+
+HLE_UNLOCKED(CCRSysWlGetWorkSize) { RETURN(kWlWorkSize); }
+HLE(CCRSysWlSetWorkarea) {
+    *g_wl_work = ARG(0);
+    if (ARG(0)) memset(MEM(ARG(0)), 0, kWlWorkSize);
+}
+HLE(CCRSysWlUpdateCondition) {
+    if (!*g_wl_work) RETURN(-100);
+    if (ld32(*g_wl_work)) RETURN(-104);
+    // nn_ccr 0x0200573C reports unavailable WLAN statistics for a failed radio query.
+    RETURN(-102);
+}
 
 HLE(CCRSysGetAudioMode) {
     if (ARG(0)) st32(ARG(0), ucdb().get_u32(kDrcAudioMode));

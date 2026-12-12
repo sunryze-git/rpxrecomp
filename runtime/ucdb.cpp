@@ -40,6 +40,7 @@ const std::vector<Default> &defaults() {
         {"im_cfg.reset_enable", UcType::UnsignedInt, {0, 0, 0, 0}},
         {"DRCCfg.messageLED", UcType::UnsignedInt, {0, 0, 0, 0}},
         {"DRCCfg.audioMode", UcType::UnsignedInt, {0, 0, 0, 1}},
+        {"DRCCfg.rumble", UcType::UnsignedInt, {0, 0, 0, 1}},
     };
     return table;
 }
