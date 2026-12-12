@@ -1,12 +1,14 @@
 // Network services that stay offline: NIM's /dev/nim and /dev/boss, and NET's /dev/ac_main and
-// /dev/ndm. Sockets and TLS reach the host's network (ios_socket.cpp, ios_nssl.cpp).
+// /dev/ndm. Sockets and TLS reach the host's network (ios_socket.cpp, ios_nssl.cpp), and AC reports the
+// connection to it.
 //
 // These nn::ipc devices take one IOS_Ioctlv 0 whose output group holds the request
 // {1, interface, 0, method, parameters} followed by the vectors of input data, and whose input group
 // holds the reply {nn::Result, value} followed by the vectors of output data (read from nn_act.rpl,
-// journal 2026-12-03). Every method succeeds and returns zeros: no connection, no tasks, no downloads.
-// BOSS also keeps the news storage the Menu registers.
+// journal 2026-12-03). Every method succeeds and returns zeros: no tasks, no downloads. BOSS also keeps
+// the news storage the Menu registers, and AC answers whether a connection is up.
 #include "ios.h"
+#include "net.h"
 #include "runtime.h"
 #include "ucdb.h"
 #include <cstring>
@@ -90,6 +92,23 @@ public:
     Boss() : Offline("boss") {}
 };
 
+// AC's IsApplicationConnected (nn_ac 0x02004750): the reply holds whether the caller's connection is up
+// at 4, then the access point and NIC types (0x020046ac). IOSU's processes ask it before they go online.
+constexpr uint32_t kAcInterface = 0, kIsApplicationConnected = 0x607, kConnectedReply = 4;
+
+class Ac : public Offline {
+protected:
+    bool answer(uint32_t interface, uint32_t method, const ios::Ioctlv &request) override {
+        if (interface != kAcInterface || method != kIsApplicationConnected || request.in[0].len <= kConnectedReply)
+            return false;
+        st8(request.in[0].addr + kConnectedReply, net::connected());
+        return true;
+    }
+
+public:
+    Ac() : Offline("ac") {}
+};
+
 // NIM's PID, and the settings it creates as it starts when they are missing (0xe2022cf0 via
 // 0xe2022b64). A system format deletes nn.xml, and the Wii U Menu stops in an assert when it cannot
 // read push_delivery_enabled.
@@ -105,7 +124,7 @@ constexpr Setting kNimSettings[] = {
 
 const ios::Registration g_nim("/dev/nim", std::make_unique<Offline>("nim"));
 const ios::Registration g_boss("/dev/boss", std::make_unique<Boss>());
-const ios::Registration g_ac("/dev/ac_main", std::make_unique<Offline>("ac"));
+const ios::Registration g_ac("/dev/ac_main", std::make_unique<Ac>());
 const ios::Registration g_ndm("/dev/ndm", std::make_unique<Offline>("ndm"));
 
 } // namespace

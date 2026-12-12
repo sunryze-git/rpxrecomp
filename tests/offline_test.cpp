@@ -12,6 +12,7 @@ __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
 void ios::register_device(const char *, std::unique_ptr<Device>) {}
 void log_line(const char *, ...) {}
+bool net::connected() { return false; }
 
 namespace {
 std::optional<UcDb> g_db;
