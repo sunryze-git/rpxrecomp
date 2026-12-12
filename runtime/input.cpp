@@ -37,6 +37,14 @@ struct MotionReference {
 };
 ProcessLocal<MotionReference> g_motion;
 
+// Repeated corrections drift off a rotation. vpad.rpl (0x0200829C) also re-orthonormalizes after each.
+Direction orthonormal(const Direction &d) {
+    Vec3 x = d.x * (1 / d.x.length());
+    Vec3 z = x.cross(d.y);
+    z = z * (1 / z.length());
+    return {x, z.cross(x), z};
+}
+
 void write_motion(uint32_t out, const display::pad::Motion &sample) {
     auto vector = [](uint32_t addr, Vec3 v) {
         stf32(addr, v.x);
@@ -65,7 +73,7 @@ void write_motion(uint32_t out, const display::pad::Motion &sample) {
             ref.correction = ref.weight * scale * scale;
             Direction correction;
             correction.rotate(axis * (ref.correction / (2 * std::numbers::pi_v<float>)));
-            ref.base = correction * ref.base;
+            ref.base = orthonormal(correction * ref.base);
             dir = ref.base * sample.dir;
         }
     }
