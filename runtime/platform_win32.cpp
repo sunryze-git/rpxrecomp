@@ -1,31 +1,123 @@
 // The platform layer on Windows.
 #ifdef _WIN32
 #include "platform.h"
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 
 namespace platform {
 
+// Files open in binary mode, as on Linux, before any is opened. The toolchain's binmode.o is empty.
+[[gnu::constructor(101)]] void open_files_binary() { _set_fmode(_O_BINARY); }
+
+// The texture tracker asks which pages of guest memory were written (take_written_pages).
 uint8_t *reserve_fixed(uint64_t at, uint64_t size) {
-    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE, PAGE_NOACCESS);
+    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
 }
 
-// Windows has no overcommit: the whole mapping counts against the commit limit at once.
-uint8_t *map_fixed(uint64_t at, uint64_t size) {
-    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+namespace {
+
+// map_fixed and map reserve their memory and commit it a chunk at a time when first touched, as
+// MAP_NORESERVE leaves it to the first touch on Linux, so a 4 GiB window counts against the commit
+// limit only as far as it is used. A free slot has end 0.
+struct LazyRange {
+    std::atomic<uint64_t> begin{0}, end{0};
+};
+LazyRange g_lazy[8];
+std::mutex g_lazy_lock;
+constexpr uint64_t kCommitChunk = 64 << 10;
+
+const LazyRange *lazy_range(uint64_t address) {
+    for (const LazyRange &range : g_lazy)
+        if (address < range.end.load(std::memory_order_acquire) && address >= range.begin.load(std::memory_order_relaxed))
+            return &range;
+    return nullptr;
 }
 
-uint8_t *map(uint64_t size) { return (uint8_t *)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+LONG WINAPI on_lazy_fault(EXCEPTION_POINTERS *pointers) {
+    const EXCEPTION_RECORD &record = *pointers->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t address = record.ExceptionInformation[1];
+    const LazyRange *range = lazy_range(address);
+    if (!range) return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t chunk = address & ~(kCommitChunk - 1);
+    uint64_t end = std::min(chunk + kCommitChunk, range->end.load(std::memory_order_relaxed));
+    return end > chunk && VirtualAlloc((void *)chunk, end - chunk, MEM_COMMIT, PAGE_READWRITE)
+               ? EXCEPTION_CONTINUE_EXECUTION
+               : EXCEPTION_CONTINUE_SEARCH;
+}
+
+uint8_t *commit_all(uint8_t *base, uint64_t size) {
+    if (VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE)) return base;
+    VirtualFree(base, 0, MEM_RELEASE);
+    return nullptr;
+}
+
+uint8_t *map_lazy(void *at, uint64_t size) {
+    static const void *handler = AddVectoredExceptionHandler(1, on_lazy_fault);
+    auto *base = (uint8_t *)VirtualAlloc(at, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base || !handler) return base ? commit_all(base, size) : nullptr;
+    std::lock_guard lock(g_lazy_lock);
+    for (LazyRange &range : g_lazy)
+        if (!range.end.load(std::memory_order_relaxed)) {
+            range.begin.store((uint64_t)base, std::memory_order_relaxed);
+            range.end.store((uint64_t)base + size, std::memory_order_release);
+            return base;
+        }
+    return commit_all(base, size);
+}
+
+} // namespace
+
+uint8_t *map_fixed(uint64_t at, uint64_t size) { return map_lazy((void *)at, size); }
+
+uint8_t *map(uint64_t size) { return map_lazy(nullptr, size); }
 
 bool commit(void *at, uint64_t size) { return VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) != nullptr; }
 
-void unmap(void *at, uint64_t) { VirtualFree(at, 0, MEM_RELEASE); }
+void prepare_access(void *at, uint64_t size) {
+    const LazyRange *range = lazy_range((uint64_t)at);
+    if (!range || !size) return;
+    uint64_t start = (uint64_t)at & ~(kCommitChunk - 1);
+    uint64_t end = std::min((uint64_t)at + size, range->end.load(std::memory_order_relaxed));
+    VirtualAlloc((void *)start, end - start, MEM_COMMIT, PAGE_READWRITE);
+}
+
+bool take_written_pages(const void *at, uint64_t size, std::vector<uint64_t> &pages) {
+    if (!size) {
+        pages.clear();
+        return true;
+    }
+    pages.resize((size + 0xFFF) >> 12);
+    ULONG_PTR count = pages.size();
+    ULONG page_size;
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)at, size, (void **)pages.data(), &count, &page_size) != 0) {
+        pages.clear();
+        return false;
+    }
+    pages.resize(count);
+    return true;
+}
+
+void unmap(void *at, uint64_t) {
+    {
+        std::lock_guard lock(g_lazy_lock);
+        for (LazyRange &range : g_lazy)
+            if (range.begin.load(std::memory_order_relaxed) == (uint64_t)at) {
+                range.end.store(0, std::memory_order_release);
+                range.begin.store(0, std::memory_order_relaxed);
+            }
+    }
+    VirtualFree(at, 0, MEM_RELEASE);
+}
 
 bool read_memory(const void *at, void *out, size_t size) {
     SIZE_T done = 0;
@@ -76,6 +168,15 @@ bool locate(const void *address, Location &out) {
     return true;
 }
 
+std::string user_directory(UserDirectory) {
+    const char *local = getenv("LOCALAPPDATA");
+    if (!local || !std::filesystem::path(local).is_absolute()) return {};
+    std::string path = local;
+    for (char &c : path)
+        if (c == '\\') c = '/';
+    return path;
+}
+
 std::string executable_path() {
     std::string path(MAX_PATH, '\0');
     for (;;) {
@@ -91,6 +192,86 @@ std::string executable_path() {
     }
 }
 
+namespace {
+constexpr char kReplacedProcess[] = "RECOMP_REPLACED_PROCESS";
+
+// An argument as the C runtime splits a command line.
+std::string quote_argument(const char *argument) {
+    if (*argument && !strpbrk(argument, " \t\n\v\"")) return argument;
+    std::string quoted = "\"";
+    size_t slashes = 0;
+    for (const char *c = argument;; ++c) {
+        if (*c == '\\') {
+            ++slashes;
+            continue;
+        }
+        if (!*c) {
+            quoted.append(slashes * 2, '\\');
+            return quoted + '"';
+        }
+        quoted.append(*c == '"' ? slashes * 2 + 1 : slashes, '\\');
+        quoted += *c;
+        slashes = 0;
+    }
+}
+
+// Set in a process exec started, whose predecessor's file locks may outlast it briefly.
+bool g_replaced;
+
+// A process exec started waits for the one it replaces.
+[[gnu::constructor]] void wait_for_replaced_process() {
+    const char *value = getenv(kReplacedProcess);
+    if (!value) return;
+    g_replaced = true;
+    const HANDLE process = (HANDLE)(uintptr_t)strtoull(value, nullptr, 10);
+    unsetenv(kReplacedProcess);
+    WaitForSingleObject(process, INFINITE);
+    CloseHandle(process);
+}
+} // namespace
+
+void exec(const std::string &path, char *const *arguments) {
+    std::string command;
+    for (char *const *argument = arguments; *argument; ++argument)
+        command += (command.empty() ? "" : " ") + quote_argument(*argument);
+    HANDLE self;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self, SYNCHRONIZE, TRUE, 0))
+        return;
+    // The new process inherits only its standard handles and the handle to wait on.
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    std::vector<HANDLE> inherited{self};
+    for (HANDLE handle : {startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError})
+        if (handle && handle != INVALID_HANDLE_VALUE && std::find(inherited.begin(), inherited.end(), handle) == inherited.end()
+            && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            inherited.push_back(handle);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attributes(size);
+    startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attributes.data();
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+        CloseHandle(self);
+        return;
+    }
+    setenv(kReplacedProcess, std::to_string((uintptr_t)self).c_str(), 1);
+    PROCESS_INFORMATION started;
+    const bool ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                              inherited.size() * sizeof(HANDLE), nullptr, nullptr)
+                    && CreateProcessA(path.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                      nullptr, nullptr, &startup.StartupInfo, &started);
+    unsetenv(kReplacedProcess);
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    CloseHandle(self);
+    if (!ok) return;
+    CloseHandle(started.hProcess);
+    CloseHandle(started.hThread);
+    exit_now(0);
+}
+
 int process_id() { return (int)GetCurrentProcessId(); }
 
 uint64_t thread_id() { return GetCurrentThreadId(); }
@@ -103,9 +284,26 @@ int stat_entry(DIR *, const std::string &dir_path, const char *name, struct stat
 
 bool replace_file(const char *from, const char *to) { return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING); }
 
+// The C runtime's remove takes only files.
+bool remove_path(const char *path) {
+    if (::remove(path) == 0) return true;
+    const int error = errno;
+    struct stat info;
+    if (error == EACCES && stat(path, &info) == 0 && S_ISDIR(info.st_mode)) return rmdir(path) == 0;
+    errno = error;
+    return false;
+}
+
+// Windows releases an ended process's locks "depending on available system resources", so a process
+// exec started tries a while for the lock its predecessor held.
 bool try_lock_file(int fd) {
-    OVERLAPPED at{};
-    return LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at);
+    for (int tries = 1;; ++tries) {
+        OVERLAPPED at{};
+        if (LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at))
+            return true;
+        if (!g_replaced || tries == 40 || GetLastError() != ERROR_LOCK_VIOLATION) return false;
+        Sleep(50);
+    }
 }
 
 // NTFS journals directory entries; there is nothing to flush.

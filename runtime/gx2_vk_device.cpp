@@ -290,10 +290,8 @@ struct Candidate {
 std::filesystem::path resolve_pipeline_cache_path(const VkPhysicalDeviceProperties &properties) {
     std::filesystem::path base;
     if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) base = override_dir;
-    else if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg == '/')
-        base = std::filesystem::path(xdg) / "rpxrecomp" / "latte";
-    else if (const char *home = std::getenv("HOME"); home && *home)
-        base = std::filesystem::path(home) / ".cache" / "rpxrecomp" / "latte";
+    else if (std::string cache = platform::user_directory(platform::UserDirectory::Cache); !cache.empty())
+        base = std::filesystem::path(cache) / "rpxrecomp" / "latte";
     if (base.empty()) return {};
     std::string id;
     constexpr char hex[] = "0123456789abcdef";

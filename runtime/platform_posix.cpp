@@ -51,6 +51,8 @@ bool read_memory(const void *at, void *out, size_t size) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
 }
 
+void prepare_access(void *, uint64_t) {}
+
 const char kLibrarySuffix[] = ".so";
 
 void *library_open(const std::string &path) { return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
@@ -67,6 +69,16 @@ bool locate(const void *address, Location &out) {
     if (!dladdr(address, &info)) return false;
     out = {info.dli_fname, info.dli_fbase, info.dli_sname, info.dli_saddr};
     return true;
+}
+
+std::string user_directory(UserDirectory kind) {
+    static const struct {
+        const char *variable, *under_home;
+    } kinds[] = {{"XDG_DATA_HOME", "/.local/share"}, {"XDG_STATE_HOME", "/.local/state"}, {"XDG_CACHE_HOME", "/.cache"}};
+    const auto &[variable, under_home] = kinds[(int)kind];
+    if (const char *path = getenv(variable); path && path[0] == '/') return path;
+    if (const char *home = getenv("HOME"); home && home[0] == '/') return std::string(home) + under_home;
+    return {};
 }
 
 std::string executable_path() {
@@ -93,6 +105,8 @@ int stat_entry(DIR *dir, const std::string &, const char *name, struct stat &inf
 }
 
 bool replace_file(const char *from, const char *to) { return ::rename(from, to) == 0; }
+
+bool remove_path(const char *path) { return ::remove(path) == 0; }
 
 bool try_lock_file(int fd) { return flock(fd, LOCK_EX | LOCK_NB) == 0; }
 

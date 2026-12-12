@@ -58,7 +58,8 @@ void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log, crash reports and screenshots go to RECOMP_CRASH_DIR, build/run-output
-// (when run from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// (when run from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs
+// (%LOCALAPPDATA%/rpxrecomp/logs on Windows).
 // RECOMP_SHOT_DIR overrides the directory for screenshots alone.
 std::string default_output_dir();
 std::string default_shot_dir();

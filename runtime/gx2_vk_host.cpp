@@ -151,11 +151,13 @@ EventLoop loop;
 // Captured before main so a later rebuild replacing the binary does not leave us with " (deleted)".
 const std::string g_startup_exe = platform::executable_path();
 
+#ifndef _WIN32
 bool executable_regular_file(const std::string &path) {
     if (path.empty() || path[0] != '/') return false;
     struct stat info{};
     return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && access(path.c_str(), X_OK) == 0;
 }
+#endif
 
 // Before the host starts over. The library shows stderr in its log through a pipe that dies with this
 // process, and keeps the real one in CAFE_STDERR_FD: the new process must start on the real one or its
@@ -223,8 +225,12 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     };
     host.restart = [](void *) {
         std::vector<std::string> words;
+#ifdef _WIN32
+        words.assign(__argv, __argv + __argc);
+#else
         std::ifstream command("/proc/self/cmdline", std::ios::binary);
         for (std::string word; std::getline(command, word, '\0');) words.push_back(word);
+#endif
         if (words.empty()) words.push_back(g_startup_exe.empty() ? "/proc/self/exe" : g_startup_exe);
         std::vector<char *> arguments;
         for (auto &word : words) arguments.push_back(word.data());
@@ -403,8 +409,13 @@ int run(bool *user_quit) {
 const std::string &startup_executable_path() { return g_startup_exe; }
 
 void reexec_self(const std::string &original_path, char *const *arguments) {
+#ifdef _WIN32
+    // A running program's file cannot be replaced on Windows.
+    platform::exec(original_path, arguments);
+#else
     if (executable_regular_file(original_path)) execv(original_path.c_str(), arguments);
     execv("/proc/self/exe", arguments);
+#endif
 }
 
 void close() {

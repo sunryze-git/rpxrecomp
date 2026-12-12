@@ -8,9 +8,14 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <cstdio>
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <windows.h>
+#else
 #include <signal.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 namespace {
 const CafeUiHost *host;
@@ -28,13 +33,38 @@ QString executable(const QString &name) {
 }
 
 void open_folder(const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); }
+
+// The lock a running host holds on its NAND.
+bool lock_exclusive(QFile &file) {
+#ifdef Q_OS_WIN
+    OVERLAPPED at{};
+    return LockFileEx(HANDLE(_get_osfhandle(file.handle())), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                      &at);
+#else
+    return flock(file.handle(), LOCK_EX | LOCK_NB) == 0;
+#endif
+}
+
+// Ends a command. Windows has no process groups to reach the commands' own children.
+void stop(QProcess *process) {
+#ifdef Q_OS_WIN
+    process->kill();
+#else
+    ::kill(-pid_t(process->processId()), SIGTERM);
+#endif
+}
 } // namespace
 
 void NandStore::setHost(const CafeUiHost *value) { host = value; }
 
 QString NandStore::location() {
     if (qEnvironmentVariableIsSet("RECOMP_NAND")) return QDir::cleanPath(qEnvironmentVariable("RECOMP_NAND"));
+#ifdef Q_OS_WIN
+    const QString data = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
+    if (!QDir::isAbsolutePath(data)) return {};
+#else
     const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
+#endif
     return QDir::cleanPath(data + "/rpxrecomp/nand");
 }
 
@@ -70,7 +100,7 @@ NandStore::~NandStore() {
     if (!process) return;
     // The commands' own children, such as make and cargo, go with them.
     process->disconnect(this);
-    ::kill(-pid_t(process->processId()), SIGTERM);
+    stop(process);
     process->waitForFinished(3000);
 }
 
@@ -134,7 +164,9 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
     // In a process group of their own, so that cancel reaches everything they start.
+#ifndef Q_OS_WIN
     process->setChildProcessModifier([] { setpgid(0, 0); });
+#endif
     connect(process, &QProcess::readyRead, this, [this] {
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
@@ -165,7 +197,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
 void NandStore::cancel() {
     if (!process || canceled) return;
     canceled = true;
-    ::kill(-pid_t(process->processId()), SIGTERM);
+    stop(process);
 }
 
 void NandStore::verify() {
@@ -185,7 +217,7 @@ void NandStore::reset() {
     running = "reset";
     if (!QDir::isAbsolutePath(root) || QFileInfo(root).isSymLink() || !QFileInfo(root + "/mlc").isDir()
         || !QFileInfo(root + "/nand.json").isFile() || !lock.open(QIODevice::ReadWrite)
-        || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0)
+        || !lock_exclusive(lock))
         return finish("Cannot reset this NAND. Check its path and close other sessions.", false);
     if (!QDir().rename(root, backup)) {
         report("cannot rename " + root + " to " + backup);
