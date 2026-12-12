@@ -856,11 +856,14 @@ void start_console(const char *argument) {
 std::string title_meta_directory(uint64_t title_id) {
     const char *override_root = getenv("RECOMP_NAND");
     std::string root = override_root ? override_root : nand_default_root();
-    char path[512];
-    snprintf(path, sizeof path, "%s/mlc/sys/title/%08x/%08x/meta", root.c_str(), (uint32_t)(title_id >> 32),
-             (uint32_t)title_id);
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISDIR(info.st_mode) ? path : std::string();
+    for (const char *titles : {"sys", "usr"}) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/mlc/%s/title/%08x/%08x/meta", root.c_str(), titles,
+                 (uint32_t)(title_id >> 32), (uint32_t)title_id);
+        struct stat info;
+        if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) return path;
+    }
+    return {};
 }
 
 // The titles of the bundles for the window's library. Choosing one boots the system on it.
