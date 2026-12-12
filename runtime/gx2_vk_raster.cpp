@@ -8,6 +8,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <list>
 #include <numeric>
 #include <set>
 #include <unordered_map>
@@ -311,7 +312,7 @@ struct WarmArchive {
     std::mutex lock;
     std::mutex save_lock;
     std::map<WarmPipelineKey,Future> ready;
-    std::deque<WarmPipelineKey> completed;
+    std::list<WarmPipelineKey> completed;
     const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
     std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
     std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
@@ -1022,6 +1023,7 @@ struct Raster::Impl {
     Resources &resources;
     PipelineFactory pipeline_factory;
     WarmArchive archive;
+    std::span<const WarmPipelineRecipe> pending_prewarm;
     struct CaptureEntry {
         std::shared_ptr<CaptureProgram> program;
         uint64_t last_used{};
@@ -1342,20 +1344,31 @@ struct Raster::Impl {
                 const auto &recipe = archive.recipes.emplace_back(std::move(saved));
                 archive.prewarmed_vs.try_emplace(recipe.key.vertex,&recipe.vertex);
                 archive.prewarmed_ps.try_emplace(recipe.key.fragment,&recipe.fragment);
-                auto promise = std::make_shared<PipelinePromise>();
-                {
-                    std::lock_guard guard(archive.lock);
-                    archive.ready.emplace(recipe.key,promise->get_future().share());
-                }
-                compiler.post([this,&recipe,promise=std::move(promise)] {
-                    try {
-                        auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
-                        archive.complete(recipe.key,*promise,std::move(choice));
-                    } catch (...) {
-                        archive.fail(recipe.key,*promise);
-                    }
-                });
             }
+            // Prewarming the whole file would evict the earliest pipelines before their first draw.
+            pending_prewarm = archive.recipes;
+            const auto count = archive.completed_limit - archive.completed_limit/8;
+            for (size_t i = 0; i < count && !pending_prewarm.empty(); ++i) prewarm_next();
+        }
+    }
+    void prewarm_next() {
+        while (!pending_prewarm.empty()) {
+            const auto &recipe = pending_prewarm.front();
+            auto promise = std::make_shared<PipelinePromise>();
+            {
+                std::lock_guard guard(archive.lock);
+                pending_prewarm = pending_prewarm.subspan(1);
+                if (!archive.ready.try_emplace(recipe.key,promise->get_future().share()).second) continue;
+            }
+            compiler.post([this,&recipe,promise=std::move(promise)] {
+                try {
+                    auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                    archive.complete(recipe.key,*promise,std::move(choice));
+                } catch (...) {
+                    archive.fail(recipe.key,*promise);
+                }
+            });
+            break;
         }
     }
     ~Impl() {
@@ -1465,6 +1478,12 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 from_archive = true;
+                // Programs retain the pipeline. Recycle used results before unused lookahead.
+                if (!pending_prewarm.empty()) {
+                    auto &completed = archive.completed;
+                    auto used = std::ranges::find(completed,*key);
+                    if (used != completed.end()) completed.splice(completed.begin(),completed,used);
+                }
                 return found->second;
             }
         }
@@ -3101,6 +3120,7 @@ struct Raster::Impl {
                 ++counts.pipelines;
                 slot.future = request_pipeline(prog,state,slot.from_archive);
                 counts.cached += slot.from_archive;
+                if (!pending_prewarm.empty()) prewarm_next();
             }
             prog.last_state = state;
             prog.last_slot = &slot;

@@ -2107,6 +2107,34 @@ void pipeline_archive_retry(gx2::vk::Device &device) {
         expected[channel] = 255;
         expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
     };
+    // Three recipes exceed the two completed pipelines retained in this fixture.
+    const auto boot = [&](std::initializer_list<unsigned> channels, bool fail = false) {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        if (fail) reject_prewarm = true;
+        Raster raster(device,rec,resources,5);
+        if (fail) {
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+            while (!prewarm_failure_released && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            assert(prewarm_failure_released.exchange(false));
+        }
+        for (auto channel : channels) render(raster,rec,resources,channel);
+        return raster.take_counts();
+    };
+    boot({0,1});
+    boot({2});
+    const auto seeded = base_pipelines_created.load();
+    boot({});
+    assert(base_pipelines_created == seeded + 2);
+    assert(boot({0}).cached == 1);
+    assert(base_pipelines_created == seeded + 2 + 3);
+    // A miss outside the saved sequence must also queue the third recipe.
+    assert(boot({3}).cached == 0);
+    assert(base_pipelines_created == seeded + 2 + 3 + 4);
+    // The failed prewarm can also fail a second link sharing its library.
+    // A demand build for the last recipe must still prefetch the third one.
+    assert(boot({3,2},true).cached == 1);
     {
         Recorder rec(device);
         Resources resources(device,rec);

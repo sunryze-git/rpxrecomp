@@ -28,8 +28,9 @@ drawing them.
 
 ### Pipeline cache
 
-The renderer precompiles cached pipeline recipes during GX2 initialization. The cache is keyed by title,
-Vulkan device and emitter version, and lives in `$XDG_CACHE_HOME/rpxrecomp/latte` (or
+The renderer starts precompiling cached pipeline recipes during GX2 initialization. For larger
+archives it queues more recipes as the title requests pipelines, so early results stay available.
+The cache is keyed by title, Vulkan device and emitter version, and lives in `$XDG_CACHE_HOME/rpxrecomp/latte` (or
 `~/.cache/rpxrecomp/latte`). `RECOMP_LATTE_CACHE_DIR` changes the directory. Setting it to an empty
 value turns the disk cache off.
 
