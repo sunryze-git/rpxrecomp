@@ -72,13 +72,17 @@ uint64_t title_id() { return 0; }
 uint32_t Arena::alloc(uint32_t, int32_t) { return 0; }
 uint32_t hle_address_or_zero(const char *) { return 0; }
 uint32_t hle_stub_address(const char *) { return 0; }
+const char *hle_name(uint32_t address, bool &) { return address == 0xC8000000 ? "callback" : nullptr; }
 
-// Module 1 is "X", module 2 "Y".
 constexpr uint32_t kEntryX = 0x5000;
-int module_by_name(const char *name) { return !strcmp(name, "X") ? 1 : !strcmp(name, "Y") ? 2 : -1; }
+int module_by_name(const char *name) {
+    return !strcmp(name, "X") ? 1 : !strcmp(name, "Y") ? 2 : !strcmp(name, "Z") ? 3 : -1;
+}
 void module_load_image(uint32_t) {}
-const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}};
-RecompBundle g_bundle = {.modules = g_modules, .module_count = 3};
+void drivers_auto_init(PPCContext *) {}
+const RecompModule g_modules[] = {{"program", 0}, {"X", kEntryX}, {"Y", 0x5100}, {"Z", 0x5200}};
+RecompBundle g_bundle = {.modules = g_modules, .module_count = 4};
+std::vector<int> g_entries;
 
 // Polls until `done` holds; a condition that never comes true fails the test after ten seconds.
 template <typename P> void wait_until(P done) {
@@ -95,6 +99,12 @@ std::atomic<int> g_loads_done;
 std::function<void(PPCContext *)> g_in_entry;
 
 uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t handle, uint32_t reason, uint32_t, uint32_t) {
+    if (g_bundle.import_count) {
+        int module = handle - kModuleHandleBase;
+        assert(g_modules[module].entry == address);
+        g_entries.push_back(reason == kEntryLoaded ? module : -module);
+        return 0;
+    }
     assert(address == kEntryX);
     if (reason == kEntryUnloaded) {
         g_unload_started = true;
@@ -122,6 +132,8 @@ template <typename F> std::thread guest_thread(Process &process, F function) {
 constexpr uint32_t kNameX = 0x100, kOut = 0x200;
 
 void reset() {
+    g_module_references->fill(0);
+    g_module_acquires->fill(0);
     g_entry_running = g_entry_release = g_unload_started = false;
     g_loads_done = 0;
     g_waits = 0;
@@ -168,7 +180,6 @@ void test_second_acquire_waits(Process &process) {
 // and the unload entry run.
 void test_release_waits_for_load(Process &process) {
     reset();
-    (*g_module_references)[1] = 0;
     std::thread first = guest_thread(process, [](PPCContext *c) {
         c->r[3] = kNameX;
         c->r[4] = kOut;
@@ -194,7 +205,6 @@ void test_release_waits_for_load(Process &process) {
 // An entry point that acquires its own library again does not wait for itself.
 void test_nested_acquire(Process &process) {
     reset();
-    (*g_module_references)[1] = 0;
     g_entry_release = true;
     g_in_entry = [](PPCContext *c) {
         sched_enter();
@@ -214,6 +224,69 @@ void test_nested_acquire(Process &process) {
     assert((*g_module_references)[1] == 2);
 }
 
+void test_dependencies() {
+    const RecompSection sections[] = {{".text", 0, 0x4000, 0x100, 4}, {".text", 1, kEntryX, 0x100, 4},
+                                      {".data", 1, 0x6000, 0x100, 3}};
+    g_bundle.sections = sections;
+    g_bundle.section_count = 3;
+    const RecompImport imports[] = {{1, "Y"}, {1, "Y"}, {2, "X"}, {3, "Y"}, {0, "Y"}};
+    g_bundle.imports = imports;
+    g_bundle.import_count = 4;
+    constexpr uint32_t kNameZ = kNameX + 8;
+    memcpy(MEM(kNameZ), "Z", 2);
+    PPCContext c{};
+    auto acquire = [&](uint32_t name) {
+        c.r[3] = name;
+        c.r[4] = kOut;
+        impl_OSDynLoad_Acquire(&c);
+        assert(c.r[3] == 0);
+        return ld32(kOut);
+    };
+    auto release = [&](uint32_t handle) {
+        c.r[3] = handle;
+        impl_OSDynLoad_Release(&c);
+    };
+    auto containing = [&](uint32_t address, uint32_t type, uint32_t out = kOut) {
+        c.r[3] = address;
+        c.r[4] = type;
+        c.r[5] = out;
+        impl_OSDynLoad_AcquireContainingModule(&c);
+        return c.r[3];
+    };
+    sched_enter();
+    assert(containing(kEntryX, 0) == 0xBAD10028);
+    assert(containing(0, 0) == 0xBAD10027);
+    assert(containing(0x4000, 0, 0) == 0xBAD10011);
+    assert(!containing(0x4000, 1) && module_of(ld32(kOut)) == 0);
+    assert(!containing(0xC8000000, 1) && ld32(kOut) == kHostLibraryHandle);
+    uint32_t x = acquire(kNameX);
+    assert((g_entries == std::vector<int>{2, 1}));
+    assert(containing(kEntryX, 2) == 0xBAD10028 && containing(kEntryX + 0x100, 0) == 0xBAD10028);
+    assert(!containing(kEntryX + 4, 1) && ld32(kOut) == x);
+    assert(!containing(0x60FF, 2) && ld32(kOut) == x);
+    release(x);
+    release(x);
+    release(kModuleHandleBase + 2);
+    assert((*g_module_references)[2] == 1);
+    assert(acquire(kNameX) == x);
+    uint32_t z = acquire(kNameZ);
+    release(x);
+    release(x);
+    assert((g_entries == std::vector<int>{2, 1, 3}));
+    release(z);
+    assert((g_entries == std::vector<int>{2, 1, 3, -3, -2, -1}));
+    g_entries.clear();
+    g_bundle.import_count = 5;
+    modules_start_static(&c);
+    release(acquire(kNameZ));
+    assert((g_entries == std::vector<int>{1, 2, 3, -3}));
+    sched_leave();
+    g_bundle.imports = nullptr;
+    g_bundle.import_count = 0;
+    g_bundle.sections = nullptr;
+    g_bundle.section_count = 0;
+}
+
 int main() {
     alarm(30);
     static uint8_t memory[4096];
@@ -222,6 +295,13 @@ int main() {
     process.mem = memory;
     process.bundle = &g_bundle;
     ProcessScope scope(&process);
+    {
+        Process libraries;
+        libraries.mem = memory;
+        libraries.bundle = &g_bundle;
+        ProcessScope library_scope(&libraries);
+        test_dependencies();
+    }
     test_second_acquire_waits(process);
     test_release_waits_for_load(process);
     test_nested_acquire(process);
