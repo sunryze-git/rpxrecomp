@@ -113,7 +113,7 @@ struct EventLoop {
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id main;
-    bool requested{}, redraw{}, quit{}, closing{}, returned{};
+    bool requested{}, redraw{}, quit{}, user_quit{}, closing{}, returned{};
     int status{};
     Uint32 wake_event{};
     Process *owner{};
@@ -192,6 +192,17 @@ void apply_setting(Session &session, std::string_view name, double value) {
     }
 }
 
+void request_quit(int status, bool user_quit) {
+    std::lock_guard guard(loop.mutex);
+    if (!loop.quit) {
+        loop.status = status;
+        loop.user_quit = user_quit;
+    }
+    loop.quit = true;
+    loop.wake();
+    if (loop.ui) loop.ui->quit();
+}
+
 int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
@@ -220,7 +231,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         quit(1);
     };
     host.stop = [](void *) {
-        if (loop.library.titles.empty()) return quit(0);
+        if (loop.library.titles.empty()) return request_quit(0, true);
         // The guest cannot be unloaded: start over at the library.
         std::string program = g_startup_exe.empty() ? "/proc/self/exe" : g_startup_exe;
         char *arguments[] = {program.data(), nullptr};
@@ -255,7 +266,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         SDL_Event event;
         for (unsigned i = 0; i < 64 && SDL_PollEvent(&event); ++i) {
             if (event.type == SDL_EVENT_QUIT) {
-                quit(0);
+                request_quit(0, true);
                 return 0;
             }
             session.pads.handle(event);
@@ -275,7 +286,7 @@ void handle(const SDL_Event &e, Session &session) {
     session.pads.handle(e);
     switch (e.type) {
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-    case SDL_EVENT_QUIT: quit(0); break;
+    case SDL_EVENT_QUIT: request_quit(0, true); break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: on_key(e.key.key, e.key.down); break;
     case SDL_EVENT_MOUSE_MOTION:
@@ -311,7 +322,7 @@ Graphics open_vulkan() {
     return {loop.session->device, loop.session->display};
 }
 
-int run() {
+int run(bool *user_quit) {
     std::unique_lock guard(loop.mutex);
     loop.main = std::this_thread::get_id();
     loop.ui = window_ui();
@@ -342,7 +353,10 @@ int run() {
                 log_line("Application window failed: %s", e.what());
             }
             guard.lock();
-            if (!loop.quit) loop.status = status;
+            if (!loop.quit) {
+                loop.status = status;
+                loop.user_quit = true;
+            }
             loop.quit = true;
             break;
         }
@@ -376,6 +390,7 @@ int run() {
     if (loop.closing || loop.failure) loop.release();
     loop.returned = true;
     loop.changed.notify_all();
+    if (user_quit) *user_quit = loop.user_quit && !loop.status && !loop.closing;
     return loop.status;
 }
 
@@ -399,13 +414,7 @@ void close() {
     loop.changed.wait(guard, [] { return loop.returned; });
 }
 
-void quit(int status) {
-    std::lock_guard guard(loop.mutex);
-    if (!loop.quit) loop.status = status;
-    loop.quit = true;
-    loop.wake();
-    if (loop.ui) loop.ui->quit();
-}
+void quit(int status) { request_quit(status, false); }
 
 void stop() {
     std::unique_lock guard(loop.mutex);

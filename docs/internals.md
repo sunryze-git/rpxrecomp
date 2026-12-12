@@ -123,9 +123,11 @@ exception table encodings are ignored.
   3, and `NSSLGetCipherInfo` has no caller in the system titles.
 - Online, the Wii U Menu opens on its SpotPass prompt (`PushNews`) until it saves the answer to its
   own save files (`BaristaCommonSaveFile.dat` and the account's `BaristaAccountSaveFile.dat`). Its
-  save routine (`men.rpx` 0x02274a0c) runs when it starts a title from its icons, not when the
-  prompt closes, when it switches to the Browser, or when the system releases it to shut down, so
-  a run that ends before then shows the prompt again at the next start.
+  save routine (`men.rpx` 0x02274a0c) runs when it starts a title from its icons and on orderly
+  power-off. Closing the prompt or switching to the Browser leaves the answer in memory.
+  Menu registers an exit callback at 0x02274824 to 0x02274898. After the foreground release,
+  ProcUI status 3 takes Menu to 0x0206a7ec, which runs the callbacks before `ProcUIShutdown`.
+  The callback at 0x02274d1c checks whether it can save and calls 0x02274a0c from 0x02274d40.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
   title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show
