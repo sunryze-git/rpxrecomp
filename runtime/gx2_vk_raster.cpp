@@ -1863,7 +1863,7 @@ struct Raster::Impl {
             }
             if (!draw.ready) continue;
             active = true;
-            // Merge exact VS/FS consumer stages per texture before queuing read barriers.
+            // Each descriptor slot identifies a particular image view and layout.
             for (uint32_t ti = draw.tex_first, te = draw.tex_first + draw.tex_count; ti < te; ++ti) {
                 const auto &t = all_textures[ti];
                 const auto img_idx = t.image->index;
@@ -1883,7 +1883,7 @@ struct Raster::Impl {
                 depth_feedback_stages |= image_stages[t.image->index];
                 continue;
             }
-            r.queue_image_access(images[t.view.batch_idx], t.view.range, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout,
                 image_stages[t.image->index], VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         r.bind_graphics(slots_to_bind);
@@ -2154,6 +2154,9 @@ struct Raster::Impl {
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
+            if (use.comparison && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
+                                   !resources.supports_depth_comparison(v_fmt)))
+                throw std::invalid_argument("unsupported GX2 shadow texture comparison");
             const ImagePtr *v_owner = bview.owner;
             VkImageLayout tex_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (bview.target_token) {
@@ -2168,7 +2171,11 @@ struct Raster::Impl {
                 bool overlaps_color = false;
                 for (unsigned ci = 0; !overlaps_color && ci < att.color_count; ++ci)
                     if (overlaps_att(att.colors[ci])) overlaps_color = true;
+                const auto &depth = att.depth.range;
                 const bool use_depth_feedback = overlaps_depth && !overlaps_color && !depth_writes &&
+                    !(v_range.aspectMask & ~depth.aspectMask) &&
+                    v_range.baseMipLevel == depth.baseMipLevel && v_range.levelCount == depth.levelCount &&
+                    v_range.baseArrayLayer == depth.baseArrayLayer && v_range.layerCount == depth.layerCount &&
                     depth_feedback_aspects && device.attachment_feedback_loop_dynamic &&
                     att.depth.image && (att.depth.image->info.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
                 if (use_depth_feedback) {

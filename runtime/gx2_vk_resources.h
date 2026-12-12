@@ -72,6 +72,7 @@ class Resources {
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
     VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
+    std::map<VkFormat,bool> depth_comparison_formats;
     struct GuestWatch;
     struct TargetWatch {
         struct Page { uint64_t hash{}, epoch{}; };
@@ -449,6 +450,7 @@ public:
     abi::ViewClass classify(const Texture &) const;
     VkSampleCountFlags supported_samples(VkFormat, VkImageUsageFlags attachment);
     VkFormat depth_format();
+    bool supports_depth_comparison(VkFormat format);
     struct SamplerResolution {
         SamplerKey key{};
         bool hw_border = false;
@@ -463,8 +465,9 @@ public:
     void invalidate(uint32_t address, uint32_t bytes);
     void guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
                        bool published = false, const std::function<void()> &consume = {});
-    // Call after the clear and before the fill: the fill then takes no write-protect fault per page.
-    TextureSpan prepare_depth_words(const Surface &, uint32_t layer);
+    static TextureSpan depth_word_span(const Surface &, uint32_t layer);
+    // Unprotect after the GPU clear has installed its watch and before filling guest memory.
+    void prepare_depth_words(const Surface &, TextureSpan);
     void depth_words_written(const Surface &, uint32_t word, uint32_t layer = 0);
     void bucket_acquired(uint32_t address, uint32_t bytes);
 };
