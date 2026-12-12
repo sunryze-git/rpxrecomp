@@ -38,8 +38,8 @@ These are the drivers we have tested:
 From the feature list, we also expect these to work, though nobody has tried them: AMD GCN and newer on
 RADV, NVIDIA Maxwell (GTX 750, 900 series) and newer on a 2022 or later proprietary driver, and Intel
 Gen9 (Skylake) and newer on ANV. Intel's Gen7 and Gen8 parts (Ivy Bridge to Broadwell, `intel_hasvk`)
-and Kepler are not expected to work. The startup log lists any missing feature: `Vulkan rejecting
-<device>: <features>`.
+and NVIDIA Kepler are untested. On any device, the startup log lists the missing features:
+`Vulkan rejecting <device>: <features>`.
 
 ### Running without a GPU
 
