@@ -2800,15 +2800,31 @@ void render_scale(latte::Processor &cp) {
     cf(4,(1u << 31) | (256 << 13),0x2Du << 7);
     cf(5,1u << 31,(0x19 << 7) | (1 << 4) | (2 << 21));
     cf(6,7 | (2 << 16),3 | (0x688 << 9)); cf(7,0,0);
-    submit(cp,{0x286CC/4,1 << 8, 0x30000/4,std::bit_cast<uint32_t>(15.f),0x28844/4,8,0xC0012D00,3,2});
-    const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     // Below 1x the columns next to the edge mix both sides.
-    for (unsigned y = 0; y < 32; ++y)
-        for (unsigned x = 0; x < 32; ++x) {
-            const auto *p = &pixels[4*(y*32+x)];
-            if (x <= 13) assert(p[0] && !p[1]);
-            if (x >= 17) assert(!p[0] && p[1] == 255);
-        }
+    auto check = [](unsigned size, bool green) {
+        const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixels.size() == 4*size*size);
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < size; ++x) {
+                const auto *p = &pixels[4*(y*size+x)];
+                if (x <= 13) assert(p[0] && !p[1]);
+                if (x >= 17) assert(!p[0] && p[1] == (green ? 255 : 0));
+            }
+    };
+    submit(cp,{0x286CC/4,1 << 8, 0x30000/4,std::bit_cast<uint32_t>(15.f),0x28844/4,8,0xC0012D00,3,2});
+    check(32,true);
+    // Targets below 128 px stay native below 1x, so repeat on a cleared 128 px one.
+    constexpr uint32_t wide = 0x40000, size = 128;
+    auto s = fixture_surface(wide);
+    s.width = s.height = size;
+    gx2::calc_surface(s);
+    std::memset(ram + wide,0,s.image_size);
+    const auto half = std::bit_cast<uint32_t>(float(size/2));
+    submit(cp,{0x28040/4,wide >> 8,0x28060/4,(255 << 10) | 15,0x28244/4,(size << 16) | size,
+               0x2843C/4,half,0x28440/4,half,0x28444/4,half,0x28448/4,half,0xC0012D00,3,2},false);
+    gx2::renderer().scan_surface(s,display::kTv,size,size);
+    gx2::renderer().swap();
+    check(size,false);
 }
 
 void stream_capture(latte::Processor &cp) {
