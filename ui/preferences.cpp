@@ -8,7 +8,7 @@ const CafeUiHost *host;
 
 // A setting: where it is kept (group/name), its default and range, the host key it is sent under (none
 // when the interface handles it alone), and the environment variable a non-default value sets for the
-// next start.
+// next start (the value itself when no fixed one is given).
 struct Entry {
     const char *name, *group;
     QVariant fallback;
@@ -53,6 +53,7 @@ const std::vector<Entry> &entries() {
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1"},
+            {"renderScale", "engine", 1.0, 0.5, 4, nullptr, "RECOMP_LATTE_RENDER_SCALE"},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
         const struct { const char *name; int key; } keys[] = {
@@ -96,9 +97,11 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     QSettings saved("cafe", "cafe");
-    for (const Entry &entry : entries())
-        if (entry.env && normalized(entry, saved.value(path(entry), entry.fallback)) != entry.fallback)
-            set(entry.env, entry.env_value);
+    for (const Entry &entry : entries()) {
+        const QVariant value = normalized(entry, saved.value(path(entry), entry.fallback));
+        if (entry.env && value != entry.fallback)
+            set(entry.env, entry.env_value ? entry.env_value : value.toString().toUtf8().constData());
+    }
 }
 
 void Preferences::sendVolume() {

@@ -53,4 +53,16 @@ int main() {
     prefs.set("muteAll", true);
     prefs.reset("audio");
     assert(volume == 1 && !prefs.integer("muteAll"));
+
+    // Engine settings reach the next start through the environment.
+    static QByteArray scale;
+    const auto capture = [](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_LATTE_RENDER_SCALE")) scale = value;
+    };
+    Preferences::exportEnvironment(capture);
+    assert(scale.isEmpty());
+    prefs.set("renderScale", 0.5);
+    assert(prefs.restartNeeded());
+    Preferences::exportEnvironment(capture);
+    assert(scale == "0.5");
 }

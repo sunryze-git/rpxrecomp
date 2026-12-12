@@ -2512,7 +2512,9 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     }
     bool uses_frag_coord = ((input.regs[2] >> 8) & 1u) != 0u;
     if (uses_frag_coord && emit_glsl) {
-        input_assigns += format("    R[%u] = gl_FragCoord;\n", (input.regs[2] >> 10) & 31u);
+        input_assigns += format("    R[%u] = vec4(gl_FragCoord.xy * (has_bda(push.fragment_stage) ? "
+                                "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.zw);\n",
+                                (input.regs[2] >> 10) & 31u);
     }
 
     out.reflection.textures = std::move(ps.vk_textures);

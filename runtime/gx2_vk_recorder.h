@@ -25,6 +25,8 @@ struct ImageInfo {
     VkFormat block_view = VK_FORMAT_UNDEFINED;
 };
 
+struct ScaledCopy;
+
 class Image {
     Device &device;
     VmaAllocation memory{};
@@ -53,6 +55,9 @@ public:
     VkExtent2D extent{};
     VkFormat format{};
     ImageInfo info{};
+    // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
+    std::vector<uint64_t> writes;
+    std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);
@@ -62,6 +67,7 @@ public:
     void set_host_layout(VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
         std::lock_guard guard(lock);
         for (auto &st : committed) st = {layout, stage, access, VK_PIPELINE_STAGE_2_NONE};
+        for (auto &count : writes) ++count;
     }
     Image(const Image &) = delete;
     Image &operator=(const Image &) = delete;

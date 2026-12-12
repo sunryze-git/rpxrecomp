@@ -1,0 +1,52 @@
+#pragma once
+
+#include "gx2_vk_pipeline.h"
+#include "gx2_vk_recorder.h"
+#include <vector>
+
+// Internal resolution: draws go to a copy of each guest render target scaled by a fixed factor. The guest
+// sees only the native image; the copy is blitted back into it before anything else uses it, so sizes,
+// readbacks, copies and sampling stay native.
+namespace gx2::vk {
+
+struct ScaledCopy {
+    ImagePtr image;
+    float scale;
+    // Native to copy, and back.
+    VkFilter up, down;
+    // Native writes the copy has taken in, and whether the copy holds draws the native image lacks, per
+    // subresource.
+    std::vector<uint64_t> synced;
+    std::vector<uint8_t> newer;
+    bool pending = false;
+};
+
+// RECOMP_LATTE_RENDER_SCALE: 0.5 to 4 in steps of 0.5; 1 when unset or invalid.
+float render_scale();
+float parse_render_scale(const char *text);
+
+// The scaled size of a native extent; never zero.
+VkExtent2D scale_extent(VkExtent2D extent, float scale);
+
+// Viewport, scissor, line width and slope bias of a draw to scaled attachments of a native extent.
+void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent);
+
+// Whether draws to this attachment can go to a scaled copy: single-sample 2D images whose format blits
+// and whose scaled size the device allows.
+bool scales(const Device &device, const Image &image, float scale);
+
+struct ScaledView {
+    ImagePtr image;
+    VkImageView view{};
+};
+
+// The scaled copy of an attachment subresource, first brought up to date with any native writes.
+ScaledView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
+                         VkFormat format, float scale);
+// Records that the copy holds draws to these subresources.
+void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range);
+// Blits newer subresources of the copy back into the native image. The recorder calls this before any
+// other use of an image with a copy.
+void settle_scaled(Recorder &r, const ImagePtr &native);
+
+} // namespace gx2::vk

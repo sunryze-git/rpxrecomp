@@ -1,4 +1,5 @@
 #include "gx2_vk_recorder.h"
+#include "gx2_vk_scale.h"
 #include "gx2_frame_stats.h"
 #include <cassert>
 #include "gx2_shader_abi.h"
@@ -90,7 +91,8 @@ struct Recorder::ImmutablePage : Chunk {
 };
 
 Image::Image(Device &device, VkExtent2D size, VkFormat fmt, VkImage borrowed)
-    : device(device), committed(1), handle(borrowed), extent(size), format(fmt), info{{size.width,size.height,1},fmt,0} {}
+    : device(device), committed(1), handle(borrowed), extent(size), format(fmt), info{{size.width,size.height,1},fmt,0},
+      writes(1) {}
 
 Image::Image(Device &device, VkExtent2D size, VkFormat fmt) : Image(device, size, fmt, VkImageUsageFlags{}) {}
 
@@ -140,6 +142,7 @@ Image::Image(Device &device, const ImageInfo &desc)
         info.layers > limits.maxArrayLayers || !(limits.sampleCounts & ci.samples))
         throw std::invalid_argument("unsupported guest image dimensions or sample count");
     committed.resize(size_t(info.mips) * info.layers);
+    writes.resize(committed.size());
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     check(vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr), "allocate guest image");
@@ -473,6 +476,7 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
         return s;
     };
     const bool read = access && !(access & ~reads);
+    if (access && !read) ++image->writes[idx];
     const bool prev_read = use.state.access && !(use.state.access & ~reads);
     if (use.state.layout == layout && read && prev_read) {
         const bool stage_new = (stage & ~expand_stages(use.state.stage)) != 0;
@@ -511,6 +515,7 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
 }
 
 void Recorder::use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
+    if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     VkImageMemoryBarrier2 barrier;
     if (!transition(image, layout, stage, access, barrier)) return;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -520,6 +525,8 @@ void Recorder::use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageF
 }
 
 void Recorder::transfer_pair(const ImagePtr &from, const ImagePtr &to) {
+    if (from->scaled) [[unlikely]] settle_scaled(*this, from);
+    if (to->scaled) [[unlikely]] settle_scaled(*this, to);
     std::array<VkImageMemoryBarrier2, 2> barriers;
     unsigned count = transition(from, src, transfer, VK_ACCESS_2_TRANSFER_READ_BIT, barriers[0]);
     count += transition(to, dst, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, barriers[count]);
@@ -853,6 +860,7 @@ bool coalesce_barrier(VkImageMemoryBarrier2 &prev, const VkImageMemoryBarrier2 &
 void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange range, VkImageLayout layout,
                                   VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
     validate(image);
+    if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     const auto &i = image->info;
     if (!range.aspectMask || (range.aspectMask & ~i.aspects) || !range.levelCount || !range.layerCount ||
         range.baseMipLevel >= i.mips || range.levelCount > i.mips - range.baseMipLevel ||
@@ -896,6 +904,7 @@ void Recorder::flush_barriers() try {
 void Recorder::image_access(const ImagePtr &image, VkImageSubresourceRange range, VkImageLayout layout,
                             VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
     validate(image);
+    if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     const auto &i = image->info;
     if (!range.aspectMask || (range.aspectMask & ~i.aspects) || !range.levelCount || !range.layerCount ||
         range.baseMipLevel >= i.mips || range.levelCount > i.mips - range.baseMipLevel ||

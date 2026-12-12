@@ -1,5 +1,6 @@
 #include "gx2_vk_raster.h"
 #include "gx2_vk_prewarm.h"
+#include "gx2_vk_scale.h"
 #include "gx2_fetch.h"
 #include "latte_indices.h"
 #include <bit>
@@ -589,11 +590,13 @@ struct AttachmentSet {
     VkExtent2D extent{UINT32_MAX, UINT32_MAX};
     uint32_t color_count{};
     bool depth_feedback{};
+    // Drawn to the scaled copies of the attachments (gx2_vk_scale.h).
+    bool scaled{};
 };
 
 inline bool same_attachment_set(const AttachmentSet &a, const AttachmentSet &b) noexcept {
     if (a.color_count != b.color_count || a.depth.view != b.depth.view ||
-        a.depth_feedback != b.depth_feedback ||
+        a.depth_feedback != b.depth_feedback || a.scaled != b.scaled ||
         a.extent.width != b.extent.width || a.extent.height != b.extent.height) return false;
     for (unsigned slot = 0; slot < a.color_count; ++slot)
         if (a.colors[slot].view != b.colors[slot].view) return false;
@@ -1182,7 +1185,19 @@ struct Raster::Impl {
     const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS");
     const bool shader_times = std::getenv("RECOMP_LATTE_SHADER_TIMES");
     const bool sync = getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
+    const float draw_scale = render_scale();
     Compiler compiler;
+
+    // Multisampled and feedback scopes draw at native size. So do small targets below 1x, where the
+    // reduction chains of effects such as exposure would lose pixels altogether.
+    bool scales_attachments(const AttachmentSet &att) const {
+        constexpr uint32_t smallest_reduced = 128;
+        if (att.depth_feedback) return false;
+        if (draw_scale < 1 && std::min(att.extent.width, att.extent.height) < smallest_reduced) return false;
+        for (unsigned i = 0; i < att.color_count; ++i)
+            if (att.colors[i].image && !scales(device, *att.colors[i].image, draw_scale)) return false;
+        return !att.depth.image || scales(device, *att.depth.image, draw_scale);
+    }
 
     void clear_slot_caches() {
         for (auto &e : img_slot_cache) {
@@ -1860,7 +1875,14 @@ struct Raster::Impl {
         }
         r.bind_graphics(slots_to_bind);
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendering.renderArea.extent = att.extent;
+        rendering.renderArea.extent = att.scaled ? scale_extent(att.extent, draw_scale) : att.extent;
+        // A scaled scope draws to the copies; the textures above may have blitted copies back already.
+        const auto target = [&](const RawView &v) -> std::pair<const ImagePtr &, VkImageView> {
+            const auto &image = images[v.batch_idx];
+            if (!att.scaled) return {image, v.view};
+            auto copy = scaled_target(device, r, image, v.range, v.format, draw_scale);
+            return {image->scaled->image, copy.view};
+        };
         rendering.layerCount = 1;
         std::array<VkRenderingAttachmentInfo,8> colors{};
         for (unsigned i = 0; i < att.color_count; ++i) {
@@ -1871,15 +1893,17 @@ struct Raster::Impl {
             color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             const auto &v = att.colors[i];
             if (!v.image) continue;
-            color.imageView = v.view;
-            r.queue_image_access(images[v.batch_idx], v.range, color.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            const auto [image, view] = target(v);
+            color.imageView = view;
+            r.queue_image_access(image, v.range, color.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         }
         rendering.colorAttachmentCount = att.color_count;
         rendering.pColorAttachments = colors.data();
         VkRenderingAttachmentInfo ds{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         if (att.depth.image) {
-            ds.imageView = att.depth.view;
+            const auto [image, view] = target(att.depth);
+            ds.imageView = view;
             ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             if (att.depth_feedback) {
                 ds.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
@@ -1891,7 +1915,7 @@ struct Raster::Impl {
             } else {
                 ds.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
                 ds.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                r.queue_image_access(images[att.depth.batch_idx], att.depth.range, ds.imageLayout,
+                r.queue_image_access(image, att.depth.range, ds.imageLayout,
                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
             }
@@ -1944,6 +1968,11 @@ struct Raster::Impl {
             occlusion_scopes.push_back(std::move(query));
         }
         device.cmd_end_rendering(cmd);
+        if (att.scaled) {
+            for (unsigned i = 0; i < att.color_count; ++i)
+                if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
+            if (att.depth.image) scaled_drawn(images[att.depth.batch_idx], att.depth.range);
+        }
     }
     // Texture uploads and descriptor pressure can flush while a draw is still collecting textures.
     // Only completed packets consume their bindings. Carry the unfinished draw into the next batch.
@@ -3027,6 +3056,7 @@ struct Raster::Impl {
         }
         if (att.extent.width == UINT32_MAX) return;
         abi::StageData vs{}, ps{};
+        ps.viewport[0] = ps.viewport[1] = 1;
         ps.alpha[0] = s.alpha_test ? s.alpha_func : 7;
         ps.alpha[1] = s.alpha_ref;
         if (!draw_state(device,s,att.extent,dyn,vs)) return;
@@ -3103,6 +3133,11 @@ struct Raster::Impl {
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
         att.depth_feedback = (depth_feedback_aspects != 0);
         dyn.feedback_aspects = depth_feedback_aspects;
+        att.scaled = draw_scale != 1 && scales_attachments(att);
+        if (att.scaled) {
+            scale_draw_state(device, dyn, draw_scale, att.extent);
+            ps.viewport[0] = ps.viewport[1] = 1 / draw_scale;
+        }
         if (batch_retain_epoch != draw_batch_epoch) tex_first = 0;
         const uint32_t tex_count = uint32_t(pending_textures.size()) - tex_first;
         uint16_t att_idx;
