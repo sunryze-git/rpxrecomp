@@ -47,7 +47,7 @@ ScrollPage {
         visible: NandStore.exists || NandStore.lastJob === "reset"
         title: "Reset"
         detail: page.confirming ? "Keep the current NAND as a dated backup and create a fresh one?"
-              : page.detail("reset", "Back up saves and settings, then start again from your dump")
+              : page.detail("reset", "Keep the current NAND as a backup and start again from your dump")
         Row {
             spacing: Theme.s2
             CafeButton {
