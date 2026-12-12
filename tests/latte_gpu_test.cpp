@@ -1832,6 +1832,68 @@ void depth_clear_baseline(bool color_overlap) {
     if (color_overlap) depth_clear_shared_page();
 }
 
+// Mario Kart 8 writes structs into a depth buffer while the command processor stalls inside a
+// submission that clears it several times. Hardware runs the submission first, so its clears and
+// stores keep CPU writes made after it began drawing.
+void depth_clear_submission_order() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    constexpr uint32_t address = 0x30000, word = 0x3d3d3d3d, cpu = address+0x100;
+    const auto s = fixture_surface(address,0x0e);
+    const auto span = gx2::vk::Resources::depth_word_span(s,0);
+    auto clear = [&] {
+        resources.prepare_depth_words(s,span);
+        resources.depth_words_written(s,word,0,resources.fill_depth_words(span,word));
+    };
+    auto expect = [&](bool kept) {
+        for (uint32_t a = address; a < address+span.size; ++a)
+            assert(MEM(a)[0] == (kept && a >= cpu && a < cpu+8 ? 0x77 : 0x3d));
+    };
+    resources.depth(s);
+    resources.written(s,0,0,true);
+
+    std::fill_n(MEM(cpu),8,uint8_t(0x77));
+    latte::set_current_submission(1);
+    resources.submission_draw();
+    clear();
+    expect(false);
+    resources.written(s,0,0,true);
+    std::fill_n(MEM(cpu),8,uint8_t(0x77));
+    clear();
+    expect(true);
+    resources.written(s,0,0,true);
+    resources.store_surface(s);
+    expect(true);
+
+    latte::set_current_submission(2);
+    clear();
+    expect(false);
+
+    // A draw's claim must not take bytes the CPU wrote while the submission stalled. The announced
+    // write on the second page makes the draw claim the span again.
+    const auto color = fixture_surface(0x40000);
+    const uint32_t object = color.image+0x200, other = color.image+gx2::kBlockBytes;
+    auto draw = [&](uint64_t submission, uint8_t value) {
+        latte::set_current_submission(submission);
+        resources.submission_draw();
+        auto view = resources.color(color);
+        recorder.clear(view.image,{1,0,0,1});
+        std::fill_n(MEM(object),8,value);
+        resources.written(color);
+    };
+    std::memset(MEM(color.image),0,color.image_size);
+    draw(0,0x66);
+    std::fill_n(MEM(other),8,uint8_t(0x55));
+    resources.guest_changed(other,8,0,0,true);
+    draw(3,0x77);
+    resources.store_surface(color);
+    assert(MEM(color.image)[0] == 255 && !MEM(color.image)[1] && !MEM(color.image)[2] && MEM(color.image)[3] == 255);
+    assert(std::all_of(MEM(object),MEM(object+8),[](uint8_t v) { return v == 0x77; }));
+    latte::set_current_submission(0);
+    recorder.finish(true);
+}
+
 // The Menu draws a 192x192 Mii mask, then clears a 96x192 face at the same address through a depth alias.
 void depth_clear_replaced_target(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
@@ -4774,6 +4836,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-clear-faults") depth_clear_faults();
             else if (name == "depth-clear-baseline" || name == "depth-clear-baseline-overlap")
                 depth_clear_baseline(name == "depth-clear-baseline-overlap");
+            else if (name == "depth-clear-submission-order") depth_clear_submission_order();
             else if (name == "depth-copy-shared-page") depth_copy_shared_page();
             else if (name == "depth-clear-replaced-target") depth_clear_replaced_target(cp);
             else if (name == "foreground-surfaces") foreground_surfaces();

@@ -1,5 +1,6 @@
 #include "gx2_vk_resources.h"
 #include "gx2_vk_scale.h"
+#include "latte_cp.h"
 #include "latte_formats.h"
 #include "platform.h"
 #include <SDL3/SDL_timer.h>
@@ -774,6 +775,77 @@ void Resources::record_baseline(TextureSpan span, bool scanned) {
     copy(begin,span.size);
 }
 
+void Resources::submission_draw() {
+    const uint64_t submission = latte::current_submission();
+    auto &w = submission_writes;
+    if (!submission || w.submission == submission) return;
+    w = {submission};
+    for (const auto *targets : {&colors,&depths})
+        for (const auto &[key,target] : *targets) {
+            if (!target.guest) continue;
+            for (const auto &plane : target.guest->planes) {
+                if (!plane.tracked || !plane.guest.size) continue;
+                const uint32_t first = plane.guest.addr & ~(kBlockBytes-1u);
+                const uint64_t last = (uint64_t(plane.guest.addr)+plane.guest.size+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+                w.scanned.add({first,uint32_t(last-first)});
+            }
+        }
+    for (auto part : w.scanned.parts()) writes.written(part);
+    w.since = writes.current_epoch();
+}
+
+const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span) {
+    static const Intervals none;
+    auto &w = submission_writes;
+    if (!w.submission || w.submission != latte::current_submission()) return none;
+    if (!baseline || !mapped_memory(span.addr,span.size)) return w.cpu;
+    bool scanned = false;
+    writes.written(span,nullptr,&scanned);
+    if (!scanned) return w.cpu;
+    std::vector<uint32_t> keys;
+    auto disown = [&](TextureSpan part, SurfaceIndex &index, auto &targets, bool depth) {
+        index.find(part,keys);
+        for (auto key : keys) {
+            auto &target = targets.at(key);
+            if (!target.owned.overlaps(part)) continue;
+            target.owned.remove(part);
+            target.saved_hash.reset();
+            if (depth) depth_clears.erase(key);
+            if (target.image && target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+            ++target_version_epoch;
+        }
+    };
+    auto found = [&](TextureSpan part) {
+        if (w.cpu.contains(part)) return;
+        w.cpu.add(part);
+        disown(part,color_index,colors,false);
+        disown(part,depth_index,depths,true);
+        cpu_claims.push_back(part);
+    };
+    const uint8_t *before = baseline.get();
+    const uint64_t end = uint64_t(span.addr)+span.size;
+    for (uint64_t page = span.addr & ~(kBlockBytes-1u); page < end; page += kBlockBytes) {
+        if (!w.scanned.overlaps({uint32_t(page),kBlockBytes}) || writes.page_epoch(uint32_t(page)) <= w.since)
+            continue;
+        const auto piece = intersect(span,{uint32_t(page),kBlockBytes});
+        const uint64_t piece_end = uint64_t(piece.addr)+piece.size;
+        auto same = [&](uint64_t a, size_t n) { return !std::memcmp(MEM(uint32_t(a)),before+a,n); };
+        for (uint64_t a = piece.addr; a < piece_end;) {
+            if (piece_end-a >= 8 && same(a,8)) {
+                a += 8;
+            } else if (same(a,1)) {
+                ++a;
+            } else {
+                uint64_t b = a+1;
+                while (b < piece_end && !same(b,1)) ++b;
+                found({uint32_t(a),uint32_t(b-a)});
+                a = b;
+            }
+        }
+    }
+    return w.cpu;
+}
+
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
 // old spans and release any owned bytes that fall outside the new surface coverage.
 void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, const std::function<void()> &consume) {
@@ -809,6 +881,7 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
 
 // The newest writer owns the bytes it drew.
 void Resources::claim(Target &owner, TextureSpan span) {
+    const auto &cpu = cpu_writes_after_gpu(span);
     auto &keys = scratch_keys;
     auto take = [&](SurfaceIndex &index, auto &targets, auto &previous) {
         index.find(span,keys);
@@ -853,6 +926,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
         }
     }
     owner.owned.add(span);
+    for (auto part : cpu.parts(span)) owner.owned.remove(part);
     record_baseline(span,scanned);
 }
 
@@ -1080,10 +1154,14 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
             const uint32_t bytes = (right-rect[0])*stride*step;
             std::memcpy(MEM(addr),rows.data()+(size_t(y)*width+rect[0])*stride,bytes);
             guest_changed(addr,bytes,0,keep_depth,true);
+            if (latte::current_submission()) record_baseline({addr,bytes});
         }
     } else {
         write_level(to,0,dst_layer,rows,depth_layout);
-        if (!depth_order) guest_changed(destination.addr,destination.size,0,keep_depth,true);
+        if (!depth_order) {
+            guest_changed(destination.addr,destination.size,0,keep_depth,true);
+            if (latte::current_submission()) record_baseline(destination);
+        }
     }
     return true;
 }
@@ -1537,6 +1615,8 @@ void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
 
 void Resources::reload_stream(std::span<const TextureSpan> ranges) {
     bump_batch();
+    if (latte::current_submission())
+        for (auto span : ranges) record_baseline(span);
     for (auto span : ranges) if (span.size) invalidate(span.addr,span.size);
     auto reload = [&](auto &targets, bool depth) {
         std::vector<Target *> aliased;
@@ -3169,6 +3249,8 @@ TextureSpan Resources::depth_word_span(const Surface &s, uint32_t layer) {
 }
 
 void Resources::prepare_depth_words(const Surface &s, TextureSpan span) {
+    submission_draw();
+    cpu_writes_after_gpu(span);
     const auto it = depths.find(s.image);
     if (it == depths.end() || !it->second.guest) return;
     const auto &plane = it->second.guest->planes[0];
@@ -3177,7 +3259,34 @@ void Resources::prepare_depth_words(const Surface &s, TextureSpan span) {
         writes.unprotect(span);
 }
 
-void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t layer) {
+bool Resources::fill_depth_words(TextureSpan span, uint32_t word) {
+    const auto &w = submission_writes;
+    const bool ordered = w.submission && w.submission == latte::current_submission();
+    auto *dest = mapped_memory(span.addr,span.size);
+    auto fill = [&](uint32_t from, uint32_t to) {
+        if (word == (word & 0xff) * 0x01010101u) {
+            std::memset(dest+from,int(word & 0xff),to-from);
+            return;
+        }
+        const uint64_t pair = uint64_t(word) << 32 | word;
+        for (; from + 8 <= to; from += 8) std::memcpy(dest+from,&pair,8);
+        if (from < to) std::memcpy(dest+from,&word,4);
+    };
+    uint32_t at = 0;
+    for (auto part : ordered ? w.cpu.parts(span) : std::vector<TextureSpan>{}) {
+        const uint32_t from = (part.addr-span.addr) & ~3u;
+        if (from > at) fill(at,from);
+        at = std::max<uint32_t>(at,std::min<uint64_t>((uint64_t(part.addr)-span.addr+part.size+3) & ~3ull,span.size));
+    }
+    if (!at) {
+        fill(0,span.size);
+        return true;
+    }
+    if (at < span.size) fill(at,span.size);
+    return false;
+}
+
+void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t layer, bool complete) {
     auto &target = depths.at(s.image);
     const auto span = target_span(s,0,layer);
     // Guest memory holds the cleared words, so the target owns none of them.
@@ -3185,7 +3294,11 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
     ++target_version_epoch;
     guest_changed(span.addr,span.size,0,s.image,true);
     cpu_claims.push_back(span);
-    if (target.guest && !layer) depth_clears.insert_or_assign(s.image,DepthClear{span.size,word,target.revision,target.guest});
+    if (target.guest && !layer && complete)
+        depth_clears.insert_or_assign(s.image,DepthClear{span.size,word,target.revision,target.guest});
+    else if (!layer)
+        depth_clears.erase(s.image);
+    if (latte::current_submission()) record_baseline(span);
     ++target_version_epoch;
 }
 

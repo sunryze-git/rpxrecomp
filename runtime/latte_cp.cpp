@@ -6,10 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace latte {
 namespace {
 std::atomic<uint64_t> next_cp_id{1};
+thread_local uint64_t running_submission = 0;
 
 uint32_t word(const uint8_t *p) {
     uint32_t value;
@@ -150,6 +152,9 @@ inline void clear_vertex_semantics(Processor::DirtyState &dirty, uint32_t *regis
 }
 }
 
+uint64_t current_submission() { return running_submission; }
+void set_current_submission(uint64_t submission) { running_submission = submission; }
+
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate)
     : Processor(map,clock,sink,invalidate,nullptr,nullptr) {}
 
@@ -184,6 +189,7 @@ void Processor::reset() {
     stream_needed = stream_written = 0;
     last_draw = {};
     fault_header = fault_address = 0;
+    waited = false;
     error = nullptr;
     open_queries.clear();
     predicate = {};
@@ -766,8 +772,14 @@ Result Processor::packet(Cursor &cursor) {
                 if (target >= registers.size()) return fail("WAIT_REG_MEM register");
                 value = read(target * 4);
             }
-            if (!compare(value & arg(4), arg(3), arg(0) & 7)) return Result::Waiting;
+            if (!compare(value & arg(4), arg(3), arg(0) & 7)) {
+                waited = true;
+                return Result::Waiting;
+            }
             ++batch_epoch;
+            // CPU writes made before a wait ended precede the rest of the submission. A wait the
+            // command processor did not block on may have ended long before it got here.
+            if (std::exchange(waited,false)) set_current_submission(cp_id << 40 | ++started);
             break;
         }
         case 0x3D: case 0x47: {
@@ -999,9 +1011,16 @@ Result Processor::pump(unsigned budget) {
     ++batch_epoch;
     publish_completed_writes();
     uint32_t *const regs = registers.data();
+    struct SubmissionScope {
+        ~SubmissionScope() { set_current_submission(0); }
+    } scope;
     while (!queue.empty() && budget) {
         const Submission &submission = queue.front();
-        if (stack.empty()) stack.push_back({submission.bytes.data(), 0, (uint32_t)submission.bytes.size() / 4, 0});
+        if (stack.empty()) {
+            stack.push_back({submission.bytes.data(), 0, (uint32_t)submission.bytes.size() / 4, 0});
+            ++started;
+        }
+        set_current_submission(cp_id << 40 | started);
         for (;;) {
             Cursor &cursor = stack.back();
             const uint8_t *const base = cursor.data;
