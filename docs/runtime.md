@@ -308,8 +308,10 @@ Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in
 `runtime/iosu_ipc.cpp`). That sets the title the process's requests carry, its policies and its file
 system access. MCP verifies the title's ES ticket in `slc/rights` and refuses to launch titles
-without a valid ticket. A title whose TMD has no certificate chain appended, such as Mii Maker,
-also needs `slc/rights/sys/cert.sys` (copied by `nand init` from `system/rights` in the dump).
+without a valid ticket. That includes titles installed by homebrew with a fake-signed ticket, which
+a console runs only with patched signature checks. A title whose TMD has no certificate chain
+appended, such as Mii Maker, also needs `slc/rights/sys/cert.sys` (copied by `nand init` from
+`system/rights` in the dump).
 
 The PowerPC side reaches every node the processes register through the same IPC: a PowerPC process's
 request comes from its client identity (14 plus its RAMPID; the Wii U Menu and games share the foreground
