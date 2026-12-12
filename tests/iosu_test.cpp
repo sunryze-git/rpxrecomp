@@ -6,6 +6,7 @@
 #include <atomic>
 #include <csignal>
 #include <optional>
+#include <sys/mman.h>
 #include <sys/wait.h>
 
 __thread Process *tls_process;

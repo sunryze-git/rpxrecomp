@@ -17,6 +17,7 @@ void fatal(const char *format, ...) { throw std::runtime_error(format); }
 namespace net {
 bool g_online = false;
 bool online() { return g_online; }
+bool connected() { return g_online; }
 const Interface &host_interface() {
     static const Interface found{0x0A000002, 0xFFFFFF00, 0x0A000001, {0x0A000001, 0}};
     return found;

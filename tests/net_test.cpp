@@ -1,9 +1,11 @@
 // Host test of /dev/socket and /dev/nsec/nssl over loopback: the requests nsysnet builds, sent through
-// the IOS layer to a host peer, with stand-ins for the rest of the runtime. `net_test offline` checks
-// the devices with RECOMP_NETWORK=0.
+// the IOS layer to a host peer, with stand-ins for the rest of the runtime. Also /dev/net/ifmgr/ncl and
+// the connection profiles. `net_test offline` checks the devices with RECOMP_NETWORK=0.
 #include "fs.h"
 #include "ios.h"
+#include "net.h"
 #include "runtime.h"
+#include "ucdb.h"
 #include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
@@ -108,6 +110,10 @@ uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, u
 Nand &nand() {
     static std::unique_ptr<Nand> instance = Nand::vol(g_vol);
     return *instance;
+}
+UcDb &ucdb() {
+    static UcDb instance(g_vol + "/slc");
+    return instance;
 }
 
 namespace {
@@ -513,24 +519,87 @@ int32_t handshake(int32_t nssl, int32_t connection) {
     return kNsslWantRead;
 }
 
-void test_nssl(int32_t handle) {
-    TestCert test = make_cert();
-    // The console's store, with the test certificate as server CA 100 in group 1.
+// NSSLExportInternalServerCertificate and NSSLExportInternalClientCertificate, and NSSLSetClientPKIExternal
+// with what they answer.
+void test_nssl_export(int32_t nssl, const TestCert &test) {
+    constexpr int32_t kInsufficientSize = -0x280019, kNotExportable = -0x28002f, kInvalidKey = -0x280027;
+    // The sizes, then the certificate.
+    put_words(kBlock, {100});
+    put_words(kAnswer, {0xFF, 0xFF});
+    put_vectors({{kBlock, 4}, {0, 0}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == 0 && ld32(kAnswer) == 0 && ld32(kAnswer + 4) == test.der.size());
+    put_vectors({{kBlock, 4}, {kCert, (uint32_t)test.der.size()}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == 0 && memcmp(host(kCert), test.der.data(), test.der.size()) == 0);
+    put_vectors({{kBlock, 4}, {kCert, 16}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == kInsufficientSize);
+    put_words(kBlock, {101});
+    put_vectors({{kBlock, 4}, {0, 0}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == kNotExportable);
+    put_words(kBlock, {6});
+    CHECK(ioctlv(nssl, 22, 1, 2) == -0x280002);
+
+    // A client certificate comes with an RSA key in DER.
+    put_vectors({{kBlock, 4}, {0, 0}, {0, 0}, {kAnswer, 16}});
+    CHECK(ioctlv(nssl, 23, 1, 3) == 0);
+    uint32_t cert_size = ld32(kAnswer + 4), key_size = ld32(kAnswer + 0xC);
+    CHECK(ld32(kAnswer) == 0 && cert_size == test.der.size() && ld32(kAnswer + 8) == 0 && key_size > 0);
+    put_vectors({{kBlock, 4}, {kData, cert_size}, {kData2, key_size}, {kAnswer, 16}});
+    CHECK(ioctlv(nssl, 23, 1, 3) == 0 && memcmp(host(kData), test.der.data(), cert_size) == 0);
+    const uint8_t *cursor = host(kData2);
+    EVP_PKEY *exported = d2i_AutoPrivateKey(nullptr, &cursor, key_size);
+    CHECK(exported && EVP_PKEY_is_a(exported, "RSA"));
+    EVP_PKEY_free(exported);
+    put_words(kBlock, {8});
+    CHECK(ioctlv(nssl, 23, 1, 3) == kNotExportable);
+
+    // NSSLSetClientPKIExternal takes the exported pair, a matching pair and refuses a key of another.
+    put_words(kBlock, {0});
+    int32_t context = ioctl(nssl, 1, kBlock, 4);
+    put_words(kBlock, {(uint32_t)context, 0, 0});
+    put_vectors({{kData, cert_size}, {kData2, key_size}, {kBlock, 0xC}});
+    CHECK(ioctlv(nssl, 4, 3, 0) == 0);
+    uint8_t *key = host(kData2);
+    int test_key_size = i2d_PrivateKey(test.key, &key);
+    put_vectors({{kData, cert_size}, {kData2, (uint32_t)test_key_size}, {kBlock, 0xC}});
+    CHECK(ioctlv(nssl, 4, 3, 0) == 0);
+    EVP_PKEY *other = EVP_EC_gen("P-256");
+    key = host(kData2);
+    int other_size = i2d_PrivateKey(other, &key);
+    EVP_PKEY_free(other);
+    put_vectors({{kData, cert_size}, {kData2, (uint32_t)other_size}, {kBlock, 0xC}});
+    CHECK(ioctlv(nssl, 4, 3, 0) == kInvalidKey);
+    put_words(kAnswer, {(uint32_t)context});
+    CHECK(ioctl(nssl, 2, kAnswer, 4) == 0);
+}
+
+// The console's store, with the test certificate as server CA 100 in group 1.
+void write_store(const TestCert &test) {
     std::string content = g_vol + "/storage_mlc01/sys/title/0005001b/10054000/content";
+    // It is also exportable client certificate 6, whose stored key the runtime cannot read.
     std::filesystem::create_directories(content + "/scerts");
-    std::ofstream(content + "/scerts/TEST.der", std::ios::binary)
-        .write((const char *)test.der.data(), test.der.size());
+    std::filesystem::create_directories(content + "/ccerts");
+    for (const char *path : {"/scerts/TEST.der", "/ccerts/TEST.der"})
+        std::ofstream(content + path, std::ios::binary).write((const char *)test.der.data(), test.der.size());
+    std::ofstream(content + "/ccerts/TEST.aes") << "encrypted";
     std::ofstream(content + "/certstore_metadata.txt")
         << "# comment\n"
            "id = 1;  type = 2;  encoding = 1; paths = ccerts/X.der,ccerts/X.aes; pid= 0; groups= 0;\n"
-           "id = 100;  type = 1;  encoding = 1; properties = 0x2; paths = scerts/TEST.der; pid= -4; groups= 1;\n";
+           "id = 6;  type = 2;  encoding = 1; properties = 0x3; paths = ccerts/TEST.der,ccerts/TEST.aes; groups= 0;\n"
+           "id = 8;  type = 2;  encoding = 1; properties = 0x1; paths = ccerts/TEST.der,ccerts/TEST.aes; groups= 0;\n"
+           "id = 100;  type = 1;  encoding = 1; properties = 0x2; paths = scerts/TEST.der; pid= -4; groups= 1;\n"
+           "id = 101;  type = 1;  encoding = 1; properties = 0x0; paths = scerts/TEST.der; pid= -4; groups= 4;\n";
+}
 
+void test_nssl(int32_t handle) {
+    TestCert test = make_cert();
+    write_store(test);
     SSL_CTX *server_context = SSL_CTX_new(TLS_server_method());
     SSL_CTX_use_certificate(server_context, test.cert);
     SSL_CTX_use_PrivateKey(server_context, test.key);
 
     int32_t nssl = open_device("/dev/nsec/nssl");
     CHECK(nssl >= 0);
+    test_nssl_export(nssl, test);
     // Each round: a context that trusts the test certificate (or not), a connection, a handshake and an echo.
     for (int round = 0; round < 3; round++) {
         uint16_t port;
@@ -617,13 +686,77 @@ void test_nssl(int32_t handle) {
     EVP_PKEY_free(test.key);
 }
 
+// The profiles through /dev/net/ifmgr/ncl as netconf builds its requests, and in NETCfg<n>.xml.
+void test_ncl() {
+    constexpr uint32_t kGetStartup = 8, kSetStartup = 9, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
+                       kIfState = 0x14, kAssignedAddress = 0x16;
+    int32_t ncl = open_device("/dev/net/ifmgr/ncl");
+    CHECK(ncl >= 0);
+    bool connected = net::connected();
+    // Nothing is saved, then the host's wired connection is saved as the startup profile.
+    CHECK(ioctl(ncl, kGetStartup, 0, 0) == 0);
+    put_words(kBlock, {0});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+    net::save_host_profile();
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 1);
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData, 0x280) == 0 && ld16(kData + 0x92) == 1);
+    CHECK(ucdb().get_u32("NETCmn.valid_flag.flag0") == 1);
+    put_words(kBlock, {1});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+
+    // Ethernet is the interface that is up, with the host's address.
+    st16(kBlock, 1);
+    CHECK(ioctl(ncl, kIfState, kBlock, 2, kAnswer, 8) == 0 && ld16(kAnswer + 2) == (connected ? 1u : 2u));
+    CHECK(ioctl(ncl, kAssignedAddress, kBlock, 2, kAnswer, 4) == 0 &&
+          ld32(kAnswer) == (connected ? net::host_interface().address : 0));
+    st16(kBlock, 0);
+    CHECK(ioctl(ncl, kIfState, kBlock, 2, kAnswer, 8) == 0 && ld16(kAnswer + 2) == 2);
+
+    // netconf_nv_write: the profile, then its ID. It reads back as written and is kept in the file.
+    memset(host(kData), 0, 0x286);
+    st16(kData + 2, 1);
+    st32(kData + 4, 1400);
+    memcpy(host(kData + 0x24), "network", 7);
+    st16(kData + 0x44, 7);
+    st32(kData + 0x90 + 0xC, 0xC0A80002);
+    memcpy(host(kData + 0xC0), "proxy.example", 13);
+    st16(kData + 0x280, 3);
+    CHECK(ioctl(ncl, kNvWrite, kData, 0x286) == 0);
+    put_words(kBlock, {3});
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 1);
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData2, 0x280) == 0 && memcmp(host(kData), host(kData2), 0x280) == 0);
+    std::string file = ucdb().file_text("NETCfg3");
+    CHECK(file.find("<if_sate type=\"unsignedShort\" length=\"2\" access=\"777\">1</if_sate>") != std::string::npos);
+    CHECK(file.find(">proxy.example</host>") != std::string::npos);
+    CHECK(ucdb().get_u32("NETCmn.profile_state.state3") == 1);
+    // A saved startup profile stays as it is.
+    CHECK(ioctl(ncl, kSetStartup, kBlock, 4) == 0 && ioctl(ncl, kGetStartup, 0, 0) == 3);
+    net::save_host_profile();
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData2, 0x280) == 0 && memcmp(host(kData), host(kData2), 0x280) == 0);
+    put_words(kBlock, {0});
+    CHECK(ioctl(ncl, kSetStartup, kBlock, 4) == 0);
+    put_words(kBlock, {3});
+    CHECK(ioctl(ncl, kDelete, kBlock, 4) == 0);
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+    CHECK(call("IOS_Close", {(uint32_t)ncl}) == 0);
+}
+
 void test_offline() {
     int32_t handle = open_device("/dev/socket");
     CHECK(handle >= 0);
-    CHECK(guest_socket(handle, 1) == kNetUnreach);
+    int32_t fd = guest_socket(handle, 1);
+    CHECK(fd >= 0 && guest_connect(handle, fd, 80) == kNetUnreach && guest_close(handle, fd) == 0);
     int32_t nssl = open_device("/dev/nsec/nssl");
+    // NSSL needs no network until a connection, which needs a socket.
     put_words(kBlock, {0});
-    CHECK(ioctl(nssl, 1, kBlock, 4) == -1);
+    CHECK(ioctl(nssl, 1, kBlock, 4) >= 0);
+    TestCert test = make_cert();
+    write_store(test);
+    put_words(kBlock, {100});
+    put_vectors({{kBlock, 4}, {0, 0}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == 0 && ld32(kAnswer + 4) == test.der.size());
+    X509_free(test.cert);
+    EVP_PKEY_free(test.key);
 }
 
 } // namespace
@@ -655,6 +788,7 @@ int main(int argc, char **argv) {
         test_dns(handle);
         test_nssl(handle);
         CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+        test_ncl();
     }
     std::filesystem::remove_all(vol);
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);

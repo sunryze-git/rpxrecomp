@@ -1,16 +1,30 @@
 # Builds a recompiled program as a shared object, $(APP).so, which the host program (host.mk)
 # runs, and $(APP), a script that runs it. Included from the generated Makefile, which sets RUNTIME
-# and may set APP.
+# and may set APP. With a MinGW CC it builds $(APP).dll for the Windows host instead.
 CC ?= cc
 OPT ?= -O1
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+WINDOWS := $(findstring mingw,$(shell $(CC) -dumpmachine))
 
 # The highest x86-64 level this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and
 # x86-64-v2 inlines nearbyint; libm gives the same results where they are not inlined. Set MARCH to
 # build for another machine; the host refuses a program built for a level its CPU lacks.
 LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
 ifeq ($(origin MARCH),undefined)
+ifdef WINDOWS
+# The probe cannot run a Windows program.
+MARCH := -march=x86-64
+else
 MARCH := $(if $(shell $(call LEVEL_PROBE,x86-64-v3)),-march=x86-64-v3,$(if $(shell $(call LEVEL_PROBE,x86-64-v2)),-march=x86-64-v2,-march=x86-64))
+endif
+endif
+
+ifdef WINDOWS
+# Windows loads DLLs at their preferred bases, which MinGW puts between 4 and 16 GiB, where the guest
+# address spaces are on Linux: there they sit 1 TiB higher. arm.h does the same for IOSU's.
+GUEST_BASE = ($(MEM_BASE)ull + 0x10000000000ull)
+else
+GUEST_BASE = $(MEM_BASE)ull
 endif
 
 # Hidden symbols keep the code table and calls between functions free of GOT and PLT indirection.
@@ -20,7 +34,7 @@ endif
 # results. -Wp,-U_FORTIFY_SOURCE undoes the -D that the Nix cc wrapper appends after these flags,
 # which slows the generated code by about 20%.
 CFLAGS := $(OPT) $(MARCH) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -fno-math-errno \
-	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE=$(MEM_BASE)ull \
+	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE='$(GUEST_BASE)' \
 	-I$(RUNTIME) -I.
 
 OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
@@ -30,14 +44,29 @@ APP ?= app
 # Never delete files make considers intermediate: on 2026-11-28 a build removed two runtime sources.
 .SECONDARY:
 
+.PHONY: all host FORCE
+ifdef WINDOWS
+all: $(APP).dll host
+host: $(HOST)/libcafe.dll.a
+
+# host.mk writes it with cafe.exe. Make checks its time after the recipe, so a DLL relinks only when
+# it changed.
+$(HOST)/libcafe.dll.a: FORCE
+	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+else
 all: $(APP) $(APP).so host
-.PHONY: all host
 
 host:
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+endif
 
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
 	$(CC) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
+	@$(RPX_RECORD)
+
+# A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
+$(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
+	$(CC) -shared -o $@ $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
 	@$(RPX_RECORD)
 
 $(APP): $(APP).so

@@ -18,6 +18,9 @@
   (`gx2_shader.cpp`), the Vulkan renderer (`gx2_vk_renderer.cpp`), the window (`gx2_vk_host.cpp`), audio (`audio.cpp`), input
   (`input.cpp`) and the implemented library functions. An import with no implementation logs once and
   returns 0.
+- `runtime/platform.h` is what the runtime needs from the host OS, implemented by
+  `runtime/platform_posix.cpp` (Linux) and `runtime/platform_win32.cpp` (Windows). See
+  [Host platforms](#host-platforms).
 
 ## Instruction semantics
 
@@ -99,9 +102,9 @@ exception table encodings are ignored.
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running;
   otherwise only sysapp requests reach it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
-  Miiverse does not start. With `wave.rpx` in the dump, `scripts/setup.sh --title eshop` builds the
-  Nintendo eShop overlay. It switches in through HOME but panics on `NSSLExportInternalServerCertificate`
-  during startup, so the default setup leaves it out.
+  Miiverse does not start. With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay. The
+  Wii U Menu starts it only for an account linked to a Nintendo Network ID. Started directly, it
+  connects to Nintendo's servers and stops at error 111-1809, "Could not display page".
   Only one overlay applet runs at a time, as they share the overlay's address space; opening a
   second overlay applet while another stays resident in the background automatically asks the parked
   applet to exit before loading the new one.
@@ -109,16 +112,72 @@ exception table encodings are ignored.
   Settings and returns to the Wii U Menu when Close is tapped. The runtime reserves
   the code generation area requested in the title's `cos.xml` using MCP's prepare reply.
   The static recompiler can store generated PowerPC code there but cannot execute it.
-  Network browsing is untested.
+  Started from the Wii U Menu, it loads `https://example.com` after its own certificate prompt
+  (112-1820). Google's start page stops the Browser
+  in `libwkc` on a call through a pointer past coreinit's code.
 - Titles reach the internet through the host's sockets and OpenSSL, on the recompiled `nsysnet` and
   `nlibcurl` only. Nintendo Network servers are gone and need a client certificate the runtime cannot
-  present, so online features of system titles still fail. `/dev/net/ifmgr/ncl` (netconf) is not
-  served, IPv6 and raw sockets are not supported, and `/dev/ac_main` still answers as offline to IOSU
-  processes. NSSL does not read a connection's options: it always checks the server's certificate
-  chain and name, unless `RECOMP_NSSL_VERIFY=0`.
+  present, so online features of system titles still fail. IPv6 and raw sockets are not supported.
+  NSSL does not read a connection's options: it always checks the server's certificate chain and
+  name, unless `RECOMP_NSSL_VERIFY=0`. The titles that pass constant options (`mintU`, `wave`) ask for
+  3, and `NSSLGetCipherInfo` has no caller in the system titles.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
   title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show
   `0.0.0 U`.
 - Only the GamePad is connected. Accounts are the NAND's local ones, which FPD keeps; none has a
   network account, and requests to the account server fail. Other system services are mostly stubs.
+
+## Host platforms
+
+Linux is the primary host. Windows x86-64 builds with MinGW-w64 and runs homebrew to its first frame
+under Wine (see [Windows](usage.md#windows)); it has not been tested on Windows itself.
+
+`runtime/platform.h` holds what the runtime takes from the OS:
+
+| Need | Linux | Windows |
+|---|---|---|
+| Guest memory at fixed addresses | `mmap` with `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE`, `mprotect` to commit | `VirtualAlloc` reserve, then commit |
+| Reading memory that may be unmapped (crash reports) | `process_vm_readv` | `ReadProcessMemory` |
+| Bundles and IOSU | `dlopen` of `.so`, symbols from the executable | `LoadLibrary` of `.dll`, linked against `cafe.exe`'s import library |
+| Naming a host address | `dladdr` | module of the address, from `GetModuleHandleEx` |
+| Executable path | `/proc/self/exe` | `GetModuleFileName` |
+| File times | `st_mtim` (ns) | `st_mtime` (s) |
+| Replacing a file | `rename` | `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING` |
+| NAND lock | `flock` | `LockFileEx` |
+| Making a rename durable | `fsync` of the directory | nothing (NTFS journals metadata) |
+| Timed waits | condition variables on `CLOCK_MONOTONIC` | winpthreads' relative timed wait |
+| Crash reports | signal handlers on an alternate stack, `SIGQUIT` for a dump | unhandled exception filter, `SIGABRT`, `Ctrl+Break` for a dump |
+
+A bad guest access is a host fault that ends the program; the handlers only write the report.
+
+Other differences on Windows:
+
+- Generated code reaches guest memory at a compile-time base. The slots sit 1 TiB higher than on
+  Linux (`GUEST_BASE` in `runtime/recomp.mk`, `IOS_MEM_BASE` in `runtime/arm.h`), because MinGW
+  DLLs prefer image bases between 4 and 16 GiB, inside the Linux slots.
+- A fixed mapping commits its whole size, as Windows has no overcommit: each 4 GiB guest window
+  counts against the commit limit.
+- `setjmp` takes a null frame (`runtime/ppc.h`), so `longjmp` does not unwind through SEH, like
+  `_longjmp` on Linux.
+- Bundles and IOSU images are COFF: `src/emit.rs` writes the section images to `.rdata` without
+  `.hidden`, and only `recomp_bundle`, `recomp_x86_level` and `iosu_bundle` are exported.
+- `-march` defaults to `x86-64`, since the level probe cannot run a Windows program on the build host.
+- Texture invalidation tracks writes with `userfaultfd` on Linux. Without it every texture range
+  counts as written each time it is checked, which is correct but slower.
+- Sockets and NSSL are not ported to Winsock: `runtime/net_win32.cpp` registers `/dev/socket` and
+  `/dev/nsec/nssl` as offline, so titles see no network.
+
+Not ported yet:
+
+- Cafe (`ui/`, Qt): the stderr pipe in `ui/logs.cpp` (`socketpair`, `dup2`), `flock` in
+  `ui/nandstore.cpp`, the xcb and Wayland surfaces in `ui/cafe_ui.cpp`, Discord's `XDG_RUNTIME_DIR`
+  socket, and restarting through `/proc/self/cmdline` and `execv` in `runtime/gx2_vk_host.cpp`.
+  `make host` builds only the command-line host on Windows.
+- Default directories (`nand_default_root`, the crash directory, the shader cache) come from `HOME`
+  and the XDG variables instead of `%LOCALAPPDATA%`; set `RECOMP_NAND`, `RECOMP_CRASH_DIR` and
+  `RECOMP_LATTE_CACHE_DIR`.
+- Crash reports name host frames in a DLL by recompiled function and others only by module and
+  offset.
+- `src/lib.rs` and `scripts/setup.sh` read `/proc/meminfo` to size build jobs; the recompiler and
+  setup still run on Linux.

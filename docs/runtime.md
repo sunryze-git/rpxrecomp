@@ -65,8 +65,9 @@ the recompiled function they are in (`fn_<guest address>`). It also writes
 memory each register points at (an `OSPanic`'s message and arguments), the last 16 imports the thread
 called, and each guest thread's state (running, sleeping, or the mutex, event or queue it waits
 on), call stack and last imports. Guest registers are as of the thread's last call into the
-runtime, since translated code keeps some in host registers in between. SIGQUIT (`Ctrl+\`)
-writes the same report as `recomp-dump-...` and lets the program continue, which helps with hangs.
+runtime, since translated code keeps some in host registers in between. SIGQUIT (`Ctrl+\`, or
+`Ctrl+Break` on Windows) writes the same report as `recomp-dump-...` and lets the program continue,
+which helps with hangs.
 
 ## Environment variables
 
@@ -103,7 +104,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
-| `RECOMP_NETWORK` | Set to `0` to keep titles offline: socket commands fail with "network unreachable", TLS commands fail and `nn_ac` does not connect. On by default |
+| `RECOMP_NETWORK` | Set to `0` to keep titles offline: connecting, sending to an address, DNS lookups and listening fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. On by default |
 | `RECOMP_NSSL_VERIFY` | Set to `0` to accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | Log socket commands, connections, DNS lookups and TLS handshakes |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |
@@ -270,7 +271,8 @@ commands they send. CRYPTO checks certificates against the root key in its read-
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
-answer as on a console that is offline (`runtime/ios_offline.cpp`).
+answer as on a console that is offline (`runtime/ios_offline.cpp`), except that `/dev/ac_main` tells
+IOSU's processes whether the network is up.
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
 host exits.
 
@@ -299,7 +301,7 @@ settings to start. AUXIL serves UC for the guest but the callers decide what to 
 
 | SLC preference | Owner and when it is written |
 |---|---|
-| `NETCfg0` through `NETCfg5`, `NETCmn` | Host NET creates six empty profiles and their common settings (NET 0x1230c9d0). |
+| `NETCfg0` through `NETCfg5`, `NETCmn` | Host NET creates six empty profiles and their common settings (NET 0x1230c9d0). With the network on and no startup profile saved, it saves a wired DHCP connection as the startup profile. |
 | `btStd` | Host PAD supplies an empty remote list and a stand-in Bluetooth firmware version. |
 | `ums.keep_alive` | Host FS defaults USB keep-alive to 0 (FS 0x1077f574). |
 | `nn.nim.auto_title_delivery` | Host NIM sets `push_delivery_enabled` to 0 and `update_list_enabled` to 1 (NIM 0xe2022b64). |
@@ -328,8 +330,19 @@ from a host thread, so the PowerPC core that asked keeps running other threads; 
 their own thread. `/dev/nsec/nssl` (`runtime/ios_nssl.cpp`) runs TLS on OpenSSL over those sockets. The
 server certificates of the console's certificate store title (`0005001b/10054000` on the NAND) serve
 `NSSLAddServerPKI` and `NSSLAddServerPKIGroups`, and a title's own come through
-`NSSLAddServerPKIExternal`. The store's client certificates have encrypted keys, so a server that asks
-for a client certificate refuses the connection. The HLE `nn_ac` connects when the network is on and
-reports the host's address, netmask, gateway and DNS servers, with a fixed stand-in MAC address. These
-devices serve the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay
-offline.
+`NSSLAddServerPKIExternal`. Exportable store certificates are handed out by
+`NSSLExportInternalServerCertificate` and `NSSLExportInternalClientCertificate`, which the Nintendo eShop
+needs to start. The store's client certificates have encrypted keys, so a client certificate is exported
+with an RSA key made for the run, and a server that asks for a client certificate refuses the connection.
+A title's own client certificate and key through `NSSLSetClientPKIExternal` are sent.
+
+`/dev/net/ifmgr/ncl` (`runtime/ios_ncl.cpp`) serves `nsysnet`'s netconf functions: the six connection
+profiles, kept in `NETCfg0` to `NETCfg5` and `NETCmn` as on the console, and the interfaces. Ethernet is up
+with the host's address while the network is on, and Wi-Fi is down. ACP reads `NETCmn` before it starts a
+title that needs the network, and the Wii U Menu and System Settings read the profiles through `nn_ac`.
+On first start with the network on, the startup profile is saved as a wired DHCP connection, so the
+console counts as set up.
+
+The HLE `nn_ac` connects when the network is on and reports the host's address, netmask, gateway and DNS
+servers, with a fixed stand-in MAC address, and reads and writes the same profiles. These devices serve
+the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay offline.

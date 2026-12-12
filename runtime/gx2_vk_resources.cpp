@@ -1,11 +1,11 @@
 #include "gx2_vk_resources.h"
 #include "latte_formats.h"
+#include "platform.h"
 #include <SDL3/SDL_timer.h>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <utility>
-#include <sys/mman.h>
 
 namespace gx2::vk {
 namespace {
@@ -139,9 +139,9 @@ LevelInfo level_addressing(const Surface &s, uint32_t mip) {
 // A scratch guest address space. Plane writes cover whole tiled levels, padding included, so stores tile
 // into it and copy only the owned bytes to guest memory, where CPU threads run concurrently.
 std::shared_ptr<uint8_t> map_shadow() {
-    void *base = mmap(nullptr,1ull << 32,PROT_READ | PROT_WRITE,MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,-1,0);
-    if (base == MAP_FAILED) throw std::runtime_error("shadow guest memory");
-    return {static_cast<uint8_t *>(base),[](uint8_t *p) { munmap(p,1ull << 32); }};
+    uint8_t *base = platform::map(1ull << 32);
+    if (!base) throw std::runtime_error("shadow guest memory");
+    return {base,[](uint8_t *p) { platform::unmap(p,1ull << 32); }};
 }
 
 // Copies src over dst where dst still holds before, so a concurrent CPU write wins.

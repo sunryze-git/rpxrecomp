@@ -2,6 +2,7 @@
 #include "display.h"
 #include "gx2.h"
 #include "kernel.h"
+#include "platform.h"
 #include "runtime.h"
 #include <algorithm>
 #include <array>
@@ -821,13 +822,7 @@ struct Waiter {
     const void *key = nullptr;
     Waiter *prev = nullptr, *next = nullptr;
     bool in_list = false;
-    Waiter() {
-        pthread_condattr_t attr;
-        pthread_condattr_init(&attr);
-        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-        pthread_cond_init(&cond, &attr);
-        pthread_condattr_destroy(&attr);
-    }
+    Waiter() { platform::cond_init_monotonic(&cond); }
     ~Waiter() { pthread_cond_destroy(&cond); }
 };
 struct WaiterList {
@@ -871,7 +866,7 @@ bool wait_on(const void *key, const timespec *deadline) {
         tls_thread->blocked_in = "waiting";
         tls_thread->wait_key = key;
     }
-    int rc = deadline ? pthread_cond_timedwait(&waiter.cond, &g_lock, deadline)
+    int rc = deadline ? platform::cond_wait_until(&waiter.cond, &g_lock, *deadline)
                       : pthread_cond_wait(&waiter.cond, &g_lock);
     if (tls_thread) tls_thread->blocked_in = nullptr;
     forget_waiter(&waiter);

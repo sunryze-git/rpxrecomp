@@ -672,17 +672,24 @@ fn c_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Starts the assembler file of section images. It builds as ELF, or as COFF when `_WIN32` is
+/// defined, which has no hidden symbols.
+pub const IMAGE_PROLOGUE: &str = "#ifdef _WIN32\n#define HIDDEN(symbol)\n.section .rdata,\"dr\"\n#else\n\
+    #define HIDDEN(symbol) .hidden symbol\n.section .rodata\n#endif\n";
+/// Ends it: ELF objects say their stack is not executable.
+pub const IMAGE_EPILOGUE: &str =
+    "#ifndef _WIN32\n.section .note.GNU-stack,\"\",@progbits\n#endif\n";
+
 fn tables<'a>(
     modules: &'a [Module<'a>],
     title_id: u64,
-    mem_base: u64,
 ) -> (String, String, Vec<(String, &'a [u8])>) {
     let main = modules[0].program.rpx;
     // This file holds the bundle's state that ppc.h declares.
     let mut text = String::from(
         "#define PPC_BUNDLE_STATE 1\n#include \"recomp_funcs.h\"\n#include \"recomp_abi.h\"\n\n",
     );
-    let mut image = String::from(".section .rodata\n");
+    let mut image = String::from(IMAGE_PROLOGUE);
     let mut blobs = Vec::new();
     let imports = || {
         modules.iter().enumerate().flat_map(|(module, m)| {
@@ -779,7 +786,7 @@ fn tables<'a>(
                 writeln!(text, "extern const uint8_t {symbol}_data[];").unwrap();
                 writeln!(
                     image,
-                    ".global {symbol}_data\n.hidden {symbol}_data\n{symbol}_data: .incbin \"{file}\""
+                    ".global {symbol}_data\nHIDDEN({symbol}_data)\n{symbol}_data: .incbin \"{file}\""
                 )
                 .unwrap();
                 blobs.push((file, section.data.as_slice()));
@@ -835,23 +842,21 @@ fn tables<'a>(
         ("stack_size", format!("{:#x}", main.stack_size)),
         ("sdk_version", main.sdk_version.to_string()),
         ("title_id", format!("{title_id:#x}ull")),
-        ("mem_base", format!("{mem_base:#x}ull")),
+        ("mem_base", "PPC_MEM_BASE".into()),
         ("code_table", "&ppc_code_table".into()),
         ("code_base", "&ppc_code_base".into()),
         ("code_size", "&ppc_code_size".into()),
     ];
-    text.push_str(
-        "__attribute__((visibility(\"default\"))) const RecompBundle recomp_bundle = {\n",
-    );
+    text.push_str("RECOMP_EXPORT const RecompBundle recomp_bundle = {\n");
     for (field, value) in fields {
         writeln!(text, "  .{field} = {value},").unwrap();
     }
     text.push_str("};\n");
     text.push_str(
-        "#ifdef RECOMP_X86_LEVEL\n__attribute__((visibility(\"default\"))) const unsigned recomp_x86_level = \
+        "#ifdef RECOMP_X86_LEVEL\nRECOMP_EXPORT const unsigned recomp_x86_level = \
          RECOMP_X86_LEVEL;\n#endif\n",
     );
-    image.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    image.push_str(IMAGE_EPILOGUE);
     (text, image, blobs)
 }
 
@@ -919,7 +924,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         } else {
             Slot::Master
         });
-    let (text, image, blobs) = tables(modules, options.title_id, slot.mem_base());
+    let (text, image, blobs) = tables(modules, options.title_id);
     output.write("recomp_tables.c", text.as_bytes())?;
     output.write("recomp_image.S", image.as_bytes())?;
     for (file, data) in blobs {

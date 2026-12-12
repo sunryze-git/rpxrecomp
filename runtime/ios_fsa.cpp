@@ -232,11 +232,10 @@ int32_t read_dir(Client &client, uint32_t request, uint32_t response) {
     auto found = client.directories.find(ld32(request + 4));
     if (found == client.directories.end()) return kInvalidDirHandle;
     Directory &directory = found->second;
-    int dfd = dirfd(directory.handle);
     while (dirent *entry = readdir(directory.handle)) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         struct stat info {};
-        fstatat(dfd, entry->d_name, &info, 0);
+        platform::stat_entry(directory.handle, directory.host, entry->d_name, info);
         write_fs_stat(response + 4, info);
         snprintf(host<char>(response + 4 + kEntryName), kEntryNameSize, "%s", entry->d_name);
         return kOk;

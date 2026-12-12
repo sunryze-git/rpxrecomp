@@ -448,14 +448,13 @@ HLE(FSReadDir) {
     auto found = client.directories.find(ARG(2));
     if (found == client.directories.end()) RETURN(kNotDir);
     const std::string &dir_path = client.directory_paths[ARG(2)];
-    int dfd = dirfd(found->second);
     for (;;) {
         dirent *entry = readdir(found->second);
         if (!entry) RETURN(kEnd);
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         DirectoryEntry *out = host<DirectoryEntry>(ARG(3));
         struct stat info {};
-        fstatat(dfd, entry->d_name, &info, 0);
+        platform::stat_entry(found->second, dir_path, entry->d_name, info);
         fill_stat(&out->stat, info, !nand().read_only(dir_path, entry->d_name));
         snprintf(out->name, sizeof out->name, "%s", entry->d_name);
         RETURN(kOk);

@@ -1,5 +1,6 @@
 // UC settings created on startup by processes absent from the IOSU bundle.
 #include "ios.h"
+#include "net.h"
 #include "ucdb.h"
 
 namespace {
@@ -74,7 +75,10 @@ void ios::start_offline_processes(uint32_t recompiled) {
         db.seed("btStd", {{"devInfo", UcType::HexBinary, std::vector<uint8_t>(0x461)},
                           {"fwVer", UcType::HexBinary, {2, 5}},
                           {"devInfoExt", UcType::HexBinary, std::vector<uint8_t>(18)}}, "777");
-    if (!(recompiled & (1u << kNetPid))) start_net(db);
+    if (!(recompiled & (1u << kNetPid))) {
+        start_net(db);
+        net::save_host_profile();
+    }
     // NIM 0xe2022cf0 via 0xe2022b64. The Menu asserts if push_delivery_enabled is missing.
     if (!(recompiled & (1u << kNimPid)))
         db.seed("nn", {{"nim.auto_title_delivery.push_delivery_enabled", UcType::UnsignedByte, {0}},

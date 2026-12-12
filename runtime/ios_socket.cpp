@@ -826,6 +826,12 @@ class Socket : public ios::Device {
             });
     }
 
+    // Offline, what would reach another host fails, as on a console without a connection, and so does
+    // listening, so nothing connects in. Sockets, their options and NET's settings still work.
+    static bool needs_network(uint32_t command) {
+        return command == kConnect || command == kSendTo || command == kDnsQuery || command == kListen;
+    }
+
     int32_t offline(uint32_t command) {
         if (reported.insert(command | 0x80000000u).second) log_line("socket: command 0x%x fails, as offline", command);
         return failure(kNetUnreach);
@@ -854,7 +860,7 @@ public:
     int32_t ioctl(int32_t fd, const ios::Ioctl &request) override {
         Session *found = session(fd);
         if (!found) return ios::kInvalid;
-        if (!net::online()) return offline(request.cmd);
+        if (!net::online() && needs_network(request.cmd)) return offline(request.cmd);
         Session &session = *found;
         uint32_t in = request.in.addr, out = request.out.len ? request.out.addr : in;
         auto needs = [&](uint32_t size) { return request.in.len >= size; };
@@ -908,7 +914,7 @@ public:
     int32_t ioctlv(int32_t fd, const ios::Ioctlv &request) override {
         Session *found = session(fd);
         if (!found) return ios::kInvalid;
-        if (!net::online()) return offline(request.cmd);
+        if (!net::online() && needs_network(request.cmd)) return offline(request.cmd);
         if (g_log) log_line("socket: command 0x%x", request.cmd);
         switch (request.cmd) {
         case kRecv:
@@ -991,6 +997,8 @@ const Interface &host_interface() {
     }();
     return found;
 }
+
+bool connected() { return online() && host_interface().address; }
 
 HostSocket::~HostSocket() {
     if (fd >= 0) ::close(fd);

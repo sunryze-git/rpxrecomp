@@ -18,8 +18,13 @@ typedef struct ARMContext {
 
 typedef void arm_func_t(ARMContext *c);
 
-// IOSU's one address space, which the generated code has as a constant.
+// IOSU's one address space, which the generated code has as a constant. On Windows it sits 1 TiB
+// higher, as the guest's do (recomp.mk).
+#ifdef _WIN32
+#define IOS_MEM_BASE 0x10800000000ull
+#else
 #define IOS_MEM_BASE 0x800000000ull
+#endif
 #define IMEM(addr) ((uint8_t *)(IOS_MEM_BASE + (uint32_t)(addr)))
 
 static inline uint32_t ild8(uint32_t a) { return *IMEM(a); }

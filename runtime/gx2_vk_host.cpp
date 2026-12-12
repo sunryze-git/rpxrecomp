@@ -3,6 +3,7 @@
 #include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "gx2_vk_scale.h"
+#include "platform.h"
 #include "runtime.h"
 #include "../ui/cafe_ui.h"
 #include <condition_variable>
@@ -145,21 +146,8 @@ struct EventLoop {
 
 EventLoop loop;
 
-std::string read_self_exe() {
-    std::string path(4096, '\0');
-    for (;;) {
-        const ssize_t n = readlink("/proc/self/exe", path.data(), path.size());
-        if (n <= 0) return {};
-        if (size_t(n) < path.size()) {
-            path.resize(size_t(n));
-            return path;
-        }
-        path.resize(path.size() * 2);
-    }
-}
-
 // Captured before main so a later rebuild replacing the binary does not leave us with " (deleted)".
-const std::string g_startup_exe = read_self_exe();
+const std::string g_startup_exe = platform::executable_path();
 
 bool executable_regular_file(const std::string &path) {
     if (path.empty() || path[0] != '/') return false;
