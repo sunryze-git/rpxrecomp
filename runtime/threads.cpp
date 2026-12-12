@@ -1055,13 +1055,11 @@ void threads_start_main(uint32_t entry) {
 
 void threads_run_display() {
     int status = display::run();
+    // Resume before taking the lock so the unlocked hooks (audio, IOSU clock) also run.
+    guest_set_paused(false);
     // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     sched_enter();
     shutting_down = true;
-    if (g_guest_paused.exchange(false, std::memory_order_acq_rel)) {
-        for (auto fn : pause_hooks(true)) fn(false);
-        pthread_cond_broadcast(&g_pause_cond);
-    }
     for (Process *process : processes()) process->exiting = true;
     while (!host_workers.empty()) {
         for (auto *worker : host_workers) worker->process->exiting = true;
