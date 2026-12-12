@@ -5,6 +5,7 @@ mod arm;
 mod emit;
 mod iosu;
 mod nand;
+mod output;
 mod overrides;
 mod ppc;
 mod rpx;
@@ -298,14 +299,20 @@ fn run() -> Result<(), String> {
                     inputs.push(title::coreinit(&dir)?);
                 }
             }
-            recompile(&inputs, &output, &options, coreinit.as_ref(), HashMap::new())?;
+            recompile(
+                &inputs,
+                &output,
+                &options,
+                coreinit.as_ref(),
+                HashMap::new(),
+            )?;
             if !build {
-                println!("build with: make -C {} -j", output.display());
+                println!("build with: make -C {} -f Makefile -j", output.display());
                 return Ok(());
             }
-            run_make(&output)?;
+            run_make(&output, "all")?;
             if clean {
-                clean_intermediates(&output)?;
+                run_make(&output, "clean-intermediates")?;
             }
             println!("run with: {}", output.join(&options.app).display());
             Ok(())
@@ -313,39 +320,17 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn run_make(dir: &Path) -> Result<(), String> {
+fn run_make(dir: &Path, target: &str) -> Result<(), String> {
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let status = Command::new("make")
         .arg("-C")
         .arg(dir)
+        .args(["-f", "Makefile", target])
         .arg(format!("-j{jobs}"))
         .status()
         .map_err(|e| format!("make: {e}"))?;
     if !status.success() {
         return Err(format!("make: {status}"));
-    }
-    Ok(())
-}
-
-/// Removes intermediate generated C, assembly, section binaries, objects and Makefile from a flat
-/// build directory (such as a bare RPX or IOSU output directory), keeping only linked outputs.
-fn clean_intermediates(dir: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_intermediate = name == "Makefile"
-            || name == "decls.h"
-            || name == "recomp_funcs.h"
-            || name.ends_with(".c")
-            || name.ends_with(".o")
-            || name.ends_with(".S")
-            || name.ends_with(".bin");
-        if is_intermediate && path.is_file() {
-            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
     }
     Ok(())
 }
@@ -385,18 +370,19 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
         return std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
     }
     let output = output.ok_or(USAGE)?;
-    let stats = iosu::write(&image, &pids, &output, &runtime)?;
+    let files = output::Output::new(&output, &[input]).map_err(|e| e.to_string())?;
+    let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
     println!(
         "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
         stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
     );
     if !build {
-        println!("build with: make -C {} -j", output.display());
+        println!("build with: make -C {} -f Makefile -j", output.display());
         return Ok(());
     }
-    run_make(&output)?;
+    run_make(&output, "all")?;
     if clean {
-        clean_intermediates(&output)?;
+        run_make(&output, "clean-intermediates")?;
     }
     Ok(())
 }
@@ -471,9 +457,9 @@ fn recompile_title(
         println!("build with: make -C {} -f Makefile -j", sources.display());
         return Ok(());
     }
-    run_make(&sources)?;
+    run_make(&sources, "all")?;
     if clean {
-        std::fs::remove_dir_all(&sources).map_err(|e| format!("{}: {e}", sources.display()))?;
+        run_make(&sources, "clean-intermediates")?;
     }
     println!("run with: {}", output.join(&title.name).display());
     Ok(())
@@ -522,7 +508,8 @@ fn recompile(
         });
         import_base += rpx.imports.len();
     }
-    let stats = emit::write(&modules, output, options).map_err(|e| e.to_string())?;
+    let files = output::Output::new(output, inputs).map_err(|e| e.to_string())?;
+    let stats = emit::write(&modules, files, options).map_err(|e| e.to_string())?;
 
     println!("{} instructions", stats.instructions);
     if stats.bad_branches != 0 {

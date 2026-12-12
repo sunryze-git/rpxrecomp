@@ -6,6 +6,7 @@
 //! addresses in data and literal pools, and written as C over `ARMContext` (runtime/arm.h).
 
 use crate::arm::{self, Code, Flow, Insn};
+use crate::output::Output;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -581,25 +582,32 @@ pub struct Stats {
 
 /// Writes the C for `pids` into `out`: code_*.c, decls.h, iosu_tables.c, iosu_image.S with the
 /// processes' segments and CRYPTO's read-only data, and a Makefile.
-pub fn write(image: &Image, pids: &BTreeSet<u32>, out: &Path, runtime: &Path) -> Result<Stats, String> {
+pub fn write(
+    image: &Image,
+    pids: &BTreeSet<u32>,
+    mut output: Output<'_>,
+    runtime: &Path,
+) -> std::io::Result<Stats> {
+    output.check("iosu.so")?;
     let program = Program::analyze(image, pids);
-    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let write_file = |name: &str, text: &[u8]| -> Result<(), String> {
-        let path = out.join(name);
-        if fs::read(&path).ok().as_deref() == Some(text) {
-            return Ok(());
-        }
-        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
-    };
     let mut emitter = Emitter { program: &program, bad_branches: 0 };
     let mut decls = String::from("#pragma once\n#include \"arm.h\"\n#define HIDDEN __attribute__((visibility(\"hidden\")))\n");
     for &entry in &program.entries {
-        writeln!(decls, "HIDDEN void {}(ARMContext *restrict c);", function_name(entry)).unwrap();
-        writeln!(decls, "HIDDEN void {}_body(ARMContext *restrict c, uint32_t return_address);", function_name(entry)).unwrap();
+        writeln!(
+            decls,
+            "HIDDEN void {}(ARMContext *restrict c);",
+            function_name(entry)
+        )
+        .unwrap();
+        writeln!(
+            decls,
+            "HIDDEN void {}_body(ARMContext *restrict c, uint32_t return_address);",
+            function_name(entry)
+        )
+        .unwrap();
     }
-    write_file("decls.h", decls.as_bytes())?;
+    output.write("decls.h", decls.as_bytes())?;
     let mut chunk = String::new();
-    let mut chunks = 0;
     let header = "#include \"decls.h\"\n\n";
     let mut stats = Stats { functions: program.functions.len(), instructions: 0, switches: 0, bad_branches: 0, unsupported: 0 };
     for f in &program.functions {
@@ -608,13 +616,12 @@ pub fn write(image: &Image, pids: &BTreeSet<u32>, out: &Path, runtime: &Path) ->
         stats.unsupported += f.lines.values().filter(|i| i.mnemonic == "unsupported").count();
         emitter.function(f, &mut chunk);
         if chunk.len() >= CHUNK_BYTES {
-            write_file(&format!("code_{chunks:03}.c"), format!("{header}{chunk}").as_bytes())?;
-            chunks += 1;
+            output.chunk(format!("{header}{chunk}").as_bytes())?;
             chunk.clear();
         }
     }
     if !chunk.is_empty() {
-        write_file(&format!("code_{chunks:03}.c"), format!("{header}{chunk}").as_bytes())?;
+        output.chunk(format!("{header}{chunk}").as_bytes())?;
     }
     stats.bad_branches = emitter.bad_branches;
 
@@ -631,13 +638,13 @@ pub fn write(image: &Image, pids: &BTreeSet<u32>, out: &Path, runtime: &Path) ->
     for (n, s) in &segments {
         if !s.data.is_empty() {
             let file = format!("seg_{n:02}.bin");
-            write_file(&file, &s.data)?;
             writeln!(asm, ".section .rodata\n.global seg_{n:02}\n.hidden seg_{n:02}\nseg_{n:02}: .incbin \"{file}\"").unwrap();
             writeln!(tables, "extern const uint8_t seg_{n:02}[];").unwrap();
+            output.blob(file, &s.data)?;
         }
     }
     asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
-    write_file("iosu_image.S", asm.as_bytes())?;
+    output.write("iosu_image.S", asm.as_bytes())?;
     tables.push_str("\nstatic const IosuSegment segments[] = {\n");
     for (n, s) in &segments {
         let data = if s.data.is_empty() { "0".to_string() } else { format!("seg_{n:02}") };
@@ -665,9 +672,9 @@ pub fn write(image: &Image, pids: &BTreeSet<u32>, out: &Path, runtime: &Path) ->
         program.entries.len()
     )
     .unwrap();
-    write_file("iosu_tables.c", tables.as_bytes())?;
+    output.write("iosu_tables.c", tables.as_bytes())?;
     let runtime = fs::canonicalize(runtime).unwrap_or_else(|_| PathBuf::from(runtime));
-    write_file("Makefile", format!("RUNTIME := {}\ninclude $(RUNTIME)/iosu.mk\n", runtime.display()).as_bytes())?;
+    output.makefile(&format!("RUNTIME := {}\n", runtime.display()), "iosu")?;
     Ok(stats)
 }
 
@@ -724,6 +731,61 @@ mod tests {
         );
         let program = Program::analyze(&img, &BTreeSet::from([10]));
         assert_eq!(program.entries, BTreeSet::from([0x1000, 0x100D, 0x1015, 0x1018]));
+    }
+
+    #[test]
+    fn a_smaller_process_selection_links_only_its_own_chunks_and_cleans_only_its_files() {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("iosu")).unwrap();
+        let dir = &scratch.path;
+        let firmware = dir.join("firmware.bin");
+        let sentinels = [
+            "firmware.bin",
+            "notes.c",
+            "other.o",
+            "local.S",
+            "code_local.c",
+            "sec_keep",
+        ];
+        for file in sentinels {
+            fs::write(dir.join(file), "keep").unwrap();
+        }
+        let runtime = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"));
+        let mut code = vec![0xE1A0_0000; 50000];
+        code.push(0xE12F_FF1E);
+        let mut img = image(&code, &[]);
+        img.segments.push(Segment {
+            vaddr: 0x80000,
+            memsz: 4,
+            flags: 0x100005,
+            data: 0xE12F_FF1Eu32.to_be_bytes().into(),
+        });
+        img.launches.push(Launch {
+            pid: 1,
+            entry: 0x80000,
+            ..Launch::default()
+        });
+        let generate = |pids: BTreeSet<u32>| {
+            let output = Output::new(dir, std::slice::from_ref(&firmware)).unwrap();
+            write(&img, &pids, output, runtime).unwrap();
+        };
+        generate(BTreeSet::from([1, 10]));
+        assert!(dir.join("code_001.c").exists());
+        generate(BTreeSet::from([1]));
+        let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
+        assert!(
+            makefile.contains("CODE := code_000.c\nBLOBS := seg_01.bin\n"),
+            "{makefile}"
+        );
+        crate::run_make(dir, "all").unwrap();
+        crate::run_make(dir, "clean-intermediates").unwrap();
+        assert!(dir.join("iosu.so").exists());
+        assert!(!dir.join("code_000.o").exists());
+        assert!(!dir.join("seg_01.bin").exists());
+        for file in sentinels {
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), "keep");
+        }
+        let mut output = Output::new(dir, &[firmware]).unwrap();
+        assert!(output.write("firmware.bin", b"oops").is_err());
     }
 
     #[test]
