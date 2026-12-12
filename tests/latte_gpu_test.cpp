@@ -2646,6 +2646,16 @@ void backed_texture_view() {
         for (size_t n=0; n<bytes.size(); n+=4)
             assert(bytes[n] == 0 && bytes[n+1] == 255 && bytes[n+2] == 0 && bytes[n+3] == 255);
     }
+    // Repeated feedback draws reuse one snapshot, refreshed with what was written since.
+    for (const auto &rgba : {std::array{1.f,0.f,0.f,1.f},std::array{0.f,0.f,1.f,1.f},std::array{0.f,0.f,1.f,1.f}}) {
+        recorder.clear(attachment.image,rgba);
+        for (int unchanged = 0; unchanged < 2; ++unchanged) {
+            auto again = resources.snapshot(resources.sample(tex),tex);
+            assert(again.image == copy.image && again.view == copy.view);
+            auto bytes = recorder.readback(again.image);
+            for (size_t n=0; n<bytes.size(); ++n) assert(bytes[n] == uint8_t(rgba[n%4]*255));
+        }
+    }
     // Each RGBA16_UINT target texel holds one BC1 block of mip zero.
     // A descriptor starting at mip two must clamp to the initialized level.
     auto blocks = fixture_surface(0x18000,0x11f);

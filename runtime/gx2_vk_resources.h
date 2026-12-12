@@ -319,6 +319,16 @@ class Resources {
         ++target_version_epoch;
     }
     std::function<void()> before_texture_overwrite;
+    // Copies for draws that sample their own attachment. Each follows one source image and recopies only
+    // the subresources written since, so repeated feedback draws reuse one image.
+    struct Snapshot {
+        std::weak_ptr<Image> source;
+        ImagePtr image;
+        std::vector<uint64_t> synced;
+        uint64_t used{};
+    };
+    std::array<Snapshot, 4> snapshots{};
+    uint64_t snapshot_uses{};
     struct Geometry {
         std::unique_ptr<GuestWatch> guest;
         IndexBinding binding;
