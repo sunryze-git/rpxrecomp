@@ -1,4 +1,5 @@
 #pragma once
+#include "pad_input.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
@@ -17,13 +18,8 @@ inline constexpr uint32_t kLeft = 0x0800, kRight = 0x0400, kUp = 0x0200, kDown =
 inline constexpr uint32_t kZL = 0x0080, kZR = 0x0040, kL = 0x0020, kR = 0x0010;
 inline constexpr uint32_t kPlus = 0x0008, kMinus = 0x0004, kHome = 0x0002;
 inline constexpr uint32_t kStickR = 0x20000, kStickL = 0x40000;
-// A stick past half its travel also holds a direction button, as the console reports it.
-inline constexpr uint32_t kLeftStickLeft = 0x40000000, kLeftStickRight = 0x20000000;
-inline constexpr uint32_t kLeftStickUp = 0x10000000, kLeftStickDown = 0x08000000;
-inline constexpr uint32_t kRightStickLeft = 0x04000000, kRightStickRight = 0x02000000;
-inline constexpr uint32_t kRightStickUp = 0x01000000, kRightStickDown = 0x00800000;
 
-inline constexpr float kStickPress = 0.5f, kStickRelease = 0.3f;
+enum class MotionMode { Auto, Mouse, Stick, Off };
 
 // How the controller's raw input is read, as the user sets it.
 struct Tuning {
@@ -32,6 +28,7 @@ struct Tuning {
     bool face_by_position = false;   // the four face buttons follow their place, not their letter
     bool swap_sticks = false;
     bool invert_left_y = false, invert_right_y = false;
+    MotionMode motion = MotionMode::Auto;
     bool operator==(const Tuning &) const = default;
 };
 
@@ -40,9 +37,10 @@ class SharedTuning {
     std::atomic<float> deadzone{Tuning{}.deadzone};
     std::atomic<int16_t> trigger{Tuning{}.trigger};
     std::atomic<bool> face_by_position{false}, swap_sticks{false}, invert_left_y{false}, invert_right_y{false};
+    std::atomic<MotionMode> motion{MotionMode::Auto};
 
 public:
-    Tuning load() const { return {deadzone, trigger, face_by_position, swap_sticks, invert_left_y, invert_right_y}; }
+    Tuning load() const { return {deadzone, trigger, face_by_position, swap_sticks, invert_left_y, invert_right_y, motion}; }
     void store(const Tuning &value) {
         deadzone = value.deadzone;
         trigger = value.trigger;
@@ -50,6 +48,7 @@ public:
         swap_sticks = value.swap_sticks;
         invert_left_y = value.invert_left_y;
         invert_right_y = value.invert_right_y;
+        motion = value.motion;
     }
 };
 
@@ -59,14 +58,6 @@ struct RawPad {
     std::bitset<SDL_GAMEPAD_BUTTON_COUNT> down;
     std::array<int16_t, SDL_GAMEPAD_AXIS_COUNT> axes{};
     std::array<SDL_GamepadButtonLabel, 4> face_labels{};
-};
-
-// The Wii U GamePad as the controller drives it.
-struct PadState {
-    uint32_t buttons = 0;
-    float left_x = 0, left_y = 0, right_x = 0, right_y = 0; // up and right positive
-    bool guide = false;
-    bool operator==(const PadState &) const = default;
 };
 
 // The button a face button stands for. Letters follow the label on the controller, so A is A on
@@ -102,11 +93,6 @@ inline void stick(int16_t raw_x, int16_t raw_y, float &x, float &y, float deadzo
     y = sy * scale;
 }
 
-inline uint32_t stick_buttons(float x, float y, uint32_t left, uint32_t right, uint32_t up, uint32_t down) {
-    return (x <= -kStickPress ? left : 0) | (x >= kStickPress ? right : 0) | (y >= kStickPress ? up : 0) |
-           (y <= -kStickPress ? down : 0);
-}
-
 inline PadState translate(const RawPad &raw, const Tuning &tuning = {}) {
     PadState state;
     auto held = [&](SDL_GamepadButton button) { return raw.down[button]; };
@@ -133,9 +119,7 @@ inline PadState translate(const RawPad &raw, const Tuning &tuning = {}) {
           tuning.deadzone);
     stick(raw.axes[SDL_GAMEPAD_AXIS_RIGHTX], raw.axes[SDL_GAMEPAD_AXIS_RIGHTY], state.right_x, state.right_y,
           tuning.deadzone);
-    buttons |= stick_buttons(state.left_x, state.left_y, kLeftStickLeft, kLeftStickRight, kLeftStickUp, kLeftStickDown);
-    buttons |= stick_buttons(state.right_x, state.right_y, kRightStickLeft, kRightStickRight, kRightStickUp, kRightStickDown);
-    state.buttons = buttons;
+    state.buttons = buttons | directions(state);
     state.guide = held(SDL_GAMEPAD_BUTTON_GUIDE);
     return state;
 }
@@ -143,8 +127,6 @@ inline PadState translate(const RawPad &raw, const Tuning &tuning = {}) {
 // What the guest gets: the sticks as the user turned them around (inverted first, as they sit on the
 // controller, then swapped). The menu reads the unturned state.
 inline PadState orient(PadState state, const Tuning &tuning) {
-    constexpr uint32_t kLeftDirections = kLeftStickLeft | kLeftStickRight | kLeftStickUp | kLeftStickDown;
-    constexpr uint32_t kRightDirections = kRightStickLeft | kRightStickRight | kRightStickUp | kRightStickDown;
     const auto exchange = [&](uint32_t a, uint32_t b) {
         const bool had_a = state.buttons & a, had_b = state.buttons & b;
         state.buttons = (state.buttons & ~(a | b)) | (had_b ? a : 0) | (had_a ? b : 0);
@@ -265,15 +247,99 @@ public:
     }
 };
 
+class Aim {
+    Motion pose;
+    Vec3 mouse, acceleration;
+    Direction sensor_frame;
+    uint64_t last_gyro = 0, last_event = 0, last_poll = 0;
+    bool have_acc = false, active = false;
+    MotionMode mode = MotionMode::Off;
+
+    void turn(float pitch, float yaw, float seconds) {
+        // Turn about world up so panning a raised screen does not roll it.
+        pose.move(Vec3{pitch, 0, 0} - pose.acc * yaw, seconds);
+    }
+
+public:
+    void drag(float dx, float dy) { mouse = mouse + Vec3{dy, -dx, 0} * (1.f / 2400); }
+
+    void sensor(const SDL_GamepadSensorEvent &event) {
+        if (!active || mode != MotionMode::Auto) return;
+        const auto *v = event.data;
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return;
+        if (event.sensor == SDL_SENSOR_ACCEL) {
+            Vec3 acc = Vec3{v[0], -v[1], v[2]} * (1 / SDL_STANDARD_GRAVITY);
+            if (!have_acc) {
+                // A controller resting on its grips can point below horizontal. Treat its
+                // initial pitch as the GamePad's holding pose, preserving roll and later motion.
+                if (std::abs(acc.length() - 1) > 0.15f || std::hypot(acc.y, acc.z) < 0.5f) return;
+                float pitch = std::atan2(-acc.z, -acc.y);
+                sensor_frame.rotate({(Motion::pitch - pitch) / (2 * std::numbers::pi_v<float>), 0, 0});
+            }
+            acceleration = sensor_frame.transform(acc);
+            have_acc = true;
+        } else if (event.sensor == SDL_SENSOR_GYRO) {
+            uint64_t time = event.sensor_timestamp ? event.sensor_timestamp : event.timestamp;
+            if (last_gyro && time > last_gyro && time - last_gyro <= 100'000'000) {
+                float seconds = float(time - last_gyro) * 1e-9f;
+                Vec3 rate = sensor_frame.transform({-v[0], v[1], -v[2]});
+                if (rate.length() < 0.01f) rate = {};
+                pose.move(rate * (seconds / (2 * std::numbers::pi_v<float>)), seconds);
+            } else pose.gyro = {};
+            last_gyro = time;
+            last_event = event.timestamp;
+        }
+    }
+
+    Motion update(PadState &pad, MotionMode source, bool guest, uint64_t now) {
+        if (mode != source) {
+            *this = {};
+            mode = source;
+        }
+        float seconds = active && now > last_poll ? std::min(0.1f, float(now - last_poll) * 1e-9f) : 0;
+        last_poll = now;
+        active = guest;
+        if (!guest) {
+            last_gyro = 0;
+            pose.gyro = {};
+        } else if (mode == MotionMode::Auto) {
+            if (have_acc) pose.acc = acceleration;
+            if (now > last_event && now - last_event > 100'000'000) pose.gyro = {};
+        } else if (mode == MotionMode::Mouse) {
+            turn(mouse.x, mouse.y, seconds);
+        } else if (mode == MotionMode::Stick) {
+            turn(-pad.right_y * seconds / 3, -pad.right_x * seconds / 3, seconds);
+            pad.right_x = pad.right_y = 0;
+            pad.buttons &= ~kRightDirections;
+        }
+        mouse = {};
+        return pose;
+    }
+};
+
 // The controllers SDL has opened. Use it from one thread that also pumps SDL's events.
 class Gamepads {
     std::unordered_map<SDL_JoystickID, SDL_Gamepad *> open;
     bool started = false;
+    SDL_JoystickID sensor_pad = 0;
+    Aim aim;
+
+    void select_sensor() {
+        for (const auto &[id, pad] : open) {
+            if (!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) ||
+                !SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true)) continue;
+            if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL))
+                SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+            sensor_pad = id;
+            break;
+        }
+    }
 
     void add(SDL_JoystickID id) {
         if (open.contains(id)) return;
         if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) open[id] = gamepad;
         else SDL_Log("Cannot open the controller: %s", SDL_GetError());
+        if (!sensor_pad) select_sensor();
     }
 
 public:
@@ -297,6 +363,11 @@ public:
 
     bool available() const { return started; }
     bool connected() const { return !open.empty(); }
+    void drag(float dx, float dy) { aim.drag(dx, dy); }
+    Motion motion(PadState &pad, MotionMode source, bool guest, uint64_t now) {
+        if (source == MotionMode::Auto && !sensor_pad) source = MotionMode::Mouse;
+        return aim.update(pad, source, guest, now);
+    }
 
     void handle(const SDL_Event &event) {
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
@@ -305,7 +376,14 @@ public:
             if (auto it = open.find(event.gdevice.which); it != open.end()) {
                 SDL_CloseGamepad(it->second);
                 open.erase(it);
+                if (event.gdevice.which == sensor_pad) {
+                    sensor_pad = 0;
+                    aim = {};
+                    select_sensor();
+                }
             }
+        } else if (event.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && event.gsensor.which == sensor_pad) {
+            aim.sensor(event.gsensor);
         }
     }
 

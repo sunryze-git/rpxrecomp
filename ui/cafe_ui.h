@@ -43,6 +43,7 @@ struct CafeUiHost {
     //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
+    //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.
     //   "stylus": 1 lets the mouse touch the GamePad's screen.
     //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
     //     plus, minus, home); 0 unbinds it.
@@ -64,6 +65,7 @@ struct CafeUiHost {
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window.
     void (*key)(void *user, int qt_key, bool down);
+    void (*aim)(void *user, float dx, float dy);
     // The same screens as the last frame of this view.
     void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
     // Pump SDL on the main thread. Returns milliseconds until the next poll, or zero on quit.

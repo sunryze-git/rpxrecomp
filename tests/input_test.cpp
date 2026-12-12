@@ -9,6 +9,11 @@ inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 void ppc_no_process(const char *) { abort(); }
+bool kernel::in_foreground() { return true; }
+void iosu::press_home_button(const Process &) { abort(); }
+void sched_enter() {}
+void sched_leave() {}
+uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { abort(); }
 UcDb &ucdb() {
     static UcDb db("");
     return db;
@@ -77,11 +82,37 @@ int main() {
     assert(!call(impl_VPADResetAccToDefault, {0}));
     assert(!g_acc->callback);
     PPCContext gyro{};
+    impl_VPADDisableGyroAccRevise(&gyro);
     impl_VPADIsEnableGyroAccRevise(&gyro);
     assert(gyro.f[1] == -1);
     impl_VPADEnableGyroAccRevise(&gyro);
     impl_VPADIsEnableGyroAccRevise(&gyro);
     assert(gyro.f[1] == 0);
+    constexpr uint32_t out = 512;
+    auto read = [&] { assert(call(impl_VPADRead, {0, out, 1, 0}) == 1); };
+    read();
+    assert(ldf32(out + 0x20) < 0 && ldf32(out + 0x24) < 0);
+    assert(std::abs(ldf32(out + 0x28) - 1) < 1e-6 && ldf32(out + 0x2C) == 0);
+    assert(ldf32(out + 0x34) > 0 && ldf32(out + 0x38) == 0 && ldf32(out + 0x44) == 0);
+    assert(ldf32(out + 0x6C) == 1 && ldf32(out + 0x88) == -ldf32(out + 0x24));
+    display::pad::Sample sample;
+    sample.pad.left_y = 0.75f;
+    sample.motion.move({-0.125f, 0, 0}, 0.25f);
+    g_input.controller.update(sample);
+    read();
+    assert(ldf32(out + 0x10) == 0.75f && ldf32(out + 0x2C) > 0);
+    assert(ldf32(out + 0x38) == -0.5f && ldf32(out + 0x44) == -0.125f);
+    call(impl_VPADSetStickOrigin, {0});
+    call(impl_VPADSetGyroAngle, {0});
+    impl_VPADDisableGyroAccRevise(&gyro);
+    for (int i = 0; i < 9; ++i) stf32(320 + i * 4, i % 4 == 0);
+    call(impl_VPADSetGyroDirection, {0, 320});
+    read();
+    assert(ldf32(out + 0x10) == 0 && ldf32(out + 0x2C) == 0 && ldf32(out + 0x44) == 0);
+    assert(std::abs(ldf32(out + 0x7C) - 1) < 1e-6 && std::abs(ldf32(out + 0x88)) < 1e-6);
+    impl_VPADEnableGyroAccRevise(&gyro);
+    for (int i = 0; i < 300; ++i) read();
+    assert(std::abs(ldf32(out + 0x88) + ldf32(out + 0x24)) < 0.001);
     assert(!call(impl_WPADSetExtensionCallback, {0, 0x2000}));
     assert(call(impl_WPADSetExtensionCallback, {0, 0}) == 0x2000);
     assert(!call(impl_WPADGetStatus));

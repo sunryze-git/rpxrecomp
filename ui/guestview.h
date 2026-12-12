@@ -5,6 +5,7 @@
 #include <QQuickItem>
 #include <QSet>
 #include <atomic>
+#include <optional>
 
 class GuestView : public QQuickItem {
     Q_OBJECT
@@ -57,6 +58,7 @@ private:
     void pointer(QMouseEvent *event, bool pressed);
     QSet<int> held_keys;
     bool dragging = false;
+    std::optional<QPointF> aim_start;
     CafeUiFrame frame{};
     int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     std::atomic<bool> has_frame{false}, focused{false};

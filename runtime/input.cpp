@@ -27,6 +27,53 @@ struct StickOrigin {
     float lx, ly, rx, ry;
 };
 ProcessLocal<StickOrigin> g_origin;
+using display::pad::Direction;
+using display::pad::Vec3;
+struct MotionReference {
+    Vec3 previous_acc = display::pad::Motion{}.acc, angle_offset;
+    Direction base;
+    bool revise = true;
+    float weight = 0.03f, tolerance = 0.4f, correction = 0;
+};
+ProcessLocal<MotionReference> g_motion;
+
+void write_motion(uint32_t out, const display::pad::Motion &sample) {
+    auto vector = [](uint32_t addr, Vec3 v) {
+        stf32(addr, v.x);
+        stf32(addr + 4, v.y);
+        stf32(addr + 8, v.z);
+    };
+    auto &ref = *g_motion;
+    Vec3 acc = sample.acc;
+    float magnitude = acc.length();
+    vector(out + 0x1C, acc);
+    stf32(out + 0x28, magnitude);
+    stf32(out + 0x2C, (acc - ref.previous_acc).length());
+    ref.previous_acc = acc;
+    stf32(out + 0x30, magnitude ? std::hypot(acc.x, acc.y) / magnitude : 1);
+    stf32(out + 0x34, magnitude ? -acc.z / magnitude : 0);
+    vector(out + 0x38, sample.gyro);
+    vector(out + 0x44, sample.angle + ref.angle_offset);
+    Direction dir = ref.base * sample.dir;
+    // vpad.rpl 0x02002A88 uses acceleration near 1 g to bring the vertical back to world down.
+    ref.correction = 0;
+    if (ref.revise && magnitude > 0 && std::abs(magnitude - 1) < ref.tolerance) {
+        Vec3 down = dir.transform(acc) * (1 / magnitude);
+        Vec3 axis = down.cross({0, -1, 0});
+        float scale = 1 - std::abs(magnitude - 1) / ref.tolerance;
+        if (axis.length() > 1e-6f) {
+            ref.correction = ref.weight * scale * scale;
+            Direction correction;
+            correction.rotate(axis * (ref.correction / (2 * std::numbers::pi_v<float>)));
+            ref.base = correction * ref.base;
+            dir = ref.base * sample.dir;
+        }
+    }
+    vector(out + 0x6C, dir.x);
+    vector(out + 0x78, dir.y);
+    vector(out + 0x84, dir.z);
+}
+
 struct Accelerometer {
     uint32_t callback = 0, samples = 0;
     float play = 0, sensitivity = 0;
@@ -68,7 +115,8 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
-    uint32_t buttons = g_input.buttons | g_input.pad_buttons;
+    const auto [pad, motion] = g_input.controller.read();
+    uint32_t buttons = g_input.buttons | pad.buttons;
     uint32_t &previous = *g_previous_buttons;
     // One press reaches one process: the HOME Menu it opens must not see it again.
     bool home = buttons & kButtonHome;
@@ -78,10 +126,11 @@ HLE(VPADRead) {
     st32(status + 4, buttons & ~previous);
     st32(status + 8, ~buttons & previous);
     auto &origin = *g_origin;
-    stf32(status + 0x0C, std::clamp(g_input.left_x - origin.lx, -1.f, 1.f));
-    stf32(status + 0x10, std::clamp(g_input.left_y - origin.ly, -1.f, 1.f));
-    stf32(status + 0x14, std::clamp(g_input.right_x - origin.rx, -1.f, 1.f));
-    stf32(status + 0x18, std::clamp(g_input.right_y - origin.ry, -1.f, 1.f));
+    stf32(status + 0x0C, std::clamp(pad.left_x - origin.lx, -1.f, 1.f));
+    stf32(status + 0x10, std::clamp(pad.left_y - origin.ly, -1.f, 1.f));
+    stf32(status + 0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
+    stf32(status + 0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
+    write_motion(status, motion);
     previous = buttons;
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};
@@ -178,7 +227,27 @@ HLE_UNLOCKED(WPADProbe) {
 HLE_UNLOCKED(VPADInit) {}
 HLE_UNLOCKED(VPADShutdown) {}
 HLE(VPADSetStickOrigin) {
-    if (!ARG(0)) *g_origin = {g_input.left_x, g_input.left_y, g_input.right_x, g_input.right_y};
+    auto pad = g_input.controller.read().pad;
+    if (!ARG(0)) *g_origin = {pad.left_x, pad.left_y, pad.right_x, pad.right_y};
+}
+HLE(VPADSetGyroAngle) {
+    Vec3 angle{float(c->f[1]), float(c->f[2]), float(c->f[3])};
+    g_motion->angle_offset = angle - g_input.controller.read().motion.angle;
+}
+HLE(VPADSetGyroDirection) {
+    auto vector = [](uint32_t addr) {
+        return Vec3{float(ldf32(addr)), float(ldf32(addr + 4)), float(ldf32(addr + 8))};
+    };
+    uint32_t addr = ARG(1);
+    Direction dir{vector(addr), vector(addr + 12), vector(addr + 24)};
+    g_motion->base = dir * g_input.controller.read().motion.dir.transpose();
+}
+HLE(VPADEnableGyroAccRevise) { g_motion->revise = true; }
+HLE(VPADDisableGyroAccRevise) { g_motion->revise = false; }
+HLE(VPADIsEnableGyroAccRevise) { c->f[1] = g_motion->revise ? g_motion->correction : -1; }
+HLE(VPADSetGyroAccReviseParam) {
+    g_motion->weight = c->f[1];
+    g_motion->tolerance = c->f[2];
 }
 HLE(VPADSetAccParam) {
     g_acc->play = c->f[1];
@@ -193,7 +262,6 @@ HLE(VPADStartAccCalibration) {
     g_acc->callback = ARG(1);
 }
 HLE(VPADResetAccToDefault) {
-    // Host motion is stationary with no sensor offset to restore.
     g_acc->callback = g_acc->samples = 0;
     RETURN(0);
 }

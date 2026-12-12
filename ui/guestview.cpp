@@ -35,7 +35,7 @@ bool GuestView::hasInput() {
 
 GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
-    setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
     std::lock_guard guard(active_lock);
     views.push_back(this);
 }
@@ -155,6 +155,7 @@ void GuestView::keyReleaseEvent(QKeyEvent *event) {
 }
 
 void GuestView::cancelPointer() {
+    aim_start.reset();
     if (std::exchange(dragging, false)) host->pointer(host->user, uint32_t(screens_), 0, 0, 0, 0, false);
 }
 
@@ -169,10 +170,19 @@ void GuestView::pointer(QMouseEvent *event, bool pressed) {
                   float(height()), pressed);
 }
 
-void GuestView::mousePressEvent(QMouseEvent *event) { pointer(event, true); }
+void GuestView::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::RightButton) aim_start = event->position();
+    else pointer(event, true);
+}
 void GuestView::mouseMoveEvent(QMouseEvent *event) {
+    if (aim_start && (event->buttons() & Qt::RightButton)) {
+        QPointF delta = event->position() - *aim_start;
+        aim_start = event->position();
+        host->aim(host->user, float(delta.x()), float(delta.y()));
+    }
     if (dragging) pointer(event, event->buttons() & Qt::LeftButton);
 }
 void GuestView::mouseReleaseEvent(QMouseEvent *event) {
-    if (dragging) pointer(event, false);
+    if (event->button() == Qt::RightButton) aim_start.reset();
+    else if (dragging) pointer(event, false);
 }

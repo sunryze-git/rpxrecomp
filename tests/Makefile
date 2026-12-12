@@ -246,7 +246,7 @@ check: check-input
 check-input: $(BUILD)/input_test
 	$<
 
-$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/runtime.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
+$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
@@ -287,7 +287,7 @@ $(BUILD)/geometry_test: geometry_test.cpp ../runtime/display_geometry.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ geometry_test.cpp $(shell pkg-config --cflags sdl3)
 
-$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h
+$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h ../runtime/pad_script.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 

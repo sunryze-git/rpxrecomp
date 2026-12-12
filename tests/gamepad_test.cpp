@@ -1,6 +1,7 @@
 // display_gamepad.h: button and stick mapping, routing to the menu and the guest, and a virtual
 // controller that SDL attaches and detaches.
 #include "display_gamepad.h"
+#include "pad_script.h"
 #include <cstdio>
 
 using namespace display::pad;
@@ -86,6 +87,7 @@ void test_tuning() {
     SharedTuning shared;
     CHECK(shared.load() == Tuning{});
     Tuning mixed{0.2f, 9000, true, true, true, false};
+    mixed.motion = MotionMode::Stick;
     shared.store(mixed);
     CHECK(shared.load() == mixed);
 }
@@ -273,6 +275,58 @@ void test_guest() {
     CHECK(guest.left_x == 0.5f);
 }
 
+void test_motion() {
+    Aim aim;
+    PadState pad;
+    pad.right_y = 1;
+    pad.buttons = kRightStickUp | kA;
+    aim.update(pad, MotionMode::Mouse, true, 1);
+    aim.drag(0, -120);
+    auto mouse = aim.update(pad, MotionMode::Mouse, true, 50'000'001);
+    CHECK(std::abs(mouse.angle.x + 0.05f) < 1e-6f && std::abs(mouse.gyro.x + 1) < 1e-5f);
+    CHECK(mouse.dir.y.z < 0 && mouse.dir.z.y > 0 && pad.right_y == 1);
+    auto held = aim.update(pad, MotionMode::Mouse, true, 100'000'001);
+    CHECK(held.gyro.length() == 0 && held.angle.x == mouse.angle.x);
+    aim.update(pad, MotionMode::Stick, true, 150'000'001);
+    pad.right_y = 1;
+    pad.buttons |= kRightStickUp;
+    auto stick = aim.update(pad, MotionMode::Stick, true, 200'000'001);
+    CHECK(std::abs(stick.gyro.x + 1.f / 3) < 1e-5f && pad.right_y == 0 && pad.buttons == kA);
+    auto paused = aim.update(pad, MotionMode::Stick, false, 250'000'001);
+    CHECK(paused.gyro.length() == 0 && paused.angle.x == stick.angle.x);
+    auto off = aim.update(pad, MotionMode::Off, true, 300'000'001);
+    CHECK(off.angle.length() == 0 && off.dir.y.y == Motion{}.dir.y.y);
+
+    Motion m;
+    for (int i = 0; i < 10000; ++i) m.move({0.001f, 0.002f, -0.003f}, 0.01f);
+    CHECK(std::abs(m.dir.x.length() - 1) < 1e-5f && std::abs(m.dir.y.dot(m.dir.z)) < 1e-5f);
+    CHECK(std::abs(m.acc.length() - 1) < 1e-5f);
+}
+
+void test_script() {
+    Controller controller;
+    Script script("1,0,1,-0.5,0;4,0,0,0,0", "0,0,0,0;2,30,0,0;4,30,0,0");
+    controller.update({{kA | kLeftStickLeft, -1}, {}});
+    script.apply(controller, 0);
+    CHECK(controller.read().pad.left_x == -1);
+    script.apply(controller, 1);
+    auto [pad, motion] = controller.read();
+    CHECK(pad.buttons == (kA | kLeftStickUp | kRightStickLeft));
+    CHECK(pad.left_y == 1 && pad.right_x == -0.5f && pad.left_x == 0);
+    CHECK(std::abs(motion.angle.x + 15.f / 360) < 1e-6f && std::abs(motion.gyro.x + 2.5f) < 1e-5f);
+    for (int frame = 2; frame <= 6; ++frame) {
+        controller.update({{kB, 1}, {}});
+        script.apply(controller, frame);
+    }
+    auto held = controller.read();
+    CHECK(held.pad.left_x == 0 && held.pad.buttons == kB && held.motion.gyro.length() == 0);
+    CHECK(std::abs(held.motion.dir.z.y - std::sin(Motion::pitch + std::numbers::pi_v<float> / 6)) < 1e-6f);
+    for (auto bad : {"0,0,0,0", "1,0,0,0,2", "0,nan,0,0,0", "1,0,0,0,0;1,1,0,0,0"}) {
+        try { Script invalid(bad, nullptr); CHECK(false); }
+        catch (const std::invalid_argument &) {}
+    }
+}
+
 // A virtual controller stands in for hardware: it shows up as a gamepad, its state is read and it
 // goes away without leaving anything open.
 void test_virtual_controller() {
@@ -299,6 +353,10 @@ void test_virtual_controller() {
         desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
         desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
         desc.name = "Virtual test pad";
+        SDL_VirtualJoystickSensorDesc sensors[] = {{SDL_SENSOR_GYRO, 100}, {SDL_SENSOR_ACCEL, 100}};
+        desc.sensors = sensors;
+        desc.nsensors = 2;
+        desc.SetSensorsEnabled = [](void *, bool) { return true; };
         SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
         CHECK(id != 0);
         if (id) {
@@ -308,6 +366,7 @@ void test_virtual_controller() {
                 while (SDL_PollEvent(&event)) {
                     if ((event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) &&
                         event.gdevice.which == id) pads.handle(event);
+                    if (event.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && event.gsensor.which == id) pads.handle(event);
                 }
             };
             poll();
@@ -319,11 +378,33 @@ void test_virtual_controller() {
             PadState state = pads.state();
             CHECK(state.buttons & kA);
             CHECK(state.left_x == 1);
+            pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
+            const float gyro[] = {std::numbers::pi_v<float>, 0, 0};
+            const float accel[] = {0, SDL_STANDARD_GRAVITY, 0};
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL, 1, accel, 3));
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_GYRO, 1, gyro, 3));
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_GYRO, 10'000'001, gyro, 3));
+            SDL_UpdateJoysticks();
+            poll();
+            auto sample = pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
+            CHECK((sample.acc - Motion{}.acc).length() < 1e-5f);
+            CHECK(std::abs(sample.gyro.x + 0.5f) < 1e-5f);
+            CHECK(std::abs(sample.angle.x + 0.005f) < 1e-6f && sample.dir.z.y > 0);
+            const float yaw[] = {0, std::numbers::pi_v<float>, 0};
+            const float tilted[] = {0, 0, -SDL_STANDARD_GRAVITY};
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL, 20'000'001, tilted, 3));
+            CHECK(SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_GYRO, 20'000'001, yaw, 3));
+            SDL_UpdateJoysticks();
+            poll();
+            auto turned = pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
+            CHECK(std::abs(turned.acc.z + std::cos(Motion::pitch)) < 1e-5f && turned.acc.y > 0);
+            CHECK((turned.gyro + Motion{}.acc * 0.5f).length() < 1e-5f);
             SDL_CloseJoystick(joystick);
             SDL_DetachVirtualJoystick(id);
             SDL_PumpEvents();
             poll();
             CHECK(!pads.connected() && pads.state() == PadState{});
+            CHECK(pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS()).gyro.length() == 0);
         }
     }
     SDL_Quit();
@@ -339,6 +420,8 @@ int main() {
     test_merge();
     test_menu();
     test_guest();
+    test_motion();
+    test_script();
     test_virtual_controller();
     std::printf(failures ? "gamepad_test: %d failure(s)\n" : "gamepad_test: ok\n", failures);
     return failures != 0;

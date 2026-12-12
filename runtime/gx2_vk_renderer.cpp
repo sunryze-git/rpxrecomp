@@ -3,6 +3,7 @@
 #include "gx2_vk_scan.h"
 #include "gx2_vk_scale.h"
 #include "latte_stats.h"
+#include "pad_script.h"
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -107,6 +108,7 @@ class Renderer final : public Backend {
     struct Press { unsigned mask, frame; };
     std::vector<Tap> taps;
     std::vector<Press> presses;
+    display::pad::Script pad_script{getenv("RECOMP_STICKS"), getenv("RECOMP_MOTION")};
     bool tapping{};
     uint64_t last_flip{};
     uint64_t last_pause_gen = guest_pause_generation();
@@ -166,6 +168,7 @@ class Renderer final : public Backend {
         c.resources.written(surface,0,layer,true);
     }
     void script_input() {
+        pad_script.apply(g_input.controller, frame);
         bool touched = false;
         for (const auto &t : taps) {
             if (frame < t.frame || frame - t.frame >= 8) continue;
@@ -182,6 +185,7 @@ class Renderer final : public Backend {
     }
 public:
     Renderer() {
+        pad_script.apply(g_input.controller, 0);
         for (auto arg = getenv("RECOMP_TAP"); arg && *arg;) {
             Tap t{};
             if (sscanf(arg, "%d,%d,%u", &t.x, &t.y, &t.frame) == 3) taps.push_back(t);

@@ -22,6 +22,8 @@ int main() {
     }
     {
         Preferences prefs;
+        assert(prefs.integer("motion") == 0);
+        prefs.set("motion", 2);
         assert(!prefs.integer("bind.a") && !prefs.integer("bind.b"));
         prefs.reset("keyboard");
         for (int key : {Qt::Key_F3, Qt::Key_F11, Qt::Key_Escape}) {
@@ -54,6 +56,9 @@ int main() {
 
     state = {};
     Preferences prefs;
+    assert(prefs.integer("motion") == 2);
+    prefs.reset("controls");
+    assert(prefs.integer("motion") == 0);
     assert(prefs.integer("discordEnabled") && prefs.values()["discordId"].toString() == "1234567890123456789");
     assert(state.volume == 0 && prefs.integer("muteAll"));
     assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));

@@ -92,6 +92,8 @@ which helps with hangs.
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
 | `RECOMP_PRESS` | `buttons,frame`: hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
+| `RECOMP_STICKS` | Set both sticks with `frame,leftX,leftY,rightX,rightY`. Each axis ranges from -1 to 1, positive right and up. The values hold until the next entry |
+| `RECOMP_MOTION` | Set GamePad motion with `frame,pitch,yaw,roll` in degrees. The first entry sets the starting pose. Later entries interpolate rotation at 60 frames per second |
 | `RECOMP_AUDIO_DUMP` | File to also write the mixed audio into (raw 16-bit stereo, 48 kHz) |
 | `RECOMP_AUDIO_AUX_RMS` | Log the foreground title's aux return RMS and the RMS change made by its callbacks, both after return gain and in 16-bit PCM units |
 | `RECOMP_AUDIO_DEVICE` | `tv` or `drc` to hear one device's mix; both are summed by default |
@@ -131,9 +133,29 @@ their travel after a radial dead zone (10% by default) together with the console
 buttons. Settings > Controls changes the dead zone, the trigger press point, whether the face buttons
 follow letters or positions (east is A, south is B, north is X, west is Y), and swaps or inverts the
 sticks for the guest only, so the menu keeps its own stick. HOME is
-the Misc1 button (Share, Capture) or Back and Start together. The pad adds to the keyboard:
-`InputState::pad_buttons` is kept apart from `buttons`. Only the GamePad exists, so `KPADReadEx`
+the Misc1 button (Share, Capture) or Back and Start together. Controller and keyboard buttons
+are tracked separately so either can hold a button. Only the GamePad exists, so `KPADReadEx`
 still reports no controller.
+
+Settings > Controls > Motion input defaults to Auto. The first SDL gamepad with a working gyro
+supplies motion, including its accelerometer when available. Cafe uses the controller's initial
+pitch as neutral, so hold it comfortably when starting a game. Without a gyro, hold the right mouse
+button and drag over a guest view to aim. Mouse forces that behavior even with a gyro connected.
+Stick uses the right stick for motion and keeps its guest axes centered. Off holds the virtual
+GamePad still. The left mouse button remains available for the stylus.
+
+For scripted runs, separate entries with `;` in increasing frame order. Each script takes over
+its input from its first frame through the end of the run. Motion starts relative to the holding
+pose (screen raised 35 degrees). Positive pitch aims up, positive yaw turns right, and positive
+roll rotates clockwise. The angles accumulate about the pad's local axes. After the last entry
+the pad stays in position with zero angular velocity. For example, walk forward for 90 frames,
+tilt up 12 degrees over half a second and press ZR at frame 150 with
+
+```sh
+RECOMP_STICKS='100,0,1,0,0;190,0,0,0,0' \
+RECOMP_MOTION='120,0,0,0;150,12,0,0' \
+RECOMP_PRESS='0040,150' build/recomp/host/cafe build/recomp/bundles/example
+```
 
 Qt does not see SDL's events. In Qt mode, a thread of the host reads the controllers and asks
 `cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written
