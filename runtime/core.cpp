@@ -59,7 +59,6 @@ uint32_t new_hle_address(const char *name) {
 std::atomic<bool> g_trace;
 uint32_t g_trace_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
-timespec g_boot_time;
 
 // Monotonic guest clock, frozen while paused so timers and frame deltas see no jump on resume.
 // Guarded by g_clock_seq (even = stable, odd = writer updating under the runtime lock).
@@ -70,10 +69,19 @@ int64_t g_pause_frozen_ns = -1;
 int64_t raw_monotonic_ns() {
     timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)(now.tv_sec - g_boot_time.tv_sec) * 1000000000ll + (now.tv_nsec - g_boot_time.tv_nsec);
+    const timespec &boot = guest_clock::state().boot_mono;
+    return (int64_t)(now.tv_sec - boot.tv_sec) * 1000000000ll + (now.tv_nsec - boot.tv_nsec);
 }
 
 void clock_on_pause(bool paused) {
+    if (guest_clock::enabled()) {
+        auto &s = guest_clock::state();
+        if (paused) {
+            s.paused.fetch_add(1, std::memory_order_acq_rel);
+        } else if (s.paused.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            s.last_idle_ns.store(guest_clock::host_ns(), std::memory_order_release);
+        }
+    }
     const int64_t now = raw_monotonic_ns();
     const uint32_t seq = g_clock_seq.load(std::memory_order_relaxed);
     g_clock_seq.store(seq + 1, std::memory_order_release);
@@ -522,6 +530,7 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
 }
 
 uint64_t os_ticks() {
+    if (guest_clock::enabled()) return guest_clock::ticks();
     int64_t guest_ns;
     for (;;) {
         const uint32_t seq = g_clock_seq.load(std::memory_order_acquire);
@@ -541,6 +550,14 @@ uint64_t os_ticks() {
 uint64_t ppc_timebase(void) { return os_ticks(); }
 
 void frame_reached(uint32_t frame) {
+    if (guest_clock::enabled()) {
+        guest_clock::on_frame(frame);
+        const bool lock = !sched_holds_lock();
+        if (lock) sched_enter();
+        kernel::wake_timers();
+        wake_alarms();
+        if (lock) sched_leave();
+    }
     if (g_trace_frame > 1 && frame == g_trace_frame) g_trace = true;
     // RECOMP_LAUNCH=<title>,<frame>: the program on the screen launches the title at that frame, as
     // OSLaunchTitlel would.
@@ -959,7 +976,7 @@ int main(int argc, char **argv) {
         g_trace_frame = (uint32_t)strtoul(text, nullptr, 10);
         if (g_trace_frame <= 1) g_trace = true;
     }
-    clock_gettime(CLOCK_MONOTONIC, &g_boot_time);
+    clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
     crash_init();
     // Apply saved engine settings before starting the guest.

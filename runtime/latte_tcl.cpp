@@ -462,14 +462,15 @@ TCL(TCLReadTimestamp) {
 }
 TCL(TCLWaitTimestamp) {
     if (ARG(0) != 1) RETURN(kInvalid);
-    uint64_t goal = arg_u64(c, 5), start = os_ticks(), timeout = arg_u64(c, 7);
+    const bool frame_clock = guest_clock::enabled();
+    uint64_t goal = arg_u64(c, 5), start = frame_clock ? guest_clock::host_ticks() : os_ticks(), timeout = arg_u64(c, 7);
     const uint64_t deadline = timeout > UINT64_MAX - start ? UINT64_MAX : start + timeout;
     if (!driver->host_worker) driver->collect();
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
-        uint64_t now = os_ticks();
+        uint64_t now = frame_clock ? guest_clock::host_ticks() : os_ticks();
         if (now >= deadline) RETURN(kTimeout);
         const uint64_t step = driver->host_worker ? kTicksPerSecond / 10000 : kTicksPerSecond / 2000;
-        hle_wait_until(c, now + std::min<uint64_t>(deadline - now, step));
+        hle_wait_until(c, frame_clock ? os_ticks() + 1 : now + std::min<uint64_t>(deadline - now, step));
         if (!driver->host_worker) driver->collect();
     }
     RETURN(0);

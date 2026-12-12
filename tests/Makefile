@@ -111,7 +111,8 @@ ifeq ($(shell uname -s),Linux)
 endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
-    ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp
+    ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
+    ../runtime/logs.cpp
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
 VK_RASTER_CFLAGS = $(shell pkg-config --cflags sdl3 vulkan shaderc)
 ifeq ($(shell uname -s),Linux)
@@ -162,7 +163,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -179,6 +180,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
+	$(BUILD)/clock_test
 	$(BUILD)/ui_logs_test
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
@@ -336,19 +338,44 @@ check: check-offline
 check-offline: $(BUILD)/offline_test
 	$(BUILD)/offline_test
 
-$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_offline.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/runtime.h
+$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ offline_test.cpp ../runtime/ucdb.cpp
+	$(CXX) $(CXXFLAGS) -o $@ offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp
 
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp
 
+$(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
+
 # ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
-.PHONY: check-ppc-helpers
-check: check-ppc-helpers
+.PHONY: check-ppc-helpers check-ppc-diff
+check: check-ppc-helpers check-ppc-diff
 check-ppc-helpers: $(BUILD)/ppc_helpers_test
 	$(BUILD)/ppc_helpers_test
+
+check-ppc-diff: $(BUILD)/ppc_diff_test
+	$(BUILD)/ppc_diff_test
+
+PPC_DIFF_GEN_SOURCES = ../Cargo.toml ../src/lib.rs ../src/ppc.rs ../src/emit.rs \
+    ../src/analysis.rs ../src/rpx.rs ../src/bin/ppc_diff_gen.rs
+$(BUILD)/ppc_diff_cases.c: $(PPC_DIFF_GEN_SOURCES)
+	mkdir -p $(BUILD)
+	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $@
+
+$(BUILD)/ppc_diff_cases.o: $(BUILD)/ppc_diff_cases.c ppc_diff_cases.h ../runtime/ppc.h ../runtime/recomp.mk
+	flags="$(FLAGS_NEW)"; \
+	test -n "$$flags" || { echo "ppc_diff_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
+	$(CC) $$flags -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $@ $<
+
+$(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -Wall -Wextra -I../runtime -I. -c -o $@ $<
+
+$(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
+	$(CC) -o $@ $^ -lm
 
 # The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
 $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
@@ -403,6 +430,13 @@ check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
 check: check-hash
 check-hash: $(BUILD)/hash_test
 	$(BUILD)/hash_test
+
+.PHONY: check-shot-diff check-render-gate
+check: check-shot-diff check-render-gate
+check-shot-diff:
+	python3 shot_diff_test.py
+check-render-gate:
+	python3 render_gate_test.py
 
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

@@ -1,20 +1,11 @@
 //! Static recompiler from Wii U RPX executables to C.
 
-mod analysis;
-mod arm;
-mod emit;
-mod iosu;
-mod nand;
-mod output;
-mod overrides;
-mod ppc;
-mod rpx;
-mod title;
+use rpxrecomp::{analysis, emit, iosu, nand, output, overrides, rpx, run_make, title};
 
 use overrides::Coreinit;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
@@ -126,47 +117,6 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn run_c(source: &str) {
-        let scratch = title::Staging::new(&std::env::temp_dir().join("test")).unwrap();
-        let file = scratch.path.join("test.c");
-        let binary = scratch.path.join("test");
-        std::fs::write(&file, source).unwrap();
-        assert!(
-            Command::new("cc")
-                .args(["-std=gnu2x", "-O1", "-w", "-I"])
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
-                .arg(file)
-                .arg("-o")
-                .arg(&binary)
-                .arg("-lm")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(Command::new(binary).status().unwrap().success());
-    }
-
-    #[test]
-    fn meminfo_prefers_available_over_total() {
-        let sample = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nMemAvailable:    6291456 kB\n";
-        assert_eq!(parse_meminfo_kib(sample), Some(6_291_456));
-    }
-
-    #[test]
-    fn meminfo_falls_back_to_total() {
-        let sample = "MemTotal:        4194304 kB\nMemFree:         1000000 kB\n";
-        assert_eq!(parse_meminfo_kib(sample), Some(4_194_304));
-        assert_eq!(parse_meminfo_kib("Buffers: 1234 kB\n"), None);
-    }
-
-    #[test]
-    fn jobs_capped_by_ram_and_cpu() {
-        assert_eq!(cap_jobs(16, Some(6 * 1024 * 1024)), 6);
-        assert_eq!(cap_jobs(4, Some(32 * 1024 * 1024)), 4);
-        assert_eq!(cap_jobs(16, Some(512 * 1024)), 1);
-        assert_eq!(cap_jobs(8, None), 8);
-    }
 
     #[test]
     fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
@@ -340,60 +290,6 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-// Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
-const KIB_PER_JOB: u64 = 1024 * 1024;
-
-fn parse_meminfo_kib(text: &str) -> Option<u64> {
-    let mut total = None;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        match parts.next() {
-            Some("MemAvailable:") => return parts.next()?.parse().ok(),
-            Some("MemTotal:") => total = parts.next().and_then(|v| v.parse().ok()),
-            _ => {}
-        }
-    }
-    total
-}
-
-fn cap_jobs(cpus: usize, mem_kib: Option<u64>) -> usize {
-    let cpus = cpus.max(1);
-    match mem_kib {
-        Some(kib) if kib > 0 => cpus.min((kib / KIB_PER_JOB).max(1) as usize),
-        _ => cpus,
-    }
-}
-
-fn build_jobs() -> usize {
-    if let Ok(text) = std::env::var("JOBS")
-        && let Ok(n) = text.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let mem_kib = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .as_deref()
-        .and_then(parse_meminfo_kib);
-    cap_jobs(cpus, mem_kib)
-}
-
-fn run_make(dir: &Path, target: &str) -> Result<(), String> {
-    let jobs = build_jobs();
-    let status = Command::new("make")
-        .arg("-C")
-        .arg(dir)
-        .args(["-f", "Makefile", target])
-        .arg(format!("-j{jobs}"))
-        .status()
-        .map_err(|e| format!("make: {e}"))?;
-    if !status.success() {
-        return Err(format!("make: {status}"));
-    }
-    Ok(())
 }
 
 /// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.

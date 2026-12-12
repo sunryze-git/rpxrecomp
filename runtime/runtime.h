@@ -1,5 +1,6 @@
 // Shared declarations for the host runtime and its Cafe OS library implementations.
 #pragma once
+#include "clock.h"
 #include "recomp_abi.h"
 #include "latte_pipe.h"
 #include <array>
@@ -54,9 +55,12 @@ void audio_set_device_volume(int device, float volume);
 void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
-// is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run
-// from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// is stdout and the IOSU log, crash reports and screenshots go to RECOMP_CRASH_DIR, build/run-output
+// (when run from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// RECOMP_SHOT_DIR overrides the directory for screenshots alone.
 std::string default_output_dir();
+std::string default_shot_dir();
+std::string shot_output_path(const std::string &filename);
 void ppc_log_write(const char *text, size_t size);
 void iosu_log_write(const std::string &text);
 
@@ -355,6 +359,10 @@ GuestThread *current_thread();
 void sched_wait(const void *key = nullptr);
 // As sched_wait, but returns false once the deadline (in os_ticks) has passed.
 bool sched_wait_until(uint64_t deadline, const void *key = nullptr);
+// Waits on key for at most wait_ticks of host monotonic time. Returns true on timeout. Needs the runtime lock held.
+bool sched_wait_host_ticks(uint64_t wait_ticks, const void *key = nullptr);
+// Wakes all processes' alarm threads after a virtual clock step. Needs the runtime lock held.
+void wake_alarms();
 // As sched_wait_until without a key, for HLE functions. On the recompiled coreinit the calling
 // thread sleeps through OSSleepTicks instead, so the other threads of its core run meanwhile.
 bool hle_wait_until(PPCContext *c, uint64_t deadline);

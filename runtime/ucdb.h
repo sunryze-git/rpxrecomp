@@ -63,6 +63,13 @@ public:
     std::vector<uint8_t> read(const std::string &name, uint32_t size);
     // Whether a file holds the item; a factory default does not count.
     bool contains(const std::string &name);
+    struct Setting {
+        std::string name;
+        UcType type;
+        std::vector<uint8_t> bytes;
+    };
+    // Supply missing items below one root at startup, leaving saved values and run-only overrides alone.
+    void seed(const std::string &root, const std::vector<Setting> &items, const char *access = nullptr);
     struct WriteOp {
         std::string name;
         UcType type;
@@ -116,9 +123,10 @@ private:
     static Stamp stamp_of(const struct stat &info);
     File &open_file(const ItemName &item);
     void load(File &file, const std::string &root_key);
-    void create(File &file, const std::string &root_key);
+    void create(File &file, const std::string &root_key, const char *access = "777", bool factory = true);
     bool save(File &file);
-    bool write_locked(const std::string &name, UcType type, uint32_t size, const uint8_t *data, File *&dirty_file);
+    bool write_locked(const std::string &name, UcType type, uint32_t size, const uint8_t *data, File *&dirty_file,
+                      File *seed = nullptr);
     bool remove_locked(const std::string &name, File *&dirty_file, File *&removed_file);
 
     std::string slc_;

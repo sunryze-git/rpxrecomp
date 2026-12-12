@@ -22,7 +22,9 @@ struct Context {
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
-          scans(graphics.display, recorder, process) {}
+          scans(graphics.display, recorder, process) {
+        if (std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
+    }
 };
 
 void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
@@ -57,6 +59,7 @@ std::deque<uint32_t> capture_frames() {
 class Renderer final : public Backend {
     struct RenderGuard {
         std::recursive_mutex &lock;
+        guest_clock::PauseGuard clock_pause;
         bool locked = false;
         explicit RenderGuard(std::recursive_mutex &m) : lock(m) {
             if (!lock.try_lock()) {
@@ -71,6 +74,7 @@ class Renderer final : public Backend {
             if (locked) {
                 lock.unlock();
                 locked = false;
+                clock_pause.release();
             }
         }
         ~RenderGuard() { unlock(); }
@@ -474,8 +478,9 @@ public:
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);
         if (stats)
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
+                     activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
                      (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
                      (unsigned long long)counts.flushes,counts.flush_ns / 1e6,
@@ -489,8 +494,8 @@ public:
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();
             auto prefix = shots.empty() ? std::string("shot_") : "shot_" + std::to_string(frame) + "_";
-            capture(c.recorder, shown.images[display::kTv], (prefix+"tv.png").c_str());
-            capture(c.recorder, shown.images[display::kDrc], (prefix+"drc.png").c_str());
+            capture(c.recorder, shown.images[display::kTv], shot_output_path(prefix + "tv.png").c_str());
+            capture(c.recorder, shown.images[display::kDrc], shot_output_path(prefix + "drc.png").c_str());
             if (shots.empty()) {
                 guard.unlock();
                 display::quit(0);
@@ -502,9 +507,9 @@ public:
         c.resources.next_frame();
         if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
         const uint32_t next_frame = ++frame;
+        script_input();
         guard.unlock();
         frame_reached(next_frame);
-        script_input();
     }
 };
 }

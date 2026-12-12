@@ -498,7 +498,6 @@ impl Rpx {
     }
 }
 
-#[cfg(test)]
 impl Rpx {
     /// A program made of one code section, with its entry point at `entry`.
     pub fn from_code(base: u32, entry: u32, words: &[u32]) -> Rpx {

@@ -452,7 +452,12 @@ void *alarm_main(void *arg) {
         if (!due.empty()) continue;
         g_tables->alarm_next_deadline = next;
         if (next == UINT64_MAX) sched_wait(&alarms);
-        else sched_wait_until(next, &alarms);
+        else if (guest_clock::enabled()) {
+            sched_wait_host_ticks(guest_clock::timer_wait_ticks(next, now), &alarms);
+            guest_clock::maybe_advance_idle(next);
+        } else {
+            sched_wait_until(next, &alarms);
+        }
         g_tables->alarm_next_deadline = 0;
     }
     return nullptr;
@@ -682,7 +687,20 @@ void start_system_thread(const char *name, void (*body)(PPCContext *), int core,
 
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration) {
     if (duration.count() <= 0) return;
-    if (!kernel::runs_coreinit()) return std::this_thread::sleep_for(duration);
+    if (!kernel::runs_coreinit()) {
+        if (guest_clock::enabled()) {
+            static int system_sleep_key;
+            uint64_t ns = (uint64_t)duration.count();
+            uint64_t ticks = ns >= 1'000'000'000ull / 60
+                                 ? guest_clock::kTicksPerFrame
+                                 : std::max<uint64_t>(1, ns * kTicksPerSecond / 1'000'000'000ull);
+            sched_enter();
+            sched_wait_host_ticks(std::min(ticks, guest_clock::kTicksPerFrame), &system_sleep_key);
+            sched_leave();
+            return;
+        }
+        return std::this_thread::sleep_for(duration);
+    }
     uint64_t ticks = (uint64_t)duration.count() * kTicksPerSecond / 1000000000u;
     guest_call(c, sleep_ticks_link(), (uint32_t)(ticks >> 32), (uint32_t)ticks);
 }
@@ -843,7 +861,7 @@ void forget_waiter(Waiter *waiter) {
     waiter->in_list = false;
 }
 
-void wait_on(const void *key, const timespec *deadline) {
+bool wait_on(const void *key, const timespec *deadline) {
     check_host_wait();
     Waiter &waiter = tls_waiter;
     add_waiter(&waiter, key);
@@ -853,8 +871,8 @@ void wait_on(const void *key, const timespec *deadline) {
         tls_thread->blocked_in = "waiting";
         tls_thread->wait_key = key;
     }
-    if (deadline) pthread_cond_timedwait(&waiter.cond, &g_lock, deadline);
-    else pthread_cond_wait(&waiter.cond, &g_lock);
+    int rc = deadline ? pthread_cond_timedwait(&waiter.cond, &g_lock, deadline)
+                      : pthread_cond_wait(&waiter.cond, &g_lock);
     if (tls_thread) tls_thread->blocked_in = nullptr;
     forget_waiter(&waiter);
     stop_if_exiting();
@@ -862,6 +880,7 @@ void wait_on(const void *key, const timespec *deadline) {
     wait_while_suspended();
     core_acquire();
     if (g_wait_times) tls_wait_times.blocked += now_ns() - begin;
+    return rc == ETIMEDOUT;
 }
 
 // Without its core, until OSResumeThread notifies the thread.
@@ -921,6 +940,17 @@ bool sched_wait_until(uint64_t deadline, const void *key) {
     timespec at = deadline_time(deadline, now);
     wait_on(key, &at);
     return true;
+}
+
+bool sched_wait_host_ticks(uint64_t wait_ticks, const void *key) {
+    timespec at = deadline_time(wait_ticks, 0);
+    return wait_on(key, &at);
+}
+
+void wake_alarms() {
+    for (Process *process : processes()) {
+        if (!process->exiting) sched_notify(&g_tables.of(*process).alarms);
+    }
 }
 
 bool hle_wait_until(PPCContext *c, uint64_t deadline) {
