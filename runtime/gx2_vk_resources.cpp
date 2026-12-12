@@ -1383,7 +1383,9 @@ VkImageView Resources::resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &
     if (memos[1].matches(format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
                          sub.baseArrayLayer, sub.layerCount, swizzle))
         return memos[1].handle;
-    const VkImageUsageFlags usage = (format == i->format && sub.aspectMask == i->info.aspects && swizzle == 0x00010203u)
+    // Identity views of a color target can be rebound for drawing in either UNORM or sRGB.
+    const bool attachment = (i->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && format == i->info.alternate;
+    const VkImageUsageFlags usage = ((format == i->format || attachment) && sub.aspectMask == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageView h = i->subview(format, vtype, sub, usage, swizzle);
     memos[pos++ & 1u] = {format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
