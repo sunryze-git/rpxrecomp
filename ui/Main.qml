@@ -26,7 +26,7 @@ Item {
         menuOpen = !running
         if (running) {
             session.started()
-            if (Preferences.values.showMenuHint) hint.show()
+            if (Preferences.values.showMenuHint) toast.show("Press Esc for the menu")
         }
     }
     onMenuOpenChanged: if (menuOpen && running) session.refresh()
@@ -145,25 +145,36 @@ Item {
         }
     }
 
+    // A short message at the bottom of the window: the menu hint, and how NAND commands ended.
     Rectangle {
-        id: hint
-        function show() { opacity = 1; hide.restart() }
+        id: toast
+        function show(message) {
+            toastText.text = message
+            opacity = 1
+            hide.restart()
+        }
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: Theme.s5
-        width: hintText.implicitWidth + 2 * Theme.s4
+        width: Math.min(toastText.implicitWidth, root.width - 4 * Theme.s5) + 2 * Theme.s4
         height: 36
-        radius: height / 2
+        radius: Math.min(height / 2, Theme.rControl)
         color: Theme.scrim
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 300 } }
-        Timer { id: hide; interval: 3000; onTriggered: hint.opacity = 0 }
+        Timer { id: hide; interval: 4000; onTriggered: toast.opacity = 0 }
+        Connections {
+            target: NandStore
+            function onFinished(message) { toast.show(message) }
+        }
         Text {
-            id: hintText
+            id: toastText
             anchors.centerIn: parent
-            text: "Press Esc for the menu"
+            width: parent.width - 2 * Theme.s4
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideMiddle
             color: Theme.ink
             font.pixelSize: Theme.tBody
         }

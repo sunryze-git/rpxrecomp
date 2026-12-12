@@ -160,7 +160,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/discord_test
+check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/discord_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -179,6 +179,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/preferences_test
+	$(BUILD)/nandstore_test
 	$(BUILD)/discord_test
 	$(BUILD)/coreinit_test
 
@@ -236,6 +237,13 @@ $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
+
+$(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+
+$(BUILD)/nandstore_test: nandstore_test.cpp ../ui/nandstore.cpp $(BUILD)/moc_nandstore.cpp
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h

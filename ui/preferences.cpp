@@ -55,6 +55,8 @@ const std::vector<Entry> &entries() {
             {"discordEnabled", "discord", false},
             {"discordId", "discord", QString()},
 
+            {"consoleAddress", "console", QString()},
+
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1", true},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0", true},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},

@@ -1,17 +1,33 @@
 #include "nandstore.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
-#include <sys/file.h>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QUrl>
 #include <cstdio>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace {
 const CafeUiHost *host;
 
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
+
+QString stamp() { return QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss"); }
+
+// The folder Cafe runs from, whose parent holds the bundles setup.sh builds.
+QString output_directory() { return QDir::cleanPath(QCoreApplication::applicationDirPath() + "/.."); }
+
+QString executable(const QString &name) {
+    return QFileInfo(name).isAbsolute() ? (QFileInfo(name).isExecutable() ? name : QString())
+                                         : QStandardPaths::findExecutable(name);
+}
+
+void open_folder(const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); }
 } // namespace
 
 void NandStore::setHost(const CafeUiHost *value) { host = value; }
@@ -22,87 +38,213 @@ QString NandStore::location() {
     return QDir::cleanPath(data + "/rpxrecomp/nand");
 }
 
+QString NandStore::describeStep(const QString &line) {
+    if (!line.startsWith("== ")) return {};
+    const QString step = line.mid(3).trimmed();
+    if (step.startsWith("pull ")) return "Pulling " + step.mid(5);
+    if (step.contains("(skipped")) return {};
+    const QString word = step.section(' ', 0, 0);
+    if (word == "rpxrecomp") return "Building the recompiler";
+    if (word.startsWith("nand")) return "Updating the NAND";
+    if (word == "host") return "Building the runtime";
+    if (word == "iosu") return "Building IOSU";
+    return "Building " + word;
+}
+
 // The tools sit in the source tree that built the host: build/recomp/host/cafe is three levels down.
-NandStore::NandStore(QObject *parent) : QObject(parent), root(location()) {
-    const QString repo = qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
+NandStore::NandStore(QObject *parent)
+    : QObject(parent), root(location()),
+      repo(qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."))) {
     for (const char *kind : {"release", "debug"}) {
         const QString candidate = repo + "/target/" + kind + "/rpxrecomp";
         if (tool.isEmpty() && QFileInfo(candidate).isExecutable()) tool = candidate;
     }
-    dumps = qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console");
-    if (tool.isEmpty()) missing = "rpxrecomp is not built (make recompiler)";
-    else if (!QFileInfo(dumps + "/storage_mlc01/sys/title").isDir())
-        missing = "no console dump at " + dumps + " (see scripts/setup.sh --pull)";
+    if (QFileInfo(repo + "/scripts/setup.sh").isExecutable()) setup = repo + "/scripts/setup.sh";
+    agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
+    dumps = QDir::cleanPath(qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console"));
+    firmware = qEnvironmentVariable("FW_BODY", repo + "/build/dumps/fw/fw-body.bin");
     refresh();
+}
+
+NandStore::~NandStore() {
+    if (!process) return;
+    // The commands' own children, such as make and cargo, go with them.
+    process->disconnect(this);
+    ::kill(-pid_t(process->processId()), SIGTERM);
+    process->waitForFinished(3000);
 }
 
 int NandStore::built() const { return int(host->title_count); }
 
+QString NandStore::backupsPath() const { return QFileInfo(root).absolutePath() + "/backups"; }
+
+QString NandStore::missingTools() const {
+    if (tool.isEmpty()) return "rpxrecomp is not built (make recompiler)";
+    if (!dumped) return "no console dump at " + dumps;
+    return {};
+}
+
+QString NandStore::pullBlocked() const {
+    if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
+    if (agent.isEmpty()) return "Install cafe-debug, the console agent's client, to pull from a console";
+    return {};
+}
+
+QString NandStore::buildBlocked() const {
+    if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
+    if (!dumped) return "Pull a console dump first";
+    if (!QFileInfo(firmware).isFile()) return "No decrypted fw.img body at " + firmware;
+    return {};
+}
+
 void NandStore::refresh() {
     initialized = QFileInfo::exists(root + "/nand.json");
+    dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
     installed = 0;
     for (const char *group : {"00050010", "0005001b", "00050030"})
         installed += int(QDir(root + "/mlc/sys/title/" + group).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size());
     emit changed();
 }
 
-void NandStore::showInFiles() { QDesktopServices::openUrl(QUrl::fromLocalFile(root)); }
+void NandStore::showInFiles() { open_folder(root); }
+void NandStore::showDumps() { open_folder(dumps); }
 
-void NandStore::run(const QStringList &arguments, const QString &success, const QString &failure) {
+void NandStore::showBackups() {
+    QDir().mkpath(backupsPath());
+    open_folder(backupsPath());
+}
+
+void NandStore::finish(const QString &message, bool ok) {
+    ended = running;
+    running.clear();
+    status.clear();
+    outcome = message;
+    success = ok;
+    if (process) {
+        process->deleteLater();
+        process = nullptr;
+    }
+    refresh();
+    emit finished(message);
+}
+
+void NandStore::run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
+                    const QString &failed) {
     if (process) return;
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
+    // In a process group of their own, so that cancel reaches everything they start.
+    process->setChildProcessModifier([] { setpgid(0, 0); });
     connect(process, &QProcess::readyRead, this, [this] {
-        while (process->canReadLine()) report(QString::fromUtf8(process->readLine()).trimmed());
+        while (process->canReadLine()) {
+            const QString line = QString::fromUtf8(process->readLine()).trimmed();
+            report(line);
+            if (const QString step = describeStep(line); !step.isEmpty()) {
+                status = step;
+                emit changed();
+            }
+        }
     });
-    connect(process, &QProcess::errorOccurred, this, [this, failure](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) return;
-        outcome = failure;
-        process->deleteLater();
-        process = nullptr;
-        emit changed();
+    connect(process, &QProcess::errorOccurred, this, [this, failed](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finish(failed, false);
     });
-    connect(process, &QProcess::finished, this, [this, success, failure](int code, QProcess::ExitStatus status) {
-        report(QString::fromUtf8(process->readAll()).trimmed());
-        outcome = code == 0 && status == QProcess::NormalExit ? success : failure;
-        process->deleteLater();
-        process = nullptr;
-        refresh();
+    connect(process, &QProcess::finished, this, [this, done, failed](int code, QProcess::ExitStatus exit) {
+        if (const QString rest = QString::fromUtf8(process->readAll()).trimmed(); !rest.isEmpty()) report(rest);
+        const bool ok = code == 0 && exit == QProcess::NormalExit;
+        finish(canceled ? QString("Canceled") : ok ? done : failed, ok && !canceled);
     });
-    report("rpxrecomp " + arguments.join(' '));
+    report(QFileInfo(program).fileName() + " " + arguments.join(' '));
+    running = name;
+    status.clear();
     outcome.clear();
-    process->start(tool, arguments);
+    canceled = false;
+    process->start(program, arguments);
     emit changed();
+}
+
+void NandStore::cancel() {
+    if (!process || canceled) return;
+    canceled = true;
+    ::kill(-pid_t(process->processId()), SIGTERM);
 }
 
 void NandStore::verify() {
     if (tool.isEmpty()) return;
-    run({"nand", "verify", root}, "Verified, no problems found", "Problems found, see Logs");
+    run("verify", tool, {"nand", "verify", root}, "Verified, no problems found", "Problems found, see Logs");
 }
 
 void NandStore::initialize() {
-    if (!missing.isEmpty() || initialized) return;
-    run({"nand", "init", "--from", dumps, root}, "Created from your dump", "Could not create it, see Logs");
+    if (!missingTools().isEmpty() || initialized) return;
+    run("init", tool, {"nand", "init", "--from", dumps, root}, "Created from your dump", "Could not create it, see Logs");
 }
 
 void NandStore::reset() {
-    if (process || !missing.isEmpty() || !initialized) return;
-    const QString backup = root + ".backup";
+    if (process || !missingTools().isEmpty() || !initialized) return;
+    const QString backup = root + ".backup " + stamp();
     QFile lock(root + "/.lock");
+    running = "reset";
     if (!QDir::isAbsolutePath(root) || QFileInfo(root).isSymLink() || !QFileInfo(root + "/mlc").isDir()
         || !QFileInfo(root + "/nand.json").isFile() || !lock.open(QIODevice::ReadWrite)
-        || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0) {
-        outcome = "Cannot reset this NAND. Check its path and close other sessions.";
-        emit changed();
-        return;
-    }
+        || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0)
+        return finish("Cannot reset this NAND. Check its path and close other sessions.", false);
     if (!QDir().rename(root, backup)) {
-        outcome = "Could not back up the NAND. Check Logs.";
-        report("cannot rename " + root + " to " + backup + ". Move any previous backup first.");
-        emit changed();
-        return;
+        report("cannot rename " + root + " to " + backup);
+        return finish("Could not back up the NAND, see Logs", false);
     }
     report("saved the previous NAND at " + backup);
+    running.clear();
     refresh();
-    initialize();
+    run("reset", tool, {"nand", "init", "--from", dumps, root}, "Created a fresh NAND. The old one is kept as " + QFileInfo(backup).fileName(),
+        "Could not create the new NAND, see Logs");
+}
+
+QString NandStore::saveDirectory(const QString &id) const {
+    return root + "/mlc/usr/save/" + id.left(8) + "/" + id.mid(8);
+}
+
+QString NandStore::titleDirectory(const QString &id) const {
+    for (const char *titles : {"sys", "usr"}) {
+        const QString path = root + "/mlc/" + titles + "/title/" + id.left(8) + "/" + id.mid(8);
+        if (QFileInfo(path).isDir()) return path;
+    }
+    return {};
+}
+
+bool NandStore::hasSaves(const QString &id) const { return id.size() == 16 && QFileInfo(saveDirectory(id)).isDir(); }
+
+void NandStore::showSaves(const QString &id) {
+    if (hasSaves(id)) open_folder(saveDirectory(id));
+}
+
+void NandStore::showTitle(const QString &id) {
+    if (const QString path = titleDirectory(id); !path.isEmpty()) open_folder(path);
+}
+
+void NandStore::backupSaves(const QString &id, const QString &name) {
+    if (process) return;
+    const QString source = id.isEmpty() ? root + "/mlc/usr/save" : saveDirectory(id);
+    running = "backup";
+    if ((!id.isEmpty() && id.size() != 16) || !QFileInfo(source).isDir())
+        return finish(id.isEmpty() ? "There are no saves yet" : "This title has no saves yet", false);
+    QString label = id.isEmpty() ? QString("All saves") : name.isEmpty() ? id : name;
+    for (const QChar bad : QStringLiteral("/\\:*?\"<>|")) label.remove(bad);
+    label = label.simplified();
+    if (!QDir().mkpath(backupsPath())) return finish("Could not create " + backupsPath(), false);
+    const QString file = backupsPath() + "/" + label + " " + stamp() + ".tar.gz";
+    running.clear();
+    run("backup", "tar", {"-czf", file, "-C", root + "/mlc", QDir(root + "/mlc").relativeFilePath(source)},
+        "Saved to " + QFileInfo(file).fileName(), "Could not back up the saves, see Logs");
+}
+
+void NandStore::pull(const QString &console) {
+    if (process || !pullBlocked().isEmpty()) return;
+    QStringList arguments{"--pull", "--no-build", "--dumps", dumps, "--nand", root};
+    if (!console.trimmed().isEmpty()) arguments << "--console" << console.trimmed();
+    run("pull", setup, arguments, "Pulled a fresh dump and updated the NAND", "Could not pull from the console, see Logs");
+}
+
+void NandStore::build() {
+    if (process || !buildBlocked().isEmpty()) return;
+    run("build", setup, {"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()},
+        "Titles built. Restart Cafe to see them.", "Could not build the titles, see Logs");
 }
