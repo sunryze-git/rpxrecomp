@@ -46,7 +46,8 @@ Item {
             acceptedButtons: Qt.NoButton
             scrollGestureEnabled: false
             onWheel: event => {
-                if (event.pixelDelta.y || !event.angleDelta.y) {
+                // Wayland can report both deltas for a high-resolution mouse wheel.
+                if (!event.angleDelta.y) {
                     scroll.stop()
                     event.accepted = false
                     return
