@@ -11,17 +11,23 @@ Item {
 
     Segmented {
         id: names
-        y: Theme.s4
+        y: page.height < 540 ? Theme.s3 : Theme.s5
         anchors.horizontalCenter: parent.horizontalCenter
         label: "Settings section"
         model: ["Display", "Audio", "Controls", "Appearance", "Advanced"]
         currentIndex: page.section
-        onActivated: index => { scroll.stop(); page.section = index; flick.contentY = 0 }
+        onActivated: index => {
+            if (index === page.section) return
+            scroll.stop()
+            flick.cancelFlick()
+            page.section = index
+            flick.contentY = 0
+        }
     }
 
     Flickable {
         id: flick
-        y: names.y + names.height + Theme.s2
+        y: names.y + names.height + Theme.s3
         width: parent.width
         height: parent.height - y
         contentHeight: content.height + Theme.s6
@@ -29,6 +35,7 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         onMovementStarted: scroll.stop()
         onHeightChanged: scroll.stop()
+        onContentHeightChanged: scroll.stop()
         ScrollBar.vertical: CafeScrollBar {
             onPressedChanged: if (pressed) scroll.stop()
         }
@@ -72,7 +79,7 @@ Item {
 
         Loader {
             id: content
-            width: Math.min(flick.width - 2 * Theme.s6, 760)
+            width: Math.min(flick.width - 2 * Theme.s6, 840)
             x: Math.max(Theme.s6, (flick.width - width) / 2)
             sourceComponent: page.sections[page.section]
         }

@@ -14,25 +14,20 @@ Item {
     property bool starting: false
     property int current: 0
 
-    readonly property real span: width - 2 * Theme.s6
+    readonly property int gutter: width < 900 ? Theme.s5 : Theme.s6
+    readonly property int inset: height < 540 ? Theme.s4 : Theme.s5
+    readonly property real span: width - 2 * gutter
     readonly property int labelHeight: 28
-    readonly property int dockHeight: height < 640 ? 80 : 96
-    readonly property real availableHeight: height - dockHeight - Theme.s5 - Theme.s3 - 12
+    readonly property int dockHeight: height < 540 ? 72 : 88
+    readonly property real availableHeight: height - dockHeight - 2 * inset
 
-    // Icons are 128 px in the dump, so tiles stop growing there instead of upscaling them. Columns
-    // fill the width and the grid stays left aligned with the bar and dock.
-    readonly property var geometry: {
-        const gap = Theme.s4
-        const size = Math.min(128, Math.floor((span - 2 * gap) / 3))
-        const columns = Math.max(3, Math.floor((span + gap) / (size + gap)))
-        return { columns: columns, tile: size, gap: gap }
-    }
-    readonly property int columns: geometry.columns
-    readonly property int tile: geometry.tile
-    readonly property real gap: geometry.gap
-    readonly property real row: tile + labelHeight + gap
+    // Fit two rows at minimum size and keep icons at or below their native resolution.
+    readonly property int columns: Math.max(1, Math.round((span + Theme.s4) / (128 + Theme.s4)))
+    readonly property int tile: Math.min(128, Math.floor((span + Theme.s4) / columns) - Theme.s4,
+                                         Math.max(112, Math.floor((availableHeight - Theme.s4) / 2) - labelHeight))
+    readonly property real row: tile + labelHeight + Theme.s4
 
-    Component.onCompleted: scroller.forceActiveFocus()
+    Component.onCompleted: if (titles.rowCount()) scroller.forceActiveFocus()
 
     TitleLibrary { id: titles }
     readonly property var currentTitle: ({
@@ -60,23 +55,32 @@ Item {
         }
     }
 
-    // Shows whole rows, so the bottom edge never cuts a tile in half until the grid scrolls.
     Flickable {
         id: scroller
-        x: Theme.s6 - 6
-        y: Theme.s5 - 6
-        width: page.span + 12 + Theme.s4
-        height: Math.max(page.row, Math.floor((page.availableHeight + page.gap) / page.row) * page.row - page.gap + 12)
-        contentWidth: width - Theme.s4
-        contentHeight: flow.height + 12
+        x: page.gutter - 6
+        y: page.inset - 6
+        width: page.width - x
+        height: page.availableHeight + 12
+        contentWidth: width
+        contentHeight: grid.height + 12
+        onActiveFocusChanged: if (activeFocus) page.revealCurrent()
+        onHeightChanged: Qt.callLater(page.revealCurrent)
+        onWidthChanged: Qt.callLater(page.revealCurrent)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1 }
-        activeFocusOnTab: true
+        activeFocusOnTab: titles.rowCount() > 0
         Keys.onLeftPressed: page.move(-1)
         Keys.onRightPressed: page.move(1)
-        Keys.onUpPressed: page.move(-page.columns)
-        Keys.onDownPressed: page.move(page.columns)
+        Keys.onUpPressed: event => {
+            event.accepted = page.current >= page.columns
+            if (event.accepted) page.move(-page.columns)
+        }
+        Keys.onDownPressed: event => {
+            const rowStart = page.current - page.current % page.columns
+            event.accepted = rowStart + page.columns < titles.rowCount()
+            if (event.accepted) page.move(page.columns)
+        }
         Keys.onReturnPressed: page.play()
         Keys.onEnterPressed: page.play()
         Keys.onPressed: event => {
@@ -86,12 +90,13 @@ Item {
             event.accepted = true
         }
 
-        Flow {
-            id: flow
+        Grid {
+            id: grid
             x: 6
             y: 6
-            width: page.span
-            spacing: page.gap
+            columns: page.columns
+            columnSpacing: Math.floor((page.span - columns * page.tile) / Math.max(1, columns - 1))
+            rowSpacing: Theme.s4
 
             Repeater {
                 model: titles
@@ -137,8 +142,7 @@ Item {
                         }
                         FocusRing {
                             visible: page.current === cell.index
-                            opacity: scroller.activeFocus ? 1 : 0.55
-                            radius: parent.radius
+                            opacity: scroller.activeFocus ? 1 : 0.35
                         }
                     }
                     Text {
@@ -167,11 +171,16 @@ Item {
 
     function move(step) {
         const next = Math.max(0, Math.min(titles.rowCount() - 1, current + step))
-        if (next === current) return
         current = next
-        const top = 6 + Math.floor(next / columns) * row
-        if (top < scroller.contentY) scroller.contentY = top - 6
-        else if (top + row > scroller.contentY + scroller.height) scroller.contentY = top + row - scroller.height
+        revealCurrent()
+    }
+
+    function revealCurrent() {
+        const top = Math.floor(current / columns) * row
+        const bottom = top + tile + labelHeight + 12
+        scroller.cancelFlick()
+        if (top < scroller.contentY) scroller.contentY = top
+        else if (bottom > scroller.contentY + scroller.height) scroller.contentY = bottom - scroller.height
     }
 
     Item {
@@ -184,11 +193,11 @@ Item {
         Rectangle { width: parent.width; height: 1; color: Theme.hairline }
 
         Column {
-            x: Theme.s6
+            x: page.gutter
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
-                width: dock.width - 220
+                width: dock.width - 2 * page.gutter - playButton.width - Theme.s4
                 elide: Text.ElideRight
                 text: page.currentTitle.name
                 color: Theme.ink
@@ -204,10 +213,11 @@ Item {
         }
         Row {
             anchors.right: parent.right
-            anchors.rightMargin: Theme.s6
+            anchors.rightMargin: page.gutter
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
             CafeButton {
+                id: playButton
                 text: page.canResume ? "Resume" : page.starting ? "Starting…" : "Play"
                 primary: true
                 enabled: page.canResume || (!page.running && !page.starting && !NandStore.busy)

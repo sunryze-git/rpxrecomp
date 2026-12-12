@@ -3,11 +3,19 @@ import Cafe.Ui
 
 // Puts a group of settings back to their defaults.
 SettingRow {
+    id: row
     property string group
-    title: "Restore defaults"
-    detail: "Put these settings back as they were at the start"
+    title: ({
+        display: "Restore display defaults",
+        audio: "Restore audio defaults",
+        controls: "Restore controller and mouse defaults",
+        keyboard: "Restore default key bindings",
+        appearance: "Restore appearance defaults",
+        engine: "Restore rendering defaults"
+    })[group] ?? "Restore defaults"
     CafeButton {
         text: "Restore"
+        Accessible.name: row.title
         onClicked: Preferences.reset(group)
     }
 }

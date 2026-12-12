@@ -8,7 +8,6 @@ Column {
     SettingGroup { text: "Menu"; topPadding: Theme.s2 }
     SettingRow {
         title: "Theme"
-        detail: "The colors of the menu"
         Segmented {
             label: "Theme"
             model: Theme.names
@@ -18,7 +17,6 @@ Column {
     }
     SettingRow {
         title: "Corners"
-        detail: "How round windows, tiles and controls are"
         Segmented {
             label: "Corners"
             model: ["Square", "Soft", "Round"]
@@ -26,14 +24,32 @@ Column {
             onActivated: index => Preferences.set("corners", index)
         }
     }
+
+    SettingGroup { text: "In game" }
+    SettingRow {
+        title: "Transparent menu"
+        CafeSwitch {
+            label: "Transparent menu"
+            checked: values.transparentMenu
+            onToggled: Preferences.set("transparentMenu", checked)
+        }
+    }
     SettingRow {
         title: "Menu blur"
-        detail: "How much of the game shows through the menu"
+        enabled: values.transparentMenu
         ValueSlider {
             label: "Menu blur"
             from: 0.3
             value: values.blur
             onMoved: value => Preferences.set("blur", value)
+        }
+    }
+    SettingRow {
+        title: "Show Esc reminder at launch"
+        CafeSwitch {
+            label: "Show Esc reminder at launch"
+            checked: values.showMenuHint
+            onToggled: Preferences.set("showMenuHint", checked)
         }
     }
 

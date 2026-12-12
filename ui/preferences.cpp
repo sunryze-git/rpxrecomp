@@ -29,6 +29,7 @@ const std::vector<Entry> &entries() {
             {"volume", "audio", 1.0, 0, 1},
             {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},
             {"volumeGamepad", "audio", 1.0, 0, 1, "volume.gamepad"},
+            {"muteAll", "audio", false},
             {"muteWhileMenu", "audio", false},
             {"muteInBackground", "audio", false},
 
@@ -42,7 +43,9 @@ const std::vector<Entry> &entries() {
 
             {"theme", "appearance", 0, 0, 3},
             {"corners", "appearance", 1, 0, 2},
+            {"transparentMenu", "appearance", true},
             {"blur", "appearance", 1.0, 0.3, 1},
+            {"showMenuHint", "appearance", true},
 
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
@@ -95,13 +98,15 @@ void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
 }
 
 void Preferences::sendVolume() {
-    const bool muted = (current["muteWhileMenu"].toBool() && menu_open) ||
+    const bool muted = current["muteAll"].toBool() ||
+                       (current["muteWhileMenu"].toBool() && menu_open) ||
                        (current["muteInBackground"].toBool() && !app_active);
     host->setting(host->user, "volume", muted ? 0.0 : current["volume"].toDouble());
 }
 
 void Preferences::send(const QString &name) {
-    if (name == "volume" || name == "muteWhileMenu" || name == "muteInBackground") return sendVolume();
+    if (name == "volume" || name == "muteAll" || name == "muteWhileMenu" || name == "muteInBackground")
+        return sendVolume();
     if (name == "gamepad") {
         // In window, hidden, separate window.
         constexpr double placement[] = {1, 0, 2};

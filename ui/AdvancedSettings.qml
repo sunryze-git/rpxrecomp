@@ -12,7 +12,7 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: "These apply the next time Cafe starts. Leave them as they are unless a title draws wrongly or crashes."
+        text: "Rendering changes take effect when you restart Cafe. Keep the defaults unless you see graphics issues or crashes."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -21,7 +21,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s3 }
     SettingRow {
         title: "Compatibility mode"
-        detail: "Skip the GPU's optional Vulkan features. Try it if a title crashes or draws wrongly."
+        detail: "Disable optional Vulkan features"
         CafeSwitch {
             label: "Compatibility mode"
             checked: values.safeMode
@@ -30,7 +30,7 @@ Column {
     }
     SettingRow {
         title: "Wait for shaders"
-        detail: "Hold each draw until its shader is built. Nothing is missing meanwhile, but new effects stutter."
+        detail: "Pause drawing while shaders compile. This can cause stuttering."
         CafeSwitch {
             label: "Wait for shaders"
             checked: values.syncShaders
@@ -38,10 +38,10 @@ Column {
         }
     }
     SettingRow {
-        title: "GPU texture decoding"
-        detail: "Untile large textures on the GPU. Off does it on the CPU."
+        title: "GPU texture conversion"
+        detail: "Convert large textures on the GPU when possible. Turn off to use the CPU."
         CafeSwitch {
-            label: "GPU texture decoding"
+            label: "GPU texture conversion"
             checked: values.gpuDetile
             onToggled: Preferences.set("gpuDetile", checked)
         }
@@ -49,7 +49,7 @@ Column {
     SettingRow {
         visible: Preferences.restartNeeded
         title: "Restart to apply"
-        detail: page.running ? "Stop the running title first" : "Cafe starts over at the library"
+        detail: page.running ? "Stop the current title before restarting" : "Cafe will reopen in the library"
         CafeButton {
             text: "Restart now"
             primary: true
@@ -62,8 +62,8 @@ Column {
     SettingGroup { text: "Shader cache" }
     SettingRow {
         title: "Compiled shaders"
-        detail: ShaderCache.custom ? "Kept in the folder RECOMP_LATTE_CACHE_DIR names"
-              : page.confirming ? "Titles rebuild their shaders the next time they run, which stutters at first."
+        detail: ShaderCache.custom ? "Custom cache folder set by RECOMP_LATTE_CACHE_DIR"
+              : page.confirming ? "Games may stutter while shaders rebuild."
               : ShaderCache.size
         Row {
             spacing: Theme.s2
@@ -73,7 +73,7 @@ Column {
                 onClicked: page.confirming = false
             }
             CafeButton {
-                text: page.confirming ? "Clear" : "Clear…"
+                text: page.confirming ? "Clear cache" : "Clear…"
                 danger: true
                 enabled: !page.running && !ShaderCache.custom
                 onClicked: {

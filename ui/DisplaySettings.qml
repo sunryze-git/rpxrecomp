@@ -9,7 +9,7 @@ Column {
     SettingGroup { text: "Window"; topPadding: Theme.s2 }
     SettingRow {
         title: "Fullscreen"
-        detail: "Also on F11"
+        detail: "Press F11 to toggle fullscreen"
         CafeSwitch {
             label: "Fullscreen"
             checked: values.fullscreen
@@ -20,17 +20,17 @@ Column {
     SettingGroup { text: "GamePad screen" }
     SettingRow {
         title: "Placement"
-        detail: "Beside the TV, in its own window, or hidden"
         Segmented {
-            label: "GamePad placement"
-            model: ["In window", "Hidden", "Separate window"]
+            label: "GamePad screen placement"
+            model: ["Main window", "Hidden", "Separate window"]
             currentIndex: values.gamepad
             onActivated: index => Preferences.set("gamepad", index)
         }
     }
+    ScreenPreview {}
     SettingRow {
         title: "Layout"
-        detail: inWindow ? "How the TV and GamePad screens share the window" : "Applies while the GamePad is in the window"
+        detail: inWindow ? "Automatic picks the layout with the largest picture" : "Select Main window to change this"
         enabled: inWindow
         Segmented {
             label: "Screen layout"
@@ -41,7 +41,7 @@ Column {
     }
     SettingRow {
         title: "GamePad first"
-        detail: inWindow ? "Put the GamePad on the left, or on top when stacked" : "Applies while the GamePad is in the window"
+        detail: inWindow ? "Show the GamePad to the left of the TV or above it" : "Select Main window to change this"
         enabled: inWindow
         CafeSwitch {
             label: "GamePad first"
@@ -51,7 +51,7 @@ Column {
     }
     SettingRow {
         title: "GamePad size"
-        detail: inWindow ? "How large the GamePad is next to the TV" : "Applies while the GamePad is in the window"
+        detail: inWindow ? "100% matches the width of the TV screen" : "Select Main window to change this"
         enabled: inWindow
         ValueSlider {
             label: "GamePad size"
@@ -64,9 +64,9 @@ Column {
     SettingGroup { text: "Picture" }
     SettingRow {
         title: "Scaling"
-        detail: "Smooth blends pixels when the picture is resized. Sharp keeps their hard edges."
+        detail: "Smooth blends nearby pixels. Sharp keeps pixel edges crisp."
         Segmented {
-            label: "Scaling"
+            label: "Picture scaling"
             model: ["Smooth", "Sharp"]
             currentIndex: values.sharp ? 1 : 0
             onActivated: index => Preferences.set("sharp", index === 1)

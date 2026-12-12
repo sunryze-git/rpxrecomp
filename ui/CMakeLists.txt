@@ -27,6 +27,7 @@ qt_add_qml_module(cafe
         Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml SettingGroup.qml
         ValueSlider.qml ResetRow.qml KeyBinder.qml DisplaySettings.qml AudioSettings.qml ControlsSettings.qml
         AppearanceSettings.qml AdvancedSettings.qml
+        ScreenPreview.qml StickPreview.qml
     SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h shadercache.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)

@@ -13,16 +13,26 @@ Item {
 
     width: parent ? parent.width : 0
     opacity: enabled ? 1 : 0.5
-    implicitHeight: compact ? 56 : 72
+    implicitHeight: Math.max(compact ? 56 : 72, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
 
     Column {
+        id: copy
         anchors.left: parent.left
         anchors.right: slot.left
         anchors.rightMargin: Theme.s5
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 2
+        spacing: Theme.s1
         Text { text: row.title; color: Theme.ink; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
-        Text { text: row.detail; color: Theme.muted; font.pixelSize: Theme.tBody; visible: text.length > 0; width: parent.width; elide: Text.ElideRight }
+        Text {
+            width: parent.width
+            visible: text.length > 0
+            text: row.detail
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.Wrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
+        }
     }
     Item {
         id: slot

@@ -13,7 +13,7 @@ QtObject {
 
     // Strength of the blur behind the menu, 0.3 to 1.
     readonly property real glassBlur: Preferences.values.blur
-    readonly property real glassAlpha: 0.66
+    readonly property real glassAlpha: 0.78
     readonly property real glassDim: -0.5
 
     // Built-in color themes, all dark: the glass dims whatever is behind it.
