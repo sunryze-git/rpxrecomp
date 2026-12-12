@@ -377,18 +377,26 @@ void fetch_formats() {
     auto state = triangle_state(regs);
     gpu_word(ps,0);
     gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
-    const auto &s = state.color_buffers[0].surface;
-    auto image = resources.color(s).image;
     // The same VS sees XY, then only X (a degenerate triangle), and finally XY again.
-    for (uint32_t format : {0x1eu,0x0eu,0x1eu}) {
-        gpu_word(fs+20,(format << 22) | 1 << 12 | 4 << 15 | 5 << 18);
-        rec.clear(image,{1,0,0,1});
+    constexpr uint32_t x_only = fs+0x100;
+    std::memcpy(ram+x_only,ram+fs,regs.fs_size);
+    gpu_word(x_only+20,(0x0eu << 22) | 1 << 12 | 4 << 15 | 5 << 18);
+    std::array<ImagePtr,3> images;
+    resources.begin_batch();
+    for (unsigned i = 0; i < images.size(); ++i) {
+        state.fetch_shader = i == 1 ? x_only : fs;
+        auto &s = state.color_buffers[0].surface;
+        s = fixture_surface(target + 0x4000*i);
+        images[i] = resources.color(s).image;
+        rec.clear(images[i],{1,0,0,1});
         resources.written(s);
         raster.draw(state,4,3,0,0,0,1);
-        raster.flush();
-        const bool xy = format == 0x1e;
-        expect_rgba(rec.readback(image),{uint8_t(xy ? 0 : 255),uint8_t(xy ? 255 : 0),0,255});
     }
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(images[0]),{0,255,0,255});
+    expect_rgba(rec.readback(images[1]),{255,0,0,255});
+    expect_rgba(rec.readback(images[2]),{0,255,0,255});
 }
 
 void geometry_eviction(bool byte_limit) {
