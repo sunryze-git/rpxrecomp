@@ -64,6 +64,7 @@ bool first_vblank;
 auto &functions() { static std::map<std::string, ppc_func_t *> table; return table; }
 Body service;
 std::vector<uint32_t> callbacks;
+std::vector<uint32_t> drc_connections;
 struct TickOver {};
 
 void tick() {
@@ -132,6 +133,11 @@ uint32_t bundle_link(const char *name) {
 }
 uint32_t guest_call(PPCContext *c, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
     assert(!locked);
+    if (fn == 0x1234 || fn == 0x5678) {
+        assert(c == &cpu && a0 == 0 && a1 == 1);
+        drc_connections.push_back(fn);
+        return 0;
+    }
     if (fn == 0x1004) {
         assert(c == &cpu && ld32(a0) == 0x44 && ld32(a0 + 4) == 6 && ld32(a0 + 8) == 0x51);
         assert(ld32(a0 + 16) == 0x1008 && ld32(a0 + 20) == 0x100C && ld32(a0 + 24) == 0x1010);
@@ -286,6 +292,14 @@ int main() {
     assert(avm_call("AVMSetTVBits", {3, 256}) == 0);
     assert(avm_call("AVMSetTVBits", {4, 0}) == 0);
     assert(avm_call("AVMSetDRHStateInCafe") == 0);
+    assert(avm_call("AVMSetTVSurfaceMode", {0, 1}) == 0);
+    assert(avm_call("AVMSetDRCSurfaceMode", {0, 1}) == 0);
+    assert(!avm_call("AVMIsHDCPOn"));
+    assert(avm_call("AVMSetDRCConnectCallback", {0, 0x1234}) == 0);
+    assert(avm_call("AVMSetDRCConnectCallback", {1, 0x1234}) == 0);
+    assert(avm_call("AVMSetDRCConnectCallback", {0, 0x5678}) == 0x1234);
+    assert(avm_call("AVMSetDRCConnectCallback", {0, 0}) == 0x5678);
+    assert((drc_connections == std::vector<uint32_t>{0x1234, 0x5678}));
     assert(avm_call("AVMSetRCA", {1}) && avm_call("AVMGetRCA", {0x70}) && ld32(0x70) == 1);
     assert(avm_call("AVMGetDRCScanMode", {0x70}) && !ld32(0x70));
     avm_call("AVMSetDRCScanMode", {1});

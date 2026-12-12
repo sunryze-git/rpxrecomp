@@ -48,6 +48,7 @@ bool g_drc_eye = false;
 struct Callback { uint32_t function = 0, context = 0; };
 struct Vsync {
     std::array<Callback, 4> callbacks[2]{};
+    std::array<std::atomic<uint32_t>, 2> drc_connect_callbacks{};
     bool flipped[2] = {};
     float gamma[2] = {1.f, 1.f};
     bool started = false;
@@ -300,6 +301,18 @@ HLE(AVMSetTVVsyncCallback) {
 }
 HLE(AVMSetDRCVsyncCallback) {
     RETURN(set_vsync_callback(kDrc, ARG(0), ARG(1)));
+}
+// Scanout uses the host surface directly, without configuring the DC or HDCP.
+HLE_UNLOCKED(AVMSetTVSurfaceMode) { RETURN(0); }
+HLE_UNLOCKED(AVMSetDRCSurfaceMode) { RETURN(0); }
+HLE_UNLOCKED(AVMIsHDCPOn) { RETURN(0); }
+// AVM reports the already connected GamePad during registration.
+HLE_UNLOCKED(AVMSetDRCConnectCallback) {
+    const uint32_t index = ARG(0), callback = ARG(1);
+    if (index >= g_vsync->drc_connect_callbacks.size()) RETURN(0);
+    uint32_t previous = g_vsync->drc_connect_callbacks[index].exchange(callback, std::memory_order_relaxed);
+    if (index == 0 && callback) guest_call(c, callback, index, 1);
+    RETURN(previous);
 }
 HLE_UNLOCKED(AVMClearTVVsyncCallback) {
     RETURN(clear_vsync_callback(kTv, ARG(0)));
