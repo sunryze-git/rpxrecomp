@@ -58,6 +58,7 @@ struct Vsync {
     bool started = false;
     bool in_vblank = false;
     bool display_mapped = false;
+    ppc_func_t *screen_flip = nullptr;
     std::atomic<bool> osscreen = false;
 };
 ProcessLocal<Vsync> g_vsync;
@@ -181,6 +182,28 @@ int set_vsync_callback(int output, uint32_t callback, uint32_t context) {
 
 } // namespace
 
+static void check_osscreen() {
+    static const bool render = latte::render_enabled();
+    if (render && g_vsync->display_mapped && !g_vsync->osscreen &&
+        ((ld32(avm::kDisplayPage + 0x100) | ld32(avm::kDisplayPage + 0x900)) & 1)) {
+        g_vsync->osscreen = true;
+        start_vsync();
+    }
+}
+
+ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
+    g_vsync->screen_flip = flip;
+    return [](PPCContext *c) {
+        g_vsync->screen_flip(c);
+        // Coreinit can translate a MEM2 framebuffer without entering the kernel.
+        if (!g_vsync->osscreen) {
+            sched_enter();
+            check_osscreen();
+            sched_leave();
+        }
+    };
+}
+
 void avm::translate_display_address(uint32_t address) {
     if (!g_vsync->display_mapped) {
         if (address != 0x0C200000) return;
@@ -192,11 +215,7 @@ void avm::translate_display_address(uint32_t address) {
         g_vsync->display_mapped = true;
     }
     // OSScreen enables a pipe before translating its first framebuffer.
-    static const bool render = latte::render_enabled();
-    if (render && !g_vsync->osscreen && ((ld32(kDisplayPage + 0x100) | ld32(kDisplayPage + 0x900)) & 1)) {
-        g_vsync->osscreen = true;
-        start_vsync();
-    }
+    check_osscreen();
 }
 
 bool avm::scan_buffers(ScanBuffer (&out)[2]) {

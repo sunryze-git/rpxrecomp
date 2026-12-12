@@ -134,14 +134,22 @@ HLE(VPADWriteTPCalibrationValueToEEPROM) {
     }
     RETURN(0);
 }
-HLE(VPADGetTPCalibratedPoint) {
+static void calibrated_point(uint32_t out, uint32_t in, unsigned width, unsigned height) {
     const auto p = g_calibration->value_or(g_saved_calibration);
     TouchData touch;
-    memcpy(&touch, MEM(ARG(2)), sizeof touch);
+    memcpy(&touch, MEM(in), sizeof touch);
     auto pixel = [](float value, float limit) { return uint16_t(std::fmin(limit, std::fmax(0.f, value))); };
-    touch.x = pixel((int(touch.x) - p.x) * p.scale_x, 1280);
-    touch.y = pixel((4095 - int(touch.y) - p.y) * p.scale_y, 720);
-    memcpy(MEM(ARG(1)), &touch, sizeof touch);
+    touch.x = pixel((int(touch.x) - p.x) * p.scale_x * (width / 1280.f), width);
+    touch.y = pixel((4095 - int(touch.y) - p.y) * p.scale_y * (height / 720.f), height);
+    memcpy(MEM(out), &touch, sizeof touch);
+}
+HLE(VPADGetTPCalibratedPoint) { calibrated_point(ARG(1), ARG(2), 1280, 720); }
+HLE(VPADGetTPCalibratedPointEx) {
+    switch (ARG(1)) {
+    case 0: calibrated_point(ARG(2), ARG(3), 1920, 1080); break;
+    case 1: calibrated_point(ARG(2), ARG(3), 1280, 720); break;
+    case 2: calibrated_point(ARG(2), ARG(3), 854, 480); break;
+    }
 }
 HLE(VPADGetTPCalibrationParam) { write_calibration(ARG(1), g_calibration->value_or(g_saved_calibration)); }
 HLE(VPADSetTPCalibrationParam) {

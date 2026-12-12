@@ -1,4 +1,5 @@
 // Guest memory, import binding, diagnostics and process startup.
+#include "avm.h"
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
@@ -156,6 +157,8 @@ void bind_imports(Process &process) {
         if (import.is_func) {
             if (uint32_t addr = module_export(bundle, module_by_name(import.lib), import.name, true)) {
                 process.imports[i].fn = ppc_lookup(addr);
+                if (!strcmp(import.name, "OSScreenFlipBuffersEx") && !strcasecmp(import.lib, "coreinit"))
+                    process.imports[i].fn = avm::bind_screen_flip(process.imports[i].fn);
             } else if (auto found = function_registry().find(import.name); found != function_registry().end()) {
                 process.imports[i].fn = found->second;
             }
