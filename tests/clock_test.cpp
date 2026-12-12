@@ -1,0 +1,101 @@
+#include "clock.h"
+#include <cassert>
+#include <cstdio>
+#include <thread>
+
+int main() {
+    auto &st = guest_clock::state();
+
+    // Disabled by default (nullptr, empty, "0").
+    st.configure(nullptr);
+    assert(!guest_clock::enabled());
+    st.configure("");
+    assert(!guest_clock::enabled());
+    st.configure("0");
+    assert(!guest_clock::enabled());
+
+    // Enabled with "1" uses the default fixed epoch (2026-01-01 12:00:00 UTC) and starts at 0 ticks.
+    st.configure("1");
+    assert(guest_clock::enabled());
+    assert(guest_clock::fixed_epoch() == guest_clock::kDefaultFixedEpoch);
+    assert(guest_clock::ticks() == 0);
+    assert(guest_clock::fixed_os_time() ==
+           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset) * guest_clock::kTicksPerSecond);
+
+    // Wall-clock sleep does not move guest ticks when no frames have arrived.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(guest_clock::ticks() == 0);
+
+    // Frame count advances ticks deterministically at 60 Hz.
+    guest_clock::on_frame(1);
+    assert(guest_clock::ticks() == guest_clock::frame_target_ticks(1));
+    guest_clock::on_frame(60);
+    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond);
+    assert(guest_clock::fixed_os_time() ==
+           (uint64_t)(guest_clock::kDefaultFixedEpoch - guest_clock::kEpochOffset + 1) * guest_clock::kTicksPerSecond);
+
+    // Monotonicity: if ticks are ahead of frame_target_ticks, on_frame steps by 1/4 frame and
+    // converges back onto frame_target_ticks without ever moving backwards.
+    guest_clock::on_frame(10);
+    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond + guest_clock::kCatchupStepTicks);
+    guest_clock::on_frame(61);
+    assert(guest_clock::ticks() == guest_clock::frame_target_ticks(61));
+
+    // PauseGuard prevents idle advancement (e.g. during slow shader compilation).
+    {
+        guest_clock::PauseGuard pause;
+        assert(guest_clock::is_paused());
+        assert(!guest_clock::maybe_advance_idle(guest_clock::ticks() + 1));
+        assert(!guest_clock::maybe_advance_idle(guest_clock::ticks() + guest_clock::kTicksPerSecond));
+    }
+    assert(!guest_clock::is_paused());
+
+    // While frames were recently swapped (< 20 ms ago), large timers wait for on_frame(), while
+    // 1-tick poll sleeps may advance by 1 tick (16 ns) and get absorbed by the next frame.
+    uint64_t base = guest_clock::ticks();
+    assert(!guest_clock::maybe_advance_idle(base + guest_clock::kTicksPerFrame));
+    assert(guest_clock::ticks() == base);
+    assert(guest_clock::maybe_advance_idle(base + 1));
+    assert(guest_clock::ticks() == base + 1);
+    guest_clock::on_frame(62);
+    assert(guest_clock::ticks() == guest_clock::frame_target_ticks(62));
+
+    // When no frame has swapped yet (boot/loading), idle advancement scales by real host elapsed
+    // time capped at one frame per call, so early wakeups or long-horizon alarms cannot race time.
+    st.configure("1700000000");
+    assert(guest_clock::enabled());
+    assert(guest_clock::fixed_epoch() == 1700000000);
+    uint64_t long_alarm = guest_clock::kTicksPerSecond * 3600; // 1 hour
+    // First call seeds last_idle_ns without teleporting.
+    assert(!guest_clock::maybe_advance_idle(long_alarm));
+    assert(guest_clock::ticks() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(guest_clock::maybe_advance_idle(long_alarm));
+    uint64_t stepped = guest_clock::ticks();
+    assert(stepped > 0 && stepped <= guest_clock::kTicksPerFrame);
+    // Frame 2 == 33.33 ms: exact convergence.
+    guest_clock::on_frame(2);
+    assert(guest_clock::ticks() == guest_clock::frame_target_ticks(2));
+    guest_clock::on_frame(120);
+    assert(guest_clock::ticks() == 2 * guest_clock::kTicksPerSecond);
+
+    // ticks_to_us avoids overflow on large calendar timestamps.
+    uint64_t us = guest_clock::ticks_to_us(guest_clock::fixed_os_time());
+    assert(us == (uint64_t)(1700000000 - guest_clock::kEpochOffset + 2) * 1000000ull);
+
+    // Very long idle pauses (> 300 s) must cap to kTicksPerFrame without 64-bit overflow.
+    st.last_frame_host_ns.store(0, std::memory_order_release);
+    st.last_idle_ns.store(1, std::memory_order_release);
+    uint64_t before_long = guest_clock::ticks();
+    assert(guest_clock::maybe_advance_idle(long_alarm));
+    assert(guest_clock::ticks() == before_long + guest_clock::kTicksPerFrame);
+
+    // A concurrent/newer frame timestamp must not underflow the quiescence check.
+    st.last_frame_host_ns.store(UINT64_MAX - 10, std::memory_order_release);
+    uint64_t frozen = guest_clock::ticks();
+    assert(!guest_clock::maybe_advance_idle(long_alarm));
+    assert(guest_clock::ticks() == frozen);
+
+    puts("clock_test: ok");
+    return 0;
+}

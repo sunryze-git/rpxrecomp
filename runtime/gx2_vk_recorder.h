@@ -111,6 +111,7 @@ private:
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
     void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
     void wait_for(uint64_t value, uint64_t &elapsed_ns);
+    void harvest_timing(Slot &slot);
     void reclaim_completed(uint64_t completed);
 
 public:
@@ -127,7 +128,7 @@ public:
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
-    Activity take_activity() { return std::exchange(activity,{}); }
+    Activity take_activity();
     void clear(const ImagePtr &image, const std::array<float, 4> &rgba);
     void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);
     void copy(const ImagePtr &from, const ImagePtr &to);

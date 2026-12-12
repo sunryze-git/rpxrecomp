@@ -22,7 +22,9 @@ struct Context {
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
-          scans(graphics.display, recorder, process) {}
+          scans(graphics.display, recorder, process) {
+        if (std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
+    }
 };
 
 void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
@@ -57,6 +59,7 @@ std::deque<uint32_t> capture_frames() {
 class Renderer final : public Backend {
     struct RenderGuard {
         std::recursive_mutex &lock;
+        guest_clock::PauseGuard clock_pause;
         bool locked = false;
         explicit RenderGuard(std::recursive_mutex &m) : lock(m) {
             if (!lock.try_lock()) {
@@ -71,6 +74,7 @@ class Renderer final : public Backend {
             if (locked) {
                 lock.unlock();
                 locked = false;
+                clock_pause.release();
             }
         }
         ~RenderGuard() { unlock(); }
@@ -110,10 +114,7 @@ class Renderer final : public Backend {
         // invalidate() and drain() can move the recorder to another thread, so check its owner.
         if (last_process == &p && last_context && last_context->recorder.is_owner_thread()) return *last_context;
         auto &c = processes[&p];
-        if (!c) {
-            c = std::make_unique<Context>(graphics, p);
-            if (stats) c->recorder.enable_timings();
-        }
+        if (!c) c = std::make_unique<Context>(graphics, p);
         if (!c->recorder.is_owner_thread())
             c->recorder.enter_guest_thread([&] { c->raster.flush(); });
         last_process = &p;
@@ -466,8 +467,9 @@ public:
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);
         if (stats)
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu=%.3f gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
+                     activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
                      (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
                      (unsigned long long)counts.flushes,counts.flush_ns / 1e6,
@@ -477,14 +479,14 @@ public:
                      invalidates.elapsed_ns / 1e6,(unsigned long long)invalidates.target_bytes,
                      (unsigned long long)invalidates.requested_bytes,(unsigned long long)invalidates.scans,
                      (unsigned long long)invalidates.watch_bytes,(unsigned long long)invalidates.baseline_bytes,
-                     activity.gpu_ms,(unsigned long long)activity.gpu_batches,(unsigned long long)counts.cached,
+                     (unsigned long long)activity.gpu_batches,(unsigned long long)counts.cached,
                      counts.shader_wait_ns / 1e6);
         last_flip = now;
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();
             auto prefix = shots.empty() ? std::string("shot_") : "shot_" + std::to_string(frame) + "_";
-            capture(c.recorder, shown.images[display::kTv], (prefix+"tv.png").c_str());
-            capture(c.recorder, shown.images[display::kDrc], (prefix+"drc.png").c_str());
+            capture(c.recorder, shown.images[display::kTv], shot_output_path(prefix + "tv.png").c_str());
+            capture(c.recorder, shown.images[display::kDrc], shot_output_path(prefix + "drc.png").c_str());
             if (shots.empty()) {
                 guard.unlock();
                 display::quit(0);
@@ -496,9 +498,9 @@ public:
         c.resources.next_frame();
         if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
         const uint32_t next_frame = ++frame;
+        script_input();
         guard.unlock();
         frame_reached(next_frame);
-        script_input();
     }
 };
 }

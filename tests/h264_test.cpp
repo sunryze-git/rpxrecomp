@@ -163,6 +163,9 @@ int main() {
         assert(call("H264DECExecute", {work, buffers[order[i]]}) == 0xe4);
     }
     assert(frames == 0);
+    // The Menu asks for the next unit at the end of a launch movie before rewinding.
+    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered), 0x114}) == 0x01000000);
+    assert(call("H264DECCheckDecunitLength", {work, stream, sizeof(reordered), sizeof(reordered) + 1, 0x114}) == 0x01010000);
     assert(call("H264DECEnd", {work}) == 0 && frames == 3);
     assert(call("H264DECClose", {work}) == 0);
     assert(!allocations);

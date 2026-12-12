@@ -393,7 +393,7 @@ HLE(H264DECClose) {
 
 HLE(H264DECCheckDecunitLength) {
     uint32_t size = ARG(2), offset = ARG(3);
-    if (!ARG(0) || !ARG(1) || !ARG(4) || size > INT_MAX || offset >= size || size < 4) RETURN(kInvalidParameter);
+    if (!ARG(0) || !ARG(1) || !ARG(4) || size > INT_MAX || offset > size || size < 4) RETURN(kInvalidParameter);
     const uint8_t *data = host<uint8_t>(ARG(1));
     uint32_t cursor = offset;
     Nal nal;

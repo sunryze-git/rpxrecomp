@@ -424,8 +424,9 @@ int main(int argc, char **argv) try {
             Recorder timed(device);
             timed.enable_timings();
             for (size_t i = 0; i < timed.frame_count()+3; ++i) timed.submit();
+            timed.finish(true);
             auto timings = timed.take_activity();
-            require(timings.gpu_batches == (device.timestamp_bits ? 3u : 0u), "lost or duplicated GPU timings");
+            require(timings.gpu_batches == (device.timestamp_bits ? timed.frame_count()+3 : 0), "lost or duplicated GPU timings");
             require(timed.take_activity().gpu_batches == 0, "GPU timings carried over");
         }
         Display display(device, recorder, window.get());

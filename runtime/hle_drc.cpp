@@ -88,7 +88,21 @@ HLE_UNLOCKED(VPADBASEClearNFCMode) {}
 HLE_UNLOCKED(CCRCDCPerNfcControl) { RETURN(-1); }
 
 // The nn_ccr functions return 0 on success. The program retries a call that returns -1.
-HLE_UNLOCKED(CCRSysInit) {}
+// nsysccr 0x02003cdc reads all ten items, falling back to 0x02003c6c on a missing file.
+HLE(CCRSysInit) {
+    ucdb().seed("DRCCfg", {
+        {"rumble", UcType::UnsignedInt, {0, 0, 0, 1}},
+        {"messageLED", UcType::UnsignedInt, {0, 0, 0, 1}},
+        {"audioMode", UcType::UnsignedInt, {0, 0, 0, 2}},
+        {"versionCheckFlag", UcType::UnsignedInt, {0, 0, 0, 0}},
+        {"remote0.vendor", UcType::String, std::vector<uint8_t>(65)},
+        {"remote0.deviceId", UcType::UnsignedInt, {0, 0, 0, 0}},
+        {"remote0.signalId", UcType::String, std::vector<uint8_t>(6)},
+        {"remote1.vendor", UcType::String, std::vector<uint8_t>(65)},
+        {"remote1.deviceId", UcType::UnsignedInt, {0, 0, 0, 0}},
+        {"remote1.signalId", UcType::String, std::vector<uint8_t>(6)},
+    }, "7777");
+}
 HLE_UNLOCKED(CCRSysExit) {}
 HLE(CCRSysInitializeSettings) {
     g_drc.gyro_zero_drift.store(kGyroZeroDriftStandard, std::memory_order_relaxed);
@@ -96,8 +110,8 @@ HLE(CCRSysInitializeSettings) {
     g_drc.lcd_mode = 1;
     g_drc.cabc_mode = 0;
     ucdb().set_u32(kDrcRumble, 1);
-    ucdb().set_u32(kDrcAudioMode, 1);
-    ucdb().set_u32(kDrcMessageLedMode, 0);
+    ucdb().set_u32(kDrcAudioMode, 2);
+    ucdb().set_u32(kDrcMessageLedMode, 1);
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysCaffeineSetDRCEnableFlag) { RETURN(0); }
