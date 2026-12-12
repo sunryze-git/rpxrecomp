@@ -309,16 +309,42 @@ struct WarmArchive {
     std::mutex lock;
     std::mutex save_lock;
     std::map<WarmPipelineKey,Future> ready;
-    std::map<StageDigest,TranslatedVs> prewarmed_vs;
-    std::map<StageDigest,TranslatedPs> prewarmed_ps;
+    std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
+    std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
     std::vector<WarmPipelineRecipe> recipes;
     bool dirty{};
     size_t dirty_since_save{};
     bool save_pending{};
-    WarmArchive(Device &device, uint64_t title) : file(device,title) {}
+    WarmArchive(Device &device, uint64_t title) : file(device,title) {
+        // Workers and disk snapshots borrow immutable recipes while new ones are appended.
+        if (file.enabled()) recipes.reserve(PipelineArchive::limit);
+    }
+    bool remember(const WarmPipelineKey &key, const TranslatedVs &vs, const TranslatedPs &ps) {
+        {
+            std::lock_guard guard(lock);
+            if (recipe_keys.size() >= PipelineArchive::limit || !recipe_keys.insert(key).second) return false;
+        }
+        WarmPipelineRecipe recipe{};
+        recipe.key = key;
+        recipe.vertex.spirv = vs.spirv;
+        recipe.vertex.spirv_hash = vs.spirv_hash;
+        recipe.vertex.has_spirv_hash = vs.has_spirv_hash;
+        recipe.vertex.reflection = vs.reflection;
+        recipe.fragment.spirv = ps.spirv;
+        recipe.fragment.spirv_hash = ps.spirv_hash;
+        recipe.fragment.has_spirv_hash = ps.has_spirv_hash;
+        recipe.fragment.reflection = ps.reflection;
+        std::lock_guard guard(lock);
+        recipes.push_back(std::move(recipe));
+        dirty = true;
+        if (++dirty_since_save < 16 || save_pending) return false;
+        save_pending = true;
+        return true;
+    }
     void save_snapshot(Device &device) {
-        std::vector<WarmPipelineRecipe> snapshot;
+        std::lock_guard io_guard(save_lock);
+        std::span<const WarmPipelineRecipe> snapshot;
         {
             std::lock_guard guard(lock);
             save_pending = false;
@@ -327,7 +353,6 @@ struct WarmArchive {
             dirty = false;
             dirty_since_save = 0;
         }
-        std::lock_guard io_guard(save_lock);
         try {
             file.store(snapshot);
             device.save_pipeline_cache();
@@ -1291,12 +1316,11 @@ struct Raster::Impl {
             for (auto &saved : loaded) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
                 if (!archive.recipe_keys.insert(saved.key).second) continue;
-                archive.prewarmed_vs.try_emplace(saved.key.vertex, saved.vertex);
-                archive.prewarmed_ps.try_emplace(saved.key.fragment, saved.fragment);
-                WarmPipelineRecipe copy = saved;
-                archive.recipes.push_back(std::move(saved));
-                auto key = copy.key;
-                auto fut = compiler.schedule([this,recipe=std::move(copy)] {
+                const auto &recipe = archive.recipes.emplace_back(std::move(saved));
+                archive.prewarmed_vs.try_emplace(recipe.key.vertex,&recipe.vertex);
+                archive.prewarmed_ps.try_emplace(recipe.key.fragment,&recipe.fragment);
+                std::lock_guard guard(archive.lock);
+                auto fut = compiler.schedule([this,&recipe] {
                     try {
                         return build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
                     } catch (...) {
@@ -1305,7 +1329,7 @@ struct Raster::Impl {
                         throw;
                     }
                 });
-                archive.ready.emplace(key, std::move(fut));
+                archive.ready.emplace(recipe.key, std::move(fut));
             }
         }
     }
@@ -1346,7 +1370,7 @@ struct Raster::Impl {
     }
 
     template<typename Stage,typename Cache,typename Prewarmed>
-    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, Prewarmed &prewarmed) {
+    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed) {
         const auto options = compile_options(bool(source.source_snapshot),
             std::is_same_v<Stage, TranslatedPs> && device.shader_demote);
         const auto digest = make_stage_module_digest(source,options);
@@ -1364,26 +1388,17 @@ struct Raster::Impl {
             }
             auto task = std::make_shared<StageTask<Stage>>();
             it->second.task = task;
-            if (archive.file.enabled()) {
-                std::optional<Stage> reused;
-                {
-                    std::lock_guard lock(archive.lock);
-                    if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
-                        Stage merged = source;
-                        merged.spirv = found->second.spirv;
-                        merged.spirv_hash = found->second.spirv_hash;
-                        merged.has_spirv_hash = found->second.has_spirv_hash;
-                        merged.compile_options = options;
-                        reused = std::move(merged);
-                    }
-                }
-                if (reused) {
-                    std::promise<Stage> promise;
-                    promise.set_value(std::move(*reused));
-                    task->future = promise.get_future().share();
-                    task->done = true;
-                    return task;
-                }
+            if (auto found = prewarmed.find(digest); found != prewarmed.end()) {
+                Stage merged = source;
+                merged.spirv = found->second->spirv;
+                merged.spirv_hash = found->second->spirv_hash;
+                merged.has_spirv_hash = found->second->has_spirv_hash;
+                merged.compile_options = options;
+                std::promise<Stage> promise;
+                promise.set_value(std::move(merged));
+                task->future = promise.get_future().share();
+                task->done = true;
+                return task;
             }
             ++counts.stages;
             auto promise = std::make_shared<std::promise<Stage>>();
@@ -1446,41 +1461,20 @@ struct Raster::Impl {
                 try {
                     const auto &vs = vs_task->future.get();
                     const auto &ps = ps_task->future.get();
-                    auto choice = build_pipeline(state,vs,ps);
-                    bool trigger_save = false;
-                    if (key) {
-                        std::lock_guard lock(archive.lock);
-                        if (archive.recipes.size() < PipelineArchive::limit &&
-                            archive.recipe_keys.insert(*key).second) {
-                            WarmPipelineRecipe recipe{};
-                            recipe.key = *key;
-                            recipe.vertex.spirv = vs.spirv;
-                            recipe.vertex.spirv_hash = vs.spirv_hash;
-                            recipe.vertex.has_spirv_hash = vs.has_spirv_hash;
-                            recipe.vertex.reflection = vs.reflection;
-                            recipe.fragment.spirv = ps.spirv;
-                            recipe.fragment.spirv_hash = ps.spirv_hash;
-                            recipe.fragment.has_spirv_hash = ps.has_spirv_hash;
-                            recipe.fragment.reflection = ps.reflection;
-                            archive.recipes.push_back(std::move(recipe));
-                            archive.dirty = true;
-                            ++archive.dirty_since_save;
-                            if (archive.dirty_since_save >= 16 && !archive.save_pending) {
-                                archive.save_pending = true;
-                                trigger_save = true;
-                            }
-                        }
-                    }
-                    pipe_promise->set_value(std::move(choice));
-                    if (trigger_save) {
-                        compiler.post([this] { archive.save_snapshot(device); }, true);
-                    }
+                    pipe_promise->set_value(build_pipeline(state,vs,ps));
                 } catch (...) {
                     if (key) {
                         std::lock_guard lock(archive.lock);
                         archive.ready.erase(*key);
                     }
                     pipe_promise->set_exception(std::current_exception());
+                    return;
+                }
+                try {
+                    if (key && archive.remember(*key,vs_task->future.get(),ps_task->future.get()))
+                        compiler.post([this] { archive.save_snapshot(device); }, true);
+                } catch (const std::exception &e) {
+                    log_line("Vulkan recipe cache update failed: %s",e.what());
                 }
             });
         };

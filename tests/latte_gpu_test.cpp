@@ -4036,9 +4036,11 @@ uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
 
 int main(int argc, char **argv) {
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
+                             !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
-    setenv("RECOMP_LATTE_SYNC_SHADERS", async ? "0" : "1", 1);
+    if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
+    else setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
     setenv("RECOMP_LATTE_CACHE_DIR","",0);
     formats_and_indices();
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
