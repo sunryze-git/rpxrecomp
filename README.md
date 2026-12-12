@@ -64,11 +64,11 @@ To run a single title, or to drive the recompiler by hand, see [Building and run
 
 | | |
 |---|---|
-| [Building and running](docs/usage.md) | Inputs, make targets, bundles and the `rpxrecomp` options |
+| [Building and running](docs/usage.md) | Inputs, make targets, bundles, the `rpxrecomp` options and Windows builds |
 | [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
 | [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, the pipeline cache and graphics tests |
 | [Runtime reference](docs/runtime.md) | Virtual NAND, crash reports, environment variables, IOSU processes |
-| [Internals and limits](docs/internals.md) | Source layout, instruction semantics and known limits |
+| [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
 
 ## Testing
 

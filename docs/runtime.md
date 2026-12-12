@@ -65,8 +65,9 @@ the recompiled function they are in (`fn_<guest address>`). It also writes
 memory each register points at (an `OSPanic`'s message and arguments), the last 16 imports the thread
 called, and each guest thread's state (running, sleeping, or the mutex, event or queue it waits
 on), call stack and last imports. Guest registers are as of the thread's last call into the
-runtime, since translated code keeps some in host registers in between. SIGQUIT (`Ctrl+\`)
-writes the same report as `recomp-dump-...` and lets the program continue, which helps with hangs.
+runtime, since translated code keeps some in host registers in between. SIGQUIT (`Ctrl+\`, or
+`Ctrl+Break` on Windows) writes the same report as `recomp-dump-...` and lets the program continue,
+which helps with hangs.
 
 ## Environment variables
 

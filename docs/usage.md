@@ -188,3 +188,30 @@ found by name. A library you leave out resolves to host functions or logging stu
 | `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
 
 `rpxrecomp --help` has the rest.
+
+## Windows
+
+The command-line host and bundles cross-compile for Windows x86-64 from Linux.
+`scripts/windows.sh` runs a command with Nix's MinGW-w64 GCC and the host's libraries (SDL3, shaderc,
+OpenSSL, FFmpeg and their dependencies) from MSYS2's `mingw64` repository, which it downloads,
+checks against the repository's database and unpacks into `build/windows/sysroot` on first use.
+The recompiler itself still runs on Linux.
+
+```sh
+# The host: build/windows/host/cafe.exe and its import library libcafe.dll.a
+scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host -j8
+
+# A bundle: recompile without building, then link app.dll against the Windows host
+target/release/rpxrecomp demo.rpx --coreinit all \
+    --system-libs build/dumps/console/system/title/00050010/1000400a/code \
+    -o build/windows/bundles/demo --no-build
+scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/host app.dll
+
+# Run it under Nix's Wine, with the MSYS2 DLLs on its path
+scripts/windows.sh wine build/windows/host/cafe.exe build/windows/bundles/demo
+```
+
+To run on Windows, copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/mingw64/bin`
+and `libmcfgthread-2.dll` from Nix's mcfgthread. Set `RECOMP_NAND` (or `RECOMP_VOL`), `RECOMP_CRASH_DIR` and
+`RECOMP_LATTE_CACHE_DIR`, since the defaults follow `HOME` and the XDG variables. What differs from
+Linux and what is not ported is listed in [Host platforms](internals.md#host-platforms).
