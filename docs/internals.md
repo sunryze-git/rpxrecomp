@@ -122,10 +122,10 @@ exception table encodings are ignored.
   name, unless `RECOMP_NSSL_VERIFY=0`. The titles that pass constant options (`mintU`, `wave`) ask for
   3, and `NSSLGetCipherInfo` has no caller in the system titles.
 - Online, the Wii U Menu opens on its SpotPass prompt (`PushNews`) until it saves the answer to its
-  own save files (`BaristaCommonSaveFile.dat` and the account's `BaristaAccountSaveFile.dat`). It
-  saves when it starts a title from its icons, not when the prompt closes, when it switches to the
-  Browser, or when the system releases it to shut down (`men.rpx` 0x02274A0C), so a run that ends
-  before then shows the prompt again at the next start.
+  own save files (`BaristaCommonSaveFile.dat` and the account's `BaristaAccountSaveFile.dat`). Its
+  save routine (`men.rpx` 0x02274a0c) runs when it starts a title from its icons, not when the
+  prompt closes, when it switches to the Browser, or when the system releases it to shut down, so
+  a run that ends before then shows the prompt again at the next start.
 - System Settings shows the real system version (e.g. `5.5.6 U`) once the NAND has the version
   title (`00050010/10041100`) and full system title `code/app.xml` set (`rpxrecomp nand upgrade
   --from <dumps>`); older partial dumps without `00050010/10041100/content/version.bin` show
