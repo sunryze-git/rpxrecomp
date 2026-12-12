@@ -78,6 +78,8 @@ struct KProcess {
     // What the process that last switched to this one passed (system call 0x2F00).
     uint32_t caller_upid = 0;
     std::vector<uint8_t> call_args;
+    std::string launch_args;
+    uint32_t argc = 0, argv = 0;
     uint32_t codegen_addr = 0;
     iosu::CodegenInfo codegen;
     uint32_t codegen_mode = 0;
@@ -94,6 +96,11 @@ struct Switch {
     KProcess *acquirer() const { return to ? to : from; }
 };
 
+struct Launch {
+    uint64_t title = 0;
+    std::string args;
+};
+
 struct State {
     std::vector<std::unique_ptr<KProcess>> processes;
     KProcess *foreground = nullptr;
@@ -104,7 +111,7 @@ struct State {
     bool system = false;
     TitleLoader loader{};
     // The title the next master runs, between a launch and root's recycle.
-    uint64_t prepared = 0;
+    Launch prepared;
     uint32_t recycle_cores = 0, recycles = 0;
     // Root asked for the prepared title and waits for RECYCLE until the master is gone.
     bool root_awaits_recycle = false;
@@ -185,10 +192,12 @@ KProcess *create_resident(uint64_t title, uint32_t upid) {
 
 // The prepared title (or the coldboot one) becomes the master, waiting for the foreground.
 KProcess *create_master() {
-    uint64_t title = g_state.prepared ? g_state.prepared : g_state.loader.coldboot_title();
-    g_state.prepared = 0;
+    uint64_t title = g_state.prepared.title ? g_state.prepared.title : g_state.loader.coldboot_title();
     KProcess *master = create_resident(title, upid_for(title));
-    if (!master) log("cannot load master title %016llX", (unsigned long long)title);
+    if (master) {
+        master->launch_args = std::move(g_state.prepared.args);
+        g_state.prepared = {};
+    } else log("cannot load master title %016llX", (unsigned long long)title);
     return master;
 }
 
@@ -298,11 +307,13 @@ void recycle_if_ready() {
 
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
 // (the default-title sentinel after the master exits) keeps a title another process prepared.
-int32_t prepare(KProcess &caller, uint64_t title) {
+int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
     if (!g_state.system) return kError;
     const TitleLoader &loader = g_state.loader;
-    if (title == kDefaultTitleRequest || !title) {
-        title = g_state.prepared;
+    const bool use_default = title == kDefaultTitleRequest || !title;
+    const bool keep = use_default && g_state.prepared.title;
+    if (use_default) {
+        title = g_state.prepared.title;
         if (!title && loader.default_title) title = loader.default_title();
         else if (!title && loader.coldboot_title) title = loader.coldboot_title();
     }
@@ -310,8 +321,8 @@ int32_t prepare(KProcess &caller, uint64_t title) {
         log("cannot launch %016llX: no recompiled program", (unsigned long long)title);
         return kError;
     }
-    g_state.prepared = title;
-    if (g_log) log("process %u prepared %016llX", caller.upid, (unsigned long long)g_state.prepared);
+    if (!keep) g_state.prepared = {title, std::string(args)};
+    if (g_log) log("process %u prepared %016llX", caller.upid, (unsigned long long)title);
     if (caller.upid == kUpidRoot) {
         g_state.root_awaits_recycle = true;
         recycle_if_ready();
@@ -463,8 +474,14 @@ void sc_set_time(PPCContext *c, KProcess &) {
 // which __OSDeviceInit applies to the register blocks. All three return the input address.
 void sc_translate_address(PPCContext *c, KProcess &) { avm::translate_display_address(ARG(0)); }
 
-void sc_get_info(PPCContext *c, KProcess &) {
+void sc_get_info(PPCContext *c, KProcess &p) {
     uint32_t id = ARG(0), buffer = ARG(1), size = ARG(2);
+    if (id == 3 && !p.launch_args.empty()) {
+        if (size < p.launch_args.size() || !mapped_memory(buffer, size)) RETURN(kError);
+        memset(MEM(buffer), 0, size);
+        memcpy(MEM(buffer), p.launch_args.data(), p.launch_args.size());
+        RETURN(0);
+    }
     if (setting(id, false)) {
         const std::vector<uint8_t> &value = g_state.settings[id];
         memset(MEM(buffer), 0, size);
@@ -609,23 +626,34 @@ void sc_acquire_done(PPCContext *c, KProcess &p) {
 
 // (title high, title low, arguments, size) from OSLaunchTitlel (0x02119784): 0 prepared, positive
 // pending (then polled with 0x6300), negative failed.
-void sc_prepare_title(PPCContext *c, KProcess &p) {
-    RETURN(prepare(p, (uint64_t)ARG(0) << 32 | ARG(1)));
+template <bool ByPath> void sc_prepare_title(PPCContext *c, KProcess &) {
+    // coreinit (0x02019650) frees its NUL-separated string list as soon as this call returns.
+    uint32_t size = ARG(3);
+    std::string_view args;
+    if (size) {
+        auto *data = (const char *)mapped_memory(ARG(2), size);
+        if (!data || size > kLaunchArgsSize || size < 2 || data[size - 1] || data[size - 2]) RETURN(kError);
+        args = {data, size};
+    }
+    if (ByPath) RETURN(launch_title_by_path(ARG(0), ARG(1), args));
+    RETURN(launch_title(arg_u64(c, 3), args));
 }
 
 // (path, path length, arguments, size) from OSLaunchTitleByPathl (0x02019768). The Wii U Menu's
 // tiles pass the title's directory, "/vol/storage_mlc01/sys/title/00050010/10047100"; the
 // title it names is prepared. Other paths are refused.
-void sc_prepare_path(PPCContext *c, KProcess &p) {
-    std::string path(guest_string(ARG(0)), strnlen(guest_string(ARG(0)), ARG(1)));
+uint64_t title_from_path(uint32_t address, uint32_t length) {
+    auto *data = (const char *)mapped_memory(address, length);
+    if (!data || !length || length > 0x1000) return 0;
+    std::string path(data, strnlen(data, length));
     unsigned high = 0, low = 0;
     int end = 0;
     if (sscanf(path.c_str(), "/vol/storage_%*[a-z0-9]/%*[a-z]/title/%8x/%8x%n", &high, &low, &end) != 2 ||
         (path.c_str()[end] && strcmp(path.c_str() + end, "/") != 0)) {
         if (g_log) log("launch by path %s refused", path.c_str());
-        RETURN(kError);
+        return 0;
     }
-    RETURN(prepare(p, (uint64_t)high << 32 | low));
+    return (uint64_t)high << 32 | low;
 }
 
 // __OSRecycle on each of root's cores (0x0211E2A0): once all three are in, the prepared title gets
@@ -729,7 +757,7 @@ constexpr SystemCall kSystemCalls[] = {
     {0x28, "ReleaseForeground", sc_release_foreground},
     {0x29, "GetForegroundBucket", sc_get_foreground_bucket},
     {0x2A, "SendAppSwitchRequest", sc_send_switch_request},
-    {0x2B, "PrepareTitle", sc_prepare_title},
+    {0x2B, "PrepareTitle", sc_prepare_title<false>},
     {0x2C, "WaitKernel", sc_wait},
     {0x2E, "GetKernelMessage", sc_get_message},
     {0x2F, "GetCallArgs", sc_get_call_args},
@@ -743,7 +771,7 @@ constexpr SystemCall kSystemCalls[] = {
     {0x59, "GetSharedArea", sc_get_shared_area},
     {0x5A, "SendPolicyRequest", sc_policy_request},
     {0x61, "GetSwitchResult", sc_get_switch_result},
-    {0x62, "PrepareTitleByPath", sc_prepare_path},
+    {0x62, "PrepareTitleByPath", sc_prepare_title<true>},
     {0x63, "PrepareStatus", sc_return_zero},
     {0x64, "SetTime", sc_set_time},
     {0x68, "IsDelayedStart", sc_is_delayed_start},
@@ -907,7 +935,7 @@ bool exit_process() {
         give_copy_data(*root);
         g_state.loader.show(root->process);
         post(*root, kAcquire);
-    } else if (was_master && root && g_state.prepared && !g_state.switching && g_state.foreground != root) {
+    } else if (was_master && root && g_state.prepared.title && !g_state.switching && g_state.foreground != root) {
         // The master exited in the background for a title another process (the HOME Menu)
         // prepared. Root starts the next master, so the foreground goes to it (B-root 10.2,
         // inferred: on the console the kernel posts root the acquire once the master is gone).
@@ -921,7 +949,14 @@ bool exit_process() {
     return true;
 }
 
-int32_t launch_title(uint64_t title_id) { return prepare(find(current_process()), title_id); }
+int32_t launch_title(uint64_t title_id, std::string_view args) {
+    return prepare(find(current_process()), title_id, args);
+}
+
+int32_t launch_title_by_path(uint32_t path, uint32_t length, std::string_view args) {
+    uint64_t title = title_from_path(path, length);
+    return title ? launch_title(title, args) : kError;
+}
 
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size) {
     return request_switch(find(current_process()), target, args, size);
@@ -946,11 +981,31 @@ void run_host_drivers(bool acquired) {
     for (const HostDriver &driver : host_drivers()) (acquired ? driver.acquired_foreground : driver.released_foreground)();
 }
 
+HLE(OSGetArgcArgv) {
+    KProcess &p = find(current_process());
+    if (ARG(0)) st32(ARG(0), p.argc);
+    if (ARG(1)) st32(ARG(1), p.argv);
+}
+
 void start_process(PPCContext *c) {
+    KProcess &p = find(current_process());
+    if (!p.launch_args.empty()) {
+        // The host coreinit starts at the RPX entry instead of parsing GetInfo(3) at 0x020035C0.
+        p.argv = system_arena().alloc((kMaxLaunchArgs + 1) * 4 + p.launch_args.size(), 4);
+        if (!p.argv) fatal("no memory for launch arguments");
+        uint32_t data = p.argv + (kMaxLaunchArgs + 1) * 4;
+        memcpy(MEM(data), p.launch_args.data(), p.launch_args.size());
+        while (p.argc < kMaxLaunchArgs && ld8(data)) {
+            st32(p.argv + 4 * p.argc++, data);
+            data += strlen(guest_string(data)) + 1;
+        }
+        st32(p.argv + 4 * p.argc, 0);
+        c->r[3] = p.argc;
+        c->r[4] = p.argv;
+    }
     // A program built without the recompiled coreinit has none of its addresses.
     uint32_t upid = bundle_link_or_zero("Upid");
     if (!upid) return;
-    KProcess &p = find(current_process());
     st32(upid, p.upid);
     st64(bundle_link("TitleId"), p.title_id);
     uint32_t saved[7] = {c->r[3], c->r[4], c->r[5], c->r[6], c->r[7], c->r[8], c->r[9]};

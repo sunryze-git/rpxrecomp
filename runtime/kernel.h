@@ -14,6 +14,7 @@
 // RECOMP_COLD_BOOT=1 reports a cold boot to root instead of a warm one.
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 struct PPCContext;
@@ -105,7 +106,9 @@ bool exit_process();
 // calling process. All need the runtime lock.
 // OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the default-title sentinel picks the
 // configured default title) and tells the master to exit. A missing title returns a negative error.
-int32_t launch_title(uint64_t title_id);
+constexpr uint32_t kLaunchArgsSize = 0x1000, kMaxLaunchArgs = 32;
+int32_t launch_title(uint64_t title_id, std::string_view args = {});
+int32_t launch_title_by_path(uint32_t path, uint32_t length, std::string_view args);
 // OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
 // The pending switch request's target, -1 when none is pending (system call 0x6900).

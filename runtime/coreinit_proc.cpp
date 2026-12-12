@@ -200,16 +200,43 @@ HLE(OSGetCallArgs) {
 // The kernel prepares the title and tells the master to exit; root then starts the title. A program
 // run alone ends instead.
 namespace {
-int32_t launch(PPCContext *c, const char *name) {
-    uint64_t title = arg_u64(c, 3);
-    log_line("%s: title %016llx", name, (unsigned long long)title);
+enum class LaunchTarget { Title, Path, Restart };
+
+int32_t launch(PPCContext *c, LaunchTarget target, bool list) {
     if (!kernel::system_mode()) request_host_exit(0);
-    return kernel::launch_title(title);
+    uint32_t count = target == LaunchTarget::Restart ? ARG(0) : ARG(2);
+    uint32_t argv = target == LaunchTarget::Restart ? ARG(1) : ARG(3);
+    if (count > kernel::kMaxLaunchArgs) return -1;
+    if (!list && count && !mapped_memory(argv, count * 4)) return -1;
+    std::string args;
+    for (uint32_t i = 0; i < count; i++) {
+        // The list forms take five pointers in r6-r10, then the caller's stack.
+        uint32_t address;
+        if (!list) address = ld32(argv + i * 4);
+        else if (i < 5) address = c->r[6 + i];
+        else {
+            uint32_t slot = c->r[1] + 8 + (i - 5) * 4;
+            if (!mapped_memory(slot, 4)) return -1;
+            address = ld32(slot);
+        }
+        if (!address) break;
+        for (;;) {
+            if (args.size() >= kernel::kLaunchArgsSize - 1 || !mapped_memory(address, 1)) return -1;
+            args += (char)ld8(address++);
+            if (!args.back()) break;
+        }
+    }
+    if (!args.empty()) args += '\0';
+    if (target == LaunchTarget::Path) return kernel::launch_title_by_path(ARG(0), ARG(1), args);
+    return kernel::launch_title(target == LaunchTarget::Restart ? title_id() : arg_u64(c, 3), args);
 }
 } // namespace
 
-HLE(OSLaunchTitlev) { RETURN(launch(c, "OSLaunchTitlev")); }
-HLE(OSLaunchTitlel) { RETURN(launch(c, "OSLaunchTitlel")); }
+HLE(OSLaunchTitlev) { RETURN(launch(c, LaunchTarget::Title, false)); }
+HLE(OSLaunchTitlel) { RETURN(launch(c, LaunchTarget::Title, true)); }
+HLE(OSLaunchTitleByPathv) { RETURN(launch(c, LaunchTarget::Path, false)); }
+HLE(OSLaunchTitleByPathl) { RETURN(launch(c, LaunchTarget::Path, true)); }
+HLE(OSRestartGame) { RETURN(launch(c, LaunchTarget::Restart, false)); }
 
 HLE(__OSGetCopyDataPtr) { RETURN(kernel::in_foreground() ? kCopyData : 0); }
 HLE(__OSGetCopyDataSize) { RETURN(kernel::in_foreground() ? ld32(kCopyDataSize) : 0); }

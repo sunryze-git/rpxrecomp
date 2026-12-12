@@ -159,6 +159,7 @@ uint32_t map_codegen_area(uint32_t size) {
 }
 void iosu::close_title(uint32_t) {}
 uint64_t os_time() { return os_ticks(); }
+uint64_t title_id() { return current_bundle().title_id; }
 void set_os_time(uint64_t) {}
 std::pair<uint32_t, uint32_t> shared_font(uint32_t) { throw std::runtime_error("no shared fonts"); }
 
@@ -455,14 +456,23 @@ void test_launch() {
     CHECK(result(g_root, 0x6A) == 0);
 
     // The master launches a title: the kernel prepares it and tells the master to exit.
-    sched_enter();
+    constexpr uint32_t kPath = 0x10100300, kArgs = 0x10100400;
+    constexpr char path[] = "/vol/storage_mlc01/sys/title/00050010/10047100";
+    constexpr char args[] = "set.rpx\0mode\0";
     {
         ProcessScope scope(&g_master);
-        kernel::launch_title(kSettingsTitle);
+        memcpy(MEM(kPath), path, sizeof path);
+        memcpy(MEM(kArgs), args, sizeof args);
     }
-    sched_leave();
+    CHECK(result(g_master, 0x62, {kPath, sizeof path, kArgs, sizeof args}) == 0);
     CHECK(message(g_master) == kernel::kExit);
-    // A failed second launch must leave the prepared title intact.
+    // The caller frees its buffer. Failed requests must preserve both the title and its arguments.
+    {
+        ProcessScope scope(&g_master);
+        memset(MEM(kArgs), 0xAA, sizeof args);
+    }
+    CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, sizeof args}) == kError);
+    CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, 4097}) == kError);
     CHECK(result(g_master, 0x2B, {0x00050010, 0x1004FFFF}) == kError);
     CHECK(message(g_master) == kernel::kNoMessage);
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
@@ -492,6 +502,25 @@ void test_launch() {
     for (std::thread &core : cores) core.join();
     CHECK(recycled == 2);
     CHECK(g_settings.upid == kernel::kUpidGame);
+    CHECK(result(g_settings, 0x1A, {3, kArgs, sizeof args - 1}) == kError);
+    CHECK(result(g_settings, 0x1A, {3, kArgs, 4096}) == 0);
+    {
+        ProcessScope scope(&g_settings);
+        CHECK(memcmp(MEM(kArgs), args, sizeof args) == 0);
+        PPCContext c{};
+        sched_enter();
+        kernel::start_process(&c);
+        sched_leave();
+        CHECK(c.r[3] == 2);
+        CHECK(strcmp(guest_string(ld32(c.r[4])), "set.rpx") == 0);
+        CHECK(strcmp(guest_string(ld32(c.r[4] + 4)), "mode") == 0);
+        CHECK(ld32(c.r[4] + 8) == 0);
+        uint32_t argv = c.r[4];
+        c.r[3] = kArgs;
+        c.r[4] = kArgs + 4;
+        g_functions.at("OSGetArgcArgv")(&c);
+        CHECK(ld32(kArgs) == 2 && ld32(kArgs + 4) == argv);
+    }
 }
 
 // A sysapp launch from the master (B-root 11.3): the master switches to the HOME Menu, which the
@@ -551,7 +580,23 @@ void test_home_menu() {
     CHECK(message(g_settings) == kernel::kNoMessage);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     g_menu_available = true;
-    CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
+    {
+        ProcessScope scope(&g_home_menu);
+        PPCContext c{};
+        c.r[3] = 0xFFFFFFFF;
+        c.r[4] = 0xFFFFFFFD;
+        c.r[5] = 6;
+        c.r[6] = 0xFFFFFFFC;
+        g_functions.at("OSLaunchTitlev")(&c);
+        CHECK(c.r[3] == kError);
+        strcpy((char *)MEM(kArgs), "a");
+        strcpy((char *)MEM(kArgs + 4), "last");
+        for (int i = 6; i <= 10; i++) c.r[i] = kArgs;
+        c.r[1] = kBuffer;
+        st32(kBuffer + 8, kArgs + 4);
+        g_functions.at("OSLaunchTitlel")(&c);
+        CHECK(c.r[3] == 0);
+    }
     CHECK(message(g_settings) == kernel::kExit);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     sched_enter();
@@ -582,6 +627,12 @@ void test_home_menu() {
     CHECK(result(g_root, 0x73, {}, 1) == 0);
     for (std::thread &core : cores) core.join();
     CHECK(g_returned_menu.upid == kernel::kUpidMenu);
+    CHECK(result(g_returned_menu, 0x1A, {3, kBuffer, 32}) == 0);
+    {
+        ProcessScope scope(&g_returned_menu);
+        constexpr char args[] = "a\0a\0a\0a\0a\0last\0";
+        CHECK(memcmp(MEM(kBuffer), args, sizeof args) == 0);
+    }
     {
         ProcessScope scope(&g_root);
         CHECK(kernel::master_title() == kMenuTitle);
