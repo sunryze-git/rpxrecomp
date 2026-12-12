@@ -85,6 +85,7 @@ class Device {
     std::array<VkFormatFeatureFlags2, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats2{};
     VkFormatFeatureFlags a4b4g4r4_features{};
     VkFormatFeatureFlags2 a4b4g4r4_features2{};
+    bool format_flags2 = false;
     VkDevice handle{};
     VkQueue graphics{}, present_queue{};
     VmaAllocator allocator{};
@@ -114,6 +115,13 @@ public:
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(physical, format, &props);
         return props.optimalTilingFeatures;
+    }
+    // Vulkan 1.0 implies comparison support for any sampled depth format.
+    bool depth_comparison(VkFormat format) const {
+        const auto index = static_cast<uint32_t>(format);
+        if (!format_flags2 || index >= optimal_formats2.size())
+            return (optimal_features(format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        return (optimal_formats2[index] & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT) != 0;
     }
     bool host_transfer_supported(VkFormat format) const {
         if (!host_image_copy || !host_copy_dst_shader_read) return false;

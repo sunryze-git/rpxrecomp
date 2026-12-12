@@ -433,7 +433,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     const auto &selected = *winner;
     physical = selected.physical;
     api_version = core13(selected.api) ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
-    const bool format_flags2 = core13(api_version) ||
+    format_flags2 = core13(api_version) ||
         extension(selected.extensions, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
     auto query_format = [&](VkFormat format, VkFormatFeatureFlags &features, VkFormatFeatureFlags2 &features2) {
         VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};

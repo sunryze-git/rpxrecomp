@@ -621,14 +621,7 @@ VkFormat Resources::depth_format() {
 }
 
 bool Resources::supports_depth_comparison(VkFormat format) {
-    auto [it,inserted] = depth_comparison_formats.try_emplace(format);
-    if (inserted) {
-        VkFormatProperties3 features{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
-        VkFormatProperties2 props{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,&features};
-        vkGetPhysicalDeviceFormatProperties2(device.gpu(),format,&props);
-        it->second = features.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
-    }
-    return it->second;
+    return device.depth_comparison(format);
 }
 
 BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
