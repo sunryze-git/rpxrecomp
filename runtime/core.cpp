@@ -2,6 +2,7 @@
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
+#include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -847,7 +848,7 @@ uint64_t coldboot_title() {
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const char *argument) {
-    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"));
+    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"), ios::start_offline_processes);
     bool system = argument == nullptr;
     const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
     if (system) {
@@ -856,6 +857,8 @@ void start_console(const char *argument) {
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);
+    // A program run alone is the foreground process.
+    if (!system) display::set_owner(process);
     ProcessScope scope(process);
     if (system) {
         uint64_t menu = default_title();

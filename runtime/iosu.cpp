@@ -954,7 +954,7 @@ uint32_t bridge_alloc(uint32_t size) { return heap_alloc(g_bridge_heap, size, 0x
 
 void bridge_free(uint32_t address) { heap_free(g_bridge_heap, address, false); }
 
-void start(const std::string &path) {
+void start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
     if (access(path.c_str(), F_OK) != 0) {
         log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing", path.c_str());
         return;
@@ -991,6 +991,7 @@ void start(const std::string &path) {
     for (uint32_t i = 0; i < bundle->process_count; i++) recompiled |= 1u << bundle->processes[i].pid;
     if (!(recompiled & 1u << 1)) fatal("%s has no MCP, which the other IOSU processes need", path.c_str());
     ipc_init(recompiled);
+    if (before_processes) before_processes(recompiled);
     std::thread(timer_thread).detach();
     // The kernel's launcher: each process's main thread, by ascending PID, with its PID in r0.
     for (uint32_t i = 0; i < bundle->process_count; i++) {

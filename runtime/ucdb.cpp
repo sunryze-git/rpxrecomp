@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -418,8 +419,22 @@ UcDb::ItemName UcDb::split(const std::string &name) {
 
 UcDb::UcDb(std::string slc) : slc_(std::move(slc)) {}
 
+UcDb::Stamp UcDb::stamp_of(const struct stat &info) {
+    return {(uint64_t)info.st_ino, (int64_t)info.st_size, (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec};
+}
+
+UcDb::Stamp UcDb::stamp_of(const std::string &path) {
+    struct stat info;
+    return stat(path.c_str(), &info) == 0 ? stamp_of(info) : Stamp{};
+}
+
 UcDb::File &UcDb::open_file(const ItemName &item) {
     File &file = files_[item.file_key];
+    // Another writer changed the file: read it again rather than write over the change.
+    if (file.loaded && !file.path.empty() && !file.unsaved && stamp_of(file.path) != file.stamp) {
+        file.document = UcXml{};
+        file.loaded = file.present = false;
+    }
     if (!file.loaded) {
         if (item.persistent && !slc_.empty())
             file.path = slc_ + (in_config_directory(item.root_key) ? "/config/" : "/proc/prefs/") + item.root_key + ".xml";
@@ -430,8 +445,11 @@ UcDb::File &UcDb::open_file(const ItemName &item) {
 
 void UcDb::load(File &file, const std::string &root_key) {
     file.loaded = true;
+    file.unreadable = false;
     std::string text, error;
-    if (file.path.empty() || !read_text(file.path, text)) return;
+    if (file.path.empty()) return;
+    file.stamp = stamp_of(file.path);
+    if (!read_text(file.path, text)) return;
     UcXml document;
     if (!UcXml::parse(text, document, error))
         fprintf(stderr, "UC: %s: %s; the file is not used\n", file.path.c_str(), error.c_str());
@@ -442,7 +460,7 @@ void UcDb::load(File &file, const std::string &root_key) {
         file.present = true;
         return;
     }
-    file.path.clear();
+    file.unreadable = true;
 }
 
 void UcDb::create(File &file, const std::string &root_key) {
@@ -464,16 +482,25 @@ void UcDb::create(File &file, const std::string &root_key) {
 
 // Temporary file, then rename, so the file is never half written.
 bool UcDb::save(File &file) {
-    if (file.path.empty()) return true;
+    if (file.path.empty() || file.unreadable) {
+        file.unsaved = false;
+        return true;
+    }
     std::string directory = file.path.substr(0, file.path.find_last_of('/'));
     std::string temporary = directory + "/tmp/" + file.path.substr(directory.size() + 1);
     std::error_code ignored;
     fs::create_directories(directory + "/tmp", ignored);
     std::string text = file.document.text();
     int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool ok = fd >= 0 && ::write(fd, text.data(), text.size()) == (ssize_t)text.size() && fsync(fd) == 0;
+    struct stat info;
+    bool ok = fd >= 0 && ::write(fd, text.data(), text.size()) == (ssize_t)text.size() && fsync(fd) == 0 &&
+              fstat(fd, &info) == 0;
     if (fd >= 0) ::close(fd);
     ok = ok && ::rename(temporary.c_str(), file.path.c_str()) == 0;
+    if (ok) {
+        file.stamp = stamp_of(info);
+        file.unsaved = false;
+    }
     if (!ok) fprintf(stderr, "UC: cannot write %s: %s\n", file.path.c_str(), strerror(errno));
     return ok;
 }
@@ -493,6 +520,15 @@ UcNode *walk(UcNode &root, const std::vector<std::string> &path) {
 bool is_leaf(const UcNode &node) { return node_type(node) != UcType::Complex && node.children.empty(); }
 
 } // namespace
+
+bool UcDb::contains(const std::string &name) {
+    std::lock_guard lock(lock_);
+    ItemName item = split(name);
+    if (!item.valid || item.path.empty()) return false;
+    File &file = open_file(item);
+    UcNode *node = file.present ? walk(file.document.root, item.path) : nullptr;
+    return node && is_leaf(*node);
+}
 
 std::vector<uint8_t> UcDb::read(const std::string &name, uint32_t size) {
     std::lock_guard lock(lock_);
@@ -551,6 +587,7 @@ bool UcDb::write_locked(const std::string &name, UcType type, uint32_t size, con
         set_value(*node, bytes);
     }
     dirty_file = &file;
+    file.unsaved = true;
     return true;
 }
 
@@ -592,7 +629,9 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     });
     File &file = open_file(item);
     if (item.path.empty()) {
-        if (!file.path.empty()) unlink(file.path.c_str());
+        if (!file.path.empty() && !file.unreadable) unlink(file.path.c_str());
+        file.stamp = file.path.empty() ? Stamp{} : stamp_of(file.path);
+        file.unsaved = false;
         file.document = UcXml{};
         file.present = false;
         file.defaulted = false;
@@ -609,6 +648,7 @@ bool UcDb::remove_locked(const std::string &name, File *&dirty_file, File *&remo
     if (parent->children.empty()) parent->text = closing;
     else if (was_last) parent->children.back()->tail = closing;
     dirty_file = &file;
+    file.unsaved = true;
     return true;
 }
 

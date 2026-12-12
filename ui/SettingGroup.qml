@@ -2,7 +2,7 @@ import QtQuick
 
 // A heading over a run of setting rows.
 Text {
-    color: Theme.accent
+    color: Theme.ink
     font.pixelSize: Theme.tTitle
     font.weight: Font.DemiBold
     topPadding: Theme.s5

@@ -37,7 +37,13 @@ Item {
     function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
     function step(forward) {
         const current = Window.window.activeFocusItem
-        const from = current && inPage(current) ? current : pages.item
+        const entering = !(current && inPage(current))
+        // A page that is one control, like the log, takes the focus itself.
+        if (entering && forward && pages.item?.activeFocusOnTab) {
+            pages.item.forceActiveFocus(Qt.TabFocusReason)
+            return
+        }
+        const from = entering ? pages.item : current
         const next = from?.nextItemInFocusChain(forward)
         if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
         else if (!forward) focusTab()
@@ -157,7 +163,7 @@ Item {
                 id: statusText
                 width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
                 elide: Text.ElideRight
-                text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
+                text: shell.running ? shell.runningTitle || "Running" : NandStore.exists ? "NAND ready" : "No NAND"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }
@@ -221,9 +227,11 @@ Item {
         Library {
             running: shell.running
             runningId: shell.runningId
+            runningTitle: shell.runningTitle
             starting: shell.starting
             onLaunch: (id, name) => shell.launch(id, name)
             onResume: shell.resume()
+            onOpenNand: { nav.current = 1; shell.focusTab() }
         }
     }
     Component { id: nandPage; Nand { running: shell.running || shell.starting } }

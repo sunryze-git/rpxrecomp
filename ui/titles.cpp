@@ -1,5 +1,7 @@
 #include "titles.h"
+#include "nandstore.h"
 #include <QFile>
+#include <QFileInfo>
 #include <QXmlStreamReader>
 #include <algorithm>
 
@@ -56,28 +58,43 @@ std::vector<TitleLibrary::Entry> &TitleLibrary::entries() {
     return list;
 }
 
+TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
+    Entry entry{id, {}, {}, meta};
+    QFile file(meta + "/meta.xml");
+    if (!meta.isEmpty() && file.open(QIODevice::ReadOnly)) {
+        QXmlStreamReader xml(&file);
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (!xml.isStartElement()) continue;
+            if (xml.name() == u"longname_en") entry.name = text_of(xml);
+            else if (xml.name() == u"shortname_en" && entry.name.isEmpty()) entry.name = text_of(xml);
+            else if (xml.name() == u"product_code") entry.code = text_of(xml);
+        }
+    }
+    return entry;
+}
+
 void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     auto &list = entries();
     list.clear();
     for (uint32_t i = 0; i < count; ++i) {
-        Entry entry{titles[i].id, {}, {}, QString::fromUtf8(titles[i].meta)};
-        if (!entry.meta.isEmpty()) {
-            QFile file(entry.meta + "/meta.xml");
-            if (file.open(QIODevice::ReadOnly)) {
-                QXmlStreamReader xml(&file);
-                while (!xml.atEnd()) {
-                    xml.readNext();
-                    if (!xml.isStartElement()) continue;
-                    if (xml.name() == u"longname_en") entry.name = text_of(xml);
-                    else if (xml.name() == u"shortname_en" && entry.name.isEmpty()) entry.name = text_of(xml);
-                    else if (xml.name() == u"product_code") entry.code = text_of(xml);
-                }
-            }
-        }
+        Entry entry = read(titles[i].id, QString::fromUtf8(titles[i].meta));
         if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
         list.push_back(std::move(entry));
     }
     std::ranges::sort(list, [](const Entry &a, const Entry &b) { return a.name.localeAwareCompare(b.name) < 0; });
+}
+
+QString TitleLibrary::name(uint64_t id) {
+    for (const Entry &entry : entries())
+        if (entry.id == id) return entry.name;
+    const QString high = QStringLiteral("%1").arg(uint32_t(id >> 32), 8, 16, QLatin1Char('0')),
+                  low = QStringLiteral("%1").arg(uint32_t(id), 8, 16, QLatin1Char('0'));
+    for (const char *titles : {"sys", "usr"}) {
+        const QString meta = NandStore::location() + "/mlc/" + titles + "/title/" + high + "/" + low + "/meta";
+        if (QFileInfo(meta).isDir()) return read(id, meta).name;
+    }
+    return {};
 }
 
 QImage TitleLibrary::icon(uint64_t id) {
