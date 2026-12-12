@@ -228,7 +228,7 @@ std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 bool shutdown_owner_teardown{};
 std::atomic<unsigned> mapped_calls{};
-bool lookup_window{}, mem1_alias{};
+bool lookup_window{}, mem1_alias{}, depth_window{};
 constexpr uint32_t target = 0x10000, vs = 0x1000, ps = 0x1200, fs = 0x1400, positions = 0x2000;
 alignas(4096) uint8_t low_ram[0x50000];
 uint8_t *ram = low_ram;
@@ -1614,6 +1614,71 @@ void polygon_offset(latte::Processor &cp) {
     assert(std::max(front_only,reverse_front_only) > 0.5f);
     assert(std::min(both,reverse_both) < 0.5f && std::max(both,reverse_both) > 0.5f);
     assert((front_only > 0.5f) == (both > 0.5f));
+}
+
+void depth_as_r16() {
+    using namespace gx2::vk;
+    depth_window = true;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto surface = fixture_surface(0x100000,5);
+    surface.dim = 5;
+    surface.depth = 2;
+    surface.width = surface.height = 832;
+    surface.tile_mode = 4;
+    surface.use = 4;
+    gx2::calc_surface(surface);
+    assert(surface.image_size == 0x2a4000);
+    gx2::Texture tex{};
+    tex.surface = surface;
+    tex.surface.use = 1;
+    tex.surface.width = tex.surface.height = 824;
+    gx2::calc_surface(tex.surface);
+    tex.view_num_slices = 2;
+    tex.view_num_mips = 1;
+    std::vector<uint8_t> data(832*832*4);
+    for (unsigned layer = 0; layer < 2; ++layer) {
+        auto target = resources.depth(surface,layer);
+        for (unsigned i = 0; i < data.size()/4; ++i) {
+            const uint32_t n = (i*2654435761u + layer*73u) & 0xffffffu;
+            const uint32_t word = target.format == VK_FORMAT_D24_UNORM_S8_UINT ? n :
+                std::bit_cast<uint32_t>(n/16777215.f);
+            std::memcpy(data.data()+i*4,&word,4);
+        }
+        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,data);
+        resources.written(surface,0,layer,true);
+    }
+    recorder.finish(true);
+    recorder.take_activity();
+    auto view = resources.sample(tex);
+    recorder.finish(true);
+    const auto activity = recorder.take_activity();
+    if (resources.depth_format() == VK_FORMAT_D32_SFLOAT_S8_UINT)
+        assert(!activity.readback_bytes && !activity.upload_bytes && activity.submissions == 1);
+    assert(resources.sample(tex).image == view.image);
+    resources.store_surface(surface);
+    for (unsigned layer = 0; layer < 2; ++layer) {
+        uint32_t width, height;
+        auto expected = gx2::read_level(tex.surface,0,layer,width,height);
+        assert(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,2) == expected);
+    }
+    // Redraw both layers, then let the CPU replace just the first one.
+    std::ranges::fill(data,0);
+    for (unsigned layer = 0; layer < 2; ++layer) {
+        auto target = resources.depth(surface,layer);
+        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,data);
+        resources.written(surface,0,layer,true);
+    }
+    auto redrawn = resources.sample(tex);
+    auto zero = recorder.readback_plane(redrawn.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,2);
+    assert(std::ranges::all_of(zero,[](uint8_t byte) { return !byte; }));
+    std::memset(MEM(surface.image),0x5a,surface.image_size/2);
+    resources.guest_changed(surface.image,surface.image_size/2,0,0,true);
+    auto cpu = resources.sample(tex);
+    auto pixels = recorder.readback_plane(cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,2);
+    assert(std::ranges::all_of(pixels,[](uint8_t byte) { return byte == 0x5a; }));
+    assert(recorder.readback_plane(cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,2) == zero);
 }
 
 void target_array_views(bool depth) {
@@ -4767,6 +4832,7 @@ void log_line(const char *fmt, ...) {
 }
 uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     ++mapped_calls;
+    if (depth_window && ea >= 0x100000 && uint64_t(ea)+size <= 0x3a4000) return ram + ea;
     if (lookup_window && ea >= 0x02000000 && uint64_t(ea)+size <= 0x02200000) return ram + ea;
     if (mem1_alias && ea >= 0xF4000000 && uint64_t(ea)+size <= 0xF4100000) return ram + ea;
     if (ram != low_ram && ea >= 0xe0000000 && uint64_t(ea)+size <= 0xe0010000) return ram + ea;
@@ -4789,7 +4855,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1],"surface-cache") || !strcmp(argv[1],"bucket-cache") ||
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
-                     !strcmp(argv[1],"draw-address-lookups"))) {
+                     !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }
@@ -4857,7 +4923,7 @@ int main(int argc, char **argv) {
             else if (name == "cube-array") cube_array();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
-            else if (name == "depth-array-views") { target_array_views(true); shadow_draws(); }
+            else if (name == "depth-array-views") { target_array_views(true); shadow_draws(); depth_as_r16(); }
             else if (name == "color-array-views") target_array_views(false);
             else if (name == "sparse-color-exports") sparse_color_exports(cp);
             else if (name == "polygon-offset") polygon_offset(cp);

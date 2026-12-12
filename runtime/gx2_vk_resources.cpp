@@ -2436,7 +2436,27 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
     }
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
-    if (reinterpret && !by_level && changed) {
+    // A tiled D16 target sampled as ordinary R16 needs the guest's color microtile order.
+    const auto packed_depth = [&]() -> const Target * {
+        if (!reinterpret || comparison || s.format != 5 || producers.size() != 1 ||
+            !producers.front().second || producers.front() != *latest || s.mip_levels != 1 ||
+            s.mipmap_size || s.width % 8 || s.height % 8 || s.tile_mode < 2 || s.tile_mode > 6) return nullptr;
+        const auto &target = *producers.front().first;
+        const auto &from = target.layout;
+        const auto stride = thin_layer_bytes(s);
+        if (!stride || target.reload || from.image != s.image || from.format != 5 || from.tile_mode != s.tile_mode ||
+            from.pitch != s.pitch || ((from.swizzle ^ s.swizzle) & 0x700) || from.depth < s.depth ||
+            from.width < s.width || from.height < s.height || !target.image ||
+            target.image->format != VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            target.image->info.samples != VK_SAMPLE_COUNT_1_BIT || target.image->info.layers < s.depth ||
+            thin_layer_bytes(from) != stride ||
+            !target.owned.contains(spans[0])) return nullptr;
+        for (uint32_t layer = 0; layer < s.depth; ++layer)
+            if (!target.planes.contains({0,layer})) return nullptr;
+        if ((changed || cached.invalidated) && !claim_written(spans[0],nullptr).empty()) return nullptr;
+        return &target;
+    }();
+    if (reinterpret && !by_level && !packed_depth && (changed || !cached.guest)) {
         // Store only the producers' bytes this texture reads.
         std::ranges::sort(producers,{},order);
         for (auto [target,depth] : producers)
@@ -2444,7 +2464,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
                 throw std::invalid_argument("unsupported render target reinterpretation");
     }
     bool guest_dirty = false;
-    if (gpu_pixels) {
+    if (packed_depth) {
+        changed |= bool(cached.guest);
+        cached.guest.reset();
+    } else if (gpu_pixels) {
         changed |= cached.revision != rt->second.revision || bool(cached.guest);
         cached.guest.reset();
     } else if (!cached.guest) {
@@ -2490,7 +2513,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
                 info.extent = {extent.width, extent.height, 1};
             }
         }
-        const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !decode_bc && !by_level &&
+        const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !packed_depth && !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
             info.block_view == VK_FORMAT_UNDEFINED &&
             device.host_transfer_supported(info.format) &&
@@ -2511,7 +2534,16 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
             cached.levels = 0;
             image = std::make_shared<Image>(device, info);
         }
-        if (bc_alias) {
+        if (packed_depth) {
+            if (!reuse_image && before_texture_overwrite) before_texture_overwrite();
+            const auto &from = packed_depth->image;
+            recorder.queue_image_access(from,{from->info.aspects,0,1,0,info.layers},VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.image_access(image,{color_aspect,0,1,0,info.layers},VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            for (uint32_t layer = 0; layer < info.layers; ++layer)
+                recorder.resample_depth(from,image,0,layer,from->extent,image->extent);
+        } else if (bc_alias) {
             copy_bc_blocks(device, recorder, rt->second.image, image, s.format, decode_bc ? &bc : nullptr);
         } else if (queued) {
             queued->to = image;

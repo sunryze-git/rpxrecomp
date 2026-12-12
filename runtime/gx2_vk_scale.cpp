@@ -24,10 +24,32 @@ layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint d
 layout(push_constant) uniform Push {
     Words depthIn, stencilIn, depthOut, stencilOut;
     uvec2 src, dst;
+    uint packD16;
 };
+uint colorWord(uvec2 p) {
+    // The same 8x8 microtile uses row-major R16 and Morton-ordered D16 texels.
+    uint x = (p.x & ~6u) | ((p.x & 4u) >> 1) | ((p.y & 2u) << 1);
+    uint y = (p.y & ~3u) | ((p.x & 2u) >> 1) | ((p.y & 1u) << 1);
+    float z = clamp(uintBitsToFloat(depthIn.data[y * src.x + x]), 0.0, 1.0);
+    // Round z * 65535 like the CPU's double-precision conversion, including near half steps.
+    float scaled = z * 65536.0;
+    uint v = uint(scaled);
+    float f = fract(scaled);
+    if (f - 0.5 >= z) return v + 1;
+    if (z - 0.5 > f) return v - 1;
+    return v;
+}
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy * uvec2(4, 1);
     if (any(greaterThanEqual(p, dst))) return;
+    if (packD16 != 0u) {
+        for (uint i = 0; i < 4; i += 2) {
+            uint lo = colorWord(p + uvec2(i, 0));
+            uint hi = colorWord(p + uvec2(i + 1, 0));
+            depthOut.data[(p.y * dst.x + p.x + i) / 2] = lo | (hi << 16);
+        }
+        return;
+    }
     uint packed = 0;
     for (uint i = 0; i < 4 && p.x+i < dst.x; ++i) {
         uvec2 q = ((2 * (p + uvec2(i, 0)) + 1) * src) / (2 * dst);
@@ -63,19 +85,22 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
                               VkExtent2D src, VkExtent2D dst) try {
     if (!depth_resampler) depth_resampler = std::make_shared<DepthResampler>(device);
     VkDeviceSize bytes = 0;
-    const auto regions = [&](VkExtent2D size) {
+    const bool pack_d16 = to->format == VK_FORMAT_R16_UNORM;
+    const uint32_t plane_count = pack_d16 ? 1 : 2;
+    const auto regions = [&](VkExtent2D size, bool color) {
         std::array<VkBufferImageCopy, 2> planes{};
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < plane_count; ++i) {
             auto &plane = planes[i];
-            plane.imageSubresource = {i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, mip, layer, 1};
+            const auto aspect = color ? VK_IMAGE_ASPECT_COLOR_BIT : i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            plane.imageSubresource = {aspect, mip, layer, 1};
             plane.imageExtent = {size.width, size.height, 1};
             plane.bufferOffset = bytes;
             plane.bufferRowLength = i ? (size.width + 3) & ~3u : size.width;
-            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (i ? 1 : 4);
+            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (color ? 2 : i ? 1 : 4);
         }
         return planes;
     };
-    const auto input = regions(src), output = regions(dst);
+    const auto input = regions(src,false), output = regions(dst,pack_d16);
     auto &scratch = depth_resampler->scratch;
     auto cmd = commands();
     const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write,
@@ -98,7 +123,7 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
     else barrier(copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                  copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     retain(scratch);
-    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, 2, input.data());
+    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, plane_count, input.data());
     barrier(copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     ai.buffer = scratch->handle;
@@ -106,12 +131,13 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
     struct Push {
         VkDeviceAddress depth_in, stencil_in, depth_out, stencil_out;
         VkExtent2D src, dst;
-    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst};
+        uint32_t pack_d16;
+    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst, pack_d16};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depth_resampler->pipeline);
     vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (dst.width + 31) / 32, (dst.height + 7) / 8, 1);
     barrier(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
-    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, output.data());
+    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, plane_count, output.data());
 } catch (const Error &) {
     discard();
     throw;
