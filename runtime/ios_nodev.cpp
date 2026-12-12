@@ -6,6 +6,9 @@
 
 namespace {
 
+constexpr int32_t kUhsInvalidArguments = -0x210003, kUhsInvalidState = -0x210004;
+constexpr uint32_t kUhsOpen = 2, kUhsFailed = 5;
+
 // A device whose hardware is absent: the PowerPC side's opens fail as for an unknown name, so the
 // library above reports no devices. MCP still opens the service to start and stop it.
 class Absent : public ios::Device {
@@ -41,3 +44,29 @@ const ios::Registration g_uvc("/dev/ccr_uvc", std::make_unique<Absent>());
 const ios::Registration g_odm("/dev/odm", std::make_unique<Odm>());
 
 } // namespace
+
+// nsysuhs 0x02000154 checks the work area and client state before opening /dev/uhs.
+HLE_UNLOCKED(UhsClientOpen) {
+    uint32_t client = ARG(0), params = ARG(1);
+    if (!client || !params || !ld32(params + 4) || ld32(params + 8) <= 4990) RETURN(kUhsInvalidArguments);
+    uint32_t state = ld32(client);
+    if (state >= 1 && state <= 3) RETURN(kUhsInvalidState);
+    // No IPC buffer pool is needed for a client without a device.
+    memset(MEM(client), 0, 6 * sizeof(uint32_t));
+    st32(client, kUhsFailed);
+    st32(client + 8, UINT32_MAX);
+    st32(client + 12, ios::kNotFound);
+    st32(client + 16, params);
+    RETURN(ios::kNotFound);
+}
+HLE_UNLOCKED(UhsClientClose) {
+    if (!ARG(0)) RETURN(kUhsInvalidArguments);
+    if (ld32(ARG(0)) != kUhsOpen) RETURN(kUhsInvalidState);
+    st32(ARG(0), kUhsFailed);
+    RETURN(ios::kNotFound);
+}
+HLE_UNLOCKED(UhsQueryInterfaces) {
+    if (!ARG(0) || ARG(3) > 1000) RETURN(kUhsInvalidArguments);
+    if (ld32(ARG(0)) != kUhsOpen) RETURN(kUhsInvalidState);
+    RETURN(ios::kNotFound);
+}

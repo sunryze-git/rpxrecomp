@@ -53,6 +53,10 @@ int main() {
     menu.mem = title.mem = memory;
     {
         ProcessScope scope(&menu);
+        assert(call(impl_NSSLInit) == 0);
+        assert(call(impl_NSSLCreateContext, {1}) == UINT32_MAX);
+        assert(call(impl_NSSLAddServerPKI, {0, 0x69}) == UINT32_MAX);
+        assert(call(impl_NSSLDestroyContext, {0}) == UINT32_MAX);
         assert(call(impl_SuspendDaemons__Q2_2nn3ndmFUi, {1u << kDaemon}) == kNdmNotInitialized);
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
@@ -60,6 +64,8 @@ int main() {
     }
     {
         ProcessScope scope(&title);
+        assert(call(impl_NSSLCreateContext, {1}) == uint32_t(-0x280011));
+        assert(call(impl_NSSLFinish) == UINT32_MAX);
         assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 0);
         assert(call(impl_Initialize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_Finalize__Q2_2nn3ndmFv) == 0);
@@ -67,6 +73,8 @@ int main() {
     }
     {
         ProcessScope scope(&menu);
+        assert(call(impl_NSSLFinish) == 0);
+        assert(call(impl_NSSLCreateContext, {1}) == uint32_t(-0x280011));
         assert(daemon_status() == kNdmStatusSuspended);
         assert(call(impl_Finalize__Q2_2nn3ndmFv) == 0);
         assert(call(impl_IsInitialized__Q2_2nn3ndmFv) == 1);

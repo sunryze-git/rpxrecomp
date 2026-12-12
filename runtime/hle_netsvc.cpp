@@ -156,6 +156,26 @@ HLE(NSSFinish) { RETURN(0); }
 HLE(NSSSecureStoreDeleteTitleObjStore) { RETURN(0); }
 
 namespace {
+ProcessLocal<bool> g_nssl_open;
+// nsysnet checks for an open descriptor before submitting the ioctl. Offline, every
+// /dev/nsec/nssl ioctl returns NSSL_ERROR_GENERIC.
+int32_t nssl_result() { return *g_nssl_open ? -1 : -0x280011; }
+} // namespace
+
+HLE(NSSLInit) {
+    *g_nssl_open = true;
+    RETURN(0);
+}
+HLE(NSSLFinish) {
+    if (!*g_nssl_open) RETURN(-1);
+    *g_nssl_open = false;
+    RETURN(0);
+}
+HLE(NSSLCreateContext) { RETURN(nssl_result()); }
+HLE(NSSLDestroyContext) { RETURN(nssl_result()); }
+HLE(NSSLAddServerPKI) { RETURN(nssl_result()); }
+
+namespace {
 
 // nn_ndm counts Initialize calls in its own data, so per process: the first opens /dev/ndm and the
 // last Finalize closes it (Initialize 0x0200037C, Finalize 0x020005D8).

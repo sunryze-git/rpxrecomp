@@ -417,6 +417,20 @@ void test_no_devices() {
     CHECK(call("IOS_Close", {(uint32_t)odm}) == 0);
 
     CHECK(open_device("/dev/uhs") == ios::kNotFound);
+    constexpr uint32_t client = kBuffer, params = client + 24;
+    st32(client, 0);
+    st32(params + 4, 0x10190000);
+    st32(params + 8, 4990);
+    CHECK(call("UhsClientOpen", {client, params}) == -0x210003 && !ld32(client));
+    st32(params + 8, 4991);
+    st32(client, 2);
+    CHECK(call("UhsClientOpen", {client, params}) == -0x210004 && ld32(client) == 2);
+    st32(client, 0);
+    CHECK(call("UhsClientOpen", {client, params}) == ios::kNotFound);
+    CHECK(ld32(client) == 5 && ld32(client + 12) == uint32_t(ios::kNotFound) && ld32(client + 16) == params);
+    CHECK(!ld32(client + 4) && ld32(client + 8) == UINT32_MAX && !ld32(client + 20));
+    CHECK(call("UhsQueryInterfaces", {client, 0, 0, 1}) == -0x210004);
+    CHECK(call("UhsClientClose", {client}) == -0x210004);
     CHECK(open_device("/dev/usb_hid") == ios::kNotFound);
     CHECK(open_device("/dev/usb/btrm") == ios::kNotFound);
     CHECK(open_device("/dev/ccr_uvc") == ios::kNotFound);
