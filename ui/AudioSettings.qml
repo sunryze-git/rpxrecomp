@@ -15,8 +15,7 @@ Column {
         }
     }
     SettingRow {
-        title: "TV"
-        detail: "The sound meant for the TV"
+        title: "TV volume"
         ValueSlider {
             label: "TV volume"
             value: values.volumeTv
@@ -24,8 +23,7 @@ Column {
         }
     }
     SettingRow {
-        title: "GamePad"
-        detail: "The sound meant for the GamePad's speakers"
+        title: "GamePad volume"
         ValueSlider {
             label: "GamePad volume"
             value: values.volumeGamepad
@@ -34,6 +32,14 @@ Column {
     }
 
     SettingGroup { text: "Muting" }
+    SettingRow {
+        title: "Mute all audio"
+        CafeSwitch {
+            label: "Mute all audio"
+            checked: values.muteAll
+            onToggled: Preferences.set("muteAll", checked)
+        }
+    }
     SettingRow {
         title: "Mute while the menu is open"
         CafeSwitch {
@@ -44,7 +50,7 @@ Column {
     }
     SettingRow {
         title: "Mute in the background"
-        detail: "Silence the game while no Cafe window has the focus"
+        detail: "Mute when all Cafe windows lose focus"
         CafeSwitch {
             label: "Mute in the background"
             checked: values.muteInBackground

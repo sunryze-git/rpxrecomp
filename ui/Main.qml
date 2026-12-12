@@ -23,7 +23,7 @@ Item {
         menuOpen = !running
         if (running) {
             session.started()
-            hint.show()
+            if (Preferences.values.showMenuHint) hint.show()
         }
     }
     onShellShownChanged: {
@@ -72,7 +72,7 @@ Item {
         anchors.fill: parent
         anchors.margins: floating ? Math.min(56, Math.max(0, (root.width - 760) / 2), Math.max(0, (root.height - 480) / 2)) : 0
         radius: floating ? Theme.rPanel : 0
-        tintAlpha: floating ? Theme.glassAlpha : 1
+        tintAlpha: floating && Preferences.values.transparentMenu ? Theme.glassAlpha : 1
         blur: Theme.glassBlur
         backdropItem: guest
         backdropRect: Qt.rect(x, y, width, height)
