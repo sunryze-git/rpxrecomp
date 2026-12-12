@@ -688,16 +688,19 @@ void test_nssl(int32_t handle) {
 
 // The profiles through /dev/net/ifmgr/ncl as netconf builds its requests, and in NETCfg<n>.xml.
 void test_ncl() {
-    constexpr uint32_t kGetStartup = 8, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
+    constexpr uint32_t kGetStartup = 8, kSetStartup = 9, kNvRead = 7, kNvWrite = 0x1D, kProfileState = 0x1B, kDelete = 0x15,
                        kIfState = 0x14, kAssignedAddress = 0x16;
     int32_t ncl = open_device("/dev/net/ifmgr/ncl");
     CHECK(ncl >= 0);
     bool connected = net::connected();
-    // With nothing saved, the startup profile is the host's wired connection while connected.
+    // Nothing is saved, then the host's wired connection is saved as the startup profile.
     CHECK(ioctl(ncl, kGetStartup, 0, 0) == 0);
     put_words(kBlock, {0});
-    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == (uint32_t)connected);
-    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData, 0x280) == 0 && ld16(kData + 0x92) == (uint32_t)connected);
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
+    net::save_host_profile();
+    CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 1);
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData, 0x280) == 0 && ld16(kData + 0x92) == 1);
+    CHECK(ucdb().get_u32("NETCmn.valid_flag.flag0") == 1);
     put_words(kBlock, {1});
     CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
 
@@ -726,6 +729,13 @@ void test_ncl() {
     CHECK(file.find("<if_sate type=\"unsignedShort\" length=\"2\" access=\"777\">1</if_sate>") != std::string::npos);
     CHECK(file.find(">proxy.example</host>") != std::string::npos);
     CHECK(ucdb().get_u32("NETCmn.profile_state.state3") == 1);
+    // A saved startup profile stays as it is.
+    CHECK(ioctl(ncl, kSetStartup, kBlock, 4) == 0 && ioctl(ncl, kGetStartup, 0, 0) == 3);
+    net::save_host_profile();
+    CHECK(ioctl(ncl, kNvRead, kBlock, 4, kData2, 0x280) == 0 && memcmp(host(kData), host(kData2), 0x280) == 0);
+    put_words(kBlock, {0});
+    CHECK(ioctl(ncl, kSetStartup, kBlock, 4) == 0);
+    put_words(kBlock, {3});
     CHECK(ioctl(ncl, kDelete, kBlock, 4) == 0);
     CHECK(ioctl(ncl, kProfileState, kBlock, 4, kAnswer, 4) == 0 && ld32(kAnswer) == 0);
     CHECK(call("IOS_Close", {(uint32_t)ncl}) == 0);

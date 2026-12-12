@@ -1,5 +1,6 @@
 // Startup after a format, with and without the processes that own each setting.
 #include "ios.h"
+#include "net.h"
 #include "ucdb.h"
 #include <cassert>
 #include <cstdio>
@@ -12,6 +13,7 @@ namespace {
 std::optional<UcDb> g_db;
 }
 UcDb &ucdb() { return *g_db; }
+void net::save_host_profile() {}
 
 static std::string slurp(const fs::path &path) {
     std::string text;

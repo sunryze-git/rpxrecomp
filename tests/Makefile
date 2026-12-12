@@ -337,7 +337,7 @@ check: check-offline
 check-offline: $(BUILD)/offline_test
 	$(BUILD)/offline_test
 
-$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h
+$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp
 

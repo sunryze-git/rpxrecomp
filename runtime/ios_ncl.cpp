@@ -123,7 +123,7 @@ void put32(net::Profile &profile, uint32_t offset, uint32_t value) {
     for (int i = 0; i < 4; i++) profile[offset + i] = value >> (24 - 8 * i);
 }
 
-// The startup profile when none was saved: Ethernet with DHCP, as the console's files set the rest.
+// Ethernet with DHCP, the rest as the console's files set it.
 net::Profile host_profile() {
     net::Profile profile{};
     put16(profile, kInterfaceOffset[kEthernet] + 2, 1);
@@ -316,14 +316,11 @@ const ios::Registration g_ncl("/dev/net/ifmgr/ncl", std::make_unique<Ncl>());
 
 namespace net {
 
-bool profile_exists(uint32_t id) {
-    return id < kProfileCount && (stored(id) || (id == startup_profile() && connected()));
-}
+bool profile_exists(uint32_t id) { return id < kProfileCount && stored(id); }
 
 Profile read_profile(uint32_t id) {
     Profile profile{};
-    if (id >= kProfileCount) return profile;
-    if (!stored(id)) return id == startup_profile() && connected() ? host_profile() : profile;
+    if (!profile_exists(id)) return profile;
     for (const Field &field : fields()) {
         std::vector<uint8_t> bytes = ucdb().read(profile_key(id) + "." + field.name, field.size);
         memcpy(profile.data() + field.offset, bytes.data(), field.size);
@@ -359,14 +356,18 @@ uint32_t compat_profile() {
 }
 void set_compat_profile(uint32_t id) { ucdb().set_u32("NETCmn.compat_default_id", id); }
 
-// The console's own NETCmn.xml sets the flag of every profile, saved or not.
 bool profile_valid(uint32_t id) {
-    if (id >= kProfileCount) return false;
-    std::string name = common_key("valid_flag", "flag", id);
-    return !ucdb().contains(name) || ucdb().get_u32(name) != 0;
+    return id < kProfileCount && ucdb().get_u32(common_key("valid_flag", "flag", id)) != 0;
 }
 void set_profile_valid(uint32_t id, bool valid) {
     if (id < kProfileCount) ucdb().set_u32(common_key("valid_flag", "flag", id), valid);
+}
+
+void save_host_profile() {
+    uint32_t id = startup_profile();
+    if (!online() || stored(id)) return;
+    write_profile(id, host_profile());
+    set_profile_valid(id, true);
 }
 
 } // namespace net
