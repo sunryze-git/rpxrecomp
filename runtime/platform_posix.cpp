@@ -69,6 +69,16 @@ bool locate(const void *address, Location &out) {
     return true;
 }
 
+std::string user_directory(UserDirectory kind) {
+    static const struct {
+        const char *variable, *under_home;
+    } kinds[] = {{"XDG_DATA_HOME", "/.local/share"}, {"XDG_STATE_HOME", "/.local/state"}, {"XDG_CACHE_HOME", "/.cache"}};
+    const auto &[variable, under_home] = kinds[(int)kind];
+    if (const char *path = getenv(variable); path && path[0] == '/') return path;
+    if (const char *home = getenv("HOME"); home && home[0] == '/') return std::string(home) + under_home;
+    return {};
+}
+
 std::string executable_path() {
     std::string path(4096, '\0');
     for (;;) {

@@ -78,6 +78,15 @@ bool locate(const void *address, Location &out) {
     return true;
 }
 
+std::string user_directory(UserDirectory) {
+    const char *local = getenv("LOCALAPPDATA");
+    if (!local || !*local) return {};
+    std::string path = local;
+    for (char &c : path)
+        if (c == '\\') c = '/';
+    return path;
+}
+
 std::string executable_path() {
     std::string path(MAX_PATH, '\0');
     for (;;) {

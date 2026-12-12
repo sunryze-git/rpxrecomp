@@ -44,6 +44,11 @@ bool locate(const void *address, Location &out);
 
 // The running program's file, or empty.
 std::string executable_path();
+// The user's directory for each kind of file, under which rpxrecomp's go: $XDG_DATA_HOME,
+// $XDG_STATE_HOME or $XDG_CACHE_HOME when absolute, else ~/.local/share, ~/.local/state or ~/.cache;
+// %LOCALAPPDATA% for all three on Windows. Empty when there is none.
+enum class UserDirectory { Data, State, Cache };
+std::string user_directory(UserDirectory kind);
 int process_id();
 uint64_t thread_id();
 // A file's modification time in nanoseconds.
