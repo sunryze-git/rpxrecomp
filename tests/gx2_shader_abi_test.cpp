@@ -4345,7 +4345,8 @@ void test_direct_vs_shaderc_vulkan_parity() {
     VkPipeline pipe_b_s = make_pipe(vs_b_s.spirv, ps_b_s.spirv);
     VkPipeline pipe_b_d = make_pipe(vs_b_d.spirv, ps_b_d.spirv);
 
-    auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off) {
+    auto run_draw = [&](VkPipeline pipe, uint32_t fetch_cnt, uint32_t readback_off,
+                        int32_t base_vertex = 0, uint32_t start_instance = 0, uint32_t instances = 1) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
         VkImageSubresourceRange sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -4388,8 +4389,10 @@ void test_direct_vs_shaderc_vulkan_parity() {
         pc.fragment_stage = gx2::abi::make_bda(bda + 0x0200);
         pc.fetch_records = gx2::abi::make_bda(bda + 0x0900);
         pc.fetch_record_count = fetch_cnt;
+        pc.base_vertex = base_vertex;
+        pc.start_instance = start_instance;
         vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDraw(cmd, 6u, 1u, 0u, 0u);
+        vkCmdDraw(cmd, 6u, instances, 0u, 0u);
         vkCmdEndRendering(cmd);
         VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4428,7 +4431,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
            std::abs(int(px_bd[2]) - 191) <= 1 && px_bd[3] == 255u);
     assert(std::memcmp(px_bs, px_bd, 16u * 16u * 4u) == 0);
 
-    auto compare_fetch = [&] {
+    auto compare_fetch = [&](int32_t base = 0, uint32_t start = 0, uint32_t instances = 1) {
         std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
         auto fixed = opt_d;
         for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors, true});
@@ -4436,14 +4439,22 @@ void test_direct_vs_shaderc_vulkan_parity() {
         assert(stage.error.empty() && stage.spirv.size() < vs_a_d.spirv.size());
         run_spirv_val(stage.spirv, "parity_vs_fixed");
         auto pipe = make_pipe(stage.spirv, ps_a_d.spirv);
-        run_draw(pipe_a_d, 2u, 0x5000u);
-        run_draw(pipe, 2u, 0x6000u);
+        run_draw(pipe_a_d, 2u, 0x5000u, base, start, instances);
+        run_draw(pipe, 2u, 0x6000u, base, start, instances);
         assert(std::memcmp(px_as, px_ad, 16u * 16u * 4u) == 0);
         vkDestroyPipeline(dev, pipe, nullptr);
     };
     compare_fetch();
+    compare_fetch(-1);
+    compare_fetch(1);
+    compare_fetch(INT32_MAX);
     frecs[1].selectors = gx2::abi::pack_fetch_selectors(2, 1, 4, 5);
     frecs[1].divisor = 1;
+    frecs[1].format = gx2::abi::pack_fetch_format(0x1a, gx2::abi::FetchNumFormat::Normalized,
+        false, 0, true, gx2::abi::IndexMode::InstanceDivided);
+    compare_fetch(0, 2, 2);
+    compare_fetch(0, UINT32_MAX, 2);
+    compare_fetch(0, 1u << 30);
     for (uint32_t format : {0x1a, 0x19, 0x1b, 0x0f, 0x10, 0x20}) {
         frecs[1].format = gx2::abi::pack_fetch_format(format, gx2::abi::FetchNumFormat::Normalized,
             true, format & 3, true, gx2::abi::IndexMode::InstanceDivided);
