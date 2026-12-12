@@ -1,4 +1,5 @@
 // Startup after a format, with and without the processes that own each setting.
+#include "fs.h"
 #include "ios.h"
 #include "net.h"
 #include "ucdb.h"
@@ -11,8 +12,12 @@ namespace fs = std::filesystem;
 
 namespace {
 std::optional<UcDb> g_db;
+std::unique_ptr<Nand> g_nand;
+bool g_connected = false;
 }
 UcDb &ucdb() { return *g_db; }
+Nand &nand() { return *g_nand; }
+bool net::connected() { return g_connected; }
 void net::save_host_profile() {}
 
 static std::string slurp(const fs::path &path) {
@@ -37,6 +42,48 @@ constexpr const char *kPush = "nn.nim.auto_title_delivery.push_delivery_enabled"
 constexpr const char *kUpdate = "nn.nim.auto_title_delivery.update_list_enabled";
 constexpr uint32_t kNimBit = 1u << 11;
 constexpr uint32_t kFsBit = 1u << 5, kPadBit = 1u << 6, kNetBit = 1u << 7;
+
+static void test_network_time(const fs::path &root) {
+    fs::create_directories(root / "mlc");
+    std::string error;
+    g_nand = Nand::open(root.string(), error);
+    assert(g_nand);
+    fs::path dir = root / "mlc/usr/save/system/acp/networkTime";
+    fs::path offset = dir / "offset.dat", flag = dir / "rtcflag0.dat";
+    const std::string epoch("\x00\x03\x5d\x01\x3b\x37\xe0\x00", 8);
+    const std::string clear(4, '\0'), invalid("\0\0\0\1", 4);
+
+    ios::start_offline_processes(0);
+    assert(!fs::exists(dir));
+    g_connected = true;
+    ios::start_offline_processes(kNimBit);
+    assert(!fs::exists(dir));
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == epoch && slurp(flag) == clear);
+
+    // A console can have a different RTC base. A missing flag also means valid.
+    const std::string imported("\0\x06\x40\x12\x34\x56\x78\x90", 8);
+    spit(offset, imported);
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == imported);
+    fs::remove(flag);
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == imported && !fs::exists(flag));
+
+    spit(flag, invalid);
+    spit(dir / "rtcflag1.dat", invalid);
+    g_connected = false;
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == imported && slurp(flag) == invalid);
+    g_connected = true;
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == epoch && slurp(flag) == clear);
+    assert(slurp(dir / "rtcflag1.dat") == invalid);
+    spit(offset, "short");
+    ios::start_offline_processes(0);
+    assert(slurp(offset) == epoch);
+    g_nand.reset();
+}
 
 // nn.xml as the processes left it after a format, without NIM's items.
 static const char *const kAfterFormat = "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n"
@@ -126,6 +173,7 @@ int main() {
     assert(ucdb().read(kPush, 1) == std::vector<uint8_t>{0});
     assert(fs::exists(nn));
 
+    test_network_time(slc / "nand");
     fs::remove_all(slc);
     puts("offline_test: all checks passed");
     return 0;

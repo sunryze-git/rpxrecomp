@@ -348,9 +348,10 @@ check: check-offline
 check-offline: $(BUILD)/offline_test
 	$(BUILD)/offline_test
 
-$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h
+$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/net.h \
+                      ../runtime/clock.h ../runtime/fs.h ../runtime/nand.h ../runtime/nand.cpp ../runtime/platform_posix.cpp
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ offline_test.cpp ../runtime/ios_startup.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) -lpthread
 
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h ../runtime/platform.h
 	mkdir -p $(BUILD)

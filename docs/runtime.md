@@ -373,6 +373,18 @@ title that needs the network, and the Wii U Menu and System Settings read the pr
 On first start with the network on, the startup profile is saved as a wired DHCP connection, so the
 console counts as set up.
 
+On a connected boot, the host's NIM stand-in records network time on the virtual NAND before
+ACP starts. It keeps a valid `mlc/usr/save/system/acp/networkTime/offset.dat`. Offline boots leave
+the files alone, so a previously synchronized NAND keeps its time and a fresh one has none.
+
+ACP takes the live offset from ACT (0xe0016160) and saves it at 0xe00168bc as one big-endian
+64-bit value, Unix time minus the RTC count in microseconds. The virtual RTC counts from 2000,
+so the difference is 946684800000000 microseconds. Both clocks follow host time, or the same
+simulated time with `RECOMP_FRAME_CLOCK`. Without live time,
+`ACPGetNetworkTime` needs the saved offset and a zero or absent `rtcflag0.dat` (0xe0016224).
+Saving a new offset clears that four-byte flag. The PowerPC library subtracts the epoch difference
+before returning the time to the caller (`nn_acp` 0x0200c944).
+
 The HLE `nn_ac` connects when the network is on and reports the host's address, netmask, gateway and DNS
 servers, with a fixed stand-in MAC address, and reads and writes the same profiles. These devices serve
 the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay offline.
