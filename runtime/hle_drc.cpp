@@ -27,7 +27,6 @@ constexpr const char *kDrcRumble = "DRCCfg.rumble";
 constexpr uint32_t kWlWorkSize = 496;
 ProcessLocal<uint32_t> g_wl_work;
 struct DrcSettings {
-    std::atomic<bool> gyro_acc_revise{false};
     std::atomic<uint32_t> lcd_power{1}, video_quality{0};
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
@@ -47,19 +46,13 @@ Microphone *mic_from_handle(int32_t handle) { return handle == 0 && g_mic->initi
 
 } // namespace
 
-// VPADRead reports no gyro motion, so the gyro revision settings have nothing to act on.
+// Direction revision against a caller-supplied base is not modeled.
 HLE_UNLOCKED(VPADEnableGyroDirRevise) {}
 HLE_UNLOCKED(VPADDisableGyroDirRevise) {}
 HLE_UNLOCKED(VPADSetGyroDirReviseBase) {}
 HLE_UNLOCKED(VPADSetGyroDirReviseParam) {}
-HLE_UNLOCKED(VPADSetGyroDirection) {}
 HLE_UNLOCKED(VPADSetGyroZeroPlayParam) {}
 HLE_UNLOCKED(VPADSetGyroMagnification) {}
-HLE_UNLOCKED(VPADSetGyroAccReviseParam) {}
-HLE_UNLOCKED(VPADEnableGyroAccRevise) { g_drc.gyro_acc_revise = true; }
-HLE_UNLOCKED(VPADDisableGyroAccRevise) { g_drc.gyro_acc_revise = false; }
-// The query returns the applied correction in f1. A stationary pad needs none.
-HLE_UNLOCKED(VPADIsEnableGyroAccRevise) { c->f[1] = g_drc.gyro_acc_revise ? 0.0 : -1.0; }
 // Stick dead zones are applied by the host input layer.
 HLE_UNLOCKED(VPADEnableStickCrossClamp) {}
 HLE_UNLOCKED(VPADSetGyroZeroDriftMode) { g_drc.gyro_zero_drift.store(ARG(1), std::memory_order_relaxed); }

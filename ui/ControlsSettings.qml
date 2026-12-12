@@ -71,6 +71,19 @@ Column {
             onToggled: Preferences.set("invertRightY", checked)
         }
     }
+    SettingRow {
+        title: "Motion input"
+        detail: ["Use controller sensors if available, otherwise hold the right mouse button and drag",
+                 "Hold the right mouse button and drag to tilt the GamePad",
+                 "Use the right stick to tilt the GamePad instead of moving the stick in games",
+                 "Keep the GamePad upright and still"][values.motion]
+        Segmented {
+            label: "Motion input"
+            model: ["Auto", "Mouse", "Stick", "Off"]
+            currentIndex: values.motion
+            onActivated: index => Preferences.set("motion", index)
+        }
+    }
     ResetRow { group: "controls" }
 
     SettingGroup { text: "Mouse" }

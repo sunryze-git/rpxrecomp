@@ -36,12 +36,8 @@ inline void on_key(SDL_Keycode key, bool down) {
 }
 
 // The controller's buttons and sticks, which the keyboard's buttons add to.
-inline void on_pad(const pad::PadState &state) {
-    g_input.pad_buttons = state.buttons;
-    g_input.left_x = state.left_x;
-    g_input.left_y = state.left_y;
-    g_input.right_x = state.right_x;
-    g_input.right_y = state.right_y;
+inline void on_pad(const pad::PadState &state, const pad::Motion &motion = {}) {
+    g_input.controller.update({state, motion});
 }
 
 // The keyboard's buttons as the interface lists them, with their Qt::Key values: the arrows are the

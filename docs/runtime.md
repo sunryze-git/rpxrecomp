@@ -131,9 +131,15 @@ their travel after a radial dead zone (10% by default) together with the console
 buttons. Settings > Controls changes the dead zone, the trigger press point, whether the face buttons
 follow letters or positions (east is A, south is B, north is X, west is Y), and swaps or inverts the
 sticks for the guest only, so the menu keeps its own stick. HOME is
-the Misc1 button (Share, Capture) or Back and Start together. The pad adds to the keyboard:
-`InputState::pad_buttons` is kept apart from `buttons`. Only the GamePad exists, so `KPADReadEx`
+the Misc1 button (Share, Capture) or Back and Start together. Controller and keyboard buttons
+are tracked separately so either can hold a button. Only the GamePad exists, so `KPADReadEx`
 still reports no controller.
+
+Settings > Controls > Motion input defaults to Auto. The first SDL gamepad with a working gyro
+supplies motion, including its accelerometer when available. Without a gyro, hold the right mouse
+button and drag over a guest view to aim. Mouse forces that behavior even with a gyro connected.
+Stick uses the right stick for motion and keeps its guest axes centered. Off holds the virtual
+GamePad still. The left mouse button remains available for the stylus.
 
 Qt does not see SDL's events. In Qt mode, a thread of the host reads the controllers and asks
 `cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written

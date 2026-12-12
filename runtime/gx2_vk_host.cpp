@@ -104,7 +104,9 @@ struct Session {
     template<class Send> void route_pads(pad::Target target, Send send) {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
-        on_pad(pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned));
+        auto state = pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned);
+        auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
+        on_pad(state, motion);
         for (const auto &key : keys) send(key);
     }
 };
@@ -187,6 +189,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
         else if (name == "pad.swapSticks") tuned.swap_sticks = value == 1;
         else if (name == "pad.invertLeftY") tuned.invert_left_y = value == 1;
         else if (name == "pad.invertRightY") tuned.invert_right_y = value == 1;
+        else if (name == "pad.motion") tuned.motion = pad::MotionMode(int(value));
         else return;
         session.tuning.store(tuned);
     }
@@ -258,13 +261,14 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         }
     };
     host.key = [](void *, int key, bool down) { on_qt_key(key, down); };
+    host.aim = [](void *user, float dx, float dy) { static_cast<Session *>(user)->pads.drag(dx, dy); };
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
         on_pointer(static_cast<Session *>(user)->display.layout_for(screens), x, y, width, height, pressed);
     };
     host.poll_events = [](void *user) {
         auto &session = *static_cast<Session *>(user);
         SDL_Event event;
-        for (unsigned i = 0; i < 64 && SDL_PollEvent(&event); ++i) {
+        for (unsigned i = 0; i < 256 && SDL_PollEvent(&event); ++i) {
             if (event.type == SDL_EVENT_QUIT) {
                 request_quit(0, true);
                 return 0;
@@ -272,10 +276,11 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
             session.pads.handle(event);
         }
         const auto &ui = *loop.ui;
-        session.route_pads(pad::Target(ui.input_target()), [&](const pad::MenuKey &key) {
+        const auto target = pad::Target(ui.input_target());
+        session.route_pads(target, [&](const pad::MenuKey &key) {
             ui.key(key.key, key.down, key.repeat);
         });
-        return session.pads.connected() ? 16 : 250;
+        return session.pads.connected() || target == pad::Target::Guest ? 16 : 250;
     };
     const int status = ui.run(&host);
     on_pad({});
@@ -290,6 +295,7 @@ void handle(const SDL_Event &e, Session &session) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: on_key(e.key.key, e.key.down); break;
     case SDL_EVENT_MOUSE_MOTION:
+        if (e.motion.state & SDL_BUTTON_RMASK) session.pads.drag(e.motion.xrel, e.motion.yrel);
         if (session.window)
             on_mouse(session.window.get(),session.display.layout,e.motion.x,e.motion.y,e.motion.state & SDL_BUTTON_LMASK);
         break;

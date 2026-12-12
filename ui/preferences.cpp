@@ -44,6 +44,7 @@ const std::vector<Entry> &entries() {
             {"swapSticks", "controls", false, 0, 0, "pad.swapSticks"},
             {"invertLeftY", "controls", false, 0, 0, "pad.invertLeftY"},
             {"invertRightY", "controls", false, 0, 0, "pad.invertRightY"},
+            {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
 
             {"theme", "appearance", 0, 0, 3},
