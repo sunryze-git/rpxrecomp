@@ -215,11 +215,12 @@ int render_samples(Voice &voice, float *out, int samples) {
     const bool loop = voice.loop;
     const bool streaming = voice.streaming;
     const bool streaming_loop = streaming && loop;
-    const uint32_t loop_offset = voice.loop_offset;
-    const uint32_t end_offset = voice.end_offset;
+    // An *Ex call can point into a stream buffer before voice.data.
+    const int32_t loop_offset = voice.loop_offset;
+    const int32_t end_offset = voice.end_offset;
     const double ratio = voice.ratio;
 
-    uint32_t current = voice.current;
+    int64_t current = int32_t(voice.current);
     double fraction = voice.fraction;
     int16_t previous = voice.previous;
     int16_t next = voice.next;
