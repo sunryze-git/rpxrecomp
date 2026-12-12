@@ -66,4 +66,22 @@ int main() {
     prefs.set("muteAll", true);
     prefs.reset("audio");
     assert(volume == 1 && !prefs.integer("muteAll"));
+
+    // Graphics: the scale goes to the host and stays in range; vsync waits for a restart.
+    double scale = 0;
+    host.user = &scale;
+    host.setting = [](void *user, const char *name, double value) {
+        if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
+    };
+    assert(prefs.values()["resolutionScale"].toDouble() == 1 && !prefs.integer("vsync") &&
+           !prefs.integer("performanceOverlay"));
+    prefs.set("resolutionScale", 8);
+    assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
+    prefs.set("performanceOverlay", true);
+    assert(!prefs.restartNeeded());
+    prefs.set("vsync", true);
+    assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
+    prefs.reset("graphics");
+    assert(scale == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
+    assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 }

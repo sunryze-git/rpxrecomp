@@ -19,8 +19,11 @@ public:
     Q_ENUM(Screens)
     explicit GuestView(QQuickItem *parent = nullptr);
     ~GuestView() override;
-    // Ends the hold on the host's queue. A grabbed frame never reaches afterFrameEnd.
-    void releaseQueue();
+    // Qt waits on and submits to the host's graphics queue, which the host's threads share: around
+    // swapchain changes, frames and teardown it holds the queue, until releaseQueue or the event loop's
+    // next turn. Main thread.
+    static void holdQueue();
+    static void releaseQueue();
     bool live() const { return has_frame; }
     int screens() const { return screens_; }
     void setScreens(int value);
@@ -57,5 +60,4 @@ private:
     CafeUiFrame frame{};
     int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     std::atomic<bool> has_frame{false}, focused{false};
-    bool holding = false;
 };

@@ -12,6 +12,7 @@
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QMouseEvent>
+#include <QPlatformSurfaceEvent>
 #include <QPointer>
 #include <QQuickGraphicsConfiguration>
 #include <QQuickGraphicsDevice>
@@ -71,19 +72,26 @@ public:
     ~AnimationClock() override { uninstall(); }
 };
 
-// Quitting closes every window, which a user closing the GamePad's window must be told from.
+// Quitting closes every window, which a user closing the GamePad's window must be told from. A window
+// losing its surface releases its swapchain, which waits for the shared queue: application filters
+// see the event before the render loop's own filter on the window does.
 struct QuitWatcher : QObject {
     bool quitting = false;
-    bool eventFilter(QObject *, QEvent *event) override {
+    bool eventFilter(QObject *object, QEvent *event) override {
         if (event->type() == QEvent::Quit) quitting = true;
+        if (event->type() == QEvent::PlatformSurface && object->isWindowType() &&
+            static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+            GuestView::holdQueue();
         return false;
     }
 };
 
-// A grabbed frame never reaches afterFrameEnd, so the hold on the host's queue ends here for the next one.
-void release_queue(QQuickView &window) {
-    if (auto *guest = window.rootObject()->findChild<GuestView *>()) guest->releaseQueue();
-}
+// Destroying the windows releases their swapchains and Qt's Vulkan objects, which wait for the shared
+// queue. Taken once the event loop has ended, and kept until the windows are gone.
+struct TeardownHold {
+    void take() { GuestView::holdQueue(); }
+    ~TeardownHold() { GuestView::releaseQueue(); }
+};
 
 // Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc@2000,Shift+Tab@2500,... presses each key at its time
 // in milliseconds, and CAFE_UI_SHOT=file.png saves the window after CAFE_UI_SHOT_MS (default 4000), then
@@ -117,11 +125,12 @@ void install_dev_hooks(QQuickView &view, QQuickView &gamepad) {
     }
     if (const QString shot = qEnvironmentVariable("CAFE_UI_SHOT"); !shot.isEmpty()) {
         QTimer::singleShot(qEnvironmentVariableIntValue("CAFE_UI_SHOT_MS") ?: 4000, &view, [&view, &gamepad, shot] {
+            // A grabbed frame never reaches afterFrameEnd.
             view.grabWindow().save(shot);
-            release_queue(view);
+            GuestView::releaseQueue();
             if (const QString path = qEnvironmentVariable("CAFE_UI_GAMEPAD_SHOT"); !path.isEmpty()) {
                 gamepad.grabWindow().save(path);
-                release_queue(gamepad);
+                GuestView::releaseQueue();
             }
             QGuiApplication::quit();
         });
@@ -178,6 +187,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     NandStore::setHost(host);
     TitleLibrary::setTitles(host->titles, host->title_count);
 
+    TeardownHold teardown;
     QQuickView view;
     AnimationClock clock(view);
 #ifdef CAFE_QML_DIR
@@ -186,13 +196,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     view.setMinimumSize({760, 480});
     // The GamePad's window shares the engine, and with it the preferences.
     QQuickView gamepad_view(view.engine(), nullptr);
+    // Without vsync Qt presents in mailbox mode, or immediate where mailbox is missing. Vsync on Wayland
+    // can stall the GUI thread on swap during a screencast.
+    const int swap_interval = Preferences::saved("vsync").toBool() ? 1 : 0;
     for (QQuickView *window : {&view, &gamepad_view}) {
-        // Wayland screencasts can stall the GUI thread on swap. Animations and guest flips already pace frames.
-        if (QGuiApplication::platformName().startsWith("wayland")) {
-            auto format = window->requestedFormat();
-            format.setSwapInterval(0);
-            window->setFormat(format);
-        }
+        auto format = window->requestedFormat();
+        format.setSwapInterval(swap_interval);
+        window->setFormat(format);
         window->setVulkanInstance(&instance);
         window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
         QQuickGraphicsConfiguration config;
@@ -262,8 +272,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     events.start(0);
     const int status = app.exec();
     window_active = false;
-    release_queue(view);
-    release_queue(gamepad_view);
+    teardown.take();
     return status;
 }
 

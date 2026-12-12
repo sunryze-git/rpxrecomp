@@ -2,6 +2,7 @@
 #include "gx2_frame_stats.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
+#include "runtime.h"
 #include "../ui/cafe_ui.h"
 #include <condition_variable>
 #include <exception>
@@ -112,6 +113,8 @@ struct EventLoop {
     int status{};
     Uint32 wake_event{};
     Process *owner{};
+    // The owner's title, read by the interface from its own thread.
+    std::atomic<uint64_t> shown_title{0};
     std::optional<Ui> ui;
     Library library;
     Diagnostics diagnostics;
@@ -213,7 +216,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.gpu = session.device.gpu();
     host.device = session.device.logical();
     host.queue_family = session.device.family;
-    host.title = "Running";
+    host.title_id = [](void *) { return loop.shown_title.load(std::memory_order_relaxed); };
     host.lock_queue = [](void *user) { static_cast<Session *>(user)->device.lock_queue(); };
     host.unlock_queue = [](void *user) { static_cast<Session *>(user)->device.unlock_queue(); };
     host.frame = [](void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out) {
@@ -403,6 +406,7 @@ void frame_ready() {
 void set_owner(Process *process) {
     std::lock_guard guard(loop.mutex);
     loop.owner = process;
+    if (process && process->bundle) loop.shown_title = process->bundle->title_id;
     if (loop.session) loop.session->display.set_owner(process);
     loop.redraw = true;
     loop.wake();

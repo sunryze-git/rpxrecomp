@@ -41,6 +41,11 @@ boot the system with that title. Escape or Guide opens the menu during play. Sto
 library. When you pass a bundle or set `RECOMP_COLDBOOT_TITLE`, Cafe boots directly and Stop exits.
 Use `CAFE_UI=sdl` for a bare SDL window or `SDL_VIDEO_DRIVER=offscreen` for a headless run.
 
+The NAND page verifies, creates and resets the virtual NAND, backs up saves, pulls a fresh dump
+from the console and builds the titles in the library. A reset keeps the old NAND next to the new
+one as a dated backup. Save backups are `.tar.gz` archives of `usr/save` in `backups/`, next to the
+NAND; the library's Options menu backs up one title's saves.
+
 The NAND page uses the release build of `rpxrecomp` and the dump in `build/dumps/console`.
 Set `CAFE_DUMPS` to use a different dump directory. If you built outside the default output
 tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
@@ -52,7 +57,8 @@ or call `scripts/setup.sh` directly.
 
 ## Performance overlay
 
-Press **F3** while a title runs in the Cafe window to toggle the overlay. It samples guest
+Press **F3** while a title runs in the Cafe window, or turn on **Settings → Graphics →
+Performance overlay**, to show the overlay. It samples guest
 GX2 swaps every half second. FPS, average frame time and the longest frame describe guest
 rendering, independent of the window's refresh rate.
 
@@ -69,9 +75,9 @@ Application ID from General Information. In Cafe, open **Settings → Advanced �
 paste the ID and enable **Share activity**. No token or client secret is needed.
 
 Cafe connects to the local Discord desktop client and retries if it is closed. It shows
-“Browsing the library” until the first frame, then the title selected in the library and elapsed
-play time. Direct launches show “Playing a Wii U title”. Switching titles inside the guest
-does not update the name. Turn off **Share activity** to disconnect immediately.
+“Browsing the library” until the first frame, then the running title's name and elapsed play
+time. When the guest switches titles, for example from HOME Menu, the name follows within a few
+seconds. Turn off **Share activity** to disconnect immediately.
 
 ## Using `rpxrecomp` by hand
 

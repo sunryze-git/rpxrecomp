@@ -1,4 +1,5 @@
 #include "guestview.h"
+#include <QCoreApplication>
 #include <QFocusEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -16,6 +17,7 @@ const CafeUiHost *host;
 std::mutex active_lock;
 std::vector<GuestView *> views;
 std::atomic<bool> frame_pending{false};
+bool holding = false; // main thread
 } // namespace
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
@@ -65,11 +67,11 @@ void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
     if (change == ItemSceneChange && value.window) {
         QQuickWindow *window = value.window;
         connect(window, &QQuickWindow::beforeSynchronizing, this, &GuestView::compose, Qt::DirectConnection);
-        // Qt's submit and present on the shared graphics queue must not overlap the host's submits.
-        connect(window, &QQuickWindow::beforeRendering, this, [this] {
-            if (std::exchange(holding, true)) return;
-            host->lock_queue(host->user);
-        }, Qt::DirectConnection);
+        // Between these the render loop resizes the swapchain, which waits for the queue to idle, and
+        // then submits and presents the frame. Acquiring an image, which can wait on the display, is free.
+        connect(window, &QQuickWindow::afterAnimating, this, &GuestView::holdQueue, Qt::DirectConnection);
+        connect(window, &QQuickWindow::beforeFrameBegin, this, &GuestView::releaseQueue, Qt::DirectConnection);
+        connect(window, &QQuickWindow::beforeRendering, this, &GuestView::holdQueue, Qt::DirectConnection);
         connect(window, &QQuickWindow::afterFrameEnd, this, &GuestView::releaseQueue, Qt::DirectConnection);
     }
     QQuickItem::itemChange(change, value);
@@ -97,6 +99,13 @@ void GuestView::setScreens(int value) {
     screens_ = value;
     update();
     emit screensChanged();
+}
+
+void GuestView::holdQueue() {
+    if (std::exchange(holding, true)) return;
+    host->lock_queue(host->user);
+    // Some paths out of a frame skip afterFrameEnd.
+    QMetaObject::invokeMethod(QCoreApplication::instance(), &GuestView::releaseQueue, Qt::QueuedConnection);
 }
 
 void GuestView::releaseQueue() {
