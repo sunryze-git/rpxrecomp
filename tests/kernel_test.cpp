@@ -55,7 +55,7 @@ std::map<uint32_t, int> g_queue_messages;
 std::map<Process *, std::array<uint8_t, 16>> g_last_system_messages;
 std::map<std::string, ppc_func_t *> g_functions;
 std::map<std::string, uint32_t> g_addresses;
-iosu::CodegenInfo g_prepared_codegen;
+iosu::TitleMemory g_prepared_memory;
 constexpr uint32_t kTestCodegenBase = 0x101D0000;
 } // namespace
 
@@ -149,13 +149,16 @@ void audio_close_stream() {
     if (!current_process().exiting) throw std::runtime_error("closed a running title's stream");
 }
 void ios::close_process() {}
-int32_t iosu::launch_title(uint32_t, uint64_t, CodegenInfo &area) {
-    area = g_prepared_codegen;
+int32_t iosu::launch_title(uint32_t, uint64_t, TitleMemory &area) {
+    area = g_prepared_memory;
     return 0;
 }
 uint32_t map_codegen_area(uint32_t size) {
     if (size != 4096) throw std::runtime_error("unexpected codegen size");
     return kTestCodegenBase;
+}
+void mem_commit(uint32_t addr, uint32_t size) {
+    if (addr != 0xA0000000 || size != 0x1C000000) throw std::runtime_error("unexpected overlay range");
 }
 void iosu::close_title(uint32_t) {}
 uint64_t os_time() { return os_ticks(); }
@@ -343,6 +346,9 @@ void test_master_switch() {
     kernel::create_process(&g_master, kernel::kUpidMenu, kMenuTitle, true);
     sched_leave();
     CHECK(result(g_master, 0x68) == 0);
+    CHECK(result(g_master, 0x7A, {2, 0}) == 0);
+    CHECK(result64(g_master, 0x7D) == uint32_t(-2));
+    CHECK(result64(g_root, 0x7D) == kError);
     CHECK(sc(g_master, 0x29).r[3] == 0 && sc(g_master, 0x29).r[4] == 0);
     constexpr uint32_t kArgs = 0x10100000, kBuffer = 0x10100100;
     {
@@ -510,6 +516,7 @@ void test_launch() {
     // Root's recycle on its three cores creates the prepared title's process. Cores 0 and 2 wait
     // in it until core 1 is in too.
     std::atomic<int> recycled = 0;
+    g_prepared_memory.overlay_arena = true;
     std::vector<std::thread> cores;
     for (uint32_t core : {0u, 2u})
         cores.emplace_back([&, core] {
@@ -522,6 +529,12 @@ void test_launch() {
     for (std::thread &core : cores) core.join();
     CHECK(recycled == 2);
     CHECK(g_settings.upid == kernel::kUpidGame);
+    g_prepared_memory = {};
+    CHECK(result64(g_settings, 0x7D) == 0xA00000001C000000ull);
+    CHECK(result64(g_settings, 0x7D) == kError);
+    CHECK(result(g_settings, 0x7E) == 0);
+    CHECK(result(g_settings, 0x7E) == kError);
+    CHECK(result64(g_settings, 0x7D) == 0xA00000001C000000ull);
     CHECK(result(g_settings, 0x1A, {3, kArgs, sizeof args - 1}) == kError);
     CHECK(result(g_settings, 0x1A, {3, kArgs, 4096}) == 0);
     {
@@ -669,9 +682,9 @@ void test_applet() {
     CHECK(message(g_home_menu) == kernel::kAcquire);
     CHECK(result(g_home_menu, 0x6A) == 0);
 
-    g_prepared_codegen = {4096, 0x80000001};
+    g_prepared_memory = {4096, 0x80000001};
     CHECK(result(g_home_menu, 0x2A, {kDownloadManagementUpid, 0, 0}) == 0);
-    g_prepared_codegen = {};
+    g_prepared_memory = {};
     CHECK(message(g_home_menu) == kernel::kRelease);
     release_on_three_cores(g_home_menu);
     CHECK(started(g_applet));
@@ -810,6 +823,38 @@ void test_shutdown_release_message() {
     CHECK(g_last_system_messages[&g_root] == temporary);
 }
 
+void test_power_off() {
+    Process title;
+    title.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
+    sched_enter();
+    CHECK(!kernel::request_power_off());
+    kernel::create_process(&title, kernel::kUpidGame, kSettingsTitle, true);
+    sched_leave();
+    CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, 0, 0}) == 0);
+    CHECK(message(g_root) == kernel::kRelease);
+    release_on_three_cores(g_root);
+    sched_enter();
+    CHECK(kernel::request_power_off() == &title);
+    CHECK(!kernel::request_power_off());
+    sched_leave();
+    CHECK(message(title) == kernel::kExit);
+    CHECK(message(title) == kernel::kNoMessage);
+    // coreinit holds EXIT while it switches to root.
+    CHECK(result(title, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
+    CHECK(message(title) == kernel::kReleaseShutdown);
+    constexpr uint32_t kBuffer = 0x10100100;
+    CHECK(result(title, 0x1A, {0x11, kBuffer, 8}) == 0);
+    ProcessScope scope(&title);
+    CHECK(ld32(kBuffer) == 1 && ld32(kBuffer + 4) == 0);
+    release_on_three_cores(title);
+    CHECK(!title.exiting && !kernel::in_foreground());
+    CHECK(message(g_root) == kernel::kNoMessage);
+    sched_enter();
+    CHECK(kernel::exit_process());
+    sched_leave();
+    CHECK(title.exiting && message(g_root) == kernel::kNoMessage);
+}
+
 // Drivers the static modules register run AutoInit once after their entries and are told the
 // drivers are not yet initialized; a driver registered later (a dynamic load) is told they are,
 // so it runs its own AutoInit, as nn_acp does. The flag is the process's own.
@@ -930,6 +975,7 @@ int main() {
     test_switch_target_exit();
     test_shutdown_release_message();
     test_driver_auto_init();
+    test_power_off();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("kernel_test: ok");
     return g_failures ? 1 : 0;

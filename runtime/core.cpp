@@ -334,6 +334,11 @@ Nand &nand() {
     return *instance;
 }
 
+uint32_t ios::device_id() {
+    static const uint32_t id = nand().ticket_device_id();
+    return id ? id : 0x40000001;
+}
+
 uint64_t title_id() {
     static const auto override_id = []() -> std::pair<bool, uint64_t> {
         if (const char *text = getenv("RECOMP_TITLE_ID")) return {true, strtoull(text, nullptr, 16)};
@@ -865,9 +870,10 @@ Process *create_program(const RecompBundle *bundle) {
     ProcessScope scope(process);
     map_sections(*bundle);
     build_code_table(*process);
-    mem_commit(0xA0000000, 0x04000000);
+    constexpr uint32_t system_base = kernel::kOverlayBase + kernel::kOverlaySize;
+    mem_commit(system_base, 0x04000000);
     mem_commit(PPC_CORE_AREA, 0x400);
-    process->system_arena.init(0xA0000000, 0x04000000);
+    process->system_arena.init(system_base, 0x04000000);
     uint32_t data_start = (data_end(*bundle) + 0xFFFF) & ~0xFFFFu;
     if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
     else memory_init(data_start);

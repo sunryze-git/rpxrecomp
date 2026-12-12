@@ -150,7 +150,11 @@ focus.
 The host program's main thread owns the window (`runtime/gx2_vk_host.cpp`). It pumps the window's
 events and presents the scan buffers that the program's drawing thread fills with
 `GX2CopyColorBufferToScanBuffer` and flips with `GX2SwapScanBuffers`. The guest program runs on other
-threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
+threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0. On a user quit,
+the host resumes a paused guest and gives the foreground title up to two seconds to exit.
+As on power-off, the kernel sends EXIT. Coreinit normally holds it until the title releases the
+foreground for shutdown, then delivers it to ProcUI so the title can finish saving. The host
+does not start another title. A completed `RECOMP_GX2_SHOT` capture still stops immediately.
 
 The Qt Quick interface in `ui/` is compiled into `cafe`. It uses the host's Vulkan device and
 graphics queue. The host composes the scan buffers into a texture for Qt, which holds the queue
@@ -268,8 +272,10 @@ startup request. MCP keeps the lines processes write to its `/dev/syslog`, and t
 The processes reach the host's `/dev/fsa` and other host devices through IPC. The host's `/dev/bsp` and
 `/dev/crypto` (`runtime/ios_bsp.cpp`, `runtime/ios_crypto.cpp`) answer the BSP attributes and CRYPTO
 commands they send. CRYPTO checks certificates against the root key in its read-only data, which the
-bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
-fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
+bundle carries. Its one key in use has a fixed stand-in. CRYPTO and BSP use the console ID from
+the NAND's device-bound application tickets. If none identify a Cafe console or they disagree,
+the runtime uses a stand-in ID and device-bound titles may fail MCP's ticket check.
+The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
 answer as on a console that is offline (`runtime/ios_offline.cpp`), except that `/dev/ac_main` tells
 IOSU's processes whether the network is up.
@@ -346,3 +352,6 @@ console counts as set up.
 The HLE `nn_ac` connects when the network is on and reports the host's address, netmask, gateway and DNS
 servers, with a fixed stand-in MAC address, and reads and writes the same profiles. These devices serve
 the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay offline.
+
+When the network is off, an `nn_ac` connection fails with the result NET gives most failures, and
+`GetLastErrorCode` answers its error code, 103-4100, which titles such as Friend List show.

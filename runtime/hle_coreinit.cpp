@@ -390,8 +390,7 @@ HLE_UNLOCKED(bspGetHardwareVersion) {
     RETURN(0);
 }
 
-// The overlay arena lies above the runtime's system arena. No import of the program allocates
-// from it, so enabling and disabling it changes nothing.
+// Only the recompiled coreinit uses the kernel's overlay arena.
 HLE_UNLOCKED(OSEnableOverlayArena) { RETURN(0); }
 HLE_UNLOCKED(OSDisableOverlayArena) { RETURN(0); }
 

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -189,6 +190,45 @@ std::string Nand::system_directory(const std::string_view *parts, size_t count, 
     if (same_name(parts[2], "proc") || same_name(parts[2], "proc_slc")) return root_ + "/slc/proc";
     if (same_name(parts[2], "proc_ram")) return root_ + "/ram/proc";
     return {};
+}
+
+// An application ticket shard can contain several V1 records. The device ID is at
+// +0x1D8 and the extension size at +0x2A8 (MCP 0x0504AF80). ES still verifies each ticket.
+uint32_t Nand::ticket_device_id() const {
+    if (root_.empty()) return 0;
+    namespace fs = std::filesystem;
+    uint32_t id = 0;
+    std::error_code error;
+    fs::recursive_directory_iterator it(slc_directory() + "/rights/ticket/apps", error), end;
+    for (; !error && it != end; it.increment(error)) {
+        if (it.depth() == 1) it.disable_recursion_pending();
+        if (!same_name(it->path().extension().string(), ".tik")) continue;
+        auto status = it->symlink_status(error);
+        if (error) return 0;
+        if (!fs::is_regular_file(status)) continue;
+        std::ifstream file(it->path(), std::ios::binary | std::ios::ate);
+        std::streamoff left = file.tellg();
+        if (left < 0) return 0;
+        file.seekg(0);
+        unsigned char header[0x2B8];
+        auto word = [&](size_t i) {
+            return uint32_t(header[i]) << 24 | header[i + 1] << 16 | header[i + 2] << 8 | header[i + 3];
+        };
+        while (left >= std::streamoff(sizeof header)) {
+            if (!file.read(reinterpret_cast<char *>(header), sizeof header)) return 0;
+            if (word(0) != 0x10004 || header[0x1BC] != 1) break;
+            uint32_t extension = word(0x2A8);
+            if (extension < 0x14 || extension > left - 0x2A4) break;
+            uint32_t device = word(0x1D8);
+            if ((device & 0xE0000000) == 0x40000000) {
+                if (id && id != device) return 0;
+                id = device;
+            }
+            file.seekg(extension - 0x14, std::ios::cur);
+            left -= 0x2A4 + std::streamoff(extension);
+        }
+    }
+    return error ? 0 : id;
 }
 
 void Nand::set_save_directory(uint64_t title_id, const std::string &guest) {

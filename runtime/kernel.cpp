@@ -83,8 +83,9 @@ struct KProcess {
     std::string launch_args;
     uint32_t argc = 0, argv = 0;
     uint32_t codegen_addr = 0;
-    iosu::CodegenInfo codegen;
+    iosu::TitleMemory memory;
     uint32_t codegen_mode = 0;
+    bool overlay_enabled = false;
     uint32_t system_waiters = 0;
 };
 
@@ -106,6 +107,7 @@ struct Launch {
 struct State {
     std::vector<std::unique_ptr<KProcess>> processes;
     KProcess *foreground = nullptr;
+    bool power_off = false;
     bool switching = false;
     Switch pending;
     std::vector<uint8_t> error_args;
@@ -310,7 +312,7 @@ void recycle_if_ready() {
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
 // (the default-title sentinel after the master exits) keeps a title another process prepared.
 int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
-    if (!g_state.system) return kError;
+    if (!g_state.system || g_state.power_off) return kError;
     const TitleLoader &loader = g_state.loader;
     const bool use_default = title == kDefaultTitleRequest || !title;
     const bool keep = use_default && g_state.prepared.title;
@@ -337,6 +339,13 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string_view args) {
 // The cores of the foreground process have all released it.
 void complete_release() {
     Switch &request = g_state.pending;
+    if (g_state.power_off) {
+        // The title still has its deferred EXIT to process. Root must not start another title.
+        g_state.foreground = nullptr;
+        g_state.switching = false;
+        request = {};
+        return;
+    }
     take_copy_data(*g_state.foreground);
     if (!request.to && g_log)
         log("stand-in for %016llX (target %d, %zu bytes of error display arguments) returns the foreground",
@@ -429,7 +438,7 @@ void sc_get_shared_area(PPCContext *c, KProcess &) {
 // 0x4E00, OSGetCodegenVirtAddrRange: guest storage for the title's code generator.
 void sc_get_codegen_range(PPCContext *c, KProcess &p) {
     c->r[3] = p.codegen_addr;
-    c->r[4] = p.codegen_addr ? p.codegen.size : 0;
+    c->r[4] = p.codegen_addr ? p.memory.codegen_size : 0;
 }
 
 void sc_set_codegen_mode(PPCContext *c, KProcess &p) {
@@ -438,13 +447,13 @@ void sc_set_codegen_mode(PPCContext *c, KProcess &p) {
     RETURN(0);
 }
 
-void sc_get_codegen_core(PPCContext *c, KProcess &p) { RETURN(p.codegen_addr ? p.codegen.core : 0); }
+void sc_get_codegen_core(PPCContext *c, KProcess &p) { RETURN(p.codegen_addr ? p.memory.codegen_core : 0); }
 void sc_get_codegen_mode(PPCContext *c, KProcess &p) { RETURN(p.codegen_mode); }
 
 void sc_codegen_copy(PPCContext *c, KProcess &p) {
     uint32_t dst = ARG(0), src = ARG(1), size = ARG(2);
     uint32_t offset = dst - p.codegen_addr;
-    if (!p.codegen_addr || offset > p.codegen.size || size > p.codegen.size - offset) RETURN(kError);
+    if (!p.codegen_addr || offset > p.memory.codegen_size || size > p.memory.codegen_size - offset) RETURN(kError);
     if (size) {
         uint8_t *source = mapped_memory(src, size);
         if (!source) RETURN(kError);
@@ -494,10 +503,11 @@ void sc_get_info(PPCContext *c, KProcess &p) {
         st32(buffer, g_state.timestamp_level);
         RETURN(0);
     }
-    // coreinit reads the shutdown reason and flags on 0xFACEBACD (0x0201CD3C).
-    // Only title changes are modeled, so report no power-management reason or flags.
+    // coreinit reads these on 0xFACEBACD (0x0201CD3C). The kernel reports reason 1 and no
+    // automatic power-down flag for a normal power-off (0xFFF157D0).
     if (id == kInfoShutdown) {
         memset(MEM(buffer), 0, std::min(size, 8u));
+        if (g_state.power_off && size >= 4) st32(buffer, 1);
         RETURN(0);
     }
     if (id != kInfoBoot && runs_coreinit() && kernel_info(id, buffer, size)) RETURN(0);
@@ -541,9 +551,12 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
 
 // The target gets the arguments as its call arguments.
 int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size, bool shutdown = false) {
+    // coreinit defers EXIT by switching to root. On power-off accept that request even when
+    // running a standalone bundle without root.
+    if (g_state.power_off && (&p != g_state.foreground || target != kTargetRoot)) return kError;
     auto [to, title, refused] = resolve(target);
     if (refused) return kError;
-    if (!to && !title) return kSwitchNotFound;
+    if (!to && !title && !g_state.power_off) return kSwitchNotFound;
     if (g_state.switching || to == g_state.foreground) return kError;
     g_state.switching = true;
     g_state.pending = {&p, to, target, title};
@@ -552,7 +565,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
         to->caller_upid = p.upid;
         to->call_args.assign(args, args + size);
     }
-    post(*g_state.foreground, shutdown ? kReleaseShutdown : kRelease);
+    post(*g_state.foreground, shutdown || g_state.power_off ? kReleaseShutdown : kRelease);
     return kSwitchAccepted;
 }
 
@@ -730,6 +743,23 @@ void sc_force_full_relaunch(PPCContext *, KProcess &) {}
 // The shared fonts are read from storage by the host, so there is no shared area to reload.
 void sc_root_load_shared(PPCContext *c, KProcess &) { RETURN(0); }
 
+// The overlay arena belongs to the master partition (0xFFEE1D70, 0xFFEE05E0).
+void sc_enable_overlay(PPCContext *c, KProcess &p) {
+    if (p.overlay_enabled || (p.upid != kUpidGame && p.upid != kUpidMenu)) return return_u64(c, UINT32_MAX);
+    if (!p.memory.overlay_arena) return return_u64(c, uint32_t(-2));
+    if (mapped_memory(kOverlayBase, kOverlaySize)) memset(MEM(kOverlayBase), 0, kOverlaySize);
+    else mem_commit(kOverlayBase, kOverlaySize);
+    p.overlay_enabled = true;
+    c->r[3] = kOverlayBase;
+    c->r[4] = kOverlaySize;
+}
+
+void sc_disable_overlay(PPCContext *c, KProcess &p) {
+    if (!p.overlay_enabled) RETURN(kError);
+    p.overlay_enabled = false;
+    RETURN(0);
+}
+
 // (RAM partition): no other process has memory to clear.
 void sc_zero_process_memory(PPCContext *c, KProcess &) { RETURN(0); }
 
@@ -798,6 +828,11 @@ constexpr SystemCall kSystemCalls[] = {
     {0x77, "GetSecCodeGenMode", sc_get_codegen_mode},
     {0x78, "CodegenCopy", sc_codegen_copy},
     {0x79, "RootLoadShared", sc_root_load_shared},
+    // OSSetExceptionCallbackEx stores the callbacks in coreinit. The kernel marks the exception
+    // in a process mask (0xFFF13AB4), but the host does not deliver these exceptions.
+    {0x7A, "SetExceptionCallback", sc_return_zero},
+    {0x7D, "EnableOverlayArena", sc_enable_overlay},
+    {0x7E, "DisableOverlayArena", sc_disable_overlay},
     {0x7F, "GetSystemMode", sc_get_system_mode},
     {0x80, "SetShellCallback", sc_set_shell_callback},
     {0x81, "ZeroProcessMemory", sc_zero_process_memory},
@@ -886,15 +921,15 @@ void create_process(Process *process, uint32_t upid, uint64_t title_id, bool del
     auto p = std::make_unique<KProcess>(KProcess{process, upid, title_id});
     // Standalone RPX files have no installed title for MCP to prepare.
     if (upid != kUpidRoot && (title_id || g_state.system)) {
-        int32_t result = iosu::launch_title(upid, title_id, p->codegen);
+        int32_t result = iosu::launch_title(upid, title_id, p->memory);
         if (result < 0) fatal("MCP refuses to launch %016llX: %d", (unsigned long long)title_id, result);
     }
     process->upid = upid;
     {
         ProcessScope scope(process);
-        if (p->codegen.size) {
-            p->codegen_addr = map_codegen_area(p->codegen.size);
-            if (!p->codegen_addr) log("cannot map %u bytes of codegen storage for process %u", p->codegen.size, upid);
+        if (p->memory.codegen_size) {
+            p->codegen_addr = map_codegen_area(p->memory.codegen_size);
+            if (!p->codegen_addr) log("cannot map %u bytes of codegen storage for process %u", p->memory.codegen_size, upid);
         }
         p->kernel_aware = bundle_link_or_zero("Upid") != 0 || runs_coreinit();
     }
@@ -911,13 +946,26 @@ void boot_system(const TitleLoader &loader) {
 
 bool system_mode() { return g_state.system; }
 
+Process *request_power_off() {
+    KProcess *p = g_state.foreground;
+    if (!p || p->upid == kUpidRoot || !p->started || p->process->exiting || g_state.switching || g_state.power_off)
+        return nullptr;
+    g_state.power_off = true;
+    post(*p, kExit);
+    return p->process;
+}
+
 bool exit_process() {
-    if (!g_state.system) return false;
+    if (!g_state.system && !g_state.power_off) return false;
     KProcess &p = find(current_process());
     if (p.upid == kUpidRoot) return false;
     if (g_log) log("process %u exits", p.upid);
     p.process->exiting = true;
     end_contexts(*p.process);
+    if (g_state.power_off) {
+        wake_threads_for_exit();
+        return true;
+    }
     audio_close_stream();
     ios::close_process();
     iosu::close_title(p.upid);

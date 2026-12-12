@@ -23,6 +23,7 @@ namespace {
 std::unique_ptr<ios::Device> g_crypto;
 }
 void ios::register_device(const char *, std::unique_ptr<Device> device) { g_crypto = std::move(device); }
+uint32_t ios::device_id() { return 0x41234567; }
 
 namespace {
 
@@ -179,8 +180,7 @@ int32_t get_data(uint32_t handle, uint32_t size) {
 
 void test_device_id() {
     CHECK(get_data(1, 4) == 0);
-    // The top bits MCP's ES checks for a Cafe console.
-    CHECK((ld32(kOutput) & 0xE0000000) == 0x40000000);
+    CHECK(ld32(kOutput) == ios::device_id());
     CHECK(get_data(1, 8) == -2012);
     CHECK(get_data(2, 4) == -2005);
 }

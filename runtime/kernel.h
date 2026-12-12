@@ -26,6 +26,7 @@ namespace kernel {
 // area, is the first 40 MiB; copy data, transition audio, saved frames and a control page follow.
 constexpr uint32_t kBucketBase = 0xE0000000, kBucketSize = 0x04000000;
 constexpr uint32_t kBucketFreeAreaSize = 0x02800000;
+constexpr uint32_t kOverlayBase = 0xA0000000, kOverlaySize = 0x1C000000;
 
 // The console type word (OSGetConsoleType). __OSDeviceInit (0x02008B8C) accepts only 3 in the ASIC
 // nibble (mask 0x0F000000) and panics otherwise. The other bits are not known and stay 0.
@@ -97,8 +98,12 @@ struct TitleLoader {
 void boot_system(const TitleLoader &loader);
 bool system_mode();
 
-// The calling process ends (exit, or its main thread returned). In the whole system the kernel
-// hands the foreground back to root and the call does not return; alone it returns false.
+// With the runtime lock held, request EXIT and wait on the returned process until it is exiting.
+// Returns null if a switch is in progress or no foreground title can be asked to exit.
+Process *request_power_off();
+
+// The calling process ends (exit, or its main thread returned). During power-off this wakes
+// the host. Otherwise the kernel hands control back to root or returns false for a standalone title.
 // Needs the runtime lock.
 bool exit_process();
 

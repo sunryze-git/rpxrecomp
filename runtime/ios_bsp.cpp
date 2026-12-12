@@ -132,7 +132,7 @@ std::vector<Attribute> &attributes() {
         };
         // The write mode MCP sets (1 or 2) before it writes the halfwords; BSP initializes it to 1.
         list.push_back({"EE", "control", kAnyInstance, kReads | kWrites | kInitializes, word(1)});
-        std::vector<uint8_t> device_id = word(ios::kDeviceId);
+        std::vector<uint8_t> device_id = word(ios::device_id());
         for (uint32_t halfword = 0; halfword < kEepromHalfwords; halfword++) {
             std::vector<uint8_t> value = zeros(2);
             if (halfword == kIvsSeed) value.assign(device_id.begin(), device_id.begin() + 2);
