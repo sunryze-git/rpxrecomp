@@ -147,6 +147,7 @@ public:
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
+    bool is_recording() const { return recording; }
     Activity take_activity();
     void clear(const ImagePtr &image, const std::array<float, 4> &rgba);
     void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);

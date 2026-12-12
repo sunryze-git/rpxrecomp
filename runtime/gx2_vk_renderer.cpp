@@ -19,7 +19,7 @@ struct Context {
     Raster raster;
     Display::Producer scans;
     void (*publish_work)(){};
-    std::array<ImagePtr, 2> resolved_pool, scan_pool;
+    std::array<ImagePtr, 2> resolved_pool;
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
@@ -321,26 +321,7 @@ public:
             c.recorder.resolve_color(source,pooled,{width,height});
             source = pooled;
         }
-        if (source->format != VK_FORMAT_R8G8B8A8_UNORM || source->extent.width != width || source->extent.height != height) {
-            auto &scan = c.scan_pool[out_idx];
-            if (!scan || scan.use_count() > 1 || scan->extent.width != width ||
-                scan->extent.height != height || scan->format != VK_FORMAT_R8G8B8A8_UNORM)
-                scan = std::make_shared<Image>(graphics.device, VkExtent2D{width, height});
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            c.recorder.queue_image_access(source, range, src, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-            c.recorder.image_access(scan, range, dst, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            if (source->format == VK_FORMAT_R8G8B8A8_UNORM || source->format == VK_FORMAT_R8G8B8A8_SRGB) {
-                VkImageCopy copy{layer, {}, layer, {}, {width,height,1}};
-                vkCmdCopyImage(c.recorder.commands(), source->handle, src, scan->handle, dst, 1, &copy);
-            } else {
-                VkImageBlit copy{layer, {{},{int(width),int(height),1}}, layer, {{},{int(width),int(height),1}}};
-                vkCmdBlitImage(c.recorder.commands(), source->handle, src, scan->handle, dst, 1, &copy, VK_FILTER_NEAREST);
-            }
-            source = scan;
-        }
-        c.scans.copy_scan(output, source, native);
+        c.scans.copy_scan(output, source, native, {width, height});
     }
     void store_surface(const Surface &s) override {
         RenderGuard guard(render_lock);
@@ -362,6 +343,7 @@ public:
         if (!processes.contains(&current_process())) return 0;
         auto &c = context();
         c.raster.flush();
+        if (!wait && c.recorder.is_recording()) c.scans.prepare_scans();
         return c.recorder.finish(wait);
     }
     uint64_t completed_work() override { return graphics.device.completed(); }

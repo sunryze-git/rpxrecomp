@@ -321,6 +321,23 @@ void scan_receipt(Device &device, Display &display, Process &process) {
     output.copy_scan(display::kDrc, image);
     auto next = output.flip();
     require(next.images[0] == first.images[0] && next.images[1], "published an unsubmitted TV scan");
+
+    const VkExtent2D size{3, 4};
+    output.copy_scan(display::kTv, image, size, size);
+    output.flip();
+    producer.clear(image, {1, 0, 0, 1});
+    output.prepare_scans();
+    auto ready = producer.finish(false);
+    output.copy_scan(display::kTv, image, size, size);
+    auto prepared = output.flip();
+    require(prepared.ready == ready && prepared.images[0]->extent.width == 3, "resubmitted a prepared scan");
+    pixels(producer, prepared.images[0], [](auto, auto) { return red; }, "prepared scan");
+    producer.clear(image, {0, 1, 0, 1});
+    output.prepare_scans();
+    producer.finish(false);
+    producer.clear(image, {1, 0, 0, 1});
+    output.copy_scan(display::kTv, image, size, size);
+    pixels(producer, output.flip().images[0], [](auto, auto) { return red; }, "stale prepared scan");
 }
 
 void acquire_failures(Display &display) {

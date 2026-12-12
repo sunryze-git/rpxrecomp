@@ -205,14 +205,12 @@ void Display::prune_fronts() {
     }
 }
 
-void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native) {
-    if (!from || (output != display::kTv && output != display::kDrc))
-        throw std::invalid_argument("invalid scan source or output");
-    auto &scan = scans[output];
+Display::Producer::Snapshot Display::Producer::capture(Scan &scan, const ImagePtr &from, VkExtent2D size, ImagePtr target) {
+    const auto format = size.width ? VK_FORMAT_R8G8B8A8_UNORM : from->format;
+    if (!size.width) size = from->extent;
     auto matches = [&](const ImagePtr &image) {
-        return image && same(image->extent, from->extent) && image->format == from->format;
+        return image && same(image->extent, size) && image->format == format;
     };
-    auto target = scan.pending;
     if (!matches(target)) {
         target.reset();
         std::erase_if(scan.pool, [&](const ImagePtr &p) { return !matches(p) && p.use_count() == 1; });
@@ -220,31 +218,81 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, 
             if (p.use_count() == 1 && matches(p)) { target = p; break; }
         }
         if (!target) {
-            target = std::make_shared<Image>(display.device, from->extent, from->format);
+            target = std::make_shared<Image>(display.device, size, format);
             scan.pool.push_back(target);
         }
     }
-    recorder.copy(from, target);
+    if (matches(from)) recorder.copy(from, target);
+    else {
+        const auto [width, height] = size;
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        recorder.queue_image_access(from, range, src, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        recorder.image_access(target, range, dst, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        if (from->format == VK_FORMAT_R8G8B8A8_UNORM || from->format == VK_FORMAT_R8G8B8A8_SRGB) {
+            VkImageCopy copy{layer, {}, layer, {}, {width,height,1}};
+            vkCmdCopyImage(recorder.commands(), from->handle, src, target->handle, dst, 1, &copy);
+        } else {
+            VkImageBlit copy{layer, {{},{int(width),int(height),1}}, layer, {{},{int(width),int(height),1}}};
+            vkCmdBlitImage(recorder.commands(), from->handle, src, target->handle, dst, 1, &copy, VK_FILTER_NEAREST);
+        }
+    }
     recorder.scan_source(target);
-    scan.receipt = recorder.submission_receipt();
+    return {std::move(target), recorder.submission_receipt()};
+}
+
+void Display::Producer::prepare_scans() {
+    // Double or triple buffered scan targets are usually written just before an EOP. Include
+    // the copy in that submission, but only a matching scan request may publish it.
+    for (auto &scan : scans) {
+        for (auto &source : scan.recent) {
+            auto image = source.image.lock();
+            if (!image || image->scaled || image->writes[0] == source.writes) continue;
+            source.prepared = capture(scan, image, source.extent, std::move(source.prepared.image));
+            source.writes = image->writes[0];
+        }
+    }
+}
+
+void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native, VkExtent2D extent) {
+    if (!from || (output != display::kTv && output != display::kDrc) ||
+        extent.width > from->extent.width || extent.height > from->extent.height)
+        throw std::invalid_argument("invalid scan source or output");
+    auto &scan = scans[output];
     scan.native = native.width ? native : from->extent;
-    scan.pending = std::move(target);
+    if (extent.width && !from->scaled) {
+        auto it = std::ranges::find_if(scan.recent, [&](auto &s) { return s.image.lock() == from; });
+        if (it == scan.recent.end()) {
+            if (scan.recent.size() == 3) scan.recent.pop_front();
+            scan.recent.push_back({from, extent, from->writes[0], {}});
+        } else {
+            auto prepared = std::move(it->prepared);
+            const bool match = it->writes == from->writes[0] && same(it->extent, extent);
+            it->extent = extent;
+            it->writes = from->writes[0];
+            if (match && prepared.receipt && *prepared.receipt) {
+                scan.pending = std::move(prepared);
+                return;
+            }
+        }
+    }
+    scan.pending = capture(scan, from, extent, std::move(scan.pending.image));
 }
 
 Display::Frame Display::Producer::flip() {
-    uint64_t ready = recorder.submit();
+    uint64_t ready = recorder.finish(false);
     std::lock_guard guard(display.scan_lock);
     auto &frame = display.fronts.at(instance);
     bool copied = false;
     for (size_t i = 0; i < scans.size(); ++i) {
         auto &scan = scans[i];
-        if (scan.receipt && *scan.receipt) {
-            frame.images[i] = std::move(scan.pending);
+        if (scan.pending.receipt && *scan.pending.receipt) {
+            frame.images[i] = std::move(scan.pending.image);
             frame.native[i] = scan.native;
             copied = true;
         }
-        scan.pending.reset();
-        scan.receipt.reset();
+        scan.pending = {};
     }
     frame.ready = ready;
     display.selection.flipped(instance, copied);

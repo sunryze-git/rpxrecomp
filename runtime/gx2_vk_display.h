@@ -24,22 +24,34 @@ public:
     // One producer per guest renderer. Process and recorder are required and
     // outlive the producer. Published images stay read-only for all consumers.
     class Producer {
+        struct Snapshot {
+            ImagePtr image;
+            std::shared_ptr<const uint64_t> receipt;
+        };
+        struct Source {
+            std::weak_ptr<Image> image;
+            VkExtent2D extent;
+            uint64_t writes;
+            Snapshot prepared;
+        };
         struct Scan {
             std::vector<ImagePtr> pool;
-            ImagePtr pending;
+            std::deque<Source> recent;
+            Snapshot pending;
             VkExtent2D native{};
-            std::shared_ptr<const uint64_t> receipt;
         };
         Display &display;
         Recorder &recorder;
         uint64_t instance;
         std::array<Scan, 2> scans;
+        Snapshot capture(Scan &, const ImagePtr &, VkExtent2D, ImagePtr reuse = {});
     public:
         Producer(Display &display, Recorder &recorder, Process &process);
         ~Producer();
         Producer(const Producer &) = delete;
         Producer &operator=(const Producer &) = delete;
-        void copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native = {});
+        void prepare_scans();
+        void copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native = {}, VkExtent2D extent = {});
         Frame flip();
     };
 private:
