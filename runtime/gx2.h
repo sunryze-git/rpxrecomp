@@ -227,6 +227,7 @@ inline void shutdown_renderer(std::unique_ptr<Backend> &owner) {
 }
 // The host creates one Vulkan renderer.
 Backend &renderer();
+bool finish_renderer();
 void release_process(Process &process);
 Backend *create_gpu_backend();
 

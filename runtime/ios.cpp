@@ -64,7 +64,7 @@ Slot *find_slot(int32_t handle, int32_t &error) {
         return nullptr;
     }
     Slot &slot = g_handles->slots[index];
-    if (!slot.device || slot.handle != (uint32_t)handle) {
+    if (!slot.device || slot.fd < 0 || slot.handle != (uint32_t)handle) {
         error = kNotFound;
         return nullptr;
     }
@@ -159,7 +159,9 @@ int32_t do_close(int32_t handle) {
     int32_t error;
     Slot *slot = find_slot(handle, error);
     if (!slot) return error;
-    int32_t result = slot->device->close(slot->fd);
+    // A synchronous close may wait while exit closes the other descriptors.
+    int32_t fd = std::exchange(slot->fd, -1);
+    int32_t result = slot->device->close(fd);
     *slot = Slot{};
     return result;
 }
@@ -300,9 +302,10 @@ void answer(const Request &request, int32_t result) {
 
 void answer_open(const Request &request, int32_t fd) {
     Slot &slot = g_handles->slots[request.handle & kSlotMask];
+    // Publish even a synchronous descriptor before waking the caller. Exit may run first.
     if (fd < 0) slot = Slot{};
     else slot.fd = fd;
-    answer(request, fd < 0 ? fd : request.handle);
+    if (request.message || request.callback) answer(request, fd < 0 ? fd : request.handle);
 }
 
 void close_process() {

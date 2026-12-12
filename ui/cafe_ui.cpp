@@ -148,12 +148,12 @@ extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
 }
 
 extern "C" int cafe_ui_run(const CafeUiHost *host) {
-    LogModel::capture();
     qputenv("QSG_RENDER_LOOP", "basic");
     int argc = 1;
     char name[] = "cafe";
     char *argv[] = {name, nullptr};
     QGuiApplication app(argc, argv);
+    LogCapture logs;
     AppScope scope(&app);
     QuitWatcher watcher;
     app.installEventFilter(&watcher);
@@ -254,6 +254,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     });
     install_dev_hooks(view, gamepad_view);
     if (quit_requested) return 0;
+    QTimer events;
+    events.setSingleShot(true);
+    QObject::connect(&events, &QTimer::timeout, &app, [&events, host] {
+        if (const int delay = host->poll_events(host->user)) events.start(delay);
+    });
+    events.start(0);
     const int status = app.exec();
     window_active = false;
     release_queue(view);

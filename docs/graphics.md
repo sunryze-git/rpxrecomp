@@ -1,7 +1,11 @@
 # Graphics
 
-The host renders with Vulkan and opens its window with SDL3. Guest shaders are translated to GLSL and
-compiled with shaderc. Set `RECOMP_SHADER_EMITTER=direct` to try direct SPIR-V emission instead.
+The host renders with Vulkan. A Qt-enabled build opens the Qt interface by default. Set `CAFE_UI=sdl`
+for the SDL3 window, which is also used by builds without Qt. `SDL_VIDEO_DRIVER=offscreen` skips both
+windows.
+
+Shader stages with a source snapshot emit SPIR-V directly by default. Set `RECOMP_SHADER_EMITTER=shaderc`
+to compile GLSL with shaderc for comparison. Stages without a snapshot use shaderc in either mode.
 
 ## GX2 modes
 

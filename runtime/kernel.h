@@ -105,8 +105,8 @@ bool exit_process();
 // The system calls' equivalents for a program on the host coreinit (coreinit_proc.cpp), for the
 // calling process. All need the runtime lock.
 // OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the default-title sentinel picks the
-// configured default title) and tells the master to exit.
-void launch_title(uint64_t title_id);
+// configured default title) and tells the master to exit. A missing title returns a negative error.
+int32_t launch_title(uint64_t title_id);
 // OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
 // The pending switch request's target, -1 when none is pending (system call 0x6900).
@@ -156,8 +156,8 @@ void wake_cores(Process &process);
 void end_contexts(Process &process);
 // With the runtime lock held: the calling vehicle stops for good when its process is exiting.
 void stop_context_if_exiting();
-// With the runtime lock held: waits until every vehicle of an exiting process has stopped.
-void wait_contexts_stopped(Process &process);
+// Waits under the runtime lock for all vehicles to stop. False if another caller reclaimed the slot.
+bool wait_contexts_stopped(Process &process);
 // Registers the host drivers with the calling process's coreinit. Needs the runtime lock.
 void register_drivers(PPCContext *c);
 // An answer to an IPC message of the calling process's core waits for the core's IPC callback as an

@@ -65,6 +65,7 @@ FORWARD(IOS_IoctlvAsync)
 FORWARD(IPCBufPoolCreate)
 FORWARD(IPCBufPoolGetAttributes)
 FORWARD(OSDynLoad_Acquire)
+FORWARD(OSDynLoad_AcquireContainingModule)
 FORWARD(OSDynLoad_IsModuleLoaded)
 FORWARD(OSDynLoad_FindExport)
 FORWARD(OSDynLoad_SetAllocator)
@@ -76,12 +77,6 @@ FORWARD(COSError)
 FORWARD(COSVerbose)
 FORWARD(OSReadRegister16)
 FORWARD(OSWriteRegister16)
-
-// Recompiled modules are never unloaded, so there is no reference to take: handle 0, success.
-extern "C" void host_OSDynLoad_AcquireContainingModule(PPCContext *c) {
-    st32(ARG(2), 0);
-    RETURN(0);
-}
 
 // As in coreinit: the lock word holds the owning thread, +8 the recursion count and +0xC the
 // interrupt state to restore. A waiter yields, so that a holder on the same core can run.

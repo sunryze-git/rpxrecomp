@@ -311,6 +311,7 @@ int32_t destroy_queue(uint32_t pid, uint32_t handle) {
     while (!queue->receivers.empty()) wake(queue->receivers.front(), kDestroyed);
     while (!queue->senders.empty()) wake(queue->senders.front(), kDestroyed);
     *queue = Queue{};
+    ipc_retry_closes();
     return kOk;
 }
 
@@ -347,6 +348,7 @@ int32_t receive_message(Lock &lock, uint32_t pid, uint32_t handle, uint32_t out,
             queue->read = (queue->read + 1) % queue->capacity;
             queue->count--;
             if (out) ist32(out, message);
+            if (queue->count + 1 == queue->capacity) ipc_retry_closes();
             if (!queue->senders.empty()) wake(queue->senders.front(), kOk);
             return kOk;
         }

@@ -27,7 +27,7 @@ public:
         };
         Display &display;
         Recorder &recorder;
-        Process &process;
+        uint64_t instance;
         std::array<Scan, 2> scans;
     public:
         Producer(Display &display, Recorder &recorder, Process &process);
@@ -50,16 +50,31 @@ private:
     std::atomic<display::Arrangement> arrangement{display::Arrangement::Auto};
     std::atomic<bool> gamepad{true}, swap_screens{false}, sharp{false};
     std::atomic<double> gamepad_scale{1};
-    std::unordered_map<Process *, Frame> fronts;
-    std::unordered_set<Process *> closed_producers;
+    std::unordered_map<uint64_t, Frame> fronts;
+    std::unordered_set<uint64_t> closed_producers;
     std::array<std::array<ImagePtr,2>,2> saved;
     void prune_fronts();
     void collect();
     void drain();
     void replace(VkExtent2D pixels);
     void restore_surface();
-    display::ScreenLayout compose(const ImagePtr &to, float density, unsigned screens);
-    std::array<display::ScreenLayout, 4> ui_layouts;
+    // Holding a published scan image prevents its producer from reusing it for a later frame.
+    struct Composition {
+        ImagePtr tv, drc;
+        display::Arrangement arrangement;
+        bool swapped, sharp, live;
+        double scale;
+        bool operator==(const Composition &) const = default;
+    };
+    struct UiRing {
+        std::array<ImagePtr, 4> images;
+        size_t current = 0;
+        Composition source{};
+    };
+    std::array<UiRing, 4> ui_rings;
+    std::array<display::ScreenLayout, 4> ui_layouts{};
+    Composition composition(unsigned screens) const;
+    display::ScreenLayout compose(const ImagePtr &to, float density, const Composition &source);
 
 public:
     // The main thread reserves this recorder for presentation and display composition.
@@ -86,8 +101,12 @@ public:
     ImagePtr saved_frame(display::Output, unsigned set) const;
     // screens holds the bits 1 << display::kTv and 1 << display::kDrc. Both, the main window's, draw
     // the GamePad only while it is in the window (show_gamepad); the GamePad alone always draws it.
-    void compose_offscreen(const ImagePtr &target, unsigned screens = 3) { ui_layouts[screens & 3] = compose(target, 1, screens); }
-    // Where compose_offscreen last put the screens of that set.
+    void compose_offscreen(const ImagePtr &target, unsigned screens = 3) {
+        ui_layouts[screens & 3] = compose(target, 1, composition(screens));
+    }
+    // The Qt view samples this image on the same queue. Empty until the first flip.
+    VkImage ui_frame(unsigned screens, VkExtent2D extent);
+    // Where the last composition put the screens of that set.
     const display::ScreenLayout &layout_for(unsigned screens) const { return ui_layouts[screens & 3]; }
     // Returns false while hidden/minimized, on acquire timeout, or during surface recovery.
     bool present();

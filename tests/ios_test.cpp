@@ -436,6 +436,34 @@ void test_no_devices() {
     CHECK(open_device("/dev/ccr_uvc") == ios::kNotFound);
 }
 
+void test_exit_before_open_returns() {
+    sched_enter();
+    g_recorder->opened = ios::kKeep;
+    g_recorder->closed = -1;
+    CHECK(ios::open("/dev/test", 0) == ios::kKeep);
+    ios::answer_open(ios::current_request(), 81);
+    ios::close_process();
+    CHECK(g_recorder->closed == 81);
+    sched_leave();
+}
+
+void test_exit_during_close() {
+    struct Closing : ios::Device {
+        int calls = 0;
+        int32_t close(int32_t) override {
+            if (++calls == 1) ios::close_process();
+            return 0;
+        }
+    };
+    auto device = std::make_unique<Closing>();
+    auto *closing = device.get();
+    ios::register_device("/dev/closing", std::move(device));
+    sched_enter();
+    CHECK(ios::close(ios::open("/dev/closing", 0)) == 0);
+    CHECK(closing->calls == 1);
+    sched_leave();
+}
+
 void test_camera_unavailable() {
     constexpr uint32_t kBuffer = 0x10007000;
     memset(host(kBuffer), 0, 0x100);
@@ -508,6 +536,8 @@ int main() {
     test_pools();
     test_no_devices();
     test_camera_unavailable();
+    test_exit_before_open_returns();
+    test_exit_during_close();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("ios_test: ok");
     // The callback thread is still waiting on the stand-in lock.
