@@ -35,6 +35,11 @@ struct CafeUiHost {
     void (*launch)(void *user, uint64_t id);
     // Applies a preference. Keys:
     //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
+    //   "audio.latency": 0 low, 1 normal, 2 high, how much audio waits in the output queue. RECOMP_AUDIO_LATENCY
+    //     overrides it.
+    //   "audio.resampler": 0 linear, 1 cubic, how voices are resampled. RECOMP_AUDIO_RESAMPLER overrides it.
+    //   "audio.routing": 0 the TV and the GamePad together, 1 the TV alone, 2 the GamePad alone.
+    //     RECOMP_AUDIO_DEVICE overrides it.
     //   "paused": 1 pauses the guest threads, clock and audio, 0 resumes them.
     //   "gamepad": 0 hidden, 1 in the window with the TV and 2 in a window of its own (a view of the
     //     GamePad alone shows it whatever this says).

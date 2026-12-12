@@ -8,7 +8,8 @@ const CafeUiHost *host;
 
 // A setting: where it is kept (group/name), its default and range, the host key it is sent under (none
 // when the interface handles it alone), the environment variable a non-default value sets for the
-// next start, and whether it is read only at start.
+// next start (to env_value, or to the setting's own text when that is null), and whether it is read
+// only at start.
 struct Entry {
     const char *name, *group;
     QVariant fallback;
@@ -45,6 +46,10 @@ const std::vector<Entry> &entries() {
             {"muteAll", "audio", false},
             {"muteWhileMenu", "audio", false},
             {"muteInBackground", "audio", false},
+            {"audioLatency", "audio", 1, 0, 2, "audio.latency"},
+            {"resampler", "audio", 0, 0, 1, "audio.resampler"},
+            {"routing", "audio", 0, 0, 2, "audio.routing"},
+            {"outputDevice", "audio", QString(), 0, 0, nullptr, "RECOMP_AUDIO_OUTPUT", nullptr, true},
 
             {"deadzone", "controls", 0.1, 0, 0.5, "pad.deadzone"},
             {"trigger", "controls", 0.5, 0.1, 0.9, "pad.trigger"},
@@ -131,7 +136,8 @@ QVariant Preferences::saved(const QString &name) {
 
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     for (const Entry &entry : entries())
-        if (entry.env && saved(entry.name) != entry.fallback) set(entry.env, entry.env_value);
+        if (entry.env && saved(entry.name) != entry.fallback)
+            set(entry.env, entry.env_value ? entry.env_value : saved(entry.name).toString().toUtf8().constData());
 }
 
 void Preferences::sendVolume() {

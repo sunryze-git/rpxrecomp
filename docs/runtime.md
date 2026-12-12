@@ -122,7 +122,10 @@ can lose the last batch. Busy titles can write tens of MiB per second.
 | `RECOMP_MOTION` | Set GamePad motion with `frame,pitch,yaw,roll` in degrees. The first entry sets the starting pose. Later entries interpolate rotation at 60 frames per second |
 | `RECOMP_AUDIO_DUMP` | File to also write the mixed audio into (raw 16-bit stereo, 48 kHz) |
 | `RECOMP_AUDIO_AUX_RMS` | Log the foreground title's aux return RMS and the RMS change made by its callbacks, both after return gain and in 16-bit PCM units |
-| `RECOMP_AUDIO_DEVICE` | `tv` or `drc` to hear one device's mix; both are summed by default |
+| `RECOMP_AUDIO_DEVICE` | `tv` or `drc` to hear one device's mix, `both` (the default) to sum them. Overrides the Play setting ([audio](usage.md#audio)) |
+| `RECOMP_AUDIO_LATENCY` | `low`, `normal` or `high`: how much mixed audio waits in the output queue. Overrides the Latency setting |
+| `RECOMP_AUDIO_RESAMPLER` | `linear` or `cubic`: how voices are interpolated to the renderer's rate. Overrides the Resampling setting |
+| `RECOMP_AUDIO_OUTPUT` | Part of the name of the playback device to use, in any case. The host logs the names it finds when it opens audio. With no match it uses the system default |
 | `RECOMP_SYSCONFIG` | `name=b0,b1,...[;name=...]`: the bytes a system configuration item reads as, in stored order, for this run only. Nothing of it is saved, and a write by the program replaces it. It applies to `runtime/ucdb.cpp`, not to AUXIL's `/dev/usr_cfg` |
 | `RECOMP_SYSCONFIG_LOG` | Log each system configuration item the program reads or writes |
 | `RECOMP_KERNEL_LOG` | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |

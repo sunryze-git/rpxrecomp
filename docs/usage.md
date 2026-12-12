@@ -83,6 +83,22 @@ waits and submission count are averages per frame. These timings can overlap. Th
 work and waits, not GPU execution time. The last row counts new shader stages, pipelines and
 deferred draws over the sampling interval. For per-frame logs, set `RECOMP_LATTE_FRAME_STATS=1`.
 
+## Audio
+
+**Settings → Audio** has the volumes (master, TV and GamePad) and the muting options, and these
+output choices:
+
+| Setting | Effect |
+| --- | --- |
+| Latency | How much mixed audio waits in the output queue: Low keeps 25 ms queued or 20 ms plus one device buffer, whichever is more; Normal 50 ms or 45 ms plus one device buffer (the default, as before); High 100 ms or 95 ms plus one device buffer. Low answers sooner and can crackle when the host stalls; High survives stalls at the cost of delay. Applies at once |
+| Resampling | How a voice played at a different rate is interpolated. Linear (the default) is what the runtime always did; Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
+| Play | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
+| Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Needs a restart |
+
+`RECOMP_AUDIO_LATENCY`, `RECOMP_AUDIO_RESAMPLER`, `RECOMP_AUDIO_DEVICE` and `RECOMP_AUDIO_OUTPUT`
+set the same choices from the environment and win over the settings
+([environment](runtime.md#environment-variables)).
+
 ## Discord Rich Presence
 
 Sharing is off by default. Create an application named Cafe in the

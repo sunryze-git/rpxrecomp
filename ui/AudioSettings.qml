@@ -1,7 +1,10 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import Cafe.Ui
 
 Column {
+    id: page
+    property bool running: false
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
 
@@ -57,6 +60,58 @@ Column {
             onToggled: Preferences.set("muteInBackground", checked)
         }
     }
+
+    SettingGroup { text: "Output" }
+    SettingRow {
+        title: "Latency"
+        detail: "Lower is more responsive but can crackle on a slow device"
+        Segmented {
+            label: "Latency"
+            model: ["Low", "Normal", "High"]
+            currentIndex: values.audioLatency
+            onActivated: index => Preferences.set("audioLatency", index)
+        }
+    }
+    SettingRow {
+        title: "Resampling"
+        detail: "How sounds played at a different rate are interpolated. Cubic costs a little more CPU"
+        Segmented {
+            label: "Resampling"
+            model: ["Linear", "Cubic"]
+            currentIndex: values.resampler
+            onActivated: index => Preferences.set("resampler", index)
+        }
+    }
+    SettingRow {
+        title: "Play"
+        detail: "Hear the TV, the GamePad or both mixed together"
+        Segmented {
+            label: "Play"
+            model: ["Both", "TV", "GamePad"]
+            currentIndex: values.routing
+            onActivated: index => Preferences.set("routing", index)
+        }
+    }
+    SettingRow {
+        title: "Output device"
+        detail: "Part of the device's name, as listed in the log. Empty uses the system default"
+        TextField {
+            width: 210
+            Accessible.name: "Output device"
+            placeholderText: "System default"
+            color: Theme.ink
+            placeholderTextColor: Theme.muted
+            font.pixelSize: Theme.tBody
+            background: Rectangle {
+                color: Theme.raised2
+                radius: Theme.rSmall
+                border.color: parent.activeFocus ? Theme.accent : Theme.controlEdge
+            }
+            text: values.outputDevice
+            onTextEdited: Preferences.set("outputDevice", text)
+        }
+    }
+    RestartRow { running: page.running }
 
     ResetRow { group: "audio" }
 }

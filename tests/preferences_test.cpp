@@ -6,7 +6,7 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    struct State { double volume = -1, paused = -1, scaling = -1; } state;
+    struct State { double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1; } state;
     CafeUiHost host{};
     host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
@@ -14,6 +14,9 @@ int main() {
         if (!std::strcmp(name, "volume")) s.volume = value;
         else if (!std::strcmp(name, "paused")) s.paused = value;
         else if (!std::strcmp(name, "scaling")) s.scaling = value;
+        else if (!std::strcmp(name, "audio.latency")) s.latency = value;
+        else if (!std::strcmp(name, "audio.resampler")) s.resampler = value;
+        else if (!std::strcmp(name, "audio.routing")) s.routing = value;
     };
     Preferences::setHost(&host);
     {
@@ -88,6 +91,31 @@ int main() {
     prefs.set("muteAll", true);
     prefs.reset("audio");
     assert(state.volume == 1 && !prefs.integer("muteAll"));
+
+    // Output: the host hears each choice live and keeps it in range; the device waits for a restart
+    // and reaches the next start as the variable RECOMP_AUDIO_OUTPUT.
+    assert(state.latency == 1 && state.resampler == 0 && state.routing == 0);
+    assert(prefs.values()["outputDevice"].toString().isEmpty());
+    prefs.set("audioLatency", 0);
+    prefs.set("resampler", 1);
+    prefs.set("routing", 2);
+    assert(state.latency == 0 && state.resampler == 1 && state.routing == 2);
+    prefs.set("audioLatency", 7);
+    prefs.set("resampler", -3);
+    prefs.set("routing", 5);
+    assert(state.latency == 2 && state.resampler == 0 && state.routing == 2);
+    assert(!prefs.restartNeeded());
+    prefs.set("outputDevice", "Headphones");
+    assert(prefs.restartNeeded() && Preferences::saved("outputDevice").toString() == "Headphones");
+    static QByteArray device;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_AUDIO_OUTPUT")) device = value;
+    });
+    assert(device == "Headphones");
+    prefs.reset("audio");
+    assert(state.latency == 1 && state.resampler == 0 && state.routing == 0 && !prefs.restartNeeded());
+    device.clear();
+    Preferences::exportEnvironment([](const char *name, const char *) { assert(std::strcmp(name, "RECOMP_AUDIO_OUTPUT")); });
 
     // Graphics: the scale goes to the host and stays in range; vsync waits for a restart.
     double scale = 0;
