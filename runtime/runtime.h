@@ -327,7 +327,7 @@ void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
 void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
 // Starts a host worker thread owned by the current process (tracked by wait_threads_stopped) that
 // does not occupy an emulated PPC core or run guest code. Returns false in single-threaded tests.
-bool start_host_worker(const char *name, void (*body)(Process *));
+bool start_host_worker(const char *name, void (*body)(Process *), void (*wake)(Process *));
 // Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its
 // core runs other threads meanwhile.
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration);
@@ -351,6 +351,8 @@ void wake_threads_for_exit();
 void sched_sleep(uint64_t ticks);
 // With the runtime lock held: the calling thread stops for good when its process is exiting.
 void stop_thread_if_exiting();
+// End the host through its display loop. Called under the runtime lock.
+[[noreturn]] void request_host_exit(int status);
 // With the runtime lock held: waits until every host thread of an exiting process has stopped.
 void wait_threads_stopped(Process &process);
 // Starts a process's main thread, which runs its program.

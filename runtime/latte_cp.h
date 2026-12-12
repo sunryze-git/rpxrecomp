@@ -50,6 +50,7 @@ public:
               SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr,
               QueueOcclusion = nullptr);
     bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
+    bool submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     Result pump(unsigned budget);
     uint32_t read(uint32_t offset) const;
     uint32_t reg(uint32_t offset) const { return registers[offset / 4]; }

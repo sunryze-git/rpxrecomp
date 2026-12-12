@@ -91,6 +91,7 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 }
 void ppc_log_write(const char *, size_t) {}
 void sched_enter() { g_lock.lock(); }
+[[noreturn]] void request_host_exit(int) { abort(); }
 void sched_leave() { g_lock.unlock(); }
 void sched_notify(const void *) { g_wake.notify_all(); }
 void wake_threads_for_exit() { sched_notify(); }

@@ -38,6 +38,7 @@ Process::~Process() {
 
 std::mutex g_runtime_lock;
 void sched_enter() { g_runtime_lock.lock(); }
+[[noreturn]] void request_host_exit(int) { abort(); }
 void sched_leave() { g_runtime_lock.unlock(); }
 uint64_t os_ticks() {
     return std::chrono::steady_clock::now().time_since_epoch().count() * kTicksPerSecond / 1000000000ull;

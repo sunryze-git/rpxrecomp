@@ -6,6 +6,7 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <thread>
 
 void latte::render_draw(Processor &) {}
 static unsigned renderer_prepares{};
@@ -17,29 +18,30 @@ void latte::swap_frame() {}
 void latte::present() {}
 void latte::present_osscreen(uint32_t) {}
 void latte::set_cp_lock(void (*)(), void (*)()) {}
-static uint64_t submitted_work{};
-static uint64_t completed_work{};
+static std::atomic<uint64_t> submitted_work{};
+static std::atomic<uint64_t> completed_work{};
 static bool complete_after_snapshot{};
 static bool complete_on_wait{};
 static bool service_in_wait{};
 static unsigned occlusion_resets{};
 uint64_t latte::submit_work(bool) { return ++submitted_work; }
 uint64_t latte::completed_work() {
-    const auto snapshot = ::completed_work;
+    const auto snapshot = ::completed_work.load();
     if (complete_after_snapshot) {
         complete_after_snapshot = false;
-        ::completed_work = submitted_work;
+        ::completed_work = submitted_work.load();
     }
     return snapshot;
 }
 void latte::wait_work() {
-    if (complete_on_wait) ::completed_work = submitted_work;
+    if (complete_on_wait) ::completed_work = submitted_work.load();
 }
 std::optional<uint64_t> latte::sample_occlusion(bool) { return 0; }
 std::optional<latte::OcclusionSample> latte::queue_occlusion(bool) { return latte::OcclusionSample{}; }
 void latte::reset_occlusion() { ++occlusion_resets; }
 void latte::set_work_publisher(void (*)()) {}
 void mem_commit(uint32_t, uint32_t) { abort(); }
+namespace kernel { bool runs_coreinit() { return false; } }
 namespace kernel { std::pair<uint32_t, uint32_t> foreground_bucket(Process &) { return {}; } }
 
 extern "C" {
@@ -102,7 +104,18 @@ void sched_enter() { assert(locked++ == 0); }
 void sched_leave() { assert(locked-- == 1); }
 bool sched_unlock_raw() { return false; }
 void sched_relock_raw(bool) {}
-bool start_host_worker(const char *, void (*)(Process *)) { return false; }
+static bool threaded;
+static std::thread worker;
+static void (*wake_worker)(Process *);
+bool start_host_worker(const char *, void (*body)(Process *), void (*wake)(Process *)) {
+    if (!threaded) return false;
+    wake_worker = wake;
+    worker = std::thread([p = tls_process, body] {
+        ProcessScope scope(p);
+        body(p);
+    });
+    return true;
+}
 uint64_t os_ticks() { return ticks; }
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return addr && uint64_t(addr) + size <= sizeof ram ? ram + addr : nullptr;
@@ -128,7 +141,7 @@ bool hle_wait_until(PPCContext *, uint64_t deadline) {
         --locked;
         tick();
         ++locked;
-        completed_work = submitted_work;
+        completed_work = submitted_work.load();
     }
     return true;
 }
@@ -202,7 +215,7 @@ int main() {
         assert(callbacks.empty());
         assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == 0);
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, 1, 0, 5}) == 22);
-        completed_work = submitted_work;
+        completed_work = submitted_work.load();
         tick();
     }
     assert((callbacks == std::vector<uint32_t>{0x5550, 0x5554, 0x8880}));
@@ -253,7 +266,7 @@ int main() {
         assert(call(host_TCLSubmitToRing, {0x100, 14, 0x40, 0x48}) == 0);
         tick();
         assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0xAABBCCDD);
-        completed_work = submitted_work;
+        completed_work = submitted_work.load();
         tick();
         assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x12345678);
 
@@ -267,9 +280,25 @@ int main() {
         assert(call(host_TCLSubmitToRing, {0x100, 10, 0x40, 0x48}) == 0);
         tick();
         assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x12345678);
-        completed_work = submitted_work;
+        completed_work = submitted_work.load();
         tick();
         assert(call(host_TCLReadRegister, {0x8004 / 4, 0x60}) == 0 && ld32(0x60) == 0x23456789);
+    }
+    if (latte::render_enabled()) {
+        uint32_t cursor = 0x100;
+        for (uint32_t value : {0xC0044700u, 0x528u, 0x212u, 0x20000000u, 0xAABBCCDDu, 0u,
+                               0xC0024600u, 0x115u, 0x212u, 0u}) {
+            st32(cursor, value);
+            cursor += 4;
+        }
+        st32(0x210, 0x12345678);
+        st32(0x40, 0);
+        assert(call(host_TCLSubmitToRing, {0x100, 10, 0x40, 0x48}) == 0);
+        tick();
+        completed_work = submitted_work.load();
+        tick();
+        assert(ld32(0x210) == 0);
+        st32(0x40, 0x20000000);
     }
     // An unlimited timeout must not wrap the deadline: the wait lasts until the stamp retires.
     st32(0x100, 0xC0001000);
@@ -350,8 +379,41 @@ int main() {
     assert(avm_call("__AVMGetTVGammaDC", {0x70}) && ld32(0x70) == std::bit_cast<uint32_t>(0.8f));
     assert(avm_call("__AVMGetDRCGammaDC", {0x70}) && ld32(0x70) == 0x3F800000);
     Process other;
+    other.mem = ram;
     ProcessScope second(&other);
     assert(avm::scan_buffers(scans) && !scans[0].flips && !scans[1].flips);
     assert(!avm_call("AVMIsDRCFirstFlippDone"));
+    service = nullptr;
+    threaded = true;
+    st32(0x40, 0x20000000);
+    for (uint32_t i = 1; i <= 32; ++i) {
+        st32(0x100, 0xC0044700);
+        st32(0x104, 0x528);
+        st32(0x108, 0x212);
+        st32(0x10C, 0x20000000);
+        st32(0x110, i);
+        st32(0x114, 0);
+        assert(call(host_TCLSubmitToRing, {0x100, 6, 0x40, 0x48}) == 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            assert(std::chrono::steady_clock::now() < deadline);
+            completed_work = submitted_work.load();
+            assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0);
+            std::this_thread::yield();
+        } while (ld64(0x58) < i);
+        assert(ld32(0x210) == i);
+    }
+    if (latte::render_enabled()) {
+        auto before = submitted_work.load();
+        assert(call(host_TCLWriteRegister, {0xC128 / 4, 0x40000000}) == 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (submitted_work.load() == before) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    }
+    other.exiting = true;
+    wake_worker(&other);
+    worker.join();
     puts("latte_tcl_test: ok");
 }

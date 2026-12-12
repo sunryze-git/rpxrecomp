@@ -306,7 +306,8 @@ void fatal(const char *format, ...) {
     vsnprintf(message, sizeof message, format, args);
     va_end(args);
     crash_report(message);
-    exit(1);
+    // Fatal errors can occur inside the renderer, where normal teardown cannot run.
+    std::_Exit(1);
 }
 
 namespace {

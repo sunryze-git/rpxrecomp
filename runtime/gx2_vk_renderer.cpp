@@ -480,16 +480,9 @@ public:
             capture(c.recorder, shown.images[display::kTv], (prefix+"tv.png").c_str());
             capture(c.recorder, shown.images[display::kDrc], (prefix+"drc.png").c_str());
             if (shots.empty()) {
-                // Layer and driver exit handlers may be registered by first use.
-                // Tear down while both libraries and the SDL main loop are alive.
-                shown = {};
-                drain();
-                last_process = nullptr;
-                last_context = nullptr;
-                processes.clear();
-                display::close();
                 guard.unlock();
-                std::exit(display::validation_results().clean() ? 0 : 1);
+                display::quit(0);
+                return;
             }
         }
         draws = 0;

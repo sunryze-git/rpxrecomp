@@ -206,12 +206,17 @@ void Processor::reset() {
 }
 
 bool Processor::submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
+    if (bytes.size() >= kRingWords * 4u) return false;
+    return submit_owned({bytes.begin(), bytes.end()}, flags, timestamp);
+}
+
+bool Processor::submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
     bool fence = flags & 0x20000000;
     size_t words = bytes.size() / 4 + (fence ? 6 : 0);
     if (error || bytes.empty() || bytes.size() % 4 || (flags & 0x00800000) ||
         words >= kRingWords - queued_words) return false;
     uint64_t stamp = fence ? submitted + 1 : 0;
-    queue.push_back({{bytes.begin(), bytes.end()}, stamp, fence && !(flags & 0x00200000)});
+    queue.push_back({std::move(bytes), stamp, fence && !(flags & 0x00200000)});
     if (fence) submitted = stamp;
     timestamp = submitted;
     queued_words += words;
@@ -822,6 +827,7 @@ Result Processor::packet(Cursor &cursor) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address,8);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
+                if (wait_for_writeback(address, 8)) return Result::Waiting;
                 const bool begin = address < 8 || !open_queries.contains(address - 8);
                 auto apply_immediate = [&](uint64_t sample) {
                     publish_completed_writes();

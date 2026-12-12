@@ -227,7 +227,7 @@ namespace {
 void launch(PPCContext *c, const char *name) {
     uint64_t title = arg_u64(c, 3);
     log_line("%s: title %016llx", name, (unsigned long long)title);
-    if (!kernel::system_mode()) exit(0);
+    if (!kernel::system_mode()) request_host_exit(0);
     kernel::launch_title(title);
 }
 } // namespace

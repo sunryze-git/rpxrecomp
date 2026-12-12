@@ -1,5 +1,6 @@
 // Guest threads and the coreinit synchronization primitives.
 #include "display.h"
+#include "gx2.h"
 #include "kernel.h"
 #include "runtime.h"
 #include <algorithm>
@@ -633,20 +634,29 @@ HLE_UNLOCKED(RecompSystemThreadEntry) {
 struct HostWorkerStart {
     Process *process;
     void (*body)(Process *);
+    void (*wake)(Process *);
 };
+static std::vector<HostWorkerStart *> host_workers;
+static bool shutting_down;
+
 void *host_worker_main(void *arg) {
     std::unique_ptr<HostWorkerStart> start((HostWorkerStart *)arg);
     ProcessScope scope(start->process);
     crash_thread_init();
     start->body(start->process);
     sched_enter();
+    std::erase(host_workers, start.get());
+    sched_notify(&host_workers);
     host_thread_ended(*start->process);
     sched_leave();
     return nullptr;
 }
 
-bool start_host_worker(const char *, void (*body)(Process *)) {
-    spawn_host_thread(host_worker_main, new HostWorkerStart{&current_process(), body});
+bool start_host_worker(const char *, void (*body)(Process *), void (*wake)(Process *)) {
+    if (shutting_down) request_host_exit(0);
+    auto *worker = new HostWorkerStart{&current_process(), body, wake};
+    host_workers.push_back(worker);
+    spawn_host_thread(host_worker_main, worker);
     return true;
 }
 
@@ -850,6 +860,8 @@ void sched_notify(const void *key) {
 }
 
 void wake_threads_for_exit() {
+    for (auto *worker : host_workers)
+        if (worker->process->exiting) worker->wake(worker->process);
     sched_notify();
     for (pthread_cond_t &available : g_core_available) pthread_cond_broadcast(&available);
     pthread_cond_broadcast(&g_interrupt_available);
@@ -951,10 +963,25 @@ void threads_start_main(uint32_t entry) {
     }).detach();
 }
 
+[[noreturn]] void request_host_exit(int status) {
+    display::quit(status);
+    core_release();
+    sched_leave();
+    for (;;) pause();
+}
+
 void threads_run_display() {
     int status = display::run();
     // Exit handlers release the renderer: keep guest threads out of the runtime meanwhile.
     sched_enter();
+    shutting_down = true;
+    for (Process *process : processes()) process->exiting = true;
+    while (!host_workers.empty()) {
+        for (auto *worker : host_workers) worker->process->exiting = true;
+        wake_threads_for_exit();
+        sched_wait(&host_workers);
+    }
+    if (!gx2::finish_renderer() && !status) status = 1;
     exit(status);
 }
 

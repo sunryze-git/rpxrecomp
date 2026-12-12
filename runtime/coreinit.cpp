@@ -64,11 +64,11 @@ HLE(OSFatal) { fatal("OSFatal: %s", guest_string(ARG(0))); }
 // A title ends its process; root, or a program run alone, ends the host.
 HLE(exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();
-    exit((int)ARG(0));
+    request_host_exit((int)ARG(0));
 }
 HLE(_Exit) {
     if (kernel::exit_process()) stop_thread_if_exiting();
-    exit((int)ARG(0));
+    request_host_exit((int)ARG(0));
 }
 
 HLE_UNLOCKED(memcpy) { memcpy(MEM(ARG(0)), MEM(ARG(1)), ARG(2)); }
