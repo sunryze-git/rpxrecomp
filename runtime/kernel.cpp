@@ -798,6 +798,9 @@ constexpr SystemCall kSystemCalls[] = {
     {0x77, "GetSecCodeGenMode", sc_get_codegen_mode},
     {0x78, "CodegenCopy", sc_codegen_copy},
     {0x79, "RootLoadShared", sc_root_load_shared},
+    // OSSetExceptionCallbackEx stores the callbacks in coreinit. The kernel marks the exception
+    // in a process mask (0xFFF13AB4), but the host does not deliver these exceptions.
+    {0x7A, "SetExceptionCallback", sc_return_zero},
     {0x7F, "GetSystemMode", sc_get_system_mode},
     {0x80, "SetShellCallback", sc_set_shell_callback},
     {0x81, "ZeroProcessMemory", sc_zero_process_memory},
