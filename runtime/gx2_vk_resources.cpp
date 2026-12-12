@@ -1,5 +1,6 @@
 #include "gx2_vk_resources.h"
 #include "gx2_vk_scale.h"
+#include "host_workers.h"
 #include "latte_cp.h"
 #include "latte_formats.h"
 #include "platform.h"
@@ -1127,24 +1128,28 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
     if (memory) scope.emplace(memory);
     uint32_t width, height;
     auto rows = read_level(to,0,dst_layer,width,height,depth_layout);
-    for (uint32_t y = rect[1]; y < bottom; ++y) {
-        for (uint32_t x = rect[0]; x < right; ++x) {
-            auto *dst = rows.data() + (size_t(y)*width + x)*stride;
-            const size_t i = size_t(y)*image->extent.width + x;
-            if (mode & 4) {
-                uint32_t value;
-                std::memcpy(&value,depth_values.data()+i*4,4);
-                const bool unorm = image->format == VK_FORMAT_D24_UNORM_S8_UINT;
-                const float z = unorm ? (value & 0xffffffu) / 16777215.f : std::bit_cast<float>(value);
-                const unsigned count = format == 5 ? 2u : (format == 0x11 || format == 0x12) ? 3u : 4u;
-                if (format == 0x12) value = latte::pack_depth24_float(z);
-                else if (count < 4) value = std::lround(std::clamp(double(z),0.,1.) * ((1u << (8*count))-1));
-                else value = std::bit_cast<uint32_t>(z);
-                for (unsigned n = 0; n < count; ++n) dst[n] = value >> (8*n);
+    host_workers::shared().parallel_for(bottom - rect[1],32,[&](size_t first, size_t end) {
+        first += rect[1];
+        end += rect[1];
+        for (uint32_t y = uint32_t(first); y < end; ++y) {
+            for (uint32_t x = rect[0]; x < right; ++x) {
+                auto *dst = rows.data() + (size_t(y)*width + x)*stride;
+                const size_t i = size_t(y)*image->extent.width + x;
+                if (mode & 4) {
+                    uint32_t value;
+                    std::memcpy(&value,depth_values.data()+i*4,4);
+                    const bool unorm = image->format == VK_FORMAT_D24_UNORM_S8_UINT;
+                    const float z = unorm ? (value & 0xffffffu) / 16777215.f : std::bit_cast<float>(value);
+                    const unsigned count = format == 5 ? 2u : (format == 0x11 || format == 0x12) ? 3u : 4u;
+                    if (format == 0x12) value = latte::pack_depth24_float(z);
+                    else if (count < 4) value = std::lround(std::clamp(double(z),0.,1.) * ((1u << (8*count))-1));
+                    else value = std::bit_cast<uint32_t>(z);
+                    for (unsigned n = 0; n < count; ++n) dst[n] = value >> (8*n);
+                }
+                if (stencil) dst[format == 0x1c ? 4 : 3] = stencils[i];
             }
-            if (stencil) dst[format == 0x1c ? 4 : 3] = stencils[i];
         }
-    }
+    });
     if (!depth_order && layout.tile_mode <= 1) {
         const uint32_t base = to.image + dst_layer*layer_bytes;
         const bool contiguous = !rect[0] && right == layout.pitch;
