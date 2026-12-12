@@ -633,7 +633,7 @@ struct Packet {
     uint32_t deferred_idx = UINT32_MAX;
     uint32_t tex_first{}, tex_count{};
     uint32_t count{}, instances{};
-    uint16_t attachment_idx{}, dynamic_idx{};
+    uint16_t attachment_idx{}, dynamic_idx{}, back_dynamic_idx = UINT16_MAX;
 };
 ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
                     uint32_t address, uint32_t offset, bool last) {
@@ -935,6 +935,20 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
     extent.height = std::min(extent.height, std::max(1u, target.image->extent.height >> mip));
 }
 
+void polygon_offset(Device &dev, const State &s, DrawState &d, bool back) {
+    const unsigned face = back ? 2 : 0;
+    d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
+    d.bias_slope = s.polygon_offset[face];
+    d.bias_constant = s.polygon_offset[face+1];
+    d.float_bias = false;
+    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
+        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
+        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
+        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
+    }
+    d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
+}
+
 bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, abi::StageData &vs) {
     const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
     const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
@@ -969,17 +983,7 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, ab
     d.back = s.back_stencil ? stencil_state(s.stencil_back, s.stencil_back_mask) : d.front;
     d.front_face = s.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     d.cull = (s.cull_front ? VK_CULL_MODE_FRONT_BIT : 0) | (s.cull_back ? VK_CULL_MODE_BACK_BIT : 0);
-    const bool front = s.polygon_offset_front && !s.cull_front;
-    d.depth_bias = front || (s.polygon_offset_back && !s.cull_back);
-    unsigned face = front ? 0 : 2;
-    d.bias_slope = s.polygon_offset[face];
-    d.bias_constant = s.polygon_offset[face+1];
-    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
-        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
-        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
-        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
-    }
-    d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
+    polygon_offset(dev,s,d,s.cull_front);
     d.line_width = dev.enabled.wideLines ? std::clamp(s.line_width, dev.properties.limits.lineWidthRange[0],
                                                       dev.properties.limits.lineWidthRange[1]) : 1.f;
     std::copy_n(s.blend_constant, 4, d.constants);
@@ -1954,6 +1958,25 @@ struct Raster::Impl {
                 last_ib_off = indices.offset;
             }
             vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, 0, sizeof(draw.push), &draw.push);
+            if (draw.back_dynamic_idx != UINT16_MAX) {
+                // Keep primitive order for blending and stencil. Only one of the two passes survives culling.
+                const bool strip = draw_states[draw.dynamic_idx].primitive == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                for (uint32_t instance = 0; instance < draw.instances; ++instance) {
+                    for (uint32_t first = 0; first+2 < draw.count; first += strip ? 1 : 3) {
+                        for (auto idx : {draw.dynamic_idx,draw.back_dynamic_idx}) {
+                            auto dyn = draw_states[idx];
+                            if (strip && (first & 1)) dyn.front_face = dyn.front_face == VK_FRONT_FACE_CLOCKWISE
+                                ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+                            dyn.record(device,cmd,has_last_dynamic ? &last_dynamic : nullptr);
+                            last_dynamic = dyn;
+                            has_last_dynamic = true;
+                            vkCmdDrawIndexed(cmd,3,1,first,0,instance);
+                        }
+                    }
+                }
+                last_dynamic_idx = UINT16_MAX;
+                continue;
+            }
             if (!has_last_dynamic || draw.dynamic_idx != last_dynamic_idx) {
                 const auto &dyn = draw_states[draw.dynamic_idx];
                 dyn.record(device, cmd, has_last_dynamic ? &last_dynamic : nullptr);
@@ -3148,13 +3171,21 @@ struct Raster::Impl {
             att_idx = uint16_t(batch_attachments.size());
             batch_attachments.push_back(att);
         }
-        uint16_t dyn_idx;
-        if (!batch_draw_states.empty() && same_draw_state(batch_draw_states.back(), dyn)) {
-            dyn_idx = uint16_t(batch_draw_states.size() - 1);
-        } else {
-            dyn_idx = uint16_t(batch_draw_states.size());
-            batch_draw_states.push_back(dyn);
+        uint16_t back_dyn_idx = UINT16_MAX;
+        if (!dyn.cull && topology_class(dyn.primitive) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+            (s.polygon_offset_front != s.polygon_offset_back ||
+             (s.polygon_offset_front && (s.polygon_offset[0] != s.polygon_offset[2] ||
+                                         s.polygon_offset[1] != s.polygon_offset[3])))) {
+            auto back = dyn;
+            back.cull = VK_CULL_MODE_FRONT_BIT;
+            polygon_offset(device,s,back,true);
+            back_dyn_idx = uint16_t(batch_draw_states.size());
+            batch_draw_states.push_back(back);
+            dyn.cull = VK_CULL_MODE_BACK_BIT;
         }
+        if (batch_draw_states.empty() || !same_draw_state(batch_draw_states.back(),dyn))
+            batch_draw_states.push_back(dyn);
+        const uint16_t dyn_idx = uint16_t(batch_draw_states.size()-1);
         abi::PushConstants push{};
         push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft);
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft);
@@ -3253,6 +3284,7 @@ struct Raster::Impl {
         pkt.instances = instances;
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
+        pkt.back_dynamic_idx = back_dyn_idx;
     }
 };
 

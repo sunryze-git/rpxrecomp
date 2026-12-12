@@ -9,6 +9,7 @@
 #include "avm.h"
 #include <cassert>
 #include <bit>
+#include <cmath>
 #include <cstdarg>
 #include <functional>
 #include <set>
@@ -1162,6 +1163,22 @@ void polygon_offset(latte::Processor &cp) {
         else if (enable) assert(value > 0.5f);
         else assert(std::abs(value - 0.5f) < 0.00001f);
     }
+    const auto read_depth = [&](uint32_t enable) {
+        submit(cp,{0x28814/4,enable,0x28E0C/4,std::bit_cast<uint32_t>(-180.f),0xC0012D00,3,2},false);
+        assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
+        float value;
+        std::memcpy(&value,MEM(to.image),4);
+        return value;
+    };
+    const auto front_only = read_depth(0x800);
+    const auto both = read_depth(0x1800);
+    for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
+    const auto reverse_front_only = read_depth(0x800);
+    const auto reverse_both = read_depth(0x1800);
+    assert(std::min(front_only,reverse_front_only) == 0.5f);
+    assert(std::max(front_only,reverse_front_only) > 0.5f);
+    assert(std::min(both,reverse_both) < 0.5f && std::max(both,reverse_both) > 0.5f);
+    assert((front_only > 0.5f) == (both > 0.5f));
 }
 
 void target_array_views(bool depth) {
