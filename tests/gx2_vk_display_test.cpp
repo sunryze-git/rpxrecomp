@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 #include <string_view>
@@ -36,8 +37,8 @@ extern "C" VkResult __wrap_vkBeginCommandBuffer(VkCommandBuffer cmd, const VkCom
     ++beginnings;
     return __real_vkBeginCommandBuffer(cmd, info);
 }
-extern "C" void __real_vkCmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
-extern "C" void __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+namespace {
+void trace_barrier(const VkDependencyInfo *info) {
     for (unsigned i = 0; acquired_image && i < info->imageMemoryBarrierCount; ++i) {
         const auto &b = info->pImageMemoryBarriers[i];
         if (b.image == acquired_image) {
@@ -46,17 +47,53 @@ extern "C" void __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDepend
             break;
         }
     }
-    __real_vkCmdPipelineBarrier2(cmd, info);
 }
-extern "C" VkResult __real_vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
-extern "C" VkResult __wrap_vkQueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
-    if (next_submit != VK_SUCCESS) return std::exchange(next_submit, VK_SUCCESS);
+// Returns false for an injected failure.
+bool trace_submit(uint32_t count, const VkSubmitInfo2 *submits) {
+    if (next_submit != VK_SUCCESS) return false;
     for (unsigned n = 0; n < count; ++n)
         for (unsigned i = 0; i < submits[n].waitSemaphoreInfoCount; ++i) {
             const auto &wait = submits[n].pWaitSemaphoreInfos[i];
             if (wait.semaphore == acquired_signal) acquire_wait = wait.stageMask;
         }
+    return true;
+}
+}
+extern "C" void __real_vkCmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo *);
+extern "C" void __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    trace_barrier(info);
+    __real_vkCmdPipelineBarrier2(cmd, info);
+}
+extern "C" VkResult __real_vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
+extern "C" VkResult __wrap_vkQueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
+    if (!trace_submit(count, submits)) return std::exchange(next_submit, VK_SUCCESS);
     return __real_vkQueueSubmit2(q, count, submits, fence);
+}
+namespace {
+// A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
+PFN_vkCmdPipelineBarrier2 barrier2_khr;
+PFN_vkQueueSubmit2 submit2_khr;
+void traced_barrier2_khr(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    trace_barrier(info);
+    barrier2_khr(cmd, info);
+}
+VkResult traced_submit2_khr(VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
+    if (!trace_submit(count, submits)) return std::exchange(next_submit, VK_SUCCESS);
+    return submit2_khr(q, count, submits, fence);
+}
+}
+extern "C" PFN_vkVoidFunction __real_vkGetDeviceProcAddr(VkDevice, const char *);
+extern "C" PFN_vkVoidFunction __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    auto function = __real_vkGetDeviceProcAddr(device, name);
+    if (function && !std::strcmp(name, "vkCmdPipelineBarrier2KHR")) {
+        barrier2_khr = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(traced_barrier2_khr);
+    }
+    if (function && !std::strcmp(name, "vkQueueSubmit2KHR")) {
+        submit2_khr = reinterpret_cast<PFN_vkQueueSubmit2>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(traced_submit2_khr);
+    }
+    return function;
 }
 extern "C" VkResult __real_vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t *);
 extern "C" VkResult __wrap_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR s, uint64_t t, VkSemaphore sem, VkFence f, uint32_t *i) {

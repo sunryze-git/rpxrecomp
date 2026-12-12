@@ -15,6 +15,7 @@
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
+#include "gx2_vk_scale.h"
 #include <sys/mman.h>
 #include <sys/resource.h>
 void check_pipeline_archive(gx2::vk::Device &);
@@ -48,9 +49,7 @@ thread_local bool fail_staging{};
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
 thread_local unsigned sampled_depth_layers{};
-}
-extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
-extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+void count_barrier(const VkDependencyInfo *info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto &barrier = info->pImageMemoryBarriers[i];
         const auto &range = barrier.subresourceRange;
@@ -64,7 +63,40 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuff
             (barrier.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT))
             ++sampled_copies;
     }
+}
+void count_render_scope() {
+    if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
+    ++render_scopes;
+}
+// A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
+PFN_vkCmdPipelineBarrier2 barrier2_khr;
+PFN_vkCmdBeginRendering begin_rendering_khr;
+VKAPI_ATTR void VKAPI_CALL counted_barrier2_khr(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    count_barrier(info);
+    barrier2_khr(cmd,info);
+}
+VKAPI_ATTR void VKAPI_CALL counted_begin_rendering_khr(VkCommandBuffer cmd, const VkRenderingInfo *info) {
+    count_render_scope();
+    begin_rendering_khr(cmd,info);
+}
+}
+extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    count_barrier(info);
     __real_vkCmdPipelineBarrier2(cmd,info);
+}
+extern "C" decltype(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    auto function = __real_vkGetDeviceProcAddr(device,name);
+    if (function && !strcmp(name,"vkCmdPipelineBarrier2KHR")) {
+        barrier2_khr = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(counted_barrier2_khr);
+    }
+    if (function && !strcmp(name,"vkCmdBeginRenderingKHR")) {
+        begin_rendering_khr = reinterpret_cast<PFN_vkCmdBeginRendering>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(counted_begin_rendering_khr);
+    }
+    return function;
 }
 extern "C" decltype(vkCreateQueryPool) __real_vkCreateQueryPool;
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *info,
@@ -125,8 +157,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdBeginRendering(VkCommandBuffer,const VkRenderingInfo *);
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRendering(VkCommandBuffer cmd,const VkRenderingInfo *info) {
-    if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
-    ++render_scopes;
+    count_render_scope();
     __real_vkCmdBeginRendering(cmd,info);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache,
@@ -2750,6 +2781,66 @@ void whole_quad_gradient(latte::Processor &cp) {
     draw(cp,false);
 }
 
+// At any render scale gl_FragCoord counts guest pixels: KILLGT R0.x, C0.x keeps the columns left of C0.x.
+void render_scale(latte::Processor &cp) {
+    using gx2::vk::parse_render_scale;
+    assert(parse_render_scale(nullptr) == 1 && parse_render_scale("0.5") == 0.5f && parse_render_scale("4") == 4);
+    assert(parse_render_scale("0.7") == 1 && parse_render_scale("4.5") == 1 && parse_render_scale("2x") == 1);
+    auto cf = [](unsigned pc, uint32_t lo, uint32_t hi) {
+        gpu_word(ps+8*pc,lo); gpu_word(ps+8*pc+4,hi);
+    };
+    draw(cp,false);
+    gpu_word(ps,0);
+    draw(cp,true);
+    constexpr unsigned wqm = 1u << 30;
+    cf(0,4,8u << 26);
+    cf(1,5,(8u << 26) | wqm);
+    cf(2,6,(1u << 23) | (1u << 22));
+    cf(3,3 << 15,(0x28u << 23) | (1u << 21) | (4 << 3) | (4 << 6) | (5 << 9));
+    cf(4,(1u << 31) | (256 << 13),0x2Du << 7);
+    cf(5,1u << 31,(0x19 << 7) | (1 << 4) | (2 << 21));
+    cf(6,7 | (2 << 16),3 | (0x688 << 9)); cf(7,0,0);
+    // Below 1x the columns next to the edge mix both sides.
+    auto check = [](unsigned size, bool green, unsigned edge) {
+        const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixels.size() == 4*size*size);
+        for (unsigned y = 0; y < size; ++y)
+            for (unsigned x = 0; x < size; ++x) {
+                const auto *p = &pixels[4*(y*size+x)];
+                if (x <= edge - 2) assert(p[0] && !p[1]);
+                if (x >= edge + 2) assert(!p[0] && p[1] == (green ? 255 : 0));
+            }
+    };
+    submit(cp,{0x286CC/4,1 << 8, 0x30000/4,std::bit_cast<uint32_t>(15.f),0x28844/4,8,0xC0012D00,3,2});
+    check(32,true,15);
+    // Targets below 128 px stay native below 1x, so repeat on a cleared 128 px one.
+    constexpr uint32_t wide = 0x40000, size = 128;
+    auto s = fixture_surface(wide);
+    s.width = s.height = size;
+    gx2::calc_surface(s);
+    std::memset(ram + wide,0,s.image_size);
+    const auto half = std::bit_cast<uint32_t>(float(size/2));
+    auto draw_wide = [&](unsigned edge) {
+        submit(cp,{0x28040/4,wide >> 8,0x28060/4,(255 << 10) | 15,0x28244/4,(size << 16) | size,
+                   0x2843C/4,half,0x28440/4,half,0x28444/4,half,0x28448/4,half,
+                   0x30000/4,std::bit_cast<uint32_t>(float(edge)),0xC0012D00,3,2},false);
+        gx2::renderer().scan_surface(s,display::kTv,size,size);
+        gx2::renderer().swap();
+        check(size,false,edge);
+    };
+    draw_wide(15);
+    // Without RECOMP_LATTE_RENDER_SCALE, the host's setting changes the scale between draws, replacing
+    // the target's copy. Each draw moves the edge right, so each must draw its own columns.
+    if (!std::getenv("RECOMP_LATTE_RENDER_SCALE")) {
+        unsigned edge = 15;
+        for (const double scale : {2.0,0.5,1.0}) {
+            gx2::vk::set_render_scale(scale);
+            assert(gx2::vk::render_scale() == scale);
+            draw_wide(edge += 16);
+        }
+    }
+}
+
 void stream_capture(latte::Processor &cp) {
     constexpr uint32_t address = 0x8000, saved = 0x4100;
     uint32_t end = (0x28u << 23) | (1u << 21) | (1 << 3) | (4 << 6) | (5 << 9);
@@ -4435,6 +4526,7 @@ int main(int argc, char **argv) {
             else if (name == "hle-saved-frames") hle_saved_frames();
             else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
+            else if (name == "render-scale") render_scale(cp);
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {
@@ -4523,7 +4615,8 @@ int main(int argc, char **argv) {
         unsupported_shader(cp);
         stream_capture(cp);
         geometry_rings(cp);
-        whole_quad_gradient(cp);
+        // Quads and derivatives are in host pixels, so only native size gives the guest's.
+        if (gx2::vk::render_scale() == 1) whole_quad_gradient(cp);
         jump(cp);
         high_multiply(cp);
         shader_loop(cp);

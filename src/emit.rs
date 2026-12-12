@@ -847,6 +847,10 @@ fn tables<'a>(
         writeln!(text, "  .{field} = {value},").unwrap();
     }
     text.push_str("};\n");
+    text.push_str(
+        "#ifdef RECOMP_X86_LEVEL\n__attribute__((visibility(\"default\"))) const unsigned recomp_x86_level = \
+         RECOMP_X86_LEVEL;\n#endif\n",
+    );
     image.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     (text, image, blobs)
 }
