@@ -157,8 +157,8 @@ bundles+=(
     "browser:00050030/1001210a:--slot overlay"
     "dlmgr:00050030/1001810a:--slot overlay"
 )
-# Some dumps have eShop metadata but no program.
-if [[ -f $titles/00050030/1001410a/code/wave.rpx ]]; then
+# The eShop still panics on NSSL certificate export. Only build it with --title eshop.
+if ((${#selected_titles[@]})) && [[ -f $titles/00050030/1001410a/code/wave.rpx ]]; then
     bundles+=("eshop:00050030/1001410a:--slot overlay")
 fi
 
