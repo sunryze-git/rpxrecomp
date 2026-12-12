@@ -908,6 +908,8 @@ HLE_UNLOCKED(AXVoiceIsProtected) { RETURN(0); }
 HLE_UNLOCKED(AXInitProfile) { RETURN(0); }
 HLE_UNLOCKED(AXGetSwapProfile) { RETURN(0); }
 HLE_UNLOCKED(AXGetMaxVoices) { RETURN(kVoiceCount); }
+// snd_core only logs "Not yet implemented" here (0x0200B298), so the call changes nothing.
+HLE_UNLOCKED(AXSetMaxVoices) { RETURN(0); }
 HLE_UNLOCKED(AXGetMode) { RETURN(0); }
 HLE_UNLOCKED(AXGetDeviceMode) {
     st32(ARG(1), 0);
