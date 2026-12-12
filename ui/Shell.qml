@@ -37,7 +37,13 @@ Item {
     function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
     function step(forward) {
         const current = Window.window.activeFocusItem
-        const from = current && inPage(current) ? current : pages.item
+        const entering = !(current && inPage(current))
+        // A page that is one control, like the log, takes the focus itself.
+        if (entering && forward && pages.item?.activeFocusOnTab) {
+            pages.item.forceActiveFocus(Qt.TabFocusReason)
+            return
+        }
+        const from = entering ? pages.item : current
         const next = from?.nextItemInFocusChain(forward)
         if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
         else if (!forward) focusTab()
