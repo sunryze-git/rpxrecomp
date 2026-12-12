@@ -83,6 +83,45 @@ Column {
     RestartRow { running: page.running }
     ResetRow { group: "engine" }
 
+    SettingGroup { text: "Debug" }
+    SettingRow {
+        title: "Wireframe"
+        detail: "Draw triangles as lines. Takes effect at once."
+        CafeSwitch {
+            label: "Wireframe"
+            checked: values.wireframe
+            onToggled: Preferences.set("wireframe", checked)
+        }
+    }
+    SettingRow {
+        title: "Draw without color"
+        detail: "Leave out the color of the draws numbered below, in every frame. They still run, so depth and later passes keep working."
+        CafeSwitch {
+            label: "Draw without color"
+            checked: values.maskDraws
+            onToggled: Preferences.set("maskDraws", checked)
+        }
+    }
+    SettingRow {
+        title: "First draw"
+        detail: "Counted from 0 at the start of each frame. RECOMP_LATTE_FRAME_STATS shows how many a frame has."
+        NumberField {
+            label: "First draw"
+            value: values.maskFirst
+            onEdited: value => Preferences.set("maskFirst", value)
+        }
+    }
+    SettingRow {
+        title: "Last draw"
+        detail: "The last draw to leave without color"
+        NumberField {
+            label: "Last draw"
+            value: values.maskLast
+            onEdited: value => Preferences.set("maskLast", value)
+        }
+    }
+    ResetRow { group: "debug" }
+
     SettingGroup { text: "Discord Rich Presence" }
     SettingRow {
         title: "Application ID"

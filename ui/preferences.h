@@ -14,7 +14,7 @@ class Preferences : public QObject {
     // sharpening, brightness, contrast, saturation, fullscreen),
     // graphics (resolutionScale, anisotropy, vsync, performanceOverlay and the overlay* items it shows: Fps,
     // FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
-    // keyboard ("bind.a" and so on, a Qt::Key), appearance and engine.
+    // keyboard ("bind.a" and so on, a Qt::Key), appearance, engine and debug.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
     // Whether the menu covers the guest. The menu can pause or mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)

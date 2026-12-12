@@ -208,6 +208,7 @@ struct Candidate {
             {"depthBiasClamp", &core.depthBiasClamp},
             {"dualSrcBlend", &core.dualSrcBlend},
             {"logicOp", &core.logicOp},
+            {"fillModeNonSolid", &core.fillModeNonSolid},
             {"wideLines", &core.wideLines},
             {"samplerAnisotropy", &core.samplerAnisotropy},
             {"shaderClipDistance", &core.shaderClipDistance},
@@ -552,6 +553,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         enabled.depthBiasClamp = available_features.depthBiasClamp;
         enabled.dualSrcBlend = available_features.dualSrcBlend;
         enabled.logicOp = available_features.logicOp;
+        enabled.fillModeNonSolid = available_features.fillModeNonSolid;
         enabled.wideLines = available_features.wideLines;
         enabled.samplerAnisotropy = available_features.samplerAnisotropy;
         enabled.shaderClipDistance = available_features.shaderClipDistance;

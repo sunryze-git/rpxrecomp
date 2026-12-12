@@ -21,7 +21,7 @@ The renderer needs a Vulkan 1.2 device. On a 1.2 driver, the 1.3 features come f
 | `independentBlend`, 8 color attachments, 64 bytes of push constants, RGBA8 linear blit | Guest render target and blend state |
 
 Everything else is optional and has a fallback: BC texture decoding, depth clamp and bias clamp,
-dual-source blending, logic ops, wide lines, anisotropy, cube arrays, custom border colors,
+dual-source blending, logic ops, non-solid fill, wide lines, anisotropy, cube arrays, custom border colors,
 mirror-clamp-to-edge, demote to helper, `VK_EXT_extended_dynamic_state3`, graphics pipeline libraries,
 host image copy, depth clip control, provoking vertex, depth bias control, attachment feedback loops and
 `VK_EXT_4444_formats`. Occlusion queries need `occlusionQueryPrecise`: without it, a title that uses
@@ -127,6 +127,23 @@ Each effect is a compute pass into a scratch image. Sharpening and color share o
 no pass runs; with only anti-aliasing and a blit filter, the smoothed picture is blitted into place.
 SMAA is not offered: it needs precomputed area and search lookup textures and three passes, a large
 addition for little gain over FXAA on a picture that is already final.
+
+## Debug views
+
+Settings > Advanced > Debug holds two views for finding which draw makes an effect. Both are off at
+first, take effect with the next draw and are kept for the next start. Restore puts them back off.
+
+- Wireframe draws guest triangles as lines. A valid `RECOMP_LATTE_WIREFRAME` (`1` or `0`) sets it and
+  overrides the setting. Devices without `fillModeNonSolid` ignore it. The polygon mode is part of
+  the pipeline key, so wireframe draws build their own pipelines and the others keep theirs. Those
+  pipelines are never written to the pipeline cache archive, so the next start does not begin with
+  them.
+- Draw without color runs the draws numbered from the first to the last, inclusive, with their color
+  writes off. `RECOMP_LATTE_MASK_DRAWS=<first>[-<last>]` does the same and overrides the setting. Draws
+  are numbered from 0 at each flip and count every draw the title issues, so the highest number is one
+  less than `draws` in `RECOMP_LATTE_FRAME_STATS`. A masked draw is not skipped: it still writes depth
+  and stencil, so later passes that depend on them behave as before. Only its color is missing, and an
+  offscreen target keeps what it held before the draw.
 
 ## GX2 modes
 

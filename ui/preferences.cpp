@@ -83,6 +83,11 @@ const std::vector<Entry> &entries() {
             {"allowFakesigned", "engine", true, 0, 0, nullptr, "RECOMP_ALLOW_FAKESIGNED", "0", true},
             {"network", "engine", true, 0, 0, nullptr, "RECOMP_NETWORK", "0", true},
             {"asyncTrace", "engine", false, 0, 0, nullptr, "RECOMP_TRACE_ASYNC", "1", true},
+
+            {"wireframe", "debug", false, 0, 0, "graphics.wireframe"},
+            {"maskDraws", "debug", false, 0, 0, "graphics.maskDraws"},
+            {"maskFirst", "debug", 0, 0, 100000, "graphics.maskFirst"},
+            {"maskLast", "debug", 0, 0, 100000, "graphics.maskLast"},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
         const struct { const char *name; int key; } keys[] = {

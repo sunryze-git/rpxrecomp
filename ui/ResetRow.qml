@@ -12,7 +12,8 @@ SettingRow {
         controls: "Restore controller and mouse defaults",
         keyboard: "Restore default key bindings",
         appearance: "Restore appearance defaults",
-        engine: "Restore rendering defaults"
+        engine: "Restore rendering defaults",
+        debug: "Restore debug defaults"
     })[group] ?? "Restore defaults"
     CafeButton {
         text: "Restore"

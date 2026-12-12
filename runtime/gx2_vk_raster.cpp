@@ -1,5 +1,6 @@
 #include "gx2_vk_raster.h"
 #include "gx2_vk_prewarm.h"
+#include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include "gx2_fetch.h"
 #include "latte_indices.h"
@@ -169,7 +170,7 @@ inline bool same_pipeline_state(const PipelineState &a, const PipelineState &b, 
         a.samples != b.samples || a.primitive != b.primitive || a.logic != b.logic ||
         a.remap_z != b.remap_z || a.clamp_z != b.clamp_z || a.provoking_last != b.provoking_last ||
         a.sample_shading != b.sample_shading || a.alpha_test != b.alpha_test ||
-        a.vs_soft_border != b.vs_soft_border || a.ps_soft_border != b.ps_soft_border)
+        a.vs_soft_border != b.vs_soft_border || a.ps_soft_border != b.ps_soft_border || a.wireframe != b.wireframe)
         return false;
     for (uint32_t i = 0; i < a.color_count; ++i) {
         if (eds3_blend) {
@@ -355,6 +356,8 @@ struct WarmArchive {
         if (file.enabled()) recipes.reserve(PipelineArchive::limit);
     }
     bool remember(const WarmPipelineKey &key, const TranslatedVs &vs, const TranslatedPs &ps) {
+        // The archive does not hold the debug view, so a recipe would come back as a normal pipeline.
+        if (key.state.wireframe) return false;
         {
             std::lock_guard guard(lock);
             if (recipe_keys.size() >= PipelineArchive::limit || !recipe_keys.insert(key).second) return false;
@@ -1064,6 +1067,8 @@ struct Raster::Impl {
     PipelineFactory pipeline_factory;
     WarmArchive archive;
     std::span<const WarmPipelineRecipe> pending_prewarm;
+    // Draws record without color writes, for the draw mask (gx2_vk_debug.h).
+    bool mask_colors{};
     struct CaptureEntry {
         std::shared_ptr<CaptureProgram> program;
         uint64_t last_used{};
@@ -3092,6 +3097,7 @@ struct Raster::Impl {
             }
         }
         if (!s.pixel_shader) return;
+        const bool color_write = s.color_write && !mask_colors;
         auto &prog = program(s);
         if (!prog.vs.error.empty() || !prog.ps.error.empty())
             throw std::invalid_argument(prog.vs.error + prog.ps.error);
@@ -3112,6 +3118,7 @@ struct Raster::Impl {
         state.remap_z = regs && !regs->zero_to_one;
         state.clamp_z = regs && regs->clip_disabled;
         state.logic = s.logic_op;
+        state.wireframe = wireframe();
         state.sample_shading = prog.ps.reflection.caps.uses_sample_shading;
         state.alpha_test = prog.ps.reflection.caps.uses_alpha_test && s.alpha_test && (s.alpha_func & 7u) != 7u;
         const bool hw_border_headroom = resources.has_custom_border_headroom();
@@ -3160,7 +3167,7 @@ struct Raster::Impl {
             const auto requested = 1u << std::min(aa,3u);
             for (const auto &output : prog.ps.reflection.outputs) {
                 const auto slot = output.guest_cb_slot;
-                if (output.index || !s.color_set[slot] || !s.color_write || !(s.channel_masks[slot] & 15)) continue;
+                if (output.index || !s.color_set[slot] || !color_write || !(s.channel_masks[slot] & 15)) continue;
                 const auto &surface = s.color_buffers[slot].surface;
                 if (!surface.aa || !(resources.supported_samples(guest_format(surface.format),VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) & requested))
                     aa = 0;
@@ -3182,7 +3189,7 @@ struct Raster::Impl {
         uint8_t cur_color_att_mask = 0;
         for (const auto &output : prog.ps.reflection.outputs) {
             unsigned i = output.location, slot = output.guest_cb_slot;
-            if (output.index || !s.color_set[slot] || !s.color_write || !(s.channel_masks[slot] & 15)) continue;
+            if (output.index || !s.color_set[slot] || !color_write || !(s.channel_masks[slot] & 15)) continue;
             const auto &cb = s.color_buffers[slot];
             BorrowedView target;
             auto &ca = last_color_att[slot];
@@ -3220,7 +3227,7 @@ struct Raster::Impl {
             const auto &b = s.blend[slot];
             auto &c = state.colors[i];
             c.format = target.format;
-            c.mask = s.color_write ? s.channel_masks[slot] : 0;
+            c.mask = color_write ? s.channel_masks[slot] : 0;
             if (c.mask) any_color_write = true;
             dyn.color_write_mask[i] = c.mask & 0xFu;
             if (s.blend_enable_mask & (1u<<slot)) {
@@ -3485,7 +3492,9 @@ std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->samp
 std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl->queue_occlusion(begin); }
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
-void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances) {
+void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances,
+                  bool mask_colors) {
+    impl->mask_colors = mask_colors;
     try { impl->draw(s,mode,count,type,address,offset,instances); }
     catch (const std::invalid_argument &e) {
         if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s",e.what());
