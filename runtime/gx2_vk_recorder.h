@@ -75,6 +75,8 @@ class Recorder {
 public:
     struct Activity {
         uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, readback_bytes{};
+        // GPU time of the command buffers whose timestamps were read back (enable_timings).
+        uint64_t gpu_ns{};
     };
 private:
     struct Slot;
