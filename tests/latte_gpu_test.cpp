@@ -1010,10 +1010,16 @@ void render_to_mip() {
     draw(level_target(1),{0,1,0,1});
     const auto chain = resources.sample(cropped).image;
     assert(base->info.mips == 1 && chain->info.mips == 3);
-    draw(level_target(0),{1,0,0,1});
+    draw(level_target(0),{0,0,1,1});
     assert(resources.sample(cropped).image == base);
-    draw(level_target(1),{0,1,0,1});
+    const auto first = recorder.readback_plane(base,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    assert(std::equal(colors[2].begin(),colors[2].end(),first.begin()));
+    draw(level_target(1),{1,0,0,1});
     assert(resources.sample(cropped).image == chain);
+    const auto second = recorder.readback_plane(chain,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    assert(std::equal(colors[0].begin(),colors[0].end(),second.begin()));
+    draw(level_target(0),{1,0,0,1});
+    draw(level_target(1),{0,1,0,1});
     // A newer misaligned target over level 2 does not affect a view of levels 0 and 1.
     auto partial = level_target(2);
     partial.image = partial.image+0x100;
@@ -2188,9 +2194,11 @@ void texture_alias_reuse() {
     for (unsigned width : {48,56,64}) sample(width);
     resources.next_frame();
     assert(sample(40) == recent);
+    MEM(0x18000)[0] = 97;
     resources.invalidate(0x18000,1);
     sample(72);
     assert(sample(40) == recent);
+    assert(recorder.readback(recent)[0] == 97);
     recorder.finish(true);
 }
 
