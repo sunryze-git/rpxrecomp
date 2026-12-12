@@ -162,7 +162,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: $(BUILD)/preferences_test $(BUILD)/discord_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -177,6 +177,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
+	$(BUILD)/clock_test
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/preferences_test
@@ -306,6 +307,10 @@ $(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../r
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp
+
+$(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
 
 # ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
 .PHONY: check-ppc-helpers

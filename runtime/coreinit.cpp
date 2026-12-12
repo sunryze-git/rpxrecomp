@@ -26,6 +26,8 @@ void report(std::string text) {
 std::atomic<int64_t> g_clock_adjustment;
 
 uint64_t boot_time_ticks() {
+    if (guest_clock::enabled())
+        return (uint64_t)(guest_clock::fixed_epoch() - kEpochOffset) * kTicksPerSecond + g_clock_adjustment;
     static const uint64_t value = (uint64_t)(time(nullptr) - kEpochOffset) * kTicksPerSecond - os_ticks();
     return value + g_clock_adjustment;
 }
@@ -47,7 +49,11 @@ ProcessLocal<uint32_t> g_system_info;
 } // namespace
 
 uint64_t os_time() { return boot_time_ticks() + os_ticks(); }
-void set_os_time(uint64_t time) { g_clock_adjustment += (int64_t)(time - os_time()); }
+void set_os_time(uint64_t time) {
+    int64_t delta = (int64_t)(time - os_time());
+    g_clock_adjustment += delta;
+    guest_clock::state().adjustment.fetch_add(delta, std::memory_order_acq_rel);
+}
 
 HLE(OSReport) { report(guest_format(c, ARG(0), 4)); }
 HLE(OSReportVerbose) { report(guest_format(c, ARG(0), 4)); }

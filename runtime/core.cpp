@@ -58,7 +58,6 @@ uint32_t new_hle_address(const char *name) {
 std::atomic<bool> g_trace;
 uint32_t g_trace_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
-timespec g_boot_time;
 
 auto &function_registry() {
     static std::unordered_map<std::string, ppc_func_t *> registry;
@@ -488,17 +487,19 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
     }
 }
 
-uint64_t os_ticks() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t seconds = now.tv_sec - g_boot_time.tv_sec;
-    int64_t nanos = now.tv_nsec - g_boot_time.tv_nsec;
-    return (uint64_t)(seconds * (int64_t)kTicksPerSecond + nanos * (int64_t)kTicksPerSecond / 1000000000);
-}
+uint64_t os_ticks() { return guest_clock::ticks(); }
 
 uint64_t ppc_timebase(void) { return os_ticks(); }
 
 void frame_reached(uint32_t frame) {
+    if (guest_clock::enabled()) {
+        guest_clock::on_frame(frame);
+        const bool lock = !sched_holds_lock();
+        if (lock) sched_enter();
+        kernel::wake_timers();
+        wake_alarms();
+        if (lock) sched_leave();
+    }
     if (g_trace_frame > 1 && frame == g_trace_frame) g_trace = true;
     // RECOMP_LAUNCH=<title>,<frame>: the program on the screen launches the title at that frame, as
     // OSLaunchTitlel would.
@@ -907,7 +908,7 @@ int main(int argc, char **argv) {
         g_trace_frame = (uint32_t)strtoul(text, nullptr, 10);
         if (g_trace_frame <= 1) g_trace = true;
     }
-    clock_gettime(CLOCK_MONOTONIC, &g_boot_time);
+    clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
     crash_init();
     // Apply saved engine settings before starting the guest.

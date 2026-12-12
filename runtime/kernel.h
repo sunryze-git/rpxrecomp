@@ -151,6 +151,8 @@ bool context_syscall(PPCContext *c, uint32_t addr);
 PPCContext *running_context();
 // A kernel message waits for the process: its idle cores look again. Needs the runtime lock.
 void wake_cores(Process &process);
+// Wakes the kernel timer thread (when started) after a virtual clock step. Needs the runtime lock.
+void wake_timers();
 // The process exits: each of its contexts stops when it next enters the kernel or the runtime, a
 // running one at its next loop back-edge. Needs the runtime lock.
 void end_contexts(Process &process);

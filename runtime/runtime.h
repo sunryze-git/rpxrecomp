@@ -1,5 +1,6 @@
 // Shared declarations for the host runtime and its Cafe OS library implementations.
 #pragma once
+#include "clock.h"
 #include "recomp_abi.h"
 #include "latte_pipe.h"
 #include <array>
@@ -346,6 +347,10 @@ GuestThread *current_thread();
 void sched_wait(const void *key = nullptr);
 // As sched_wait, but returns false once the deadline (in os_ticks) has passed.
 bool sched_wait_until(uint64_t deadline, const void *key = nullptr);
+// Waits on key for at most wait_ticks of host monotonic time. Returns true on timeout. Needs the runtime lock held.
+bool sched_wait_host_ticks(uint64_t wait_ticks, const void *key = nullptr);
+// Wakes all processes' alarm threads after a virtual clock step. Needs the runtime lock held.
+void wake_alarms();
 // As sched_wait_until without a key, for HLE functions. On the recompiled coreinit the calling
 // thread sleeps through OSSleepTicks instead, so the other threads of its core run meanwhile.
 bool hle_wait_until(PPCContext *c, uint64_t deadline);

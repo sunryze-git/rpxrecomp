@@ -92,6 +92,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_SYSCONFIG_LOG` | Log each system configuration item the program reads or writes |
 | `RECOMP_KERNEL_LOG` | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |
 | `RECOMP_COLD_BOOT` | `1` tells root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
+| `RECOMP_FRAME_CLOCK` | `1` (or a Unix timestamp `>= 946684800`) starts guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advances guest time from the rendered frame count at 60 Hz instead of wall time, so slower boots and shader compiles reach each capture frame at the same guest time. Also defaults `RECOMP_LOAD_DELAY` to `0` unless set explicitly |
 | `RECOMP_PPC_LOG` | File for the PowerPC side's system log (`OSReport` and the kernel's messages); default stdout, `-` for stderr |
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |

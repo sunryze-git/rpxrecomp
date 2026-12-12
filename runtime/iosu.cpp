@@ -635,6 +635,7 @@ int32_t write_seconds(uint32_t out, uint64_t microseconds) {
 
 // The calendar: seconds since 2000-01-01 from the host's clock, as the console's RTC counts.
 uint64_t calendar_us() {
+    if (guest_clock::enabled()) return guest_clock::ticks_to_us(guest_clock::fixed_os_time());
     timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     return (uint64_t)(now.tv_sec - 946684800) * 1000000 + now.tv_nsec / 1000;

@@ -57,6 +57,7 @@ std::deque<uint32_t> capture_frames() {
 class Renderer final : public Backend {
     struct RenderGuard {
         std::recursive_mutex &lock;
+        guest_clock::PauseGuard clock_pause;
         bool locked = false;
         explicit RenderGuard(std::recursive_mutex &m) : lock(m) {
             if (!lock.try_lock()) {
@@ -71,6 +72,7 @@ class Renderer final : public Backend {
             if (locked) {
                 lock.unlock();
                 locked = false;
+                clock_pause.release();
             }
         }
         ~RenderGuard() { unlock(); }
