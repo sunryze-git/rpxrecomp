@@ -16,7 +16,7 @@ Item {
         label: "Settings section"
         model: ["Display", "Audio", "Controls", "Appearance", "Advanced"]
         currentIndex: page.section
-        onActivated: index => { page.section = index; flick.contentY = 0 }
+        onActivated: index => { scroll.stop(); page.section = index; flick.contentY = 0 }
     }
 
     Flickable {
@@ -27,7 +27,40 @@ Item {
         contentHeight: content.height + Theme.s6
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: CafeScrollBar {}
+        onMovementStarted: scroll.stop()
+        onHeightChanged: scroll.stop()
+        ScrollBar.vertical: CafeScrollBar {
+            onPressedChanged: if (pressed) scroll.stop()
+        }
+
+        NumberAnimation {
+            id: scroll
+            target: flick
+            property: "contentY"
+            duration: 110
+            easing.type: Easing.OutCubic
+        }
+        MouseArea {
+            parent: flick
+            anchors.fill: parent
+            acceptedButtons: Qt.NoButton
+            scrollGestureEnabled: false
+            onWheel: event => {
+                if (event.pixelDelta.y || !event.angleDelta.y) {
+                    scroll.stop()
+                    event.accepted = false
+                    return
+                }
+                // Accumulate two rows per notch even while the previous step is animating.
+                const start = scroll.running ? scroll.to : flick.contentY
+                const end = Math.max(0, flick.contentHeight - flick.height)
+                flick.cancelFlick()
+                scroll.stop()
+                scroll.to = Math.max(0, Math.min(end, start - event.angleDelta.y * 144 / 120))
+                scroll.start()
+                event.accepted = true
+            }
+        }
 
         Loader {
             id: content
@@ -45,6 +78,7 @@ Item {
             let inside = false
             for (let parent = item; parent && !inside; parent = parent.parent) inside = parent === content
             if (!inside) return
+            scroll.stop()
             const top = item.mapToItem(flick.contentItem, 0, 0).y - Theme.s4
             const bottom = top + item.height + 2 * Theme.s4
             if (top < flick.contentY) flick.contentY = Math.max(0, top)
