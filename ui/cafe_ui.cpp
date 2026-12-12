@@ -220,9 +220,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     }
     main_view = &view;
     QObject::connect(&view, &QWindow::activeChanged, &view, [&view] { window_active = view.isActive(); });
-    // The GamePad's window is up while the preference says so, and closing it hides the GamePad.
+    // Follow the main view's first frame, since the hidden GamePad cannot render its own.
+    auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
-    const auto show_gamepad = [preferences, &gamepad_view] { gamepad_view.setVisible(preferences->integer("gamepad") == 2); };
+    const auto show_gamepad = [guest, preferences, &gamepad_view] {
+        gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2);
+    };
+    QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, show_gamepad);
     QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
     QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
         if (!watcher.quitting) preferences->set("gamepad", 1);
