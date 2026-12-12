@@ -9,7 +9,8 @@ CafeButton {
     property bool listening: false
 
     implicitWidth: 160
-    text: listening ? "Press a key…" : Preferences.keyName(key)
+    text: listening ? "Press a key" : Preferences.keyName(key)
+    Accessible.description: listening ? "Press Escape to cancel" : "Change key binding"
     onClicked: {
         if (listening) return
         listening = true
