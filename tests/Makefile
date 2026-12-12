@@ -422,10 +422,12 @@ check: check-hash
 check-hash: $(BUILD)/hash_test
 	$(BUILD)/hash_test
 
-.PHONY: check-shot-diff
-check: check-shot-diff
+.PHONY: check-shot-diff check-render-gate
+check: check-shot-diff check-render-gate
 check-shot-diff:
 	python3 shot_diff_test.py
+check-render-gate:
+	python3 render_gate_test.py
 
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
