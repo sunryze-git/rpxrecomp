@@ -321,24 +321,29 @@ impl Emitter<'_> {
 
     fn jump(&mut self, function: &Function, addr: u32, target: u32) -> String {
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
-            format!("{SAVE} TAIL imp_{}(c);", self.import_base + import)
-        } else if function.labels.contains(&target) {
-            let barrier = if target <= addr {
+            let poll = if self.options.interrupt_tests {
                 self.back_edge(addr)
             } else {
                 String::new()
             };
+            return format!("{poll}{SAVE} TAIL imp_{}(c);", self.import_base + import);
+        }
+        let barrier = if target <= addr {
+            self.back_edge(addr)
+        } else {
+            String::new()
+        };
+        if function.labels.contains(&target) {
             format!("{barrier}goto L_{target:08X};")
         } else if self.program.entries.contains(&target) {
-            format!("{SAVE} TAIL fn_{target:08X}(c);")
+            format!("{barrier}{SAVE} TAIL fn_{target:08X}(c);")
         } else {
             self.stats.bad_branches += 1;
             format!("{SAVE} ppc_bad_branch(c, {addr:#x}, {target:#x}); return;")
         }
     }
 
-    /// A direct call, after its LR update. Empty for a call to the next instruction, which only
-    /// sets LR.
+    /// A direct call, after its LR update and any condition side effects.
     fn call(&mut self, addr: u32, target: u32) -> String {
         let next = addr + 4;
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
@@ -371,8 +376,18 @@ impl Emitter<'_> {
             };
             write!(text, " case {case:#x}: {barrier}goto L_{case:08X};").unwrap();
         }
-        write!(text, " default: {SAVE} TAIL ppc_lookup(ctr)(c); }}").unwrap();
+        write!(text, " default: {} }}", self.indirect_jump(addr)).unwrap();
         text
+    }
+
+    fn indirect_jump(&self, addr: u32) -> String {
+        if self.options.interrupt_tests {
+            // Capture the target before the handler can change CTR.
+            let poll = self.back_edge(addr);
+            format!("{{ uint32_t target = ctr; if (target <= {addr:#x}u) {{ {poll}}} {SAVE} TAIL ppc_lookup(target)(c); }}")
+        } else {
+            format!("{SAVE} TAIL ppc_lookup(ctr)(c);")
+        }
     }
 
     /// Writes the function. The registers it uses in loops live in locals, loaded at entry and
@@ -535,7 +550,10 @@ impl Emitter<'_> {
             // A call sets LR whether or not its condition holds.
             let link = format!("c->lr = {next:#x};");
             let linked = |body: String| {
-                if body.is_empty() {
+                // Even when both paths lead to the next instruction, BO may decrement CTR.
+                if body.is_empty() && insn.op() == 16 && insn.bo() & 4 == 0 {
+                    format!("{link} --ctr;")
+                } else if body.is_empty() {
                     link.clone()
                 } else {
                     format!("{link} {}", guard(body))
@@ -581,10 +599,10 @@ impl Emitter<'_> {
                                 .extend(cases.iter().filter(|case| function.labels.contains(case)));
                             self.switch(function, addr, cases)
                         }
-                        None => format!("{SAVE} TAIL ppc_lookup(ctr)(c);"),
+                        None => self.indirect_jump(addr),
                     }
                 }
-                Flow::CondIndirectJump => guard(format!("{SAVE} TAIL ppc_lookup(ctr)(c);")),
+                Flow::CondIndirectJump => guard(self.indirect_jump(addr)),
                 Flow::IndirectCall if insn.0 >> 1 & 0x3FF == 16 => format!(
                     "{{ uint32_t target = c->lr; {} }}",
                     linked(format!("{SAVE} ppc_lookup(target)(c); {LOAD}"))
@@ -1102,6 +1120,45 @@ mod tests {
             "if (--ctr != 0) { ppc_barrier(); if (ppc_attention(c)) { { c->r[3] = r3; c->ctr = ctr; } ppc_interrupt(c, 0x1008); { r3 = c->r[3]; ctr = c->ctr; } } goto L_00001004; }"
         ));
         assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn imported_tail_transfers_poll_for_interrupts() {
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0x4800_0010]);
+        rpx.import_branches.insert(0x1000, 0);
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert!(out.find("ppc_attention(c)").unwrap() < out.find("TAIL imp_0(c)").unwrap());
+        assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn linked_fallthrough_decrements_ctr_and_a_tail_cycle_takes_attention() {
+        // bdnzl .+4, mfctr r3, then two entries branching to each other.
+        let mut rpx = Rpx::from_code(
+            0x1000, 0x1000, &[0x4200_0005, 0x7C69_02A6, 0x4800_0004, 0x4BFF_FFFC],
+        );
+        rpx.data_pointers.extend([0x1008, 0x100C]);
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert_eq!(out.matches("ppc_attention(c)").count(), 1, "{out}");
+        assert!(!emit_all(&rpx).contains("ppc_attention"));
+        crate::tests::run_c(&format!(r#"
+#include <stdlib.h>
+#include <unistd.h>
+#define PPC_MEM_BASE 0ull
+#include "ppc.h"
+void fn_00001008(PPCContext *);
+void fn_0000100C(PPCContext *);
+void ppc_interrupt(PPCContext *c, uint32_t pc) {{
+    exit(pc != 0x100c || c->lr != 0x1004 || c->ctr != 1 || c->r[3] != 1);
+}}
+{out}
+int main(void) {{
+    PPCContext c = {{ .ctr = 2, .attention = 1 }};
+    alarm(2);
+    fn_00001000(&c);
+    return 1;
+}}
+"#));
     }
 
     #[test]
