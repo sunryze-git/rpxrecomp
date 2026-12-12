@@ -523,7 +523,7 @@ TCL(TCLGetInfo) {
     uint32_t handle = addr_lib(c);
     if (!handle) RETURN(kNotReady);
     if (render) latte::prepare_renderer();
-    uint32_t words[] = {5, kRevision, 16, 4, 16, 2, handle, kClockHz};
+    uint32_t words[] = {5, kRevision, 16, 4, 16, latte::kRenderBackends, handle, kClockHz};
     for (unsigned i = 0; i < 8; i++) st32(info + i * 4, words[i]);
     RETURN(0);
 }

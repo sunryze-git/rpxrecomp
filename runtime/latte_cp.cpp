@@ -518,9 +518,20 @@ uint32_t Processor::take_writeback_interrupt() {
     return source;
 }
 
+// Bit 63 marks each counter valid. The first backend carries the whole count.
+void Processor::store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode) {
+    for (uint32_t rb = 0; rb < kRenderBackends; rb++, sample = 0) {
+        uint64_t value = sample | (1ull << 63);
+        if (mode == 3) value = __builtin_bswap64(value);
+        else value = uint64_t(swapped(value >> 32, mode)) << 32 | swapped(value, mode);
+        memcpy(dst + rb * 16, &value, 8);
+    }
+}
+
 void Processor::writeback_memory(const Writeback &write) {
     if (!write.size) return;
-    if (auto *memory = map(write.address, write.size)) {
+    if (auto *memory = map(write.address, write.span())) {
+        if (write.occlusion) return store_occlusion(memory, write.data, write.mode);
         uint64_t data = write.clock ? clock() : write.data;
         if (write.mode == 3) {
             data = __builtin_bswap64(data);
@@ -580,7 +591,7 @@ void Processor::publish_completed_writes(uint64_t done) {
         batch_epoch.fetch_add(1, std::memory_order_relaxed);
         if (invalidate) {
             for (const auto &job : ready)
-                if (job.size && map(job.address, job.size)) invalidate(job.address, job.size);
+                if (job.size && map(job.address, job.span())) invalidate(job.address, job.span());
         }
     }
 }
@@ -839,7 +850,7 @@ Result Processor::packet(Cursor &cursor) {
         case 0x46:
             if (arg(0) == 0x115 && count == 3 && !arg(2)) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
-                uint8_t *dst = map(address,8);
+                uint8_t *dst = map(address,kOcclusionSpan);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
                 if (wait_for_writeback(address, 8)) return Result::Waiting;
                 const bool begin = address < 8 || !open_queries.contains(address - 8);
@@ -858,10 +869,8 @@ Result Processor::packet(Cursor &cursor) {
                             }
                         }
                     }
-                    if (mode == 3) sample = __builtin_bswap64(sample);
-                    else sample = uint64_t(swapped(sample >> 32, mode)) << 32 | swapped(sample, mode);
-                    memcpy(dst, &sample, 8);
-                    if (invalidate) invalidate(address, 8);
+                    store_occlusion(dst, sample, mode);
+                    if (invalidate) invalidate(address, kOcclusionSpan);
                 };
                 if (queue_occlusion && completed_work) {
                     auto queued = queue_occlusion(begin);

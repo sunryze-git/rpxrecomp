@@ -2237,16 +2237,27 @@ void foreground_completion() {
     foreground_cp = nullptr;
 }
 
+constexpr uint32_t kOcclusionBytes = 16 * latte::kRenderBackends;
+
+// GX2QueryGetOcclusionResult reports a result only when every backend's begin and end has bit 63 set.
+void expect_occlusion(uint32_t result, uint64_t samples) {
+    uint64_t counters[2 * latte::kRenderBackends];
+    std::memcpy(counters,MEM(result),sizeof counters);
+    uint64_t total = 0;
+    for (uint32_t rb = 0; rb < latte::kRenderBackends; ++rb) {
+        assert(counters[2*rb] >> 63 && counters[2*rb+1] >> 63);
+        total += counters[2*rb+1] - counters[2*rb];
+    }
+    assert(total == samples && MEM(result)[-1] == 0x6d && MEM(result)[kOcclusionBytes] == 0x6d);
+}
+
 void occlusion_event(latte::Processor &cp) {
     constexpr uint32_t result = 0x5200;
-    std::fill_n(MEM(result)-1,18,uint8_t(0x6d));
+    std::fill_n(MEM(result)-1,kOcclusionBytes+2,uint8_t(0x6d));
     submit(cp,{0xc0024600,0x115,result,0},false);
     submit_triangle(cp,true,0,target,false);
     submit(cp,{0xc0024600,0x115,result + 8,0},false);
-    uint64_t begin, end;
-    std::memcpy(&begin,MEM(result),8);
-    std::memcpy(&end,MEM(result+8),8);
-    assert(end-begin == 32*32 && MEM(result)[-1] == 0x6d && MEM(result)[16] == 0x6d);
+    expect_occlusion(result,32*32);
     // The query passed samples, so only a draw-if-visible predicate lets the red triangle through.
     submit(cp,{0xc0012000,result,1u << 16},false);
     submit_triangle(cp,false,0,target,false);
@@ -2283,7 +2294,7 @@ void async_occlusion() {
     cp.write(0x287A0,255);
     cp.write(0x2823C,UINT32_MAX);
     constexpr uint32_t result = 0x5200;
-    std::fill_n(MEM(result)-1,18,uint8_t(0x6d));
+    std::fill_n(MEM(result)-1,kOcclusionBytes+2,uint8_t(0x6d));
     submit(cp,{0xc0024600,0x115,result,0},false);
     submit_triangle(cp,true,0,target,false);
     submit(cp,{0xc0024600,0x115,result + 8,0},false);
@@ -2297,10 +2308,8 @@ void async_occlusion() {
     // Completing GPU work resolves the exact sample count.
     wait_and_complete();
     cp.publish_completed_writes();
+    expect_occlusion(result,32*32);
     uint64_t begin, end;
-    std::memcpy(&begin,MEM(result),8);
-    std::memcpy(&end,MEM(result+8),8);
-    assert(end-begin == 32*32 && MEM(result)[-1] == 0x6d && MEM(result)[16] == 0x6d);
     // HINT_WAIT (bit 12 set) waits for a pending query and predicates accurately.
     completed_eop = false;
     submit(cp,{0xc0012000,0,0},false);

@@ -17,6 +17,11 @@ namespace latte {
 using Map = uint8_t *(*)(uint32_t address, uint32_t bytes);
 using Clock = uint64_t (*)();
 
+// Render backends reported by TCLGetInfo. GX2 waits for an occlusion counter from each one.
+inline constexpr uint32_t kRenderBackends = 2;
+// A ZPASS_DONE write covers one 8-byte counter per backend, 16 bytes apart.
+inline constexpr uint32_t kOcclusionSpan = 16 * (kRenderBackends - 1) + 8;
+
 enum class Result { Idle, Busy, Waiting, Fault };
 
 struct ColorTarget {
@@ -137,6 +142,9 @@ private:
         bool occlusion = false, occ_begin = false;
         std::shared_ptr<void> occ_state;
         uint64_t (*occ_resolve)(const std::shared_ptr<void> &) = nullptr;
+        // Bytes written to memory. An occlusion job's size covers only the first backend's
+        // counter, so pending-write checks keep treating its begin and end as separate.
+        uint32_t span() const { return occlusion ? kOcclusionSpan : size; }
     };
     mutable std::mutex wb_lock;
     std::atomic<bool> pending_writes{false};
@@ -147,6 +155,7 @@ private:
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
     void mark_dirty_range(uint32_t start_reg, uint32_t n);
     void writeback_memory(const Writeback &);
+    static void store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode);
     void writeback(const Writeback &);
     void push_interrupt(uint32_t source);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
