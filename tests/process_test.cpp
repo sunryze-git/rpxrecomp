@@ -15,12 +15,17 @@ struct State {
 };
 ProcessLocal<State> g_state;
 void entry(PPCContext *) {}
+void screen_flip(PPCContext *) {}
+void wrapped_flip(PPCContext *) {}
 } // namespace
 
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
 const char *thread_label() { return "test"; }
 void memory_init(uint32_t) {}
-ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) { return flip; }
+ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
+    assert(flip == screen_flip);
+    return wrapped_flip;
+}
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
 bool wait_threads_stopped(Process &process) {
@@ -39,14 +44,23 @@ void gx2::release_process(Process &process) {
 }
 
 int main() {
-    const RecompFunc function{0x02000000, entry};
+    const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
+    const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
+    const RecompExport flip{1, "OSScreenFlipBuffersEx", 0x02000004, 1};
+    const RecompImport import{0, "coreinit", flip.name, 0xC0000000, 1, nullptr};
     ppc_func_t **tables[2]{};
     uint32_t bases[2]{}, sizes[2]{};
     RecompBundle bundles[2]{};
     for (int i = 0; i < 2; ++i) {
         auto &bundle = bundles[i];
-        bundle.funcs = &function;
-        bundle.func_count = 1;
+        bundle.funcs = functions;
+        bundle.func_count = 2;
+        bundle.modules = modules;
+        bundle.module_count = 2;
+        bundle.exports = &flip;
+        bundle.export_count = 1;
+        bundle.imports = &import;
+        bundle.import_count = i;
         bundle.mem_base = PPC_DEFAULT_MEM_BASE;
         bundle.code_table = &tables[i];
         bundle.code_base = &bases[i];
@@ -61,6 +75,8 @@ int main() {
         assert(tls_process == &home && processes().size() == 2 && live_locals == 2);
         assert(processes().front() == &home && processes().back() == title && releases == n);
         assert(tables[n % 2][0] == entry && !tables[1 - n % 2] && !sizes[1 - n % 2]);
+        assert(tables[n % 2][1] == wrapped_flip);
+        if (n % 2) assert(title->imports[0].fn == wrapped_flip);
         previous = title->instance;
         title->exiting = true;
         if (!n) {

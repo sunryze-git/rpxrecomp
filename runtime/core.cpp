@@ -151,14 +151,20 @@ void bind_data_imports(const RecompBundle &bundle, uint32_t module) {
 // Functions a recompiled module exports are called directly; the rest go to host functions.
 void bind_imports(Process &process) {
     const RecompBundle &bundle = *process.bundle;
+    // OSDynLoad_FindExport and static imports must see the same screen flip.
+    if (uint32_t flip = module_export(bundle, module_by_name("coreinit"), "OSScreenFlipBuffersEx", true)) {
+        uint32_t offset = flip - process.code_base;
+        if (offset < process.code_size) {
+            auto &fn = process.code_table[offset >> 2];
+            if (fn) fn = avm::bind_screen_flip(fn);
+        }
+    }
     process.imports.resize(bundle.import_count);
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];
         if (import.is_func) {
             if (uint32_t addr = module_export(bundle, module_by_name(import.lib), import.name, true)) {
                 process.imports[i].fn = ppc_lookup(addr);
-                if (!strcmp(import.name, "OSScreenFlipBuffersEx") && !strcasecmp(import.lib, "coreinit"))
-                    process.imports[i].fn = avm::bind_screen_flip(process.imports[i].fn);
             } else if (auto found = function_registry().find(import.name); found != function_registry().end()) {
                 process.imports[i].fn = found->second;
             }
