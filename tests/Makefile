@@ -476,6 +476,22 @@ check: check-hash
 check-hash: $(BUILD)/hash_test
 	$(BUILD)/hash_test
 
+.PHONY: check-surface
+check: check-surface
+check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan
+	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
+	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
+	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
+	RECOMP_HOST_WORKERS=4 TSAN_OPTIONS=halt_on_error=1 $(BUILD)/surface_test_tsan > /dev/null
+
+SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h
+$(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+$(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+
 .PHONY: check-shot-diff check-render-gate
 check: check-shot-diff check-render-gate
 check-shot-diff:
