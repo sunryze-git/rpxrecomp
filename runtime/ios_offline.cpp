@@ -11,6 +11,7 @@
 // library is available.
 #include "ios.h"
 #include "runtime.h"
+#include "ucdb.h"
 #include <cstring>
 #include <set>
 
@@ -112,6 +113,19 @@ public:
     int32_t ioctlv(int32_t, const ios::Ioctlv &request) override { return fail(request.cmd); }
 };
 
+// NIM's PID, and the settings it creates as it starts when they are missing (0xe2022cf0 via
+// 0xe2022b64). A system format deletes nn.xml, and the Wii U Menu stops in an assert when it cannot
+// read push_delivery_enabled.
+constexpr uint32_t kNimPid = 11;
+struct Setting {
+    const char *name;
+    uint8_t value;
+};
+constexpr Setting kNimSettings[] = {
+    {"nn.nim.auto_title_delivery.push_delivery_enabled", 0},
+    {"nn.nim.auto_title_delivery.update_list_enabled", 1},
+};
+
 const ios::Registration g_nim("/dev/nim", std::make_unique<Offline>("nim"));
 const ios::Registration g_boss("/dev/boss", std::make_unique<Boss>());
 const ios::Registration g_ac("/dev/ac_main", std::make_unique<Offline>("ac"));
@@ -120,3 +134,9 @@ const ios::Registration g_socket("/dev/socket", std::make_unique<Unavailable>("s
 const ios::Registration g_nssl("/dev/nsec/nssl", std::make_unique<Unavailable>("nssl", kNsslGeneric));
 
 } // namespace
+
+void ios::start_offline_processes(uint32_t recompiled) {
+    if (recompiled >> kNimPid & 1) return;
+    for (const Setting &setting : kNimSettings)
+        if (!ucdb().contains(setting.name)) ucdb().write(setting.name, UcType::UnsignedByte, 1, &setting.value);
+}

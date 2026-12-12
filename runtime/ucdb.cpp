@@ -521,6 +521,15 @@ bool is_leaf(const UcNode &node) { return node_type(node) != UcType::Complex && 
 
 } // namespace
 
+bool UcDb::contains(const std::string &name) {
+    std::lock_guard lock(lock_);
+    ItemName item = split(name);
+    if (!item.valid || item.path.empty()) return false;
+    File &file = open_file(item);
+    UcNode *node = file.present ? walk(file.document.root, item.path) : nullptr;
+    return node && is_leaf(*node);
+}
+
 std::vector<uint8_t> UcDb::read(const std::string &name, uint32_t size) {
     std::lock_guard lock(lock_);
     std::vector<uint8_t> bytes;

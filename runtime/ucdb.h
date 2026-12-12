@@ -61,6 +61,8 @@ public:
     // The item's bytes padded with zeros to size. An item that is not stored reads as its factory
     // default, or zero. A RECOMP_SYSCONFIG override wins over the stored value.
     std::vector<uint8_t> read(const std::string &name, uint32_t size);
+    // Whether a file holds the item; a factory default does not count.
+    bool contains(const std::string &name);
     struct WriteOp {
         std::string name;
         UcType type;

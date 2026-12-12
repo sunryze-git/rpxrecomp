@@ -252,7 +252,10 @@ commands they send. CRYPTO checks certificates against the root key in its read-
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main`, `/dev/ndm`,
-`/dev/socket` and `/dev/nsec/nssl` answer as on a console that is offline (`runtime/ios_offline.cpp`).
+`/dev/socket` and `/dev/nsec/nssl` answer as on a console that is offline (`runtime/ios_offline.cpp`). Before the
+processes run, the host also does what NIM does as it starts when the bundle has no NIM: it creates
+`nn.nim.auto_title_delivery.push_delivery_enabled` (0) and `update_list_enabled` (1) if `nn.xml` lacks them,
+as it does after a system format. The Wii U Menu stops in an assert when it cannot read them.
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
 host exits.
 
