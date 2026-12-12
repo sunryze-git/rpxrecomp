@@ -1,6 +1,6 @@
 // nn::ndm in hle_netsvc.cpp: Initialize and Finalize count per process, and one process's
 // Finalize leaves the daemons another suspended as they are. nn::ac connects only when the host's
-// network is on.
+// network is on, and keeps the error code of a connection that failed.
 #include "runtime.h"
 #include <cassert>
 #include <stdexcept>
@@ -67,10 +67,14 @@ int main() {
     assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0x80, 0x84}) == 0);
     assert(ld32(0x80) == 0x00FFFFFF && !ld32(0x84));
     assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0, 0}) == 0xC0D0C980);
-    assert(call(impl_ConnectAsync__Q2_2nn2acFv) == kResultNoConfig);
     assert(call(impl_curl_global_init, {3}) == 0);
     {
         ProcessScope scope(&menu);
+        st32(0x88, UINT32_MAX);
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && !ld32(0x88));
+        assert(call(impl_ConnectAsync__Q2_2nn2acFv) == kResultConnectFailed);
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && ld32(0x88) == 1034100);
+        assert(call(impl_Connect__Q2_2nn2acFv) == kResultConnectFailed);
         assert(call(impl_ACClose) == kAcNotInitialized);
         assert(!call(impl_ACInitialize) && !call(impl_Initialize__Q2_2nn2acFv));
         call(impl_ACFinalize);
@@ -78,6 +82,7 @@ int main() {
         assert(call(impl_ACGetAssignedAddress, {0}) == kAcInvalidPointer);
         assert(call(impl_ACGetAssignedAddress, {0x80}) == kResultNoConfig);
         assert(!call(impl_GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status, {0x80}) && ld32(0x80) == 0);
+        assert(!call(impl_GetConnectResult__Q2_2nn2acFPQ2_2nn6Result, {0x88}) && ld32(0x88) == kResultConnectFailed);
         call(impl_Finalize__Q2_2nn2acFv);
         assert(call(impl_ACClose) == kAcNotInitialized);
         assert(call(impl_NSSLInit) == 0);
@@ -131,6 +136,8 @@ int main() {
         st8(0x84, 1);
         assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && !ld8(0x84));
         assert(!call(impl_ConnectAsync__Q2_2nn2acFv));
+        st32(0x88, UINT32_MAX);
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && !ld32(0x88));
         assert(!call(impl_GetConnectResult__Q2_2nn2acFPQ2_2nn6Result, {0x88}) && !ld32(0x88));
         assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && ld8(0x84) == 1);
         assert(!call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) && ld32(0x80) == 0x0A000002);
