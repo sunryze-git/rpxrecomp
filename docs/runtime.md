@@ -119,6 +119,7 @@ can lose the last batch. Busy titles can write tens of MiB per second.
 | `RECOMP_OUTPUT_AA` | `off` or `fxaa`: anti-aliasing on each picture before scaling, overriding the Anti-aliasing setting ([picture effects](graphics.md#picture-effects)) |
 | `RECOMP_OUTPUT_SHARPEN` | 0 (off) to 1: AMD CAS sharpening after scaling, overriding the Sharpening setting |
 | `RECOMP_OUTPUT_COLOR` | `brightness,contrast,saturation`, such as `1.1,1,1.2` (0.5 to 1.5, 0.5 to 1.5, 0 to 2; 1 is neutral), overriding the color settings |
+| `RECOMP_OUTPUT_HDR` | `off`, `on`, or paper white in nits (80 to 480) with an optional highlight boost (0 to 1), such as `203` or `250,0.5`: HDR output for the `CAFE_UI=sdl` window ([HDR output](graphics.md#hdr-output)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |

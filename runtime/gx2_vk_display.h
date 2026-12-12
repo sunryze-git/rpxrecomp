@@ -63,6 +63,7 @@ private:
     std::unique_ptr<Generation> current;
     std::deque<std::unique_ptr<Generation>> retired;
     bool recreate = true;
+    bool hdr_refused = false;
     mutable std::mutex scan_lock;
     display::Selection selection;
     std::atomic<display::Arrangement> arrangement{display::Arrangement::Auto};
@@ -70,6 +71,8 @@ private:
     std::atomic<display::Filter> filter{display::Filter::Bilinear};
     std::atomic<display::Antialias> antialias{display::Antialias::Off};
     std::atomic<float> sharpening{0}, brightness{1}, contrast{1}, saturation{1};
+    std::atomic<bool> hdr{false};
+    std::atomic<float> paper_white{203}, highlights{0};
     OutputFilter output_filter{device};
     std::atomic<double> gamepad_scale{1};
     std::unordered_map<uint64_t, Frame> fronts;
@@ -78,7 +81,7 @@ private:
     void prune_fronts();
     void collect();
     void drain();
-    void replace(VkExtent2D pixels);
+    void replace(VkExtent2D pixels, bool wants_hdr);
     void restore_surface();
     // Holding a published scan image prevents its producer from reusing it for a later frame.
     struct Composition {
@@ -125,6 +128,11 @@ public:
     void set_brightness(float value);
     void set_contrast(float value);
     void set_saturation(float value);
+    // Any thread; takes effect on the next present, unless RECOMP_OUTPUT_HDR is set. On asks for an HDR swapchain,
+    // which the window keeps in SDR when its surface offers none. Images for the Qt view stay SDR.
+    void set_hdr(bool on, float paper_white = 203, float highlights = 0);
+    // The current swapchain's HDR conversion, empty while it is SDR.
+    std::optional<HdrOutput> hdr_output() const;
     Frame snapshot() const;
     Frame front(Process *process) const;
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);

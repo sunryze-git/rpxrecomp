@@ -128,6 +128,32 @@ no pass runs; with only anti-aliasing and a blit filter, the smoothed picture is
 SMAA is not offered: it needs precomputed area and search lookup textures and three passes, a large
 addition for little gain over FXAA on a picture that is already final.
 
+### HDR output
+
+The guest draws SDR: its scan buffers hold sRGB-coded 8-bit color. HDR output is off by default.
+`RECOMP_OUTPUT_HDR=on` (or a paper white such as `RECOMP_OUTPUT_HDR=250`) asks the `CAFE_UI=sdl`
+window for an HDR swapchain. The composed picture, after scaling and the picture effects, is then
+converted in one more compute pass:
+
+- Each pixel is decoded from sRGB to linear light, and SDR white is placed at the paper white, 203
+  nits unless set (the ITU-R BT.2408 reference white). Black stays black, and mid gray (128) lands at
+  21.6% of paper white, 44 nits at 203.
+- An optional highlight boost (`250,0.5` is paper white 250 with a boost of 0.5) multiplies each pixel
+  by `1 + boost * luma^4`, so SDR white reaches up to twice paper white while mid gray moves by under 1%.
+  It is off by default.
+- HDR10 (PQ, BT.2020 primaries, 10 bits) is preferred. scRGB (16-bit float, 1.0 is 80 nits) is the
+  other choice. A surface that offers neither keeps the SDR swapchain without a message. If creating
+  the HDR swapchain fails anyway, the window logs it and stays SDR until the next start. With
+  VK_EXT_hdr_metadata the swapchain also gets BT.709 mastering primaries, peak luminance of paper
+  white times one plus the boost and an average light level of paper white.
+
+HDR needs VK_EXT_swapchain_colorspace, so safe mode (`RECOMP_VK_DISABLE_OPTIONAL=1`) stays SDR.
+
+Cafe's own window does not do HDR, and Settings has no HDR option. Qt Quick 6.12 can request an HDR
+swapchain (`QSG_RHI_HDR` or the window's `_qt_sg_hdr_format` property), but it does not convert its
+SDR content for it. The library, the menus and the GamePad window would each need a full-window
+conversion pass of their own.
+
 ## Debug views
 
 Settings > Advanced > Debug holds two views for finding which draw makes an effect. Both are off at

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace gx2::vk {
 namespace {
@@ -21,11 +22,13 @@ const std::optional<display::Filter> &forced_filter() {
     return filter;
 }
 
-// Each part of the picture that a valid RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN or RECOMP_OUTPUT_COLOR sets.
+// Each part of the picture that a valid RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN, RECOMP_OUTPUT_COLOR or
+// RECOMP_OUTPUT_HDR sets. An HDR output without a value is off.
 struct ForcedPicture {
     std::optional<display::Antialias> antialias;
     std::optional<float> sharpening;
     std::optional<std::array<float, 3>> color;
+    std::optional<std::optional<HdrOutput>> hdr;
 };
 
 const ForcedPicture &forced_picture() {
@@ -50,9 +53,52 @@ const ForcedPicture &forced_picture() {
             else
                 std::fprintf(stderr, "RECOMP_OUTPUT_COLOR=%s ignored: use brightness,contrast,saturation such as 1,1,1\n", text);
         }
+        if (const char *text = std::getenv("RECOMP_OUTPUT_HDR"); text && *text) {
+            HdrOutput hdr;
+            char end;
+            const bool parsed = std::sscanf(text, "%f%c", &hdr.paper_white, &end) == 1 ||
+                                std::sscanf(text, "%f,%f%c", &hdr.paper_white, &hdr.highlights, &end) == 2;
+            if (!std::strcmp(text, "off")) result.hdr.emplace();
+            else if (!std::strcmp(text, "on")) result.hdr = HdrOutput{};
+            else if (parsed && hdr.paper_white >= 80 && hdr.paper_white <= 480 && hdr.highlights >= 0 && hdr.highlights <= 1)
+                result.hdr = hdr;
+            else
+                std::fprintf(stderr, "RECOMP_OUTPUT_HDR=%s ignored: use off, on or paper white nits (80 to 480) "
+                             "with an optional highlight boost (0 to 1), such as 203 or 250,0.5\n", text);
+        }
         return result;
     }();
     return forced;
+}
+
+// HDR10 first: it needs half the bandwidth of scRGB. The picture reaches the swapchain through a blit.
+VkSurfaceFormatKHR hdr_format(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
+    auto formats = enumerate<VkSurfaceFormatKHR>([&](auto n, auto p) {
+        return vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, n, p);
+    }, "enumerate surface formats");
+    const VkSurfaceFormatKHR preferred[] = {{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+                                            {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+                                            {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
+    for (auto want : preferred) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(gpu, want.format, &props);
+        if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) continue;
+        for (auto f : formats)
+            if (f.format == want.format && f.colorSpace == want.colorSpace) return want;
+    }
+    return {};
+}
+
+// The picture keeps the BT.709 primaries of SDR. Its average sits near paper white.
+VkHdrMetadataEXT hdr_metadata(const HdrOutput &hdr) {
+    VkHdrMetadataEXT metadata{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    metadata.displayPrimaryRed = {0.640f, 0.330f};
+    metadata.displayPrimaryGreen = {0.300f, 0.600f};
+    metadata.displayPrimaryBlue = {0.150f, 0.060f};
+    metadata.whitePoint = {0.3127f, 0.3290f};
+    metadata.maxLuminance = metadata.maxContentLightLevel = hdr.paper_white * (1 + hdr.highlights);
+    metadata.maxFrameAverageLightLevel = hdr.paper_white;
+    return metadata;
 }
 
 bool same(VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; }
@@ -80,6 +126,10 @@ struct Display::Generation {
     Device &device;
     VkSwapchainKHR handle{};
     VkExtent2D pixels{};
+    // Whether HDR was asked for, whether the swapchain codes PQ (else scRGB), and the HDR metadata it was last given.
+    bool hdr_requested = false;
+    std::optional<bool> pq;
+    std::optional<HdrOutput> metadata;
     std::vector<Target> targets;
     uint64_t last_submit = 0, replacement_proof = 0;
     VkSemaphore abandoned{};
@@ -125,6 +175,13 @@ Display::Display(Device &device, Recorder &recorder, SDL_Window *window)
         contrast = (*forced.color)[1];
         saturation = (*forced.color)[2];
     }
+    if (forced.hdr) {
+        hdr = forced.hdr->has_value();
+        if (*forced.hdr) {
+            paper_white = (*forced.hdr)->paper_white;
+            highlights = (*forced.hdr)->highlights;
+        }
+    }
 }
 
 void Display::set_filter(display::Filter value) {
@@ -149,6 +206,18 @@ void Display::set_contrast(float value) {
 
 void Display::set_saturation(float value) {
     if (!forced_picture().color) saturation = value;
+}
+
+void Display::set_hdr(bool on, float paper, float boost) {
+    if (forced_picture().hdr) return;
+    paper_white = paper;
+    highlights = boost;
+    hdr = on;
+}
+
+std::optional<HdrOutput> Display::hdr_output() const {
+    if (!current || !current->pq) return {};
+    return HdrOutput{*current->pq, paper_white, highlights};
 }
 
 void Display::drain() {
@@ -183,7 +252,7 @@ void Display::collect() {
     });
 }
 
-void Display::replace(VkExtent2D pixels) {
+void Display::replace(VkExtent2D pixels, bool wants_hdr) {
     VkSurfaceCapabilitiesKHR caps;
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.gpu(), device.surface(), &caps);
     if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return; }
@@ -196,10 +265,15 @@ void Display::replace(VkExtent2D pixels) {
         extent.height = std::clamp(pixels.height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     if (!extent.width || !extent.height) { recreate = true; return; }
-    VkSurfaceFormatKHR format = display_format(device.gpu(), device.surface());
+    VkSurfaceFormatKHR format{};
+    if (wants_hdr && device.swapchain_colorspace && !hdr_refused) format = hdr_format(device.gpu(), device.surface());
+    const bool hdr_swapchain = format.format;
+    if (!hdr_swapchain) format = display_format(device.gpu(), device.surface());
     if (!format.format) throw std::runtime_error("no blit-capable SDR swapchain format");
     auto next = std::make_unique<Generation>(device);
     next->pixels = pixels;
+    next->hdr_requested = wants_hdr;
+    if (hdr_swapchain) next->pq = format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = device.surface();
     info.minImageCount = caps.minImageCount + 1;
@@ -226,6 +300,12 @@ void Display::replace(VkExtent2D pixels) {
     r = vkCreateSwapchainKHR(device.logical(), &info, nullptr, &next->handle);
     if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return; }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return; }
+    if (r != VK_SUCCESS && hdr_swapchain) {
+        std::fprintf(stderr, "HDR swapchain creation returned VkResult %d, using SDR\n", r);
+        hdr_refused = true;
+        replace(pixels, wants_hdr);
+        return;
+    }
     check(r, "create swapchain");
     auto images = enumerate<VkImage>([&](auto n, auto p) {
         return vkGetSwapchainImagesKHR(device.logical(), next->handle, n, p);
@@ -236,7 +316,9 @@ void Display::replace(VkExtent2D pixels) {
         t.image = std::make_shared<Image>(device, extent, format.format, images[i]);
         // Guest scan bytes are display encoded. A blit directly to an sRGB
         // destination would encode them again. Copy the composed bytes instead.
-        if (format.format == VK_FORMAT_B8G8R8A8_SRGB || format.format == VK_FORMAT_R8G8B8A8_SRGB)
+        // An HDR swapchain gets them through the HDR conversion.
+        if (hdr_swapchain) t.linear = std::make_shared<Image>(device, extent);
+        else if (format.format == VK_FORMAT_B8G8R8A8_SRGB || format.format == VK_FORMAT_R8G8B8A8_SRGB)
             t.linear = std::make_shared<Image>(device, extent,
                 format.format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM);
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -493,8 +575,9 @@ bool Display::present() {
         return false;
     }
     VkExtent2D pixels{uint32_t(width), uint32_t(height)};
-    if (recreate || !current || !same(current->pixels, pixels)) {
-        try { replace(pixels); }
+    const bool wants_hdr = hdr;
+    if (recreate || !current || !same(current->pixels, pixels) || current->hdr_requested != wants_hdr) {
+        try { replace(pixels, wants_hdr); }
         catch (const Error &e) {
             if (e.result != VK_ERROR_SURFACE_LOST_KHR) throw;
             restore_surface();
@@ -519,7 +602,9 @@ bool Display::present() {
             t.pending = false;
         }
         layout = compose(t.linear ? t.linear : t.image, SDL_GetWindowPixelDensity(window), composition(3));
-        if (t.linear) recorder.copy(t.linear, t.image);
+        const auto output = hdr_output();
+        if (output) output_filter.encode_hdr(recorder, t.linear, t.image, *output);
+        else if (t.linear) recorder.copy(t.linear, t.image);
         recorder.to_present(t.image);
         current->last_submit = recorder.submit(acquired, t.finished, 0, wait_stage);
     } catch (...) {
@@ -533,6 +618,11 @@ bool Display::present() {
         // completion of a present on the replacement, even across repeated resizes.
         for (auto &old : retired)
             if (!old->replacement_proof) old->replacement_proof = current->last_submit;
+    }
+    if (auto output = hdr_output(); output && device.set_hdr_metadata && current->metadata != output) {
+        const auto metadata = hdr_metadata(*output);
+        device.set_hdr_metadata(device.logical(), 1, &current->handle, &metadata);
+        current->metadata = output;
     }
     VkSwapchainPresentFenceInfoKHR fence{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR};
     fence.swapchainCount = 1;

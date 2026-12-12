@@ -398,6 +398,87 @@ void effects(Device &device, Recorder &recorder, Display &display, Process &proc
     display.set_saturation(1);
 }
 
+float half_float(const uint8_t *p) {
+    const uint16_t h = uint16_t(p[0] | p[1] << 8);
+    const int exponent = h >> 10 & 31, mantissa = h & 1023;
+    const float magnitude = exponent ? std::ldexp(float(1024 + mantissa), exponent - 25) : std::ldexp(float(mantissa), -24);
+    return h & 0x8000 ? -magnitude : magnitude;
+}
+
+double pq(double nits) {
+    const double y = std::pow(std::clamp(nits / 10000, 0.0, 1.0), 0.1593017578125);
+    return std::pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+}
+
+// The SDR to HDR conversion against values worked out from the sRGB, BT.2020 and PQ (SMPTE ST 2084)
+// definitions, and the Qt view's images, which stay SDR whatever the HDR setting says.
+void hdr(Device &device, Recorder &recorder, Display &display, Process &process) {
+    const std::vector<uint8_t> texels{0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 0, 0, 255};
+    auto source = std::make_shared<Image>(device, VkExtent2D{4, 1});
+    recorder.upload(source, texels, 4);
+    OutputFilter filter(device);
+    auto encode = [&](HdrOutput output) {
+        auto target = std::make_shared<Image>(device, VkExtent2D{4, 1}, VK_FORMAT_R16G16B16A16_SFLOAT);
+        filter.encode_hdr(recorder, source, target, output);
+        const auto bytes = recorder.readback_plane(target, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 8);
+        std::array<std::array<float, 3>, 4> rgb;
+        for (size_t i = 0; i < 4; ++i)
+            for (size_t c = 0; c < 3; ++c) rgb[i][c] = half_float(&bytes[8 * i + 2 * c]);
+        return rgb;
+    };
+    auto close = [](float got, double want, double tolerance, const char *what) {
+        if (std::abs(got - want) > tolerance) {
+            std::fprintf(stderr, "%s: expected %.5f got %.5f\n", what, want, got);
+            throw std::runtime_error("HDR conversion mismatch");
+        }
+    };
+    const double gray = std::pow((128 / 255.0 + 0.055) / 1.055, 2.4);
+    require(std::abs(gray - 0.21586) < 1e-4, "sRGB mid gray");
+
+    // scRGB: 1.0 is 80 nits, so SDR white sits at paper white / 80.
+    const auto scrgb = encode({false, 203, 0});
+    for (size_t c = 0; c < 3; ++c) {
+        close(scrgb[0][c], 0, 1e-6, "scRGB black");
+        close(scrgb[1][c], gray * 203 / 80, 2e-3, "scRGB mid gray");
+        close(scrgb[2][c], 203 / 80.0, 2e-3, "scRGB white");
+    }
+    close(scrgb[3][0], 203 / 80.0, 2e-3, "scRGB red");
+    close(scrgb[3][1], 0, 1e-6, "scRGB red green");
+    close(encode({false, 300, 0})[2][1], 300 / 80.0, 3e-3, "scRGB white at 300 nits");
+
+    // HDR10: PQ of nits in BT.2020. PQ(203 nits) is 58% (ITU-R BT.2408).
+    auto hdr10 = encode({true, 203, 0});
+    for (size_t c = 0; c < 3; ++c) {
+        close(hdr10[0][c], pq(0), 1e-3, "PQ black");
+        close(hdr10[1][c], pq(gray * 203), 1e-3, "PQ mid gray");
+        close(hdr10[2][c], 0.5807, 1e-3, "PQ white");
+    }
+    close(hdr10[3][0], pq(0.627404 * 203), 1e-3, "PQ red in BT.2020");
+    close(hdr10[3][1], pq(0.069097 * 203), 1e-3, "PQ red's green in BT.2020");
+    close(hdr10[3][2], pq(0.016391 * 203), 1e-3, "PQ red's blue in BT.2020");
+
+    // Highlight expansion doubles SDR white at full strength and leaves mid gray within 1%.
+    const auto boosted = encode({false, 203, 1});
+    close(boosted[2][0], 2 * 203 / 80.0, 4e-3, "expanded white");
+    require(boosted[1][0] > scrgb[1][0] && boosted[1][0] < scrgb[1][0] * 1.01, "expansion moved mid gray");
+    close(boosted[0][0], 0, 1e-6, "expanded black");
+
+    Display::Producer output(display, recorder, process);
+    display.set_owner(&process);
+    output.copy_scan(::display::kTv, source);
+    output.flip();
+    auto compose = [&] {
+        auto target = std::make_shared<Image>(device, VkExtent2D{12, 3});
+        display.compose_offscreen(target, 1);
+        return recorder.readback(target);
+    };
+    const auto sdr = compose();
+    display.set_hdr(true, 300, 0.5f);
+    require(compose() == sdr, "HDR setting changed the Qt view's image");
+    require(!display.hdr_output(), "HDR without a swapchain");
+    display.set_hdr(false);
+}
+
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
@@ -616,6 +697,19 @@ void window_cases(Device &device, Recorder &recorder, Display &display, SDL_Wind
         require(SDL_SyncWindow(window), SDL_GetError());
         show(display);
     }
+    // HDR follows the setting on the next present, or stays SDR on a surface without HDR formats.
+    require(!display.hdr_output(), "HDR swapchain while HDR is off");
+    display.set_hdr(true);
+    show(display);
+    const auto output = display.hdr_output();
+    std::printf("HDR swapchain: %s\n", !output ? "not offered, SDR" : output->pq ? "HDR10 PQ" : "scRGB");
+    display.set_hdr(true, 250, 0.5f);
+    show(display);
+    require(display.hdr_output() == (output ? std::optional(HdrOutput{output->pq, 250, 0.5f}) : std::nullopt),
+            "HDR brightness ignored");
+    display.set_hdr(false);
+    show(display);
+    require(!display.hdr_output(), "HDR swapchain kept after HDR was turned off");
     require(SDL_HideWindow(window), SDL_GetError());
     require(!display.present(), "presented a hidden window");
     require(SDL_ShowWindow(window), SDL_GetError());
@@ -701,6 +795,8 @@ int main(int argc, char **argv) try {
         filters(device, recorder, display, filtered);
         Process effected;
         effects(device, recorder, display, effected);
+        Process converted;
+        hdr(device, recorder, display, converted);
         Process root, home;
         check_scan_transfer(device, display, root, home);
         if (linker.valid()) linker.get();

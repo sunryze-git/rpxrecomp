@@ -370,6 +370,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     const bool caps2 = window && !options.disable_optional && enable(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     const bool khr_maintenance = caps2 && enable(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
     const bool ext_maintenance = caps2 && enable(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+    swapchain_colorspace = window && !options.disable_optional && enable(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "rpxrecomp";
     app.apiVersion = hidden_by_environment("Vulkan1.3") ? VK_API_VERSION_1_2 : VK_API_VERSION_1_3;
@@ -477,6 +478,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     extensions.clear();
     if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (present_fences) extensions.push_back(maintenance_ext);
+    const bool hdr_metadata = swapchain_colorspace && extension(selected.extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (hdr_metadata) extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (extension(selected.extensions, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -729,6 +732,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
     load_promoted_commands();
+    if (hdr_metadata)
+        set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
     if (eds3_blend) {
         cmd_set_color_blend_enable = reinterpret_cast<PFN_vkCmdSetColorBlendEnableEXT>(
             vkGetDeviceProcAddr(handle, "vkCmdSetColorBlendEnableEXT"));
