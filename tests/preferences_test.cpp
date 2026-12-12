@@ -6,7 +6,7 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    struct State { double volume = -1, paused = -1, scaling = -1; } state;
+    struct State { double volume = -1, paused = -1, scaling = -1, saturation = -1; } state;
     CafeUiHost host{};
     host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
@@ -14,6 +14,7 @@ int main() {
         if (!std::strcmp(name, "volume")) s.volume = value;
         else if (!std::strcmp(name, "paused")) s.paused = value;
         else if (!std::strcmp(name, "scaling")) s.scaling = value;
+        else if (!std::strcmp(name, "saturation")) s.saturation = value;
     };
     Preferences::setHost(&host);
     {
@@ -31,6 +32,12 @@ int main() {
         assert(prefs.integer("scaling") == 1 && state.scaling == 1);
         prefs.set("scaling", 9);
         assert(prefs.integer("scaling") == 4 && state.scaling == 4);
+        // The picture effects start neutral and reach the host.
+        assert(!prefs.integer("antialiasing") && prefs.values()["sharpening"].toDouble() == 0);
+        assert(prefs.values()["brightness"].toDouble() == 1 && prefs.values()["contrast"].toDouble() == 1);
+        assert(state.saturation == 1);
+        prefs.set("saturation", 3);
+        assert(state.saturation == 2);
         assert(prefs.integer("motion") == 0);
         prefs.set("motion", 2);
         assert(!prefs.integer("bind.a") && !prefs.integer("bind.b"));

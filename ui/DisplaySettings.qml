@@ -13,6 +13,9 @@ Column {
     ]
     width: parent ? parent.width : 0
 
+    // Whole steps of 5%, so 100% is exactly neutral and costs no pass.
+    function stepped(value) { return Math.round(value * 20) / 20 }
+
     SettingGroup { text: "Window"; topPadding: Theme.s2 }
     SettingRow {
         title: "Fullscreen"
@@ -77,6 +80,55 @@ Column {
             model: ["Nearest", "Bilinear", "Sharp bilinear", "Bicubic", "FSR"]
             currentIndex: values.scaling
             onActivated: index => Preferences.set("scaling", index)
+        }
+    }
+    SettingRow {
+        title: "Anti-aliasing"
+        detail: "FXAA smooths jagged edges before the picture is scaled."
+        Segmented {
+            label: "Anti-aliasing"
+            model: ["Off", "FXAA"]
+            currentIndex: values.antialiasing
+            onActivated: index => Preferences.set("antialiasing", index)
+        }
+    }
+    SettingRow {
+        title: "Sharpening"
+        detail: "AMD CAS brings out detail after scaling."
+        ValueSlider {
+            label: "Sharpening"
+            value: values.sharpening
+            format: v => v > 0 ? Math.round(v * 100) + "%" : "Off"
+            onMoved: value => Preferences.set("sharpening", stepped(value))
+        }
+    }
+    SettingRow {
+        title: "Brightness"
+        ValueSlider {
+            label: "Brightness"
+            from: 0.5
+            to: 1.5
+            value: values.brightness
+            onMoved: value => Preferences.set("brightness", stepped(value))
+        }
+    }
+    SettingRow {
+        title: "Contrast"
+        ValueSlider {
+            label: "Contrast"
+            from: 0.5
+            to: 1.5
+            value: values.contrast
+            onMoved: value => Preferences.set("contrast", stepped(value))
+        }
+    }
+    SettingRow {
+        title: "Saturation"
+        ValueSlider {
+            label: "Saturation"
+            to: 2
+            value: values.saturation
+            onMoved: value => Preferences.set("saturation", stepped(value))
         }
     }
 

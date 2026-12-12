@@ -110,6 +110,24 @@ in the window. A valid `RECOMP_OUTPUT_FILTER` sets the same filter and overrides
 
 The filter applies to the composed output only. Internal resolution changes what the guest draws.
 
+### Picture effects
+
+The rest of the Picture group on Settings > Display works on each picture as it is shown. All are off
+or neutral by default, and then the output is the same as with the scaling filter alone.
+
+- Anti-aliasing: Off or FXAA, based on NVIDIA FXAA 3.11 quality with the preset 39 search steps. It runs at the picture's own size,
+  before scaling, so the filter scales the smoothed edges. `RECOMP_OUTPUT_AA` (`off` or `fxaa`) overrides it.
+- Sharpening: AMD FidelityFX CAS on the scaled picture, from Off up to 100%. `RECOMP_OUTPUT_SHARPEN`
+  (0 to 1, 0 is off) overrides it.
+- Brightness (a gamma: 150% lifts the midtones, black and white stay), contrast (around middle gray) and
+  saturation (against Rec. 709 luma), applied in that order after sharpening. `RECOMP_OUTPUT_COLOR` takes
+  all three as `brightness,contrast,saturation`, such as `1.1,1,1.2`, and overrides them.
+
+Each effect is a compute pass into a scratch image. Sharpening and color share one pass. With none on,
+no pass runs; with only anti-aliasing and a blit filter, the smoothed picture is blitted into place.
+SMAA is not offered: it needs precomputed area and search lookup textures and three passes, a large
+addition for little gain over FXAA on a picture that is already final.
+
 ## GX2 modes
 
 `--gx2 real` is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. GX2 and

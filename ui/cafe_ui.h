@@ -42,6 +42,9 @@ struct CafeUiHost {
     //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
     //   "scaling": the filter that scales the pictures to the window: 0 nearest, 1 bilinear, 2 sharp
     //     bilinear, 3 bicubic, 4 AMD FSR 1 (bilinear when shrinking). RECOMP_OUTPUT_FILTER overrides it.
+    //   "antialiasing": 0 off, 1 FXAA. "sharpening": 0 off, up to 1, AMD CAS after scaling.
+    //   "brightness" and "contrast" 0.5 to 1.5, "saturation" 0 to 2: 1 leaves each picture as it is.
+    //     RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN and RECOMP_OUTPUT_COLOR override them.
     //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "graphics.anisotropy": 1 (off), 2, 4, 8 or 16, the anisotropic filtering of mipmapped textures.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
