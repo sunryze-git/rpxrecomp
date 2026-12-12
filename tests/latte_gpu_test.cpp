@@ -4311,7 +4311,10 @@ size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
 }
 Process::Process(bool) { for (size_t i = 0; i < types().size(); i++) locals[i] = types()[i].make(); }
 Process::~Process() { for (size_t i = 0; i < types().size(); i++) types()[i].drop(locals[i]); }
-void ppc_no_process(const char *) { abort(); }
+void ppc_no_process(const char *caller) {
+    fprintf(stderr, "%s runs on a host thread that has no guest process\n", caller);
+    abort();
+}
 void fatal(const char *fmt, ...) {
     va_list args; va_start(args, fmt); vfprintf(stderr, fmt, args); va_end(args); abort();
 }
@@ -4461,6 +4464,25 @@ int main(int argc, char **argv) {
                 before_shutdown = render_scopes;
                 submit_triangle(cp,true,0,target,false);
                 assert(render_scopes == before_shutdown);
+            }
+            else if (name == "shutdown-tracked-watches") {
+                // Leave a replaced color target in previous_colors during drain() and an
+                // orphaned depth clear watch in depth_clears during ~Resources().
+                auto depth = fixture_surface(0x1c000,0x0e);
+                gx2::renderer().clear_depth_words(depth,0x3f800000);
+                gx2::renderer().swap();
+                for (int i = 0; i < 6; ++i) gx2::renderer().swap();
+                gx2::renderer().invalidate(gx2::kInvalidateCpu,depth.image,depth.image_size);
+                // Replace a committed color target with a different format in an unsubmitted recording.
+                submit_triangle(cp,true,0,target,false);
+                gx2::renderer().submit_work(true);
+                for (int i = 0; i < 6; ++i) gx2::renderer().swap();
+                auto alias = fixture_surface(target,0x19);
+                gx2::ColorBuffer cb{};
+                cb.surface = alias;
+                *host<gx2::ColorBuffer>(0x8000) = cb;
+                const float clear_rgba[4]{0,0,1,1};
+                gx2::renderer().clear_color(0x8000,clear_rgba);
             }
 #endif
             else assert(false);

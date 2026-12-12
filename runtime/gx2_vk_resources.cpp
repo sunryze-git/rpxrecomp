@@ -1686,7 +1686,7 @@ TextureView Resources::dummy(abi::ViewClass type) {
     return dummy_views.emplace(type.pack(), TextureView{image,image->view,range,info.format}).first->second;
 }
 
-Resources::Resources(Device &dev, Recorder &rec) : device(dev), recorder(rec) {
+Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem) {
     for (auto &row : native_bc_cache) row.fill(-1);
     recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
 }
@@ -1734,10 +1734,15 @@ void Resources::finish_recording(bool submitted) {
     cpu_claims.clear();
 }
 
+void Resources::detach_watches() {
+    // Closing this process's userfaultfd releases every registration at once,
+    // so watch destructors never touch guest memory after teardown or unmap.
+    writes.close();
+}
+
 Resources::~Resources() {
     recorder.on_resource_completion({});
-    // Closing this process's userfaultfd releases every registration. The display
-    // thread can destroy the cache after the guest address space has gone away.
+    detach_watches();
     for (auto &[address,bucket] : textures) {
         if (bucket.primary.guest) bucket.primary.guest->tracked = false;
         for (auto &extra : bucket.extra)
@@ -1748,6 +1753,8 @@ Resources::~Resources() {
     for (auto *targets : {&colors,&depths,&previous_colors,&previous_depths})
         for (auto &[address,target] : *targets)
             if (target.guest) target.guest->detach();
+    for (auto &[address,clear] : depth_clears)
+        if (clear.guest) clear.guest->detach();
     for (auto &[address,recent] : recent_watches) recent.watch->detach();
 }
 

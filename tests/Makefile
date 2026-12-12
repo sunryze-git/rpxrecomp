@@ -107,6 +107,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown-write
 	RECOMP_VK_VALIDATION=1 $< shutdown-owner
+	RECOMP_VK_VALIDATION=1 $< shutdown-tracked-watches
 endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
