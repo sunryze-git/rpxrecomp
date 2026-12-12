@@ -88,11 +88,12 @@ Item {
 
     PerformanceOverlay {
         id: performance
-        visible: Preferences.values.performanceOverlay && !root.shellShown
+        readonly property int corner: Preferences.values.overlayCorner
+        visible: Preferences.values.performanceOverlay && !empty && !root.shellShown
         onVisibleChanged: stats = guest.performance(visible)
         titleId: session.titleId || root.launchedId
-        x: 12
-        y: 12
+        x: corner === 1 || corner === 2 ? parent.width - width - 12 : 12
+        y: corner === 2 || corner === 3 ? parent.height - height - 12 : 12
         Timer {
             interval: 500
             repeat: true

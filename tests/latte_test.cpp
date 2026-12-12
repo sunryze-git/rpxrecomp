@@ -12,7 +12,7 @@ void performance_overlay() {
     gx2::vk::FrameStats stats;
     CafeUiPerformance sample;
     auto flip = [&](uint64_t interval) {
-        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8, 1024, 512, 2);
+        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8, 1024, 512, 2, 500000);
     };
     stats.poll(true, sample);
     flip(1000000000);
@@ -24,12 +24,32 @@ void performance_overlay() {
     assert(sample.waits == 6000000 && sample.readback == 8000000 && sample.submits == 10);
     assert(sample.stages == 12 && sample.pipelines == 14 && sample.deferred == 16);
     assert(sample.uploaded == 2048 && sample.downloaded == 1024 && sample.cached == 4);
+    assert(sample.gpu_time == 1000000);
     stats.poll(true, sample);
     assert(!sample.frames && sample.count == 2 && sample.intervals[1] == 30000000);
     for (unsigned i = 1; i <= sample.capacity + 3; ++i) flip(i);
     stats.poll(true, sample);
     assert(sample.count == sample.capacity && sample.frames == sample.capacity + 3);
     for (unsigned i = 0; i < sample.count; ++i) assert(sample.intervals[i] == i + 4);
+    assert(sample.percentile(99) == 122 && sample.percentile(1) == 5);
+    // 1 to 100 ms intervals in shuffled order: nearest rank, so the 99th of 100 is 99 ms.
+    stats.poll(false, sample);
+    stats.poll(true, sample);
+    flip(1);
+    for (unsigned i = 0; i < 100; ++i) flip((i * 37 % 100 + 1) * 1000000ull);
+    stats.poll(true, sample);
+    assert(sample.count == 100);
+    assert(sample.percentile(99) == 99000000 && sample.percentile(50) == 50000000);
+    assert(sample.percentile(100) == 100000000 && sample.percentile(1) == 1000000);
+    assert(sample.percentile(0) == 1000000);
+    stats.poll(false, sample);
+    assert(CafeUiPerformance{}.percentile(99) == 0);
+    stats.poll(true, sample);
+    flip(1);
+    flip(1);
+    flip(7);
+    stats.poll(true, sample);
+    assert(sample.count == 2 && sample.percentile(99) == 7 && sample.percentile(1) == 1);
     flip(10000000);
     stats.poll(false, sample);
     assert(!stats.enabled && !sample.count);

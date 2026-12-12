@@ -59,12 +59,28 @@ or call `scripts/setup.sh` directly.
 
 Press **F3** while a title runs in the Cafe window, or turn on **Settings → Graphics →
 Performance overlay**, to show the overlay. It samples guest
-GX2 swaps every half second. FPS, average frame time and the longest frame describe guest
-rendering, independent of the window's refresh rate.
+GX2 swaps every half second. FPS, frame time and the percentiles describe guest
+rendering, independent of the window's refresh rate. The overlay does not measure when a frame
+reaches the display.
 
-Draw count, draw-thread CPU time, elapsed draw time, recorder waits, readback waits and
-submission count are averages per frame. These timings can overlap. They measure host work
-and waits, not GPU execution time. The last row counts new shader stages, pipelines and
+The same page chooses what the overlay shows and which corner it sits in. By default it shows
+FPS, average and longest frame time, the frame time graph and the details.
+
+| Item | Shows |
+| --- | --- |
+| FPS | Frames per second over the sample |
+| Frame time | Average and longest time between swaps over the sample |
+| 1% low | The 99th percentile frame time (nearest rank) over the last 120 swaps, and the frame rate it equals. Off by default |
+| Frame time graph | The time of each of the last 120 swaps |
+| GPU time | Average GPU time per frame, summed over the command buffers the frame submitted, from timestamp queries. It is counted in the frame that harvests the result, so it can trail by a frame. Shown as "–" when the device has no timestamps or `RECOMP_VK_DISABLE_OPTIONAL=1` is set. Off by default |
+| Details | Draw calls, transfers, shader and pipeline activity and the output size |
+
+Showing the overlay for the first time starts the GPU timestamp queries, which then run until the
+title exits.
+
+In the details, draw count, draw-thread CPU time, elapsed draw time, recorder waits, readback
+waits and submission count are averages per frame. These timings can overlap. They measure host
+work and waits, not GPU execution time. The last row counts new shader stages, pipelines and
 deferred draws over the sampling interval. For per-frame logs, set `RECOMP_LATTE_FRAME_STATS=1`.
 
 ## Discord Rich Presence

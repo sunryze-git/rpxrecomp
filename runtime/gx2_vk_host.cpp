@@ -91,7 +91,7 @@ struct Session {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
         result.disable_optional = flag && std::string_view(flag) == "1";
-        result.gpu_timing = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
+        result.gpu_timing = ui || std::getenv("RECOMP_LATTE_FRAME_STATS");
         if (ui) {
             uint32_t count;
             const auto *names = ui->extensions(&count);
