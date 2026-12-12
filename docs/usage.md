@@ -69,9 +69,9 @@ Application ID from General Information. In Cafe, open **Settings → Advanced �
 paste the ID and enable **Share activity**. No token or client secret is needed.
 
 Cafe connects to the local Discord desktop client and retries if it is closed. It shows
-“Browsing the library” until the first frame, then the title selected in the library and elapsed
-play time. Direct launches show “Playing a Wii U title”. Switching titles inside the guest
-does not update the name. Turn off **Share activity** to disconnect immediately.
+“Browsing the library” until the first frame, then the running title's name and elapsed play
+time. When the guest switches titles, for example from HOME Menu, the name follows within a few
+seconds. Turn off **Share activity** to disconnect immediately.
 
 ## Using `rpxrecomp` by hand
 

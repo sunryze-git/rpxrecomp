@@ -11,19 +11,19 @@
 namespace {
 const CafeUiHost *host;
 
-QString nand_root() {
-    if (qEnvironmentVariableIsSet("RECOMP_NAND")) return qEnvironmentVariable("RECOMP_NAND");
-    const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
-    return data + "/rpxrecomp/nand";
-}
-
 void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable(line)); }
 } // namespace
 
 void NandStore::setHost(const CafeUiHost *value) { host = value; }
 
+QString NandStore::location() {
+    if (qEnvironmentVariableIsSet("RECOMP_NAND")) return QDir::cleanPath(qEnvironmentVariable("RECOMP_NAND"));
+    const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
+    return QDir::cleanPath(data + "/rpxrecomp/nand");
+}
+
 // The tools sit in the source tree that built the host: build/recomp/host/cafe is three levels down.
-NandStore::NandStore(QObject *parent) : QObject(parent), root(QDir::cleanPath(nand_root())) {
+NandStore::NandStore(QObject *parent) : QObject(parent), root(location()) {
     const QString repo = qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
     for (const char *kind : {"release", "debug"}) {
         const QString candidate = repo + "/target/" + kind + "/rpxrecomp";

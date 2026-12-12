@@ -24,7 +24,8 @@ struct CafeUiHost {
     VkPhysicalDevice gpu;
     VkDevice device;
     uint32_t queue_family;
-    const char *title;
+    // The title whose frames the window shows, 0 before the first. Any thread.
+    uint64_t (*title_id)(void *user);
     // The titles to offer while none runs. With none, the window shows only the running guest.
     const CafeUiTitle *titles;
     uint32_t title_count;

@@ -22,6 +22,8 @@ class NandStore : public QObject {
 public:
     explicit NandStore(QObject *parent = nullptr);
     static void setHost(const CafeUiHost *host);
+    // RECOMP_NAND, or the default virtual NAND.
+    static QString location();
 
     QString path() const { return root; }
     bool canVerify() const { return !tool.isEmpty(); }

@@ -8,8 +8,10 @@ Item {
     id: page
     signal launch(string titleId, string name)
     signal resume
+    signal openNand
     property bool running: false
     property string runningId
+    property string runningTitle
     readonly property bool canResume: running && runningId === currentTitle.titleId
     property bool starting: false
     property int current: 0
@@ -27,7 +29,10 @@ Item {
                                          Math.max(112, Math.floor((availableHeight - Theme.s4) / 2) - labelHeight))
     readonly property real row: tile + labelHeight + Theme.s4
 
-    Component.onCompleted: if (titles.rowCount()) scroller.forceActiveFocus()
+    Component.onCompleted: {
+        if (titles.rowCount()) scroller.forceActiveFocus()
+        else if (nandButton.visible) nandButton.forceActiveFocus()
+    }
 
     TitleLibrary { id: titles }
     readonly property var currentTitle: ({
@@ -42,16 +47,26 @@ Item {
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: page.starting ? "Starting title…" : "No titles to run"
+            text: page.running ? page.runningTitle || "A title is running"
+                : page.starting ? "Starting title…" : "No titles yet"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
             font.weight: Font.DemiBold
         }
         Text {
+            anchors.horizontalCenter: parent.horizontalCenter
             visible: !page.starting
-            text: "Run make system to build titles from your dump, then reopen Cafe."
+            text: page.running ? "Open Cafe without a title to choose from your library."
+                               : "Build titles from your console dump on the NAND page."
             color: Theme.muted
             font.pixelSize: Theme.tBody
+        }
+        CafeButton {
+            id: nandButton
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: !page.running && !page.starting
+            text: "Open NAND"
+            onClicked: page.openNand()
         }
     }
 

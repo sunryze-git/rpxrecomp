@@ -29,6 +29,14 @@ Item {
             if (Preferences.values.showMenuHint) hint.show()
         }
     }
+    onMenuOpenChanged: if (menuOpen && running) session.refresh()
+    // The guest can switch titles by itself, as HOME Menu does when it starts one.
+    Timer {
+        interval: 5000
+        repeat: true
+        running: root.running
+        onTriggered: session.refresh()
+    }
     onShellShownChanged: {
         if (shellShown) shell.forceActiveFocus()
         else guest.forceActiveFocus()
@@ -130,7 +138,7 @@ Item {
             running: root.running
             starting: session.starting || (!session.hasLibrary && !root.running)
             runningTitle: session.title
-            runningId: root.launchedId
+            runningId: session.titleId || root.launchedId
             onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
             onResume: root.menuOpen = false
             onStop: session.stop()

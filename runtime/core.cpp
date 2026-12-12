@@ -848,6 +848,8 @@ void start_console(const char *argument) {
     }
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);
+    // A program run alone is the foreground process.
+    if (!system) display::set_owner(process);
     ProcessScope scope(process);
     // root.rpx runs as root; any other program as the foreground application.
     bool root = strcmp(bundle->modules[0].name, "root") == 0;
