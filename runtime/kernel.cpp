@@ -437,6 +437,10 @@ void sc_codegen_copy(PPCContext *c, KProcess &p) {
     RETURN(0);
 }
 
+// 0x2200, ENVGetEnvironmentVariable (0x03A65B84): key, length including NUL, output, size.
+// No variables are defined, so report a missing key and leave the output untouched.
+void sc_get_environment_variable(PPCContext *c, KProcess &) { RETURN(1); }
+
 // 0x7F00, OSGetSystemMode (0x0202B254): 0 as the host's export returns.
 void sc_get_system_mode(PPCContext *c, KProcess &) { RETURN(0); }
 
@@ -713,6 +717,7 @@ constexpr SystemCall kSystemCalls[] = {
     {0x05, "ValidateAddressSpaceRange", sc_validate_range},
     {0x1A, "__KernelGetInfo", sc_get_info},
     {0x1B, "__KernelSetInfo", sc_set_info},
+    {0x22, "GetEnvironmentVariable", sc_get_environment_variable},
     {0x27, "GetNotifyTarget", sc_get_notify_target},
     {0x28, "ReleaseForeground", sc_release_foreground},
     {0x29, "GetForegroundBucket", sc_get_foreground_bucket},

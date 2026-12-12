@@ -276,6 +276,16 @@ void test_boot() {
     CHECK(bucket.r[3] == 0xE0000000 && bucket.r[4] == 0x04000000);
     CHECK(result(g_root, 0x68) == 0);
 
+    {
+        ProcessScope scope(&g_root);
+        constexpr char key[] = "REDPRO2_ROOT";
+        constexpr uint32_t output = kInfo + 0x100;
+        memcpy(MEM(kInfo), key, sizeof(key));
+        st32(output, 0x12345678);
+        CHECK(result(g_root, 0x22, {kInfo, sizeof(key), output, 4}) == 1);
+        CHECK(ld32(output) == 0x12345678);
+    }
+
     // Step 3: the error display has no process; its stand-in takes the release and hands the
     // foreground back. The error arguments are kept for it.
     {
