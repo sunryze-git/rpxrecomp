@@ -819,7 +819,8 @@ struct Translator {
                     sampler_unit = unit;
                 }
             }
-            const bool native_texels = load || query || !(w1 & (1u << 28)) || (register_draw && (w2 & 0x7fff));
+            const bool native_texels = load || query || op == 0x0F || !(w1 & (1u << 28)) ||
+                                       (register_draw && (w2 & 0x7fff));
             if (!emit_glsl) {
                 if (gradient) {
                     if (!set_gradient && vertex) fail("gradient query in vertex stage");
