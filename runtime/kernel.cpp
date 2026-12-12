@@ -884,7 +884,8 @@ void log(const char *format, ...) {
 
 void create_process(Process *process, uint32_t upid, uint64_t title_id, bool delayed_start) {
     auto p = std::make_unique<KProcess>(KProcess{process, upid, title_id});
-    if (upid != kUpidRoot) {
+    // Standalone RPX files have no installed title for MCP to prepare.
+    if (upid != kUpidRoot && (title_id || g_state.system)) {
         int32_t result = iosu::launch_title(upid, title_id, p->codegen);
         if (result < 0) fatal("MCP refuses to launch %016llX: %d", (unsigned long long)title_id, result);
     }

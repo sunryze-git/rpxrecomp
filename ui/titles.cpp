@@ -79,6 +79,7 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     list.clear();
     for (uint32_t i = 0; i < count; ++i) {
         Entry entry = read(titles[i].id, QString::fromUtf8(titles[i].meta));
+        if (entry.name.isEmpty()) entry.name = QString::fromUtf8(titles[i].name);
         if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
         list.push_back(std::move(entry));
     }
@@ -120,7 +121,7 @@ QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     case NameRole: return entry.name;
     case CodeRole: return entry.code;
     case IdRole: return id;
-    case IconRole: return QStringLiteral("image://title/") + id;
+    case IconRole: return entry.meta.isEmpty() ? QString() : QStringLiteral("image://title/") + id;
     }
     return {};
 }

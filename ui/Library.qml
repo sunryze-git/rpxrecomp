@@ -134,6 +134,14 @@ Item {
                         radius: Theme.rTile
                         color: Theme.raised
                         border.color: page.current === cell.index ? "transparent" : Theme.hairline
+                        Text {
+                            anchors.centerIn: parent
+                            visible: !cell.icon
+                            text: cell.name.charAt(0).toUpperCase()
+                            font.pixelSize: page.tile / 2
+                            font.weight: Font.Medium
+                            color: Theme.muted
+                        }
                         Image {
                             id: iconImage
                             anchors.fill: parent
