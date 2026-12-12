@@ -14,7 +14,7 @@
 
 namespace gx2::abi {
 
-inline constexpr uint32_t kShaderAbiVersion = 2;
+inline constexpr uint32_t kShaderAbiVersion = 3;
 
 // Descriptor sets and bindings.
 inline constexpr uint32_t kBindlessSet = 0;
@@ -201,6 +201,7 @@ struct alignas(16) StageData {
     uint32_t bool_mask = 0;
     uint32_t step_rates[2]{};
     float alpha[4]{};
+    // Vertex stage: the viewport transform. Fragment stage: xy scales gl_FragCoord to guest pixels.
     float viewport[4]{};
 };
 
@@ -279,7 +280,7 @@ struct alignas(16) ConversionJobRecord {
 // Compile-time ABI layout and encoding verification.
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4, "IEEE-754 binary32 float required");
 
-static_assert(kShaderAbiVersion == 2);
+static_assert(kShaderAbiVersion == 3);
 static_assert(kBindlessSet == 0 && kBindlessImageBinding == 0 && kBindlessSamplerBinding == 1);
 static_assert(kConversionSet == 1 && kConversionSourceBinding == 0 && kConversionDestBinding == 1);
 static_assert(kSpecIdZRemap == 0 && kSpecIdZClamp == 1 && kSpecIdAlphaTest == 2 && kSpecIdSoftBorder == 3);

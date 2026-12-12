@@ -797,6 +797,18 @@ std::string program_path(const std::string &path) {
     return found;
 }
 
+#if defined(__x86_64__)
+bool cpu_runs_x86_level(unsigned level) {
+    __builtin_cpu_init();
+    switch (level) {
+    case 1: return true;
+    case 2: return __builtin_cpu_supports("x86-64-v2");
+    case 3: return __builtin_cpu_supports("x86-64-v3");
+    default: return false;
+    }
+}
+#endif
+
 // Loads a recompiled program. It stays loaded until the host exits.
 const RecompBundle *load_program(const std::string &path) {
     void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -806,6 +818,12 @@ const RecompBundle *load_program(const std::string &path) {
     if (bundle->abi_version != RECOMP_ABI_VERSION)
         fatal("%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(), bundle->abi_version,
               RECOMP_ABI_VERSION);
+#if defined(__x86_64__)
+    // Programs built before the level was recorded have none.
+    if (auto level = (const unsigned *)dlsym(handle, "recomp_x86_level"); level && !cpu_runs_x86_level(*level))
+        fatal("%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
+              "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
+#endif
     return bundle;
 }
 

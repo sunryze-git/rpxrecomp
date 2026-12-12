@@ -83,6 +83,18 @@ typedef struct {
 
 void hle_dispatch(PPCContext *c, uint32_t import);
 
+// The x86-64 level the generated code was compiled for (MARCH in recomp.mk), exported as
+// recomp_x86_level so the host can refuse a CPU that lacks it.
+#if defined(__x86_64__)
+#if defined(__AVX2__) && defined(__FMA__) && defined(__BMI2__)
+#define RECOMP_X86_LEVEL 3
+#elif defined(__SSE4_2__) && defined(__POPCNT__)
+#define RECOMP_X86_LEVEL 2
+#else
+#define RECOMP_X86_LEVEL 1
+#endif
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -72,7 +72,6 @@ class Resources {
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
     VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
-    std::map<VkFormat,bool> depth_comparison_formats;
     struct GuestWatch;
     struct TargetWatch {
         struct Page { uint64_t hash{}, epoch{}; };

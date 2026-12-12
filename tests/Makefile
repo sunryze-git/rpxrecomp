@@ -22,6 +22,12 @@ check-vulkan: check-vulkan-raster
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $<
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< cpu-target-rebind
+	RECOMP_VK_VALIDATION=1 $< render-scale
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=0.5 $< render-scale
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	RECOMP_VK_VALIDATION=1 $< sync-icon
 	RECOMP_VK_VALIDATION=1 $< async
 	RECOMP_VK_VALIDATION=1 $< async-full
@@ -123,7 +129,7 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPo
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
 endif
 $(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile
 	@mkdir -p $(@D)
@@ -141,7 +147,7 @@ $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-ob
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
-VULKAN_SOURCES = ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+VULKAN_SOURCES = ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES)
@@ -149,7 +155,7 @@ $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildca
 	$(CXX) $(CXXFLAGS) -o $@ gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(shell pkg-config --cflags --libs shaderc vulkan)
 
 ifeq ($(shell uname -s),Linux)
-VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2
+VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
 endif
 VK_FIXTURES = gx2_vk_display_test.cpp gx2_vk_bindings_test.cpp gx2_vk_scan_test.cpp
 $(BUILD)/gx2_vk_display_test: $(VK_FIXTURES) $(VULKAN_SOURCES) $(SHADER_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/gx2_shader_abi.h ../runtime/display_selection.h ../runtime/display_geometry.h Makefile
@@ -355,6 +361,7 @@ $(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h
 check: check-ppc-helpers check-ppc-diff
 check-ppc-helpers: $(BUILD)/ppc_helpers_test
 	$(BUILD)/ppc_helpers_test
+	$(foreach level,$(OLDER_LEVELS),$(BUILD)/ppc_helpers_test-$(level) && ) true
 
 check-ppc-diff: $(BUILD)/ppc_diff_test
 	$(BUILD)/ppc_diff_test
@@ -383,11 +390,16 @@ $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp
 	flags="$(FLAGS_NEW)"; \
 	test -n "$$flags" || { echo "ppc_helpers_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
 	$(CC) $$flags -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 -o $@ ppc_helpers_test.c -lm
+	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 \
+		-o $@-$(level) ppc_helpers_test.c -lm && ) true
 
 # Build flags of the generated code (recomp.mk): the shipped flags must give the same bits as the flags
 # used before -march and -fno-math-errno, and leave no libm call for fma, nearbyint or sqrt.
 FLAGS_OLD := -O1 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
 FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
+# Programs built for a CPU below x86-64-v3 must give the same bits.
+OLDER_LEVELS := x86-64 x86-64-v2
+FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) --eval='flags:; @echo $$(CFLAGS)' flags)
 
 .PHONY: check-recomp-flags
 check: check-recomp-flags
@@ -407,6 +419,8 @@ check-recomp-flags:
 	$(BUILD)/recomp_flags_old >$(BUILD)/recomp_flags_old.out
 	$(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.out
 	cmp $(BUILD)/recomp_flags_old.out $(BUILD)/recomp_flags_new.out
+	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -o $(BUILD)/recomp_flags_$(level) recomp_flags_test.c -lm && \
+		$(BUILD)/recomp_flags_$(level) | cmp - $(BUILD)/recomp_flags_old.out && ) true
 
 # Scope 4: draw address lookups (latte_render.cpp), a case of gx2_vk_raster_test.
 .PHONY: check-draw-lookups
