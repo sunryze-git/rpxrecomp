@@ -221,7 +221,7 @@ $(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/net_h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ net_test.cpp $(NET_SOURCES) $(shell pkg-config --cflags --libs libssl libcrypto) -lpthread
 
-$(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/runtime.h
+$(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ crypto_test.cpp ../runtime/ios_crypto.cpp $(shell pkg-config --cflags --libs libcrypto)
 

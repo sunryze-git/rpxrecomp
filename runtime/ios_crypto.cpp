@@ -6,7 +6,9 @@
 // The only one in use is key 0x19, with which ACP generates random numbers.
 #include "arm.h"
 #include "ios.h"
+#include "iosu.h"
 #include "runtime.h"
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <openssl/core_names.h>
@@ -190,6 +192,7 @@ struct Object {
     uint32_t type = 0, subtype = 0;
     std::vector<uint8_t> key, exponent;
     mutable PkeyPtr pkey;
+    bool title_signer = false;
 };
 
 // Objects clients create, with the handles CRYPTO gives them, from 0x41 (0x0400bfd8).
@@ -292,20 +295,22 @@ EVP_PKEY *rsa_pkey(const Object &key) {
     return key.pkey.ptr;
 }
 
-bool rsa_verify(const Object &key, const uint8_t *hash, uint32_t hash_size, const uint8_t *signature) {
+int rsa_verify(const Object &key, const uint8_t *hash, uint32_t hash_size, const uint8_t *signature) {
     EVP_PKEY *public_key = rsa_pkey(key);
-    if (!public_key) return false;
+    if (!public_key) return -1;
     EVP_PKEY_CTX *verify = EVP_PKEY_CTX_new(public_key, nullptr);
-    bool valid = EVP_PKEY_verify_init(verify) == 1 && EVP_PKEY_CTX_set_rsa_padding(verify, RSA_PKCS1_PADDING) == 1 &&
-                 EVP_PKEY_CTX_set_signature_md(verify, hash_size == SHA_DIGEST_LENGTH ? EVP_sha1() : EVP_sha256()) == 1 &&
-                 EVP_PKEY_verify(verify, signature, key.key.size(), hash, hash_size) == 1;
+    int result = -1;
+    const EVP_MD *md = hash_size == SHA_DIGEST_LENGTH ? EVP_sha1() : EVP_sha256();
+    if (verify && EVP_PKEY_verify_init(verify) == 1 && EVP_PKEY_CTX_set_rsa_padding(verify, RSA_PKCS1_PADDING) == 1 &&
+        EVP_PKEY_CTX_set_signature_md(verify, md) == 1)
+        result = EVP_PKEY_verify(verify, signature, key.key.size(), hash, hash_size);
     EVP_PKEY_CTX_free(verify);
-    return valid;
+    return result;
 }
 
 // Checks a signature over a SHA-1 or SHA-256 hash with a public key (0x0400a0c8).
 int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const uint8_t *signature,
-               uint32_t signature_size) {
+               uint32_t signature_size, bool mcp_signature = false) {
     if (hash_size != SHA_DIGEST_LENGTH && hash_size != SHA256_DIGEST_LENGTH) return kInvalidSize;
     const Object *key = find_object(handle);
     if (!key || key->type != kPublicKey) return kInvalidObjectType;
@@ -316,7 +321,14 @@ int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const u
         reported = true;
         return kFailInternal;
     }
-    return rsa_verify(*key, hash, hash_size, signature) ? ios::kOk : kFailCheckValue;
+    int result = rsa_verify(*key, hash, hash_size, signature);
+    if (result == 1) return ios::kOk;
+    // Mocha overrides MCP's IOSC_VerifyPubkeySign (0x05052c44). Limit it to ES title signers.
+    if (result == 0 && mcp_signature && key->title_signer) {
+        const char *setting = getenv("RECOMP_ALLOW_FAKESIGNED");
+        if (!setting || strcmp(setting, "0") != 0) return ios::kOk;
+    }
+    return kFailCheckValue;
 }
 
 // ioctlv 0xf, 3 in: the key's handle, the hash and the signature (0x04008618).
@@ -324,7 +336,8 @@ int32_t verify_signature(const ios::Ioctlv &request) {
     if (request.in.size() != 3 || !request.out.empty() || !request.in[0].addr || request.in[0].len != 4) return kFailInternal;
     const ios::Buffer &hash = request.in[1], &signature = request.in[2];
     if (!hash.addr || !hash.len || !signature.addr || !signature.len) return kFailInternal;
-    return verify(MEM(hash.addr), hash.len, ld32(request.in[0].addr), MEM(signature.addr), signature.len);
+    return verify(MEM(hash.addr), hash.len, ld32(request.in[0].addr), MEM(signature.addr), signature.len,
+                  request.iosu_pid == iosu::kMcpPid);
 }
 
 // A certificate is a signature block, then the signed part: issuer[0x40], key type, name[0x40], an ID
@@ -390,6 +403,9 @@ int32_t import_certificate(const ios::Ioctlv &request) {
     if (key.subtype == kEcc233) target->second.exponent.clear();
     else target->second.exponent.assign(key_bytes + key.size, key_bytes + key.size + kExponentSize);
     target->second.pkey.reset();
+    // ES selects XS for tickets and CP for title metadata (MCP 0x0504cc18).
+    const uint8_t *name = bytes + signature.block + 0x44;
+    target->second.title_signer = !memcmp(name, "XS", 2) || !memcmp(name, "CP", 2);
     return ios::kOk;
 }
 

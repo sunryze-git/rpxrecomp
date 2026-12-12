@@ -3,8 +3,10 @@
 // IOSU memory of its own.
 #include "arm.h"
 #include "ios.h"
+#include "iosu.h"
 #include "runtime.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
@@ -209,13 +211,13 @@ void sign(EVP_PKEY *key, const uint8_t *hash, uint32_t signature) {
 int32_t import(uint32_t handle) {
     st32(kBlock, kRootHandle);
     st32(kBlock + 4, handle);
-    return g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, 0x400}}, {}});
+    return g_crypto->ioctlv(0, {0x11, {{kBlock, 0x10}, {kCertificate, 0x400}}, {}, iosu::kMcpPid});
 }
 
-int32_t verify(uint32_t handle, const char *message, uint32_t signature_size) {
+int32_t verify(uint32_t handle, const char *message, uint32_t signature_size, uint32_t pid = iosu::kMcpPid) {
     SHA256((const uint8_t *)message, strlen(message), MEM(kHash));
     st32(kBlock, handle);
-    return g_crypto->ioctlv(0, {0x0F, {{kBlock, 4}, {kHash, 32}, {kSignature, signature_size}}, {}});
+    return g_crypto->ioctlv(0, {0x0F, {{kBlock, 4}, {kHash, 32}, {kSignature, signature_size}}, {}, pid});
 }
 
 // An RSA-2048 key in a certificate the root signs (signature type 0x10003, RSA-4096 over SHA-256),
@@ -251,6 +253,23 @@ void test_certificate() {
     CHECK(verify(handle, message, 0x100) == 0);
     CHECK(verify(handle, "another message", 0x100) == -2011);
     CHECK(verify(handle, message, 0x80) == -2014);
+
+    // Only MCP gets the exception, and only with a verified ticket or metadata signer.
+    for (const char *name : {"XS00000001", "CP00000002"}) {
+        strcpy((char *)MEM(kCertificate + kBody + 0x44), name);
+        SHA256(MEM(kCertificate + kBody), kBodySize, hash);
+        sign(root, hash, kCertificate + 4);
+        CHECK(import(handle) == 0);
+        unsetenv("RECOMP_ALLOW_FAKESIGNED");
+        CHECK(verify(handle, "another message", 0x100) == 0);
+        CHECK(verify(handle, "another message", 0x100, 2) == -2011);
+        CHECK(verify(handle, message, 0x80) == -2014);
+        setenv("RECOMP_ALLOW_FAKESIGNED", "0", 1);
+        CHECK(verify(handle, message, 0x100) == 0);
+        CHECK(verify(handle, "another message", 0x100) == -2011);
+        setenv("RECOMP_ALLOW_FAKESIGNED", "1", 1);
+        CHECK(verify(handle, "another message", 0x100) == 0);
+    }
 
     // A changed certificate fails the root's check; a key type the object does not take is refused.
     *MEM(kCertificate + kBody + 0x44) ^= 1;

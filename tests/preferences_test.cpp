@@ -97,4 +97,18 @@ int main() {
     prefs.reset("graphics");
     assert(scale == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
+
+    assert(prefs.integer("allowFakesigned"));
+    prefs.set("allowFakesigned", false);
+    assert(prefs.restartNeeded() && !Preferences::saved("allowFakesigned").toBool());
+    static bool exported = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_ALLOW_FAKESIGNED")) exported = !std::strcmp(value, "0");
+    });
+    assert(exported);
+    prefs.reset("engine");
+    assert(prefs.integer("allowFakesigned") && !prefs.restartNeeded());
+    Preferences::exportEnvironment([](const char *name, const char *) {
+        assert(std::strcmp(name, "RECOMP_ALLOW_FAKESIGNED"));
+    });
 }
