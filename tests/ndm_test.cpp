@@ -67,12 +67,14 @@ int main() {
     assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0x80, 0x84}) == 0);
     assert(ld32(0x80) == 0x00FFFFFF && !ld32(0x84));
     assert(call(impl_IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType, {0, 0}) == 0xC0D0C980);
-    assert(call(impl_ConnectAsync__Q2_2nn2acFv) == kResultNoConfig);
     assert(call(impl_curl_global_init, {3}) == 0);
     {
         ProcessScope scope(&menu);
         assert(call(impl_ACClose) == kAcNotInitialized);
         assert(!call(impl_ACInitialize) && !call(impl_Initialize__Q2_2nn2acFv));
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && !ld32(0x88));
+        assert(call(impl_ConnectAsync__Q2_2nn2acFv) == kResultNoConfig);
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && ld32(0x88) == 1031000);
         call(impl_ACFinalize);
         assert(!call(impl_ACClose));
         assert(call(impl_ACGetAssignedAddress, {0}) == kAcInvalidPointer);
@@ -127,10 +129,15 @@ int main() {
         ProcessScope scope(&online);
         net::g_online = true;
         assert(!call(impl_Initialize__Q2_2nn2acFv));
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && !ld32(0x88));
+        net::g_online = false;
+        assert(call(impl_Connect__Q2_2nn2acFv) == kResultNoConfig);
+        net::g_online = true;
         assert(call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) == kResultNoConfig);
         st8(0x84, 1);
         assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && !ld8(0x84));
         assert(!call(impl_ConnectAsync__Q2_2nn2acFv));
+        assert(!call(impl_GetLastErrorCode__Q2_2nn2acFPUi, {0x88}) && !ld32(0x88));
         assert(!call(impl_GetConnectResult__Q2_2nn2acFPQ2_2nn6Result, {0x88}) && !ld32(0x88));
         assert(!call(impl_IsApplicationConnected__Q2_2nn2acFPb, {0x84}) && ld8(0x84) == 1);
         assert(!call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) && ld32(0x80) == 0x0A000002);

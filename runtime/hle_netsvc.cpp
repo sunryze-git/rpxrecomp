@@ -15,11 +15,13 @@ constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C98
 ProcessLocal<uint32_t> g_ac_initialize_count;
 // Whether the process asked nn_ac to connect, and it did.
 ProcessLocal<bool> g_ac_connected;
+ProcessLocal<uint32_t> g_ac_last_error;
 
 uint32_t ac_connect() {
-    if (!net::connected()) return kResultNoConfig;
-    *g_ac_connected = true;
-    return kSuccess;
+    *g_ac_connected = net::connected();
+    // An offline connection attempt has a display error as well as a failed Result (NET 0x12391230).
+    *g_ac_last_error = *g_ac_connected ? 0 : 1031000;
+    return *g_ac_connected ? kSuccess : kResultNoConfig;
 }
 
 // (uint32_t *): one of the host's IPv4 settings, in host byte order.
@@ -174,7 +176,8 @@ HLE(SetCompatId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
     RETURN(kSuccess);
 }
 HLE(GetLastErrorCode__Q2_2nn2acFPUi) {
-    if (ARG(0)) st32(ARG(0), 0);
+    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    st32(ARG(0), *g_ac_last_error);
     RETURN(kSuccess);
 }
 
