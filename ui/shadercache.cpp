@@ -8,6 +8,7 @@ namespace {
 QString cache_directory() {
 #ifdef Q_OS_WIN
     const QString base = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
+    if (!QDir::isAbsolutePath(base)) return {};
 #else
     const QString xdg = qEnvironmentVariable("XDG_CACHE_HOME");
     const QString base = xdg.startsWith('/') ? xdg : QDir::homePath() + "/.cache";
@@ -23,15 +24,17 @@ ShaderCache::ShaderCache(QObject *parent)
 
 void ShaderCache::refresh() {
     qint64 bytes = 0;
-    for (QDirIterator files(directory, QDir::Files, QDirIterator::Subdirectories); files.hasNext();) {
-        files.next();
-        bytes += files.fileInfo().size();
-    }
+    // Empty when there is no default directory, and QDir takes an empty path as the current one.
+    if (!directory.isEmpty())
+        for (QDirIterator files(directory, QDir::Files, QDirIterator::Subdirectories); files.hasNext();) {
+            files.next();
+            bytes += files.fileInfo().size();
+        }
     text = bytes ? QLocale().formattedDataSize(bytes) : QString("Empty");
     emit changed();
 }
 
 void ShaderCache::clear() {
-    if (!relocated) QDir(directory).removeRecursively();
+    if (!relocated && !directory.isEmpty()) QDir(directory).removeRecursively();
     refresh();
 }

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #ifdef Q_OS_WIN
 #include <io.h>
+#include <windows.h>
 #else
 #include <sys/socket.h>
 #endif
@@ -77,6 +78,10 @@ LogCapture::LogCapture() {
         if (!inherited) close(original);
         return;
     }
+#ifdef Q_OS_WIN
+    // The commands Cafe starts would hold the pipe open, and the reader would never see its end.
+    SetHandleInformation(HANDLE(_get_osfhandle(STDERR_FILENO)), HANDLE_FLAG_INHERIT, 0);
+#endif
     writer = fds[1];
     if (!inherited) qputenv("CAFE_STDERR_FD", QByteArray::number(original));
     reader = std::thread([fd = fds[0], output = original] {

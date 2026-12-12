@@ -61,6 +61,7 @@ QString NandStore::location() {
     if (qEnvironmentVariableIsSet("RECOMP_NAND")) return QDir::cleanPath(qEnvironmentVariable("RECOMP_NAND"));
 #ifdef Q_OS_WIN
     const QString data = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
+    if (!QDir::isAbsolutePath(data)) return {};
 #else
     const QString data = qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share");
 #endif
@@ -218,9 +219,6 @@ void NandStore::reset() {
         || !QFileInfo(root + "/nand.json").isFile() || !lock.open(QIODevice::ReadWrite)
         || !lock_exclusive(lock))
         return finish("Cannot reset this NAND. Check its path and close other sessions.", false);
-#ifdef Q_OS_WIN
-    lock.close(); // Windows renames no folder with a file open in it
-#endif
     if (!QDir().rename(root, backup)) {
         report("cannot rename " + root + " to " + backup);
         return finish("Could not back up the NAND, see Logs", false);
