@@ -78,10 +78,12 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_GX2_LISTS` | Log display lists as they are recorded and replayed |
 | `RECOMP_GX2_SHOT` | Capture both displays at a flip and exit. For several captures, give increasing frame numbers separated by commas. Intermediate images use `shot_<frame>_tv.png` and `shot_<frame>_drc.png`. The final pair is `shot_tv.png` and `shot_drc.png`. |
 | `RECOMP_LATTE_RENDER` | Enabled by default for `--gx2 real` bundles; set to `0` to record Latte CP packets without rendering |
-| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU and elapsed draw time, draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
+| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU and elapsed draw time, GPU time, draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
+| `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5 ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
+| `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
 | `RECOMP_PRESS` | `buttons,frame`: hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
 | `RECOMP_AUDIO_DUMP` | File to also write the mixed audio into (raw 16-bit stereo, 48 kHz) |
@@ -154,7 +156,8 @@ guest cannot be unloaded, and returns to the library. For a direct boot, Stop ex
 bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
-shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). At
+shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). The stored
+engine setting `renderScale` (`RECOMP_LATTE_RENDER_SCALE`) has no control yet. At
 startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a

@@ -101,6 +101,11 @@ build/recomp/title/app
 The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
 (or `HOST=...`). It takes a bundle directory or a `.so`.
 
+The generated code is built for the highest x86-64 level the building CPU runs: `x86-64-v3` (AVX2,
+FMA), `x86-64-v2` or the baseline. Every level gives the same results. To build bundles for another
+machine, set `MARCH`, for example `MARCH=-march=x86-64 make system` for any x86-64 CPU. The host
+refuses to load a program built for a level its CPU lacks.
+
 ### Title directories
 
 - The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`).
