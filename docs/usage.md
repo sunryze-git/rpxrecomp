@@ -218,7 +218,8 @@ next to the host, as in `build/recomp`, then run `scripts/windows.sh make -C <di
 HOST=$PWD/build/windows/host` in each. With no argument, `cafe.exe` lists the titles in `bundles`
 beside its own folder. Under Wine, Qt's Windows platform plugin calls `WcsCreateIccProfile`, which
 Wine's `mscms.dll` does not implement, so Cafe's window needs a stand-in for it; the bare SDL window
-(`CAFE_UI=sdl`) does not.
+(`CAFE_UI=sdl`) does not. Nix's Wine does not pass `SDL_*` or `QT_*` variables to the program, so
+`SDL_VIDEO_DRIVER=offscreen` has no effect there: for a headless run, use a virtual compositor.
 
 To run on Windows, copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/mingw64/bin`
 and `libmcfgthread-2.dll` from Nix's mcfgthread, and keep `bin` and `share/qt6` together as in the
