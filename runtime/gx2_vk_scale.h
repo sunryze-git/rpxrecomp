@@ -32,16 +32,12 @@ VkExtent2D scale_extent(VkExtent2D extent, float scale);
 void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent);
 
 // Whether draws to this attachment can go to a scaled copy: single-sample 2D images whose format blits
-// and whose scaled size the device allows.
+// and whose scaled size and mip count the device allows.
 bool scales(const Device &device, const Image &image, float scale);
 
-struct ScaledView {
-    ImagePtr image;
-    VkImageView view{};
-};
-
-// The scaled copy of an attachment subresource, first brought up to date with any native writes.
-ScaledView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
+// A view of the scaled copy of an attachment subresource, first brought up to date with any native
+// writes.
+VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
                          VkFormat format, float scale);
 // Records that the copy holds draws to these subresources.
 void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range);

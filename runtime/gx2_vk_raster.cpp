@@ -1911,8 +1911,8 @@ struct Raster::Impl {
         const auto target = [&](const RawView &v) -> std::pair<const ImagePtr &, VkImageView> {
             const auto &image = images[v.batch_idx];
             if (!att.scaled) return {image, v.view};
-            auto copy = scaled_target(device, r, image, v.range, v.format, draw_scale);
-            return {image->scaled->image, copy.view};
+            const auto view = scaled_target(device, r, image, v.range, v.format, draw_scale);
+            return {image->scaled->image, view};
         };
         rendering.layerCount = 1;
         std::array<VkRenderingAttachmentInfo,8> colors{};

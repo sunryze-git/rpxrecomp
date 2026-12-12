@@ -1,5 +1,6 @@
 #include "gx2_vk_scale.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,9 +21,9 @@ void blit(Recorder &r, const ImagePtr &native, const ScaledCopy &copy, uint32_t 
     const VkImageSubresourceRange range{native->info.aspects, mip, 1, layer, 1};
     r.image_access(from, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, blit_stage, VK_ACCESS_2_TRANSFER_READ_BIT);
     r.image_access(to, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    const auto small = mip_extent(*native, mip), large = scale_extent(small, copy.scale);
-    const auto &src = up ? small : large;
-    const auto &dst = up ? large : small;
+    const auto native_size = mip_extent(*native, mip), copy_size = scale_extent(native_size, copy.scale);
+    const auto &src = up ? native_size : copy_size;
+    const auto &dst = up ? copy_size : native_size;
     VkImageBlit region{};
     region.srcSubresource = region.dstSubresource = {native->info.aspects, mip, layer, 1};
     region.srcOffsets[1] = {int32_t(src.width), int32_t(src.height), 1};
@@ -77,13 +78,13 @@ void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2
 
 bool scales(const Device &device, const Image &image, float scale) {
     constexpr auto blits = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const auto largest = device.properties.limits.maxImageDimension2D;
+    const auto scaled = uint32_t(std::ceil(std::max(image.info.extent.width, image.info.extent.height) * scale));
     return image.info.samples == VK_SAMPLE_COUNT_1_BIT && image.info.extent.depth == 1 &&
            image.info.type != VK_IMAGE_VIEW_TYPE_3D && (device.optimal_features(image.format) & blits) == blits &&
-           std::ceil(std::max(image.extent.width, image.extent.height) * scale) <= largest;
+           scaled <= device.properties.limits.maxImageDimension2D && image.info.mips <= uint32_t(std::bit_width(scaled));
 }
 
-ScaledView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
+VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
                          VkFormat format, float scale) {
     if (!native->scaled) {
         auto info = native->info;
@@ -112,7 +113,7 @@ ScaledView scaled_target(Device &device, Recorder &r, const ImagePtr &native, co
             blit(r, native, copy, mip, layer, true);
             copy.synced[idx] = native->writes[idx];
         }
-    return {copy.image, copy.image->subview(format, VK_IMAGE_VIEW_TYPE_2D, range)};
+    return copy.image->subview(format, VK_IMAGE_VIEW_TYPE_2D, range);
 }
 
 void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range) {
