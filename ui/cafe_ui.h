@@ -49,8 +49,9 @@ struct CafeUiHost {
     void (*stop)(void *user);
     // Starts the host over with the arguments it began with, to take up settings read at start.
     void (*restart)(void *user);
-    // The library holds the queue from the start of each of its frames to the end. The host's
-    // submissions on the graphics queue wait meanwhile.
+    // The library holds the queue while Qt uses it: resizing or releasing a swapchain, submitting and
+    // presenting a frame, and closing its windows. The host's submissions on the graphics queue wait
+    // meanwhile.
     void (*lock_queue)(void *user);
     void (*unlock_queue)(void *user);
     // Main thread, before the library draws a frame. Composes the shown scan buffers into an image
