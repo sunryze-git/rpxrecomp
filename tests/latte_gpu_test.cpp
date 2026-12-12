@@ -1447,6 +1447,27 @@ void program_retention(latte::Processor &cp) {
     expect_scan(fixture_surface(target),{0,0,255,255});
     const auto before = base_pipelines_created.load();
     draw(cp,false);
+    // The query passed samples, so only a draw-if-visible predicate lets the red triangle through.
+    submit(cp,{0xc0012000,result,1u << 16},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{0,255,0,255});
+    submit(cp,{0xc0012000,result,(1u << 16) | 0x100},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{255,0,0,255});
+    // An empty query flips both, and clearing the predicate draws again.
+    submit(cp,{0xc0024600,0x115,result,0},false);
+    submit(cp,{0xc0024600,0x115,result + 8,0},false);
+    submit_triangle(cp,true,0,target,false);
+    expect_scan(fixture_surface(target),{255,0,0,255});
+    submit(cp,{0xc0012000,result,1u << 16},false);
+    submit_triangle(cp,true,0,target,false);
+    expect_scan(fixture_surface(target),{0,255,0,255});
+    submit(cp,{0xc0012000,result,(1u << 16) | 0x100},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{0,255,0,255});
+    submit(cp,{0xc0012000,0,0},false);
+    submit_triangle(cp,false,0,target,false);
+    expect_scan(fixture_surface(target),{255,0,0,255});
     assert(before == 3 && base_pipelines_created == 4);
 }
 

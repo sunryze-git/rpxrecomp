@@ -474,6 +474,13 @@ bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     });
 }
 
+// A query without a result yet draws, like the hardware's no-wait hint.
+bool Processor::predicated_out() const {
+    if (!predicate.active) return false;
+    auto query = query_samples.find(predicate.address);
+    return query != query_samples.end() && (query->second != 0) != predicate.draw_visible;
+}
+
 Result Processor::fail(const char *reason) {
     uint32_t type = fault_header >> 30;
     count_feature(std::string("CP ") + reason, type == 3 ? (fault_header >> 8) & 255 : type);
@@ -506,9 +513,12 @@ Result Processor::packet(Cursor &cursor) {
         uint32_t op = (header >> 8) & 0xFF;
         switch (op) {
         case 0x10: break; // NOP
-        case 0x20: // Draw predicate starts clear; active query predicates need query results.
-            if (count != 2 || ((arg(1) >> 16) & 7)) return fail("unsupported query predicate");
+        case 0x20: { // SET_PREDICATION, occlusion queries only
+            uint32_t predicate_op = (arg(1) >> 16) & 7;
+            if (count != 2 || predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
+            predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100)};
             break;
+        }
         case 0x23: { // PRED_EXEC, single GPU with device ID 0.
             if (count != 1) return fail("PRED_EXEC length");
             uint32_t words = arg(0) & 0x3FFF;
@@ -529,6 +539,7 @@ Result Processor::packet(Cursor &cursor) {
         case 0x27: case 0x2B: case 0x2D: {
             uint32_t length = op == 0x27 ? 5 : op == 0x2B ? 4 : 2;
             if (count != length) return fail("draw length");
+            if (predicated_out()) break;
             last_draw = {op, registers[0x8958 / 4], arg(count - 2), instances, index_type,
                          op == 0x2D ? 0 : arg(op == 0x27 ? 1 : 0)};
             if (op == 0x2D && (arg(1) & 64)) {
@@ -676,12 +687,18 @@ Result Processor::packet(Cursor &cursor) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address,8);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
-                const bool begin = address < 8 || !queries.contains(address-8);
+                const auto open = address < 8 ? queries.end() : queries.find(address-8);
+                const bool begin = open == queries.end();
                 auto result = sample_occlusion ? sample_occlusion(begin) : std::optional<uint64_t>{0};
                 if (!result) return fail("precise occlusion unavailable");
-                if (begin) queries.insert(address);
-                else queries.erase(address-8);
                 uint64_t sample = *result;
+                if (begin) {
+                    queries[address] = sample;
+                    query_samples.erase(address);
+                } else {
+                    query_samples[address-8] = sample - open->second;
+                    queries.erase(open);
+                }
                 publish_completed_writes();
                 if (mode == 3) sample = __builtin_bswap64(sample);
                 else sample = uint64_t(swapped(sample >> 32,mode)) << 32 | swapped(sample,mode);

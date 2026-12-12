@@ -4,7 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
-#include <set>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -117,7 +117,13 @@ private:
     void mark_dirty_range(uint32_t start_reg, uint32_t n);
     void writeback(const Writeback &);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
-    std::set<uint32_t> queries;
+    // Open occlusion queries by begin address with their begin sample, and finished sample counts.
+    std::map<uint32_t, uint64_t> queries, query_samples;
+    struct {
+        uint32_t address;
+        bool active, draw_visible;
+    } predicate{};
+    bool predicated_out() const;
     std::array<uint32_t, 0x40000 / 4> registers{};
     std::deque<Submission> queue;
     std::vector<Cursor> stack;
