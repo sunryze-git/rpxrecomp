@@ -6,26 +6,27 @@ struct Initializer {
 };
 static Initializer init;
 
-static volatile bool cleaned;
+static volatile unsigned cleaned;
 struct Cleanup {
-    ~Cleanup() { cleaned = true; }
+    ~Cleanup() { cleaned = cleaned + 1; }
 };
 
 __attribute__((noinline)) static void throw_value() {
     throw int(value);
 }
 
-__attribute__((noinline)) static void raise_value() {
+__attribute__((noinline)) static void raise_value(unsigned depth) {
     Cleanup cleanup;
-    throw_value();
+    if (depth) raise_value(depth - 1);
+    else throw_value();
 }
 
 int main() {
     bool passed = false;
     try {
-        raise_value();
+        raise_value(80);
     } catch (int n) {
-        passed = n == 42 && cleaned;
+        passed = n == 42 && cleaned == 81;
     }
     show_result("C++ constructor and exception", passed);
 }
