@@ -52,9 +52,12 @@ void audio_set_volume(float volume);
 void audio_set_device_volume(int device, float volume);
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
-// is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run
-// from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// is stdout and the IOSU log, crash reports and screenshots go to RECOMP_CRASH_DIR, build/run-output
+// (when run from a repo checkout), or ${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs.
+// RECOMP_SHOT_DIR overrides the directory for screenshots alone.
 std::string default_output_dir();
+std::string default_shot_dir();
+std::string shot_output_path(const std::string &filename);
 void ppc_log_write(const char *text, size_t size);
 void iosu_log_write(const std::string &text);
 

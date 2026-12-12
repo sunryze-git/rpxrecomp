@@ -479,8 +479,8 @@ public:
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();
             auto prefix = shots.empty() ? std::string("shot_") : "shot_" + std::to_string(frame) + "_";
-            capture(c.recorder, shown.images[display::kTv], (prefix+"tv.png").c_str());
-            capture(c.recorder, shown.images[display::kDrc], (prefix+"drc.png").c_str());
+            capture(c.recorder, shown.images[display::kTv], shot_output_path(prefix + "tv.png").c_str());
+            capture(c.recorder, shown.images[display::kDrc], shot_output_path(prefix + "drc.png").c_str());
             if (shots.empty()) {
                 // Layer and driver exit handlers may be registered by first use.
                 // Tear down while both libraries and the SDL main loop are alive.
