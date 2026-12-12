@@ -98,6 +98,17 @@ int main() {
     assert(scale == 1 && !prefs.integer("performanceOverlay") && !prefs.restartNeeded());
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
 
+    assert(!prefs.integer("asyncTrace"));
+    prefs.set("asyncTrace", true);
+    assert(prefs.restartNeeded() && Preferences::saved("asyncTrace").toBool());
+    static bool trace = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_TRACE_ASYNC")) trace = !std::strcmp(value, "1");
+    });
+    assert(trace);
+    prefs.reset("engine");
+    assert(!prefs.restartNeeded() && !Preferences::saved("asyncTrace").toBool());
+
     assert(prefs.integer("allowFakesigned"));
     prefs.set("allowFakesigned", false);
     assert(prefs.restartNeeded() && !Preferences::saved("allowFakesigned").toBool());
@@ -110,5 +121,6 @@ int main() {
     assert(prefs.integer("allowFakesigned") && !prefs.restartNeeded());
     Preferences::exportEnvironment([](const char *name, const char *) {
         assert(std::strcmp(name, "RECOMP_ALLOW_FAKESIGNED"));
+        assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
     });
 }

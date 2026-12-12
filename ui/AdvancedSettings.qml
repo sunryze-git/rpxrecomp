@@ -69,6 +69,17 @@ Column {
             onToggled: Preferences.set("network", checked)
         }
     }
+
+    SettingGroup { text: "Diagnostics" }
+    SettingRow {
+        title: "Async import tracing"
+        detail: "Record calls and returns in the logs folder. Each run keeps up to 256 MiB."
+        CafeSwitch {
+            label: "Async import tracing"
+            checked: values.asyncTrace
+            onToggled: Preferences.set("asyncTrace", checked)
+        }
+    }
     RestartRow { running: page.running }
     ResetRow { group: "engine" }
 

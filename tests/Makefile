@@ -241,6 +241,15 @@ $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runti
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
 
+.PHONY: check-import-trace
+check: check-import-trace
+check-import-trace: $(BUILD)/import_trace_test
+	$<
+
+$(BUILD)/import_trace_test: import_trace_test.cpp ../runtime/import_trace.h ../runtime/recomp_abi.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $< -pthread
+
 .PHONY: check-input
 check: check-input
 check-input: $(BUILD)/input_test

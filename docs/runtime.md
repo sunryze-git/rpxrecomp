@@ -69,13 +69,37 @@ runtime, since translated code keeps some in host registers in between. SIGQUIT 
 `Ctrl+Break` on Windows) writes the same report as `recomp-dump-...` and lets the program continue,
 which helps with hangs.
 
+## Tracing intermittent bugs
+
+In Settings > Advanced > Diagnostics, enable **Async import tracing** and restart Cafe.
+Launch a title and quit soon after the bug appears. Look for a new `trace-<time>-<pid>`
+folder beside the crash reports, usually in `build/run-output`. Turn tracing off and
+restart when finished. Each run keeps its own files.
+
+To choose a new trace directory from the command line, run
+
+```sh
+RECOMP_TRACE_DIR="build/run-output/splatoon-$(date +%s)" build/recomp/bundles/splatoon/Gambit
+```
+
+A background thread alternates between `0.log` and `1.log`, replacing the older file
+every 128 MiB. Keep both files. The first columns give microseconds since trace startup,
+the most recent display frame (`f`) and a host thread number (`t`). Calls include r3
+through r6 and the link register. Returns show r3. Match calls and returns on the same thread.
+
+The queue holds 524,288 events. If it fills, the runtime skips events and reports
+`# dropped` counts in the log. Normal exit drains the queue. A crash or forced exit
+can lose the last batch. Busy titles can write tens of MiB per second.
+
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `RECOMP_VOL` | Host directory that stands in for `/vol` |
 | `RECOMP_NAND` | Host directory of a virtual NAND tree (`mlc`, `slc`, `ram`) that stands in for the console's volumes. The program takes the tree's lock and `ram` is emptied at start. `rpxrecomp nand init` creates one |
-| `RECOMP_TRACE` | Log every imported function call with its arguments and result |
+| `RECOMP_TRACE` | Trace imported calls and returns to stderr. A value above 1 starts tracing at that display frame |
+| `RECOMP_TRACE_DIR` | Enable asynchronous import tracing to a new directory. Combine with `RECOMP_TRACE` to delay capture |
+| `RECOMP_TRACE_ASYNC` | Set to `1` to create a trace directory beside the crash reports. An explicit `RECOMP_TRACE_DIR` takes precedence |
 | `RECOMP_SUMMARY` | Print call counts per imported function at exit |
 | `RECOMP_CRASH_DIR` | Directory for crash reports, the default IOSU log and screenshots (default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |
 | `RECOMP_SHOT_DIR` | Directory for `RECOMP_GX2_SHOT` screenshots (default: `RECOMP_CRASH_DIR`, `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |

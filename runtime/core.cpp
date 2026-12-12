@@ -3,6 +3,7 @@
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
+#include "import_trace.h"
 #include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
@@ -20,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -58,6 +60,8 @@ uint32_t new_hle_address(const char *name) {
 // frame of the program on the screen.
 std::atomic<bool> g_trace;
 uint32_t g_trace_frame;
+ImportTrace *g_import_trace;
+std::atomic<uint32_t> g_display_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
 
 // Monotonic guest clock, frozen while paused so timers and frame deltas see no jump on resume.
@@ -526,7 +530,10 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
     if (__builtin_expect(!state.fn, 0)) {
         const RecompImport &import = process.bundle->imports[index];
         uint64_t prev = __atomic_fetch_add(&state.calls, 1, __ATOMIC_RELAXED);
-        if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0) || prev == 0)
+        const bool tracing = g_trace.load(std::memory_order_relaxed);
+        if (tracing && g_import_trace)
+            g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), false, true);
+        if ((tracing && !g_import_trace) || prev == 0)
             log_line("unimplemented %s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
                      c->r[5], c->r[6], c->lr);
         // An FS call that reported success would leave its outputs unset and post no completion.
@@ -536,13 +543,19 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
     if (__builtin_expect(g_summary, 0)) __atomic_fetch_add(&state.calls, 1, __ATOMIC_RELAXED);
     if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
         const RecompImport &import = process.bundle->imports[index];
-        log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4], c->r[5],
-                 c->r[6], c->lr);
+        if (g_import_trace)
+            g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), false);
+        else
+            log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
+                     c->r[5], c->r[6], c->lr);
     }
     state.fn(c);
     if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
         const RecompImport &import = process.bundle->imports[index];
-        log_line("  %s -> %08X", import.name, c->r[3]);
+        if (g_import_trace)
+            g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), true);
+        else
+            log_line("  %s -> %08X", import.name, c->r[3]);
     }
 }
 
@@ -576,6 +589,7 @@ void frame_reached(uint32_t frame) {
         wake_alarms();
         if (lock) sched_leave();
     }
+    if (g_import_trace) g_display_frame.store(frame, std::memory_order_relaxed);
     if (g_trace_frame > 1 && frame == g_trace_frame) g_trace = true;
     // RECOMP_LAUNCH=<title>,<frame>: the program on the screen launches the title at that frame, as
     // OSLaunchTitlel would.
@@ -937,8 +951,40 @@ uint64_t coldboot_title() {
     return default_title();
 }
 
+void start_import_trace() {
+    const char *dir = getenv("RECOMP_TRACE_DIR");
+    const char *async = getenv("RECOMP_TRACE_ASYNC");
+    std::string generated;
+    if (!dir && async && !strcmp(async, "1")) {
+        generated = default_output_dir() + "/trace-" + std::to_string(time(nullptr)) + "-" +
+                    std::to_string(platform::process_id());
+        dir = generated.c_str();
+    }
+    if (dir) {
+        std::error_code error;
+        if (std::filesystem::create_directories(dir, error)) {
+            // Other host threads can still reach dispatch during exit.
+            g_import_trace = new ImportTrace(dir);
+            atexit([] { g_import_trace->stop(); });
+            fprintf(stderr, "Import trace: %s\n", dir);
+        } else {
+            fprintf(stderr, "Cannot create trace directory %s: %s\n", dir,
+                    error ? error.message().c_str() : "already exists");
+            if (generated.empty()) exit(1);
+            return;
+        }
+    }
+    const char *text = getenv("RECOMP_TRACE");
+    if (text || g_import_trace) {
+        if (text) g_trace_frame = (uint32_t)strtoul(text, nullptr, 10);
+        if (g_trace_frame <= 1) g_trace = true;
+    }
+}
+
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const RecompBundle *bundle) {
+    static std::once_flag trace_started;
+    std::call_once(trace_started, start_import_trace);
     iosu::start(system_directory("RECOMP_IOSU", (std::string("iosu/iosu") + platform::kLibrarySuffix).c_str()),
                 ios::start_offline_processes);
     bool system = bundle == nullptr;
@@ -1019,10 +1065,6 @@ int main(int argc, char **argv) {
                 "Open the title library or run the specified bundle directly.\n"
                 "CAFE_UI=sdl or SDL_VIDEO_DRIVER=offscreen skips the library.\n", argv[0]);
         return help ? 0 : 2;
-    }
-    if (const char *text = getenv("RECOMP_TRACE")) {
-        g_trace_frame = (uint32_t)strtoul(text, nullptr, 10);
-        if (g_trace_frame <= 1) g_trace = true;
     }
     clock_gettime(CLOCK_MONOTONIC, &guest_clock::state().boot_mono);
 
