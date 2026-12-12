@@ -6,6 +6,7 @@
 #include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
+#include "platform.h"
 #include "runtime.h"
 #include "ucdb.h"
 #include <algorithm>
@@ -13,11 +14,9 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <strings.h>
 #include <ctime>
 #include <filesystem>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
@@ -143,10 +142,9 @@ void print_import_summaries() {
 
 // The address space the generated code was built for.
 uint8_t *reserve_guest_memory(uint64_t at) {
-    void *base = mmap((void *)at, 1ull << 32, PROT_NONE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (base != (void *)at) fatal("cannot reserve the guest address space at %#llx", (unsigned long long)at);
-    return (uint8_t *)base;
+    uint8_t *base = platform::reserve_fixed(at, 1ull << 32);
+    if (!base) fatal("cannot reserve the guest address space at %#llx", (unsigned long long)at);
+    return base;
 }
 
 void map_sections(const RecompBundle &bundle) {
@@ -307,9 +305,9 @@ const char *guest_string(uint32_t addr) { return addr ? (const char *)MEM(addr) 
 const std::string &vol_root() {
     static const std::string root = [] {
         if (const char *text = getenv("RECOMP_VOL")) return std::string(text);
-        Dl_info info{};
-        if (!dladdr(&current_bundle(), &info) || !info.dli_fname) return std::string("vol");
-        std::string path = info.dli_fname;
+        platform::Location info;
+        if (!platform::locate(&current_bundle(), info) || !info.file) return std::string("vol");
+        std::string path = info.file;
         return path.substr(0, path.find_last_of('/') + 1) + "vol";
     }();
     return root;
@@ -389,7 +387,7 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 void mem_commit(uint32_t addr, uint32_t size) {
     uint64_t start = addr & ~0xFFFull;
     uint64_t end = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;
-    if (mprotect(MEM(0) + start, end - start, PROT_READ | PROT_WRITE) != 0)
+    if (!platform::commit(MEM(0) + start, end - start))
         fatal("cannot commit guest memory at %08X", addr);
     Mappings &memory = *g_mappings;
     std::lock_guard lock(memory.lock);
@@ -797,18 +795,18 @@ uint32_t Arena::total_free() const {
 
 namespace {
 
-// The bundle's shared object: the path itself, or the one .so in a bundle directory.
+// The bundle's shared object: the path itself, or the one .so (.dll on Windows) in a bundle directory.
 std::string program_path(const std::string &path) {
     namespace fs = std::filesystem;
     std::error_code error;
     if (!fs::is_directory(path, error)) return path;
     std::string found;
     for (const fs::directory_entry &entry : fs::directory_iterator(path, error)) {
-        if (entry.path().extension() != ".so") continue;
-        if (!found.empty()) fatal("%s holds more than one .so; name the program", path.c_str());
+        if (entry.path().extension() != platform::kLibrarySuffix) continue;
+        if (!found.empty()) fatal("%s holds more than one %s; name the program", path.c_str(), platform::kLibrarySuffix);
         found = entry.path().string();
     }
-    if (found.empty()) fatal("%s holds no recompiled program (.so)", path.c_str());
+    if (found.empty()) fatal("%s holds no recompiled program (%s)", path.c_str(), platform::kLibrarySuffix);
     return found;
 }
 
@@ -826,16 +824,17 @@ bool cpu_runs_x86_level(unsigned level) {
 
 // Loads a recompiled program. It stays loaded until the host exits.
 const RecompBundle *load_program(const std::string &path) {
-    void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) fatal("%s", dlerror());
-    auto bundle = (const RecompBundle *)dlsym(handle, "recomp_bundle");
-    if (!bundle) fatal("%s is not a recompiled program: %s", path.c_str(), dlerror());
+    void *handle = platform::library_open(path);
+    if (!handle) fatal("%s", platform::library_error().c_str());
+    auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
+    if (!bundle) fatal("%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
     if (bundle->abi_version != RECOMP_ABI_VERSION)
         fatal("%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(), bundle->abi_version,
               RECOMP_ABI_VERSION);
 #if defined(__x86_64__)
     // Programs built before the level was recorded have none.
-    if (auto level = (const unsigned *)dlsym(handle, "recomp_x86_level"); level && !cpu_runs_x86_level(*level))
+    if (auto level = (const unsigned *)platform::library_symbol(handle, "recomp_x86_level");
+        level && !cpu_runs_x86_level(*level))
         fatal("%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
               "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
 #endif
@@ -856,7 +855,7 @@ Process *create_program(const RecompBundle *bundle) {
         old->reclaiming = true;
         gx2::release_process(*old);
         if (g_summary) print_import_summary(*old);
-        munmap(old->mem, 1ull << 32);
+        platform::unmap(old->mem, 1ull << 32);
         delete old;
         break;
     }
@@ -885,10 +884,8 @@ std::vector<const RecompBundle *> g_standalone;
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
 std::string system_directory(const char *variable, const char *name) {
     if (const char *text = getenv(variable)) return text;
-    char exe[4096];
-    ssize_t length = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (length <= 0) fatal("cannot find the host program's directory");
-    std::string path(exe, (size_t)length);
+    std::string path = platform::executable_path();
+    if (path.empty()) fatal("cannot find the host program's directory");
     path.erase(path.find_last_of('/'));
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
@@ -901,7 +898,7 @@ void find_titles(bool required) {
     for (const fs::directory_entry &entry : fs::directory_iterator(bundles, error)) {
         if (!entry.is_directory()) continue;
         for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error))
-            if (file.path().extension() == ".so") {
+            if (file.path().extension() == platform::kLibrarySuffix) {
                 const RecompBundle *bundle = load_program(file.path().string());
                 if (bundle->title_id) g_titles[bundle->title_id] = bundle;
                 else g_standalone.push_back(bundle);
@@ -936,7 +933,8 @@ uint64_t coldboot_title() {
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const RecompBundle *bundle) {
-    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"), ios::start_offline_processes);
+    iosu::start(system_directory("RECOMP_IOSU", (std::string("iosu/iosu") + platform::kLibrarySuffix).c_str()),
+                ios::start_offline_processes);
     bool system = bundle == nullptr;
     if (system) {
         bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));

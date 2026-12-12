@@ -80,7 +80,7 @@ public:
 
 private:
     struct DirectoryCache {
-        timespec modified{};
+        int64_t modified = 0;
         // Lower case name to the name on disk.
         std::unordered_map<std::string, std::string> names;
     };

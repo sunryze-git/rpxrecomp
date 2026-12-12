@@ -3,6 +3,7 @@
 #include "clock.h"
 #include "recomp_abi.h"
 #include "latte_pipe.h"
+#include "platform.h"
 #include <array>
 #include <atomic>
 #include <chrono>

@@ -4,6 +4,7 @@
 #undef main
 #include <cassert>
 #include <csetjmp>
+#include <sys/mman.h>
 
 namespace {
 int live_locals, releases;

@@ -7,6 +7,14 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef _WIN32
+// A null frame makes longjmp restore the registers without an SEH unwind, as _longjmp does on Linux.
+// intrin.h declares _setjmp again, so it comes first.
+#include <intrin.h>
+#define _setjmp(buf) _setjmp((buf), NULL)
+#define _longjmp longjmp
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -1,6 +1,7 @@
 #include "gx2_vk_device.h"
 #include "gx2_vk_bindings.h"
 #include "gx2_shader_abi.h"
+#include "platform.h"
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
 #include <array>
@@ -855,7 +856,7 @@ void Device::save_pipeline_cache() {
     if (fd < 0) return;
     if (auto *file = fdopen(fd, "wb")) {
         const bool wrote = std::fwrite(data.data(), 1, data.size(), file) == data.size();
-        if (std::fclose(file) == 0 && wrote && std::rename(tmp.c_str(), pipeline_cache_path.c_str()) == 0) {
+        if (std::fclose(file) == 0 && wrote && platform::replace_file(tmp.c_str(), pipeline_cache_path.string().c_str())) {
             last_saved_cache_size = data.size();
             last_saved_cache_hash = digest;
             return;

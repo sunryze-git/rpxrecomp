@@ -1,35 +1,28 @@
 // Crash reports: what failed, where in guest and host code, and what each guest thread was doing.
-// A summary goes to stderr and the full report to a file. SIGQUIT (Ctrl+\) writes a report of a
-// running program, for hangs, and lets it continue.
+// A summary goes to stderr and the full report to a file. SIGQUIT (Ctrl+\, Ctrl+Break on Windows)
+// writes a report of a running program, for hangs, and lets it continue.
 #include "runtime.h"
 #include "kernel.h"
+#include "platform.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <csignal>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <dlfcn.h>
-#include <execinfo.h>
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <ucontext.h>
 #include <unistd.h>
 
 const char *thread_label();
 
 namespace {
 
-constexpr size_t kSignalStackSize = 256 << 10;
 constexpr int kStderr = 1, kFile = 2, kBoth = kStderr | kFile;
 
 // The thread writing a report, or 0. A second thread that crashes meanwhile waits for the first
 // to finish and exit.
-std::atomic<pid_t> g_reporter{0};
+std::atomic<uint64_t> g_reporter{0};
 int g_file = -1;
 char g_line[4096];
 
@@ -46,8 +39,7 @@ void emit(int targets, const char *format, ...) {
 
 // Reads guest memory without faulting when it is not mapped.
 bool read32(const Process &process, uint32_t addr, uint32_t &value) {
-    iovec local{&value, 4}, remote{process.mem + addr, 4};
-    if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 4) return false;
+    if (!platform::read_memory(process.mem + addr, &value, 4)) return false;
     value = __builtin_bswap32(value);
     return true;
 }
@@ -97,10 +89,10 @@ void guest_stack(int targets, const Process &process, const PPCContext &ctx, con
 
 // The recompiled function that holds pc, when pc is in a program's shared object, whose function
 // symbols are hidden: the one that starts closest below it.
-const RecompFunc *guest_function_at(void *pc, const Dl_info &info) {
+const RecompFunc *guest_function_at(void *pc, const platform::Location &info) {
     for (const Process *process : processes()) {
-        Dl_info program{};
-        if (!dladdr(process->bundle, &program) || program.dli_fbase != info.dli_fbase) continue;
+        platform::Location program;
+        if (!platform::locate(process->bundle, program) || program.base != info.base) continue;
         const RecompFunc *best = nullptr;
         for (uint32_t i = 0; i < process->bundle->func_count; i++) {
             const RecompFunc &function = process->bundle->funcs[i];
@@ -113,22 +105,26 @@ const RecompFunc *guest_function_at(void *pc, const Dl_info &info) {
 
 const char *host_location(void *pc) {
     static char text[192];
-    Dl_info info{};
-    if (!dladdr(pc, &info)) snprintf(text, sizeof text, "%p", pc);
-    else if (info.dli_sname)
-        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.dli_sname, (unsigned long)((char *)pc - (char *)info.dli_saddr));
+    platform::Location info;
+    if (!platform::locate(pc, info)) snprintf(text, sizeof text, "%p", pc);
+    else if (info.symbol)
+        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.symbol, (unsigned long)((char *)pc - (char *)info.symbol_address));
     else if (const RecompFunc *function = guest_function_at(pc, info))
-        snprintf(text, sizeof text, "%p (%s fn_%08X+0x%lX)", pc, info.dli_fname, function->addr,
+        snprintf(text, sizeof text, "%p (%s fn_%08X+0x%lX)", pc, info.file, function->addr,
                  (unsigned long)((char *)pc - (char *)function->fn));
     else
-        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.dli_fname, (unsigned long)((char *)pc - (char *)info.dli_fbase));
+        snprintf(text, sizeof text, "%p (%s+0x%lX)", pc, info.file, (unsigned long)((char *)pc - (char *)info.base));
     return text;
 }
 
 // The host stack from the frame at pc, when it is on the stack, which skips the signal handler.
-void host_stack(int targets, void *pc) {
-    void *frames[64];
-    int count = backtrace(frames, 64), first = 0;
+void host_stack(int targets, const platform::Fault *fault) {
+    if (fault && fault->frame_count) {
+        for (int i = 0; i < fault->frame_count; i++) emit(targets, "  %s\n", host_location(fault->frames[i]));
+        return;
+    }
+    void *frames[64], *pc = fault ? fault->pc : nullptr;
+    int count = platform::backtrace(frames, 64), first = 0;
     for (int i = 0; i < count; i++)
         if (frames[i] == pc) first = i;
     for (int i = first; i < count; i++) emit(targets, "  %s\n", host_location(frames[i]));
@@ -153,8 +149,7 @@ size_t read_bytes(const Process &process, uint32_t addr, uint8_t *out, size_t si
     size_t done = 0;
     while (done < size) {
         size_t chunk = std::min<size_t>(size - done, 0x1000 - (addr + done) % 0x1000);
-        iovec local{out + done, chunk}, remote{process.mem + addr + done, chunk};
-        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)chunk) break;
+        if (!platform::read_memory(process.mem + addr + done, out + done, chunk)) break;
         done += chunk;
     }
     return done;
@@ -279,24 +274,24 @@ char g_crash_dir[384] = ".";
 
 void open_file(const char *kind, const char *stamp) {
     char name[512];
-    snprintf(name, sizeof name, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, (int)getpid());
+    snprintf(name, sizeof name, "%s/recomp-%s-%s-%d.txt", g_crash_dir, kind, stamp, platform::process_id());
     g_file = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (g_file < 0) emit(kStderr, "cannot write the report to %s: %s\n", name, strerror(errno));
     else emit(kStderr, "report: %s\n", name);
 }
 
 bool begin_report() {
-    pid_t self = (pid_t)syscall(SYS_gettid), none = 0;
+    uint64_t self = platform::thread_id(), none = 0;
     if (g_reporter.compare_exchange_strong(none, self)) return true;
     if (none == self) {
         emit(kStderr, "\nfault while writing the crash report\n");
-        _exit(70);
+        platform::exit_now(70);
     }
-    for (;;) pause();
+    platform::park();
 }
 
 // The report for this thread. Faults also pass the host state at the fault.
-void write_report(const char *kind, const char *reason, const ucontext_t *context) {
+void write_report(const char *kind, const char *reason, const platform::Fault *fault) {
     time_t now = time(nullptr);
     tm local;
     localtime_r(&now, &local);
@@ -306,22 +301,17 @@ void write_report(const char *kind, const char *reason, const ucontext_t *contex
     open_file(strcmp(kind, "dump") == 0 ? "dump" : "crash", stamp);
     emit(kBoth, "%s [%s]: %s\n", kind, thread_label(), reason);
     if (tls_process) emit(kFile, "title %016llX, ", (unsigned long long)title_id());
-    emit(kFile, "pid %d, %s\n", (int)getpid(), stamp);
+    emit(kFile, "pid %d, %s\n", platform::process_id(), stamp);
 
-    void *pc = nullptr;
-    if (context) {
-#if defined(__x86_64__)
-        const greg_t *gregs = context->uc_mcontext.gregs;
-        pc = (void *)gregs[REG_RIP];
-        emit(kBoth, "host pc %s\n", host_location(pc));
-        static const char *const names[] = {"r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-                                            "rdi", "rsi", "rbp", "rbx", "rdx", "rax", "rcx", "rsp"};
+    if (fault && fault->register_names) {
+        const char *const *names = fault->register_names;
+        const uint64_t *values = fault->registers;
+        emit(kBoth, "host pc %s\n", host_location(fault->pc));
         emit(kFile, "host registers:\n");
         for (int i = 0; i < 16; i += 4)
             emit(kFile, "  %-3s %016llX  %-3s %016llX  %-3s %016llX  %-3s %016llX\n", names[i],
-                 (unsigned long long)gregs[i], names[i + 1], (unsigned long long)gregs[i + 1], names[i + 2],
-                 (unsigned long long)gregs[i + 2], names[i + 3], (unsigned long long)gregs[i + 3]);
-#endif
+                 (unsigned long long)values[i], names[i + 1], (unsigned long long)values[i + 1], names[i + 2],
+                 (unsigned long long)values[i + 2], names[i + 3], (unsigned long long)values[i + 3]);
     }
 
     GuestThread *thread = current_thread();
@@ -332,7 +322,7 @@ void write_report(const char *kind, const char *reason, const ucontext_t *contex
         guest_stack(kBoth, *process, *ctx, "  ");
     }
     emit(kBoth, "host call stack:\n");
-    host_stack(kBoth, pc);
+    host_stack(kBoth, fault);
     if (process && ctx) {
         emit(kFile, "\nguest registers (as of the last call into the runtime):\n");
         guest_registers(*process, *ctx);
@@ -352,44 +342,27 @@ void write_report(const char *kind, const char *reason, const ucontext_t *contex
     }
 }
 
-const char *fault_reason(int signal, const siginfo_t *info, const ucontext_t *context) {
+// The fault's description, with the guest address it touched when it is in a guest address space.
+const char *fault_reason(const platform::Fault &fault) {
+    if (fault.reason[0]) return fault.reason;
     static char text[160];
-    uint64_t address = (uint64_t)info->si_addr;
-    if (info->si_code <= 0)
-        snprintf(text, sizeof text, "%s sent by process %d", sigabbrev_np(signal), (int)info->si_pid);
-    else if (signal == SIGILL) snprintf(text, sizeof text, "illegal instruction at host address %p", info->si_addr);
-    else if (signal == SIGFPE) snprintf(text, sizeof text, "arithmetic exception at host address %p", info->si_addr);
-    else if (signal == SIGABRT) snprintf(text, sizeof text, "aborted");
-    else {
-        const char *access = "access to";
-#if defined(__x86_64__)
-        uint64_t error = context->uc_mcontext.gregs[REG_ERR];
-        access = error & 16 ? "jump to" : error & 2 ? "write to" : "read from";
-        uint64_t sp = context->uc_mcontext.gregs[REG_RSP];
-        if (address - sp + 0x10000 < 0x20000) {
-            snprintf(text, sizeof text, "host stack overflow (%s %p)", access, info->si_addr);
-            return text;
-        }
-#endif
-        snprintf(text, sizeof text, "%s host address %p", access, info->si_addr);
-        for (const Process *process : processes())
-            if (process->mem && address - (uint64_t)process->mem < (1ull << 32))
-                snprintf(text, sizeof text, "%s guest address %08llX, which is not mapped", access,
-                         (unsigned long long)(address - (uint64_t)process->mem));
-    }
+    snprintf(text, sizeof text, "%s host address %p", fault.access, (void *)fault.address);
+    for (const Process *process : processes())
+        if (process->mem && fault.address - (uint64_t)process->mem < (1ull << 32))
+            snprintf(text, sizeof text, "%s guest address %08llX, which is not mapped", fault.access,
+                     (unsigned long long)(fault.address - (uint64_t)process->mem));
     return text;
 }
 
-void on_fault(int signal, siginfo_t *info, void *context) {
+void on_fault(const platform::Fault &fault) {
     begin_report();
     // A report that hangs (in malloc, say, if the fault was inside it) still ends.
-    alarm(10);
-    const ucontext_t *ucontext = (const ucontext_t *)context;
-    write_report("crash", fault_reason(signal, info, ucontext), ucontext);
-    _exit(128 + signal);
+    platform::exit_after(10);
+    write_report("crash", fault_reason(fault), &fault);
+    platform::exit_now(fault.status);
 }
 
-void on_quit(int) {
+void on_dump() {
     begin_report();
     write_report("dump", "requested with SIGQUIT", nullptr);
     emit(kStderr, "continuing\n");
@@ -398,43 +371,12 @@ void on_quit(int) {
 
 } // namespace
 
-void crash_thread_init() {
-    static thread_local struct SignalStack {
-        void *base = nullptr;
-        ~SignalStack() {
-            if (!base) return;
-            stack_t disable{};
-            disable.ss_flags = SS_DISABLE;
-            sigaltstack(&disable, nullptr);
-            munmap(base, kSignalStackSize);
-        }
-    } stack;
-    if (stack.base) return;
-    void *base = mmap(nullptr, kSignalStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return;
-    stack.base = base;
-    stack_t alternate{};
-    alternate.ss_sp = base;
-    alternate.ss_size = kSignalStackSize;
-    sigaltstack(&alternate, nullptr);
-}
+void crash_thread_init() { platform::crash_thread_init(); }
 
 void crash_init() {
     std::string dir = default_output_dir();
     if (!dir.empty() && dir.size() < sizeof g_crash_dir) memcpy(g_crash_dir, dir.c_str(), dir.size() + 1);
-    // backtrace loads libgcc on its first call, which must not happen in a signal handler.
-    void *frame;
-    backtrace(&frame, 1);
-    crash_thread_init();
-    struct sigaction action {};
-    action.sa_sigaction = on_fault;
-    // Without SA_NODEFER a fault while writing the report would kill the process silently.
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-    for (int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(signal, &action, nullptr);
-    struct sigaction quit {};
-    quit.sa_handler = on_quit;
-    quit.sa_flags = SA_ONSTACK | SA_RESTART;
-    sigaction(SIGQUIT, &quit, nullptr);
+    platform::install_crash_handlers(on_fault, on_dump);
 }
 
 void crash_report(const char *reason) {
