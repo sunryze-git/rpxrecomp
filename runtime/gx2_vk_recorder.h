@@ -68,6 +68,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
+    std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);

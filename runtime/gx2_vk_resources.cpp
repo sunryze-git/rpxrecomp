@@ -471,6 +471,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
         }
         vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        image->initial_clear = VkClearValue{.color = initial};
         if (compatible && t.revision) {
             if (consume) consume();
             copy_pixels(t.image,image);
@@ -662,6 +663,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         recorder.image_access(next,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearDepthStencilValue initial{1,0};
         vkCmdClearDepthStencilImage(recorder.commands(),next->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        next->initial_clear = VkClearValue{.depthStencil = initial};
         if (compatible) {
             if (consume) consume();
             VkImageSubresourceRange common{aspect,0,1,0,t.image->info.layers};

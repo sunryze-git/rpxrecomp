@@ -69,7 +69,7 @@ Settings > Graphics > Internal resolution draws guest render targets at 0.5x to 
 steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each
 target gets a scaled copy. Draws and clears go to the copy. Normalized texture reads, including
 shadow comparisons, and the TV and GamePad outputs can use it directly. Guest transfers, size
-queries and texel loads still see the native target. Shaders that read `gl_FragCoord` see guest
+queries, gathers and texel loads still see the native target. Shaders that read `gl_FragCoord` see guest
 pixel positions, and occlusion queries count guest pixels.
 
 - Below 1x, fragment work drops with the pixel count, so this helps weak GPUs. The image is softer.
@@ -80,7 +80,7 @@ pixel positions, and occlusion queries count guest pixels.
   be blitted and targets too large for the device stay at native size. Below 1x, so do
   targets under 128 pixels on a side, which are often the last steps of a reduction chain.
 - When a driver cannot blit depth and stencil, a compute shader resamples both planes with nearest
-  filtering. Full clears skip the transfer from the native target.
+  filtering. Full clears and freshly cleared allocations skip the transfer from the native target.
 
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
 freed the next time the target is drawn.

@@ -262,7 +262,17 @@ const ImagePtr &scaled_target(Device &device, Recorder &r, const ImagePtr &nativ
         for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip) {
             const size_t idx = size_t(layer) * native->info.mips + mip;
             if (copy.newer[idx] || copy.synced[idx] == native->writes[idx]) continue;
-            blit(r, native, copy, mip, layer, true);
+            if (native->writes[idx] == 1 && native->initial_clear) {
+                const VkImageSubresourceRange sub{native->info.aspects, mip, 1, layer, 1};
+                constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                r.image_access(copy.image, sub, dst, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                if (sub.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT)
+                    vkCmdClearColorImage(r.commands(), copy.image->handle, dst, &native->initial_clear->color, 1, &sub);
+                else
+                    vkCmdClearDepthStencilImage(r.commands(), copy.image->handle, dst, &native->initial_clear->depthStencil, 1, &sub);
+            } else {
+                blit(r, native, copy, mip, layer, true);
+            }
             copy.synced[idx] = native->writes[idx];
         }
     return copy.image;
