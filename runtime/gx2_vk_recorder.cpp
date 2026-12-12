@@ -382,6 +382,8 @@ Recorder::Slot &Recorder::prepare() {
                 std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
                 auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
                 last_timing = Timing{slot.submitted, ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6};
+                activity.gpu_ms += last_timing->ms;
+                ++activity.gpu_batches;
                 slot.timing_recorded = false;
             }
         }

@@ -90,6 +90,7 @@ struct Session {
           device(window.get(), options(ui), diagnostics) {}
     static Options options(const Ui *ui) {
         Options result;
+        result.gpu_timing = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
         result.disable_optional = flag && std::string_view(flag) == "1";
         if (ui) {

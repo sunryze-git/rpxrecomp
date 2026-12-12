@@ -75,6 +75,8 @@ class Recorder {
 public:
     struct Activity {
         uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, readback_bytes{};
+        uint64_t gpu_batches{};
+        double gpu_ms{};
     };
 private:
     struct Slot;

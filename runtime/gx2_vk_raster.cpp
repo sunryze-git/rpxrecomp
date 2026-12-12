@@ -1423,6 +1423,7 @@ struct Raster::Impl {
             key = WarmPipelineKey{program.digests->first,program.digests->second,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
+                ++counts.cached;
                 return found->second;
             }
         }
@@ -1813,11 +1814,13 @@ struct Raster::Impl {
                 }
             }
             if (any_unready) {
+                const auto start = profile ? SDL_GetTicksNS() : 0;
                 SchedUnlockGuard unlock;
                 for (const auto &draw : group) {
                     if (draw.deferred_idx != UINT32_MAX)
                         futures[draw.deferred_idx].wait();
                 }
+                if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
             }
         }
         bool active = false;
@@ -3138,8 +3141,10 @@ struct Raster::Impl {
         } else {
             if (sync) {
                 if (slot.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    const auto start = profile ? SDL_GetTicksNS() : 0;
                     SchedUnlockGuard unlock;
                     slot.future.wait();
+                    if (start) counts.shader_wait_ns += SDL_GetTicksNS()-start;
                 }
                 auto choice = slot.future.get();
                 auto ready = choice->get();

@@ -110,7 +110,10 @@ class Renderer final : public Backend {
         // invalidate() and drain() can move the recorder to another thread, so check its owner.
         if (last_process == &p && last_context && last_context->recorder.is_owner_thread()) return *last_context;
         auto &c = processes[&p];
-        if (!c) c = std::make_unique<Context>(graphics, p);
+        if (!c) {
+            c = std::make_unique<Context>(graphics, p);
+            if (stats) c->recorder.enable_timings();
+        }
         if (!c->recorder.is_owner_thread())
             c->recorder.enter_guest_thread([&] { c->raster.flush(); });
         last_process = &p;
@@ -464,7 +467,7 @@ public:
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);
         if (stats)
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu=%.3f gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
                      (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
@@ -474,7 +477,9 @@ public:
                      (unsigned long long)activity.readback_bytes,(unsigned long long)invalidates.calls,
                      invalidates.elapsed_ns / 1e6,(unsigned long long)invalidates.target_bytes,
                      (unsigned long long)invalidates.requested_bytes,(unsigned long long)invalidates.scans,
-                     (unsigned long long)invalidates.watch_bytes);
+                     (unsigned long long)invalidates.watch_bytes,(unsigned long long)invalidates.baseline_bytes,
+                     activity.gpu_ms,(unsigned long long)activity.gpu_batches,(unsigned long long)counts.cached,
+                     counts.shader_wait_ns / 1e6);
         last_flip = now;
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();

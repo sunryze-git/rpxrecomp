@@ -420,6 +420,14 @@ int main(int argc, char **argv) try {
         auto start = Clock::now();
         Device device(window.get(), options, diagnostics);
         Recorder recorder(device);
+        {
+            Recorder timed(device);
+            timed.enable_timings();
+            for (size_t i = 0; i < timed.frame_count()+3; ++i) timed.submit();
+            auto timings = timed.take_activity();
+            require(timings.gpu_batches == (device.timestamp_bits ? 3u : 0u), "lost or duplicated GPU timings");
+            require(timed.take_activity().gpu_batches == 0, "GPU timings carried over");
+        }
         Display display(device, recorder, window.get());
         std::printf("device/recorder setup %.3f ms\n", elapsed(start));
         Process title, overlay;
