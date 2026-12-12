@@ -342,6 +342,8 @@ struct WarmArchive {
     using Results = std::map<WarmPipelineKey,Result>;
     Results ready;
     std::deque<Results::iterator> completed;
+    // Programs with identical stages share keys, and a slot keeps its pipeline after ready drops it.
+    std::map<WarmPipelineKey,std::weak_ptr<PipelineChoice>> retained;
     const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
     std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
     std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
@@ -384,9 +386,26 @@ struct WarmArchive {
         if (completed.size() > completed_limit) {
             auto used = std::ranges::find_if(completed,[](auto it) { return it->second.requested; });
             if (used == completed.end()) used = completed.begin();
+            else retain((*used)->first,(*used)->second.future.get());
             ready.erase(*used);
             completed.erase(used);
         }
+    }
+    void retain(const WarmPipelineKey &key, const std::shared_ptr<PipelineChoice> &choice) {
+        if (retained.size() >= PipelineArchive::limit)
+            std::erase_if(retained,[](const auto &entry) { return entry.second.expired(); });
+        retained.insert_or_assign(key,choice);
+    }
+    std::optional<Future> live(const WarmPipelineKey &key) {
+        auto found = retained.find(key);
+        if (found == retained.end()) return {};
+        if (auto choice = found->second.lock()) {
+            PipelinePromise promise;
+            promise.set_value(std::move(choice));
+            return promise.get_future().share();
+        }
+        retained.erase(found);
+        return {};
     }
     void fail(const WarmPipelineKey &key, PipelinePromise &promise) {
         std::lock_guard guard(lock);
@@ -1570,6 +1589,10 @@ struct Raster::Impl {
                 from_archive = true;
                 found->second.requested = true;
                 return found->second.future;
+            }
+            if (auto future = archive.live(*key)) {
+                from_archive = true;
+                return *future;
             }
         }
         if (!vs.task) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest);
