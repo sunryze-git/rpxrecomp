@@ -113,6 +113,21 @@ int main() {
     impl_VPADEnableGyroAccRevise(&gyro);
     for (int i = 0; i < 300; ++i) read();
     assert(std::abs(ldf32(out + 0x88) + ldf32(out + 0x24)) < 0.001);
+    // Gravity that keeps disagreeing with the pose corrects the direction every read. It must stay a rotation.
+    for (int i = 0; i < 20000; ++i) {
+        float tilt = i % 2 ? 0.3f : -0.3f;
+        sample.motion.acc = {tilt, -std::cos(tilt), std::sin(tilt) * 0.5f};
+        g_input.controller.update(sample);
+        read();
+    }
+    display::pad::Vec3 axes[3];
+    for (int a = 0; a < 3; ++a)
+        axes[a] = {float(ldf32(out + 0x6C + a * 12)), float(ldf32(out + 0x70 + a * 12)),
+                   float(ldf32(out + 0x74 + a * 12))};
+    for (int a = 0; a < 3; ++a) {
+        assert(std::abs(axes[a].length() - 1) < 1e-5);
+        assert(std::abs(axes[a].dot(axes[(a + 1) % 3])) < 1e-5);
+    }
     assert(!call(impl_WPADSetExtensionCallback, {0, 0x2000}));
     assert(call(impl_WPADSetExtensionCallback, {0, 0}) == 0x2000);
     assert(!call(impl_WPADGetStatus));
