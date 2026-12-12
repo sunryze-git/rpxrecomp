@@ -440,6 +440,7 @@ check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap
+	RECOMP_VK_VALIDATION=1 $< depth-clear-submission-order
 	RECOMP_VK_VALIDATION=1 $< depth-copy-shared-page
 	RECOMP_VK_VALIDATION=1 $< geometry-rewrites
 	RECOMP_VK_VALIDATION=1 $< geometry-key-hash

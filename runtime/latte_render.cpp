@@ -28,6 +28,7 @@ struct Surfaces {
     uint64_t examined_flips[2]{};
     bool rendered = false;
     uint64_t last_batch_id = 0;
+    uint64_t last_submission = 0;
     uint64_t last_cp_id = 0;
     bool logged_depth_clear = false;
     gx2::State draw_state{};
@@ -236,6 +237,10 @@ void render_draw(Processor &cp) {
     if (sf.last_batch_id != cp.batch_id()) {
         sf.last_batch_id = cp.batch_id();
         gx2::renderer().begin_batch();
+    }
+    if (sf.last_submission != latte::current_submission()) {
+        sf.last_submission = latte::current_submission();
+        gx2::renderer().submission_draw();
     }
     gx2::State &s = sf.draw_state;
     if (sf.last_cp_id != cp.instance_id()) {
