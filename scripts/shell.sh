@@ -7,7 +7,7 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-if [[ -n ${RECOMP_IN_SHELL-} ]] || { [[ -n ${IN_NIX_SHELL-} ]] && pkg-config --exists sdl3 shaderc vulkan 2>/dev/null && command -v cargo >/dev/null 2>&1; }; then
+if [[ -n ${RECOMP_IN_SHELL-} ]] || { [[ -n ${IN_NIX_SHELL-} ]] && pkg-config --exists sdl3 shaderc vulkan libavcodec libavutil 2>/dev/null && command -v cargo >/dev/null 2>&1; }; then
     if (($#)); then
         exec "$@"
     fi
