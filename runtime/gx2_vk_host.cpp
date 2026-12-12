@@ -179,6 +179,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     if (name == "volume") audio_set_volume(float(value));
     else if (name == "volume.tv") audio_set_device_volume(0, float(value));
     else if (name == "volume.gamepad") audio_set_device_volume(1, float(value));
+    else if (name == "paused") guest_set_paused(value == 1);
     else if (name == "gamepad") display.show_gamepad(value == 1);
     else if (name == "arrangement") display.set_arrangement(Arrangement(int(value)));
     else if (name == "swapScreens") display.swap_screen_order(value == 1);

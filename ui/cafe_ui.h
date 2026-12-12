@@ -33,6 +33,7 @@ struct CafeUiHost {
     void (*launch)(void *user, uint64_t id);
     // Applies a preference. Keys:
     //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
+    //   "paused": 1 pauses the guest threads, clock and audio, 0 resumes them.
     //   "gamepad": 0 hidden, 1 in the window with the TV and 2 in a window of its own (a view of the
     //     GamePad alone shows it whatever this says).
     //   "arrangement": 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).

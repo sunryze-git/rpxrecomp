@@ -24,6 +24,7 @@ Process::Process(bool) {}
 Process::~Process() = default;
 void audio_set_volume(float) {}
 void audio_set_device_volume(int, float) {}
+void guest_set_paused(bool) {}
 void log_line(const char *format, ...) {
     va_list args;
     va_start(args,format);

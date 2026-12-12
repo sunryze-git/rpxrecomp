@@ -14,7 +14,7 @@ class Preferences : public QObject {
     // graphics (resolutionScale, vsync, performanceOverlay), audio, controls, keyboard ("bind.a" and so on,
     // a Qt::Key), appearance and engine.
     Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
-    // Whether the menu covers the guest. The menu can mute it.
+    // Whether the menu covers the guest. The menu can pause or mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)
     // Whether any of the application's windows has the focus.
     Q_PROPERTY(bool appActive READ appActive WRITE setAppActive NOTIFY changed)
@@ -55,6 +55,7 @@ signals:
 private:
     void send(const QString &name);
     void sendVolume();
+    void sendPaused();
     QSettings settings;
     QVariantMap current, started;
     bool menu_open = false, app_active = true, capture = false;

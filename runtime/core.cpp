@@ -61,6 +61,33 @@ uint32_t g_trace_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
 timespec g_boot_time;
 
+// Monotonic guest clock, frozen while paused so timers and frame deltas see no jump on resume.
+// Guarded by g_clock_seq (even = stable, odd = writer updating under the runtime lock).
+std::atomic<uint32_t> g_clock_seq{0};
+int64_t g_paused_offset_ns = 0;
+int64_t g_pause_frozen_ns = -1;
+
+int64_t raw_monotonic_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)(now.tv_sec - g_boot_time.tv_sec) * 1000000000ll + (now.tv_nsec - g_boot_time.tv_nsec);
+}
+
+void clock_on_pause(bool paused) {
+    const int64_t now = raw_monotonic_ns();
+    const uint32_t seq = g_clock_seq.load(std::memory_order_relaxed);
+    g_clock_seq.store(seq + 1, std::memory_order_release);
+    if (paused) {
+        if (g_pause_frozen_ns < 0) g_pause_frozen_ns = std::max<int64_t>(0, now - g_paused_offset_ns);
+    } else if (g_pause_frozen_ns >= 0) {
+        g_paused_offset_ns = now - g_pause_frozen_ns;
+        g_pause_frozen_ns = -1;
+    }
+    g_clock_seq.store(seq + 2, std::memory_order_release);
+}
+
+const int g_clock_pause_hook = (guest_on_pause(clock_on_pause, true), 0);
+
 auto &function_registry() {
     static std::unordered_map<std::string, ppc_func_t *> registry;
     return registry;
@@ -495,11 +522,20 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
 }
 
 uint64_t os_ticks() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t seconds = now.tv_sec - g_boot_time.tv_sec;
-    int64_t nanos = now.tv_nsec - g_boot_time.tv_nsec;
-    return (uint64_t)(seconds * (int64_t)kTicksPerSecond + nanos * (int64_t)kTicksPerSecond / 1000000000);
+    int64_t guest_ns;
+    for (;;) {
+        const uint32_t seq = g_clock_seq.load(std::memory_order_acquire);
+        if (seq & 1) continue;
+        const int64_t frozen = g_pause_frozen_ns;
+        const int64_t offset = g_paused_offset_ns;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_clock_seq.load(std::memory_order_relaxed) != seq) continue;
+        guest_ns = frozen >= 0 ? frozen : raw_monotonic_ns() - offset;
+        break;
+    }
+    if (guest_ns < 0) guest_ns = 0;
+    return (uint64_t)(guest_ns / 1000000000ll * (int64_t)kTicksPerSecond +
+                      (guest_ns % 1000000000ll) * (int64_t)kTicksPerSecond / 1000000000ll);
 }
 
 uint64_t ppc_timebase(void) { return os_ticks(); }

@@ -104,6 +104,7 @@ class Renderer final : public Backend {
     std::vector<Press> presses;
     bool tapping{};
     uint64_t last_flip{};
+    uint64_t last_pause_gen = guest_pause_generation();
 
     Context &context() {
         auto &p = current_process();
@@ -465,7 +466,10 @@ public:
         const auto counts = c.raster.take_counts();
         const auto activity = c.recorder.take_activity();
         const auto invalidates = c.resources.take_invalidations();
-        if (frame_stats.enabled.load(std::memory_order_relaxed))
+        const uint64_t pause_gen = guest_pause_generation();
+        const bool after_pause = pause_gen != last_pause_gen;
+        last_pause_gen = pause_gen;
+        if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);

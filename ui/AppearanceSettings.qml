@@ -27,6 +27,14 @@ Column {
 
     SettingGroup { text: "In game" }
     SettingRow {
+        title: "Pause while the menu is open"
+        CafeSwitch {
+            label: "Pause while the menu is open"
+            checked: values.pauseWhileMenu
+            onToggled: Preferences.set("pauseWhileMenu", checked)
+        }
+    }
+    SettingRow {
         title: "Transparent menu"
         CafeSwitch {
             label: "Transparent menu"

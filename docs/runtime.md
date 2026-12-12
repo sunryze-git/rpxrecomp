@@ -145,7 +145,12 @@ threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
 
 The Qt Quick interface in `ui/` is compiled into `cafe`. It uses the host's Vulkan device and
 graphics queue. The host composes the scan buffers into a texture for Qt, which holds the queue
-lock throughout its frame so submissions never overlap. Escape opens the menu over the guest.
+lock throughout its frame so submissions never overlap. Escape opens the menu over the guest and,
+by default (**Settings → Appearance → Pause while the menu is open**), pauses the guest on the host
+side: PowerPC threads park at their next runtime or interrupt check, guest time (`os_ticks`) and
+IOSU timers freeze, and SDL audio streams pause in place so resuming continues without audio or
+timing jumps. True host pause is used rather than a HOME ProcUI foreground release so it works
+instantaneously on every title, including loading screens and titles that disable the HOME button.
 `CAFE_UI=sdl` selects a bare SDL window. `SDL_VIDEO_DRIVER=offscreen` runs without a window.
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles

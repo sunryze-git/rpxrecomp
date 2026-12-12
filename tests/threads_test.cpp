@@ -564,6 +564,62 @@ bool test_coreinit_system_thread_band() {
     return check(false) && check(true);
 }
 
+// Pausing parks guest threads, triggers pause hooks, resumes cleanly, and does not hang on exit.
+bool test_pause_resume_and_exit() {
+    alarm(5);
+    TestProcess &test = *new TestProcess;
+    int before = task_count();
+    static std::atomic<int> locked_calls{0}, unlocked_calls{0};
+    guest_on_pause([](bool paused) { locked_calls += paused ? 1 : 10; }, true);
+    guest_on_pause([](bool paused) { unlocked_calls += paused ? 1 : 10; }, false);
+    g_steps = 0;
+    g_stop_steps = false;
+    test.enter();
+    test.call(impl_OSInitEvent, kEvent);
+    test.call(impl_OSSignalEvent, kEvent);
+    GuestThread *worker = make_thread(0x30002000, kSteps, 0x30010000);
+    set_affinity(worker, 4);
+    start_host_thread(worker);
+    test.leave();
+    for (int i = 0; i < 100 && g_steps < 5; i++) usleep(1000);
+    if (g_steps < 5) return false;
+    const uint64_t gen0 = guest_pause_generation();
+    guest_set_paused(true);
+    if (!guest_is_paused() || guest_pause_generation() != gen0 + 1) return false;
+    usleep(20000);
+    const int frozen = g_steps.load();
+    usleep(40000);
+    if (g_steps.load() != frozen) {
+        fprintf(stderr, "pause: thread kept running (%d -> %d)\n", frozen, g_steps.load());
+        return false;
+    }
+    guest_set_paused(false);
+    if (guest_is_paused()) return false;
+    for (int i = 0; i < 100 && g_steps <= frozen + 3; i++) usleep(1000);
+    if (g_steps <= frozen + 3) {
+        fprintf(stderr, "pause: thread did not resume (%d)\n", g_steps.load());
+        return false;
+    }
+    if (locked_calls != 11 || unlocked_calls != 11) {
+        fprintf(stderr, "pause hooks: locked=%d unlocked=%d\n", locked_calls.load(), unlocked_calls.load());
+        return false;
+    }
+    // Exiting while paused must wake the paused thread cleanly.
+    guest_set_paused(true);
+    usleep(10000);
+    sched_enter();
+    test.process.exiting = true;
+    wake_threads_for_exit();
+    sched_leave();
+    int after = task_count();
+    for (int i = 0; i < 100 && after > before; i++) {
+        usleep(10000);
+        after = task_count();
+    }
+    guest_set_paused(false);
+    return after == before;
+}
+
 // Runs a test in a child process, so the threads one leaves behind do not affect the next.
 bool run(bool (*test)()) {
     fflush(stderr);
@@ -594,7 +650,8 @@ int main() {
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
     bool exited = run(test_exited_process_threads) && run(test_display_exit);
+    bool paused = run(test_pause_resume_and_exit);
     bool band = run(test_coreinit_system_thread_band);
-    if (!interrupts || !affinity || !suspend || !signal_all || !signal_none || !mutexes || !alarm || !exited || !band) return 1;
+    if (!interrupts || !affinity || !suspend || !signal_all || !signal_none || !mutexes || !alarm || !exited || !paused || !band) return 1;
     puts("threads_test: ok");
 }

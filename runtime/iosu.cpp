@@ -55,9 +55,18 @@ inline uint32_t hash_arm_addr(uint32_t addr) {
     return h;
 }
 const auto g_boot = std::chrono::steady_clock::now();
+bool g_iosu_paused = false;
+uint64_t g_iosu_paused_us = 0;
+uint64_t g_iosu_frozen_us = 0;
+
+uint64_t raw_uptime_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_boot).count();
+}
 
 uint64_t uptime_us() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_boot).count();
+    if (g_iosu_paused) return g_iosu_frozen_us;
+    const uint64_t raw = raw_uptime_us();
+    return raw > g_iosu_paused_us ? raw - g_iosu_paused_us : 0;
 }
 
 // Threads and the scheduler.
@@ -435,6 +444,11 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
 [[noreturn]] void timer_thread() {
     Lock lock(g_kernel);
     for (;;) {
+        if (g_iosu_paused) {
+            g_timer_wake_deadline = UINT64_MAX;
+            g_timers_changed.wait(lock);
+            continue;
+        }
         Timer *next = nullptr;
         uint32_t next_slot = 0;
         for (uint32_t w = 0; w < 4; w++) {
@@ -471,6 +485,21 @@ int32_t create_timer(uint32_t pid, uint32_t delay, uint32_t period, uint32_t que
         }
     }
 }
+
+void iosu_on_pause(bool paused) {
+    Lock lock(g_kernel);
+    if (paused == g_iosu_paused) return;
+    const uint64_t raw = raw_uptime_us();
+    if (paused) {
+        g_iosu_frozen_us = raw > g_iosu_paused_us ? raw - g_iosu_paused_us : 0;
+        g_iosu_paused = true;
+    } else {
+        g_iosu_paused_us = raw > g_iosu_frozen_us ? raw - g_iosu_frozen_us : 0;
+        g_iosu_paused = false;
+    }
+    g_timers_changed.notify_all();
+}
+const int g_iosu_pause_hook = (guest_on_pause(iosu_on_pause, false), 0);
 
 // Heaps: sizes and alignments round up to 0x20, and every block has
 // a 0x10-byte header before it.

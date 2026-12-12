@@ -361,6 +361,16 @@ bool hle_wait_until(PPCContext *c, uint64_t deadline);
 void sched_notify(const void *key = nullptr);
 void wake_threads_for_exit();
 void sched_sleep(uint64_t ticks);
+// Pauses or resumes guest execution, guest time and audio playback. Called from the display thread.
+void guest_set_paused(bool paused);
+bool guest_is_paused();
+// Incremented each time the guest enters a pause, so host timing loops reset their deadlines.
+uint64_t guest_pause_generation();
+// Registers a callback invoked on pause transitions. locked runs under the runtime lock; unlocked
+// runs outside it.
+void guest_on_pause(void (*callback)(bool paused), bool locked = false);
+// Marks the calling host thread (such as the kernel timer thread) as one that parks while paused.
+void sched_mark_pausable();
 // With the runtime lock held: the calling thread stops for good when its process is exiting.
 void stop_thread_if_exiting();
 // End the host through its display loop. Called under the runtime lock.

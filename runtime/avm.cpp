@@ -117,7 +117,7 @@ void vsync_thread(PPCContext *c) {
         auto now = std::chrono::steady_clock::now();
         next = std::max(next + kVsyncPeriod, now);
         system_thread_sleep(c, next - now);
-        if (current_process().exiting) {
+        if (current_process().exiting || guest_is_paused()) {
             sched_enter();
             sched_leave();
         }

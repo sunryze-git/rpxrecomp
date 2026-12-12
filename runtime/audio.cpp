@@ -112,7 +112,20 @@ FILE *g_dump;
 bool g_play[kDevices] = {true, true};
 
 // A process's voices and callbacks, under g_audio_lock.
+struct Ax;
+std::mutex g_ax_list_lock;
+std::vector<Ax *> g_ax_list;
+std::atomic<bool> g_audio_paused{false};
+
 struct Ax {
+    Ax() {
+        std::lock_guard lock(g_ax_list_lock);
+        g_ax_list.push_back(this);
+    }
+    ~Ax() {
+        std::lock_guard lock(g_ax_list_lock);
+        std::erase(g_ax_list, this);
+    }
     // started: the voices and audio thread exist. initialized: between AXInit and AXQuit, which the HOME
     // Menu checks before its own AXInit each time it takes the foreground (hbm 0x02140748).
     bool started = false, initialized = false;
@@ -624,6 +637,7 @@ void audio_thread(PPCContext *c) {
     const int high_water = (reserve_ms + 20) * kBytesPerMs;
     uint8_t dirty_buses = 0;
     std::vector<uint32_t> callbacks;
+    uint64_t pause_gen = guest_pause_generation();
     timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
@@ -631,9 +645,13 @@ void audio_thread(PPCContext *c) {
             sched_enter();
             interrupts_block();
             sched_leave();
-        } else if (current_process().exiting) {
+        } else if (current_process().exiting || guest_is_paused()) {
             sched_enter();
             sched_leave();
+        }
+        if (const uint64_t gen = guest_pause_generation(); gen != pause_gen) {
+            pause_gen = gen;
+            clock_gettime(CLOCK_MONOTONIC, &next);
         }
         const int frame_samples = ax.frame_samples;
         if (dirty_buses) {
@@ -700,7 +718,7 @@ void audio_thread(PPCContext *c) {
             }
             if (!ax.playing) {
                 // SDL opens the stream paused. Prefill it at the guest's normal cadence.
-                if (queued >= low_water) {
+                if (queued >= low_water && !g_audio_paused.load(std::memory_order_acquire)) {
                     ax.playing = SDL_ResumeAudioStreamDevice(stream);
                     if (!ax.playing) {
                         log_line("cannot start audio playback: %s", SDL_GetError());
@@ -869,6 +887,25 @@ void stop_transition() {
     if (t.fade_frames) t.fading = t.fade_frames;
     else t.played = t.samples.size();
 }
+
+void audio_on_pause(bool paused) {
+    g_audio_paused.store(paused, std::memory_order_release);
+    {
+        std::lock_guard list_lock(g_ax_list_lock);
+        for (Ax *ax : g_ax_list) {
+            std::lock_guard slock(ax->stream_lock);
+            if (!ax->stream || !ax->playing) continue;
+            if (paused) SDL_PauseAudioStreamDevice(ax->stream.get());
+            else SDL_ResumeAudioStreamDevice(ax->stream.get());
+        }
+    }
+    std::lock_guard tlock(g_transition_lock);
+    if (g_transition_stream) {
+        if (paused) SDL_PauseAudioStreamDevice(g_transition_stream);
+        else if (g_transition.played < g_transition.samples.size()) SDL_ResumeAudioStreamDevice(g_transition_stream);
+    }
+}
+const int g_audio_pause_hook = (guest_on_pause(audio_on_pause, false), 0);
 
 // Under g_audio_lock: a free voice, else the oldest voice of the lowest priority below `priority`
 // (AXAcquireVoiceEx 0x02000EA8-0x02000F3C), else null.
