@@ -94,6 +94,8 @@ int stat_entry(DIR *dir, const std::string &, const char *name, struct stat &inf
 
 bool replace_file(const char *from, const char *to) { return ::rename(from, to) == 0; }
 
+bool remove_path(const char *path) { return ::remove(path) == 0; }
+
 bool try_lock_file(int fd) { return flock(fd, LOCK_EX | LOCK_NB) == 0; }
 
 void sync_directory(const std::string &path) {

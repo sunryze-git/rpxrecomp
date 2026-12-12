@@ -103,6 +103,16 @@ int stat_entry(DIR *, const std::string &dir_path, const char *name, struct stat
 
 bool replace_file(const char *from, const char *to) { return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING); }
 
+// The C runtime's remove takes only files.
+bool remove_path(const char *path) {
+    if (::remove(path) == 0) return true;
+    const int error = errno;
+    struct stat info;
+    if (error == EACCES && stat(path, &info) == 0 && S_ISDIR(info.st_mode)) return rmdir(path) == 0;
+    errno = error;
+    return false;
+}
+
 bool try_lock_file(int fd) {
     OVERLAPPED at{};
     return LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at);

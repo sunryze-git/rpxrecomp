@@ -420,7 +420,7 @@ bool Nand::rename(const std::string &from, const std::string &to) {
 }
 
 bool Nand::remove(const std::string &host) {
-    if (::remove(host.c_str()) != 0) return false;
+    if (!platform::remove_path(host.c_str())) return false;
     changed(host);
     return true;
 }

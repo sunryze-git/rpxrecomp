@@ -52,6 +52,8 @@ int64_t modified_ns(const struct stat &info);
 int stat_entry(DIR *dir, const std::string &dir_path, const char *name, struct stat &info);
 // Renames a file over an existing one.
 bool replace_file(const char *from, const char *to);
+// Removes a file or an empty directory, setting errno on failure as POSIX remove does.
+bool remove_path(const char *path);
 // Takes an exclusive lock on an open file without waiting.
 bool try_lock_file(int fd);
 // Writes a directory's entries to storage.
