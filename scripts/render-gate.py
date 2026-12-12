@@ -39,9 +39,9 @@ class TitleSpec:
 
 # Accepted tolerances derived from five RECOMP_FRAME_CLOCK=1 runs on RADV under varying host load
 # (2026-12-12). WaraWara Plaza (menu/tv) can select different camera zoom presets across boots
-# (measured mean_abs 0.05-13.88, shift 0.00-7.04), while menu/drc is a steady icon grid with subtle
-# floating background bubbles (0.00%-2.75% px at tol=4, mean_abs 0.00-0.33, shift 0.00-0.03).
-# MK8 frame 360 has 1-2 frame phase jitter on animated title overlays:
+# (measured 0.12%-83.35% px at tol=8, mean_abs 0.05-16.15, shift 0.00-8.77), while menu/drc is a
+# steady icon grid with subtle floating background bubbles (0.00%-4.62% px at tol=4, mean_abs
+# 0.00-0.52, shift 0.00-0.04). MK8 frame 360 has 1-2 frame phase jitter on animated title overlays:
 #   mk8/tv  (1280x720): 6.60%-18.85% px at tol=8, mean_abs 1.13-4.10, shift 0.69-3.82
 #   mk8/drc (854x480):  12.67%-24.96% px at tol=8, mean_abs 1.78-6.26, shift 1.54-7.95
 TITLES: dict[str, TitleSpec] = {
@@ -141,7 +141,8 @@ def parse_frame_stats(text: str) -> FrameTimingSummary:
 def default_nand() -> Path:
     if env := os.getenv("RECOMP_NAND"):
         return Path(env)
-    return Path.home() / ".local/share/rpxrecomp/nand"
+    data = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return data / "rpxrecomp/nand"
 
 
 def check_prerequisites(
@@ -260,12 +261,16 @@ def compare_title(
             details.append(f"{spec.name}/{screen}: missing capture {cand}")
             continue
         diff_out = candidate_dir / spec.name / f"diff_{screen}.png"
-        ok, stats = shot_diff.compare_files(ref, cand, tol=tol, diff_out=None)
-        if not ok:
+        try:
+            ok, stats = shot_diff.compare_files(ref, cand, tol=tol, diff_out=None)
+            if not ok:
+                ok_all = False
+                shot_diff.compare_files(ref, cand, tol=tol, diff_out=diff_out)
+            verdict = "PASS" if ok else "FAIL"
+            details.append(f"{spec.name}/{screen}: {verdict} {stats.format_summary(tol)}")
+        except (OSError, ValueError) as exc:
             ok_all = False
-            shot_diff.compare_files(ref, cand, tol=tol, diff_out=diff_out)
-        verdict = "PASS" if ok else "FAIL"
-        details.append(f"{spec.name}/{screen}: {verdict} {stats.format_summary(tol)}")
+            details.append(f"{spec.name}/{screen}: ERROR {exc}")
     return ok_all, details
 
 
@@ -291,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     names = [name.strip() for name in args.titles.split(",") if name.strip()]
+    if not names:
+        print(f"RENDER GATE: FAIL (empty --titles; expected one of {', '.join(TITLES)})")
+        return 2
     selected: list[TitleSpec] = []
     for name in names:
         if name not in TITLES:
@@ -313,7 +321,6 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     timings: dict[str, FrameTimingSummary] = {}
-    all_details: list[str] = []
     failed_titles: list[str] = []
 
     for spec in selected:
@@ -339,7 +346,6 @@ def main(argv: list[str] | None = None) -> int:
             ok, details = compare_title(spec, args.baseline, out_dir)
             for line in details:
                 print(f"  {line}")
-            all_details.extend(details)
             if not ok:
                 failed_titles.append(f"{spec.name}(diff)")
 

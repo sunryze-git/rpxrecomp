@@ -94,11 +94,27 @@ class RenderGateTest(unittest.TestCase):
             ok, details = GATE.compare_title(GATE.TITLES["menu"], base, cand)
             self.assertTrue(ok, details)
 
-            # Corrupt DRC beyond Menu DRC tolerance (channel_tol=4, max_diff_percent=2.0).
+            # Corrupt DRC beyond Menu DRC tolerance (channel_tol=4, max_diff_percent=8.0).
             write_png(cand / "menu/shot_drc.png", (64, 36), (60, 80, 120))
             ok, details = GATE.compare_title(GATE.TITLES["menu"], base, cand)
             self.assertFalse(ok, details)
             self.assertTrue((cand / "menu/diff_drc.png").is_file())
+
+            # Dimension mismatch reports an error instead of crashing with an unhandled exception.
+            write_png(cand / "menu/shot_drc.png", (32, 18), (40, 80, 120))
+            ok, details = GATE.compare_title(GATE.TITLES["menu"], base, cand)
+            self.assertFalse(ok, details)
+            self.assertTrue(any("ERROR" in line for line in details), details)
+
+    def test_rejects_empty_titles_argument(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--titles", ","],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("RENDER GATE: FAIL", proc.stdout)
 
 
 if __name__ == "__main__":

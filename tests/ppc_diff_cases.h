@@ -12,11 +12,10 @@ enum {
     DIFF_FLAG_FP_ARITH   = 1u << 0, // Any NaN matches any NaN for FP arithmetic results.
     DIFF_FLAG_FP_EXACT   = 1u << 1, // Require exact 64-bit FPR bit equality (including NaNs).
     DIFF_FLAG_MEM        = 1u << 2, // Uses guest memory buffer.
-    DIFF_FLAG_RESERVE    = 1u << 3, // Single-context lwarx/stwcx sequence.
-    DIFF_FLAG_SETJMP     = 1u << 4, // Multi-function guest setjmp/longjmp program.
-    DIFF_FLAG_FPSCR_LOOP = 1u << 5, // Multi-instruction rounding-mode loop.
-    DIFF_FLAG_PSQ        = 1u << 6, // Quantized paired-single load/store (sweeps GQR).
-    DIFF_FLAG_SINGLE_IN  = 1u << 7, // Use single-precision-representable FPR inputs.
+    DIFF_FLAG_SETJMP     = 1u << 3, // Multi-function guest setjmp/longjmp program.
+    DIFF_FLAG_FPSCR_LOOP = 1u << 4, // Multi-instruction rounding-mode loop.
+    DIFF_FLAG_PSQ        = 1u << 5, // Quantized paired-single load/store (sweeps GQR).
+    DIFF_FLAG_SINGLE_IN  = 1u << 6, // Use single-precision-representable FPR inputs.
 };
 
 typedef struct {

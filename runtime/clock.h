@@ -162,11 +162,16 @@ inline bool maybe_advance_idle(uint64_t deadline) {
         return true;
     }
     uint64_t last = s.last_frame_host_ns.load(std::memory_order_acquire);
-    if (last && now_ns - last < kIdleQuiescenceNs) return false;
-    uint64_t prev_ns = s.last_idle_ns.exchange(now_ns, std::memory_order_acq_rel);
+    if (last && (now_ns <= last || now_ns - last < kIdleQuiescenceNs)) return false;
+    uint64_t prev_ns = s.last_idle_ns.load(std::memory_order_acquire);
+    while (now_ns > prev_ns &&
+           !s.last_idle_ns.compare_exchange_weak(prev_ns, now_ns, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {}
     if (!prev_ns || now_ns <= prev_ns) return false;
     uint64_t elapsed_ns = now_ns - prev_ns;
-    uint64_t max_step = elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
+    uint64_t max_step = elapsed_ns >= 1'000'000'000ull / 60
+                            ? kTicksPerFrame
+                            : elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
     if (max_step > kTicksPerFrame) max_step = kTicksPerFrame;
     if (max_step == 0) return false;
     uint64_t step = std::min(deadline - cur, max_step);

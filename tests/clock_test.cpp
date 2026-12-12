@@ -50,7 +50,7 @@ int main() {
     }
     assert(!guest_clock::is_paused());
 
-    // While frames were recently swapped (< 200 ms ago), large timers wait for on_frame(), while
+    // While frames were recently swapped (< 20 ms ago), large timers wait for on_frame(), while
     // 1-tick poll sleeps may advance by 1 tick (16 ns) and get absorbed by the next frame.
     uint64_t base = guest_clock::ticks();
     assert(!guest_clock::maybe_advance_idle(base + guest_clock::kTicksPerFrame));
@@ -82,6 +82,19 @@ int main() {
     // ticks_to_us avoids overflow on large calendar timestamps.
     uint64_t us = guest_clock::ticks_to_us(guest_clock::fixed_os_time());
     assert(us == (uint64_t)(1700000000 - guest_clock::kEpochOffset + 2) * 1000000ull);
+
+    // Very long idle pauses (> 300 s) must cap to kTicksPerFrame without 64-bit overflow.
+    st.last_frame_host_ns.store(0, std::memory_order_release);
+    st.last_idle_ns.store(1, std::memory_order_release);
+    uint64_t before_long = guest_clock::ticks();
+    assert(guest_clock::maybe_advance_idle(long_alarm));
+    assert(guest_clock::ticks() == before_long + guest_clock::kTicksPerFrame);
+
+    // A concurrent/newer frame timestamp must not underflow the quiescence check.
+    st.last_frame_host_ns.store(UINT64_MAX - 10, std::memory_order_release);
+    uint64_t frozen = guest_clock::ticks();
+    assert(!guest_clock::maybe_advance_idle(long_alarm));
+    assert(guest_clock::ticks() == frozen);
 
     puts("clock_test: ok");
     return 0;

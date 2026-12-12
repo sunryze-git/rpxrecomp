@@ -14,11 +14,10 @@ const FLAG_NONE: u32 = 0;
 const FLAG_FP_ARITH: u32 = 1 << 0;
 const FLAG_FP_EXACT: u32 = 1 << 1;
 const FLAG_MEM: u32 = 1 << 2;
-const FLAG_RESERVE: u32 = 1 << 3;
-const FLAG_SETJMP: u32 = 1 << 4;
-const FLAG_FPSCR_LOOP: u32 = 1 << 5;
-const FLAG_PSQ: u32 = 1 << 6;
-const FLAG_SINGLE_IN: u32 = 1 << 7;
+const FLAG_SETJMP: u32 = 1 << 3;
+const FLAG_FPSCR_LOOP: u32 = 1 << 4;
+const FLAG_PSQ: u32 = 1 << 5;
+const FLAG_SINGLE_IN: u32 = 1 << 6;
 
 fn d_form(op: u32, d: u32, a: u32, imm: u32) -> u32 {
     (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (imm & 0xFFFF)
@@ -734,7 +733,7 @@ fn build_all_cases() -> Builder {
             x_form(31, 6, 3, 4, 150, 1),  // stwcx. r6, r3, r4
             BLR,
         ],
-        FLAG_MEM | FLAG_RESERVE,
+        FLAG_MEM,
     );
     b.add(
         "lwarx_stwcx_double",
@@ -745,7 +744,7 @@ fn build_all_cases() -> Builder {
             x_form(31, 7, 3, 4, 150, 1),  // stwcx. r7, r3, r4 (fails, reservation cleared)
             BLR,
         ],
-        FLAG_MEM | FLAG_RESERVE,
+        FLAG_MEM,
     );
     b.add(
         "lwarx_stwcx_mismatch_ea",
@@ -756,7 +755,7 @@ fn build_all_cases() -> Builder {
             x_form(31, 5, 3, 4, 150, 1),  // stwcx. r5, r3, r4 (wrong ea, fails)
             BLR,
         ],
-        FLAG_MEM | FLAG_RESERVE,
+        FLAG_MEM,
     );
     b.add(
         "lwarx_r0_base",
@@ -767,7 +766,7 @@ fn build_all_cases() -> Builder {
             x_form(31, 6, 0, 3, 150, 1),  // stwcx. r6, 0, r3
             BLR,
         ],
-        FLAG_MEM | FLAG_RESERVE,
+        FLAG_MEM,
     );
 
     // ---- 4. Guest setjmp / longjmp ----

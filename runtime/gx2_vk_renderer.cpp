@@ -496,9 +496,9 @@ public:
         c.resources.next_frame();
         if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
         const uint32_t next_frame = ++frame;
+        script_input();
         guard.unlock();
         frame_reached(next_frame);
-        script_input();
     }
 };
 }

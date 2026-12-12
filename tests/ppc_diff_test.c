@@ -464,7 +464,7 @@ static uint32_t ref_step(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8
         break;
     }
     case 7: // mulli
-        c->r[d] = (uint32_t)((int32_t)c->r[a] * (int32_t)simm);
+        c->r[d] = c->r[a] * simm;
         return next_pc;
     case 8: { // subfic
         uint64_t sum = (uint64_t)(~c->r[a]) + simm + 1ull;
@@ -1135,7 +1135,9 @@ static uint32_t pick_u32(uint32_t iter) {
 static int fp_equal(double a, double b, uint32_t flags) {
     uint64_t ba = ref_f64_bits(a), bb = ref_f64_bits(b);
     if (ba == bb) return 1;
-    if ((flags & DIFF_FLAG_FP_ARITH) && isnan(a) && isnan(b)) return 1;
+    if ((flags & DIFF_FLAG_FP_ARITH) && !(flags & DIFF_FLAG_FP_EXACT) && isnan(a) && isnan(b)) {
+        return 1;
+    }
     return 0;
 }
 
