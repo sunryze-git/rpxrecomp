@@ -81,3 +81,9 @@ Nintendo's `proc_ui` runs on top.
   first time the HOME Menu switches to it.
 - The launch sound a title plays with `AXStartTransitionAudio` has a host stream of its own. It fades
   out as its parameters ask once the next title calls `AXInit`.
+- Some titles only start from the Wii U Menu, as on the console. The HOME Menu is never launched
+  as a title: it runs only as root's process 5. Wii U Chat reads the frame the Menu saved with
+  `GX2GetLastFrame` and traps without one. The Nintendo eShop panics when `ACPGetNetworkTime` is
+  invalid, which it is until the console has fetched the time online
+  (`usr/save/system/acp/networkTime/offset.dat`). The Menu asks for an NNID before it launches
+  Wii U Chat or the eShop.
