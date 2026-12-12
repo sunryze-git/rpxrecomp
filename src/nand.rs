@@ -210,8 +210,10 @@ impl Manifest {
         self.to_json().write(&mut text, 0);
         text.push('\n');
         let path = root.join(MANIFEST);
-        stage_file(&path, |file| std::io::Write::write_all(file, text.as_bytes()))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        stage_file(&path, |file| {
+            std::io::Write::write_all(file, text.as_bytes())
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -229,7 +231,11 @@ impl Drop for Lock {
 /// Takes the lock the runtime takes, so no program runs on the tree meanwhile.
 fn lock(root: &Path) -> Result<Lock, String> {
     let path = root.join(LOCK);
-    let file = File::options().create(true).write(true).truncate(false).open(&path)
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     file.try_lock()
         .map_err(|_| format!("{}: in use by another process", root.display()))?;
@@ -287,7 +293,11 @@ fn stage_file(to: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io:
     publish_file(&staging, to, write)
 }
 
-fn publish_file(staging: &title::Staging, to: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+fn publish_file(
+    staging: &title::Staging,
+    to: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = to.parent().unwrap_or(Path::new("."));
     create_dir_durably(parent)?;
     let path = staging.path.join("file");
@@ -439,7 +449,9 @@ fn write_eula_app_xml(mlc: &Path) -> io::Result<Option<PathBuf>> {
     }
     if !app.exists() {
         let staging = title::Staging::new(&mlc.join("sys/title"))?;
-        publish_file(&staging, &app, |file| std::io::Write::write_all(file, EULA_APP_XML.as_bytes()))?;
+        publish_file(&staging, &app, |file| {
+            std::io::Write::write_all(file, EULA_APP_XML.as_bytes())
+        })?;
     }
     Ok(Some(app))
 }
@@ -734,7 +746,11 @@ fn sync_system_titles(
                         continue;
                     }
                     if hash != sha256::file(&src).map_err(error(&src))? {
-                        return Err(format!("{}: unrecorded contents differ from {}; left unchanged", dst.display(), src.display()));
+                        return Err(format!(
+                            "{}: unrecorded contents differ from {}; left unchanged",
+                            dst.display(),
+                            src.display()
+                        ));
                     }
                     manifest.files.insert(key, hash);
                 } else {
@@ -761,7 +777,9 @@ fn sync_system_titles(
                 manifest.files.remove(&key);
             }
             replaced_eula = true;
-        } else if !eula.try_exists().map_err(error(&eula))? && manifest.files.get(&key) == Some(&synthetic) {
+        } else if !eula.try_exists().map_err(error(&eula))?
+            && manifest.files.get(&key) == Some(&synthetic)
+        {
             manifest.files.remove(&key);
             replaced_eula = true;
         }
@@ -1607,7 +1625,10 @@ mod tests {
         assert!(verify(&nand).is_err());
         fs::write(&dst, "complete").unwrap();
         upgrade(&nand, None).unwrap();
-        assert_eq!(Manifest::load(&nand).unwrap().files[&format!("mlc/{rel}")], sha256::bytes(b"complete"));
+        assert_eq!(
+            Manifest::load(&nand).unwrap().files[&format!("mlc/{rel}")],
+            sha256::bytes(b"complete")
+        );
         verify(&nand).unwrap();
     }
 

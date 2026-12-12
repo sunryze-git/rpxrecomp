@@ -385,7 +385,9 @@ impl Emitter<'_> {
         if self.options.interrupt_tests {
             // Capture the target before the handler can change CTR.
             let poll = self.back_edge(addr);
-            format!("{{ uint32_t target = ctr; if (target <= {addr:#x}u) {{ {poll}}} {SAVE} TAIL ppc_lookup(target)(c); }}")
+            format!(
+                "{{ uint32_t target = ctr; if (target <= {addr:#x}u) {{ {poll}}} {SAVE} TAIL ppc_lookup(target)(c); }}"
+            )
         } else {
             format!("{SAVE} TAIL ppc_lookup(ctr)(c);")
         }
@@ -1098,13 +1100,16 @@ mod tests {
     fn linked_fallthrough_decrements_ctr_and_a_tail_cycle_takes_attention() {
         // bdnzl .+4, mfctr r3, then two entries branching to each other.
         let mut rpx = Rpx::from_code(
-            0x1000, 0x1000, &[0x4200_0005, 0x7C69_02A6, 0x4800_0004, 0x4BFF_FFFC],
+            0x1000,
+            0x1000,
+            &[0x4200_0005, 0x7C69_02A6, 0x4800_0004, 0x4BFF_FFFC],
         );
         rpx.data_pointers.extend([0x1008, 0x100C]);
         let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
         assert_eq!(out.matches("ppc_attention(c)").count(), 1, "{out}");
         assert!(!emit_all(&rpx).contains("ppc_attention"));
-        crate::tests::run_c(&format!(r#"
+        crate::tests::run_c(&format!(
+            r#"
 #include <stdlib.h>
 #include <unistd.h>
 #define PPC_MEM_BASE 0ull
@@ -1121,7 +1126,8 @@ int main(void) {{
     fn_00001000(&c);
     return 1;
 }}
-"#));
+"#
+        ));
     }
 
     #[test]
