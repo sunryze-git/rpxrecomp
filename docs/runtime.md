@@ -81,7 +81,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU and elapsed draw time, GPU time, draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
-| `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5 ([internal resolution](graphics.md#internal-resolution)) |
+| `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
@@ -155,13 +155,13 @@ with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Laun
 system with that title as the coldboot title in the same window. Stop re-executes the host, because a
 guest cannot be unloaded, and returns to the library. For a direct boot, Stop exits. The UI reaches the host through the
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
-(volume per device, GamePad placement, layout, order and size, scaling filter, controller tuning, key
-bindings and the stylus, all listed in the header) take effect immediately and are stored in
+(volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
+controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
 shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`) and internet
-access (`RECOMP_NETWORK`). The stored engine setting `renderScale` (`RECOMP_LATTE_RENDER_SCALE`) has no
-control yet. At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
+access (`RECOMP_NETWORK`). At
+startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
 directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the

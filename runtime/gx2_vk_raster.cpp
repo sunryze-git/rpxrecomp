@@ -609,13 +609,13 @@ struct AttachmentSet {
     VkExtent2D extent{UINT32_MAX, UINT32_MAX};
     uint32_t color_count{};
     bool depth_feedback{};
-    // Drawn to the scaled copies of the attachments (gx2_vk_scale.h).
-    bool scaled{};
+    // Draws go to copies of the attachments scaled by this (gx2_vk_scale.h).
+    float scale = 1;
 };
 
 inline bool same_attachment_set(const AttachmentSet &a, const AttachmentSet &b) noexcept {
     if (a.color_count != b.color_count || a.depth.view != b.depth.view ||
-        a.depth_feedback != b.depth_feedback || a.scaled != b.scaled ||
+        a.depth_feedback != b.depth_feedback || a.scale != b.scale ||
         a.extent.width != b.extent.width || a.extent.height != b.extent.height) return false;
     for (unsigned slot = 0; slot < a.color_count; ++slot)
         if (a.colors[slot].view != b.colors[slot].view) return false;
@@ -1211,18 +1211,17 @@ struct Raster::Impl {
     const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS");
     const bool shader_times = std::getenv("RECOMP_LATTE_SHADER_TIMES");
     const bool sync = getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
-    const float draw_scale = render_scale();
     Compiler compiler;
 
     // Multisampled and feedback scopes draw at native size. So do small targets below 1x, where the
     // reduction chains of effects such as exposure would lose pixels altogether.
-    bool scales_attachments(const AttachmentSet &att) const {
+    bool scales_attachments(const AttachmentSet &att, float scale) const {
         constexpr uint32_t smallest_reduced = 128;
         if (att.depth_feedback) return false;
-        if (draw_scale < 1 && std::min(att.extent.width, att.extent.height) < smallest_reduced) return false;
+        if (scale < 1 && std::min(att.extent.width, att.extent.height) < smallest_reduced) return false;
         for (unsigned i = 0; i < att.color_count; ++i)
-            if (att.colors[i].image && !scales(device, *att.colors[i].image, draw_scale)) return false;
-        return !att.depth.image || scales(device, *att.depth.image, draw_scale);
+            if (att.colors[i].image && !scales(device, *att.colors[i].image, scale)) return false;
+        return !att.depth.image || scales(device, *att.depth.image, scale);
     }
 
     void clear_slot_caches() {
@@ -1906,12 +1905,12 @@ struct Raster::Impl {
         }
         r.bind_graphics(slots_to_bind);
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendering.renderArea.extent = att.scaled ? scale_extent(att.extent, draw_scale) : att.extent;
+        rendering.renderArea.extent = att.scale != 1 ? scale_extent(att.extent, att.scale) : att.extent;
         // A scaled scope draws to the copies; the textures above may have blitted copies back already.
         const auto target = [&](const RawView &v) -> std::pair<const ImagePtr &, VkImageView> {
             const auto &image = images[v.batch_idx];
-            if (!att.scaled) return {image, v.view};
-            const auto view = scaled_target(device, r, image, v.range, v.format, draw_scale);
+            if (att.scale == 1) return {image, v.view};
+            const auto view = scaled_target(device, r, image, v.range, v.format, att.scale);
             return {image->scaled->image, view};
         };
         rendering.layerCount = 1;
@@ -1967,7 +1966,7 @@ struct Raster::Impl {
         if (open_queries) {
             query = std::make_shared<OcclusionScope>(device);
             query->receipt = r.submission_receipt();
-            if (att.scaled) query->area = draw_scale * draw_scale;
+            query->area = att.scale * att.scale;
             r.retain(query);
             vkCmdResetQueryPool(cmd,query->pool,0,1);
         }
@@ -2019,7 +2018,7 @@ struct Raster::Impl {
             occlusion_scopes.push_back(std::move(query));
         }
         device.cmd_end_rendering(cmd);
-        if (att.scaled) {
+        if (att.scale != 1) {
             for (unsigned i = 0; i < att.color_count; ++i)
                 if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
             if (att.depth.image) scaled_drawn(images[att.depth.batch_idx], att.depth.range);
@@ -3199,10 +3198,11 @@ struct Raster::Impl {
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
         att.depth_feedback = (depth_feedback_aspects != 0);
         dyn.feedback_aspects = depth_feedback_aspects;
-        att.scaled = draw_scale != 1 && scales_attachments(att);
-        if (att.scaled) {
-            scale_draw_state(device, dyn, draw_scale, att.extent);
-            ps.viewport[0] = ps.viewport[1] = 1 / draw_scale;
+        const float scale = render_scale();
+        att.scale = scale != 1 && scales_attachments(att, scale) ? scale : 1;
+        if (att.scale != 1) {
+            scale_draw_state(device, dyn, att.scale, att.extent);
+            ps.viewport[0] = ps.viewport[1] = 1 / att.scale;
         }
         if (batch_retain_epoch != draw_batch_epoch) tex_first = 0;
         const uint32_t tex_count = uint32_t(pending_textures.size()) - tex_first;

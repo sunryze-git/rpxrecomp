@@ -1,5 +1,6 @@
 #include "gx2_vk_scale.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -45,13 +46,33 @@ float parse_render_scale(const char *text) {
     return value;
 }
 
-float render_scale() {
-    static const float scale = [] {
-        const float value = parse_render_scale(std::getenv("RECOMP_LATTE_RENDER_SCALE"));
+namespace {
+
+const char *forced_scale() {
+    static const char *text = std::getenv("RECOMP_LATTE_RENDER_SCALE");
+    return text;
+}
+
+std::atomic<float> &current_scale() {
+    static std::atomic<float> scale = [] {
+        const float value = parse_render_scale(forced_scale());
         if (value != 1) std::fprintf(stderr, "Latte render scale %gx\n", value);
         return value;
     }();
     return scale;
+}
+
+} // namespace
+
+float render_scale() {
+    return current_scale().load(std::memory_order_relaxed);
+}
+
+void set_render_scale(double value) {
+    if (forced_scale()) return;
+    const float scale = float(std::clamp(std::round(value * 2) / 2, 0.5, 4.0));
+    if (current_scale().exchange(scale, std::memory_order_relaxed) != scale)
+        std::fprintf(stderr, "Latte render scale %gx\n", scale);
 }
 
 VkExtent2D scale_extent(VkExtent2D extent, float scale) {
@@ -86,6 +107,11 @@ bool scales(const Device &device, const Image &image, float scale) {
 
 VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
                          VkFormat format, float scale) {
+    // A copy left from another scale goes back to the native image first.
+    if (native->scaled && native->scaled->scale != scale) {
+        settle_scaled(r, native);
+        native->scaled.reset();
+    }
     if (!native->scaled) {
         auto info = native->info;
         info.extent = {uint32_t(std::ceil(info.extent.width * scale)), uint32_t(std::ceil(info.extent.height * scale)), 1};

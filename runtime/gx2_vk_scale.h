@@ -21,8 +21,12 @@ struct ScaledCopy {
     bool pending = false;
 };
 
-// RECOMP_LATTE_RENDER_SCALE: 0.5 to 4 in steps of 0.5; 1 when unset or invalid.
+// The scale of draws from now on: RECOMP_LATTE_RENDER_SCALE when set, else the last
+// set_render_scale (1 at start). Any thread.
 float render_scale();
+// The host's graphics.scale setting, rounded to a step of 0.5 within 0.5 to 4.
+void set_render_scale(double value);
+// 0.5 to 4 in steps of 0.5; 1 when unset or invalid.
 float parse_render_scale(const char *text);
 
 // The scaled size of a native extent; never zero.
