@@ -178,6 +178,82 @@ std::string executable_path() {
     }
 }
 
+namespace {
+constexpr char kReplacedProcess[] = "RECOMP_REPLACED_PROCESS";
+
+// An argument as the C runtime splits a command line.
+std::string quote_argument(const char *argument) {
+    if (*argument && !strpbrk(argument, " \t\n\v\"")) return argument;
+    std::string quoted = "\"";
+    size_t slashes = 0;
+    for (const char *c = argument;; ++c) {
+        if (*c == '\\') {
+            ++slashes;
+            continue;
+        }
+        if (!*c) {
+            quoted.append(slashes * 2, '\\');
+            return quoted + '"';
+        }
+        quoted.append(*c == '"' ? slashes * 2 + 1 : slashes, '\\');
+        quoted += *c;
+        slashes = 0;
+    }
+}
+
+// A process exec started waits for the one it replaces.
+[[gnu::constructor]] void wait_for_replaced_process() {
+    const char *value = getenv(kReplacedProcess);
+    if (!value) return;
+    const HANDLE process = (HANDLE)(uintptr_t)strtoull(value, nullptr, 10);
+    unsetenv(kReplacedProcess);
+    WaitForSingleObject(process, INFINITE);
+    CloseHandle(process);
+}
+} // namespace
+
+void exec(const std::string &path, char *const *arguments) {
+    std::string command;
+    for (char *const *argument = arguments; *argument; ++argument)
+        command += (command.empty() ? "" : " ") + quote_argument(*argument);
+    HANDLE self;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self, SYNCHRONIZE, TRUE, 0))
+        return;
+    // The new process inherits only its standard handles and the handle to wait on.
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    std::vector<HANDLE> inherited{self};
+    for (HANDLE handle : {startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError})
+        if (handle && handle != INVALID_HANDLE_VALUE && std::find(inherited.begin(), inherited.end(), handle) == inherited.end()
+            && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            inherited.push_back(handle);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attributes(size);
+    startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)attributes.data();
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+        CloseHandle(self);
+        return;
+    }
+    setenv(kReplacedProcess, std::to_string((uintptr_t)self).c_str(), 1);
+    PROCESS_INFORMATION started;
+    const bool ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                              inherited.size() * sizeof(HANDLE), nullptr, nullptr)
+                    && CreateProcessA(path.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                      nullptr, nullptr, &startup.StartupInfo, &started);
+    unsetenv(kReplacedProcess);
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    CloseHandle(self);
+    if (!ok) return;
+    CloseHandle(started.hProcess);
+    CloseHandle(started.hThread);
+    exit_now(0);
+}
+
 int process_id() { return (int)GetCurrentProcessId(); }
 
 uint64_t thread_id() { return GetCurrentThreadId(); }

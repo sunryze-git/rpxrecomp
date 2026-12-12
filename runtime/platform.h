@@ -54,6 +54,11 @@ bool locate(const void *address, Location &out);
 
 // The running program's file, or empty.
 std::string executable_path();
+#ifdef _WIN32
+// Starts the program at path with arguments in place of this process, which ends. The new process
+// waits until this one is gone, and with it the locks it holds. Returns only when it cannot start.
+void exec(const std::string &path, char *const *arguments);
+#endif
 // The user's directory for each kind of file, under which rpxrecomp's go: $XDG_DATA_HOME,
 // $XDG_STATE_HOME or $XDG_CACHE_HOME when absolute, else ~/.local/share, ~/.local/state or ~/.cache;
 // %LOCALAPPDATA% for all three on Windows. Empty when there is none.
