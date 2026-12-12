@@ -12,6 +12,9 @@
 
 namespace platform {
 
+// Files open in binary mode, as on Linux, before any is opened. The toolchain's binmode.o is empty.
+[[gnu::constructor(101)]] void open_files_binary() { _set_fmode(_O_BINARY); }
+
 uint8_t *reserve_fixed(uint64_t at, uint64_t size) {
     return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE, PAGE_NOACCESS);
 }

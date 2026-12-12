@@ -25,9 +25,9 @@ ifdef WINDOWS
 host: $(HOST)/cafe.exe
 
 # Bundles are DLLs, which resolve the runtime's symbols when they are linked: against the import
-# library of everything cafe.exe exports. binmode.o opens files in binary mode by default.
+# library of everything cafe.exe exports.
 $(HOST)/cafe.exe $(HOST)/libcafe.dll.a &: $(OBJECTS)
-	$(CXX) -o $(HOST)/cafe.exe $(OBJECTS) $(shell $(CXX) -print-file-name=binmode.o) $(LDFLAGS) \
+	$(CXX) -o $(HOST)/cafe.exe $(OBJECTS) $(LDFLAGS) \
 	    -static-libgcc -static-libstdc++ -Wl,--export-all-symbols -Wl,--out-implib,$(HOST)/libcafe.dll.a \
 	    $(filter-out -mwindows,$(shell pkg-config --libs $(RUNTIME_PACKAGES))) -lpthread
 else
