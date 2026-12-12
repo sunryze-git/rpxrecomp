@@ -31,6 +31,10 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
     (`0005001b/10051000`), whose version the Wii U Menu reads, gets one with its ID and app type and the
     other values zero.
   - Settings missing from the dump (`cafe.xml`, `caffeine.xml`) get the runtime's first-run values.
+    `init` sets `cafe.initial_launch` to 0 even on a configured dump. The Menu runs initial setup,
+    which can format the virtual NAND and clear preferences and user data. Finish setup before
+    migrating saves. Setting 1 starts after the format, and 2 skips setup with the dump's settings
+    but without its accounts.
   - `nand.json` records the layout version, the dump and a sha256 of every file seeded.
 
   Files are copied with shared data where the file system allows.
@@ -257,10 +261,7 @@ commands they send. CRYPTO checks certificates against the root key in its read-
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
-answer as on a console that is offline (`runtime/ios_offline.cpp`). Before the processes run, the host also
-does what NIM does as it starts when the bundle has no NIM: it creates
-`nn.nim.auto_title_delivery.push_delivery_enabled` (0) and `update_list_enabled` (1) if `nn.xml` lacks them,
-as it does after a system format. The Wii U Menu stops in an assert when it cannot read them.
+answer as on a console that is offline (`runtime/ios_offline.cpp`).
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
 host exits.
 
@@ -280,6 +281,28 @@ MCP serves `/dev/mcp` to the recompiled coreinit this way. AUXIL serves `/dev/us
 `/dev/fpd` to the recompiled `nn_act` and `nn_fp`. The recompiled `nn_boss` reaches the offline
 `/dev/boss`. Titles on the recompiled coreinit need MCP and AUXIL, and a title that uses one of those
 libraries needs the process that serves it: without the bundle the nodes do not exist.
+
+### Preferences after a format
+
+Before IOSU starts, `runtime/ios_startup.cpp` fills missing UC items for the processes the bundle
+leaves out. Existing values survive, including saved network profiles. The Menu needs NIM's delivery
+settings to start. AUXIL serves UC for the guest but the callers decide what to create.
+
+| SLC preference | Owner and when it is written |
+|---|---|
+| `NETCfg0` through `NETCfg5`, `NETCmn` | Host NET creates six empty profiles and their common settings (NET 0x1230c9d0). |
+| `btStd` | Host PAD supplies an empty remote list and a stand-in Bluetooth firmware version. |
+| `ums.keep_alive` | Host FS defaults USB keep-alive to 0 (FS 0x1077f574). |
+| `nn.nim.auto_title_delivery` | Host NIM sets `push_delivery_enabled` to 0 and `update_list_enabled` to 1 (NIM 0xe2022b64). |
+| `im_cfg`, `nn.emd`, `nn.acp` | Recompiled AUXIL initializes input management. Recompiled ACP writes its power and storage settings. |
+| `DRCCfg`, `rmtCfg` | The host's GamePad and Wii Remote libraries initialize these on `CCRSysInit` and `WPADInit` respectively. |
+| `hdmiEDID` | TVE caches the connected TV's EDID. The host reports no EDID. |
+| `s_acct01` through `s_acct12` | `nn_ec` stores eShop state with the corresponding account UUID. Boot creates no eShop records. |
+| `wii_acct` | `nn_cmpt` setters write Wii-mode settings. The Menu's startup read of parental controls leaves a missing file absent. |
+
+`nn.acp.spm.default_volume_id` holds a 16-byte, NUL-terminated USB volume name. The Menu clears
+only the first byte when no drive is selected (0x0227b89c). ACP saves all 16 bytes, but
+`nn_spm` stops comparing at the first NUL (0x02003f08). The trailing bytes can vary between boots.
 
 ### Network
 
