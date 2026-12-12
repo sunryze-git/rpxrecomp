@@ -1220,6 +1220,11 @@ struct Raster::Impl {
     uint64_t last_occlusion_work{};
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
+    struct Crop {
+        size_t before_draw;
+        ImagePtr from, to;
+    };
+    std::vector<Crop> pending_crops;
     uint64_t pending_writes_lo{UINT64_MAX}, pending_writes_hi{0};
     std::vector<uint64_t> image_scope;
     std::vector<VkPipelineStageFlags2> image_stages;
@@ -1265,6 +1270,7 @@ struct Raster::Impl {
     }
     void clear_batch_state() {
         pending.clear();
+        pending_crops.clear();
         batch_attachments.clear();
         batch_draw_states.clear();
         pending_textures.clear();
@@ -1855,7 +1861,7 @@ struct Raster::Impl {
     }
     void issue(std::span<Packet> group, const AttachmentSet &att, std::span<const DrawState> draw_states,
                std::span<const Packet::TextureUse> all_textures, std::span<const ImagePtr> images,
-               std::span<Future> futures, std::span<const Bindings::Ref> slots_to_bind) {
+               std::span<Future> futures) {
         if (!++scope) {
             std::ranges::fill(image_scope,0);
             ++scope;
@@ -1917,7 +1923,6 @@ struct Raster::Impl {
             r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout,
                 image_stages[t.image->index], VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
-        r.bind_graphics(slots_to_bind);
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rendering.renderArea.extent = att.scale != 1 ? scale_extent(att.extent, att.scale) : att.extent;
         // A scaled scope draws to the copies; the textures above may have blitted copies back already.
@@ -2069,6 +2074,7 @@ struct Raster::Impl {
         if (pending.empty()) return;
         const auto start = profile ? SDL_GetTicksNS() : 0;
         auto group = std::move(pending);
+        auto crops = std::move(pending_crops);
         auto attachments = std::move(batch_attachments);
         auto draw_states = std::move(batch_draw_states);
         auto textures = std::move(pending_textures);
@@ -2084,12 +2090,21 @@ struct Raster::Impl {
         ++batch_retain_epoch;
         for (const auto &pipe : pipelines) r.retain(pipe);
         for (const auto &owner : owners) r.retain(owner);
+        r.bind_graphics(slots);
         auto rest = std::span(group);
-        while (!rest.empty()) {
+        auto crop = crops.begin();
+        for (;;) {
+            const size_t first = group.size() - rest.size();
+            while (crop != crops.end() && crop->before_draw == first) {
+                resources.copy_pixels(crop->from, crop->to);
+                ++crop;
+            }
+            if (rest.empty()) break;
             const uint16_t att_idx = rest.front().attachment_idx;
             size_t n = 1;
-            while (n < rest.size() && rest[n].attachment_idx == att_idx) ++n;
-            try { issue(rest.first(n), attachments[att_idx], draw_states, textures, images, futures, slots); }
+            const auto limit = crop == crops.end() ? rest.size() : crop->before_draw - first;
+            while (n < limit && rest[n].attachment_idx == att_idx) ++n;
+            try { issue(rest.first(n), attachments[att_idx], draw_states, textures, images, futures); }
             catch (const std::invalid_argument &e) {
                 // This failure belongs to previously accepted packets, even
                 // when allocation during the current draw triggered the flush.
@@ -2098,6 +2113,7 @@ struct Raster::Impl {
             rest = rest.subspan(n);
         }
         group.clear(); pending.swap(group);
+        crops.clear(); pending_crops.swap(crops);
         attachments.clear(); batch_attachments.swap(attachments);
         draw_states.clear(); batch_draw_states.swap(draw_states);
         textures.clear(); pending_textures.swap(textures);
@@ -2178,6 +2194,37 @@ struct Raster::Impl {
         }
         occlusion_counter = std::make_shared<OcclusionCounter>(device);
     }
+    bool samples_pending(const Surface &surface) const {
+        if (pending_writes.empty()) return false;
+        for (auto read : surface_spans(surface)) {
+            if (!read.size || uint64_t(read.addr) + read.size <= pending_writes_lo || read.addr >= pending_writes_hi)
+                continue;
+            for (auto write : pending_writes)
+                if (overlaps(read, write)) return true;
+        }
+        return false;
+    }
+    BorrowedView sample_texture(const Texture &texture, const abi::TextureUseDesc &use) {
+        if (samples_pending(texture.surface)) {
+            // Direct reads get their barrier when the consumer's rendering scope starts. Resolves,
+            // conversions and alias copies record commands now and need their producer first.
+            SampleCopy crop;
+            const float scale = render_scale();
+            if (!use.native_texels && scale != 1 && std::ranges::all_of(batch_attachments,
+                    [scale](const AttachmentSet &a) { return a.scale == scale; })) crop.scale = scale;
+            auto direct = resources.sample_fast(texture, use.comparison, &crop);
+            if (crop.from) {
+                if (crop.to) pending_crops.push_back({pending.size(), std::move(crop.from), std::move(crop.to)});
+                return direct;
+            }
+            if (direct.target_token) {
+                if (use.native_texels || (scale == 1 && !direct.image()->scaled)) return direct;
+                if (crop.scale != 1 && scaled_source(*direct.owner, direct.range)) return direct;
+            }
+            flush_queued_draws();
+        }
+        return resources.sample_fast(texture, use.comparison);
+    }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
                          std::vector<Packet::TextureUse> &tex_out,
@@ -2198,8 +2245,8 @@ struct Raster::Impl {
                 auto filtered = texture;
                 filtered.surface.dim = texture.surface.dim.raw == kDim6Raw ? 1 : 5;
                 filtered.surface.aa = 0;
-                bview = resources.sample_fast(filtered, use.comparison);
-            } else bview = resources.sample_fast(texture, use.comparison);
+                bview = sample_texture(filtered, use);
+            } else bview = sample_texture(texture, use);
             Image *v_img = bview.image();
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
@@ -2232,6 +2279,7 @@ struct Raster::Impl {
                     *depth_feedback_aspects |= (v_range.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
                     tex_layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
                 } else if (overlaps_depth || overlaps_color) {
+                    if (samples_pending(texture.surface)) flush_queued_draws();
                     owned_snap = resources.snapshot({*v_owner, v_handle, v_range, v_fmt}, texture);
                 } else if (!use.native_texels && v_img->scaled) {
                     if (auto copy = scaled_source(*v_owner, v_range))
@@ -3178,35 +3226,8 @@ struct Raster::Impl {
                 slot.future = request_pipeline(prog,state,slot.from_archive);
             }
         }
-        // A sampled render target, BC block alias or feedback snapshot needs its
-        // producer first. Independent uploads populate new immutable images.
-        auto samples_pending = [&](uint16_t tex_mask, const Texture *textures, const bool *bound) {
-            if (pending_writes.empty() || !tex_mask) return false;
-            for (uint32_t m = tex_mask; m; m &= m - 1) {
-                const unsigned u = std::countr_zero(m);
-                if (!bound[u]) continue;
-                const auto &surf = textures[u].surface;
-                if (!surf.mipmap_size.raw) {
-                    if (!surf.image_size.raw) continue;
-                    const uint32_t img_addr = surf.image;
-                    const uint32_t img_size = surf.image_size;
-                    const uint64_t end = uint64_t(img_addr) + img_size;
-                    if (end <= pending_writes_lo || img_addr >= pending_writes_hi) continue;
-                    const TextureSpan read{img_addr, img_size};
-                    for (auto write : pending_writes)
-                        if (overlaps(read, write)) return true;
-                } else {
-                    for (auto read : surface_spans(surf))
-                        for (auto write : pending_writes)
-                            if (overlaps(read, write)) return true;
-                }
-            }
-            return false;
-        };
         constexpr size_t max_pending_draws = 1024;
-        if (pending.size() >= max_pending_draws ||
-            samples_pending(prog.vs_tex_mask,s.vertex_textures,s.vertex_texture_set) ||
-            samples_pending(prog.ps_tex_mask,s.pixel_textures,s.pixel_texture_set)) flush();
+        if (pending.size() >= max_pending_draws) flush();
         (void)r.commands();
         sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
         const auto stencil_writes = [](const VkStencilOpState &stencil) {

@@ -106,6 +106,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< discarded-recording
 	RECOMP_VK_VALIDATION=1 $< discarded-ownership
 	RECOMP_VK_VALIDATION=1 $< interrupted-flush
+	RECOMP_VK_VALIDATION=1 $< ordered-crops
 	RECOMP_VK_VALIDATION=1 $< completion-event
 	RECOMP_VK_VALIDATION=1 $< foreground-completion
 	RECOMP_VK_VALIDATION=1 $< occlusion-event

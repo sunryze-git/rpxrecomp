@@ -494,7 +494,7 @@ void shadow_draws() {
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
-                  uint32_t format = 0x1a, bool adjacent = false) {
+                  uint32_t format = 0x1a, bool adjacent = false, uint32_t height = 32) {
     // LD a texel from the selected address into all four export channels.
     gpu_word(ps,2); gpu_word(ps+4,1u<<23);
     gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
@@ -502,7 +502,7 @@ void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint3
     gpu_word(ps+24,(adjacent ? 0x925u : 0x924u)<<20); gpu_word(ps+28,0);
     const uint32_t tile_mode = pitch == 32 ? 0 : 1;
     submit(cp,{0x28040/4,output>>8,0x28844/4,4,0x38000/4,1 | (tile_mode<<3) | ((pitch/8-1)<<8) | (31<<19),
-               0x38004/4,(format<<26) | 31,
+               0x38004/4,(format<<26) | (height-1),
                0x38008/4,address>>8,0x38010/4,0x688u<<16,0x38018/4,2u<<30,0xC0012D00,3,2},false);
 }
 
@@ -2326,6 +2326,18 @@ void shader_failure(latte::Processor &cp) {
     }));
 }
 
+void ordered_crops(latte::Processor &cp) {
+    draw(cp,false);
+    const auto before = render_scopes.load();
+    submit_triangle(cp,false,0,target,false);
+    sample_texel(cp,target,0x18000,32,0x1a,false,24);
+    submit_triangle(cp,true,0,target,false);
+    sample_texel(cp,target,0x1c000,32,0x1a,false,24);
+    assert(render_scopes == before);
+    expect_scan(fixture_surface(0x18000),{255,0,0,255});
+    expect_scan(fixture_surface(0x1c000),{0,255,0,255});
+}
+
 void interrupted_flush(latte::Processor &cp) {
     draw(cp,false);
     // Two distinct attachment groups. The first adds one quarter green to red.
@@ -2336,8 +2348,11 @@ void interrupted_flush(latte::Processor &cp) {
     fail_scope = 2;
     bool propagated = false;
     try {
-        // Sampling a pending attachment drains the older groups during draw preparation.
+        // A direct sample can stay queued. Feedback needs a snapshot of all prior writes.
+        const auto before = render_scopes.load();
         sample_texel(cp,target,0x1c000);
+        assert(render_scopes == before);
+        sample_texel(cp,target,target);
     } catch (const std::logic_error &e) {
         propagated = std::string_view(e.what()).find("fixture failure issuing queued scope") != std::string_view::npos;
     }
@@ -4734,6 +4749,7 @@ int main(int argc, char **argv) {
             }
             else if (name == "discarded-ownership") discarded_ownership();
             else if (name == "interrupted-flush") interrupted_flush(cp);
+            else if (name == "ordered-crops") ordered_crops(cp);
             else if (name == "completion-event") completion_event();
             else if (name == "occlusion-event") occlusion_event(cp);
             else if (name == "async-occlusion") async_occlusion();

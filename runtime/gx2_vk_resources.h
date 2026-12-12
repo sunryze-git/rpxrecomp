@@ -35,6 +35,12 @@ struct BorrowedView {
     }
 };
 
+// A padded render target can be cropped between queued rendering scopes.
+struct SampleCopy {
+    ImagePtr from, to;
+    float scale = 1;
+};
+
 // count is zero for raw vertex bytes. The remaining fields distinguish the
 // assembled index streams a single guest byte range can produce.
 struct GeometryKey {
@@ -224,6 +230,7 @@ class Resources {
     struct Cached {
         Surface layout{};
         ImagePtr image;
+        float scale = 1;
         uint64_t frame{}, revision{}, no_overlap_epoch{};
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
@@ -363,7 +370,6 @@ private:
     struct DetileKernel;
     std::shared_ptr<DetileKernel> detile_kernel;
     bool detile(const Surface &, const ImagePtr &);
-    void copy_pixels(const ImagePtr &from, const ImagePtr &to);
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
                     uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size);
@@ -447,7 +453,8 @@ public:
         return binding;
     }
     TextureView sample(const Texture &texture, bool comparison = false);
-    BorrowedView sample_fast(const Texture &texture, bool comparison = false);
+    void copy_pixels(const ImagePtr &from, const ImagePtr &to);
+    BorrowedView sample_fast(const Texture &texture, bool comparison = false, SampleCopy *queued = nullptr);
     TextureView snapshot(const TextureView &,const Texture &);
     TextureView dummy(abi::ViewClass);
     BorrowedView dummy_fast(abi::ViewClass);
