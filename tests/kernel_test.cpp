@@ -123,17 +123,11 @@ uint32_t Arena::alloc(uint32_t bytes, int32_t) {
 
 // The host coreinit's side (coreinit_proc.cpp). The fake processes run the recompiled coreinit, so
 // no message goes to a host system queue.
-std::map<Process *, std::vector<uint8_t>> g_copy_data;
 void kernel::deliver_message(uint32_t) { throw std::runtime_error("message for a program on the host coreinit"); }
-std::vector<uint8_t> kernel::save_copy_data() { return g_copy_data[tls_process]; }
-void kernel::load_copy_data(const std::vector<uint8_t> &data) { g_copy_data[tls_process] = data; }
 
-// coreinit_proc.cpp itself, for its OSDriver functions; its own message and copy data hooks are
-// renamed out of the way of the ones above.
+// Test the host coreinit's exports alongside the kernel mailbox.
 namespace kernel {
 void proc_deliver_message(uint32_t);
-std::vector<uint8_t> proc_save_copy_data();
-void proc_load_copy_data(const std::vector<uint8_t> &);
 } // namespace kernel
 void message_queue_create(uint32_t, uint32_t) {}
 void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) {
@@ -141,12 +135,8 @@ void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) 
     g_last_system_messages[tls_process] = message;
 }
 #define deliver_message proc_deliver_message
-#define save_copy_data proc_save_copy_data
-#define load_copy_data proc_load_copy_data
 #include "../runtime/coreinit_proc.cpp"
 #undef deliver_message
-#undef save_copy_data
-#undef load_copy_data
 
 // The side for programs on all of coreinit (contexts.cpp). The fake processes run only coreinit's
 // exports, over the host scheduler.
@@ -357,8 +347,21 @@ void test_master_switch() {
     {
         ProcessScope scope(&g_root);
         memcpy(MEM(kArgs), "ARGS", 4);
+        PPCContext c{};
+        c.r[3] = kArgs;
+        c.r[4] = 4;
+        g_functions.at("__OSAppendCopyData")(&c);
+        CHECK(c.r[3] == 1);
+        CHECK(call("__OSGetCopyDataSize", 0) == 4);
+        CHECK(call("__OSResizeCopyData", 5) == 0);
+        CHECK(call("__OSResizeCopyData", 4) == 0);
+        CHECK(call("__OSResizeCopyData", 3) == 1);
+        CHECK(call("__OSGetCopyDataPtr", 0) == 0xE2800004);
+        c.r[3] = kArgs;
+        c.r[4] = 0x400000 - 6;
+        g_functions.at("__OSAppendCopyData")(&c);
+        CHECK(c.r[3] == 0);
     }
-    g_copy_data[&g_root] = {1, 2, 3};
     CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, kArgs, 4}) == 0);
     CHECK(message(g_root) == kernel::kRelease);
     CHECK(message(g_master) == kernel::kNoMessage);
@@ -373,12 +376,17 @@ void test_master_switch() {
     CHECK(message(g_master) == kernel::kAcquire);
     CHECK(result(g_master, 0x6A) == 0);
     CHECK(result64(g_root, 0x61) == kMenuTitle);
-    CHECK(g_copy_data[&g_master] == std::vector<uint8_t>({1, 2, 3}));
+    CHECK(call("__OSGetCopyDataPtr", 0) == 0);
+    CHECK(call("__OSGetCopyDataSize", 0) == 0);
     PPCContext args = sc(g_master, 0x2F, {kBuffer, 8});
     CHECK(args.r[3] == kernel::kUpidRoot && args.r[4] == 0);
     {
         ProcessScope scope(&g_master);
         CHECK(memcmp(MEM(kBuffer), "ARGS", 4) == 0);
+        CHECK(ld32(0xE2800000) == 3 && memcmp(MEM(0xE2800004), "ARG", 3) == 0);
+        PPCContext c{};
+        g_functions.at("__OSClearCopyData")(&c);
+        CHECK(ld32(0xE2800000) == 0);
     }
     // Only the owner of the foreground can release it.
     CHECK(result(g_root, 0x28) == kError);
@@ -778,15 +786,20 @@ void test_driver_auto_init() {
 } // namespace
 
 int main() {
-    void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x200000, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (memory == MAP_FAILED) {
-        perror("mmap");
-        return 2;
+    for (uint64_t base : {PPC_DEFAULT_MEM_BASE, PPC_DEFAULT_MEM_BASE * 2}) {
+        auto map = [base](uint32_t addr, uint32_t size) {
+            return mmap((void *)(base + addr), size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != MAP_FAILED;
+        };
+        if (!map(0x10000000, 0x200000) || !map(kernel::kBucketBase, kernel::kBucketSize)) {
+            perror("mmap");
+            return 2;
+        }
     }
     for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2,
                              &g_returned_menu})
         process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    g_master.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
     g_root.system_arena.base = 0x10180000;
     g_master.system_arena.base = 0x10190000;
     g_settings.system_arena.base = 0x101A0000;

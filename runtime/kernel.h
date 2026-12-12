@@ -15,7 +15,6 @@
 #pragma once
 #include <cstdint>
 #include <utility>
-#include <vector>
 
 struct PPCContext;
 struct Process;
@@ -125,12 +124,8 @@ void run_host_drivers(bool acquired);
 
 // The host coreinit's side, which the kernel calls with the process's scope entered
 // (coreinit_proc.cpp). deliver_message queues a kernel message on the process's system message
-// queue as coreinit's message pump does. The copy data lives in the foreground bucket on the
-// console, so it moves with the foreground: save_copy_data takes the releasing process's,
-// load_copy_data gives it to the acquiring one.
+// queue as coreinit's message pump does.
 void deliver_message(uint32_t code);
-std::vector<uint8_t> save_copy_data();
-void load_copy_data(const std::vector<uint8_t> &data);
 
 // A process that runs all of coreinit recompiled (rpxrecomp --coreinit all) starts at coreinit's
 // own entry point and switches its contexts through the kernel's system calls (contexts.cpp).

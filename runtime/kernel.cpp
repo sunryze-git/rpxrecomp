@@ -108,9 +108,7 @@ struct State {
     uint32_t recycle_cores = 0, recycles = 0;
     // Root asked for the prepared title and waits for RECYCLE until the master is gone.
     bool root_awaits_recycle = false;
-    // The foreground bucket's copy data while no process holds it, and for a process on the
-    // recompiled coreinit the whole bucket (take_copy_data).
-    std::vector<uint8_t> copy_data, bucket;
+    std::vector<uint8_t> bucket;
     // Settings by their __KernelGetInfo type (kSettings).
     std::map<uint32_t, std::vector<uint8_t>> settings;
     uint32_t timestamp_level = 0;
@@ -256,22 +254,17 @@ void finish_switch(KProcess &acquirer) {
     }
 }
 
-// The foreground's copy data stays with the kernel until the next owner acquires it. On the console
-// the bucket is one memory, mapped into whichever process holds the foreground. The recompiled
-// coreinit keeps its copy data in the bucket's region 7 (__OSGetCopyDataPtr, 0x0201603C) beside
-// its other regions, so for such a process the whole bucket moves.
+// Both coreinits keep copy data in region 7. On the console the bucket is one memory,
+// mapped into whichever process holds the foreground.
 void take_copy_data(KProcess &p) {
     ProcessScope scope(p.process);
-    if (runs_coreinit()) {
-        latte::release_bucket();
-        g_state.bucket.assign(MEM(kBucketBase), MEM(kBucketBase) + kBucketSize);
-    } else g_state.copy_data = save_copy_data();
+    latte::release_bucket();
+    g_state.bucket.assign(MEM(kBucketBase), MEM(kBucketBase) + kBucketSize);
 }
 
 void give_copy_data(KProcess &p) {
     ProcessScope scope(p.process);
-    if (!runs_coreinit()) load_copy_data(g_state.copy_data);
-    else if (!g_state.bucket.empty()) {
+    if (!g_state.bucket.empty()) {
         memcpy(MEM(kBucketBase), g_state.bucket.data(), kBucketSize);
         latte::acquire_bucket();
     }
