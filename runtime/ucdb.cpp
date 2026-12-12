@@ -1,4 +1,5 @@
 #include "ucdb.h"
+#include "platform.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -416,7 +417,7 @@ UcDb::ItemName UcDb::split(const std::string &name) {
 UcDb::UcDb(std::string slc) : slc_(std::move(slc)) {}
 
 UcDb::Stamp UcDb::stamp_of(const struct stat &info) {
-    return {(uint64_t)info.st_ino, (int64_t)info.st_size, (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec};
+    return {(uint64_t)info.st_ino, (int64_t)info.st_size, platform::modified_ns(info)};
 }
 
 UcDb::Stamp UcDb::stamp_of(const std::string &path) {
@@ -493,7 +494,7 @@ bool UcDb::save(File &file) {
     bool ok = fd >= 0 && ::write(fd, text.data(), text.size()) == (ssize_t)text.size() && fsync(fd) == 0 &&
               fstat(fd, &info) == 0;
     if (fd >= 0) ::close(fd);
-    ok = ok && ::rename(temporary.c_str(), file.path.c_str()) == 0;
+    ok = ok && platform::replace_file(temporary.c_str(), file.path.c_str());
     if (ok) {
         file.stamp = stamp_of(info);
         file.unsaved = false;

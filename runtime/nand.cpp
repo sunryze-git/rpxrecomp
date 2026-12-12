@@ -1,11 +1,11 @@
 #include "nand.h"
+#include "platform.h"
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <strings.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -95,12 +95,7 @@ bool is_directory(const std::string &path) {
 std::string parent(const std::string &path) { return path.substr(0, path.find_last_of('/')); }
 
 // Writes the entries of a path's directory to storage.
-void sync_parent(const std::string &path) {
-    int fd = ::open(parent(path).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return;
-    fsync(fd);
-    close(fd);
-}
+void sync_parent(const std::string &path) { platform::sync_directory(parent(path)); }
 
 // The directories the console creates on its RAM volume when it starts.
 constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
@@ -151,7 +146,7 @@ std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
         error = std::string("cannot create .lock: ") + strerror(errno);
         return nullptr;
     }
-    if (flock(nand->lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+    if (!platform::try_lock_file(nand->lock_fd_)) {
         error = "in use by another process";
         return nullptr;
     }
@@ -375,8 +370,8 @@ std::string Nand::find_name(const std::string &directory, std::string_view name)
     std::lock_guard lock(cache_lock_);
     auto [entry, created] = cache_.try_emplace(directory);
     DirectoryCache &cache = entry->second;
-    if (created || memcmp(&cache.modified, &info.st_mtim, sizeof cache.modified) != 0) {
-        cache.modified = info.st_mtim;
+    if (created || cache.modified != platform::modified_ns(info)) {
+        cache.modified = platform::modified_ns(info);
         cache.names.clear();
         if (DIR *handle = opendir(directory.c_str())) {
             while (dirent *item = readdir(handle))
@@ -416,7 +411,7 @@ bool Nand::make_dirs(const std::string &host) {
 }
 
 bool Nand::rename(const std::string &from, const std::string &to) {
-    if (::rename(from.c_str(), to.c_str()) != 0) return false;
+    if (!platform::replace_file(from.c_str(), to.c_str())) return false;
     changed(from);
     changed(to);
     if (!is_ephemeral(from)) sync_parent(from);

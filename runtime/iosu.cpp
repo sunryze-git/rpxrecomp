@@ -11,6 +11,7 @@
 #include "iosu.h"
 #include "iosu_abi.h"
 #include "iosu_kernel.h"
+#include "platform.h"
 #include "runtime.h"
 #include <algorithm>
 #include <array>
@@ -19,10 +20,8 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
-#include <dlfcn.h>
 #include <map>
 #include <optional>
-#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -1004,13 +1003,11 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
         log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing", path.c_str());
         return;
     }
-    void *library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!library) fatal("cannot load %s: %s", path.c_str(), dlerror());
-    auto *bundle = (const IosuBundle *)dlsym(library, "iosu_bundle");
+    void *library = platform::library_open(path);
+    if (!library) fatal("cannot load %s: %s", path.c_str(), platform::library_error().c_str());
+    auto *bundle = (const IosuBundle *)platform::library_symbol(library, "iosu_bundle");
     if (!bundle || bundle->abi_version != IOSU_ABI_VERSION) fatal("%s is not an IOSU bundle of this runtime", path.c_str());
-    void *memory = mmap((void *)IOS_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (memory != (void *)IOS_MEM_BASE) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
+    if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32)) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
     for (uint32_t i = 0; i < bundle->segment_count; i++) {
         const IosuSegment &segment = bundle->segments[i];
         memcpy(IMEM(segment.vaddr), segment.data, segment.filesz);

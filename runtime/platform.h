@@ -1,0 +1,91 @@
+// What the runtime needs from the host operating system: fixed guest address spaces, loading
+// recompiled bundles, file and process details, timed waits and crash handling.
+// platform_posix.cpp implements it for Linux and platform_win32.cpp for Windows.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <dirent.h>
+#include <pthread.h>
+#include <string>
+#include <sys/stat.h>
+
+namespace platform {
+
+// Reserves size bytes at exactly `at`, inaccessible until committed, or returns null if any of it
+// is taken.
+uint8_t *reserve_fixed(uint64_t at, uint64_t size);
+// Maps size bytes readable and writable at exactly `at`, or returns null if any of it is taken.
+uint8_t *map_fixed(uint64_t at, uint64_t size);
+// Maps size bytes readable and writable anywhere, or returns null.
+uint8_t *map(uint64_t size);
+// Makes reserved pages readable and writable.
+bool commit(void *at, uint64_t size);
+// Releases what reserve_fixed, map_fixed or map returned.
+void unmap(void *at, uint64_t size);
+// Copies size bytes that may not be mapped, without faulting.
+bool read_memory(const void *at, void *out, size_t size);
+
+// Recompiled bundles: a shared object on Linux, a DLL on Windows.
+extern const char kLibrarySuffix[];
+// The library loaded with all its symbols bound, or null with library_error() saying why.
+void *library_open(const std::string &path);
+void *library_symbol(void *library, const char *name);
+std::string library_error();
+// The loaded library that holds an address: its file and base, and the nearest exported symbol
+// below the address when one is known.
+struct Location {
+    const char *file = nullptr;
+    void *base = nullptr;
+    const char *symbol = nullptr;
+    void *symbol_address = nullptr;
+};
+bool locate(const void *address, Location &out);
+
+// The running program's file, or empty.
+std::string executable_path();
+int process_id();
+uint64_t thread_id();
+// A file's modification time in nanoseconds.
+int64_t modified_ns(const struct stat &info);
+// Stats an entry of an open directory, whose path is dir_path.
+int stat_entry(DIR *dir, const std::string &dir_path, const char *name, struct stat &info);
+// Renames a file over an existing one.
+bool replace_file(const char *from, const char *to);
+// Takes an exclusive lock on an open file without waiting.
+bool try_lock_file(int fd);
+// Writes a directory's entries to storage.
+void sync_directory(const std::string &path);
+
+// A condition variable whose timed waits take CLOCK_MONOTONIC deadlines.
+void cond_init_monotonic(pthread_cond_t *cond);
+int cond_wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, const timespec &deadline);
+
+// Crash handling. A fault calls the handler on the faulting thread, which must not return.
+struct Fault {
+    // The exit status for it.
+    int status = 0;
+    // What happened, or empty for a memory access, which access and address describe.
+    char reason[160] = "";
+    const char *access = "access to";
+    uint64_t address = 0;
+    // The host state at the fault, if known. The registers are in register_names' order.
+    void *pc = nullptr;
+    const char *const *register_names = nullptr;
+    uint64_t registers[16] = {};
+    // The host call stack from pc, when the platform walks it from the fault's context.
+    void *frames[64];
+    int frame_count = 0;
+};
+void install_crash_handlers(void (*on_fault)(const Fault &), void (*on_dump)());
+// Gives the calling thread what it needs to report its own stack overflow.
+void crash_thread_init();
+// The return addresses on the calling thread's stack, innermost first.
+int backtrace(void **frames, int count);
+// Ends the process at once if it is still running after the given time.
+void exit_after(unsigned seconds);
+// Blocks the calling thread for good.
+[[noreturn]] void park();
+[[noreturn]] void exit_now(int status);
+
+} // namespace platform

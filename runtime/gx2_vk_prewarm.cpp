@@ -1,4 +1,5 @@
 #include "gx2_vk_prewarm.h"
+#include "platform.h"
 #include <bit>
 #include <cstdio>
 #include <fstream>
@@ -220,7 +221,7 @@ void PipelineArchive::store(std::span<const WarmPipelineRecipe> recipes) const {
     if (auto *file = fdopen(fd,"wb")) {
         const bool wrote = fwrite(digest.data(),sizeof(uint32_t),digest.size(),file) == digest.size() &&
             fwrite(writer.words.data(),sizeof(uint32_t),writer.words.size(),file) == writer.words.size();
-        if (fclose(file) == 0 && wrote && std::rename(tmp.c_str(),path.c_str()) == 0) return;
+        if (fclose(file) == 0 && wrote && platform::replace_file(tmp.c_str(),path.string().c_str())) return;
     } else close(fd);
     std::remove(tmp.c_str());
 }
