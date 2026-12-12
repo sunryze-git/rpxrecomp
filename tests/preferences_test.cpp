@@ -15,6 +15,9 @@ int main() {
     Preferences::setHost(&host);
     {
         Preferences prefs;
+        assert(!prefs.integer("discordEnabled") && prefs.values()["discordId"].toString().isEmpty());
+        prefs.set("discordId", "1234567890123456789");
+        prefs.set("discordEnabled", true);
         assert(volume == 1 && !prefs.integer("muteAll"));
         assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint"));
         prefs.set("muteAll", true);
@@ -32,6 +35,7 @@ int main() {
 
     volume = -1;
     Preferences prefs;
+    assert(prefs.integer("discordEnabled") && prefs.values()["discordId"].toString() == "1234567890123456789");
     assert(volume == 0 && prefs.integer("muteAll"));
     assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint"));
     prefs.reset("appearance");

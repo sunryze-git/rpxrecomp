@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import Cafe.Ui
 
 Column {
@@ -58,6 +59,36 @@ Column {
         }
     }
     ResetRow { group: "engine" }
+
+    SettingGroup { text: "Discord Rich Presence" }
+    SettingRow {
+        title: "Application ID"
+        detail: "Use the public application ID from the Discord Developer Portal."
+        TextField {
+            width: 210
+            Accessible.name: "Discord application ID"
+            color: Theme.ink
+            font.pixelSize: Theme.tBody
+            background: Rectangle {
+                color: Theme.raised2
+                radius: Theme.rSmall
+                border.color: parent.activeFocus ? Theme.accent : Theme.controlEdge
+            }
+            text: values.discordId
+            validator: RegularExpressionValidator { regularExpression: /[0-9]{0,20}/ }
+            onTextEdited: Preferences.set("discordId", text)
+        }
+    }
+    SettingRow {
+        title: "Share activity"
+        detail: "Show library browsing, the launched title and elapsed play time on Discord."
+        CafeSwitch {
+            label: "Share activity"
+            enabled: values.discordId.length >= 17 || checked
+            checked: values.discordEnabled
+            onToggled: Preferences.set("discordEnabled", checked)
+        }
+    }
 
     SettingGroup { text: "Shader cache" }
     SettingRow {

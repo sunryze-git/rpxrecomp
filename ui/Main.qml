@@ -8,7 +8,10 @@ Item {
     width: 1280
     height: 720
 
-    Session { id: session }
+    Session {
+        id: session
+        discordId: Preferences.values.discordEnabled ? Preferences.values.discordId : ""
+    }
 
     property bool menuOpen: true
     property string launchedId

@@ -20,6 +20,7 @@ void Session::launch(const QString &id, const QString &name) {
 }
 
 void Session::started() {
+    discord.play(launched);
     if (!std::exchange(waiting, false)) return;
     emit startingChanged();
 }

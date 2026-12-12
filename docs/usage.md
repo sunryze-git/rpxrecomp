@@ -8,7 +8,7 @@
 | Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
 | Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
-The host build needs CMake, Ninja, SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers
+The host build needs CMake, Ninja, SDL3, Qt 6 (Quick, Quick Controls, Network, Wayland), the Vulkan headers
 and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`) and a C++20
 compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
 
@@ -48,6 +48,18 @@ tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
 Add `--console <address>` if it needs one. To build only some titles, or to keep the C and
 object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
 or call `scripts/setup.sh` directly.
+
+## Discord Rich Presence
+
+Sharing is off by default. Create an application named Cafe in the
+[Discord Developer Portal](https://discord.com/developers/applications) and copy its public
+Application ID from General Information. In Cafe, open **Settings → Advanced → Discord Rich Presence**,
+paste the ID and enable **Share activity**. No token or client secret is needed.
+
+Cafe connects to the local Discord desktop client and retries if it is closed. It shows
+“Browsing the library” until the first frame, then the title selected in the library and elapsed
+play time. Direct launches show “Playing a Wii U title”. Switching titles inside the guest
+does not update the name. Turn off **Share activity** to disconnect immediately.
 
 ## Using `rpxrecomp` by hand
 

@@ -47,6 +47,9 @@ const std::vector<Entry> &entries() {
             {"blur", "appearance", 1.0, 0.3, 1},
             {"showMenuHint", "appearance", true},
 
+            {"discordEnabled", "discord", false},
+            {"discordId", "discord", QString()},
+
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1"},
@@ -76,6 +79,7 @@ QString path(const Entry &entry) { return QString("%1/%2").arg(entry.group, entr
 QVariant normalized(const Entry &entry, const QVariant &value) {
     switch (entry.fallback.typeId()) {
     case QMetaType::Bool: return value.toBool();
+    case QMetaType::QString: return value.toString();
     case QMetaType::Int: return std::clamp(value.toInt(), int(entry.min), int(entry.max));
     default: return std::clamp(value.toDouble(), entry.min, entry.max);
     }
