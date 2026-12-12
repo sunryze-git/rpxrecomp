@@ -5,7 +5,53 @@
 use crate::rpx::{DataExports, Rpx, Shift};
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Only a directory created by this invocation may be cleaned up on failure.
+pub(crate) struct Staging {
+    pub path: PathBuf,
+    published: bool,
+}
+
+impl Staging {
+    pub fn new(to: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = to
+            .parent()
+            .ok_or_else(|| io::Error::other("missing directory name"))?;
+        fs::create_dir_all(parent)?;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".rpxrecomp-{}-{n}.partial", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        published: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn publish(mut self, to: &Path) -> io::Result<()> {
+        fs::rename(&self.path, to)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 /// System libraries recompiled with every title, from the OS title's `code` directory.
 const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
@@ -201,13 +247,9 @@ pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result
     if vol.exists() {
         return Ok(false);
     }
-    let staging = vol.with_extension("partial");
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    fs::create_dir_all(&staging)?;
+    let staging = Staging::new(vol)?;
     if title.content.is_dir() {
-        copy_tree(&title.content, &staging.join("content"))?;
+        copy_tree(&title.content, &staging.path.join("content"))?;
     }
     if let Some(storage) = storage {
         let copies = [
@@ -218,13 +260,23 @@ pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result
         for (from, to) in copies {
             let from = storage.join(from);
             if from.is_dir() {
-                copy_tree(&from, &staging.join(to))?;
+                copy_tree(&from, &staging.path.join(to))?;
             }
         }
     }
-    fs::create_dir_all(staging.join("storage_mlc01/usr/save/system/act"))?;
-    fs::rename(&staging, vol)?;
-    Ok(true)
+    fs::create_dir_all(staging.path.join("storage_mlc01/usr/save/system/act"))?;
+    match staging.publish(vol) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+            ) && vol.is_dir() =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Copies a directory tree. On btrfs and XFS the file copies share their data with the originals.
@@ -327,7 +379,17 @@ mod tests {
             content: scratch.join("content"),
         };
         let vol = scratch.join("vol");
-        assert!(make_vol(&title, None, &vol).unwrap());
+        fs::create_dir_all(scratch.join("vol.partial")).unwrap();
+        fs::write(scratch.join("vol.partial/sentinel"), "keep").unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| make_vol(&title, None, &vol).unwrap());
+            let second = make_vol(&title, None, &vol).unwrap();
+            assert_ne!(first.join().unwrap(), second);
+        });
+        assert_eq!(
+            fs::read_to_string(scratch.join("vol.partial/sentinel")).unwrap(),
+            "keep"
+        );
         let act = vol.join("storage_mlc01/usr/save/system/act");
         let entries = fs::read_dir(&act).map(|entries| entries.count());
         fs::remove_dir_all(&scratch).unwrap();
