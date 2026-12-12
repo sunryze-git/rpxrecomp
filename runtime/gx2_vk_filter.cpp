@@ -194,15 +194,42 @@ void main() {
 }
 )glsl";
 
+// The composed SDR picture in nits, then PQ in BT.2020 or scRGB (1.0 is 80 nits, BT.709 primaries).
+constexpr auto kHdrSource = R"glsl(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform texture2D source;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D target;
+layout(push_constant) uniform Push { ivec2 size; uint pq; float paper_white, highlights; };
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    vec3 c = texelFetch(source, p, 0).rgb;
+    vec3 rgb = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+    // Mid gray gains under 1% at full strength, SDR white 1 + highlights.
+    rgb *= 1.0 + highlights * pow(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 4.0);
+    vec3 nits = rgb * paper_white;
+    if (pq != 0u) {
+        const mat3 bt2020 = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595);
+        vec3 y = pow(clamp(bt2020 * nits / 10000.0, 0.0, 1.0), vec3(0.1593017578125));
+        rgb = pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));
+    } else {
+        rgb = nits / 80.0;
+    }
+    imageStore(target, p, vec4(rgb, 1.0));
+}
+)glsl";
+
 } // namespace
 
 struct OutputFilter::Kernel {
     VkDevice device;
     VkPipeline pipeline{};
-    explicit Kernel(Device &dev) : device(dev.logical()) {
+    Kernel(Device &dev, const char *source) : device(dev.logical()) {
         shaderc::CompileOptions options;
         options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-        auto shader = shaderc::Compiler().CompileGlslToSpv(kSource, shaderc_compute_shader, "output_filter", options);
+        auto shader = shaderc::Compiler().CompileGlslToSpv(source, shaderc_compute_shader, "output_filter", options);
         if (shader.GetCompilationStatus() != shaderc_compilation_status_success)
             throw std::runtime_error(shader.GetErrorMessage());
         VkShaderModuleCreateInfo mod{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -237,23 +264,34 @@ struct OutputFilter::Sets {
     ~Sets() { vkDestroyDescriptorPool(device, pool, nullptr); }
 };
 
-ImagePtr OutputFilter::image(VkExtent2D size, unsigned role) {
+ImagePtr OutputFilter::image(VkExtent2D size, unsigned role, VkFormat format) {
     for (auto &s : scratch) {
-        if (s.role == role && s.image->extent.width == size.width && s.image->extent.height == size.height) {
+        if (s.role == role && s.image->extent.width == size.width && s.image->extent.height == size.height &&
+            s.image->format == format) {
             s.used = draws;
             return s.image;
         }
     }
     // Recorders hold the images they used until that work completes.
     std::erase_if(scratch, [&](const Scratch &s) { return draws - s.used > 16; });
-    auto image = std::make_shared<Image>(device, size, VK_FORMAT_R8G8B8A8_UNORM, VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT));
+    auto image = std::make_shared<Image>(device, size, format, VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT));
     scratch.push_back({image, role, draws});
     return image;
 }
 
 void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, uint32_t mode,
                             const display::Picture &picture) {
-    if (!kernel) kernel = std::make_shared<Kernel>(device);
+    if (!kernel) kernel = std::make_shared<Kernel>(device, kSource);
+    const struct {
+        VkExtent2D src, dst;
+        uint32_t mode;
+        float sharpening, brightness, contrast, saturation;
+    } push{from->extent, to->extent, mode, picture.sharpening, picture.brightness, picture.contrast, picture.saturation};
+    run(recorder, from, to, kernel, &push, sizeof(push));
+}
+
+void OutputFilter::run(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, const std::shared_ptr<Kernel> &program,
+                       const void *push, uint32_t size) {
     if (!sets || sets->used == Sets::capacity) sets = std::make_shared<Sets>(device.logical());
     auto &bindings = device.descriptors();
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -277,17 +315,12 @@ void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const Imag
     vkUpdateDescriptorSets(device.logical(), 2, writes, 0, nullptr);
     recorder.sampled(from, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     recorder.storage_output(to);
-    recorder.retain(kernel);
+    recorder.retain(program);
     recorder.retain(sets);
     auto cmd = recorder.bind_compute({});
-    const struct {
-        VkExtent2D src, dst;
-        uint32_t mode;
-        float sharpening, brightness, contrast, saturation;
-    } push{from->extent, to->extent, mode, picture.sharpening, picture.brightness, picture.contrast, picture.saturation};
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, program->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindings.compute, abi::kConversionSet, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cmd, bindings.compute, Bindings::stages, 0, sizeof(push), &push);
+    vkCmdPushConstants(cmd, bindings.compute, Bindings::stages, 0, size, push);
     vkCmdDispatch(cmd, (to->extent.width + 7) / 8, (to->extent.height + 7) / 8, 1);
 }
 
@@ -330,6 +363,19 @@ void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr
         out = finished;
     }
     recorder.blit(out, to, dest, VK_FILTER_NEAREST);
+}
+
+void OutputFilter::encode_hdr(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, const HdrOutput &hdr) {
+    if (!hdr_kernel) hdr_kernel = std::make_shared<Kernel>(device, kHdrSource);
+    ++draws;
+    auto out = image(from->extent, 4, VK_FORMAT_R16G16B16A16_SFLOAT);
+    const struct {
+        VkExtent2D size;
+        uint32_t pq;
+        float paper_white, highlights;
+    } push{from->extent, hdr.pq, hdr.paper_white, hdr.highlights};
+    run(recorder, from, out, hdr_kernel, &push, sizeof(push));
+    recorder.blit(out, to, {{}, to->extent}, VK_FILTER_NEAREST);
 }
 
 } // namespace gx2::vk

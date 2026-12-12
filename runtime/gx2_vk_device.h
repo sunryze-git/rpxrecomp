@@ -145,6 +145,9 @@ public:
     // The device's Vulkan version as used: 1.2 drivers reach the 1.3 commands through their extensions.
     uint32_t api_version = VK_API_VERSION_1_3;
     bool present_fences = false;
+    // VK_EXT_swapchain_colorspace for a window's surface, and VK_EXT_hdr_metadata when the device has it.
+    bool swapchain_colorspace = false;
+    PFN_vkSetHdrMetadataEXT set_hdr_metadata{};
     VkPhysicalDeviceFeatures enabled{};
     bool provoking_last = false;
     bool fast_pipeline_link = false;
