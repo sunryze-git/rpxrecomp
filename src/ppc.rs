@@ -902,6 +902,39 @@ mod tests {
     }
 
     #[test]
+    fn ni_guards_vector_normalization_before_reciprocal_overflow() {
+        // A subnormal squared length passes the nonzero check, then squaring
+        // the reciprocal overflows and multiplying the zero lane gives NaN.
+        let body = with_insns(
+            "volatile double inputs[] = {0x1p-65, 0x1p-60};
+            ppc_apply_rounding(FPSCR_NI);
+            for (int i = 0; i < 2; i++) {
+                double f0 = 0, f1 = inputs[i], ps1 = 0, f2, ps2, f3, ps3, f4, ps4, f5, ps5;
+                double f6 = 3, f7 = 0.5;
+                uint8_t cr0;
+                $0 $1
+                if (cr0 & 4) { $2 $3 $4 $5 $6 $7 }
+                if (f1 != (i ? 1.0 : inputs[i]) || ps1 != 0.0) return i + 1;
+            }
+            return 0;",
+            &[
+                // fmadds f2,f1,f1,f0; fcmpu cr0,f2,f0
+                x_form(59, 2, 1, 0, 29) | (1 << 6),
+                x_form(63, 0, 2, 0, 0),
+                // frsqrte f3,f2; fmuls f4,f3,f3; fmuls f5,f3,f7
+                x_form(63, 3, 0, 2, 26),
+                x_form(59, 4, 3, 0, 25) | (3 << 6),
+                x_form(59, 5, 3, 0, 25) | (7 << 6),
+                // fnmsubs f4,f4,f2,f6; fmuls f3,f4,f5; ps_muls0 f1,f1,f3
+                x_form(59, 4, 4, 6, 30) | (2 << 6),
+                x_form(59, 3, 4, 0, 25) | (5 << 6),
+                x_form(4, 1, 1, 0, 12) | (3 << 6),
+            ],
+        );
+        run_c("ni_normalize", &body);
+    }
+
+    #[test]
     fn single_loads_and_stores_keep_their_bits() {
         let body = with_insns(
             "uint32_t r3 = 0x100; double f1, ps1;
