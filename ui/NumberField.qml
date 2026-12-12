@@ -8,6 +8,7 @@ TextField {
     property int value: 0
     signal edited(int value)
     width: 96
+    height: Theme.controlHeight
     Accessible.name: label
     color: Theme.ink
     font.pixelSize: Theme.tBody

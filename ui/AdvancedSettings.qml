@@ -13,7 +13,7 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: "These changes take effect when you restart Cafe. Keep the rendering defaults unless you see graphics issues or crashes."
+        text: "These changes need a restart, except under Debug. Keep the rendering defaults unless you see graphics issues or crashes."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -104,7 +104,7 @@ Column {
     }
     SettingRow {
         title: "First draw"
-        detail: "Counted from 0 at the start of each frame. RECOMP_LATTE_FRAME_STATS shows how many a frame has."
+        detail: "Counted from 0 in each frame. RECOMP_LATTE_FRAME_STATS=1 shows how many a frame has."
         NumberField {
             label: "First draw"
             value: values.maskFirst
@@ -128,6 +128,7 @@ Column {
         detail: "Use the public application ID from the Discord Developer Portal."
         TextField {
             width: 210
+            height: Theme.controlHeight
             Accessible.name: "Discord application ID"
             color: Theme.ink
             font.pixelSize: Theme.tBody
