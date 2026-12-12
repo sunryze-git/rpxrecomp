@@ -99,9 +99,11 @@ void test_48k_renderer(uint8_t *memory) {
     process.locals[0] = &ax;
     ProcessScope scope(&process);
     assert(call(impl_AXGetInputSamplesPerSec, {}) == 32000);
+    assert(call(impl_AXGetRendererFreq, {}) == 0);
     assert(call(impl_AXGetInputSamplesPerFrame, {}) == 96);
     ax.frame_samples = kOutputSamples;
     assert(call(impl_AXGetInputSamplesPerSec, {}) == 48000);
+    assert(call(impl_AXGetRendererFreq, {}) == 1);
     assert(call(impl_AXGetInputSamplesPerFrame, {}) == 144);
 
     constexpr uint32_t kData = 3600, kSourceSamples = 200;
@@ -120,7 +122,16 @@ void test_48k_renderer(uint8_t *memory) {
 
     ax.callback_data = 16;
     ax.bus_pointers[kTv] = 32;
-    ax.aux[kTv][1] = AuxCallback{0x1000, 0x2000, 0.0f};
+    assert(call(impl_AXRegisterAuxCallback, {kTv, 0, 1, 0x1000, 0x2000}) == 0);
+    assert(call(impl_AXSetAuxReturnVolume, {kTv, 0, 1, 0}) == 0);
+    assert(call(impl_AXGetAuxCallback, {kTv, 0, 1, 64, 68}) == 0);
+    assert(ld32(64) == 0x1000 && ld32(68) == 0x2000);
+    assert(call(impl_AXGetAuxCallback, {kTv, 0, 3, 64, 68}) == uint32_t(-5));
+    assert(call(impl_AXGetAuxCallback, {kTv, 1, 0, 64, 68}) == uint32_t(-2));
+    assert(call(impl_AXGetAuxCallback, {3, 0, 0, 64, 68}) == uint32_t(-1));
+    assert(call(impl_AXRegisterAuxCallback, {1, 1, 2, 0x3000, 0x4000}) == 0);
+    assert(call(impl_AXGetAuxCallback, {1, 0, 2, 64, 68}) == 0 && !ld32(64) && !ld32(68));
+    assert(call(impl_AXGetAuxCallback, {1, 1, 2, 64, 68}) == 0 && ld32(64) == 0x3000 && ld32(68) == 0x4000);
     for (int channel = 0; channel < 6; channel++) {
         ax.bus_samples[kTv][channel] = 128 + 576 * channel;
         st32(ax.bus_pointers[kTv] + 4 * channel, ax.bus_samples[kTv][channel]);

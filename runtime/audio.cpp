@@ -127,7 +127,8 @@ struct Ax {
     std::vector<uint32_t> frame_callbacks;
     // snd_core's single frame callback (AXRegisterFrameCallback), run with the app callbacks.
     uint32_t frame_callback = 0;
-    AuxCallback aux[kDevices][kAuxBuses];
+    // TV, two GamePads and four remotes. Only TV and the first GamePad are mixed.
+    AuxCallback aux[7][kAuxBuses];
     uint32_t final_mix[kDevices] = {};
     // Guest memory the bus samples are placed in for the program's callbacks: per device, the
     // channel buffers (32-bit samples), the array of pointers to them, and the callback argument.
@@ -878,6 +879,7 @@ HLE(AXInit) { init(kRenderer32k); }
 // (AXInitParams *): the renderer is its first word.
 HLE(AXInitWithParams) { init(ld32(ARG(0))); }
 HLE_UNLOCKED(AXGetInputSamplesPerSec) { RETURN(sample_rate(g_ax->frame_samples)); }
+HLE_UNLOCKED(AXGetRendererFreq) { RETURN(g_ax->frame_samples == kOutputSamples ? kRenderer48k : kRenderer32k); }
 HLE_UNLOCKED(AXGetInputSamplesPerFrame) { RETURN(g_ax->frame_samples.load()); }
 // The voices stop and are freed and the callbacks are dropped, so the next AXInit starts clean.
 HLE(AXQuit) {
@@ -969,21 +971,39 @@ HLE_UNLOCKED(AXDeregisterAppFrameCallback) {
     RETURN(0);
 }
 
+static int aux_index(uint32_t device, uint32_t id, uint32_t bus) {
+    if (device > 2) return -1;
+    if (id >= (1u << device)) return -2;
+    if (bus >= kAuxBuses) return -5;
+    return (1u << device) - 1 + id;
+}
+
 // (device, device id, auxiliary bus, callback, context)
 HLE_UNLOCKED(AXRegisterAuxCallback) {
+    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    if (index < 0) RETURN(index);
     std::lock_guard lock(g_audio_lock);
-    if (ARG(0) < (uint32_t)kDevices && ARG(2) < (uint32_t)kAuxBuses) {
-        AuxCallback &callback = g_ax->aux[ARG(0)][ARG(2)];
-        callback.function = ARG(3);
-        callback.context = c->r[7];
-        update_callback_mask(*g_ax);
-    }
+    AuxCallback &callback = g_ax->aux[index][ARG(2)];
+    callback.function = ARG(3);
+    callback.context = ARG(4);
+    update_callback_mask(*g_ax);
+    RETURN(0);
+}
+HLE_UNLOCKED(AXGetAuxCallback) {
+    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    if (index < 0) RETURN(index);
+    std::lock_guard lock(g_audio_lock);
+    const AuxCallback &callback = g_ax->aux[index][ARG(2)];
+    if (ARG(3)) st32(ARG(3), callback.function);
+    if (ARG(4)) st32(ARG(4), callback.context);
     RETURN(0);
 }
 // (device, device id, auxiliary bus, volume)
 HLE_UNLOCKED(AXSetAuxReturnVolume) {
+    int index = aux_index(ARG(0), ARG(1), ARG(2));
+    if (index < 0) RETURN(index);
     std::lock_guard lock(g_audio_lock);
-    if (ARG(0) < (uint32_t)kDevices && ARG(2) < (uint32_t)kAuxBuses) g_ax->aux[ARG(0)][ARG(2)].return_volume = (ARG(3) & 0xFFFF) / kUnity;
+    g_ax->aux[index][ARG(2)].return_volume = (ARG(3) & 0xFFFF) / kUnity;
     RETURN(0);
 }
 HLE_UNLOCKED(AXRegisterDeviceFinalMixCallback) {
