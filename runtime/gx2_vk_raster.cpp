@@ -1142,6 +1142,8 @@ struct Raster::Impl {
         Device &device;
         VkQueryPool pool{};
         std::shared_ptr<const uint64_t> receipt;
+        // Pixels of the scope's attachments per guest pixel.
+        float area = 1;
         explicit OcclusionScope(Device &device) : device(device) {
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             info.queryType = VK_QUERY_TYPE_OCCLUSION;
@@ -1163,7 +1165,8 @@ struct Raster::Impl {
                 uint64_t value = 0;
                 check(vkGetQueryPoolResults(device.logical(),query->pool,0,1,sizeof(value),&value,sizeof(value),
                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),"read occlusion query");
-                samples += value;
+                // A scaled scope still counts as visible when it covers less than one guest pixel.
+                samples += query->area == 1 || !value ? value : std::max<uint64_t>(1, std::llround(value / query->area));
             }
             return samples;
         }
@@ -1964,6 +1967,7 @@ struct Raster::Impl {
         if (open_queries) {
             query = std::make_shared<OcclusionScope>(device);
             query->receipt = r.submission_receipt();
+            if (att.scaled) query->area = draw_scale * draw_scale;
             r.retain(query);
             vkCmdResetQueryPool(cmd,query->pool,0,1);
         }

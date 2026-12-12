@@ -27,6 +27,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=0.5 $< render-scale
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	RECOMP_VK_VALIDATION=1 $< sync-icon
 	RECOMP_VK_VALIDATION=1 $< async
 	RECOMP_VK_VALIDATION=1 $< async-full
