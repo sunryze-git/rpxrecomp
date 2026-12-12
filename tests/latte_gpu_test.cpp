@@ -391,16 +391,19 @@ void fetch_formats() {
     gpu_word(ps,0);
     gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
     // Reuse the VS with another format, different selectors and an unaligned stride.
-    constexpr uint32_t x_only = fs+0x100, flat = fs+0x200, odd = positions+0x100;
+    constexpr uint32_t x_only = fs+0x100, flat = fs+0x200, wide = fs+0x300, odd = positions+0x100;
     std::memcpy(ram+x_only,ram+fs,regs.fs_size);
     gpu_word(x_only+20,(0x0eu << 22) | 1 << 12 | 4 << 15 | 5 << 18);
     std::memcpy(ram+flat,ram+fs,regs.fs_size);
     gpu_word(flat+20,(0x1eu << 22) | 4 << 12 | 4 << 15 | 5 << 18);
+    // Three floats at an 8-byte stride: the last vertex's element ends past the buffer.
+    std::memcpy(ram+wide,ram+fs,regs.fs_size);
+    gpu_word(wide+20,(0x30u << 22) | 1 << 12 | 4 << 15 | 5 << 18);
     for (unsigned n = 0; n < 3; ++n) std::memcpy(ram+odd+9*n,ram+positions+8*n,8);
-    std::array<ImagePtr,5> images;
+    std::array<ImagePtr,6> images;
     resources.begin_batch();
     for (unsigned i = 0; i < images.size(); ++i) {
-        state.fetch_shader = i == 1 ? x_only : i == 2 ? flat : fs;
+        state.fetch_shader = i == 1 ? x_only : i == 2 ? flat : i == 5 ? wide : fs;
         if (i == 3) state.attrib_buffers[0] = {odd,26,9};
         if (i == 4) state.attrib_buffers[0] = {positions,24,8};
         auto &s = state.color_buffers[0].surface;
@@ -417,6 +420,7 @@ void fetch_formats() {
     expect_rgba(rec.readback(images[2]),{255,0,0,255});
     expect_rgba(rec.readback(images[3]),{0,255,0,255});
     expect_rgba(rec.readback(images[4]),{0,255,0,255});
+    expect_rgba(rec.readback(images[5]),{0,255,0,255});
 }
 
 void geometry_eviction(bool byte_limit) {

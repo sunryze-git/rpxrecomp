@@ -927,7 +927,15 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
             int64_t(push.start_instance) + (ps.mode == abi::IndexMode::InstanceStart ? 0 : (instances - 1) / ps.divisor);
         if (!binding.addr || last < 0 || last > UINT32_MAX) continue;
         uint64_t end = uint64_t(last) * rec.stride + rec.attribute_offset + ps.bytes;
-        const uint32_t length = std::min<uint64_t>(binding.size, end);
+        // An element that starts inside the buffer is fetched whole. MK8's particle quads read
+        // four floats at a 12-byte stride, so their last vertex ends past the buffer.
+        uint64_t limit = binding.size;
+        if (end > limit && limit > rec.attribute_offset) {
+            const uint64_t last_inside = rec.stride ? (limit - 1 - rec.attribute_offset) / rec.stride : 0;
+            limit = std::max(limit, last_inside * rec.stride + rec.attribute_offset + ps.bytes);
+        }
+        uint32_t length = std::min(limit, end);
+        if (length > binding.size && !mapped_memory(binding.addr, length)) length = binding.size;
         if (!length) continue;
         auto &span = spans[ps.buffer];
         if (length > span.size()) {
