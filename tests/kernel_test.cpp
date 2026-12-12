@@ -463,6 +463,26 @@ void test_launch() {
         ProcessScope scope(&g_master);
         memcpy(MEM(kPath), path, sizeof path);
         memcpy(MEM(kArgs), args, sizeof args);
+        static constexpr RecompBundle menu{.title_id = kMenuTitle};
+        g_master.bundle = &menu;
+        constexpr uint32_t kVector = kArgs + 32;
+        st32(kVector, kArgs);
+        st32(kVector + 4, kArgs + 8);
+        PPCContext restart{};
+        restart.r[3] = 2;
+        restart.r[4] = kVector;
+        g_functions.at("OSRestartGame")(&restart);
+        CHECK(restart.r[3] == 0 && message(g_master) == kernel::kExit);
+        for (bool list : {false, true}) {
+            PPCContext launch{};
+            launch.r[3] = kPath;
+            launch.r[4] = sizeof path;
+            launch.r[5] = 2;
+            launch.r[6] = list ? kArgs : kVector;
+            launch.r[7] = kArgs + 8;
+            g_functions.at(list ? "OSLaunchTitleByPathl" : "OSLaunchTitleByPathv")(&launch);
+            CHECK(launch.r[3] == 0 && message(g_master) == kernel::kExit);
+        }
     }
     CHECK(result(g_master, 0x62, {kPath, sizeof path, kArgs, sizeof args}) == 0);
     CHECK(message(g_master) == kernel::kExit);
