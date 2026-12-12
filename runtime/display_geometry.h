@@ -2,6 +2,9 @@
 #include <SDL3/SDL_rect.h>
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <optional>
+#include <string_view>
 
 namespace display {
 
@@ -9,6 +12,16 @@ inline constexpr int kScreenGap = 12;
 
 // How the TV and GamePad pictures share a window: whichever fits larger, or one fixed way.
 enum class Arrangement { Auto, SideBySide, Stacked };
+
+// How each picture is resampled to its place in the window, in the order of the setting's values.
+enum class Filter { Nearest, Bilinear, SharpBilinear, Bicubic, Fsr };
+inline constexpr std::string_view kFilterNames[] = {"nearest", "bilinear", "sharp-bilinear", "bicubic", "fsr"};
+
+inline std::optional<Filter> parse_filter(std::string_view name) {
+    for (size_t i = 0; i < std::size(kFilterNames); ++i)
+        if (name == kFilterNames[i]) return Filter(i);
+    return {};
+}
 
 struct ScreenLayout {
     SDL_Rect tv, drc; // drawable pixels, measured from the top left

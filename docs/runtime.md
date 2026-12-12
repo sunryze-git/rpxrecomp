@@ -113,6 +113,7 @@ can lose the last batch. Busy titles can write tens of MiB per second.
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
 | `RECOMP_LATTE_ANISOTROPY` | Filter mipmapped textures with up to 1, 2, 4, 8 or 16 anisotropic samples, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_RENDER_SCALE` | Draw guest render targets at 0.5 to 4 times their size, in steps of 0.5, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
+| `RECOMP_OUTPUT_FILTER` | `nearest`, `bilinear`, `sharp-bilinear`, `bicubic` or `fsr`: how the TV and GamePad pictures are scaled to the window, overriding the Scaling setting ([output scaling](graphics.md#output-scaling)) |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |

@@ -10,7 +10,7 @@ class Preferences : public QObject {
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
-    // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, sharp, fullscreen),
+    // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, scaling, fullscreen),
     // graphics (resolutionScale, anisotropy, vsync, performanceOverlay and the overlay* items it shows: Fps,
     // FrameTime, Lows, Graph, Gpu, Details, and Corner as 0 to 3 from the top left clockwise), audio, controls,
     // keyboard ("bind.a" and so on, a Qt::Key), appearance and engine.

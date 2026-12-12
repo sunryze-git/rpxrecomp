@@ -36,6 +36,12 @@ int main() {
     auto full = display::screen_layout({1280, 720}, {854, 480}, 2000, 600, 1.0f, display::Arrangement::SideBySide, false, 1.0);
     CHECK(full.tv.w == both.tv.w && full.drc.w == both.drc.w);
 
+    // RECOMP_OUTPUT_FILTER names, in the order of the setting's values.
+    CHECK(display::parse_filter("nearest") == display::Filter::Nearest);
+    CHECK(display::parse_filter("sharp-bilinear") == display::Filter::SharpBilinear);
+    CHECK(display::parse_filter("fsr") == display::Filter::Fsr && int(display::Filter::Fsr) == 4);
+    CHECK(!display::parse_filter("FSR") && !display::parse_filter(""));
+
     std::printf(failures ? "geometry_test: %d failure(s)\n" : "geometry_test: ok\n", failures);
     return failures != 0;
 }

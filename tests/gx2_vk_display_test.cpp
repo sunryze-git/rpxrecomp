@@ -209,6 +209,71 @@ void scans(Device &device, Recorder &recorder, Display &display, Process &title,
     display.show_gamepad(true);
 }
 
+// Before any set_filter: the default must stay the bilinear blit. Each other filter must change the picture.
+void filters(Device &device, Recorder &recorder, Display &display, Process &process) {
+    using ::display::Filter;
+    Display::Producer output(display, recorder, process);
+    display.set_owner(&process);
+    auto source = std::make_shared<Image>(device, VkExtent2D{8, 8});
+    std::vector<uint8_t> texels;
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            texels.insert(texels.end(), {uint8_t((x + y) % 2 * 255), uint8_t(x % 3 * 120), uint8_t(y % 2 * 255), 255});
+    recorder.upload(source, texels, 8);
+    output.copy_scan(::display::kTv, source);
+    const auto front = output.flip().images[::display::kTv];
+    auto compose = [&](uint32_t size) {
+        auto target = std::make_shared<Image>(device, VkExtent2D{size, size});
+        display.compose_offscreen(target, 1);
+        return recorder.readback(target);
+    };
+    auto blit = [&](uint32_t size, VkFilter filter) {
+        auto target = std::make_shared<Image>(device, VkExtent2D{size, size});
+        recorder.clear(target, {0, 0, 0, 1});
+        const auto r = display.layout_for(1).tv;
+        recorder.blit(front, target, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, filter);
+        return recorder.readback(target);
+    };
+    // Blits into the rect of the last composition.
+    auto matches = [&](uint32_t size, VkFilter filter) {
+        const auto picture = compose(size);
+        return picture == blit(size, filter);
+    };
+    const auto bilinear = compose(20);
+    require(bilinear == blit(20, VK_FILTER_LINEAR), "default output filter is not the bilinear blit");
+    require(bilinear != blit(20, VK_FILTER_NEAREST), "bilinear and nearest references match");
+    display.set_filter(Filter::Nearest);
+    require(matches(20, VK_FILTER_NEAREST), "nearest output filter");
+    for (auto filter : {Filter::SharpBilinear, Filter::Bicubic, Filter::Fsr}) {
+        display.set_filter(filter);
+        const auto scaled = compose(20);
+        require(scaled != bilinear && scaled != blit(20, VK_FILTER_NEAREST), "output filter ignored");
+        require(compose(8) == texels, "output filter changed a 1:1 picture");
+    }
+    display.set_filter(Filter::SharpBilinear);
+    require(matches(16, VK_FILTER_NEAREST), "sharp bilinear at an integer scale");
+    display.set_filter(Filter::Fsr);
+    require(matches(5, VK_FILTER_LINEAR), "FSR downscale");
+    // A flat picture stays flat through each shader filter, on both screens of one composition.
+    const std::array<uint8_t, 4> flat{200, 40, 120, 255};
+    recorder.clear(source, {200 / 255.f, 40 / 255.f, 120 / 255.f, 1});
+    output.copy_scan(::display::kTv, source);
+    output.copy_scan(::display::kDrc, source);
+    output.flip();
+    for (auto filter : {Filter::SharpBilinear, Filter::Bicubic, Filter::Fsr}) {
+        display.set_filter(filter);
+        auto both = std::make_shared<Image>(device, VkExtent2D{40, 17});
+        display.compose_offscreen(both, 3);
+        const auto layout = display.layout_for(3);
+        require(layout.tv.w > 8 && layout.drc.w > 8, "flat picture is not upscaled");
+        pixels(recorder, both, [&](unsigned x, unsigned y) {
+            auto inside = [&](SDL_Rect r) { return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h; };
+            return inside(layout.tv) || inside(layout.drc) ? flat : black;
+        }, "flat picture through an output filter");
+    }
+    display.set_filter(Filter::Bilinear);
+}
+
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
@@ -508,6 +573,8 @@ int main(int argc, char **argv) try {
         if (sync) check_graphics_layout(device);
         else linker = std::async(std::launch::async, [&] { check_graphics_layout(device); });
         scans(device, recorder, display, title, overlay);
+        Process filtered;
+        filters(device, recorder, display, filtered);
         Process root, home;
         check_scan_transfer(device, display, root, home);
         if (linker.valid()) linker.get();
