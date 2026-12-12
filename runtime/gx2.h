@@ -198,6 +198,8 @@ struct Backend {
     virtual void begin_batch() {}
     virtual void end_batch() {}
     virtual void bump_batch() {}
+    // The command processor's current submission draws for the first time.
+    virtual void submission_draw() {}
     virtual void swap() = 0;
     virtual void scan_surface(const Surface &, display::Output, uint32_t, uint32_t, bool = false) {}
     virtual bool resolve_color(const Surface &, const Surface &, uint32_t, uint32_t) { return false; }

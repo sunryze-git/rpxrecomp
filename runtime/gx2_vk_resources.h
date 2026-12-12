@@ -277,6 +277,14 @@ class Resources {
     // Guest bytes at last GPU claim, indexed by guest address (pairwise disjoint owned spans).
     std::shared_ptr<uint8_t> baseline;
     void record_baseline(TextureSpan, bool scanned = false);
+    // The command processor's current submission, the target planes scanned as it began drawing
+    // with the write tracker's epoch after, and the bytes the CPU changed on them since. Hardware
+    // finishes the submission before such CPU writes, so its clears and draws keep them.
+    struct SubmissionWrites {
+        uint64_t submission{}, since{};
+        Intervals scanned, cpu;
+    } submission_writes;
+    const Intervals &cpu_writes_after_gpu(TextureSpan);
     void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
@@ -494,7 +502,12 @@ public:
     static TextureSpan depth_word_span(const Surface &, uint32_t layer);
     // Unprotect after the GPU clear has installed its watch and before filling guest memory.
     void prepare_depth_words(const Surface &, TextureSpan);
-    void depth_words_written(const Surface &, uint32_t word, uint32_t layer = 0);
+    // Returns whether every word of span now holds word.
+    bool fill_depth_words(TextureSpan, uint32_t word);
+    void depth_words_written(const Surface &, uint32_t word, uint32_t layer = 0, bool complete = true);
     void bucket_acquired(uint32_t address, uint32_t bytes);
+    // The command processor's current submission is about to draw or clear. It may stall on host
+    // work that hardware does not do while the guest keeps running.
+    void submission_draw();
 };
 }

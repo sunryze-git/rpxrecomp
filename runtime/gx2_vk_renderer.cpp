@@ -262,22 +262,12 @@ public:
         RenderGuard guard(render_lock);
         const auto span = Resources::depth_word_span(s,layer);
         if (!span.size) return;
-        auto *dest = mapped_memory(span.addr,span.size);
-        if (!dest) return;
+        if (!mapped_memory(span.addr,span.size)) return;
         auto &c = context();
         c.raster.flush();
         clear_depth_plane(c,s,layer,std::bit_cast<float>(word),0,1);
         c.resources.prepare_depth_words(s,span);
-        const size_t bytes = span.size;
-        if (word == (word & 0xff) * 0x01010101u) {
-            std::memset(dest,int(word & 0xff),bytes);
-        } else {
-            const uint64_t pair = uint64_t(word) << 32 | word;
-            size_t offset = 0;
-            for (; offset + 8 <= bytes; offset += 8) std::memcpy(dest+offset,&pair,8);
-            if (offset < bytes) std::memcpy(dest+offset,&word,4);
-        }
-        c.resources.depth_words_written(s,word,layer);
+        c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(span,word));
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {
@@ -446,6 +436,11 @@ public:
         RenderGuard guard(render_lock);
         if (auto it = processes.find(&current_process()); it != processes.end())
             it->second->resources.bump_batch();
+    }
+    void submission_draw() override {
+        RenderGuard guard(render_lock);
+        if (auto it = processes.find(&current_process()); it != processes.end())
+            it->second->resources.submission_draw();
     }
     std::vector<uint8_t> read_image(const display::Image &image) override {
         RenderGuard guard(render_lock);
