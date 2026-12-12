@@ -14,8 +14,8 @@
 // RECOMP_COLD_BOOT=1 reports a cold boot to root instead of a warm one.
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 struct PPCContext;
 struct Process;
@@ -106,7 +106,9 @@ bool exit_process();
 // calling process. All need the runtime lock.
 // OSLaunchTitlel (system call 0x2B00): prepares the title (0 or the default-title sentinel picks the
 // configured default title) and tells the master to exit. A missing title returns a negative error.
-int32_t launch_title(uint64_t title_id);
+constexpr uint32_t kLaunchArgsSize = 0x1000, kMaxLaunchArgs = 32;
+int32_t launch_title(uint64_t title_id, std::string_view args = {});
+int32_t launch_title_by_path(uint32_t path, uint32_t length, std::string_view args);
 // OSSendAppSwitchRequest (0x2A00): 0 accepted, 2 no such process, negative refused.
 int32_t send_switch_request(int32_t target, const uint8_t *args, uint32_t size);
 // The pending switch request's target, -1 when none is pending (system call 0x6900).
@@ -125,12 +127,8 @@ void run_host_drivers(bool acquired);
 
 // The host coreinit's side, which the kernel calls with the process's scope entered
 // (coreinit_proc.cpp). deliver_message queues a kernel message on the process's system message
-// queue as coreinit's message pump does. The copy data lives in the foreground bucket on the
-// console, so it moves with the foreground: save_copy_data takes the releasing process's,
-// load_copy_data gives it to the acquiring one.
+// queue as coreinit's message pump does.
 void deliver_message(uint32_t code);
-std::vector<uint8_t> save_copy_data();
-void load_copy_data(const std::vector<uint8_t> &data);
 
 // A process that runs all of coreinit recompiled (rpxrecomp --coreinit all) starts at coreinit's
 // own entry point and switches its contexts through the kernel's system calls (contexts.cpp).

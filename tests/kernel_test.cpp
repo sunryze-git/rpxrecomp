@@ -123,17 +123,11 @@ uint32_t Arena::alloc(uint32_t bytes, int32_t) {
 
 // The host coreinit's side (coreinit_proc.cpp). The fake processes run the recompiled coreinit, so
 // no message goes to a host system queue.
-std::map<Process *, std::vector<uint8_t>> g_copy_data;
 void kernel::deliver_message(uint32_t) { throw std::runtime_error("message for a program on the host coreinit"); }
-std::vector<uint8_t> kernel::save_copy_data() { return g_copy_data[tls_process]; }
-void kernel::load_copy_data(const std::vector<uint8_t> &data) { g_copy_data[tls_process] = data; }
 
-// coreinit_proc.cpp itself, for its OSDriver functions; its own message and copy data hooks are
-// renamed out of the way of the ones above.
+// Test the host coreinit's exports alongside the kernel mailbox.
 namespace kernel {
 void proc_deliver_message(uint32_t);
-std::vector<uint8_t> proc_save_copy_data();
-void proc_load_copy_data(const std::vector<uint8_t> &);
 } // namespace kernel
 void message_queue_create(uint32_t, uint32_t) {}
 void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) {
@@ -141,12 +135,8 @@ void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) 
     g_last_system_messages[tls_process] = message;
 }
 #define deliver_message proc_deliver_message
-#define save_copy_data proc_save_copy_data
-#define load_copy_data proc_load_copy_data
 #include "../runtime/coreinit_proc.cpp"
 #undef deliver_message
-#undef save_copy_data
-#undef load_copy_data
 
 // The side for programs on all of coreinit (contexts.cpp). The fake processes run only coreinit's
 // exports, over the host scheduler.
@@ -169,6 +159,7 @@ uint32_t map_codegen_area(uint32_t size) {
 }
 void iosu::close_title(uint32_t) {}
 uint64_t os_time() { return os_ticks(); }
+uint64_t title_id() { return current_bundle().title_id; }
 void set_os_time(uint64_t) {}
 std::pair<uint32_t, uint32_t> shared_font(uint32_t) { throw std::runtime_error("no shared fonts"); }
 
@@ -357,8 +348,21 @@ void test_master_switch() {
     {
         ProcessScope scope(&g_root);
         memcpy(MEM(kArgs), "ARGS", 4);
+        PPCContext c{};
+        c.r[3] = kArgs;
+        c.r[4] = 4;
+        g_functions.at("__OSAppendCopyData")(&c);
+        CHECK(c.r[3] == 1);
+        CHECK(call("__OSGetCopyDataSize", 0) == 4);
+        CHECK(call("__OSResizeCopyData", 5) == 0);
+        CHECK(call("__OSResizeCopyData", 4) == 0);
+        CHECK(call("__OSResizeCopyData", 3) == 1);
+        CHECK(call("__OSGetCopyDataPtr", 0) == 0xE2800004);
+        c.r[3] = kArgs;
+        c.r[4] = 0x400000 - 6;
+        g_functions.at("__OSAppendCopyData")(&c);
+        CHECK(c.r[3] == 0);
     }
-    g_copy_data[&g_root] = {1, 2, 3};
     CHECK(result(g_root, 0x2A, {kernel::kTargetMaster, kArgs, 4}) == 0);
     CHECK(message(g_root) == kernel::kRelease);
     CHECK(message(g_master) == kernel::kNoMessage);
@@ -373,12 +377,17 @@ void test_master_switch() {
     CHECK(message(g_master) == kernel::kAcquire);
     CHECK(result(g_master, 0x6A) == 0);
     CHECK(result64(g_root, 0x61) == kMenuTitle);
-    CHECK(g_copy_data[&g_master] == std::vector<uint8_t>({1, 2, 3}));
+    CHECK(call("__OSGetCopyDataPtr", 0) == 0);
+    CHECK(call("__OSGetCopyDataSize", 0) == 0);
     PPCContext args = sc(g_master, 0x2F, {kBuffer, 8});
     CHECK(args.r[3] == kernel::kUpidRoot && args.r[4] == 0);
     {
         ProcessScope scope(&g_master);
         CHECK(memcmp(MEM(kBuffer), "ARGS", 4) == 0);
+        CHECK(ld32(0xE2800000) == 3 && memcmp(MEM(0xE2800004), "ARG", 3) == 0);
+        PPCContext c{};
+        g_functions.at("__OSClearCopyData")(&c);
+        CHECK(ld32(0xE2800000) == 0);
     }
     // Only the owner of the foreground can release it.
     CHECK(result(g_root, 0x28) == kError);
@@ -447,14 +456,43 @@ void test_launch() {
     CHECK(result(g_root, 0x6A) == 0);
 
     // The master launches a title: the kernel prepares it and tells the master to exit.
-    sched_enter();
+    constexpr uint32_t kPath = 0x10100300, kArgs = 0x10100400;
+    constexpr char path[] = "/vol/storage_mlc01/sys/title/00050010/10047100";
+    constexpr char args[] = "set.rpx\0mode\0";
     {
         ProcessScope scope(&g_master);
-        kernel::launch_title(kSettingsTitle);
+        memcpy(MEM(kPath), path, sizeof path);
+        memcpy(MEM(kArgs), args, sizeof args);
+        static constexpr RecompBundle menu{.title_id = kMenuTitle};
+        g_master.bundle = &menu;
+        constexpr uint32_t kVector = kArgs + 32;
+        st32(kVector, kArgs);
+        st32(kVector + 4, kArgs + 8);
+        PPCContext restart{};
+        restart.r[3] = 2;
+        restart.r[4] = kVector;
+        g_functions.at("OSRestartGame")(&restart);
+        CHECK(restart.r[3] == 0 && message(g_master) == kernel::kExit);
+        for (bool list : {false, true}) {
+            PPCContext launch{};
+            launch.r[3] = kPath;
+            launch.r[4] = sizeof path;
+            launch.r[5] = 2;
+            launch.r[6] = list ? kArgs : kVector;
+            launch.r[7] = kArgs + 8;
+            g_functions.at(list ? "OSLaunchTitleByPathl" : "OSLaunchTitleByPathv")(&launch);
+            CHECK(launch.r[3] == 0 && message(g_master) == kernel::kExit);
+        }
     }
-    sched_leave();
+    CHECK(result(g_master, 0x62, {kPath, sizeof path, kArgs, sizeof args}) == 0);
     CHECK(message(g_master) == kernel::kExit);
-    // A failed second launch must leave the prepared title intact.
+    // The caller frees its buffer. Failed requests must preserve both the title and its arguments.
+    {
+        ProcessScope scope(&g_master);
+        memset(MEM(kArgs), 0xAA, sizeof args);
+    }
+    CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, sizeof args}) == kError);
+    CHECK(result(g_master, 0x2B, {0x00050010, 0x10040100, kArgs, 4097}) == kError);
     CHECK(result(g_master, 0x2B, {0x00050010, 0x1004FFFF}) == kError);
     CHECK(message(g_master) == kernel::kNoMessage);
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
@@ -484,6 +522,25 @@ void test_launch() {
     for (std::thread &core : cores) core.join();
     CHECK(recycled == 2);
     CHECK(g_settings.upid == kernel::kUpidGame);
+    CHECK(result(g_settings, 0x1A, {3, kArgs, sizeof args - 1}) == kError);
+    CHECK(result(g_settings, 0x1A, {3, kArgs, 4096}) == 0);
+    {
+        ProcessScope scope(&g_settings);
+        CHECK(memcmp(MEM(kArgs), args, sizeof args) == 0);
+        PPCContext c{};
+        sched_enter();
+        kernel::start_process(&c);
+        sched_leave();
+        CHECK(c.r[3] == 2);
+        CHECK(strcmp(guest_string(ld32(c.r[4])), "set.rpx") == 0);
+        CHECK(strcmp(guest_string(ld32(c.r[4] + 4)), "mode") == 0);
+        CHECK(ld32(c.r[4] + 8) == 0);
+        uint32_t argv = c.r[4];
+        c.r[3] = kArgs;
+        c.r[4] = kArgs + 4;
+        g_functions.at("OSGetArgcArgv")(&c);
+        CHECK(ld32(kArgs) == 2 && ld32(kArgs + 4) == argv);
+    }
 }
 
 // A sysapp launch from the master (B-root 11.3): the master switches to the HOME Menu, which the
@@ -543,7 +600,23 @@ void test_home_menu() {
     CHECK(message(g_settings) == kernel::kNoMessage);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     g_menu_available = true;
-    CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
+    {
+        ProcessScope scope(&g_home_menu);
+        PPCContext c{};
+        c.r[3] = 0xFFFFFFFF;
+        c.r[4] = 0xFFFFFFFD;
+        c.r[5] = 6;
+        c.r[6] = 0xFFFFFFFC;
+        g_functions.at("OSLaunchTitlev")(&c);
+        CHECK(c.r[3] == kError);
+        strcpy((char *)MEM(kArgs), "a");
+        strcpy((char *)MEM(kArgs + 4), "last");
+        for (int i = 6; i <= 10; i++) c.r[i] = kArgs;
+        c.r[1] = kBuffer;
+        st32(kBuffer + 8, kArgs + 4);
+        g_functions.at("OSLaunchTitlel")(&c);
+        CHECK(c.r[3] == 0);
+    }
     CHECK(message(g_settings) == kernel::kExit);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
     sched_enter();
@@ -574,6 +647,12 @@ void test_home_menu() {
     CHECK(result(g_root, 0x73, {}, 1) == 0);
     for (std::thread &core : cores) core.join();
     CHECK(g_returned_menu.upid == kernel::kUpidMenu);
+    CHECK(result(g_returned_menu, 0x1A, {3, kBuffer, 32}) == 0);
+    {
+        ProcessScope scope(&g_returned_menu);
+        constexpr char args[] = "a\0a\0a\0a\0a\0last\0";
+        CHECK(memcmp(MEM(kBuffer), args, sizeof args) == 0);
+    }
     {
         ProcessScope scope(&g_root);
         CHECK(kernel::master_title() == kMenuTitle);
@@ -671,9 +750,7 @@ void test_applet_eviction() {
     CHECK(started(g_dlmgr2));
     CHECK(g_dlmgr2.upid == kDownloadManagementUpid);
 
-    // Close Download Management back to HOME so subsequent tests keep their expected state.
-    CHECK(result(g_dlmgr2, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
-    CHECK(message(g_dlmgr2) == kernel::kRelease);
+    // An applet can also return from main without first requesting a switch.
     sched_enter();
     {
         ProcessScope scope(&g_dlmgr2);
@@ -685,8 +762,14 @@ void test_applet_eviction() {
 }
 
 void test_switch_target_exit() {
-    CHECK(result(g_home_menu, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
-    CHECK(message(g_home_menu) == kernel::kRelease);
+    // A background master that quits without preparing a title still needs root to recycle.
+    sched_enter();
+    {
+        ProcessScope scope(&g_returned_menu);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
     release_on_three_cores(g_home_menu);
     CHECK(message(g_root) == kernel::kAcquire);
     CHECK(result(g_root, 0x6A) == 0);
@@ -778,15 +861,20 @@ void test_driver_auto_init() {
 } // namespace
 
 int main() {
-    void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x200000, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (memory == MAP_FAILED) {
-        perror("mmap");
-        return 2;
+    for (uint64_t base : {PPC_DEFAULT_MEM_BASE, PPC_DEFAULT_MEM_BASE * 2}) {
+        auto map = [base](uint32_t addr, uint32_t size) {
+            return mmap((void *)(base + addr), size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != MAP_FAILED;
+        };
+        if (!map(0x10000000, 0x200000) || !map(kernel::kBucketBase, kernel::kBucketSize)) {
+            perror("mmap");
+            return 2;
+        }
     }
     for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2,
                              &g_returned_menu})
         process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    g_master.mem = (uint8_t *)(PPC_DEFAULT_MEM_BASE * 2);
     g_root.system_arena.base = 0x10180000;
     g_master.system_arena.base = 0x10190000;
     g_settings.system_arena.base = 0x101A0000;

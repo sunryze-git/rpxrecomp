@@ -51,23 +51,28 @@ the initial title. SDL and offscreen runs boot immediately, as does setting
 Close Software returns to `system.default_title_id` even when the library or
 `RECOMP_COLDBOOT_TITLE` selected a different title at startup.
 
-Titles run on the host coreinit. Its process functions (`runtime/coreinit_proc.cpp`) make the same
-kernel requests as coreinit's own:
+The system bundles built by `scripts/setup.sh` run the recompiled coreinit. For titles built with
+the host coreinit, its process functions (`runtime/coreinit_proc.cpp`) make the same kernel requests:
 
 - the system message queue
 - releasing and acquiring the foreground on all three cores, with the OSDriver callbacks
 - switch requests and call arguments
-- the copy data, which moves with the foreground as the foreground bucket does
+- the copy data in region 7 of the foreground bucket, which moves with the foreground
 
 Nintendo's `proc_ui` runs on top.
 
 ## Launching titles
 
-- A tile on the Menu launches its title with `OSLaunchTitlel`.
-- Every other sysapp launch (`SYSLaunchMenu`, `_SYSLaunchSettings`, `_SYSLaunchAccount` and so on)
-  packs its arguments into the copy data and switches to the HOME Menu, which relaunches the Menu with
-  them.
-- A launch tells the master title to exit. Once it has, root recycles and starts the prepared title.
+- The Menu checks the installed version with `nn_vctl` before launching a tile. Rebuild older Menu
+  bundles that lack this library if installed titles incorrectly ask for an update.
+- `_SYSLaunchTitleByPathFromLauncher` calls `OSLaunchTitleByPathl` with the title directory.
+  Launches by path, by title ID (`OSLaunchTitlel/v`) and restarts (`OSRestartGame`) all prepare
+  the next master and tell the current one to exit. Root recycles and starts the prepared title
+  through MCP. Its request for the default title preserves the pending launch and its arguments.
+- The new coreinit reads the NUL-separated argument list with `__KernelGetInfo(3)`. Without an
+  explicit list it gets the RPX name. Sysapp also passes structured data in the foreground bucket.
+- To return to the Menu, System Settings switches to HOME, which launches the default title.
+  If the master exits on its own, root also starts the default title.
 - The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers them
   (`SYSGetUPIDFromTitleID`).
 - Applets the HOME Menu opens, such as Download Management (`000500301001810A`), share the overlay's

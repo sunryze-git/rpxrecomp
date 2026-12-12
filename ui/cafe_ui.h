@@ -24,7 +24,8 @@ struct CafeUiHost {
     VkPhysicalDevice gpu;
     VkDevice device;
     uint32_t queue_family;
-    const char *title;
+    // The title whose frames the window shows, 0 before the first. Any thread.
+    uint64_t (*title_id)(void *user);
     // The titles to offer while none runs. With none, the window shows only the running guest.
     const CafeUiTitle *titles;
     uint32_t title_count;
@@ -37,6 +38,7 @@ struct CafeUiHost {
     //   "arrangement": 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).
     //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
     //   "sharp": 1 scales the picture with hard pixel edges, 0 smooths it.
+    //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "stylus": 1 lets the mouse touch the GamePad's screen.
@@ -47,8 +49,9 @@ struct CafeUiHost {
     void (*stop)(void *user);
     // Starts the host over with the arguments it began with, to take up settings read at start.
     void (*restart)(void *user);
-    // The library holds the queue from the start of each of its frames to the end. The host's
-    // submissions on the graphics queue wait meanwhile.
+    // The library holds the queue while Qt uses it: resizing or releasing a swapchain, submitting and
+    // presenting a frame, and closing its windows. The host's submissions on the graphics queue wait
+    // meanwhile.
     void (*lock_queue)(void *user);
     void (*unlock_queue)(void *user);
     // Main thread, before the library draws a frame. Composes the shown scan buffers into an image
