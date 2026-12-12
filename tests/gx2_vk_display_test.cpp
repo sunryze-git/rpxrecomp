@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -272,6 +273,129 @@ void filters(Device &device, Recorder &recorder, Display &display, Process &proc
         }, "flat picture through an output filter");
     }
     display.set_filter(Filter::Bilinear);
+}
+
+// The CPU side of the color pass, within one step of rounding.
+Pixel adjusted(Pixel p, float brightness, float contrast, float saturation) {
+    float c[3];
+    for (int i = 0; i < 3; ++i) c[i] = (std::pow(p[i] / 255.f, 1 / brightness) - 0.5f) * contrast + 0.5f;
+    const float luma = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+    for (int i = 0; i < 3; ++i) p[i] = uint8_t(std::lround(std::clamp(luma + (c[i] - luma) * saturation, 0.f, 1.f) * 255));
+    return p;
+}
+
+bool near(const std::vector<uint8_t> &picture, auto expected, uint32_t width) {
+    for (size_t i = 0; i < picture.size(); ++i)
+        if (std::abs(int(picture[i]) - int(expected(unsigned(i / 4 % width), unsigned(i / 4 / width))[i % 4])) > 1) return false;
+    return true;
+}
+
+// After filters: each picture effect must change the picture, and with all of them back at their
+// defaults the output must be the plain blit again.
+void effects(Device &device, Recorder &recorder, Display &display, Process &process) {
+    using ::display::Antialias;
+    using ::display::Filter;
+    Display::Producer output(display, recorder, process);
+    display.set_owner(&process);
+    auto source = std::make_shared<Image>(device, VkExtent2D{8, 8});
+    // A hard diagonal edge over a gradient.
+    std::vector<uint8_t> texels;
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            texels.insert(texels.end(), {uint8_t(x > y ? 220 : 30 + 10 * x), uint8_t(x > y ? 200 : 40), uint8_t(60 + 20 * y), 255});
+    recorder.upload(source, texels, 8);
+    output.copy_scan(::display::kTv, source);
+    const auto front = output.flip().images[::display::kTv];
+    auto compose = [&](uint32_t size) {
+        auto target = std::make_shared<Image>(device, VkExtent2D{size, size});
+        display.compose_offscreen(target, 1);
+        return recorder.readback(target);
+    };
+    auto blit = [&](const ImagePtr &from, uint32_t size, VkFilter filter) {
+        auto target = std::make_shared<Image>(device, VkExtent2D{size, size});
+        recorder.clear(target, {0, 0, 0, 1});
+        const auto r = display.layout_for(1).tv;
+        recorder.blit(from, target, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, filter);
+        return recorder.readback(target);
+    };
+    const auto plain = compose(20);
+    require(plain == blit(front, 20, VK_FILTER_LINEAR), "picture effects are on by default");
+
+    // FXAA smooths the picture at its own size, before scaling.
+    display.set_antialias(Antialias::Fxaa);
+    const auto smoothed = compose(8);
+    require(smoothed != texels, "FXAA ignored");
+    auto antialiased = std::make_shared<Image>(device, VkExtent2D{8, 8});
+    recorder.upload(antialiased, smoothed, 8);
+    display.set_filter(Filter::Nearest);
+    const auto doubled_smooth = compose(16);
+    require(doubled_smooth == blit(antialiased, 16, VK_FILTER_NEAREST), "FXAA does not run before scaling");
+    display.set_filter(Filter::Bilinear);
+    display.set_antialias(Antialias::Off);
+
+    // CAS sharpens after scaling, so a doubled picture no longer has uniform 2x2 blocks.
+    display.set_sharpening(1);
+    const auto sharpened = compose(20);
+    require(sharpened != plain, "sharpening ignored");
+    display.set_filter(Filter::Nearest);
+    const auto doubled = compose(16);
+    bool blocks = true;
+    for (size_t i = 0; i < doubled.size(); ++i) {
+        const size_t x = i / 4 % 16, y = i / 4 / 16, c = i % 4;
+        blocks &= doubled[i] == doubled[4 * ((y & ~1) * 16 + (x & ~1)) + c];
+    }
+    require(!blocks, "sharpening does not run after scaling");
+    display.set_filter(Filter::Bilinear);
+    display.set_sharpening(0.2f);
+    const auto lighter = compose(20);
+    require(lighter != sharpened && lighter != plain, "sharpening strength ignored");
+    display.set_sharpening(0);
+
+    display.set_brightness(1.3f);
+    require(compose(20) != plain, "brightness ignored");
+    display.set_brightness(1);
+    display.set_contrast(0.7f);
+    require(compose(20) != plain, "contrast ignored");
+    display.set_contrast(1);
+    display.set_saturation(0);
+    require(compose(20) != plain, "saturation ignored");
+    display.set_saturation(1);
+    require(compose(20) == plain, "picture effects at their defaults changed the output");
+
+    // On a flat picture, sharpening and FXAA change nothing and color matches the CPU's, on both
+    // screens of one composition at sizes that are not whole multiples.
+    const Pixel flat{200, 40, 120, 255};
+    recorder.clear(source, {200 / 255.f, 40 / 255.f, 120 / 255.f, 1});
+    output.copy_scan(::display::kTv, source);
+    output.copy_scan(::display::kDrc, source);
+    output.flip();
+    const struct { float brightness, contrast, saturation; } colors[] = {
+        {1.5f, 1, 1}, {0.6f, 1, 1}, {1, 1.4f, 1}, {1, 0.5f, 1}, {1, 1, 0}, {1, 1, 2}, {1.2f, 1.3f, 0.5f}};
+    display.set_antialias(Antialias::Fxaa);
+    display.set_sharpening(1);
+    for (const auto &color : colors) {
+        display.set_brightness(color.brightness);
+        display.set_contrast(color.contrast);
+        display.set_saturation(color.saturation);
+        for (auto filter : {Filter::Bilinear, Filter::Fsr}) {
+            display.set_filter(filter);
+            auto both = std::make_shared<Image>(device, VkExtent2D{40, 17});
+            display.compose_offscreen(both, 3);
+            const auto layout = display.layout_for(3);
+            const Pixel expected = adjusted(flat, color.brightness, color.contrast, color.saturation);
+            require(expected != flat, "color case changes nothing");
+            require(near(recorder.readback(both), [&](unsigned x, unsigned y) {
+                auto inside = [&](SDL_Rect r) { return int(x) >= r.x && int(x) < r.x + r.w && int(y) >= r.y && int(y) < r.y + r.h; };
+                return inside(layout.tv) || inside(layout.drc) ? expected : black;
+            }, 40), "flat picture through the picture effects");
+        }
+    }
+    display.set_filter(Filter::Bilinear);
+    display.set_antialias(Antialias::Off);
+    display.set_sharpening(0);
+    display.set_brightness(1);
+    display.set_contrast(1);
+    display.set_saturation(1);
 }
 
 double elapsed(Clock::time_point start) {
@@ -575,6 +699,8 @@ int main(int argc, char **argv) try {
         scans(device, recorder, display, title, overlay);
         Process filtered;
         filters(device, recorder, display, filtered);
+        Process effected;
+        effects(device, recorder, display, effected);
         Process root, home;
         check_scan_transfer(device, display, root, home);
         if (linker.valid()) linker.get();

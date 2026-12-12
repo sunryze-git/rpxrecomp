@@ -23,6 +23,24 @@ inline std::optional<Filter> parse_filter(std::string_view name) {
     return {};
 }
 
+enum class Antialias { Off, Fxaa };
+inline constexpr std::string_view kAntialiasNames[] = {"off", "fxaa"};
+
+inline std::optional<Antialias> parse_antialias(std::string_view name) {
+    for (size_t i = 0; i < std::size(kAntialiasNames); ++i)
+        if (name == kAntialiasNames[i]) return Antialias(i);
+    return {};
+}
+
+// Effects on each picture: anti-aliasing at its own size, then after scaling CAS sharpening (0 off, up
+// to 1) and color. Brightness is a gamma, contrast stretches around the middle gray. The defaults change nothing.
+struct Picture {
+    Antialias antialias = Antialias::Off;
+    float sharpening = 0, brightness = 1, contrast = 1, saturation = 1;
+    bool finishes() const { return sharpening > 0 || brightness != 1 || contrast != 1 || saturation != 1; }
+    bool operator==(const Picture &) const = default;
+};
+
 struct ScreenLayout {
     SDL_Rect tv, drc; // drawable pixels, measured from the top left
     int pixel_width = 0, pixel_height = 0;

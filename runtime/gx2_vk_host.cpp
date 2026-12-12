@@ -182,6 +182,11 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "swapScreens") display.swap_screen_order(value == 1);
     else if (name == "gamepadSize") display.set_gamepad_scale(value);
     else if (name == "scaling") display.set_filter(Filter(std::clamp(int(value), 0, 4)));
+    else if (name == "antialiasing") display.set_antialias(Antialias(std::clamp(int(value), 0, 1)));
+    else if (name == "sharpening") display.set_sharpening(std::clamp(float(value), 0.f, 1.f));
+    else if (name == "brightness") display.set_brightness(std::clamp(float(value), 0.5f, 1.5f));
+    else if (name == "contrast") display.set_contrast(std::clamp(float(value), 0.5f, 1.5f));
+    else if (name == "saturation") display.set_saturation(std::clamp(float(value), 0.f, 2.f));
     else if (name == "graphics.scale") gx2::vk::set_render_scale(value);
     else if (name == "graphics.anisotropy") gx2::vk::set_anisotropy(value);
     else if (name == "stylus") g_stylus = value == 1;

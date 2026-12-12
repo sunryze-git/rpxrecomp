@@ -41,6 +41,9 @@ int main() {
     CHECK(display::parse_filter("sharp-bilinear") == display::Filter::SharpBilinear);
     CHECK(display::parse_filter("fsr") == display::Filter::Fsr && int(display::Filter::Fsr) == 4);
     CHECK(!display::parse_filter("FSR") && !display::parse_filter(""));
+    CHECK(display::parse_antialias("off") == display::Antialias::Off);
+    CHECK(display::parse_antialias("fxaa") == display::Antialias::Fxaa && !display::parse_antialias("smaa"));
+    CHECK(!display::Picture{}.finishes() && display::Picture{.contrast = 1.1f}.finishes());
 
     std::printf(failures ? "geometry_test: %d failure(s)\n" : "geometry_test: ok\n", failures);
     return failures != 0;

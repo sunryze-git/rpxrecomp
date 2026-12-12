@@ -26,6 +26,11 @@ const std::vector<Entry> &entries() {
             {"swapScreens", "display", false, 0, 0, "swapScreens"},
             {"gamepadSize", "display", 1.0, 0.4, 1, "gamepadSize"},
             {"scaling", "display", 1, 0, 4, "scaling"},
+            {"antialiasing", "display", 0, 0, 1, "antialiasing"},
+            {"sharpening", "display", 0.0, 0, 1, "sharpening"},
+            {"brightness", "display", 1.0, 0.5, 1.5, "brightness"},
+            {"contrast", "display", 1.0, 0.5, 1.5, "contrast"},
+            {"saturation", "display", 1.0, 0, 2, "saturation"},
             {"fullscreen", "display", false},
 
             {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},

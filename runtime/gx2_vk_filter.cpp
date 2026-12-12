@@ -6,7 +6,7 @@
 namespace gx2::vk {
 namespace {
 
-enum Mode : uint32_t { kSharpBilinear, kBicubic, kEasu, kRcas };
+enum Mode : uint32_t { kSharpBilinear, kBicubic, kEasu, kRcas, kFxaa, kFinish };
 
 // Texel centers sit on integer positions. Edges clamp, as a blit does.
 constexpr auto kSource = R"glsl(#version 450
@@ -14,7 +14,7 @@ constexpr auto kSource = R"glsl(#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform texture2D source;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image2D target;
-layout(push_constant) uniform Push { ivec2 src, dst; uint mode; };
+layout(push_constant) uniform Push { ivec2 src, dst; uint mode; float sharpening, brightness, contrast, saturation; };
 
 vec4 texel(ivec2 p) { return texelFetch(source, clamp(p, ivec2(0), src - 1), 0); }
 
@@ -118,6 +118,67 @@ vec4 rcas(ivec2 p) {
     return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
 }
 
+// NVIDIA FXAA 3.11, quality preset 39, at the picture's own size.
+float fxaa_luma(vec2 p) { return dot(bilinear(p).rgb, vec3(0.299, 0.587, 0.114)); }
+
+vec4 fxaa(ivec2 p) {
+    const float steps[12] = float[](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+    vec2 pos = vec2(p);
+    float m = fxaa_luma(pos), n = fxaa_luma(pos + vec2(0, -1)), s = fxaa_luma(pos + vec2(0, 1));
+    float w = fxaa_luma(pos + vec2(-1, 0)), e = fxaa_luma(pos + vec2(1, 0));
+    float hi = max(max(n, s), max(w, max(e, m))), lo = min(min(n, s), min(w, min(e, m)));
+    float range = hi - lo;
+    if (range < max(0.0312, hi * 0.125)) return texel(p);
+    float nw = fxaa_luma(pos + vec2(-1, -1)), ne = fxaa_luma(pos + vec2(1, -1));
+    float sw = fxaa_luma(pos + vec2(-1, 1)), se = fxaa_luma(pos + vec2(1, 1));
+    float horz = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
+    float vert = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+    bool horizontal = horz >= vert;
+    float subpix = clamp(abs((2.0 * (n + s + w + e) + nw + ne + sw + se) / 12.0 - m) / range, 0.0, 1.0);
+    subpix = subpix * subpix * (3.0 - 2.0 * subpix);
+    if (!horizontal) { n = w; s = e; }
+    float gn = n - m, gs = s - m;
+    bool pair_n = abs(gn) >= abs(gs);
+    float gradient = max(abs(gn), abs(gs)) * 0.25, pair = (pair_n ? n : s) + m;
+    float side = pair_n ? -1.0 : 1.0;
+    vec2 along = horizontal ? vec2(1, 0) : vec2(0, 1), edge = pos + (horizontal ? vec2(0, side) : vec2(side, 0)) * 0.5;
+    vec2 pn = edge - along, pp = edge + along;
+    float end_n = fxaa_luma(pn) - pair * 0.5, end_p = fxaa_luma(pp) - pair * 0.5;
+    bool done_n = abs(end_n) >= gradient, done_p = abs(end_p) >= gradient;
+    for (int i = 1; i < 12 && !(done_n && done_p); ++i) {
+        if (!done_n) { pn -= along * steps[i]; end_n = fxaa_luma(pn) - pair * 0.5; done_n = abs(end_n) >= gradient; }
+        if (!done_p) { pp += along * steps[i]; end_p = fxaa_luma(pp) - pair * 0.5; done_p = abs(end_p) >= gradient; }
+    }
+    float dn = dot(pos - pn, along), dp = dot(pp - pos, along);
+    bool below = m - pair * 0.5 < 0.0;
+    bool good = (dn < dp ? end_n < 0.0 : end_p < 0.0) != below;
+    float offset = max(good ? 0.5 - min(dn, dp) / (dn + dp) : 0.0, subpix * subpix * 0.75);
+    return bilinear(pos + (horizontal ? vec2(0, side) : vec2(side, 0)) * offset);
+}
+
+// AMD FidelityFX CAS without scaling, with the diagonals and the green channel's weight for all three.
+vec4 cas(ivec2 p) {
+    vec4 e = texel(p);
+    vec3 a = texel(p + ivec2(-1, -1)).rgb, b = texel(p + ivec2(0, -1)).rgb, c = texel(p + ivec2(1, -1)).rgb;
+    vec3 d = texel(p + ivec2(-1, 0)).rgb, f = texel(p + ivec2(1, 0)).rgb;
+    vec3 g = texel(p + ivec2(-1, 1)).rgb, h = texel(p + ivec2(0, 1)).rgb, i = texel(p + ivec2(1, 1)).rgb;
+    vec3 lo = min(min(min(b, d), min(e.rgb, f)), h), hi = max(max(max(b, d), max(e.rgb, f)), h);
+    lo += min(lo, min(min(a, c), min(g, i)));
+    hi += max(hi, max(max(a, c), max(g, i)));
+    float amp = sqrt(clamp(min(lo.g, 2.0 - hi.g) / max(hi.g, 1e-5), 0.0, 1.0));
+    float weight = -amp / mix(8.0, 5.0, sharpening);
+    return vec4(((b + d + f + h) * weight + e.rgb) / (1.0 + 4.0 * weight), e.a);
+}
+
+vec4 finish(ivec2 p) {
+    vec4 c = sharpening > 0.0 ? cas(p) : texel(p);
+    vec3 rgb = clamp(c.rgb, 0.0, 1.0);
+    if (brightness != 1.0) rgb = pow(rgb, vec3(1.0 / brightness));
+    if (contrast != 1.0) rgb = (rgb - 0.5) * contrast + 0.5;
+    if (saturation != 1.0) rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, saturation);
+    return vec4(rgb, c.a);
+}
+
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(o, dst))) return;
@@ -126,7 +187,9 @@ void main() {
     if (mode == 0u) c = sharp_bilinear(p);
     else if (mode == 1u) c = bicubic(p);
     else if (mode == 2u) c = easu(p);
-    else c = rcas(o);
+    else if (mode == 3u) c = rcas(o);
+    else if (mode == 4u) c = fxaa(o);
+    else c = finish(o);
     imageStore(target, o, clamp(c, 0.0, 1.0));
 }
 )glsl";
@@ -188,7 +251,8 @@ ImagePtr OutputFilter::image(VkExtent2D size, unsigned role) {
     return image;
 }
 
-void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, uint32_t mode) {
+void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, uint32_t mode,
+                            const display::Picture &picture) {
     if (!kernel) kernel = std::make_shared<Kernel>(device);
     if (!sets || sets->used == Sets::capacity) sets = std::make_shared<Sets>(device.logical());
     auto &bindings = device.descriptors();
@@ -216,30 +280,54 @@ void OutputFilter::dispatch(Recorder &recorder, const ImagePtr &from, const Imag
     recorder.retain(kernel);
     recorder.retain(sets);
     auto cmd = recorder.bind_compute({});
-    const struct { VkExtent2D src, dst; uint32_t mode; } push{from->extent, to->extent, mode};
+    const struct {
+        VkExtent2D src, dst;
+        uint32_t mode;
+        float sharpening, brightness, contrast, saturation;
+    } push{from->extent, to->extent, mode, picture.sharpening, picture.brightness, picture.contrast, picture.saturation};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindings.compute, abi::kConversionSet, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, bindings.compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (to->extent.width + 7) / 8, (to->extent.height + 7) / 8, 1);
 }
 
-void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter) {
+void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter,
+                        const display::Picture &picture) {
     using enum display::Filter;
     const auto [width, height] = dest.extent;
     const bool upscale = width >= from->extent.width && height >= from->extent.height &&
                          (width > from->extent.width || height > from->extent.height);
-    if (filter == Nearest || filter == Bilinear || (filter == Fsr && !upscale) || !width || !height) {
-        recorder.blit(from, to, dest, filter == Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    const bool blits = filter == Nearest || filter == Bilinear || (filter == Fsr && !upscale);
+    const bool smooths = picture.antialias != display::Antialias::Off, finishes = picture.finishes();
+    const VkFilter blit_filter = filter == Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    if ((blits && !smooths && !finishes) || !width || !height) {
+        recorder.blit(from, to, dest, blit_filter);
         return;
     }
     ++draws;
+    auto source = from;
+    if (smooths) {
+        source = image(from->extent, 2);
+        dispatch(recorder, from, source, kFxaa);
+    }
+    if (blits && !finishes) {
+        recorder.blit(source, to, dest, blit_filter);
+        return;
+    }
     auto out = image(dest.extent, 0);
-    if (filter == Fsr) {
+    if (blits) {
+        recorder.blit(source, out, {{}, dest.extent}, blit_filter);
+    } else if (filter == Fsr) {
         auto edges = image(dest.extent, 1);
-        dispatch(recorder, from, edges, kEasu);
+        dispatch(recorder, source, edges, kEasu);
         dispatch(recorder, edges, out, kRcas);
     } else {
-        dispatch(recorder, from, out, filter == SharpBilinear ? kSharpBilinear : kBicubic);
+        dispatch(recorder, source, out, filter == SharpBilinear ? kSharpBilinear : kBicubic);
+    }
+    if (finishes) {
+        auto finished = image(dest.extent, 3);
+        dispatch(recorder, out, finished, kFinish, picture);
+        out = finished;
     }
     recorder.blit(out, to, dest, VK_FILTER_NEAREST);
 }
