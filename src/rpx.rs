@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
@@ -35,6 +36,15 @@ pub struct Section {
 }
 
 impl Section {
+    fn import_library(&self) -> Option<&str> {
+        (self.kind == SHT_RPL_IMPORTS).then(|| {
+            self.name
+                .trim_start_matches(".fimport_")
+                .trim_start_matches(".dimport_")
+                .trim_end_matches(".rpl")
+        })
+    }
+
     pub fn contains(&self, addr: u32) -> bool {
         addr >= self.addr && addr - self.addr < self.size
     }
@@ -122,13 +132,27 @@ fn cstr(table: &[u8], offset: usize) -> String {
     String::from_utf8_lossy(&tail[..end]).into_owned()
 }
 
+#[derive(Default)]
 struct Symbol {
     value: u32,
     import: Option<usize>,
+    undefined: bool,
 }
 
 impl Rpx {
-    pub fn parse(file: &[u8], shift: Shift, data_exports: &DataExports) -> Result<Rpx, String> {
+    pub fn read(path: &Path) -> Result<Rpx, String> {
+        let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&file).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// A library can have an import section with only a section symbol and no imports.
+    pub fn discover_imports(&mut self) -> Result<(), String> {
+        self.read_symbols(&[], &DataExports::new())?;
+        Ok(())
+    }
+
+    /// Inflate once at link addresses. Discovery and placement both use these sections.
+    fn parse(file: &[u8]) -> Result<Rpx, String> {
         if file.len() < 0x34 || &file[..4] != b"\x7fELF" || file[4] != 1 || file[5] != 2 {
             return Err("not a 32-bit big-endian ELF".into());
         }
@@ -189,11 +213,6 @@ impl Rpx {
         for (section, offset) in sections.iter_mut().zip(name_offsets) {
             section.name = cstr(&shstrtab, offset);
         }
-        let shifts: Vec<u32> = sections.iter().map(|s| shift.of(s)).collect();
-        for (section, delta) in sections.iter_mut().zip(&shifts) {
-            section.addr = section.addr.wrapping_add(*delta);
-        }
-
         let info = sections
             .iter()
             .find(|s| s.kind == SHT_RPL_FILEINFO && s.data.len() >= 0x30)
@@ -207,8 +226,8 @@ impl Rpx {
             0
         };
 
-        let mut rpx = Rpx {
-            entry: entry.wrapping_add(shift.code),
+        Ok(Rpx {
+            entry,
             exports: Vec::new(),
             sda_base,
             sda2_base,
@@ -220,11 +239,33 @@ impl Rpx {
             data_pointers: Vec::new(),
             code_pointers: Vec::new(),
             skipped_relocs: HashMap::new(),
-        };
-        let symbols = rpx.read_symbols(&shifts, data_exports)?;
-        rpx.relocate(&symbols, &shifts)?;
-        rpx.read_exports();
-        Ok(rpx)
+        })
+    }
+
+    /// Export addresses are needed before any module's data imports can be bound.
+    pub fn place(&mut self, shift: Shift) -> Result<Vec<u32>, String> {
+        let shifts: Vec<u32> = self.sections.iter().map(|s| shift.of(s)).collect();
+        for (section, delta) in self.sections.iter_mut().zip(&shifts) {
+            section.addr = section.addr.wrapping_add(*delta);
+        }
+        self.entry = self.entry.wrapping_add(shift.code);
+        if self.sections.iter().any(|s| {
+            s.kind == SHT_RELA
+                && self
+                    .sections
+                    .get(s.info as usize)
+                    .is_some_and(|target| target.kind == SHT_RPL_EXPORTS)
+        }) {
+            let symbols = self.read_symbols(&shifts, &DataExports::new())?;
+            self.relocate(&symbols, &shifts, true)?;
+        }
+        self.read_exports();
+        Ok(shifts)
+    }
+
+    pub fn link(&mut self, shifts: &[u32], data_exports: &DataExports) -> Result<(), String> {
+        let symbols = self.read_symbols(shifts, data_exports)?;
+        self.relocate(&symbols, shifts, false)
     }
 
     /// Export tables: a count, a signature, then (address, name offset) pairs.
@@ -285,21 +326,19 @@ impl Rpx {
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
         for raw in symtab.data.as_chunks::<16>().0 {
-            let name = cstr(strtab, be32(raw, 0) as usize);
             let kind = raw[12] & 0xF;
             let shndx = be16(raw, 14) as usize;
+            let name_offset = be32(raw, 0) as usize;
+            let named = strtab.get(name_offset).is_some_and(|&b| b != 0);
+            let undefined = shndx == 0 && named;
             let value = be32(raw, 4).wrapping_add(shifts.get(shndx).copied().unwrap_or(0));
             let mut import = None;
             if let Some(section) = self.sections.get(shndx)
-                && section.kind == SHT_RPL_IMPORTS
+                && let Some(lib) = section.import_library()
                 && matches!(kind, 1 | 2)
-                && !name.is_empty()
+                && named
             {
-                let lib = section
-                    .name
-                    .trim_start_matches(".fimport_")
-                    .trim_start_matches(".dimport_")
-                    .trim_end_matches(".rpl");
+                let name = cstr(strtab, name_offset);
                 // A variable another loaded module exports is linked to it directly: the code
                 // addresses the variable itself, so it cannot go through an import slot.
                 let is_func = kind == 2 && !(lib == "nsysuvd" && name == "UVD_RootRun");
@@ -308,7 +347,7 @@ impl Rpx {
                 {
                     symbols.push(Symbol {
                         value: addr,
-                        import: None,
+                        ..Symbol::default()
                     });
                     continue;
                 }
@@ -320,22 +359,34 @@ impl Rpx {
                     is_func,
                 });
             }
-            symbols.push(Symbol { value, import });
+            symbols.push(Symbol {
+                value,
+                import,
+                undefined,
+            });
         }
         self.imports = imports;
         Ok(symbols)
     }
 
-    fn relocate(&mut self, symbols: &[Symbol], shifts: &[u32]) -> Result<(), String> {
+    fn relocate(
+        &mut self,
+        symbols: &[Symbol],
+        shifts: &[u32],
+        exports_only: bool,
+    ) -> Result<(), String> {
         for index in 0..self.sections.len() {
             if self.sections[index].kind != SHT_RELA {
                 continue;
             }
             let target = self.sections[index].info as usize;
-            let relocs = std::mem::take(&mut self.sections[index].data);
             if target >= self.sections.len() {
                 return Err("relocation section targets a missing section".into());
             }
+            if (self.sections[target].kind == SHT_RPL_EXPORTS) != exports_only {
+                continue;
+            }
+            let relocs = std::mem::take(&mut self.sections[index].data);
             for raw in relocs.as_chunks::<12>().0 {
                 let offset = be32(raw, 0).wrapping_add(shifts[target]);
                 let info = be32(raw, 4);
@@ -365,6 +416,9 @@ impl Rpx {
                     ));
                 }
                 let data = &mut section.data;
+                if matches!(kind, R_PPC_REL24 | R_PPC_REL14 | R_PPC_EMB_SDA21) && offset & 3 != 0 {
+                    return Err(format!("unaligned instruction relocation at {offset:08X}"));
+                }
                 match kind {
                     R_PPC_NONE => {}
                     R_PPC_ADDR32 => {
@@ -391,14 +445,27 @@ impl Rpx {
                             self.import_branches.insert(offset, import);
                             continue;
                         }
-                        let mask: u32 = if kind == R_PPC_REL24 {
-                            0x03FF_FFFC
+                        let (name, limit) = if kind == R_PPC_REL24 {
+                            ("REL24", 0x0200_0000i32)
                         } else {
-                            0xFFFC
+                            ("REL14", 0x8000i32)
                         };
                         let word = be32(data, at);
                         let delta = value.wrapping_sub(offset);
-                        let word = (word & !mask) | (delta & mask);
+                        let mask = (limit as u32 * 2 - 1) & !3;
+                        // An undefined symbol can denote a null call (the Menu's $UNDEF).
+                        // Encode zero absolutely so it cannot wrap to a different function.
+                        if symbol.undefined && symbol.value == 0 && value == 0 {
+                            let absolute = (word & !mask) | 2;
+                            data[at..at + 4].copy_from_slice(&absolute.to_be_bytes());
+                            continue;
+                        }
+                        if value & 3 != 0 || !(-limit..limit).contains(&(delta as i32)) {
+                            return Err(format!(
+                                "{name} at {offset:08X}: target {value:08X} is unaligned or out of range"
+                            ));
+                        }
+                        let word = (word & !(mask | 2)) | (delta & mask);
                         data[at..at + 4].copy_from_slice(&word.to_be_bytes());
                     }
                     // The instruction addresses small data through r13 or r2, whichever base the
@@ -411,7 +478,13 @@ impl Rpx {
                         let (reg, offset) = match (near(self.sda_base), near(self.sda2_base)) {
                             (Some(delta), _) => (13, delta as u32),
                             (None, Some(delta)) => (2, delta as u32),
-                            _ => (0, value),
+                            _ if i16::try_from(value as i32).is_ok() => (0, value),
+                            _ => {
+                                return Err(format!(
+                                    "SDA21 at {offset:08X}: target {value:08X} is out of range of r13={:08X}, r2={:08X} and zero",
+                                    self.sda_base, self.sda2_base
+                                ));
+                            }
                         };
                         let word = be32(data, at);
                         let word = (word & 0xFFE0_0000) | (reg << 16) | (offset & 0xFFFF);
@@ -493,7 +566,7 @@ mod tests {
         compressed[16..20].copy_from_slice(&0x34u32.to_be_bytes());
         compressed[20..24].copy_from_slice(&2u32.to_be_bytes());
         file.extend(compressed);
-        let error = Rpx::parse(&file, Shift::default(), &DataExports::new()).err();
+        let error = Rpx::parse(&file).err();
         assert!(error.is_some_and(|e| e.contains("section 1")));
     }
 
@@ -501,9 +574,91 @@ mod tests {
         [offset, kind as u32, 0].iter().flat_map(|w| w.to_be_bytes()).collect()
     }
 
+    fn relocated_word(kind: u8, value: u32, base: u32, base2: u32) -> Result<u32, String> {
+        let addr = 0x0200_0000;
+        let mut rpx = Rpx::from_code(addr, addr, &[0]);
+        rpx.sda_base = base;
+        rpx.sda2_base = base2;
+        rpx.sections.push(Section {
+            name: ".rela.text".into(),
+            kind: SHT_RELA,
+            flags: 0,
+            addr: 0,
+            size: 12,
+            data: relocation(kind, addr),
+            link: 0,
+            info: 0,
+        });
+        rpx.relocate(
+            &[Symbol {
+                value,
+                ..Symbol::default()
+            }],
+            &[0, 0],
+            false,
+        )?;
+        Ok(be32(&rpx.sections[0].data, 0))
+    }
+
+    #[test]
+    fn relative_branches_require_an_aligned_signed_displacement() {
+        for (kind, limit) in [(R_PPC_REL14, 0x8000u32), (R_PPC_REL24, 0x0200_0000)] {
+            let pc = 0x0200_0000u32;
+            let branch = |target| relocated_word(kind, target, 0, 0);
+            assert_eq!(branch(pc - limit).unwrap(), limit);
+            assert_eq!(branch(pc + limit - 4).unwrap(), limit - 4);
+            assert!(branch(pc + limit).is_err());
+            assert!(branch((pc - limit).wrapping_sub(4)).is_err());
+            assert!(branch(pc + 2).is_err());
+        }
+    }
+
+    #[test]
+    fn undefined_null_call_uses_an_absolute_branch_and_retains_link() {
+        let addr = 0x0260_E840;
+        let mut rpx = Rpx::from_code(addr, addr, &[0x499F_17C1]);
+        rpx.sections.push(Section {
+            name: ".rela.text".into(),
+            kind: SHT_RELA,
+            flags: 0,
+            addr: 0,
+            size: 12,
+            data: relocation(R_PPC_REL24, addr),
+            link: 0,
+            info: 0,
+        });
+        rpx.relocate(
+            &[Symbol {
+                undefined: true,
+                ..Symbol::default()
+            }],
+            &[0, 0],
+            false,
+        )
+        .unwrap();
+        let word = be32(&rpx.sections[0].data, 0);
+        assert_eq!(crate::ppc::flow(word, addr), crate::ppc::Flow::Call(0));
+    }
+
+    #[test]
+    fn sda_offsets_must_fit_the_selected_runtime_register() {
+        let load = |target| relocated_word(R_PPC_EMB_SDA21, target, 0x1000_0000, 0x2000_0000);
+        assert_eq!(load(0x0FFF_8000).unwrap(), 0xD8000);
+        assert_eq!(load(0x1000_7FFF).unwrap(), 0xD7FFF);
+        assert_eq!(load(0x2000_0004).unwrap(), 0x20004);
+        assert_eq!(load(0xFFFF_8000).unwrap(), 0x8000);
+        assert_eq!(load(0x7FFF).unwrap(), 0x7FFF);
+        for value in [0x0FFF_7FFF, 0x1000_8000, 0x1001_0004, 0x8000, 0xFFFF_7FFF] {
+            assert!(load(value).unwrap_err().contains("SDA21"));
+        }
+    }
+
     #[test]
     fn a_relocation_past_the_end_of_a_sections_data_is_an_error() {
-        let symbols = [Symbol { value: 0x1234, import: None }];
+        let symbols = [Symbol {
+            value: 0x1234,
+            ..Symbol::default()
+        }];
         // (target section data, relocation offset)
         for (kind, offset) in [(SHT_PROGBITS, 0x1006), (SHT_NOBITS, 0x2000)] {
             let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0, 0]);
@@ -533,14 +688,17 @@ mod tests {
                 info: target,
             });
             let shifts = vec![0; rpx.sections.len()];
-            let error = rpx.relocate(&symbols, &shifts).err();
+            let error = rpx.relocate(&symbols, &shifts, false).err();
             assert!(error.is_some_and(|e| e.contains("relocation at")), "section kind {kind}");
         }
     }
 
     #[test]
     fn relocations_that_write_nothing_are_ignored_in_a_bss() {
-        let symbols = [Symbol { value: 0x1234, import: None }];
+        let symbols = [Symbol {
+            value: 0x1234,
+            ..Symbol::default()
+        }];
         for kind in [R_PPC_NONE, 200] {
             let mut rpx = Rpx::from_code(0x1000, 0x1000, &[0, 0]);
             rpx.sections.push(Section {
@@ -563,7 +721,10 @@ mod tests {
                 link: 0,
                 info: 1,
             });
-            assert!(rpx.relocate(&symbols, &[0, 0, 0]).is_ok(), "relocation kind {kind}");
+            assert!(
+                rpx.relocate(&symbols, &[0, 0, 0], false).is_ok(),
+                "relocation kind {kind}"
+            );
         }
     }
 }

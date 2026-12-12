@@ -910,9 +910,14 @@ void stop_context_if_exiting() {
     _longjmp(*tls_vehicle_stop, 1);
 }
 
-void wait_contexts_stopped(Process &process) {
+bool wait_contexts_stopped(Process &process) {
+    uint64_t instance = process.instance;
     Cores &cores = g_cores.of(process);
-    while (!cores.vehicles.empty()) sched_wait(&cores.vehicles);
+    while (!cores.vehicles.empty()) {
+        sched_wait(&cores.vehicles);
+        if (!process_by_instance(instance)) return false;
+    }
+    return true;
 }
 
 bool context_syscall(PPCContext *c, uint32_t addr) {

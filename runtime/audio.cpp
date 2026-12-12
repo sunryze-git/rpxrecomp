@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -112,7 +113,7 @@ bool g_play[kDevices] = {true, true};
 
 // A process's voices and callbacks, under g_audio_lock.
 struct Ax {
-    // started: the voices and streams exist. initialized: between AXInit and AXQuit, which the HOME
+    // started: the voices and audio thread exist. initialized: between AXInit and AXQuit, which the HOME
     // Menu checks before its own AXInit each time it takes the foreground (hbm 0x02140748).
     bool started = false, initialized = false;
     uint32_t voice_block = 0;
@@ -143,7 +144,9 @@ struct Ax {
     // A process that gave up the foreground is not heard.
     std::atomic<bool> background = false;
     // Each process has its own stream; the host device mixes them.
-    SDL_AudioStream *stream = nullptr;
+    std::mutex stream_lock;
+    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream{nullptr, SDL_DestroyAudioStream};
+    bool playing = false, reopen = false;
 };
 ProcessLocal<Ax> g_ax;
 
@@ -212,11 +215,12 @@ int render_samples(Voice &voice, float *out, int samples) {
     const bool loop = voice.loop;
     const bool streaming = voice.streaming;
     const bool streaming_loop = streaming && loop;
-    const uint32_t loop_offset = voice.loop_offset;
-    const uint32_t end_offset = voice.end_offset;
+    // An *Ex call can point into a stream buffer before voice.data.
+    const int32_t loop_offset = voice.loop_offset;
+    const int32_t end_offset = voice.end_offset;
     const double ratio = voice.ratio;
 
-    uint32_t current = voice.current;
+    int64_t current = int32_t(voice.current);
     double fraction = voice.fraction;
     int16_t previous = voice.previous;
     int16_t next = voice.next;
@@ -608,17 +612,16 @@ void audio_thread(PPCContext *c) {
     constexpr int kBytesPerMs = kOutputRate * 2 * sizeof(int16_t) / 1000;
     // Keep one device read plus enough already-mixed audio for a brief host scheduling stall.
     int reserve_ms = 50;
-    SDL_AudioStream *&stream = ax.stream;
     SDL_AudioSpec device_spec{};
     int device_frames = 0;
-    if (stream && SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &device_spec, &device_frames) &&
+    if (std::lock_guard lock(ax.stream_lock);
+        ax.stream && SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(ax.stream.get()), &device_spec, &device_frames) &&
         device_spec.freq > 0 && device_frames > 0) {
         int period_ms = (int)(((int64_t)device_frames * 1000 + device_spec.freq - 1) / device_spec.freq);
         reserve_ms = std::max(reserve_ms, 45 + period_ms);
     }
     const int low_water = reserve_ms * kBytesPerMs;
     const int high_water = (reserve_ms + 20) * kBytesPerMs;
-    bool playing = false;
     uint8_t dirty_buses = 0;
     std::vector<uint32_t> callbacks;
     timespec next;
@@ -688,21 +691,20 @@ void audio_thread(PPCContext *c) {
         // Keep the deadline independent of mixing time and gently refill or drain the queue.
         int64_t step = kFrameNanos;
         int64_t catchup = 0;
-        if (stream) {
+        if (std::lock_guard lock(ax.stream_lock); SDL_AudioStream *stream = ax.stream.get()) {
             SDL_PutAudioStreamData(stream, samples, sizeof samples);
             int queued = SDL_GetAudioStreamQueued(stream);
             if (queued >= 0 && queued < low_water) {
                 int64_t deficit = (low_water - queued) * 1000000ll / kBytesPerMs;
                 catchup = std::min(kMaxCatchupNanos, deficit);
             }
-            if (!playing) {
+            if (!ax.playing) {
                 // SDL opens the stream paused. Prefill it at the guest's normal cadence.
                 if (queued >= low_water) {
-                    playing = SDL_ResumeAudioStreamDevice(stream);
-                    if (!playing) {
+                    ax.playing = SDL_ResumeAudioStreamDevice(stream);
+                    if (!ax.playing) {
                         log_line("cannot start audio playback: %s", SDL_GetError());
-                        SDL_DestroyAudioStream(stream);
-                        stream = nullptr;
+                        ax.stream.reset();
                     }
                 }
             } else if (queued >= 0 && queued < low_water) {
@@ -753,10 +755,20 @@ SDL_AudioStream *open_stream(SDL_AudioStreamCallback feed = nullptr) {
     return stream;
 }
 
+// The audio thread survives AXQuit. Reopen its paused device before the next session.
+void start_stream(Ax &ax) {
+    std::lock_guard lock(ax.stream_lock);
+    ax.stream.reset(open_stream());
+    ax.playing = ax.reopen = false;
+}
+
 // Needs the runtime lock: it allocates guest memory.
 void start() {
     Ax &ax = *g_ax;
-    if (ax.started) return;
+    if (ax.started) {
+        if (ax.reopen) start_stream(ax);
+        return;
+    }
     ax.started = true;
     uint32_t block = system_arena().alloc(kVoiceCount * kVoiceStructSize, 16);
     ax.voice_block = block;
@@ -779,7 +791,7 @@ void start() {
         buffer = system_arena().alloc(kDmaBytes, 32);
         memset(MEM(buffer), 0, kDmaBytes);
     }
-    ax.stream = open_stream();
+    start_stream(ax);
     int core = -1;
     if (GuestThread *caller = current_thread()) core = caller->core;
     else if (PPCContext *c = kernel::running_context()) core = (int)c->core;
@@ -938,6 +950,13 @@ void init(uint32_t renderer) {
 
 } // namespace
 
+void audio_close_stream() {
+    Ax &ax = *g_ax;
+    std::lock_guard lock(ax.stream_lock);
+    ax.stream.reset();
+    ax.reopen = true;
+}
+
 extern "C" void host_SoundEntry(PPCContext *c) {
     // Mode zero uses the module's static work area without a locked-cache allocation.
     if (ARG(1) == 1) RETURN(guest_call(c, bundle_link("DRCVS_Initialize"), 0));
@@ -954,6 +973,7 @@ HLE_UNLOCKED(AXGetInputSamplesPerFrame) { RETURN(g_ax->frame_samples.load()); }
 // The voices stop and are freed and the callbacks are dropped, so the next AXInit starts clean.
 HLE(AXQuit) {
     Ax &ax = *g_ax;
+    audio_close_stream();
     std::lock_guard lock(g_audio_lock);
     ax.initialized = false;
     for (Voice &voice : ax.voices) {

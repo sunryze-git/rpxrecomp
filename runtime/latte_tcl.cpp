@@ -1,5 +1,6 @@
 // Host side of the recompiled TCL hardware exports. AddrLib runs in the bundle.
 #include "avm.h"
+#include "kernel.h"
 #include "latte_cp.h"
 #include "latte_render.h"
 #include "runtime.h"
@@ -48,7 +49,6 @@ struct Driver {
     struct PendingSubmit {
         std::vector<uint8_t> bytes;
         uint32_t flags;
-        uint32_t words;
     };
     std::mutex cp_lock;
     std::mutex inbox_lock;
@@ -62,6 +62,7 @@ struct Driver {
     bool flip_pending = false;
 
     std::mutex retire_lock;
+    std::condition_variable interrupt_cv;
     uint64_t retired{};
     uint64_t reset_gen{};
     std::atomic<uint64_t> retired_atomic{0};
@@ -97,9 +98,9 @@ struct Driver {
             const size_t moved = std::exchange(inbox_words, 0);
             cp_queued_words.fetch_add(uint32_t(moved), std::memory_order_acq_rel);
         }
-        for (const auto &item : batch) {
+        for (auto &item : batch) {
             uint64_t stamp = 0;
-            const bool ok = cp.submit(item.bytes, item.flags, stamp);
+            const bool ok = cp.submit_owned(std::move(item.bytes), item.flags, stamp);
             assert(ok);
             (void)ok;
         }
@@ -132,6 +133,7 @@ struct Driver {
         }
         has_retirements.store(!retirements.empty(), std::memory_order_release);
         has_ready_interrupts.store(!ready_interrupts.empty(), std::memory_order_release);
+        if (!ready_interrupts.empty()) interrupt_cv.notify_one();
     }
 };
 ProcessLocal<Driver> driver;
@@ -309,7 +311,10 @@ void cp_worker(Process *process) {
                 }
             }
         }
-        d.collect();
+        {
+            std::lock_guard guard(d.cp_lock);
+            d.collect();
+        }
         if (busy) continue;
         std::unique_lock lk(d.inbox_lock);
         if (!d.inbox.empty() || std::exchange(d.flip_pending, false) ||
@@ -317,10 +322,13 @@ void cp_worker(Process *process) {
             continue;
         const bool pending = waiting || d.has_retirements.load(std::memory_order_acquire) ||
                              d.cp.has_pending_writes();
-        d.work_cv.wait_for(lk, pending ? std::chrono::microseconds(100) : std::chrono::milliseconds(1), [&] {
-            return !d.inbox.empty() || d.flip_pending ||
-                   process->exiting.load(std::memory_order_acquire);
-        });
+        auto ready = [&] {
+            // Register reads can move an entire submission into the CP before we wake.
+            return !d.inbox.empty() || d.flip_pending || process->exiting.load() ||
+                   (!waiting && d.cp_queued_words.load());
+        };
+        if (pending) d.work_cv.wait_for(lk, std::chrono::microseconds(100), ready);
+        else d.work_cv.wait(lk, ready);
         d.flip_pending = false;
     }
 }
@@ -329,8 +337,6 @@ void cp_worker(Process *process) {
 void ih_service(PPCContext *c) {
     Driver &d = *driver;
     for (;;) {
-        if (d.has_retirements.load(std::memory_order_acquire) || d.cp.has_pending_writes())
-            d.collect();
         if (d.has_ready_interrupts.load(std::memory_order_acquire)) {
             sched_enter();
             dispatch_interrupts(c, d);
@@ -340,8 +346,14 @@ void ih_service(PPCContext *c) {
             sched_enter();
             sched_leave();
         }
-        const bool active = d.has_retirements.load(std::memory_order_acquire) || d.cp.has_pending_writes();
-        system_thread_sleep(c, std::chrono::microseconds(active ? 100 : 250));
+        if (kernel::runs_coreinit()) {
+            // A guest system thread must release its core through OSSleepTicks.
+            const bool active = d.has_retirements.load() || d.cp.has_pending_writes() || d.cp_queued_words.load();
+            system_thread_sleep(c, std::chrono::microseconds(active ? 100 : 1000));
+        } else {
+            std::unique_lock lock(d.retire_lock);
+            d.interrupt_cv.wait(lock, [&] { return !d.ready_interrupts.empty() || current_process().exiting.load(); });
+        }
     }
 }
 
@@ -404,7 +416,12 @@ TCL(TCLSubmitToRing) {
     const uint32_t flags = ld32(ARG(2));
     if (!driver->started) {
         driver->started = true;
-        driver->host_worker = start_host_worker("Latte CP", cp_worker);
+        driver->host_worker = start_host_worker("Latte CP", cp_worker, [](Process *p) {
+            auto &d = driver.of(*p);
+            d.wake();
+            std::lock_guard guard(d.retire_lock);
+            d.interrupt_cv.notify_one();
+        });
         if (driver->host_worker) {
             latte::set_cp_lock(lock_cp, unlock_cp);
             avm::set_flip_wake(wake_cp);
@@ -425,7 +442,7 @@ TCL(TCLSubmitToRing) {
                 RETURN(kTimeout);
             if (fence) ++driver->next_submitted;
             stamp = driver->next_submitted;
-            driver->inbox.push_back({{ring, ring + words * 4u}, flags, uint32_t(qwords)});
+            driver->inbox.push_back({{ring, ring + words * 4u}, flags});
             driver->inbox_words += qwords;
         }
         driver->work_cv.notify_one();
@@ -439,7 +456,7 @@ TCL(TCLSubmitToRing) {
 }
 TCL(TCLReadTimestamp) {
     if (ARG(0) != 1 || !mapped_memory(ARG(1), 8)) RETURN(kInvalid);
-    driver->collect();
+    if (!driver->host_worker) driver->collect();
     st64(ARG(1), driver->retired_atomic.load(std::memory_order_acquire));
     RETURN(0);
 }
@@ -448,13 +465,13 @@ TCL(TCLWaitTimestamp) {
     const bool frame_clock = guest_clock::enabled();
     uint64_t goal = arg_u64(c, 5), start = frame_clock ? guest_clock::host_ticks() : os_ticks(), timeout = arg_u64(c, 7);
     const uint64_t deadline = timeout > UINT64_MAX - start ? UINT64_MAX : start + timeout;
-    driver->collect();
+    if (!driver->host_worker) driver->collect();
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
         uint64_t now = frame_clock ? guest_clock::host_ticks() : os_ticks();
         if (now >= deadline) RETURN(kTimeout);
         const uint64_t step = driver->host_worker ? kTicksPerSecond / 10000 : kTicksPerSecond / 2000;
         hle_wait_until(c, frame_clock ? os_ticks() + 1 : now + std::min<uint64_t>(deadline - now, step));
-        driver->collect();
+        if (!driver->host_worker) driver->collect();
     }
     RETURN(0);
 }
@@ -470,7 +487,9 @@ TCL(TCLWriteRegister) {
     if (ARG(0) >= 0x10000) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
     driver->drain_inbox_locked();
-    RETURN(driver->cp.write(ARG(0) * 4, ARG(1)) ? 0 : kInvalid);
+    if (!driver->cp.write(ARG(0) * 4, ARG(1))) RETURN(kInvalid);
+    if (driver->host_worker && ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000)) driver->wake();
+    RETURN(0);
 }
 TCL(TCLGetInfo) {
     uint32_t info = ARG(0);

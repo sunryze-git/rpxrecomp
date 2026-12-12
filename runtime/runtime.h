@@ -51,6 +51,8 @@ void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void audio_set_volume(float volume);
 // The same for one device's mix before they are summed: 0 the TV, 1 the GamePad. Any thread.
 void audio_set_device_volume(int device, float volume);
+// Releases the calling process's output device. Needs the runtime lock.
+void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log, crash reports and screenshots go to RECOMP_CRASH_DIR, build/run-output
@@ -113,6 +115,9 @@ struct ImportState {
 // touches guest memory acts for one process, set with ProcessScope.
 struct Process {
     static constexpr size_t kMaxLocals = 64;
+    // Guest slots and host addresses can both be reused while a reply or a scan frame is pending.
+    inline static std::atomic<uint64_t> next_instance{1};
+    const uint64_t instance = next_instance.fetch_add(1, std::memory_order_relaxed);
     uint8_t *mem = nullptr; // host address of guest address 0
     const RecompBundle *bundle = nullptr; // the recompiled program it runs
     uint32_t upid = 15;
@@ -126,6 +131,7 @@ struct Process {
     Arena system_arena;
     // Set when the process ends: its threads stop for good the next time they enter the runtime.
     std::atomic<bool> exiting{false};
+    bool reclaiming = false;
     GatherPipe gather[3];
     void *locals[kMaxLocals] = {};
     // An IOSU process to the host's devices (iosu_ipc.cpp): IOSU's memory and no PowerPC code.
@@ -154,6 +160,12 @@ uint32_t bundle_link_or_zero(const char *name);
 inline Arena &system_arena(const char *caller = __builtin_FUNCTION()) { return current_process(caller).system_arena; }
 // Every live process, oldest first.
 const std::vector<Process *> &processes();
+// Revalidate a process after dropping the runtime lock. Its address may have been reused.
+inline Process *process_by_instance(uint64_t instance) {
+    for (Process *process : processes())
+        if (process->instance == instance) return process;
+    return nullptr;
+}
 
 // Makes a process the calling thread's until the scope ends.
 class ProcessScope {
@@ -331,7 +343,7 @@ void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
 void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
 // Starts a host worker thread owned by the current process (tracked by wait_threads_stopped) that
 // does not occupy an emulated PPC core or run guest code. Returns false in single-threaded tests.
-bool start_host_worker(const char *name, void (*body)(Process *));
+bool start_host_worker(const char *name, void (*body)(Process *), void (*wake)(Process *));
 // Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its
 // core runs other threads meanwhile.
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration);
@@ -359,8 +371,10 @@ void wake_threads_for_exit();
 void sched_sleep(uint64_t ticks);
 // With the runtime lock held: the calling thread stops for good when its process is exiting.
 void stop_thread_if_exiting();
-// With the runtime lock held: waits until every host thread of an exiting process has stopped.
-void wait_threads_stopped(Process &process);
+// End the host through its display loop. Called under the runtime lock.
+[[noreturn]] void request_host_exit(int status);
+// Waits under the runtime lock for all host threads to stop. False if another caller reclaimed the slot.
+bool wait_threads_stopped(Process &process);
 // Starts a process's main thread, which runs its program.
 void start_program(Process *process);
 // With the runtime lock held: whether the message queue at a guest address is empty, and a

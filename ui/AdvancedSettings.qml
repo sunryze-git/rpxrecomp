@@ -13,7 +13,7 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: "Rendering changes take effect when you restart Cafe. Keep the defaults unless you see graphics issues or crashes."
+        text: "These changes take effect when you restart Cafe. Keep the rendering defaults unless you see graphics issues or crashes."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
@@ -45,6 +45,17 @@ Column {
             label: "GPU texture conversion"
             checked: values.gpuDetile
             onToggled: Preferences.set("gpuDetile", checked)
+        }
+    }
+
+    SettingGroup { text: "Network" }
+    SettingRow {
+        title: "Internet access"
+        detail: "Let titles connect through this computer's network"
+        CafeSwitch {
+            label: "Internet access"
+            checked: values.network
+            onToggled: Preferences.set("network", checked)
         }
     }
     SettingRow {

@@ -283,8 +283,10 @@ struct PipelineChoice {
     bool is_settled() const { return !optimized.valid(); }
 };
 using Future = std::shared_future<std::shared_ptr<PipelineChoice>>;
+using PipelinePromise = std::promise<std::shared_ptr<PipelineChoice>>;
 struct PipelineSlot {
     Future future;
+    bool from_archive{};
     PipelinePtr ready;
     bool settled{};
     uint64_t last_used{};
@@ -309,6 +311,8 @@ struct WarmArchive {
     std::mutex lock;
     std::mutex save_lock;
     std::map<WarmPipelineKey,Future> ready;
+    std::deque<WarmPipelineKey> completed;
+    const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
     std::map<StageDigest,TranslatedVs> prewarmed_vs;
     std::map<StageDigest,TranslatedPs> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
@@ -317,6 +321,21 @@ struct WarmArchive {
     size_t dirty_since_save{};
     bool save_pending{};
     WarmArchive(Device &device, uint64_t title) : file(device,title) {}
+    void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
+        std::lock_guard guard(lock);
+        completed.push_back(key);
+        promise.set_value(std::move(choice));
+        // In-flight builds must remain discoverable even during a burst of prewarming.
+        if (completed.size() > completed_limit) {
+            ready.erase(completed.front());
+            completed.pop_front();
+        }
+    }
+    void fail(const WarmPipelineKey &key, PipelinePromise &promise) {
+        std::lock_guard guard(lock);
+        ready.erase(key);
+        promise.set_exception(std::current_exception());
+    }
     void save_snapshot(Device &device) {
         std::vector<WarmPipelineRecipe> snapshot;
         {
@@ -614,7 +633,7 @@ struct Packet {
     uint32_t deferred_idx = UINT32_MAX;
     uint32_t tex_first{}, tex_count{};
     uint32_t count{}, instances{};
-    uint16_t attachment_idx{}, dynamic_idx{};
+    uint16_t attachment_idx{}, dynamic_idx{}, back_dynamic_idx = UINT16_MAX;
 };
 ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
                     uint32_t address, uint32_t offset, bool last) {
@@ -916,6 +935,20 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
     extent.height = std::min(extent.height, std::max(1u, target.image->extent.height >> mip));
 }
 
+void polygon_offset(Device &dev, const State &s, DrawState &d, bool back) {
+    const unsigned face = back ? 2 : 0;
+    d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
+    d.bias_slope = s.polygon_offset[face];
+    d.bias_constant = s.polygon_offset[face+1];
+    d.float_bias = false;
+    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
+        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
+        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
+        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
+    }
+    d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
+}
+
 bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, abi::StageData &vs) {
     const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
     const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
@@ -950,17 +983,7 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, ab
     d.back = s.back_stencil ? stencil_state(s.stencil_back, s.stencil_back_mask) : d.front;
     d.front_face = s.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     d.cull = (s.cull_front ? VK_CULL_MODE_FRONT_BIT : 0) | (s.cull_back ? VK_CULL_MODE_BACK_BIT : 0);
-    const bool front = s.polygon_offset_front && !s.cull_front;
-    d.depth_bias = front || (s.polygon_offset_back && !s.cull_back);
-    unsigned face = front ? 0 : 2;
-    d.bias_slope = s.polygon_offset[face];
-    d.bias_constant = s.polygon_offset[face+1];
-    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
-        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
-        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
-        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
-    }
-    d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
+    polygon_offset(dev,s,d,s.cull_front);
     d.line_width = dev.enabled.wideLines ? std::clamp(s.line_width, dev.properties.limits.lineWidthRange[0],
                                                       dev.properties.limits.lineWidthRange[1]) : 1.f;
     std::copy_n(s.blend_constant, 4, d.constants);
@@ -1295,17 +1318,19 @@ struct Raster::Impl {
                 archive.prewarmed_ps.try_emplace(saved.key.fragment, saved.fragment);
                 WarmPipelineRecipe copy = saved;
                 archive.recipes.push_back(std::move(saved));
-                auto key = copy.key;
-                auto fut = compiler.schedule([this,recipe=std::move(copy)] {
+                auto promise = std::make_shared<PipelinePromise>();
+                {
+                    std::lock_guard guard(archive.lock);
+                    archive.ready.emplace(copy.key,promise->get_future().share());
+                }
+                compiler.post([this,recipe=std::move(copy),promise=std::move(promise)] {
                     try {
-                        return build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                        auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                        archive.complete(recipe.key,*promise,std::move(choice));
                     } catch (...) {
-                        std::lock_guard lock(archive.lock);
-                        archive.ready.erase(recipe.key);
-                        throw;
+                        archive.fail(recipe.key,*promise);
                     }
                 });
-                archive.ready.emplace(key, std::move(fut));
             }
         }
     }
@@ -1409,7 +1434,8 @@ struct Raster::Impl {
         return it->second.task;
     }
 
-    Future request_pipeline(Program &program,const PipelineState &state) {
+    Future request_pipeline(Program &program,const PipelineState &state, bool &from_archive) {
+        from_archive = false;
         std::optional<WarmPipelineKey> key;
         if (archive.file.enabled()) {
             if (!program.digests) {
@@ -1423,17 +1449,21 @@ struct Raster::Impl {
             key = WarmPipelineKey{program.digests->first,program.digests->second,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
+                from_archive = true;
                 return found->second;
             }
         }
         if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
         if (!program.compiled_ps) program.compiled_ps = compile(program.ps,pixel_modules,archive.prewarmed_ps);
-        auto pipe_promise = std::make_shared<std::promise<std::shared_ptr<PipelineChoice>>>();
+        auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
             std::lock_guard lock(archive.lock);
             auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future);
-            if (!inserted) return it->second;
+            if (!inserted) {
+                from_archive = true;
+                return it->second;
+            }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);
         auto vs_task = program.compiled_vs;
@@ -1470,16 +1500,14 @@ struct Raster::Impl {
                             }
                         }
                     }
-                    pipe_promise->set_value(std::move(choice));
                     if (trigger_save) {
                         compiler.post([this] { archive.save_snapshot(device); }, true);
                     }
+                    if (key) archive.complete(*key,*pipe_promise,std::move(choice));
+                    else pipe_promise->set_value(std::move(choice));
                 } catch (...) {
-                    if (key) {
-                        std::lock_guard lock(archive.lock);
-                        archive.ready.erase(*key);
-                    }
-                    pipe_promise->set_exception(std::current_exception());
+                    if (key) archive.fail(*key,*pipe_promise);
+                    else pipe_promise->set_exception(std::current_exception());
                 }
             });
         };
@@ -1835,7 +1863,7 @@ struct Raster::Impl {
             }
             if (!draw.ready) continue;
             active = true;
-            // Merge exact VS/FS consumer stages per texture before queuing read barriers.
+            // Each descriptor slot identifies a particular image view and layout.
             for (uint32_t ti = draw.tex_first, te = draw.tex_first + draw.tex_count; ti < te; ++ti) {
                 const auto &t = all_textures[ti];
                 const auto img_idx = t.image->index;
@@ -1855,7 +1883,7 @@ struct Raster::Impl {
                 depth_feedback_stages |= image_stages[t.image->index];
                 continue;
             }
-            r.queue_image_access(images[t.view.batch_idx], t.view.range, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout,
                 image_stages[t.image->index], VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         r.bind_graphics(slots_to_bind);
@@ -1930,6 +1958,25 @@ struct Raster::Impl {
                 last_ib_off = indices.offset;
             }
             vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, 0, sizeof(draw.push), &draw.push);
+            if (draw.back_dynamic_idx != UINT16_MAX) {
+                // Keep primitive order for blending and stencil. Only one of the two passes survives culling.
+                const bool strip = draw_states[draw.dynamic_idx].primitive == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                for (uint32_t instance = 0; instance < draw.instances; ++instance) {
+                    for (uint32_t first = 0; first+2 < draw.count; first += strip ? 1 : 3) {
+                        for (auto idx : {draw.dynamic_idx,draw.back_dynamic_idx}) {
+                            auto dyn = draw_states[idx];
+                            if (strip && (first & 1)) dyn.front_face = dyn.front_face == VK_FRONT_FACE_CLOCKWISE
+                                ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+                            dyn.record(device,cmd,has_last_dynamic ? &last_dynamic : nullptr);
+                            last_dynamic = dyn;
+                            has_last_dynamic = true;
+                            vkCmdDrawIndexed(cmd,3,1,first,0,instance);
+                        }
+                    }
+                }
+                last_dynamic_idx = UINT16_MAX;
+                continue;
+            }
             if (!has_last_dynamic || draw.dynamic_idx != last_dynamic_idx) {
                 const auto &dyn = draw_states[draw.dynamic_idx];
                 dyn.record(device, cmd, has_last_dynamic ? &last_dynamic : nullptr);
@@ -2107,6 +2154,9 @@ struct Raster::Impl {
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
+            if (use.comparison && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
+                                   !resources.supports_depth_comparison(v_fmt)))
+                throw std::invalid_argument("unsupported GX2 shadow texture comparison");
             const ImagePtr *v_owner = bview.owner;
             VkImageLayout tex_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (bview.target_token) {
@@ -2121,7 +2171,11 @@ struct Raster::Impl {
                 bool overlaps_color = false;
                 for (unsigned ci = 0; !overlaps_color && ci < att.color_count; ++ci)
                     if (overlaps_att(att.colors[ci])) overlaps_color = true;
+                const auto &depth = att.depth.range;
                 const bool use_depth_feedback = overlaps_depth && !overlaps_color && !depth_writes &&
+                    !(v_range.aspectMask & ~depth.aspectMask) &&
+                    v_range.baseMipLevel == depth.baseMipLevel && v_range.levelCount == depth.levelCount &&
+                    v_range.baseArrayLayer == depth.baseArrayLayer && v_range.layerCount == depth.layerCount &&
                     depth_feedback_aspects && device.attachment_feedback_loop_dynamic &&
                     att.depth.image && (att.depth.image->info.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
                 if (use_depth_feedback) {
@@ -2858,11 +2912,10 @@ struct Raster::Impl {
         GeometryKey index_key{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
                               count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
                               (uint32_t(last && !device.provoking_last)<<2)};
-        const IndexBinding *index_ptr = resources.index_data_ptr(index_key,[&] {
+        const auto index = resources.index_data(index_key,[&] {
             return indices_for(regs,mode,count,type,address,offset,last && !device.provoking_last);
         });
-        if (!index_ptr || !index_ptr->count) return;
-        const auto &index = *index_ptr;
+        if (!index.count) return;
         state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
         state.clamp_z = regs && regs->clip_disabled;
@@ -3049,7 +3102,7 @@ struct Raster::Impl {
                     }
                 }
                 ++counts.pipelines;
-                slot.future = request_pipeline(prog,state);
+                slot.future = request_pipeline(prog,state,slot.from_archive);
             }
             prog.last_state = state;
             prog.last_slot = &slot;
@@ -3058,6 +3111,15 @@ struct Raster::Impl {
             slot_ptr->last_used = ++prog.pipeline_epoch;
         }
         auto &slot = *slot_ptr;
+        // A draw can retain an in-flight prewarm even after the archive drops a failed build.
+        if (slot.from_archive && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            slot.from_archive = false;
+            try {
+                slot.future.get();
+            } catch (...) {
+                slot.future = request_pipeline(prog,state,slot.from_archive);
+            }
+        }
         // A sampled render target, BC block alias or feedback snapshot needs its
         // producer first. Independent uploads populate new immutable images.
         auto samples_pending = [&](uint16_t tex_mask, const Texture *textures, const bool *bound) {
@@ -3116,13 +3178,21 @@ struct Raster::Impl {
             att_idx = uint16_t(batch_attachments.size());
             batch_attachments.push_back(att);
         }
-        uint16_t dyn_idx;
-        if (!batch_draw_states.empty() && same_draw_state(batch_draw_states.back(), dyn)) {
-            dyn_idx = uint16_t(batch_draw_states.size() - 1);
-        } else {
-            dyn_idx = uint16_t(batch_draw_states.size());
-            batch_draw_states.push_back(dyn);
+        uint16_t back_dyn_idx = UINT16_MAX;
+        if (!dyn.cull && topology_class(dyn.primitive) == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+            (s.polygon_offset_front != s.polygon_offset_back ||
+             (s.polygon_offset_front && (s.polygon_offset[0] != s.polygon_offset[2] ||
+                                         s.polygon_offset[1] != s.polygon_offset[3])))) {
+            auto back = dyn;
+            back.cull = VK_CULL_MODE_FRONT_BIT;
+            polygon_offset(device,s,back,true);
+            back_dyn_idx = uint16_t(batch_draw_states.size());
+            batch_draw_states.push_back(back);
+            dyn.cull = VK_CULL_MODE_BACK_BIT;
         }
+        if (batch_draw_states.empty() || !same_draw_state(batch_draw_states.back(),dyn))
+            batch_draw_states.push_back(dyn);
+        const uint16_t dyn_idx = uint16_t(batch_draw_states.size()-1);
         abi::PushConstants push{};
         push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft);
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft);
@@ -3221,6 +3291,7 @@ struct Raster::Impl {
         pkt.instances = instances;
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
+        pkt.back_dynamic_idx = back_dyn_idx;
     }
 };
 

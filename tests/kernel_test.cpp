@@ -91,6 +91,7 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 }
 void ppc_log_write(const char *, size_t) {}
 void sched_enter() { g_lock.lock(); }
+[[noreturn]] void request_host_exit(int) { abort(); }
 void sched_leave() { g_lock.unlock(); }
 void sched_notify(const void *) { g_wake.notify_all(); }
 void wake_threads_for_exit() { sched_notify(); }
@@ -154,6 +155,9 @@ bool kernel::kernel_info(uint32_t, uint32_t, uint32_t) { return false; }
 bool kernel::context_syscall(PPCContext *, uint32_t) { return false; }
 void kernel::wake_cores(Process &) {}
 void kernel::end_contexts(Process &) {}
+void audio_close_stream() {
+    if (!current_process().exiting) throw std::runtime_error("closed a running title's stream");
+}
 void ios::close_process() {}
 int32_t iosu::launch_title(uint32_t, uint64_t, CodegenInfo &area) {
     area = g_prepared_codegen;
@@ -240,6 +244,9 @@ void test_boot() {
     }
     sched_leave();
     CHECK(g_root.upid == 1);
+    // A standalone program has no loader to resolve the default-title sentinel.
+    CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError);
+    CHECK(result(g_root, 0x2B, {0, 0}) == kError);
     // coreinit's bucket and driver setup run, then the host driver registers with the real
     // OSDriver_Register: (module, order, functions, context).
     CHECK(g_guest_calls.size() == 3);
@@ -412,9 +419,10 @@ void test_waits() {
 }
 
 // The whole system's loader, for the titles that have a program in these tests.
+bool g_menu_available = true;
 bool has_title(uint64_t title) {
-    return title == kMenuTitle || title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle ||
-           title == kBrowserTitle;
+    if (title == kMenuTitle) return g_menu_available;
+    return title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle || title == kBrowserTitle;
 }
 Process *load(uint64_t title) {
     if (title == kMenuTitle) return &g_returned_menu;
@@ -446,6 +454,9 @@ void test_launch() {
     }
     sched_leave();
     CHECK(message(g_master) == kernel::kExit);
+    // A failed second launch must leave the prepared title intact.
+    CHECK(result(g_master, 0x2B, {0x00050010, 0x1004FFFF}) == kError);
+    CHECK(message(g_master) == kernel::kNoMessage);
     // Root's own request (OSLaunchTitlel(-1, -3)) keeps that title; RECYCLE waits for the master.
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_root) == kernel::kNoMessage);
@@ -517,6 +528,21 @@ void test_home_menu() {
     CHECK(message(g_home_menu) == kernel::kAcquire);
     CHECK(result(g_home_menu, 0x6A) == 0);
 
+    // Close Software needs the configured Menu even when boot chose another title.
+    g_menu_available = false;
+    CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD}) == kError);
+    CHECK(result(g_home_menu, 0x2B, {0, 0}) == kError);
+    {
+        ProcessScope scope(&g_home_menu);
+        strcpy((char *)MEM(kBuffer), "/vol/storage_mlc01/sys/title/00050010/10040100");
+        PPCContext c{};
+        g_functions.at("OSLaunchTitlel")(&c);
+        CHECK(c.r[3] == kError);
+    }
+    CHECK(result(g_home_menu, 0x62, {kBuffer, 48}) == kError);
+    CHECK(message(g_settings) == kernel::kNoMessage);
+    CHECK(message(g_home_menu) == kernel::kNoMessage);
+    g_menu_available = true;
     CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_settings) == kernel::kExit);
     CHECK(message(g_home_menu) == kernel::kNoMessage);

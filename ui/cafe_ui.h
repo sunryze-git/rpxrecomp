@@ -61,6 +61,8 @@ struct CafeUiHost {
     void (*key)(void *user, int qt_key, bool down);
     // The same screens as the last frame of this view.
     void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
+    // Pump SDL on the main thread. Returns milliseconds until the next poll, or zero on quit.
+    int (*poll_events)(void *user);
 };
 
 // Before anything else: calls set for each environment variable the user's saved engine settings stand

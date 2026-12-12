@@ -32,7 +32,7 @@ constexpr auto kVsyncPeriod = std::chrono::microseconds(16667);
 
 struct ScanOutput {
     ScanBuffer buffer;
-    Process *owner = nullptr;
+    uint64_t owner = 0;
     uint32_t pitch_pixels = 0;
     uint32_t depth = 2;
     float dc_gamma = 1.f;
@@ -94,7 +94,7 @@ void scan_flip(int output, uint32_t addr) {
     {
         std::lock_guard lock(g_scan_lock);
         ScanBuffer &buffer = g_scan[output].buffer;
-        g_scan[output].owner = &current_process();
+        g_scan[output].owner = current_process().instance;
         buffer.addr = addr & ~255u;
         uint32_t pitch = g_scan[output].pitch_pixels;
         if (!pitch) pitch = (buffer.width + 31) / 32 * 32;
@@ -204,7 +204,7 @@ bool avm::scan_buffers(ScanBuffer (&out)[2]) {
     if (g_vsync->in_vblank) return false;
     for (unsigned i = 0; i < 2; i++) {
         const auto &pipe = g_scan[i];
-        out[i] = pipe.enabled && pipe.owner == &current_process() ? pipe.buffer : ScanBuffer{};
+        out[i] = pipe.enabled && pipe.owner == current_process().instance ? pipe.buffer : ScanBuffer{};
     }
     return true;
 }

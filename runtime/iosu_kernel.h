@@ -61,6 +61,8 @@ int32_t wait(Lock &lock, WaitList *list);
 void wake(Thread *thread, int32_t result);
 // iosu_ipc.cpp: a thread that ends no longer waits for the replies to its requests.
 void ipc_forget_waiter(Thread *thread);
+// A manager queue or the IPC request pool has space again. Needs the IOSU lock.
+void ipc_retry_closes();
 // Runs `body` without the kernel lock, under the runtime lock, as the current thread: for
 // calls into the host's devices and into the PowerPC side.
 template <typename Body> auto outside(Lock &lock, Body body);

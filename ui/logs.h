@@ -3,6 +3,17 @@
 #include <QAbstractListModel>
 #include <QQmlEngine>
 #include <deque>
+#include <thread>
+
+class LogCapture {
+    int original = -1;
+    int writer = -1;
+    std::thread reader;
+
+public:
+    LogCapture();
+    ~LogCapture();
+};
 
 class LogModel : public QAbstractListModel {
     Q_OBJECT
@@ -17,9 +28,6 @@ public:
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
-
-    // Sends standard error through a pipe that this reads, and still writes it to the original.
-    static void capture();
 
 private:
     struct Line {

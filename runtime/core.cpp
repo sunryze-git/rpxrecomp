@@ -2,6 +2,7 @@
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
+#include "ios.h"
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -220,6 +221,10 @@ Process::~Process() {
     std::erase(g_processes, this);
     const auto &types = process_local_types();
     for (size_t i = 0; i < types.size(); i++) types[i].destroy(locals[i]);
+    if (code_table && *bundle->code_table == code_table) {
+        *bundle->code_table = nullptr;
+        *bundle->code_size = 0;
+    }
     free(code_table);
 }
 
@@ -305,7 +310,8 @@ void fatal(const char *format, ...) {
     vsnprintf(message, sizeof message, format, args);
     va_end(args);
     crash_report(message);
-    exit(1);
+    // Fatal errors can occur inside the renderer, where normal teardown cannot run.
+    std::_Exit(1);
 }
 
 namespace {
@@ -756,15 +762,18 @@ const RecompBundle *load_program(const std::string &path) {
 Process *create_program(const RecompBundle *bundle) {
     // A new process takes the address space of an ended one in its slot. Wait until its threads
     // and contexts have stopped and release its renderer state before unmapping.
-    for (size_t i = 0; i < processes().size(); ++i) {
-        Process *old = processes()[i];
-        if (!old->exiting || old->mem != (uint8_t *)bundle->mem_base) continue;
-        wait_threads_stopped(*old);
-        kernel::wait_contexts_stopped(*old);
+    for (Process *old : processes()) {
         if (old->mem != (uint8_t *)bundle->mem_base) continue;
+        // A waiter can exit without returning from sched_wait. Claim only for the renderer
+        // release, which may temporarily drop the runtime lock without running exit checks.
+        if (!old->exiting || !wait_threads_stopped(*old) || !kernel::wait_contexts_stopped(*old) || old->reclaiming)
+            return nullptr;
+        old->reclaiming = true;
         gx2::release_process(*old);
+        if (g_summary) print_import_summary(*old);
         munmap(old->mem, 1ull << 32);
-        old->mem = nullptr;
+        delete old;
+        break;
     }
     Process *process = new Process;
     process->bundle = bundle;
@@ -840,7 +849,7 @@ uint64_t coldboot_title() {
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
 void start_console(const char *argument) {
-    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"));
+    iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"), ios::start_offline_processes);
     bool system = argument == nullptr;
     const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
     if (system) {
@@ -850,6 +859,11 @@ void start_console(const char *argument) {
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);
     ProcessScope scope(process);
+    if (system) {
+        uint64_t menu = default_title();
+        if (!has_title(menu))
+            log_line("HOME cannot return to default title %016llX: no recompiled program", (unsigned long long)menu);
+    }
     // root.rpx runs as root; any other program as the foreground application.
     bool root = strcmp(bundle->modules[0].name, "root") == 0;
     if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);

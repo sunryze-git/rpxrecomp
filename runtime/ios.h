@@ -131,6 +131,10 @@ struct Registration {
     Registration(const char *prefix, std::unique_ptr<Device> device) { register_device(prefix, std::move(device)); }
 };
 
+// What the processes behind the offline network services (ios_offline.cpp) do as they start, for those
+// the IOSU bundle does not have, given its PIDs a bit each.
+void start_offline_processes(uint32_t recompiled);
+
 // The calls behind IOS_Open, IOS_Close, IOS_Ioctl and IOS_Ioctlv. A handle is what open returns.
 int32_t open(const char *path, uint32_t mode);
 int32_t close(int32_t handle);

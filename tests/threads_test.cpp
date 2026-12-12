@@ -32,7 +32,9 @@ __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void crash_thread_init() {}
+bool gx2::finish_renderer() { return host_workers.empty(); }
 namespace display {
+int run() { return 0; }
 void quit(int) {}
 } // namespace display
 const std::vector<Process *> &processes() {
@@ -480,6 +482,24 @@ int task_count() {
     return count;
 }
 
+bool test_display_exit() {
+    alarm(5);
+    TestProcess test;
+    static std::atomic<bool> wake, finished;
+    test.enter();
+    start_host_worker("display test", [](Process *p) {
+        wake.wait(false);
+        finished = p->exiting.load();
+    }, [](Process *) {
+        wake = true;
+        wake.notify_one();
+    });
+    test.leave();
+    std::atexit([] { if (!finished || !host_workers.empty()) _exit(1); });
+    threads_run_display();
+    return false;
+}
+
 // The host threads of an exited process end, and its guest threads are freed.
 bool test_exited_process_threads() {
     TestProcess &test = *new TestProcess;
@@ -491,6 +511,9 @@ bool test_exited_process_threads() {
     test.leave();
     usleep(50000);
     int running = task_count();
+    test.enter();
+    test.call(impl_OSSuspendThread, 0x30004000);
+    test.leave();
     sched_enter();
     test.process.exiting = true;
     wake_threads_for_exit();
@@ -570,7 +593,7 @@ int main() {
     bool signal_none = run(test_signal_all_without_waiters);
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
-    bool exited = run(test_exited_process_threads);
+    bool exited = run(test_exited_process_threads) && run(test_display_exit);
     bool band = run(test_coreinit_system_thread_band);
     if (!interrupts || !affinity || !suspend || !signal_all || !signal_none || !mutexes || !alarm || !exited || !band) return 1;
     puts("threads_test: ok");
