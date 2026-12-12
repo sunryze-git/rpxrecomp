@@ -273,7 +273,7 @@ void copy_bc_blocks(Device &device, Recorder &r, const ImagePtr &from, const Ima
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.bufferMemoryBarrierCount = 1;
     dep.pBufferMemoryBarriers = &bar;
-    vkCmdPipelineBarrier2(cmd, &dep);
+    device.cmd_pipeline_barrier2(cmd, &dep);
     if (decoder) {
         VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         ai.buffer = buffer->handle;
@@ -588,7 +588,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     push.copy_image_slot = source->index;
     // Descriptor acquisition may submit the old command buffer under pressure.
     auto cmd = recorder.commands();
-    vkCmdBeginRendering(cmd,&info);
+    device.cmd_begin_rendering(cmd,&info);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle);
     DrawState dynamic{};
     dynamic.viewport = {0,0,float(size.width),float(size.height),0,1};
@@ -599,7 +599,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     dynamic.record(device, cmd);
     vkCmdPushConstants(cmd,device.descriptors().graphics,Bindings::stages,0,sizeof(push),&push);
     vkCmdDraw(cmd,3,1,0,0);
-    vkCmdEndRendering(cmd);
+    device.cmd_end_rendering(cmd);
     recorder.notify_graphics_state_dirty();
 }
 VkSampleCountFlags Resources::supported_samples(VkFormat format, VkImageUsageFlags attachment) {
@@ -621,14 +621,7 @@ VkFormat Resources::depth_format() {
 }
 
 bool Resources::supports_depth_comparison(VkFormat format) {
-    auto [it,inserted] = depth_comparison_formats.try_emplace(format);
-    if (inserted) {
-        VkFormatProperties3 features{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
-        VkFormatProperties2 props{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,&features};
-        vkGetPhysicalDeviceFormatProperties2(device.gpu(),format,&props);
-        it->second = features.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
-    }
-    return it->second;
+    return device.depth_comparison(format);
 }
 
 BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
@@ -1044,8 +1037,8 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         rendering.renderArea.extent = flat->extent;
         rendering.layerCount = 1;
         rendering.pDepthAttachment = rendering.pStencilAttachment = &attachment;
-        vkCmdBeginRendering(recorder.commands(),&rendering);
-        vkCmdEndRendering(recorder.commands());
+        device.cmd_begin_rendering(recorder.commands(),&rendering);
+        device.cmd_end_rendering(recorder.commands());
         image = std::move(flat);
         src_layer = 0;
     }
@@ -2626,7 +2619,7 @@ bool Resources::detile(const Surface &s, const ImagePtr &image) {
     VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dependency.bufferMemoryBarrierCount = 1;
     dependency.pBufferMemoryBarriers = &barrier;
-    vkCmdPipelineBarrier2(cmd,&dependency);
+    device.cmd_pipeline_barrier2(cmd,&dependency);
     const VkImageSubresourceRange range{color_aspect,0,1,0,1};
     const auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     recorder.image_access(image,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);

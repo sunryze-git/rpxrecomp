@@ -1397,7 +1397,7 @@ struct DirectSpvTranslator {
         const bool need_bools = uses_bool_const;
         const bool need_sr0 = is_vs && snap.vertex_id && ((r0_read_ch_mask & 2u) != 0u);
         const bool need_sr1 = is_vs && snap.vertex_id && ((r0_read_ch_mask & 4u) != 0u);
-        const bool need_vp = is_vs && !in_run_vertex;
+        const bool need_vp = (is_vs && !in_run_vertex) || (is_ps && ps_ref->caps.uses_frag_coord);
         const bool need_alpha = (is_vs && snap.points && !in_run_vertex) || (is_ps && (colors_written_mask & 1u));
         if (!(need_alu || need_blks || need_tex || need_loops || need_bools || need_sr0 || need_sr1 || need_vp || need_alpha))
             return;
@@ -4762,7 +4762,11 @@ struct DirectSpvTranslator {
             }
             if (ps_ref->caps.uses_frag_coord) {
                 uint32_t dst_r = (snap.regs[2] >> 10) & 31u;
-                main_fn.store(reg_vec_ptr(main_fn, dst_r), main_fn.load(m.t_v4f(), v_gl_FragCoord));
+                // Scaled render targets map gl_FragCoord back to guest pixels.
+                uint32_t fc = main_fn.load(m.t_v4f(), v_gl_FragCoord);
+                uint32_t scale = main_fn.res(m.t_v4f(), spv::Op::OpVectorShuffle, main_fn.hoisted_vp,
+                                                m.c_comp(m.t_v4f(), {m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f)}), 0u, 1u, 4u, 4u);
+                main_fn.store(reg_vec_ptr(main_fn, dst_r), main_fn.res(m.t_v4f(), spv::Op::OpFMul, fc, scale));
             }
             if (uses_frag_depth) {
                 uint32_t fcz = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Input, m.t_f32()), v_gl_FragCoord, m.c_u32(2u)));
