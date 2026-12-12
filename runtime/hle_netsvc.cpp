@@ -12,6 +12,8 @@ namespace {
 constexpr uint32_t kSuccess = 0;
 // Placeholder failure nn::Result (not the real system code); callers only test the top bit.
 constexpr uint32_t kResultNoConfig = 0xA0D1FA00;
+constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C980;
+ProcessLocal<uint32_t> g_ac_initialize_count;
 
 constexpr uint32_t kCurlCouldntConnect = 7;
 constexpr uint32_t kCurlHandleSize = 16;
@@ -48,16 +50,43 @@ uint32_t configured_id(uint32_t &id, const char *item) {
 
 } // namespace
 
-HLE(Initialize__Q2_2nn2acFv) { RETURN(kSuccess); }
-HLE(Finalize__Q2_2nn2acFv) {}
+HLE(Initialize__Q2_2nn2acFv) {
+    ++*g_ac_initialize_count;
+    RETURN(kSuccess);
+}
+HLE(Finalize__Q2_2nn2acFv) {
+    if (*g_ac_initialize_count) --*g_ac_initialize_count;
+}
 HLE(CloseAll__Q2_2nn2acFv) { RETURN(kSuccess); }
 HLE(Connect__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
 HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(kResultNoConfig); }
-HLE(ACInitialize) { RETURN(kSuccess); }
+HLE(ACInitialize) { impl_Initialize__Q2_2nn2acFv(c); }
+HLE(ACFinalize) { impl_Finalize__Q2_2nn2acFv(c); }
+HLE(Close__Q2_2nn2acFv) { RETURN(*g_ac_initialize_count ? kSuccess : kAcNotInitialized); }
+HLE(ACClose) { impl_Close__Q2_2nn2acFv(c); }
+HLE(IsApplicationConnected__Q2_2nn2acFPb) {
+    if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
+    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    st8(ARG(0), 0);
+    RETURN(kSuccess);
+}
+HLE(GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) {
+    if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
+    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    st32(ARG(0), 0);
+    RETURN(kSuccess);
+}
+HLE(GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { impl_GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status(c); }
+HLE(GetAssignedAddress__Q2_2nn2acFPUl) {
+    if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
+    RETURN(ARG(0) ? kResultNoConfig : kAcInvalidPointer);
+}
+HLE(ACGetAssignedAddress) { impl_GetAssignedAddress__Q2_2nn2acFPUl(c); }
+HLE(GetAssignedSubnet__Q2_2nn2acFPUl) { impl_GetAssignedAddress__Q2_2nn2acFPUl(c); }
 HLE(ACConnectAsync) { RETURN(kResultNoConfig); }
 HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
 HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
-    if (!ARG(0)) RETURN(0xC0D0C980);
+    if (!ARG(0)) RETURN(kAcInvalidPointer);
     st8(ARG(0), 0);
     if (ARG(1)) st32(ARG(1), 0);
     RETURN(kSuccess);
@@ -193,6 +222,7 @@ namespace {
 ProcessLocal<uint32_t> g_ndm_initialize_count;
 // Daemon suspension is kept by IOSU's NDM, for every process; the library only forwards the mask.
 uint32_t g_ndm_suspended_mask = 0;
+bool g_ndm_all_suspended = false;
 
 constexpr uint32_t kNdmStatusIdle = 1;
 constexpr uint32_t kNdmStatusSuspended = 3;
@@ -222,10 +252,20 @@ HLE(ResumeDaemons__Q2_2nn3ndmFUi) {
     RETURN(kSuccess);
 }
 HLE(EnableResumeDaemons__Q2_2nn3ndmFv) { RETURN(kSuccess); }
+HLE(SuspendDaemonsAndDisconnectIfWireless__Q2_2nn3ndmFv) {
+    if (!*g_ndm_initialize_count) RETURN(kNdmNotInitialized);
+    g_ndm_all_suspended = true;
+    RETURN(kSuccess);
+}
+HLE(ResumeDaemonsAndConnect__Q2_2nn3ndmFv) {
+    if (!*g_ndm_initialize_count) RETURN(kNdmNotInitialized);
+    g_ndm_all_suspended = false;
+    RETURN(kSuccess);
+}
 HLE(GetDaemonStatus__Q2_2nn3ndmFPQ4_2nn3ndm7IDaemon6StatusQ4_2nn3ndm4Cafe10DaemonName) {
     if (ARG(0)) {
         uint32_t daemon = ARG(1);
-        uint32_t status = (daemon < 32 && (g_ndm_suspended_mask & (1u << daemon)))
+        uint32_t status = (daemon < 32 && (g_ndm_all_suspended || (g_ndm_suspended_mask & (1u << daemon))))
             ? kNdmStatusSuspended
             : kNdmStatusIdle;
         st32(ARG(0), status);
