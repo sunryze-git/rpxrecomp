@@ -26,6 +26,7 @@ namespace kernel {
 // area, is the first 40 MiB; copy data, transition audio, saved frames and a control page follow.
 constexpr uint32_t kBucketBase = 0xE0000000, kBucketSize = 0x04000000;
 constexpr uint32_t kBucketFreeAreaSize = 0x02800000;
+constexpr uint32_t kOverlayBase = 0xA0000000, kOverlaySize = 0x1C000000;
 
 // The console type word (OSGetConsoleType). __OSDeviceInit (0x02008B8C) accepts only 3 in the ASIC
 // nibble (mask 0x0F000000) and panics otherwise. The other bits are not known and stay 0.

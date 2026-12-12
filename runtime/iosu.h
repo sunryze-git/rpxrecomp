@@ -20,10 +20,11 @@ void set_ppc_execute(uint8_t value);
 // launches it into the process's RAM partition, which sets the title the process's requests carry,
 // its file system access and its policies. The launch waits for MCP with the runtime lock held and
 // returns its error; the close at the end does not wait. Without IOSU processes both do nothing.
-struct CodegenInfo {
-    uint32_t size = 0, core = 0;
+struct TitleMemory {
+    uint32_t codegen_size = 0, codegen_core = 0;
+    bool overlay_arena = false;
 };
-int32_t launch_title(uint32_t upid, uint64_t title_id, CodegenInfo &codegen);
+int32_t launch_title(uint32_t upid, uint64_t title_id, TitleMemory &memory);
 void close_title(uint32_t upid);
 
 // The GamePad's HOME button, seen by the foreground process's VPADRead: reported to AUXIL's /dev/im
