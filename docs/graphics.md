@@ -65,7 +65,7 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 
 ## Internal resolution
 
-Settings > Graphics > Internal resolution draws guest render targets at 0.5x to 4x their size, in
+Settings → Graphics → Internal resolution draws guest render targets at 0.5x to 4x their size, in
 steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each
 target gets a scaled copy. Draws and clears go to the copy. Normalized texture reads, including
 shadow comparisons, and the TV and GamePad outputs can use it directly. Guest transfers, size
@@ -87,7 +87,7 @@ freed the next time the target is drawn.
 
 ## Anisotropic filtering
 
-Settings > Graphics > Anisotropic filtering takes up to 2, 4, 8 or 16 samples along a texture's
+Settings → Graphics → Anisotropic filtering takes up to 2, 4, 8 or 16 samples along a texture's
 slope, so floors and walls seen at an angle stay sharp. A valid `RECOMP_LATTE_ANISOTROPY` (1, 2, 4, 8
 or 16) sets the same level and overrides the setting. It applies to samplers with linear
 minification and mipmaps, and not to depth comparisons, so point-sampled text and sprites keep their
@@ -97,7 +97,7 @@ samplers resolved from the next draw on.
 
 ## Output scaling
 
-Settings > Display > Scaling picks the filter that scales the TV and GamePad pictures to their place
+Settings → Display → Scaling picks the filter that scales the TV and GamePad pictures to their place
 in the window. A valid `RECOMP_OUTPUT_FILTER` sets the same filter and overrides the setting.
 
 - Nearest and Bilinear (the default) blit the picture straight into the window's image.
@@ -112,7 +112,7 @@ The filter applies to the composed output only. Internal resolution changes what
 
 ### Picture effects
 
-The rest of the Picture group on Settings > Display works on each picture as it is shown. All are off
+The rest of the Picture group on Settings → Display works on each picture as it is shown. All are off
 or neutral by default, and then the output is the same as with the scaling filter alone.
 
 - Anti-aliasing: Off or FXAA, based on NVIDIA FXAA 3.11 quality with the preset 39 search steps. It runs at the picture's own size,
@@ -156,7 +156,7 @@ conversion pass of their own.
 
 ## Debug views
 
-Settings > Advanced > Debug holds two views for finding which draw makes an effect. Both are off at
+Settings → Advanced → Debug holds two views for finding which draw makes an effect. Both are off at
 first, take effect with the next draw and are kept for the next start. Restore puts them back off.
 
 - Wireframe draws guest triangles as lines. A valid `RECOMP_LATTE_WIREFRAME` (`1` or `0`) sets it and

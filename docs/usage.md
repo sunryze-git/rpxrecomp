@@ -60,6 +60,23 @@ Add `--console <address>` if it needs one. To build only some titles, or to keep
 object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
 or call `scripts/setup.sh` directly.
 
+## Settings
+
+The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced are
+read at start, and Cafe offers a restart.
+
+| Section | Holds |
+|---|---|
+| Display | Fullscreen, where the GamePad screen goes (beside the TV, hidden or in its own window), and the picture's scaling filter, anti-aliasing, sharpening, brightness, contrast and saturation ([graphics](graphics.md#output-scaling)) |
+| Graphics | Internal resolution, anisotropic filtering, vsync and the [performance overlay](#performance-overlay) |
+| Audio | Volumes, muting and the [output choices](#audio) |
+| Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
+| Appearance | The menu's theme, corners, transparency and blur, and whether the guest pauses while the menu is open |
+| Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, fake-signed titles, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+
+The settings are stored in `~/.config/cafe`.
+
 ## Performance overlay
 
 Press **F3** while a title runs in the Cafe window, or turn on **Settings → Graphics →
@@ -112,7 +129,7 @@ Application ID from General Information. In Cafe, open **Settings → Advanced �
 paste the ID and enable **Share activity**. No token or client secret is needed.
 
 Cafe connects to the local Discord desktop client and retries if it is closed. It shows
-“Browsing the library” until the first frame, then the running title's name and elapsed play
+"Browsing the library" until the first frame, then the running title's name and elapsed play
 time. When the guest switches titles, for example from HOME Menu, the name follows within a few
 seconds. Turn off **Share activity** to disconnect immediately.
 

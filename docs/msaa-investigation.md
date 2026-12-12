@@ -1,24 +1,24 @@
-# Forced MSAA investigation (SNRYZ-216)
+# Forced MSAA
 
-Question: can the renderer force 2x, 4x or 8x MSAA on guest render targets as an enhancement,
-without changing what the guest reads back?
+This page studies whether the renderer could force 2x, 4x or 8x MSAA on guest render targets as an
+enhancement, without changing what the guest reads back. Nothing here is implemented. The picture
+setting for anti-aliasing is FXAA ([picture effects](graphics.md#picture-effects)).
 
-## Verdict
+## Summary
 
-Conditional go. Forced MSAA can be added without changing what the guest sees, as a multisampled
-layer under the internal resolution copy (`ScaledCopy`). Every native access already settles that
-copy first, so a resolve that runs in the same place keeps all guest read-back paths on
-single-sample images. It only smooths triangle edges in passes that draw geometry into color and
-depth. It does nothing for alpha-tested cutouts, shader aliasing, or lighting done in a later
-fullscreen pass. Post-process AA should ship first and stay the recommended default. Forced MSAA
-should be an experimental, off-by-default setting, built only if a title shows a clear gain over
-post-process AA and internal resolution.
+Forced MSAA can be added without changing what the guest sees, as a multisampled layer under the
+internal resolution copy (`ScaledCopy`). Every native access already settles that copy first, so a
+resolve that runs in the same place keeps all guest read-back paths on single-sample images. It only
+smooths triangle edges in passes that draw geometry into color and depth. It does nothing for
+alpha-tested cutouts, shader aliasing, or lighting done in a later fullscreen pass. The setting
+should be experimental and off by default, and worth building only if a title shows a clear gain over
+FXAA and internal resolution.
 
 Do not force samples on the native target images. The native image's sample count drives guest
 semantics in many places (listed below), and changing it would put every target on the guest-MSAA
 code paths.
 
-## How targets work today
+## Targets
 
 - Color and depth targets are cached per guest address in `Resources::colors` and `depths`. The
   sample count comes from the guest surface's `aa` field (`runtime/gx2_vk_resources.cpp:42`), and a
@@ -51,7 +51,7 @@ target would then stop reloading, and stream-out on any target would fail.
 - Draws and guest clears go to the copy (`gx2_vk_raster.cpp:1994-2002`, `runtime/gx2_vk_renderer.cpp:145-153`),
   and `scaled_drawn` marks it newer (`gx2_vk_scale.cpp:359-365`).
 - `settle_scaled` blits newer subresources back to native (`gx2_vk_scale.cpp:374-386`). The recorder
-  calls it before **any** other access to the native image: `Recorder::use`, `transfer_pair`,
+  calls it before any other access to the native image: `Recorder::use`, `transfer_pair`,
   `queue_image_access` and `image_access` (`runtime/gx2_vk_recorder.cpp:567`, `577-578`, `914`,
   `958`). This is the containment property forced MSAA needs.
 - `scaled_source` hands the copy to readers that can use it directly: normalized texture sampling
@@ -87,19 +87,19 @@ under the scaled copy.
 Add an optional multisampled image to `ScaledCopy` and keep `copy.image` single-sample. Everything
 that reads `copy.image` today keeps working.
 
-1. **Key.** The copy is keyed by `(scale, samples)`. Allow a copy at scale 1 when samples > 1.
+1. Key. The copy is keyed by `(scale, samples)`. Allow a copy at scale 1 when samples > 1.
    `scale_size` and `scales` change accordingly, and `retire_scaled` also retires on a samples change.
-2. **Eligibility.** Force samples only on scopes with both a depth attachment and a color
+2. Eligibility. Force samples only on scopes with both a depth attachment and a color
    attachment, where the device supports the count for every attachment format (`supported_samples`).
    Skip depth-only scopes: shadow maps gain nothing, and doing so avoids the costliest depth resolves.
    Skip color-only scopes unless the target already has a multisampled layer, so fullscreen
    post-processing passes do not ping-pong. Never force samples on guest-MSAA targets, 3D targets or
    depth-feedback draws.
-3. **Draw.** Bind the multisampled image as the attachment. Set `state.samples` to the forced count
+3. Draw. Bind the multisampled image as the attachment. Set `state.samples` to the forced count
    before the pipeline is requested. Today the scale decision (`gx2_vk_raster.cpp:3339-3343`) comes
    after `request_pipeline` (`3301`) and after `texture_records` sets `depth_feedback`, so this
    decision has to move ahead of the pipeline request.
-4. **Lazy resolve.** Track `msaa_newer` per subresource. `scaled_drawn` sets it. Resolve when a
+4. Lazy resolve. Track `msaa_newer` per subresource. `scaled_drawn` sets it. Resolve when a
    reader needs single samples: in `settle_scaled`, and in a new recorder-taking variant of
    `scaled_source`. Color uses `vkCmdResolveImage`, like `Recorder::resolve_color`. Depth and stencil
    use the empty-pass `SAMPLE_ZERO` resolve from `copy_depth`. At scale 1 the resolve can go straight
@@ -108,16 +108,16 @@ that reads `copy.image` today keeps working.
    treat unresolved samples as pending: flush, then resolve.
    Resolving at the end of every scope through `pResolveAttachments` is simpler but costs a full
    resolve per scope, and a target can be revisited many times per frame.
-5. **Expand.** When native has writes the samples lack, color uses `expand_color`
+5. Expand. When native has writes the samples lack, color uses `expand_color`
    (`gx2_vk_resources.cpp:541`). Depth needs a new fullscreen pass that writes `gl_FragDepth` and,
    for stencil, `VK_EXT_shader_stencil_export`, which the device setup does not enable today.
    Without it, or for any target that keeps needing re-expansion, drop the multisampled layer and
    mark the target ineligible. Edge samples lost to an expand come back on the next draw.
-6. **Queries.** Multiply `OcclusionScope::area` by the sample count.
-7. **Setting.** Add `graphics.msaa` (off, 2, 4, 8) and `RECOMP_LATTE_MSAA` like internal resolution,
+6. Queries. Multiply `OcclusionScope::area` by the sample count.
+7. Setting. Add `graphics.msaa` (off, 2, 4, 8) and `RECOMP_LATTE_MSAA` like internal resolution,
    applied from the next draw. Cap the count by `framebufferColorSampleCounts` and
    `framebufferDepthSampleCounts`. At internal resolutions above 2x, cap at 2x or turn it off.
-8. **Tests.** Mirror `scaled_recording` and `scaled_depth` (`tests/latte_gpu_test.cpp:2556`, `1509`)
+8. Tests. Mirror `scaled_recording` and `scaled_depth` (`tests/latte_gpu_test.cpp:2556`, `1509`)
    at 4x: round-trip native, CPU depth readback, occlusion counts, scan output, and a discarded
    recording that restores the layer.
 
@@ -165,8 +165,8 @@ pair at the 1280x720 TV size, before driver compression.
 
 ## Post-process AA
 
-FXAA or SMAA on the composed output (the filter path in `runtime/gx2_vk_filter.cpp`) is the better
-first step:
+FXAA on the composed output (the filter path in `runtime/gx2_vk_filter.cpp`) is what ships today.
+Compared with forced MSAA:
 
 - It works in every title, whatever the rendering technique, including lighting done in a later
   fullscreen pass, alpha test and shader aliasing.
@@ -182,8 +182,7 @@ resolved G-buffer averages normals and material IDs at edges and can make lighti
 
 ## Size of the work
 
-The first internal resolution commit (`9ea7b03`) was about 320 lines, and eight follow-up fixes
-came after it. Forced MSAA touches the same places plus a depth expand shader, the pipeline
+Internal resolution took about 320 lines and eight follow-up fixes. Forced MSAA touches the same places plus a depth expand shader, the pipeline
 decision reorder, and lazy resolves in the raster fast path. Estimate 600 to 900 lines across
 `gx2_vk_scale`, `gx2_vk_raster`, `gx2_vk_renderer`, `gx2_vk_resources`, the settings UI and
 `latte_gpu_test`, plus a title validation pass. It is medium sized, and most of the risk sits in the
@@ -191,19 +190,19 @@ raster scope logic.
 
 ## Risks
 
-- **Depth expand.** Native writes to a forced depth target (feedback draws, guest copies, CPU
+- Depth expand. Native writes to a forced depth target (feedback draws, guest copies, CPU
   reloads) need a shader expand with stencil export, or the layer is dropped. Titles that alternate
   between feedback and normal depth passes would pay a full expand on every switch.
-- **Scope splits.** All attachments in a scope must share a sample count. A target forced in one
+- Scope splits. All attachments in a scope must share a sample count. A target forced in one
   pass and paired with an ineligible attachment in another settles and re-expands each time, which
   costs bandwidth and loses edge samples.
-- **Raster ordering.** Moving the sample decision ahead of the pipeline request, and treating
+- Raster ordering. Moving the sample decision ahead of the pipeline request, and treating
   unresolved samples as pending in `sample_texture`, changes hot code in `gx2_vk_raster.cpp`. That
   is where the internal resolution follow-up fixes landed.
-- **Visual.** Depth resolved as sample 0 does not match averaged color, which can leave edge halos
+- Visual. Depth resolved as sample 0 does not match averaged color, which can leave edge halos
   in depth-based effects. Atlases can bleed without centroid. Alpha-tested cutouts stay aliased
   unless sample shading is on.
-- **Memory.** Combined with high internal resolutions, the memory use is large (531 MB per pair at
+- Memory. Combined with high internal resolutions, the memory use is large (531 MB per pair at
   4x scale and 4x MSAA). The setting must be capped.
-- **Value.** The gain is unproven in the titles under test. Validate on one forward-rendered title
+- Value. The gain is unproven in the titles under test. Validate on one forward-rendered title
   before building beyond a spike.

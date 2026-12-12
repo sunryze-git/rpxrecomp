@@ -71,7 +71,7 @@ which helps with hangs.
 
 ## Tracing intermittent bugs
 
-In Settings > Advanced > Diagnostics, enable **Async import tracing** and restart Cafe.
+In Settings → Advanced → Diagnostics, enable **Async import tracing** and restart Cafe.
 Launch a title and quit soon after the bug appears. Look for a new `trace-<time>-<pid>`
 folder beside the crash reports, usually in `build/run-output`. Turn tracing off and
 restart when finished. Each run keeps its own files.
@@ -157,7 +157,7 @@ when that gives them more room.
 
 Input: the mouse over the GamePad picture is the stylus (hold the left button to touch). Arrow
 keys are the +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Enter is + and Backspace is -. With the
-application window, Settings > Controls > Keyboard rebinds each button (and ZL and ZR, which start
+application window, Settings → Controls → Keyboard rebinds each button (and ZL and ZR, which start
 unbound); the bare SDL window keeps these keys.
 
 Controllers: SDL3 gamepads are opened as they connect and closed as they leave
@@ -166,14 +166,14 @@ controller (A is A on an Xbox and a Switch controller; PlayStation Cross, Circle
 are A, B, X and Y), the D-pad is the +Control Pad, the shoulder buttons are L and R, the triggers are
 ZL and ZR, Start and Back are + and -, the stick clicks are the stick clicks, and the sticks report
 their travel after a radial dead zone (10% by default) together with the console's stick direction
-buttons. Settings > Controls changes the dead zone, the trigger press point, whether the face buttons
+buttons. Settings → Controls changes the dead zone, the trigger press point, whether the face buttons
 follow letters or positions (east is A, south is B, north is X, west is Y), and swaps or inverts the
 sticks for the guest only, so the menu keeps its own stick. HOME is
 the Misc1 button (Share, Capture) or Back and Start together. Controller and keyboard buttons
 are tracked separately so either can hold a button. Only the GamePad exists, so `KPADReadEx`
 still reports no controller.
 
-Settings > Controls > Motion input defaults to Auto. The first SDL gamepad with a working gyro
+Settings → Controls → Motion input defaults to Auto. The first SDL gamepad with a working gyro
 supplies motion, including its accelerometer when available. Cafe uses the controller's initial
 pitch as neutral, so hold it comfortably when starting a game. Without a gyro, hold the right mouse
 button and drag over a guest view to aim. Mouse forces that behavior even with a gyro connected.
@@ -220,8 +220,8 @@ lock throughout its frame so submissions never overlap. Escape opens the menu ov
 by default (**Settings → Appearance → Pause while the menu is open**), pauses the guest on the host
 side: PowerPC threads park at their next runtime or interrupt check, guest time (`os_ticks`) and
 IOSU timers freeze, and SDL audio streams pause in place so resuming continues without audio or
-timing jumps. True host pause is used rather than a HOME ProcUI foreground release so it works
-instantaneously on every title, including loading screens and titles that disable the HOME button.
+timing jumps. This is a host pause, not a HOME ProcUI foreground release, so it takes effect at once on every
+title, loading screens and titles that disable the HOME button included.
 `CAFE_UI=sdl` selects a bare SDL window. `SDL_VIDEO_DRIVER=offscreen` runs without a window.
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
@@ -231,7 +231,7 @@ runtime exits. A crash returns to that library with an error dialog and the runt
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
 (volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
 controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in
-`~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
+`~/.config/cafe` by the UI, which sends them all at start. Settings → Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
 shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`), fake-signed
 titles (`RECOMP_ALLOW_FAKESIGNED`) and internet access (`RECOMP_NETWORK`). At
@@ -243,7 +243,7 @@ NAND lock before resetting. Reset moves the existing tree to a sibling named `na
 before creating a fresh NAND. Pull and Build run `scripts/setup.sh` in their own process group,
 which Cancel stops. The Logs page shows stderr.
 
-Settings > Display > Placement puts the GamePad screen in the window beside the TV, hides it, or shows it
+Settings → Display → Placement puts the GamePad screen in the window beside the TV, hides it, or shows it
 in a window of its own. The second window is another `QQuickView` of the library on the same engine,
 VkDevice and queue, so Qt owns its swapchain, resizing and pixel density and the host needs no second
 surface. Each `GuestView` tells the host which screens it shows (`CafeUiScreens`): the main window's
@@ -285,7 +285,7 @@ content directory of the running title's entry in `mlc/sys/title` or `mlc/usr/ti
 volumes as MCP binds them: `/vol/system` and `/vol/system_slc` are `slc`, `/vol/system_ram` is `ram`,
 `/vol/compat_slc` is `slccmpt`, and `/vol/sys/proc` (or `proc_slc`) and `/vol/sys/proc_ram` are the `proc`
 directories of `slc` and `ram`.
-Nothing else exists.
+No other paths exist.
 `/vol/save/common` and `/vol/save/<persistent id>` are the running title's save directories.
 The router is `runtime/nand.cpp`; `make -C tests check` runs its host tests and those of the IOS
 layer, the kernel stand-in and the window's main thread (the last with SDL's offscreen driver and
@@ -343,7 +343,7 @@ host exits.
 Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP to prepare the title and
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in
 `runtime/iosu_ipc.cpp`). That sets the title the process's requests carry, its policies and its file
-system access. MCP requires the title's ES ticket in `slc/rights`. Settings > Advanced > Allow
+system access. MCP requires the title's ES ticket in `slc/rights`. Settings → Advanced → Allow
 fake-signed titles is on by default for NANDs with titles installed by homebrew. The host accepts
 signature mismatches from MCP for tickets (XS) and title metadata (CP or SP), as on a console running
 Mocha. Certificate chains, device IDs and content hashes are still checked. Turn the setting off
