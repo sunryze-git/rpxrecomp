@@ -2,7 +2,8 @@
 //! finding the program, its libraries and title ID, and building the directory that stands in
 //! for `/vol`.
 
-use crate::rpx::{DataExports, Rpx, Shift};
+use crate::rpx::Rpx;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -182,6 +183,7 @@ pub fn system_libraries(
     dir: &Path,
     title: &Title,
     all_of_coreinit: bool,
+    discovered: &mut HashMap<PathBuf, Rpx>,
 ) -> Result<Vec<PathBuf>, String> {
     let path = |name: &str| dir.join(format!("{name}.rpl"));
     let wanted = |name: &str| {
@@ -201,8 +203,8 @@ pub fn system_libraries(
         &[]
     };
     while let Some(module) = pending.pop() {
-        let file = fs::read(&module).map_err(|e| format!("{}: {e}", module.display()))?;
-        let rpx = Rpx::parse(&file, Shift::default(), &DataExports::new())
+        let mut rpx = Rpx::read(&module)?;
+        rpx.discover_imports()
             .map_err(|e| format!("{}: {e}", module.display()))?;
         for &name in ON_DEMAND_LIBRARIES.iter().chain(real_coreinit) {
             if !chosen.contains(&name) && wanted(name) && uses(&rpx, name) {
@@ -210,6 +212,7 @@ pub fn system_libraries(
                 pending.push(path(name));
             }
         }
+        discovered.insert(module, rpx);
     }
     Ok(chosen.into_iter().map(path).collect())
 }
@@ -222,7 +225,7 @@ fn uses(rpx: &Rpx, library: &str) -> bool {
         || rpx
             .sections
             .iter()
-            .filter(|section| !section.is_code())
+            .filter(|section| !section.is_code() && section.kind != crate::rpx::SHT_RELA)
             .any(|section| names(&section.data, library))
 }
 
