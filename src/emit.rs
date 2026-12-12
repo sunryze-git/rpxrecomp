@@ -914,6 +914,38 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     Ok(stats)
 }
 
+/// Analyzes a standalone RPX image and returns its function entry addresses and emitted C bodies.
+pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
+    let program = Program::analyze(rpx, &BTreeSet::new());
+    let options = Options {
+        runtime: PathBuf::new(),
+        trace_pc: false,
+        title_id: 0,
+        app: String::new(),
+        slot: None,
+        interrupt_tests: false,
+        real_gx2: false,
+    };
+    let host_functions = BTreeMap::new();
+    let save_points = BTreeSet::new();
+    let mut emitter = Emitter {
+        program: &program,
+        import_base: 0,
+        host_functions: &host_functions,
+        save_points: &save_points,
+        jumps: GuestJumps::find(&program),
+        options: &options,
+        stats: Stats::default(),
+    };
+    let mut out = String::new();
+    let mut entries = Vec::with_capacity(program.functions.len());
+    for function in &program.functions {
+        entries.push(function.entry);
+        emitter.function(function, &mut out);
+    }
+    (entries, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

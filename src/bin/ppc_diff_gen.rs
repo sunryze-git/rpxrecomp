@@ -1,0 +1,1075 @@
+//! Generates C source containing recompiled PowerPC instruction sequences and their raw 32-bit
+//! machine code words for differential comparison against an independent reference interpreter.
+
+use rpxrecomp::emit;
+use rpxrecomp::rpx::Rpx;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::process::ExitCode;
+
+const BLR: u32 = 0x4E80_0020;
+
+const FLAG_NONE: u32 = 0;
+const FLAG_FP_ARITH: u32 = 1 << 0;
+const FLAG_FP_EXACT: u32 = 1 << 1;
+const FLAG_MEM: u32 = 1 << 2;
+const FLAG_RESERVE: u32 = 1 << 3;
+const FLAG_SETJMP: u32 = 1 << 4;
+const FLAG_FPSCR_LOOP: u32 = 1 << 5;
+const FLAG_PSQ: u32 = 1 << 6;
+const FLAG_SINGLE_IN: u32 = 1 << 7;
+
+fn d_form(op: u32, d: u32, a: u32, imm: u32) -> u32 {
+    (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (imm & 0xFFFF)
+}
+
+fn x_form(op: u32, d: u32, a: u32, b: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26)
+        | ((d & 31) << 21)
+        | ((a & 31) << 16)
+        | ((b & 31) << 11)
+        | ((xo & 0x3FF) << 1)
+        | (rc & 1)
+}
+
+fn xo_form(op: u32, d: u32, a: u32, b: u32, oe: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26)
+        | ((d & 31) << 21)
+        | ((a & 31) << 16)
+        | ((b & 31) << 11)
+        | ((oe & 1) << 10)
+        | ((xo & 0x1FF) << 1)
+        | (rc & 1)
+}
+
+fn m_form(op: u32, s: u32, a: u32, b: u32, mb: u32, me: u32, rc: u32) -> u32 {
+    (op << 26)
+        | ((s & 31) << 21)
+        | ((a & 31) << 16)
+        | ((b & 31) << 11)
+        | ((mb & 31) << 6)
+        | ((me & 31) << 1)
+        | (rc & 1)
+}
+
+fn a_form(op: u32, d: u32, a: u32, b: u32, c: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26)
+        | ((d & 31) << 21)
+        | ((a & 31) << 16)
+        | ((b & 31) << 11)
+        | ((c & 31) << 6)
+        | ((xo & 31) << 1)
+        | (rc & 1)
+}
+
+fn psq_d(op: u32, d: u32, a: u32, w: u32, i: u32, disp: i32) -> u32 {
+    (op << 26)
+        | ((d & 31) << 21)
+        | ((a & 31) << 16)
+        | ((w & 1) << 15)
+        | ((i & 7) << 12)
+        | ((disp as u32) & 0xFFF)
+}
+
+fn psq_x(d: u32, a: u32, b: u32, w: u32, i: u32, xo: u32) -> u32 {
+    (4 << 26)
+        | ((d & 31) << 21)
+        | ((a & 31) << 16)
+        | ((b & 31) << 11)
+        | ((w & 1) << 10)
+        | ((i & 7) << 7)
+        | ((xo & 63) << 1)
+}
+
+fn spr_insn(d: u32, spr: u32, xo: u32) -> u32 {
+    let split = ((spr & 31) << 16) | (((spr >> 5) & 31) << 11);
+    (31 << 26) | ((d & 31) << 21) | split | (xo << 1)
+}
+
+fn b_rel(bytes: i32, lk: u32) -> u32 {
+    (18 << 26) | ((bytes as u32) & 0x03FF_FFFC) | (lk & 1)
+}
+
+fn bc_rel(bo: u32, bi: u32, bytes: i32, lk: u32) -> u32 {
+    (16 << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | ((bytes as u32) & 0xFFFC) | (lk & 1)
+}
+
+fn mtfsf(fm: u32, b: u32, rc: u32) -> u32 {
+    (63 << 26) | ((fm & 0xFF) << 17) | ((b & 31) << 11) | (711 << 1) | (rc & 1)
+}
+
+fn mtfsfi(crf: u32, imm: u32, rc: u32) -> u32 {
+    (63 << 26) | ((crf & 7) << 23) | ((imm & 15) << 12) | (134 << 1) | (rc & 1)
+}
+
+fn mcrfs(crfd: u32, crfs: u32) -> u32 {
+    (63 << 26) | ((crfd & 7) << 23) | ((crfs & 7) << 18) | (64 << 1)
+}
+
+fn mtcrf(crm: u32, s: u32) -> u32 {
+    (31 << 26) | ((s & 31) << 21) | ((crm & 0xFF) << 12) | (144 << 1)
+}
+
+struct Case {
+    name: String,
+    family: &'static str,
+    base: u32,
+    entry: u32,
+    words: Vec<u32>,
+    flags: u32,
+}
+
+struct Builder {
+    next_base: u32,
+    cases: Vec<Case>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            next_base: 0x0010_0000,
+            cases: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, name: impl Into<String>, family: &'static str, words: Vec<u32>, flags: u32) {
+        let base = self.next_base;
+        self.next_base += 0x1000;
+        self.cases.push(Case {
+            name: name.into(),
+            family,
+            base,
+            entry: base,
+            words,
+            flags,
+        });
+    }
+
+    fn single(&mut self, name: impl Into<String>, family: &'static str, word: u32, flags: u32) {
+        self.add(name, family, vec![word, BLR], flags);
+    }
+}
+
+/// Builds a synthetic multi-function setjmp/longjmp program.
+/// Layout:
+///   entry + 0x00: caller(r3=jb, r4=val, r5=throw_flag)
+///   entry + 0x60: setjmp(r3=jb) -> saves lr, r1, r14, r15
+///   entry + 0x80: thrower(r3=jb, r4=val) -> clobbers r14, r15, calls longjmp
+///   entry + 0xC0: longjmp(r3=jb, r4=val) -> restores r14, r15, lr, r1, returns val in r3
+fn setjmp_two_frame_words() -> Vec<u32> {
+    let mut w = vec![0x6000_0000; 0x38];
+    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
+        let idx = byte_off / 4;
+        buf[idx..idx + insns.len()].copy_from_slice(insns);
+    };
+    let prologue = [
+        spr_insn(0, 8, 339),      // mflr r0
+        d_form(36, 0, 1, 4),      // stw r0, 4(r1)
+        d_form(37, 1, 1, 0xFFE0), // stwu r1, -32(r1)
+    ];
+    let epilogue = [
+        d_form(14, 1, 1, 32), // addi r1, r1, 32
+        d_form(32, 0, 1, 4),  // lwz r0, 4(r1)
+        spr_insn(0, 8, 467),  // mtlr r0
+        BLR,
+    ];
+
+    // caller at 0x00:
+    // Save r3 (jb), r4 (val), r5 (flag) on stack, call setjmp(jb).
+    // If setjmp returned != 0, jump to done (return that value in r3).
+    // If flag == 0, return 0x1234 + r14. Else call thrower(jb, val).
+    let mut caller = Vec::new();
+    caller.extend_from_slice(&prologue); // 0x00..0x0C
+    caller.extend_from_slice(&[
+        d_form(36, 3, 1, 8),       // 0x0C: stw r3, 8(r1)
+        d_form(36, 4, 1, 12),      // 0x10: stw r4, 12(r1)
+        d_form(36, 5, 1, 16),      // 0x14: stw r5, 16(r1)
+        b_rel(0x60 - 0x18, 1),     // 0x18: bl setjmp (0x60)
+        d_form(11, 0, 3, 0),       // 0x1C: cmpwi r3, 0
+        bc_rel(4, 2, 0x44 - 0x20, 0), // 0x20: bne done (0x44)
+        d_form(32, 5, 1, 16),      // 0x24: lwz r5, 16(r1)
+        d_form(11, 0, 5, 0),       // 0x28: cmpwi r5, 0
+        bc_rel(4, 2, 0x38 - 0x2C, 0), // 0x2C: bne do_throw (0x38)
+        d_form(14, 3, 14, 0x1234), // 0x30: addi r3, r14, 0x1234
+        b_rel(0x44 - 0x34, 0),     // 0x34: b done (0x44)
+        // 0x38 do_throw:
+        d_form(32, 3, 1, 8),       // 0x38: lwz r3, 8(r1)
+        d_form(32, 4, 1, 12),      // 0x3C: lwz r4, 12(r1)
+        b_rel(0x80 - 0x40, 1),     // 0x40: bl thrower (0x80)
+        // 0x44 done:
+    ]);
+    caller.extend_from_slice(&epilogue); // 0x44..0x54
+    put(&mut w, 0x00, &caller);
+
+    // setjmp at 0x60: leaf saving lr, r1, r14, r15 into r3[0..16], returning 0
+    put(
+        &mut w,
+        0x60,
+        &[
+            spr_insn(0, 8, 339), // mflr r0
+            d_form(36, 0, 3, 0), // stw r0, 0(r3)
+            d_form(36, 1, 3, 4), // stw r1, 4(r3)
+            d_form(36, 14, 3, 8),
+            d_form(36, 15, 3, 12),
+            d_form(14, 3, 0, 0), // li r3, 0
+            BLR,
+        ],
+    );
+
+    // thrower at 0x80: clobbers r14, r15, calls longjmp(r3, r4)
+    let mut thrower = Vec::new();
+    thrower.extend_from_slice(&prologue); // 0x80..0x8C
+    thrower.extend_from_slice(&[
+        d_form(14, 14, 0, 0x7777), // 0x8C: li r14, 0x7777
+        d_form(14, 15, 0, 0x6666), // 0x90: li r15, 0x6666
+        b_rel(0xC0 - 0x94, 1),     // 0x94: bl longjmp (0xC0)
+        d_form(14, 3, 0, 0x55),    // 0x98: unreachable sentinel
+    ]);
+    thrower.extend_from_slice(&epilogue);
+    put(&mut w, 0x80, &thrower);
+
+    // longjmp at 0xC0: restores r14, r15, lr, r1, mr r3, r4, blr
+    put(
+        &mut w,
+        0xC0,
+        &[
+            d_form(32, 14, 3, 8),
+            d_form(32, 15, 3, 12),
+            d_form(32, 0, 3, 0),
+            spr_insn(0, 8, 467),
+            d_form(32, 1, 3, 4),
+            x_form(31, 4, 3, 4, 444, 0), // mr r3, r4
+            BLR,
+        ],
+    );
+    w
+}
+
+/// 3-frame unwind: caller -> mid -> thrower -> longjmp, restoring r14..r17.
+fn setjmp_three_frame_words() -> Vec<u32> {
+    let mut w = vec![0x6000_0000; 0x50];
+    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
+        let idx = byte_off / 4;
+        buf[idx..idx + insns.len()].copy_from_slice(insns);
+    };
+    let prologue = [
+        spr_insn(0, 8, 339),
+        d_form(36, 0, 1, 4),
+        d_form(37, 1, 1, 0xFFE0),
+    ];
+    let epilogue = [
+        d_form(14, 1, 1, 32),
+        d_form(32, 0, 1, 4),
+        spr_insn(0, 8, 467),
+        BLR,
+    ];
+
+    // caller at 0x00
+    let mut caller = Vec::new();
+    caller.extend_from_slice(&prologue);
+    caller.extend_from_slice(&[
+        d_form(36, 3, 1, 8),          // 0x0C
+        d_form(36, 4, 1, 12),         // 0x10
+        b_rel(0x60 - 0x14, 1),        // 0x14: bl setjmp (0x60)
+        d_form(11, 0, 3, 0),          // 0x18: cmpwi r3, 0
+        bc_rel(4, 2, 0x2C - 0x1C, 0), // 0x1C: bne done (0x2C)
+        d_form(32, 3, 1, 8),          // 0x20
+        d_form(32, 4, 1, 12),         // 0x24
+        b_rel(0x90 - 0x28, 1),        // 0x28: bl mid (0x90)
+        // 0x2C done:
+    ]);
+    caller.extend_from_slice(&epilogue);
+    put(&mut w, 0x00, &caller);
+
+    // setjmp at 0x60
+    put(
+        &mut w,
+        0x60,
+        &[
+            spr_insn(0, 8, 339),
+            d_form(36, 0, 3, 0),
+            d_form(36, 1, 3, 4),
+            d_form(36, 14, 3, 8),
+            d_form(36, 15, 3, 12),
+            d_form(36, 16, 3, 16),
+            d_form(36, 17, 3, 20),
+            d_form(14, 3, 0, 0),
+            BLR,
+        ],
+    );
+
+    // mid at 0x90: clobbers r14..r17, adjusts r4 by +1, calls thrower (0xC0)
+    let mut mid = Vec::new();
+    mid.extend_from_slice(&prologue); // 0x90..0x9C
+    mid.extend_from_slice(&[
+        d_form(14, 14, 0, 0x1111), // 0x9C
+        d_form(14, 16, 0, 0x3333), // 0xA0
+        d_form(14, 4, 4, 1),       // 0xA4: addi r4, r4, 1
+        b_rel(0xC0 - 0xA8, 1),     // 0xA8: bl thrower (0xC0)
+    ]);
+    mid.extend_from_slice(&epilogue);
+    put(&mut w, 0x90, &mid);
+
+    // thrower at 0xC0: clobbers r15, r17, calls longjmp (0x100)
+    let mut thrower = Vec::new();
+    thrower.extend_from_slice(&prologue); // 0xC0..0xCC
+    thrower.extend_from_slice(&[
+        d_form(14, 15, 0, 0x2222), // 0xCC
+        d_form(14, 17, 0, 0x4444), // 0xD0
+        b_rel(0x100 - 0xD4, 1),    // 0xD4: bl longjmp (0x100)
+    ]);
+    thrower.extend_from_slice(&epilogue);
+    put(&mut w, 0xC0, &thrower);
+
+    // longjmp at 0x100
+    put(
+        &mut w,
+        0x100,
+        &[
+            d_form(32, 14, 3, 8),
+            d_form(32, 15, 3, 12),
+            d_form(32, 16, 3, 16),
+            d_form(32, 17, 3, 20),
+            d_form(32, 0, 3, 0),
+            spr_insn(0, 8, 467),
+            d_form(32, 1, 3, 4),
+            x_form(31, 4, 3, 4, 444, 0),
+            BLR,
+        ],
+    );
+    w
+}
+
+/// Repeated setjmp/longjmp at the same call site in a loop (r5 iterations, 1..=5).
+/// Accumulates returned values in stack slot 20(r1) and returns the sum in r3.
+fn setjmp_repeated_loop_words() -> Vec<u32> {
+    let mut w = vec![0x6000_0000; 0x44];
+    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
+        let idx = byte_off / 4;
+        buf[idx..idx + insns.len()].copy_from_slice(insns);
+    };
+    let prologue = [
+        spr_insn(0, 8, 339),
+        d_form(36, 0, 1, 4),
+        d_form(37, 1, 1, 0xFFE0),
+    ];
+    let epilogue = [
+        d_form(14, 1, 1, 32),
+        d_form(32, 0, 1, 4),
+        spr_insn(0, 8, 467),
+        BLR,
+    ];
+
+    // 0x00: caller, 0xA0: setjmp, 0xC0: thrower, 0xE0: longjmp
+    let mut caller = Vec::new();
+    caller.extend_from_slice(&prologue); // 0x00..0x0C
+    caller.extend_from_slice(&[
+        d_form(36, 3, 1, 8),             // 0x0C: jb
+        d_form(36, 4, 1, 12),            // 0x10: val
+        d_form(36, 5, 1, 16),            // 0x14: count
+        d_form(14, 6, 0, 0),             // 0x18: li r6, 0
+        d_form(36, 6, 1, 20),            // 0x1C: acc = 0
+        // 0x20 loop:
+        d_form(32, 5, 1, 16),            // 0x20
+        d_form(11, 0, 5, 0),             // 0x24: cmpwi r5, 0
+        bc_rel(12, 2, 0x70 - 0x28, 0),   // 0x28: beq finish (0x70)
+        d_form(32, 3, 1, 8),             // 0x2C
+        b_rel(0xA0 - 0x30, 1),           // 0x30: bl setjmp (0xA0)
+        d_form(11, 0, 3, 0),             // 0x34: cmpwi r3, 0
+        bc_rel(4, 2, 0x48 - 0x38, 0),    // 0x38: bne caught (0x48)
+        d_form(32, 3, 1, 8),             // 0x3C
+        d_form(32, 4, 1, 12),            // 0x40
+        b_rel(0xC0 - 0x44, 1),           // 0x44: bl thrower (0xC0)
+        // 0x48 caught:
+        d_form(32, 6, 1, 20),            // 0x48
+        xo_form(31, 6, 6, 3, 0, 266, 0), // 0x4C: add r6, r6, r3
+        d_form(36, 6, 1, 20),            // 0x50
+        d_form(32, 4, 1, 12),            // 0x54
+        d_form(14, 4, 4, 3),             // 0x58
+        d_form(36, 4, 1, 12),            // 0x5C
+        d_form(32, 5, 1, 16),            // 0x60
+        d_form(14, 5, 5, 0xFFFF),        // 0x64: addi r5, r5, -1
+        d_form(36, 5, 1, 16),            // 0x68
+        b_rel(0x20 - 0x6C, 0),           // 0x6C: b loop (0x20)
+        // 0x70 finish:
+        d_form(32, 3, 1, 20),            // 0x70
+    ]);
+    caller.extend_from_slice(&epilogue); // 0x74..0x84
+    put(&mut w, 0x00, &caller);
+
+    put(
+        &mut w,
+        0xA0,
+        &[
+            spr_insn(0, 8, 339),
+            d_form(36, 0, 3, 0),
+            d_form(36, 1, 3, 4),
+            d_form(14, 3, 0, 0),
+            BLR,
+        ],
+    );
+
+    let mut thrower = Vec::new();
+    thrower.extend_from_slice(&prologue); // 0xC0..0xCC
+    thrower.extend_from_slice(&[b_rel(0xE0 - 0xCC, 1)]); // 0xCC: bl longjmp (0xE0)
+    thrower.extend_from_slice(&epilogue);
+    put(&mut w, 0xC0, &thrower);
+
+    put(
+        &mut w,
+        0xE0,
+        &[
+            d_form(32, 0, 3, 0),
+            spr_insn(0, 8, 467),
+            d_form(32, 1, 3, 4),
+            x_form(31, 4, 3, 4, 444, 0),
+            BLR,
+        ],
+    );
+    w
+}
+
+/// Nested setjmp frames:
+///   outer(r3=jb_outer, r4=jb_inner, r5=mode):
+///     if setjmp(jb_outer) == 0:
+///       r3 = inner(jb_outer, jb_inner, mode)
+///       if mode == 0: longjmp(jb_outer, r3 + 100)
+///     return r3
+///   inner(r3=jb_outer, r4=jb_inner, r5=mode):
+///     if setjmp(jb_inner) == 0:
+///       if mode == 0: longjmp(jb_inner, 42)
+///       else: longjmp(jb_outer, 99)
+///     return r3 + 1
+fn setjmp_nested_words() -> Vec<u32> {
+    let mut w = vec![0x6000_0000; 0x58];
+    let put = |buf: &mut [u32], byte_off: usize, insns: &[u32]| {
+        let idx = byte_off / 4;
+        buf[idx..idx + insns.len()].copy_from_slice(insns);
+    };
+    let prologue = [
+        spr_insn(0, 8, 339),
+        d_form(36, 0, 1, 4),
+        d_form(37, 1, 1, 0xFFE0),
+    ];
+    let epilogue = [
+        d_form(14, 1, 1, 32),
+        d_form(32, 0, 1, 4),
+        spr_insn(0, 8, 467),
+        BLR,
+    ];
+
+    // outer at 0x00
+    let mut outer = Vec::new();
+    outer.extend_from_slice(&prologue); // 0x00..0x0C
+    outer.extend_from_slice(&[
+        d_form(36, 3, 1, 8),           // 0x0C: jb_outer
+        d_form(36, 4, 1, 12),          // 0x10: jb_inner
+        d_form(36, 5, 1, 16),          // 0x14: mode
+        b_rel(0xD0 - 0x18, 1),         // 0x18: bl setjmp (0xD0)
+        d_form(11, 0, 3, 0),           // 0x1C: cmpwi r3, 0
+        bc_rel(4, 2, 0x40 - 0x20, 0),  // 0x20: bne done (0x40)
+        d_form(32, 3, 1, 8),           // 0x24
+        d_form(32, 4, 1, 12),          // 0x28
+        d_form(32, 5, 1, 16),          // 0x2C
+        b_rel(0x60 - 0x30, 1),         // 0x30: bl inner (0x60)
+        // returned from inner in mode == 0: now throw to jb_outer with r3 + 100
+        d_form(14, 4, 3, 100),         // 0x34: addi r4, r3, 100
+        d_form(32, 3, 1, 8),           // 0x38: lwz r3, 8(r1)
+        b_rel(0x100 - 0x3C, 1),        // 0x3C: bl longjmp (0x100)
+        // 0x40 done:
+    ]);
+    outer.extend_from_slice(&epilogue); // 0x40..0x50
+    put(&mut w, 0x00, &outer);
+
+    // inner at 0x60
+    let mut inner = Vec::new();
+    inner.extend_from_slice(&prologue); // 0x60..0x6C
+    inner.extend_from_slice(&[
+        d_form(36, 3, 1, 8),           // 0x6C: jb_outer
+        d_form(36, 4, 1, 12),          // 0x70: jb_inner
+        d_form(36, 5, 1, 16),          // 0x74: mode
+        x_form(31, 4, 3, 4, 444, 0),   // 0x78: mr r3, r4
+        b_rel(0xD0 - 0x7C, 1),         // 0x7C: bl setjmp (0xD0)
+        d_form(11, 0, 3, 0),           // 0x80: cmpwi r3, 0
+        bc_rel(4, 2, 0xB0 - 0x84, 0),  // 0x84: bne inner_caught (0xB0)
+        d_form(32, 5, 1, 16),          // 0x88
+        d_form(11, 0, 5, 0),           // 0x8C: cmpwi r5, 0
+        bc_rel(4, 2, 0xA0 - 0x90, 0),  // 0x90: bne skip_to_outer (0xA0)
+        d_form(32, 3, 1, 12),          // 0x94: jb_inner
+        d_form(14, 4, 0, 42),          // 0x98: li r4, 42
+        b_rel(0x100 - 0x9C, 1),        // 0x9C: bl longjmp (0x100)
+        // 0xA0 skip_to_outer:
+        d_form(32, 3, 1, 8),           // 0xA0: jb_outer
+        d_form(14, 4, 0, 99),          // 0xA4: li r4, 99
+        b_rel(0x100 - 0xA8, 1),        // 0xA8: bl longjmp (0x100)
+        0x6000_0000,                   // 0xAC: nop
+        // 0xB0 inner_caught:
+        d_form(14, 3, 3, 1),           // 0xB0: addi r3, r3, 1
+    ]);
+    inner.extend_from_slice(&epilogue); // 0xB4..0xC4
+    put(&mut w, 0x60, &inner);
+
+    put(
+        &mut w,
+        0xD0,
+        &[
+            spr_insn(0, 8, 339),
+            d_form(36, 0, 3, 0),
+            d_form(36, 1, 3, 4),
+            d_form(14, 3, 0, 0),
+            BLR,
+        ],
+    );
+
+    put(
+        &mut w,
+        0x100,
+        &[
+            d_form(32, 0, 3, 0),
+            spr_insn(0, 8, 467),
+            d_form(32, 1, 3, 4),
+            x_form(31, 4, 3, 4, 444, 0),
+            BLR,
+        ],
+    );
+    w
+}
+
+/// A backward-branch loop that switches FPSCR[RN] through all 4 modes on each iteration while
+/// keeping f1 and f2 live in C locals, verifying that rounding-mode barriers prevent CSE.
+/// Inputs: r3 = output buffer, f1, f2 = operands.
+/// Writes 4 blocks of 40 bytes (fadd, fmul, frsp, fctiw, fctiwz) at r3 + mode*40.
+fn fpscr_rounding_loop_words() -> Vec<u32> {
+    vec![
+        // r4 = mode (0..3), ctr = 4
+        d_form(14, 4, 0, 0),              // 0x00: li r4, 0
+        d_form(14, 5, 0, 4),              // 0x04: li r5, 4
+        spr_insn(5, 9, 467),              // 0x08: mtctr r5
+        // 0x0C loop: build fpscr word with RN=r4 in memory at r3+0xF0, lfd f10, mtfsf 0x01, f10
+        d_form(36, 4, 3, 0xF4),           // 0x0C: stw r4, 0xF4(r3) (low 32 bits of double)
+        d_form(14, 6, 0, 0),              // 0x10: li r6, 0
+        d_form(36, 6, 3, 0xF0),           // 0x14: stw r6, 0xF0(r3) (high 32 bits)
+        d_form(50, 10, 3, 0xF0),          // 0x18: lfd f10, 0xF0(r3)
+        mtfsf(0x01, 10, 0),               // 0x1C: mtfsf 0x01, f10  (changes RN!)
+        a_form(63, 5, 1, 2, 0, 21, 0),    // 0x20: fadd f5, f1, f2
+        a_form(63, 6, 1, 0, 2, 25, 0),    // 0x24: fmul f6, f1, f2
+        x_form(63, 7, 0, 1, 12, 0),       // 0x28: frsp f7, f1
+        x_form(63, 8, 0, 2, 14, 0),       // 0x2C: fctiw f8, f2
+        x_form(63, 9, 0, 2, 15, 0),       // 0x30: fctiwz f9, f2
+        d_form(54, 5, 3, 0),              // 0x34: stfd f5, 0(r3)
+        d_form(54, 6, 3, 8),              // 0x38: stfd f6, 8(r3)
+        d_form(54, 7, 3, 16),             // 0x3C: stfd f7, 16(r3)
+        d_form(54, 8, 3, 24),             // 0x40: stfd f8, 24(r3)
+        d_form(54, 9, 3, 32),             // 0x44: stfd f9, 32(r3)
+        d_form(14, 3, 3, 40),             // 0x48: addi r3, r3, 40
+        d_form(14, 4, 4, 1),              // 0x4C: addi r4, r4, 1
+        bc_rel(16, 0, 0x0C - 0x50, 0),    // 0x50: bdnz loop (0x0C)
+        mtfsfi(7, 0, 0),                  // 0x54: restore RN=0
+        BLR,
+    ]
+}
+
+/// Straight-line sequence switching RN with mtfsfi/mtfsb0/mtfsb1 around identical fadd/fctiw ops.
+fn fpscr_rounding_seq_words() -> Vec<u32> {
+    vec![
+        mtfsfi(7, 0, 0),               // RN = nearest
+        a_form(63, 5, 1, 2, 0, 21, 0), // fadd f5, f1, f2
+        x_form(63, 6, 0, 2, 14, 0),    // fctiw f6, f2
+        mtfsb1_word(31, 0),            // RN = 1 (toward zero)
+        a_form(63, 7, 1, 2, 0, 21, 0), // fadd f7, f1, f2
+        x_form(63, 8, 0, 2, 14, 0),    // fctiw f8, f2
+        mtfsfi(7, 2, 0),               // RN = 2 (+inf)
+        a_form(63, 9, 1, 2, 0, 21, 0), // fadd f9, f1, f2
+        x_form(63, 10, 0, 2, 14, 0),   // fctiw f10, f2
+        mtfsb1_word(31, 0),            // RN = 3 (-inf)
+        a_form(63, 11, 1, 2, 0, 21, 0), // fadd f11, f1, f2
+        x_form(63, 12, 0, 2, 14, 0),   // fctiw f12, f2
+        mtfsb0_word(30, 0),            // RN = 1
+        mtfsb0_word(31, 0),            // RN = 0
+        BLR,
+    ]
+}
+
+fn mtfsb1_word(bit: u32, rc: u32) -> u32 {
+    x_form(63, bit, 0, 0, 38, rc)
+}
+
+fn mtfsb0_word(bit: u32, rc: u32) -> u32 {
+    x_form(63, bit, 0, 0, 70, rc)
+}
+
+/// Backward-branch integer loop exercising register caching, carry, rotate, and memory stores.
+fn int_loop_locals_words() -> Vec<u32> {
+    vec![
+        d_form(14, 6, 0, 6),              // 0x00: li r6, 6
+        spr_insn(6, 9, 467),              // 0x04: mtctr r6
+        // 0x08 loop:
+        xo_form(31, 4, 4, 5, 0, 10, 0),   // 0x08: addc r4, r4, r5
+        xo_form(31, 5, 5, 4, 0, 138, 1),  // 0x0C: adde. r5, r5, r4
+        m_form(21, 4, 7, 5, 4, 27, 0),    // 0x10: rlwinm r7, r4, 5, 4, 27
+        x_form(31, 5, 5, 7, 316, 0),      // 0x14: xor r5, r5, r7
+        d_form(37, 5, 3, 4),              // 0x18: stwu r5, 4(r3)
+        bc_rel(16, 0, 0x08 - 0x1C, 0),    // 0x1C: bdnz loop
+        BLR,
+    ]
+}
+
+fn build_all_cases() -> Builder {
+    let mut b = Builder::new();
+
+    // ---- 1. FPSCR control & rounding ----
+    b.single("mtfsf_fm00_rc1", "fpscr", mtfsf(0x00, 2, 1), FLAG_FP_EXACT);
+    b.single("mtfsf_fm01_rc0", "fpscr", mtfsf(0x01, 2, 0), FLAG_FP_EXACT);
+    b.single("mtfsf_fm81_rc1", "fpscr", mtfsf(0x81, 2, 1), FLAG_FP_EXACT);
+    b.single("mtfsf_fm24_rc0", "fpscr", mtfsf(0x24, 2, 0), FLAG_FP_EXACT);
+    b.single("mtfsf_fmff_rc1", "fpscr", mtfsf(0xFF, 2, 1), FLAG_FP_EXACT);
+    for rn in 0..4 {
+        b.single(format!("mtfsfi_7_{rn}"), "fpscr", mtfsfi(7, rn, 1), FLAG_FP_EXACT);
+    }
+    b.single("mtfsfi_0_f", "fpscr", mtfsfi(0, 0xF, 1), FLAG_FP_EXACT);
+    b.single("mtfsfi_1_a", "fpscr", mtfsfi(1, 0xA, 0), FLAG_FP_EXACT);
+    b.single("mtfsfi_6_5", "fpscr", mtfsfi(6, 0x5, 1), FLAG_FP_EXACT);
+    for bit in [0u32, 3, 7, 25, 30, 31] {
+        b.single(format!("mtfsb1_{bit}"), "fpscr", mtfsb1_word(bit, 1), FLAG_FP_EXACT);
+        b.single(format!("mtfsb0_{bit}"), "fpscr", mtfsb0_word(bit, 1), FLAG_FP_EXACT);
+    }
+    for crfs in [0u32, 1, 2, 3, 5, 7] {
+        b.single(format!("mcrfs_2_{crfs}"), "fpscr", mcrfs(2, crfs), FLAG_FP_EXACT);
+    }
+    b.single("mffs_rc0", "fpscr", x_form(63, 1, 0, 0, 583, 0), FLAG_FP_EXACT);
+    b.single("mffs_rc1", "fpscr", x_form(63, 1, 0, 0, 583, 1), FLAG_FP_EXACT);
+    b.single("fctiw", "fpscr", x_form(63, 1, 0, 2, 14, 1), FLAG_FP_EXACT);
+    b.single("fctiwz", "fpscr", x_form(63, 1, 0, 2, 15, 1), FLAG_FP_EXACT);
+    b.single("fadd", "fpscr", a_form(63, 1, 2, 3, 0, 21, 1), FLAG_FP_ARITH);
+    b.single("fsub", "fpscr", a_form(63, 1, 2, 3, 0, 20, 0), FLAG_FP_ARITH);
+    b.single("fmul", "fpscr", a_form(63, 1, 2, 0, 3, 25, 0), FLAG_FP_ARITH);
+    b.single("fdiv", "fpscr", a_form(63, 1, 2, 3, 0, 18, 0), FLAG_FP_ARITH);
+    b.single("fmadd", "fpscr", a_form(63, 1, 2, 4, 3, 29, 0), FLAG_FP_ARITH);
+    b.single("fmsub", "fpscr", a_form(63, 1, 2, 4, 3, 28, 0), FLAG_FP_ARITH);
+    b.single("fnmadd", "fpscr", a_form(63, 1, 2, 4, 3, 31, 0), FLAG_FP_ARITH);
+    b.single("fnmsub", "fpscr", a_form(63, 1, 2, 4, 3, 30, 0), FLAG_FP_ARITH);
+    b.single("fsqrt", "fpscr", a_form(63, 1, 0, 2, 0, 22, 0), FLAG_FP_ARITH);
+    b.single("fsel", "fpscr", a_form(63, 1, 2, 4, 3, 23, 0), FLAG_FP_EXACT);
+    b.single("fneg", "fpscr", x_form(63, 1, 0, 2, 40, 0), FLAG_FP_EXACT);
+    b.single("fmr", "fpscr", x_form(63, 1, 0, 2, 72, 0), FLAG_FP_EXACT);
+    b.single("fnabs", "fpscr", x_form(63, 1, 0, 2, 136, 0), FLAG_FP_EXACT);
+    b.single("fabs", "fpscr", x_form(63, 1, 0, 2, 264, 0), FLAG_FP_EXACT);
+    b.add("fpscr_rounding_seq", "fpscr", fpscr_rounding_seq_words(), FLAG_FP_ARITH);
+    b.add(
+        "fpscr_rounding_loop",
+        "fpscr",
+        fpscr_rounding_loop_words(),
+        FLAG_FP_ARITH | FLAG_MEM | FLAG_FPSCR_LOOP,
+    );
+
+    // ---- 2. Single-precision conversions & paired singles ----
+    b.single("frsp", "single", x_form(63, 1, 0, 2, 12, 1), FLAG_FP_ARITH);
+    b.single("fadds", "single", a_form(59, 1, 2, 3, 0, 21, 1), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fsubs", "single", a_form(59, 1, 2, 3, 0, 20, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fmuls", "single", a_form(59, 1, 2, 0, 3, 25, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fdivs", "single", a_form(59, 1, 2, 3, 0, 18, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fmadds", "single", a_form(59, 1, 2, 4, 3, 29, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fmsubs", "single", a_form(59, 1, 2, 4, 3, 28, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fnmadds", "single", a_form(59, 1, 2, 4, 3, 31, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fnmsubs", "single", a_form(59, 1, 2, 4, 3, 30, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("fsqrts", "single", a_form(59, 1, 0, 2, 0, 22, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("lfs", "single", d_form(48, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfsu", "single", d_form(49, 1, 3, 12), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfsx", "single", x_form(31, 1, 3, 4, 535, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfsux", "single", x_form(31, 1, 3, 4, 567, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfs", "single", d_form(52, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfsu", "single", d_form(53, 2, 3, 12), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfsx", "single", x_form(31, 2, 3, 4, 663, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfsux", "single", x_form(31, 2, 3, 4, 695, 0), FLAG_FP_EXACT | FLAG_MEM);
+
+    // Quantized paired-single loads/stores
+    b.single("psq_l_w0", "single", psq_d(56, 1, 3, 0, 2, 8), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_l_w1", "single", psq_d(56, 1, 3, 1, 2, 8), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_lu_w0", "single", psq_d(57, 1, 3, 0, 2, -8), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_lx_w0", "single", psq_x(1, 3, 4, 0, 2, 6), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_lux_w1", "single", psq_x(1, 3, 4, 1, 2, 38), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_st_w0", "single", psq_d(60, 2, 3, 0, 2, 8), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_st_w1", "single", psq_d(60, 2, 3, 1, 2, 8), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_stu_w0", "single", psq_d(61, 2, 3, 0, 2, 16), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_stx_w0", "single", psq_x(2, 3, 4, 0, 2, 7), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+    b.single("psq_stux_w1", "single", psq_x(2, 3, 4, 1, 2, 39), FLAG_FP_EXACT | FLAG_MEM | FLAG_PSQ);
+
+    // Paired-single moves, merges, arithmetic, compares
+    b.single("ps_mr", "single", x_form(4, 1, 0, 2, 72, 1), FLAG_FP_EXACT);
+    b.single("ps_neg", "single", x_form(4, 1, 0, 2, 40, 0), FLAG_FP_EXACT);
+    b.single("ps_abs", "single", x_form(4, 1, 0, 2, 264, 0), FLAG_FP_EXACT);
+    b.single("ps_nabs", "single", x_form(4, 1, 0, 2, 136, 0), FLAG_FP_EXACT);
+    b.single("ps_sel", "single", a_form(4, 1, 2, 4, 3, 23, 0), FLAG_FP_EXACT);
+    b.single("ps_merge00", "single", x_form(4, 1, 2, 3, 528, 0), FLAG_FP_EXACT);
+    b.single("ps_merge01", "single", x_form(4, 1, 2, 3, 560, 0), FLAG_FP_EXACT);
+    b.single("ps_merge10", "single", x_form(4, 1, 2, 3, 592, 0), FLAG_FP_EXACT);
+    b.single("ps_merge11", "single", x_form(4, 1, 2, 3, 624, 1), FLAG_FP_EXACT);
+    b.single("ps_add", "single", a_form(4, 1, 2, 3, 0, 21, 1), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_sub", "single", a_form(4, 1, 2, 3, 0, 20, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_mul", "single", a_form(4, 1, 2, 0, 3, 25, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_div", "single", a_form(4, 1, 2, 3, 0, 18, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_madd", "single", a_form(4, 1, 2, 4, 3, 29, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_msub", "single", a_form(4, 1, 2, 4, 3, 28, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_nmadd", "single", a_form(4, 1, 2, 4, 3, 31, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_nmsub", "single", a_form(4, 1, 2, 4, 3, 30, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_muls0", "single", a_form(4, 1, 2, 0, 3, 12, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_muls1", "single", a_form(4, 1, 2, 0, 3, 13, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_madds0", "single", a_form(4, 1, 2, 4, 3, 14, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_madds1", "single", a_form(4, 1, 2, 4, 3, 15, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_sum0", "single", a_form(4, 1, 2, 4, 3, 10, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_sum1", "single", a_form(4, 1, 2, 4, 3, 11, 0), FLAG_FP_ARITH | FLAG_SINGLE_IN);
+    b.single("ps_cmpu0", "single", x_form(4, 3 << 2, 2, 3, 0, 0), FLAG_FP_EXACT);
+    b.single("ps_cmpo0", "single", x_form(4, 4 << 2, 2, 3, 32, 0), FLAG_FP_EXACT);
+    b.single("ps_cmpu1", "single", x_form(4, 5 << 2, 2, 3, 64, 0), FLAG_FP_EXACT);
+    b.single("ps_cmpo1", "single", x_form(4, 6 << 2, 2, 3, 96, 0), FLAG_FP_EXACT);
+
+    // ---- 3. Reservations (single-context sequences; multi-context tested separately too) ----
+    b.add(
+        "lwarx_stwcx_ok",
+        "reserve",
+        vec![
+            x_form(31, 6, 3, 4, 20, 0),   // lwarx r6, r3, r4
+            d_form(14, 6, 6, 1),          // addi r6, r6, 1
+            x_form(31, 6, 3, 4, 150, 1),  // stwcx. r6, r3, r4
+            BLR,
+        ],
+        FLAG_MEM | FLAG_RESERVE,
+    );
+    b.add(
+        "lwarx_stwcx_double",
+        "reserve",
+        vec![
+            x_form(31, 6, 3, 4, 20, 0),   // lwarx r6, r3, r4
+            x_form(31, 5, 3, 4, 150, 1),  // stwcx. r5, r3, r4 (succeeds)
+            x_form(31, 7, 3, 4, 150, 1),  // stwcx. r7, r3, r4 (fails, reservation cleared)
+            BLR,
+        ],
+        FLAG_MEM | FLAG_RESERVE,
+    );
+    b.add(
+        "lwarx_stwcx_mismatch_ea",
+        "reserve",
+        vec![
+            x_form(31, 6, 3, 4, 20, 0),   // lwarx r6, r3, r4
+            d_form(14, 4, 4, 4),          // addi r4, r4, 4
+            x_form(31, 5, 3, 4, 150, 1),  // stwcx. r5, r3, r4 (wrong ea, fails)
+            BLR,
+        ],
+        FLAG_MEM | FLAG_RESERVE,
+    );
+    b.add(
+        "lwarx_r0_base",
+        "reserve",
+        vec![
+            x_form(31, 6, 0, 3, 20, 0),   // lwarx r6, 0, r3
+            d_form(14, 6, 6, 7),          // addi r6, r6, 7
+            x_form(31, 6, 0, 3, 150, 1),  // stwcx. r6, 0, r3
+            BLR,
+        ],
+        FLAG_MEM | FLAG_RESERVE,
+    );
+
+    // ---- 4. Guest setjmp / longjmp ----
+    b.add("setjmp_two_frame", "setjmp", setjmp_two_frame_words(), FLAG_MEM | FLAG_SETJMP);
+    b.add("setjmp_three_frame", "setjmp", setjmp_three_frame_words(), FLAG_MEM | FLAG_SETJMP);
+    b.add("setjmp_repeated_loop", "setjmp", setjmp_repeated_loop_words(), FLAG_MEM | FLAG_SETJMP);
+    b.add("setjmp_nested", "setjmp", setjmp_nested_words(), FLAG_MEM | FLAG_SETJMP);
+
+    // ---- 5. Integer ----
+    b.single("add", "int", xo_form(31, 3, 4, 5, 0, 266, 0), FLAG_NONE);
+    b.single("add_rc", "int", xo_form(31, 3, 4, 5, 0, 266, 1), FLAG_NONE);
+    b.single("addi_ra0", "int", d_form(14, 3, 0, 0x8001), FLAG_NONE);
+    b.single("addi", "int", d_form(14, 3, 4, 0xFF80), FLAG_NONE);
+    b.single("addis_ra0", "int", d_form(15, 3, 0, 0x8001), FLAG_NONE);
+    b.single("addis", "int", d_form(15, 3, 4, 0x7FFF), FLAG_NONE);
+    b.single("subf", "int", xo_form(31, 3, 4, 5, 0, 40, 0), FLAG_NONE);
+    b.single("subf_rc", "int", xo_form(31, 3, 4, 5, 0, 40, 1), FLAG_NONE);
+    b.single("neg", "int", xo_form(31, 3, 4, 0, 0, 104, 0), FLAG_NONE);
+    b.single("neg_rc", "int", xo_form(31, 3, 4, 0, 0, 104, 1), FLAG_NONE);
+    b.single("mulli", "int", d_form(7, 3, 4, 0x8001), FLAG_NONE);
+    b.single("mullw", "int", xo_form(31, 3, 4, 5, 0, 235, 0), FLAG_NONE);
+    b.single("mullw_rc", "int", xo_form(31, 3, 4, 5, 0, 235, 1), FLAG_NONE);
+    b.single("mulhw", "int", x_form(31, 3, 4, 5, 75, 1), FLAG_NONE);
+    b.single("mulhwu", "int", x_form(31, 3, 4, 5, 11, 1), FLAG_NONE);
+    b.single("divw", "int", xo_form(31, 3, 4, 5, 0, 491, 1), FLAG_NONE);
+    b.single("divwu", "int", xo_form(31, 3, 4, 5, 0, 459, 1), FLAG_NONE);
+    b.single("and_rc", "int", x_form(31, 4, 3, 5, 28, 1), FLAG_NONE);
+    b.single("andi_rc", "int", d_form(28, 4, 3, 0xA55A), FLAG_NONE);
+    b.single("andis_rc", "int", d_form(29, 4, 3, 0x8001), FLAG_NONE);
+    b.single("or_rc", "int", x_form(31, 4, 3, 5, 444, 1), FLAG_NONE);
+    b.single("ori", "int", d_form(24, 4, 3, 0x5AA5), FLAG_NONE);
+    b.single("oris", "int", d_form(25, 4, 3, 0x8001), FLAG_NONE);
+    b.single("xor_rc", "int", x_form(31, 4, 3, 5, 316, 1), FLAG_NONE);
+    b.single("xori", "int", d_form(26, 4, 3, 0xF00F), FLAG_NONE);
+    b.single("xoris", "int", d_form(27, 4, 3, 0xF00F), FLAG_NONE);
+    b.single("nand_rc", "int", x_form(31, 4, 3, 5, 476, 1), FLAG_NONE);
+    b.single("nor_rc", "int", x_form(31, 4, 3, 5, 124, 1), FLAG_NONE);
+    b.single("eqv_rc", "int", x_form(31, 4, 3, 5, 284, 1), FLAG_NONE);
+    b.single("andc_rc", "int", x_form(31, 4, 3, 5, 60, 1), FLAG_NONE);
+    b.single("orc_rc", "int", x_form(31, 4, 3, 5, 412, 1), FLAG_NONE);
+    b.single("extsb_rc", "int", x_form(31, 4, 3, 0, 954, 1), FLAG_NONE);
+    b.single("extsh_rc", "int", x_form(31, 4, 3, 0, 922, 1), FLAG_NONE);
+    b.single("cntlzw_rc", "int", x_form(31, 4, 3, 0, 26, 1), FLAG_NONE);
+    b.add("int_loop_locals", "int", int_loop_locals_words(), FLAG_MEM);
+
+    // ---- 6. Rotate / mask / shift ----
+    b.single("rlwinm_norm", "rotshift", m_form(21, 4, 3, 7, 4, 23, 1), FLAG_NONE);
+    b.single("rlwinm_wrap", "rotshift", m_form(21, 4, 3, 13, 25, 6, 1), FLAG_NONE);
+    b.single("rlwinm_full", "rotshift", m_form(21, 4, 3, 0, 0, 31, 0), FLAG_NONE);
+    b.single("rlwinm_single", "rotshift", m_form(21, 4, 3, 31, 31, 31, 1), FLAG_NONE);
+    b.single("rlwimi_norm", "rotshift", m_form(20, 4, 3, 9, 8, 23, 1), FLAG_NONE);
+    b.single("rlwimi_wrap", "rotshift", m_form(20, 4, 3, 21, 28, 3, 1), FLAG_NONE);
+    b.single("rlwimi_same_reg", "rotshift", m_form(20, 4, 4, 16, 16, 31, 1), FLAG_NONE);
+    b.single("rlwnm_norm", "rotshift", m_form(23, 4, 3, 5, 5, 26, 1), FLAG_NONE);
+    b.single("rlwnm_wrap", "rotshift", m_form(23, 4, 3, 5, 26, 5, 1), FLAG_NONE);
+    b.single("slw_rc", "rotshift", x_form(31, 4, 3, 5, 24, 1), FLAG_NONE);
+    b.single("srw_rc", "rotshift", x_form(31, 4, 3, 5, 536, 1), FLAG_NONE);
+    b.single("sraw_rc", "rotshift", x_form(31, 4, 3, 5, 792, 1), FLAG_NONE);
+    for sh in [0u32, 1, 7, 15, 31] {
+        b.single(format!("srawi_{sh}"), "rotshift", x_form(31, 4, 3, sh, 824, 1), FLAG_NONE);
+    }
+
+    // ---- 7. Carry / overflow ----
+    b.single("addc", "carryov", xo_form(31, 3, 4, 5, 0, 10, 1), FLAG_NONE);
+    b.single("addco", "carryov", xo_form(31, 3, 4, 5, 1, 10, 1), FLAG_NONE);
+    b.single("adde", "carryov", xo_form(31, 3, 4, 5, 0, 138, 1), FLAG_NONE);
+    b.single("addeo", "carryov", xo_form(31, 3, 4, 5, 1, 138, 1), FLAG_NONE);
+    b.single("addic", "carryov", d_form(12, 3, 4, 0x8001), FLAG_NONE);
+    b.single("addic_rc", "carryov", d_form(13, 3, 4, 0x7FFF), FLAG_NONE);
+    b.single("addme", "carryov", xo_form(31, 3, 4, 0, 0, 234, 1), FLAG_NONE);
+    b.single("addmeo", "carryov", xo_form(31, 3, 4, 0, 1, 234, 1), FLAG_NONE);
+    b.single("addze", "carryov", xo_form(31, 3, 4, 0, 0, 202, 1), FLAG_NONE);
+    b.single("addzeo", "carryov", xo_form(31, 3, 4, 0, 1, 202, 1), FLAG_NONE);
+    b.single("subfc", "carryov", xo_form(31, 3, 4, 5, 0, 8, 1), FLAG_NONE);
+    b.single("subfco", "carryov", xo_form(31, 3, 4, 5, 1, 8, 1), FLAG_NONE);
+    b.single("subfe", "carryov", xo_form(31, 3, 4, 5, 0, 136, 1), FLAG_NONE);
+    b.single("subfeo", "carryov", xo_form(31, 3, 4, 5, 1, 136, 1), FLAG_NONE);
+    b.single("subfic", "carryov", d_form(8, 3, 4, 0x8001), FLAG_NONE);
+    b.single("subfme", "carryov", xo_form(31, 3, 4, 0, 0, 232, 1), FLAG_NONE);
+    b.single("subfmeo", "carryov", xo_form(31, 3, 4, 0, 1, 232, 1), FLAG_NONE);
+    b.single("subfze", "carryov", xo_form(31, 3, 4, 0, 0, 200, 1), FLAG_NONE);
+    b.single("subfzeo", "carryov", xo_form(31, 3, 4, 0, 1, 200, 1), FLAG_NONE);
+    b.single("addo", "carryov", xo_form(31, 3, 4, 5, 1, 266, 1), FLAG_NONE);
+    b.single("subfo", "carryov", xo_form(31, 3, 4, 5, 1, 40, 1), FLAG_NONE);
+    b.single("nego", "carryov", xo_form(31, 3, 4, 0, 1, 104, 1), FLAG_NONE);
+    b.single("mullwo", "carryov", xo_form(31, 3, 4, 5, 1, 235, 1), FLAG_NONE);
+    b.single("divwo", "carryov", xo_form(31, 3, 4, 5, 1, 491, 1), FLAG_NONE);
+    b.single("divwuo", "carryov", xo_form(31, 3, 4, 5, 1, 459, 1), FLAG_NONE);
+    b.single("mfxer", "carryov", spr_insn(3, 1, 339), FLAG_NONE);
+    b.single("mtxer", "carryov", spr_insn(4, 1, 467), FLAG_NONE);
+    b.single("mcrxr", "carryov", x_form(31, 3 << 2, 0, 0, 512, 0), FLAG_NONE);
+
+    // ---- 8. Compare & CR ----
+    b.single("cmpw", "compare", x_form(31, 2 << 2, 4, 5, 0, 0), FLAG_NONE);
+    b.single("cmplw", "compare", x_form(31, 5 << 2, 4, 5, 32, 0), FLAG_NONE);
+    b.single("cmpwi_neg", "compare", d_form(11, 3 << 2, 4, 0xFFFB), FLAG_NONE);
+    b.single("cmplwi", "compare", d_form(10, 6 << 2, 4, 0x8001), FLAG_NONE);
+    b.single("fcmpu", "compare", x_form(63, 2 << 2, 2, 3, 0, 0), FLAG_FP_EXACT);
+    b.single("fcmpo", "compare", x_form(63, 5 << 2, 2, 3, 32, 0), FLAG_FP_EXACT);
+    b.single("crand", "compare", x_form(19, 10, 3, 19, 257, 0), FLAG_NONE);
+    b.single("cror", "compare", x_form(19, 11, 3, 19, 449, 0), FLAG_NONE);
+    b.single("crxor", "compare", x_form(19, 12, 5, 22, 193, 0), FLAG_NONE);
+    b.single("crnand", "compare", x_form(19, 13, 6, 25, 225, 0), FLAG_NONE);
+    b.single("crnor", "compare", x_form(19, 14, 7, 26, 33, 0), FLAG_NONE);
+    b.single("creqv", "compare", x_form(19, 15, 1, 29, 289, 0), FLAG_NONE);
+    b.single("crandc", "compare", x_form(19, 16, 2, 30, 129, 0), FLAG_NONE);
+    b.single("crorc", "compare", x_form(19, 17, 4, 31, 417, 0), FLAG_NONE);
+    b.single("mcrf", "compare", x_form(19, 4 << 2, 6 << 2, 0, 0, 0), FLAG_NONE);
+    b.single("mfcr", "compare", x_form(31, 3, 0, 0, 19, 0), FLAG_NONE);
+    b.single("mtcrf_partial", "compare", mtcrf(0xA5, 4), FLAG_NONE);
+    b.single("mtcrf_all", "compare", mtcrf(0xFF, 4), FLAG_NONE);
+
+    // ---- 9. Load / store ----
+    b.single("lbz", "mem", d_form(34, 6, 3, 5), FLAG_MEM);
+    b.single("lbzu", "mem", d_form(35, 6, 3, 5), FLAG_MEM);
+    b.single("lbzx", "mem", x_form(31, 6, 3, 4, 87, 0), FLAG_MEM);
+    b.single("lbzux", "mem", x_form(31, 6, 3, 4, 119, 0), FLAG_MEM);
+    b.single("lhz", "mem", d_form(40, 6, 3, 6), FLAG_MEM);
+    b.single("lhzu", "mem", d_form(41, 6, 3, 6), FLAG_MEM);
+    b.single("lhzx", "mem", x_form(31, 6, 3, 4, 279, 0), FLAG_MEM);
+    b.single("lhzux", "mem", x_form(31, 6, 3, 4, 311, 0), FLAG_MEM);
+    b.single("lha", "mem", d_form(42, 6, 3, 6), FLAG_MEM);
+    b.single("lhau", "mem", d_form(43, 6, 3, 6), FLAG_MEM);
+    b.single("lhax", "mem", x_form(31, 6, 3, 4, 343, 0), FLAG_MEM);
+    b.single("lhaux", "mem", x_form(31, 6, 3, 4, 375, 0), FLAG_MEM);
+    b.single("lwz", "mem", d_form(32, 6, 3, 8), FLAG_MEM);
+    b.single("lwzu", "mem", d_form(33, 6, 3, -4i32 as u32), FLAG_MEM);
+    b.single("lwzx", "mem", x_form(31, 6, 3, 4, 23, 0), FLAG_MEM);
+    b.single("lwzux", "mem", x_form(31, 6, 3, 4, 55, 0), FLAG_MEM);
+    b.single("lhbrx", "mem", x_form(31, 6, 3, 4, 790, 0), FLAG_MEM);
+    b.single("lwbrx", "mem", x_form(31, 6, 3, 4, 534, 0), FLAG_MEM);
+    b.single("stb", "mem", d_form(38, 5, 3, 5), FLAG_MEM);
+    b.single("stbu", "mem", d_form(39, 5, 3, 5), FLAG_MEM);
+    b.single("stbx", "mem", x_form(31, 5, 3, 4, 215, 0), FLAG_MEM);
+    b.single("stbux", "mem", x_form(31, 5, 3, 4, 247, 0), FLAG_MEM);
+    b.single("sth", "mem", d_form(44, 5, 3, 6), FLAG_MEM);
+    b.single("sthu", "mem", d_form(45, 5, 3, 6), FLAG_MEM);
+    b.single("sthx", "mem", x_form(31, 5, 3, 4, 407, 0), FLAG_MEM);
+    b.single("sthux", "mem", x_form(31, 5, 3, 4, 439, 0), FLAG_MEM);
+    b.single("stw", "mem", d_form(36, 5, 3, 8), FLAG_MEM);
+    b.single("stwu", "mem", d_form(37, 5, 3, -8i32 as u32), FLAG_MEM);
+    b.single("stwx", "mem", x_form(31, 5, 3, 4, 151, 0), FLAG_MEM);
+    b.single("stwux", "mem", x_form(31, 5, 3, 4, 183, 0), FLAG_MEM);
+    b.single("sthbrx", "mem", x_form(31, 5, 3, 4, 918, 0), FLAG_MEM);
+    b.single("stwbrx", "mem", x_form(31, 5, 3, 4, 662, 0), FLAG_MEM);
+    b.single("lmw", "mem", d_form(46, 26, 3, 4), FLAG_MEM);
+    b.single("stmw", "mem", d_form(47, 26, 3, 4), FLAG_MEM);
+    b.single("lswi_7", "mem", x_form(31, 6, 3, 7, 597, 0), FLAG_MEM);
+    b.single("lswi_0", "mem", x_form(31, 28, 3, 0, 597, 0), FLAG_MEM);
+    b.single("stswi_7", "mem", x_form(31, 6, 3, 7, 725, 0), FLAG_MEM);
+    b.single("stswi_0", "mem", x_form(31, 28, 3, 0, 725, 0), FLAG_MEM);
+    b.single("dcbz", "mem", x_form(31, 0, 3, 4, 1014, 0), FLAG_MEM);
+    b.single("dcbz_l", "mem", x_form(4, 0, 3, 4, 1014, 0), FLAG_MEM);
+    b.single("lfd", "mem", d_form(50, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfdu", "mem", d_form(51, 1, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfdx", "mem", x_form(31, 1, 3, 4, 599, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("lfdux", "mem", x_form(31, 1, 3, 4, 631, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfd", "mem", d_form(54, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfdu", "mem", d_form(55, 2, 3, 8), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfdx", "mem", x_form(31, 2, 3, 4, 727, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfdux", "mem", x_form(31, 2, 3, 4, 759, 0), FLAG_FP_EXACT | FLAG_MEM);
+    b.single("stfiwx", "mem", x_form(31, 2, 3, 4, 983, 0), FLAG_FP_EXACT | FLAG_MEM);
+
+    b
+}
+
+fn generate() -> String {
+    let builder = build_all_cases();
+    let lwarx_entry = 0x00F0_0000u32;
+    let stwcx_entry = 0x00F0_1000u32;
+    let stw_entry = 0x00F0_2000u32;
+    let lwarx_words = [x_form(31, 5, 3, 4, 20, 0), BLR];
+    let stwcx_words = [x_form(31, 5, 3, 4, 150, 1), BLR];
+    let stw_words = [x_form(31, 5, 3, 4, 151, 0), BLR];
+
+    let mut out = String::new();
+    out.push_str("// Generated by ppc_diff_gen. Do not edit by hand.\n");
+    out.push_str("#include <stdint.h>\n");
+    out.push_str("#include <stdio.h>\n");
+    out.push_str("#include <stdlib.h>\n");
+    out.push_str("#define PPC_BUNDLE_STATE 1\n");
+    out.push_str("#include \"ppc_diff_cases.h\"\n\n");
+    out.push_str("uint8_t g_recomp_mem[DIFF_MEM_SIZE] __attribute__((aligned(64)));\n");
+    out.push_str("ppc_func_t **ppc_code_table;\n");
+    out.push_str("uint32_t ppc_code_base, ppc_code_size;\n\n");
+    out.push_str("ppc_func_t *ppc_lookup_slow(uint32_t addr) {\n");
+    out.push_str("    fprintf(stderr, \"unexpected ppc_lookup_slow(0x%08x)\\n\", addr); abort();\n}\n");
+    out.push_str("uint64_t ppc_timebase(void) { return 0; }\n");
+    out.push_str("void ppc_trap(PPCContext *c, uint32_t addr) { (void)c; fprintf(stderr, \"unexpected ppc_trap(0x%08x)\\n\", addr); abort(); }\n");
+    out.push_str("void ppc_syscall(PPCContext *c, uint32_t addr) { (void)c; fprintf(stderr, \"unexpected ppc_syscall(0x%08x)\\n\", addr); abort(); }\n");
+    out.push_str("void ppc_save_point(PPCContext *c, jmp_buf *p) { (void)c; (void)p; abort(); }\n");
+    out.push_str("void ppc_interrupt(PPCContext *c, uint32_t addr) { (void)c; (void)addr; abort(); }\n");
+    out.push_str("void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t w) { (void)c; fprintf(stderr, \"unsupported 0x%08x: 0x%08x\\n\", addr, w); abort(); }\n");
+    out.push_str("void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t t) { (void)c; fprintf(stderr, \"bad branch 0x%08x -> 0x%08x\\n\", addr, t); abort(); }\n\n");
+
+    let mut decls = String::new();
+    let mut bodies = String::new();
+
+    for case in &builder.cases {
+        let rpx = Rpx::from_code(case.base, case.entry, &case.words);
+        let (entries, code) = emit::emit_program(&rpx);
+        assert!(
+            entries.contains(&case.entry),
+            "entry {:08x} missing for case {}",
+            case.entry,
+            case.name
+        );
+        for entry in entries {
+            writeln!(decls, "static void fn_{entry:08X}(PPCContext *c);").unwrap();
+        }
+        // Make emitted functions static to keep symbols clean inside the test binary.
+        bodies.push_str(&code.replace("void fn_", "static void fn_"));
+    }
+
+    for (entry, words) in [
+        (lwarx_entry, &lwarx_words[..]),
+        (stwcx_entry, &stwcx_words[..]),
+        (stw_entry, &stw_words[..]),
+    ] {
+        let rpx = Rpx::from_code(entry, entry, words);
+        let (entries, code) = emit::emit_program(&rpx);
+        for e in entries {
+            writeln!(decls, "static void fn_{e:08X}(PPCContext *c);").unwrap();
+        }
+        bodies.push_str(&code.replace("void fn_", "static void fn_"));
+    }
+
+    out.push_str(&decls);
+    out.push('\n');
+    out.push_str(&bodies);
+
+    for (idx, case) in builder.cases.iter().enumerate() {
+        write!(out, "static const uint32_t case_words_{idx}[] = {{").unwrap();
+        for (i, w) in case.words.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "0x{w:08X}u").unwrap();
+        }
+        out.push_str("};\n");
+    }
+
+    out.push_str("\nconst DiffCase g_diff_cases[] = {\n");
+    for (idx, case) in builder.cases.iter().enumerate() {
+        writeln!(
+            out,
+            "    {{\"{}\", \"{}\", fn_{:08X}, 0x{:08X}u, 0x{:08X}u, case_words_{idx}, {}u, {}u}},",
+            case.name,
+            case.family,
+            case.entry,
+            case.entry,
+            case.base,
+            case.words.len(),
+            case.flags
+        )
+        .unwrap();
+    }
+    out.push_str("};\n");
+    writeln!(
+        out,
+        "const uint32_t g_diff_case_count = {}u;\n",
+        builder.cases.len()
+    )
+    .unwrap();
+
+    writeln!(out, "ppc_func_t *const g_diff_lwarx_fn = fn_{lwarx_entry:08X};").unwrap();
+    writeln!(out, "ppc_func_t *const g_diff_stwcx_fn = fn_{stwcx_entry:08X};").unwrap();
+    writeln!(out, "ppc_func_t *const g_diff_stw_fn = fn_{stw_entry:08X};").unwrap();
+    writeln!(
+        out,
+        "const uint32_t g_diff_lwarx_words[] = {{0x{:08X}u, 0x{:08X}u}};",
+        lwarx_words[0], lwarx_words[1]
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "const uint32_t g_diff_stwcx_words[] = {{0x{:08X}u, 0x{:08X}u}};",
+        stwcx_words[0], stwcx_words[1]
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "const uint32_t g_diff_stw_words[] = {{0x{:08X}u, 0x{:08X}u}};",
+        stw_words[0], stw_words[1]
+    )
+    .unwrap();
+    writeln!(out, "const uint32_t g_diff_lwarx_entry = 0x{lwarx_entry:08X}u;").unwrap();
+    writeln!(out, "const uint32_t g_diff_stwcx_entry = 0x{stwcx_entry:08X}u;").unwrap();
+    writeln!(out, "const uint32_t g_diff_stw_entry = 0x{stw_entry:08X}u;").unwrap();
+    out
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let Some(output) = args.next() else {
+        eprintln!("usage: ppc_diff_gen <output.c>");
+        return ExitCode::FAILURE;
+    };
+    let source = generate();
+    if let Err(err) = fs::write(&output, source) {
+        eprintln!("write {output}: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

@@ -1,20 +1,11 @@
 //! Static recompiler from Wii U RPX executables to C.
 
-mod analysis;
-mod arm;
-mod emit;
-mod iosu;
-mod nand;
-mod output;
-mod overrides;
-mod ppc;
-mod rpx;
-mod title;
+use rpxrecomp::{analysis, emit, iosu, nand, output, overrides, rpx, run_make, title};
 
 use overrides::Coreinit;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
@@ -126,26 +117,6 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn run_c(source: &str) {
-        let scratch = title::Staging::new(&std::env::temp_dir().join("test")).unwrap();
-        let file = scratch.path.join("test.c");
-        let binary = scratch.path.join("test");
-        std::fs::write(&file, source).unwrap();
-        assert!(
-            Command::new("cc")
-                .args(["-std=gnu2x", "-O1", "-w", "-I"])
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
-                .arg(file)
-                .arg("-o")
-                .arg(&binary)
-                .arg("-lm")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(Command::new(binary).status().unwrap().success());
-    }
 
     #[test]
     fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
@@ -319,21 +290,6 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-fn run_make(dir: &Path, target: &str) -> Result<(), String> {
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let status = Command::new("make")
-        .arg("-C")
-        .arg(dir)
-        .args(["-f", "Makefile", target])
-        .arg(format!("-j{jobs}"))
-        .status()
-        .map_err(|e| format!("make: {e}"))?;
-    if !status.success() {
-        return Err(format!("make: {status}"));
-    }
-    Ok(())
 }
 
 /// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.

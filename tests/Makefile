@@ -342,10 +342,31 @@ $(BUILD)/clock_test: clock_test.cpp ../runtime/clock.h
 	$(CXX) $(CXXFLAGS) -o $@ clock_test.cpp
 
 # ppc.h as recompiled code includes it: C, with the flags of recomp.mk.
-.PHONY: check-ppc-helpers
-check: check-ppc-helpers
+.PHONY: check-ppc-helpers check-ppc-diff
+check: check-ppc-helpers check-ppc-diff
 check-ppc-helpers: $(BUILD)/ppc_helpers_test
 	$(BUILD)/ppc_helpers_test
+
+check-ppc-diff: $(BUILD)/ppc_diff_test
+	$(BUILD)/ppc_diff_test
+
+PPC_DIFF_GEN_SOURCES = ../Cargo.toml ../src/lib.rs ../src/ppc.rs ../src/emit.rs \
+    ../src/analysis.rs ../src/rpx.rs ../src/bin/ppc_diff_gen.rs
+$(BUILD)/ppc_diff_cases.c: $(PPC_DIFF_GEN_SOURCES)
+	mkdir -p $(BUILD)
+	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $@
+
+$(BUILD)/ppc_diff_cases.o: $(BUILD)/ppc_diff_cases.c ppc_diff_cases.h ../runtime/ppc.h ../runtime/recomp.mk
+	flags="$(FLAGS_NEW)"; \
+	test -n "$$flags" || { echo "ppc_diff_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
+	$(CC) $$flags -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $@ $<
+
+$(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -Wall -Wextra -I../runtime -I. -c -o $@ $<
+
+$(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
+	$(CC) -o $@ $^ -lm
 
 # The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
 $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
