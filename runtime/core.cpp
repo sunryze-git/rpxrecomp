@@ -795,7 +795,7 @@ uint32_t Arena::total_free() const {
 
 namespace {
 
-// The bundle's shared object: the path itself, or the one .so in a bundle directory.
+// The bundle's shared object: the path itself, or the one .so (.dll on Windows) in a bundle directory.
 std::string program_path(const std::string &path) {
     namespace fs = std::filesystem;
     std::error_code error;

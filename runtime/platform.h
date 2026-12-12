@@ -89,3 +89,16 @@ void exit_after(unsigned seconds);
 [[noreturn]] void exit_now(int status);
 
 } // namespace platform
+
+#ifdef _WIN32
+// The POSIX calls the runtime makes that the Windows C runtime names differently or lacks.
+#include <fcntl.h>
+#include <io.h>
+#define O_CLOEXEC O_NOINHERIT
+inline int fsync(int fd) { return _commit(fd); }
+inline int mkdir(const char *path, int) { return mkdir(path); }
+inline time_t timegm(struct tm *time) { return _mkgmtime(time); }
+int setenv(const char *name, const char *value, int overwrite);
+int unsetenv(const char *name);
+int pause();
+#endif

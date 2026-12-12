@@ -1,6 +1,6 @@
 // Crash reports: what failed, where in guest and host code, and what each guest thread was doing.
-// A summary goes to stderr and the full report to a file. SIGQUIT (Ctrl+\) writes a report of a
-// running program, for hangs, and lets it continue.
+// A summary goes to stderr and the full report to a file. SIGQUIT (Ctrl+\, Ctrl+Break on Windows)
+// writes a report of a running program, for hangs, and lets it continue.
 #include "runtime.h"
 #include "kernel.h"
 #include "platform.h"
