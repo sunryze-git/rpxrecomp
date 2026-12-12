@@ -240,10 +240,13 @@ impl Rpx {
                 if at + 8 > data.len() {
                     break;
                 }
+                let name = cstr(data, be32(data, at + 4) as usize);
+                // nsysuvd exports this BSS counter in .fexports. Root increments it at 0x02002040.
+                let is_func = section.name == ".fexports" && name != "UVD_RootRun";
                 self.exports.push(Export {
-                    name: cstr(data, be32(data, at + 4) as usize),
+                    name,
                     addr: be32(data, at),
-                    is_func: section.name == ".fexports",
+                    is_func,
                 });
             }
         }
@@ -299,7 +302,8 @@ impl Rpx {
                     .trim_end_matches(".rpl");
                 // A variable another loaded module exports is linked to it directly: the code
                 // addresses the variable itself, so it cannot go through an import slot.
-                if kind == 1
+                let is_func = kind == 2 && !(lib == "nsysuvd" && name == "UVD_RootRun");
+                if !is_func
                     && let Some(&addr) = data_exports.get(&(lib.to_lowercase(), name.clone()))
                 {
                     symbols.push(Symbol {
@@ -313,7 +317,7 @@ impl Rpx {
                     lib: lib.to_string(),
                     name,
                     addr: value,
-                    is_func: kind == 2,
+                    is_func,
                 });
             }
             symbols.push(Symbol { value, import });
