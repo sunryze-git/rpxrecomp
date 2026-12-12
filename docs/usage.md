@@ -40,6 +40,10 @@ boot the system with that title. Escape or Guide opens the menu during play. Sto
 library. When you pass a bundle or set `RECOMP_COLDBOOT_TITLE`, Cafe boots directly and Stop exits.
 Use `CAFE_UI=sdl` for a bare SDL window or `SDL_VIDEO_DRIVER=offscreen` for a headless run.
 
+The NAND page uses the release build of `rpxrecomp` and the dump in `build/dumps/console`.
+Set `CAFE_DUMPS` to use a different dump directory. If you built outside the default output
+tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
+
 `scripts/setup.sh --pull` pulls fresh dumps from a live console. It never runs unless you ask for it.
 Add `--console <address>` if it needs one. To build only some titles, or to keep the C and
 object files for incremental rebuilds, pass `SETUP_ARGS="--title menu --keep-build"` to `make system`
