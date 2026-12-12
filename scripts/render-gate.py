@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Renderer regression gate for Menu and Mario Kart 8.
 
-Boots Menu and MK8 sequentially for fixed frame counts with the frame-locked clock
+Boots Menu and MK8 sequentially and offline for fixed frame counts with the frame-locked clock
 (RECOMP_FRAME_CLOCK=1) and RECOMP_LATTE_FRAME_STATS=1, captures TV and GamePad PNGs,
 compares them against a baseline directory with tolerance image diff, and prints a
 one-line verdict plus per-frame CPU and GPU timings.
@@ -205,6 +205,8 @@ def run_title(
                 "SDL_VIDEO_DRIVER": "offscreen",
                 "SDL_AUDIODRIVER": "dummy",
                 "CAFE_UI": "sdl",
+                # Online, Menu opens on first-connection prompts instead of the plaza.
+                "RECOMP_NETWORK": "0",
                 "RECOMP_NAND": str(nand_copy),
                 "RECOMP_ROOT": str(root_dir),
                 "RECOMP_IOSU": str(iosu_so),
