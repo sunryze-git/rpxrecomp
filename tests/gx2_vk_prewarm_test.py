@@ -57,3 +57,24 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     wireframe()
     assert list(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes"))
     wireframe(RECOMP_LATTE_WIREFRAME="1")
+
+# Fast shader math keeps its own archive, so recipes from one mode never prewarm the other.
+with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+    def seed(**flag):
+        env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1")
+        env.pop("RECOMP_SHADER_EMITTER", None)
+        env.pop("RECOMP_LATTE_FAST_MATH", None)
+        env.update(flag)
+        result = subprocess.run([binary, "prewarm-seed"], env=env, text=True, stderr=subprocess.PIPE)
+        if result.returncode:
+            print(result.stderr, file=sys.stderr)
+            result.check_returncode()
+
+    seed()
+    exact, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+    assert "-fm-" not in exact.name, exact.name
+    original = exact.read_bytes()
+    seed(RECOMP_LATTE_FAST_MATH="1")
+    fast, = set(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")) - {exact}
+    assert fast.name.replace("-fm-", "-") == exact.name, fast.name
+    assert exact.read_bytes() == original

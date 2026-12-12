@@ -530,6 +530,7 @@ struct DirectSpvTranslator {
     bool uses_cube_dir = false;
     bool uses_border = false;
     bool omit_soft_border = false;
+    bool fast_math = false;
     std::span<const abi::FetchLayout> fetch_formats;
     bool uses_quad_active = false;
     bool uses_killed = false;
@@ -3057,6 +3058,7 @@ struct DirectSpvTranslator {
             auto b2mask = [&](uint32_t bv) { return from_i(fn.res(i32, spv::Op::OpSelect, bv, m.c_i32(-1), m.c_i32(0))); };
             // R700 MUL, MULADD and DOT4 treat 0 * x as 0 even for inf and NaN (the *_IEEE opcodes do not).
             auto mul_dx9 = [&](uint32_t x, uint32_t y) {
+                if (fast_math) return fn.res(f32, spv::Op::OpFMul, x, y);
                 uint32_t zero = m.c_f32(0.0f);
                 uint32_t either_zero = fn.res(b_t, spv::Op::OpLogicalOr, fn.res(b_t, spv::Op::OpFOrdEqual, x, zero),
                                               fn.res(b_t, spv::Op::OpFOrdEqual, y, zero));
@@ -4985,6 +4987,7 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
                                                      const abi::StageCompileOptions &options = {}) {
     DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref, options.use_demote);
     tr.omit_soft_border = options.omit_soft_border;
+    tr.fast_math = options.fast_math;
     tr.fetch_formats = options.fetch_formats;
     auto spv = tr.build();
     if (!tr.error.empty()) {

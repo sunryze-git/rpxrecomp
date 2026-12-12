@@ -1,7 +1,9 @@
 #include "gx2_vk_pipeline.h"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace gx2::vk {
 namespace {
@@ -91,6 +93,14 @@ Module::Module(VkDevice device, const std::vector<uint32_t> &words) : device(dev
     check(vkCreateShaderModule(device, &ci, nullptr, &handle), "create shader module");
 }
 Module::~Module() { vkDestroyShaderModule(device, handle, nullptr); }
+
+bool fast_shader_math() {
+    static const bool on = [] {
+        const char *text = std::getenv("RECOMP_LATTE_FAST_MATH");
+        return text && std::string_view(text) == "1";
+    }();
+    return on;
+}
 
 bool uses_second_source(const Blend &blend) {
     auto second = [](uint32_t value) { return value >= 15 && value <= 18; };
