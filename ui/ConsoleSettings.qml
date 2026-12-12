@@ -70,9 +70,10 @@ Column {
         title: "Parental controls"
         detail: values.parental ? "On. Turning them off here keeps the PIN."
               : "Off. Set them up in System Settings on the Wii U Menu."
-        enabled: page.editable && values.parental
         CafeSwitch {
             label: "Parental controls"
+            enabled: page.editable && values.parental
+            opacity: enabled ? 1 : 0.5
             checked: values.parental
             onToggled: {
                 if (!checked) ConsoleStore.set("parental", 0)
@@ -97,15 +98,18 @@ Column {
     }
     SettingRow {
         title: "Connection"
-        detail: "Always connected and paired, as the only GamePad"
+        detail: "Paired, and the only GamePad"
+        Text { text: "Connected"; color: Theme.muted; font.pixelSize: Theme.tBody }
     }
     SettingRow {
         title: "TV remote"
-        detail: "Not set up. The GamePad cannot control a TV here."
+        detail: "The GamePad cannot control a TV here"
+        Text { text: "Not set up"; color: Theme.muted; font.pixelSize: Theme.tBody }
     }
     SettingRow {
         title: "Microphone"
-        detail: "Present, and records silence"
+        detail: "Records silence"
+        Text { text: "Present"; color: Theme.muted; font.pixelSize: Theme.tBody }
     }
 
     Text {
