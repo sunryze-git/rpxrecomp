@@ -88,7 +88,7 @@ switches to a context saved on another host stack, are not handled.
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running;
   otherwise only sysapp requests reach it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
-  Miiverse and Nintendo eShop do not start and show nothing; the dumps hold no program for the eShop.
+  Miiverse does not start. Setup builds the Nintendo eShop overlay when the dump contains `wave.rpx`.
   Only one overlay applet runs at a time, as they share the overlay's address space; opening a
   second overlay applet while another stays resident in the background automatically asks the parked
   applet to exit before loading the new one.
