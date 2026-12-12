@@ -1871,10 +1871,10 @@ uint64_t Resources::GuestWatch::contents() const {
     return mips.size ? h ^ (hash_image(mips.addr,mips.size) * 0x9E3779B97F4A7C15ull) : h;
 }
 Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint64_t frame)
-    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame,true) {}
+    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame) {}
 Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, TextureSpan mips,
-                                  uint64_t frame, bool use_pages)
-    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(use_pages && arm()) {
+                                  uint64_t frame)
+    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(arm()) {
     hash = contents();
     if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
 }
@@ -1883,7 +1883,7 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const Geomet
     auto &slot = geom_cache[h & 4095u];
     if (slot.ptr && slot.key == key) {
         auto &cached = *slot.ptr;
-        const bool changed = cached.guest && cached.guest->changed(frame);
+        const bool changed = cached.changed(key,frame);
         if (changed) {
             const size_t dropped = geometry_upload_bytes(key, cached.binding);
             geometry_bytes -= std::min(geometry_bytes, dropped);
@@ -1903,11 +1903,11 @@ std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const Geomet
     if (inserted && key.size) {
         // Small shared vertex ranges are cheaper to hash than to register and
         // scan a whole page. Larger ranges use the same tracker as textures.
-        cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},
-                                                    frame,key.size >= 2*kBlockBytes);
+        if (key.size < 4*kBlockBytes) cached.hash = hash_image(key.address,key.size);
+        else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},frame);
     }
     if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return {cached,false};
-    const bool changed = inserted || (cached.guest && cached.guest->changed(frame));
+    const bool changed = inserted || cached.changed(key,frame);
     if (changed) {
         const size_t dropped = geometry_upload_bytes(key,cached.binding);
         geometry_bytes -= std::min(geometry_bytes,dropped);

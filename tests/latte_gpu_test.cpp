@@ -2293,6 +2293,9 @@ void geometry_rewrites() {
     }
     resources.begin_batch();
     assert(resources.geometry_data(still_key,still_bytes).address == cached.address);
+    ram[still+still_length-1] ^= 1;
+    resources.bump_batch();
+    assert(resources.geometry_data(still_key,still_bytes).address != cached.address);
     recorder.finish(true);
 }
 

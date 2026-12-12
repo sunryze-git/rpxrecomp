@@ -4,6 +4,7 @@
 #include <bit>
 #include <optional>
 #include <set>
+#include <utility>
 
 namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
@@ -210,7 +211,7 @@ class Resources {
         unsigned written_checks{};
         bool tracked{};
         GuestWatch(WriteTracker &, const Surface &, uint64_t frame);
-        GuestWatch(WriteTracker &, TextureSpan base, TextureSpan mips, uint64_t frame, bool use_pages);
+        GuestWatch(WriteTracker &, TextureSpan base, TextureSpan mips, uint64_t frame);
         ~GuestWatch();
         GuestWatch(const GuestWatch &) = delete;
         GuestWatch &operator=(const GuestWatch &) = delete;
@@ -313,7 +314,13 @@ class Resources {
     struct Geometry {
         std::unique_ptr<GuestWatch> guest;
         IndexBinding binding;
-        uint64_t checked_batch{};
+        uint64_t checked_batch{}, hash{};
+        bool changed(const GeometryKey &key, uint64_t frame) {
+            if (guest) return guest->changed(frame);
+            if (!key.size) return false;
+            auto current = hash_image(key.address,key.size);
+            return std::exchange(hash,current) != current;
+        }
     };
     std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
     struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };
