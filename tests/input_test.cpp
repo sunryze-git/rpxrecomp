@@ -84,6 +84,7 @@ int main() {
     assert(call(impl_WPADGetDpdSensitivity) == 2 && call(impl_WPADGetSensorBarPosition) == 1);
     assert(call(impl_WPADGetSpeakerVolume) == 63 && call(impl_WPADIsMotorEnabled) == 1);
     assert(ucdb().read("rmtCfg.volume", 1)[0] == 63);
+    assert(ucdb().file_text("rmtCfg").find("<rmtCfg type=\"complex\" access=\"7777\">") != std::string::npos);
     assert(call(impl_KPADGetGameMaxControllers) == 4);
     st32(0x80, 0x12345678);
     st32(0x84, 0xAAAAAAAA);
@@ -118,6 +119,7 @@ int main() {
     assert(call(impl_CCRSysSetLCDCabcMode, {2}) == UINT32_MAX);
     assert(call(impl_CCRSysGetLCDCabcMode, {0x80}) == 0 && ld32(0x80) == 1);
     call(impl_CCRSysInit);
+    assert(ucdb().file_text("DRCCfg").find("<DRCCfg type=\"complex\" access=\"7777\">") != std::string::npos);
     assert(ucdb().get_u32("DRCCfg.audioMode") == 2 && ucdb().get_u32("DRCCfg.messageLED") == 1);
     assert(ucdb().contains("DRCCfg.remote0.vendor") && ucdb().contains("DRCCfg.remote1.signalId"));
     assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && ld32(0x80) == 1);
