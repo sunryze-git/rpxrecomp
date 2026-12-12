@@ -881,6 +881,7 @@ bool exit_process() {
     if (g_log) log("process %u exits", p.upid);
     p.process->exiting = true;
     end_contexts(*p.process);
+    audio_close_stream();
     ios::close_process();
     iosu::close_title(p.upid);
     bool owned = g_state.foreground == &p;

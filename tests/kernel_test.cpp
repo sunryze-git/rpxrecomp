@@ -155,6 +155,9 @@ bool kernel::kernel_info(uint32_t, uint32_t, uint32_t) { return false; }
 bool kernel::context_syscall(PPCContext *, uint32_t) { return false; }
 void kernel::wake_cores(Process &) {}
 void kernel::end_contexts(Process &) {}
+void audio_close_stream() {
+    if (!current_process().exiting) throw std::runtime_error("closed a running title's stream");
+}
 void ios::close_process() {}
 int32_t iosu::launch_title(uint32_t, uint64_t, CodegenInfo &area) {
     area = g_prepared_codegen;

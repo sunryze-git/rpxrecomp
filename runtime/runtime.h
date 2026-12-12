@@ -50,6 +50,8 @@ void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void audio_set_volume(float volume);
 // The same for one device's mix before they are summed: 0 the TV, 1 the GamePad. Any thread.
 void audio_set_device_volume(int device, float volume);
+// Releases the calling process's output device. Needs the runtime lock.
+void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run

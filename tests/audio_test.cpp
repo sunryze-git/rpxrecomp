@@ -337,9 +337,35 @@ void test_adpcm_overflow(uint8_t *memory) {
     assert(buses[kTv][0][0][0] == 32767.0f);
 }
 
+void test_stream_lifetime(uint8_t *memory) {
+    assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
+    Process process;
+    process.mem = memory;
+    ProcessScope scope(&process);
+    SDL_AudioDeviceID device;
+    SDL_AudioSpec format;
+    {
+        Ax ax;
+        process.locals[0] = &ax;
+        start_stream(ax);
+        assert(ax.stream);
+        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
+        call(impl_AXQuit, {});
+        assert(!ax.stream && ax.reopen && !SDL_GetAudioDeviceFormat(device, &format, nullptr));
+        start_stream(ax);
+        assert(ax.stream && !ax.playing && !ax.reopen);
+        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
+    }
+    assert(!SDL_GetAudioDeviceFormat(device, &format, nullptr));
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 int main() {
     uint8_t memory[4096] = {};
     ppc_mem = memory;
+    test_stream_lifetime(memory);
     test_48k_renderer(memory);
     test_src_ratio(memory);
     test_drcvs_mode(memory);

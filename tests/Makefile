@@ -249,7 +249,7 @@ $(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h
 
 $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags sdl3) -lpthread
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
 DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_geometry.h ../runtime/runtime.h Makefile
