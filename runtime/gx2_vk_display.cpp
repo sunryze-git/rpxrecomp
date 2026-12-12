@@ -21,6 +21,40 @@ const std::optional<display::Filter> &forced_filter() {
     return filter;
 }
 
+// Each part of the picture that a valid RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN or RECOMP_OUTPUT_COLOR sets.
+struct ForcedPicture {
+    std::optional<display::Antialias> antialias;
+    std::optional<float> sharpening;
+    std::optional<std::array<float, 3>> color;
+};
+
+const ForcedPicture &forced_picture() {
+    static const auto forced = [] {
+        ForcedPicture result;
+        if (const char *text = std::getenv("RECOMP_OUTPUT_AA"); text && *text) {
+            result.antialias = display::parse_antialias(text);
+            if (!result.antialias) std::fprintf(stderr, "RECOMP_OUTPUT_AA=%s ignored: use off or fxaa\n", text);
+        }
+        if (const char *text = std::getenv("RECOMP_OUTPUT_SHARPEN"); text && *text) {
+            float value;
+            char end;
+            if (std::sscanf(text, "%f%c", &value, &end) == 1 && value >= 0 && value <= 1) result.sharpening = value;
+            else std::fprintf(stderr, "RECOMP_OUTPUT_SHARPEN=%s ignored: use 0 (off) to 1\n", text);
+        }
+        if (const char *text = std::getenv("RECOMP_OUTPUT_COLOR"); text && *text) {
+            std::array<float, 3> v;
+            char end;
+            if (std::sscanf(text, "%f,%f,%f%c", &v[0], &v[1], &v[2], &end) == 3 && v[0] >= 0.5f && v[0] <= 1.5f &&
+                v[1] >= 0.5f && v[1] <= 1.5f && v[2] >= 0 && v[2] <= 2)
+                result.color = v;
+            else
+                std::fprintf(stderr, "RECOMP_OUTPUT_COLOR=%s ignored: use brightness,contrast,saturation such as 1,1,1\n", text);
+        }
+        return result;
+    }();
+    return forced;
+}
+
 bool same(VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; }
 bool enqueued(VkResult r) {
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR;
@@ -83,10 +117,38 @@ Display::Display(Device &device, Recorder &recorder, SDL_Window *window)
     : device(device), recorder(recorder), window(window) {
     if (bool(window) != bool(device.surface())) throw std::invalid_argument("window/device surface mismatch");
     if (forced_filter()) filter = *forced_filter();
+    const auto &forced = forced_picture();
+    if (forced.antialias) antialias = *forced.antialias;
+    if (forced.sharpening) sharpening = *forced.sharpening;
+    if (forced.color) {
+        brightness = (*forced.color)[0];
+        contrast = (*forced.color)[1];
+        saturation = (*forced.color)[2];
+    }
 }
 
 void Display::set_filter(display::Filter value) {
     if (!forced_filter()) filter = value;
+}
+
+void Display::set_antialias(display::Antialias value) {
+    if (!forced_picture().antialias) antialias = value;
+}
+
+void Display::set_sharpening(float value) {
+    if (!forced_picture().sharpening) sharpening = value;
+}
+
+void Display::set_brightness(float value) {
+    if (!forced_picture().color) brightness = value;
+}
+
+void Display::set_contrast(float value) {
+    if (!forced_picture().color) contrast = value;
+}
+
+void Display::set_saturation(float value) {
+    if (!forced_picture().color) saturation = value;
 }
 
 void Display::drain() {
@@ -379,7 +441,8 @@ Display::Composition Display::composition(unsigned screens) const {
     const bool show_drc = screens == 1u << display::kDrc || gamepad;
     const bool both = tv && drc && show_drc;
     return {tv, show_drc ? drc : ImagePtr{}, both ? arrangement.load() : display::Arrangement::Auto,
-            both && swap_screens, filter.load(), tv || drc, both ? gamepad_scale.load() : 1.0};
+            both && swap_screens, filter.load(), tv || drc, both ? gamepad_scale.load() : 1.0,
+            {antialias, sharpening, brightness, contrast, saturation}};
 }
 
 VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
@@ -413,7 +476,7 @@ display::ScreenLayout Display::compose(const ImagePtr &to, float density, const 
                                          source.arrangement, source.swapped, source.scale);
     recorder.clear(to, {0, 0, 0, 1});
     auto draw = [&](const ImagePtr &im, SDL_Rect r) {
-        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, source.filter);
+        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, source.filter, source.picture);
     };
     draw(source.tv, layout.tv);
     draw(source.drc, layout.drc);

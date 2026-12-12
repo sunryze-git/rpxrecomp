@@ -68,6 +68,8 @@ private:
     std::atomic<display::Arrangement> arrangement{display::Arrangement::Auto};
     std::atomic<bool> gamepad{true}, swap_screens{false};
     std::atomic<display::Filter> filter{display::Filter::Bilinear};
+    std::atomic<display::Antialias> antialias{display::Antialias::Off};
+    std::atomic<float> sharpening{0}, brightness{1}, contrast{1}, saturation{1};
     OutputFilter output_filter{device};
     std::atomic<double> gamepad_scale{1};
     std::unordered_map<uint64_t, Frame> fronts;
@@ -86,6 +88,7 @@ private:
         display::Filter filter;
         bool live;
         double scale;
+        display::Picture picture;
         bool operator==(const Composition &) const = default;
     };
     struct UiRing {
@@ -116,6 +119,12 @@ public:
     void swap_screen_order(bool swapped) { swap_screens = swapped; }
     void set_gamepad_scale(double scale) { gamepad_scale = scale; }
     void set_filter(display::Filter value);
+    // Any thread. The effects of display::Picture, each unless its RECOMP_OUTPUT_* variable is set.
+    void set_antialias(display::Antialias value);
+    void set_sharpening(float value);
+    void set_brightness(float value);
+    void set_contrast(float value);
+    void set_saturation(float value);
     Frame snapshot() const;
     Frame front(Process *process) const;
     bool save_frame(Process *, display::Output, unsigned set, uint32_t max_width, uint32_t max_height);
