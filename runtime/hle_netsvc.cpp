@@ -1,9 +1,11 @@
-// netsvc: a console with no network. Connection profiles start empty and are kept in memory for the
-// run, connection attempts fail, curl transfers fail with a could-not-connect error, and NSS
-// initializes.
+// netsvc: nn_ac connects to the host's network (net.h), and fails to connect when it is off. Connection
+// profiles start empty and are kept in memory for the run. The HLE curl and NSSL, for titles that do not
+// recompile nlibcurl and nsysnet, have no network: curl transfers fail with a could-not-connect error,
+// and NSS initializes.
 #include <array>
 #include <cstring>
 
+#include "net.h"
 #include "runtime.h"
 #include "ucdb.h"
 
@@ -14,6 +16,23 @@ constexpr uint32_t kSuccess = 0;
 constexpr uint32_t kResultNoConfig = 0xA0D1FA00;
 constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C980;
 ProcessLocal<uint32_t> g_ac_initialize_count;
+// Whether the process asked nn_ac to connect, and it did.
+ProcessLocal<bool> g_ac_connected;
+
+uint32_t ac_connect() {
+    if (!net::online() || !net::host_interface().address) return kResultNoConfig;
+    *g_ac_connected = true;
+    return kSuccess;
+}
+
+// (uint32_t *): one of the host's IPv4 settings, in host byte order.
+uint32_t ac_assigned(uint32_t out, uint32_t value) {
+    if (!*g_ac_initialize_count) return kAcNotInitialized;
+    if (!out) return kAcInvalidPointer;
+    if (!*g_ac_connected || !net::host_interface().address) return kResultNoConfig;
+    st32(out, value);
+    return kSuccess;
+}
 
 constexpr uint32_t kCurlCouldntConnect = 7;
 constexpr uint32_t kCurlHandleSize = 16;
@@ -57,17 +76,25 @@ HLE(Initialize__Q2_2nn2acFv) {
 HLE(Finalize__Q2_2nn2acFv) {
     if (*g_ac_initialize_count) --*g_ac_initialize_count;
 }
-HLE(CloseAll__Q2_2nn2acFv) { RETURN(kSuccess); }
-HLE(Connect__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
-HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(kResultNoConfig); }
+HLE(CloseAll__Q2_2nn2acFv) {
+    *g_ac_connected = false;
+    RETURN(kSuccess);
+}
+HLE(Connect__Q2_2nn2acFv) { RETURN(ac_connect()); }
+HLE(Connect__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(ac_connect()); }
+HLE(ConnectWithRetry__Q2_2nn2acFv) { RETURN(ac_connect()); }
 HLE(ACInitialize) { impl_Initialize__Q2_2nn2acFv(c); }
 HLE(ACFinalize) { impl_Finalize__Q2_2nn2acFv(c); }
-HLE(Close__Q2_2nn2acFv) { RETURN(*g_ac_initialize_count ? kSuccess : kAcNotInitialized); }
+HLE(Close__Q2_2nn2acFv) {
+    if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
+    *g_ac_connected = false;
+    RETURN(kSuccess);
+}
 HLE(ACClose) { impl_Close__Q2_2nn2acFv(c); }
 HLE(IsApplicationConnected__Q2_2nn2acFPb) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
     if (!ARG(0)) RETURN(kAcInvalidPointer);
-    st8(ARG(0), 0);
+    st8(ARG(0), *g_ac_connected);
     RETURN(kSuccess);
 }
 HLE(GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) {
@@ -77,17 +104,25 @@ HLE(GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status) {
     RETURN(kSuccess);
 }
 HLE(GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { impl_GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status(c); }
-HLE(GetAssignedAddress__Q2_2nn2acFPUl) {
+// (Result *): the result of the last ConnectAsync.
+HLE(GetConnectResult__Q2_2nn2acFPQ2_2nn6Result) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
-    RETURN(ARG(0) ? kResultNoConfig : kAcInvalidPointer);
+    if (!ARG(0)) RETURN(kAcInvalidPointer);
+    st32(ARG(0), *g_ac_connected ? kSuccess : kResultNoConfig);
+    RETURN(kSuccess);
 }
+HLE(GetAssignedAddress__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().address)); }
 HLE(ACGetAssignedAddress) { impl_GetAssignedAddress__Q2_2nn2acFPUl(c); }
-HLE(GetAssignedSubnet__Q2_2nn2acFPUl) { impl_GetAssignedAddress__Q2_2nn2acFPUl(c); }
-HLE(ACConnectAsync) { RETURN(kResultNoConfig); }
-HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(kResultNoConfig); }
+HLE(GetAssignedSubnet__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().netmask)); }
+HLE(GetAssignedGateway__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().gateway)); }
+HLE(GetAssignedPreferedDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().dns[0])); }
+HLE(GetAssignedAlternativeDns__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().dns[1])); }
+HLE(ACConnectAsync) { RETURN(ac_connect()); }
+HLE(ConnectAsync__Q2_2nn2acFv) { RETURN(ac_connect()); }
+HLE(ConnectAsync__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) { RETURN(ac_connect()); }
 HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
     if (!ARG(0)) RETURN(kAcInvalidPointer);
-    st8(ARG(0), 0);
+    st8(ARG(0), net::online() && net::host_interface().address);
     if (ARG(1)) st32(ARG(1), 0);
     RETURN(kSuccess);
 }

@@ -161,7 +161,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: $(BUILD)/preferences_test $(BUILD)/discord_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -169,6 +169,8 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/ios_test
 	$(BUILD)/iosu_test
 	$(BUILD)/crypto_test
+	$(BUILD)/net_test
+	$(BUILD)/net_test offline
 	$(BUILD)/kernel_test
 	$(BUILD)/threads_test
 	$(BUILD)/audio_test
@@ -197,6 +199,11 @@ $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../r
 $(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp -lpthread -ldl
+
+NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/nand.cpp
+$(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ net_test.cpp $(NET_SOURCES) $(shell pkg-config --cflags --libs libssl libcrypto) -lpthread
 
 $(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

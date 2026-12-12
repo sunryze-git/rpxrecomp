@@ -53,6 +53,7 @@ const std::vector<Entry> &entries() {
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1"},
+            {"network", "engine", true, 0, 0, nullptr, "RECOMP_NETWORK", "0"},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
         const struct { const char *name; int key; } keys[] = {

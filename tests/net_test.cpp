@@ -1,0 +1,665 @@
+// Host test of /dev/socket and /dev/nsec/nssl over loopback: the requests nsysnet builds, sent through
+// the IOS layer to a host peer, with stand-ins for the rest of the runtime. `net_test offline` checks
+// the devices with RECOMP_NETWORK=0.
+#include "fs.h"
+#include "ios.h"
+#include "runtime.h"
+#include <arpa/inet.h>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <netinet/in.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+// The parts of the runtime the devices use.
+namespace {
+std::map<std::string, ppc_func_t *> g_functions;
+std::mutex g_lock;
+std::condition_variable_any g_wake;
+thread_local bool tls_locked = false;
+
+struct GuestCall {
+    uint32_t function, args[2];
+};
+std::mutex g_calls_lock;
+std::condition_variable g_calls_changed;
+std::vector<GuestCall> g_calls;
+
+std::vector<std::pair<void *(*)(), void (*)(void *)>> &local_types() {
+    static std::vector<std::pair<void *(*)(), void (*)(void *)>> types;
+    return types;
+}
+std::string g_vol;
+} // namespace
+
+__thread Process *tls_process;
+__thread uint8_t *ppc_mem;
+thread_local const char *tls_host_function;
+
+size_t process_local_register(void *(*create)(), void (*destroy)(void *)) {
+    local_types().emplace_back(create, destroy);
+    return local_types().size() - 1;
+}
+Process::Process(bool) {
+    for (size_t i = 0; i < local_types().size(); i++) locals[i] = local_types()[i].first();
+}
+Process::~Process() {
+    for (size_t i = 0; i < local_types().size(); i++) local_types()[i].second(locals[i]);
+}
+void ppc_no_process(const char *caller) {
+    fprintf(stderr, "%s has no guest process\n", caller);
+    abort();
+}
+HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] = fn; }
+void log_line(const char *format, ...) {
+    if (!getenv("NET_TEST_LOG")) return;
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
+namespace kernel {
+void complete_ipc(uint32_t, uint32_t) {}
+} // namespace kernel
+void sched_enter() {
+    g_lock.lock();
+    tls_locked = true;
+}
+void sched_leave() {
+    tls_locked = false;
+    g_lock.unlock();
+}
+bool sched_unlock_raw() {
+    if (!tls_locked) return false;
+    sched_leave();
+    return true;
+}
+void sched_relock_raw(bool was_locked) {
+    if (was_locked) sched_enter();
+}
+void sched_wait(const void *) { g_wake.wait(g_lock); }
+void sched_notify(const void *) { g_wake.notify_all(); }
+void fatal(const char *format, ...) { throw std::runtime_error(format); }
+void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t) {
+    std::thread([body, process = tls_process] {
+        ProcessScope scope(process);
+        PPCContext context{};
+        body(&context);
+    }).detach();
+}
+uint32_t guest_call(PPCContext *, uint32_t function, uint32_t a0, uint32_t a1, uint32_t, uint32_t) {
+    std::lock_guard lock(g_calls_lock);
+    g_calls.push_back({function, {a0, a1}});
+    g_calls_changed.notify_all();
+    return 0;
+}
+Nand &nand() {
+    static std::unique_ptr<Nand> instance = Nand::vol(g_vol);
+    return *instance;
+}
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(condition)                                                            \
+    do {                                                                            \
+        if (!(condition)) {                                                         \
+            fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+int32_t call(const char *name, std::initializer_list<uint32_t> args) {
+    PPCContext c{};
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    g_functions.at(name)(&c);
+    return (int32_t)c.r[3];
+}
+
+// Guest memory: names, request blocks, vector arrays and data.
+constexpr uint32_t kName = 0x10000000, kBlock = 0x10000100, kAnswer = 0x10000200, kVectors = 0x10000400,
+                   kData = 0x10001000, kData2 = 0x10002000, kDns = 0x10003000, kCert = 0x10004000;
+
+constexpr int32_t socket_error(uint32_t code) { return (int32_t)(0xFFF50000u | code); }
+constexpr int32_t kWouldBlock = socket_error(6), kAborted = socket_error(50), kBadFd = socket_error(49),
+                  kNetUnreach = socket_error(30);
+constexpr int32_t kNsslWantRead = -0x280007, kNsslWantWrite = -0x280008, kNsslHandshakeError = -0x28000e;
+
+int32_t open_device(const char *path) {
+    memcpy(host(kName), path, strlen(path) + 1);
+    return call("IOS_Open", {kName, 0});
+}
+
+void put_words(uint32_t address, std::initializer_list<uint32_t> words) {
+    for (uint32_t word : words) {
+        st32(address, word);
+        address += 4;
+    }
+}
+
+int32_t ioctl(int32_t handle, uint32_t command, uint32_t in, uint32_t in_size, uint32_t out = 0,
+              uint32_t out_size = 0) {
+    return call("IOS_Ioctl", {(uint32_t)handle, command, in, in_size, out, out_size});
+}
+
+struct Vector {
+    uint32_t addr, len;
+};
+void put_vectors(std::initializer_list<Vector> vectors) {
+    uint32_t entry = kVectors;
+    for (const Vector &vector : vectors) {
+        put_words(entry, {vector.addr, vector.len, vector.addr});
+        entry += 12;
+    }
+}
+int32_t ioctlv(int32_t handle, uint32_t command, uint32_t in_count, uint32_t out_count) {
+    return call("IOS_Ioctlv", {(uint32_t)handle, command, in_count, out_count, kVectors});
+}
+
+void put_address(uint32_t address, uint16_t port, uint32_t ip = INADDR_LOOPBACK) {
+    memset(host(address), 0, 16);
+    st16(address, 2);
+    uint16_t net_port = htons(port);
+    uint32_t net_ip = htonl(ip);
+    memcpy(host(address + 2), &net_port, 2);
+    memcpy(host(address + 4), &net_ip, 4);
+}
+uint16_t guest_port(uint32_t address) {
+    uint16_t port;
+    memcpy(&port, host(address + 2), 2);
+    return ntohs(port);
+}
+
+int32_t guest_socket(int32_t handle, uint32_t type) {
+    put_words(kBlock, {2, type, 0});
+    return ioctl(handle, 0x11, kBlock, 0xC);
+}
+int32_t guest_connect(int32_t handle, int32_t fd, uint16_t port) {
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, port);
+    st32(kBlock + 0x14, 16);
+    return ioctl(handle, 0x04, kBlock, 0x18);
+}
+int32_t guest_close(int32_t handle, int32_t fd) {
+    put_words(kBlock, {(uint32_t)fd});
+    return ioctl(handle, 0x03, kBlock, 4);
+}
+// recv: {fd, flags}, then three output vectors that split the buffer.
+void put_recv(int32_t fd, uint32_t flags, uint32_t size) {
+    put_words(kBlock, {(uint32_t)fd, flags});
+    put_vectors({{kBlock, 8}, {kData, 3}, {kData + 3, size - 3}, {kData + size, 0}});
+}
+int32_t guest_recv(int32_t handle, int32_t fd, uint32_t flags, uint32_t size) {
+    memset(host(kData), 0, size);
+    put_recv(fd, flags, size);
+    return ioctlv(handle, 0x0C, 1, 3);
+}
+int32_t guest_send(int32_t handle, int32_t fd, const char *text) {
+    size_t size = strlen(text);
+    memcpy(host(kData2), text, size);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_vectors({{kBlock, 8}, {kData2, 2}, {kData2 + 2, (uint32_t)size - 2}, {0, 0}});
+    return ioctlv(handle, 0x0E, 4, 0);
+}
+int32_t guest_setopt(int32_t handle, int32_t fd, int32_t level, uint32_t name, uint32_t value) {
+    st32(kData2, value);
+    put_words(kBlock + 0x18, {(uint32_t)fd, (uint32_t)level, name});
+    put_vectors({{kData2, 4}, {kBlock, 0x24}});
+    return ioctlv(handle, 0x09, 2, 0);
+}
+int32_t guest_getopt(int32_t handle, int32_t fd, int32_t level, uint32_t name, uint32_t &value) {
+    put_words(kBlock + 0x24, {(uint32_t)fd, (uint32_t)level, name});
+    st32(kData2, 0xFFFFFFFF);
+    st32(kData2 + 0x10, 4);
+    put_vectors({{kBlock, 0x30}, {kData2, 4}, {kData2 + 0x10, 4}});
+    int32_t result = ioctlv(handle, 0x08, 1, 2);
+    value = ld32(kData2);
+    return result;
+}
+// select over read masks; timeout_ms < 0 waits with no limit.
+int32_t guest_select(int32_t handle, uint32_t read_mask, int timeout_ms, uint32_t &ready) {
+    put_words(kBlock, {32, read_mask, 0, 0, (uint32_t)std::max(timeout_ms, 0) / 1000,
+                       (uint32_t)std::max(timeout_ms, 0) % 1000 * 1000, timeout_ms >= 0});
+    int32_t result = ioctl(handle, 0x27, kBlock, 0x1C, kBlock, 0x1C);
+    ready = ld32(kBlock + 4);
+    return result;
+}
+
+// A host TCP listener on a free loopback port.
+int host_listener(uint16_t &port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(fd, (sockaddr *)&address, sizeof address);
+    listen(fd, 4);
+    socklen_t length = sizeof address;
+    getsockname(fd, (sockaddr *)&address, &length);
+    port = ntohs(address.sin_port);
+    return fd;
+}
+
+bool wait_for_calls(size_t count) {
+    std::unique_lock lock(g_calls_lock);
+    return g_calls_changed.wait_for(lock, std::chrono::seconds(5), [&] { return g_calls.size() >= count; });
+}
+
+void test_tcp(int32_t handle) {
+    uint16_t port;
+    int listener = host_listener(port);
+    int32_t fd = guest_socket(handle, 1);
+    CHECK(fd == 1);
+    CHECK(guest_connect(handle, fd, port) == 0);
+    int peer = accept(listener, nullptr, nullptr);
+    CHECK(peer >= 0);
+
+    // getsockname answers in the output block.
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    CHECK(ld16(kAnswer + 4) == 2 && guest_port(kAnswer + 4) != 0 && ld32(kAnswer + 0x14) == 16);
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x06, kBlock, 0x18, kAnswer, 0x18) == 0);
+    CHECK(guest_port(kAnswer + 4) == port);
+
+    // Data crosses the split vectors both ways.
+    CHECK(write(peer, "hello", 5) == 5);
+    CHECK(guest_recv(handle, fd, 0, 16) == 5);
+    CHECK(memcmp(host(kData), "hello", 5) == 0);
+    CHECK(guest_send(handle, fd, "world!") == 6);
+    char text[16] = {};
+    CHECK(read(peer, text, sizeof text) == 6 && memcmp(text, "world!", 6) == 0);
+
+    // select: nothing to read at once, then the peer's data within the timeout.
+    uint32_t ready = 0;
+    CHECK(guest_select(handle, 1u << fd, 0, ready) == 0 && ready == 0);
+    std::thread later([peer] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(write(peer, "x", 1) == 1);
+    });
+    CHECK(guest_select(handle, 1u << fd, 2000, ready) == 1 && ready == 1u << fd);
+    later.join();
+    CHECK(guest_recv(handle, fd, 0, 16) == 1);
+    // A descriptor that is not open is BadFd.
+    CHECK(guest_select(handle, 1u << 9, 0, ready) == kBadFd);
+
+    // Options: the type, no pending error, then non-blocking receive.
+    uint32_t value = 0;
+    CHECK(guest_getopt(handle, fd, -1, 0x1008, value) == 0 && value == 1);
+    CHECK(guest_getopt(handle, fd, -1, 0x1007, value) == 0 && value == 0);
+    CHECK(guest_setopt(handle, fd, 6, 0x2004, 1) == 0);
+    CHECK(guest_getopt(handle, fd, 6, 0x2004, value) == 0 && value != 0);
+    CHECK(guest_setopt(handle, fd, -1, 0x1014, 0) == 0);
+    CHECK(guest_recv(handle, fd, 0, 16) == kWouldBlock);
+    CHECK(guest_setopt(handle, fd, -1, 0x1015, 0) == 0);
+    // MSG_DONTWAIT on a blocking socket.
+    CHECK(guest_recv(handle, fd, 0x20, 16) == kWouldBlock);
+
+    // A blocking receive, asked asynchronously, is kept and answered when data arrives.
+    size_t delivered = g_calls.size();
+    memset(host(kData), 0, 16);
+    put_recv(fd, 0, 16);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x0C, 1, 3, kVectors, 0xCB000001, 0x1111}) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(g_calls.size() == delivered);
+    CHECK(write(peer, "late", 4) == 4);
+    CHECK(wait_for_calls(delivered + 1));
+    CHECK(g_calls[delivered].function == 0xCB000001 && g_calls[delivered].args[0] == 4 &&
+          g_calls[delivered].args[1] == 0x1111);
+    CHECK(memcmp(host(kData), "late", 4) == 0);
+
+    // Closing the socket ends a receive that waits on it.
+    put_recv(fd, 0, 16);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x0C, 1, 3, kVectors, 0xCB000002, 0x2222}) == 0);
+    CHECK(guest_close(handle, fd) == 0);
+    CHECK(wait_for_calls(delivered + 2));
+    CHECK(g_calls[delivered + 1].function == 0xCB000002 && (int32_t)g_calls[delivered + 1].args[0] == kAborted);
+    CHECK(guest_close(handle, fd) == kBadFd);
+
+    // A blocking receive on the calling thread returns when the peer closes.
+    fd = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, fd, port) == 0);
+    int second = accept(listener, nullptr, nullptr);
+    std::thread closer([second] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(write(second, "bye", 3) == 3);
+        close(second);
+    });
+    CHECK(guest_recv(handle, fd, 0, 16) == 3);
+    CHECK(guest_recv(handle, fd, 0, 16) == 0);
+    closer.join();
+    CHECK(guest_close(handle, fd) == 0);
+
+    // Connecting to a closed port is refused.
+    close(listener);
+    fd = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, fd, port) == socket_error(7));
+    CHECK(guest_close(handle, fd) == 0);
+    close(peer);
+}
+
+// Closing the session answers a receive it keeps.
+void test_session_close() {
+    uint16_t port;
+    int listener = host_listener(port);
+    int32_t handle = open_device("/dev/socket");
+    int32_t fd = guest_socket(handle, 1);
+    CHECK(guest_connect(handle, fd, port) == 0);
+    int peer = accept(listener, nullptr, nullptr);
+    size_t delivered = g_calls.size();
+    put_recv(fd, 0, 16);
+    CHECK(call("IOS_IoctlvAsync", {(uint32_t)handle, 0x0C, 1, 3, kVectors, 0xCB000003, 0x3333}) == 0);
+    CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+    CHECK(wait_for_calls(delivered + 1));
+    CHECK(g_calls[delivered].function == 0xCB000003 && (int32_t)g_calls[delivered].args[0] == kAborted);
+    // The waiting thread finds the request answered and leaves it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(g_calls.size() == delivered + 1);
+    close(peer);
+    close(listener);
+}
+
+void test_server(int32_t handle) {
+    int32_t fd = guest_socket(handle, 1);
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, 0);
+    st32(kBlock + 0x14, 16);
+    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
+    put_words(kBlock, {(uint32_t)fd, 4});
+    CHECK(ioctl(handle, 0x0A, kBlock, 8) == 0);
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    uint16_t port = guest_port(kAnswer + 4);
+
+    int client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::thread connector([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(connect(client, (sockaddr *)&address, sizeof address) == 0);
+    });
+    // accept waits for the client, then answers the new descriptor and the client's address.
+    put_words(kBlock, {(uint32_t)fd});
+    st32(kBlock + 0x14, 16);
+    int32_t accepted = ioctl(handle, 0x01, kBlock, 0x18, kAnswer, 0x18);
+    connector.join();
+    CHECK(accepted > fd);
+    CHECK(ld16(kAnswer + 4) == 2 && ld32(kAnswer + 8) == INADDR_LOOPBACK);
+    CHECK(guest_send(handle, accepted, "hi") == 2);
+    char text[4] = {};
+    CHECK(read(client, text, sizeof text) == 2 && memcmp(text, "hi", 2) == 0);
+    close(client);
+    CHECK(guest_close(handle, accepted) == 0);
+    CHECK(guest_close(handle, fd) == 0);
+}
+
+void test_udp(int32_t handle) {
+    int32_t fd = guest_socket(handle, 2);
+    put_words(kBlock, {(uint32_t)fd});
+    put_address(kBlock + 4, 0);
+    st32(kBlock + 0x14, 16);
+    CHECK(ioctl(handle, 0x02, kBlock, 0x18) == 0);
+    put_words(kBlock, {(uint32_t)fd});
+    CHECK(ioctl(handle, 0x07, kBlock, 0x18, kAnswer, 0x18) == 0);
+    uint16_t guest = guest_port(kAnswer + 4);
+
+    int peer = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(peer, (sockaddr *)&address, sizeof address);
+    socklen_t length = sizeof address;
+    getsockname(peer, (sockaddr *)&address, &length);
+    uint16_t peer_port = ntohs(address.sin_port);
+
+    // sendto: {fd, flags, sockaddr, address length}, then the data.
+    memcpy(host(kData2), "ping", 4);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    put_address(kBlock + 8, peer_port);
+    st32(kBlock + 0x18, 16);
+    put_vectors({{kBlock, 0x1C}, {kData2, 4}, {0, 0}, {0, 0}});
+    CHECK(ioctlv(handle, 0x0F, 4, 0) == 4);
+    char text[8] = {};
+    sockaddr_in from{};
+    length = sizeof from;
+    CHECK(recvfrom(peer, text, sizeof text, 0, (sockaddr *)&from, &length) == 4);
+    CHECK(memcmp(text, "ping", 4) == 0 && ntohs(from.sin_port) == guest);
+
+    // recvfrom answers the sender in the fourth vector.
+    CHECK(sendto(peer, "pong", 4, 0, (sockaddr *)&from, sizeof from) == 4);
+    put_words(kBlock, {(uint32_t)fd, 0});
+    memset(host(kAnswer), 0, 16);
+    put_vectors({{kBlock, 8}, {kData, 8}, {0, 0}, {0, 0}, {kAnswer, 16}});
+    CHECK(ioctlv(handle, 0x0D, 1, 4) == 4);
+    CHECK(memcmp(host(kData), "pong", 4) == 0 && guest_port(kAnswer) == peer_port);
+    close(peer);
+    CHECK(guest_close(handle, fd) == 0);
+}
+
+void test_dns(int32_t handle) {
+    memset(host(kBlock), 0, 0x90);
+    strcpy((char *)host(kBlock), "localhost");
+    st8(kBlock + 0x80, 1);
+    memset(host(kDns), 0xAA, 0x2BC);
+    put_vectors({{kBlock, 0x90}, {kDns, 0x2BC}});
+    CHECK(ioctlv(handle, 0x26, 1, 1) == 0);
+    CHECK(ld32(kDns + 0x20) >= 1 && ld32(kDns + 0x24) == INADDR_LOOPBACK);
+    CHECK(ld32(kDns + 0x290) == kDns + 0x7C && ld32(kDns + 0x2B8) == kDns && ld32(kDns + 0x74) == 0);
+    CHECK(ld32(kDns + 0x298) == 2 && ld32(kDns + 0x29C) == 4);
+
+    // A name that does not resolve fails with a zeroed answer.
+    strcpy((char *)host(kBlock), "name.invalid");
+    CHECK(ioctlv(handle, 0x26, 1, 1) < 0);
+    CHECK(ld32(kDns + 0x20) == 0);
+}
+
+// A self-signed certificate for "localhost", and its key.
+struct TestCert {
+    EVP_PKEY *key = nullptr;
+    X509 *cert = nullptr;
+    std::vector<uint8_t> der;
+};
+TestCert make_cert() {
+    TestCert made;
+    made.key = EVP_EC_gen("P-256");
+    made.cert = X509_new();
+    X509_set_version(made.cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(made.cert), 1);
+    X509_gmtime_adj(X509_getm_notBefore(made.cert), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(made.cert), 3600);
+    X509_set_pubkey(made.cert, made.key);
+    X509_NAME *name = X509_get_subject_name(made.cert);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"localhost", -1, -1, 0);
+    X509_set_issuer_name(made.cert, name);
+    X509V3_CTX context;
+    X509V3_set_ctx(&context, made.cert, made.cert, nullptr, nullptr, 0);
+    for (const char *extension : {"subjectAltName=DNS:localhost", "basicConstraints=critical,CA:TRUE"}) {
+        const char *equals = strchr(extension, '=');
+        std::string key(extension, equals);
+        X509_EXTENSION *made_extension = X509V3_EXT_conf(nullptr, &context, key.c_str(), equals + 1);
+        X509_add_ext(made.cert, made_extension, -1);
+        X509_EXTENSION_free(made_extension);
+    }
+    X509_sign(made.cert, made.key, EVP_sha256());
+    int size = i2d_X509(made.cert, nullptr);
+    made.der.resize(size);
+    uint8_t *cursor = made.der.data();
+    i2d_X509(made.cert, &cursor);
+    return made;
+}
+
+// Runs NSSLDoHandshake as nsysnet does for a non-blocking connection: again while it wants I/O.
+int32_t handshake(int32_t nssl, int32_t connection) {
+    for (int tries = 0; tries < 500; tries++) {
+        put_words(kAnswer, {(uint32_t)connection, 1, 0});
+        int32_t result = ioctl(nssl, 10, kAnswer, 0xC, kAnswer, 0xC);
+        if (result != kNsslWantRead && result != kNsslWantWrite) return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return kNsslWantRead;
+}
+
+void test_nssl(int32_t handle) {
+    TestCert test = make_cert();
+    // The console's store, with the test certificate as server CA 100 in group 1.
+    std::string content = g_vol + "/storage_mlc01/sys/title/0005001b/10054000/content";
+    std::filesystem::create_directories(content + "/scerts");
+    std::ofstream(content + "/scerts/TEST.der", std::ios::binary)
+        .write((const char *)test.der.data(), test.der.size());
+    std::ofstream(content + "/certstore_metadata.txt")
+        << "# comment\n"
+           "id = 1;  type = 2;  encoding = 1; paths = ccerts/X.der,ccerts/X.aes; pid= 0; groups= 0;\n"
+           "id = 100;  type = 1;  encoding = 1; properties = 0x2; paths = scerts/TEST.der; pid= -4; groups= 1;\n";
+
+    SSL_CTX *server_context = SSL_CTX_new(TLS_server_method());
+    SSL_CTX_use_certificate(server_context, test.cert);
+    SSL_CTX_use_PrivateKey(server_context, test.key);
+
+    int32_t nssl = open_device("/dev/nsec/nssl");
+    CHECK(nssl >= 0);
+    // Each round: a context that trusts the test certificate (or not), a connection, a handshake and an echo.
+    for (int round = 0; round < 3; round++) {
+        uint16_t port;
+        int listener = host_listener(port);
+        std::thread server([&, listener] {
+            int fd = accept(listener, nullptr, nullptr);
+            SSL *ssl = SSL_new(server_context);
+            SSL_set_fd(ssl, fd);
+            if (SSL_accept(ssl) == 1) {
+                char text[16] = {};
+                int size = SSL_read(ssl, text, sizeof text);
+                if (size > 0) SSL_write(ssl, text, size);
+                SSL_shutdown(ssl);
+            }
+            SSL_free(ssl);
+            close(fd);
+            close(listener);
+        });
+
+        put_words(kBlock, {0});
+        int32_t context = ioctl(nssl, 1, kBlock, 4);
+        CHECK(context > 0);
+        if (round == 0) {
+            // NSSLAddServerPKIExternal: the certificate, then {context, type}.
+            memcpy(host(kCert), test.der.data(), test.der.size());
+            put_words(kBlock, {(uint32_t)context, 0});
+            put_vectors({{kCert, (uint32_t)test.der.size()}, {kBlock, 8}});
+            CHECK(ioctlv(nssl, 7, 2, 0) == 0);
+        } else if (round == 1) {
+            // NSSLAddServerPKIGroups answers how many certificates loaded.
+            put_words(kBlock, {(uint32_t)context, 1, 0xFF, 0xFF});
+            CHECK(ioctl(nssl, 6, kBlock, 0x10, kBlock, 0x10) == 0);
+            CHECK(ld32(kBlock + 8) == 1 && ld32(kBlock + 0xC) == 0);
+            put_words(kBlock, {(uint32_t)context, 1001});
+            CHECK(ioctl(nssl, 5, kBlock, 8) == -0x280002);
+        }
+
+        int32_t fd = guest_socket(handle, 1);
+        CHECK(guest_connect(handle, fd, port) == 0);
+        strcpy((char *)host(kName), "localhost");
+        put_words(kBlock, {(uint32_t)context, 7, (uint32_t)fd, 0});
+        put_vectors({{kName, 9}, {kBlock, 0x10}});
+        int32_t connection = ioctlv(nssl, 8, 2, 0);
+        CHECK(connection > 0);
+        int32_t result = handshake(nssl, connection);
+        if (round == 2) {
+            // No certificate trusted: the console's TLS refuses the server.
+            CHECK(result == kNsslHandshakeError);
+        } else {
+            CHECK(result == 0);
+            // NSSLGetPeerCertSize answers the size of the server's certificate.
+            put_words(kAnswer, {(uint32_t)connection, 0});
+            CHECK(ioctl(nssl, 17, kAnswer, 8, kAnswer, 8) == 0 && ld32(kAnswer + 4) == test.der.size());
+            // NSSLWrite: {connection} and the data, answered with the count written.
+            memcpy(host(kData2), "echo", 4);
+            put_words(kAnswer, {(uint32_t)connection});
+            put_vectors({{kAnswer, 4}, {kData2, 4}, {kAnswer + 0x10, 4}});
+            CHECK(ioctlv(nssl, 12, 2, 1) == 0 && ld32(kAnswer + 0x10) == 4);
+            // NSSLRead until the echo arrives.
+            int32_t read_result = kNsslWantRead;
+            for (int tries = 0; tries < 500 && read_result == kNsslWantRead; tries++) {
+                put_vectors({{kAnswer, 4}, {kData, 16}, {kAnswer + 0x10, 4}});
+                read_result = ioctlv(nssl, 11, 1, 2);
+                if (read_result == kNsslWantRead) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK(read_result == 0 && ld32(kAnswer + 0x10) == 4 && memcmp(host(kData), "echo", 4) == 0);
+        }
+        put_words(kAnswer, {(uint32_t)connection});
+        CHECK(ioctl(nssl, 9, kAnswer, 4) == 0);
+        put_words(kAnswer, {(uint32_t)context});
+        CHECK(ioctl(nssl, 2, kAnswer, 4) == 0);
+        CHECK(guest_close(handle, fd) == 0);
+        server.join();
+    }
+    // A socket the session does not hold is refused.
+    put_words(kBlock, {0});
+    int32_t context = ioctl(nssl, 1, kBlock, 4);
+    put_words(kBlock, {(uint32_t)context, 0, 17, 0});
+    put_vectors({{kName, 0}, {kBlock, 0x10}});
+    CHECK(ioctlv(nssl, 8, 2, 0) == -0x280010);
+    CHECK(call("IOS_Close", {(uint32_t)nssl}) == 0);
+    SSL_CTX_free(server_context);
+    X509_free(test.cert);
+    EVP_PKEY_free(test.key);
+}
+
+void test_offline() {
+    int32_t handle = open_device("/dev/socket");
+    CHECK(handle >= 0);
+    CHECK(guest_socket(handle, 1) == kNetUnreach);
+    int32_t nssl = open_device("/dev/nsec/nssl");
+    put_words(kBlock, {0});
+    CHECK(ioctl(nssl, 1, kBlock, 4) == -1);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    bool offline = argc > 1 && strcmp(argv[1], "offline") == 0;
+    if (offline) setenv("RECOMP_NETWORK", "0", 1);
+    char vol[] = "/tmp/net_test_XXXXXX";
+    if (!mkdtemp(vol)) return 2;
+    g_vol = vol;
+    void *memory = mmap((void *)(PPC_DEFAULT_MEM_BASE + 0x10000000), 0x10000, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (memory == MAP_FAILED) {
+        perror("mmap");
+        return 2;
+    }
+    Process process;
+    process.mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
+    ProcessScope scope(&process);
+    if (offline) {
+        test_offline();
+    } else {
+        int32_t handle = open_device("/dev/socket");
+        CHECK(handle >= 0);
+        test_tcp(handle);
+        test_session_close();
+        test_server(handle);
+        test_udp(handle);
+        test_dns(handle);
+        test_nssl(handle);
+        CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
+    }
+    std::filesystem::remove_all(vol);
+    if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
+    else printf("net_test%s: ok\n", offline ? " offline" : "");
+    // The callback thread is still waiting on the stand-in lock.
+    fflush(nullptr);
+    _Exit(g_failures ? 1 : 0);
+}
