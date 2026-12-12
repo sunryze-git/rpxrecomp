@@ -730,9 +730,7 @@ void test_applet_eviction() {
     CHECK(started(g_dlmgr2));
     CHECK(g_dlmgr2.upid == kDownloadManagementUpid);
 
-    // Close Download Management back to HOME so subsequent tests keep their expected state.
-    CHECK(result(g_dlmgr2, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
-    CHECK(message(g_dlmgr2) == kernel::kRelease);
+    // An applet can also return from main without first requesting a switch.
     sched_enter();
     {
         ProcessScope scope(&g_dlmgr2);
@@ -744,8 +742,14 @@ void test_applet_eviction() {
 }
 
 void test_switch_target_exit() {
-    CHECK(result(g_home_menu, 0x2A, {kernel::kTargetRoot, 0, 0}) == 0);
-    CHECK(message(g_home_menu) == kernel::kRelease);
+    // A background master that quits without preparing a title still needs root to recycle.
+    sched_enter();
+    {
+        ProcessScope scope(&g_returned_menu);
+        CHECK(kernel::exit_process());
+    }
+    sched_leave();
+    CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
     release_on_three_cores(g_home_menu);
     CHECK(message(g_root) == kernel::kAcquire);
     CHECK(result(g_root, 0x6A) == 0);

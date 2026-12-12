@@ -925,6 +925,11 @@ bool exit_process() {
             g_state.switching = false;
         }
     }
+    // An overlay can quit without sending a return request. Resume the resident caller.
+    if (owned && !next && is_applet(p.upid)) {
+        next = find_by_upid(p.caller_upid);
+        if (!next || next == &p) next = find_master();
+    }
     const bool was_master = p.upid == kUpidMenu || p.upid == kUpidGame;
     std::erase_if(g_state.processes, [&](const std::unique_ptr<KProcess> &entry) { return entry.get() == &p; });
     KProcess *root = find_root();
@@ -935,10 +940,8 @@ bool exit_process() {
         give_copy_data(*root);
         g_state.loader.show(root->process);
         post(*root, kAcquire);
-    } else if (was_master && root && g_state.prepared.title && !g_state.switching && g_state.foreground != root) {
-        // The master exited in the background for a title another process (the HOME Menu)
-        // prepared. Root starts the next master, so the foreground goes to it (B-root 10.2,
-        // inferred: on the console the kernel posts root the acquire once the master is gone).
+    } else if (was_master && root && !g_state.switching && g_state.foreground != root) {
+        // Root starts the prepared title or, if the background master quit on its own, the default.
         // ProcUIInShutdown distinguishes this release from a temporary app switch. The HOME
         // Menu has already deleted its audio controller when it closes the master.
         request_switch(*g_state.foreground, kTargetRoot, nullptr, 0, true);
