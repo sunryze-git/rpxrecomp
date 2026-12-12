@@ -39,6 +39,9 @@ bool runs_coreinit() { return false; }
 } // namespace kernel
 void sched_enter() {}
 void sched_leave() {}
+bool guest_is_paused() { return false; }
+uint64_t guest_pause_generation() { return 0; }
+void guest_on_pause(void (*)(bool), bool) {}
 uint32_t hle_address(const char *name) {
     return strcmp(name, "OSDisableInterrupts") == 0 ? kDisableInterrupts : kRestoreInterrupts;
 }

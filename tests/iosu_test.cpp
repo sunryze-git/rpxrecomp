@@ -33,6 +33,7 @@ void sched_wait(const void *) {
     g_wait_hook();
 }
 void sched_notify(const void *) {}
+void guest_on_pause(void (*)(bool), bool) {}
 // The PowerPC side's devices, which the kernel registers as managers register their paths, and
 // the request they run and their answers to kept requests.
 std::map<std::string, std::unique_ptr<ios::Device>> g_bridges;

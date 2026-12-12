@@ -135,6 +135,30 @@ refuses to load a program built for a level its CPU lacks.
 - Generated files are rewritten only when they change, so a build without `--clean` recompiles only
   the objects that changed. `--no-build` stops before `make`.
 
+### Homebrew
+
+Build a standalone devkitPPC or wut RPX into its own bundle directory. For OSScreen, include
+the dumped coreinit library with `--coreinit all`. For programs using GX2, add `--gx2 real`.
+
+```sh
+target/release/rpxrecomp demo.rpx --coreinit all \
+    --system-libs build/dumps/console/system/title/00050010/1000400a/code \
+    -o build/recomp/bundles/demo
+build/recomp/host/cafe build/recomp/bundles/demo
+```
+
+Opening Cafe without arguments also lists these bundles by RPX name. Each starts directly
+without a NAND title installation. List extra RPLs after the RPX as described below.
+
+`cargo test --test homebrew` builds and analyzes the fixtures when devkitPPC, wut and
+`elf2rpl` are available. Otherwise the test skips. To use a separate Nix development shell
+for the toolchain and build runnable copies of the fixtures, run
+
+```sh
+scripts/shell.sh env WIIU_FLAKE="$HOME/flake#wiiu" cargo test --test homebrew
+nix develop ~/flake#wiiu --command bash tests/homebrew/build.sh build/homebrew
+```
+
 ### Libraries loaded at run time
 
 A program that loads libraries with `OSDynLoad` can have them recompiled with it. List them after the

@@ -471,6 +471,7 @@ void set_pending(Process *process, uint32_t number, uint32_t source) {
 }
 
 void *timer_main(void *) {
+    sched_mark_pausable();
     sched_enter();
     for (;;) {
         uint64_t now = os_ticks(), next = UINT64_MAX;
@@ -887,6 +888,19 @@ void end_contexts(Process &process) {
     }
     wake_cores(process);
 }
+
+namespace {
+void contexts_on_pause(bool paused) {
+    if (!paused) return;
+    for (Process *process : processes()) {
+        if (process->exiting) continue;
+        Cores &cores = g_cores.of(*process);
+        for (Core &core : cores.core)
+            if (core.running) set_attention(core.running, true);
+    }
+}
+const int g_contexts_pause_hook = (guest_on_pause(contexts_on_pause, true), 0);
+} // namespace
 
 void stop_context_if_exiting() {
     Vehicle *v = tls_vehicle;

@@ -62,13 +62,24 @@ would land in its own C caller. The translator handles this pattern without know
 A jump across runtime C++ frames skips their destructors. Indirect calls to a setjmp, and coroutine
 switches to a context saved on another host stack, are not handled.
 
+## devkitPPC programs
+
+`elf2rpl` splits a relative word into `R_PPC_GHS_REL16_HI` and `R_PPC_GHS_REL16_LO`.
+Each half uses its own relocation address and addend. In read-only data, consecutive pairs
+identify GCC switch tables. References to the table bases separate adjacent tables. The
+translator follows the indexed load and add before `bctr` or keeps the destinations callable
+when GCC schedules the dispatch across blocks. Function symbols distinguish branch thunks
+from the inline branch tables used by GHS.
+
+For C++ exceptions, `src/exception.rs` reads the devkitPPC `zPLR` frame records and ULEB128
+call-site tables. Protected calls record the caller's stack pointer and landing pad using the
+same host stack mechanism as setjmp. The guest unwinder selects the handler and restores the
+registers. GCC's `add r1,r1,r10` followed by `blr` resumes the matching landing pad. Other
+exception table encodings are ignored.
+
 ## Limits
 
-- Jump tables are recognized only in the form the GHS compiler emits (a run of `b` instructions
-  after `bctr`). Other indirect jumps become indirect calls, which abort if the target is not a
-  known function.
-- `R_PPC_GHS_REL16_HI/LO` relocations are skipped, so RPX files built with devkitPPC are not
-  supported yet.
+- Indirect jumps outside recognized tables require a known function entry at the target.
 - Guest threads run in parallel, and threads pinned to one core take turns. A thread gives up its
   core only when it blocks, so a higher-priority thread does not preempt a running one. The one
   exception is the audio thread, which like snd_core's AX thread runs at priority 14 on the core

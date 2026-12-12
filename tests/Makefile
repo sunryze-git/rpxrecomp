@@ -113,6 +113,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown
 	RECOMP_VK_VALIDATION=1 $< pending-shutdown-write
 	RECOMP_VK_VALIDATION=1 $< shutdown-owner
+	RECOMP_VK_VALIDATION=1 $< shutdown-tracked-watches
 endif
 
 VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
@@ -366,7 +367,7 @@ check-ppc-diff: $(BUILD)/ppc_diff_test
 	$(BUILD)/ppc_diff_test
 
 PPC_DIFF_GEN_SOURCES = ../Cargo.toml ../src/lib.rs ../src/ppc.rs ../src/emit.rs \
-    ../src/analysis.rs ../src/rpx.rs ../src/bin/ppc_diff_gen.rs
+    ../src/analysis.rs ../src/rpx.rs ../src/exception.rs ../src/bin/ppc_diff_gen.rs
 $(BUILD)/ppc_diff_cases.c: $(PPC_DIFF_GEN_SOURCES)
 	mkdir -p $(BUILD)
 	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $@

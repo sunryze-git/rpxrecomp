@@ -15,7 +15,7 @@ pub struct Function {
 pub struct Program<'a> {
     pub rpx: &'a Rpx,
     pub entries: BTreeSet<u32>,
-    /// Address of a `bctr` to the jump table entries that follow it.
+    /// Address of a `bctr` to its possible destinations.
     pub switches: HashMap<u32, Vec<u32>>,
     pub functions: Vec<Function>,
 }
@@ -63,8 +63,8 @@ impl<'a> Program<'a> {
             switches: HashMap::new(),
             functions: Vec::new(),
         };
-        program.find_switches();
-        program.seed_entries(host_entries);
+        let inline_tables = program.find_switches();
+        program.seed_entries(host_entries, &inline_tables);
         loop {
             program.functions = program.entries.iter().map(|&e| program.trace(e)).collect();
             let shared = program.shared_labels();
@@ -78,20 +78,29 @@ impl<'a> Program<'a> {
 
     /// GHS switches jump into a table of `b` instructions placed right after the `bctr`; GCC
     /// switches add an offset from a table in data to the table's address.
-    fn find_switches(&mut self) {
+    fn find_switches(&mut self) -> BTreeSet<u32> {
         // Only instructions materialize a table base: a vtable can point to a branch thunk that
         // follows a virtual tail call.
         let table_bases: BTreeSet<u32> = self.rpx.code_pointers.iter().copied().collect();
+        let tables = self.relative_tables(&table_bases);
+        let mut inline_tables = BTreeSet::new();
+        let mut matched = BTreeSet::new();
         let sites: Vec<u32> = self
             .code_addresses()
             .filter(|&(_, w)| w == ppc::BCTR)
             .map(|(a, _)| a)
             .collect();
-        let exports: BTreeSet<u32> = self.rpx.exports.iter().map(|e| e.addr).collect();
+        let functions: BTreeSet<u32> = self
+            .rpx
+            .exports
+            .iter()
+            .map(|e| e.addr)
+            .chain(self.rpx.functions.iter().copied())
+            .collect();
         for site in sites {
             let table = site + 4;
             let mut cases = Vec::new();
-            if table_bases.contains(&table) && !exports.contains(&table) {
+            if table_bases.contains(&table) && !functions.contains(&table) {
                 let limit = self.switch_bound(site).unwrap_or(u32::MAX);
                 while (cases.len() as u32) < limit {
                     let addr = table + 4 * cases.len() as u32;
@@ -101,33 +110,90 @@ impl<'a> Program<'a> {
                     }
                 }
             }
-            if cases.is_empty() {
-                cases = self.offset_table_cases(site).unwrap_or_default();
+            if !cases.is_empty() {
+                inline_tables.insert(table);
+            } else if let Some((base, indexed)) = self.offset_table_base(site) {
+                if let Some(targets) = tables.get(&base) {
+                    matched.insert(base);
+                    cases = targets.clone();
+                } else if indexed {
+                    cases = self.offset_table_cases(site, base).unwrap_or_default();
+                }
             }
             if !cases.is_empty() {
                 self.switches.insert(site, cases);
             }
         }
+        // GCC can hoist the indexed address out of the dispatch block. Keep those
+        // destinations callable through the normal indirect branch lookup.
+        for (base, targets) in tables {
+            if !matched.contains(&base) {
+                self.entries.extend(targets);
+            }
+        }
+        inline_tables
     }
 
-    /// The cases of `lwzx rX, rBase, rI; add rT, rX, rBase; mtctr rT; bctr`, where rBase holds a
-    /// table of offsets from itself (Health and Safety Information's printf, 0x0200F370). Every
-    /// case has to land in code near the `bctr`, since `register_value` follows no branches.
-    fn offset_table_cases(&self, site: u32) -> Option<Vec<u32>> {
+    /// elf2rpl preserves the extent of a table even when the bound is implicit.
+    /// Adjacent tables each have a separate reference to their base.
+    fn relative_tables(&self, bases: &BTreeSet<u32>) -> BTreeMap<u32, Vec<u32>> {
+        let mut tables = BTreeMap::new();
+        let mut words = self.rpx.relative_words.as_slice();
+        while let Some((&base, rest)) = words.split_first() {
+            let mut n = 1;
+            for &addr in rest {
+                if addr != base.wrapping_add(4 * n as u32) || bases.contains(&addr) {
+                    break;
+                }
+                n += 1;
+            }
+            let (table, remaining) = words.split_at(n);
+            words = remaining;
+            if n < 2 || !bases.contains(&base) {
+                continue;
+            }
+            let cases: Option<BTreeSet<_>> = table
+                .iter()
+                .map(|&addr| {
+                    let target = base.wrapping_add(self.data_word(addr)?);
+                    self.word(target).map(|_| target)
+                })
+                .collect();
+            if let Some(cases) = cases {
+                tables.insert(base, cases.into_iter().collect());
+            }
+        }
+        tables
+    }
+
+    /// `lwzx rX, rBase, rI; add rT, rX, rBase; mtctr rT; bctr`, or lwz
+    /// through an already indexed pointer.
+    fn offset_table_base(&self, site: u32) -> Option<(u32, bool)> {
         let mtctr = self.word(site.checked_sub(4)?)?;
         let add = self.word(site.checked_sub(8)?)?;
         let load = self.word(site.checked_sub(12)?)?;
         let is_mtctr = mtctr & 0xFC1F_FFFF == 0x7C09_03A6;
         let is_add = add & 0xFC00_07FF == 0x7C00_0214 && add >> 21 & 31 == mtctr >> 21 & 31;
-        if !is_mtctr || !is_add || load & 0xFC00_07FF != 0x7C00_002E {
+        if !is_mtctr || !is_add {
             return None;
         }
         let (loaded, left, right) = (load >> 21 & 31, add >> 16 & 31, add >> 11 & 31);
         let base = if left == loaded { right } else { left };
-        if loaded != left && loaded != right || base != load >> 16 & 31 && base != load >> 11 & 31 {
+        if loaded != left && loaded != right || loaded == base {
             return None;
         }
-        let table = self.register_value(site - 12, base)?;
+        let indexed = load & 0xFC00_07FF == 0x7C00_002E
+            && (base == load >> 16 & 31 || base == load >> 11 & 31);
+        if !indexed
+            && !(load >> 26 == 32 && load & 0xFFFF == 0 && !self.rpx.relative_words.is_empty())
+        {
+            return None;
+        }
+        Some((self.register_value(site - 12, base)?, indexed))
+    }
+
+    /// Without relocations, require a guard and destinations close to the dispatch.
+    fn offset_table_cases(&self, site: u32, table: u32) -> Option<Vec<u32>> {
         let count = self.switch_bound(site)?;
         let cases: Option<BTreeSet<u32>> = (0..count)
             .map(|n| {
@@ -214,9 +280,12 @@ impl<'a> Program<'a> {
         })
     }
 
-    fn seed_entries(&mut self, host_entries: &BTreeSet<u32>) {
-        let mut entries = host_entries.clone();
+    fn seed_entries(&mut self, host_entries: &BTreeSet<u32>, inline_tables: &BTreeSet<u32>) {
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(host_entries);
         entries.insert(self.rpx.entry);
+        entries.extend(&self.rpx.functions);
+        entries.extend(self.rpx.landing_pads.values());
         for (addr, word) in self.code_addresses() {
             if let Flow::Call(target) | Flow::CondCall(target) = ppc::flow(word, addr)
                 && target != addr + 4
@@ -225,13 +294,12 @@ impl<'a> Program<'a> {
                 entries.insert(target);
             }
         }
-        let switch_tables: BTreeSet<u32> = self.switches.keys().map(|site| site + 4).collect();
         entries.extend(
             self.rpx
                 .data_pointers
                 .iter()
                 .chain(&self.rpx.code_pointers)
-                .filter(|target| !switch_tables.contains(target)),
+                .filter(|target| !inline_tables.contains(target)),
         );
         entries.retain(|&addr| self.word(addr).is_some());
         self.entries = entries;
@@ -324,6 +392,52 @@ mod tests {
             functions: Vec::new(),
         };
         program.switch_bound(0x1000 + 4 * words.len() as u32)
+    }
+
+    #[test]
+    fn branch_thunks_after_tail_calls_are_not_tables() {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x7C69_03A6, ppc::BCTR, 0x4800_0004, 0x4E80_0020],
+        );
+        rpx.code_pointers.push(0x1008);
+        rpx.functions.push(0x1008);
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert!(program.switches.is_empty());
+        assert!(program.entries.contains(&0x1008));
+    }
+
+    #[test]
+    fn adjacent_relative_tables_have_independent_bases_and_bounds() {
+        for load in [0x7D2A_482E, 0x8128_0000] {
+            // lwzx r9,r10,r9 or lwz r9,0(r8)
+            let mut rpx = Rpx::from_code(
+                0x1000,
+                0x1000,
+                &[
+                    0x3D40_1000,
+                    load,
+                    0x7D29_5214,
+                    0x7D29_03A6,
+                    ppc::BCTR,
+                    0x4E80_0020,
+                    0x4E80_0020,
+                    0x4E80_0020,
+                    0x4E80_0020,
+                ],
+            );
+            let base = 0x1000_0000;
+            rpx.add_data(base, &[0xF000_1014, 0xF000_1018, 0xF000_1014, 0xF000_1018]);
+            rpx.relative_words
+                .extend([base, base + 4, base + 8, base + 12]);
+            rpx.code_pointers.extend([base, base + 8, 0x1014]);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            assert_eq!(program.switches[&0x1010], [0x1014, 0x1018]);
+            assert!(program.entries.contains(&0x1014));
+            assert!(program.entries.contains(&0x101C));
+            assert!(program.entries.contains(&0x1020));
+        }
     }
 
     #[test]

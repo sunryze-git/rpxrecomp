@@ -20,7 +20,7 @@ struct Context {
     void (*publish_work)(){};
     std::array<ImagePtr, 2> resolved_pool, scan_pool;
     Context(display::Graphics graphics, Process &process)
-        : recorder(graphics.device), resources(graphics.device, recorder),
+        : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
           scans(graphics.display, recorder, process) {
         if (std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
@@ -108,6 +108,7 @@ class Renderer final : public Backend {
     std::vector<Press> presses;
     bool tapping{};
     uint64_t last_flip{};
+    uint64_t last_pause_gen = guest_pause_generation();
 
     Context &context() {
         auto &p = current_process();
@@ -122,14 +123,19 @@ class Renderer final : public Backend {
         return *c;
     }
     void drain() {
+        const auto &live = ::processes();
         for (auto &[process,c] : processes) {
-            c->recorder.enter_guest_thread([&] { c->raster.flush(); });
-            c->raster.flush();
-            c->recorder.finish(true);
-            const auto &live = ::processes();
-            if (c->publish_work && std::find(live.begin(),live.end(),process) != live.end()) {
+            const bool mapped = std::find(live.begin(),live.end(),process) != live.end() && process->mem;
+            if (mapped) {
                 ProcessScope scope(process);
-                c->publish_work();
+                c->recorder.enter_guest_thread([&] { c->raster.flush(); });
+                c->raster.flush();
+                c->recorder.finish(true);
+                if (c->publish_work) c->publish_work();
+            } else {
+                c->resources.detach_watches();
+                c->recorder.enter_guest_thread([] {});
+                c->recorder.finish(true);
             }
         }
     }
@@ -381,9 +387,11 @@ public:
             c.raster.flush();
             c.recorder.finish(true);
         } else {
+            c.resources.detach_watches();
             c.recorder.enter_guest_thread([] {});
             c.recorder.finish(true);
         }
+        c.resources.detach_watches();
         if (last_process == &process) {
             last_process = nullptr;
             last_context = nullptr;
@@ -462,7 +470,10 @@ public:
         const auto counts = c.raster.take_counts();
         const auto activity = c.recorder.take_activity();
         const auto invalidates = c.resources.take_invalidations();
-        if (frame_stats.enabled.load(std::memory_order_relaxed))
+        const uint64_t pause_gen = guest_pause_generation();
+        const bool after_pause = pause_gen != last_pause_gen;
+        last_pause_gen = pause_gen;
+        if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred);

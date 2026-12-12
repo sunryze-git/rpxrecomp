@@ -19,8 +19,9 @@ namespace display {
 struct Title {
     uint64_t id;
     std::string meta;
+    std::string name;
 };
-// What the application window shows before a title runs. launch starts the system on a title.
+// What the application window shows before a title runs.
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
@@ -50,6 +51,12 @@ const gx2::vk::Diagnostics &validation_results();
 void stop();
 // Releases the scan buffers, the window and the device.
 void close();
+
+// Canonical path of the host executable captured at startup, or empty if unavailable.
+const std::string &startup_executable_path();
+// Re-executes the executable at original_path when it still names an executable regular file on
+// disk (picking up a rebuild), falling back to /proc/self/exe if the path is gone or fails to exec.
+void reexec_self(const std::string &original_path, char *const *arguments);
 
 struct Image {
     std::shared_ptr<gx2::vk::Image> texture;

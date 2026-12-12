@@ -58,6 +58,7 @@ struct Vsync {
     bool started = false;
     bool in_vblank = false;
     bool display_mapped = false;
+    ppc_func_t *screen_flip = nullptr;
     std::atomic<bool> osscreen = false;
 };
 ProcessLocal<Vsync> g_vsync;
@@ -113,6 +114,7 @@ void scan_flip(int output, uint32_t addr) {
 // Runs the vsync callbacks of both outputs 60 times a second, as the display interrupt would.
 void vsync_thread(PPCContext *c) {
     auto next = std::chrono::steady_clock::now();
+    uint64_t pause_gen = guest_pause_generation();
     for (;;) {
         if (guest_clock::enabled()) {
             system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
@@ -121,9 +123,13 @@ void vsync_thread(PPCContext *c) {
             next = std::max(next + kVsyncPeriod, now);
             system_thread_sleep(c, next - now);
         }
-        if (current_process().exiting) {
+        if (current_process().exiting || guest_is_paused()) {
             sched_enter();
             sched_leave();
+        }
+        if (const uint64_t gen = guest_pause_generation(); gen != pause_gen) {
+            pause_gen = gen;
+            next = std::chrono::steady_clock::now();
         }
         if (g_vsync->osscreen) {
             sched_enter();
@@ -181,6 +187,28 @@ int set_vsync_callback(int output, uint32_t callback, uint32_t context) {
 
 } // namespace
 
+static void check_osscreen() {
+    static const bool render = latte::render_enabled();
+    if (render && g_vsync->display_mapped && !g_vsync->osscreen &&
+        ((ld32(avm::kDisplayPage + 0x100) | ld32(avm::kDisplayPage + 0x900)) & 1)) {
+        g_vsync->osscreen = true;
+        start_vsync();
+    }
+}
+
+ppc_func_t *avm::bind_screen_flip(ppc_func_t *flip) {
+    g_vsync->screen_flip = flip;
+    return [](PPCContext *c) {
+        g_vsync->screen_flip(c);
+        // Coreinit can translate a MEM2 framebuffer without entering the kernel.
+        if (!g_vsync->osscreen) {
+            sched_enter();
+            check_osscreen();
+            sched_leave();
+        }
+    };
+}
+
 void avm::translate_display_address(uint32_t address) {
     if (!g_vsync->display_mapped) {
         if (address != 0x0C200000) return;
@@ -192,11 +220,7 @@ void avm::translate_display_address(uint32_t address) {
         g_vsync->display_mapped = true;
     }
     // OSScreen enables a pipe before translating its first framebuffer.
-    static const bool render = latte::render_enabled();
-    if (render && !g_vsync->osscreen && ((ld32(kDisplayPage + 0x100) | ld32(kDisplayPage + 0x900)) & 1)) {
-        g_vsync->osscreen = true;
-        start_vsync();
-    }
+    check_osscreen();
 }
 
 bool avm::scan_buffers(ScanBuffer (&out)[2]) {

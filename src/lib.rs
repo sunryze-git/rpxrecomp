@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod arm;
 pub mod emit;
+mod exception;
 pub mod iosu;
 pub mod nand;
 pub mod output;
@@ -14,12 +15,56 @@ pub mod title;
 use std::path::Path;
 use std::process::Command;
 
+// Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
+const KIB_PER_JOB: u64 = 1024 * 1024;
+
+fn parse_meminfo_kib(text: &str) -> Option<u64> {
+    let mut total = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("MemAvailable:") => {
+                if let Some(value) = parts.next().and_then(|v| v.parse().ok()) {
+                    return Some(value);
+                }
+            }
+            Some("MemTotal:") => total = parts.next().and_then(|v| v.parse().ok()),
+            _ => {}
+        }
+    }
+    total
+}
+
+fn cap_jobs(cpus: usize, mem_kib: Option<u64>) -> usize {
+    let cpus = cpus.max(1);
+    match mem_kib {
+        Some(kib) if kib > 0 => cpus.min((kib / KIB_PER_JOB).max(1) as usize),
+        _ => cpus,
+    }
+}
+
+fn build_jobs() -> usize {
+    if let Ok(text) = std::env::var("JOBS")
+        && let Ok(n) = text.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_meminfo_kib);
+    cap_jobs(cpus, mem_kib)
+}
+
 pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = build_jobs();
     let status = Command::new("make")
         .arg("-C")
         .arg(dir)
         .args(["-f", "Makefile", target])
+        .arg(format!("JOBS={jobs}"))
         .arg(format!("-j{jobs}"))
         .status()
         .map_err(|e| format!("make: {e}"))?;
@@ -31,8 +76,30 @@ pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::{cap_jobs, parse_meminfo_kib};
     use crate::title;
     use std::process::Command;
+
+    #[test]
+    fn meminfo_prefers_available_over_total() {
+        let sample = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nMemAvailable:    6291456 kB\n";
+        assert_eq!(parse_meminfo_kib(sample), Some(6_291_456));
+    }
+
+    #[test]
+    fn meminfo_falls_back_to_total() {
+        let sample = "MemTotal:        4194304 kB\nMemFree:         1000000 kB\n";
+        assert_eq!(parse_meminfo_kib(sample), Some(4_194_304));
+        assert_eq!(parse_meminfo_kib("Buffers: 1234 kB\n"), None);
+    }
+
+    #[test]
+    fn jobs_capped_by_ram_and_cpu() {
+        assert_eq!(cap_jobs(16, Some(6 * 1024 * 1024)), 6);
+        assert_eq!(cap_jobs(4, Some(32 * 1024 * 1024)), 4);
+        assert_eq!(cap_jobs(16, Some(512 * 1024)), 1);
+        assert_eq!(cap_jobs(8, None), 8);
+    }
 
     pub(crate) fn run_c(source: &str) {
         let scratch = title::Staging::new(&std::env::temp_dir().join("test")).unwrap();

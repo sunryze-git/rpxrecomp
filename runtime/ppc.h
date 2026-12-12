@@ -121,6 +121,7 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 // that saved this LR and r1, as that setjmp's second return.
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);
 __attribute__((visibility("hidden"), cold)) void ppc_guest_longjmp(PPCContext *c);
+__attribute__((visibility("hidden"))) int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad);
 static inline void ppc_guest_return(PPCContext *c, uint32_t lr, uint32_t r1) {
     if (__builtin_expect(c->lr != lr || c->r[1] != r1, 0)) ppc_guest_longjmp(c);
 }
@@ -403,6 +404,7 @@ static inline void psq_st_(double ps0, double ps1, uint32_t ea, uint32_t one, ui
 #if !defined(__cplusplus) && defined(PPC_BUNDLE_STATE)
 // Defined once per bundle, in recomp_tables.c.
 #include <stdio.h>
+#include <stdlib.h>
 uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 
 // The guest setjmps whose host frames may still be live on this thread, oldest first. `frame` is
@@ -413,35 +415,64 @@ typedef struct {
     jmp_buf *point;
     void *frame;
 } PPCGuestJump;
-#define PPC_GUEST_JUMPS 64
-static __thread PPCGuestJump ppc_guest_jumps[PPC_GUEST_JUMPS];
-static __thread uint32_t ppc_guest_jump_count;
+#define PPC_INLINE_JUMPS 64
+static __thread PPCGuestJump ppc_guest_jumps[PPC_INLINE_JUMPS];
+static __thread PPCGuestJump *ppc_guest_extra;
+static __thread size_t ppc_guest_jump_count, ppc_guest_extra_count;
+
+static PPCGuestJump *ppc_guest_jump_at(size_t i) {
+    return i < PPC_INLINE_JUMPS ? &ppc_guest_jumps[i] : &ppc_guest_extra[i - PPC_INLINE_JUMPS];
+}
 
 // Keeps the records from frames at or above `frame` other than `point`'s.
 static void ppc_guest_jumps_keep(void *frame, jmp_buf *point) {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < ppc_guest_jump_count; i++) {
-        PPCGuestJump *j = &ppc_guest_jumps[i];
-        if ((uintptr_t)j->frame >= (uintptr_t)frame && j->point != point) ppc_guest_jumps[n++] = *j;
+    size_t n = 0;
+    for (size_t i = 0; i < ppc_guest_jump_count; i++) {
+        PPCGuestJump *j = ppc_guest_jump_at(i);
+        if ((uintptr_t)j->frame >= (uintptr_t)frame && j->point != point) *ppc_guest_jump_at(n++) = *j;
+    }
+    if (ppc_guest_extra && n <= PPC_INLINE_JUMPS) {
+        free(ppc_guest_extra);
+        ppc_guest_extra = NULL;
+        ppc_guest_extra_count = 0;
     }
     ppc_guest_jump_count = n;
 }
 
 // A frame deeper than this call's has returned, so its records go.
-void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
+static void ppc_guest_record(uint32_t r1, uint32_t target, jmp_buf *point, void *frame) {
     ppc_guest_jumps_keep(frame, point);
-    if (ppc_guest_jump_count == PPC_GUEST_JUMPS) {
-        memmove(ppc_guest_jumps, ppc_guest_jumps + 1, sizeof ppc_guest_jumps - sizeof *ppc_guest_jumps);
-        ppc_guest_jump_count--;
+    if (ppc_guest_jump_count == PPC_INLINE_JUMPS + ppc_guest_extra_count) {
+        ppc_guest_extra_count = ppc_guest_jump_count;
+        ppc_guest_extra = realloc(ppc_guest_extra, ppc_guest_extra_count * sizeof *ppc_guest_extra);
+        if (!ppc_guest_extra) abort();
     }
-    ppc_guest_jumps[ppc_guest_jump_count++] = (PPCGuestJump){c->r[1], c->lr, point, frame};
+    *ppc_guest_jump_at(ppc_guest_jump_count++) = (PPCGuestJump){r1, target, point, frame};
+}
+
+void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
+    ppc_guest_record(c->r[1], c->lr, point, frame);
+}
+
+// The guest unwinder returns to the landing pad with the protected call's stack pointer.
+int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad) {
+    jmp_buf point;
+    void *frame = __builtin_frame_address(0);
+    if (_setjmp(point)) {
+        ppc_guest_jumps_keep(frame, &point);
+        return 1;
+    }
+    ppc_guest_record(c->r[1], pad, &point, frame);
+    fn(c);
+    ppc_guest_jumps_keep(frame, &point);
+    return 0;
 }
 
 // The context already holds what the guest longjmp restored; the setjmp site loads it.
 void ppc_guest_longjmp(PPCContext *c) {
     void *here = __builtin_frame_address(0);
-    for (uint32_t i = ppc_guest_jump_count; i-- > 0;) {
-        PPCGuestJump j = ppc_guest_jumps[i];
+    for (size_t i = ppc_guest_jump_count; i-- > 0;) {
+        PPCGuestJump j = *ppc_guest_jump_at(i);
         if (j.r1 == c->r[1] && j.lr == c->lr && (uintptr_t)j.frame > (uintptr_t)here) {
             ppc_guest_jumps_keep(j.frame, NULL);
             _longjmp(*j.point, 1);

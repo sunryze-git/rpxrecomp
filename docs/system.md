@@ -40,7 +40,8 @@ the foreground from root and hands it straight back.
 ## Booting the whole system
 
 With no arguments, `build/recomp/host/cafe` shows a library of titles from
-`build/recomp/bundles`. Choosing one boots `build/recomp/root` on the user's NAND and overrides
+`build/recomp/bundles`. Standalone RPX bundles have no installed title ID and start directly.
+Choosing an installed title boots `build/recomp/root` on the user's NAND and overrides
 the initial title. SDL and offscreen runs boot immediately, as does setting
 `RECOMP_COLDBOOT_TITLE`.
 

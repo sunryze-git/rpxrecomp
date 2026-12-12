@@ -50,6 +50,7 @@ const std::vector<Entry> &entries() {
             {"corners", "appearance", 1, 0, 2},
             {"transparentMenu", "appearance", true},
             {"blur", "appearance", 1.0, 0.3, 1},
+            {"pauseWhileMenu", "appearance", true},
             {"showMenuHint", "appearance", true},
 
             {"discordEnabled", "discord", false},
@@ -124,9 +125,15 @@ void Preferences::sendVolume() {
     host->setting(host->user, "volume", muted ? 0.0 : current["volume"].toDouble());
 }
 
+void Preferences::sendPaused() {
+    const bool paused = current["pauseWhileMenu"].toBool() && menu_open;
+    host->setting(host->user, "paused", paused ? 1.0 : 0.0);
+}
+
 void Preferences::send(const QString &name) {
     if (name == "volume" || name == "muteAll" || name == "muteWhileMenu" || name == "muteInBackground")
         return sendVolume();
+    if (name == "pauseWhileMenu") return sendPaused();
     if (name == "gamepad") {
         // In window, hidden, separate window.
         constexpr double placement[] = {1, 0, 2};
@@ -185,6 +192,7 @@ void Preferences::setMenuOpen(bool value) {
     if (value == menu_open) return;
     menu_open = value;
     sendVolume();
+    sendPaused();
     emit changed();
 }
 

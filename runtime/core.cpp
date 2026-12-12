@@ -1,4 +1,5 @@
 // Guest memory, import binding, diagnostics and process startup.
+#include "avm.h"
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
@@ -59,6 +60,47 @@ uint32_t new_hle_address(const char *name) {
 std::atomic<bool> g_trace;
 uint32_t g_trace_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
+
+// Monotonic guest clock, frozen while paused so timers and frame deltas see no jump on resume.
+// Guarded by g_clock_seq (even = stable, odd = writer updating under the runtime lock).
+std::atomic<uint32_t> g_clock_seq{0};
+std::atomic<int64_t> g_paused_offset_ns{0};
+std::atomic<int64_t> g_pause_frozen_ns{-1};
+
+int64_t raw_monotonic_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const timespec &boot = guest_clock::state().boot_mono;
+    return (int64_t)(now.tv_sec - boot.tv_sec) * 1000000000ll + (now.tv_nsec - boot.tv_nsec);
+}
+
+void clock_on_pause(bool paused) {
+    if (guest_clock::enabled()) {
+        auto &s = guest_clock::state();
+        if (paused) {
+            s.paused.fetch_add(1, std::memory_order_acq_rel);
+        } else if (s.paused.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            s.last_idle_ns.store(guest_clock::host_ns(), std::memory_order_release);
+        }
+    }
+    const int64_t now = raw_monotonic_ns();
+    const uint32_t seq = g_clock_seq.load(std::memory_order_relaxed);
+    g_clock_seq.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    const int64_t frozen = g_pause_frozen_ns.load(std::memory_order_relaxed);
+    if (paused) {
+        if (frozen < 0) {
+            const int64_t offset = g_paused_offset_ns.load(std::memory_order_relaxed);
+            g_pause_frozen_ns.store(std::max<int64_t>(0, now - offset), std::memory_order_relaxed);
+        }
+    } else if (frozen >= 0) {
+        g_paused_offset_ns.store(now - frozen, std::memory_order_relaxed);
+        g_pause_frozen_ns.store(-1, std::memory_order_relaxed);
+    }
+    g_clock_seq.store(seq + 2, std::memory_order_release);
+}
+
+const int g_clock_pause_hook = (guest_on_pause(clock_on_pause, true), 0);
 
 auto &function_registry() {
     static std::unordered_map<std::string, ppc_func_t *> registry;
@@ -150,6 +192,14 @@ void bind_data_imports(const RecompBundle &bundle, uint32_t module) {
 // Functions a recompiled module exports are called directly; the rest go to host functions.
 void bind_imports(Process &process) {
     const RecompBundle &bundle = *process.bundle;
+    // OSDynLoad_FindExport and static imports must see the same screen flip.
+    if (uint32_t flip = module_export(bundle, module_by_name("coreinit"), "OSScreenFlipBuffersEx", true)) {
+        uint32_t offset = flip - process.code_base;
+        if (offset < process.code_size) {
+            auto &fn = process.code_table[offset >> 2];
+            if (fn) fn = avm::bind_screen_flip(fn);
+        }
+    }
     process.imports.resize(bundle.import_count);
     for (uint32_t i = 0; i < bundle.import_count; i++) {
         const RecompImport &import = bundle.imports[i];
@@ -493,7 +543,24 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
     }
 }
 
-uint64_t os_ticks() { return guest_clock::ticks(); }
+uint64_t os_ticks() {
+    if (guest_clock::enabled()) return guest_clock::ticks();
+    int64_t guest_ns;
+    for (;;) {
+        const uint32_t seq = g_clock_seq.load(std::memory_order_acquire);
+        if (seq & 1) continue;
+        const int64_t frozen = g_pause_frozen_ns.load(std::memory_order_relaxed);
+        const int64_t offset = g_paused_offset_ns.load(std::memory_order_relaxed);
+        const int64_t raw = frozen >= 0 ? 0 : raw_monotonic_ns();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_clock_seq.load(std::memory_order_relaxed) != seq) continue;
+        guest_ns = frozen >= 0 ? frozen : raw - offset;
+        break;
+    }
+    if (guest_ns < 0) guest_ns = 0;
+    return (uint64_t)(guest_ns / 1000000000ll * (int64_t)kTicksPerSecond +
+                      (guest_ns % 1000000000ll) * (int64_t)kTicksPerSecond / 1000000000ll);
+}
 
 uint64_t ppc_timebase(void) { return os_ticks(); }
 
@@ -812,6 +879,7 @@ Process *create_program(const RecompBundle *bundle) {
 // The whole system: root, the OS title's supervisor, and the recompiled titles it starts.
 constexpr uint64_t kOsTitle = 0x000500101000400Aull;
 std::unordered_map<uint64_t, const RecompBundle *> g_titles;
+std::vector<const RecompBundle *> g_standalone;
 
 // Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
@@ -835,7 +903,8 @@ void find_titles(bool required) {
         for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error))
             if (file.path().extension() == ".so") {
                 const RecompBundle *bundle = load_program(file.path().string());
-                g_titles[bundle->title_id] = bundle;
+                if (bundle->title_id) g_titles[bundle->title_id] = bundle;
+                else g_standalone.push_back(bundle);
             }
     }
     if (required && g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
@@ -866,11 +935,11 @@ uint64_t coldboot_title() {
 }
 
 // Loads the program on this thread and starts it: root with the whole system, or one bundle.
-void start_console(const char *argument) {
+void start_console(const RecompBundle *bundle) {
     iosu::start(system_directory("RECOMP_IOSU", "iosu/iosu.so"), ios::start_offline_processes);
-    bool system = argument == nullptr;
-    const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
+    bool system = bundle == nullptr;
     if (system) {
+        bundle = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title, default_title});
     }
@@ -908,18 +977,27 @@ std::string title_meta_directory(uint64_t title_id) {
     return {};
 }
 
-// The titles of the bundles for the window's library. Choosing one boots the system on it.
+// Standalone programs have no NAND title ID. Their keys are local to the library.
 display::Library make_library() {
     constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
     display::Library library;
     for (const auto &[id, bundle] : g_titles) {
-        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id)});
+        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id), {}});
     }
-    library.launch = [](uint64_t title) {
-        g_coldboot_choice = title;
-        std::thread([] {
+    std::unordered_map<uint64_t, const RecompBundle *> direct;
+    uint64_t key = UINT64_MAX;
+    for (const auto *bundle : g_standalone) {
+        while (g_titles.contains(key)) --key;
+        library.titles.push_back({key, {}, bundle->modules[0].name});
+        direct.emplace(key--, bundle);
+    }
+    library.launch = [direct = std::move(direct)](uint64_t title) {
+        const auto found = direct.find(title);
+        const auto *program = found == direct.end() ? nullptr : found->second;
+        if (!program) g_coldboot_choice = title;
+        std::thread([program] {
             try {
-                start_console(nullptr);
+                start_console(program);
             } catch (const std::exception &error) {
                 fatal("cannot start the console: %s", error.what());
             }
@@ -953,6 +1031,6 @@ int main(int argc, char **argv) {
         display::set_library(make_library());
         threads_run_display();
     }
-    start_console(argc == 1 ? nullptr : argv[1]);
+    start_console(argc == 1 ? nullptr : load_program(program_path(argv[1])));
     threads_run_display();
 }
