@@ -424,9 +424,12 @@ void mix_voices(Ax &ax, Bus buses[kDevices][kBuses], int frame_samples, uint8_t 
 
 // Hands one bus to a guest callback as 32-bit samples and takes back what the callback left.
 void to_guest(const Ax &ax, int device, const Bus &bus, int samples) {
-    for (int channel = 0; channel < kChannels[device]; channel++)
+    // Aux and final-mix callbacks share a writable guest pointer table.
+    for (int channel = 0; channel < kChannels[device]; channel++) {
+        st32(ax.bus_pointers[device] + 4 * channel, ax.bus_samples[device][channel]);
         for (int n = 0; n < samples; n++)
             st32(ax.bus_samples[device][channel] + 4 * n, (uint32_t)(int32_t)std::lround(bus[channel][n]));
+    }
 }
 
 void from_guest(const Ax &ax, int device, Bus &bus, int samples) {

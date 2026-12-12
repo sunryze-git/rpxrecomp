@@ -77,6 +77,9 @@ uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t
         }
         if (g_aux_samples < kOutputSamples) assert(ld32(buffer + 4 * g_aux_samples) == 0x12345678);
     }
+    // Leave the last two entries cleared for the next callback.
+    st32(pointers + 4 * 4, 0);
+    st32(pointers + 4 * 5, 0);
     return 0;
 }
 
@@ -366,6 +369,9 @@ int main() {
     }
     PPCContext c{};
     AuxRms rms;
+    ax.aux[kTv][1].return_volume = 0;
+    run_effects(ax, &c, buses, output, nullptr, kFrameSamples);
+    ax.aux[kTv][1].return_volume = 0.5f;
     run_effects(ax, &c, buses, output, &rms, kFrameSamples);
     assert(rms.samples == 6 * 96);
     assert(rms.changed_squares > rms.returned_squares);
