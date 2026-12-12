@@ -34,7 +34,8 @@ struct ScanOutput {
     uint32_t pitch_pixels = 0;
     uint32_t depth = 2;
     float dc_gamma = 1.f;
-    bool enabled = false;
+    // Titles can start flipping without an explicit enable. The first flip establishes ownership.
+    bool enabled = true;
 };
 std::mutex g_scan_lock;
 ScanOutput g_scan[2] = {{{0, 1280, 720}}, {{0, 854, 480}}};

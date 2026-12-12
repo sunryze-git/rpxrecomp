@@ -316,7 +316,6 @@ int main() {
     try { vsync(&vsync_thread); } catch (TickOver) {}
     assert(callbacks.size() == 6 && callbacks[5] == 0x2220);
     assert(!avm_call("AVMIsTVFirstFlippDone") && !avm_call("AVMIsDRCFirstFlippDone"));
-    avm_call("AVMSetTVEnable", {1});
     avm_call("AVMSetTVBufferAttr", {3, 1, 1536});
     assert(avm_call("AVMGetTVBufferPitch", {0x70}) == 0 && ld32(0x70) == 1536);
     avm_call("AVMSetTVRenderAttr", {1, 1, 0, 0});
@@ -326,9 +325,13 @@ int main() {
     assert(avm::scan_buffers(scans) && scans[0].addr == 0x12000 && scans[0].flips == 1);
     assert(scans[0].pitch == 3072 && scans[0].format_class == 1 && !scans[1].flips);
     assert(avm_call("AVMIsTVFirstFlippDone") && !avm_call("AVMIsDRCFirstFlippDone"));
-    avm_call("AVMSetDRCEnable", {1});
     avm_call("AVMFlipDRCScanBuffer", {1, 0, 0x15000});
     assert(avm::scan_buffers(scans) && scans[0].addr == 0x12000 && scans[1].addr == 0x15000);
+    avm_call("AVMSetTVEnable", {0});
+    avm_call("AVMFlipTVScanBuffer", {1, 0, 0x18000});
+    assert(avm::scan_buffers(scans) && !scans[0].flips && scans[1].addr == 0x15000);
+    avm_call("AVMSetTVEnable", {1});
+    assert(avm::scan_buffers(scans) && scans[0].addr == 0x18000);
     assert(avm_call("AVMIsDRCFirstFlippDone"));
     for (auto getter : {"__AVMGetTVGammaDC", "__AVMGetDRCGammaDC", "__AVMGetTVGammaBias", "__AVMGetDRCGammaBias"}) {
         st32(0x70, 0xDEADBEEF);
@@ -340,6 +343,7 @@ int main() {
     assert(avm_call("__AVMGetDRCGammaDC", {0x70}) && ld32(0x70) == 0x3F800000);
     Process other;
     ProcessScope second(&other);
+    assert(avm::scan_buffers(scans) && !scans[0].flips && !scans[1].flips);
     assert(!avm_call("AVMIsDRCFirstFlippDone"));
     puts("latte_tcl_test: ok");
 }
