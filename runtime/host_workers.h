@@ -127,8 +127,9 @@ inline unsigned default_workers() {
     return std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
 }
 
+// Never destroyed: guest threads can still detile or hash while exit() runs static destructors.
 inline Pool &shared() {
-    static Pool pool(default_workers());
+    static Pool &pool = *new Pool(default_workers());
     return pool;
 }
 
