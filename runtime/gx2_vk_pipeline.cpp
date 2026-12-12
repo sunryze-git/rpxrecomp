@@ -447,23 +447,23 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
     if (!previous || scissor.offset.x != previous->scissor.offset.x || scissor.offset.y != previous->scissor.offset.y ||
         scissor.extent.width != previous->scissor.extent.width || scissor.extent.height != previous->scissor.extent.height)
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-    if (!previous || cull != previous->cull) vkCmdSetCullMode(cmd, cull);
-    if (!previous || front_face != previous->front_face) vkCmdSetFrontFace(cmd, front_face);
-    if (!previous || primitive != previous->primitive) vkCmdSetPrimitiveTopology(cmd, primitive);
-    if (!previous) vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
-    if (!previous || depth_test != previous->depth_test) vkCmdSetDepthTestEnable(cmd, depth_test);
-    if (!previous || depth_write != previous->depth_write) vkCmdSetDepthWriteEnable(cmd, depth_write);
-    if (!previous || depth_compare != previous->depth_compare) vkCmdSetDepthCompareOp(cmd, depth_compare);
-    if (!previous || stencil_test != previous->stencil_test) vkCmdSetStencilTestEnable(cmd, stencil_test);
+    if (!previous || cull != previous->cull) device.cmd_set_cull_mode(cmd, cull);
+    if (!previous || front_face != previous->front_face) device.cmd_set_front_face(cmd, front_face);
+    if (!previous || primitive != previous->primitive) device.cmd_set_primitive_topology(cmd, primitive);
+    if (!previous) device.cmd_set_primitive_restart_enable(cmd, VK_FALSE);
+    if (!previous || depth_test != previous->depth_test) device.cmd_set_depth_test_enable(cmd, depth_test);
+    if (!previous || depth_write != previous->depth_write) device.cmd_set_depth_write_enable(cmd, depth_write);
+    if (!previous || depth_compare != previous->depth_compare) device.cmd_set_depth_compare_op(cmd, depth_compare);
+    if (!previous || stencil_test != previous->stencil_test) device.cmd_set_stencil_test_enable(cmd, stencil_test);
     auto face = [&](VkStencilFaceFlags flags, const VkStencilOpState &s) {
-        vkCmdSetStencilOp(cmd, flags, s.failOp, s.passOp, s.depthFailOp, s.compareOp);
+        device.cmd_set_stencil_op(cmd, flags, s.failOp, s.passOp, s.depthFailOp, s.compareOp);
         vkCmdSetStencilCompareMask(cmd, flags, s.compareMask);
         vkCmdSetStencilWriteMask(cmd, flags, s.writeMask);
         vkCmdSetStencilReference(cmd, flags, s.reference);
     };
     if (!previous || !same_stencil(front, previous->front)) face(VK_STENCIL_FACE_FRONT_BIT, front);
     if (!previous || !same_stencil(back, previous->back)) face(VK_STENCIL_FACE_BACK_BIT, back);
-    if (!previous || depth_bias != previous->depth_bias) vkCmdSetDepthBiasEnable(cmd, depth_bias);
+    if (!previous || depth_bias != previous->depth_bias) device.cmd_set_depth_bias_enable(cmd, depth_bias);
     if (!previous || float_bias != previous->float_bias || !same_f(bias_constant, previous->bias_constant) ||
         !same_f(bias_clamp, previous->bias_clamp) || !same_f(bias_slope, previous->bias_slope)) {
         if (float_bias) {

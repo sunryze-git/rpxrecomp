@@ -144,7 +144,7 @@ struct Probe {
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.bufferMemoryBarrierCount = 1;
         dep.pBufferMemoryBarriers = &bar;
-        vkCmdPipelineBarrier2(cmd, &dep);
+        device.cmd_pipeline_barrier2(cmd, &dep);
     }
 };
 

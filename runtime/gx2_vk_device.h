@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace gx2::vk {
@@ -63,6 +64,10 @@ struct Options {
     bool host_swapchain = false;
 };
 
+// RECOMP_VK_HIDE lists extensions, features and "Vulkan1.3" that device selection treats as absent, so
+// the fallback paths of a capable driver can be tested.
+bool hidden_by_environment(std::string_view name);
+
 // Owns the surface (if any), logical device, allocator and queue timeline.
 // The caller owns the SDL window and diagnostics until device destruction.
 class Device {
@@ -89,6 +94,7 @@ class Device {
     size_t last_saved_cache_size = 0;
     uint64_t last_saved_cache_hash = 0;
     std::unique_ptr<Bindings> bindings;
+    void load_promoted_commands();
 public:
     Device(SDL_Window *window, Options options, Diagnostics &diagnostics);
     ~Device();
@@ -128,6 +134,8 @@ public:
     VkSurfaceKHR surface() const;
     void replace_surface();
     uint32_t family{}, present_family{};
+    // The device's Vulkan version as used: 1.2 drivers reach the 1.3 commands through their extensions.
+    uint32_t api_version = VK_API_VERSION_1_3;
     bool present_fences = false;
     VkPhysicalDeviceFeatures enabled{};
     bool provoking_last = false;
@@ -164,6 +172,21 @@ public:
     PFN_vkCopyMemoryToImageEXT cmd_copy_memory_to_image{};
     PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
     PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT cmd_set_attachment_feedback_loop_enable{};
+    PFN_vkCmdBeginRendering cmd_begin_rendering{};
+    PFN_vkCmdEndRendering cmd_end_rendering{};
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2{};
+    PFN_vkCmdWriteTimestamp2 cmd_write_timestamp2{};
+    PFN_vkQueueSubmit2 queue_submit2{};
+    PFN_vkCmdSetCullMode cmd_set_cull_mode{};
+    PFN_vkCmdSetFrontFace cmd_set_front_face{};
+    PFN_vkCmdSetPrimitiveTopology cmd_set_primitive_topology{};
+    PFN_vkCmdSetPrimitiveRestartEnable cmd_set_primitive_restart_enable{};
+    PFN_vkCmdSetDepthTestEnable cmd_set_depth_test_enable{};
+    PFN_vkCmdSetDepthWriteEnable cmd_set_depth_write_enable{};
+    PFN_vkCmdSetDepthCompareOp cmd_set_depth_compare_op{};
+    PFN_vkCmdSetStencilTestEnable cmd_set_stencil_test_enable{};
+    PFN_vkCmdSetStencilOp cmd_set_stencil_op{};
+    PFN_vkCmdSetDepthBiasEnable cmd_set_depth_bias_enable{};
     uint32_t eds3_mask() const {
         return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
                (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |

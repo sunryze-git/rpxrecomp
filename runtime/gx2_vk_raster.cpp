@@ -1915,7 +1915,7 @@ struct Raster::Impl {
             r.retain(query);
             vkCmdResetQueryPool(cmd,query->pool,0,1);
         }
-        vkCmdBeginRendering(cmd, &rendering);
+        device.cmd_begin_rendering(cmd, &rendering);
         if (query) vkCmdBeginQuery(cmd,query->pool,0,VK_QUERY_CONTROL_PRECISE_BIT);
         for (const auto &draw : group) {
             if (!draw.ready) continue;
@@ -1943,7 +1943,7 @@ struct Raster::Impl {
             vkCmdEndQuery(cmd,query->pool,0);
             occlusion_scopes.push_back(std::move(query));
         }
-        vkCmdEndRendering(cmd);
+        device.cmd_end_rendering(cmd);
     }
     // Texture uploads and descriptor pressure can flush while a draw is still collecting textures.
     // Only completed packets consume their bindings. Carry the unfinished draw into the next batch.

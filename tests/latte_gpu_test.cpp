@@ -41,9 +41,7 @@ std::atomic<bool> reject_fragment{};
 thread_local bool fail_staging{};
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
-}
-extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
-extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+void count_barrier(const VkDependencyInfo *info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto &barrier = info->pImageMemoryBarriers[i];
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
@@ -51,7 +49,40 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuff
             (barrier.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT))
             ++sampled_copies;
     }
+}
+void count_render_scope() {
+    if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
+    ++render_scopes;
+}
+// A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
+PFN_vkCmdPipelineBarrier2 barrier2_khr;
+PFN_vkCmdBeginRendering begin_rendering_khr;
+VKAPI_ATTR void VKAPI_CALL counted_barrier2_khr(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    count_barrier(info);
+    barrier2_khr(cmd,info);
+}
+VKAPI_ATTR void VKAPI_CALL counted_begin_rendering_khr(VkCommandBuffer cmd, const VkRenderingInfo *info) {
+    count_render_scope();
+    begin_rendering_khr(cmd,info);
+}
+}
+extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
+    count_barrier(info);
     __real_vkCmdPipelineBarrier2(cmd,info);
+}
+extern "C" decltype(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    auto function = __real_vkGetDeviceProcAddr(device,name);
+    if (function && !strcmp(name,"vkCmdPipelineBarrier2KHR")) {
+        barrier2_khr = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(counted_barrier2_khr);
+    }
+    if (function && !strcmp(name,"vkCmdBeginRenderingKHR")) {
+        begin_rendering_khr = reinterpret_cast<PFN_vkCmdBeginRendering>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(counted_begin_rendering_khr);
+    }
+    return function;
 }
 extern "C" decltype(vkCreateQueryPool) __real_vkCreateQueryPool;
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *info,
@@ -112,8 +143,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdBeginRendering(VkCommandBuffer,const VkRenderingInfo *);
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRendering(VkCommandBuffer cmd,const VkRenderingInfo *info) {
-    if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
-    ++render_scopes;
+    count_render_scope();
     __real_vkCmdBeginRendering(cmd,info);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache,
