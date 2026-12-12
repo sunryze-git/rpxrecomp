@@ -15,9 +15,10 @@ namespace platform {
 // Reserves size bytes at exactly `at`, inaccessible until committed, or returns null if any of it
 // is taken.
 uint8_t *reserve_fixed(uint64_t at, uint64_t size);
-// Maps size bytes readable and writable at exactly `at`, or returns null if any of it is taken.
+// Maps size bytes readable and writable at exactly `at`, or returns null if any of it is taken. Pages
+// take memory when first touched.
 uint8_t *map_fixed(uint64_t at, uint64_t size);
-// Maps size bytes readable and writable anywhere, or returns null.
+// Maps size bytes readable and writable anywhere, or returns null. Pages take memory when first touched.
 uint8_t *map(uint64_t size);
 // Makes reserved pages readable and writable.
 bool commit(void *at, uint64_t size);
@@ -25,6 +26,9 @@ bool commit(void *at, uint64_t size);
 void unmap(void *at, uint64_t size);
 // Copies size bytes that may not be mapped, without faulting.
 bool read_memory(const void *at, void *out, size_t size);
+// Readies untouched pages of map_fixed's or map's memory for a system call to read or write: on
+// Windows a touch commits them, but a system call does not.
+void prepare_access(void *at, uint64_t size);
 
 // Recompiled bundles: a shared object on Linux, a DLL on Windows.
 extern const char kLibrarySuffix[];

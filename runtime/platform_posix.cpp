@@ -51,6 +51,8 @@ bool read_memory(const void *at, void *out, size_t size) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
 }
 
+void prepare_access(void *, uint64_t) {}
+
 const char kLibrarySuffix[] = ".so";
 
 void *library_open(const std::string &path) { return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }

@@ -1,11 +1,14 @@
 // The platform layer on Windows.
 #ifdef _WIN32
 #include "platform.h"
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -18,16 +21,76 @@ uint8_t *reserve_fixed(uint64_t at, uint64_t size) {
     return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE, PAGE_NOACCESS);
 }
 
-// Windows has no overcommit: the whole mapping counts against the commit limit at once.
-uint8_t *map_fixed(uint64_t at, uint64_t size) {
-    return (uint8_t *)VirtualAlloc((void *)at, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+namespace {
+
+// map_fixed and map reserve their memory and commit it a chunk at a time when first touched, as
+// MAP_NORESERVE leaves it to the first touch on Linux, so a 4 GiB window counts against the commit
+// limit only as far as it is used. A free slot has end 0.
+struct LazyRange {
+    std::atomic<uint64_t> begin{0}, end{0};
+};
+LazyRange g_lazy[8];
+std::mutex g_lazy_lock;
+constexpr uint64_t kCommitChunk = 64 << 10;
+
+const LazyRange *lazy_range(uint64_t address) {
+    for (const LazyRange &range : g_lazy)
+        if (address < range.end.load(std::memory_order_acquire) && address >= range.begin.load(std::memory_order_relaxed))
+            return &range;
+    return nullptr;
 }
 
-uint8_t *map(uint64_t size) { return (uint8_t *)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+LONG WINAPI on_lazy_fault(EXCEPTION_POINTERS *pointers) {
+    const EXCEPTION_RECORD &record = *pointers->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t address = record.ExceptionInformation[1];
+    if (!lazy_range(address)) return EXCEPTION_CONTINUE_SEARCH;
+    void *chunk = (void *)(address & ~(kCommitChunk - 1));
+    return VirtualAlloc(chunk, kCommitChunk, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                        : EXCEPTION_CONTINUE_SEARCH;
+}
+
+uint8_t *map_lazy(void *at, uint64_t size) {
+    static const void *handler = AddVectoredExceptionHandler(1, on_lazy_fault);
+    auto *base = (uint8_t *)VirtualAlloc(at, size, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base || !handler) return base && VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) ? base : nullptr;
+    std::lock_guard lock(g_lazy_lock);
+    for (LazyRange &range : g_lazy)
+        if (!range.end.load(std::memory_order_relaxed)) {
+            range.begin.store((uint64_t)base, std::memory_order_relaxed);
+            range.end.store((uint64_t)base + size, std::memory_order_release);
+            return base;
+        }
+    return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) ? base : nullptr;
+}
+
+} // namespace
+
+uint8_t *map_fixed(uint64_t at, uint64_t size) { return map_lazy((void *)at, size); }
+
+uint8_t *map(uint64_t size) { return map_lazy(nullptr, size); }
 
 bool commit(void *at, uint64_t size) { return VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) != nullptr; }
 
-void unmap(void *at, uint64_t) { VirtualFree(at, 0, MEM_RELEASE); }
+void prepare_access(void *at, uint64_t size) {
+    const LazyRange *range = lazy_range((uint64_t)at);
+    if (!range || !size) return;
+    uint64_t start = (uint64_t)at & ~(kCommitChunk - 1);
+    uint64_t end = std::min((uint64_t)at + size, range->end.load(std::memory_order_relaxed));
+    VirtualAlloc((void *)start, end - start, MEM_COMMIT, PAGE_READWRITE);
+}
+
+void unmap(void *at, uint64_t) {
+    {
+        std::lock_guard lock(g_lazy_lock);
+        for (LazyRange &range : g_lazy)
+            if (range.begin.load(std::memory_order_relaxed) == (uint64_t)at) {
+                range.end.store(0, std::memory_order_release);
+                range.begin.store(0, std::memory_order_relaxed);
+            }
+    }
+    VirtualFree(at, 0, MEM_RELEASE);
+}
 
 bool read_memory(const void *at, void *out, size_t size) {
     SIZE_T done = 0;
