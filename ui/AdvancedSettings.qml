@@ -47,17 +47,7 @@ Column {
             onToggled: Preferences.set("gpuDetile", checked)
         }
     }
-    SettingRow {
-        visible: Preferences.restartNeeded
-        title: "Restart to apply"
-        detail: page.running ? "Stop the current title before restarting" : "Cafe will reopen in the library"
-        CafeButton {
-            text: "Restart now"
-            primary: true
-            enabled: !page.running
-            onClicked: Preferences.restart()
-        }
-    }
+    RestartRow { running: page.running }
     ResetRow { group: "engine" }
 
     SettingGroup { text: "Discord Rich Presence" }

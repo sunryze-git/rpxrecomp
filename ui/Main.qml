@@ -67,13 +67,12 @@ Item {
         sequence: "F3"
         context: Qt.ApplicationShortcut
         enabled: root.running && !Preferences.capturing
-        onActivated: performance.shown = !performance.shown
+        onActivated: Preferences.set("performanceOverlay", !Preferences.values.performanceOverlay)
     }
 
     Rectangle {
         id: performance
-        property bool shown: false
-        visible: shown && !root.shellShown
+        visible: Preferences.values.performanceOverlay && !root.shellShown
         onVisibleChanged: metrics.text = guest.performance(visible)
         x: 12
         y: 12

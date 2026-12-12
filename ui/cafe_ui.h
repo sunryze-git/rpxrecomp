@@ -37,6 +37,7 @@ struct CafeUiHost {
     //   "arrangement": 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).
     //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
     //   "sharp": 1 scales the picture with hard pixel edges, 0 smooths it.
+    //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "stylus": 1 lets the mouse touch the GamePad's screen.

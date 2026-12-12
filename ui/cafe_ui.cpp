@@ -186,13 +186,13 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     view.setMinimumSize({760, 480});
     // The GamePad's window shares the engine, and with it the preferences.
     QQuickView gamepad_view(view.engine(), nullptr);
+    // Without vsync Qt presents in mailbox mode, or immediate where mailbox is missing. Vsync on Wayland
+    // can stall the GUI thread on swap during a screencast.
+    const int swap_interval = Preferences::saved("vsync").toBool() ? 1 : 0;
     for (QQuickView *window : {&view, &gamepad_view}) {
-        // Wayland screencasts can stall the GUI thread on swap. Animations and guest flips already pace frames.
-        if (QGuiApplication::platformName().startsWith("wayland")) {
-            auto format = window->requestedFormat();
-            format.setSwapInterval(0);
-            window->setFormat(format);
-        }
+        auto format = window->requestedFormat();
+        format.setSwapInterval(swap_interval);
+        window->setFormat(format);
         window->setVulkanInstance(&instance);
         window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
         QQuickGraphicsConfiguration config;

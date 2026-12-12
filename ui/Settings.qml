@@ -7,14 +7,14 @@ Item {
     id: page
     property bool running: false
     property int section: 0
-    readonly property var sections: [displayPage, audioPage, controlsPage, appearancePage, advancedPage]
+    readonly property var sections: [displayPage, graphicsPage, audioPage, controlsPage, appearancePage, advancedPage]
 
     Segmented {
         id: names
         y: page.height < 540 ? Theme.s3 : Theme.s5
         anchors.horizontalCenter: parent.horizontalCenter
         label: "Settings section"
-        model: ["Display", "Audio", "Controls", "Appearance", "Advanced"]
+        model: ["Display", "Graphics", "Audio", "Controls", "Appearance", "Advanced"]
         currentIndex: page.section
         onActivated: index => {
             if (index === page.section) return
@@ -104,6 +104,7 @@ Item {
     }
 
     Component { id: displayPage; DisplaySettings {} }
+    Component { id: graphicsPage; GraphicsSettings { running: page.running } }
     Component { id: audioPage; AudioSettings {} }
     Component { id: controlsPage; ControlsSettings {} }
     Component { id: appearancePage; AppearanceSettings {} }

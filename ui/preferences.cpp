@@ -7,13 +7,14 @@ namespace {
 const CafeUiHost *host;
 
 // A setting: where it is kept (group/name), its default and range, the host key it is sent under (none
-// when the interface handles it alone), and the environment variable a non-default value sets for the
-// next start.
+// when the interface handles it alone), the environment variable a non-default value sets for the
+// next start, and whether it is read only at start.
 struct Entry {
     const char *name, *group;
     QVariant fallback;
     double min = 0, max = 0;
     const char *host_key = nullptr, *env = nullptr, *env_value = nullptr;
+    bool at_start = false;
 };
 
 const std::vector<Entry> &entries() {
@@ -25,6 +26,10 @@ const std::vector<Entry> &entries() {
             {"gamepadSize", "display", 1.0, 0.4, 1, "gamepadSize"},
             {"sharp", "display", false, 0, 0, "sharp"},
             {"fullscreen", "display", false},
+
+            {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},
+            {"vsync", "graphics", false, 0, 0, nullptr, nullptr, nullptr, true},
+            {"performanceOverlay", "graphics", false},
 
             {"volume", "audio", 1.0, 0, 1},
             {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},
@@ -50,9 +55,9 @@ const std::vector<Entry> &entries() {
             {"discordEnabled", "discord", false},
             {"discordId", "discord", QString()},
 
-            {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
-            {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
-            {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1"},
+            {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1", true},
+            {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0", true},
+            {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},
         };
         // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
         const struct { const char *name; int key; } keys[] = {
@@ -94,11 +99,14 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     for (const Entry &entry : entries()) send(entry.name);
 }
 
+QVariant Preferences::saved(const QString &name) {
+    const Entry *entry = find(name);
+    return entry ? normalized(*entry, QSettings("cafe", "cafe").value(path(*entry), entry->fallback)) : QVariant();
+}
+
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
-    QSettings saved("cafe", "cafe");
     for (const Entry &entry : entries())
-        if (entry.env && normalized(entry, saved.value(path(entry), entry.fallback)) != entry.fallback)
-            set(entry.env, entry.env_value);
+        if (entry.env && saved(entry.name) != entry.fallback) set(entry.env, entry.env_value);
 }
 
 void Preferences::sendVolume() {
@@ -155,7 +163,7 @@ QString Preferences::keyName(int key) const {
 
 bool Preferences::restartNeeded() const {
     return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
-        return QString(entry.group) == "engine" && current[entry.name] != started[entry.name];
+        return entry.at_start && current[entry.name] != started[entry.name];
     });
 }
 
