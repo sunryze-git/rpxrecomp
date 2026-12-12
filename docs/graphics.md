@@ -66,7 +66,8 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 ## Internal resolution
 
 Settings > Graphics > Internal resolution draws guest render targets at 0.5x to 4x their size, in
-steps of 0.5. `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each target gets a scaled copy, and draws go to the copy. Sizes, copies, readbacks and sampling still see
+steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each
+target gets a scaled copy, and draws go to the copy. Sizes, copies, readbacks and sampling still see
 the native target. Before anything other than a draw uses the target, the copy is blitted back into it,
 with linear filtering for color formats that support it. Shaders that read `gl_FragCoord` see guest
 pixel positions, and occlusion queries count guest pixels.
@@ -82,7 +83,7 @@ pixel positions, and occlusion queries count guest pixels.
   targets under 128 pixels on a side, which are often the last steps of a reduction chain.
 
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
-replaced the next time the target is drawn.
+freed the next time the target is drawn.
 
 ## GX2 modes
 

@@ -1909,7 +1909,11 @@ struct Raster::Impl {
         // A scaled scope draws to the copies; the textures above may have blitted copies back already.
         const auto target = [&](const RawView &v) -> std::pair<const ImagePtr &, VkImageView> {
             const auto &image = images[v.batch_idx];
-            if (att.scale == 1) return {image, v.view};
+            if (att.scale == 1) {
+                // A native draw also frees the copy once the setting has moved away from its scale.
+                if (image->scaled) [[unlikely]] retire_scaled(r, image, render_scale());
+                return {image, v.view};
+            }
             const auto view = scaled_target(device, r, image, v.range, v.format, att.scale);
             return {image->scaled->image, view};
         };

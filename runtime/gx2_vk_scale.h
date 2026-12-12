@@ -21,8 +21,8 @@ struct ScaledCopy {
     bool pending = false;
 };
 
-// The scale of draws from now on: RECOMP_LATTE_RENDER_SCALE when set, else the last
-// set_render_scale (1 at start). Any thread.
+// The scale of draws from now on: a valid RECOMP_LATTE_RENDER_SCALE, else the last set_render_scale
+// (1 at start). Any thread.
 float render_scale();
 // The host's graphics.scale setting, rounded to a step of 0.5 within 0.5 to 4.
 void set_render_scale(double value);
@@ -45,6 +45,8 @@ VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, c
                          VkFormat format, float scale);
 // Records that the copy holds draws to these subresources.
 void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range);
+// Blits back and drops a copy made at a scale other than this one.
+void retire_scaled(Recorder &r, const ImagePtr &native, float scale);
 // Blits newer subresources of the copy back into the native image. The recorder calls this before any
 // other use of an image with a copy.
 void settle_scaled(Recorder &r, const ImagePtr &native);

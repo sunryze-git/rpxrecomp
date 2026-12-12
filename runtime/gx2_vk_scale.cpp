@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace gx2::vk {
 namespace {
@@ -35,27 +36,27 @@ void blit(Recorder &r, const ImagePtr &native, const ScaledCopy &copy, uint32_t 
 
 } // namespace
 
-float parse_render_scale(const char *text) {
-    if (!text || !*text) return 1;
+namespace {
+
+std::optional<float> parse(const char *text) {
+    if (!text || !*text) return {};
     char *end = nullptr;
     const float value = std::strtof(text, &end);
     if (*end || !(value >= 0.5f && value <= 4.f) || std::fmod(value * 2, 1.f) != 0) {
         std::fprintf(stderr, "RECOMP_LATTE_RENDER_SCALE=%s ignored: use 0.5 to 4 in steps of 0.5\n", text);
-        return 1;
+        return {};
     }
     return value;
 }
 
-namespace {
-
-const char *forced_scale() {
-    static const char *text = std::getenv("RECOMP_LATTE_RENDER_SCALE");
-    return text;
+const std::optional<float> &forced_scale() {
+    static const std::optional<float> scale = parse(std::getenv("RECOMP_LATTE_RENDER_SCALE"));
+    return scale;
 }
 
 std::atomic<float> &current_scale() {
     static std::atomic<float> scale = [] {
-        const float value = parse_render_scale(forced_scale());
+        const float value = forced_scale().value_or(1);
         if (value != 1) std::fprintf(stderr, "Latte render scale %gx\n", value);
         return value;
     }();
@@ -64,12 +65,16 @@ std::atomic<float> &current_scale() {
 
 } // namespace
 
+float parse_render_scale(const char *text) {
+    return parse(text).value_or(1);
+}
+
 float render_scale() {
     return current_scale().load(std::memory_order_relaxed);
 }
 
 void set_render_scale(double value) {
-    if (forced_scale()) return;
+    if (forced_scale() || !std::isfinite(value)) return;
     const float scale = float(std::clamp(std::round(value * 2) / 2, 0.5, 4.0));
     if (current_scale().exchange(scale, std::memory_order_relaxed) != scale)
         std::fprintf(stderr, "Latte render scale %gx\n", scale);
@@ -107,11 +112,7 @@ bool scales(const Device &device, const Image &image, float scale) {
 
 VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
                          VkFormat format, float scale) {
-    // A copy left from another scale goes back to the native image first.
-    if (native->scaled && native->scaled->scale != scale) {
-        settle_scaled(r, native);
-        native->scaled.reset();
-    }
+    retire_scaled(r, native, scale);
     if (!native->scaled) {
         auto info = native->info;
         info.extent = {uint32_t(std::ceil(info.extent.width * scale)), uint32_t(std::ceil(info.extent.height * scale)), 1};
@@ -148,6 +149,12 @@ void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range) 
         for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip)
             copy.newer[size_t(layer) * native->info.mips + mip] = 1;
     copy.pending = true;
+}
+
+void retire_scaled(Recorder &r, const ImagePtr &native, float scale) {
+    if (!native->scaled || native->scaled->scale == scale) return;
+    settle_scaled(r, native);
+    native->scaled.reset();
 }
 
 void settle_scaled(Recorder &r, const ImagePtr &native) {
