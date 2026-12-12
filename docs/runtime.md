@@ -31,6 +31,10 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
     (`0005001b/10051000`), whose version the Wii U Menu reads, gets one with its ID and app type and the
     other values zero.
   - Settings missing from the dump (`cafe.xml`, `caffeine.xml`) get the runtime's first-run values.
+    `init` sets `cafe.initial_launch` to 0 even on a configured dump. The Menu runs initial setup,
+    which can format the virtual NAND and clear preferences and user data. Finish setup before
+    migrating saves. Setting 1 starts after the format, and 2 skips setup with the dump's settings
+    but without its accounts.
   - `nand.json` records the layout version, the dump and a sha256 of every file seeded.
 
   Files are copied with shared data where the file system allows.
@@ -72,13 +76,14 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_NAND` | Host directory of a virtual NAND tree (`mlc`, `slc`, `ram`) that stands in for the console's volumes. The program takes the tree's lock and `ram` is emptied at start. `rpxrecomp nand init` creates one |
 | `RECOMP_TRACE` | Log every imported function call with its arguments and result |
 | `RECOMP_SUMMARY` | Print call counts per imported function at exit |
-| `RECOMP_CRASH_DIR` | Directory for crash reports and the default IOSU log (default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |
+| `RECOMP_CRASH_DIR` | Directory for crash reports, the default IOSU log and screenshots (default: `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |
+| `RECOMP_SHOT_DIR` | Directory for `RECOMP_GX2_SHOT` screenshots (default: `RECOMP_CRASH_DIR`, `build/run-output` when `build/` exists in the working directory, else `${XDG_STATE_HOME:-$HOME/.local/state}/rpxrecomp/logs`) |
 | `RECOMP_TITLE_ID` | Hexadecimal title ID returned by `OSGetTitleID`, instead of the compiled-in one |
 | `RECOMP_GX2_LOG` | Log every GX2 command and surface size query |
 | `RECOMP_GX2_LISTS` | Log display lists as they are recorded and replayed |
-| `RECOMP_GX2_SHOT` | Capture both displays at a flip and exit. For several captures, give increasing frame numbers separated by commas. Intermediate images use `shot_<frame>_tv.png` and `shot_<frame>_drc.png`. The final pair is `shot_tv.png` and `shot_drc.png`. |
+| `RECOMP_GX2_SHOT` | Capture both displays at a flip and exit. Written to `RECOMP_SHOT_DIR` (or the default output directory). For several captures, give increasing frame numbers separated by commas. Intermediate images use `shot_<frame>_tv.png` and `shot_<frame>_drc.png`. The final pair is `shot_tv.png` and `shot_drc.png`. |
 | `RECOMP_LATTE_RENDER` | Enabled by default for `--gx2 real` bundles; set to `0` to record Latte CP packets without rendering |
-| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU and elapsed draw time, draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
+| `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
@@ -91,6 +96,7 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_SYSCONFIG_LOG` | Log each system configuration item the program reads or writes |
 | `RECOMP_KERNEL_LOG` | Log each system call of the recompiled coreinit with its arguments and results, kernel messages and rendezvous arrivals |
 | `RECOMP_COLD_BOOT` | `1` tells root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
+| `RECOMP_FRAME_CLOCK` | `1` (or a Unix timestamp `>= 946684800`) starts guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advances guest time from the rendered frame count at 60 Hz instead of wall time, so slower boots and shader compiles reach each capture frame at the same guest time. Also defaults `RECOMP_LOAD_DELAY` to `0` unless set explicitly |
 | `RECOMP_PPC_LOG` | File for the PowerPC side's system log (`OSReport` and the kernel's messages); default stdout, `-` for stderr |
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
@@ -257,10 +263,7 @@ commands they send. CRYPTO checks certificates against the root key in its read-
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
-answer as on a console that is offline (`runtime/ios_offline.cpp`). Before the processes run, the host also
-does what NIM does as it starts when the bundle has no NIM: it creates
-`nn.nim.auto_title_delivery.push_delivery_enabled` (0) and `update_list_enabled` (1) if `nn.xml` lacks them,
-as it does after a system format. The Wii U Menu stops in an assert when it cannot read them.
+answer as on a console that is offline (`runtime/ios_offline.cpp`).
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
 host exits.
 
@@ -280,6 +283,33 @@ MCP serves `/dev/mcp` to the recompiled coreinit this way. AUXIL serves `/dev/us
 `/dev/fpd` to the recompiled `nn_act` and `nn_fp`. The recompiled `nn_boss` reaches the offline
 `/dev/boss`. Titles on the recompiled coreinit need MCP and AUXIL, and a title that uses one of those
 libraries needs the process that serves it: without the bundle the nodes do not exist.
+
+### Preferences after a format
+
+Before IOSU starts, `runtime/ios_startup.cpp` fills missing UC items for the processes the bundle
+leaves out. Existing values survive, including saved network profiles. The Menu needs NIM's delivery
+settings to start. AUXIL serves UC for the guest but the callers decide what to create.
+
+| SLC preference | Owner and when it is written |
+|---|---|
+| `NETCfg0` through `NETCfg5`, `NETCmn` | Host NET creates six empty profiles and their common settings (NET 0x1230c9d0). |
+| `btStd` | Host PAD supplies an empty remote list and a stand-in Bluetooth firmware version. |
+| `ums.keep_alive` | Host FS defaults USB keep-alive to 0 (FS 0x1077f574). |
+| `nn.nim.auto_title_delivery` | Host NIM sets `push_delivery_enabled` to 0 and `update_list_enabled` to 1 (NIM 0xe2022b64). |
+| `im_cfg`, `nn.emd`, `nn.acp` | Recompiled AUXIL initializes input management. Recompiled ACP writes its power and storage settings. |
+| `DRCCfg`, `rmtCfg` | The host's GamePad and Wii Remote libraries initialize these on `CCRSysInit` and `WPADInit` respectively. |
+| `hdmiEDID` | TVE caches the connected TV's EDID. The host reports no EDID. |
+| `s_acct01` through `s_acct12` | `nn_ec` stores eShop state with the corresponding account UUID. Boot creates no eShop records. |
+| `wii_acct` | `nn_cmpt` setters write Wii-mode settings. The Menu's startup read of parental controls leaves a missing file absent. |
+
+Recompiled FPD creates accounts on the MLC under `usr/save/system/act`. No startup preference
+writes were found for the kernel, BSP, CRYPTO, USB, NSEC or TEST. In the firmware, NET uses an
+in-memory default for `nn.ndm.bg_daemons_enabled`, and BOSS writes `nn.boss.bgdl_testmode_enabled`
+only on request.
+
+`nn.acp.spm.default_volume_id` holds a 16-byte, NUL-terminated USB volume name. The Menu clears
+only the first byte when no drive is selected (0x0227b89c). ACP saves all 16 bytes, but
+`nn_spm` stops comparing at the first NUL (0x02003f08). The trailing bytes can vary between boots.
 
 ### Network
 

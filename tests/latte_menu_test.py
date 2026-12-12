@@ -12,9 +12,22 @@ import tempfile
 
 from PIL import Image, ImageChops, ImageStat
 
+import shot_diff
+
 
 REPO = Path(__file__).resolve().parents[1]
 FRAME = 3400
+
+# Accepted per-screen and per-tile tolerances for Menu at frame 3400 (async vs sync).
+# Measured run-to-run spread on RADV (2026-12-10 / 2026-12-12):
+#   tv  (1280x720): animated plaza Miis and speech bubbles; mean_abs ~15-24, shift ~0.7-1.2.
+#   drc (854x480):  static grid with subtle background animation; mean_abs ~0.00-0.08, shift <0.01.
+#   drc app tiles:  40x40 interiors; static artwork with small subpixel/filter spread (channel_tol=4, <=1% px).
+SCREEN_TOLERANCES = {
+    "tv": ((1280, 720), shot_diff.Tolerance(channel_tol=8, max_diff_percent=70.0, max_mean_abs=30.0, max_mean_shift=8.0)),
+    "drc": ((854, 480), shot_diff.Tolerance(channel_tol=4, max_diff_percent=5.0, max_mean_abs=3.0, max_mean_shift=8.0)),
+}
+TILE_TOLERANCE = shot_diff.Tolerance(channel_tol=4, max_diff_percent=1.0, max_mean_abs=1.5, max_mean_shift=2.0)
 
 
 def icons(image, reference=None):
@@ -35,8 +48,10 @@ def icons(image, reference=None):
             elif row == 1 or (row == 2 and col <= 3):
                 if max(ImageStat.Stat(tile).stddev) < 20:
                     failures.append(f"row {row} col {col} (missing app artwork)")
-                elif reference is not None and image.crop(box).tobytes() != reference.crop(box).tobytes():
-                    failures.append(f"row {row} col {col} (app artwork differs from sync)")
+                elif reference is not None:
+                    ok, stats = shot_diff.compare_images(reference, image, tol=TILE_TOLERANCE, box=box)
+                    if not ok:
+                        failures.append(f"row {row} col {col} ({stats.format_summary(TILE_TOLERANCE)})")
     if failures:
         raise ValueError("GamePad tile failures: " + ", ".join(failures))
     print("GamePad: all 15 tile interiors passed")
@@ -44,21 +59,14 @@ def icons(image, reference=None):
 
 def compare_images(sync, candidate):
     errors = []
-    for screen, size, limit in (("tv", (1280, 720), 30), ("drc", (854, 480), 3)):
+    for screen, (size, tol) in SCREEN_TOLERANCES.items():
         ref, got = (Image.open(p / f"shot_{screen}.png").convert("RGBA") for p in (sync, candidate))
         if ref.size != size or got.size != size:
             raise ValueError(f"{screen}: expected {size}, got {ref.size} and {got.size}")
-        diff = ImageChops.difference(ref, got)
-        means = ImageStat.Stat(diff).mean
-        mae = sum(means[:3]) / 3
-        # Mii positions, speech bubbles, icon rotation and background animation vary by boot.
-        # Also compare the screen's overall color so a uniform floor tint cannot hide in the TV tolerance.
-        shift = max(abs(a-b) for a, b in zip(ImageStat.Stat(ref).mean[:3], ImageStat.Stat(got).mean[:3]))
-        alpha_limit = 16 if screen == "tv" else 0  # The moving TV speech bubbles also write alpha.
-        print(f"{screen}: mean RGB error {mae:.3f}/{limit}, largest channel mean shift {shift:.3f}/8, "
-              f"mean alpha error {means[3]:.3f}/{alpha_limit}")
-        if mae > limit or shift > 8 or means[3] > alpha_limit:
-            errors.append(f"{screen}: pixel comparison failed")
+        ok, stats = shot_diff.compare_images(ref, got, tol=tol)
+        print(f"{screen}: {stats.format_summary(tol)}")
+        if not ok:
+            errors.append(f"{screen}: pixel comparison failed ({stats.format_summary(tol)})")
         if screen == "tv":
             # The ten rotating plaza icons have a white backing. An empty frame
             # or a black square can otherwise fit inside the full-screen tolerance.
@@ -92,13 +100,23 @@ def compare(sync, asynchronous):
         raise ValueError("\n".join(errors))
 
 
-def capture(out, host, real, driver, sync):
+def default_nand():
+    candidates = [
+        REPO / "build/recomp-test/nand-test",
+        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "rpxrecomp/nand",
+    ]
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return candidates[0]
+
+
+def capture(out, host, real, driver, sync, nand, frame_clock=True):
     out.mkdir()
-    fixtures = REPO / "build/recomp-test"
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         work = Path(scratch)
         (work / "latte").mkdir()
-        subprocess.run(["cp", "-a", "--reflink=always", fixtures / "nand-test", work / "nand"], check=True)
+        subprocess.run(["cp", "-a", "--reflink=always", nand, work / "nand"], check=True)
         cmd = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
                "--dev-bind", "/dev/dri", "/dev/dri", "--bind", work, work, "--chdir", work, "--clearenv",
@@ -108,12 +126,14 @@ def capture(out, host, real, driver, sync):
                "RECOMP_LATTE_FRAME_STATS=1", f"RECOMP_GX2_SHOT={FRAME}", "RECOMP_TAP=427,190,1500",
                "RECOMP_COLDBOOT_TITLE=0005001010040100", "RECOMP_SYSCONFIG=cafe.eula_version=0,0,0,255",
                f"RECOMP_ROOT={real}/root", f"RECOMP_BUNDLES={real}/bundles", f"RECOMP_IOSU={real}/iosu/iosu.so",
-               f"RECOMP_NAND={work}/nand", f"RECOMP_CRASH_DIR={work}"]
+               f"RECOMP_NAND={work}/nand", f"RECOMP_CRASH_DIR={work}", f"RECOMP_SHOT_DIR={work}"]
+        if frame_clock:
+            cmd.append("RECOMP_FRAME_CLOCK=1")
         if driver:
             cmd.append(f"VK_DRIVER_FILES={driver}")
         if sync:
             cmd.append("RECOMP_LATTE_SYNC_SHADERS=1")
-        cmd.extend(["timeout", "-s", "KILL", "600", str(host)])
+        cmd.extend(["timeout", "-k", "5", "600", str(host)])
         with host.open("rb") as binary:
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
         (out / "recipe.txt").write_text(shlex.join(map(str, cmd)) + f"\nhost_sha256={digest}\n")
@@ -131,6 +151,9 @@ def main():
     run.add_argument("--host", type=Path, default=REPO / "build/recomp/host/cafe")
     run.add_argument("--runtime-tree", type=Path, default=REPO / "build/recomp",
                      help="read-only tree containing root, bundles and iosu")
+    run.add_argument("--nand", type=Path, default=default_nand(),
+                     help="source virtual NAND directory (copied with reflink, never modified)")
+    run.add_argument("--no-frame-clock", action="store_true", help="use wall clock instead of RECOMP_FRAME_CLOCK=1")
     run.add_argument("--driver", default=os.getenv("VK_DRIVER_FILES"), help="Vulkan ICD manifest")
     comp = sub.add_parser("compare", help="compare two existing capture directories")
     comp.add_argument("sync", type=Path)
@@ -147,7 +170,8 @@ def main():
         out.mkdir(parents=True)
         print(f"Captures: {out}", flush=True)
         for mode in ("async", "sync"):
-            capture(out / mode, args.host.resolve(), args.runtime_tree.resolve(), args.driver, mode == "sync")
+            capture(out / mode, args.host.resolve(), args.runtime_tree.resolve(), args.driver, mode == "sync",
+                    args.nand.resolve(), frame_clock=not args.no_frame_clock)
         compare(out / "sync", out / "async")
 
 
