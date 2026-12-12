@@ -3,6 +3,7 @@
 #pragma once
 #ifdef _WIN32
 #include <winsock2.h>
+#include <mswsock.h>
 #include <ws2tcpip.h>
 #include <cerrno>
 #define ESHUTDOWN WSAESHUTDOWN
@@ -64,13 +65,26 @@ inline int errno_of(int error) {
 // The error of the last socket call.
 inline int socket_errno() { return errno_of(WSAGetLastError()); }
 
-// A non-blocking socket of `type`.
+// A non-blocking socket of `type`, which processes Cafe starts do not inherit.
 inline int open_socket(int type) {
-    SOCKET handle = ::socket(AF_INET, type, 0);
+    SOCKET handle = WSASocketW(AF_INET, type, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (handle == INVALID_SOCKET) return -1;
     u_long nonblocking = 1;
     ioctlsocket(handle, FIONBIO, &nonblocking);
+    if (type == SOCK_DGRAM) {
+        // As on Linux, a port unreachable answer to a datagram is no error on an unconnected socket.
+        BOOL report = FALSE;
+        DWORD bytes;
+        WSAIoctl(handle, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &bytes, nullptr, nullptr);
+    }
     return (int)handle;
+}
+
+// Winsock says WSAEWOULDBLOCK for a connection under way, where POSIX says EINPROGRESS.
+inline int connect(int fd, const sockaddr *address, socklen_t length) {
+    if (::connect((SOCKET)fd, address, length) == 0) return 0;
+    if (WSAGetLastError() == WSAEWOULDBLOCK) WSASetLastError(WSAEINPROGRESS);
+    return -1;
 }
 
 inline int accept_socket(int fd, sockaddr *address, socklen_t *length) {
@@ -111,6 +125,8 @@ inline int accept_socket(int fd, sockaddr *address, socklen_t *length) {
 }
 
 inline void close_socket(int fd) { ::close(fd); }
+
+using ::connect;
 
 inline int queued_bytes(int fd, bool received) {
     int bytes = 0;

@@ -376,7 +376,7 @@ class Socket : public ios::Device {
         if (!read_address(block + kRequestAddress, ld32(block + kRequestAddressLength), address))
             return failure(kAfNoSupport);
         if (g_log) log_line("socket: connect %s", address_text(address).c_str());
-        int32_t result = host_result(::connect(socket->fd, (sockaddr *)&address, sizeof address));
+        int32_t result = host_result(net::connect(socket->fd, (sockaddr *)&address, sizeof address));
         if (result != -EINPROGRESS || socket->nonblocking) return guest_result(result);
         return run_blocking(
             session.waits,
@@ -965,6 +965,7 @@ void read_adapters(net::Interface &result) {
         result.netmask = unicast->OnLinkPrefixLength ? ~0u << (32 - unicast->OnLinkPrefixLength) : 0;
         result.gateway = preferred ? ipv4(adapter->FirstGatewayAddress->Address) : 0;
         size_t count = 0;
+        result.dns[0] = result.dns[1] = 0;
         for (auto *dns = adapter->FirstDnsServerAddress; dns && count < 2; dns = dns->Next)
             result.dns[count++] = ipv4(dns->Address);
         if (preferred) break;
