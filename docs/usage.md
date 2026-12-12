@@ -41,6 +41,11 @@ boot the system with that title. Escape or Guide opens the menu during play. Sto
 library. When you pass a bundle or set `RECOMP_COLDBOOT_TITLE`, Cafe boots directly and Stop exits.
 Use `CAFE_UI=sdl` for a bare SDL window or `SDL_VIDEO_DRIVER=offscreen` for a headless run.
 
+The NAND page verifies, creates and resets the virtual NAND, backs up saves, pulls a fresh dump
+from the console and builds the titles in the library. A reset keeps the old NAND next to the new
+one as a dated backup. Save backups are `.tar.gz` archives of `usr/save` in `backups/`, next to the
+NAND; the library's Options menu backs up one title's saves.
+
 The NAND page uses the release build of `rpxrecomp` and the dump in `build/dumps/console`.
 Set `CAFE_DUMPS` to use a different dump directory. If you built outside the default output
 tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
@@ -52,7 +57,8 @@ or call `scripts/setup.sh` directly.
 
 ## Performance overlay
 
-Press **F3** while a title runs in the Cafe window to toggle the overlay. It samples guest
+Press **F3** while a title runs in the Cafe window, or turn on **Settings → Graphics →
+Performance overlay**, to show the overlay. It samples guest
 GX2 swaps every half second. FPS, average frame time and the longest frame describe guest
 rendering, independent of the window's refresh rate.
 
