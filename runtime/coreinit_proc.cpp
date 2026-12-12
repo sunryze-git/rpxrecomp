@@ -13,9 +13,9 @@ namespace {
 constexpr uint32_t kSystemQueueEntries = 16; // {SystemMQ}, coreinit 0x10098D28
 constexpr uint32_t kQueueStructSize = 0x40;
 constexpr uint32_t kMainCore = 1;
-// sysapp keeps the copy data within 0x3FFFFC bytes (02000710 in sysapp.rpl); the console's area is
-// the foreground bucket's region 7.
-constexpr uint32_t kCopyDataCapacity = 0x400000;
+// Region 7 starts with the byte count (coreinit 0x1003B018, __OSGetCopyDataPtr).
+constexpr uint32_t kCopyDataSize = kernel::kBucketBase + kernel::kBucketFreeAreaSize;
+constexpr uint32_t kCopyData = kCopyDataSize + 4, kCopyDataCapacity = 0x400000 - 4;
 // An OSDriver's functions: Name, AutoInit, OnAcquiredForeground, OnReleaseForeground, AutoDone.
 constexpr uint32_t kAutoInit = 1, kOnAcquiredForeground = 2, kOnReleaseForeground = 3, kDriverFunctions = 5;
 
@@ -40,7 +40,6 @@ struct ProcState {
     // The three cores' OSReleaseForeground: arrived, done with the drivers, left.
     uint32_t release_arrived = 0, release_left = 0;
     bool drivers_released = false;
-    uint32_t copy_data = 0, copy_data_size = 0;
 };
 ProcessLocal<ProcState> g_proc;
 
@@ -74,16 +73,6 @@ void run_drivers(PPCContext *c, uint32_t index) {
         guest_call(c, function, driver.context);
         sched_enter();
     }
-}
-
-uint32_t copy_data() {
-    ProcState &state = *g_proc;
-    if (!state.copy_data) {
-        state.copy_data = system_arena().alloc(kCopyDataCapacity, 64);
-        if (!state.copy_data) fatal("no memory for the copy data area");
-        memset(MEM(state.copy_data), 0, kCopyDataCapacity);
-    }
-    return state.copy_data;
 }
 
 } // namespace
@@ -125,19 +114,6 @@ void system_message_received(PPCContext *c, uint32_t queue, uint32_t id) {
     } else if (id == kernel::kExit) {
         log_line("EXIT message retrieved from system queue. main() should exit.");
     }
-}
-
-std::vector<uint8_t> kernel::save_copy_data() {
-    ProcState &state = *g_proc;
-    if (!state.copy_data) return {};
-    return std::vector<uint8_t>(MEM(state.copy_data), MEM(state.copy_data) + state.copy_data_size);
-}
-
-void kernel::load_copy_data(const std::vector<uint8_t> &data) {
-    ProcState &state = *g_proc;
-    if (data.empty() && !state.copy_data) return;
-    if (!data.empty()) memcpy(MEM(copy_data()), data.data(), data.size());
-    state.copy_data_size = (uint32_t)data.size();
 }
 
 HLE(OSGetSystemMessageQueue) { RETURN(system_queue()); }
@@ -224,33 +200,62 @@ HLE(OSGetCallArgs) {
 // The kernel prepares the title and tells the master to exit; root then starts the title. A program
 // run alone ends instead.
 namespace {
-int32_t launch(PPCContext *c, const char *name) {
-    uint64_t title = arg_u64(c, 3);
-    log_line("%s: title %016llx", name, (unsigned long long)title);
+enum class LaunchTarget { Title, Path, Restart };
+
+int32_t launch(PPCContext *c, LaunchTarget target, bool list) {
     if (!kernel::system_mode()) request_host_exit(0);
-    return kernel::launch_title(title);
+    uint32_t count = target == LaunchTarget::Restart ? ARG(0) : ARG(2);
+    uint32_t argv = target == LaunchTarget::Restart ? ARG(1) : ARG(3);
+    if (count > kernel::kMaxLaunchArgs) return -1;
+    if (!list && count && !mapped_memory(argv, count * 4)) return -1;
+    std::string args;
+    for (uint32_t i = 0; i < count; i++) {
+        // The list forms take five pointers in r6-r10, then the caller's stack.
+        uint32_t address;
+        if (!list) address = ld32(argv + i * 4);
+        else if (i < 5) address = c->r[6 + i];
+        else {
+            uint32_t slot = c->r[1] + 8 + (i - 5) * 4;
+            if (!mapped_memory(slot, 4)) return -1;
+            address = ld32(slot);
+        }
+        if (!address) break;
+        for (;;) {
+            if (args.size() >= kernel::kLaunchArgsSize - 1 || !mapped_memory(address, 1)) return -1;
+            args += (char)ld8(address++);
+            if (!args.back()) break;
+        }
+    }
+    if (!args.empty()) args += '\0';
+    if (target == LaunchTarget::Path) return kernel::launch_title_by_path(ARG(0), ARG(1), args);
+    return kernel::launch_title(target == LaunchTarget::Restart ? title_id() : arg_u64(c, 3), args);
 }
 } // namespace
 
-HLE(OSLaunchTitlev) { RETURN(launch(c, "OSLaunchTitlev")); }
-HLE(OSLaunchTitlel) { RETURN(launch(c, "OSLaunchTitlel")); }
+HLE(OSLaunchTitlev) { RETURN(launch(c, LaunchTarget::Title, false)); }
+HLE(OSLaunchTitlel) { RETURN(launch(c, LaunchTarget::Title, true)); }
+HLE(OSLaunchTitleByPathv) { RETURN(launch(c, LaunchTarget::Path, false)); }
+HLE(OSLaunchTitleByPathl) { RETURN(launch(c, LaunchTarget::Path, true)); }
+HLE(OSRestartGame) { RETURN(launch(c, LaunchTarget::Restart, false)); }
 
-HLE(__OSGetCopyDataPtr) { RETURN(copy_data()); }
-HLE(__OSGetCopyDataSize) { RETURN(g_proc->copy_data_size); }
-HLE(__OSClearCopyData) { g_proc->copy_data_size = 0; }
+HLE(__OSGetCopyDataPtr) { RETURN(kernel::in_foreground() ? kCopyData : 0); }
+HLE(__OSGetCopyDataSize) { RETURN(kernel::in_foreground() ? ld32(kCopyDataSize) : 0); }
+HLE(__OSClearCopyData) {
+    if (kernel::in_foreground()) st32(kCopyDataSize, 0);
+}
 // (data, size): false when it does not fit.
 HLE(__OSAppendCopyData) {
     uint32_t size = ARG(1);
-    uint32_t &used = g_proc->copy_data_size;
-    if (size > kCopyDataCapacity - used) RETURN(0);
-    memmove(MEM(copy_data() + used), MEM(ARG(0)), size);
-    used += size;
+    if (!kernel::in_foreground() || !ARG(0)) RETURN(0);
+    uint32_t used = ld32(kCopyDataSize);
+    if (used > kCopyDataCapacity || size > kCopyDataCapacity - used) RETURN(0);
+    memmove(MEM(kCopyData + used), MEM(ARG(0)), size);
+    st32(kCopyDataSize, used + size);
     RETURN(1);
 }
-// (size): sets the size of the area's contents.
+// __OSResizeCopyData (0x02015FB8) only accepts a strict shrink.
 HLE(__OSResizeCopyData) {
-    if (ARG(0) > kCopyDataCapacity) RETURN(0);
-    copy_data();
-    g_proc->copy_data_size = ARG(0);
+    if (!kernel::in_foreground() || ARG(0) >= ld32(kCopyDataSize)) RETURN(0);
+    st32(kCopyDataSize, ARG(0));
     RETURN(1);
 }

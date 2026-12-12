@@ -1,6 +1,7 @@
 // padscore: KPAD and WPAD core. No Wii Remotes or Pro Controllers are ever connected, so no channel
 // ever has a controller, reads report "no controller" and commands to a controller fail.
 #include "runtime.h"
+#include "ucdb.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -13,8 +14,6 @@ constexpr uint8_t kExtensionNotFound = 0xFD;
 constexpr uint32_t kWpadStatusSize = 0x2A, kWpadErrorOffset = 0x29, kWpadExtensionOffset = 0x28;
 // Not known from any header. The work area is never touched, so any size serves.
 constexpr uint32_t kMplsWorkSize = 0x1000;
-// Not from a header; in the 1..5 range the setter's caller asserts.
-constexpr uint32_t kDefaultDpdSensitivity = 3;
 
 std::atomic<bool> g_initialized{false}, g_sync_busy{false};
 std::atomic<uint32_t> g_speaker_volume{0}, g_motor_enabled{0};
@@ -29,16 +28,27 @@ struct Callbacks {
 };
 ProcessLocal<Callbacks> g_callbacks;
 std::atomic<uint32_t> g_zero_drift_mode[kChannels]{};
-std::atomic<uint32_t> g_dpd_sensitivity{kDefaultDpdSensitivity}, g_sensor_bar_position{0};
+std::atomic<uint32_t> g_dpd_sensitivity{2}, g_sensor_bar_position{1};
 
 bool valid_channel(uint32_t chan) { return chan < kChannels; }
 
 } // namespace
 
-HLE_UNLOCKED(WPADInit) { g_initialized.store(true, std::memory_order_relaxed); }
+HLE(WPADInit) {
+    if (g_initialized.load(std::memory_order_relaxed)) return;
+    // padscore 0x0200d5b8 supplies these four bytes if the UC read fails.
+    auto &db = ucdb();
+    db.seed("rmtCfg", {{"sensitivity", UcType::UnsignedByte, {2}}, {"sbPos", UcType::UnsignedByte, {1}},
+                       {"volume", UcType::UnsignedByte, {63}}, {"vibrator", UcType::UnsignedByte, {1}}}, "7777");
+    g_dpd_sensitivity = std::clamp<unsigned>(db.read("rmtCfg.sensitivity", 1)[0], 1, 5);
+    g_sensor_bar_position = std::min<unsigned>(db.read("rmtCfg.sbPos", 1)[0], 1);
+    g_speaker_volume = std::min<unsigned>(db.read("rmtCfg.volume", 1)[0], 127);
+    g_motor_enabled = db.read("rmtCfg.vibrator", 1)[0];
+    g_initialized.store(true, std::memory_order_relaxed);
+}
 HLE_UNLOCKED(WPADShutdown) {} // padscore 0x0200E00C returns immediately.
-HLE_UNLOCKED(KPADInitEx) { g_initialized.store(true, std::memory_order_relaxed); }
-HLE_UNLOCKED(KPADInit) { impl_KPADInitEx(c); }
+HLE(KPADInitEx) { impl_WPADInit(c); }
+HLE(KPADInit) { impl_KPADInitEx(c); }
 // KPAD restores the WPAD callbacks without clearing its own saved pointers.
 HLE_UNLOCKED(KPADShutdown) {}
 // The game's default limit (padscore 0x10003BDD), independent of connected devices.
@@ -103,13 +113,22 @@ HLE_UNLOCKED(WPADStartClearDevice) { RETURN(1); }
 HLE_UNLOCKED(WPADIsBusyForSync) { RETURN(g_sync_busy.load(std::memory_order_relaxed) ? 1 : 0); }
 HLE_UNLOCKED(WPADSetSyncDeviceCallback) { g_callbacks->sync.store(ARG(0), std::memory_order_relaxed); }
 
-// Settings the program reads back. Nothing is written to the console's configuration.
+// Setters change the active configuration until WPADSaveConfig.
 HLE_UNLOCKED(WPADGetDpdSensitivity) { RETURN(g_dpd_sensitivity.load(std::memory_order_relaxed)); }
 HLE_UNLOCKED(WPADSetDpdSensitivity) { g_dpd_sensitivity.store(ARG(0), std::memory_order_relaxed); }
 HLE_UNLOCKED(WPADGetSensorBarPosition) { RETURN(g_sensor_bar_position.load(std::memory_order_relaxed)); }
 HLE_UNLOCKED(WPADSetSensorBarPosition) { g_sensor_bar_position.store(ARG(0), std::memory_order_relaxed); }
-// Signature inferred from call sites: the callers treat nonzero as success.
-HLE_UNLOCKED(WPADSaveConfig) { RETURN(1); }
+HLE(WPADSaveConfig) {
+    const uint8_t values[] = {uint8_t(g_dpd_sensitivity.load()), uint8_t(g_sensor_bar_position.load()),
+                              uint8_t(g_speaker_volume.load()), uint8_t(g_motor_enabled.load())};
+    const UcDb::WriteOp ops[] = {{"rmtCfg.sensitivity", UcType::UnsignedByte, 1, values},
+                                 {"rmtCfg.sbPos", UcType::UnsignedByte, 1, values + 1},
+                                 {"rmtCfg.volume", UcType::UnsignedByte, 1, values + 2},
+                                 {"rmtCfg.vibrator", UcType::UnsignedByte, 1, values + 3}};
+    bool results[4];
+    ucdb().write_batch(ops, 4, results);
+    RETURN(results[0] && results[1] && results[2] && results[3]);
+}
 
 // 0x02010688 enables balance board calibration and sends it to the IOS: -10 before WPADInit
 // (0x020192DC), otherwise the IOS result, taken as success since no board is involved.

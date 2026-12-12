@@ -491,7 +491,12 @@ void *timer_main(void *) {
         }
         g_timer_next_deadline = next;
         if (next == UINT64_MAX) sched_wait(&g_timer_key);
-        else sched_wait_until(next, &g_timer_key);
+        else if (guest_clock::enabled()) {
+            sched_wait_host_ticks(guest_clock::timer_wait_ticks(next, now), &g_timer_key);
+            guest_clock::maybe_advance_idle(next);
+        } else {
+            sched_wait_until(next, &g_timer_key);
+        }
         g_timer_next_deadline = 0;
     }
 }
@@ -868,6 +873,10 @@ bool kernel_info(uint32_t type, uint32_t buffer, uint32_t size) {
 void wake_cores(Process &process) {
     Cores &cores = g_cores.of(process);
     for (Core &core : cores.core) sched_notify(&core);
+}
+
+void wake_timers() {
+    if (g_timer_started) sched_notify(&g_timer_key);
 }
 
 void end_contexts(Process &process) {
