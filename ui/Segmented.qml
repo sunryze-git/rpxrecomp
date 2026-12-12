@@ -5,14 +5,16 @@ Item {
     property var model: []
     property int currentIndex: 0
     property string label
+    // The user picks a segment. The owner moves currentIndex, so it can stay bound to a preference.
+    signal activated(int index)
     implicitHeight: Theme.controlHeight
     implicitWidth: row.implicitWidth + 2 * Theme.s1
     activeFocusOnTab: true
     Accessible.role: Accessible.Grouping
     Accessible.name: label
     Accessible.description: model[currentIndex] ?? ""
-    Keys.onLeftPressed: currentIndex = Math.max(0, currentIndex - 1)
-    Keys.onRightPressed: currentIndex = Math.min(model.length - 1, currentIndex + 1)
+    Keys.onLeftPressed: activated(Math.max(0, currentIndex - 1))
+    Keys.onRightPressed: activated(Math.min(model.length - 1, currentIndex + 1))
 
     Rectangle {
         id: track
@@ -23,7 +25,7 @@ Item {
         FocusRing { visible: control.activeFocus; radius: parent.radius }
     }
     Rectangle {
-        readonly property Item target: repeater.itemAt(control.currentIndex)
+        readonly property Item target: repeater.count > control.currentIndex ? repeater.itemAt(control.currentIndex) : null
         y: Theme.s1
         height: parent.height - 2 * Theme.s1
         radius: Math.max(0, Theme.rControl - Theme.s1)
@@ -54,7 +56,7 @@ Item {
                     font.weight: control.currentIndex === parent.index ? Font.DemiBold : Font.Medium
                     color: control.currentIndex === parent.index ? Theme.ink : Theme.muted
                 }
-                TapHandler { onTapped: { control.currentIndex = parent.index; control.forceActiveFocus() } }
+                TapHandler { onTapped: { control.activated(parent.index); control.forceActiveFocus() } }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
             }
         }

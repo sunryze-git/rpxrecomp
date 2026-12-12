@@ -1,11 +1,11 @@
-// The interface between the host program and libcafe_ui.so, which owns the window and the main
-// thread's event loop. The host provides the Vulkan device and the composed guest frame; the
-// library draws the application around it and routes input.
+// Qt owns the window and main event loop. The runtime supplies the Vulkan device and guest frame.
 #pragma once
 #include <vulkan/vulkan.h>
 #include <cstdint>
 
 extern "C" {
+
+enum CafeUiScreens { CAFE_UI_SCREEN_TV = 1, CAFE_UI_SCREEN_GAMEPAD = 2 };
 
 struct CafeUiFrame {
     VkImage image;
@@ -27,26 +27,44 @@ struct CafeUiHost {
     // The titles to offer while none runs. With none, the window shows only the running guest.
     const CafeUiTitle *titles;
     uint32_t title_count;
-    // Starts the system on a title. Returns at once; frames follow.
+    // Starts the system on a title. Null when booting directly.
     void (*launch)(void *user, uint64_t id);
-    // Applies a preference. Keys: "volume" 0 to 1, "gamepad" 1 shown and 0 hidden, "arrangement"
-    // 0 automatic, 1 side by side, 2 stacked.
+    // Applies a preference. Keys:
+    //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
+    //   "gamepad": 0 hidden, 1 in the window with the TV and 2 in a window of its own (a view of the
+    //     GamePad alone shows it whatever this says).
+    //   "arrangement": 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).
+    //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
+    //   "sharp": 1 scales the picture with hard pixel edges, 0 smooths it.
+    //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
+    //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
+    //   "stylus": 1 lets the mouse touch the GamePad's screen.
+    //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
+    //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);
     // Ends the running title: the host restarts itself at the library.
     void (*stop)(void *user);
+    // Starts the host over with the arguments it began with, to take up settings read at start.
+    void (*restart)(void *user);
     // The library holds the queue from the start of each of its frames to the end. The host's
     // submissions on the graphics queue wait meanwhile.
     void (*lock_queue)(void *user);
     void (*unlock_queue)(void *user);
     // Main thread, before the library draws a frame. Composes the shown scan buffers into an image
-    // of this size. False while no guest frame exists.
-    bool (*frame)(void *user, uint32_t width, uint32_t height, CafeUiFrame *out);
+    // of this size. False while no guest frame exists. screens says what the view shows: the TV and
+    // the GamePad together (CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, which leaves the GamePad out
+    // while it is hidden or in a window of its own) or the GamePad alone.
+    bool (*frame)(void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window.
     void (*key)(void *user, int qt_key, bool down);
-    void (*pointer)(void *user, float x, float y, float width, float height, bool pressed);
+    // The same screens as the last frame of this view.
+    void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
 };
 
+// Before anything else: calls set for each environment variable the user's saved engine settings stand
+// for. The host keeps the variables already in its environment.
+void cafe_ui_environment(void (*set)(const char *name, const char *value));
 // Instance extensions the library needs on the host's VkInstance.
 const char *const *cafe_ui_instance_extensions(uint32_t *count);
 // Opens the window and runs until it closes or cafe_ui_quit is called. Main thread.
@@ -55,4 +73,12 @@ int cafe_ui_run(const CafeUiHost *host);
 void cafe_ui_quit();
 // Any thread. A guest frame is ready to show.
 void cafe_ui_frame_ready();
+
+// Where controller input goes, as cafe_ui_input_target reports it.
+enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST };
+// Any thread. The guest when it has the keyboard focus, else the menu while the window is active,
+// else nobody. The host sends the controller's buttons to the guest itself.
+int cafe_ui_input_target();
+// Any thread. A controller key for the menu as a Qt::Key value, delivered like a keyboard key.
+void cafe_ui_key(int qt_key, bool down, bool repeat);
 }

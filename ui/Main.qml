@@ -11,6 +11,7 @@ Item {
     Session { id: session }
 
     property bool menuOpen: true
+    property string launchedId
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen
     Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
@@ -36,8 +37,16 @@ Item {
     }
 
     Shortcut {
+        sequence: "F11"
+        context: Qt.ApplicationShortcut
+        enabled: !Preferences.capturing
+        onActivated: Preferences.set("fullscreen", !Preferences.values.fullscreen)
+    }
+
+    Shortcut {
         sequence: "Escape"
-        enabled: root.running
+        context: Qt.ApplicationShortcut
+        enabled: root.running && !Preferences.capturing
         onActivated: root.menuOpen = !root.menuOpen
     }
 
@@ -61,7 +70,7 @@ Item {
         id: panel
         readonly property bool floating: root.running
         anchors.fill: parent
-        anchors.margins: floating ? 56 : 0
+        anchors.margins: floating ? Math.min(56, Math.max(0, (root.width - 760) / 2), Math.max(0, (root.height - 480) / 2)) : 0
         radius: floating ? Theme.rPanel : 0
         tintAlpha: floating ? Theme.glassAlpha : 1
         blur: Theme.glassBlur
@@ -83,9 +92,10 @@ Item {
             anchors.fill: parent
             focus: true
             running: root.running
-            starting: session.starting
+            starting: session.starting || (!session.hasLibrary && !root.running)
             runningTitle: session.title
-            onLaunch: (id, name) => session.launch(id, name)
+            runningId: root.launchedId
+            onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
             onResume: root.menuOpen = false
             onStop: session.stop()
         }

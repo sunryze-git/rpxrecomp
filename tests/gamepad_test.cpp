@@ -1,0 +1,329 @@
+// display_gamepad.h: button and stick mapping, routing to the menu and the guest, and a virtual
+// controller that SDL attaches and detaches.
+#include "display_gamepad.h"
+#include <cstdio>
+
+using namespace display::pad;
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
+
+namespace {
+
+RawPad pressed(std::initializer_list<SDL_GamepadButton> buttons) {
+    RawPad raw;
+    for (auto button : buttons) raw.down[button] = true;
+    raw.face_labels = {SDL_GAMEPAD_BUTTON_LABEL_A, SDL_GAMEPAD_BUTTON_LABEL_B, SDL_GAMEPAD_BUTTON_LABEL_X,
+                       SDL_GAMEPAD_BUTTON_LABEL_Y};
+    return raw;
+}
+
+void test_buttons() {
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_SOUTH})).buttons == kA);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_EAST})).buttons == kB);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_WEST})).buttons == kX);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_NORTH})).buttons == kY);
+    // A Switch controller labels south B: the letters win over the positions.
+    RawPad nintendo = pressed({SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_SOUTH});
+    nintendo.face_labels = {SDL_GAMEPAD_BUTTON_LABEL_B, SDL_GAMEPAD_BUTTON_LABEL_A, SDL_GAMEPAD_BUTTON_LABEL_Y,
+                            SDL_GAMEPAD_BUTTON_LABEL_X};
+    CHECK(translate(nintendo).buttons == (kA | kB));
+    RawPad station = pressed({SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST});
+    station.face_labels = {SDL_GAMEPAD_BUTTON_LABEL_CROSS, SDL_GAMEPAD_BUTTON_LABEL_CIRCLE, SDL_GAMEPAD_BUTTON_LABEL_SQUARE,
+                           SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE};
+    CHECK(translate(station).buttons == (kA | kB | kX));
+    RawPad unlabeled = pressed({SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_NORTH});
+    unlabeled.face_labels = {};
+    CHECK(translate(unlabeled).buttons == (kA | kY));
+
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_UP})).buttons == (kLeft | kUp));
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_DOWN})).buttons == (kRight | kDown));
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER})).buttons == (kL | kR));
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_START})).buttons == kPlus);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_BACK})).buttons == kMinus);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK})).buttons == (kStickL | kStickR));
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_MISC1})).buttons == kHome);
+    // Back and Start together are HOME alone.
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_SOUTH})).buttons == (kHome | kA));
+    // Guide opens the menu and is no GamePad button.
+    const PadState guide = translate(pressed({SDL_GAMEPAD_BUTTON_GUIDE}));
+    CHECK(guide.guide && guide.buttons == 0);
+
+    RawPad triggers = pressed({});
+    triggers.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = 20000;
+    CHECK(translate(triggers).buttons == kZL);
+    triggers.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = 8000;
+    triggers.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = 32767;
+    CHECK(translate(triggers).buttons == kZR);
+}
+
+void test_tuning() {
+    // By position the face buttons keep the GamePad's places whatever they are labeled.
+    Tuning by_position;
+    by_position.face_by_position = true;
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_EAST}), by_position).buttons == kA);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_SOUTH}), by_position).buttons == kB);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_NORTH}), by_position).buttons == kX);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_WEST}), by_position).buttons == kY);
+
+    Tuning light;
+    light.trigger = 4000;
+    RawPad trigger = pressed({});
+    trigger.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = 5000;
+    CHECK(translate(trigger).buttons == 0);
+    CHECK(translate(trigger, light).buttons == kZR);
+
+    Tuning wide;
+    wide.deadzone = 0.4f;
+    RawPad nudge = pressed({});
+    nudge.axes[SDL_GAMEPAD_AXIS_LEFTX] = 16384; // half travel
+    CHECK(translate(nudge).left_x > 0.3f);
+    CHECK(translate(nudge, wide).left_x > 0 && translate(nudge, wide).left_x < 0.2f);
+    nudge.axes[SDL_GAMEPAD_AXIS_LEFTX] = 10000;
+    CHECK(translate(nudge, wide).left_x == 0);
+
+    // The shared copy hands back what was stored.
+    SharedTuning shared;
+    CHECK(shared.load() == Tuning{});
+    Tuning mixed{0.2f, 9000, true, true, true, false};
+    shared.store(mixed);
+    CHECK(shared.load() == mixed);
+}
+
+void test_orient() {
+    PadState state;
+    state.left_x = 0.5f;
+    state.left_y = 0.8f;
+    state.right_x = -0.2f;
+    state.right_y = -0.9f;
+    state.buttons = kA | kLeftStickUp | kLeftStickRight | kRightStickDown | kRightStickLeft | kStickL;
+    CHECK(orient(state, {}) == state);
+
+    Tuning invert_left;
+    invert_left.invert_left_y = true;
+    PadState inverted = orient(state, invert_left);
+    CHECK(inverted.left_y == -0.8f && inverted.right_y == -0.9f && inverted.left_x == 0.5f);
+    CHECK(inverted.buttons == (kA | kLeftStickDown | kLeftStickRight | kRightStickDown | kRightStickLeft | kStickL));
+    Tuning invert_right;
+    invert_right.invert_right_y = true;
+    CHECK(orient(state, invert_right).buttons == (kA | kLeftStickUp | kLeftStickRight | kRightStickUp | kRightStickLeft | kStickL));
+    CHECK(orient(state, invert_right).right_y == 0.9f);
+
+    Tuning swap;
+    swap.swap_sticks = true;
+    PadState swapped = orient(state, swap);
+    CHECK(swapped.left_x == -0.2f && swapped.left_y == -0.9f && swapped.right_x == 0.5f && swapped.right_y == 0.8f);
+    CHECK(swapped.buttons == (kA | kRightStickUp | kRightStickRight | kLeftStickDown | kLeftStickLeft | kStickR));
+    CHECK(orient(swapped, swap) == state); // swapping twice puts them back
+
+    // Inverting follows the physical stick, then swapping moves it: the old left stick, inverted, is now the right.
+    Tuning both = swap;
+    both.invert_left_y = true;
+    PadState turned = orient(state, both);
+    CHECK(turned.right_y == -0.8f && turned.left_y == -0.9f);
+    CHECK(turned.buttons & kRightStickDown);
+}
+
+void test_sticks() {
+    float x, y;
+    stick(2000, -2000, x, y);
+    CHECK(x == 0 && y == 0); // inside the dead zone
+    stick(32767, 0, x, y);
+    CHECK(x == 1 && y == 0);
+    stick(-32768, 32767, x, y); // up is negative in SDL and positive here; the corner is clamped
+    CHECK(x < 0 && y < 0 && std::hypot(x, y) <= 1.0001f);
+    stick(0, -32767, x, y);
+    CHECK(x == 0 && y == 1);
+    stick(16384, 0, x, y);
+    CHECK(x > 0.3f && x < 0.5f); // the dead zone is rescaled away
+
+    RawPad raw = pressed({});
+    raw.axes[SDL_GAMEPAD_AXIS_LEFTX] = -32767;
+    raw.axes[SDL_GAMEPAD_AXIS_RIGHTY] = 32767;
+    PadState state = translate(raw);
+    CHECK(state.left_x == -1 && state.right_y == -1);
+    CHECK(state.buttons == (kLeftStickLeft | kRightStickDown));
+    raw.axes[SDL_GAMEPAD_AXIS_LEFTX] = 10000; // past the dead zone but short of half travel
+    CHECK(translate(raw).buttons == kRightStickDown);
+}
+
+void test_merge() {
+    PadState a, b;
+    a.buttons = kA;
+    a.left_x = 0.3f;
+    b.buttons = kB;
+    b.left_x = -0.8f;
+    b.guide = true;
+    PadState both = merge(a, b);
+    CHECK(both.buttons == (kA | kB) && both.guide && both.left_x == -0.8f);
+}
+
+std::vector<MenuKey> step(Router &router, PadState state, Target target, uint64_t time, PadState *guest = nullptr) {
+    std::vector<MenuKey> keys;
+    PadState result = router.update(state, target, time, keys);
+    if (guest) *guest = result;
+    return keys;
+}
+
+bool has(const std::vector<MenuKey> &keys, int key, bool down, bool repeat = false) {
+    for (const auto &k : keys)
+        if (k.key == key && k.down == down && k.repeat == repeat) return true;
+    return false;
+}
+
+void test_menu() {
+    Router router;
+    PadState guest;
+    PadState state;
+    step(router, state, Target::Menu, 0);
+    state.buttons = kDown;
+    auto keys = step(router, state, Target::Menu, 0, &guest);
+    CHECK(keys.size() == 1 && has(keys, kKeyDown, true));
+    CHECK(guest == PadState{}); // the guest sees nothing while the menu is up
+    CHECK(step(router, state, Target::Menu, 100).empty());
+    CHECK(has(step(router, state, Target::Menu, 400), kKeyDown, true, true)); // repeats after the delay
+    CHECK(step(router, state, Target::Menu, 450).empty());
+    CHECK(has(step(router, state, Target::Menu, 500), kKeyDown, true, true));
+    state.buttons = 0;
+    CHECK(has(step(router, state, Target::Menu, 520), kKeyDown, false));
+
+    // The left stick moves the focus too, with some play before it lets go.
+    state.left_x = 0.6f;
+    CHECK(has(step(router, state, Target::Menu, 1000), kKeyRight, true));
+    state.left_x = 0.4f;
+    CHECK(step(router, state, Target::Menu, 1010).empty());
+    state.left_x = 0.2f;
+    CHECK(has(step(router, state, Target::Menu, 1020), kKeyRight, false));
+    state.left_x = 0;
+
+    // A activates and does not repeat, B goes back, L and R change tabs.
+    state.buttons = kA | kB | kL | kR;
+    keys = step(router, state, Target::Menu, 2000);
+    CHECK(has(keys, kKeyReturn, true) && has(keys, kKeyBack, true) && has(keys, kKeyPageUp, true) && has(keys, kKeyPageDown, true));
+    keys = step(router, state, Target::Menu, 3000);
+    CHECK(!has(keys, kKeyReturn, true, true) && !has(keys, kKeyBack, true, true));
+    CHECK(has(keys, kKeyPageUp, true, true));
+    // The target loses the controller: held keys are released.
+    keys = step(router, state, Target::None, 3010);
+    CHECK(has(keys, kKeyReturn, false) && has(keys, kKeyPageDown, false));
+    state.buttons = 0;
+}
+
+void test_guest() {
+    Router router;
+    PadState guest, state;
+    state.buttons = kA;
+    state.left_y = 0.9f;
+    auto keys = step(router, state, Target::Guest, 0, &guest);
+    CHECK(keys.empty()); // no menu keys over the guest
+    CHECK(guest.buttons == 0 && guest.left_y == 0); // held on arrival: wait for the release
+    state.buttons = kB;
+    step(router, state, Target::Guest, 10, &guest);
+    CHECK(guest.buttons == kB);
+    state.buttons = kA | kB; // pressed again
+    step(router, state, Target::Guest, 20, &guest);
+    CHECK(guest.buttons == (kA | kB));
+
+    // Guide opens the menu over the guest and closes it again.
+    state.guide = true;
+    keys = step(router, state, Target::Guest, 30);
+    CHECK(has(keys, kKeyEscape, true));
+    CHECK(!has(keys, kKeyReturn, true)); // A goes to the guest only
+    state.guide = false;
+    CHECK(has(step(router, state, Target::Guest, 40), kKeyEscape, false));
+    // Nobody gets a window's input while no window is active.
+    state.guide = true;
+    keys = step(router, state, Target::None, 50, &guest);
+    CHECK(keys.empty() && guest == PadState{});
+
+    // A press that closes the menu does not reach the guest.
+    Router closing;
+    PadState press;
+    press.buttons = kB;
+    step(closing, press, Target::Menu, 0);
+    step(closing, press, Target::Guest, 10, &guest);
+    CHECK(guest.buttons == 0);
+    press.buttons = 0;
+    step(closing, press, Target::Guest, 20, &guest);
+    press.buttons = kB;
+    step(closing, press, Target::Guest, 30, &guest);
+    CHECK(guest.buttons == kB);
+
+    // A button held in the game does not press in the menu that opens over it, and a stick held
+    // across the switch stays still for the guest until it returns to centre.
+    Router opening;
+    PadState held;
+    held.buttons = kA | kDown;
+    held.left_x = 0.9f;
+    step(opening, held, Target::Guest, 0, &guest);
+    step(opening, held, Target::Guest, 10, &guest);
+    keys = step(opening, held, Target::Menu, 20);
+    CHECK(!has(keys, kKeyReturn, true) && !has(keys, kKeyDown, true));
+    held.buttons = 0;
+    step(opening, held, Target::Menu, 30);
+    held.buttons = kA;
+    CHECK(has(step(opening, held, Target::Menu, 40), kKeyReturn, true));
+    held.buttons = 0;
+    step(opening, held, Target::Guest, 50, &guest);
+    CHECK(guest.left_x == 0);
+    held.left_x = 0;
+    step(opening, held, Target::Guest, 60, &guest);
+    held.left_x = 0.5f;
+    step(opening, held, Target::Guest, 70, &guest);
+    CHECK(guest.left_x == 0.5f);
+}
+
+// A virtual controller stands in for hardware: it shows up as a gamepad, its state is read and it
+// goes away without leaving anything open.
+void test_virtual_controller() {
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        std::printf("skip virtual controller: %s\n", SDL_GetError());
+        return;
+    }
+    {
+        Gamepads pads;
+        CHECK(pads.available() && !pads.connected());
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.name = "Virtual test pad";
+        SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+        CHECK(id != 0);
+        if (id) {
+            SDL_PumpEvents();
+            SDL_Event event;
+            while (SDL_PollEvent(&event)) pads.handle(event);
+            CHECK(pads.connected());
+            SDL_Joystick *joystick = SDL_OpenJoystick(id);
+            SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            SDL_UpdateJoysticks();
+            PadState state = pads.state();
+            CHECK(state.buttons & kA);
+            CHECK(state.left_x == 1);
+            SDL_CloseJoystick(joystick);
+            SDL_DetachVirtualJoystick(id);
+            SDL_PumpEvents();
+            while (SDL_PollEvent(&event)) pads.handle(event);
+            CHECK(!pads.connected() && pads.state() == PadState{});
+        }
+    }
+    SDL_Quit();
+}
+
+} // namespace
+
+int main() {
+    test_buttons();
+    test_tuning();
+    test_orient();
+    test_sticks();
+    test_merge();
+    test_menu();
+    test_guest();
+    test_virtual_controller();
+    std::printf(failures ? "gamepad_test: %d failure(s)\n" : "gamepad_test: ok\n", failures);
+    return failures != 0;
+}

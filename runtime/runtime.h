@@ -48,6 +48,8 @@ void crash_report(const char *reason);
 void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // The host output volume, 0 to 1, over what the guest mixes. Any thread.
 void audio_set_volume(float volume);
+// The same for one device's mix before they are summed: 0 the TV, 1 the GamePad. Any thread.
+void audio_set_device_volume(int device, float volume);
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG
 // and RECOMP_IOSU_LOG name a file for either, or "-" for the terminal. By default the PowerPC log
 // is stdout and the IOSU log and crash reports go to RECOMP_CRASH_DIR, build/run-output (when run
@@ -197,7 +199,10 @@ struct HleFunction {
 };
 // GamePad input, written by the window's event loop and read by the vpad functions.
 struct InputState {
-    std::atomic<uint32_t> buttons{0};
+    // Keyboard buttons and controller buttons are kept apart so neither releases the other's.
+    std::atomic<uint32_t> buttons{0}, pad_buttons{0};
+    // Sticks from -1 to 1 with up and right positive.
+    std::atomic<float> left_x{0}, left_y{0}, right_x{0}, right_y{0};
     std::atomic<bool> touched{false};
     // Touch position in the 1280x720 space the calibrated touch functions report.
     std::atomic<int> touch_x{0}, touch_y{0};

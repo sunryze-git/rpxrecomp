@@ -106,30 +106,77 @@ window edges to change the layout. The pictures sit side by side in a wide windo
 when that gives them more room.
 
 Input: the mouse over the GamePad picture is the stylus (hold the left button to touch). Arrow
-keys are the +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Enter is + and Backspace is -.
+keys are the +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Enter is + and Backspace is -. With the
+application window, Settings > Controls > Keyboard rebinds each button (and ZL and ZR, which start
+unbound); the bare SDL window keeps these keys.
+
+Controllers: SDL3 gamepads are opened as they connect and closed as they leave
+(`runtime/display_gamepad.h`), and several act as one. Face buttons follow the letters on the
+controller (A is A on an Xbox and a Switch controller; PlayStation Cross, Circle, Square and Triangle
+are A, B, X and Y), the D-pad is the +Control Pad, the shoulder buttons are L and R, the triggers are
+ZL and ZR, Start and Back are + and -, the stick clicks are the stick clicks, and the sticks report
+their travel after a radial dead zone (10% by default) together with the console's stick direction
+buttons. Settings > Controls changes the dead zone, the trigger press point, whether the face buttons
+follow letters or positions (east is A, south is B, north is X, west is Y), and swaps or inverts the
+sticks for the guest only, so the menu keeps its own stick. HOME is
+the Misc1 button (Share, Capture) or Back and Start together. The pad adds to the keyboard:
+`InputState::pad_buttons` is kept apart from `buttons`. Only the GamePad exists, so `KPADReadEx`
+still reports no controller.
+
+Qt does not see SDL's events. In Qt mode, a thread of the host reads the controllers and asks
+`cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written
+straight into `g_input`), to the menu while the window is active and the menu has the focus, and nowhere
+while no window is active. For the menu the host calls `cafe_ui_key`, which delivers a `Qt::Key` event
+to the window like a keyboard key: the D-pad and the left stick are the arrow keys (they repeat while
+held), A is Return, B is Back, L and R are Page Up and Page Down (previous and next tab), and the
+Guide button is Escape, which opens and closes the menu over a running title. Back steps from the
+page's controls to the tab bar and from there closes the menu. A button held when the guest gets the
+controller back, such as the B that closed the menu, stays unpressed until released. In SDL mode the
+main loop handles the same events and drives the guest only while the SDL window has the
+focus.
 
 The host program's main thread owns the window (`runtime/gx2_vk_host.cpp`). It pumps the window's
 events and presents the scan buffers that the program's drawing thread fills with
 `GX2CopyColorBufferToScanBuffer` and flips with `GX2SwapScanBuffers`. The guest program runs on other
 threads. Closing the window, SIGINT and SIGTERM end the run with exit status 0.
 
-With `libcafe_ui.so` next to the program (built from `ui/` with Qt 6 by `make host`), that library owns
-the window instead. The host creates the Vulkan device with the instance extensions the library asks
-for, and the library draws its Qt Quick interface on the same device and graphics queue. Each frame the
-host composes the shown scan buffers into an image for the library, which shows it as a texture; Escape
-opens the interface over it. The library holds the host's queue lock from the start of its frame to the
-end, so its submit and present never overlap the host's. Without the library, with `CAFE_UI=sdl` or with
-the offscreen video driver, the host opens a bare SDL window as before.
+The Qt Quick interface in `ui/` is compiled into `cafe`. It uses the host's Vulkan device and
+graphics queue. The host composes the scan buffers into a texture for Qt, which holds the queue
+lock throughout its frame so submissions never overlap. Escape opens the menu over the guest.
+`CAFE_UI=sdl` selects a bare SDL window. `SDL_VIDEO_DRIVER=offscreen` runs without a window.
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
 with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Launching one runs the whole
 system with that title as the coldboot title in the same window. Stop re-executes the host, because a
-guest cannot be unloaded, and returns to the library. Where no library is shown, such as a run with an
-explicit title, Stop quits. The library reaches the host through the
-`CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `setting`): the `setting` keys `volume`
-(`audio_set_volume`), `gamepad` and `arrangement` take effect immediately and are stored in
-`~/.config/cafe` by the library. The NAND page runs `rpxrecomp nand verify|init` and erases a NAND only
-when it holds `nand.json` and `mlc/`; the Logs page shows stderr, which the library tees through a pipe.
+guest cannot be unloaded, and returns to the library. For a direct boot, Stop exits. The UI reaches the host through the
+`CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
+(volume per device, GamePad placement, layout, order and size, scaling filter, controller tuning, key
+bindings and the stylus, all listed in the header) take effect immediately and are stored in
+`~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
+settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
+shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). At
+startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
+sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
+with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
+directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the
+NAND lock before resetting. Reset moves the existing tree to a sibling with the suffix `.backup`
+before creating a fresh NAND. Move any previous backup first. The Logs page shows stderr.
+
+Settings > Display > Placement puts the GamePad screen in the window beside the TV, hides it, or shows it
+in a window of its own. The second window is another `QQuickView` of the library on the same engine,
+VkDevice and queue, so Qt owns its swapchain, resizing and pixel density and the host needs no second
+surface. Each `GuestView` tells the host which screens it shows (`CafeUiScreens`): the main window's
+asks for both, and the host leaves the GamePad out of that picture unless the placement is "In window";
+the GamePad's window asks for the GamePad alone, which the host always composes. The host keeps one
+ring of images and one `ScreenLayout` per set of screens, and `pointer` maps a touch with the layout of
+the view's own screens, so the stylus works in either window. Closing the GamePad's window sets the
+placement to Hidden; quitting does not change it. The layout setting (Automatic, Side by side, Stacked)
+applies only to the in-window placement. The SDL fallback window has no settings and keeps the GamePad
+beside the TV.
+
+The menu's typeface is Fira Sans (regular, medium and semibold, SIL Open Font License 1.1, text in
+`ui/fonts/OFL.txt`). The files are compiled into the executable's resources and loaded with `QFontDatabase`
+at startup, so a machine without Fira Sans draws the same text; the Logs page keeps the system monospace.
 
 When another process takes the foreground, the window keeps the last frame until the new owner flips a
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as

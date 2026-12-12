@@ -7,10 +7,13 @@ Item {
     property string title
     property string detail
     property real progress: -1
+    // Tighter rows, for long lists.
+    property bool compact: false
     default property alias control: slot.data
 
     width: parent ? parent.width : 0
-    implicitHeight: 72
+    opacity: enabled ? 1 : 0.5
+    implicitHeight: compact ? 56 : 72
 
     Column {
         anchors.left: parent.left

@@ -13,7 +13,7 @@
 rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
 runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
 shared object, which the host program `cafe` loads and runs. The runtime renders with Vulkan 1.3 and
-uses SDL3 for the window, input and audio.
+uses Qt Quick for the title library and game window, with SDL3 for controllers and audio.
 
 It also recompiles the console's own OS: `root`, the HOME Menu, the system applets and the ARM
 processes of IOSU (`MCP`, `ACP`, `FPD`, `AUXIL`), running on stand-ins for the PowerPC and IOSU
@@ -53,7 +53,7 @@ You need:
 # 2. Build everything from the dump (also creates the virtual NAND if it is missing)
 make system
 
-# 3. Boot the system
+# 3. Open the library and choose a title
 make run
 ```
 

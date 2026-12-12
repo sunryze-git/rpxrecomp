@@ -8,7 +8,7 @@
 | Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
 | Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
 
-The host build needs SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers
+The host build needs CMake, Ninja, SDL3, Qt 6 (Quick, Quick Controls, Wayland) for its window, the Vulkan headers
 and loader, Vulkan Memory Allocator, shaderc, zlib, OpenSSL's libcrypto, Rust (`cargo`) and a C++20
 compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
 
@@ -19,13 +19,13 @@ compiler. The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own throu
 # Uses the local dumps, creates the virtual NAND if it is missing, strips build intermediates.
 make system
 
-# Boot the whole system (root, then the HOME Menu and the coldboot title)
+# Open the title library
 make run                     # or build/recomp/host/cafe
 
 # Run one title
 build/recomp/host/cafe build/recomp/bundles/menu
 
-# Rebuild only the host binary after editing runtime/
+# Build the host and the recompiler used by the NAND page
 make
 
 # Rust, C++ and Vulkan tests
@@ -34,6 +34,11 @@ make test
 # Dev shell
 make shell
 ```
+
+The Qt Quick interface is built into `cafe`. Select a title and press Return or controller A to
+boot the system with that title. Escape or Guide opens the menu during play. Stop returns to the
+library. When you pass a bundle or set `RECOMP_COLDBOOT_TITLE`, Cafe boots directly and Stop exits.
+Use `CAFE_UI=sdl` for a bare SDL window or `SDL_VIDEO_DRIVER=offscreen` for a headless run.
 
 `scripts/setup.sh --pull` pulls fresh dumps from a live console. It never runs unless you ask for it.
 Add `--console <address>` if it needs one. To build only some titles, or to keep the C and

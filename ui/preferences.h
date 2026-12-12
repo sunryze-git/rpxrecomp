@@ -4,50 +4,55 @@
 #include <QObject>
 #include <QQmlEngine>
 #include <QSettings>
+#include <QVariantMap>
 
 class Preferences : public QObject {
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
-    Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY changed)
-    Q_PROPERTY(bool muteWhileMenu READ muteWhileMenu WRITE setMuteWhileMenu NOTIFY changed)
-    Q_PROPERTY(int gamepad READ gamepad WRITE setGamepad NOTIFY changed)
-    Q_PROPERTY(int arrangement READ arrangement WRITE setArrangement NOTIFY changed)
-    Q_PROPERTY(int corners READ corners WRITE setCorners NOTIFY changed)
-    Q_PROPERTY(int theme READ theme WRITE setTheme NOTIFY changed)
-    Q_PROPERTY(double blur READ blur WRITE setBlur NOTIFY changed)
+    // Every setting by its name: display (gamepad, arrangement, swapScreens, gamepadSize, sharp, fullscreen),
+    // audio, controls, keyboard ("bind.a" and so on, a Qt::Key), appearance and engine.
+    Q_PROPERTY(QVariantMap values READ values NOTIFY changed)
     // Whether the menu covers the guest. The menu can mute it.
     Q_PROPERTY(bool menuOpen READ menuOpen WRITE setMenuOpen NOTIFY changed)
+    // Whether any of the application's windows has the focus.
+    Q_PROPERTY(bool appActive READ appActive WRITE setAppActive NOTIFY changed)
+    // A key is being captured for a binding, so Escape belongs to that.
+    Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY changed)
+    // An engine setting differs from the one this run started with, so it waits for a restart.
+    Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
 
 public:
     explicit Preferences(QObject *parent = nullptr);
     static void setHost(const CafeUiHost *host);
+    // The environment variables the saved engine settings stand for, read before anything else starts.
+    static void exportEnvironment(void (*set)(const char *name, const char *value));
 
-    double volume() const { return volume_; }
-    bool muteWhileMenu() const { return mute_while_menu; }
-    int gamepad() const { return gamepad_; }
-    int arrangement() const { return arrangement_; }
-    int corners() const { return corners_; }
-    int theme() const { return theme_; }
-    double blur() const { return blur_; }
+    QVariantMap values() const { return current; }
     bool menuOpen() const { return menu_open; }
-    void setVolume(double value);
-    void setMuteWhileMenu(bool value);
-    void setGamepad(int value);
-    void setArrangement(int value);
-    void setCorners(int value);
-    void setTheme(int value);
-    void setBlur(double value);
+    bool appActive() const { return app_active; }
+    bool capturing() const { return capture; }
+    bool restartNeeded() const;
     void setMenuOpen(bool value);
+    void setAppActive(bool value);
+    void setCapturing(bool value);
+
+    int integer(const QString &key) const { return current.value(key).toInt(); }
+    Q_INVOKABLE void set(const QString &key, const QVariant &value);
+    // Puts every setting of a group (display, audio, controls, keyboard, appearance, engine) back.
+    Q_INVOKABLE void reset(const QString &group);
+    // Binds a key to a keyboard button. A key another button holds goes to this one's old key.
+    Q_INVOKABLE void bind(const QString &button, int key);
+    Q_INVOKABLE QString keyName(int key) const;
+    Q_INVOKABLE void restart();
 
 signals:
     void changed();
 
 private:
-    void apply();
-    template<class T> void store(const char *key, T value);
+    void send(const QString &name);
+    void sendVolume();
     QSettings settings;
-    double volume_, blur_;
-    bool mute_while_menu, menu_open = false;
-    int gamepad_, arrangement_, corners_, theme_;
+    QVariantMap current, started;
+    bool menu_open = false, app_active = true, capture = false;
 };

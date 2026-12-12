@@ -152,6 +152,23 @@ void scans(Device &device, Recorder &recorder, Display &display, Process &title,
     pixels(recorder, stacked, [](unsigned x, unsigned y) {
         return y < 8 ? red : y == 8 ? black : pattern(x,y - 9);
     }, "stacked composition");
+    // A window of its own shows each screen alone; with the GamePad out of the main window that
+    // window keeps the TV, and a view of the GamePad alone still shows it.
+    auto middle = [](auto picture) { return [picture](unsigned x, unsigned y) { return x >= 4 && x < 12 ? picture(x - 4, y) : black; }; };
+    auto tv_only = middle([](auto, auto) { return red; });
+    auto drc_only = middle(pattern);
+    display.compose_offscreen(composite, 1);
+    pixels(recorder, composite, tv_only, "TV alone");
+    display.compose_offscreen(composite, 2);
+    pixels(recorder, composite, drc_only, "GamePad alone");
+    display.show_gamepad(false);
+    display.compose_offscreen(composite, 3);
+    pixels(recorder, composite, tv_only, "GamePad out of the window");
+    display.compose_offscreen(composite, 2);
+    pixels(recorder, composite, drc_only, "GamePad alone while hidden in the window");
+    require(display.layout_for(2).drc.w == 8 && display.layout_for(2).tv.w == 0, "GamePad touch layout");
+    require(display.layout_for(3).tv.w == 8 && display.layout_for(3).drc.w == 0, "main window touch layout");
+    display.show_gamepad(true);
 }
 
 double elapsed(Clock::time_point start) {

@@ -4,7 +4,7 @@ import Cafe.Ui
 
 QtObject {
     // Corner style: 0 square, 1 soft, 2 round. Every radius below is a role times this scale.
-    readonly property int corners: Preferences.corners
+    readonly property int corners: Preferences.values.corners
     readonly property real cornerScale: [0, 1, 1.6][corners]
     readonly property real rPanel: 24 * cornerScale
     readonly property real rTile: 14 * cornerScale
@@ -12,7 +12,7 @@ QtObject {
     readonly property real rSmall: 6 * cornerScale
 
     // Strength of the blur behind the menu, 0.3 to 1.
-    readonly property real glassBlur: Preferences.blur
+    readonly property real glassBlur: Preferences.values.blur
     readonly property real glassAlpha: 0.66
     readonly property real glassDim: -0.5
 
@@ -32,7 +32,7 @@ QtObject {
           glassTint: "#17131f", scrim: "#cc14111c", ink: "#ede9f5", muted: "#bab2cc", accent: "#b9a2f2",
           accentInk: "#140c26", danger: "#f08a8c", good: "#78cfa6", controlEdge: "#75698d" }
     ]
-    readonly property var palette: palettes[Preferences.theme]
+    readonly property var palette: palettes[Preferences.values.theme]
 
     readonly property color bg: palette.bg
     readonly property color raised: palette.raised

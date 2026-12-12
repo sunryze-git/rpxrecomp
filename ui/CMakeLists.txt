@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cafe_ui LANGUAGES CXX)
+project(cafe LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,16 +12,30 @@ set_source_files_properties(Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_policy(SET QTP0001 NEW)
 
-qt_add_library(cafe_ui SHARED cafe_ui.cpp guestview.cpp session.cpp titles.cpp preferences.cpp logs.cpp nandstore.cpp)
-qt_add_qml_module(cafe_ui
+find_package(PkgConfig REQUIRED)
+separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
+pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
+separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
+qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp titles.cpp preferences.cpp logs.cpp nandstore.cpp shadercache.cpp)
+qt_add_qml_module(cafe
     URI Cafe.Ui
     VERSION 1.0
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Cafe/Ui
     QML_FILES
-        Main.qml Shell.qml Library.qml Nand.qml Settings.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
-        Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml
-    SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h)
-target_link_libraries(cafe_ui PRIVATE Qt6::Gui Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
-set(CAFE_UI_OUTPUT_DIR ${CMAKE_BINARY_DIR} CACHE PATH "Where libcafe_ui.so goes")
-set_target_properties(cafe_ui PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CAFE_UI_OUTPUT_DIR})
+        Main.qml GamePad.qml Shell.qml Library.qml Nand.qml Settings.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
+        Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml Segmented.qml SettingRow.qml SettingGroup.qml
+        ValueSlider.qml ResetRow.qml KeyBinder.qml DisplaySettings.qml AudioSettings.qml ControlsSettings.qml
+        AppearanceSettings.qml AdvancedSettings.qml
+    SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h shadercache.h)
+qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
+    fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)
+target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
+
+# Guest bundles resolve runtime calls against the executable.
+set_target_properties(cafe PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/..")
+
+# Nix installs Qt Quick modules outside qtbase's default import path.
+if(DEFINED ENV{CAFE_QML_DIR})
+    set_source_files_properties(cafe_ui.cpp PROPERTIES COMPILE_DEFINITIONS "CAFE_QML_DIR=\"$ENV{CAFE_QML_DIR}\"")
+endif()

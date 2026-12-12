@@ -7,7 +7,10 @@ import Cafe.Ui
 Item {
     id: page
     signal launch(string titleId, string name)
+    signal resume
     property bool running: false
+    property string runningId
+    readonly property bool canResume: running && runningId === currentTitle.titleId
     property bool starting: false
     property int current: 0
 
@@ -44,13 +47,14 @@ Item {
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: "No titles to run"
+            text: page.starting ? "Starting title…" : "No titles to run"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
             font.weight: Font.DemiBold
         }
         Text {
-            text: "Build the system titles with make system, then start Cafe again."
+            visible: !page.starting
+            text: "Run make system to build titles from your dump, then reopen Cafe."
             color: Theme.muted
             font.pixelSize: Theme.tBody
         }
@@ -157,7 +161,8 @@ Item {
     }
 
     function play() {
-        if (!running && !starting && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
+        if (canResume) resume()
+        else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
     }
 
     function move(step) {
@@ -171,6 +176,7 @@ Item {
 
     Item {
         id: dock
+        visible: titles.rowCount() > 0
         width: parent.width
         height: page.dockHeight
         anchors.bottom: parent.bottom
@@ -182,13 +188,16 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
+                width: dock.width - 220
+                elide: Text.ElideRight
                 text: page.currentTitle.name
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
                 font.weight: Font.DemiBold
             }
             Text {
-                text: page.running ? "Stop the running title to start this one" : page.currentTitle.code
+                text: NandStore.busy ? "Waiting for the NAND operation to finish"
+                      : page.running && !page.canResume ? "Stop the running title to start this one" : page.currentTitle.code
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }
@@ -199,9 +208,9 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
             CafeButton {
-                text: page.starting ? "Starting" : "Play"
+                text: page.canResume ? "Resume" : page.starting ? "Starting…" : "Play"
                 primary: true
-                enabled: !page.running && !page.starting
+                enabled: page.canResume || (!page.running && !page.starting && !NandStore.busy)
                 leftPadding: Theme.s6
                 rightPadding: Theme.s6
                 onClicked: page.play()

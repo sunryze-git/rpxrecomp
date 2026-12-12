@@ -2,6 +2,8 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
+#include <sys/file.h>
 #include <QFileInfo>
 #include <QUrl>
 #include <cstdio>
@@ -21,7 +23,7 @@ void report(const QString &line) { std::fprintf(stderr, "nand: %s\n", qPrintable
 void NandStore::setHost(const CafeUiHost *value) { host = value; }
 
 // The tools sit in the source tree that built the host: build/recomp/host/cafe is three levels down.
-NandStore::NandStore(QObject *parent) : QObject(parent), root(nand_root()) {
+NandStore::NandStore(QObject *parent) : QObject(parent), root(QDir::cleanPath(nand_root())) {
     const QString repo = qEnvironmentVariable("CAFE_REPO", QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../../.."));
     for (const char *kind : {"release", "debug"}) {
         const QString candidate = repo + "/target/" + kind + "/rpxrecomp";
@@ -85,15 +87,22 @@ void NandStore::initialize() {
 
 void NandStore::reset() {
     if (process || !missing.isEmpty() || !initialized) return;
-    // Only a directory that is a NAND: a wrong RECOMP_NAND must not erase anything else.
-    if (!QDir::isAbsolutePath(root) || !QFileInfo(root + "/mlc").isDir()) return;
-    if (!QDir(root).removeRecursively()) {
-        outcome = "Could not erase the NAND, see Logs";
-        report("cannot remove " + root);
+    const QString backup = root + ".backup";
+    QFile lock(root + "/.lock");
+    if (!QDir::isAbsolutePath(root) || QFileInfo(root).isSymLink() || !QFileInfo(root + "/mlc").isDir()
+        || !QFileInfo(root + "/nand.json").isFile() || !lock.open(QIODevice::ReadWrite)
+        || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0) {
+        outcome = "Cannot reset this NAND. Check its path and close other sessions.";
         emit changed();
         return;
     }
-    report("erased " + root);
+    if (!QDir().rename(root, backup)) {
+        outcome = "Could not back up the NAND. Check Logs.";
+        report("cannot rename " + root + " to " + backup + ". Move any previous backup first.");
+        emit changed();
+        return;
+    }
+    report("saved the previous NAND at " + backup);
     refresh();
     initialize();
 }

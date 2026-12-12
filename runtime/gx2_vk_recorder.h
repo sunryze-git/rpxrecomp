@@ -129,7 +129,7 @@ public:
     void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);
     void copy(const ImagePtr &from, const ImagePtr &to);
     void resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2D size, uint32_t layers = 1);
-    void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest);
+    void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
     std::vector<uint8_t> readback(const ImagePtr &image);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                                         uint32_t texel_bytes);

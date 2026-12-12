@@ -1,29 +1,43 @@
-// Shows the guest's composed frame as a texture in the scene and forwards input to the host.
+// Shows the guest's composed frame as a texture in the scene and forwards input to the host. The main
+// window and the GamePad's window each have one.
 #pragma once
 #include "cafe_ui.h"
 #include <QQuickItem>
+#include <atomic>
 
 class GuestView : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(bool live READ live NOTIFY liveChanged)
+    // What the view shows: CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, or the GamePad alone.
+    Q_PROPERTY(int screens READ screens WRITE setScreens NOTIFY screensChanged)
 
 public:
+    // What a view shows, as CafeUiScreens: both together, or the GamePad alone.
+    enum Screens { Tv = CAFE_UI_SCREEN_TV, Gamepad = CAFE_UI_SCREEN_GAMEPAD };
+    Q_ENUM(Screens)
     explicit GuestView(QQuickItem *parent = nullptr);
     ~GuestView() override;
     // Ends the hold on the host's queue. A grabbed frame never reaches afterFrameEnd.
     void releaseQueue();
     bool live() const { return has_frame; }
+    int screens() const { return screens_; }
+    void setScreens(int value);
     // The host has a new frame. Any thread.
     static void frameReady();
     static void setHost(const CafeUiHost *host);
+    // Whether a view of the guest has the keyboard focus, so keys reach the guest.
+    static bool hasInput();
 
 signals:
     void liveChanged();
+    void screensChanged();
 
 protected:
     QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override;
     void itemChange(ItemChange change, const ItemChangeData &value) override;
+    void focusInEvent(QFocusEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -34,5 +48,7 @@ private:
     void compose();
     void pointer(QMouseEvent *event, bool pressed);
     CafeUiFrame frame{};
-    bool has_frame = false, holding = false;
+    int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
+    std::atomic<bool> has_frame{false}, focused{false};
+    bool holding = false;
 };

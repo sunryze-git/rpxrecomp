@@ -9,6 +9,6 @@ pkgs.mkShell {
     shaderc openssl vulkan-headers vulkan-loader vulkan-memory-allocator vulkan-validation-layers zlib
   ];
   VK_ADD_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
-  QML2_IMPORT_PATH = "${pkgs.qt6.qtdeclarative}/lib/qt-6/qml";
+  CAFE_QML_DIR = "${pkgs.qt6.qtdeclarative}/lib/qt-6/qml";
   RECOMP_IN_SHELL = "1";
 }

@@ -9,6 +9,9 @@ Switch {
     property string label
     activeFocusOnTab: true
     Accessible.name: label
+    // click() reports the change through toggled, which toggle() does not.
+    Keys.onReturnPressed: click()
+    Keys.onEnterPressed: click()
 
     indicator: Rectangle {
         width: control.implicitWidth

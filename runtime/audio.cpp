@@ -22,7 +22,12 @@
 
 static std::atomic<float> g_master_volume{1.0f};
 
+static std::atomic<float> g_device_volume[2] = {1.0f, 1.0f};
+
 void audio_set_volume(float volume) { g_master_volume = std::clamp(volume, 0.0f, 1.0f); }
+void audio_set_device_volume(int device, float volume) {
+    if (device == 0 || device == 1) g_device_volume[device] = std::clamp(volume, 0.0f, 1.0f);
+}
 
 namespace {
 
@@ -516,16 +521,17 @@ void run_effects(Ax &ax, PPCContext *c, Bus buses[kDevices][kBuses], OutputBus o
 // and the GamePad's left and right into one stereo frame.
 void fold_down(const OutputBus output[kDevices], int16_t *out) {
     constexpr float kSide = 0.7071f;
+    const float tv_volume = g_device_volume[kTv], drc_volume = g_device_volume[1];
     for (int n = 0; n < kOutputSamples; n++) {
         float left = 0.0f, right = 0.0f;
         if (g_play[kTv]) {
             const OutputBus &tv = output[kTv];
-            left += tv[0][n] + kSide * (tv[2][n] + tv[4][n] + tv[5][n]);
-            right += tv[1][n] + kSide * (tv[3][n] + tv[4][n] + tv[5][n]);
+            left += tv_volume * (tv[0][n] + kSide * (tv[2][n] + tv[4][n] + tv[5][n]));
+            right += tv_volume * (tv[1][n] + kSide * (tv[3][n] + tv[4][n] + tv[5][n]));
         }
         if (g_play[1]) {
-            left += output[1][0][n];
-            right += output[1][1][n];
+            left += drc_volume * output[1][0][n];
+            right += drc_volume * output[1][1][n];
         }
         // Both devices playing the same sound add up, so leave headroom.
         float scale = g_play[kTv] && g_play[1] ? kSide : 1.0f;

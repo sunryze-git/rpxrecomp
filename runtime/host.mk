@@ -13,9 +13,16 @@ OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
 
 .SECONDARY:
 
-# Bundles resolve the runtime functions their code calls against the program's exported symbols.
-$(HOST)/cafe: $(OBJECTS) $(RUNTIME)/host.mk
-	$(CXX) -rdynamic -o $@ $(OBJECTS) -lm -lpthread $(shell pkg-config --libs $(RUNTIME_PACKAGES))
+# Qt generates and links the QML resources into the same executable as the runtime.
+UI := $(abspath $(RUNTIME)/../ui)
+UI_BUILD := $(abspath $(HOST))/qt
+$(HOST)/gx2_vk_host.o: CPPFLAGS += -DCAFE_WITH_QT
+
+.PHONY: host
+host: $(OBJECTS)
+	@cmake -S $(UI) -B $(UI_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	    -DCAFE_OBJECTS="$(abspath $(OBJECTS))" -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
+	@cmake --build $(UI_BUILD) $(if $(JOBS),--parallel $(JOBS))
 
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
 	@mkdir -p $(HOST)

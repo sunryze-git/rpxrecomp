@@ -15,8 +15,11 @@ struct ScreenLayout {
     int pixel_width = 0, pixel_height = 0;
 };
 
+// With both screens, swap puts the GamePad first (left or top) and gamepad_scale sizes its picture
+// against the TV's, from a fraction of it up to equal.
 inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pixel_width, int pixel_height,
-                                  float pixel_density, Arrangement arrangement = Arrangement::Auto) {
+                                  float pixel_density, Arrangement arrangement = Arrangement::Auto,
+                                  bool swap = false, double gamepad_scale = 1) {
     ScreenLayout layout{};
     layout.pixel_width = pixel_width;
     layout.pixel_height = pixel_height;
@@ -32,29 +35,30 @@ inline ScreenLayout screen_layout(SDL_Point tv_size, SDL_Point drc_size, int pix
         return layout;
     }
 
-    // Fit two equal-width panels, keeping each display's own aspect ratio.
-    double tv_ratio = aspect_height(tv_size), drc_ratio = aspect_height(drc_size);
+    // Fit the two panels, keeping each display's own aspect ratio.
+    const double scale = std::clamp(gamepad_scale, 0.1, 1.0);
+    double tv_ratio = aspect_height(tv_size), drc_ratio = aspect_height(drc_size) * scale;
     int gap = std::clamp<int>(std::lround(kScreenGap * pixel_density),
                               0, std::min(pixel_width, pixel_height) / 8);
-    double row_width = std::min((pixel_width - gap) / 2.0, pixel_height / std::max(tv_ratio, drc_ratio));
+    double row_width = std::min((pixel_width - gap) / (1 + scale), pixel_height / std::max(tv_ratio, drc_ratio));
     double stack_width = std::min(double(pixel_width), (pixel_height - gap) / (tv_ratio + drc_ratio));
     bool side_by_side = arrangement == Arrangement::Auto ? row_width >= stack_width
                                                           : arrangement == Arrangement::SideBySide;
     int w = (int)(side_by_side ? row_width : stack_width);
-    auto rect = [&](double ratio) {
-        return SDL_Rect{0, 0, w, (int)(w * ratio)};
-    };
-    layout.tv = rect(tv_ratio);
-    layout.drc = rect(drc_ratio);
+    const int drc_width = std::max(1, (int)(w * scale));
+    layout.tv = SDL_Rect{0, 0, w, (int)(w * aspect_height(tv_size))};
+    layout.drc = SDL_Rect{0, 0, drc_width, (int)(drc_width * aspect_height(drc_size))};
+    SDL_Rect &first = swap ? layout.drc : layout.tv, &second = swap ? layout.tv : layout.drc;
     if (side_by_side) {
-        layout.tv.x = (pixel_width - 2 * w - gap) / 2;
-        layout.drc.x = layout.tv.x + w + gap;
-        layout.tv.y = (pixel_height - layout.tv.h) / 2;
-        layout.drc.y = (pixel_height - layout.drc.h) / 2;
+        first.x = (pixel_width - first.w - second.w - gap) / 2;
+        second.x = first.x + first.w + gap;
+        first.y = (pixel_height - first.h) / 2;
+        second.y = (pixel_height - second.h) / 2;
     } else {
-        layout.tv.x = layout.drc.x = (pixel_width - w) / 2;
-        layout.tv.y = (pixel_height - layout.tv.h - layout.drc.h - gap) / 2;
-        layout.drc.y = layout.tv.y + layout.tv.h + gap;
+        first.x = (pixel_width - first.w) / 2;
+        second.x = (pixel_width - second.w) / 2;
+        first.y = (pixel_height - first.h - second.h - gap) / 2;
+        second.y = first.y + first.h + gap;
     }
     return layout;
 }

@@ -1,6 +1,10 @@
 #pragma once
+#include "display_gamepad.h"
 #include "display_geometry.h"
 #include "runtime.h"
+#include <array>
+#include <atomic>
+#include <string_view>
 
 namespace display {
 
@@ -31,31 +35,72 @@ inline void on_key(SDL_Keycode key, bool down) {
     on_button(button, down);
 }
 
-// The same keys as Qt::Key values.
-inline void on_qt_key(int key, bool down) {
-    uint32_t button = 0;
-    switch (key) {
-    case 0x5a: button = 0x8000; break; // Z
-    case 0x58: button = 0x4000; break; // X
-    case 0x41: button = 0x2000; break; // A
-    case 0x53: button = 0x1000; break; // S
-    case 0x01000012: button = 0x0800; break; // Left
-    case 0x01000014: button = 0x0400; break; // Right
-    case 0x01000013: button = 0x0200; break; // Up
-    case 0x01000015: button = 0x0100; break; // Down
-    case 0x51: button = 0x0020; break; // Q
-    case 0x57: button = 0x0010; break; // W
-    case 0x01000004: case 0x01000005: button = 0x0008; break; // Return, Enter
-    case 0x01000003: button = 0x0004; break; // Backspace
-    case 0x48: button = 0x0002; break; // H
-    }
-    on_button(button, down);
+// The controller's buttons and sticks, which the keyboard's buttons add to.
+inline void on_pad(const pad::PadState &state) {
+    g_input.pad_buttons = state.buttons;
+    g_input.left_x = state.left_x;
+    g_input.left_y = state.left_y;
+    g_input.right_x = state.right_x;
+    g_input.right_y = state.right_y;
 }
+
+// The keyboard's buttons as the interface lists them, with their Qt::Key values: the arrows are the
+// +Control Pad, Z/X/A/S are A/B/X/Y, Q/W are L/R, Return is +, Backspace is - and H is HOME. ZL and ZR
+// start unbound.
+struct KeyBinding {
+    const char *id;
+    uint32_t button;
+    int key;
+};
+inline constexpr int kQtKeyEnter = 0x01000005;
+inline constexpr KeyBinding kKeyBindings[] = {
+    {"a", pad::kA, 0x5a},        {"b", pad::kB, 0x58},          {"x", pad::kX, 0x41},
+    {"y", pad::kY, 0x53},        {"up", pad::kUp, 0x01000013},  {"down", pad::kDown, 0x01000015},
+    {"left", pad::kLeft, 0x01000012}, {"right", pad::kRight, 0x01000014}, {"l", pad::kL, 0x51},
+    {"r", pad::kR, 0x57},        {"zl", pad::kZL, 0},           {"zr", pad::kZR, 0},
+    {"plus", pad::kPlus, pad::kKeyReturn}, {"minus", pad::kMinus, 0x01000003}, {"home", pad::kHome, 0x48},
+};
+
+// Which key presses which button. Any thread.
+class KeyBindings {
+    std::array<std::atomic<int>, std::size(kKeyBindings)> keys;
+
+public:
+    KeyBindings() { reset(); }
+    void reset() {
+        for (size_t i = 0; i < keys.size(); i++) keys[i] = kKeyBindings[i].key;
+    }
+    enum class Result { Unknown, Same, Changed };
+    // A key of 0 unbinds.
+    Result set(std::string_view id, int key) {
+        for (size_t i = 0; i < keys.size(); i++)
+            if (id == kKeyBindings[i].id) return keys[i].exchange(key) == key ? Result::Same : Result::Changed;
+        return Result::Unknown;
+    }
+    uint32_t buttons(int key) const {
+        if (key == kQtKeyEnter) key = pad::kKeyReturn;
+        uint32_t result = 0;
+        for (size_t i = 0; key && i < keys.size(); i++)
+            if (keys[i] == key) result |= kKeyBindings[i].button;
+        return result;
+    }
+};
+inline KeyBindings g_keys;
+
+// The keys as Qt::Key values.
+inline void on_qt_key(int key, bool down) { on_button(g_keys.buttons(key), down); }
+
+// Whether the mouse over the GamePad picture works as the stylus.
+inline std::atomic<bool> g_stylus{true};
 
 // The mouse over the GamePad picture is the stylus. x and y are in window coordinates.
 inline void on_pointer(const ScreenLayout &layout, float x, float y, float window_width,
                        float window_height, bool pressed) {
     if (window_width <= 0 || window_height <= 0) return;
+    if (!g_stylus) {
+        g_input.touched = false;
+        return;
+    }
     float dx = x * layout.pixel_width / window_width - layout.drc.x;
     float dy = y * layout.pixel_height / window_height - layout.drc.y;
     if (dx >= 0 && dx < layout.drc.w && dy >= 0 && dy < layout.drc.h) {

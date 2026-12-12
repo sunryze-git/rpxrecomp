@@ -39,11 +39,10 @@ the foreground from root and hands it straight back.
 
 ## Booting the whole system
 
-`build/recomp/host/cafe` with no arguments runs root from `build/recomp/root` and the titles of every
-bundle in `build/recomp/bundles`, on the user's NAND.
-
-In a window with the Qt library, it first shows the title library and starts the system on the title
-you launch. Without the library it starts the system at once.
+With no arguments, `build/recomp/host/cafe` shows a library of titles from
+`build/recomp/bundles`. Choosing one boots `build/recomp/root` on the user's NAND and overrides
+the coldboot title for that run. SDL and offscreen runs boot immediately, as does setting
+`RECOMP_COLDBOOT_TITLE`.
 
 1. Root starts the HOME Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as
    process 5.

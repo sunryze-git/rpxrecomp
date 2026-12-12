@@ -25,7 +25,7 @@ struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
 };
-// Whether the application window (libcafe_ui.so) is available.
+// Whether the host will use its Qt window.
 bool has_window();
 // Before run: the window starts with this library instead of a running title.
 void set_library(Library library);

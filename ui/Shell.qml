@@ -8,6 +8,7 @@ Item {
     property bool running: false
     property bool starting: false
     property string runningTitle
+    property string runningId
     signal launch(string titleId, string name)
     signal resume
     signal stop
@@ -15,6 +16,38 @@ Item {
     QtObject {
         id: nav
         property int current: 0
+    }
+
+    // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
+    // tabs and then closes the menu, and L and R change tabs.
+    function inPage(item) {
+        for (let parent = item; parent; parent = parent.parent)
+            if (parent === pages) return true
+        return false
+    }
+    function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
+    function step(forward) {
+        const current = Window.window.activeFocusItem
+        const from = current && inPage(current) ? current : pages.item
+        const next = from?.nextItemInFocusChain(forward)
+        if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+        else if (!forward) focusTab()
+    }
+    function switchTab(by) {
+        nav.current = Math.max(0, Math.min(tabItems.count - 1, nav.current + by))
+        focusTab()
+    }
+    Keys.onPressed: event => {
+        event.accepted = true
+        if (event.key === Qt.Key_Down) step(true)
+        else if (event.key === Qt.Key_Up) step(false)
+        else if (event.key === Qt.Key_PageUp) switchTab(-1)
+        else if (event.key === Qt.Key_PageDown) switchTab(1)
+        else if (event.key === Qt.Key_Back) {
+            const current = Window.window.activeFocusItem
+            if (current && inPage(current)) focusTab()
+            else if (running) resume()
+        } else event.accepted = false
     }
 
     Item {
@@ -49,6 +82,7 @@ Item {
                     activeFocusOnTab: true
                     Keys.onReturnPressed: nav.current = index
                     Keys.onSpacePressed: nav.current = index
+                    Keys.onDownPressed: shell.step(true)
                     Keys.onLeftPressed: tabItems.itemAt(Math.max(0, index - 1)).forceActiveFocus()
                     Keys.onRightPressed: tabItems.itemAt(Math.min(tabItems.count - 1, index + 1)).forceActiveFocus()
                     Accessible.role: Accessible.PageTab
@@ -79,7 +113,7 @@ Item {
         }
 
         Rectangle {
-            readonly property Item target: tabItems.itemAt(nav.current)
+            readonly property Item target: tabItems.count > nav.current ? tabItems.itemAt(nav.current) : null
             y: bar.height - 2
             height: 2
             radius: 1
@@ -110,7 +144,9 @@ Item {
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: shell.width >= 700 || shell.running
+                    width: Math.min(implicitWidth, Math.max(0, shell.width - tabs.x - tabs.width - (shell.running ? 310 : 150)))
+                    elide: Text.ElideRight
+                    visible: width > 40
                     text: shell.running ? shell.runningTitle : NandStore.exists ? "NAND ready" : "No NAND"
                     color: Theme.muted
                     font.pixelSize: Theme.tBody
@@ -153,8 +189,17 @@ Item {
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
-    Component { id: library; Library { running: shell.running; starting: shell.starting; onLaunch: (id, name) => shell.launch(id, name) } }
+    Component {
+        id: library
+        Library {
+            running: shell.running
+            runningId: shell.runningId
+            starting: shell.starting
+            onLaunch: (id, name) => shell.launch(id, name)
+            onResume: shell.resume()
+        }
+    }
     Component { id: nandPage; Nand { running: shell.running || shell.starting } }
-    Component { id: settingsPage; Settings {} }
+    Component { id: settingsPage; Settings { running: shell.running || shell.starting } }
     Component { id: logsPage; Logs {} }
 }

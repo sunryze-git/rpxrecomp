@@ -10,6 +10,7 @@ class NandStore : public QObject {
     QML_ELEMENT
     QML_SINGLETON
     Q_PROPERTY(QString path READ path CONSTANT)
+    Q_PROPERTY(bool canVerify READ canVerify CONSTANT)
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(int built READ built CONSTANT)
@@ -23,6 +24,7 @@ public:
     static void setHost(const CafeUiHost *host);
 
     QString path() const { return root; }
+    bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
     int titles() const { return installed; }
     int built() const;
@@ -33,7 +35,7 @@ public:
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void verify();
     Q_INVOKABLE void initialize();
-    // Erases the NAND and creates it again from the dump.
+    // Moves the NAND aside before creating a new one from the dump.
     Q_INVOKABLE void reset();
 
 signals:

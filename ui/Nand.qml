@@ -28,7 +28,7 @@ Item {
             CafeButton {
                 visible: NandStore.exists
                 text: "Verify"
-                enabled: !page.locked
+                enabled: !page.locked && NandStore.canVerify
                 onClicked: NandStore.verify()
             }
             CafeButton {
@@ -46,8 +46,8 @@ Item {
         SettingRow {
             visible: NandStore.exists
             title: "Reset"
-            detail: page.confirming ? "This erases every save and setting in the NAND, then recreates it from your dump."
-                                    : "Erase the NAND and start again from your dump"
+            detail: page.confirming ? "Keep the current NAND as a .backup and create a fresh one?"
+                                    : "Back up saves and settings, then start again from your dump"
             Row {
                 spacing: Theme.s2
                 CafeButton {
@@ -56,7 +56,7 @@ Item {
                     onClicked: page.confirming = false
                 }
                 CafeButton {
-                    text: page.confirming ? "Erase and recreate" : "Reset…"
+                    text: page.confirming ? "Back up and reset" : "Reset…"
                     danger: true
                     enabled: !page.locked && page.ready
                     onClicked: {

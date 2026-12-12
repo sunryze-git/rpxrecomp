@@ -5,6 +5,7 @@
 // stops the main thread's use of SDL.
 //
 #include "display.h"
+#include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "runtime.h"
 #include <chrono>
@@ -17,6 +18,7 @@ InputState g_input;
 Process::Process(bool) {}
 Process::~Process() = default;
 void audio_set_volume(float) {}
+void audio_set_device_volume(int, float) {}
 void log_line(const char *format, ...) {
     va_list args;
     va_start(args,format);
@@ -133,6 +135,58 @@ bool buttons_become(uint32_t buttons) {
     return false;
 }
 
+// The stylus in a window that shows the GamePad alone, and in one that shows only the TV.
+void test_pointer() {
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    display::on_pointer(gamepad, 500, 250, 1000, 500, true);
+    CHECK(g_input.touched && std::abs(g_input.touch_x - 640) <= 2 && std::abs(g_input.touch_y - 360) <= 2);
+    display::on_pointer(gamepad, 10, 10, 1000, 500, true); // in the bars beside the picture
+    CHECK(!g_input.touched);
+    const auto tv = display::screen_layout({1280, 720}, {0, 0}, 1000, 500, 1.0f);
+    display::on_pointer(tv, 500, 250, 1000, 500, true);
+    CHECK(!g_input.touched);
+}
+
+// The Qt keys of the application window: the defaults, a rebinding, and the stylus switched off.
+void test_bindings() {
+    g_input.buttons = 0;
+    display::on_qt_key(0x5a, true); // Z
+    display::on_qt_key(0x01000005, true); // the keypad's Enter is Return
+    CHECK(g_input.buttons == (0x8000 | 0x0008));
+    display::on_qt_key(0x5a, false);
+    display::on_qt_key(0x01000005, false);
+    CHECK(g_input.buttons == 0);
+
+    CHECK(display::g_keys.set("a", 0x4d) == display::KeyBindings::Result::Changed); // M
+    CHECK(display::g_keys.set("a", 0x4d) == display::KeyBindings::Result::Same);
+    display::on_qt_key(0x5a, true);
+    CHECK(g_input.buttons == 0); // Z no longer presses anything
+    display::on_qt_key(0x4d, true);
+    CHECK(g_input.buttons == 0x8000);
+    display::on_qt_key(0x4d, false);
+    CHECK(display::g_keys.set("zl", 0x45) == display::KeyBindings::Result::Changed); // E, which starts unbound
+    display::on_qt_key(0x45, true);
+    CHECK(g_input.buttons == 0x0080);
+    display::on_qt_key(0x45, false);
+    CHECK(display::g_keys.set("nothing", 1) == display::KeyBindings::Result::Unknown);
+    CHECK(display::g_keys.set("zl", 0) == display::KeyBindings::Result::Changed); // unbinding leaves key 0 pressing nothing
+    display::on_qt_key(0, true);
+    CHECK(g_input.buttons == 0);
+    display::g_keys.reset();
+    display::on_qt_key(0x5a, true);
+    CHECK(g_input.buttons == 0x8000);
+    display::on_qt_key(0x5a, false);
+
+    display::g_stylus = false;
+    const auto gamepad = display::screen_layout({0, 0}, {854, 480}, 1000, 500, 1.0f);
+    display::on_pointer(gamepad, 500, 250, 1000, 500, true);
+    CHECK(!g_input.touched);
+    display::g_stylus = true;
+    display::on_pointer(gamepad, 500, 250, 1000, 500, true);
+    CHECK(g_input.touched);
+    display::on_pointer(gamepad, 500, 250, 1000, 500, false);
+}
+
 void test_events() {
     push_key(SDLK_Z, true);
     CHECK(buttons_become(0x8000));
@@ -152,6 +206,8 @@ int main(int argc, char **argv) {
     setenv("SDL_VIDEO_DRIVER", "offscreen", 1);
     bool stop = argc > 1 && !strcmp(argv[1], "stop");
     test_selection();
+    test_pointer();
+    test_bindings();
     std::thread worker([stop] {
         auto graphics = display::open_vulkan();
         if (stop) {

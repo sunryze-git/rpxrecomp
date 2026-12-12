@@ -578,7 +578,7 @@ void Recorder::resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2
     vkCmdResolveImage(commands(),from->handle,src,to->handle,dst,1,&region);
 }
 
-void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect) try {
+void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkFilter filter) try {
     validate(from);
     validate(to);
     if (!rect.extent.width || !rect.extent.height) return;
@@ -591,7 +591,7 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect) try
     region.srcOffsets[1] = {int32_t(from->extent.width), int32_t(from->extent.height), 1};
     region.dstOffsets[0] = {rect.offset.x, rect.offset.y, 0};
     region.dstOffsets[1] = {rect.offset.x + int32_t(rect.extent.width), rect.offset.y + int32_t(rect.extent.height), 1};
-    vkCmdBlitImage(begin().commands, from->handle, src, to->handle, dst, 1, &region, VK_FILTER_LINEAR);
+    vkCmdBlitImage(begin().commands, from->handle, src, to->handle, dst, 1, &region, filter);
 } catch (const Error &) {
     discard();
     throw;

@@ -794,7 +794,7 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
-void find_titles() {
+void find_titles(bool required) {
     namespace fs = std::filesystem;
     if (!g_titles.empty()) return;
     std::string bundles = system_directory("RECOMP_BUNDLES", "bundles");
@@ -807,7 +807,7 @@ void find_titles() {
                 g_titles[bundle->title_id] = bundle;
             }
     }
-    if (g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
+    if (required && g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
 }
 
 bool has_title(uint64_t title_id) { return g_titles.contains(title_id); }
@@ -836,7 +836,7 @@ void start_console(const char *argument) {
     bool system = argument == nullptr;
     const RecompBundle *bundle = load_program(program_path(system ? system_directory("RECOMP_ROOT", "root") : argument));
     if (system) {
-        find_titles();
+        find_titles(true);
         kernel::boot_system({load_title, start_program, coldboot_title, display::set_owner, has_title});
     }
     // The process's threads run until exit, so it is never destroyed.
@@ -872,7 +872,13 @@ display::Library make_library() {
     }
     library.launch = [](uint64_t title) {
         g_coldboot_choice = title;
-        std::thread([] { start_console(nullptr); }).detach();
+        std::thread([] {
+            try {
+                start_console(nullptr);
+            } catch (const std::exception &error) {
+                fatal("cannot start the console: %s", error.what());
+            }
+        }).detach();
     };
     return library;
 }
@@ -892,9 +898,11 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &g_boot_time);
 
     crash_init();
+    // Apply saved engine settings before starting the guest.
+    const bool window = display::has_window();
     // With the application window and nothing chosen on the command line, the library comes first.
-    if (argc == 1 && display::has_window() && !getenv("RECOMP_COLDBOOT_TITLE")) {
-        find_titles();
+    if (argc == 1 && window && !getenv("RECOMP_COLDBOOT_TITLE")) {
+        find_titles(false);
         display::set_library(make_library());
         threads_run_display();
     }

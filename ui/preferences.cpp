@@ -1,69 +1,176 @@
 #include "preferences.h"
+#include <QKeySequence>
 #include <algorithm>
+#include <vector>
 
 namespace {
 const CafeUiHost *host;
+
+// A setting: where it is kept (group/name), its default and range, the host key it is sent under (none
+// when the interface handles it alone), and the environment variable a non-default value sets for the
+// next start.
+struct Entry {
+    const char *name, *group;
+    QVariant fallback;
+    double min = 0, max = 0;
+    const char *host_key = nullptr, *env = nullptr, *env_value = nullptr;
+};
+
+const std::vector<Entry> &entries() {
+    static const std::vector<Entry> list = [] {
+        std::vector<Entry> result = {
+            {"gamepad", "display", 0, 0, 2},
+            {"arrangement", "display", 0, 0, 2, "arrangement"},
+            {"swapScreens", "display", false, 0, 0, "swapScreens"},
+            {"gamepadSize", "display", 1.0, 0.4, 1, "gamepadSize"},
+            {"sharp", "display", false, 0, 0, "sharp"},
+            {"fullscreen", "display", false},
+
+            {"volume", "audio", 1.0, 0, 1},
+            {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},
+            {"volumeGamepad", "audio", 1.0, 0, 1, "volume.gamepad"},
+            {"muteWhileMenu", "audio", false},
+            {"muteInBackground", "audio", false},
+
+            {"deadzone", "controls", 0.1, 0, 0.5, "pad.deadzone"},
+            {"trigger", "controls", 0.5, 0.1, 0.9, "pad.trigger"},
+            {"faces", "controls", 0, 0, 1, "pad.faces"},
+            {"swapSticks", "controls", false, 0, 0, "pad.swapSticks"},
+            {"invertLeftY", "controls", false, 0, 0, "pad.invertLeftY"},
+            {"invertRightY", "controls", false, 0, 0, "pad.invertRightY"},
+            {"stylus", "controls", true, 0, 0, "stylus"},
+
+            {"theme", "appearance", 0, 0, 3},
+            {"corners", "appearance", 1, 0, 2},
+            {"blur", "appearance", 1.0, 0.3, 1},
+
+            {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1"},
+            {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0"},
+            {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1"},
+        };
+        // The keyboard's defaults are the host's (kKeyBindings in display_controls.h).
+        const struct { const char *name; int key; } keys[] = {
+            {"bind.a", Qt::Key_Z}, {"bind.b", Qt::Key_X}, {"bind.x", Qt::Key_A}, {"bind.y", Qt::Key_S},
+            {"bind.up", Qt::Key_Up}, {"bind.down", Qt::Key_Down}, {"bind.left", Qt::Key_Left},
+            {"bind.right", Qt::Key_Right}, {"bind.l", Qt::Key_Q}, {"bind.r", Qt::Key_W}, {"bind.zl", 0},
+            {"bind.zr", 0}, {"bind.plus", Qt::Key_Return}, {"bind.minus", Qt::Key_Backspace},
+            {"bind.home", Qt::Key_H},
+        };
+        for (const auto &key : keys) result.push_back({key.name, "keyboard", key.key, 0, Qt::Key_unknown, key.name});
+        return result;
+    }();
+    return list;
 }
+
+const Entry *find(const QString &name) {
+    for (const Entry &entry : entries())
+        if (name == entry.name) return &entry;
+    return nullptr;
+}
+
+QString path(const Entry &entry) { return QString("%1/%2").arg(entry.group, entry.name); }
+
+QVariant normalized(const Entry &entry, const QVariant &value) {
+    switch (entry.fallback.typeId()) {
+    case QMetaType::Bool: return value.toBool();
+    case QMetaType::Int: return std::clamp(value.toInt(), int(entry.min), int(entry.max));
+    default: return std::clamp(value.toDouble(), entry.min, entry.max);
+    }
+}
+} // namespace
 
 void Preferences::setHost(const CafeUiHost *value) { host = value; }
 
-Preferences::Preferences(QObject *parent)
-    : QObject(parent), settings("cafe", "cafe"),
-      volume_(std::clamp(settings.value("audio/volume", 1.0).toDouble(), 0.0, 1.0)),
-      blur_(std::clamp(settings.value("appearance/blur", 1.0).toDouble(), 0.3, 1.0)),
-      mute_while_menu(settings.value("audio/muteWhileMenu", false).toBool()),
-      gamepad_(std::clamp(settings.value("display/gamepad", 0).toInt(), 0, 1)),
-      arrangement_(std::clamp(settings.value("display/arrangement", 0).toInt(), 0, 2)),
-      corners_(std::clamp(settings.value("appearance/corners", 1).toInt(), 0, 2)),
-      theme_(std::clamp(settings.value("appearance/theme", 0).toInt(), 0, 3)) {
-    apply();
+Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "cafe") {
+    for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
+    started = current;
+    for (const Entry &entry : entries()) send(entry.name);
 }
 
-void Preferences::apply() {
-    host->setting(host->user, "volume", mute_while_menu && menu_open ? 0.0 : volume_);
-    host->setting(host->user, "gamepad", gamepad_ == 0 ? 1 : 0);
-    host->setting(host->user, "arrangement", arrangement_);
+void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
+    QSettings saved("cafe", "cafe");
+    for (const Entry &entry : entries())
+        if (entry.env && normalized(entry, saved.value(path(entry), entry.fallback)) != entry.fallback)
+            set(entry.env, entry.env_value);
 }
 
-template<class T> void Preferences::store(const char *key, T value) {
-    settings.setValue(key, value);
-    apply();
+void Preferences::sendVolume() {
+    const bool muted = (current["muteWhileMenu"].toBool() && menu_open) ||
+                       (current["muteInBackground"].toBool() && !app_active);
+    host->setting(host->user, "volume", muted ? 0.0 : current["volume"].toDouble());
+}
+
+void Preferences::send(const QString &name) {
+    if (name == "volume" || name == "muteWhileMenu" || name == "muteInBackground") return sendVolume();
+    if (name == "gamepad") {
+        // In window, hidden, separate window.
+        constexpr double placement[] = {1, 0, 2};
+        return host->setting(host->user, "gamepad", placement[std::clamp(current[name].toInt(), 0, 2)]);
+    }
+    if (const Entry *entry = find(name); entry && entry->host_key)
+        host->setting(host->user, entry->host_key, current[name].toDouble());
+}
+
+void Preferences::set(const QString &key, const QVariant &value) {
+    const Entry *entry = find(key);
+    if (!entry) return;
+    const QVariant next = normalized(*entry, value);
+    if (next == current[key]) return;
+    current[key] = next;
+    settings.setValue(path(*entry), next);
+    send(key);
     emit changed();
 }
 
-void Preferences::setVolume(double value) {
-    value = std::clamp(value, 0.0, 1.0);
-    if (value != volume_) store("audio/volume", volume_ = value);
+void Preferences::reset(const QString &group) {
+    for (const Entry &entry : entries())
+        if (group == entry.group) set(entry.name, entry.fallback);
 }
 
-void Preferences::setMuteWhileMenu(bool value) {
-    if (value != mute_while_menu) store("audio/muteWhileMenu", mute_while_menu = value);
+void Preferences::bind(const QString &button, int key) {
+    const QString name = "bind." + button;
+    if (!find(name)) return;
+    if (key == Qt::Key_Enter) key = Qt::Key_Return;
+    const QVariant previous = current[name];
+    if (key) {
+        for (const Entry &entry : entries())
+            if (QString(entry.group) == "keyboard" && entry.name != name && current[entry.name].toInt() == key)
+                set(entry.name, previous);
+    }
+    set(name, key);
 }
 
-void Preferences::setGamepad(int value) {
-    if (value != gamepad_) store("display/gamepad", gamepad_ = value);
+QString Preferences::keyName(int key) const {
+    return key ? QKeySequence(key).toString(QKeySequence::NativeText) : QString("Not set");
 }
 
-void Preferences::setArrangement(int value) {
-    if (value != arrangement_) store("display/arrangement", arrangement_ = value);
+bool Preferences::restartNeeded() const {
+    return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
+        return QString(entry.group) == "engine" && current[entry.name] != started[entry.name];
+    });
 }
 
-void Preferences::setCorners(int value) {
-    if (value != corners_) store("appearance/corners", corners_ = value);
-}
-
-void Preferences::setTheme(int value) {
-    if (value != theme_) store("appearance/theme", theme_ = value);
-}
-
-void Preferences::setBlur(double value) {
-    value = std::clamp(value, 0.3, 1.0);
-    if (value != blur_) store("appearance/blur", blur_ = value);
+void Preferences::restart() {
+    settings.sync();
+    host->restart(host->user);
 }
 
 void Preferences::setMenuOpen(bool value) {
     if (value == menu_open) return;
     menu_open = value;
-    apply();
+    sendVolume();
+    emit changed();
+}
+
+void Preferences::setAppActive(bool value) {
+    if (value == app_active) return;
+    app_active = value;
+    sendVolume();
+    emit changed();
+}
+
+void Preferences::setCapturing(bool value) {
+    if (value == capture) return;
+    capture = value;
     emit changed();
 }
