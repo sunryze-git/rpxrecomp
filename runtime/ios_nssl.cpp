@@ -579,11 +579,6 @@ class Nssl : public ios::Device {
         return kGeneric;
     }
 
-    int32_t offline(uint32_t command) {
-        if (reported.insert(command | 0x80000000u).second) log_line("nssl: command 0x%x fails, as offline", command);
-        return kGeneric;
-    }
-
 public:
     int32_t open(const char *, uint32_t) override {
         int32_t fd = next_session++;
@@ -596,14 +591,12 @@ public:
     int32_t ioctl(int32_t fd, const ios::Ioctl &request) override {
         auto found = sessions.find(fd);
         if (found == sessions.end()) return ios::kInvalid;
-        if (!net::online()) return offline(request.cmd);
         return command(found->second, request);
     }
 
     int32_t ioctlv(int32_t fd, const ios::Ioctlv &request) override {
         auto found = sessions.find(fd);
         if (found == sessions.end()) return ios::kInvalid;
-        if (!net::online()) return offline(request.cmd);
         return vector_command(found->second, request);
     }
 };

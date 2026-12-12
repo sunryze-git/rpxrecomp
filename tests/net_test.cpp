@@ -572,9 +572,8 @@ void test_nssl_export(int32_t nssl, const TestCert &test) {
     CHECK(ioctl(nssl, 2, kAnswer, 4) == 0);
 }
 
-void test_nssl(int32_t handle) {
-    TestCert test = make_cert();
-    // The console's store, with the test certificate as server CA 100 in group 1.
+// The console's store, with the test certificate as server CA 100 in group 1.
+void write_store(const TestCert &test) {
     std::string content = g_vol + "/storage_mlc01/sys/title/0005001b/10054000/content";
     // It is also exportable client certificate 6, whose stored key the runtime cannot read.
     std::filesystem::create_directories(content + "/scerts");
@@ -589,7 +588,11 @@ void test_nssl(int32_t handle) {
            "id = 8;  type = 2;  encoding = 1; properties = 0x1; paths = ccerts/TEST.der,ccerts/TEST.aes; groups= 0;\n"
            "id = 100;  type = 1;  encoding = 1; properties = 0x2; paths = scerts/TEST.der; pid= -4; groups= 1;\n"
            "id = 101;  type = 1;  encoding = 1; properties = 0x0; paths = scerts/TEST.der; pid= -4; groups= 4;\n";
+}
 
+void test_nssl(int32_t handle) {
+    TestCert test = make_cert();
+    write_store(test);
     SSL_CTX *server_context = SSL_CTX_new(TLS_server_method());
     SSL_CTX_use_certificate(server_context, test.cert);
     SSL_CTX_use_PrivateKey(server_context, test.key);
@@ -733,8 +736,16 @@ void test_offline() {
     CHECK(handle >= 0);
     CHECK(guest_socket(handle, 1) == kNetUnreach);
     int32_t nssl = open_device("/dev/nsec/nssl");
+    // NSSL needs no network until a connection, which needs a socket.
     put_words(kBlock, {0});
-    CHECK(ioctl(nssl, 1, kBlock, 4) == -1);
+    CHECK(ioctl(nssl, 1, kBlock, 4) >= 0);
+    TestCert test = make_cert();
+    write_store(test);
+    put_words(kBlock, {100});
+    put_vectors({{kBlock, 4}, {0, 0}, {kAnswer, 8}});
+    CHECK(ioctlv(nssl, 22, 1, 2) == 0 && ld32(kAnswer + 4) == test.der.size());
+    X509_free(test.cert);
+    EVP_PKEY_free(test.key);
 }
 
 } // namespace
