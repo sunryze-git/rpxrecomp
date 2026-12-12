@@ -101,7 +101,12 @@ std::vector<Attribute> &attributes() {
             {"RAM", "PPCSize", 2, kHasDefault, doubleword(0x68000000)},
             {"RAM", "disable_2ndrank", 2, kWrites, {}},
             // Seconds since 2000-01-01, the kernel's calendar (iosu.cpp).
-            {"RTC", "RTC_COUNTER", 0, kReads, zeros(4), [](uint32_t out) { st32(out, (uint32_t)(time(nullptr) - 946684800)); }},
+            {"RTC", "RTC_COUNTER", 0, kReads, zeros(4), [](uint32_t out) {
+                uint32_t secs = guest_clock::enabled()
+                    ? (uint32_t)(guest_clock::fixed_os_time() / guest_clock::kTicksPerSecond)
+                    : (uint32_t)(time(nullptr) - 946684800);
+                st32(out, secs);
+            }},
             // The RTC's alive marker in its SRAM, which ACP checks and sets. It starts cleared, as after a
             // loss of power.
             {"RTC", "CANARY", 0, kReads | kWrites | kInitializes, zeros(4)},

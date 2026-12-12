@@ -29,6 +29,20 @@ std::string default_output_dir() {
     return ".";
 }
 
+std::string default_shot_dir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (const char *dir = getenv("RECOMP_SHOT_DIR"); dir && *dir) {
+        fs::create_directories(dir, ec);
+        return dir;
+    }
+    return default_output_dir();
+}
+
+std::string shot_output_path(const std::string &filename) {
+    return (std::filesystem::path(default_shot_dir()) / filename).string();
+}
+
 namespace {
 
 // RECOMP_<name>_LOG as a file, "-" as the terminal, or the fallback when unset.

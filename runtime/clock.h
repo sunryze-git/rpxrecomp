@@ -1,0 +1,193 @@
+// Optional frame-locked guest clock (RECOMP_FRAME_CLOCK) for deterministic title captures.
+// When enabled, guest timebase and calendar time start from a fixed RTC epoch and advance from
+// the rendered frame count (60 Hz) instead of host wall time, so slower boots and shader compiles
+// reach each capture frame at the same guest timestamp.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+
+namespace guest_clock {
+
+inline constexpr int64_t kEpochOffset = 946684800;        // 2000-01-01 00:00:00 UTC
+inline constexpr int64_t kDefaultFixedEpoch = 1767268800; // 2026-01-01 12:00:00 UTC
+inline constexpr uint64_t kTicksPerSecond = 248625000 / 4;
+inline constexpr uint64_t kTicksPerFrame = kTicksPerSecond / 60;
+inline constexpr uint64_t kCatchupStepTicks = kTicksPerFrame / 4;
+inline constexpr uint64_t kIdleQuiescenceNs = 20'000'000ull;
+
+struct State {
+    bool enabled = false;
+    int64_t start_epoch = kDefaultFixedEpoch;
+    std::atomic<uint64_t> ticks{0};
+    std::atomic<uint32_t> frame{0};
+    std::atomic<uint32_t> paused{0};
+    std::atomic<uint64_t> last_frame_host_ns{0};
+    std::atomic<uint64_t> last_idle_ns{0};
+    std::atomic<int64_t> adjustment{0};
+    timespec boot_mono{};
+
+    State() {
+        clock_gettime(CLOCK_MONOTONIC, &boot_mono);
+        configure(getenv("RECOMP_FRAME_CLOCK"));
+    }
+
+    void configure(const char *env) {
+        enabled = false;
+        start_epoch = kDefaultFixedEpoch;
+        ticks.store(0, std::memory_order_relaxed);
+        frame.store(0, std::memory_order_relaxed);
+        paused.store(0, std::memory_order_relaxed);
+        last_frame_host_ns.store(0, std::memory_order_relaxed);
+        last_idle_ns.store(0, std::memory_order_relaxed);
+        adjustment.store(0, std::memory_order_relaxed);
+        if (!env || !*env) return;
+        char *end = nullptr;
+        long long val = strtoll(env, &end, 10);
+        if (end == env || val <= 0) return;
+        enabled = true;
+        if (val >= kEpochOffset) start_epoch = val;
+    }
+};
+
+inline State &state() {
+    static State s;
+    return s;
+}
+
+inline uint64_t host_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+}
+
+inline uint64_t host_ticks() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const timespec &boot = state().boot_mono;
+    int64_t seconds = now.tv_sec - boot.tv_sec;
+    int64_t nanos = now.tv_nsec - boot.tv_nsec;
+    return (uint64_t)(seconds * (int64_t)kTicksPerSecond + nanos * (int64_t)kTicksPerSecond / 1000000000);
+}
+
+inline bool enabled() { return state().enabled; }
+inline int64_t fixed_epoch() { return state().start_epoch; }
+
+inline uint64_t ticks() {
+    if (!enabled()) return host_ticks();
+    return state().ticks.load(std::memory_order_acquire);
+}
+
+inline uint64_t frame_target_ticks(uint32_t frame) {
+    return (uint64_t)frame * kTicksPerSecond / 60;
+}
+
+inline uint64_t advance_to(uint64_t target) {
+    auto &t = state().ticks;
+    uint64_t cur = t.load(std::memory_order_acquire);
+    while (target > cur &&
+           !t.compare_exchange_weak(cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    return cur > target ? cur : target;
+}
+
+inline void on_frame(uint32_t frame) {
+    auto &s = state();
+    if (!s.enabled) return;
+    uint64_t now = host_ns();
+    s.frame.store(frame, std::memory_order_release);
+    s.last_frame_host_ns.store(now, std::memory_order_release);
+    s.last_idle_ns.store(now, std::memory_order_release);
+    uint64_t target = frame_target_ticks(frame);
+    uint64_t cur = s.ticks.load(std::memory_order_acquire);
+    // Once frame_target_ticks catches up to any boot idle ticks, lock directly onto frame time.
+    // While boot idle ticks are still ahead, step by 1/4 frame so vsync keeps progressing while
+    // closing the gap by 3/4 of a frame on every swap.
+    if (target > cur) advance_to(target);
+    else advance_to(cur + kCatchupStepTicks);
+}
+
+// Guest sleep duration for avm::vsync_thread in frame-clock mode: matches on_frame()'s step.
+inline uint64_t vsync_sleep_ns() {
+    auto &s = state();
+    uint32_t frame = s.frame.load(std::memory_order_acquire);
+    uint64_t cur = s.ticks.load(std::memory_order_acquire);
+    uint64_t next_target = frame_target_ticks(frame + 1);
+    uint64_t step = next_target > cur ? std::min(next_target - cur, kTicksPerFrame) : kCatchupStepTicks;
+    return step * 1000000000ull / kTicksPerSecond;
+}
+
+struct PauseGuard {
+    bool active;
+    PauseGuard() : active(enabled()) {
+        if (active) state().paused.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void release() {
+        if (active) {
+            auto &s = state();
+            if (s.paused.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                // Exclude the paused GPU/shader-compile window from subsequent idle elapsed time.
+                s.last_idle_ns.store(host_ns(), std::memory_order_release);
+            }
+            active = false;
+        }
+    }
+    ~PauseGuard() { release(); }
+    PauseGuard(const PauseGuard &) = delete;
+    PauseGuard &operator=(const PauseGuard &) = delete;
+};
+
+inline bool is_paused() { return state().paused.load(std::memory_order_acquire) != 0; }
+
+// How long a timer waiter should sleep in host ticks before re-checking in frame-clock mode.
+inline uint64_t timer_wait_ticks(uint64_t deadline, uint64_t now) {
+    if (deadline <= now) return 0;
+    uint64_t delta = deadline - now;
+    if (delta <= 1) return kTicksPerSecond / 2000; // 0.5 ms poll for TCLWaitTimestamp
+    return delta < kTicksPerFrame ? delta : kTicksPerFrame;
+}
+
+// Advances the virtual clock during quiescence (boot, foreground switch, or multi-vsync frame)
+// at most 1x real host time since the last clock update and never while GPU work is paused.
+inline bool maybe_advance_idle(uint64_t deadline) {
+    auto &s = state();
+    if (!s.enabled || is_paused()) return false;
+    uint64_t cur = s.ticks.load(std::memory_order_acquire);
+    if (deadline <= cur) return false;
+    uint64_t now_ns = host_ns();
+    if (deadline - cur <= 1) {
+        advance_to(deadline);
+        return true;
+    }
+    uint64_t last = s.last_frame_host_ns.load(std::memory_order_acquire);
+    if (last && (now_ns <= last || now_ns - last < kIdleQuiescenceNs)) return false;
+    uint64_t prev_ns = s.last_idle_ns.load(std::memory_order_acquire);
+    while (now_ns > prev_ns &&
+           !s.last_idle_ns.compare_exchange_weak(prev_ns, now_ns, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {}
+    if (!prev_ns || now_ns <= prev_ns) return false;
+    uint64_t elapsed_ns = now_ns - prev_ns;
+    uint64_t max_step = elapsed_ns >= 1'000'000'000ull / 60
+                            ? kTicksPerFrame
+                            : elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
+    if (max_step > kTicksPerFrame) max_step = kTicksPerFrame;
+    if (max_step == 0) return false;
+    uint64_t step = std::min(deadline - cur, max_step);
+    advance_to(cur + step);
+    return true;
+}
+
+inline uint64_t fixed_os_time() {
+    auto &s = state();
+    return (uint64_t)(s.start_epoch - kEpochOffset) * kTicksPerSecond +
+           s.ticks.load(std::memory_order_acquire) +
+           (uint64_t)s.adjustment.load(std::memory_order_acquire);
+}
+
+inline uint64_t ticks_to_us(uint64_t t) {
+    return (t / kTicksPerSecond) * 1000000ull + (t % kTicksPerSecond) * 1000000ull / kTicksPerSecond;
+}
+
+} // namespace guest_clock

@@ -114,9 +114,13 @@ void scan_flip(int output, uint32_t addr) {
 void vsync_thread(PPCContext *c) {
     auto next = std::chrono::steady_clock::now();
     for (;;) {
-        auto now = std::chrono::steady_clock::now();
-        next = std::max(next + kVsyncPeriod, now);
-        system_thread_sleep(c, next - now);
+        if (guest_clock::enabled()) {
+            system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
+        } else {
+            auto now = std::chrono::steady_clock::now();
+            next = std::max(next + kVsyncPeriod, now);
+            system_thread_sleep(c, next - now);
+        }
         if (current_process().exiting) {
             sched_enter();
             sched_leave();
