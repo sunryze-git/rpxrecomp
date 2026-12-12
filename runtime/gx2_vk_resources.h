@@ -436,18 +436,6 @@ public:
         }
         return binding;
     }
-    template <typename Assemble>
-    const IndexBinding *index_data_ptr(const GeometryKey &key, Assemble &&assemble) {
-        if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
-        auto [cached,changed] = find_geometry(key);
-        auto &binding = cached.binding;
-        if (!binding.upload.owner) {
-            auto indices = assemble();
-            if (indices.data.empty()) return nullptr;
-            commit_index_data(binding, indices);
-        }
-        return &binding;
-    }
     TextureView sample(const Texture &texture, bool comparison = false);
     BorrowedView sample_fast(const Texture &texture, bool comparison = false);
     TextureView snapshot(const TextureView &,const Texture &);

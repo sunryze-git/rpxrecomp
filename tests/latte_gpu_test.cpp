@@ -303,6 +303,42 @@ void expect_rgba(const std::vector<uint8_t> &pixels, std::array<uint8_t,4> rgba)
     }
 }
 
+gx2::State triangle_state(gx2::ShaderRegisters &regs) {
+    regs.fs_size = 32; regs.vs_size = 16; regs.ps_size = 8;
+    regs.vs[16] = 1;
+    gx2::State state;
+    state.shader_regs = &regs;
+    state.vertex_shader = vs; state.fetch_shader = fs; state.pixel_shader = ps;
+    state.attrib_buffers[0] = {positions,24,8};
+    state.color_set[0] = true;
+    state.color_buffers[0].surface = fixture_surface(target);
+    state.viewport[2] = state.viewport[3] = 32;
+    return state;
+}
+
+void geometry_eviction(bool byte_limit) {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    // The triangle's indices hit the limit. Its first vertex upload evicts the cache.
+    if (byte_limit) {
+        constexpr unsigned count = (64u << 20)/4-3;
+        resources.index_data({0,0,count},[] { return ConvertedIndices{std::vector<uint32_t>(count)}; });
+    } else {
+        for (unsigned i = 1; i < 16384; ++i)
+            resources.index_data({0,0,i},[] { return ConvertedIndices{}; });
+    }
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{0,255,0,255});
+}
+
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
                   uint32_t format = 0x1a, bool adjacent = false) {
     // LD a texel from the selected address into all four export channels.
@@ -1778,14 +1814,7 @@ void discarded_recording() {
     std::fill_n(MEM(t.surface.image),uint32_t(t.surface.image_size),uint8_t(83));
     auto first = cache.sample(t);
     gx2::ShaderRegisters regs{};
-    regs.fs_size = 32; regs.vs_size = 16; regs.ps_size = 8;
-    regs.vs[16] = 1;
-    gx2::State state;
-    state.shader_regs = &regs;
-    state.vertex_shader = vs; state.fetch_shader = fs; state.pixel_shader = ps;
-    state.attrib_buffers[0] = {positions,24,8};
-    state.color_set[0] = true; state.color_buffers[0].surface = s;
-    state.viewport[2] = state.viewport[3] = 32;
+    auto state = triangle_state(regs);
     gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
     raster.draw(state,4,3,0,0,0,1);
     fail_staging = true;
@@ -3946,7 +3975,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-readback" || name == "msaa-depth-readback") depth_readback(name == "msaa-depth-readback");
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
-            else if (name == "geometry-rewrites") geometry_rewrites();
+            else if (name == "geometry-rewrites") { geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
             else if (name == "geometry-key-hash") geometry_key_hash();
             else if (name == "depth-allocation-failure") depth_allocation_failure();
             else if (name == "depth-clear-faults") depth_clear_faults();

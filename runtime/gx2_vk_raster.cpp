@@ -2858,11 +2858,10 @@ struct Raster::Impl {
         GeometryKey index_key{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
                               count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
                               (uint32_t(last && !device.provoking_last)<<2)};
-        const IndexBinding *index_ptr = resources.index_data_ptr(index_key,[&] {
+        const auto index = resources.index_data(index_key,[&] {
             return indices_for(regs,mode,count,type,address,offset,last && !device.provoking_last);
         });
-        if (!index_ptr || !index_ptr->count) return;
-        const auto &index = *index_ptr;
+        if (!index.count) return;
         state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
         state.clamp_z = regs && regs->clip_disabled;
