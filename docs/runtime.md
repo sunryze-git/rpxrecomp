@@ -161,7 +161,7 @@ bindings and the stylus, all listed in the header) take effect immediately and a
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
 shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`) and internet
 access (`RECOMP_NETWORK`). The stored engine setting `renderScale` (`RECOMP_LATTE_RENDER_SCALE`) has no
-control yet. Atstartup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
+control yet. At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
 directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the

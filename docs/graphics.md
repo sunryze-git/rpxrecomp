@@ -52,9 +52,10 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json build/recomp/host/ca
 
 ### Testing the fallbacks
 
-`RECOMP_VK_HIDE` takes a comma- or space-separated list of extension names, feature names (as in
-`VkPhysicalDeviceFeatures` and the 1.2 and 1.3 feature structs) and `Vulkan1.3`. Device selection
-treats them as absent, so a capable driver runs the fallback paths. `Vulkan1.3` also creates the
+`RECOMP_VK_HIDE` takes a comma- or space-separated list of extension names, feature names and
+`Vulkan1.3`. The feature names are the `VkPhysicalDeviceFeatures` and 1.2 and 1.3 fields that
+`hide_features` in `runtime/gx2_vk_device.cpp` lists; others are ignored. Device selection treats them
+as absent, so a capable driver runs the fallback paths. `Vulkan1.3` also creates the
 instance at 1.2. For example, this runs the tests the way a minimal Vulkan 1.2 driver would:
 
 ```sh
@@ -67,13 +68,18 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 `RECOMP_LATTE_RENDER_SCALE` draws guest render targets at 0.5x to 4x their size, in steps of 0.5. Each
 target gets a scaled copy, and draws go to the copy. Sizes, copies, readbacks and sampling still see
 the native target. Before anything other than a draw uses the target, the copy is blitted back into it,
-with linear filtering for color. Shaders that read `gl_FragCoord` see guest pixel positions.
+with linear filtering for color formats that support it. Shaders that read `gl_FragCoord` see guest
+pixel positions, and occlusion queries count guest pixels.
 
 - Below 1x, fragment work drops with the pixel count, so this helps weak GPUs. The image is softer.
 - Above 1x, each target is supersampled down to native size, which smooths edges in the passes that
   draw geometry. Post-processing that samples an earlier target reads it at native size, and the
   display shows native size.
-- Multisampled targets, 3D targets and draws that sample their own depth buffer stay at native size.
+- Only integer scales above 1x carry a pixel through the copy and back unchanged. At other scales, a
+  target that is drawn over across frames, such as a history buffer, is filtered again on each trip.
+- These stay at native size: multisampled and 3D targets, draws that sample their own depth buffer,
+  formats that cannot be blitted, targets whose scaled size the device does not allow, and below 1x,
+  targets under 128 pixels on a side, which are often the last steps of a reduction chain.
 
 The setting is read at start. The interface stores it as the engine setting `renderScale`, but has no
 control for it yet.
