@@ -46,6 +46,11 @@ from the console and builds the titles in the library. A reset keeps the old NAN
 one as a dated backup. Save backups are `.tar.gz` archives of `usr/save` in `backups/`, next to the
 NAND; the library's Options menu backs up one title's saves.
 
+**Settings → Console** changes what the system software reads from the NAND's settings files
+(`slc/proc/prefs`): language, country, initial setup, parental controls and the GamePad's rumble
+setting. It writes nothing while a title runs and copies each file to `backups/console/` before it
+changes. A reset starts again from the dump's files.
+
 The NAND page uses the release build of `rpxrecomp` and the dump in `build/dumps/console`.
 Set `CAFE_DUMPS` to use a different dump directory. If you built outside the default output
 tree, set `CAFE_REPO` to the repository root so Cafe can find the tool and dump.
