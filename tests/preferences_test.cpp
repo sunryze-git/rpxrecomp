@@ -191,6 +191,17 @@ int main() {
     prefs.reset("engine");
     assert(!prefs.restartNeeded() && !Preferences::saved("asyncTrace").toBool());
 
+    assert(!prefs.integer("fastShaderMath"));
+    prefs.set("fastShaderMath", true);
+    assert(prefs.restartNeeded());
+    static bool fast = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_LATTE_FAST_MATH")) fast = !std::strcmp(value, "1");
+    });
+    assert(fast);
+    prefs.reset("engine");
+    assert(!prefs.integer("fastShaderMath") && !prefs.restartNeeded());
+
     assert(prefs.integer("allowFakesigned"));
     prefs.set("allowFakesigned", false);
     assert(prefs.restartNeeded() && !Preferences::saved("allowFakesigned").toBool());
@@ -204,5 +215,6 @@ int main() {
     Preferences::exportEnvironment([](const char *name, const char *) {
         assert(std::strcmp(name, "RECOMP_ALLOW_FAKESIGNED"));
         assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
+        assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
     });
 }

@@ -128,6 +128,22 @@ no pass runs; with only anti-aliasing and a blit filter, the smoothed picture is
 SMAA is not offered: it needs precomputed area and search lookup textures and three passes, a large
 addition for little gain over FXAA on a picture that is already final.
 
+## Fast shader math
+
+Latte's MUL, MULADD and DOT4 give 0 for 0 times anything, infinity and NaN included. Shaders check
+both operands of each of these multiplies to match. Settings > Advanced > Speed > Fast shader math,
+or `RECOMP_LATTE_FAST_MATH=1`, drops the check, so the multiplies follow IEEE rules and the driver can
+fuse them with the following add. It applies at the next start and is off by default, because a title
+that multiplies an infinity or NaN by 0 then gets NaN where the console gets 0.
+
+- It covers the shaders emitted directly as SPIR-V, the default. Shaders compiled through shaderc
+  (`RECOMP_SHADER_EMITTER=shaderc`) keep the exact rules.
+- Exact and fast shaders have different stage keys and separate pipeline cache files, so neither
+  prewarms the other.
+- On an RX 9070 XT at 4x internal resolution it took 2% to 3% off the GPU time of the Mario Kart 8
+  menu and Splatoon's character setup. Their frame rates did not change, because neither was limited
+  by the GPU.
+
 ## Debug views
 
 Settings > Advanced > Debug holds two views for finding which draw makes an effect. Both are off at
