@@ -104,6 +104,7 @@ enum class ViewDim : uint8_t {
     D2Array = 1,
     Cube = 2,
     D3 = 3,
+    CubeArray = 4,
 };
 
 enum class NumericClass : uint8_t {
@@ -408,6 +409,8 @@ struct ViewClass {
     bool msaa = false;
 
     constexpr bool operator==(const ViewClass &) const = default;
+
+    constexpr bool is_cube() const { return dim == ViewDim::Cube || dim == ViewDim::CubeArray; }
 
     constexpr bool is_valid() const {
         if (msaa && dim != ViewDim::D2 && dim != ViewDim::D2Array) return false;

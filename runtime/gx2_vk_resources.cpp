@@ -12,10 +12,10 @@ namespace {
 constexpr auto color_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 constexpr VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-VkImageViewType view_type(uint32_t dim) {
-    switch (dim) {
+VkImageViewType view_type(const Surface &s) {
+    switch (s.dim) {
     case 2: return VK_IMAGE_VIEW_TYPE_3D;
-    case 3: return VK_IMAGE_VIEW_TYPE_CUBE;
+    case 3: return s.depth > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
     case 5: case 7: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     default: return VK_IMAGE_VIEW_TYPE_2D;
     }
@@ -31,9 +31,10 @@ size_t geometry_upload_bytes(const GeometryKey &key, const IndexBinding &binding
 }
 ImageInfo info_for(const Surface &s, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspects) {
     ImageInfo info{{s.width, s.height, 1}, format, usage, aspects};
-    info.type = view_type(s.dim);
+    info.type = view_type(s);
     if (info.type == VK_IMAGE_VIEW_TYPE_3D) info.extent.depth = std::max(1u, uint32_t(s.depth));
     if (info.type == VK_IMAGE_VIEW_TYPE_CUBE) info.layers = 6;
+    if (info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) info.layers = s.depth;
     if (info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) info.layers = std::max(1u, uint32_t(s.depth));
     info.mips = std::clamp<uint32_t>(s.mip_levels, 1, std::bit_width(std::max({info.extent.width, info.extent.height, info.extent.depth})));
     info.samples = VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u));
@@ -95,6 +96,31 @@ TextureSpan level_span(const Surface &s, uint32_t mip) {
     const uint32_t offset = mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1]);
     if (offset >= s.mipmap_size) return {};
     return {s.mipmaps+offset,std::min(surface_level_info(s,mip).size,uint32_t(s.mipmap_size)-offset)};
+}
+
+uint32_t thin_layer_bytes(const Surface &s) {
+    if ((s.dim != 1 && s.dim != 5) || s.mip_levels != 1 || s.aa || !s.depth ||
+        s.tile_mode == 3 || s.tile_mode == 7 || s.tile_mode > 7 || !s.tile_mode) return 0;
+    const auto info = surface_level_info(s,0);
+    if (info.pitch != s.pitch || info.depth != s.depth || info.size != s.image_size) return 0;
+    return info.size / info.depth;
+}
+
+// Color and depth view registers give the last selected slice, not the array's capacity.
+// A shorter view of the same thin-tiled array keeps the backing and its other layers.
+bool array_prefix(const Surface &array, const Surface &view) {
+    if (array.dim != 5 || array.depth <= view.depth || array.format != view.format ||
+        array.width != view.width || array.height != view.height || array.pitch != view.pitch ||
+        array.tile_mode != view.tile_mode || array.swizzle != view.swizzle) return false;
+    const uint32_t stride = thin_layer_bytes(array);
+    return stride && stride == thin_layer_bytes(view);
+}
+
+TextureSpan target_span(const Surface &s, uint32_t mip, uint32_t layer) {
+    if (!mip && s.dim == 5 && layer < s.depth) {
+        if (const uint32_t stride = thin_layer_bytes(s)) return {s.image + layer * stride,stride};
+    }
+    return level_span(s,mip);
 }
 
 // How read_level addresses one level's elements.
@@ -349,7 +375,8 @@ abi::NumericClass numeric_class_from_guest(uint32_t format) {
 
 abi::ViewClass texture_class(const Texture &t) {
     abi::ViewClass v;
-    switch (view_type(t.surface.dim)) {
+    switch (view_type(t.surface)) {
+    case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: v.dim = abi::ViewDim::CubeArray; break;
     case VK_IMAGE_VIEW_TYPE_CUBE: v.dim = abi::ViewDim::Cube; break;
     case VK_IMAGE_VIEW_TYPE_3D: v.dim = abi::ViewDim::D3; break;
     case VK_IMAGE_VIEW_TYPE_2D_ARRAY: v.dim = abi::ViewDim::D2Array; break;
@@ -372,7 +399,7 @@ uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
     return clear->second.word;
 }
 
-BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx) {
+BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
     auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
@@ -394,13 +421,29 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     VkFormat format = guest_format(s.format);
     auto info = info_for(s, format, sampled | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, color_aspect);
     auto &t = colors[s.image];
-    reload_reconciled(t,false);
     if (info.type == VK_IMAGE_VIEW_TYPE_3D) {
         info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         info.layers = std::exchange(info.extent.depth,1);
     }
     bool compatible = t.image && t.image->extent.width == s.width && t.image->extent.height == s.height &&
         (t.image->format == format || t.image->info.alternate == format);
+    if (t.reload) {
+        if (!compatible) {
+            store_target(t, t.layout, false, false);
+            t.reload = false;
+            ++sample_cache_epoch;
+            ++target_version_epoch;
+        } else if (discard_reload && t.image->info.layers == 1 && t.image->info.mips == 1 &&
+                   info.layers == 1 && info.mips == 1 && !mip && !layer && same_coverage(t.layout, s)) {
+            t.reload = false;
+            t.saved_hash.reset();
+            if (t.guest) t.guest->refresh();
+            ++sample_cache_epoch;
+            ++target_version_epoch;
+        } else {
+            reload_reconciled(t, false);
+        }
+    }
     const bool remapped = compatible && !same_mip_mapping(t.layout,s);
     if (remapped && t.planes.has_non_zero_mip()) {
         if (consume) consume();
@@ -409,7 +452,8 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         store_target(old_mips,old_mips.layout,false,false);
         t.owned = std::move(old_mips.owned);
     }
-    if (compatible) reconcile_coverage(t,s,false,consume);
+    const bool prefix = compatible && !remapped && layer < s.depth && array_prefix(t.layout,s);
+    if (compatible && !prefix) reconcile_coverage(t,s,false,consume);
     const bool allocate = !compatible || t.image->info.samples != info.samples ||
         t.image->info.layers < info.layers || t.image->info.mips < info.mips;
     if (allocate) {
@@ -452,7 +496,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
              compatible ? std::move(t.planes) : PlaneSet{},{}};
         t.owned = std::move(owned);
         t.drawn = prev_drawn;
-    } else if (!matches(t.layout,s)) {
+    } else if (!prefix && !matches(t.layout,s)) {
         previous_colors.try_emplace(s.image,t);
         color_index.replace(t.layout,s);
         bump_target_coverage();
@@ -487,9 +531,9 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
 }
 
-TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, const std::function<void()> &consume) {
+TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, const std::function<void()> &consume, bool discard_reload) {
     auto b = color_fast(s, mip, layer, consume ? +[](void *p) { (*static_cast<const std::function<void()> *>(p))(); } : nullptr,
-                        const_cast<std::function<void()> *>(&consume));
+                        const_cast<std::function<void()> *>(&consume), discard_reload);
     return {*b.owner, b.view, b.range, b.format};
 }
 
@@ -572,7 +616,7 @@ VkFormat Resources::depth_format() {
     return cached_depth_format;
 }
 
-BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx) {
+BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
     auto &mru = depth_mru[(s.image.raw * 0x9E3779B1u) >> 30];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
@@ -584,10 +628,27 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     }
     const std::function<void()> consume = consume_fn ? std::function<void()>([=] { consume_fn(consume_ctx); }) : std::function<void()>{};
     auto &t = depths[s.image];
-    reload_reconciled(t,true);
     bool compatible = t.image && t.layout.width == s.width && t.layout.height == s.height &&
         t.layout.aa == s.aa;
-    if (compatible) reconcile_coverage(t,s,true,consume);
+    if (t.reload) {
+        if (!compatible) {
+            store_target(t, t.layout, true, false);
+            t.reload = false;
+            ++sample_cache_epoch;
+            ++target_version_epoch;
+        } else if (discard_reload && t.image->info.layers == 1 && s.depth == 1 && !layer &&
+                   same_coverage(t.layout, s)) {
+            t.reload = false;
+            t.saved_hash.reset();
+            if (t.guest) t.guest->refresh();
+            ++sample_cache_epoch;
+            ++target_version_epoch;
+        } else {
+            reload_reconciled(t, true);
+        }
+    }
+    const bool prefix = compatible && layer < s.depth && array_prefix(t.layout,s);
+    if (compatible && !prefix) reconcile_coverage(t,s,true,consume);
     if (!compatible || layer >= t.image->info.layers) {
         constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkImageUsageFlags depth_usage = sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -633,7 +694,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
              compatible ? std::move(t.planes) : PlaneSet{},{}};
         t.owned = std::move(owned);
         t.drawn = prev_drawn;
-    } else if (!matches(t.layout,s)) {
+    } else if (!prefix && !matches(t.layout,s)) {
         previous_depths.try_emplace(s.image,t);
         if (!same_coverage(t.layout,s)) {
             t.guest = watch_target(s);
@@ -648,9 +709,9 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
 }
 
-TextureView Resources::depth(const Surface &s, uint32_t layer, const std::function<void()> &consume) {
+TextureView Resources::depth(const Surface &s, uint32_t layer, const std::function<void()> &consume, bool discard_reload) {
     auto b = depth_fast(s, layer, consume ? +[](void *p) { (*static_cast<const std::function<void()> *>(p))(); } : nullptr,
-                        const_cast<std::function<void()> *>(&consume));
+                        const_cast<std::function<void()> *>(&consume), discard_reload);
     return {*b.owner, b.view, b.range, b.format};
 }
 
@@ -679,7 +740,7 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     }
     auto &previous = depth ? previous_depths : previous_colors;
     const bool missing = !target.planes.contains(plane);
-    const auto span = level_span(target.layout,mip);
+    const auto span = target_span(target.layout,mip,layer);
     const bool claims = span.size && !target.owned.contains(span);
     if (target.saved_hash || missing || claims || (!depth_clears.empty() && depth_clears.contains(s.image)))
         previous.try_emplace(s.image,target);
@@ -990,7 +1051,8 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
     Intervals mask;
     std::set<std::pair<uint32_t,uint32_t>> planes;
     target.planes.for_each([&](uint32_t mip, uint32_t layer) {
-        const auto level = level_span(s,mip);
+        if (layer >= s.depth) return;
+        const auto level = target_span(s,mip,layer);
         auto add = [&](TextureSpan within) {
             if (!within.size) return;
             for (auto part : target.owned.parts(within)) {
@@ -1273,6 +1335,89 @@ void Resources::reload_target(Target &target, bool depth) {
     const auto &s = target.layout;
     const auto &image = target.image;
     const uint32_t format = s.format & 63;
+    // A raw clear through a depth view can cover a color or depth target.
+    // A zero fill (or uniform-word fill for depth) is invariant under tiling.
+    if (!depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) && raw_color_transfer(s) &&
+        image->info.mips == 1 && image->info.layers == s.depth && s.image_size) {
+        const auto *data = mapped_memory(s.image,s.image_size);
+        if (data && !data[0] && !std::memcmp(data,data+1,s.image_size-1)) {
+            const VkImageSubresourceRange all{color_aspect,0,1,0,image->info.layers};
+            recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkClearColorValue zero{};
+            vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&zero,1,&all);
+            target.revision = ++revision;
+            if (target.guest) target.guest->refresh();
+            target.saved_hash.reset();
+            return;
+        }
+    }
+    if (depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) &&
+        image->info.mips == 1 && image->info.layers == s.depth &&
+        s.image_size >= 4 && !(s.image_size & 3u)) {
+        const auto *data = mapped_memory(s.image, s.image_size);
+        if (data) {
+            uint32_t w0;
+            std::memcpy(&w0, data, 4);
+            const uint64_t pair = (uint64_t(w0) << 32) | w0;
+            bool uniform = true;
+            size_t off = 0;
+            for (; off + 8 <= s.image_size; off += 8) {
+                uint64_t v;
+                std::memcpy(&v, data + off, 8);
+                if (v != pair) { uniform = false; break; }
+            }
+            if (uniform && off < s.image_size) {
+                uint32_t v;
+                std::memcpy(&v, data + off, 4);
+                if (v != w0) uniform = false;
+            }
+            if (uniform) {
+                bool ok = false;
+                float z = 0.f;
+                uint32_t stencil = 0;
+                VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                switch (format) {
+                case 5:
+                    if ((w0 & 0xFFFFu) == (w0 >> 16)) { z = (w0 & 0xFFFFu) / 65535.f; ok = true; }
+                    break;
+                case 0x0E:
+                    z = std::bit_cast<float>(w0);
+                    ok = !std::isnan(z) && z >= 0.f && z <= 1.f;
+                    break;
+                case 0x11:
+                    z = (w0 & 0xFFFFFFu) / 16777215.f;
+                    stencil = w0 >> 24;
+                    aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                    ok = true;
+                    break;
+                case 0x12:
+                    z = latte::unpack_depth24_float(w0 & 0xFFFFFFu);
+                    stencil = w0 >> 24;
+                    aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                    ok = !std::isnan(z) && z >= 0.f && z <= 1.f;
+                    break;
+                case 0x1C:
+                    if (w0 == 0) { aspect |= VK_IMAGE_ASPECT_STENCIL_BIT; ok = true; }
+                    break;
+                default: break;
+                }
+                if (ok) {
+                    const VkImageSubresourceRange all{image->info.aspects, 0, 1, 0, image->info.layers};
+                    recorder.image_access(image, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    const VkImageSubresourceRange clear_range{aspect, 0, 1, 0, image->info.layers};
+                    VkClearDepthStencilValue val{z, stencil};
+                    vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
+                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
+                    target.revision = ++revision;
+                    if (target.guest) target.guest->refresh();
+                    target.saved_hash.reset();
+                    return;
+                }
+            }
+        }
+    }
     target.planes.for_each([&](uint32_t mip, uint32_t layer) {
         uint32_t width, height;
         auto rows = read_level(s,mip,layer,width,height,depth);
@@ -1356,8 +1501,8 @@ void Resources::reload_stream(std::span<const TextureSpan> ranges) {
             (depth ? previous_depths : previous_colors).try_emplace(target->layout.image,*target);
             reload_target(*target,depth);
             // Like a draw, the reload makes the target the owner of its planes again.
-            target->planes.for_each([&](uint32_t mip, uint32_t) {
-                if (const auto span = level_span(target->layout,mip); span.size) claim(*target,span);
+            target->planes.for_each([&](uint32_t mip, uint32_t layer) {
+                if (const auto span = target_span(target->layout,mip,layer); span.size) claim(*target,span);
             });
         }
     };
@@ -1398,9 +1543,10 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
                                       bool allow_swizzle) {
     uint32_t mip = std::min(uint32_t(t.view_first_mip), i->info.mips - 1);
     uint32_t layer = std::min(uint32_t(t.view_first_slice), i->info.layers - 1);
-    const auto vtype = view_type(t.surface.dim);
+    const auto vtype = view_type(t.surface);
     VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
+    if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
     const uint32_t swizzle = (!allow_swizzle || aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
         ? 0x00010203u : normalize_component_map(t.component_map);
@@ -1412,9 +1558,10 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
                             bool allow_swizzle) {
     uint32_t mip = std::min(uint32_t(t.view_first_mip), i->info.mips - 1);
     uint32_t layer = std::min(uint32_t(t.view_first_slice), i->info.layers - 1);
-    const auto vtype = view_type(t.surface.dim);
+    const auto vtype = view_type(t.surface);
     VkImageSubresourceRange sub{aspect, mip, std::clamp(uint32_t(t.view_num_mips), 1u, i->info.mips - mip),
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
+    if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
     const uint32_t swizzle = (!allow_swizzle || aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
         ? 0x00010203u : normalize_component_map(t.component_map);
@@ -1425,6 +1572,7 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
 
 abi::ViewClass Resources::classify(const Texture &tex) const {
     auto result = texture_class(tex);
+    if (result.dim == abi::ViewDim::CubeArray && !device.enabled.imageCubeArray) result.dim = abi::ViewDim::Cube;
     const auto depth = (tex.surface.format & 63) == 0x0e && !depths.empty() ? depths.find(tex.surface.image) : depths.end();
     if (depth != depths.end() && depth->second.image) {
         const auto color = colors.find(tex.surface.image);
@@ -1463,8 +1611,8 @@ TextureView Resources::dummy(abi::ViewClass type) {
     }
     if (type.dim == abi::ViewDim::D3) info.type = VK_IMAGE_VIEW_TYPE_3D;
     if (type.dim == abi::ViewDim::D2Array) info.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    if (type.dim == abi::ViewDim::Cube) {
-        info.type = VK_IMAGE_VIEW_TYPE_CUBE;
+    if (type.dim == abi::ViewDim::Cube || type.dim == abi::ViewDim::CubeArray) {
+        info.type = type.dim == abi::ViewDim::Cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
         info.layers = 6;
     }
     if (type.msaa) info.samples = VK_SAMPLE_COUNT_4_BIT;
@@ -1716,7 +1864,7 @@ Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, Textu
 }
 
 std::pair<Resources::Geometry &,bool> Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
-    auto &slot = geom_cache[h & 255u];
+    auto &slot = geom_cache[h & 4095u];
     if (slot.ptr && slot.key == key) {
         auto &cached = *slot.ptr;
         const bool changed = cached.guest && cached.guest->changed(frame);
@@ -1835,6 +1983,7 @@ int view_type_slot(VkImageViewType t) {
     case VK_IMAGE_VIEW_TYPE_2D_ARRAY: return 1;
     case VK_IMAGE_VIEW_TYPE_CUBE: return 2;
     case VK_IMAGE_VIEW_TYPE_3D: return 3;
+    case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: return 4;
     default: return 0;
     }
 }
@@ -1842,6 +1991,13 @@ int view_type_slot(VkImageViewType t) {
 
 BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     const Surface &s = tex.surface;
+    if (s.dim == 3 && s.depth > 6 && !device.enabled.imageCubeArray) {
+        // Keep the array's mip addresses but expose only its first cube.
+        auto first = tex;
+        first.surface.depth = first.view_num_slices = 6;
+        first.view_first_slice = 0;
+        return sample_fast(first,comparison);
+    }
     uint32_t sc_hash = (s.image.raw * 0x9E3779B1u) ^ (tex.component_map.raw * 0x85EBCA6Bu) ^
                        (s.format.raw * 0xC2B2AE35u) ^ (tex.view_first_mip.raw * 0x27D4EB2Fu) ^
                        (tex.view_first_slice.raw * 0x165667B1u) ^ uint32_t(comparison);
@@ -1908,7 +2064,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
                 auto &target = targets.at(key);
                 if (!target.revision) continue;
                 const auto hit = std::pair{&target,depth};
-                if (std::ranges::find(drawn,hit) == drawn.end()) drawn.push_back(hit);
+                // Each index lookup already returns unique keys. Only the separate
+                // mip allocation can introduce a duplicate from the base level.
+                if (!spans[1].size || std::ranges::find(drawn,hit) == drawn.end()) drawn.push_back(hit);
             }
         }
     };
@@ -1936,8 +2094,18 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     VkFormat format = guest_format(s.format);
     auto rt = colors.empty() ? colors.end() : colors.find(s.image);
     const bool rendered = !offset_alias && rt != colors.end() && rt->second.revision && !rt->second.reload;
-    const auto type = view_type(s.dim);
-    const bool color_shape = rendered && (type == rt->second.image->info.type ||
+    const auto type = view_type(s);
+    const bool array_slice_2d = rendered && type == VK_IMAGE_VIEW_TYPE_2D &&
+        rt->second.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+        rt->second.image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) &&
+        s.width == rt->second.layout.width && s.height == rt->second.layout.height &&
+        uint32_t(tex.view_first_slice) < rt->second.image->info.layers &&
+        uint32_t(tex.view_first_mip) + std::max(1u, uint32_t(tex.view_num_mips)) <= rt->second.image->info.mips &&
+        rt->second.planes.contains({0, uint32_t(tex.view_first_slice)}) &&
+        rt->second.owned.contains(target_span(rt->second.layout, 0, uint32_t(tex.view_first_slice))) &&
+        (tex.view_first_slice == 0 ||
+         level_addressing(s, 0).tile_mode == level_addressing(rt->second.layout, 0).tile_mode);
+    const bool color_shape = rendered && (type == rt->second.image->info.type || array_slice_2d ||
         ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_3D) &&
          rt->second.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
          rt->second.image->info.layers == (type == VK_IMAGE_VIEW_TYPE_CUBE ? 6u : uint32_t(s.depth))));
@@ -1957,7 +2125,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
                     return view_borrowed(extra.image, extra.view_memos, extra.view_memo_pos, tex, format, color_aspect, !comparison);
         }
     }
-    if (color_pixels && type == rt->second.image->info.type &&
+    if (color_pixels && (type == rt->second.image->info.type || array_slice_2d) &&
         rt->second.image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa),3u)) &&
         s.width == rt->second.layout.width && s.height == rt->second.layout.height &&
         (s.depth <= rt->second.image->info.layers || type == VK_IMAGE_VIEW_TYPE_3D)) {
@@ -1981,7 +2149,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
                     VkImageFormatProperties props{};
                     ok = vkGetPhysicalDeviceImageFormatProperties(device.gpu(),format,
                         type == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
-                        sampled,type == VK_IMAGE_VIEW_TYPE_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,&props) == VK_SUCCESS;
+                        sampled,(type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) ?
+                            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,&props) == VK_SUCCESS;
                 }
                 slot = ok ? 1 : 0;
             }
@@ -2031,9 +2200,18 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
     // with the level's addressing, is copied on the GPU. Levels without an owner come from guest memory.
     std::array<const Target *, 16> level_targets{};
     uint32_t gpu_levels = 0;
-    const bool flat = reinterpret && type == VK_IMAGE_VIEW_TYPE_2D && s.depth <= 1 && !s.aa && !compressed && mips <= level_targets.size();
-    for (uint32_t level = 0; flat && level < mips; ++level) {
-        const auto span = level_span(s,level);
+    const bool cube = type == VK_IMAGE_VIEW_TYPE_CUBE && s.depth == 6;
+    const bool per_level = reinterpret && (cube || (type == VK_IMAGE_VIEW_TYPE_2D && s.depth <= 1)) &&
+                           !s.aa && !compressed && mips <= level_targets.size();
+    for (uint32_t level = 0; per_level && level < mips; ++level) {
+        auto span = level_span(s,level);
+        const auto want = level_addressing(s,level);
+        if (cube) {
+            // The two padding slices can overlap a separately rendered mip.
+            const uint64_t bytes = uint64_t(want.pitch) * want.height * (want.bpp / 8) * 6;
+            if (bytes > span.size) continue;
+            span.size = uint32_t(bytes);
+        }
         const std::pair<Target *,bool> *owner = nullptr;
         unsigned owners = 0;
         for (const auto &producer : producers) {
@@ -2041,9 +2219,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
             owner = &producer;
             ++owners;
         }
-        // A mip level that producers only overlap, none drawn at its address, keeps guest memory like an
-        // unowned level. Storing them would read back whole scene targets every frame.
-        if (!owners || (level && std::ranges::none_of(producers,[&](const auto &producer) {
+        // A mip level with no overlapping producer, or one that producers only overlap without
+        // targeting its address, keeps guest memory instead of reading back whole scene targets.
+        if (!owners || (!cube && level && std::ranges::none_of(producers,[&](const auto &producer) {
                 return producer.first->layout.image == span.addr && producer.first->owned.overlaps(span);
             }))) {
             gpu_levels |= 1u << level;
@@ -2051,11 +2229,18 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         }
         const auto &[target,depth] = *owner;
         const auto &image = *target->image;
-        const auto want = level_addressing(s,level), drawn_addr = level_addressing(target->layout,0);
+        const auto drawn_addr = level_addressing(target->layout,0);
+        if (cube) {
+            if (image.info.layers != 6 || drawn_addr.height != want.height || !target->owned.contains(span)) continue;
+            bool complete = true;
+            for (uint32_t face = 0; face < 6; ++face) complete &= target->planes.contains({0,face});
+            if (!complete) continue;
+        }
         const bool macro = want.tile_mode >= 4 && want.tile_mode != 16;
         if (owners > 1 || depth || target->reload || target->layout.image != span.addr ||
             !target->planes.contains({0,0}) || image.info.samples != VK_SAMPLE_COUNT_1_BIT ||
-            image.info.type != VK_IMAGE_VIEW_TYPE_2D || (image.format != format && image.info.alternate != format) ||
+            image.info.type != (cube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) ||
+            (image.format != format && image.info.alternate != format) ||
             drawn_addr.tile_mode != want.tile_mode || drawn_addr.bpp != want.bpp || drawn_addr.pitch != want.pitch ||
             (macro && ((target->layout.swizzle ^ s.swizzle) & 0x700)) ||
             image.extent.width < std::max(1u,uint32_t(s.width) >> level) ||
@@ -2063,7 +2248,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
         level_targets[level] = target;
         gpu_levels |= 1u << level;
     }
-    const bool by_level = flat && !(view_levels & ~gpu_levels);
+    const bool by_level = per_level && !(view_levels & ~gpu_levels);
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
     if (reinterpret && !by_level && changed) {
         // Store only the producers' bytes this texture reads.
@@ -2165,8 +2350,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison) {
                     if (reuse_image && (cached.levels & (1u << mip)) &&
                         cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
-                    if (!copy_color(level_targets[mip]->image,image,0,0,mip,0,{width,height}))
-                        throw std::invalid_argument("render target mip copy");
+                    for (uint32_t layer = 0; layer < info.layers; ++layer)
+                        if (!copy_color(level_targets[mip]->image,image,0,layer,mip,layer,{width,height}))
+                            throw std::invalid_argument("render target mip copy");
                     cached.level_revisions[mip] = level_targets[mip]->revision;
                     cached.guest_levels &= ~(1u << mip);
                     continue;
@@ -2362,7 +2548,7 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
         ? 0x00010203u : normalize_component_map(texture.component_map);
     const VkImageUsageFlags usage = (format == info.format && range.aspectMask == info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
-    return {image,image->subview(format,view_type(texture.surface.dim),range,usage,swizzle),range,format};
+    return {image,image->subview(format,view_type(texture.surface),range,usage,swizzle),range,format};
 }
 Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : device(device) {
     check(vkCreateSampler(device.logical(), &info, nullptr, &handle), "create Latte sampler");
@@ -2545,33 +2731,44 @@ std::vector<TextureSpan> Resources::Intervals::parts(TextureSpan within) const {
 void Resources::SurfaceIndex::insert(const Surface &s) {
     auto add = [&](uint32_t start, uint32_t size) {
         if (!size) return;
-        largest_span = std::max(largest_span,size);
-        auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
-        entries.insert(it,{start,s.image,uint64_t(start)+size});
+        const uint64_t end = uint64_t(start) + size;
+        auto it = std::ranges::lower_bound(entries, start, {}, &Entry::start);
+        const size_t idx = size_t(it - entries.begin());
+        entries.insert(it, {start, s.image, end});
+        const uint64_t prev = idx ? prefix_max_end[idx - 1] : 0;
+        const uint64_t val = std::max(prev, end);
+        prefix_max_end.insert(prefix_max_end.begin() + ptrdiff_t(idx), val);
+        for (size_t k = idx + 1; k < prefix_max_end.size(); ++k) {
+            if (prefix_max_end[k] >= val) break;
+            prefix_max_end[k] = val;
+        }
     };
     add(s.image,s.image_size);
     add(s.mipmaps,s.mipmap_size);
 }
 
 void Resources::SurfaceIndex::erase(const Surface &s) {
-    bool shrunk = false;
     auto remove = [&](uint32_t start, uint32_t size) {
         if (!size) return;
-        auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
+        const uint64_t end = uint64_t(start) + size;
+        auto it = std::ranges::lower_bound(entries, start, {}, &Entry::start);
         for (; it != entries.end() && it->start == start; ++it) {
-            if (it->key == s.image && it->end == uint64_t(start)+size) {
-                if (size == largest_span) shrunk = true;
+            if (it->key == s.image && it->end == end) {
+                const size_t idx = size_t(it - entries.begin());
                 entries.erase(it);
+                prefix_max_end.erase(prefix_max_end.begin() + ptrdiff_t(idx));
+                uint64_t cur = idx ? prefix_max_end[idx - 1] : 0;
+                for (size_t k = idx; k < entries.size(); ++k) {
+                    cur = std::max(cur, entries[k].end);
+                    if (prefix_max_end[k] == cur) break;
+                    prefix_max_end[k] = cur;
+                }
                 return;
             }
         }
     };
     remove(s.image,s.image_size);
     remove(s.mipmaps,s.mipmap_size);
-    if (shrunk) {
-        largest_span = 0;
-        for (const auto &e : entries) largest_span = std::max(largest_span, uint32_t(e.end - e.start));
-    }
 }
 
 void Resources::SurfaceIndex::replace(const Surface &old, const Surface &next) {
@@ -2583,11 +2780,11 @@ void Resources::SurfaceIndex::replace(const Surface &old, const Surface &next) {
 void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &keys) const {
     keys.clear();
     if (entries.empty()) return;
-    const auto start = range.addr > largest_span ? range.addr-largest_span : 0;
-    const auto end = uint64_t(range.addr)+range.size;
-    auto it = std::ranges::lower_bound(entries,start,{},&Entry::start);
-    for (; it != entries.end() && it->start < end; ++it)
-        if (it->end > range.addr) keys.push_back(it->key);
+    const uint64_t addr = range.addr;
+    const uint64_t end = addr + range.size;
+    auto pit = std::ranges::upper_bound(prefix_max_end, addr);
+    for (size_t i = size_t(pit - prefix_max_end.begin()); i < entries.size() && entries[i].start < end; ++i)
+        if (entries[i].end > addr) keys.push_back(entries[i].key);
     if (keys.size() > 1) {
         std::ranges::sort(keys);
         keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
@@ -2790,23 +2987,27 @@ void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
 }
 
-void Resources::prepare_depth_words(const Surface &s) {
+TextureSpan Resources::prepare_depth_words(const Surface &s, uint32_t layer) {
+    if (layer >= s.depth || (s.depth > 1 && (s.dim != 5 || !thin_layer_bytes(s)))) return {};
+    const auto span = target_span(s,0,layer);
     const auto it = depths.find(s.image);
-    if (it == depths.end() || !it->second.guest) return;
+    if (it == depths.end() || !it->second.guest) return span;
     const auto &plane = it->second.guest->planes[0];
-    if (plane.tracked && plane.guest.addr <= s.image &&
-        uint64_t(s.image)+s.image_size <= uint64_t(plane.guest.addr)+plane.guest.size)
-        writes.unprotect({s.image,s.image_size});
+    if (plane.tracked && plane.guest.addr <= span.addr &&
+        uint64_t(span.addr)+span.size <= uint64_t(plane.guest.addr)+plane.guest.size)
+        writes.unprotect(span);
+    return span;
 }
 
-void Resources::depth_words_written(const Surface &s, uint32_t word) {
+void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t layer) {
     auto &target = depths.at(s.image);
+    const auto span = target_span(s,0,layer);
     // Guest memory holds the cleared words, so the target owns none of them.
-    target.owned.remove({s.image,s.image_size});
+    target.owned.remove(span);
     ++target_version_epoch;
-    guest_changed(s.image,s.image_size,0,s.image,true);
-    cpu_claims.push_back({s.image,s.image_size});
-    if (target.guest) depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,word,target.revision,target.guest});
+    guest_changed(span.addr,span.size,0,s.image,true);
+    cpu_claims.push_back(span);
+    if (target.guest && !layer) depth_clears.insert_or_assign(s.image,DepthClear{span.size,word,target.revision,target.guest});
     ++target_version_epoch;
 }
 

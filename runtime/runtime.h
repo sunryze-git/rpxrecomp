@@ -187,6 +187,7 @@ void sched_leave();
 // calling thread held the lock.
 bool sched_unlock_raw();
 void sched_relock_raw(bool was_locked);
+bool sched_holds_lock();
 // Nanoseconds the calling thread has spent waiting: for the lock, in blocking calls, and asleep.
 struct WaitTimes {
     uint64_t lock = 0, blocked = 0, asleep = 0;
@@ -324,6 +325,9 @@ void threads_for_each(void (*visit)(GuestThread *thread, const char *state));
 // recompiled coreinit (rpxrecomp --coreinit all) it is a coreinit thread, created through coreinit
 // on the calling context, whose argument registers it keeps. Needs the runtime lock.
 void start_system_thread(const char *name, void (*body)(PPCContext *c), int core = -1, uint32_t priority = 16);
+// Starts a host worker thread owned by the current process (tracked by wait_threads_stopped) that
+// does not occupy an emulated PPC core or run guest code. Returns false in single-threaded tests.
+bool start_host_worker(const char *name, void (*body)(Process *));
 // Puts a system thread to sleep. On the recompiled coreinit it sleeps through OSSleepTicks, so its
 // core runs other threads meanwhile.
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds duration);

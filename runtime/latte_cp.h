@@ -2,9 +2,13 @@
 #pragma once
 #include <optional>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -24,6 +28,13 @@ struct Draw {
     uint32_t fetch = 0, vertex = 0, pixel = 0;
 };
 
+struct OcclusionSample {
+    uint64_t work = 0;
+    uint64_t samples = 0;
+    std::shared_ptr<void> state;
+    uint64_t (*resolve)(const std::shared_ptr<void> &) = nullptr;
+};
+
 class Processor {
 public:
     using DrawSink = void (*)(Processor &);
@@ -31,17 +42,21 @@ public:
     using TextureCacheInvalidate = void (*)();
     using WaitWork = void (*)();
     using SampleOcclusion = std::optional<uint64_t> (*)(bool begin);
+    using QueueOcclusion = std::optional<OcclusionSample> (*)(bool begin);
     using SubmitWork = uint64_t (*)(bool wait);
     using CompletedWork = uint64_t (*)();
     Processor(Map map, Clock clock, DrawSink draw_sink = nullptr, TextureInvalidate invalidate = nullptr);
     Processor(Map, Clock, DrawSink, TextureInvalidate, WaitWork, SampleOcclusion,
-              SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr);
+              SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr,
+              QueueOcclusion = nullptr);
     bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     Result pump(unsigned budget);
     uint32_t read(uint32_t offset) const;
     uint32_t reg(uint32_t offset) const { return registers[offset / 4]; }
-    uint64_t batch_id() const { return batch_epoch; }
+    uint64_t batch_id() const { return batch_epoch.load(std::memory_order_relaxed); }
     uint64_t instance_id() const { return cp_id; }
+    uint32_t queued_word_count() const { return queued_words; }
+    void reset();
 
     struct DirtyState {
         uint16_t attrib = 0xFFFFu;
@@ -76,9 +91,10 @@ public:
     }
     bool write(uint32_t offset, uint32_t value);
     uint32_t take_interrupt();
+    uint32_t take_writeback_interrupt();
     void publish_completed_writes();
     void publish_completed_writes(uint64_t done);
-    bool has_pending_writes() const { return !writebacks.empty(); }
+    bool has_pending_writes() const { return pending_writes.load(std::memory_order_acquire); }
     ColorTarget color_target(unsigned slot) const;
 
     uint64_t submitted = 0, retired = 0, draws = 0, syncs = 0, events = 0;
@@ -107,23 +123,35 @@ private:
     SubmitWork submit_work{};
     CompletedWork completed_work{};
     TextureCacheInvalidate invalidate_texture_cache{};
+    QueueOcclusion queue_occlusion{};
     struct Writeback {
         uint64_t work, data;
         uint32_t address, size, mode;
         bool clock, interrupt;
+        bool occlusion = false, occ_begin = false;
+        std::shared_ptr<void> occ_state;
+        uint64_t (*occ_resolve)(const std::shared_ptr<void> &) = nullptr;
     };
+    mutable std::mutex wb_lock;
+    std::atomic<bool> pending_writes{false};
+    std::atomic<bool> pending_interrupts{false};
+    std::atomic<bool> pending_wb_interrupts{false};
     std::deque<Writeback> writebacks;
+    std::deque<uint32_t> wb_interrupts;
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
     void mark_dirty_range(uint32_t start_reg, uint32_t n);
+    void writeback_memory(const Writeback &);
     void writeback(const Writeback &);
+    void push_interrupt(uint32_t source);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
-    // Open occlusion queries by begin address with their begin sample, and finished sample counts.
+    // Parse-time open occlusion query begin addresses; resolved begin/sample maps are guarded by wb_lock.
+    std::set<uint32_t> open_queries;
     std::map<uint32_t, uint64_t> queries, query_samples;
     struct {
         uint32_t address;
         bool active, draw_visible;
     } predicate{};
-    bool predicated_out() const;
+    bool predicated_out();
     std::array<uint32_t, 0x40000 / 4> registers{};
     std::deque<Submission> queue;
     std::vector<Cursor> stack;
@@ -137,7 +165,7 @@ private:
     // caller's mappings only grow while the processor lives, so a successful map stays valid.
     std::array<uint8_t *, 8> shadow_host{};
     std::array<uint32_t, 8> shadow_len{};
-    uint64_t batch_epoch = 1;
+    std::atomic<uint64_t> batch_epoch{1};
     uint64_t cp_id = 0;
     Result packet(Cursor &cursor);
     Result fail(const char *reason);

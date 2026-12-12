@@ -1,12 +1,39 @@
 // Big-endian guest packet streams, including a CPU-owned fence inside a display list.
 #include "latte_cp.h"
 #include "latte_stats.h"
+#include "gx2_frame_stats.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
 using latte::Result;
 namespace {
+void performance_overlay() {
+    gx2::vk::FrameStats stats;
+    char text[256];
+    auto flip = [&](uint64_t interval) {
+        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8);
+    };
+    stats.poll(true, text, sizeof text);
+    flip(1000000000);
+    flip(10000000);
+    flip(30000000);
+    stats.poll(true, text, sizeof text);
+    assert(strstr(text, "50.0 FPS   20.0 ms   max 30.0 ms"));
+    assert(strstr(text, "Draws 42   CPU 1.0 ms   wall 2.0 ms"));
+    assert(strstr(text, "Wait 3.0 ms   readback 4.0 ms   submits 5.0"));
+    assert(strstr(text, "New stages 12   pipelines 14   deferred 16"));
+    stats.poll(true, text, sizeof text);
+    assert(strstr(text, "Waiting"));
+    flip(10000000);
+    stats.poll(false, text, sizeof text);
+    assert(!stats.enabled);
+    stats.poll(true, text, sizeof text);
+    flip(10000000);
+    stats.poll(true, text, sizeof text);
+    assert(strstr(text, "Waiting"));
+}
+
 uint8_t ram[4096];
 unsigned map_calls;
 uint8_t *map(uint32_t address, uint32_t bytes) {
@@ -268,6 +295,7 @@ void invalid(std::initializer_list<uint32_t> words) {
 }
 
 int main() {
+    performance_overlay();
     nested_fence();
     command_buffer_read_pointer();
     registers_and_draws();

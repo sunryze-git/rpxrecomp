@@ -284,7 +284,7 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
     }
 
     if (id == abi::KernelId::ColorConvert) {
-        if (!src_class.is_valid() || src_class.dim == abi::ViewDim::Cube) {
+        if (!src_class.is_valid() || src_class.dim == abi::ViewDim::Cube || src_class.dim == abi::ViewDim::CubeArray) {
             recipe.error = "invalid source ViewClass for ColorConvert";
             return false;
         }
@@ -304,7 +304,7 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
             vc.aspect = abi::ViewAspect::Depth;
             vc.numeric = abi::NumericClass::Float;
         }
-        if (!vc.is_valid() || vc.dim == abi::ViewDim::Cube) {
+        if (!vc.is_valid() || vc.dim == abi::ViewDim::Cube || vc.dim == abi::ViewDim::CubeArray) {
             recipe.error = "invalid source ViewClass for DepthStencilConvert";
             return false;
         }

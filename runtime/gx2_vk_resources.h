@@ -68,7 +68,7 @@ class Resources {
     Device &device;
     Recorder &recorder;
     BcDecoder bc{device,recorder};
-    std::array<std::array<int8_t,4>,10> native_bc_cache{};
+    std::array<std::array<int8_t,5>,10> native_bc_cache{};
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
     VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
@@ -247,7 +247,7 @@ class Resources {
     struct SurfaceIndex {
         struct Entry { uint32_t start, key; uint64_t end; };
         std::vector<Entry> entries;
-        uint32_t largest_span{};
+        std::vector<uint64_t> prefix_max_end;
         void insert(const Surface &);
         void erase(const Surface &);
         void replace(const Surface &, const Surface &);
@@ -316,12 +316,12 @@ class Resources {
     };
     std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
     struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };
-    std::array<GeometryCacheSlot, 256> geom_cache{};
+    std::array<GeometryCacheSlot, 4096> geom_cache{};
     size_t geometry_bytes{};
     std::pair<Geometry &,bool> find_geometry_slow(const GeometryKey &key, size_t h);
     inline std::pair<Geometry &,bool> find_geometry(const GeometryKey &key) {
         const size_t h = GeometryHash{}(key);
-        auto &slot = geom_cache[h & 255u];
+        auto &slot = geom_cache[h & 4095u];
         if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch)
             return {*slot.ptr, false};
         return find_geometry_slow(key, h);
@@ -380,10 +380,10 @@ private:
 public:
     Resources(Device &device, Recorder &recorder);
     ~Resources();
-    TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {});
-    BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr);
-    TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {});
-    BorrowedView depth_fast(const Surface &, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr);
+    TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
+    BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
+    TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
+    BorrowedView depth_fast(const Surface &, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     void written(const Surface &, uint32_t mip = 0, uint32_t layer = 0, bool depth = false);
     inline void written_fast(void *target_token, const Surface &s, uint32_t mip = 0, uint32_t layer = 0, bool depth = false) {
         if (target_token && !mip && depth_clears.empty()) {
@@ -476,8 +476,8 @@ public:
     void guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
                        bool published = false, const std::function<void()> &consume = {});
     // Call after the clear and before the fill: the fill then takes no write-protect fault per page.
-    void prepare_depth_words(const Surface &);
-    void depth_words_written(const Surface &, uint32_t word);
+    TextureSpan prepare_depth_words(const Surface &, uint32_t layer);
+    void depth_words_written(const Surface &, uint32_t word, uint32_t layer = 0);
     void bucket_acquired(uint32_t address, uint32_t bytes);
 };
 }

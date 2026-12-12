@@ -53,6 +53,15 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< remapped-target-mips
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
 	RECOMP_VK_VALIDATION=1 $< render-to-mip
+	RECOMP_VK_VALIDATION=1 $< cube-mips
+	RECOMP_VK_VALIDATION=1 $< cube-array
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
+	RECOMP_VK_VALIDATION=1 $< depth-clear-layers
+	RECOMP_VK_VALIDATION=1 $< depth-array-views
+	RECOMP_VK_VALIDATION=1 $< color-array-views
+	RECOMP_VK_VALIDATION=1 $< sparse-color-exports
+	RECOMP_VK_VALIDATION=1 $< polygon-offset
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< polygon-offset
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
 	RECOMP_VK_VALIDATION=1 $< cpu-overlap-write
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
@@ -252,7 +261,7 @@ $(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp
 
 
-$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h
+$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp
 

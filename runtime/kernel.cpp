@@ -40,10 +40,11 @@ constexpr struct {
 // 0x0200206C); +0xC is the console type (OSGetConsoleType, 0x02003088).
 constexpr uint32_t kInfoBoot = 2, kBootInfoSize = 0x40C, kBootFlags = 8, kColdBoot = 0x20000000;
 constexpr uint32_t kBootConsoleType = 0xC;
+constexpr uint32_t kInfoShutdown = 0x11;
 // Root's message that the prepared title can replace the master (root 0x020002A8).
 constexpr uint32_t kRecycle = 0xAAFECAAA;
-// OSLaunchTitlel(-1, -3): root's request for the coldboot title after the master exits.
-constexpr uint64_t kColdbootRequest = 0xFFFFFFFFFFFFFFFDull;
+// OSLaunchTitlel(-1, -3): the configured default title, also used by HOME's Close Software.
+constexpr uint64_t kDefaultTitleRequest = 0xFFFFFFFFFFFFFFFDull;
 
 const bool g_log = getenv("RECOMP_KERNEL_LOG") != nullptr;
 // RECOMP_LOAD_DELAY: milliseconds each master title takes to load, 2000 when unset. The outgoing
@@ -212,6 +213,7 @@ Target resolve(int32_t target) {
         break;
     case kTargetRoot: to = find_root(); break;
     case kTargetMenu: to = find_by_upid(kUpidMenu); break;
+    case kUpidGame: to = find_by_upid(kUpidGame); break;
     case kTargetHomeMenu:
         to = find_home_menu();
         if (!to && g_state.system) to = create_resident(kHomeMenuTitle, kUpidHomeMenu);
@@ -302,10 +304,13 @@ void recycle_if_ready() {
 }
 
 // A launch: the title waits for root's recycle, and the master is told to exit. Root's own request
-// (the coldboot sentinel after the master exits) keeps a title another process prepared.
+// (the default-title sentinel after the master exits) keeps a title another process prepared.
 void prepare(KProcess &caller, uint64_t title) {
-    if (title == kColdbootRequest || !title) {
-        if (!g_state.prepared) g_state.prepared = g_state.loader.coldboot_title();
+    if (title == kDefaultTitleRequest || !title) {
+        if (!g_state.prepared) {
+            const TitleLoader &loader = g_state.loader;
+            g_state.prepared = loader.default_title ? loader.default_title() : loader.coldboot_title();
+        }
     } else {
         g_state.prepared = title;
     }
@@ -472,6 +477,12 @@ void sc_get_info(PPCContext *c, KProcess &) {
         st32(buffer, g_state.timestamp_level);
         RETURN(0);
     }
+    // coreinit reads the shutdown reason and flags on 0xFACEBACD (0x0201CD3C).
+    // Only title changes are modeled, so report no power-management reason or flags.
+    if (id == kInfoShutdown) {
+        memset(MEM(buffer), 0, std::min(size, 8u));
+        RETURN(0);
+    }
     if (id != kInfoBoot && runs_coreinit() && kernel_info(id, buffer, size)) RETURN(0);
     if (id != kInfoBoot) fatal("__KernelGetInfo(%u) is not implemented", id);
     size = std::min(size, kBootInfoSize);
@@ -512,7 +523,7 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
 }
 
 // The target gets the arguments as its call arguments.
-int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size) {
+int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_t size, bool shutdown = false) {
     auto [to, title, refused] = resolve(target);
     if (refused) return kError;
     if (!to && !title) return kSwitchNotFound;
@@ -524,7 +535,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
         to->caller_upid = p.upid;
         to->call_args.assign(args, args + size);
     }
-    post(*g_state.foreground, kRelease);
+    post(*g_state.foreground, shutdown ? kReleaseShutdown : kRelease);
     return kSwitchAccepted;
 }
 
@@ -903,7 +914,9 @@ bool exit_process() {
         // The master exited in the background for a title another process (the HOME Menu)
         // prepared. Root starts the next master, so the foreground goes to it (B-root 10.2,
         // inferred: on the console the kernel posts root the acquire once the master is gone).
-        request_switch(*g_state.foreground, kTargetRoot, nullptr, 0);
+        // ProcUIInShutdown distinguishes this release from a temporary app switch. The HOME
+        // Menu has already deleted its audio controller when it closes the master.
+        request_switch(*g_state.foreground, kTargetRoot, nullptr, 0, true);
     }
     recycle_if_ready();
     // Wakes the process's waiting threads, which then stop for good.

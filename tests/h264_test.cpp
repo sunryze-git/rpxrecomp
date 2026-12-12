@@ -8,9 +8,14 @@
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
 thread_local const char *tls_host_function;
+static bool locked;
 void sched_enter() {
+    assert(!locked);
+    locked = true;
 }
 void sched_leave() {
+    assert(locked);
+    locked = false;
 }
 void ppc_no_process(const char *) {
     abort();
@@ -77,6 +82,7 @@ static int frames;
 static bool buffered;
 
 uint32_t guest_call(PPCContext *, uint32_t addr, uint32_t info, uint32_t, uint32_t, uint32_t) {
+    assert(!locked);
     assert(addr == callback && ld32(info) == 1 && ld32(info + 8) == 0x5678);
     uint32_t frame = ld32(ld32(info + 4));
     assert(!buffered || frames < 3);

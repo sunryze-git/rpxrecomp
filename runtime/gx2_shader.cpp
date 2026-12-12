@@ -53,6 +53,7 @@ struct Translator {
     const abi::ViewClass *vk_texture_classes = nullptr;
     std::vector<abi::TextureUseDesc> vk_textures{};
     uint32_t vk_image_array_mask = 0;
+    uint32_t cube_index_mask = 0;
     bool vk_uses_plain_sampler = false;
     bool vk_uses_shadow_sampler = false;
 
@@ -62,19 +63,21 @@ struct Translator {
         case abi::ViewDim::D2: base = vc.msaa ? 12 : 0; break;
         case abi::ViewDim::D2Array: base = vc.msaa ? 15 : 3; break;
         case abi::ViewDim::Cube: base = 6; break;
+        case abi::ViewDim::CubeArray: base = 18; break;
         case abi::ViewDim::D3: base = 9; break;
         }
         return base + static_cast<unsigned>(vc.numeric);
     }
 
     static const char *vk_image_array_name(const abi::ViewClass &vc) {
-        static constexpr const char *kNames[18] = {
+        static constexpr const char *kNames[21] = {
             "uTex2DF",       "uTex2DS",       "uTex2DU",
             "uTex2DArrayF",  "uTex2DArrayS",  "uTex2DArrayU",
             "uTexCubeF",     "uTexCubeS",     "uTexCubeU",
             "uTex3DF",       "uTex3DS",       "uTex3DU",
             "uTex2DMSF",     "uTex2DMSS",     "uTex2DMSU",
             "uTex2DMSArrayF","uTex2DMSArrayS","uTex2DMSArrayU",
+            "uTexCubeArrayF","uTexCubeArrayS","uTexCubeArrayU",
         };
         return kNames[vk_image_array_bit(vc)];
     }
@@ -93,6 +96,7 @@ struct Translator {
         switch (dim) {
         case kSampler2DArray: vc.dim = abi::ViewDim::D2Array; break;
         case kSamplerCube: vc.dim = abi::ViewDim::Cube; break;
+        case kSamplerCubeArray: vc.dim = abi::ViewDim::CubeArray; break;
         case kSampler3D: vc.dim = abi::ViewDim::D3; break;
         case kSampler2DMSAA:
         case kSampler2DMSAARead:
@@ -112,6 +116,7 @@ struct Translator {
 
     uint32_t record_vk_texture(uint32_t unit, uint32_t sampler_unit, const abi::ViewClass &vc, bool compare) {
         vk_image_array_mask |= 1u << vk_image_array_bit(vc);
+        if (vc.dim == abi::ViewDim::CubeArray) cube_index_mask |= 1u << unit;
         if (sampler_unit != abi::kSamplerlessSlot) {
             if (compare) vk_uses_shadow_sampler = true;
             else vk_uses_plain_sampler = true;
@@ -533,6 +538,10 @@ struct Translator {
                         part.pred_sel = register_draw ? (word(first + 2 * (n + k)) >> 29) & 3 : 0;
                         part.channel = (v1 >> 29) & 3;
                         part.value = cube + "." + kChannels[part.channel];
+                        if (part.channel != 3) {
+                            part.value = scale_output(part.value, v1);
+                            if (v1 >> 31) part.value = "clamp(" + part.value + ", 0.0, 1.0)";
+                        }
                         part.dst = (v1 >> 21) & 0x7F;
                         touch(part.dst, part.relative);
                         part.write = (v1 >> 4) & 1;
@@ -695,6 +704,18 @@ struct Translator {
                 continue;
             }
             if (vertex && unit >= 160 && unit < 176) unit -= 160;
+            if (op == 0x0E) {
+                if (unit >= 16) { fail(format("texture unit %u out of range", unit)); continue; }
+                uint32_t select = (w2 >> 20) & 7;
+                if (select < 4) touch(src);
+                if (w0 & (1u << 23)) approximate("TEX relative register");
+                cube_index_mask |= 1u << unit;
+                if (emit_glsl) {
+                    std::string value = select < 4 ? format("R[%u].%c", src, kChannels[select]) : select == 5 ? "1.0" : "0.0";
+                    line(format("if (act) cubeIndex%u = %s;", unit, value.c_str()));
+                }
+                continue;
+            }
             bool get_gradient = op == 7 || op == 8, set_gradient = op == 11 || op == 12;
             bool gradient = register_draw && (get_gradient || set_gradient);
             if (!gradient && unit >= 16) {
@@ -749,7 +770,7 @@ struct Translator {
                         fail("filtered multisample depth/stencil");
                         continue;
                     }
-                    if (op == 0x03 && vc.dim == abi::ViewDim::Cube) {
+                    if (op == 0x03 && vc.is_cube()) {
                         fail("texel fetch from a cube texture");
                         continue;
                     }
@@ -757,11 +778,11 @@ struct Translator {
                         fail("texture gather on 3D or multisample texture");
                         continue;
                     }
-                    if (op == 0x14 && (vc.dim == abi::ViewDim::Cube || vc.msaa)) {
+                    if (op == 0x14 && (vc.is_cube() || vc.msaa)) {
                         fail("gradients for cube or multisample texture");
                         continue;
                     }
-                    if ((op == 0x18 || op == 0x1B) && (vc.dim != abi::ViewDim::D2 || vc.msaa || (op == 0x18 && vertex))) {
+                    if ((op == 0x18 || op == 0x1B) && ((vc.dim != abi::ViewDim::D2 && vc.dim != abi::ViewDim::D2Array) || vc.msaa || (op == 0x18 && vertex))) {
                         fail("shadow sampler dimension or stage");
                         continue;
                     }
@@ -771,7 +792,7 @@ struct Translator {
                             return bits >= 16 ? bits - 32 : bits;
                         };
                         int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                        if (vc.dim == abi::ViewDim::Cube || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
+                        if (vc.is_cube() || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
                     }
                     record_vk_texture(unit, sampler_unit, vc, compare);
                     switch (op) {
@@ -834,7 +855,7 @@ struct Translator {
                     fail("filtered multisample depth/stencil");
                     continue;
                 }
-                if (op == 0x03 && vc.dim == abi::ViewDim::Cube) {
+                if (op == 0x03 && vc.is_cube()) {
                     fail("texel fetch from a cube texture");
                     continue;
                 }
@@ -842,11 +863,11 @@ struct Translator {
                     fail("texture gather on 3D or multisample texture");
                     continue;
                 }
-                if (op == 0x14 && (vc.dim == abi::ViewDim::Cube || vc.msaa)) {
+                if (op == 0x14 && (vc.is_cube() || vc.msaa)) {
                     fail("gradients for cube or multisample texture");
                     continue;
                 }
-                if ((op == 0x18 || op == 0x1B) && (vc.dim != abi::ViewDim::D2 || vc.msaa || (op == 0x18 && vertex))) {
+                if ((op == 0x18 || op == 0x1B) && ((vc.dim != abi::ViewDim::D2 && vc.dim != abi::ViewDim::D2Array) || vc.msaa || (op == 0x18 && vertex))) {
                     fail("shadow sampler dimension or stage");
                     continue;
                 }
@@ -857,7 +878,7 @@ struct Translator {
                         return bits >= 16 ? bits - 32 : bits;
                     };
                     int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                    if (vc.dim == abi::ViewDim::Cube || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
+                    if (vc.is_cube() || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
                     else offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x/2, y/2, z/2)
                                                              : format("ivec2(%d,%d)", x/2, y/2);
                 }
@@ -866,17 +887,20 @@ struct Translator {
                 std::string img_slot_expr = format("%s[tr.image_slot]", arr);
                 const char *sampler_prefix = vc.numeric == abi::NumericClass::SInt ? "isampler"
                                            : vc.numeric == abi::NumericClass::UInt ? "usampler" : "sampler";
-                const char *sampler_dim = vc.dim == abi::ViewDim::Cube ? "Cube"
+                const char *sampler_dim = vc.dim == abi::ViewDim::CubeArray ? "CubeArray"
+                                        : vc.dim == abi::ViewDim::Cube ? "Cube"
                                         : vc.dim == abi::ViewDim::D2Array ? "2DArray"
                                         : vc.dim == abi::ViewDim::D3 ? "3D" : "2D";
                 std::string combined = compare
-                    ? format("sampler2DShadow(%s, uShadowSamplers[tr.sampler_slot])", img_slot_expr.c_str())
+                    ? format("sampler%sShadow(%s, uShadowSamplers[tr.sampler_slot])", sampler_dim, img_slot_expr.c_str())
                     : format("%s%s(%s, uSamplers[tr.sampler_slot])", sampler_prefix, sampler_dim, img_slot_expr.c_str());
                 const char *suffix = offset.empty() ? "" : "Offset";
                 std::string offset_arg = offset.empty() ? "" : ", " + offset;
                 const char *swizzle = vc.dim == abi::ViewDim::D2 ? "xy" : vc.dim == abi::ViewDim::Cube ? "xyz)" : "xyz";
                 const char *cube = vc.dim == abi::ViewDim::Cube ? "cube_direction(" : "";
                 std::string coord_expr = format("%sc.%s", cube, swizzle);
+                if (vc.dim == abi::ViewDim::CubeArray)
+                    coord_expr = format("vec4(cube_direction(c.xyz), cubeIndex%u)", unit);
                 std::string args = combined + ", " + coord_expr;
                 auto lod = [&](const char *level) {
                     return std::string("textureLod") + suffix + "(" + args + ", " + level + offset_arg + ")";
@@ -915,8 +939,11 @@ struct Translator {
                     break;
                 }
                 case 0x18: case 0x1B:
-                    args = combined + ", vec3(c.xy, c.w)";
-                    fetch = op == 0x18 ? "texture" + std::string(suffix) + "(" + args + offset_arg + ")" : lod("0.0");
+                    args = combined + (vc.dim == abi::ViewDim::D2Array ? ", c" : ", vec3(c.xy, c.w)");
+                    if (op == 0x18) fetch = "texture" + std::string(suffix) + "(" + args + offset_arg + ")";
+                    else if (vc.dim == abi::ViewDim::D2Array)
+                        fetch = "textureGrad" + std::string(suffix) + "(" + args + ", vec2(0), vec2(0)" + offset_arg + ")";
+                    else fetch = lod("0.0");
                     fetch = "vec4(" + fetch + ")";
                     break;
                 default:
@@ -927,7 +954,7 @@ struct Translator {
                 line(implicit ? "{" : "if (act) {");
                 line(format("    TextureRecord tr = read_tex_record(%uu);", rec_idx));
                 if (query) {
-                    const char *depth = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array) ? "" : ", 0";
+                    const char *depth = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array || vc.dim == abi::ViewDim::CubeArray) ? "" : ", 0";
                     if (vc.msaa) {
                         line("    int levels = 1;");
                         line(format("    ivec4 info = ivec4(textureSize(%s)%s, levels);", img_slot_expr.c_str(), depth));
@@ -939,7 +966,7 @@ struct Translator {
                     line("    vec4 t = intBitsToFloat(info);");
                 } else {
                     line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
-                    if (!load && !((w1 >> 28) & 1) && vc.dim != abi::ViewDim::Cube) {
+                    if (!load && !((w1 >> 28) & 1) && !vc.is_cube()) {
                         if (vc.msaa) line(format("    c.xy /= vec2(textureSize(%s).xy);", img_slot_expr.c_str()));
                         else line(format("    c.xy /= vec2(textureSize(%s, 0).xy);", img_slot_expr.c_str()));
                     }
@@ -992,6 +1019,7 @@ struct Translator {
                 continue;
             }
             uint32_t dim = sampler_dims ? sampler_dims[unit] : kSampler2D;
+            if (dim == kSamplerCubeArray) cube_index_mask |= 1u << unit;
             if (dim == kSampler2DArrayMSAA && !load && !query) {
                 fail("filtered multisample array");
                 continue;
@@ -1004,7 +1032,7 @@ struct Translator {
                     return bits >= 16 ? bits - 32 : bits;
                 };
                 int x = texel_offset(0), y = texel_offset(5), z = dim == kSampler3D ? texel_offset(10) : 0;
-                if (dim == kSamplerCube || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
+                if (dim == kSamplerCube || dim == kSamplerCubeArray || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
                 else offset = dim == kSampler3D ? format("ivec3(%d,%d,%d)", x/2, y/2, z/2)
                                                 : format("ivec2(%d,%d)", x/2, y/2);
             }
@@ -1015,13 +1043,15 @@ struct Translator {
             const char *swizzle = dim == kSampler2D || msaa ? "xy" : dim == kSamplerCube ? "xyz)" : "xyz";
             const char *cube = dim == kSamplerCube ? "cube_direction(" : "";
             std::string args = format("%s%u, %sc.%s", prefix, unit, cube, swizzle);
+            if (dim == kSamplerCubeArray)
+                args = format("%s%u, vec4(cube_direction(c.xyz), cubeIndex%u)", prefix, unit, unit);
             auto lod = [&](const char *level) {
                 return std::string("textureLod") + suffix + "(" + args + ", " + level + offset_arg + ")";
             };
             std::string fetch;
             switch (op) {
             case 0x03: // LD
-                if (dim == kSamplerCube) {
+                if (dim == kSamplerCube || dim == kSamplerCubeArray) {
                     fail("texel fetch from a cube texture");
                     continue;
                 }
@@ -1052,7 +1082,7 @@ struct Translator {
                 break;
             case 0x13: fetch = lod("0.0"); break;
             case 0x14:
-                if (dim == kSamplerCube || msaa) { fail("gradients for cube or multisample texture"); continue; }
+                if (dim == kSamplerCube || dim == kSamplerCubeArray || msaa) { fail("gradients for cube or multisample texture"); continue; }
                 {
                     std::string axes = dim == kSampler3D ? "xyz" : "xy";
                     fetch = "textureGrad" + std::string(suffix) + "(" + args + ", gradH." + axes + ", gradV." + axes + offset_arg + ")";
@@ -1076,14 +1106,14 @@ struct Translator {
             if (query) {
                 line(format("    int levels = textureQueryLevels(%s%u);", prefix, unit));
                 line("    int mip = clamp(" + source_component(3, true) + ", 0, levels - 1);");
-                const char *depth = dim == kSampler3D || dim == kSampler2DArray || dim == kSampler2DArrayMSAA ? "" : ", 0";
+                const char *depth = dim == kSampler3D || dim == kSampler2DArray || dim == kSampler2DArrayMSAA || dim == kSamplerCubeArray ? "" : ", 0";
                 line(format("    ivec4 info = ivec4(textureSize(%s%u, mip)%s, levels);", prefix, unit, depth));
                 if (dim == kSampler2DArrayMSAA) line(format("info.z >>= int(Map[%u].w >> 8);", unit));
                 line("    vec4 t = intBitsToFloat(info);");
             } else {
                 line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
                 // Unnormalized coordinates are in texels.
-                if (!load && !((w1 >> 28) & 1) && dim != kSamplerCube)
+                if (!load && !((w1 >> 28) & 1) && dim != kSamplerCube && dim != kSamplerCubeArray)
                     line(format("    c.xy /= vec2(textureSize(%s%u, 0).xy);", prefix, unit));
             }
             // SDL GPU has no texture-view swizzle. Apply the GX2 map after sampling.
@@ -1396,6 +1426,7 @@ struct Translator {
             body.clear(); error.clear(); use = {}; approximations.clear();
             defers_kill = false; writes_frag_depth = false; has_discard = false;
             vk_textures.clear(); vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
+            cube_index_mask = 0;
             dispatch();
         }
     }
@@ -1555,9 +1586,16 @@ constexpr const char *kAluHelpers =
     "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : log2(x);\n"
     "}\n";
 
-std::string preamble(uint32_t registers, bool dispatched) {
+std::string cube_index_state(uint32_t mask, bool declare) {
+    std::string text;
+    for (uint32_t unit = 0; unit < 16; ++unit)
+        if (mask & (1u << unit)) text += format("%scubeIndex%u = 0.0;\n", declare ? "float " : "", unit);
+    return text;
+}
+
+std::string preamble(uint32_t registers, bool dispatched, uint32_t cube_indices) {
     return "#version 450 core\n#extension GL_EXT_samplerless_texture_functions : enable\n" + format("vec4 R[%u];\n", registers) +
-           "vec4 PV = vec4(0.0);\n"
+           cube_index_state(cube_indices, true) + "vec4 PV = vec4(0.0);\n"
            "float PS = 0.0;\n"
            "vec4 gradH = vec4(0), gradV = vec4(0);\n"
            "ivec4 AR = ivec4(0); int aL = 0;\n"
@@ -1695,12 +1733,12 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     ps.use.working_registers = std::max({ps.use.working_registers, input_count, ((pixel.regs[2] >> 10) & 31) + 1});
     out.vertex_use = vs.use;
     out.pixel_use = ps.use;
-    std::string text = preamble(vs.use.working_registers, vs.dispatched) + uniforms(vs.use, 'V');
+    std::string text = preamble(vs.use.working_registers, vs.dispatched, vs.cube_index_mask) + uniforms(vs.use, 'V');
     size_t sampler_start = text.size();
     for (uint32_t unit = 0; unit < 16; unit++) {
         if (!(vs.use.samplers & (1u << unit))) continue;
         uint32_t dim = vertex_sampler_dims ? vertex_sampler_dims[unit] : kSampler2D;
-        const char *type = dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
+        const char *type = dim == kSamplerCubeArray ? "samplerCubeArray" : dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
         if (vs.use.compare_samplers & (1u << unit)) type = "sampler2DShadow";
         text += format("layout(set = 0, binding = %u) uniform %s vtex%u;\n",
                        std::popcount(vs.use.samplers & ((1u << unit) - 1)), type, unit);
@@ -1708,7 +1746,7 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     if (vs.use.streams) {
         unsigned inputs = std::popcount(vs.use.samplers) + std::popcount(vs.use.sample_loads) + bool(vs.use.registers || vs.use.blocks);
         auto &compute = out.stream_compute;
-        compute = preamble(vs.use.working_registers, vs.dispatched) + "#define GX2_CAPTURE\n" + uniforms(vs.use, 'C');
+        compute = preamble(vs.use.working_registers, vs.dispatched, vs.cube_index_mask) + "#define GX2_CAPTURE\n" + uniforms(vs.use, 'C');
         compute += text.substr(sampler_start);
         compute += format("layout(std430,set=0,binding=%u) readonly buffer Vertices { vec4 inputs[]; };\n", inputs);
         compute += "layout(std430,set=1,binding=0) buffer Capture { uint words[]; };\n"
@@ -1739,6 +1777,7 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
         text += format("    R[%u] = attr%u;\n", n + 1, n);
     }
     text += "}\nvoid run_vertex(int index) {\n";
+    text += cube_index_state(vs.cube_index_mask, false);
     text += format("    for (int i = 0; i < %u; i++) R[i] = vec4(0.0);\n", vs.use.working_registers);
     if (vertex.vertex_id)
         text += "    uint id = uint(gl_InstanceIndex);\n"
@@ -1776,7 +1815,7 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     text += "    gl_PointSize = 1.0;\n}\n";
     out.vertex = text;
 
-    text = preamble(ps.use.working_registers, ps.dispatched) + uniforms(ps.use, 'P');
+    text = preamble(ps.use.working_registers, ps.dispatched, ps.cube_index_mask) + uniforms(ps.use, 'P');
     if (ps.register_draw && (ps.defers_kill || ps.body.find("!killed") != std::string::npos)) text += "bool killed = false;\n";
     if (ps.body.find("quad_active(") != std::string::npos)
         text += "bool quad_active(bool activeLane) {\n"
@@ -1786,7 +1825,7 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     for (uint32_t unit = 0; unit < 16; unit++) {
         if (!(ps.use.samplers & (1u << unit))) continue;
         uint32_t dim = sampler_dims[unit];
-        const char *type = dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
+        const char *type = dim == kSamplerCubeArray ? "samplerCubeArray" : dim == kSamplerCube ? "samplerCube" : (dim == kSampler2DArray || dim == kSampler2DArrayMSAA) ? "sampler2DArray" : dim == kSampler3D ? "sampler3D" : "sampler2D";
         if (ps.use.compare_samplers & (1u << unit)) type = "sampler2DShadow";
         text += format("layout(set = 2, binding = %u) uniform %s tex%u;\n",
                        std::popcount(ps.use.samplers & ((1u << unit) - 1)), type, unit);
@@ -1920,15 +1959,16 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
     static constexpr struct {
         const char *glsl_type;
         const char *name;
-    } kImageArrays[18] = {
+    } kImageArrays[21] = {
         {"texture2D", "uTex2DF"},           {"itexture2D", "uTex2DS"},           {"utexture2D", "uTex2DU"},
         {"texture2DArray", "uTex2DArrayF"}, {"itexture2DArray", "uTex2DArrayS"}, {"utexture2DArray", "uTex2DArrayU"},
         {"textureCube", "uTexCubeF"},       {"itextureCube", "uTexCubeS"},       {"utextureCube", "uTexCubeU"},
         {"texture3D", "uTex3DF"},           {"itexture3D", "uTex3DS"},           {"utexture3D", "uTex3DU"},
         {"texture2DMS", "uTex2DMSF"},       {"itexture2DMS", "uTex2DMSS"},       {"utexture2DMS", "uTex2DMSU"},
         {"texture2DMSArray", "uTex2DMSArrayF"}, {"itexture2DMSArray", "uTex2DMSArrayS"}, {"utexture2DMSArray", "uTex2DMSArrayU"},
+        {"textureCubeArray", "uTexCubeArrayF"}, {"itextureCubeArray", "uTexCubeArrayS"}, {"utextureCubeArray", "uTexCubeArrayU"},
     };
-    for (unsigned i = 0; i < 18; ++i) {
+    for (unsigned i = 0; i < std::size(kImageArrays); ++i) {
         if (t.vk_image_array_mask & (1u << i)) {
             s += format("layout(set = %u, binding = %u) uniform %s %s[];\n",
                         abi::kBindlessSet, abi::kBindlessImageBinding, kImageArrays[i].glsl_type, kImageArrays[i].name);
@@ -1952,6 +1992,7 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
                 "int sp = 0;\n"
                 "uint loop_steps = 0u;\n",
                 t.use.working_registers, t.dispatched ? 256u : 16u);
+    s += cube_index_state(t.cube_index_mask, true);
     s += "bool has_bda(uvec2 addr) { return (addr.x | addr.y) != 0u; }\n"
          "int mul_high(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n"
          "uint mul_high(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n";
@@ -2321,6 +2362,7 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     text += "}\nvoid run_vertex(int index) {\n"
             "    current_vertex_index = index;\n";
+    text += cube_index_state(vs.cube_index_mask, false);
     text += format("    for (int i = 0; i < %u; i++) R[i] = vec4(0.0);\n", vs.use.working_registers);
     if (input.vertex_id) {
         text += "    uint sr0 = 0u, sr1 = 0u;\n"

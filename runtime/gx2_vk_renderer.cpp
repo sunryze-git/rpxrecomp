@@ -1,4 +1,5 @@
 #include "gx2_vk_raster.h"
+#include "gx2_frame_stats.h"
 #include "gx2_vk_scan.h"
 #include "latte_stats.h"
 #include <bit>
@@ -87,7 +88,8 @@ class Renderer final : public Backend {
     bool shutdown_drained{};
     uint32_t frame{}, draws{};
     const bool stats = std::getenv("RECOMP_LATTE_FRAME_STATS");
-    uint64_t draw_cpu_ns{}, draw_ns{};
+    uint64_t draw_ns{}, last_swap_cpu{};
+    std::thread::id last_swap_tid{};
     static uint64_t thread_time() {
         timespec t{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
@@ -129,7 +131,9 @@ class Renderer final : public Backend {
         auto layout = surface;
         if (!(c.resources.supported_samples(c.resources.depth_format(),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
               (1u << std::min(uint32_t(layout.aa),3u)))) layout.aa = 0;
-        auto view = c.resources.depth(layout,layer);
+        const uint32_t base_fmt = layout.format & 63;
+        const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
+        auto view = c.resources.depth(layout, layer, {}, full_clear);
         c.recorder.image_access(view.image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         view.range.aspectMask = ((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -191,12 +195,10 @@ public:
               uint32_t offset, uint32_t instances) override {
         RenderGuard guard(render_lock);
         ++draws;
-        const uint64_t start = stats ? SDL_GetTicksNS() : 0, cpu = stats ? thread_time() : 0;
+        const bool measure = stats || frame_stats.enabled.load(std::memory_order_relaxed);
+        const uint64_t start = measure ? SDL_GetTicksNS() : 0;
         context().raster.draw(s, mode, count, type, index, offset, instances);
-        if (stats) {
-            draw_cpu_ns += thread_time() - cpu;
-            draw_ns += SDL_GetTicksNS() - start;
-        }
+        if (measure) draw_ns += SDL_GetTicksNS() - start;
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {
         RenderGuard guard(render_lock);
@@ -205,7 +207,7 @@ public:
         if (!cb.surface.image) return;
         auto &c = context();
         c.raster.flush();
-        auto target = c.resources.color(cb.surface, cb.view_mip, cb.view_first_slice);
+        auto target = c.resources.color(cb.surface, cb.view_mip, cb.view_first_slice, {}, true);
         c.recorder.image_access(target.image, target.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearColorValue value{};
@@ -223,20 +225,23 @@ public:
         RenderGuard guard(render_lock);
         if (!buffer || !(mode & 3)) return;
         const auto &db = *host<DepthBuffer>(buffer);
-        if (!db.surface.image) return;
+        if (!db.surface.image || db.view_first_slice >= db.surface.depth) return;
         auto &c = context();
         c.raster.flush();
         clear_depth_plane(c,db.surface,db.view_first_slice,depth,stencil,mode);
     }
-    void clear_depth_words(const Surface &s, uint32_t word) override {
+    void clear_depth_words(const Surface &s, uint32_t word, uint32_t layer) override {
         RenderGuard guard(render_lock);
+        if (layer >= s.depth) return;
         auto *dest = mapped_memory(s.image,s.image_size);
         if (!dest) return;
         auto &c = context();
         c.raster.flush();
-        clear_depth_plane(c,s,0,std::bit_cast<float>(word),0,1);
-        c.resources.prepare_depth_words(s);
-        const size_t bytes = uint32_t(s.image_size) & ~size_t(3);
+        clear_depth_plane(c,s,layer,std::bit_cast<float>(word),0,1);
+        const auto span = c.resources.prepare_depth_words(s,layer);
+        if (!span.size) return;
+        dest += span.addr - s.image;
+        const size_t bytes = span.size & ~size_t(3);
         if (word == (word & 0xff) * 0x01010101u) {
             std::memset(dest,int(word & 0xff),bytes);
         } else {
@@ -245,7 +250,7 @@ public:
             for (; offset + 8 <= bytes; offset += 8) std::memcpy(dest+offset,&pair,8);
             if (offset < bytes) std::memcpy(dest+offset,&word,4);
         }
-        c.resources.depth_words_written(s,word);
+        c.resources.depth_words_written(s,word,layer);
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {
@@ -333,6 +338,10 @@ public:
     std::optional<uint64_t> sample_occlusion(bool begin) override {
         RenderGuard guard(render_lock);
         return context().raster.sample_occlusion(begin);
+    }
+    std::optional<OcclusionSample> queue_occlusion(bool begin) override {
+        RenderGuard guard(render_lock);
+        return context().raster.queue_occlusion(begin);
     }
     void reset_occlusion() override {
         RenderGuard guard(render_lock);
@@ -434,12 +443,27 @@ public:
         auto shown = c.scans.flip();
         display::frame_ready();
         const auto now = SDL_GetTicksNS();
+        const auto cur_tid = std::this_thread::get_id();
+        const bool measure = stats || frame_stats.enabled.load(std::memory_order_relaxed);
+        uint64_t frame_cpu_ns = 0;
+        if (measure) {
+            const uint64_t cpu_now = thread_time();
+            if (last_swap_cpu && cur_tid == last_swap_tid) frame_cpu_ns = cpu_now - last_swap_cpu;
+            last_swap_cpu = cpu_now;
+            last_swap_tid = cur_tid;
+        } else {
+            last_swap_cpu = 0;
+        }
         const auto counts = c.raster.take_counts();
         const auto activity = c.recorder.take_activity();
         const auto invalidates = c.resources.take_invalidations();
+        if (frame_stats.enabled.load(std::memory_order_relaxed))
+            frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
+                               activity.wait_ns, activity.readback_wait_ns, activity.submissions,
+                               counts.stages, counts.pipelines, counts.deferred);
         if (stats)
             log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu", frame, draws,
-                     last_flip ? (now - last_flip) / 1e6 : 0., draw_cpu_ns / 1e6, draw_ns / 1e6,
+                     last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
                      (unsigned long long)counts.stages,(unsigned long long)counts.deferred,
                      (unsigned long long)counts.flushes,counts.flush_ns / 1e6,
@@ -469,7 +493,7 @@ public:
             }
         }
         draws = 0;
-        draw_cpu_ns = draw_ns = 0;
+        draw_ns = 0;
         c.resources.next_frame();
         if (((frame + 1) % 120) == 0) c.raster.maybe_save_caches();
         const uint32_t next_frame = ++frame;

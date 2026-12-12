@@ -2384,6 +2384,95 @@ void test_sparse_mrt_and_typed_sampling() {
     std::puts("gx2_shader_abi_test: sparse MRT outputs and typed bindless sampling passed");
 }
 
+void test_array_shadow_and_cube_index() {
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x0E, 0, 0, 0, 0);
+    push_tex_sample(tex, 0x10, 1, 1, 0, 2);
+    push_tex_sample(tex, 0x18, 2, 2, 0, 3);
+    push_tex_sample(tex, 0x1B, 2, 2, 0, 1);
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(4);
+    auto code = pb.bytes();
+    uint32_t regs[41]{};
+    gx2::abi::ViewClass vc[16]{};
+    vc[1] = {gx2::abi::ViewDim::Cube, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
+    vc[2] = {gx2::abi::ViewDim::D2Array, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth, false};
+    gx2::PsTranslateInput in{};
+    in.code = code.data();
+    in.size = static_cast<uint32_t>(code.size());
+    in.regs = regs;
+    in.reg_count = 41;
+    in.texture_classes = vc;
+    in.register_draw = true;
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        auto ps = gx2::translate_ps(in, options);
+        assert(ps.error.empty());
+        assert(ps.reflection.textures.size() == 2);
+        assert(ps.reflection.textures[1].comparison);
+        run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
+    }
+}
+
+void test_cube_array_sampling() {
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x0E, 1, 0, 127, 0);
+    tex[2] = (tex[2] & ~(7u << 20)) | (1u << 20);
+    push_tex_sample(tex, 0x13, 1, 0, 0, 2);
+    push_tex_sample(tex, 0x04, 1, 0, 0, 3);
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(3);
+    auto code = pb.bytes();
+    uint32_t regs[52]{};
+    gx2::abi::ViewClass vc[16]{};
+    vc[1].dim = gx2::abi::ViewDim::CubeArray;
+    assert(vc[1].is_valid() && vc[1].pack() != gx2::abi::ViewClass{}.pack());
+    gx2::PsTranslateInput in{};
+    in.code = code.data(); in.size = static_cast<uint32_t>(code.size());
+    in.regs = regs; in.reg_count = 41; in.texture_classes = vc;
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        for (auto numeric : {gx2::abi::NumericClass::Float, gx2::abi::NumericClass::SInt, gx2::abi::NumericClass::UInt}) {
+            vc[1].numeric = numeric;
+            auto ps = gx2::translate_ps(in, options);
+            if (!ps.error.empty()) std::fprintf(stderr, "cube array: %s\n", ps.error.c_str());
+            assert(ps.error.empty() && ps.unsupported.empty());
+            assert(ps.reflection.textures.size() == 2);
+            assert(ps.reflection.textures[0].view_class == vc[1]);
+            run_spirv_val(ps.spirv, "cube_array_sampling");
+        }
+    }
+    for (uint32_t n = 0; n < 3; ++n) tex[n * 4] = (tex[n * 4] & ~0xFF00u) | (161u << 8);
+    pb.words.resize(4);
+    pb.words[2] = cf_export_lo(60, 1, 2);
+    pb.words[0] = pb.append_qwords(tex);
+    code = pb.bytes();
+    gx2::VsTranslateInput vin{};
+    vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
+    vin.regs = regs; vin.texture_classes = vc;
+    uint32_t dims[16]{};
+    dims[1] = gx2::kSamplerCubeArray;
+    vin.sampler_dims = dims;
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        for (bool typed : {true, false}) {
+            vin.texture_classes = typed ? vc : nullptr;
+            auto vs = gx2::translate_vs(vin, options);
+            assert(vs.error.empty() && vs.unsupported.empty());
+            run_spirv_val(vs.spirv, "cube_array_vertex_sampling");
+        }
+    }
+}
+
 void test_msaa_depth_fetch_sample_zero() {
     ProgramBuilder pb;
     pb.add_cf(0, 0);
@@ -2889,7 +2978,12 @@ void test_stream_capture_and_geometry_execution() {
     en12.bufferDeviceAddress = VK_TRUE;
     en12.runtimeDescriptorArray = VK_TRUE;
     en12.descriptorBindingPartiallyBound = VK_TRUE;
+    VkPhysicalDeviceFeatures enabled_features{};
+    VkPhysicalDeviceFeatures available{};
+    vkGetPhysicalDeviceFeatures(phys, &available);
+    enabled_features.imageCubeArray = available.imageCubeArray;
     VkDeviceCreateInfo dev_ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en12, 0, 1, &q_ci, 0, nullptr, 0, nullptr, nullptr};
+    dev_ci.pEnabledFeatures = &enabled_features;
     VkDevice dev = VK_NULL_HANDLE;
     assert(vkCreateDevice(phys, &dev_ci, nullptr, &dev) == VK_SUCCESS);
 
@@ -3077,15 +3171,19 @@ void test_stream_capture_and_geometry_execution() {
     // registers first_reg .. first_reg+reg_count-1 (4 words each). R1 holds the fetched position and R2 the
     // missing attribute (0,0,0,1).
     auto run_alu_kernel = [&](int emitter, const std::vector<uint32_t> &alu, uint32_t slots, uint32_t first_reg,
-                              uint32_t reg_count, const char *label) {
+                              uint32_t reg_count, const char *label, const ProgramBuilder *program = nullptr,
+                              const gx2::abi::ViewClass *texture_classes = nullptr) {
         ProgramBuilder pb;
-        pb.add_cf(0, cf_call_fs());
-        pb.add_cf(0, 0); // ALU, patched below
-        for (uint32_t k = 0; k < reg_count; ++k)
-            pb.add_cf((k * 4u) | ((first_reg + k) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
-        pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
-        pb.words[2] = pb.append_qwords(alu);
-        pb.words[3] = cf_alu(slots);
+        if (program) pb = *program;
+        else {
+            pb.add_cf(0, cf_call_fs());
+            pb.add_cf(0, 0); // ALU, patched below
+            for (uint32_t k = 0; k < reg_count; ++k)
+                pb.add_cf((k * 4u) | ((first_reg + k) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
+            pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
+            pb.words[2] = pb.append_qwords(alu);
+            pb.words[3] = cf_alu(slots);
+        }
         uint32_t regs[52]{};
         regs[16] = 2;
         regs[17] = 0;
@@ -3094,6 +3192,7 @@ void test_stream_capture_and_geometry_execution() {
         gx2::VsTranslateInput vin{};
         vin.code = code.data(); vin.size = static_cast<uint32_t>(code.size());
         vin.regs = regs; vin.reg_count = 52;
+        vin.texture_classes = texture_classes;
         vin.register_draw = true; vin.vertex_id = true;
         auto sc = gx2::translate_stream_capture_glsl(vin);
         gx2::abi::StageCompileOptions options{};
@@ -3129,6 +3228,18 @@ void test_stream_capture_and_geometry_execution() {
         pc.fetch_record_count = 1u;
         pc.base_vertex = -1;
         pc.job_records = gx2::abi::make_bda(buf_bda + kJobOff);
+        if (texture_classes) {
+            gx2::abi::TextureRecord records[2]{};
+            for (auto &record : records) {
+                record.sampler_slot = 0;
+                for (uint32_t c = 0; c < 4; ++c) record.map[c] = c;
+            }
+            gx2::abi::StageData stage{};
+            stage.textures = gx2::abi::make_bda(buf_bda + 8448);
+            std::memcpy(buf_bytes + 8192, &stage, sizeof(stage));
+            std::memcpy(buf_bytes + 8448, records, sizeof(records));
+            pc.compute_stage = gx2::abi::make_bda(buf_bda + 8192);
+        }
         dispatch_compute(pipe, pc, disp.recipe.group_count[0]);
         vkDestroyPipeline(dev, pipe, nullptr);
         const uint32_t *captured = reinterpret_cast<const uint32_t *>(buf_bytes + kCapOff);
@@ -3274,6 +3385,60 @@ void test_stream_capture_and_geometry_execution() {
                     std::fprintf(stderr, "shift %s: op %u count %u = %08x, want %08x\n", emitter ? "direct" : "shaderc", c, n,
                                  out_words[r * 4u + c], want[c]);
                 assert(out_words[r * 4u + c] == want[c]);
+            }
+        }
+    }
+
+    // CUBE keeps a signed major axis; output modifiers affect xyz but preserve the face in w.
+    for (int emitter = 0; emitter < 2; ++emitter) {
+        struct CubeCase { float direction[3], result[4]; };
+        const CubeCase cases[] = {
+            {{4, 2, -1}, {-2, 1, 8, 0}},
+            {{-4, 2, -1}, {-2, -1, -8, 1}},
+            {{1, 4, 2}, {2, 1, 8, 2}},
+            {{1, -4, 2}, {-2, 1, -8, 3}},
+            {{1, 2, 4}, {-2, 1, 8, 4}},
+            {{1, 2, -4}, {-2, -1, -8, 5}},
+        };
+        struct Modifier { uint32_t omod; bool clamp; float scale; };
+        for (const auto &modifier : {Modifier{0, false, 1}, {1, false, 2}, {2, false, 4},
+                                     {3, false, 0.5f}, {1, true, 2}}) {
+            std::vector<uint32_t> alu;
+            for (uint32_t r = 0; r < std::size(cases); ++r) {
+                for (uint32_t c = 0; c < 3; ++c) {
+                    alu.push_back(alu_w0(253, c, 0, 0, c == 2));
+                    alu.push_back(alu_op2_w1(0x19, 12, c));
+                }
+                for (float value : cases[r].direction) alu.push_back(std::bit_cast<uint32_t>(value));
+                alu.push_back(0u);
+                constexpr uint32_t src0[] = {2, 2, 0, 1}, src1[] = {1, 0, 2, 2};
+                for (uint32_t c = 0; c < 4; ++c) {
+                    alu.push_back(alu_w0(12, src0[c], 12, src1[c], c == 3));
+                    alu.push_back(alu_op2_w1(0x52, 20 + r * 2, c, c != 1) |
+                                  (modifier.omod << 5) | (modifier.clamp ? 1u << 31 : 0u));
+                }
+                for (uint32_t c = 0; c < 4; ++c) {
+                    alu.push_back(alu_w0(254, c, 0, 0, c == 3));
+                    alu.push_back(alu_op2_w1(0x19, 21 + r * 2, c));
+                }
+            }
+            auto out = run_alu_kernel(emitter, alu, static_cast<uint32_t>(alu.size() / 2), 20,
+                                      std::size(cases) * 2, "cube_exec");
+            for (uint32_t r = 0; r < std::size(cases); ++r) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    float want = cases[r].result[c];
+                    if (c < 3) {
+                        want *= modifier.scale;
+                        if (modifier.clamp) want = std::clamp(want, 0.0f, 1.0f);
+                    }
+                    float gpr = std::bit_cast<float>(out[r * 8 + c]);
+                    float pv = std::bit_cast<float>(out[r * 8 + 4 + c]);
+                    if (gpr != (c == 1 ? 0.0f : want) || pv != want)
+                        std::fprintf(stderr, "cube %s face %u omod %u clamp %u .%c: GPR %g PV %g, want %g\n",
+                                     emitter ? "direct" : "shaderc", r, modifier.omod, modifier.clamp,
+                                     "xyzw"[c], gpr, pv, want);
+                    assert(gpr == (c == 1 ? 0.0f : want) && pv == want);
+                }
             }
         }
     }
@@ -3661,6 +3826,117 @@ void test_stream_capture_and_geometry_execution() {
         vkDestroyPipeline(dev, copy_cs_pipe, nullptr);
         vkDestroyPipeline(dev, gs_pipe, nullptr);
         vkDestroyPipeline(dev, es_pipe, nullptr);
+
+        if (enabled_features.imageCubeArray) {
+            VkImageCreateInfo cube_ci = tex_ci;
+            cube_ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            cube_ci.arrayLayers = 12;
+            VkImage cube_image = VK_NULL_HANDLE;
+            assert(vkCreateImage(dev, &cube_ci, nullptr, &cube_image) == VK_SUCCESS);
+            VkMemoryRequirements cube_req{};
+            vkGetImageMemoryRequirements(dev, cube_image, &cube_req);
+            VkMemoryAllocateInfo cube_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cube_req.size, find_mem(cube_req.memoryTypeBits, 0)};
+            VkDeviceMemory cube_memory = VK_NULL_HANDLE;
+            assert(vkAllocateMemory(dev, &cube_ai, nullptr, &cube_memory) == VK_SUCCESS);
+            assert(vkBindImageMemory(dev, cube_image, cube_memory, 0) == VK_SUCCESS);
+            VkImageViewCreateInfo cube_vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, cube_image, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+                                         VK_FORMAT_R8G8B8A8_UNORM, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 12}};
+            VkImageView cube_view = VK_NULL_HANDLE;
+            assert(vkCreateImageView(dev, &cube_vi, nullptr, &cube_view) == VK_SUCCESS);
+            for (uint32_t layer = 0; layer < 12; ++layer) {
+                const uint8_t color[] = {uint8_t((layer % 6 + 1) * 16), uint8_t(layer < 6 ? 32 : 160),
+                                         uint8_t(layer < 6 ? 64 : 192), 255};
+                std::memcpy(buf_bytes + 4096 + layer * 4, color, sizeof(color));
+            }
+            VkCommandBufferBeginInfo cube_bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            assert(vkBeginCommandBuffer(cmd, &cube_bi) == VK_SUCCESS);
+            VkImageSubresourceRange cube_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 12};
+            VkImageMemoryBarrier cube_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cube_image, cube_range};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cube_dst);
+            VkBufferImageCopy cube_copy{4096, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 12}, {0, 0, 0}, {1, 1, 1}};
+            vkCmdCopyBufferToImage(cmd, buf, cube_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cube_copy);
+            VkImageMemoryBarrier cube_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, cube_image, cube_range};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cube_ro);
+            assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+            VkSubmitInfo cube_submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            assert(vkQueueSubmit(queue, 1, &cube_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
+            VkDescriptorImageInfo cube_di{VK_NULL_HANDLE, cube_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet cube_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set0, gx2::abi::kBindlessImageBinding,
+                                           0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &cube_di, nullptr, nullptr};
+            vkUpdateDescriptorSets(dev, 1, &cube_write, 0, nullptr);
+            gx2::abi::ViewClass cube_classes[16]{};
+            cube_classes[0].dim = cube_classes[1].dim = gx2::abi::ViewDim::CubeArray;
+            for (int emitter = 0; emitter < 2; ++emitter) {
+                for (uint32_t face = 0; face < 6; ++face) {
+                    ProgramBuilder pb;
+                    pb.add_cf(0, cf_call_fs());
+                    for (uint32_t pc = 1; pc <= 6; ++pc) pb.add_cf(0, 0);
+                    pb.add_cf(0, (0x0Eu << 23) | 1u);
+                    pb.add_cf(0, 0);
+                    pb.add_cf(0, 0);
+                    for (uint32_t r = 0; r < 5; ++r)
+                        pb.add_cf((r * 4u) | ((20 + r) << 15), (0x20u << 23) | (0xFu << 12) | 3u);
+                    pb.add_cf(cf_export_lo(60, 1, 1), cf_export_hi(true, 0, 1, 2, 3));
+                    std::vector<uint32_t> init;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        init.push_back(alu_w0(253, c, 0, 0, c == 3));
+                        init.push_back(alu_op2_w1(0x19, 10, c));
+                    }
+                    for (float value : {1.5f, 1.5f, float(face), 0.0f}) init.push_back(std::bit_cast<uint32_t>(value));
+                    init.insert(init.end(), {alu_w0(248, 0, 0, 0, false), alu_op2_w1(0x19, 12, 0),
+                                             alu_w0(249, 0, 0, 0, true), alu_op2_w1(0x19, 12, 1)});
+                    pb.words[2] = pb.append_qwords(init); pb.words[3] = cf_alu(init.size() / 2);
+                    auto clause = [&](uint32_t pc, const std::vector<uint32_t> &words) {
+                        pb.words[pc * 2] = pb.append_qwords(words);
+                        pb.words[pc * 2 + 1] = cf_tex(words.size() / 4);
+                    };
+                    std::vector<uint32_t> words;
+                    push_tex_sample(words, 0x13, 160, 0, 10, 20);
+                    clause(2, words);
+                    words.clear();
+                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                    words[2] = (words[2] & ~(7u << 20)) | (1u << 20);
+                    clause(3, words);
+                    words.clear();
+                    push_tex_sample(words, 0x13, 160, 0, 10, 21);
+                    push_tex_sample(words, 0x13, 161, 0, 10, 22);
+                    clause(4, words);
+                    pb.words[10] = pb.append_qwords({alu_w0(248, 0, 249, 0, true), alu_op2_w1(0x21, 3, 0, false) | 4u});
+                    pb.words[11] = 9u << 26;
+                    words.clear();
+                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                    clause(6, words);
+                    words.clear();
+                    push_tex_sample(words, 0x13, 160, 0, 10, 23);
+                    clause(8, words);
+                    words.clear();
+                    push_tex_sample(words, 0x0E, 160, 0, 12, 0);
+                    push_tex_sample(words, 0x13, 160, 0, 10, 24);
+                    clause(9, words);
+                    auto captured = run_alu_kernel(emitter, {}, 0, 0, 5, "cube_array_exec", &pb, cube_classes);
+                    for (uint32_t r = 0; r < 5; ++r) {
+                        bool second_cube = r == 1 || r == 3;
+                        const float want[] = {(face + 1) * 16 / 255.0f, (second_cube ? 160 : 32) / 255.0f,
+                                              (second_cube ? 192 : 64) / 255.0f, 1.0f};
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            float got = std::bit_cast<float>(captured[r * 4 + c]);
+                            if (std::abs(got - want[c]) >= 0.00001f)
+                                std::fprintf(stderr, "cube array %s face %u sample %u .%c: %g, want %g\n",
+                                             emitter ? "direct" : "shaderc", face, r, "xyzw"[c], got, want[c]);
+                            assert(std::abs(got - want[c]) < 0.00001f);
+                        }
+                    }
+                }
+            }
+            vkDestroyImageView(dev, cube_view, nullptr);
+            vkDestroyImage(dev, cube_image, nullptr);
+            vkFreeMemory(dev, cube_memory, nullptr);
+        }
         vkDestroySampler(dev, sampler, nullptr);
         vkDestroyImageView(dev, tex_view, nullptr);
         vkDestroyImage(dev, tex_img, nullptr);
@@ -5147,6 +5423,8 @@ int main(int argc, char **argv) {
     test_fullscreen_copy_recipe();
     test_fetch_and_constant_blocks();
     test_sparse_mrt_and_typed_sampling();
+    test_array_shadow_and_cube_index();
+    test_cube_array_sampling();
     test_msaa_depth_fetch_sample_zero();
     test_msaa_color_filtered_use();
     test_collected_corpus();

@@ -41,12 +41,15 @@ the foreground from root and hands it straight back.
 
 With no arguments, `build/recomp/host/cafe` shows a library of titles from
 `build/recomp/bundles`. Choosing one boots `build/recomp/root` on the user's NAND and overrides
-the coldboot title for that run. SDL and offscreen runs boot immediately, as does setting
+the initial title. SDL and offscreen runs boot immediately, as does setting
 `RECOMP_COLDBOOT_TITLE`.
 
 1. Root starts the HOME Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as
    process 5.
-2. Root then starts the coldboot title, `system.default_title_id`.
+2. Root starts the selected title or, by default, `system.default_title_id`.
+
+Close Software returns to `system.default_title_id` even when the library or
+`RECOMP_COLDBOOT_TITLE` selected a different title at startup.
 
 Titles run on the host coreinit. Its process functions (`runtime/coreinit_proc.cpp`) make the same
 kernel requests as coreinit's own:

@@ -1,4 +1,5 @@
 #include "display.h"
+#include "gx2_frame_stats.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
 #include "../ui/cafe_ui.h"
@@ -225,6 +226,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str()});
     CafeUiHost host{};
+    host.performance = [](bool show, char *out, uint32_t size) { frame_stats.poll(show, out, size); };
     host.titles = titles.data();
     host.title_count = uint32_t(titles.size());
     if (library.launch) host.launch = [](void *, uint64_t id) {
@@ -322,7 +324,8 @@ int run() {
     std::unique_lock guard(loop.mutex);
     loop.main = std::this_thread::get_id();
     loop.ui = window_ui();
-    loop.requested = loop.ui.has_value();
+    // A worker may already be waiting in open_vulkan() when the main loop starts.
+    if (loop.ui) loop.requested = true;
     while (!loop.quit && !loop.closing) {
         if (loop.requested && !loop.session) {
             try {

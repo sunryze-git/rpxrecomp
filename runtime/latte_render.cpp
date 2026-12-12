@@ -36,6 +36,7 @@ struct Surfaces {
     struct ProgMemo { uint32_t address = 0, qwords = 0, result = 0; };
     ProgMemo last_prog[3]{};
     uint32_t cached_target_mask = 0;
+    uint32_t cached_exports = 0;
     uint32_t cached_aa = ~0u;
     bool cached_cb_active = false;
     uint32_t cached_cb_width = 0, cached_cb_height = 0;
@@ -145,8 +146,10 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
             !(format == 0x0E && surfaces->multisample_depth.contains(image)))) return false;
     }
     if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (w4 >> 28) || (first_slice && dim != 7)) return false;
-    uint32_t depth = dim == 3 ? 6 : (dim == 2 || dim == 5 || dim == 7) ? ((w1 >> 13) & 0x1FFF) + 1 : 1;
+    const uint32_t count = ((w1 >> 13) & 0x1FFF) + 1;
+    uint32_t depth = dim == 3 ? 6 * count : (dim == 2 || dim == 5 || dim == 7) ? count : 1;
     if (last_slice < first_slice || last_slice >= depth) return false;
+    if (dim == 3 && depth > 6 && (last_slice + 1) % 6) return false;
     switch (format) {
     case 1: case 5: case 6: case 7: case 8: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12:
     case 0x16: case 0x19: case 0x1A: case 0x1C: case 0x1E: case 0x1F: case 0x20: case 0x23:
@@ -299,7 +302,12 @@ void render_draw(Processor &cp) {
         for (uint32_t st = shader_targets; st; st &= st - 1)
             shader_nibble_mask |= 15u << (4u * std::countr_zero(st));
     }
-    const uint32_t target_mask = cp.reg(0x28238) & cp.reg(0x2823C) & shader_nibble_mask;
+    // Pixel exports count nonempty CB_SHADER_MASK nibbles. Disabling writes
+    // with CB_TARGET_MASK leaves the other exports in their original order.
+    const uint32_t shader_mask = cp.reg(0x2823C);
+    const uint32_t exports = (shader_mask | (shader_mask >> 1) | (shader_mask >> 2) | (shader_mask >> 3)) & 0x11111111u;
+    auto export_index = [&](unsigned slot) { return std::popcount(exports & ((1u << (4*slot)) - 1)); };
+    const uint32_t target_mask = cp.reg(0x28238) & shader_mask & shader_nibble_mask;
     const bool aa_changed = aa != sf.cached_aa;
     const bool cb_active = special != 1 && target_mask != 0;
     uint8_t active_slots = 0;
@@ -311,7 +319,8 @@ void render_draw(Processor &cp) {
                 if ((target_mask >> (4*i)) & 15u) active_slots |= uint8_t(1u << i);
         }
     }
-    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed) {
+    const bool reroute = exports != sf.cached_exports;
+    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || reroute) {
         if (!cb_active) {
             std::memset(s.color_set, 0, sizeof(s.color_set));
             for (auto &m : s.channel_masks) m = 15;
@@ -323,26 +332,29 @@ void render_draw(Processor &cp) {
             const uint32_t mask_diff = target_mask ^ sf.cached_target_mask;
             uint8_t keep_cb_dirty = 0;
             uint32_t cb_w = 0, cb_h = 0;
+            if (reroute) std::fill_n(s.color_set,8,false);
             for (unsigned i = 0; i < 8; ++i) {
+                if (!(exports & (1u << (4*i)))) continue;
+                const auto output = export_index(i);
                 const uint32_t write_mask = (target_mask >> (4*i)) & 15;
                 if (!write_mask) {
-                    s.color_set[i] = false;
-                    s.channel_masks[i] = 15;
+                    s.color_set[output] = false;
+                    s.channel_masks[output] = 15;
                     continue;
                 }
                 const bool slot_dirty = multi_rt || aa_changed || !sf.cached_cb_active ||
-                                        ((cp.dirty.cb >> i) & 1u) || !s.color_set[i];
+                                        ((cp.dirty.cb >> i) & 1u) || !s.color_set[output];
                 if (!slot_dirty) {
-                    if ((mask_diff >> (4*i)) & 15u) s.channel_masks[i] = write_mask;
-                    cb_w = s.color_buffers[i].surface.pitch;
-                    cb_h = s.color_buffers[i].surface.height;
+                    if ((mask_diff >> (4*i)) & 15u) s.channel_masks[output] = write_mask;
+                    cb_w = s.color_buffers[output].surface.pitch;
+                    cb_h = s.color_buffers[output].surface.height;
                     continue;
                 }
                 ColorTarget t = cp.color_target(i);
                 t.write_mask = write_mask;
                 if (!t.address || !t.format) {
-                    s.color_set[i] = false;
-                    s.channel_masks[i] = 15;
+                    s.color_set[output] = false;
+                    s.channel_masks[output] = 15;
                     continue;
                 }
                 if (t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
@@ -351,11 +363,12 @@ void render_draw(Processor &cp) {
                 uint32_t format = t.format | (t.number_type == 6 ? 0x400 : t.number_type == 7 ? 0x800 :
                                               t.number_type == 4 ? 0x100 : 0);
                 if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
-                    format != 0x81F && format != 0x11F && format != 0x122 && format != 1 && format != 7) {
+                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 &&
+                    format != 0x11F && format != 0x122 && format != 1 && format != 7) {
                     cp.dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
                 }
-                auto &color = s.color_buffers[i];
+                auto &color = s.color_buffers[output];
                 color = {};
                 uint32_t view = cp.reg(0x28080 + 4*i);
                 uint32_t first = view & 0x7FF, last = (view >> 13) & 0x7FF;
@@ -383,12 +396,12 @@ void render_draw(Processor &cp) {
                     keep_cb_dirty |= uint8_t(1u << i);
                 color.view_first_slice = first;
                 color.view_num_slices = 1;
-                s.color_set[i] = true;
-                s.channel_masks[i] = t.write_mask;
+                s.color_set[output] = true;
+                s.channel_masks[output] = t.write_mask;
                 cb_w = t.pitch;
                 cb_h = t.height;
                 uint32_t blend = cp.reg(0x28780 + 4*i);
-                s.blend[i] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
+                s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
                              (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
                 cp.dirty.blend &= uint8_t(~(1u << i));
             }
@@ -399,14 +412,16 @@ void render_draw(Processor &cp) {
             sf.cached_target_mask = target_mask;
             sf.cached_cb_active = true;
         }
+        sf.cached_exports = exports;
     }
     if (cb_active && (cp.dirty.blend & active_slots)) {
         uint8_t bm = uint8_t(cp.dirty.blend & active_slots);
         for (; bm; bm &= uint8_t(bm - 1)) {
             const unsigned i = std::countr_zero(bm);
-            if (!s.color_set[i]) continue;
+            const auto output = export_index(i);
+            if (!s.color_set[output]) continue;
             const uint32_t blend = cp.reg(0x28780 + 4*i);
-            s.blend[i] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
+            s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
                          (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
         }
         cp.dirty.blend &= uint8_t(~active_slots);
@@ -616,7 +631,7 @@ void render_draw(Processor &cp) {
         (info & 7) == 6 && !(info & (1 << 25)) && !cp.reg(0x280A0) && ((ctl >> 4) & 7) == 1 &&
         !(cp.reg(0x28D0C) & 1) && !(cp.reg(0x2880C) & 1)) {
         const auto &depth = s.depth_buffer.surface;
-        if (uint64_t(target_width) * target_height * 4 != depth.image_size)
+        if (uint64_t(target_width) * target_height * 4 * depth.depth != depth.image_size)
             return unsupported("padded depth clear", info);
         uint32_t word = cp.reg(0x31008), flags = cp.reg(0x28D10);
         for (unsigned i = 0; i < 4; ++i) {
@@ -637,18 +652,32 @@ void render_draw(Processor &cp) {
             if (!(lo <= hi)) return unsupported("depth clear range", flags);
             word = std::bit_cast<uint32_t>(std::clamp(std::bit_cast<float>(word), lo, hi));
         }
-        gx2::renderer().clear_depth_words(depth, word);
+        gx2::renderer().clear_depth_words(depth, word, s.depth_buffer.view_first_slice);
         return;
     }
     s.logic_op = (ctl >> 16) & 255;
     if (s.logic_op != 0xCC && target_mask) unsupported("color logic operation", s.logic_op);
-    s.blend_enable_mask = (ctl >> 8) & 255;
+    s.blend_enable_mask = 0;
+    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1)
+        s.blend_enable_mask |= 1u << export_index(std::countr_zero(bits));
     for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
     uint32_t alpha = cp.reg(0x28410);
     s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
     uint32_t cull = cp.reg(0x28814);
     shaders.provoking_last = (cull >> 19) & 1;
     s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
+    s.polygon_offset_front = cull & (1u << 11);
+    s.polygon_offset_back = cull & (1u << 12);
+    if (s.polygon_offset_front || s.polygon_offset_back) {
+        const uint32_t fmt = cp.reg(0x28DF8);
+        s.polygon_offset_exponent = (fmt & 0x100) ? 0 : int8_t(fmt);
+        // PA_SU stores the slope factors in sixteenths.
+        s.polygon_offset[0] = reg_float(0x28E00) / 16.f;
+        s.polygon_offset[1] = reg_float(0x28E04);
+        s.polygon_offset[2] = reg_float(0x28E08) / 16.f;
+        s.polygon_offset[3] = reg_float(0x28E0C);
+        s.polygon_offset[4] = reg_float(0x28DFC);
+    }
     if (d.primitive == 1) s.cull_front = s.cull_back = false;
 
     // Incrementally update only dirty attribute buffers, textures, samplers, and constant blocks.
@@ -868,10 +897,10 @@ void present_osscreen(uint32_t page) {
     if (active) gx2::renderer().swap();
 }
 
-void present() {
+bool present_scans() {
     bool changed = false;
     avm::ScanBuffer scans[2];
-    if (!avm::scan_buffers(scans)) return;
+    if (!avm::scan_buffers(scans)) return false;
     for (unsigned i = 0; i < 2; ++i) {
         const auto &scan = scans[i];
         if (!scan.flips || scan.flips == surfaces->flips[i]) continue;
@@ -898,7 +927,13 @@ void present() {
         surfaces->flips[i] = scan.flips;
         changed = true;
     }
-    if (changed) gx2::renderer().swap();
+    return changed;
+}
+
+void swap_frame() { gx2::renderer().swap(); }
+
+void present() {
+    if (present_scans()) swap_frame();
 }
 
 void invalidate_textures(uint32_t address, uint32_t size) {
@@ -919,12 +954,39 @@ std::optional<uint64_t> sample_occlusion(bool begin) {
     surfaces->rendered = true;
     return gx2::renderer().sample_occlusion(begin);
 }
+std::optional<OcclusionSample> queue_occlusion(bool begin) {
+    surfaces->rendered = true;
+    auto sample = gx2::renderer().queue_occlusion(begin);
+    if (!sample) return {};
+    return OcclusionSample{sample->work, sample->samples, std::move(sample->state), sample->resolve};
+}
 void reset_occlusion() {
     if (surfaces->rendered) gx2::renderer().reset_occlusion();
 }
 void set_work_publisher(void (*publish)()) { gx2::renderer().set_work_publisher(publish); }
 
+namespace {
+std::atomic<void (*)()> g_cp_lock{nullptr};
+std::atomic<void (*)()> g_cp_unlock{nullptr};
+struct ScopedCpPause {
+    void (*unlock)(){};
+    ScopedCpPause() {
+        auto lock = g_cp_lock.load(std::memory_order_acquire);
+        unlock = g_cp_unlock.load(std::memory_order_acquire);
+        if (lock && unlock) lock();
+        else unlock = nullptr;
+    }
+    ~ScopedCpPause() { if (unlock) unlock(); }
+};
+} // namespace
+
+void set_cp_lock(void (*lock)(), void (*unlock)()) {
+    g_cp_unlock.store(unlock, std::memory_order_release);
+    g_cp_lock.store(lock, std::memory_order_release);
+}
+
 void release_bucket() {
+    ScopedCpPause pause;
     saved_bucket = surfaces->rendered;
     if (saved_bucket)
         gx2::renderer().store_surfaces(kernel::kBucketBase + kernel::kBucketFreeAreaSize,
@@ -932,6 +994,7 @@ void release_bucket() {
 }
 
 void acquire_bucket() {
+    ScopedCpPause pause;
     if (!std::exchange(saved_bucket,false) && !surfaces->rendered) return;
     uint32_t start = kernel::kBucketBase + kernel::kBucketFreeAreaSize;
     gx2::renderer().discard_surfaces(kernel::kBucketBase, kernel::kBucketFreeAreaSize);

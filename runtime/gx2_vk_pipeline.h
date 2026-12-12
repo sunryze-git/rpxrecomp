@@ -84,7 +84,7 @@ struct DrawState {
     VkCullModeFlags cull{};
     VkFrontFace front_face{};
     VkPrimitiveTopology primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    bool depth_test{}, depth_write{}, stencil_test{}, depth_bias{};
+    bool depth_test{}, depth_write{}, stencil_test{}, depth_bias{}, float_bias{};
     VkCompareOp depth_compare{};
     VkStencilOpState front{}, back{};
     float constants[4]{}, bias_constant{}, bias_clamp{}, bias_slope{}, line_width = 1;

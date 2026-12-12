@@ -19,6 +19,12 @@ std::atomic<bool> frame_pending{false};
 
 void GuestView::setHost(const CafeUiHost *value) { host = value; }
 
+QString GuestView::performance(bool show) {
+    char text[256]{};
+    if (host && host->performance) host->performance(show, text, sizeof(text));
+    return QString::fromUtf8(text);
+}
+
 bool GuestView::hasInput() {
     std::lock_guard guard(active_lock);
     return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });

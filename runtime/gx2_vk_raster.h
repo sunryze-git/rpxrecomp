@@ -14,6 +14,7 @@ public:
     void flush();
     void maybe_save_caches();
     std::optional<uint64_t> sample_occlusion(bool begin);
+    std::optional<OcclusionSample> queue_occlusion(bool begin);
     void reset_occlusion();
     Counts take_counts();
 };

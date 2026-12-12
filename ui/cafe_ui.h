@@ -18,6 +18,7 @@ struct CafeUiTitle {
 };
 
 struct CafeUiHost {
+    void (*performance)(bool show, char *out, uint32_t size);
     void *user;
     VkInstance instance;
     VkPhysicalDevice gpu;

@@ -133,7 +133,7 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
     if (a.color_count != b.color_count || a.cull != b.cull || a.front_face != b.front_face ||
         a.primitive != b.primitive || a.depth_test != b.depth_test || a.depth_write != b.depth_write ||
         a.stencil_test != b.stencil_test || a.depth_bias != b.depth_bias || a.depth_compare != b.depth_compare ||
-        a.depth_clamp != b.depth_clamp || a.depth_clip_neg1_to_1 != b.depth_clip_neg1_to_1 ||
+        a.float_bias != b.float_bias || a.depth_clamp != b.depth_clamp || a.depth_clip_neg1_to_1 != b.depth_clip_neg1_to_1 ||
         a.provoking_last != b.provoking_last || a.feedback_aspects != b.feedback_aspects ||
         a.logic_op_enable != b.logic_op_enable || a.logic_op != b.logic_op ||
         a.scissor.offset.x != b.scissor.offset.x || a.scissor.offset.y != b.scissor.offset.y ||
@@ -214,12 +214,13 @@ class Compiler {
             ready.notify_one();
         }
     };
-    Pool fast_pool;
+    // Fast jobs can enqueue optimized links and cache saves until the last worker joins.
     Pool bg_pool;
+    Pool fast_pool;
 public:
     Compiler()
-        : fast_pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u)),
-          bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u) {}
+        : bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u),
+          fast_pool(std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u)) {}
 
     void post(std::function<void()> fn, bool background = false) {
         (background ? bg_pool : fast_pool).post(std::move(fn));
@@ -568,6 +569,7 @@ std::array<uint32_t,16> sampler_dims(const StageInput &s) {
         case abi::ViewDim::D2Array: dims[i] = v.msaa ? kSampler2DArrayMSAA : kSampler2DArray; break;
         case abi::ViewDim::D3: dims[i] = kSampler3D; break;
         case abi::ViewDim::Cube: dims[i] = kSamplerCube; break;
+        case abi::ViewDim::CubeArray: dims[i] = kSamplerCubeArray; break;
         }
     }
     return dims;
@@ -948,10 +950,16 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, ab
     d.back = s.back_stencil ? stencil_state(s.stencil_back, s.stencil_back_mask) : d.front;
     d.front_face = s.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     d.cull = (s.cull_front ? VK_CULL_MODE_FRONT_BIT : 0) | (s.cull_back ? VK_CULL_MODE_BACK_BIT : 0);
-    d.depth_bias = s.polygon_offset_front || s.polygon_offset_back;
-    unsigned face = s.polygon_offset_front ? 0 : 2;
+    const bool front = s.polygon_offset_front && !s.cull_front;
+    d.depth_bias = front || (s.polygon_offset_back && !s.cull_back);
+    unsigned face = front ? 0 : 2;
     d.bias_slope = s.polygon_offset[face];
     d.bias_constant = s.polygon_offset[face+1];
+    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
+        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
+        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
+        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
+    }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
     d.line_width = dev.enabled.wideLines ? std::clamp(s.line_width, dev.properties.limits.lineWidthRange[0],
                                                       dev.properties.limits.lineWidthRange[1]) : 1.f;
@@ -1116,8 +1124,38 @@ struct Raster::Impl {
         }
         ~OcclusionScope() { vkDestroyQueryPool(device.logical(),pool,nullptr); }
     };
+    struct OcclusionCounter {
+        Device &device;
+        std::mutex lock;
+        std::deque<std::vector<std::shared_ptr<OcclusionScope>>> queue;
+        uint64_t samples{};
+        std::atomic<uint64_t> pending{0};
+        explicit OcclusionCounter(Device &device) : device(device) {}
+        uint64_t read_scopes(const std::vector<std::shared_ptr<OcclusionScope>> &scopes) {
+            for (const auto &query : scopes) {
+                if (!*query->receipt) continue;
+                uint64_t value = 0;
+                check(vkGetQueryPoolResults(device.logical(),query->pool,0,1,sizeof(value),&value,sizeof(value),
+                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),"read occlusion query");
+                samples += value;
+            }
+            return samples;
+        }
+        static uint64_t resolve(const std::shared_ptr<void> &ctx) {
+            auto &self = *static_cast<OcclusionCounter *>(ctx.get());
+            std::lock_guard guard(self.lock);
+            if (!self.queue.empty()) {
+                auto scopes = std::move(self.queue.front());
+                self.queue.pop_front();
+                self.pending.fetch_sub(1, std::memory_order_release);
+                self.read_scopes(scopes);
+            }
+            return self.samples;
+        }
+    };
     std::vector<std::shared_ptr<OcclusionScope>> occlusion_scopes;
-    uint64_t occlusion_samples{};
+    std::shared_ptr<OcclusionCounter> occlusion_counter;
+    uint64_t last_occlusion_work{};
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
     uint64_t pending_writes_lo{UINT64_MAX}, pending_writes_hi{0};
@@ -1239,6 +1277,7 @@ struct Raster::Impl {
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
         batch_draw_states.reserve(32);
+        occlusion_counter = std::make_shared<OcclusionCounter>(device);
         r.on_descriptor_pressure([this] {
             flush_queued_draws();
             clear_slot_caches();
@@ -1271,6 +1310,12 @@ struct Raster::Impl {
         }
     }
     ~Impl() {
+        occlusion_scopes.clear();
+        if (occlusion_counter) {
+            std::lock_guard guard(occlusion_counter->lock);
+            occlusion_counter->queue.clear();
+            occlusion_counter->pending.store(0, std::memory_order_release);
+        }
         resources.on_texture_overwrite({});
         r.on_descriptor_pressure({});
     }
@@ -1443,6 +1488,12 @@ struct Raster::Impl {
         return pipe_future;
     }
 
+    static uint32_t pack_tex_sig(const Texture &t) {
+        const bool cube_array = t.surface.dim == 3 && t.surface.depth > 6;
+        return (uint32_t(t.surface.format) << 8) | (uint32_t(cube_array) << 7) |
+               (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
+    }
+
     Program &program(const State &s) {
         const uint32_t dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
         if (dual && !device.enabled.dualSrcBlend)
@@ -1457,9 +1508,6 @@ struct Raster::Impl {
         const uint32_t vs_size = regs ? regs->vs_size : ld32(s.vertex_shader + 0xd0);
         const uint32_t ps_size = regs ? regs->ps_size : ld32(s.pixel_shader + 0xa4);
         const uint64_t batch = resources.current_batch();
-        auto pack_tex_sig = [](const Texture &t) -> uint32_t {
-            return (uint32_t(t.surface.format) << 8) | (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
-        };
         FastProg *fp_slot = nullptr;
         if (regs && batch) {
             const uint32_t fh = ((vs_addr >> 4) * 0x9E3779B1u) ^ ((ps_addr >> 4) * 0x85EBCA6Bu) ^ flags;
@@ -1666,9 +1714,6 @@ struct Raster::Impl {
         const auto &regs = *s.shader_regs;
         const uint32_t copy_stride = regs.ring_stage == RingStage::Copy ? regs.geometry->vertex_stride : 0;
         const uint64_t batch = resources.current_batch();
-        auto pack_tex_sig = [](const Texture &t) -> uint32_t {
-            return (uint32_t(t.surface.format) << 8) | (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
-        };
         FastCaptureProg *fc_slot = nullptr;
         if (batch) {
             const uint32_t fh = ((s.vertex_shader >> 4) * 0x9E3779B1u) ^ (uint32_t(regs.ring_stage) * 0x85EBCA6Bu) ^ copy_stride;
@@ -1970,23 +2015,71 @@ struct Raster::Impl {
     std::optional<uint64_t> sample_occlusion(bool begin) {
         if (!device.enabled.occlusionQueryPrecise) return {};
         flush();
-        r.finish(true);
-        for (const auto &query : occlusion_scopes) {
-            if (!*query->receipt) continue;
-            uint64_t samples;
-            check(vkGetQueryPoolResults(device.logical(),query->pool,0,1,sizeof(samples),&samples,sizeof(samples),
-                                        VK_QUERY_RESULT_64_BIT),"read occlusion query");
-            occlusion_samples += samples;
+        if (!occlusion_scopes.empty() || occlusion_counter->pending.load(std::memory_order_acquire) > 0)
+            r.finish(true);
+        uint64_t total = 0;
+        {
+            std::lock_guard guard(occlusion_counter->lock);
+            while (!occlusion_counter->queue.empty()) {
+                auto scopes = std::move(occlusion_counter->queue.front());
+                occlusion_counter->queue.pop_front();
+                occlusion_counter->pending.fetch_sub(1, std::memory_order_release);
+                occlusion_counter->read_scopes(scopes);
+            }
+            total = occlusion_counter->read_scopes(occlusion_scopes);
         }
         occlusion_scopes.clear();
         if (begin) ++open_queries;
         else if (open_queries) --open_queries;
-        return occlusion_samples;
+        return total;
+    }
+    std::optional<OcclusionSample> queue_occlusion(bool begin) {
+        if (!device.enabled.occlusionQueryPrecise) return {};
+        flush();
+        OcclusionSample out{};
+        if (occlusion_scopes.empty() && occlusion_counter->pending.load(std::memory_order_acquire) == 0) {
+            std::lock_guard guard(occlusion_counter->lock);
+            out.samples = occlusion_counter->samples;
+        } else {
+            const uint64_t work = !occlusion_scopes.empty() ? r.finish(false) : last_occlusion_work;
+            if (!work) {
+                std::lock_guard guard(occlusion_counter->lock);
+                while (!occlusion_counter->queue.empty()) {
+                    auto scopes = std::move(occlusion_counter->queue.front());
+                    occlusion_counter->queue.pop_front();
+                    occlusion_counter->pending.fetch_sub(1, std::memory_order_release);
+                    occlusion_counter->read_scopes(scopes);
+                }
+                out.samples = occlusion_counter->read_scopes(occlusion_scopes);
+                occlusion_scopes.clear();
+            } else {
+                last_occlusion_work = work;
+                {
+                    std::lock_guard guard(occlusion_counter->lock);
+                    occlusion_counter->queue.push_back(std::move(occlusion_scopes));
+                    occlusion_counter->pending.fetch_add(1, std::memory_order_release);
+                }
+                occlusion_scopes.clear();
+                out.work = work;
+                out.state = occlusion_counter;
+                out.resolve = &OcclusionCounter::resolve;
+            }
+        }
+        if (begin) ++open_queries;
+        else if (open_queries) --open_queries;
+        return out;
     }
     void reset_occlusion() {
         open_queries = 0;
-        occlusion_samples = 0;
         occlusion_scopes.clear();
+        last_occlusion_work = 0;
+        if (occlusion_counter) {
+            std::lock_guard guard(occlusion_counter->lock);
+            occlusion_counter->queue.clear();
+            occlusion_counter->samples = 0;
+            occlusion_counter->pending.store(0, std::memory_order_release);
+        }
+        occlusion_counter = std::make_shared<OcclusionCounter>(device);
     }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
@@ -3137,6 +3230,7 @@ Raster::~Raster() = default;
 void Raster::flush() { impl->flush(); }
 void Raster::maybe_save_caches() { impl->maybe_save_caches(); }
 std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->sample_occlusion(begin); }
+std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl->queue_occlusion(begin); }
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
 void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances) {

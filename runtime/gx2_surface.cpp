@@ -77,7 +77,8 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     uint32_t height = std::max<uint32_t>(surface.height >> level, 1);
     bool cube = surface.dim == 3;
     bool volume = surface.dim == 2;
-    uint32_t depth = cube ? 6 : std::max<uint32_t>(volume ? surface.depth >> level : surface.depth, 1);
+    uint32_t depth = cube ? std::max<uint32_t>(surface.depth, 6) :
+                           std::max<uint32_t>(volume ? surface.depth >> level : surface.depth, 1);
     if (is_block_compressed(format)) {
         width = (width + 3) / 4;
         height = (height + 3) / 4;
@@ -95,7 +96,7 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     info.bpp = bpp;
     info.pitch = align_up(width, align.pitch);
     info.height = align_up(height, align.height);
-    info.depth = align_up(cube ? 8 : depth, thickness(mode));
+    info.depth = align_up(cube && depth == 6 ? 8 : depth, thickness(mode));
     info.size = (uint32_t)(((uint64_t)info.pitch * info.height * info.depth * bpp + 7) / 8);
     info.base_align = align.base;
     info.pitch_align = align.pitch;
@@ -150,8 +151,8 @@ uint32_t micro_tile_index(uint32_t x, uint32_t y, uint32_t bpp, bool depth_order
 
 namespace {
 
-// Visits the first `count` elements of one tiled slice of a mip level, in raster order, with the element's
-// index and address in guest memory. The element size is a template argument so each copy is a fixed move.
+// Visit spans of the first count elements in raster order, passing the first
+// element index, guest address and byte count for each contiguous copy.
 template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &surface, uint32_t level, uint32_t slice, bool depth_order, size_t count, Visit visit) {
     const LevelInfo info = surface_level_info(surface, level);
     uint32_t width = std::max<uint32_t>(surface.width >> level, 1);
@@ -174,7 +175,7 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
             const uint16_t *row_micro = micro + ((y & 7) << 3);
             for (uint32_t x = 0; x < row_width; x++) {
                 const uint64_t off = slice_offset + (uint64_t)(64 * Bytes) * ((x >> 3) + y_tile) + row_micro[x & 7];
-                visit(row_first + x, base + (uint32_t)off);
+                visit(row_first + x, base + (uint32_t)off, Bytes);
             }
         }
         return;
@@ -207,10 +208,25 @@ template <uint32_t Bytes, typename Visit> void for_each_element(const Surface &s
             const uint64_t run_total = (tile_offset + slice_offset) >> (bank_bits + pipe_bits);
             const uint64_t run_bits = (uint64_t)bank << (pipe_bits + group_bits) | (uint64_t)pipe << group_bits;
             const uint32_t run_width = std::min<uint32_t>(8, row_width - x_run);
+            // A 32-bit micro tile fits in one 256-byte pipe group. Color rows
+            // contain two contiguous quartets, depth rows four contiguous pairs.
+            if constexpr (Bytes == 4) {
+                if (run_width == 8 && !(run_total & group_mask)) {
+                    const uint32_t addr = base + uint32_t(run_bits | (run_total << (bank_bits + pipe_bits)));
+                    const auto start = row_first + x_run;
+                    if (depth_order) {
+                        for (unsigned i = 0; i < 8; i += 2) visit(start + i,addr + row_micro[i],8);
+                    } else {
+                        visit(start,addr + row_micro[0],16);
+                        visit(start + 4,addr + row_micro[4],16);
+                    }
+                    continue;
+                }
+            }
             for (uint32_t i = 0; i < run_width; i++) {
                 const uint64_t total = row_micro[i] + run_total;
                 const uint64_t off = run_bits | (total & group_mask) | (total & ~group_mask) << (bank_bits + pipe_bits);
-                visit(row_first + x_run + i, base + (uint32_t)off);
+                visit(row_first + x_run + i, base + (uint32_t)off, Bytes);
             }
         }
     }
@@ -263,8 +279,8 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
     const uint8_t *mem = MEM(0);
     with_element_bytes(bytes, [&](auto element_bytes) {
         constexpr uint32_t b = element_bytes();
-        for_each_element<b>(surface, level, slice, depth_order, out.size() / b, [&](size_t index, uint32_t addr) {
-            memcpy(out.data() + index * b, mem + addr, b);
+        for_each_element<b>(surface, level, slice, depth_order, out.size() / b, [&](size_t index, uint32_t addr, uint32_t size) {
+            memcpy(out.data() + index * b, mem + addr, size);
         });
     });
     return out;
@@ -307,8 +323,8 @@ void write_level(const Surface &surface, uint32_t level, uint32_t slice, const s
     uint8_t *mem = MEM(0);
     with_element_bytes(bytes, [&](auto element_bytes) {
         constexpr uint32_t b = element_bytes();
-        for_each_element<b>(surface, level, slice, depth_order, data.size() / b, [&](size_t index, uint32_t addr) {
-            memcpy(mem + addr, data.data() + index * b, b);
+        for_each_element<b>(surface, level, slice, depth_order, data.size() / b, [&](size_t index, uint32_t addr, uint32_t size) {
+            memcpy(mem + addr, data.data() + index * b, size);
         });
     });
 }

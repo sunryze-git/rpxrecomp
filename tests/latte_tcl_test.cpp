@@ -1,5 +1,6 @@
 // Drive the recompiled TCL entry points through the same guest register ABI as a bundle.
 #include "avm.h"
+#include "latte_cp.h"
 #include "latte_render.h"
 #include "runtime.h"
 #include <bit>
@@ -11,8 +12,11 @@ static unsigned renderer_prepares{};
 void latte::prepare_renderer() { ++renderer_prepares; }
 void latte::invalidate_textures(uint32_t, uint32_t) {}
 void latte::invalidate_texture_cache() {}
+bool latte::present_scans() { return false; }
+void latte::swap_frame() {}
 void latte::present() {}
 void latte::present_osscreen(uint32_t) {}
+void latte::set_cp_lock(void (*)(), void (*)()) {}
 static uint64_t submitted_work{};
 static uint64_t completed_work{};
 static bool complete_after_snapshot{};
@@ -32,6 +36,7 @@ void latte::wait_work() {
     if (complete_on_wait) ::completed_work = submitted_work;
 }
 std::optional<uint64_t> latte::sample_occlusion(bool) { return 0; }
+std::optional<latte::OcclusionSample> latte::queue_occlusion(bool) { return latte::OcclusionSample{}; }
 void latte::reset_occlusion() { ++occlusion_resets; }
 void latte::set_work_publisher(void (*)()) {}
 void mem_commit(uint32_t, uint32_t) { abort(); }
@@ -95,6 +100,9 @@ void fatal(const char *, ...) { abort(); }
 void log_line(const char *, ...) {}
 void sched_enter() { assert(locked++ == 0); }
 void sched_leave() { assert(locked-- == 1); }
+bool sched_unlock_raw() { return false; }
+void sched_relock_raw(bool) {}
+bool start_host_worker(const char *, void (*)(Process *)) { return false; }
 uint64_t os_ticks() { return ticks; }
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return addr && uint64_t(addr) + size <= sizeof ram ? ram + addr : nullptr;

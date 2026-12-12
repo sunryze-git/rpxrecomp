@@ -1,4 +1,5 @@
 #include "gx2_vk_recorder.h"
+#include "gx2_frame_stats.h"
 #include <cassert>
 #include "gx2_shader_abi.h"
 #include <SDL3/SDL_timer.h>
@@ -191,6 +192,7 @@ struct Recorder::Slot {
     VkSemaphore acquired{};
     VkQueryPool timestamps{};
     std::unique_ptr<Chunk> timing_results;
+    bool timing_recorded{};
     uint64_t submitted{};
     struct Use { Image::State state; bool changed = false; };
     struct SlotImage {
@@ -213,7 +215,7 @@ struct Recorder::Slot {
     std::vector<std::unique_ptr<Chunk>> uploads, downloads;
     size_t upload_cursor{};
     explicit Slot(Device &device) : device(device) {}
-    void init() {
+    void init(bool want_timings) {
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex = device.family;
         pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
@@ -223,13 +225,15 @@ struct Recorder::Slot {
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         check(vkAllocateCommandBuffers(device.logical(), &ai, &commands), "allocate command buffer");
-        if (device.timestamp_bits) {
-            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qi.queryCount = 2;
-            check(vkCreateQueryPool(device.logical(), &qi, nullptr, &timestamps), "create command timestamps");
-            timing_results = std::make_unique<Chunk>(device, 2 * sizeof(uint64_t), true);
-        }
+        if (want_timings && device.timestamp_bits) init_timings();
+    }
+    void init_timings() {
+        if (timestamps || !device.timestamp_bits) return;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2;
+        check(vkCreateQueryPool(device.logical(), &qi, nullptr, &timestamps), "create command timestamps");
+        timing_results = std::make_unique<Chunk>(device, 2 * sizeof(uint64_t), true);
     }
     ~Slot() {
         if (pool) vkDestroyCommandPool(device.logical(), pool, nullptr);
@@ -261,8 +265,16 @@ Recorder::Recorder(Device &device)
       desc_sampler_epoch(device.descriptors().capacity.samplers) {
     for (auto &frame : frames) {
         frame = std::make_unique<Slot>(device);
-        frame->init();
+        frame->init(collect_timings);
     }
+}
+
+void Recorder::enable_timings() {
+    if (collect_timings) return;
+    collect_timings = true;
+    for (auto &slot : frames) slot->init_timings();
+    for (auto &[thread, state] : parked)
+        for (auto &slot : state.first) slot->init_timings();
 }
 
 Recorder::~Recorder() {
@@ -297,7 +309,7 @@ uint64_t Recorder::finish(bool wait) {
 
 void Recorder::wait_for(uint64_t value, uint64_t &elapsed_ns) {
     if (!value) return;
-    const uint64_t start = profile ? SDL_GetTicksNS() : 0;
+    const uint64_t start = profile || frame_stats.enabled.load(std::memory_order_relaxed) ? SDL_GetTicksNS() : 0;
     if (device.completed() < value) {
         const auto hooks = sched_lock_hooks();
         const bool had = hooks.unlock_raw ? hooks.unlock_raw() : false;
@@ -321,7 +333,7 @@ void Recorder::enter_guest_thread(const std::function<void()> &finish) {
     if (it == parked.end()) {
         for (auto &slot : fresh) {
             slot = std::make_unique<Slot>(device);
-            slot->init();
+            slot->init(collect_timings);
         }
     }
     auto previous = owner;
@@ -364,11 +376,14 @@ Recorder::Slot &Recorder::prepare() {
         wait_for(slot.submitted,activity.wait_ns);
         if (slot.submitted) device.descriptors().collect(slot.submitted);
         if (slot.timestamps && slot.submitted) {
-            uint64_t ticks[2];
-            check(vmaInvalidateAllocation(device.vma(), slot.timing_results->memory, 0, sizeof(ticks)), "invalidate timestamps");
-            std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
-            auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
-            last_timing = Timing{slot.submitted, ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6};
+            if (slot.timing_recorded) {
+                uint64_t ticks[2];
+                check(vmaInvalidateAllocation(device.vma(), slot.timing_results->memory, 0, sizeof(ticks)), "invalidate timestamps");
+                std::memcpy(ticks, slot.timing_results->mapped, sizeof(ticks));
+                auto mask = UINT64_MAX >> (64 - device.timestamp_bits);
+                last_timing = Timing{slot.submitted, ((ticks[1] - ticks[0]) & mask) * double(device.properties.limits.timestampPeriod) / 1e6};
+                slot.timing_recorded = false;
+            }
         }
         check(vkResetCommandPool(device.logical(), slot.pool, 0), "reset command pool");
         slot.submitted = 0;
@@ -403,6 +418,7 @@ Recorder::Slot &Recorder::begin() {
         if (slot.timestamps) {
             vkCmdResetQueryPool(slot.commands, slot.timestamps, 0, 2);
             vkCmdWriteTimestamp2(slot.commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot.timestamps, 0);
+            slot.timing_recorded = true;
         }
         recording = true;
     }
@@ -986,7 +1002,7 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
         throw std::invalid_argument("invalid submission semaphores");
     auto &slot = begin();
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
-    if (slot.timestamps) {
+    if (slot.timestamps && slot.timing_recorded) {
         vkCmdWriteTimestamp2(slot.commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.timestamps, 1);
         vkCmdCopyQueryPoolResults(slot.commands, slot.timestamps, 0, 2, slot.timing_results->buffer, 0,
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);

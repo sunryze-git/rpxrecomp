@@ -63,6 +63,40 @@ Item {
         anchors.fill: parent
     }
 
+    Shortcut {
+        sequence: "F3"
+        context: Qt.ApplicationShortcut
+        enabled: root.running && !Preferences.capturing
+        onActivated: performance.shown = !performance.shown
+    }
+
+    Rectangle {
+        id: performance
+        property bool shown: false
+        visible: shown && !root.shellShown
+        onVisibleChanged: metrics.text = guest.performance(visible)
+        x: 12
+        y: 12
+        width: metrics.implicitWidth + 24
+        height: metrics.implicitHeight + 16
+        radius: 6
+        color: "#d0101620"
+
+        Text {
+            id: metrics
+            anchors.centerIn: parent
+            font.family: "monospace"
+            font.pixelSize: 14
+            color: "white"
+        }
+        Timer {
+            interval: 500
+            repeat: true
+            running: performance.visible
+            onTriggered: metrics.text = guest.performance(true)
+        }
+    }
+
     Rectangle {
         anchors.fill: parent
         color: "black"

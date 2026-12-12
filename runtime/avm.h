@@ -14,6 +14,8 @@ struct ScanBuffer {
 
 // Snapshot both pipes after the vsync callbacks finish flipping the current swap record.
 bool scan_buffers(ScanBuffer (&out)[2]);
+// Registers a host callback invoked when a scan buffer flips or vblank finishes.
+void set_flip_wake(void (*wake)());
 
 constexpr uint32_t kDisplayPage = 0x0C206000;
 void translate_display_address(uint32_t address);

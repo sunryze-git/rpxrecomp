@@ -52,6 +52,7 @@ struct GuestCall {
 };
 std::vector<GuestCall> g_guest_calls;
 std::map<uint32_t, int> g_queue_messages;
+std::map<Process *, std::array<uint8_t, 16>> g_last_system_messages;
 std::map<std::string, ppc_func_t *> g_functions;
 std::map<std::string, uint32_t> g_addresses;
 iosu::CodegenInfo g_prepared_codegen;
@@ -134,7 +135,10 @@ std::vector<uint8_t> proc_save_copy_data();
 void proc_load_copy_data(const std::vector<uint8_t> &);
 } // namespace kernel
 void message_queue_create(uint32_t, uint32_t) {}
-void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &) { g_queue_messages[queue]++; }
+void message_queue_post(uint32_t queue, const std::array<uint8_t, 16> &message) {
+    g_queue_messages[queue]++;
+    g_last_system_messages[tls_process] = message;
+}
 #define deliver_message proc_deliver_message
 #define save_copy_data proc_save_copy_data
 #define load_copy_data proc_load_copy_data
@@ -180,7 +184,7 @@ constexpr uint64_t kHomeMenuTitle = 0x000500301001010Aull, kDownloadManagementTi
 constexpr uint64_t kBrowserTitle = 0x000500301001210Aull;
 constexpr uint32_t kBrowserUpid = 8, kMiiverseUpid = 9, kDownloadManagementUpid = 12;
 
-Process g_root, g_master, g_settings, g_home_menu, g_applet, g_browser, g_dlmgr2;
+Process g_root, g_master, g_settings, g_home_menu, g_applet, g_browser, g_dlmgr2, g_returned_menu;
 int g_dlmgr_loads = 0;
 
 bool g_driver_in_foreground = true;
@@ -409,10 +413,11 @@ void test_waits() {
 
 // The whole system's loader, for the titles that have a program in these tests.
 bool has_title(uint64_t title) {
-    return title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle ||
+    return title == kMenuTitle || title == kSettingsTitle || title == kHomeMenuTitle || title == kDownloadManagementTitle ||
            title == kBrowserTitle;
 }
 Process *load(uint64_t title) {
+    if (title == kMenuTitle) return &g_returned_menu;
     if (title == kSettingsTitle) return &g_settings;
     if (title == kHomeMenuTitle) return &g_home_menu;
     if (title == kBrowserTitle) return &g_browser;
@@ -425,7 +430,8 @@ bool started(Process &process) { return std::find(g_started.begin(), g_started.e
 
 void test_launch() {
     sched_enter();
-    kernel::boot_system({load, start, [] { return kMenuTitle; }, [](Process *) {}, has_title});
+    kernel::boot_system({load, start, [] { return kSettingsTitle; }, [](Process *) {}, has_title,
+                         [] { return kMenuTitle; }});
     sched_leave();
     // test_waits left the master's switch to root pending.
     release_on_three_cores(g_master);
@@ -499,6 +505,18 @@ void test_home_menu() {
         CHECK(memcmp(MEM(kBuffer), "TAG4", 4) == 0);
     }
 
+    // Resume targets the caller's UPID directly. Open HOME again to close the title.
+    CHECK(result(g_home_menu, 0x2A, {args.r[3], 0, 0}) == 0);
+    CHECK(message(g_home_menu) == kernel::kRelease);
+    release_on_three_cores(g_home_menu);
+    CHECK(message(g_settings) == kernel::kAcquire);
+    CHECK(result(g_settings, 0x6A) == 0);
+    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
+    CHECK(message(g_settings) == kernel::kRelease);
+    release_on_three_cores(g_settings);
+    CHECK(message(g_home_menu) == kernel::kAcquire);
+    CHECK(result(g_home_menu, 0x6A) == 0);
+
     CHECK(result(g_home_menu, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_settings) == kernel::kExit);
     CHECK(message(g_home_menu) == kernel::kNoMessage);
@@ -508,13 +526,33 @@ void test_home_menu() {
         kernel::exit_process();
     }
     sched_leave();
-    CHECK(message(g_home_menu) == kernel::kRelease);
+    CHECK(message(g_home_menu) == kernel::kReleaseShutdown);
+    {
+        ProcessScope scope(&g_home_menu);
+        memset(MEM(kBuffer), 0xFF, 12);
+    }
+    CHECK(result(g_home_menu, 0x1A, {0x11, kBuffer, 12}) == 0);
+    {
+        ProcessScope scope(&g_home_menu);
+        CHECK(ld64(kBuffer) == 0 && ld32(kBuffer + 8) == 0xFFFFFFFF);
+    }
     release_on_three_cores(g_home_menu);
     CHECK(message(g_root) == kernel::kAcquire);
     CHECK(result(g_root, 0x6A) == 0);
     CHECK(sc(g_root, 0x2F, {kBuffer, 0}).r[3] == kernel::kUpidHomeMenu);
     CHECK(result(g_root, 0x2B, {0xFFFFFFFF, 0xFFFFFFFD, 0, 0}) == 0);
     CHECK(message(g_root) == 0xAAFECAAA);
+    std::vector<std::thread> cores;
+    for (uint32_t core : {0u, 2u})
+        cores.emplace_back([&, core] { CHECK(result(g_root, 0x73, {}, core) == 0); });
+    CHECK(result(g_root, 0x73, {}, 1) == 0);
+    for (std::thread &core : cores) core.join();
+    CHECK(g_returned_menu.upid == kernel::kUpidMenu);
+    {
+        ProcessScope scope(&g_root);
+        CHECK(kernel::master_title() == kMenuTitle);
+    }
+    CHECK(result(g_root, 0x2A, {kernel::kUpidGame, 0, 0}) == 2);
 }
 
 // An applet the HOME Menu switches to starts as its UPID. Closed, Download Management switches back
@@ -653,6 +691,16 @@ void test_switch_target_exit() {
     CHECK(result(g_root, 0x6A) == 0);
 }
 
+void test_shutdown_release_message() {
+    ProcessScope scope(&g_root);
+    kernel::proc_deliver_message(kernel::kReleaseShutdown);
+    const std::array<uint8_t, 16> shutdown = {0, 0, 0, 0, 0xFA, 0xCE, 0xBA, 0xCC, 0, 0, 0, 1};
+    CHECK(g_last_system_messages[&g_root] == shutdown);
+    kernel::proc_deliver_message(kernel::kRelease);
+    const std::array<uint8_t, 16> temporary = {0, 0, 0, 0, 0xFA, 0xCE, 0xBA, 0xCC};
+    CHECK(g_last_system_messages[&g_root] == temporary);
+}
+
 // Drivers the static modules register run AutoInit once after their entries and are told the
 // drivers are not yet initialized; a driver registered later (a dynamic load) is told they are,
 // so it runs its own AutoInit, as nn_acp does. The flag is the process's own.
@@ -710,7 +758,8 @@ int main() {
         perror("mmap");
         return 2;
     }
-    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2})
+    for (Process *process : {&g_root, &g_master, &g_settings, &g_home_menu, &g_applet, &g_browser, &g_dlmgr2,
+                             &g_returned_menu})
         process->mem = (uint8_t *)PPC_DEFAULT_MEM_BASE;
     g_root.system_arena.base = 0x10180000;
     g_master.system_arena.base = 0x10190000;
@@ -719,6 +768,7 @@ int main() {
     g_applet.system_arena.base = 0x101C0000;
     g_browser.system_arena.base = 0x101C4000;
     g_dlmgr2.system_arena.base = 0x101C8000;
+    g_returned_menu.system_arena.base = 0x101CC000;
 
     // The generated store helper dispatches by window even when the offset is nonzero.
     {
@@ -764,6 +814,7 @@ int main() {
     test_applet();
     test_applet_eviction();
     test_switch_target_exit();
+    test_shutdown_release_message();
     test_driver_auto_init();
     if (g_failures) fprintf(stderr, "%d checks failed\n", g_failures);
     else puts("kernel_test: ok");
