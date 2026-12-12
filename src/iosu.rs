@@ -168,19 +168,38 @@ impl<'a> Program<'a> {
             image.launches.iter().filter(|l| pids.contains(&l.pid)).map(|l| l.entry).collect();
         entries.extend(program.data_pointers());
         entries.retain(|&e| program.decode(e).is_some());
-        loop {
+        let mut pending = entries.clone();
+        let mut owners = HashMap::new();
+        let mut functions = BTreeMap::new();
+        while let Some(entry) = pending.pop_first() {
             let (mut found, mut pointers) = (BTreeSet::new(), BTreeSet::new());
-            let functions: Vec<Function> =
-                entries.iter().map(|&e| program.trace(e, &entries, &mut found, &mut pointers)).collect();
-            found.retain(|&e| program.decode(e).is_some());
-            found.extend(pointers.into_iter().filter(|&e| program.plausible(e)));
-            found.retain(|e| !entries.contains(e));
-            if found.is_empty() {
-                program.functions = functions;
-                break;
+            let f = program.trace(entry, &entries, &owners, &mut found, &mut pointers);
+            for &addr in f.lines.keys() {
+                owners.insert(addr | thumb_bit(entry), entry);
             }
-            entries.extend(found);
+            functions.insert(entry, f);
+            found.extend(
+                pointers
+                    .into_iter()
+                    .filter(|&e| !entries.contains(&e) && program.plausible(e)),
+            );
+            for key in found {
+                if entries.contains(&key) || program.decode(key).is_none() {
+                    continue;
+                }
+                entries.insert(key);
+                pending.insert(key);
+                // A new entry can split only the function that previously owned this instruction.
+                if let Some(&owner) = owners.get(&key) {
+                    let old = functions.remove(&owner).unwrap();
+                    for &addr in old.lines.keys() {
+                        owners.remove(&(addr | thumb_bit(owner)));
+                    }
+                    pending.insert(owner);
+                }
+            }
         }
+        program.functions = functions.into_values().collect();
         program.entries = entries;
         program
     }
@@ -301,7 +320,14 @@ impl<'a> Program<'a> {
         be32(&s.data, (addr - s.vaddr) as usize)
     }
 
-    fn trace(&self, entry: u32, entries: &BTreeSet<u32>, found: &mut BTreeSet<u32>, pointers: &mut BTreeSet<u32>) -> Function {
+    fn trace(
+        &self,
+        entry: u32,
+        entries: &BTreeSet<u32>,
+        owners: &HashMap<u32, u32>,
+        found: &mut BTreeSet<u32>,
+        pointers: &mut BTreeSet<u32>,
+    ) -> Function {
         let mode = thumb_bit(entry);
         let mut f = Function {
             entry,
@@ -323,39 +349,18 @@ impl<'a> Program<'a> {
         while let Some(start) = pending.pop() {
             let mut addr = start;
             loop {
-                if f.lines.contains_key(&addr) {
+                let key = addr | mode;
+                if f.lines.contains_key(&addr) || (key != entry && entries.contains(&key)) {
                     break;
                 }
-                let Some(insn) = self.decode(addr | mode) else { break };
+                if owners.contains_key(&key) {
+                    found.insert(key);
+                    break;
+                }
+                let Some(insn) = self.decode(key) else { break };
                 if let Some(value) = insn.literal {
                     if self.in_code(value & !1) && (value & 1 != 0 || value & 3 == 0) {
                         pointers.insert(value);
-                    }
-                }
-                let step = if mode != 0 { 2 } else { 4 };
-                let previous = f.lines.get(&addr.wrapping_sub(step));
-                let previous_links = previous.is_some_and(|p| p.links_next);
-                let mut insn = insn;
-                // Code built for interworking returns with `pop {rX}; bx rX` (with a frame
-                // pointer, `pop {r1-r3}; mov fp, r2; mov sp, r3; bx r1`) or `mov rX, lr; ...;
-                // bx rX`, and veneers jump with `ldr rX, =target; bx rX`.
-                if let Some(r) = insn.branch_reg {
-                    let written = format!("c->r[{r}] =");
-                    let source = (1..=4)
-                        .map_while(|back| f.lines.get(&addr.wrapping_sub(step * back)))
-                        .find(|p| p.popped >> r & 1 != 0 || p.literal_reg == Some(r) || p.text.contains(&written));
-                    let saved_lr = format!("c->r[{r}] = c->r[14];");
-                    match source {
-                        Some(p) if p.popped >> r & 1 != 0 || p.text == saved_lr => {
-                            insn.flow = match insn.flow {
-                                Flow::Indirect { .. } => Flow::Return,
-                                Flow::CondIndirect { .. } => Flow::CondReturn,
-                                other => other,
-                            }
-                        }
-                        // A conditional load may not have run.
-                        Some(p) if p.literal_reg == Some(r) && p.cond.is_none() => insn.literal = p.literal,
-                        _ => {}
                     }
                 }
                 let next = addr + insn.len;
@@ -385,7 +390,10 @@ impl<'a> Program<'a> {
                                 follow(case, &mut f, &mut pending, found);
                             }
                             f.switches.insert(addr, cases);
-                        } else if previous_links {
+                        } else if self
+                            .decode(key.wrapping_sub(if mode != 0 { 2 } else { 4 }))
+                            .is_some_and(|prev| prev.links_next)
+                        {
                             f.linked.insert(addr);
                             addr = next;
                             continue;
@@ -399,6 +407,61 @@ impl<'a> Program<'a> {
             }
         }
         f.labels.retain(|label| f.lines.contains_key(label));
+        // Resolve BX only after all incoming edges, including backward ones, are known.
+        let branches: Vec<_> = f
+            .lines
+            .iter()
+            .filter_map(|(&addr, insn)| Some((addr, insn.branch_reg?)))
+            .collect();
+        for (addr, r) in branches {
+            if r == 14 {
+                continue;
+            }
+            // A literal can be one of several incoming values. Discover its target even when the
+            // entry starts conditionally, but only fold the branch with a proven definition.
+            let step = if mode != 0 { 2 } else { 4 };
+            for back in 1..=4 {
+                if let Some(prev) = self.decode((addr | mode).wrapping_sub(step * back))
+                    && prev.literal_reg == Some(r)
+                    && let Some(target) = prev.literal
+                {
+                    found.insert(target);
+                }
+            }
+            let mut cursor = addr;
+            let written = format!("c->r[{r}] =");
+            let saved_lr = format!("c->r[{r}] = c->r[14];");
+            for (&at, prev) in f.lines.range(..addr).rev().take(4) {
+                if cursor == entry & !1
+                    || f.labels.contains(&cursor)
+                    || at + prev.len != cursor
+                    || prev.flow != Flow::Next
+                    || prev.cond.is_some()
+                {
+                    break;
+                }
+                if prev.popped >> r & 1 != 0 || prev.text == saved_lr {
+                    let branch = f.lines.get_mut(&addr).unwrap();
+                    branch.flow = match branch.flow {
+                        Flow::Indirect { .. } => Flow::Return,
+                        Flow::CondIndirect { .. } => Flow::CondReturn,
+                        _ => break,
+                    };
+                    break;
+                }
+                if prev.literal_reg == Some(r) {
+                    if let Some(target) = prev.literal {
+                        found.insert(target);
+                        f.lines.get_mut(&addr).unwrap().literal = Some(target);
+                    }
+                    break;
+                }
+                if prev.text.contains(&written) {
+                    break;
+                }
+                cursor = at;
+            }
+        }
         f
     }
 }
@@ -413,7 +476,10 @@ impl Emitter<'_> {
         if thumb_bit(target) == thumb_bit(f.entry) && f.labels.contains(&(target & !1)) && (target == f.entry || !self.program.entries.contains(&target)) {
             format!("goto L_{:08X};", target & !1)
         } else if self.program.entries.contains(&target) {
-            format!("{}(c); return;", function_name(target))
+            format!(
+                "__attribute__((musttail)) return {}_body(c, return_address);",
+                function_name(target)
+            )
         } else {
             self.bad_branches += 1;
             format!("arm_bad_branch(c, {addr:#x}, {target:#x});")
@@ -432,7 +498,8 @@ impl Emitter<'_> {
     fn function(&mut self, f: &Function, out: &mut String) {
         let mode = thumb_bit(f.entry);
         let name = function_name(f.entry);
-        writeln!(out, "void {name}(ARMContext *restrict c) {{\n    uint32_t t; (void)t;").unwrap();
+        // A split block shares the original return address even after BL has changed LR.
+        writeln!(out, "void {name}_body(ARMContext *restrict c, uint32_t return_address) {{\n    uint32_t t; (void)t;").unwrap();
         if f.lines.contains_key(&(f.entry & !1)) && f.entry & !1 != *f.lines.keys().next().unwrap() {
             writeln!(out, "    goto L_{:08X};", f.entry & !1).unwrap();
         }
@@ -460,9 +527,14 @@ impl Emitter<'_> {
                         write!(text, " default: arm_bad_branch(c, {addr:#x}, t); }}").unwrap();
                         text
                     } else if f.linked.contains(&addr) {
-                        format!("arm_call(c, {}); if (c->r[15] != {ret:#x}u) return;", indirect(*interworks))
+                        format!(
+                            "int linked = c->r[14] == {ret:#x}u; arm_call(c, {}); if (!linked || c->r[15] != {ret:#x}u) return;",
+                            indirect(*interworks)
+                        )
                     } else if let Some(target) = insn.literal {
                         self.transfer(f, addr, target)
+                    } else if insn.branch_reg.is_some() {
+                        "if (t == return_address || t == c->r[14]) { c->r[15] = t; return; } arm_call(c, t); return;".into()
                     } else {
                         format!("arm_call(c, {}); return;", indirect(*interworks))
                     }
@@ -473,8 +545,29 @@ impl Emitter<'_> {
             if !line.is_empty() {
                 writeln!(out, "    {line}").unwrap();
             }
+            let falls_through = matches!(
+                insn.flow,
+                Flow::Next
+                    | Flow::CondJump(_)
+                    | Flow::Call(_)
+                    | Flow::CondCall(_)
+                    | Flow::CondReturn
+                    | Flow::CondIndirect { .. }
+                    | Flow::IndirectCall
+                    | Flow::CondIndirectCall
+            ) || f.linked.contains(&addr);
+            if falls_through
+                && !f.lines.contains_key(&(ret & !1))
+                && self.program.entries.contains(&ret)
+            {
+                writeln!(out, "    {}", self.transfer(f, addr, ret)).unwrap();
+            }
         }
-        writeln!(out, "}}\n").unwrap();
+        writeln!(
+            out,
+            "}}\nvoid {name}(ARMContext *restrict c) {{ {name}_body(c, c->r[14]); }}\n"
+        )
+        .unwrap();
     }
 }
 
@@ -502,6 +595,7 @@ pub fn write(image: &Image, pids: &BTreeSet<u32>, out: &Path, runtime: &Path) ->
     let mut decls = String::from("#pragma once\n#include \"arm.h\"\n#define HIDDEN __attribute__((visibility(\"hidden\")))\n");
     for &entry in &program.entries {
         writeln!(decls, "HIDDEN void {}(ARMContext *restrict c);", function_name(entry)).unwrap();
+        writeln!(decls, "HIDDEN void {}_body(ARMContext *restrict c, uint32_t return_address);", function_name(entry)).unwrap();
     }
     write_file("decls.h", decls.as_bytes())?;
     let mut chunk = String::new();
@@ -657,5 +751,158 @@ mod tests {
             let program = Program::analyze(&img, &BTreeSet::from([10]));
             assert_eq!(program.functions[0].lines[&0x1004].literal, target, "load {load:08X}");
         }
+    }
+
+    #[test]
+    fn a_join_uses_the_live_branch_register_on_both_paths() {
+        // bne skip, then either ldr r1, =0x2000 or mov r1, lr. skip: bx r1.
+        for (definition, expected) in [(0xE59F_1000, 0x2000), (0xE1A0_100E, 0x3000)] {
+            let img = image(&[0x1A00_0000, definition, 0xE12F_FF11, 0x2000], &[]);
+            let program = Program::analyze(&img, &BTreeSet::from([10]));
+            let f = &program.functions[0];
+            assert_eq!(f.lines[&0x1008].literal, None);
+            assert!(matches!(f.lines[&0x1008].flow, Flow::Indirect { .. }));
+            let mut emitter = Emitter {
+                program: &program,
+                bad_branches: 0,
+            };
+            let mut out = String::new();
+            emitter.function(f, &mut out);
+            crate::tests::run_c(&format!(
+                r#"
+#include "arm.h"
+void arm_call(ARMContext *c, uint32_t target) {{ c->r[0] = target; }}
+{out}
+int main(void) {{
+    ARMContext c = {{0}};
+    c.r[1] = 0x4000;
+    c.r[14] = 0x3000;
+    a_00001000(&c);
+    if (c.r[0] != 0x4000) return 1;
+    c.z = 1;
+    c.r[0] = 0;
+    a_00001000(&c);
+    return (c.r[0] | c.r[15]) != {expected};
+}}
+"#
+            ));
+        }
+    }
+
+    #[test]
+    fn a_new_entry_splits_shared_code_and_fallthrough_transfers_to_it() {
+        // The first entry branches into the second one's tail, then a call discovers that entry.
+        let mut img = image(
+            &[
+                0xEA00_0002,
+                0xEB00_0001,
+                0xE1A0_0000,
+                0xE1A0_0000,
+                0xE12F_FF1E,
+            ],
+            &[],
+        );
+        img.launches.push(Launch {
+            pid: 10,
+            entry: 0x1004,
+            ..Launch::default()
+        });
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.entries, BTreeSet::from([0x1000, 0x1004, 0x1010]));
+        assert_eq!(
+            program
+                .functions
+                .iter()
+                .map(|f| f.lines.len())
+                .sum::<usize>(),
+            5
+        );
+        let mut emitter = Emitter {
+            program: &program,
+            bad_branches: 0,
+        };
+        let mut out = String::new();
+        emitter.function(&program.functions[1], &mut out);
+        assert!(
+            out.contains("musttail)) return a_00001010_body(c, return_address);"),
+            "{out}"
+        );
+        assert_eq!(emitter.bad_branches, 0);
+    }
+
+    #[test]
+    fn a_saved_return_survives_a_call_and_a_split_and_tail_loops_use_constant_stack() {
+        // mov r4, lr; bl child; bx r4; child: bx lr. Then a two-entry countdown loop.
+        let mut img = image(
+            &[
+                0xE1A0_400E,
+                0xEB00_0000,
+                0xE12F_FF14,
+                0xE12F_FF1E,
+                0xE250_0001,
+                0x1AFF_FFFD,
+                0xE12F_FF1E,
+            ],
+            &[],
+        );
+        for entry in [0x1008, 0x1010, 0x1014] {
+            img.launches.push(Launch {
+                pid: 10,
+                entry,
+                ..Launch::default()
+            });
+        }
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        let mut emitter = Emitter {
+            program: &program,
+            bad_branches: 0,
+        };
+        let mut out =
+            String::from("#include \"arm.h\"\n#include <stdlib.h>\n#include <unistd.h>\n");
+        for &entry in &program.entries {
+            let name = function_name(entry);
+            writeln!(
+                out,
+                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
+            )
+            .unwrap();
+        }
+        for f in &program.functions {
+            emitter.function(f, &mut out);
+        }
+        out.push_str(
+            r#"
+void arm_call(ARMContext *c, uint32_t target) { abort(); }
+int main(void) {
+    ARMContext c = {0};
+    c.r[14] = 0x3000;
+    a_00001000(&c);
+    if (c.r[15] != 0x3000 || c.r[14] != 0x1008) return 1;
+    alarm(3);
+    c.r[0] = 2000000;
+    a_00001010(&c);
+    return c.r[0] != 0;
+}
+"#,
+        );
+        crate::tests::run_c(&out);
+    }
+
+    #[test]
+    fn a_join_discovers_conditional_literal_targets_without_folding_the_jump() {
+        let img = image(
+            &[
+                0x1A00_0000,
+                0xE59F_1000,
+                0xE12F_FF11,
+                0x1010,
+                0x13A0_0001,
+                0xE12F_FF1E,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert!(program.entries.contains(&0x1010));
+        assert_eq!(program.functions[0].lines[&0x1008].literal, None);
     }
 }
