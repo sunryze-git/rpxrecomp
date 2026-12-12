@@ -12,7 +12,9 @@ CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pk
 
 RUNTIME_SOURCES := $(filter-out $(RUNTIME)/gx2_shader_reflect.cpp,$(wildcard $(RUNTIME)/*.cpp))
 ifdef WINDOWS
-CXXFLAGS += -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS
+# format(printf) means msvcrt's printf to MinGW's GCC, but libstdc++ selects MinGW's C99 one, which
+# takes %zu and %lld; Linux builds check the formats.
+CXXFLAGS += -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS -Wno-format
 endif
 OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
 
