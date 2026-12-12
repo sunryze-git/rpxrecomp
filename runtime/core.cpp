@@ -857,6 +857,11 @@ void start_console(const char *argument) {
     // The process's threads run until exit, so it is never destroyed.
     Process *process = create_program(bundle);
     ProcessScope scope(process);
+    if (system) {
+        uint64_t menu = default_title();
+        if (!has_title(menu))
+            log_line("HOME cannot return to default title %016llX: no recompiled program", (unsigned long long)menu);
+    }
     // root.rpx runs as root; any other program as the foreground application.
     bool root = strcmp(bundle->modules[0].name, "root") == 0;
     if (system && !root) fatal("%s is not root.rpx", bundle->modules[0].name);
