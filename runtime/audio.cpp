@@ -13,12 +13,15 @@
 #include <bit>
 #include <atomic>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <vector>
 
 static std::atomic<float> g_master_volume{1.0f};
@@ -29,6 +32,59 @@ void audio_set_volume(float volume) { g_master_volume = std::clamp(volume, 0.0f,
 void audio_set_device_volume(int device, float volume) {
     if (device == 0 || device == 1) g_device_volume[device] = std::clamp(volume, 0.0f, 1.0f);
 }
+
+namespace {
+
+// A choice the interface changes while audio plays. Its environment variable, when it names one of the
+// options, wins.
+class Choice {
+public:
+    Choice(const char *env, std::vector<std::string_view> names, int fallback) : count(int(names.size())), value(fallback) {
+        const char *text = getenv(env);
+        if (!text) return;
+        const auto found = std::find(names.begin(), names.end(), text);
+        if (found != names.end()) {
+            value = int(found - names.begin());
+            forced = true;
+        } else {
+            std::string options;
+            for (std::string_view name : names) options += (options.empty() ? "" : ", ") + std::string(name);
+            log_line("%s=%s ignored: use %s", env, text, options.c_str());
+        }
+    }
+    void set(int choice) {
+        if (!forced) value = std::clamp(choice, 0, count - 1);
+    }
+    int get() const { return value; }
+
+private:
+    const int count;
+    std::atomic<int> value;
+    bool forced = false;
+};
+
+// RECOMP_AUDIO_LATENCY: how much audio waits in the output queue. Normal by default.
+Choice &latency() {
+    static Choice choice("RECOMP_AUDIO_LATENCY", {"low", "normal", "high"}, 1);
+    return choice;
+}
+// RECOMP_AUDIO_RESAMPLER: "linear" or "cubic", how voices are interpolated to the renderer's rate.
+Choice &resampler() {
+    static Choice choice("RECOMP_AUDIO_RESAMPLER", {"linear", "cubic"}, 0);
+    return choice;
+}
+// RECOMP_AUDIO_DEVICE: "tv" or "drc" to hear one device; both are summed by default.
+enum Routing { kRouteBoth, kRouteTv, kRouteDrc };
+Choice &routing() {
+    static Choice choice("RECOMP_AUDIO_DEVICE", {"both", "tv", "drc"}, kRouteBoth);
+    return choice;
+}
+
+} // namespace
+
+void audio_set_latency(int level) { latency().set(level); }
+void audio_set_resampler(int mode) { resampler().set(mode); }
+void audio_set_routing(int device) { routing().set(device); }
 
 namespace {
 
@@ -75,8 +131,9 @@ struct Voice {
     uint32_t loop_offset = 0, end_offset = 0, current = 0, data = 0, loop_count = 0;
     double ratio = 1.0, fraction = 1.0;
     bool interpolate = true;
-    // The two source samples the output is interpolated between.
-    int16_t previous = 0, next = 0;
+    // The latest four source samples, oldest first: linear output is between the last two, cubic
+    // output between the middle two.
+    int16_t older[2] = {}, previous = 0, next = 0;
 
     int16_t coefficients[16] = {};
     uint16_t pred_scale = 0, loop_pred_scale = 0;
@@ -108,8 +165,6 @@ std::mutex g_audio_lock;
 std::once_flag g_audio_setup;
 // Written by the foreground process only.
 FILE *g_dump;
-// RECOMP_AUDIO_DEVICE: "tv" or "drc" to hear one device; both are summed by default.
-bool g_play[kDevices] = {true, true};
 
 // A process's voices and callbacks, under g_audio_lock.
 struct Ax;
@@ -221,8 +276,17 @@ inline int16_t read_be16(const uint8_t *p) {
     return (int16_t)__builtin_bswap16(v);
 }
 
+// Linear and Cubic are the resampler setting's values.
+enum class Resampler { Linear, Cubic, Nearest };
+
+// Catmull-Rom between the middle two of four samples. It passes through them, so a voice played at its
+// own rate is only delayed.
+inline float cubic(float a, float b, float c, float d, float t) {
+    return b + 0.5f * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
+}
+
 // One frame of a voice: resampled, filtered and scaled by its volume. Returns the sample count.
-template <uint16_t Format, bool Interpolate>
+template <uint16_t Format, Resampler Mode>
 int render_samples(Voice &voice, float *out, int samples) {
     const uint8_t *const base = MEM(voice.data);
     const bool loop = voice.loop;
@@ -235,6 +299,7 @@ int render_samples(Voice &voice, float *out, int samples) {
 
     int64_t current = int32_t(voice.current);
     double fraction = voice.fraction;
+    int16_t older0 = voice.older[0], older1 = voice.older[1];
     int16_t previous = voice.previous;
     int16_t next = voice.next;
     uint32_t loop_count = voice.loop_count;
@@ -272,6 +337,8 @@ int render_samples(Voice &voice, float *out, int samples) {
                 if (!loop) {
                     voice.current = current;
                     voice.fraction = fraction;
+                    voice.older[0] = older0;
+                    voice.older[1] = older1;
                     voice.previous = previous;
                     voice.next = next;
                     voice.loop_count = loop_count;
@@ -309,17 +376,22 @@ int render_samples(Voice &voice, float *out, int samples) {
             } else {
                 current++;
             }
+            older0 = older1;
+            older1 = previous;
             previous = next;
             next = (int16_t)sample;
             fraction -= 1.0;
         }
-        if constexpr (Interpolate) out[count] = previous + (next - previous) * (float)fraction;
+        if constexpr (Mode == Resampler::Cubic) out[count] = cubic(older0, older1, previous, next, (float)fraction);
+        else if constexpr (Mode == Resampler::Linear) out[count] = previous + (next - previous) * (float)fraction;
         else out[count] = (float)next;
         fraction += ratio;
     }
 
     voice.current = current;
     voice.fraction = fraction;
+    voice.older[0] = older0;
+    voice.older[1] = older1;
     voice.previous = previous;
     voice.next = next;
     voice.loop_count = loop_count;
@@ -331,18 +403,19 @@ int render_samples(Voice &voice, float *out, int samples) {
     return count;
 }
 
+// A voice's own source type 0 stays nearest whatever the setting.
+template <uint16_t Format>
+int render_format(Voice &voice, float *out, int samples) {
+    if (!voice.interpolate) return render_samples<Format, Resampler::Nearest>(voice, out, samples);
+    return resampler().get() == int(Resampler::Cubic) ? render_samples<Format, Resampler::Cubic>(voice, out, samples)
+                                                      : render_samples<Format, Resampler::Linear>(voice, out, samples);
+}
+
 int render(Voice &voice, float *out, int samples) {
     int count;
-    if (voice.format == kFormatPcm16) {
-        count = voice.interpolate ? render_samples<kFormatPcm16, true>(voice, out, samples)
-                                  : render_samples<kFormatPcm16, false>(voice, out, samples);
-    } else if (voice.format == kFormatPcm8) {
-        count = voice.interpolate ? render_samples<kFormatPcm8, true>(voice, out, samples)
-                                  : render_samples<kFormatPcm8, false>(voice, out, samples);
-    } else {
-        count = voice.interpolate ? render_samples<kFormatAdpcm, true>(voice, out, samples)
-                                  : render_samples<kFormatAdpcm, false>(voice, out, samples);
-    }
+    if (voice.format == kFormatPcm16) count = render_format<kFormatPcm16>(voice, out, samples);
+    else if (voice.format == kFormatPcm8) count = render_format<kFormatPcm8>(voice, out, samples);
+    else count = render_format<kFormatAdpcm>(voice, out, samples);
     if (count == 0) return 0;
 
     if (voice.lowpass) {
@@ -589,22 +662,33 @@ void publish_dma(Ax &ax, const OutputBus output[kDevices]) {
 void fold_down(const OutputBus output[kDevices], int16_t *out) {
     constexpr float kSide = 0.7071f;
     const float tv_volume = g_device_volume[kTv], drc_volume = g_device_volume[1];
+    const int route = routing().get();
+    const bool play_tv = route != kRouteDrc, play_drc = route != kRouteTv;
     for (int n = 0; n < kOutputSamples; n++) {
         float left = 0.0f, right = 0.0f;
-        if (g_play[kTv]) {
+        if (play_tv) {
             const OutputBus &tv = output[kTv];
             left += tv_volume * (tv[0][n] + kSide * (tv[2][n] + tv[4][n] + tv[5][n]));
             right += tv_volume * (tv[1][n] + kSide * (tv[3][n] + tv[4][n] + tv[5][n]));
         }
-        if (g_play[1]) {
+        if (play_drc) {
             left += drc_volume * output[1][0][n];
             right += drc_volume * output[1][1][n];
         }
         // Both devices playing the same sound add up, so leave headroom.
-        float scale = g_play[kTv] && g_play[1] ? kSide : 1.0f;
+        float scale = play_tv && play_drc ? kSide : 1.0f;
         out[n * 2] = (int16_t)std::clamp(left * scale, -32768.0f, 32767.0f);
         out[n * 2 + 1] = (int16_t)std::clamp(right * scale, -32768.0f, 32767.0f);
     }
+}
+
+// Milliseconds of mixed audio to keep queued: one device read plus enough for a brief host scheduling
+// stall. At each latency, a floor and the margin over a device period; Normal is what the queue always
+// held.
+int queue_reserve_ms(int period_ms) {
+    constexpr struct { int floor, margin; } kReserve[] = {{25, 20}, {50, 45}, {100, 95}};
+    const auto &reserve = kReserve[latency().get()];
+    return std::max(reserve.floor, reserve.margin + period_ms);
 }
 
 // Produces one frame every 3 ms, as the console does. The frame callbacks run after the frame is
@@ -623,18 +707,12 @@ void audio_thread(PPCContext *c) {
     constexpr int64_t kFrameNanos = 1000000000ll * kOutputSamples / kOutputRate;
     constexpr int64_t kMaxCatchupNanos = 4 * kFrameNanos;
     constexpr int kBytesPerMs = kOutputRate * 2 * sizeof(int16_t) / 1000;
-    // Keep one device read plus enough already-mixed audio for a brief host scheduling stall.
-    int reserve_ms = 50;
     SDL_AudioSpec device_spec{};
-    int device_frames = 0;
+    int device_frames = 0, period_ms = 0;
     if (std::lock_guard lock(ax.stream_lock);
         ax.stream && SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(ax.stream.get()), &device_spec, &device_frames) &&
-        device_spec.freq > 0 && device_frames > 0) {
-        int period_ms = (int)(((int64_t)device_frames * 1000 + device_spec.freq - 1) / device_spec.freq);
-        reserve_ms = std::max(reserve_ms, 45 + period_ms);
-    }
-    const int low_water = reserve_ms * kBytesPerMs;
-    const int high_water = (reserve_ms + 20) * kBytesPerMs;
+        device_spec.freq > 0 && device_frames > 0)
+        period_ms = (int)(((int64_t)device_frames * 1000 + device_spec.freq - 1) / device_spec.freq);
     uint8_t dirty_buses = 0;
     std::vector<uint32_t> callbacks;
     uint64_t pause_gen = guest_pause_generation();
@@ -654,6 +732,9 @@ void audio_thread(PPCContext *c) {
             clock_gettime(CLOCK_MONOTONIC, &next);
         }
         const int frame_samples = ax.frame_samples;
+        const int reserve_ms = queue_reserve_ms(period_ms);
+        const int low_water = reserve_ms * kBytesPerMs;
+        const int high_water = (reserve_ms + 20) * kBytesPerMs;
         if (dirty_buses) {
             for (int d = 0; d < kDevices; d++)
                 for (int b = 0; b < kBuses; b++)
@@ -757,21 +838,42 @@ void audio_thread(PPCContext *c) {
     }
 }
 
-// A stream of 16-bit stereo at the output rate on the default device, paused, which `feed` fills
-// when given; null without audio.
+// The playback device whose name contains `wanted`, ignoring case, else the default.
+SDL_AudioDeviceID output_device(std::string_view wanted) {
+    if (wanted.empty()) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    int count = 0;
+    SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+    SDL_AudioDeviceID found = 0;
+    for (int n = 0; devices && n < count && !found; n++) {
+        const char *name = SDL_GetAudioDeviceName(devices[n]);
+        const std::string_view text = name ? name : "";
+        const auto match = std::search(text.begin(), text.end(), wanted.begin(), wanted.end(),
+                                       [](char a, char b) { return std::tolower((unsigned char)a) == std::tolower((unsigned char)b); });
+        if (match != text.end()) found = devices[n];
+    }
+    SDL_free(devices);
+    if (!found) log_line("no audio output device matches \"%.*s\": using the default", int(wanted.size()), wanted.data());
+    return found ? found : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+}
+
+// A stream of 16-bit stereo at the output rate on the output device (RECOMP_AUDIO_OUTPUT names part of
+// its name, else the default), paused, which `feed` fills when given; null without audio.
 SDL_AudioStream *open_stream(SDL_AudioStreamCallback feed = nullptr) {
     std::call_once(g_audio_setup, [] {
-        if (const char *device = getenv("RECOMP_AUDIO_DEVICE")) {
-            g_play[kTv] = strcmp(device, "drc") != 0;
-            g_play[1] = strcmp(device, "tv") != 0;
-        }
         // RECOMP_AUDIO_DUMP=<file>: also write the foreground output as raw 16-bit stereo at 48 kHz.
         if (const char *path = getenv("RECOMP_AUDIO_DUMP")) g_dump = fopen(path, "wb");
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) log_line("no audio: %s", SDL_GetError());
+        else if (int count = 0; SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count)) {
+            for (int n = 0; n < count; n++) log_line("audio output device: %s", SDL_GetAudioDeviceName(devices[n]));
+            SDL_free(devices);
+        }
     });
     SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kOutputRate};
     SDL_AudioStream *stream = nullptr;
-    if (SDL_WasInit(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, nullptr);
+    if (SDL_WasInit(SDL_INIT_AUDIO)) {
+        const char *wanted = getenv("RECOMP_AUDIO_OUTPUT");
+        stream = SDL_OpenAudioDeviceStream(output_device(wanted ? wanted : ""), &spec, feed, nullptr);
+    }
     if (!stream) log_line("no audio device: %s", SDL_GetError());
     return stream;
 }
@@ -1282,7 +1384,7 @@ void set_offsets(PPCContext *c, uint32_t base) {
         voice.end_offset = (uint32_t)(ld32(offsets + 8) + shift);
         voice.current = (uint32_t)(ld32(offsets + 0x0C) + shift);
         voice.fraction = 1.0;
-        voice.previous = voice.next = 0;
+        voice.older[0] = voice.older[1] = voice.previous = voice.next = 0;
         voice.loop_count = 0;
     });
 }

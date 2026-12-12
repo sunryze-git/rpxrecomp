@@ -4842,6 +4842,9 @@ WaitTimes &wait_times() { static thread_local WaitTimes waits; return waits; }
 void frame_reached(uint32_t) {}
 void audio_set_volume(float) {}
 void audio_set_device_volume(int, float) {}
+void audio_set_latency(int) {}
+void audio_set_resampler(int) {}
+void audio_set_routing(int) {}
 void guest_set_paused(bool) {}
 uint64_t guest_pause_generation() { return 0; }
 gx2::Backend &gx2::renderer() {

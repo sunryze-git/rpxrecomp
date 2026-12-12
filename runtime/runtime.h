@@ -53,6 +53,12 @@ void log_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void audio_set_volume(float volume);
 // The same for one device's mix before they are summed: 0 the TV, 1 the GamePad. Any thread.
 void audio_set_device_volume(int device, float volume);
+// How much audio waits in the output queue: 0 low, 1 normal, 2 high. Any thread.
+void audio_set_latency(int level);
+// How voices are resampled to the output rate: 0 linear, 1 cubic. Any thread.
+void audio_set_resampler(int mode);
+// Which device's mix is heard: 0 both, 1 the TV, 2 the GamePad. Any thread.
+void audio_set_routing(int device);
 // Releases the calling process's output device. Needs the runtime lock.
 void audio_close_stream();
 // The PowerPC and IOSU system logs, apart from the runtime's own messages on stderr. RECOMP_PPC_LOG

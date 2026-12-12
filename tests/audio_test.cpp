@@ -484,6 +484,118 @@ void test_decode() {
     assert(call(impl_AXCheckVoiceOffsets, {hdr}));
 }
 
+// Source samples 10 * k^2 from the data address, in a voice at `ratio` that has not played.
+void play_quadratic(Voice &voice, double ratio) {
+    constexpr uint32_t data = 3600;
+    for (int k = 0; k < 16; k++) st16(data + 2 * k, 10 * k * k);
+    voice.acquired = voice.running = voice.interpolate = true;
+    voice.format = kFormatPcm16;
+    voice.loop = false;
+    voice.data = data;
+    voice.current = 0;
+    voice.end_offset = 15;
+    voice.ratio = ratio;
+    voice.fraction = 1.0;
+    voice.older[0] = voice.older[1] = voice.previous = voice.next = 0;
+}
+
+// The resampler setting changes how a voice at half rate is interpolated: linear takes the midpoints
+// of the samples, and cubic follows their curve (here from the fourth sample, once its window is
+// full), one source sample later.
+void test_resampler(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    auto source = [](int k) { return k < 0 ? 0.0f : 10.0f * k * k; };
+    float out[12];
+
+    audio_set_resampler(0);
+    play_quadratic(voice, 0.5);
+    assert(render(voice, out, 12) == 12);
+    for (int j = 0; j < 6; j++) {
+        assert(out[2 * j] == source(j - 1));
+        assert(out[2 * j + 1] == (source(j - 1) + source(j)) / 2);
+    }
+
+    audio_set_resampler(1);
+    play_quadratic(voice, 0.5);
+    assert(render(voice, out, 12) == 12);
+    for (int j = 3; j < 6; j++) {
+        assert(out[2 * j] == source(j - 2));
+        assert(std::fabs(out[2 * j + 1] - 10.0f * (j - 1.5f) * (j - 1.5f)) < 1e-3f);
+    }
+
+    // A voice that asks for no interpolation is not touched by the setting.
+    play_quadratic(voice, 0.5);
+    voice.interpolate = false;
+    assert(render(voice, out, 4) == 4);
+    assert(out[0] == source(0) && out[1] == source(0) && out[2] == source(1) && out[3] == source(1));
+    audio_set_resampler(0);
+}
+
+// The queue holds what it always held at Normal, and less or more at the other levels.
+void test_latency() {
+    audio_set_latency(1);
+    for (int period : {0, 5, 10, 21, 40}) {
+        const int normal = queue_reserve_ms(period);
+        assert(normal == std::max(50, 45 + period));
+        audio_set_latency(0);
+        const int low = queue_reserve_ms(period);
+        audio_set_latency(2);
+        const int high = queue_reserve_ms(period);
+        audio_set_latency(1);
+        assert(low < normal && normal < high);
+    }
+    audio_set_latency(-5);
+    assert(queue_reserve_ms(0) == 25);
+    audio_set_latency(9);
+    assert(queue_reserve_ms(0) == 100);
+    audio_set_latency(1);
+}
+
+// The TV's and the GamePad's left channels, 1000 and 2000, in the stereo the host plays.
+void test_routing() {
+    OutputBus output[kDevices] = {};
+    for (int n = 0; n < kOutputSamples; n++) {
+        output[kTv][0][n] = 1000;
+        output[1][0][n] = 2000;
+    }
+    int16_t mixed[kOutputSamples * 2];
+    const struct { int route, left; } cases[] = {{kRouteBoth, 2121}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
+    for (const auto &c : cases) {
+        audio_set_routing(c.route);
+        fold_down(output, mixed);
+        assert(mixed[0] == c.left && mixed[kOutputSamples * 2 - 2] == c.left);
+    }
+    audio_set_routing(kRouteBoth);
+}
+
+// A name picks the playback device whose name contains it, in any case; anything else is the default.
+void test_output_device() {
+    assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
+    assert(SDL_InitSubSystem(SDL_INIT_AUDIO));
+    int count = 0;
+    SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+    assert(devices && count >= 1);
+    std::string name = SDL_GetAudioDeviceName(devices[0]);
+    assert(name.size() > 4);
+    std::string part = name.substr(1, 4);
+    for (char &letter : part) letter = char(std::toupper((unsigned char)letter));
+    assert(output_device("") == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    assert(output_device(part) == devices[0]);
+    assert(output_device("no such device") == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    SDL_free(devices);
+    setenv("RECOMP_AUDIO_OUTPUT", "no such device", 1);
+    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream(open_stream(), SDL_DestroyAudioStream);
+    assert(stream);
+    unsetenv("RECOMP_AUDIO_OUTPUT");
+    stream.reset();
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 int main() {
     uint8_t memory[4096] = {};
     test_stream_lifetime(memory);
@@ -501,6 +613,10 @@ int main() {
     test_adpcm_overflow(memory);
     test_voice_offsets_before_data(memory);
     test_src_clamp(memory);
+    test_resampler(memory);
+    test_latency();
+    test_routing();
+    test_output_device();
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;
     Ax ax;
