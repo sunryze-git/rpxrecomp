@@ -6,8 +6,12 @@
 namespace {
 // Where the runtime puts its pipeline caches when the user has not moved them.
 QString cache_directory() {
+#ifdef Q_OS_WIN
+    const QString base = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA"));
+#else
     const QString xdg = qEnvironmentVariable("XDG_CACHE_HOME");
     const QString base = xdg.startsWith('/') ? xdg : QDir::homePath() + "/.cache";
+#endif
     return base + "/rpxrecomp/latte/vulkan";
 }
 } // namespace

@@ -44,6 +44,14 @@ void DiscordPresence::setClientId(const QString &value) {
 }
 
 void DiscordPresence::connectNext() {
+#ifdef Q_OS_WIN
+    // Discord listens on named pipes, which QLocalSocket finds by name.
+    if (endpoint < 10) {
+        timer.start(5000);
+        socket.connectToServer("discord-ipc-" + QString::number(endpoint++));
+        return;
+    }
+#else
     const QString root = qEnvironmentVariable("XDG_RUNTIME_DIR", QDir::tempPath());
     const QStringList folders = {root, root + "/app/com.discordapp.Discord", root + "/snap.discord"};
     while (endpoint < folders.size() * 10) {
@@ -54,6 +62,7 @@ void DiscordPresence::connectNext() {
         socket.connectToServer(path);
         return;
     }
+#endif
     endpoint = 0;
     timer.start(10000);
 }

@@ -36,6 +36,13 @@ target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Ne
 
 # Guest bundles resolve runtime calls against the executable.
 set_target_properties(cafe PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/..")
+if(WIN32)
+    # Bundles are DLLs, which resolve them when linked: against libcafe.dll.a, the import library of
+    # everything cafe.exe exports.
+    set_target_properties(cafe PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/..")
+    target_link_options(cafe PRIVATE -Wl,--export-all-symbols -static-libgcc -static-libstdc++)
+    target_link_libraries(cafe PRIVATE ws2_32 iphlpapi)
+endif()
 
 # Nix installs Qt Quick modules outside qtbase's default import path.
 if(DEFINED ENV{CAFE_QML_DIR})

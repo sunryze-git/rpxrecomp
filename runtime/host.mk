@@ -1,6 +1,6 @@
 # Builds the host program, $(HOST)/cafe, that runs recompiled programs: cafe <bundle directory or
 # .so>. Run by each bundle's Makefile (recomp.mk), or alone: make -f recomp/runtime/host.mk
-# With a MinGW CXX it builds $(HOST)/cafe.exe for Windows, the SDL window without the Qt interface.
+# With a MinGW CXX (scripts/windows.sh) it builds $(HOST)/cafe.exe for Windows.
 CXX ?= c++
 RUNTIME ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 RUNTIME := $(RUNTIME)
@@ -21,16 +21,6 @@ OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
 .SECONDARY:
 
 .PHONY: host
-ifdef WINDOWS
-host: $(HOST)/cafe.exe
-
-# Bundles are DLLs, which resolve the runtime's symbols when they are linked: against the import
-# library of everything cafe.exe exports.
-$(HOST)/cafe.exe $(HOST)/libcafe.dll.a &: $(OBJECTS)
-	$(CXX) -o $(HOST)/cafe.exe $(OBJECTS) $(LDFLAGS) \
-	    -static-libgcc -static-libstdc++ -Wl,--export-all-symbols -Wl,--out-implib,$(HOST)/libcafe.dll.a \
-	    $(filter-out -mwindows,$(shell pkg-config --libs $(RUNTIME_PACKAGES))) -lpthread -lws2_32 -liphlpapi
-else
 # Qt generates and links the QML resources into the same executable as the runtime.
 UI := $(abspath $(RUNTIME)/../ui)
 UI_BUILD := $(abspath $(HOST))/qt
@@ -40,7 +30,6 @@ host: $(OBJECTS)
 	@cmake -S $(UI) -B $(UI_BUILD) -G Ninja -DCMAKE_BUILD_TYPE=Release \
 	    -DCAFE_OBJECTS="$(abspath $(OBJECTS))" -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
 	@cmake --build $(UI_BUILD) $(if $(JOBS),--parallel $(JOBS))
-endif
 
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
 	@mkdir -p $(HOST)

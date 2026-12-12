@@ -5,9 +5,12 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <mutex>
-#include <string>
-#include <sys/socket.h>
 #include <unistd.h>
+#ifdef Q_OS_WIN
+#include <io.h>
+#else
+#include <sys/socket.h>
+#endif
 
 namespace {
 constexpr size_t kKept = 2000;
@@ -48,15 +51,26 @@ void read_lines(int pipe_fd, int original_fd) {
 } // namespace
 
 LogCapture::LogCapture() {
+    int fds[2];
+#ifdef Q_OS_WIN
+    // Descriptors do not carry over to a restarted host, which starts on the real stderr.
+    const char *inherited = nullptr;
+    original = _dup(STDERR_FILENO);
+    if (original < 0) return;
+    if (_pipe(fds, 65536, _O_BINARY | _O_NOINHERIT) != 0) {
+        close(original);
+        return;
+    }
+#else
     // A restarted host inherits the real stderr through the environment, not our dead pipe.
     const char *inherited = getenv("CAFE_STDERR_FD");
     original = inherited ? atoi(inherited) : fcntl(STDERR_FILENO, F_DUPFD, 3);
     if (original < 3 || fcntl(original, F_GETFD) < 0) return;
-    int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
         if (!inherited) close(original);
         return;
     }
+#endif
     if (dup2(fds[1], STDERR_FILENO) < 0) {
         close(fds[0]);
         close(fds[1]);
@@ -64,7 +78,7 @@ LogCapture::LogCapture() {
         return;
     }
     writer = fds[1];
-    if (!inherited) setenv("CAFE_STDERR_FD", std::to_string(original).c_str(), 1);
+    if (!inherited) qputenv("CAFE_STDERR_FD", QByteArray::number(original));
     reader = std::thread([fd = fds[0], output = original] {
         read_lines(fd, output);
         close(fd);
@@ -75,10 +89,12 @@ LogCapture::~LogCapture() {
     if (!reader.joinable()) return;
     while (dup2(original, STDERR_FILENO) < 0 && errno == EINTR) {}
     // Drain queued lines before Qt shuts down, even if another writer duplicated stderr.
+#ifndef Q_OS_WIN
     shutdown(writer, SHUT_WR);
+#endif
     close(writer);
     reader.join();
-    unsetenv("CAFE_STDERR_FD");
+    qunsetenv("CAFE_STDERR_FD");
     close(original);
 }
 

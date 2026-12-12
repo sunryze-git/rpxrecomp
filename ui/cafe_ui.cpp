@@ -143,7 +143,8 @@ extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
         std::vector<QByteArray> result;
         for (const QByteArray &name : QQuickGraphicsConfiguration::preferredInstanceExtensions())
             result.push_back(name);
-        for (const char *name : {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface"})
+        for (const char *name : {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface",
+                                 "VK_KHR_win32_surface"})
             result.push_back(name);
         return result;
     }();
