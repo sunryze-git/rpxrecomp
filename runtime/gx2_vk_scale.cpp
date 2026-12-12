@@ -112,6 +112,7 @@ bool scales(const Device &device, const Image &image, float scale) {
 
 VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
                          VkFormat format, float scale) {
+    r.preserve_scaled(native);
     retire_scaled(r, native, scale);
     if (!native->scaled) {
         auto info = native->info;
@@ -153,6 +154,7 @@ void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range) 
 
 void retire_scaled(Recorder &r, const ImagePtr &native, float scale) {
     if (!native->scaled || native->scaled->scale == scale) return;
+    r.preserve_scaled(native);
     settle_scaled(r, native);
     native->scaled.reset();
 }
@@ -160,6 +162,7 @@ void retire_scaled(Recorder &r, const ImagePtr &native, float scale) {
 void settle_scaled(Recorder &r, const ImagePtr &native) {
     auto &copy = *native->scaled;
     if (!copy.pending) return;
+    r.preserve_scaled(native);
     // Cleared first: the blits use the native image through the recorder, which comes back here.
     copy.pending = false;
     for (size_t idx = 0; idx < copy.newer.size(); ++idx) {

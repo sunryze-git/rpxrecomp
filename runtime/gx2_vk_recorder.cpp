@@ -207,6 +207,12 @@ struct Recorder::Slot {
         bool dirty{};
     };
     std::unordered_map<Image *, SlotImage> images;
+    struct ScaleBackup {
+        ImagePtr native;
+        std::shared_ptr<ScaledCopy> copy;
+        std::vector<uint64_t> writes;
+    };
+    std::vector<ScaleBackup> scaled;
     std::vector<std::shared_ptr<void>> resources;
     const void *last_retained[4]{};
     uint32_t last_retained_pos{};
@@ -385,9 +391,22 @@ void Recorder::enter_guest_thread(const std::function<void()> &finish) {
     }
 }
 
+void Recorder::preserve_scaled(const ImagePtr &image) {
+    auto &saved = prepare().scaled;
+    if (std::ranges::find(saved,image,&Slot::ScaleBackup::native) != saved.end()) return;
+    // The images themselves stay unchanged until submission. Only their bookkeeping needs rollback.
+    auto copy = image->scaled ? std::make_shared<ScaledCopy>(*image->scaled) : nullptr;
+    saved.push_back({image,std::move(copy),image->writes});
+}
+
 void Recorder::discard() noexcept {
     if (prepared) {
         recording = prepared = false;
+        for (auto &saved : frames[index]->scaled) {
+            saved.native->scaled = std::move(saved.copy);
+            saved.native->writes = std::move(saved.writes);
+        }
+        frames[index]->scaled.clear();
         frames[index]->receipt.reset();
         frames[index]->descriptors.clear();
         frames[index]->pending_barriers.clear();
@@ -491,7 +510,10 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
         return s;
     };
     const bool read = access && !(access & ~reads);
-    if (access && !read) ++image->writes[idx];
+    if (access && !read) {
+        if (image->scaled) [[unlikely]] preserve_scaled(image);
+        ++image->writes[idx];
+    }
     const bool prev_read = use.state.access && !(use.state.access & ~reads);
     if (use.state.layout == layout && read && prev_read) {
         const bool stage_new = (stage & ~expand_stages(use.state.stage)) != 0;
@@ -1045,6 +1067,7 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
             check(vmaFlushAllocation(device.vma(),chunk->memory,0,chunk->used),"flush submission uploads");
     }
     slot.submitted = device.submit(slot.commands, acquired, finished, wait_value, wait_stage);
+    slot.scaled.clear();
     last_submission = slot.submitted;
     device.descriptors().submitted(slot.descriptors, slot.submitted);
     for (const auto &[raw, entry] : slot.images) {

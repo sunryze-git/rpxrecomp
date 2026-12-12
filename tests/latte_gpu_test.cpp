@@ -2302,6 +2302,43 @@ void interrupted_flush(latte::Processor &cp) {
     expect_scan(fixture_surface(target),{255,64,0,255});
 }
 
+void scaled_recording() {
+    using namespace gx2::vk;
+    if (std::getenv("RECOMP_LATTE_RENDER_SCALE")) return;
+    set_render_scale(2);
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources cache(dev,rec);
+    Raster raster(dev,rec,cache);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    const auto &s = state.color_buffers[0].surface;
+    auto native = cache.color(s).image;
+    rec.clear(native,{1,0,0,1});
+    cache.written(s);
+    rec.submit();
+
+    auto fail = [&] {
+        fail_staging = true;
+        try { rec.reserve_stage(2u<<20); assert(false); }
+        catch (const Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+    };
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    assert(native->scaled && native->scaled->pending);
+    fail();
+    expect_rgba(rec.readback(native),{255,0,0,255});
+
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    rec.submit();
+    retire_scaled(rec,native,1);
+    fail();
+    expect_rgba(rec.readback(native),{0,255,0,255});
+    set_render_scale(1);
+}
+
 void discarded_recording() {
     using namespace gx2::vk;
     auto &dev = display::open_vulkan().device;
@@ -4627,7 +4664,10 @@ int main(int argc, char **argv) {
             }
 #ifdef GX2_TEST_WRAP_PIPELINE
             else if (name == "shader-failure" || name == "async-shader-failure") shader_failure(cp);
-            else if (name == "discarded-recording") discarded_recording();
+            else if (name == "discarded-recording") {
+                discarded_recording();
+                scaled_recording();
+            }
             else if (name == "discarded-ownership") discarded_ownership();
             else if (name == "interrupted-flush") interrupted_flush(cp);
             else if (name == "completion-event") completion_event();
