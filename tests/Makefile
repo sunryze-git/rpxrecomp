@@ -311,6 +311,7 @@ $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 check: check-ppc-helpers
 check-ppc-helpers: $(BUILD)/ppc_helpers_test
 	$(BUILD)/ppc_helpers_test
+	$(foreach level,$(OLDER_LEVELS),$(BUILD)/ppc_helpers_test-$(level) && ) true
 
 # The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
 $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
@@ -318,11 +319,16 @@ $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp
 	flags="$(FLAGS_NEW)"; \
 	test -n "$$flags" || { echo "ppc_helpers_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
 	$(CC) $$flags -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 -o $@ ppc_helpers_test.c -lm
+	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 \
+		-o $@-$(level) ppc_helpers_test.c -lm && ) true
 
 # Build flags of the generated code (recomp.mk): the shipped flags must give the same bits as the flags
 # used before -march and -fno-math-errno, and leave no libm call for fma, nearbyint or sqrt.
 FLAGS_OLD := -O1 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
 FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
+# Programs built for a CPU below x86-64-v3 must give the same bits.
+OLDER_LEVELS := x86-64 x86-64-v2
+FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) --eval='flags:; @echo $$(CFLAGS)' flags)
 
 .PHONY: check-recomp-flags
 check: check-recomp-flags
@@ -342,6 +348,8 @@ check-recomp-flags:
 	$(BUILD)/recomp_flags_old >$(BUILD)/recomp_flags_old.out
 	$(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.out
 	cmp $(BUILD)/recomp_flags_old.out $(BUILD)/recomp_flags_new.out
+	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -o $(BUILD)/recomp_flags_$(level) recomp_flags_test.c -lm && \
+		$(BUILD)/recomp_flags_$(level) | cmp - $(BUILD)/recomp_flags_old.out && ) true
 
 # Scope 4: draw address lookups (latte_render.cpp), a case of gx2_vk_raster_test.
 .PHONY: check-draw-lookups

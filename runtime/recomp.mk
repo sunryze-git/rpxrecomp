@@ -3,16 +3,14 @@
 # and may set APP.
 CC ?= cc
 OPT ?= -O1
-# Inline fma and nearbyint need x86-64-v3 (AVX2, FMA, BMI2). On an older CPU build with
-# MARCH=-march=x86-64.
-MARCH ?= -march=x86-64-v3
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 
-ifneq ($(findstring x86-64-v3,$(MARCH)),)
-V3_PROBE := p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("x86-64-v3");}' | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
-ifeq ($(shell $(V3_PROBE)),)
-$(error $(CC) cannot confirm that this CPU supports x86-64-v3, which MARCH=$(MARCH) needs. Build with MARCH=-march=x86-64)
-endif
+# The highest x86-64 level this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and
+# x86-64-v2 inlines nearbyint; libm gives the same results where they are not inlined. Set MARCH to
+# build for another machine; the host refuses a program built for a level its CPU lacks.
+LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
+ifeq ($(origin MARCH),undefined)
+MARCH := $(if $(shell $(call LEVEL_PROBE,x86-64-v3)),-march=x86-64-v3,$(if $(shell $(call LEVEL_PROBE,x86-64-v2)),-march=x86-64-v2,-march=x86-64))
 endif
 
 # Hidden symbols keep the code table and calls between functions free of GOT and PLT indirection.
