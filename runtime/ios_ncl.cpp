@@ -53,11 +53,11 @@ enum Command : uint32_t {
     kGetAssignedDns = 0x2A,
 };
 
-constexpr uint32_t kWifi = 0, kEthernet = 1;
+constexpr uint32_t kEthernet = 1;
 constexpr uint16_t kUp = 1, kDown = 2;
 // Where a profile holds each interface (wl0, eth0), the Wi-Fi settings, the Ethernet settings and the
 // proxy, and how long each is.
-constexpr uint32_t kInterfaceOffset[2] = {0x00, 0x90}, kInterfaceSize = 0x20, kIpv4Offset = 8, kIpv4Size = 0x18;
+constexpr uint32_t kInterfaceOffset[2] = {0x00, 0x90}, kIpv4Offset = 8, kIpv4Size = 0x18;
 constexpr uint32_t kWifiOffset = 0x20, kWifiSize = 0x70, kEthernetOffset = 0xB0, kEthernetSize = 8;
 constexpr uint32_t kProxyOffset = 0xB8, kProxySize = 0x1C8;
 constexpr uint32_t kAossSize = 0x1B0;
@@ -320,7 +320,7 @@ bool profile_exists(uint32_t id) { return id < kProfileCount && stored(id); }
 
 Profile read_profile(uint32_t id) {
     Profile profile{};
-    if (!profile_exists(id)) return profile;
+    if (id >= kProfileCount) return profile;
     for (const Field &field : fields()) {
         std::vector<uint8_t> bytes = ucdb().read(profile_key(id) + "." + field.name, field.size);
         memcpy(profile.data() + field.offset, bytes.data(), field.size);
