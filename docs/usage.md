@@ -191,15 +191,17 @@ found by name. A library you leave out resolves to host functions or logging stu
 
 ## Windows
 
-The command-line host and bundles cross-compile for Windows x86-64 from Linux.
-`scripts/windows.sh` runs a command with Nix's MinGW-w64 GCC and the host's libraries (SDL3, shaderc,
-OpenSSL, FFmpeg and their dependencies) from MSYS2's `mingw64` repository, which it downloads,
-checks against the repository's database and unpacks into `build/windows/sysroot` on first use.
-The recompiler itself still runs on Linux.
+Cafe and the bundles cross-compile for Windows x86-64 from Linux. `scripts/windows.sh` runs a
+command with Nix's MinGW-w64 GCC and the host's libraries (Qt 6, SDL3, shaderc, OpenSSL, FFmpeg and
+their dependencies) from MSYS2's `mingw64` repository, which it downloads, checks against the
+repository's database and unpacks into `build/windows/sysroot` on first use. It also writes a CMake
+toolchain file for Cafe's interface, whose Qt build tools come from Nix's Qt for Linux. The QML is
+compiled when it loads, since Nix's Qt can be a patch release behind MSYS2's. The recompiler itself
+still runs on Linux.
 
 ```sh
 # The host: build/windows/host/cafe.exe and its import library libcafe.dll.a
-scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host -j8
+scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host JOBS=8 -j8
 
 # A bundle: recompile without building, then link app.dll against the Windows host
 target/release/rpxrecomp demo.rpx --coreinit all \
@@ -211,7 +213,15 @@ scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/ho
 scripts/windows.sh wine build/windows/host/cafe.exe build/windows/bundles/demo
 ```
 
+System titles build the same way: generate IOSU, root and each title's sources with `--no-build`
+next to the host, as in `build/recomp`, then run `scripts/windows.sh make -C <directory>
+HOST=$PWD/build/windows/host` in each. With no argument, `cafe.exe` lists the titles in `bundles`
+beside its own folder. Under Wine, Qt's Windows platform plugin calls `WcsCreateIccProfile`, which
+Wine's `mscms.dll` does not implement, so Cafe's window needs a stand-in for it; the bare SDL window
+(`CAFE_UI=sdl`) does not.
+
 To run on Windows, copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/mingw64/bin`
-and `libmcfgthread-2.dll` from Nix's mcfgthread. Set `RECOMP_NAND` (or `RECOMP_VOL`), `RECOMP_CRASH_DIR` and
-`RECOMP_LATTE_CACHE_DIR`, since the defaults follow `HOME` and the XDG variables. What differs from
-Linux and what is not ported is listed in [Host platforms](internals.md#host-platforms).
+and `libmcfgthread-2.dll` from Nix's mcfgthread, and keep `bin` and `share/qt6` together as in the
+sysroot: Qt finds its plugins and QML modules from where `Qt6Core.dll` is. The NAND, logs and caches
+default to folders under `%LOCALAPPDATA%\rpxrecomp`. What differs from Linux and what is not ported
+is listed in [Host platforms](internals.md#host-platforms).
