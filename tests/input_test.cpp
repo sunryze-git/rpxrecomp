@@ -81,6 +81,9 @@ int main() {
     assert(!call(impl_WPADGetStatus));
     call(impl_KPADInit);
     assert(call(impl_WPADGetStatus) == 1);
+    assert(call(impl_WPADGetDpdSensitivity) == 2 && call(impl_WPADGetSensorBarPosition) == 1);
+    assert(call(impl_WPADGetSpeakerVolume) == 63 && call(impl_WPADIsMotorEnabled) == 1);
+    assert(ucdb().read("rmtCfg.volume", 1)[0] == 63);
     assert(call(impl_KPADGetGameMaxControllers) == 4);
     st32(0x80, 0x12345678);
     st32(0x84, 0xAAAAAAAA);
@@ -104,6 +107,8 @@ int main() {
     assert(call(impl_WPADGetSpeakerVolume) == 127);
     call(impl_WPADSetSpeakerVolume, {60});
     assert(call(impl_WPADGetSpeakerVolume) == 60 && !call(impl_WPADIsSpeakerEnabled));
+    assert(ucdb().read("rmtCfg.volume", 1)[0] == 63);
+    assert(call(impl_WPADSaveConfig) && ucdb().read("rmtCfg.volume", 1)[0] == 60);
     call(impl_WPADEnableMotor, {1});
     assert(call(impl_WPADIsMotorEnabled) == 1);
     assert(call(impl_CCRSysSetLCDMode, {5}) == 0);
@@ -112,8 +117,12 @@ int main() {
     assert(call(impl_CCRSysSetLCDCabcMode, {1}) == 0);
     assert(call(impl_CCRSysSetLCDCabcMode, {2}) == UINT32_MAX);
     assert(call(impl_CCRSysGetLCDCabcMode, {0x80}) == 0 && ld32(0x80) == 1);
+    call(impl_CCRSysInit);
+    assert(ucdb().get_u32("DRCCfg.audioMode") == 2 && ucdb().get_u32("DRCCfg.messageLED") == 1);
+    assert(ucdb().contains("DRCCfg.remote0.vendor") && ucdb().contains("DRCCfg.remote1.signalId"));
     assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && ld32(0x80) == 1);
     assert(call(impl_CCRSysSetRumbleMode, {0}) == 0);
+    call(impl_CCRSysInit);
     assert(call(impl_CCRSysGetRumbleMode, {0x80}) == 0 && !ld32(0x80));
 
     assert(call(impl_CCRSysWlGetWorkSize) == 496);

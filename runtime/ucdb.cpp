@@ -35,8 +35,8 @@ const std::vector<Default> &defaults() {
         {"im_cfg.apd_enable", UcType::UnsignedInt, {0, 0, 0, 1}},
         {"im_cfg.apd_seconds", UcType::UnsignedInt, {0, 0, 0x0E, 0x10}},
         {"im_cfg.reset_enable", UcType::UnsignedInt, {0, 0, 0, 0}},
-        {"DRCCfg.messageLED", UcType::UnsignedInt, {0, 0, 0, 0}},
-        {"DRCCfg.audioMode", UcType::UnsignedInt, {0, 0, 0, 1}},
+        {"DRCCfg.messageLED", UcType::UnsignedInt, {0, 0, 0, 1}},
+        {"DRCCfg.audioMode", UcType::UnsignedInt, {0, 0, 0, 2}},
         {"DRCCfg.rumble", UcType::UnsignedInt, {0, 0, 0, 1}},
     };
     return table;
