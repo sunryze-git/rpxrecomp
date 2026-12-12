@@ -550,7 +550,7 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
     Some(text)
 }
 
-/// An FPSCR write. One that can change RN also changes the host's rounding mode, so it is a runtime
+/// An FPSCR write. One that can change RN or NI changes the host FP mode, so it is a runtime
 /// call: the registers kept in locals are stored before it and loaded after it, and no arithmetic
 /// moves across it.
 fn fpscr_write(call: String, rounding: bool) -> String {
@@ -589,7 +589,7 @@ fn float_op(i: Insn) -> Option<String> {
         12 => single_result(d, &fb),
         14 => format!("f{d} = fctiw_({fb});"),
         15 => format!("f{d} = fctiwz_({fb});"),
-        38 => fpscr_write(format!("mtfsb1_(c, {:#x}u);", 0x8000_0000u32 >> d), d >= 30),
+        38 => fpscr_write(format!("mtfsb1_(c, {:#x}u);", 0x8000_0000u32 >> d), d >= 29),
         40 => format!("f{d} = -{fb};"),
         64 => {
             let source = (i.0 >> 18) & 7;
@@ -602,7 +602,7 @@ fn float_op(i: Insn) -> Option<String> {
         }
         70 => fpscr_write(
             format!("mtfpscr_(c, c->fpscr & {:#x}u);", !(0x8000_0000u32 >> d)),
-            d >= 30,
+            d >= 29,
         ),
         134 => {
             let shift = 28 - 4 * i.crf();
@@ -629,7 +629,7 @@ fn float_op(i: Insn) -> Option<String> {
                 "mtfpscr_(c, (c->fpscr & {:#x}u) | ((uint32_t)f64_bits({fb}) & {mask:#x}u));",
                 !mask
             );
-            fpscr_write(call, mask & 3 != 0)
+            fpscr_write(call, mask & 7 != 0)
         }
         _ if i.xo() & 31 == 23 => format!("f{d} = {fa} >= 0.0 ? {fc} : {fb};"),
         _ if i.xo() & 31 == 26 => format!("f{d} = 1.0 / sqrt({fb});"),
@@ -877,6 +877,28 @@ mod tests {
             .replace(SAVE, "c->f[2] = f2; c->f[3] = f3;")
             .replace(LOAD, "f2 = c->f[2]; f3 = c->f[3];");
         run_c("fpscr", &body);
+    }
+
+    #[test]
+    fn ni_changes_flush_paired_single_products() {
+        let body = with_insns(
+            "volatile double tiny = 0x1p-65;
+            double f1, ps1, f2 = tiny, ps2 = 1.0;
+            $0 if (f1 != 0x1p-130 || ps1 != 1.0) return 1;
+            $1 $0 if (f1 != 0.0 || ps1 != 1.0) return 2;
+            $2 $0 if (f1 != 0x1p-130 || ps1 != 1.0) return 3;
+            return 0;",
+            &[
+                // ps_mul f1,f2,f2; mtfsb1 29; mtfsb0 29
+                x_form(4, 1, 2, 0, 25) | (2 << 6),
+                x_form(63, 29, 0, 0, 38),
+                x_form(63, 29, 0, 0, 70),
+            ],
+        );
+        let body = body
+            .replace(SAVE, "c->f[2] = f2;")
+            .replace(LOAD, "f2 = c->f[2];");
+        run_c("ni", &body);
     }
 
     #[test]

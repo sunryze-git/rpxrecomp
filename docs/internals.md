@@ -28,10 +28,10 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 
 - Floating point runs in host doubles. `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through
   `mtfpscr_`, which keeps FEX and VX as summaries of the exception and enable bits and applies
-  FPSCR[RN] as the host rounding mode, so `fctiw`, single rounding and arithmetic follow it. A write
-  that can change RN is a call boundary (registers are saved before and reloaded after it), because the
-  C compiler reuses floating-point results across `fesetround` even with `-frounding-math`. NI mode
-  is ignored.
+  FPSCR[RN] as the host rounding mode. FPSCR[NI] enables SSE flush-to-zero for underflowing
+  results. Denormal inputs remain readable. A write that can change RN or NI is a call boundary
+  (registers are saved before and reloaded after it), because the C compiler reuses floating-point
+  results across mode changes even with `-frounding-math`.
 - `lfs` and `psq_l` type 0 keep a single's bits, signaling NaNs included. `stfs` stores the
   high bits of a double in single range, denormalizes a smaller one, and stores a signed zero for a
   double denormal (manual table 2-44). `psq_st` type 0 stores zero where the single would be

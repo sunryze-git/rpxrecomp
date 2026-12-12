@@ -269,6 +269,7 @@ void *thread_main(void *arg) {
     tls_stop = &stop;
     sched_enter();
     core_acquire();
+    ppc_apply_rounding(thread->ctx.fpscr);
     if (thread == g_tables->main_thread) {
         modules_start_static(&thread->ctx);
         kernel::start_process(&thread->ctx);
@@ -314,6 +315,7 @@ GuestThread *make_thread(uint32_t addr, uint32_t entry, uint32_t stack_top) {
     reset_stack(thread);
     thread->ctx.r[2] = thread->process->bundle->sda2_base;
     thread->ctx.r[13] = thread->process->bundle->sda_base;
+    thread->ctx.fpscr = FPSCR_NI;
     // Cafe OS starts threads with GQR2-5 set to unscaled u8, u16, s8 and s16, and code relies on it.
     thread->ctx.gqr[2] = 0x00040004;
     thread->ctx.gqr[3] = 0x00050005;
@@ -427,6 +429,7 @@ void *alarm_main(void *arg) {
     jmp_buf stop;
     if (_setjmp(stop)) return nullptr;
     tls_stop = &stop;
+    ppc_apply_rounding(thread->ctx.fpscr);
     sched_enter();
     std::vector<uint32_t> due;
     for (;;) {
@@ -576,6 +579,7 @@ void *system_thread_main(void *arg) {
     jmp_buf stop;
     if (_setjmp(stop)) return nullptr;
     tls_stop = &stop;
+    ppc_apply_rounding(start->thread->ctx.fpscr);
     start->body(&start->thread->ctx);
     sched_enter();
     host_thread_ended(*start->thread->process);

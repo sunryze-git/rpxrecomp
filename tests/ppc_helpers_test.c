@@ -354,19 +354,28 @@ static void test_psq_gather(void) {
     }
 }
 
-// The host rounds as FPSCR[RN] says, whether the register was written by mtfsf or loaded with a context.
+// The squared cross product of nearly parallel camera vectors can be a subnormal single.
+static void check_underflow(uint32_t fpscr) {
+    volatile double x = 0x1p-65;
+    double result = (float)(-x * x);
+    double expected = (fpscr & FPSCR_NI) ? -0.0 : -0x1p-130;
+    if (f64_bits(result) != f64_bits(expected)) FAIL("FPSCR %x: tiny product %a, expected %a", fpscr, result, expected);
+}
+
 static void test_rounding(void) {
-    for (uint32_t from = 0; from < 4; from++)
-        for (uint32_t to = 0; to < 4; to++) {
-            uint32_t upper = (uint32_t)rng() & ~3u;
+    for (uint32_t from = 0; from < 8; from++)
+        for (uint32_t to = 0; to < 8; to++) {
+            uint32_t upper = (uint32_t)rng() & ~7u;
             ppc_apply_rounding(from | upper);
-            if (fegetround() != rounding_modes[from]) FAIL("ppc_apply_rounding(RN %u) left mode %x", from, fegetround());
+            if (fegetround() != rounding_modes[from & 3]) FAIL("FPSCR %u left mode %x", from, fegetround());
+            check_underflow(from);
             PPCContext c = {.fpscr = from};
             mtfpscr_(&c, to | (upper & 0x000FFFF8u));
-            if (fegetround() != rounding_modes[to] || (c.fpscr & 3) != to)
-                FAIL("mtfpscr_ from RN %u to RN %u left mode %x, fpscr %08x", from, to, fegetround(), c.fpscr);
+            if (fegetround() != rounding_modes[to & 3] || (c.fpscr & 7) != to)
+                FAIL("mtfpscr_ from %u to %u left mode %x, fpscr %08x", from, to, fegetround(), c.fpscr);
+            check_underflow(to);
         }
-    fesetround(FE_TONEAREST);
+    ppc_apply_rounding(0);
 }
 
 static void nested_invoke(PPCContext *c) {

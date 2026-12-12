@@ -600,6 +600,8 @@ Vehicle *new_entry_vehicle(Cores &cores, uint32_t sp, uint32_t entry) {
     st32(sp + 4, 0);
     v->ctx.r[2] = current_bundle().sda2_base;
     v->ctx.r[13] = current_bundle().sda_base;
+    // Default threads start in place, bypassing the first OSContext restore.
+    v->ctx.fpscr = FPSCR_NI;
     v->ctx.reserve_addr = 0xFFFFFFFFu;
     v->start = entry;
     v->next = Vehicle::Next::Start;

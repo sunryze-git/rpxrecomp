@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <xmmintrin.h>
 
 #ifdef _WIN32
 // A null frame makes longjmp restore the registers without an SEH unwind, as _longjmp does on Linux.
@@ -312,16 +313,18 @@ static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 #define FPSCR_EXCEPTIONS 0x9FF80700u
 #define FPSCR_VX_CAUSES 0x01F80700u
 
-// Makes the calling host thread round as fpscr's RN says. The runtime calls it where a thread starts
-// running a context whose FPSCR it loaded, since mtfpscr_ acts only when RN changes.
+#define FPSCR_NI 4u
+
+// Restore both modes on a context switch. NI flushes underflowing results to signed zero.
+// Leave denormal inputs alone so loads and widening conversions keep their bits.
 static inline void ppc_apply_rounding(uint32_t fpscr) {
     static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
     fesetround(modes[fpscr & 3]);
+    _MM_SET_FLUSH_ZERO_MODE((fpscr & FPSCR_NI) ? _MM_FLUSH_ZERO_ON : _MM_FLUSH_ZERO_OFF);
 }
 
 // A write by mtfsf, mtfsfi, mtfsb0, mtfsb1 or mcrfs. FEX and VX follow the other bits, since these
-// instructions cannot set them. The host rounds as FPSCR[RN] says: recompiled arithmetic and fctiw
-// round in the host's mode, which therefore changes only when RN does, at no cost to the rest. The
+// instructions cannot set them. RN and NI changes affect subsequent host arithmetic. The
 // compiler assumes one mode throughout, so the barrier keeps it from reusing a result computed in
 // the old mode; the translator stores and reloads the registers it keeps in locals around it.
 static inline void mtfpscr_(PPCContext *c, uint32_t v) {
@@ -329,7 +332,7 @@ static inline void mtfpscr_(PPCContext *c, uint32_t v) {
     if (v & FPSCR_VX_CAUSES) v |= 0x20000000u;
     // VX, OX, UX, ZX and XX line up with their enables VE, OE, UE, ZE and XE.
     if ((v >> 25) & (v >> 3) & 0x1F) v |= 0x40000000u;
-    if ((v ^ c->fpscr) & 3) {
+    if ((v ^ c->fpscr) & (FPSCR_NI | 3)) {
         ppc_apply_rounding(v);
         __asm__ volatile("" : : "r"(c) : "memory");
     }
