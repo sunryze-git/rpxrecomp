@@ -316,7 +316,13 @@ void Recorder::reclaim_completed(uint64_t completed) {
 }
 
 Recorder::Activity Recorder::take_activity() {
-    if (collect_timings) reclaim_completed(device.completed());
+    if (collect_timings) {
+        const auto completed = device.completed();
+        reclaim_completed(completed);
+        for (auto &[thread,state] : parked)
+            for (auto &slot : state.first)
+                if (slot->submitted <= completed) harvest_timing(*slot);
+    }
     return std::exchange(activity, {});
 }
 
