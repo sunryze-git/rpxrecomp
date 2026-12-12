@@ -156,7 +156,7 @@ struct TextureSpan {
 
 // Reports whether guest pages were written since the last check, through asynchronous userfaultfd
 // write protection: the kernel resolves a write fault itself and marks the page written. Checking
-// protects the pages again. Without userfaultfd, every range counts as written.
+// protects the pages again. Without userfaultfd or Windows' write watch, every range counts as written.
 #ifdef __linux__
 class WriteTracker {
     static constexpr size_t pages_per_group = 64;
@@ -330,6 +330,140 @@ public:
         if (seen && *seen < generation) {
             const auto last = page_number(scan.end);
             auto index = page_number(page_start(addr));
+            while (dirty != Dirty::Image && (index = next_written_page(index,last,*seen)) < last) {
+                const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
+                if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
+                else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
+            }
+            *seen = generation;
+        }
+        if (scan_ok) *scan_ok = true;
+        return dirty;
+    }
+};
+#elif defined(_WIN32)
+// Windows watches writes to guest memory itself (platform::take_written_pages): checking a range
+// lists its pages written since the last check and starts watching them again.
+class WriteTracker {
+    static constexpr size_t pages_per_group = 64;
+    uint8_t *base = nullptr;
+    std::vector<uint16_t> page_users;
+    std::vector<uint8_t> baseline_valid;
+    std::vector<uint64_t> page_write;
+    std::vector<uint64_t> group_write;
+    std::vector<uint64_t> found;
+    struct Fingerprint { uint64_t epoch = UINT64_MAX, hash{}; };
+    std::unordered_map<uint32_t,Fingerprint> fingerprints;
+    uint64_t generation{};
+    uint64_t scans{};
+
+    uint8_t *guest_base() const { return base ? base : MEM(0); }
+    uint64_t page_start(uint32_t addr) const { return uint64_t(guest_base()) + (addr & ~0xFFFu); }
+    uint64_t page_end(uint32_t addr, uint32_t size) const { return uint64_t(guest_base()) + (((uint64_t)addr + size + 0xFFF) & ~0xFFFull); }
+    size_t page_number(uint64_t host) const { return (host - uint64_t(guest_base())) / kBlockBytes; }
+
+public:
+    enum class Dirty { Clean, Edges, Image };
+    explicit WriteTracker(uint8_t *base = nullptr) : base(base) {}
+    void close() {}
+
+    // Starts tracking a range. Returns false when it cannot be tracked.
+    bool track(TextureSpan span, uint64_t *seen = nullptr) {
+        auto [addr, size] = span;
+        if (!size || uint64_t(addr)+size > (1ull << 32)) return false;
+        const size_t first = page_number(page_start(addr)), last = page_number(page_end(addr, size));
+        if (page_users.size() < last) {
+            page_users.resize(last);
+            baseline_valid.resize(last);
+            page_write.resize(last);
+            group_write.resize((last+pages_per_group-1)/pages_per_group);
+        }
+        for (size_t p = first; p < last; ++p)
+            if ((!seen && page_users[p]) || page_users[p] == UINT16_MAX) return false;
+        for (size_t p = first; p < last; ++p) ++page_users[p];
+        bool scan_ok;
+        written(span, nullptr, &scan_ok);
+        if (!scan_ok) {
+            for (size_t p = first; p < last; ++p) --page_users[p];
+            return false;
+        }
+        if (seen) *seen = generation;
+        return true;
+    }
+
+    void untrack(TextureSpan span) {
+        auto [addr, size] = span;
+        if (!size) return;
+        const auto first = page_number(page_start(addr)), last = page_number(page_end(addr,size));
+        for (size_t p = first; p < last; ++p)
+            if (!--page_users[p]) {
+                baseline_valid[p] = 0;
+                fingerprints.erase(p);
+            }
+    }
+
+    // Writes are watched without faults, so there is no protection to drop.
+    bool unprotect(TextureSpan span) {
+        auto [addr, size] = span;
+        if (!size || uint64_t(addr)+size > (1ull << 32)) return false;
+        const auto first = page_number(page_start(addr)), last = page_number(page_end(addr, size));
+        if (page_users.size() < last) return false;
+        for (size_t p = first; p < last; ++p)
+            if (!page_users[p]) return false;
+        return true;
+    }
+
+    uint64_t page_epoch(uint32_t addr) const { return page_write[addr / kBlockBytes]; }
+    uint64_t current_epoch() const { return generation; }
+    uint64_t scan_count() const { return scans; }
+    std::span<uint8_t> baseline_pages() { return baseline_valid; }
+    size_t next_written_page(size_t first, size_t last, uint64_t epoch) const {
+        while (first < last) {
+            const auto group = first/pages_per_group;
+            const auto end = std::min(last,(group+1)*pages_per_group);
+            if (group_write[group] > epoch)
+                for (; first < end; ++first)
+                    if (page_write[first] > epoch) return first;
+            first = end;
+        }
+        return last;
+    }
+    uint64_t hash_page(TextureSpan part, const uint8_t *data, bool tracked, uint64_t &hashed_bytes) {
+        if (tracked && part.size == kBlockBytes) {
+            auto &fingerprint = fingerprints[part.addr/kBlockBytes];
+            const auto epoch = page_epoch(part.addr);
+            if (fingerprint.epoch != epoch) {
+                hashed_bytes += part.size;
+                fingerprint = {epoch,hash_bytes(data,part.size)};
+            }
+            return fingerprint.hash;
+        }
+        hashed_bytes += part.size;
+        return hash_bytes(data,part.size);
+    }
+
+    Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
+        auto [addr, size] = span;
+        if (scan_ok) *scan_ok = false;
+        const uint64_t start = page_start(addr), end = page_end(addr, size);
+        ++scans;
+        if (!platform::take_written_pages((void *)start, end - start, found)) return Dirty::Image;
+        Dirty dirty = Dirty::Clean;
+        const auto middle = span.interior();
+        const uint64_t inner_start = uint64_t(guest_base()) + middle.addr, inner_end = inner_start + middle.size;
+        if (!found.empty()) ++generation;
+        for (uint64_t page : found) {
+            if (const auto index = page_number(page); index < page_write.size()) {
+                baseline_valid[index] = 0;
+                page_write[index] = generation;
+                group_write[index/pages_per_group] = generation;
+            }
+            if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
+            else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
+        }
+        if (seen && *seen < generation) {
+            const auto last = page_number(end);
+            auto index = page_number(start);
             while (dirty != Dirty::Image && (index = next_written_page(index,last,*seen)) < last) {
                 const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
                 if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;

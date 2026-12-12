@@ -9,15 +9,17 @@
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 namespace platform {
 
 // Reserves size bytes at exactly `at`, inaccessible until committed, or returns null if any of it
 // is taken.
 uint8_t *reserve_fixed(uint64_t at, uint64_t size);
-// Maps size bytes readable and writable at exactly `at`, or returns null if any of it is taken.
+// Maps size bytes readable and writable at exactly `at`, or returns null if any of it is taken. Pages
+// take memory when first touched.
 uint8_t *map_fixed(uint64_t at, uint64_t size);
-// Maps size bytes readable and writable anywhere, or returns null.
+// Maps size bytes readable and writable anywhere, or returns null. Pages take memory when first touched.
 uint8_t *map(uint64_t size);
 // Makes reserved pages readable and writable.
 bool commit(void *at, uint64_t size);
@@ -25,6 +27,14 @@ bool commit(void *at, uint64_t size);
 void unmap(void *at, uint64_t size);
 // Copies size bytes that may not be mapped, without faulting.
 bool read_memory(const void *at, void *out, size_t size);
+// Readies untouched pages of map_fixed's or map's memory for a system call to read or write: on
+// Windows a touch commits them, but a system call does not.
+void prepare_access(void *at, uint64_t size);
+#ifdef _WIN32
+// The addresses of the pages of reserve_fixed's memory in [at, at + size) written since the last call,
+// which Windows watches. False for other memory.
+bool take_written_pages(const void *at, uint64_t size, std::vector<uint64_t> &pages);
+#endif
 
 // Recompiled bundles: a shared object on Linux, a DLL on Windows.
 extern const char kLibrarySuffix[];
@@ -44,6 +54,16 @@ bool locate(const void *address, Location &out);
 
 // The running program's file, or empty.
 std::string executable_path();
+#ifdef _WIN32
+// Starts the program at path with arguments in place of this process, which ends. The new process
+// waits until this one is gone, and with it the locks it holds. Returns only when it cannot start.
+void exec(const std::string &path, char *const *arguments);
+#endif
+// The user's directory for each kind of file, under which rpxrecomp's go: $XDG_DATA_HOME,
+// $XDG_STATE_HOME or $XDG_CACHE_HOME when absolute, else ~/.local/share, ~/.local/state or ~/.cache;
+// %LOCALAPPDATA% for all three on Windows. Empty when there is none.
+enum class UserDirectory { Data, State, Cache };
+std::string user_directory(UserDirectory kind);
 int process_id();
 uint64_t thread_id();
 // A file's modification time in nanoseconds.
@@ -52,6 +72,8 @@ int64_t modified_ns(const struct stat &info);
 int stat_entry(DIR *dir, const std::string &dir_path, const char *name, struct stat &info);
 // Renames a file over an existing one.
 bool replace_file(const char *from, const char *to);
+// Removes a file or an empty directory, setting errno on failure as POSIX remove does.
+bool remove_path(const char *path);
 // Takes an exclusive lock on an open file without waiting.
 bool try_lock_file(int fd);
 // Writes a directory's entries to storage.

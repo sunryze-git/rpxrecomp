@@ -112,11 +112,8 @@ std::string nand_change_dir(const std::string &cwd, const std::string &path) {
 }
 
 std::string nand_default_root() {
-    const char *data = getenv("XDG_DATA_HOME");
-    if (data && data[0] == '/') return std::string(data) + "/rpxrecomp/nand";
-    const char *home = getenv("HOME");
-    if (home && home[0] == '/') return std::string(home) + "/.local/share/rpxrecomp/nand";
-    return {};
+    std::string data = platform::user_directory(platform::UserDirectory::Data);
+    return data.empty() ? data : data + "/rpxrecomp/nand";
 }
 
 std::unique_ptr<Nand> Nand::open(const std::string &root, std::string &error) {
@@ -460,7 +457,7 @@ bool Nand::rename(const std::string &from, const std::string &to) {
 }
 
 bool Nand::remove(const std::string &host) {
-    if (::remove(host.c_str()) != 0) return false;
+    if (!platform::remove_path(host.c_str())) return false;
     changed(host);
     return true;
 }

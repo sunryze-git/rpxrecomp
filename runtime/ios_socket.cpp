@@ -11,30 +11,26 @@
 // its own (run_blocking), so its core stays free.
 #include "ios.h"
 #include "net.h"
+#include "net_host.h"
 #include "runtime.h"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <ifaddrs.h>
-#include <linux/sockios.h>
 #include <map>
-#include <net/if.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <set>
 #include <sstream>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#ifdef _WIN32
+#include <iphlpapi.h>
+#else
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 
 namespace {
 
@@ -140,7 +136,7 @@ uint32_t error_for(int host_errno) {
 // What a host call answers: a count, or minus the errno. A socket closed while a call waits on it
 // answers kWaitAborted.
 constexpr int32_t kWaitAborted = INT32_MIN + 1;
-int32_t host_result(ssize_t result) { return result >= 0 ? (int32_t)result : -errno; }
+int32_t host_result(ssize_t result) { return result >= 0 ? (int32_t)result : -net::socket_errno(); }
 int32_t guest_result(int32_t result) {
     if (result == kWaitAborted) return failure(kAborted);
     return result >= 0 ? result : failure(error_for(-result));
@@ -317,10 +313,12 @@ int wait_ready(const net::HostSocket &socket, short events, int timeout_ms) {
             if (spent >= timeout_ms) return 0;
             slice = std::min<int>(slice, timeout_ms - spent);
         }
-        pollfd entry{socket.fd, events, 0};
-        int ready = poll(&entry, 1, slice);
+        pollfd entry{};
+        entry.fd = socket.fd;
+        entry.events = events;
+        int ready = net::poll(&entry, 1, slice);
         if (ready > 0) return entry.revents;
-        if (ready < 0 && errno != EINTR) return POLLERR;
+        if (ready < 0 && net::socket_errno() != EINTR) return POLLERR;
     }
 }
 
@@ -349,7 +347,7 @@ class Socket : public ios::Device {
             session.sockets[fd] = std::move(socket);
             return fd;
         }
-        ::close(host_fd);
+        net::close_socket(host_fd);
         return failure(kMFile);
     }
 
@@ -366,8 +364,8 @@ class Socket : public ios::Device {
         if (type == kSockStream && (protocol == kProtoIp || protocol == kProtoTcp)) host_type = SOCK_STREAM;
         else if (type == kSockDgram && (protocol == kProtoIp || protocol == kProtoUdp)) host_type = SOCK_DGRAM;
         else return failure(kProtoNoSupport);
-        int fd = ::socket(AF_INET, host_type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0) return failure(error_for(errno));
+        int fd = net::open_socket(host_type);
+        if (fd < 0) return failure(error_for(net::socket_errno()));
         return add(session, fd, type);
     }
 
@@ -378,7 +376,7 @@ class Socket : public ios::Device {
         if (!read_address(block + kRequestAddress, ld32(block + kRequestAddressLength), address))
             return failure(kAfNoSupport);
         if (g_log) log_line("socket: connect %s", address_text(address).c_str());
-        int32_t result = host_result(::connect(socket->fd, (sockaddr *)&address, sizeof address));
+        int32_t result = host_result(net::connect(socket->fd, (sockaddr *)&address, sizeof address));
         if (result != -EINPROGRESS || socket->nonblocking) return guest_result(result);
         return run_blocking(
             session.waits,
@@ -386,8 +384,8 @@ class Socket : public ios::Device {
                 if (wait_ready(*socket, POLLOUT, -1) < 0) return kWaitAborted;
                 int error = 0;
                 socklen_t length = sizeof error;
-                ::getsockopt(socket->fd, SOL_SOCKET, SO_ERROR, &error, &length);
-                return -error;
+                ::getsockopt(socket->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length);
+                return -net::errno_of(error);
             },
             guest_result);
     }
@@ -398,14 +396,14 @@ class Socket : public ios::Device {
         auto peer = std::make_shared<sockaddr_in>();
         auto attempt = [socket, peer] {
             socklen_t length = sizeof *peer;
-            return host_result(accept4(socket->fd, (sockaddr *)peer.get(), &length, SOCK_NONBLOCK | SOCK_CLOEXEC));
+            return host_result(net::accept_socket(socket->fd, (sockaddr *)peer.get(), &length));
         };
         // The session may close while accept waits without the runtime lock.
         auto finish = [id, socket, peer, answer](int32_t result) {
             if (result < 0) return guest_result(result);
             Session *now = Socket::session(id);
             if (!now) {
-                ::close(result);
+                net::close_socket(result);
                 return failure(kAborted);
             }
             int32_t fd = add(*now, result, socket->type);
@@ -445,7 +443,7 @@ class Socket : public ios::Device {
         socklen_t length = sizeof address;
         int result = peer ? getpeername(socket->fd, (sockaddr *)&address, &length)
                           : getsockname(socket->fd, (sockaddr *)&address, &length);
-        if (result < 0) return failure(error_for(errno));
+        if (result < 0) return failure(error_for(net::socket_errno()));
         write_address(answer + kRequestAddress, address);
         st32(answer + kRequestAddressLength, kSockAddrSize);
         return 0;
@@ -465,14 +463,14 @@ class Socket : public ios::Device {
         int extra = host_flags(flags);
         auto attempt = [socket, data, sender, extra] {
             sender->second = sizeof sender->first;
-            return host_result(recvfrom(socket->fd, data->data(), data->size(), extra | MSG_DONTWAIT,
+            return host_result(recvfrom(socket->fd, (char *)data->data(), data->size(), extra | MSG_DONTWAIT,
                                         (sockaddr *)&sender->first, &sender->second));
         };
         ios::BufferList out = request.out;
         auto finish = [data, sender, out](int32_t result) {
             if (result < 0) return guest_result(result);
             scatter(data->data(), result, out.data(), 3);
-            if (out.size() > 3 && out[3].len >= 8 && sender->second >= sizeof(sockaddr_in))
+            if (out.size() > 3 && out[3].len >= 8 && (size_t)sender->second >= sizeof(sockaddr_in))
                 write_address(out[3].addr, sender->first);
             return result;
         };
@@ -513,11 +511,12 @@ class Socket : public ios::Device {
         // Sends what is left; 0 when all is sent or the socket takes no more, else minus the errno.
         auto attempt = [socket, state, extra] {
             while (state->sent < state->data.size() || state->data.empty()) {
-                ssize_t sent = sendto(socket->fd, state->data.data() + state->sent, state->data.size() - state->sent,
+                ssize_t sent = sendto(socket->fd, (const char *)state->data.data() + state->sent,
+                                      state->data.size() - state->sent,
                                       extra | MSG_NOSIGNAL | MSG_DONTWAIT,
                                       state->addressed ? (sockaddr *)&state->address : nullptr,
                                       state->addressed ? sizeof state->address : 0);
-                if (sent < 0) return -errno;
+                if (sent < 0) return -net::socket_errno();
                 state->sent += sent;
                 if (state->data.empty()) break;
             }
@@ -559,7 +558,10 @@ class Socket : public ios::Device {
             if (!events) continue;
             auto socket = find(session, fd);
             if (!socket) return failure(kBadFd);
-            wanted->polls.push_back({socket->fd, events, 0});
+            pollfd entry{};
+            entry.fd = socket->fd;
+            entry.events = events;
+            wanted->polls.push_back(entry);
             wanted->sockets.push_back(socket);
             wanted->fds.push_back(fd);
         }
@@ -571,8 +573,8 @@ class Socket : public ios::Device {
         }
         // Polls once; the result is the number of set bits, as BSD's select counts.
         auto attempt = [wanted](int wait_ms) {
-            int ready = poll(wanted->polls.data(), wanted->polls.size(), wait_ms);
-            if (ready < 0) return errno == EINTR ? 0 : -errno;
+            int ready = net::poll(wanted->polls.data(), wanted->polls.size(), wait_ms);
+            if (ready < 0) return net::socket_errno() == EINTR ? 0 : -net::socket_errno();
             int32_t total = 0;
             for (uint32_t &set : wanted->sets) set = 0;
             for (size_t i = 0; i < wanted->polls.size(); i++) {
@@ -631,7 +633,8 @@ class Socket : public ios::Device {
         int32_t level = (int32_t)ld32(block + kSetOptFd + 4), name = (int32_t)ld32(block + kSetOptFd + 8);
         int value = option_value(value_address, length);
         auto set_int = [&](int host_level, int host_name) {
-            return guest_result(host_result(::setsockopt(socket->fd, host_level, host_name, &value, sizeof value)));
+            return guest_result(
+                host_result(::setsockopt(socket->fd, host_level, host_name, (const char *)&value, sizeof value)));
         };
         if (level == kSolSocket) {
             switch (name) {
@@ -648,9 +651,11 @@ class Socket : public ios::Device {
             case kSoRcvLowat: return set_int(SOL_SOCKET, SO_RCVLOWAT);
             case kSoLinger: {
                 if (length < 8) return failure(kInval);
-                linger option{(int)ld32(value_address), (int)ld32(value_address + 4)};
+                linger option{};
+                option.l_onoff = ld32(value_address);
+                option.l_linger = ld32(value_address + 4);
                 return guest_result(
-                    host_result(::setsockopt(socket->fd, SOL_SOCKET, SO_LINGER, &option, sizeof option)));
+                    host_result(::setsockopt(socket->fd, SOL_SOCKET, SO_LINGER, (const char *)&option, sizeof option)));
             }
             // The host's TCP stack chooses these itself.
             case kSoSndLowat:
@@ -680,7 +685,7 @@ class Socket : public ios::Device {
                                 : name == kIpAddMembership ? IP_ADD_MEMBERSHIP
                                                            : IP_DROP_MEMBERSHIP;
                 return guest_result(
-                    host_result(::setsockopt(socket->fd, IPPROTO_IP, host_name, host(value_address), length)));
+                    host_result(::setsockopt(socket->fd, IPPROTO_IP, host_name, (const char *)host(value_address), length)));
             }
             }
         }
@@ -706,7 +711,8 @@ class Socket : public ios::Device {
         auto get_int = [&](int host_level, int host_name) {
             int value = 0;
             socklen_t size = sizeof value;
-            if (::getsockopt(socket->fd, host_level, host_name, &value, &size) < 0) return failure(error_for(errno));
+            if (::getsockopt(socket->fd, host_level, host_name, (char *)&value, &size) < 0)
+                return failure(error_for(net::socket_errno()));
             return answer(value);
         };
         if (level == kSolSocket) {
@@ -714,17 +720,13 @@ class Socket : public ios::Device {
             case kSoError: {
                 int error = 0;
                 socklen_t size = sizeof error;
-                ::getsockopt(socket->fd, SOL_SOCKET, SO_ERROR, &error, &size);
-                return answer(error ? error_for(error) : 0);
+                ::getsockopt(socket->fd, SOL_SOCKET, SO_ERROR, (char *)&error, &size);
+                return answer(error ? error_for(net::errno_of(error)) : 0);
             }
             case kSoType: return answer(socket->type);
             case kSoNonblock: return answer(socket->nonblocking);
             case kSoRxData:
-            case kSoTxData: {
-                int bytes = 0;
-                ::ioctl(socket->fd, name == kSoRxData ? FIONREAD : SIOCOUTQ, &bytes);
-                return answer(bytes);
-            }
+            case kSoTxData: return answer(net::queued_bytes(socket->fd, name == kSoRxData));
             case kSoMyAddr: {
                 sockaddr_in address{};
                 socklen_t size = sizeof address;
@@ -735,7 +737,7 @@ class Socket : public ios::Device {
                 linger option{};
                 socklen_t size = sizeof option;
                 if (value_buffer.len < 8) return failure(kInval);
-                ::getsockopt(socket->fd, SOL_SOCKET, SO_LINGER, &option, &size);
+                ::getsockopt(socket->fd, SOL_SOCKET, SO_LINGER, (char *)&option, &size);
                 st32(value_buffer.addr, option.l_onoff);
                 st32(value_buffer.addr + 4, option.l_linger);
                 st32(request.out[1].addr, 8);
@@ -932,6 +934,44 @@ public:
 
 const ios::Registration g_socket("/dev/socket", std::make_unique<Socket>());
 
+#ifdef _WIN32
+// Before the first socket or name lookup.
+const int g_winsock = [] {
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data);
+}();
+
+uint32_t ipv4(const SOCKET_ADDRESS &address) { return ntohl(((sockaddr_in *)address.lpSockaddr)->sin_addr.s_addr); }
+
+// The first adapter that is up with an IPv4 address, preferring one with a default gateway, and its
+// nameservers.
+void read_adapters(net::Interface &result) {
+    std::vector<uint8_t> buffer;
+    ULONG size = 16 << 10, status;
+    do {
+        buffer.resize(size);
+        status = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                                      nullptr, (IP_ADAPTER_ADDRESSES *)buffer.data(), &size);
+    } while (status == ERROR_BUFFER_OVERFLOW);
+    if (status != NO_ERROR) return;
+    for (auto *adapter = (IP_ADAPTER_ADDRESSES *)buffer.data(); adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            !adapter->FirstUnicastAddress)
+            continue;
+        bool preferred = adapter->FirstGatewayAddress != nullptr;
+        if (result.address && !preferred) continue;
+        const IP_ADAPTER_UNICAST_ADDRESS *unicast = adapter->FirstUnicastAddress;
+        result.address = ipv4(unicast->Address);
+        result.netmask = unicast->OnLinkPrefixLength ? ~0u << (32 - unicast->OnLinkPrefixLength) : 0;
+        result.gateway = preferred ? ipv4(adapter->FirstGatewayAddress->Address) : 0;
+        size_t count = 0;
+        result.dns[0] = result.dns[1] = 0;
+        for (auto *dns = adapter->FirstDnsServerAddress; dns && count < 2; dns = dns->Next)
+            result.dns[count++] = ipv4(dns->Address);
+        if (preferred) break;
+    }
+}
+#else
 // The first IPv4 nameservers of the host's resolver configuration.
 void read_nameservers(uint32_t (&dns)[2]) {
     std::ifstream file("/etc/resolv.conf");
@@ -961,6 +1001,7 @@ std::string default_route(uint32_t &gateway) {
     }
     return {};
 }
+#endif
 
 } // namespace
 
@@ -977,6 +1018,9 @@ bool online() {
 const Interface &host_interface() {
     static const Interface found = [] {
         Interface result;
+#ifdef _WIN32
+        read_adapters(result);
+#else
         std::string route = default_route(result.gateway);
         ifaddrs *list = nullptr;
         if (getifaddrs(&list) == 0) {
@@ -993,6 +1037,7 @@ const Interface &host_interface() {
             freeifaddrs(list);
         }
         read_nameservers(result.dns);
+#endif
         return result;
     }();
     return found;
@@ -1001,7 +1046,7 @@ const Interface &host_interface() {
 bool connected() { return online() && host_interface().address; }
 
 HostSocket::~HostSocket() {
-    if (fd >= 0) ::close(fd);
+    if (fd >= 0) net::close_socket(fd);
 }
 
 std::shared_ptr<HostSocket> process_socket(int32_t fd) {

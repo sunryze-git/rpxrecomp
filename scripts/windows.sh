@@ -9,7 +9,7 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 root=$repo/build/windows/sysroot
-packages=(sdl3 shaderc spirv-headers vulkan-headers zlib openssl ffmpeg)
+packages=(sdl3 shaderc spirv-headers vulkan-headers zlib openssl ffmpeg qt6-base qt6-declarative)
 
 tools='
     let
@@ -18,12 +18,13 @@ tools='
     in {
       cc = win.stdenv.cc; pthreads = win.windows.pthreads; mcf = win.windows.mcfgthreads;
       mcf_dev = win.windows.mcfgthreads.dev; vma = pkgs.vulkan-memory-allocator; wine = pkgs.wineWow64Packages.stable;
+      qt_host = pkgs.symlinkJoin { name = "qt6-host"; paths = with pkgs.qt6; [ qtbase qtdeclarative ]; };
     }'
 nix build --no-link --impure --expr "builtins.attrValues ($tools)"
-eval "$(nix eval --impure --raw --expr "with $tools;"' "cc=${cc} pthreads=${pthreads} mcf=${mcf} mcf_dev=${mcf_dev} vma=${vma} wine=${wine}"')"
+eval "$(nix eval --impure --raw --expr "with $tools;"' "cc=${cc} pthreads=${pthreads} mcf=${mcf} mcf_dev=${mcf_dev} vma=${vma} wine=${wine} qt_host=${qt_host}"')"
 
 # The packages and everything they depend on, checked against the repository's database.
-if [[ ! -f $root/.complete ]]; then
+if [[ $(cat "$root/.complete" 2>/dev/null) != "${packages[*]}" ]]; then
     downloads=$repo/build/windows/packages
     mkdir -p "$downloads" "$root"
     curl -fsSLo "$downloads/mingw64.db" https://repo.msys2.org/mingw/mingw64/mingw64.db
@@ -56,7 +57,7 @@ EOF
         echo "$sum  $downloads/$file" | sha256sum -c --quiet
         tar --zstd -xf "$downloads/$file" -C "$root" --exclude='.[A-Z]*'
     done <"$downloads/list"
-    touch "$root/.complete"
+    echo "${packages[*]}" >"$root/.complete"
 fi
 
 export PATH=$cc/bin:$PATH CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
@@ -64,6 +65,35 @@ unset PKG_CONFIG_PATH
 export PKG_CONFIG_LIBDIR=$root/mingw64/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$root
 export CPPFLAGS="-I$mcf_dev/include -I$pthreads/include -I$vma/include"
 export LDFLAGS="-L$mcf/lib -L$pthreads/lib"
+# CMake builds Cafe's interface with the same compiler and libraries. Qt's build tools (moc, rcc,
+# qmlcachegen) run on Linux: Nix's Qt of the same minor version.
+export CMAKE_TOOLCHAIN_FILE=$repo/build/windows/toolchain.cmake
+cat >"$CMAKE_TOOLCHAIN_FILE.new" <<EOF
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_C_COMPILER $CC)
+set(CMAKE_CXX_COMPILER $CXX)
+set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+set(CMAKE_CXX_FLAGS_INIT "$CPPFLAGS")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "$LDFLAGS")
+set(CMAKE_FIND_ROOT_PATH $root/mingw64)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(QT_HOST_PATH $qt_host)
+# Nix's Qt may be a patch release behind MSYS2's, whose private QML compiler interfaces can differ:
+# the QML is compiled when it loads instead.
+set(QT_NO_PACKAGE_VERSION_CHECK TRUE)
+set(QT_NO_PACKAGE_VERSION_INCOMPATIBLE_WARNING TRUE)
+set(QT_QML_NO_CACHEGEN TRUE)
+EOF
+# Replaced only when it changes: CMake configures again when it does.
+if cmp -s "$CMAKE_TOOLCHAIN_FILE.new" "$CMAKE_TOOLCHAIN_FILE"; then
+    rm "$CMAKE_TOOLCHAIN_FILE.new"
+else
+    mv "$CMAKE_TOOLCHAIN_FILE.new" "$CMAKE_TOOLCHAIN_FILE"
+fi
 if [[ ${1-} == wine ]]; then
     shift
     export WINEPATH="Z:$root/mingw64/bin;Z:$mcf/bin;Z:$pthreads/bin"

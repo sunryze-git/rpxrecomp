@@ -105,8 +105,8 @@ private:
     std::unordered_map<uint64_t, std::vector<std::string>> save_directories_;
 };
 
-// Where `rpxrecomp nand init` puts the user's NAND: ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand.
-// Empty when neither variable gives an absolute path.
+// Where `rpxrecomp nand init` puts the user's NAND: ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand,
+// or %LOCALAPPDATA%/rpxrecomp/nand on Windows. Empty when no variable gives an absolute path.
 std::string nand_default_root();
 
 // The working directory after a change to path (absolute, or relative to cwd), without a trailing slash.

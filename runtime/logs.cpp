@@ -20,11 +20,8 @@ std::string default_output_dir() {
     if (fs::is_directory("build", ec)) {
         if (std::string ok = ensure(fs::path("build") / "run-output"); !ok.empty()) return ok;
     }
-    if (const char *xdg = getenv("XDG_STATE_HOME"); xdg && xdg[0] == '/') {
-        if (std::string ok = ensure(fs::path(xdg) / "rpxrecomp" / "logs"); !ok.empty()) return ok;
-    }
-    if (const char *home = getenv("HOME"); home && home[0] == '/') {
-        if (std::string ok = ensure(fs::path(home) / ".local" / "state" / "rpxrecomp" / "logs"); !ok.empty()) return ok;
+    if (std::string state = platform::user_directory(platform::UserDirectory::State); !state.empty()) {
+        if (std::string ok = ensure(fs::path(state) / "rpxrecomp" / "logs"); !ok.empty()) return ok;
     }
     return ".";
 }
