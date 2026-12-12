@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -45,16 +46,25 @@ LONG WINAPI on_lazy_fault(EXCEPTION_POINTERS *pointers) {
     const EXCEPTION_RECORD &record = *pointers->ExceptionRecord;
     if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     uint64_t address = record.ExceptionInformation[1];
-    if (!lazy_range(address)) return EXCEPTION_CONTINUE_SEARCH;
-    void *chunk = (void *)(address & ~(kCommitChunk - 1));
-    return VirtualAlloc(chunk, kCommitChunk, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                        : EXCEPTION_CONTINUE_SEARCH;
+    const LazyRange *range = lazy_range(address);
+    if (!range) return EXCEPTION_CONTINUE_SEARCH;
+    uint64_t chunk = address & ~(kCommitChunk - 1);
+    uint64_t end = std::min(chunk + kCommitChunk, range->end.load(std::memory_order_relaxed));
+    return end > chunk && VirtualAlloc((void *)chunk, end - chunk, MEM_COMMIT, PAGE_READWRITE)
+               ? EXCEPTION_CONTINUE_EXECUTION
+               : EXCEPTION_CONTINUE_SEARCH;
+}
+
+uint8_t *commit_all(uint8_t *base, uint64_t size) {
+    if (VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE)) return base;
+    VirtualFree(base, 0, MEM_RELEASE);
+    return nullptr;
 }
 
 uint8_t *map_lazy(void *at, uint64_t size) {
     static const void *handler = AddVectoredExceptionHandler(1, on_lazy_fault);
     auto *base = (uint8_t *)VirtualAlloc(at, size, MEM_RESERVE, PAGE_NOACCESS);
-    if (!base || !handler) return base && VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) ? base : nullptr;
+    if (!base || !handler) return base ? commit_all(base, size) : nullptr;
     std::lock_guard lock(g_lazy_lock);
     for (LazyRange &range : g_lazy)
         if (!range.end.load(std::memory_order_relaxed)) {
@@ -62,7 +72,7 @@ uint8_t *map_lazy(void *at, uint64_t size) {
             range.end.store((uint64_t)base + size, std::memory_order_release);
             return base;
         }
-    return VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) ? base : nullptr;
+    return commit_all(base, size);
 }
 
 } // namespace
@@ -82,6 +92,10 @@ void prepare_access(void *at, uint64_t size) {
 }
 
 bool take_written_pages(const void *at, uint64_t size, std::vector<uint64_t> &pages) {
+    if (!size) {
+        pages.clear();
+        return true;
+    }
     pages.resize((size + 0xFFF) >> 12);
     ULONG_PTR count = pages.size();
     ULONG page_size;
@@ -156,7 +170,7 @@ bool locate(const void *address, Location &out) {
 
 std::string user_directory(UserDirectory) {
     const char *local = getenv("LOCALAPPDATA");
-    if (!local || !*local) return {};
+    if (!local || !std::filesystem::path(local).is_absolute()) return {};
     std::string path = local;
     for (char &c : path)
         if (c == '\\') c = '/';
