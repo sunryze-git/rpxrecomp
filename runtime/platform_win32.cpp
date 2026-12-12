@@ -201,10 +201,14 @@ std::string quote_argument(const char *argument) {
     }
 }
 
+// Set in a process exec started, whose predecessor's file locks may outlast it briefly.
+bool g_replaced;
+
 // A process exec started waits for the one it replaces.
 [[gnu::constructor]] void wait_for_replaced_process() {
     const char *value = getenv(kReplacedProcess);
     if (!value) return;
+    g_replaced = true;
     const HANDLE process = (HANDLE)(uintptr_t)strtoull(value, nullptr, 10);
     unsetenv(kReplacedProcess);
     WaitForSingleObject(process, INFINITE);
@@ -276,9 +280,16 @@ bool remove_path(const char *path) {
     return false;
 }
 
+// Windows releases an ended process's locks "depending on available system resources", so a process
+// exec started tries a while for the lock its predecessor held.
 bool try_lock_file(int fd) {
-    OVERLAPPED at{};
-    return LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at);
+    for (int tries = 1;; ++tries) {
+        OVERLAPPED at{};
+        if (LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at))
+            return true;
+        if (!g_replaced || tries == 40 || GetLastError() != ERROR_LOCK_VIOLATION) return false;
+        Sleep(50);
+    }
 }
 
 // NTFS journals directory entries; there is nothing to flush.
