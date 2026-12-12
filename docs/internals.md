@@ -88,9 +88,9 @@ switches to a context saved on another host stack, are not handled.
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running;
   otherwise only sysapp requests reach it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
-  Miiverse does not start. With `wave.rpx` in the dump, `scripts/setup.sh --title eshop` builds the
-  Nintendo eShop overlay. It switches in through HOME but panics on `NSSLExportInternalServerCertificate`
-  during startup, so the default setup leaves it out.
+  Miiverse does not start. With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay. The
+  Wii U Menu starts it only for an account linked to a Nintendo Network ID. Started directly, it
+  connects to Nintendo's servers and stops at error 111-1809, "Could not display page".
   Only one overlay applet runs at a time, as they share the overlay's address space; opening a
   second overlay applet while another stays resident in the background automatically asks the parked
   applet to exit before loading the new one.
