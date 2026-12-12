@@ -104,9 +104,10 @@ HLE(IsSystemConnected__Q2_2nn2acFPbPQ3_2nn2ac6ApType) {
 // Mii Maker calls the UDS static initializer. Only the absent RPL's private state is initialized.
 HLE_UNLOCKED(__sti___11_uds_Api_cpp_f5d9abb2) {}
 
-// (InfraCheck *): 0 reports no infrastructure connection; the caller maps it to status 2 (unverified).
+// (InfraCheck *): 1, what nn_ac answers unless AC's settings restrict infrastructure connections. With 0
+// the Menu asks to set up a connection instead of launching an online title.
 HLE(CheckInfraConnectionEnabled__Q2_2nn2acFPQ3_2nn2ac10InfraCheck) {
-    if (ARG(0)) st32(ARG(0), 0);
+    if (ARG(0)) st32(ARG(0), 1);
     RETURN(kSuccess);
 }
 
