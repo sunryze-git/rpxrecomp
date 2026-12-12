@@ -300,6 +300,11 @@ settings to start. AUXIL serves UC for the guest but the callers decide what to 
 | `s_acct01` through `s_acct12` | `nn_ec` stores eShop state with the corresponding account UUID. Boot creates no eShop records. |
 | `wii_acct` | `nn_cmpt` setters write Wii-mode settings. The Menu's startup read of parental controls leaves a missing file absent. |
 
+Recompiled FPD creates accounts on the MLC under `usr/save/system/act`. No startup preference
+writes were found for the kernel, BSP, CRYPTO, USB, NSEC or TEST. In the firmware, NET uses an
+in-memory default for `nn.ndm.bg_daemons_enabled`, and BOSS writes `nn.boss.bgdl_testmode_enabled`
+only on request.
+
 `nn.acp.spm.default_volume_id` holds a 16-byte, NUL-terminated USB volume name. The Menu clears
 only the first byte when no drive is selected (0x0227b89c). ACP saves all 16 bytes, but
 `nn_spm` stops comparing at the first NUL (0x02003f08). The trailing bytes can vary between boots.
