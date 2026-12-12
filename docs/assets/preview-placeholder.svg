@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 540" role="img" aria-label="Screenshot placeholder">
-  <rect width="1280" height="540" rx="12" fill="#0e1218"/>
-  <rect x="24" y="24" width="1232" height="492" rx="8" fill="#151b23" stroke="#2b3441" stroke-width="2" stroke-dasharray="10 8"/>
-  <text x="640" y="262" text-anchor="middle" fill="#e8edf3" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="600">Screenshot / video placeholder</text>
-  <text x="640" y="300" text-anchor="middle" fill="#aeb8c6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">docs/assets/preview-placeholder.svg</text>
-</svg>

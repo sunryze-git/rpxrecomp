@@ -9,8 +9,7 @@
 ![Graphics: Vulkan 1.3](https://img.shields.io/badge/graphics-Vulkan%201.3-red)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
 
-<!-- Replace docs/assets/preview-placeholder.svg with a screenshot or clip when ready -->
-<img src="docs/assets/preview-placeholder.svg" alt="Roastery screenshot placeholder" width="800">
+<!-- Screenshot or clip goes here: <img src="docs/assets/preview.png" alt="Roastery" width="800"> -->
 
 </div>
 
