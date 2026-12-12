@@ -29,6 +29,7 @@ std::mutex pipeline_mutex;
 std::condition_variable pipeline_ready;
 bool hold_pipeline{}, entered_pipeline{};
 bool hold_optimization{}, entered_optimization{};
+VkShaderStageFlags compiling_stages{};
 std::atomic<unsigned> libraries_created{}, fast_links{}, optimized_binds{};
 std::atomic<unsigned> base_pipelines_created{};
 std::atomic<unsigned> fixture_stage_compiles{};
@@ -178,6 +179,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
         if (!optimize && next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) ++fast_links;
     {
         std::unique_lock lock(pipeline_mutex);
+        if (hold_optimization && (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) && info->stageCount) {
+            compiling_stages |= info->pStages[0].stage;
+            pipeline_ready.notify_all();
+            assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] {
+                return compiling_stages == (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+            }));
+        }
         if (hold_pipeline) {
             entered_pipeline = true;
             pipeline_ready.notify_all();

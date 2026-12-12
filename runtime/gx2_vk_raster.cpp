@@ -226,6 +226,22 @@ public:
     void post(std::function<void()> fn, bool background = false) {
         (background ? bg_pool : fast_pool).post(std::move(fn));
     }
+    void parallel(std::function<void()> vertex, std::function<void()> fragment) {
+        // A worker must never wait for work still queued on its own pool.
+        struct Job {
+            std::once_flag once;
+            std::packaged_task<void()> task;
+            void run() { std::call_once(once, [this] { task(); }); }
+        };
+        auto job = std::make_shared<Job>();
+        job->task = std::packaged_task<void()>(std::move(fragment));
+        auto done = job->task.get_future();
+        post([job] { job->run(); });
+        try { vertex(); }
+        catch (...) { job->run(); throw; }
+        job->run();
+        done.get();
+    }
     template<class F> auto schedule(F function, bool background = false) {
         using R = std::invoke_result_t<F>;
         auto promise = std::make_shared<std::promise<R>>();
@@ -1429,7 +1445,9 @@ struct Raster::Impl {
 
     std::shared_ptr<PipelineChoice> build_pipeline(const PipelineState &state,
                                                     const TranslatedVs &vs,const TranslatedPs &ps) {
-        auto build = pipeline_factory.build(state,vs,ps);
+        auto build = pipeline_factory.build(state,vs,ps,[this](auto vertex, auto fragment) {
+            compiler.parallel(std::move(vertex),std::move(fragment));
+        });
         auto choice = std::make_shared<PipelineChoice>();
         choice->selected = std::move(build.pipeline);
         if (build.libraries.front())

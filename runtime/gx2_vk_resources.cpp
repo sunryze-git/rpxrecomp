@@ -551,7 +551,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
         state.color_count = 1;
         state.colors[0].format = to->format;
         state.colors[0].mask = 15;
-        pipeline = PipelineFactory(device).build(state,it->second.vs,it->second.ps,false).pipeline;
+        pipeline = PipelineFactory(device).build(state,it->second.vs,it->second.ps).pipeline;
     }
     auto src = from->subview(from->format,VK_IMAGE_VIEW_TYPE_2D,source_range);
     const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

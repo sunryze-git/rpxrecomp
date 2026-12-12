@@ -97,12 +97,13 @@ drawing them.
 ## Renderer
 
 - Vertex data is pulled from GPU buffers, and sampled images are bound by index.
-- Shaders and pipelines compile on a worker. A draw keeps its inputs while its compile is pending. A
+- Shaders and pipelines compile on a pool of workers. A draw keeps its inputs while its compile is pending. A
   scan copy, or a draw that samples those pixels, waits for the earlier draw.
 - `RECOMP_LATTE_SYNC_SHADERS=1` waits for the compile at each draw instead.
 - With or without that flag, stage and program caches in memory are bounded.
-- On devices with fast graphics pipeline linking, the worker builds the first pipeline from libraries
-  and links an optimized one in the background.
+- On devices with fast graphics pipeline linking, workers can build the vertex and fragment libraries
+  in parallel. The first draw uses the fast link while an optimized link runs in the background.
+  A cold draw can still stall when its result is needed before the libraries are ready.
 
 ### Pipeline cache
 

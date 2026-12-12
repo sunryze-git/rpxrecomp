@@ -1,6 +1,7 @@
 #pragma once
 #include "gx2.h"
 #include "gx2_vk_recorder.h"
+#include <functional>
 #include <future>
 #include <map>
 
@@ -74,7 +75,8 @@ class PipelineFactory {
 public:
     explicit PipelineFactory(Device &device) : device(device) {}
     struct Build { PipelinePtr pipeline; PipelineLibraries libraries; };
-    Build build(const PipelineState &, const TranslatedVs &, const TranslatedPs &, bool allow_libraries = true);
+    using Parallel = std::function<void(std::function<void()>, std::function<void()>)>;
+    Build build(const PipelineState &, const TranslatedVs &, const TranslatedPs &, const Parallel &parallel = {});
     PipelinePtr link(const PipelineLibraries &, bool optimize);
 };
 

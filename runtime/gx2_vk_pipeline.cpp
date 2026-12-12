@@ -158,7 +158,7 @@ std::shared_ptr<Module> PipelineFactory::cached_module(const std::array<uint32_t
 }
 
 PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const TranslatedVs &vs, const TranslatedPs &ps,
-                                             bool allow_libraries) {
+                                             const Parallel &parallel) {
     const auto &limits = device.properties.limits;
     const auto &v = vs.reflection.caps;
     const auto &p = ps.reflection.caps;
@@ -280,7 +280,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     if (!compatibility.interface_valid) throw std::invalid_argument(compatibility.diagnostic);
     const auto vs_hash = vs.has_spirv_hash ? vs.spirv_hash : hash_spirv_words(vs.spirv);
     const auto ps_hash = ps.has_spirv_hash ? ps.spirv_hash : hash_spirv_words(ps.spirv);
-    if (!allow_libraries || !device.fast_pipeline_link || !compatibility.gpl_linkable) {
+    if (!parallel || !device.fast_pipeline_link || !compatibility.gpl_linkable) {
         std::shared_ptr<Module> vertex, pixel;
         VkShaderModuleCreateInfo vs_mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         VkShaderModuleCreateInfo ps_mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -347,7 +347,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     const uint32_t key_z_remap = dynamic_depth_clip_neg1_to_1 ? 0u : uint32_t(s.remap_z);
     auto pre_key = make_pre_raster_gpl_key(vs.reflection,vs_hash,key_z_remap,vs_spec[1],
                                           0,pre_dynamic_mask,static_raster,vs_spec[2]);
-    parts[1] = cached_library(libraries_lock,libraries[1],words(pre_key),[&] {
+    auto vertex = [&] {
         std::shared_ptr<Module> module;
         VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         auto stage = stages[0];
@@ -367,12 +367,12 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         ci.pRasterizationState = &raster;
         ci.layout = layout;
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,vertex_states);
-    });
+    };
     const VkSampleCountFlags fragment_samples = s.sample_shading ? s.samples : 0;
     auto fragment_key = make_fragment_shader_gpl_key(ps.reflection,ps_hash,
                                                       0,dynamic_mask(fragment_states.size()),0,fragment_samples,
                                                       ps_spec[0],ps_spec[1]);
-    parts[2] = cached_library(libraries_lock,libraries[2],words(fragment_key),[&] {
+    auto fragment = [&] {
         std::shared_ptr<Module> module;
         VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         auto stage = stages[1];
@@ -392,7 +392,9 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         if (s.sample_shading) ci.pMultisampleState = &ms;
         ci.layout = layout;
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,fragment_states);
-    });
+    };
+    parallel([&] { parts[1] = cached_library(libraries_lock,libraries[1],words(pre_key),vertex); },
+             [&] { parts[2] = cached_library(libraries_lock,libraries[2],words(fragment_key),fragment); });
     std::array<abi::FragmentOutputAttachmentKey,abi::kMaxColorOutputs> output_attachments{};
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &color = s.colors[i];
