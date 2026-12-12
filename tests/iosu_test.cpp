@@ -99,6 +99,23 @@ void test_vector_limit(uint32_t queue) {
     CHECK((int32_t)ild32(kMessage + 4) == iosu::kInvalidArgument);
 }
 
+// The calendar calls count from 1970, and the date agrees with them.
+void test_calendar() {
+    constexpr uint32_t kTime = kMemory + 0x700;
+    time_t before = time(nullptr);
+    CHECK(call(0x1D, {kTime}) == 0);
+    int64_t seconds = (int64_t)(((uint64_t)ild32(kTime) << 32 | ild32(kTime + 4)) / 1000000);
+    CHECK(call(0x1E, {kTime}) == 0);
+    int64_t whole_seconds = ild32(kTime + 4);
+    time_t after = time(nullptr);
+    CHECK(seconds >= before && seconds <= after);
+    CHECK(whole_seconds >= before && whole_seconds <= after);
+    CHECK(call(0x1C, {kTime}) == 0);
+    tm date;
+    gmtime_r(&after, &date);
+    CHECK(ild32(kTime) == (uint32_t)date.tm_year + 1900);
+}
+
 // An alignment that rounds up past 32 bits finds no block and leaves the heap as it was.
 void test_heap_alignment() {
     constexpr uint32_t kHeap = kMemory + 0x18000;
@@ -653,6 +670,7 @@ int main() {
     test_timers(queue);
     test_vector_limit(queue);
     test_heap_alignment();
+    test_calendar();
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
         failures++;

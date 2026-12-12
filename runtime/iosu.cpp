@@ -678,12 +678,14 @@ int32_t write_seconds(uint32_t out, uint64_t microseconds) {
     return kOk;
 }
 
-// The calendar: seconds since 2000-01-01 from the host's clock, as the console's RTC counts.
+// The calendar in microseconds since 1970-01-01. The RTC counts from 2000, but the kernel's calendar
+// is Unix time: ACP (0xe0022554) and FPD (0xe31186ac) subtract 946684800 seconds from it.
 uint64_t calendar_us() {
-    if (guest_clock::enabled()) return guest_clock::ticks_to_us(guest_clock::fixed_os_time());
+    constexpr uint64_t kEpoch2000 = (uint64_t)guest_clock::kEpochOffset * 1000000;
+    if (guest_clock::enabled()) return guest_clock::ticks_to_us(guest_clock::fixed_os_time()) + kEpoch2000;
     timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    return (uint64_t)(now.tv_sec - 946684800) * 1000000 + now.tv_nsec / 1000;
+    return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
 void trace(const ARMContext *c, uint32_t number, int32_t result) {
@@ -830,7 +832,7 @@ int32_t kernel_syscall(Lock &lock, ARMContext *c, uint32_t number) {
     case 0x1C: { // (out): {year, month, day, hour, minute, second, microsecond} of the calendar (0x08131528)
         if (!a(0)) return kInvalid;
         uint64_t now = calendar_us();
-        time_t seconds = (time_t)(now / 1000000) + 946684800;
+        time_t seconds = (time_t)(now / 1000000);
         tm date;
         gmtime_r(&seconds, &date);
         const uint32_t fields[] = {(uint32_t)date.tm_year + 1900, (uint32_t)date.tm_mon + 1, (uint32_t)date.tm_mday,
