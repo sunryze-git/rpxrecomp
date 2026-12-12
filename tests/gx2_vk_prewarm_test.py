@@ -42,3 +42,18 @@ for emitter in (None, "shaderc", "direct"):
         recipe.write_bytes(original[:-1])
         run("prewarm-seed")
         assert recipe.read_bytes() == original
+
+# The wireframe view never reaches the archive, and a cached normal pipeline never stands in for it.
+with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+    def wireframe(**flag):
+        env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", **flag)
+        result = subprocess.run([binary, "wireframe"], env=env, text=True, stderr=subprocess.PIPE)
+        if result.returncode:
+            print(result.stderr, file=sys.stderr)
+            result.check_returncode()
+
+    wireframe(RECOMP_LATTE_WIREFRAME="1")
+    assert not list(pathlib.Path(cache_dir).glob("vulkan/*.recipes"))
+    wireframe()
+    assert list(pathlib.Path(cache_dir).glob("vulkan/*-0.recipes"))
+    wireframe(RECOMP_LATTE_WIREFRAME="1")

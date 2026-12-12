@@ -16,6 +16,7 @@
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
+#include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -3290,6 +3291,120 @@ void anisotropic_samplers() {
     }
 }
 
+// Guest memory for a cleared 32x32 target, drawn to and read back as the TV picture.
+gx2::Surface cleared_target(uint32_t address) {
+    const auto s = fixture_surface(address);
+    std::memset(ram + address,0,s.image_size);
+    return s;
+}
+
+std::vector<uint8_t> shown(const gx2::Surface &s) {
+    gx2::renderer().scan_surface(s,display::kTv,32,32);
+    gx2::renderer().swap();
+    return gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+}
+
+std::vector<bool> lit_pixels(const std::vector<uint8_t> &pixels) {
+    assert(pixels.size() == 32*32*4);
+    std::vector<bool> lit(32*32);
+    for (unsigned i = 0; i < lit.size(); ++i) lit[i] = pixels[4*i] || pixels[4*i+1];
+    return lit;
+}
+
+// A triangle inside the target is drawn filled, or as three lines when wireframe is on and the device
+// can: the interior stays empty and every lit pixel is on the filled triangle's edge.
+void wireframe_view(latte::Processor &cp) {
+    using namespace gx2::vk;
+    assert(parse_wireframe("1") == true && parse_wireframe("0") == false);
+    assert(!parse_wireframe(nullptr) && !parse_wireframe("") && !parse_wireframe("2") && !parse_wireframe("on") &&
+           !parse_wireframe("10"));
+    unsigned n = 0;
+    for (float v : {-0.75f,-0.75f, 0.75f,-0.75f, -0.75f,0.75f}) st32(positions+4*n++,std::bit_cast<uint32_t>(v));
+    uint32_t address = 0x20000;
+    auto render = [&] {
+        const auto target = cleared_target(address);
+        address += 0x2000;
+        submit_triangle(cp,true,0,target.image,false);
+        return lit_pixels(shown(target));
+    };
+    auto count = [](const std::vector<bool> &lit) { return std::count(lit.begin(),lit.end(),true); };
+    auto near_edge = [](const std::vector<bool> &lit, int x, int y, int radius) {
+        for (int v = std::max(0,y-radius); v <= std::min(31,y+radius); ++v)
+            for (int u = std::max(0,x-radius); u <= std::min(31,x+radius); ++u)
+                if (!lit[v*32+u]) return true;
+        return false;
+    };
+    const bool supported = display::open_vulkan().device.enabled.fillModeNonSolid;
+    // Nothing to compare with when RECOMP_LATTE_WIREFRAME=1 starts the run drawing lines.
+    std::vector<bool> filled;
+    if (!wireframe()) {
+        filled = render();
+        assert(count(filled) > 250 && !filled[0] && !filled[32*32-1]);
+    }
+    auto check = [&] {
+        const auto drawn = render();
+        if (!(supported && wireframe())) {
+            assert(count(drawn) > 250 && (filled.empty() || drawn == filled));
+            return;
+        }
+        // The outline of a triangle with 24 pixel legs is under 100 pixels.
+        assert(count(drawn) > 40 && count(drawn) < 130);
+        if (filled.empty()) return;
+        unsigned interior = 0;
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) {
+                const bool inside = filled[y*32+x] && !near_edge(filled,x,y,2);
+                interior += inside;
+                assert(!(inside && drawn[y*32+x]));
+                assert(!drawn[y*32+x] || near_edge(filled,x,y,1));
+            }
+        assert(interior > 100);
+    };
+    check();
+    for (const double on : {1.0,0.0,1.0}) {
+        set_wireframe(on);
+        check();
+    }
+    n = 0;
+    for (float v : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions+4*n++,std::bit_cast<uint32_t>(v));
+}
+
+// Draws 0 to 2 of a frame go to separate cleared targets. The masked ones draw no color.
+void draw_mask(latte::Processor &cp) {
+    using namespace gx2::vk;
+    assert(parse_draw_range("7") == std::pair<uint32_t,uint32_t>(7,7));
+    assert(parse_draw_range("0-12") == std::pair<uint32_t,uint32_t>(0,12));
+    assert(!parse_draw_range(nullptr) && !parse_draw_range("") && !parse_draw_range("-3") && !parse_draw_range("3-") &&
+           !parse_draw_range("5-4") && !parse_draw_range("1-2-3") && !parse_draw_range("x") && !parse_draw_range("1 ") &&
+           !parse_draw_range("+1") && !parse_draw_range("9999999"));
+    const auto forced = parse_draw_range(std::getenv("RECOMP_LATTE_MASK_DRAWS"));
+    uint32_t address = 0x20000;
+    // The first frame only resets the draw count.
+    shown(cleared_target(address));
+    auto frame = [&](bool masking) {
+        if (!forced) {
+            set_mask_first(1);
+            set_mask_last(1);
+            set_mask_draws(masking);
+        }
+        gx2::Surface targets[3];
+        for (auto &target : targets) {
+            address += 0x2000;
+            target = cleared_target(address);
+            submit_triangle(cp,true,0,target.image,false);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            const bool masked = forced ? i >= forced->first && i <= forced->second : masking && i == 1;
+            assert(draw_masked(i) == masked);
+            const auto lit = lit_pixels(shown(targets[i]));
+            assert(std::count(lit.begin(),lit.end(),true) == (masked ? 0 : 32*32));
+        }
+    };
+    frame(true);
+    // Without a mask every draw shows, which the check above would catch.
+    if (!forced) frame(false);
+}
+
 void stream_capture(latte::Processor &cp) {
     constexpr uint32_t address = 0x8000, saved = 0x4100;
     uint32_t end = (0x28u << 23) | (1u << 21) | (1 << 3) | (4 << 6) | (5 << 9);
@@ -4995,6 +5110,8 @@ int main(int argc, char **argv) {
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);
             else if (name == "anisotropy") anisotropic_samplers();
+            else if (name == "wireframe") wireframe_view(cp);
+            else if (name == "draw-mask") draw_mask(cp);
             else if (name == "scaled-depth") scaled_depth();
             else if (name == "fetch-formats") fetch_formats();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")

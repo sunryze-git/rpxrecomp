@@ -1,5 +1,6 @@
 #include "gx2_vk_raster.h"
 #include "gx2_frame_stats.h"
+#include "gx2_vk_debug.h"
 #include "gx2_vk_scan.h"
 #include "gx2_vk_scale.h"
 #include "latte_stats.h"
@@ -221,10 +222,10 @@ public:
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index,
               uint32_t offset, uint32_t instances) override {
         RenderGuard guard(render_lock);
-        ++draws;
+        const bool masked = draw_masked(draws++);
         const bool measure = stats || frame_stats.enabled.load(std::memory_order_relaxed);
         const uint64_t start = measure ? SDL_GetTicksNS() : 0;
-        context().raster.draw(s, mode, count, type, index, offset, instances);
+        context().raster.draw(s, mode, count, type, index, offset, instances, masked);
         if (measure) draw_ns += SDL_GetTicksNS() - start;
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {

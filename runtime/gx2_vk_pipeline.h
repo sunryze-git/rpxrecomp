@@ -22,6 +22,8 @@ struct PipelineState {
     VkPrimitiveTopology primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool remap_z{}, clamp_z{}, provoking_last{}, sample_shading{};
     bool alpha_test{}, vs_soft_border{}, ps_soft_border{};
+    // Debug view; never stored in the pipeline archive.
+    bool wireframe{};
     auto operator<=>(const PipelineState &) const = default;
 };
 

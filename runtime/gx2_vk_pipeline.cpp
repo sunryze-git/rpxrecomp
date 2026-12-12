@@ -127,6 +127,7 @@ PipelineState canonicalize_pipeline_state(const Device &device, PipelineState st
     if (device.eds3_depth_clamp) state.clamp_z = false;
     if (device.eds3_depth_clip_neg1_to_1) state.remap_z = false;
     if (device.eds3_provoking_vertex) state.provoking_last = false;
+    if (!device.enabled.fillModeNonSolid) state.wireframe = false;
     return state;
 }
 
@@ -233,6 +234,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     provoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.lineWidth = 1;
+    raster.polygonMode = s.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.depthClampEnable = !dynamic_depth_clamp && s.clamp_z && device.enabled.depthClamp;
     if (!dynamic_provoking && s.provoking_last) raster.pNext = &provoking;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -338,6 +340,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,input_states);
     });
     PreRasterStaticState static_raster{};
+    static_raster.polygon_mode = uint32_t(raster.polygonMode);
     static_raster.depth_clamp = dynamic_depth_clamp ? 0u : uint32_t(raster.depthClampEnable);
     static_raster.provoking_last = dynamic_provoking ? 0u : uint32_t(s.provoking_last);
     const uint32_t pre_dynamic_mask = dynamic_mask(7) | (dynamic_depth_clamp ? (1u << 7) : 0u) |

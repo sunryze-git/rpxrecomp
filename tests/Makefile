@@ -28,6 +28,13 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=0.5 $< render-scale
 	RECOMP_VK_VALIDATION=1 $< anisotropy
+	RECOMP_VK_VALIDATION=1 $< wireframe
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_WIREFRAME=1 $< wireframe
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_WIREFRAME=0 $< wireframe
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=fillModeNonSolid $< wireframe
+	RECOMP_VK_VALIDATION=1 $< draw-mask
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=0-1 $< draw-mask
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=2 $< draw-mask
 	RECOMP_VK_VALIDATION=1 $< scaled-depth
 	RECOMP_VK_VALIDATION=1 $< fetch-formats
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
@@ -152,7 +159,7 @@ $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-ob
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
-VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES)

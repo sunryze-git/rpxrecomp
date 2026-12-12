@@ -10,7 +10,7 @@ public:
     Raster(Device &, Recorder &, Resources &, uint64_t title = 0);
     ~Raster();
     void draw(const State &, uint32_t mode, uint32_t count, uint32_t type, uint32_t indices,
-              uint32_t offset, uint32_t instances);
+              uint32_t offset, uint32_t instances, bool mask_colors = false);
     void flush();
     void maybe_save_caches();
     std::optional<uint64_t> sample_occlusion(bool begin);
