@@ -156,6 +156,23 @@ void test_src_ratio(uint8_t *memory) {
     assert(voice.ratio == 8.0);
 }
 
+void test_drcvs_mode(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    constexpr uint32_t kMode = 0x380;
+    st32(kMode, 0xdeadbeef);
+    assert(call(impl_AXSetDRCVSMode, {2}) == 0);
+    assert(call(impl_AXSetDRCVSMode, {3}) == uint32_t(-13));
+    assert(call(impl_AXGetDRCVSMode, {kMode}) == 0);
+    assert(ld32(kMode) == 2);
+    assert(call(impl_AXSetDRCVSMode, {0}) == 0);
+    assert(call(impl_AXGetDRCVSMode, {kMode}) == 0);
+    assert(ld32(kMode) == 0);
+}
+
 // With every voice taken, AXAcquireVoiceEx takes the oldest voice of the lowest priority below its
 // own and runs the old owner's callbacks with interrupts disabled before handing the voice over.
 void test_voice_steal(uint8_t *memory) {
@@ -311,6 +328,7 @@ int main() {
     ppc_mem = memory;
     test_48k_renderer(memory);
     test_src_ratio(memory);
+    test_drcvs_mode(memory);
     test_voice_steal(memory);
     test_stolen_voice_is_silent(memory);
     test_stolen_voice_reset_by_quit(memory);

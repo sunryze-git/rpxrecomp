@@ -117,6 +117,7 @@ struct Ax {
     bool started = false, initialized = false;
     uint32_t voice_block = 0;
     std::atomic<uint32_t> default_mixer = 0;
+    std::atomic<uint32_t> drc_vs_mode = 0;
     // Samples per frame of the renderer the last AXInit chose; the audio thread reads it once a frame.
     std::atomic<int> frame_samples = kFrameSamples;
     // Bitmask of registered callbacks: bits 0..5 aux[d][a], bits 6..7 final_mix[d], bit 8 frame callbacks.
@@ -1242,7 +1243,15 @@ HLE_UNLOCKED(AXSetVoiceRmtIIRCoefs) {}
 HLE_UNLOCKED(AXRmtGetSamplesLeft) { RETURN(0); }
 HLE_UNLOCKED(AXRmtGetSamples) { RETURN(0); }
 HLE_UNLOCKED(AXRmtAdvancePtr) { RETURN(0); }
-HLE_UNLOCKED(AXSetDRCVSMode) { RETURN(0); }
+HLE_UNLOCKED(AXGetDRCVSMode) {
+    if (ARG(0)) st32(ARG(0), g_ax->drc_vs_mode.load(std::memory_order_relaxed));
+    RETURN(0);
+}
+HLE_UNLOCKED(AXSetDRCVSMode) {
+    if (ARG(0) > 2) RETURN(-13);
+    g_ax->drc_vs_mode.store(ARG(0), std::memory_order_relaxed);
+    RETURN(0);
+}
 HLE_UNLOCKED(AXSetDRCVSLC) { RETURN(0); }
 HLE_UNLOCKED(AXSetDRCVSSpeakerPosition) { RETURN(0); }
 HLE_UNLOCKED(AXSetDRCVSSurroundDepth) { RETURN(0); }
