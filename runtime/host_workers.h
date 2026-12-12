@@ -1,8 +1,10 @@
 #pragma once
 // A small pool of host threads that helps one caller split a loop. The caller runs chunks too, so a
-// loop finishes even when every worker is busy with another caller's loop.
+// loop finishes even when every worker is busy with another caller's loop. Chunks run in the caller's
+// floating-point environment, since guest threads set their own rounding and flush-to-zero modes.
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <charconv>
 #include <condition_variable>
 #include <cstdlib>
@@ -25,8 +27,11 @@ class Pool {
         std::mutex lock;
         std::condition_variable finished;
         std::exception_ptr error;
+        std::fenv_t environment;
         Job(const std::function<void(size_t, size_t)> &body, size_t count, size_t grain)
-            : body(body), count(count), grain(grain), chunks((count + grain - 1) / grain) {}
+            : body(body), count(count), grain(grain), chunks((count + grain - 1) / grain) {
+            std::fegetenv(&environment);
+        }
         // Runs one unclaimed chunk. Returns false once all chunks are claimed.
         bool run_one() {
             const size_t chunk = next.fetch_add(1, std::memory_order_relaxed);
@@ -57,7 +62,11 @@ class Pool {
             if (stopping) return;
             auto job = jobs.front();
             guard.unlock();
+            std::fenv_t own;
+            std::fegetenv(&own);
+            std::fesetenv(&job->environment);
             while (job->run_one()) {}
+            std::fesetenv(&own);
             guard.lock();
             if (!jobs.empty() && jobs.front() == job) jobs.pop_front();
         }

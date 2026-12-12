@@ -484,6 +484,19 @@ check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan
 	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
 	RECOMP_HOST_WORKERS=4 TSAN_OPTIONS=halt_on_error=1 $(BUILD)/surface_test_tsan > /dev/null
 
+.PHONY: check-host-workers
+check: check-host-workers
+check-host-workers: $(BUILD)/host_workers_test $(BUILD)/host_workers_test_tsan
+	$(BUILD)/host_workers_test
+	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_workers_test_tsan
+
+$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ host_workers_test.cpp -lpthread
+$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
+
 SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h
 $(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
