@@ -3247,6 +3247,7 @@ struct Raster::Impl {
             auto back = dyn;
             back.cull = VK_CULL_MODE_FRONT_BIT;
             polygon_offset(device,s,back,true);
+            back.bias_slope *= att.scale;
             back_dyn_idx = uint16_t(batch_draw_states.size());
             batch_draw_states.push_back(back);
             dyn.cull = VK_CULL_MODE_BACK_BIT;

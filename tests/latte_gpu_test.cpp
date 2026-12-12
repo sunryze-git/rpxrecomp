@@ -2330,8 +2330,19 @@ void scaled_recording() {
     fail();
     expect_rgba(rec.readback(native),{255,0,0,255});
 
+    static std::vector<float> slopes;
+    auto bias = std::exchange(dev.cmd_set_depth_bias2, +[](VkCommandBuffer cmd, const VkDepthBiasInfoEXT *info) {
+        slopes.push_back(info->depthBiasSlopeFactor);
+        vkCmdSetDepthBias(cmd,0,0,info->depthBiasSlopeFactor);
+    });
+    state.polygon_offset_front = state.polygon_offset_back = true;
+    state.polygon_offset_exponent = -16;
+    state.polygon_offset[0] = 1;
+    state.polygon_offset[2] = 3;
     raster.draw(state,4,3,0,0,0,1);
     raster.flush();
+    dev.cmd_set_depth_bias2 = bias;
+    assert((slopes == std::vector<float>{2,6}));
     rec.submit();
     retire_scaled(rec,native,1);
     fail();
