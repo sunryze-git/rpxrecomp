@@ -36,7 +36,7 @@ Status labels:
 | Title | Status | Notes |
 |---|---|---|
 | New Super Mario Bros. U | Partial | Launches; graphical artifacts around edges of water |
-| Mario Kart 8 | Doesn't boot | Does not launch |
+| Mario Kart 8 | Partial | Launches |
 | Splatoon | Untested | Not tested yet |
 
 Online services, Wii Remotes, amiibo/NFC, camera hardware and devkitPPC homebrew RPXs are not

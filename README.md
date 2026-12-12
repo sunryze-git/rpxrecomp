@@ -73,7 +73,7 @@ what has been tried and [Limits](docs/internals.md#limits) lists what is known t
 | System Settings, Download Management | Works | Reads and writes SLC config; Download Management runs as an overlay applet |
 | Internet Browser | Partial | Reaches its start page on HLE and real GX2; runtime codegen and browsing untested |
 | New Super Mario Bros. U | Partial | Launches; graphical artifacts around edges of water |
-| Mario Kart 8 | Doesn't boot | Does not launch |
+| Mario Kart 8 | Partial | Launches |
 | Friend List, Miiverse, eShop, Wii U Chat | Doesn't boot | Needs NNID, online services or camera |
 
 See [docs/compatibility.md](docs/compatibility.md) for the rest of the system titles and game notes.
