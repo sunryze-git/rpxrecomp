@@ -23,6 +23,8 @@ const R_PPC_ADDR16_HA: u8 = 6;
 const R_PPC_REL24: u8 = 10;
 const R_PPC_REL14: u8 = 11;
 const R_PPC_EMB_SDA21: u8 = 109;
+const R_PPC_GHS_REL16_HI: u8 = 252;
+const R_PPC_GHS_REL16_LO: u8 = 253;
 
 pub struct Section {
     pub name: String,
@@ -110,6 +112,10 @@ pub struct Rpx {
     pub data_pointers: Vec<u32>,
     /// Addresses materialized by instructions with R_PPC_ADDR16_LO.
     pub code_pointers: Vec<u32>,
+    /// Defined STT_FUNC symbols, retained by devkitPPC.
+    pub functions: Vec<u32>,
+    /// Places of split REL32 words in read-only data.
+    pub relative_words: Vec<u32>,
     pub sda_base: u32,
     pub sda2_base: u32,
     pub stack_size: u32,
@@ -238,6 +244,8 @@ impl Rpx {
             import_branches: HashMap::new(),
             data_pointers: Vec::new(),
             code_pointers: Vec::new(),
+            functions: Vec::new(),
+            relative_words: Vec::new(),
             skipped_relocs: HashMap::new(),
         })
     }
@@ -325,6 +333,7 @@ impl Rpx {
             .data;
         let mut symbols = Vec::new();
         let mut imports = Vec::new();
+        self.functions.clear();
         for raw in symtab.data.as_chunks::<16>().0 {
             let kind = raw[12] & 0xF;
             let shndx = be16(raw, 14) as usize;
@@ -332,6 +341,9 @@ impl Rpx {
             let named = strtab.get(name_offset).is_some_and(|&b| b != 0);
             let undefined = shndx == 0 && named;
             let value = be32(raw, 4).wrapping_add(shifts.get(shndx).copied().unwrap_or(0));
+            if kind == 2 && self.sections.get(shndx).is_some_and(Section::is_code) {
+                self.functions.push(value);
+            }
             let mut import = None;
             if let Some(section) = self.sections.get(shndx)
                 && let Some(lib) = section.import_library()
@@ -387,6 +399,7 @@ impl Rpx {
                 continue;
             }
             let relocs = std::mem::take(&mut self.sections[index].data);
+            let mut halves = Vec::new();
             for raw in relocs.as_chunks::<12>().0 {
                 let offset = be32(raw, 0).wrapping_add(shifts[target]);
                 let info = be32(raw, 4);
@@ -406,7 +419,8 @@ impl Rpx {
                 let at = (offset - section.addr) as usize;
                 let width = match kind {
                     R_PPC_ADDR32 | R_PPC_REL24 | R_PPC_REL14 | R_PPC_EMB_SDA21 => 4,
-                    R_PPC_ADDR16_LO | R_PPC_ADDR16_HI | R_PPC_ADDR16_HA => 2,
+                    R_PPC_ADDR16_LO | R_PPC_ADDR16_HI | R_PPC_ADDR16_HA | R_PPC_GHS_REL16_HI
+                    | R_PPC_GHS_REL16_LO => 2,
                     _ => 0,
                 };
                 if width > 0 && at + width > section.data.len() {
@@ -439,6 +453,19 @@ impl Rpx {
                     R_PPC_ADDR16_HA => {
                         let high = (value.wrapping_add(0x8000) >> 16) as u16;
                         data[at..at + 2].copy_from_slice(&high.to_be_bytes());
+                    }
+                    // elf2rpl splits REL32 into two halfwords with their own places and addends.
+                    R_PPC_GHS_REL16_HI | R_PPC_GHS_REL16_LO => {
+                        let delta = value.wrapping_sub(offset);
+                        let half = if kind == R_PPC_GHS_REL16_HI {
+                            delta >> 16
+                        } else {
+                            delta
+                        };
+                        data[at..at + 2].copy_from_slice(&(half as u16).to_be_bytes());
+                        if section.name == ".rodata" {
+                            halves.push((offset, kind, delta));
+                        }
                     }
                     R_PPC_REL24 | R_PPC_REL14 => {
                         if let Some(import) = symbol.import {
@@ -493,6 +520,16 @@ impl Rpx {
                     other => *self.skipped_relocs.entry(other).or_default() += 1,
                 }
             }
+            halves.sort_unstable();
+            for pair in halves.windows(2) {
+                let (at, kind, delta) = pair[0];
+                if kind == R_PPC_GHS_REL16_HI
+                    && at & 3 == 0
+                    && pair[1] == (at + 2, R_PPC_GHS_REL16_LO, delta)
+                {
+                    self.relative_words.push(at);
+                }
+            }
         }
         Ok(())
     }
@@ -523,6 +560,8 @@ impl Rpx {
             import_branches: HashMap::new(),
             data_pointers: Vec::new(),
             code_pointers: Vec::new(),
+            functions: Vec::new(),
+            relative_words: Vec::new(),
             skipped_relocs: HashMap::new(),
         }
     }
@@ -597,6 +636,44 @@ mod tests {
             false,
         )?;
         Ok(be32(&rpx.sections[0].data, 0))
+    }
+
+    #[test]
+    fn split_relative_offsets_follow_code_and_data_when_rebased() {
+        let mut rpx = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0]);
+        rpx.add_data(0x1000_0000, &[0]);
+        let mut data = relocation(R_PPC_GHS_REL16_HI, 0x1000_0000);
+        data.extend(relocation(R_PPC_GHS_REL16_LO, 0x1000_0002));
+        data[8..12].copy_from_slice(&0xABCDu32.to_be_bytes());
+        data[20..24].copy_from_slice(&0xABCFu32.to_be_bytes());
+        rpx.sections.push(Section {
+            name: ".rela.data".into(),
+            kind: SHT_RELA,
+            flags: 0,
+            addr: 0,
+            size: 24,
+            data,
+            link: 0,
+            info: 1,
+        });
+        let shifts = rpx
+            .place(Shift {
+                code: 0x10_0000,
+                data: 0x2_0000,
+                tables: 0,
+            })
+            .unwrap();
+        rpx.relocate(
+            &[Symbol {
+                value: rpx.entry,
+                ..Symbol::default()
+            }],
+            &shifts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(be32(&rpx.sections[1].data, 0), 0xF20E_ABCD);
+        assert!(rpx.skipped_relocs.is_empty());
     }
 
     #[test]
