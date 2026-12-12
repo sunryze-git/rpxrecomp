@@ -81,6 +81,9 @@ pixel positions, and occlusion queries count guest pixels.
 - These stay at native size: multisampled and 3D targets, draws that sample their own depth buffer,
   formats that cannot be blitted, targets whose scaled size the device does not allow, and below 1x,
   targets under 128 pixels on a side, which are often the last steps of a reduction chain.
+- RADV cannot blit into `D32_SFLOAT_S8_UINT`, the depth format guest depth buffers get, so on RADV a
+  pass with a depth buffer stays at native size. That covers most 3D scenes; until depth and stencil
+  get a resampling path of their own, the scale mostly reaches post-processing and 2D passes there.
 
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
 freed the next time the target is drawn.
