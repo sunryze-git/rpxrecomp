@@ -403,9 +403,10 @@ int32_t import_certificate(const ios::Ioctlv &request) {
     if (key.subtype == kEcc233) target->second.exponent.clear();
     else target->second.exponent.assign(key_bytes + key.size, key_bytes + key.size + kExponentSize);
     target->second.pkey.reset();
-    // ES selects XS for tickets and CP for title metadata (MCP 0x0504cc18).
+    // ES VerifyContainer (0x0504cc18) checks these two bytes for tickets (type 1, XS)
+    // and TMDs (type 0, CP or SP). Type 2 requires MS.
     const uint8_t *name = bytes + signature.block + 0x44;
-    target->second.title_signer = !memcmp(name, "XS", 2) || !memcmp(name, "CP", 2);
+    target->second.title_signer = !memcmp(name, "XS", 2) || !memcmp(name, "CP", 2) || !memcmp(name, "SP", 2);
     return ios::kOk;
 }
 

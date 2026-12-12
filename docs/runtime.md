@@ -310,7 +310,7 @@ launch it into the process's RAM partition, as the console's kernel does (`launc
 `runtime/iosu_ipc.cpp`). That sets the title the process's requests carry, its policies and its file
 system access. MCP requires the title's ES ticket in `slc/rights`. Settings > Advanced > Allow
 fake-signed titles is on by default for NANDs with titles installed by homebrew. The host accepts
-signature mismatches from MCP for tickets (XS) and title metadata (CP), as on a console running
+signature mismatches from MCP for tickets (XS) and title metadata (CP or SP), as on a console running
 Mocha. Certificate chains, device IDs and content hashes are still checked. Turn the setting off
 and restart Cafe, or set `RECOMP_ALLOW_FAKESIGNED=0`, to require valid signatures.
 A title whose TMD has no certificate chain
