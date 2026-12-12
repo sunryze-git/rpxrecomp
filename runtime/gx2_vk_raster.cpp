@@ -283,8 +283,10 @@ struct PipelineChoice {
     bool is_settled() const { return !optimized.valid(); }
 };
 using Future = std::shared_future<std::shared_ptr<PipelineChoice>>;
+using PipelinePromise = std::promise<std::shared_ptr<PipelineChoice>>;
 struct PipelineSlot {
     Future future;
+    bool from_archive{};
     PipelinePtr ready;
     bool settled{};
     uint64_t last_used{};
@@ -309,6 +311,8 @@ struct WarmArchive {
     std::mutex lock;
     std::mutex save_lock;
     std::map<WarmPipelineKey,Future> ready;
+    std::deque<WarmPipelineKey> completed;
+    const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
     std::map<StageDigest,TranslatedVs> prewarmed_vs;
     std::map<StageDigest,TranslatedPs> prewarmed_ps;
     std::set<WarmPipelineKey> recipe_keys;
@@ -317,6 +321,21 @@ struct WarmArchive {
     size_t dirty_since_save{};
     bool save_pending{};
     WarmArchive(Device &device, uint64_t title) : file(device,title) {}
+    void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
+        std::lock_guard guard(lock);
+        completed.push_back(key);
+        promise.set_value(std::move(choice));
+        // In-flight builds must remain discoverable even during a burst of prewarming.
+        if (completed.size() > completed_limit) {
+            ready.erase(completed.front());
+            completed.pop_front();
+        }
+    }
+    void fail(const WarmPipelineKey &key, PipelinePromise &promise) {
+        std::lock_guard guard(lock);
+        ready.erase(key);
+        promise.set_exception(std::current_exception());
+    }
     void save_snapshot(Device &device) {
         std::vector<WarmPipelineRecipe> snapshot;
         {
@@ -1295,17 +1314,19 @@ struct Raster::Impl {
                 archive.prewarmed_ps.try_emplace(saved.key.fragment, saved.fragment);
                 WarmPipelineRecipe copy = saved;
                 archive.recipes.push_back(std::move(saved));
-                auto key = copy.key;
-                auto fut = compiler.schedule([this,recipe=std::move(copy)] {
+                auto promise = std::make_shared<PipelinePromise>();
+                {
+                    std::lock_guard guard(archive.lock);
+                    archive.ready.emplace(copy.key,promise->get_future().share());
+                }
+                compiler.post([this,recipe=std::move(copy),promise=std::move(promise)] {
                     try {
-                        return build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                        auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
+                        archive.complete(recipe.key,*promise,std::move(choice));
                     } catch (...) {
-                        std::lock_guard lock(archive.lock);
-                        archive.ready.erase(recipe.key);
-                        throw;
+                        archive.fail(recipe.key,*promise);
                     }
                 });
-                archive.ready.emplace(key, std::move(fut));
             }
         }
     }
@@ -1409,7 +1430,8 @@ struct Raster::Impl {
         return it->second.task;
     }
 
-    Future request_pipeline(Program &program,const PipelineState &state) {
+    Future request_pipeline(Program &program,const PipelineState &state, bool &from_archive) {
+        from_archive = false;
         std::optional<WarmPipelineKey> key;
         if (archive.file.enabled()) {
             if (!program.digests) {
@@ -1423,17 +1445,21 @@ struct Raster::Impl {
             key = WarmPipelineKey{program.digests->first,program.digests->second,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
+                from_archive = true;
                 return found->second;
             }
         }
         if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
         if (!program.compiled_ps) program.compiled_ps = compile(program.ps,pixel_modules,archive.prewarmed_ps);
-        auto pipe_promise = std::make_shared<std::promise<std::shared_ptr<PipelineChoice>>>();
+        auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
             std::lock_guard lock(archive.lock);
             auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future);
-            if (!inserted) return it->second;
+            if (!inserted) {
+                from_archive = true;
+                return it->second;
+            }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);
         auto vs_task = program.compiled_vs;
@@ -1470,16 +1496,14 @@ struct Raster::Impl {
                             }
                         }
                     }
-                    pipe_promise->set_value(std::move(choice));
                     if (trigger_save) {
                         compiler.post([this] { archive.save_snapshot(device); }, true);
                     }
+                    if (key) archive.complete(*key,*pipe_promise,std::move(choice));
+                    else pipe_promise->set_value(std::move(choice));
                 } catch (...) {
-                    if (key) {
-                        std::lock_guard lock(archive.lock);
-                        archive.ready.erase(*key);
-                    }
-                    pipe_promise->set_exception(std::current_exception());
+                    if (key) archive.fail(*key,*pipe_promise);
+                    else pipe_promise->set_exception(std::current_exception());
                 }
             });
         };
@@ -3048,7 +3072,7 @@ struct Raster::Impl {
                     }
                 }
                 ++counts.pipelines;
-                slot.future = request_pipeline(prog,state);
+                slot.future = request_pipeline(prog,state,slot.from_archive);
             }
             prog.last_state = state;
             prog.last_slot = &slot;
@@ -3057,6 +3081,15 @@ struct Raster::Impl {
             slot_ptr->last_used = ++prog.pipeline_epoch;
         }
         auto &slot = *slot_ptr;
+        // A draw can retain an in-flight prewarm even after the archive drops a failed build.
+        if (slot.from_archive && slot.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            slot.from_archive = false;
+            try {
+                slot.future.get();
+            } catch (...) {
+                slot.future = request_pipeline(prog,state,slot.from_archive);
+            }
+        }
         // A sampled render target, BC block alias or feedback snapshot needs its
         // producer first. Independent uploads populate new immutable images.
         auto samples_pending = [&](uint16_t tex_mask, const Texture *textures, const bool *bound) {

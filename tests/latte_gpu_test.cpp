@@ -38,6 +38,11 @@ std::set<VkQueryPool> occlusion_pools;
 unsigned allocated_occlusion_pools{};
 bool imprecise_occlusion{};
 std::atomic<bool> reject_fragment{};
+std::atomic<bool> reject_prewarm{}, prewarm_failure_released{};
+struct PrewarmFailure : std::invalid_argument {
+    PrewarmFailure() : std::invalid_argument("fixture prewarm failure") {}
+    ~PrewarmFailure() override { prewarm_failure_released = true; }
+};
 thread_local bool fail_staging{};
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
@@ -121,6 +126,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDev
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache,
     uint32_t count, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *alloc, VkPipeline *out) {
     const bool optimize = info->flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+    if (!optimize && reject_prewarm.exchange(false)) {
+        std::unique_lock lock(pipeline_mutex);
+        entered_pipeline = true;
+        pipeline_ready.notify_all();
+        assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] { return !hold_pipeline; }));
+        throw PrewarmFailure{};
+    }
     if (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) ++libraries_created;
     else if (!optimize) ++base_pipelines_created;
     for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext)
@@ -1698,6 +1710,56 @@ void program_retention(latte::Processor &cp) {
     assert(before == 3 && base_pipelines_created == 4);
 }
 
+void pipeline_archive_retry(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t title = 4;
+    const auto render = [&](Raster &raster, Recorder &rec, Resources &resources, unsigned channel) {
+        gpu_word(ps,0);
+        gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (4<<6) | (5<<9) | (1u<<(3*channel)));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        std::array<uint8_t,4> expected{0,0,0,255};
+        expected[channel] = 255;
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
+    };
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        render(raster,rec,resources,0);
+    }
+    Recorder rec(device);
+    Resources resources(device,rec);
+    {
+        std::lock_guard lock(pipeline_mutex);
+        entered_pipeline = false;
+        hold_pipeline = true;
+        reject_prewarm = true;
+    }
+    setenv("RECOMP_LATTE_SYNC_SHADERS","0",1);
+    Raster raster(device,rec,resources,title);
+    setenv("RECOMP_LATTE_SYNC_SHADERS","1",1);
+    {
+        std::unique_lock lock(pipeline_mutex);
+        assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] { return entered_pipeline; }));
+    }
+    // Capture the pending future in a program slot before the compiler fails.
+    raster.draw(state,4,3,0,0,0,1);
+    {
+        std::lock_guard lock(pipeline_mutex);
+        hold_pipeline = false;
+    }
+    pipeline_ready.notify_all();
+    raster.flush();
+    assert(!prewarm_failure_released);
+    const auto before = base_pipelines_created.load();
+    for (unsigned channel : {0u,1u,2u,0u}) render(raster,rec,resources,channel);
+    assert(prewarm_failure_released);
+    assert(base_pipelines_created == before + 4);
+}
+
 void startup_precompile(latte::Processor &cp, bool warm) {
     auto &device = display::open_vulkan().device;
     const bool gpl = device.fast_pipeline_link;
@@ -1713,6 +1775,7 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
     const bool shaderc = emitter && std::string_view(emitter) == "shaderc";
     assert(base_pipelines_created == 1 && fixture_stage_compiles == (!warm && shaderc ? 2 : 0));
+    if (warm) pipeline_archive_retry(device);
 }
 
 void occlusion_reset(latte::Processor &cp) {
@@ -3890,6 +3953,7 @@ int main(int argc, char **argv) {
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
     setenv("RECOMP_LATTE_SYNC_SHADERS", async ? "0" : "1", 1);
     setenv("RECOMP_LATTE_CACHE_DIR","",0);
+    if (argc == 2 && !strcmp(argv[1],"prewarm-hit")) setenv("RECOMP_VK_TEST_SMALL_CACHE","1",1);
     formats_and_indices();
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     Process process;
