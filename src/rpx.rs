@@ -96,8 +96,10 @@ pub struct Rpx {
     pub imports: Vec<Import>,
     /// Branch instruction address to import index.
     pub import_branches: HashMap<u32, usize>,
-    /// Absolute addresses stored in the image by relocations.
-    pub pointers: Vec<u32>,
+    /// Absolute addresses stored in the image by relocations, and R_PPC_ADDR16_LO ones outside code.
+    pub data_pointers: Vec<u32>,
+    /// Addresses materialized by instructions with R_PPC_ADDR16_LO.
+    pub code_pointers: Vec<u32>,
     pub sda_base: u32,
     pub sda2_base: u32,
     pub stack_size: u32,
@@ -215,7 +217,8 @@ impl Rpx {
             sections,
             imports: Vec::new(),
             import_branches: HashMap::new(),
-            pointers: Vec::new(),
+            data_pointers: Vec::new(),
+            code_pointers: Vec::new(),
             skipped_relocs: HashMap::new(),
         };
         let symbols = rpx.read_symbols(&shifts, data_exports)?;
@@ -362,11 +365,15 @@ impl Rpx {
                     R_PPC_NONE => {}
                     R_PPC_ADDR32 => {
                         data[at..at + 4].copy_from_slice(&value.to_be_bytes());
-                        self.pointers.push(value);
+                        self.data_pointers.push(value);
                     }
                     R_PPC_ADDR16_LO => {
                         data[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
-                        self.pointers.push(value);
+                        if section.is_code() {
+                            self.code_pointers.push(value);
+                        } else {
+                            self.data_pointers.push(value);
+                        }
                     }
                     R_PPC_ADDR16_HI => {
                         data[at..at + 2].copy_from_slice(&((value >> 16) as u16).to_be_bytes());
@@ -438,7 +445,8 @@ impl Rpx {
             }],
             imports: Vec::new(),
             import_branches: HashMap::new(),
-            pointers: Vec::new(),
+            data_pointers: Vec::new(),
+            code_pointers: Vec::new(),
             skipped_relocs: HashMap::new(),
         }
     }

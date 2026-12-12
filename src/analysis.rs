@@ -79,7 +79,9 @@ impl<'a> Program<'a> {
     /// GHS switches jump into a table of `b` instructions placed right after the `bctr`; GCC
     /// switches add an offset from a table in data to the table's address.
     fn find_switches(&mut self) {
-        let table_bases: BTreeSet<u32> = self.rpx.pointers.iter().copied().collect();
+        // Only instructions materialize a table base: a vtable can point to a branch thunk that
+        // follows a virtual tail call.
+        let table_bases: BTreeSet<u32> = self.rpx.code_pointers.iter().copied().collect();
         let sites: Vec<u32> = self
             .code_addresses()
             .filter(|&(_, w)| w == ppc::BCTR)
@@ -89,7 +91,6 @@ impl<'a> Program<'a> {
         for site in sites {
             let table = site + 4;
             let mut cases = Vec::new();
-            // An exported function can start right after a bctr with a branch.
             if table_bases.contains(&table) && !exports.contains(&table) {
                 let limit = self.switch_bound(site).unwrap_or(u32::MAX);
                 while (cases.len() as u32) < limit {
@@ -227,8 +228,9 @@ impl<'a> Program<'a> {
         let switch_tables: BTreeSet<u32> = self.switches.keys().map(|site| site + 4).collect();
         entries.extend(
             self.rpx
-                .pointers
+                .data_pointers
                 .iter()
+                .chain(&self.rpx.code_pointers)
                 .filter(|target| !switch_tables.contains(target)),
         );
         entries.retain(|&addr| self.word(addr).is_some());
