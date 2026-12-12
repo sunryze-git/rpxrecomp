@@ -62,6 +62,8 @@ struct Handle {
     Node *node = nullptr;
     ios::Device *device = nullptr;
     int32_t fd = -1;
+    uint64_t title = 0;
+    uint32_t group = 0;
 };
 // The handles of each client: IOSU processes 0 to 13, then the PowerPC processes.
 std::array<std::array<Handle, kHandleSlots>, kClientCount> &g_handles =
@@ -121,6 +123,8 @@ Handle *reserve_handle(uint32_t client) {
     auto free = std::find_if(slots.begin(), slots.end(), [](const Handle &h) { return h.state == Handle::State::Free; });
     if (free == slots.end()) return nullptr;
     *free = Handle{Handle::State::Opening, (uint32_t)(free - slots.begin()) | ((g_handle_generation++ << 12) & 0x7FFFFFFF)};
+    free->title = g_client_titles[client];
+    free->group = g_client_groups[client];
     return &*free;
 }
 
@@ -204,9 +208,12 @@ int32_t send_request(uint32_t client, Handle *handle, const Manager &manager, ui
     ist32(address + kFd, handle && command != kOpen ? handle->fd : 0);
     ist32(address + kCpu, client < kProcessCount ? 0 : 1);
     ist32(address + kClientPid, client);
-    ist32(address + kTitleId, (uint32_t)(g_client_titles[client] >> 32));
-    ist32(address + kTitleId + 4, (uint32_t)g_client_titles[client]);
-    ist32(address + kGroupId, g_client_groups[client]);
+    // A late close can belong to the previous title in this partition.
+    const bool closing = handle && command == kClose && client >= kProcessCount;
+    uint64_t title = closing ? handle->title : g_client_titles[client];
+    ist32(address + kTitleId, (uint32_t)(title >> 32));
+    ist32(address + kTitleId + 4, (uint32_t)title);
+    ist32(address + kGroupId, closing ? handle->group : g_client_groups[client]);
     for (uint32_t i = 0; i < 5; i++) ist32(address + kArgs + 4 * i, args[i]);
     if (command == kIoctlv) copy_vectors(address, args[3], args[1] + args[2]);
     // The kernel's own opens have no name in IOSU memory: it goes where an ioctlv's vectors would.
@@ -304,6 +311,29 @@ int32_t settle(uint32_t command, Handle *handle, int32_t result) {
     }
     if (command == kClose) *handle = Handle{};
     return result;
+}
+
+// An exited client cannot retry. Keep its descriptor until the manager accepts a close or
+// unregisters. The generation also protects a slot reused while the runtime lock was held.
+struct PendingClose {
+    uint32_t client;
+    int32_t value;
+};
+auto &g_pending_closes = *new std::vector<PendingClose>;
+
+bool try_close(PendingClose close) {
+    int32_t error;
+    Handle *handle = find_handle(close.client, close.value, error);
+    if (!handle || !handle->manager) return true;
+    int32_t result = send_request(close.client, handle, *handle->manager, kClose, {}, {});
+    if (result == kFull || result == kNoRequest) return false;
+    if (result < 0) settle(kClose, handle, result);
+    return true;
+}
+
+void close_on_exit(uint32_t client, int32_t value) {
+    PendingClose close{client, value};
+    if (!try_close(close)) g_pending_closes.push_back(close);
 }
 
 // The longest prefix of the path that a manager or the kernel serves.
@@ -512,6 +542,7 @@ int32_t reply(Lock &lock, uint32_t pid, uint32_t address, int32_t result) {
     Request done = std::move(request);
     request = Request{};
     mark_request_free(index);
+    ipc_retry_closes();
     complete(lock, done.completion, settle(done.command, done.handle, result));
     return kOk;
 }
@@ -540,7 +571,7 @@ uint32_t bridge_client(const Process &process) {
 // IOSU block that holds its buffers, each copied back when the manager replies.
 struct Call {
     ios::Request request;
-    Process *process = nullptr;
+    uint64_t instance = 0;
     uint32_t command = 0;
     struct Block {
         uint32_t iosu, ppc, size;
@@ -580,12 +611,14 @@ struct Call {
 
 // The manager's reply: the buffers go back, as the console's PowerPC sees what IOSU wrote, and the
 // request is answered. The process may have ended meanwhile; its memory may then be another's.
-void finish(Lock &lock, Call &call, int32_t result) {
-    outside(lock, [&] {
-        if (call.process->exiting) return;
-        ProcessScope scope(call.process);
+void finish(Lock &lock, Call &call, uint32_t client, int32_t result) {
+    bool delivered = outside(lock, [&] {
+        Process *process = process_by_instance(call.instance);
+        if (!process || process->exiting) return false;
+        ProcessScope scope(process);
         call.copy_back();
         if (!call.request.message && !call.request.callback) {
+            if (call.command == kOpen && result >= 0) ios::answer_open(call.request, result);
             call.done = true;
             call.result = result;
             sched_notify(&call);
@@ -594,8 +627,10 @@ void finish(Lock &lock, Call &call, int32_t result) {
         } else {
             ios::answer(call.request, result);
         }
+        return true;
     });
     call.release();
+    if (!delivered && call.command == kOpen && result >= 0) close_on_exit(client, result);
 }
 
 // Sends a PowerPC request. One that came through coreinit's IPC driver or an asynchronous ioctl is
@@ -604,14 +639,14 @@ void finish(Lock &lock, Call &call, int32_t result) {
 int32_t forward(Lock &lock, std::shared_ptr<Call> call, uint32_t client, Handle *handle,
                 const std::array<uint32_t, 5> &args) {
     Completion completion;
-    completion.done = [call](Lock &lock, int32_t result) { finish(lock, *call, result); };
+    completion.done = [call, client](Lock &lock, int32_t result) { finish(lock, *call, client, result); };
     int32_t result = send_request(client, handle, *handle->manager, call->command, args, std::move(completion));
     if (result < 0) {
         settle(call->command, handle, result);
         call->release();
         return result;
     }
-    if (call->process->exiting) return kOk;
+    if (current_process().exiting) return kOk;
     if (call->request.message || call->request.callback) return ios::kKeep;
     lock.unlock();
     while (!call->done) sched_wait(call.get());
@@ -622,7 +657,7 @@ int32_t forward(Lock &lock, std::shared_ptr<Call> call, uint32_t client, Handle 
 std::shared_ptr<Call> make_call(uint32_t command) {
     auto call = std::make_shared<Call>();
     call->request = ios::current_request();
-    call->process = &current_process();
+    call->instance = current_process().instance;
     call->command = command;
     return call;
 }
@@ -636,7 +671,7 @@ public:
         const Manager *manager = longest_prefix(g_managers, name, length);
         if (!manager) return kNotFound;
         auto call = make_call(kOpen);
-        uint32_t client = bridge_client(*call->process);
+        uint32_t client = bridge_client(current_process());
         const Policy *policy = find_policy(client, manager->key);
         if (!policy) return kAccess;
         Handle *handle = reserve_handle(client);
@@ -655,8 +690,12 @@ public:
     }
     int32_t close(int32_t fd) override {
         Lock lock(g_kernel);
+        uint32_t client = bridge_client(current_process());
+        if (current_process().exiting) {
+            close_on_exit(client, fd);
+            return kOk;
+        }
         auto call = make_call(kClose);
-        uint32_t client = bridge_client(*call->process);
         int32_t error;
         Handle *handle = find_handle(client, fd, error);
         return handle ? forward(lock, call, client, handle, {}) : error;
@@ -664,7 +703,7 @@ public:
     int32_t ioctl(int32_t fd, const ios::Ioctl &request) override {
         Lock lock(g_kernel);
         auto call = make_call(kIoctl);
-        uint32_t client = bridge_client(*call->process);
+        uint32_t client = bridge_client(current_process());
         int32_t error;
         Handle *handle = find_handle(client, fd, error);
         if (!handle) return error;
@@ -701,7 +740,7 @@ public:
     int32_t ioctlv(int32_t fd, const ios::Ioctlv &request) override {
         Lock lock(g_kernel);
         auto call = make_call(kIoctlv);
-        uint32_t client = bridge_client(*call->process);
+        uint32_t client = bridge_client(current_process());
         int32_t error;
         Handle *handle = find_handle(client, fd, error);
         if (!handle) return error;
@@ -908,6 +947,10 @@ void request_ppc_startup(std::function<void(int32_t)> done) {
     });
 }
 
+void ipc_retry_closes() {
+    if (!g_pending_closes.empty()) std::erase_if(g_pending_closes, try_close);
+}
+
 void ipc_init(uint32_t recompiled) {
     g_recompiled = recompiled;
     // Every client has key 0, as in a running console's kernel. The kernel's startup (0x0812a944)
@@ -1055,6 +1098,7 @@ bool ipc_syscall(Lock &lock, ARMContext *c, uint32_t number, int32_t &result) {
             }
         }
         g_managers.erase(found);
+        ipc_retry_closes();
         for (Request &request : pending) complete(lock, request.completion, kUnregistered);
         return true;
     }
