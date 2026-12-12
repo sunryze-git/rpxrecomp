@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod arm;
 pub mod emit;
+mod exception;
 pub mod iosu;
 pub mod nand;
 pub mod output;

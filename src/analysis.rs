@@ -285,6 +285,7 @@ impl<'a> Program<'a> {
         entries.extend(host_entries);
         entries.insert(self.rpx.entry);
         entries.extend(&self.rpx.functions);
+        entries.extend(self.rpx.landing_pads.values());
         for (addr, word) in self.code_addresses() {
             if let Flow::Call(target) | Flow::CondCall(target) = ppc::flow(word, addr)
                 && target != addr + 4

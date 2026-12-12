@@ -116,6 +116,8 @@ pub struct Rpx {
     pub functions: Vec<u32>,
     /// Places of split REL32 words in read-only data.
     pub relative_words: Vec<u32>,
+    /// Calls covered by GCC exception handling, mapped to their landing pads.
+    pub landing_pads: HashMap<u32, u32>,
     pub sda_base: u32,
     pub sda2_base: u32,
     pub stack_size: u32,
@@ -246,6 +248,7 @@ impl Rpx {
             code_pointers: Vec::new(),
             functions: Vec::new(),
             relative_words: Vec::new(),
+            landing_pads: HashMap::new(),
             skipped_relocs: HashMap::new(),
         })
     }
@@ -273,7 +276,9 @@ impl Rpx {
 
     pub fn link(&mut self, shifts: &[u32], data_exports: &DataExports) -> Result<(), String> {
         let symbols = self.read_symbols(shifts, data_exports)?;
-        self.relocate(&symbols, shifts, false)
+        self.relocate(&symbols, shifts, false)?;
+        self.landing_pads = crate::exception::landing_pads(&self.sections);
+        Ok(())
     }
 
     /// Export tables: a count, a signature, then (address, name offset) pairs.
@@ -562,6 +567,7 @@ impl Rpx {
             code_pointers: Vec::new(),
             functions: Vec::new(),
             relative_words: Vec::new(),
+            landing_pads: HashMap::new(),
             skipped_relocs: HashMap::new(),
         }
     }

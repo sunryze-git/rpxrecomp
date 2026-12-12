@@ -121,6 +121,7 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 // that saved this LR and r1, as that setjmp's second return.
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);
 __attribute__((visibility("hidden"), cold)) void ppc_guest_longjmp(PPCContext *c);
+__attribute__((visibility("hidden"))) int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad);
 static inline void ppc_guest_return(PPCContext *c, uint32_t lr, uint32_t r1) {
     if (__builtin_expect(c->lr != lr || c->r[1] != r1, 0)) ppc_guest_longjmp(c);
 }
@@ -428,13 +429,31 @@ static void ppc_guest_jumps_keep(void *frame, jmp_buf *point) {
 }
 
 // A frame deeper than this call's has returned, so its records go.
-void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
+static void ppc_guest_record(uint32_t r1, uint32_t target, jmp_buf *point, void *frame) {
     ppc_guest_jumps_keep(frame, point);
     if (ppc_guest_jump_count == PPC_GUEST_JUMPS) {
         memmove(ppc_guest_jumps, ppc_guest_jumps + 1, sizeof ppc_guest_jumps - sizeof *ppc_guest_jumps);
         ppc_guest_jump_count--;
     }
-    ppc_guest_jumps[ppc_guest_jump_count++] = (PPCGuestJump){c->r[1], c->lr, point, frame};
+    ppc_guest_jumps[ppc_guest_jump_count++] = (PPCGuestJump){r1, target, point, frame};
+}
+
+void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
+    ppc_guest_record(c->r[1], c->lr, point, frame);
+}
+
+// The guest unwinder returns to the landing pad with the protected call's stack pointer.
+int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad) {
+    jmp_buf point;
+    void *frame = __builtin_frame_address(0);
+    if (_setjmp(point)) {
+        ppc_guest_jumps_keep(frame, &point);
+        return 1;
+    }
+    ppc_guest_record(c->r[1], pad, &point, frame);
+    fn(c);
+    ppc_guest_jumps_keep(frame, &point);
+    return 0;
 }
 
 // The context already holds what the guest longjmp restored; the setjmp site loads it.
