@@ -187,6 +187,31 @@ first, take effect with the next draw and are kept for the next start. Restore p
   and stencil, so later passes that depend on them behave as before. Only its color is missing, and an
   offscreen target keeps what it held before the draw.
 
+## Hacks
+
+Settings > Graphics > Hacks holds options that trade accuracy for speed. They are off by default, take
+effect the next time a texture is rebuilt and can break games. Restore in Graphics turns them off again.
+
+- Fast cube maps. Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and
+  sample the cube between faces. The first sample writes the drawn faces back to guest memory, and from
+  then on the renderer no longer treats the target as the only copy of those faces. Each later sample
+  reads the target back and uploads the whole cube with all its mips again. With the hack, a cube map
+  level whose six faces a target drew is copied from the target on the GPU, as if no face had been
+  written back. A face that changed in guest memory without the renderer noticing then shows the
+  target's older pixels. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) sets it and overrides the setting.
+
+Measured on RADV with `RECOMP_FRAME_CLOCK=1`, three runs each, the hack off and on:
+
+| Loading frames | Hack | Readbacks | Readback wait | Uploads | Submits | Frame interval |
+|---|---|---|---|---|---|---|
+| Splatoon boot, two frames | Off | 220, 39 MB | 31-36 ms | 452 MB | 224-225 | 181-200 ms each |
+| Splatoon boot, two frames | On | 16, 29 MB | 3.7-5.5 ms | 8 MB | 20-21 | 45-48 ms, then 80-155 ms |
+| Mario Kart 8 title, one frame | Off | 98, 3.3 MB | 10.8-14.3 ms | 50 MB | 100 | 68-72 ms |
+| Mario Kart 8 title, one frame | On | 8, 2.0 MB | 0.8-1.0 ms | 1 MB | 11 | 39-52 ms |
+
+The captures at Splatoon frame 1500 and Mario Kart 8 frame 400 matched with the hack on and off, pixel
+for pixel, in the runs that reached the same screen.
+
 ## GX2 modes
 
 `--gx2 real` is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. GX2 and

@@ -72,6 +72,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
 	RECOMP_VK_VALIDATION=1 $< render-to-mip
 	RECOMP_VK_VALIDATION=1 $< cube-mips
+	RECOMP_VK_VALIDATION=1 $< fast-cube-maps
 	RECOMP_VK_VALIDATION=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 $< array-slice-2d-view

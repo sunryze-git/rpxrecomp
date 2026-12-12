@@ -1,4 +1,5 @@
 #include "gx2_vk_resources.h"
+#include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include "latte_cp.h"
 #include "latte_formats.h"
@@ -2417,7 +2418,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
         const auto &image = *target->image;
         const auto drawn_addr = level_addressing(target->layout,0);
         if (cube) {
-            if (image.info.layers != 6 || drawn_addr.height != want.height || !target->owned.contains(span)) continue;
+            if (image.info.layers != 6 || drawn_addr.height != want.height ||
+                (!fast_cube_maps() && !target->owned.contains(span))) continue;
             bool complete = true;
             for (uint32_t face = 0; face < 6; ++face) complete &= target->planes.contains({0,face});
             if (!complete) continue;
