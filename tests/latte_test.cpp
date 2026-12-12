@@ -54,6 +54,22 @@ uint32_t put(uint32_t addr, std::initializer_list<uint32_t> words) {
     }
     return words.size();
 }
+void register_side_effects() {
+    latte::Processor cp(map, clock_value);
+    cp.write(0x288E0, 1);
+    cp.write(0x28380, 7);
+    cp.dirty.vs_regs = false;
+    auto gen = cp.dirty.shader_regs_gen;
+    cp.write(0x288E0, 1);
+    assert(cp.read(0x28380) == 0xFF && cp.dirty.vs_regs && cp.dirty.shader_regs_gen != gen);
+
+    cp.dirty.sampler[0] = 0;
+    uint32_t n = put(0x100, {0x10000u + 0x3BFFCu / 4, 0, 7});
+    uint64_t stamp;
+    assert(cp.submit({ram + 0x100, n * 4}, 0, stamp));
+    assert(cp.pump(10) == Result::Idle);
+    assert(cp.read(0x3C000) == 7 && (cp.dirty.sampler[0] & 1));
+}
 void nested_fence() {
     latte::Processor cp(map, clock_value);
     uint32_t size = put(0x200, {
@@ -296,6 +312,7 @@ void invalid(std::initializer_list<uint32_t> words) {
 
 int main() {
     performance_overlay();
+    register_side_effects();
     nested_fence();
     command_buffer_read_pointer();
     registers_and_draws();
