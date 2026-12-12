@@ -157,7 +157,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/discord_test
+check: $(BUILD)/preferences_test $(BUILD)/discord_test $(BUILD)/process_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -178,6 +178,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/preferences_test
 	$(BUILD)/discord_test
 	$(BUILD)/coreinit_test
+	$(BUILD)/process_test
 
 # The Menu golden needs the locally prepared real bundles and private test NAND.
 check-latte-menu:
@@ -227,6 +228,10 @@ $(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp
 $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
+
+$(BUILD)/process_test: process_test.cpp ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp -lpthread -ldl
 
 $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)

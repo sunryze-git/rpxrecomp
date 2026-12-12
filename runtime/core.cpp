@@ -221,6 +221,10 @@ Process::~Process() {
     std::erase(g_processes, this);
     const auto &types = process_local_types();
     for (size_t i = 0; i < types.size(); i++) types[i].destroy(locals[i]);
+    if (code_table && *bundle->code_table == code_table) {
+        *bundle->code_table = nullptr;
+        *bundle->code_size = 0;
+    }
     free(code_table);
 }
 
@@ -756,15 +760,18 @@ const RecompBundle *load_program(const std::string &path) {
 Process *create_program(const RecompBundle *bundle) {
     // A new process takes the address space of an ended one in its slot. Wait until its threads
     // and contexts have stopped and release its renderer state before unmapping.
-    for (size_t i = 0; i < processes().size(); ++i) {
-        Process *old = processes()[i];
-        if (!old->exiting || old->mem != (uint8_t *)bundle->mem_base) continue;
-        wait_threads_stopped(*old);
-        kernel::wait_contexts_stopped(*old);
+    for (Process *old : processes()) {
         if (old->mem != (uint8_t *)bundle->mem_base) continue;
+        // A waiter can exit without returning from sched_wait. Claim only for the renderer
+        // release, which may temporarily drop the runtime lock without running exit checks.
+        if (!old->exiting || !wait_threads_stopped(*old) || !kernel::wait_contexts_stopped(*old) || old->reclaiming)
+            return nullptr;
+        old->reclaiming = true;
         gx2::release_process(*old);
+        if (g_summary) print_import_summary(*old);
         munmap(old->mem, 1ull << 32);
-        old->mem = nullptr;
+        delete old;
+        break;
     }
     Process *process = new Process;
     process->bundle = bundle;

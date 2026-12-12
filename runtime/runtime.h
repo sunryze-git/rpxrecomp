@@ -127,6 +127,7 @@ struct Process {
     Arena system_arena;
     // Set when the process ends: its threads stop for good the next time they enter the runtime.
     std::atomic<bool> exiting{false};
+    bool reclaiming = false;
     GatherPipe gather[3];
     void *locals[kMaxLocals] = {};
     // An IOSU process to the host's devices (iosu_ipc.cpp): IOSU's memory and no PowerPC code.
@@ -364,8 +365,8 @@ void sched_sleep(uint64_t ticks);
 void stop_thread_if_exiting();
 // End the host through its display loop. Called under the runtime lock.
 [[noreturn]] void request_host_exit(int status);
-// With the runtime lock held: waits until every host thread of an exiting process has stopped.
-void wait_threads_stopped(Process &process);
+// Waits under the runtime lock for all host threads to stop. False if another caller reclaimed the slot.
+bool wait_threads_stopped(Process &process);
 // Starts a process's main thread, which runs its program.
 void start_program(Process *process);
 // With the runtime lock held: whether the message queue at a guest address is empty, and a

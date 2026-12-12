@@ -156,8 +156,8 @@ void wake_cores(Process &process);
 void end_contexts(Process &process);
 // With the runtime lock held: the calling vehicle stops for good when its process is exiting.
 void stop_context_if_exiting();
-// With the runtime lock held: waits until every vehicle of an exiting process has stopped.
-void wait_contexts_stopped(Process &process);
+// Waits under the runtime lock for all vehicles to stop. False if another caller reclaimed the slot.
+bool wait_contexts_stopped(Process &process);
 // Registers the host drivers with the calling process's coreinit. Needs the runtime lock.
 void register_drivers(PPCContext *c);
 // An answer to an IPC message of the calling process's core waits for the core's IPC callback as an

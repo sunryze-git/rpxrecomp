@@ -932,9 +932,14 @@ GuestThread *create_main_thread(uint32_t entry) {
 
 void stop_thread_if_exiting() { stop_if_exiting(); }
 
-void wait_threads_stopped(Process &process) {
+bool wait_threads_stopped(Process &process) {
+    uint64_t instance = process.instance;
     ThreadTables &tables = g_tables.of(process);
-    while (tables.host_threads) sched_wait(&tables.host_threads);
+    while (tables.host_threads) {
+        sched_wait(&tables.host_threads);
+        if (!process_by_instance(instance)) return false;
+    }
+    return true;
 }
 
 void start_program(Process *process) {
