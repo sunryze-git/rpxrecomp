@@ -98,8 +98,8 @@ bool verify_servers() {
 // An entry of the console's certificate store.
 struct StoredCert {
     uint32_t type = 0, properties = 0, groups = 0;
-    // The certificate's host path, then for a client certificate its encrypted key's.
-    std::vector<std::string> paths;
+    // The certificate's host path. A client certificate's encrypted key follows it in the metadata.
+    std::string path;
 };
 constexpr uint32_t kServerCa = 1, kClientCert = 2;
 // The entries the store lets titles export. Client certificate 8 is the WOOD one that "is not
@@ -141,14 +141,10 @@ const std::map<uint32_t, StoredCert> &stored_certs() {
             StoredCert entry{(uint32_t)strtoul(fields["type"].c_str(), nullptr, 0),
                              (uint32_t)strtoul(fields["properties"].c_str(), nullptr, 0),
                              (uint32_t)strtoul(fields["groups"].c_str(), nullptr, 0)};
-            std::istringstream paths(fields["paths"]);
-            std::string path;
-            while (std::getline(paths, path, ',')) {
-                NandPath resolved = nand().resolve(view, content + path, NandIntent::Read);
-                if (resolved.status != NandStatus::Ok) break;
-                entry.paths.push_back(resolved.host);
-            }
-            if (entry.paths.empty()) continue;
+            std::string first = fields["paths"].substr(0, fields["paths"].find(','));
+            NandPath resolved = nand().resolve(view, content + first, NandIntent::Read);
+            if (resolved.status != NandStatus::Ok) continue;
+            entry.path = resolved.host;
             found[strtoul(fields["id"].c_str(), nullptr, 10)] = std::move(entry);
         }
         return found;
@@ -173,7 +169,7 @@ const StoredCert *stored_cert(uint32_t id, uint32_t type) {
 }
 
 X509 *load_stored(const StoredCert &stored) {
-    std::ifstream file(stored.paths[0], std::ios::binary);
+    std::ifstream file(stored.path, std::ios::binary);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     return data.empty() ? nullptr : parse_cert(data.data(), data.size());
 }
@@ -203,6 +199,7 @@ EVP_PKEY *stand_in_key() {
 const std::vector<uint8_t> &stand_in_key_der() {
     static const std::vector<uint8_t> der = [] {
         std::vector<uint8_t> bytes;
+        if (!stand_in_key()) return bytes;
         int size = i2d_PrivateKey(stand_in_key(), nullptr);
         if (size > 0) {
             bytes.resize(size);
