@@ -2439,6 +2439,46 @@ void pipeline_archive_retry(gx2::vk::Device &device) {
     assert(base_pipelines_created == before + 4);
 }
 
+void pipeline_archive_sharing(gx2::vk::Device &device) {
+    using namespace gx2::vk;
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t title = 6, moved_fs = fs+0x100;
+    // Another attribute semantic changes the program key but not its stages.
+    std::memcpy(ram+moved_fs,ram+fs,regs.fs_size);
+    gpu_word(moved_fs+20,(0x1Eu << 22) | 1 << 12 | 4 << 15 | 5 << 18 | 1);
+    const auto render = [&](Raster &raster, Recorder &rec, Resources &resources, unsigned channel, bool moved = false) {
+        state.fetch_shader = moved ? moved_fs : fs;
+        regs.vs[17] = moved;
+        ++regs.regs_gen;
+        gpu_word(ps,0);
+        gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (4<<6) | (5<<9) | (1u<<(3*channel)));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        std::array<uint8_t,4> expected{0,0,0,255};
+        expected[channel] = 255;
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
+    };
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        for (unsigned channel : {0u,1u,2u}) render(raster,rec,resources,channel);
+    }
+    const auto before = base_pipelines_created.load();
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources,title);
+    render(raster,rec,resources,0);
+    // The third prewarm evicts the requested first recipe from the two retained.
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    while (base_pipelines_created != before + 3 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(base_pipelines_created == before + 3);
+    render(raster,rec,resources,0,true);
+    assert(raster.take_counts().cached == 2 && base_pipelines_created == before + 3);
+}
+
 void startup_precompile(latte::Processor &cp, bool warm) {
     auto &device = display::open_vulkan().device;
     const bool gpl = device.fast_pipeline_link;
@@ -2454,7 +2494,10 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
     const bool shaderc = emitter && std::string_view(emitter) == "shaderc";
     assert(base_pipelines_created == 1 && fixture_stage_compiles == (!warm && shaderc ? 2 : 0));
-    if (warm) pipeline_archive_retry(device);
+    if (warm) {
+        pipeline_archive_retry(device);
+        pipeline_archive_sharing(device);
+    }
 }
 
 void occlusion_reset(latte::Processor &cp) {
