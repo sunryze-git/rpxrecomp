@@ -30,6 +30,7 @@ std::condition_variable pipeline_ready;
 bool hold_pipeline{}, entered_pipeline{};
 bool hold_optimization{}, entered_optimization{};
 VkShaderStageFlags compiling_stages{};
+const void *first_stage_rendering{};
 std::atomic<unsigned> libraries_created{}, fast_links{}, optimized_binds{};
 std::atomic<unsigned> base_pipelines_created{};
 std::atomic<unsigned> fixture_stage_compiles{};
@@ -180,6 +181,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
     {
         std::unique_lock lock(pipeline_mutex);
         if (hold_optimization && (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) && info->stageCount) {
+            const auto *library = static_cast<const VkGraphicsPipelineLibraryCreateInfoEXT *>(info->pNext);
+            assert(library->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
+            assert(library->pNext && library->pNext != first_stage_rendering);
+            first_stage_rendering = library->pNext;
             compiling_stages |= info->pStages[0].stage;
             pipeline_ready.notify_all();
             assert(pipeline_ready.wait_for(lock, std::chrono::seconds(15), [] {

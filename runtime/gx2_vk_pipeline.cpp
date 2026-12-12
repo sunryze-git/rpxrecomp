@@ -360,7 +360,9 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
             module = cached_module(vs_hash,vs.spirv);
             stage.module = module->handle;
         }
-        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
+        // Validation layers can temporarily clear ignored color formats in the caller's pNext chain.
+        auto stage_rendering = rendering;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&stage_rendering};
         ci.stageCount = 1;
         ci.pStages = &stage;
         ci.pViewportState = &viewport;
@@ -385,7 +387,8 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
             module = cached_module(ps_hash,ps.spirv);
             stage.module = module->handle;
         }
-        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
+        auto stage_rendering = rendering;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&stage_rendering};
         ci.stageCount = 1;
         ci.pStages = &stage;
         ci.pDepthStencilState = &ds;
