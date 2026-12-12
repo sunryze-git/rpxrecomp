@@ -1,6 +1,7 @@
 // IOSU processes recompiled from ARM (rpxrecomp iosu) and the kernel stand-in they run on.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 
 struct Process;
@@ -8,8 +9,9 @@ struct Process;
 namespace iosu {
 
 // Loads an iosu.so, starts its processes and returns once MCP has started the PowerPC side. Without
-// the file the runtime has no IOSU processes.
-void start(const std::string &path);
+// the file the runtime has no IOSU processes. Before any process runs, `before_processes` gets the
+// PIDs the bundle has, a bit each; the host stands in for the others.
+void start(const std::string &path, const std::function<void(uint32_t)> &before_processes = {});
 
 // BSP's PPC Exe attribute as MCP writes it: 1 takes the PowerPC out of reset.
 void set_ppc_execute(uint8_t value);

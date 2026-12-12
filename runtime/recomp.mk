@@ -23,7 +23,6 @@ CFLAGS := $(OPT) $(MARCH) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=
 	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE=$(MEM_BASE)ull \
 	-I$(RUNTIME) -I.
 
-CODE := $(wildcard code_*.c)
 OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
 
 APP ?= app
@@ -39,14 +38,22 @@ host:
 
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
 	$(CC) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
+	@$(RPX_RECORD)
 
 $(APP): $(APP).so
 	printf '#!/bin/sh\nexec %s "$$(dirname "$$0")/%s" "$$@"\n' '$(HOST)/cafe' '$(notdir $(APP)).so' >$@
 	chmod +x $@
+	@$(RPX_RECORD)
 
 # The Makefile holds MEM_BASE, which the code is compiled with.
 %.o: %.c recomp_funcs.h $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk Makefile
 	$(CC) $(CFLAGS) -c -o $@ $<
+	@$(RPX_RECORD)
 
-recomp_image.o: recomp_image.S $(wildcard sec_*.bin)
+recomp_image.o: recomp_image.S $(BLOBS)
 	$(CC) -c -o $@ $<
+	@$(RPX_RECORD)
+
+.PHONY: clean-intermediates
+clean-intermediates:
+	@$(call RPX_CLEAN,$(CODE) $(BLOBS) $(OBJECTS) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)

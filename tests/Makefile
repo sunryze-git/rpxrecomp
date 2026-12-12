@@ -165,8 +165,8 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/discord_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/preferences_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
@@ -174,6 +174,8 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/ios_test
 	$(BUILD)/iosu_test
 	$(BUILD)/crypto_test
+	$(BUILD)/net_test
+	$(BUILD)/net_test offline
 	$(BUILD)/kernel_test
 	$(BUILD)/threads_test
 	$(BUILD)/audio_test
@@ -181,11 +183,13 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/contexts_test
 	$(BUILD)/bsp_test
 	$(BUILD)/logs_test
+	$(BUILD)/ui_logs_test
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/preferences_test
 	$(BUILD)/discord_test
 	$(BUILD)/coreinit_test
+	$(BUILD)/process_test
 
 # The Menu golden needs the locally prepared real bundles and private test NAND.
 check-latte-menu:
@@ -202,6 +206,11 @@ $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../r
 $(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp -lpthread -ldl
+
+NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/nand.cpp
+$(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ net_test.cpp $(NET_SOURCES) $(shell pkg-config --cflags --libs libssl libcrypto) -lpthread
 
 $(BUILD)/crypto_test: crypto_test.cpp ../runtime/ios_crypto.cpp ../runtime/arm.h ../runtime/ios.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
@@ -236,12 +245,23 @@ $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/ker
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
+$(BUILD)/process_test: process_test.cpp ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp -lpthread -ldl
+
 $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
+
+$(BUILD)/moc_logs.cpp: ../ui/logs.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+
+$(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Qml)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)
@@ -257,7 +277,7 @@ $(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h
 
 $(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags sdl3) -lpthread
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
 DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_geometry.h ../runtime/runtime.h Makefile
@@ -306,6 +326,15 @@ check-ndm: $(BUILD)/ndm_test
 $(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ ndm_test.cpp
+
+.PHONY: check-offline
+check: check-offline
+check-offline: $(BUILD)/offline_test
+	$(BUILD)/offline_test
+
+$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_offline.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ offline_test.cpp ../runtime/ucdb.cpp
 
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 	mkdir -p $(BUILD)

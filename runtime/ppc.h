@@ -283,11 +283,15 @@ static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
 // reservations on the granule, which only makes their store conditionals fail and retry.
 static inline int stwcx_(PPCContext *c, uint32_t ea, uint32_t v) {
     uint32_t version = c->reserve_version, expected = c->reserve_value;
-    int stored = c->reserve_addr == ea &&
-                 __atomic_compare_exchange_n(reserve_slot_(ea), &version, version + 1, 0, __ATOMIC_SEQ_CST,
-                                             __ATOMIC_SEQ_CST) &&
-                 __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0,
+    int stored = 0;
+    // Odd versions keep the granule claimed until the word update is visible.
+    if (c->reserve_addr == ea && !(version & 1) &&
+        __atomic_compare_exchange_n(reserve_slot_(ea), &version, version + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+        stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0,
                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        __atomic_store_n(reserve_slot_(ea), version + 2, __ATOMIC_RELEASE);
+    }
     c->reserve_addr = 0xFFFFFFFFu;
     return stored;
 }

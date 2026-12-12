@@ -236,16 +236,15 @@ public:
     }
     void clear_depth_words(const Surface &s, uint32_t word, uint32_t layer) override {
         RenderGuard guard(render_lock);
-        if (layer >= s.depth) return;
-        auto *dest = mapped_memory(s.image,s.image_size);
+        const auto span = Resources::depth_word_span(s,layer);
+        if (!span.size) return;
+        auto *dest = mapped_memory(span.addr,span.size);
         if (!dest) return;
         auto &c = context();
         c.raster.flush();
         clear_depth_plane(c,s,layer,std::bit_cast<float>(word),0,1);
-        const auto span = c.resources.prepare_depth_words(s,layer);
-        if (!span.size) return;
-        dest += span.addr - s.image;
-        const size_t bytes = span.size & ~size_t(3);
+        c.resources.prepare_depth_words(s,span);
+        const size_t bytes = span.size;
         if (word == (word & 0xff) * 0x01010101u) {
             std::memset(dest,int(word & 0xff),bytes);
         } else {
@@ -484,16 +483,9 @@ public:
             capture(c.recorder, shown.images[display::kTv], (prefix+"tv.png").c_str());
             capture(c.recorder, shown.images[display::kDrc], (prefix+"drc.png").c_str());
             if (shots.empty()) {
-                // Layer and driver exit handlers may be registered by first use.
-                // Tear down while both libraries and the SDL main loop are alive.
-                shown = {};
-                drain();
-                last_process = nullptr;
-                last_context = nullptr;
-                processes.clear();
-                display::close();
                 guard.unlock();
-                std::exit(display::validation_results().clean() ? 0 : 1);
+                display::quit(0);
+                return;
             }
         }
         draws = 0;

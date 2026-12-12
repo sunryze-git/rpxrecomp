@@ -136,9 +136,17 @@ inline void count_unused_write(uint32_t idx, uint32_t value) {
 }
 
 // SQ_VTX_SEMANTIC_CLEAR resets the selected SQ_VTX_SEMANTIC entries.
-inline void clear_vertex_semantics(uint32_t *registers, uint32_t mask) {
-    for (unsigned i = 0; i < 32; i++)
-        if ((mask >> i) & 1) registers[0x28380/4 + i] = 0xFF;
+inline void clear_vertex_semantics(Processor::DirtyState &dirty, uint32_t *registers, uint32_t mask) {
+    bool changed = false;
+    for (; mask; mask &= mask - 1) {
+        auto &reg = registers[0x28380 / 4 + std::countr_zero(mask)];
+        changed |= reg != 0xFF;
+        reg = 0xFF;
+    }
+    if (changed) {
+        dirty.vs_regs = true;
+        ++dirty.shader_regs_gen;
+    }
 }
 }
 
@@ -198,12 +206,17 @@ void Processor::reset() {
 }
 
 bool Processor::submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
+    if (bytes.size() >= kRingWords * 4u) return false;
+    return submit_owned({bytes.begin(), bytes.end()}, flags, timestamp);
+}
+
+bool Processor::submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
     bool fence = flags & 0x20000000;
     size_t words = bytes.size() / 4 + (fence ? 6 : 0);
     if (error || bytes.empty() || bytes.size() % 4 || (flags & 0x00800000) ||
         words >= kRingWords - queued_words) return false;
     uint64_t stamp = fence ? submitted + 1 : 0;
-    queue.push_back({{bytes.begin(), bytes.end()}, stamp, fence && !(flags & 0x00200000)});
+    queue.push_back({std::move(bytes), stamp, fence && !(flags & 0x00200000)});
     if (fence) submitted = stamp;
     timestamp = submitted;
     queued_words += words;
@@ -313,10 +326,6 @@ void Processor::mark_dirty_range(uint32_t start_reg, uint32_t n) {
         if (end_reg > 0x28780u && start_reg < 0x287A0u)
             dirty.blend |= uint8_t(span_mask(start_reg, end_reg, 0x28780u, 8u));
         if (start_reg <= 0x28800u && end_reg > 0x28800u) dirty.db = true;
-        if (start_reg <= 0x288E0u && end_reg > 0x288E0u) {
-            dirty.vs_regs = true;
-            ++dirty.shader_regs_gen;
-        }
         if (end_reg > 0x28940u && start_reg < 0x28A00u) {
             dirty.ubo[0] |= span_mask(start_reg, end_reg, 0x28940u, 16u);
             dirty.ubo[1] |= span_mask(start_reg, end_reg, 0x28980u, 16u);
@@ -382,7 +391,7 @@ bool Processor::write(uint32_t offset, uint32_t value) {
             }
         }
         if (prev != value) mark_dirty_range(offset, 1);
-        if (__builtin_expect(offset == 0x288E0u, 0)) clear_vertex_semantics(registers.data(), value);
+        if (__builtin_expect(offset == 0x288E0u, 0)) clear_vertex_semantics(dirty, registers.data(), value);
         return true;
     }
     if (value) count_unused_write(idx, value);
@@ -449,7 +458,7 @@ void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) 
         }
         if (diff) mark_dirty_range(start_reg, n);
         if (start_reg <= 0x288E0u && 0x288E0u - start_reg < n * 4u)
-            clear_vertex_semantics(registers.data(), registers[0x288E0 / 4]);
+            clear_vertex_semantics(dirty, registers.data(), registers[0x288E0 / 4]);
         return;
     } else {
         mark_dirty_range(start_reg, n);
@@ -633,7 +642,10 @@ Result Processor::packet(Cursor &cursor) {
         uint32_t reg = (header & 0xFFFF) * 4;
         if (reg + count * 4 > registers.size() * 4) return fail("type-0 register range");
         if (count == 1) write(reg, word(p + 4));
-        else if (reg >= 0x28000u) write_words(reg, p + 4, count);
+        else if (reg >= 0x28000u && std::any_of(std::begin(banks), std::end(banks), [=](Bank bank) {
+                     return reg >= bank.start && reg + count * 4 <= bank.end;
+                 }))
+            write_words(reg, p + 4, count);
         else for (uint32_t n = 0; n < count; n++, reg += 4) write(reg, arg(n));
     } else if (type == 3) {
         uint32_t op = (header >> 8) & 0xFF;
@@ -817,6 +829,7 @@ Result Processor::packet(Cursor &cursor) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address,8);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
+                if (wait_for_writeback(address, 8)) return Result::Waiting;
                 const bool begin = address < 8 || !open_queries.contains(address - 8);
                 auto apply_immediate = [&](uint64_t sample) {
                     publish_completed_writes();
@@ -1036,7 +1049,7 @@ Result Processor::pump(unsigned budget) {
                                 }
                             }
                             if (prev != val) mark_dirty_range(idx << 2, 1);
-                            if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(regs, val);
+                            if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(dirty, regs, val);
                             continue;
                         }
                         if (val) count_unused_write(idx, val);
@@ -1142,7 +1155,7 @@ Result Processor::pump(unsigned budget) {
                                         }
                                     }
                                     if (prev != val) mark_dirty_range(idx << 2, 1);
-                                    if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(regs, val);
+                                    if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(dirty, regs, val);
                                     --budget;
                                     pos += 3u;
                                     continue;

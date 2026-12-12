@@ -97,6 +97,9 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
+| `RECOMP_NETWORK` | Set to `0` to keep titles offline: socket commands fail with "network unreachable", TLS commands fail and `nn_ac` does not connect. On by default |
+| `RECOMP_NSSL_VERIFY` | Set to `0` to accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
+| `RECOMP_NET_LOG` | Log socket commands, connections, DNS lookups and TLS handshakes |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |
 | `SDL_VIDEODRIVER=offscreen` | Run without a window, for screenshots |
 | `SDL_AUDIODRIVER=dummy` | Run without an audio device |
@@ -156,9 +159,9 @@ guest cannot be unloaded, and returns to the library. For a direct boot, Stop ex
 bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings > Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
-shaders (`RECOMP_LATTE_SYNC_SHADERS`) and GPU texture decoding (`RECOMP_VK_GPU_DETILE`). The stored
-engine setting `renderScale` (`RECOMP_LATTE_RENDER_SCALE`) has no control yet. At
-startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
+shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`) and internet
+access (`RECOMP_NETWORK`). The stored engine setting `renderScale` (`RECOMP_LATTE_RENDER_SCALE`) has no
+control yet. Atstartup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
 directory moved with `RECOMP_LATTE_CACHE_DIR`). The NAND page runs `rpxrecomp nand verify|init` and checks the
@@ -220,13 +223,14 @@ On the recompiled coreinit (`--coreinit all`), UC and the input manager are reco
 themselves. Elsewhere the system configuration (UC and the settings services built on it: eco mode, input
 manager, GamePad audio mode and message LED) is `runtime/ucdb.cpp`. With `RECOMP_NAND` it is the console's own XML files on
 the SLC: `slc/config/{eco,rtc,sys_prod,system}.xml` and `slc/proc/prefs/<root key>.xml` for every other root
-key (`cafe`, `parent`, `im_cfg`, `DRCCfg`, ...), read when first used and written whole, by temporary file and
-rename, at each change, in the file's own formatting. The value of an item is its text in the file; the
+key (`cafe`, `parent`, `im_cfg`, `DRCCfg`, ...), read when first used and again once another writer (AUXIL, MCP's
+format) has replaced or deleted the file, and written whole, by temporary file and rename, at each change, in the
+file's own formatting. The value of an item is its text in the file; the
 type names are those of the guest's item types (1 `unsignedByte`, 2 `unsignedShort`, 3 `unsignedInt`,
 6 `string`, 7 `hexBinary`, 8 `complex` as read from the system titles; 4 `signedInt` and 5 `float` are
 inferred). Items not in a file read as the built-in defaults of a set-up console, else as zero. Keys with
 a volume other than `slc:` (`ram:rootflg...`) and everything without `RECOMP_NAND` stay in memory. A file
-this dialect cannot read is reported and left alone. `ucdb_test` round-trips the console's own files when
+this dialect cannot read is reported and left alone until it changes. `ucdb_test` round-trips the console's own files when
 `UCDB_REAL_FILES` names a directory with `config/` and `proc/prefs/` (the make target defaults to the dump
 in `build/dumps/console/system`).
 
@@ -253,8 +257,11 @@ The processes reach the host's `/dev/fsa` and other host devices through IPC. Th
 commands they send. CRYPTO checks certificates against the root key in its read-only data, which the
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
-ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main`, `/dev/ndm`,
-`/dev/socket` and `/dev/nsec/nssl` answer as on a console that is offline (`runtime/ios_offline.cpp`).
+ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
+answer as on a console that is offline (`runtime/ios_offline.cpp`). Before the processes run, the host also
+does what NIM does as it starts when the bundle has no NIM: it creates
+`nn.nim.auto_title_delivery.push_delivery_enabled` (0) and `update_list_enabled` (1) if `nn.xml` lacks them,
+as it does after a system format. The Wii U Menu stops in an assert when it cannot read them.
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
 host exits.
 
@@ -274,3 +281,19 @@ MCP serves `/dev/mcp` to the recompiled coreinit this way. AUXIL serves `/dev/us
 `/dev/fpd` to the recompiled `nn_act` and `nn_fp`. The recompiled `nn_boss` reaches the offline
 `/dev/boss`. Titles on the recompiled coreinit need MCP and AUXIL, and a title that uses one of those
 libraries needs the process that serves it: without the bundle the nodes do not exist.
+
+### Network
+
+`/dev/socket` (`runtime/ios_socket.cpp`) runs the console's IPv4 sockets on the host's: TCP and UDP,
+bind, listen and accept, select, the socket options titles set, and DNS lookups through the host's
+resolver. Each open of the device is a session whose sockets are numbered from 1 to 31, as nsysnet's
+`select` masks allow, and that closes them with it. A blocking call that has to wait is kept and answered
+from a host thread, so the PowerPC core that asked keeps running other threads; IOSU callers wait on
+their own thread. `/dev/nsec/nssl` (`runtime/ios_nssl.cpp`) runs TLS on OpenSSL over those sockets. The
+server certificates of the console's certificate store title (`0005001b/10054000` on the NAND) serve
+`NSSLAddServerPKI` and `NSSLAddServerPKIGroups`, and a title's own come through
+`NSSLAddServerPKIExternal`. The store's client certificates have encrypted keys, so a server that asks
+for a client certificate refuses the connection. The HLE `nn_ac` connects when the network is on and
+reports the host's address, netmask, gateway and DNS servers, with a fixed stand-in MAC address. These
+devices serve the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay
+offline.

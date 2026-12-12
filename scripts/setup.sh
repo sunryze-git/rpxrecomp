@@ -12,7 +12,7 @@
 #   --fw <file>          Decrypted fw.img body for IOSU (default: build/dumps/fw/fw-body.bin)
 #   --out <dir>          Output tree (default: build/recomp)
 #   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/rpxrecomp/nand)
-#   --title <name>       Build only the named bundle(s); may be repeated (e.g. --title menu)
+#   --title <name>       Build the named bundle(s) and the Menu; may be repeated
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
 #
@@ -86,8 +86,9 @@ fi
 [[ -d $dumps/storage_mlc01/sys/title ]] || die "$dumps/storage_mlc01/sys/title not found"
 
 echo "== rpxrecomp"
-cargo build --release --manifest-path "$repo/Cargo.toml"
-rpxrecomp=$repo/target/release/rpxrecomp
+target_dir=${CARGO_TARGET_DIR:-$repo/target}
+cargo build --release --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
+rpxrecomp=$target_dir/release/rpxrecomp
 
 if [[ -f $nand/nand.json ]]; then
     echo "== nand: checking $nand"
@@ -106,6 +107,26 @@ fi
 ((build)) || exit 0
 [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
 
+titles=$dumps/storage_mlc01/sys/title
+# Close Software returns to the NAND's Menu, even with a different coldboot title.
+system=$nand/slc/config/system.xml
+menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[:space:]]*</default_title_id>'
+bundles=()
+if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
+    menu=${BASH_REMATCH[1],,}
+    [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
+    bundles+=("menu:00050010/$menu:")
+else
+    for menu in "$titles"/00050010/10040[[:xdigit:]]00; do
+        [[ -d $menu/code ]] || continue
+        bundles+=("menu:00050010/${menu##*/}:")
+        break
+    done
+    if ((${#bundles[@]} == 0)); then
+        echo "setup: no regional Wii U Menu found in $titles/00050010; Close Software may be unavailable" >&2
+    fi
+fi
+
 out=$(realpath -m "$out")
 export HOST=$out/host
 clean_flag=()
@@ -120,10 +141,8 @@ echo "== iosu"
 echo "== root"
 "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
 
-titles=$dumps/storage_mlc01/sys/title
 # name:title directory:extra rpxrecomp options. HOME Menu uses slot hbm; overlay applets share slot overlay.
-bundles=(
-    "menu:00050010/10040100:"
+bundles+=(
     "set:00050010/10047100:"
     "mii:00050010/1004a100:"
     "notif:00050010/1004d100:"
@@ -132,8 +151,8 @@ bundles=(
     "chat:00050010/1005a100:"
     "safe:00050010/1004e100:"
     "usersettings:00050010/10049100:"
-    "frd:00050030/1001510a:"
-    "miiverse:00050030/1001610a:"
+    "frd:00050030/1001510a:--slot overlay"
+    "miiverse:00050030/1001610a:--slot overlay"
     "hbm:00050030/1001010a:--slot hbm"
     "browser:00050030/1001210a:--slot overlay"
     "dlmgr:00050030/1001810a:--slot overlay"
@@ -141,6 +160,7 @@ bundles=(
 
 want_title() {
     local target=$1 t
+    [[ $target == menu ]] && return 0
     ((${#selected_titles[@]} == 0)) && return 0
     for t in "${selected_titles[@]}"; do
         [[ $t == "$target" ]] && return 0

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 struct Process;
 
@@ -11,22 +12,22 @@ enum Output : unsigned { kTv, kDrc };
 // console's scan-out keeps the last frame while the next title loads. Until an owner is set, the
 // first process that flips owns the display.
 class Selection {
-    Process *owner = nullptr, *held = nullptr;
+    uint64_t owner = 0, held = 0;
 
 public:
-    void set_owner(Process *process) {
+    void set_owner(uint64_t process) {
         if (process == owner) return;
         if (!held) held = owner;
         owner = process;
     }
     // A process flipped, with a new frame in a scan buffer or not. Returns whether the window shows
     // the process's frames.
-    bool flipped(Process *process, bool copied) {
+    bool flipped(uint64_t process, bool copied) {
         if (!owner) owner = process;
-        if (process == owner && copied) held = nullptr;
+        if (process == owner && copied) held = 0;
         return process == shown();
     }
-    Process *shown() const { return held ? held : owner; }
+    uint64_t shown() const { return held ? held : owner; }
 };
 
 } // namespace display

@@ -224,22 +224,16 @@ HLE(OSGetCallArgs) {
 // The kernel prepares the title and tells the master to exit; root then starts the title. A program
 // run alone ends instead.
 namespace {
-void launch(PPCContext *c, const char *name) {
+int32_t launch(PPCContext *c, const char *name) {
     uint64_t title = arg_u64(c, 3);
     log_line("%s: title %016llx", name, (unsigned long long)title);
-    if (!kernel::system_mode()) exit(0);
-    kernel::launch_title(title);
+    if (!kernel::system_mode()) request_host_exit(0);
+    return kernel::launch_title(title);
 }
 } // namespace
 
-HLE(OSLaunchTitlev) {
-    launch(c, "OSLaunchTitlev");
-    RETURN(0);
-}
-HLE(OSLaunchTitlel) {
-    launch(c, "OSLaunchTitlel");
-    RETURN(0);
-}
+HLE(OSLaunchTitlev) { RETURN(launch(c, "OSLaunchTitlev")); }
+HLE(OSLaunchTitlel) { RETURN(launch(c, "OSLaunchTitlel")); }
 
 HLE(__OSGetCopyDataPtr) { RETURN(copy_data()); }
 HLE(__OSGetCopyDataSize) { RETURN(g_proc->copy_data_size); }
