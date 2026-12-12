@@ -40,6 +40,6 @@ signals:
 private:
     bool waiting = false;
     QString launched, shown_name;
-    uint64_t shown = 0;
+    uint64_t shown = 0, launched_id = 0;
     DiscordPresence discord;
 };

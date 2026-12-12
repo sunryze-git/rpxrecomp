@@ -12,7 +12,7 @@ void Session::setHost(const CafeUiHost *value) { host = value; }
 
 QString Session::title() const {
     if (!shown_name.isEmpty()) return shown_name;
-    return launched.isEmpty() && shown ? hex(shown) : launched;
+    return shown && (launched.isEmpty() || shown != launched_id) ? hex(shown) : launched;
 }
 
 QString Session::titleId() const { return shown ? hex(shown) : QString(); }
@@ -23,6 +23,7 @@ void Session::launch(const QString &id, const QString &name) {
     if (waiting || !hasLibrary()) return;
     waiting = true;
     launched = name;
+    launched_id = id.toULongLong(nullptr, 16);
     emit startingChanged();
     emit titleChanged();
     host->launch(host->user, id.toULongLong(nullptr, 16));
