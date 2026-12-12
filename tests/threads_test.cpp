@@ -31,10 +31,14 @@ __thread Process *tls_process;
 __thread uint8_t *ppc_mem;
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
+void log_line(const char *, ...) {}
 void crash_thread_init() {}
 bool gx2::finish_renderer() { return host_workers.empty(); }
 namespace display {
-int run() { return 0; }
+int run(bool *user_quit) {
+    *user_quit = true;
+    return 0;
+}
 void quit(int) {}
 } // namespace display
 const std::vector<Process *> &processes() {
@@ -47,6 +51,11 @@ bool g_link_create_thread_type = false;
 PPCContext *kernel::running_context() { return g_running_ctx; }
 bool kernel::runs_coreinit() { return g_runs_coreinit; }
 bool kernel::exit_process() { return false; }
+Process *g_power_off_title;
+Process *kernel::request_power_off() {
+    if (guest_is_paused()) abort();
+    return g_power_off_title;
+}
 void kernel::start_process(PPCContext *) {}
 void modules_start_static(PPCContext *) {}
 uint32_t Arena::alloc(uint32_t bytes, int32_t) {
@@ -495,7 +504,13 @@ bool test_display_exit() {
         wake.notify_one();
     });
     test.leave();
-    std::atexit([] { if (!finished || !host_workers.empty()) _exit(1); });
+    // A paused guest that never answers EXIT must not keep the window open indefinitely.
+    guest_set_paused(true);
+    g_power_off_title = &test.process;
+    static const uint64_t start = now_ns();
+    std::atexit([] {
+        if (!finished || !host_workers.empty() || now_ns() - start < 1000000000) _exit(1);
+    });
     threads_run_display();
     return false;
 }

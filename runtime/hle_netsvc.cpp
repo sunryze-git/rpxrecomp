@@ -15,9 +15,19 @@ constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C98
 ProcessLocal<uint32_t> g_ac_initialize_count;
 // Whether the process asked nn_ac to connect, and it did.
 ProcessLocal<bool> g_ac_connected;
+// What a connection that fails answers, and the error code AC keeps for it: the pair most entries of NET's
+// table of results and error codes hold (fw.img body 0x00373094; which entry an offline connect takes is
+// inferred). Friend List shows the code it takes from GetLastErrorCode when Connect fails.
+constexpr uint32_t kResultConnectFailed = 0xA0D0FA00, kErrorConnectFailed = 1034100;
+// The error code of the process's last connection attempt; 0 after one that succeeded.
+ProcessLocal<uint32_t> g_ac_last_error;
 
 uint32_t ac_connect() {
-    if (!net::connected()) return kResultNoConfig;
+    if (!net::connected()) {
+        *g_ac_last_error = kErrorConnectFailed;
+        return kResultConnectFailed;
+    }
+    *g_ac_last_error = 0;
     *g_ac_connected = true;
     return kSuccess;
 }
@@ -82,7 +92,7 @@ HLE(GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status) { impl_GetStatus__Q2_2nn2acFP
 HLE(GetConnectResult__Q2_2nn2acFPQ2_2nn6Result) {
     if (!*g_ac_initialize_count) RETURN(kAcNotInitialized);
     if (!ARG(0)) RETURN(kAcInvalidPointer);
-    st32(ARG(0), *g_ac_connected ? kSuccess : kResultNoConfig);
+    st32(ARG(0), *g_ac_connected ? kSuccess : kResultConnectFailed);
     RETURN(kSuccess);
 }
 HLE(GetAssignedAddress__Q2_2nn2acFPUl) { RETURN(ac_assigned(ARG(0), net::host_interface().address)); }
@@ -174,7 +184,7 @@ HLE(SetCompatId__Q2_2nn2acFQ3_2nn2ac11ConfigIdNum) {
     RETURN(kSuccess);
 }
 HLE(GetLastErrorCode__Q2_2nn2acFPUi) {
-    if (ARG(0)) st32(ARG(0), 0);
+    if (ARG(0)) st32(ARG(0), *g_ac_last_error);
     RETURN(kSuccess);
 }
 
