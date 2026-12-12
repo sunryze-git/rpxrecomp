@@ -88,7 +88,7 @@ Column {
     Text {
         width: parent.width
         bottomPadding: Theme.s2
-        text: "Select a button and press a key. If the key is in use, the two bindings swap. Press Esc to cancel."
+        text: "Select a button and press a key. If the key is in use, the two bindings swap. Press Esc or B to cancel."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
