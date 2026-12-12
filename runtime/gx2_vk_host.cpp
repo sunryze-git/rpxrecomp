@@ -406,7 +406,7 @@ void frame_ready() {
 void set_owner(Process *process) {
     std::lock_guard guard(loop.mutex);
     loop.owner = process;
-    if (process) loop.shown_title = process->bundle->title_id;
+    if (process && process->bundle) loop.shown_title = process->bundle->title_id;
     if (loop.session) loop.session->display.set_owner(process);
     loop.redraw = true;
     loop.wake();
