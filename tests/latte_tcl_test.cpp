@@ -270,6 +270,23 @@ int main() {
     auto avm_call = [&](const char *name, std::initializer_list<uint32_t> args = {}) {
         return call(functions().at(name), args);
     };
+    for (auto fill : {"DMAEFillMemPhys", "DMAEFillMem"}) {
+        memset(ram + 0x80, 0xCC, 16);
+        assert(avm_call(fill, {0x84, 0x12345678, 2}) == 0 && cpu.r[4] == 1);
+        assert(ld32(0x80) == 0xCCCCCCCC && ld32(0x8C) == 0xCCCCCCCC);
+        assert(ld32(0x84) == 0x12345678 && ld32(0x88) == 0x12345678);
+        assert(avm_call(fill, {0x84, 0, 2}) == 0 && cpu.r[4] == 1 && !ld64(0x84));
+        for (auto count : {0u, 1024u, 0x40000001u}) {
+            assert(avm_call(fill, {0x84, 1, count}) == 0 && cpu.r[4] == 0);
+            assert(!ld32(0x84));
+        }
+    }
+    assert(avm_call("AVMSetTVBits", {2, 0}) == 1);
+    assert(avm_call("AVMSetTVBits", {3, 255}) == 1);
+    assert(avm_call("AVMSetTVBits", {3, 256}) == 0);
+    assert(avm_call("AVMSetTVBits", {4, 0}) == 0);
+    assert(avm_call("AVMSetDRHStateInCafe") == 0);
+    assert(avm_call("AVMSetRCA", {1}) && avm_call("AVMGetRCA", {0x70}) && ld32(0x70) == 1);
     assert(avm_call("AVMGetDRCScanMode", {0x70}) && !ld32(0x70));
     avm_call("AVMSetDRCScanMode", {1});
     assert(avm_call("AVMGetDRCScanMode", {0x70}) && ld32(0x70) == 1);
@@ -287,6 +304,7 @@ int main() {
     assert(!avm_call("AVMIsTVFirstFlippDone") && !avm_call("AVMIsDRCFirstFlippDone"));
     avm_call("AVMSetTVEnable", {1});
     avm_call("AVMSetTVBufferAttr", {3, 1, 1536});
+    assert(avm_call("AVMGetTVBufferPitch", {0x70}) == 0 && ld32(0x70) == 1536);
     avm_call("AVMSetTVRenderAttr", {1, 1, 0, 0});
     avm_call("AVMFlipTVScanBuffer", {1, 0, 0x12008});
     avm_call("AVMFlipTVScanBuffer", {2, 0, 0x18000});

@@ -211,6 +211,7 @@ AVM_READ(AVMGetCurrentPort, port)
 AVM_READ(AVMGetTVScanMode, resolution)
 AVM_READ(AVMGetTVAspectRatio, aspect)
 AVM_READ(AVMGetTVUnderScan, underscan)
+AVM_READ(AVMGetRCA, rca)
 
 #define AVM_WRITE(name, field)                                                                 \
     HLE_UNLOCKED(name) {                                                                       \
@@ -370,6 +371,13 @@ HLE_UNLOCKED(AVMSetTVBufferAttr) { scan_set_pitch(kTv, ARG(2)); RETURN(1); }
 HLE_UNLOCKED(AVMSetDRCBufferAttr) { scan_set_pitch(kDrc, ARG(2)); RETURN(1); }
 HLE_UNLOCKED(AVMSetTVBufferAttrParam) { scan_set_pitch(kTv, ARG(2)); RETURN(1); }
 HLE_UNLOCKED(AVMSetTVBufferPitch) { scan_set_pitch(kTv, ARG(0)); RETURN(1); }
+// AVM forwards DCGetPitch's status and 14-bit pixel pitch.
+HLE_UNLOCKED(AVMGetTVBufferPitch) {
+    std::lock_guard lock(g_scan_lock);
+    if (!ARG(0)) RETURN(-1);
+    st32(ARG(0), g_scan[kTv].pitch_pixels & 0x3FFF);
+    RETURN(0);
+}
 HLE_UNLOCKED(AVMSetDRCBufferPitch) { scan_set_pitch(kDrc, ARG(0)); RETURN(1); }
 HLE_UNLOCKED(AVMSetTVRenderAttr) { scan_set_format(kTv, ARG(0), ARG(1)); RETURN(1); }
 HLE_UNLOCKED(AVMSetDRCRenderAttr) { scan_set_format(kDrc, ARG(0), ARG(1)); RETURN(1); }
@@ -380,6 +388,12 @@ HLE_UNLOCKED(AVMSetDRCScanMode) {
     RETURN(1);
 }
 HLE_UNLOCKED(AVMSetRenderAttr) { RETURN(1); }
+// The host display has no DC enable bits or DRH power transition.
+HLE_UNLOCKED(AVMSetTVBits) {
+    if (ARG(0) == 3) RETURN(ARG(1) <= 255);
+    RETURN(ARG(0) == 1 || ARG(0) == 2);
+}
+HLE_UNLOCKED(AVMSetDRHStateInCafe) { RETURN(0); }
 HLE_UNLOCKED(AVMWaitTVEComp) { RETURN(1); }
 HLE_UNLOCKED(AVMSetDRHVideoCapture) {
     g_drh_capture = ARG(0);
@@ -389,11 +403,16 @@ HLE_UNLOCKED(AVMIsDRHVideoCaptureOn) { RETURN(g_drh_capture); }
 
 // Operations finish as they start, so every timestamp is already done.
 // (dst, value, word count)
-HLE_UNLOCKED(DMAEFillMem) {
-    uint32_t value = __builtin_bswap32(ARG(1));
-    std::fill_n(host<uint32_t>(ARG(0)), ARG(2), value);
+HLE_UNLOCKED(DMAEFillMemPhys) {
+    uint32_t words = ARG(2);
+    if (!words || words > UINT32_MAX / 4 || (ARG(0) & 3)) return return_u64(c, 0);
+    auto *dst = mapped_memory(ARG(0), words * 4);
+    if (!dst) return return_u64(c, 0);
+    std::fill_n(reinterpret_cast<uint32_t *>(dst), words, __builtin_bswap32(ARG(1)));
     return_u64(c, 1);
 }
+// The kernel maps physical addresses identically to effective addresses.
+HLE_UNLOCKED(DMAEFillMem) { impl_DMAEFillMemPhys(c); }
 // (dst, src, word count, swap mode: none, 16, 32, 64 bit units)
 HLE_UNLOCKED(DMAECopyMem) {
     uint8_t *dst = host(ARG(0));
