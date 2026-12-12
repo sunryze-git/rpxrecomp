@@ -529,6 +529,7 @@ struct DirectSpvTranslator {
     bool uses_cube_addr = false;
     bool uses_cube_dir = false;
     bool uses_border = false;
+    bool omit_soft_border = false;
     bool uses_quad_active = false;
     bool uses_killed = false;
     bool uses_frag_depth = false;
@@ -676,7 +677,7 @@ struct DirectSpvTranslator {
                 else vk_uses_plain_sampler = true;
             }
         }
-        if (vk_image_array_mask & 1u) uses_border = true;
+        if (!omit_soft_border && (vk_image_array_mask & 1u)) uses_border = true;
         dispatched = snap.dispatched || (snap.register_draw && shader_needs_dispatch(snap.code));
         // Scan reachable CF to determine dispatched fallback & helper flags (cube, deriv, quad_active, killed, image_query).
         if (!dispatched && snap.register_draw) {
@@ -900,7 +901,7 @@ struct DirectSpvTranslator {
                             if (vc.dim == abi::ViewDim::D2 && vc.msaa && vc.aspect == abi::ViewAspect::Color && !load && !query)
                                 vc.msaa = false;
                             if (vc.is_cube() && !query && !load) uses_cube_dir = true;
-                            if (snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !query && !cmp &&
+                            if (!omit_soft_border && snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !query && !cmp &&
                                 vc.numeric == abi::NumericClass::Float) {
                                 uses_border = true;
                             }
@@ -3667,7 +3668,7 @@ struct DirectSpvTranslator {
                     // VkImageView::components applies component swizzling in hardware.
                     if (int_result) {
                         final_t = fn.res(v4f, spv::Op::OpBitcast, fetched);
-                    } else if (snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
+                    } else if (!omit_soft_border && snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
                         uint32_t v_t = fn.local_var(v4f, fetched);
                         uint32_t l_sb = m.fresh(), l_sb_end = m.fresh();
                         fn.if_cond(fn.res(m.t_bool(), spv::Op::OpINotEqual, c_spec_soft_border, m.c_u32(0u)), l_sb_end, l_sb, l_sb_end);
@@ -4878,8 +4879,9 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
                                                      const abi::PsReflection *ps_ref,
                                                      const StreamCaptureKernel *cs_ref,
                                                      std::string &error,
-                                                     bool use_demote = false) {
+                                                     bool use_demote = false, bool omit_soft_border = false) {
     DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref, use_demote);
+    tr.omit_soft_border = omit_soft_border;
     auto spv = tr.build();
     if (!tr.error.empty()) {
         error = tr.error;

@@ -282,6 +282,19 @@ void test_sample_vs_and_ps() {
     assert(ps.reflection.caps.uses_frag_coord);
     assert(ps.reflection.caps.uses_frag_depth);
 
+    auto sampled = build_sample_ps(vs.reflection, false);
+    gx2::abi::StageCompileOptions direct{};
+    direct.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty());
+    const auto with_border = gx2::make_stage_module_digest(sampled, direct);
+    const auto words = sampled.spirv.size();
+    direct.omit_soft_border = true;
+    assert(gx2::make_stage_module_digest(sampled, direct) != with_border);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv.size() < words);
+    run_spirv_val(sampled.spirv, "hardware_border_ps");
+
     auto ps_mod = gx2::abi::reflect_spirv_module(ps.spirv);
     if (!gx2::abi::verify_spirv_abi(ps_mod, diag, nullptr, &ps.reflection, nullptr)) {
         std::fprintf(stderr, "PS ABI check failed: %s\n", diag.c_str());

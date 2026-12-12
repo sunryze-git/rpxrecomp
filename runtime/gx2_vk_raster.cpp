@@ -292,11 +292,15 @@ struct PipelineSlot {
     bool settled{};
     uint64_t last_used{};
 };
+template<typename Stage> struct StageVariant {
+    std::optional<StageDigest> digest;
+    std::shared_ptr<StageTask<Stage>> task;
+};
 struct Program {
     TranslatedVs vs;
     TranslatedPs ps;
-    std::shared_ptr<StageTask<TranslatedVs>> compiled_vs;
-    std::shared_ptr<StageTask<TranslatedPs>> compiled_ps;
+    std::array<StageVariant<TranslatedVs>,2> compiled_vs;
+    std::array<StageVariant<TranslatedPs>,2> compiled_ps;
     std::map<PipelineState, PipelineSlot> pipelines;
     uint64_t pipeline_epoch{};
     PipelineState last_state{};
@@ -304,7 +308,6 @@ struct Program {
     uint16_t vs_tex_mask{}, ps_tex_mask{};
     uint8_t ps_output_mask{};
     uint64_t last_used{};
-    std::optional<std::pair<StageDigest,StageDigest>> digests;
 };
 
 struct WarmArchive {
@@ -1433,10 +1436,8 @@ struct Raster::Impl {
     }
 
     template<typename Stage,typename Cache,typename Prewarmed>
-    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed) {
-        const auto options = compile_options(bool(source.source_snapshot),
-            std::is_same_v<Stage, TranslatedPs> && device.shader_demote);
-        const auto digest = make_stage_module_digest(source,options);
+    std::shared_ptr<StageTask<Stage>> compile(const Stage &source, Cache &cache, const Prewarmed &prewarmed,
+                                              const abi::StageCompileOptions &options, const StageDigest &digest) {
         auto [it,new_module] = cache.try_emplace(digest);
         it->second.last_used = ++module_epoch;
         if (new_module) {
@@ -1489,17 +1490,22 @@ struct Raster::Impl {
 
     Future request_pipeline(Program &program,const PipelineState &state, bool &from_archive) {
         from_archive = false;
+        // Avoid making the driver inline the software border taps only to specialize them away.
+        const auto options = [this](const auto &stage, bool border) {
+            using S = std::decay_t<decltype(stage)>;
+            auto opt = compile_options(bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
+            opt.omit_soft_border = !border && opt.emitter == abi::SpirvEmitter::Direct && !stage.reflection.textures.empty();
+            return opt;
+        };
+        const auto vs_opt = options(program.vs, state.vs_soft_border);
+        const auto ps_opt = options(program.ps, state.ps_soft_border);
+        auto &vs = program.compiled_vs[vs_opt.omit_soft_border];
+        auto &ps = program.compiled_ps[ps_opt.omit_soft_border];
+        if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
+        if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
         std::optional<WarmPipelineKey> key;
         if (archive.file.enabled()) {
-            if (!program.digests) {
-                auto digest = [this](const auto &stage) {
-                    using S = std::decay_t<decltype(stage)>;
-                    return make_stage_module_digest(stage,compile_options(bool(stage.source_snapshot),
-                        std::is_same_v<S, TranslatedPs> && device.shader_demote));
-                };
-                program.digests = std::pair{digest(program.vs),digest(program.ps)};
-            }
-            key = WarmPipelineKey{program.digests->first,program.digests->second,state};
+            key = WarmPipelineKey{*vs.digest,*ps.digest,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 from_archive = true;
@@ -1507,8 +1513,8 @@ struct Raster::Impl {
                 return found->second.future;
             }
         }
-        if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
-        if (!program.compiled_ps) program.compiled_ps = compile(program.ps,pixel_modules,archive.prewarmed_ps);
+        if (!vs.task) vs.task = compile(program.vs,vertex_modules,archive.prewarmed_vs,vs_opt,*vs.digest);
+        if (!ps.task) ps.task = compile(program.ps,pixel_modules,archive.prewarmed_ps,ps_opt,*ps.digest);
         auto pipe_promise = std::make_shared<PipelinePromise>();
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
@@ -1521,8 +1527,8 @@ struct Raster::Impl {
             }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);
-        auto vs_task = program.compiled_vs;
-        auto ps_task = program.compiled_ps;
+        auto vs_task = vs.task;
+        auto ps_task = ps.task;
         auto on_stage = [this,state,key,vs_task,ps_task,pipe_promise,remaining]() mutable {
             if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
             compiler.post([this,state,key,vs_task=std::move(vs_task),ps_task=std::move(ps_task),
