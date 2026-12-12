@@ -28,6 +28,7 @@ Column {
             onActivated: index => Preferences.set("gamepad", index)
         }
     }
+    ScreenPreview {}
     SettingRow {
         title: "Layout"
         detail: inWindow ? "How the TV and GamePad screens share the window" : "Applies while the GamePad is in the window"

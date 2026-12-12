@@ -23,6 +23,7 @@ Column {
             onMoved: value => Preferences.set("deadzone", value)
         }
     }
+    StickPreview {}
     SettingRow {
         title: "Trigger press point"
         detail: "How far ZL and ZR are pulled to count. Lower presses sooner."
