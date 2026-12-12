@@ -344,7 +344,8 @@ On first start with the network on, the startup profile is saved as a wired DHCP
 console counts as set up.
 
 The HLE `nn_ac` connects when the network is on and reports the host's address, netmask, gateway and DNS
-servers, with a fixed stand-in MAC address, and reads and writes the same profiles. When the network is
-off, a connection fails as NET reports most failures, and `GetLastErrorCode` gives its error code,
-103-4100, which titles such as Friend List show. These devices serve
+servers, with a fixed stand-in MAC address, and reads and writes the same profiles. These devices serve
 the recompiled `nsysnet` and `nlibcurl` (`--coreinit all`); the HLE sockets and curl stay offline.
+
+When the network is off, an `nn_ac` connection fails with the result NET gives most failures, and
+`GetLastErrorCode` answers its error code, 103-4100, which titles such as Friend List show.

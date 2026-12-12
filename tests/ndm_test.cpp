@@ -130,6 +130,7 @@ int main() {
         Process online;
         online.mem = memory;
         ProcessScope scope(&online);
+        assert(call(impl_Connect__Q2_2nn2acFv) == kResultConnectFailed);
         net::g_online = true;
         assert(!call(impl_Initialize__Q2_2nn2acFv));
         assert(call(impl_GetAssignedAddress__Q2_2nn2acFPUl, {0x80}) == kResultNoConfig);

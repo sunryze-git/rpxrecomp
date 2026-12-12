@@ -15,9 +15,9 @@ constexpr uint32_t kAcNotInitialized = 0xC0D0CC00, kAcInvalidPointer = 0xC0D0C98
 ProcessLocal<uint32_t> g_ac_initialize_count;
 // Whether the process asked nn_ac to connect, and it did.
 ProcessLocal<bool> g_ac_connected;
-// What a connection that fails answers, and the error code AC keeps for it: the pair NET's table of
-// results and error codes gives most of its failures (fw.img NET, built at 0x00373094 from the words at
-// 0x003738A4). Titles show the code: Friend List takes it from GetLastErrorCode when Connect fails.
+// What a connection that fails answers, and the error code AC keeps for it: the pair most entries of NET's
+// table of results and error codes hold (fw.img body 0x00373094; which entry an offline connect takes is
+// inferred). Friend List shows the code it takes from GetLastErrorCode when Connect fails.
 constexpr uint32_t kResultConnectFailed = 0xA0D0FA00, kErrorConnectFailed = 1034100;
 // The error code of the process's last connection attempt; 0 after one that succeeded.
 ProcessLocal<uint32_t> g_ac_last_error;
