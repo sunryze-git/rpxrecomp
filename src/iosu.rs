@@ -14,10 +14,6 @@ use std::path::{Path, PathBuf};
 
 const ELF_OFFSET: usize = 0x604;
 const CHUNK_BYTES: usize = 1 << 20;
-/// Retail MCP's ES ticket check (Thumb entry at 0x05023D70). It checks real tickets in
-/// `slc/rights` first; if none exist it returns -262152 (`0xfffbfff8`), which the wrapper hands
-/// to `iosu_mcp_ticket_fallback` so NANDs without a ticket store still boot without a gdb hack.
-const MCP_TICKET_CHECK: u32 = 0x0502_3D71;
 
 pub const PROCESS_NAMES: [&str; 14] = [
     "KERNEL", "MCP", "BSP", "CRYPTO", "USB", "FS", "PAD", "NET", "ACP", "NSEC", "AUXIL", "NIM",
@@ -435,13 +431,8 @@ impl Emitter<'_> {
 
     fn function(&mut self, f: &Function, out: &mut String) {
         let mode = thumb_bit(f.entry);
-        let wrap_ticket = f.entry == MCP_TICKET_CHECK;
         let name = function_name(f.entry);
-        if wrap_ticket {
-            writeln!(out, "static void {name}_body(ARMContext *restrict c) {{\n    uint32_t t; (void)t;").unwrap();
-        } else {
-            writeln!(out, "void {name}(ARMContext *restrict c) {{\n    uint32_t t; (void)t;").unwrap();
-        }
+        writeln!(out, "void {name}(ARMContext *restrict c) {{\n    uint32_t t; (void)t;").unwrap();
         if f.lines.contains_key(&(f.entry & !1)) && f.entry & !1 != *f.lines.keys().next().unwrap() {
             writeln!(out, "    goto L_{:08X};", f.entry & !1).unwrap();
         }
@@ -484,13 +475,6 @@ impl Emitter<'_> {
             }
         }
         writeln!(out, "}}\n").unwrap();
-        if wrap_ticket {
-            writeln!(
-                out,
-                "void {name}(ARMContext *restrict c) {{\n    uint32_t ret = c->r[14];\n    {name}_body(c);\n    if (c->r[15] == ret) iosu_mcp_ticket_fallback(c);\n}}\n"
-            )
-            .unwrap();
-        }
     }
 }
 
@@ -673,21 +657,5 @@ mod tests {
             let program = Program::analyze(&img, &BTreeSet::from([10]));
             assert_eq!(program.functions[0].lines[&0x1004].literal, target, "load {load:08X}");
         }
-    }
-
-    #[test]
-    fn mcp_ticket_check_wraps_with_runtime_fallback() {
-        // Thumb `bx lr` at MCP_TICKET_CHECK (0x05023D70, Thumb bit set -> 0x05023D71).
-        let data = 0x4770u16.to_be_bytes().to_vec();
-        let img = Image {
-            segments: vec![Segment { vaddr: 0x0502_3D70, memsz: 2, flags: 0x10_0005, data }],
-            launches: vec![Launch { pid: 1, entry: MCP_TICKET_CHECK, priority: 70, stack_size: 0x1000, stack_bottom: 0x8000 }],
-        };
-        let program = Program::analyze(&img, &BTreeSet::from([1]));
-        let mut emitter = Emitter { program: &program, bad_branches: 0 };
-        let mut out = String::new();
-        emitter.function(&program.functions[0], &mut out);
-        assert!(out.contains("static void t_05023D70_body(ARMContext *restrict c)"), "{out}");
-        assert!(out.contains("if (c->r[15] == ret) iosu_mcp_ticket_fallback(c);"), "{out}");
     }
 }

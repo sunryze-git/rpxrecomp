@@ -558,27 +558,6 @@ int run_home_button_manager_refuses(uint32_t queue) {
     _exit(failures ? 1 : 0);
 }
 
-void test_mcp_ticket_fallback() {
-    ARMContext c{};
-    // Default mode: missing ticket (-262152) is allowed.
-    unsetenv("RECOMP_STRICT_TICKETS");
-    c.r[0] = 0xFFFBFFF8u;
-    iosu_mcp_ticket_fallback(&c);
-    CHECK(c.r[0] == 0 && c.z == 1 && c.n == 0);
-
-    // Other error codes are untouched.
-    c.r[0] = 0xFFFFFFFEu;
-    iosu_mcp_ticket_fallback(&c);
-    CHECK(c.r[0] == 0xFFFFFFFEu);
-
-    // Strict mode preserves -262152.
-    setenv("RECOMP_STRICT_TICKETS", "1", 1);
-    c.r[0] = 0xFFFBFFF8u;
-    iosu_mcp_ticket_fallback(&c);
-    CHECK(c.r[0] == 0xFFFBFFF8u);
-    unsetenv("RECOMP_STRICT_TICKETS");
-}
-
 } // namespace
 
 int main() {
@@ -599,7 +578,6 @@ int main() {
     test_timers(queue);
     test_vector_limit(queue);
     test_heap_alignment();
-    test_mcp_ticket_fallback();
     if (int result = run_bridge_async(queue)) {
         fprintf(stderr, "bridge async ioctlv: %d\n", result);
         failures++;

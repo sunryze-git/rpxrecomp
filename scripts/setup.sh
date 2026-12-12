@@ -65,9 +65,8 @@ fi
 
 if ((pull)); then
     # console path:local path below $dumps.
-    # /vol/system_slc/rights holds ES tickets (optional: the runtime falls back when tickets are
-    # absent unless RECOMP_STRICT_TICKETS=1) and sys/cert.sys (needed by titles whose TMD omits its
-    # certificate chain, such as Mii Maker).
+    # /vol/system_slc/rights holds ES tickets (required by MCP to launch titles) and
+    # sys/cert.sys (needed by titles whose TMD omits its certificate chain, such as Mii Maker).
     pulls=(
         /vol/storage_mlc01/sys/title/00050010:storage_mlc01/sys/title/00050010
         /vol/storage_mlc01/sys/title/00050030:storage_mlc01/sys/title/00050030

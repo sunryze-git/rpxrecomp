@@ -21,8 +21,8 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
   - `slc` is the SLC: the OS title from `system/title`, and `config` and `proc/prefs` from
     `system/config` and `system/proc/prefs`, which hold the console's own settings. The tree is created
     owner-only because of them.
-  - `system/rights`, if present, becomes `slc/rights`, the ES tickets MCP checks before it launches a
-    title.
+  - `system/rights` becomes `slc/rights`, the ES tickets and certificates MCP requires before it
+    launches a title.
   - `slccmpt`, the vWii's SLC, starts empty.
   - `usr/save/system/act` stays empty. FPD creates the first account when it finds none.
   - Each system title whose `meta.xml` declares a common save size gets its `user/common` save
@@ -94,7 +94,6 @@ writes the same report as `recomp-dump-...` and lets the program continue, which
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
-| `RECOMP_STRICT_TICKETS` | Set to `1` to make MCP refuse launches when a title has no ES ticket in `slc/rights` (default: real tickets are verified when present, and missing tickets fall back with a log message) |
 | `VK_DRIVER_FILES` | Select the Vulkan ICD manifest for the host. |
 | `SDL_VIDEODRIVER=offscreen` | Run without a window, for screenshots |
 | `SDL_AUDIODRIVER=dummy` | Run without an audio device |
@@ -258,10 +257,9 @@ host exits.
 Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP to prepare the title and
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in
 `runtime/iosu_ipc.cpp`). That sets the title the process's requests carry, its policies and its file
-system access. MCP checks the title's ES tickets in `slc/rights` first; when a NAND has no ticket for
-a title (`-262152`), `iosu_mcp_ticket_fallback` logs once and allows the launch unless
-`RECOMP_STRICT_TICKETS=1` is set. A title whose TMD has no certificate chain appended, such as Mii Maker,
-still needs `slc/rights/sys/cert.sys` (copied by `nand init` when `system/rights` is in the dump).
+system access. MCP verifies the title's ES ticket in `slc/rights` and refuses to launch titles
+without a valid ticket. A title whose TMD has no certificate chain appended, such as Mii Maker,
+also needs `slc/rights/sys/cert.sys` (copied by `nand init` from `system/rights` in the dump).
 
 The PowerPC side reaches every node the processes register through the same IPC: a PowerPC process's
 request comes from its client identity (14 plus its RAMPID; the Wii U Menu and games share the foreground

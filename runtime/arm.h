@@ -117,9 +117,6 @@ static inline void arm_set_flags(ARMContext *c, uint32_t v) {
 void ios_syscall(ARMContext *c, uint32_t number);
 // Calls the function at `target`, Thumb when bit 0 is set.
 void arm_call(ARMContext *c, uint32_t target);
-// Called after MCP's ES ticket check returns: turns -262152 (no ticket) into 0 unless
-// RECOMP_STRICT_TICKETS=1 is set, so NANDs without slc/rights still launch titles.
-void iosu_mcp_ticket_fallback(ARMContext *c);
 __attribute__((noreturn, cold)) void arm_unsupported(ARMContext *c, uint32_t addr, uint32_t word);
 __attribute__((noreturn, cold)) void arm_bad_branch(ARMContext *c, uint32_t addr, uint32_t target);
 

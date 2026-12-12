@@ -1090,19 +1090,6 @@ extern "C" void arm_call(ARMContext *c, uint32_t target) {
     found->second(c);
 }
 
-extern "C" void iosu_mcp_ticket_fallback(ARMContext *c) {
-    constexpr uint32_t kNoTicket = 0xFFFBFFF8u; // -262152
-    if (c->r[0] != kNoTicket) return;
-    const char *strict = getenv("RECOMP_STRICT_TICKETS");
-    if (strict && strict[0] == '1' && !strict[1]) return;
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed)) {
-        log_line("iosu: MCP found no ES ticket; allowing launch (set RECOMP_STRICT_TICKETS=1 to enforce)");
-    }
-    c->r[0] = 0;
-    arm_nz(c, 0);
-}
-
 extern "C" void arm_unsupported(ARMContext *c, uint32_t addr, uint32_t word) {
     const Thread *t = (const Thread *)c->thread;
     fatal("IOSU %s reaches 0x%08x, an instruction the recompiler does not support (0x%08x)", process_name(t->pid), addr,
