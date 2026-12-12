@@ -41,6 +41,8 @@ QVariantMap GuestView::performance(bool show) {
                    {"download", s.downloaded / mib}, {"stages", double(s.stages)},
                    {"pipelines", double(s.pipelines)}, {"cached", double(s.cached)},
                    {"deferred", double(s.deferred)}, {"frames", frames}});
+    if (const uint64_t slowest = s.percentile(99)) result.insert({{"p99", slowest / 1e6}, {"low", 1e9 / slowest}});
+    if (s.gpu_time) result.insert("gpu", s.gpu_time / ms);
     return result;
 }
 

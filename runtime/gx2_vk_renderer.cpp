@@ -473,6 +473,7 @@ public:
             last_swap_cpu = 0;
         }
         const auto counts = c.raster.take_counts();
+        if (frame_stats.enabled.load(std::memory_order_relaxed)) c.recorder.enable_timings();
         const auto activity = c.recorder.take_activity();
         const auto invalidates = c.resources.take_invalidations();
         const uint64_t pause_gen = guest_pause_generation();
@@ -482,7 +483,8 @@ public:
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,
                                counts.stages, counts.pipelines, counts.deferred,
-                               activity.upload_bytes, activity.readback_bytes, counts.cached);
+                               activity.upload_bytes, activity.readback_bytes, counts.cached,
+                               uint64_t(activity.gpu_ms * 1e6));
         if (stats)
             log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
