@@ -334,6 +334,11 @@ Nand &nand() {
     return *instance;
 }
 
+uint32_t ios::device_id() {
+    static const uint32_t id = nand().ticket_device_id();
+    return id ? id : 0x40000001;
+}
+
 uint64_t title_id() {
     static const auto override_id = []() -> std::pair<bool, uint64_t> {
         if (const char *text = getenv("RECOMP_TITLE_ID")) return {true, strtoull(text, nullptr, 16)};

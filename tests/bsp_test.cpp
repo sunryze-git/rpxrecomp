@@ -13,6 +13,7 @@ void ppc_no_process(const char *) { abort(); }
 void log_line(const char *, ...) {}
 void ios::register_device(const char *, std::unique_ptr<Device> device) { g_device = std::move(device); }
 void iosu::set_ppc_execute(uint8_t) {}
+uint32_t ios::device_id() { return 0x41234567; }
 
 namespace {
 
@@ -51,7 +52,8 @@ int main() {
         return 1;
     }
     int32_t seed = halfword(0x58);
-    bool device_id = (ld8(kOut) << 8 | ld8(kOut + 1)) == ios::kDeviceId >> 16;
+    bool device_id = (ld8(kOut) << 8 | ld8(kOut + 1)) == ios::device_id() >> 16;
+    device_id = device_id && halfword(0x59) == ios::kOk && ld16(kOut) == (ios::device_id() & 0xFFFF);
     int32_t last = halfword(0xFF), out_of_range = halfword(0x100);
     if (seed != ios::kOk || !device_id || last != ios::kOk || out_of_range == ios::kOk) {
         fprintf(stderr, "bsp: EE seed %d, last %d, out of range %d\n", seed, last, out_of_range);
