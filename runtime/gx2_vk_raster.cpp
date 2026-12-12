@@ -9,7 +9,6 @@
 #include <deque>
 #include <functional>
 #include <future>
-#include <list>
 #include <numeric>
 #include <set>
 #include <unordered_map>
@@ -312,8 +311,13 @@ struct WarmArchive {
     PipelineArchive file;
     std::mutex lock;
     std::mutex save_lock;
-    std::map<WarmPipelineKey,Future> ready;
-    std::list<WarmPipelineKey> completed;
+    struct Result {
+        Future future;
+        bool requested{};
+    };
+    using Results = std::map<WarmPipelineKey,Result>;
+    Results ready;
+    std::deque<Results::iterator> completed;
     const size_t completed_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 256;
     std::map<StageDigest,const TranslatedVs *> prewarmed_vs;
     std::map<StageDigest,const TranslatedPs *> prewarmed_ps;
@@ -350,12 +354,14 @@ struct WarmArchive {
     }
     void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
         std::lock_guard guard(lock);
-        completed.push_back(key);
+        completed.push_back(ready.find(key));
         promise.set_value(std::move(choice));
-        // In-flight builds must remain discoverable even during a burst of prewarming.
+        // A program retains its requested pipeline, even when it finishes after the next prewarm.
         if (completed.size() > completed_limit) {
-            ready.erase(completed.front());
-            completed.pop_front();
+            auto used = std::ranges::find_if(completed,[](auto it) { return it->second.requested; });
+            if (used == completed.end()) used = completed.begin();
+            ready.erase(*used);
+            completed.erase(used);
         }
     }
     void fail(const WarmPipelineKey &key, PipelinePromise &promise) {
@@ -1375,7 +1381,7 @@ struct Raster::Impl {
             {
                 std::lock_guard guard(archive.lock);
                 pending_prewarm = pending_prewarm.subspan(1);
-                if (!archive.ready.try_emplace(recipe.key,promise->get_future().share()).second) continue;
+                if (!archive.ready.try_emplace(recipe.key,promise->get_future().share(),false).second) continue;
             }
             compiler.post([this,&recipe,promise=std::move(promise)] {
                 try {
@@ -1495,13 +1501,8 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 from_archive = true;
-                // Programs retain the pipeline. Recycle used results before unused lookahead.
-                if (!pending_prewarm.empty()) {
-                    auto &completed = archive.completed;
-                    auto used = std::ranges::find(completed,*key);
-                    if (used != completed.end()) completed.splice(completed.begin(),completed,used);
-                }
-                return found->second;
+                found->second.requested = true;
+                return found->second.future;
             }
         }
         if (!program.compiled_vs) program.compiled_vs = compile(program.vs,vertex_modules,archive.prewarmed_vs);
@@ -1510,10 +1511,11 @@ struct Raster::Impl {
         auto pipe_future = pipe_promise->get_future().share();
         if (key) {
             std::lock_guard lock(archive.lock);
-            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future);
+            auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future,true);
             if (!inserted) {
                 from_archive = true;
-                return it->second;
+                it->second.requested = true;
+                return it->second.future;
             }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);
