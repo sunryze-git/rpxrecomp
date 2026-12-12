@@ -19,6 +19,7 @@ void entry(PPCContext *) {}
 
 void crash_report(const char *message) { fprintf(stderr, "%s\n", message); }
 const char *thread_label() { return "test"; }
+void guest_on_pause(void (*)(bool), bool) {}
 void memory_init(uint32_t) {}
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
