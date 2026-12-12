@@ -11,7 +11,7 @@ class TitleLibrary : public QAbstractListModel {
     QML_ELEMENT
 
 public:
-    enum Role { NameRole = Qt::UserRole + 1, CodeRole, IdRole, IconRole };
+    enum Role { NameRole = Qt::UserRole + 1, CodeRole, IdRole, IconRole, StandaloneRole };
     Q_ENUM(Role)
     explicit TitleLibrary(QObject *parent = nullptr);
     int rowCount(const QModelIndex &parent = {}) const override;
@@ -29,6 +29,7 @@ private:
     struct Entry {
         uint64_t id;
         QString name, code, meta;
+        bool standalone = false;
     };
     static Entry read(uint64_t id, const QString &meta);
     static std::vector<Entry> &entries();

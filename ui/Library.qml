@@ -38,6 +38,7 @@ Item {
     readonly property var currentTitle: ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
+        standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
     })
 
@@ -243,7 +244,7 @@ Item {
             CafeButton {
                 id: optionsButton
                 text: "Options"
-                enabled: page.currentTitle.titleId.length > 0
+                enabled: page.currentTitle.titleId.length > 0 && !page.currentTitle.standalone
                 onClicked: options.open()
             }
             CafeButton {
