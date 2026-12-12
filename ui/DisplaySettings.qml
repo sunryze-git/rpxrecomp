@@ -5,11 +5,11 @@ Column {
     readonly property var values: Preferences.values
     readonly property bool inWindow: values.gamepad === 0
     readonly property var scalingDetails: [
-        "Keeps hard pixel edges. Pixels can look uneven between whole multiples.",
-        "Blends nearby pixels.",
-        "Keeps pixel edges crisp at any size.",
-        "Smoother than Bilinear, with slightly sharper detail.",
-        "AMD FSR 1 upscales and sharpens. A shrinking picture uses Bilinear."
+        "Keeps hard pixel edges. Can look uneven at some sizes.",
+        "Blends nearby pixels",
+        "Keeps pixel edges crisp at any size",
+        "Smoother than Bilinear, with slightly sharper detail",
+        "AMD FSR 1 upscales and sharpens. Shrinking uses Bilinear."
     ]
     width: parent ? parent.width : 0
 
@@ -84,7 +84,7 @@ Column {
     }
     SettingRow {
         title: "Anti-aliasing"
-        detail: "FXAA smooths jagged edges before the picture is scaled."
+        detail: "FXAA smooths jagged edges before the picture is scaled"
         Segmented {
             label: "Anti-aliasing"
             model: ["Off", "FXAA"]
@@ -94,7 +94,7 @@ Column {
     }
     SettingRow {
         title: "Sharpening"
-        detail: "AMD CAS brings out detail after scaling."
+        detail: "AMD CAS brings out detail after scaling"
         ValueSlider {
             label: "Sharpening"
             value: values.sharpening

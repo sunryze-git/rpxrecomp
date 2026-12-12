@@ -74,7 +74,7 @@ Column {
     }
     SettingRow {
         title: "Resampling"
-        detail: "How sounds played at a different rate are interpolated. Cubic costs a little more CPU"
+        detail: "How sounds played at a different rate are interpolated. Cubic costs a little more CPU."
         Segmented {
             label: "Resampling"
             model: ["Linear", "Cubic"]
@@ -83,10 +83,10 @@ Column {
         }
     }
     SettingRow {
-        title: "Play"
+        title: "Play audio on"
         detail: "Hear the TV, the GamePad or both mixed together"
         Segmented {
-            label: "Play"
+            label: "Play audio on"
             model: ["Both", "TV", "GamePad"]
             currentIndex: values.routing
             onActivated: index => Preferences.set("routing", index)
@@ -94,9 +94,10 @@ Column {
     }
     SettingRow {
         title: "Output device"
-        detail: "Part of the device's name, as listed in the log. Empty uses the system default"
+        detail: "Part of the device's name, as listed in the log. Empty uses the system default."
         TextField {
-            width: 210
+            width: 260
+            height: Theme.controlHeight
             Accessible.name: "Output device"
             placeholderText: "System default"
             color: Theme.ink
@@ -109,6 +110,9 @@ Column {
             }
             text: values.outputDevice
             onTextEdited: Preferences.set("outputDevice", text)
+            // Show the start of a long name, not the end.
+            onActiveFocusChanged: if (!activeFocus) cursorPosition = 0
+            Component.onCompleted: cursorPosition = 0
         }
     }
     RestartRow { running: page.running }
