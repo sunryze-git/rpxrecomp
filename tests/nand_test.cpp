@@ -116,6 +116,33 @@ static void test_open(const fs::path &base) {
     CHECK(Nand::open(root.string(), error));
 }
 
+static void test_device_id(const fs::path &base) {
+    fs::path root = make_tree(base / "tickets");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand->ticket_device_id() == 0);
+    auto ticket = [](uint32_t id, uint32_t extension = 0x14) {
+        std::string bytes(0x2A4 + extension, 0);
+        auto word = [&](size_t offset, uint32_t value) {
+            for (int i = 0; i < 4; i++) bytes[offset + i] = char(value >> (24 - 8 * i));
+        };
+        word(0, 0x10004);
+        bytes[0x1BC] = 1;
+        word(0x1D8, id);
+        word(0x2A8, extension);
+        return bytes;
+    };
+    fs::path apps = root / "slc/rights/ticket/apps";
+    touch(apps / "0000/00000001.tik", ticket(0, 0xAC) + ticket(0x41234567));
+    CHECK(nand->ticket_device_id() == 0x41234567);
+    touch(apps / "0001/00000002.tik", ticket(0x41234567));
+    touch(apps / "0001/00000003.tik", ticket(0x43210000, 0xAC).substr(0, 0x2B8));
+    touch(apps / "0002/00000004.tik", ticket(0x12345678));
+    CHECK(nand->ticket_device_id() == 0x41234567);
+    touch(apps / "0001/00000002.tik", ticket(0x43210000));
+    CHECK(nand->ticket_device_id() == 0);
+}
+
 static void test_mounts(const fs::path &base) {
     fs::path root = make_tree(base / "mounts");
     std::string error;
@@ -425,6 +452,7 @@ int main() {
     }
     fs::path base = pattern;
     test_open(base);
+    test_device_id(base);
     test_mounts(base);
     test_dot_dot(base);
     test_read_only(base);

@@ -83,8 +83,9 @@ struct KProcess {
     std::string launch_args;
     uint32_t argc = 0, argv = 0;
     uint32_t codegen_addr = 0;
-    iosu::CodegenInfo codegen;
+    iosu::TitleMemory memory;
     uint32_t codegen_mode = 0;
+    bool overlay_enabled = false;
     uint32_t system_waiters = 0;
 };
 
@@ -437,7 +438,7 @@ void sc_get_shared_area(PPCContext *c, KProcess &) {
 // 0x4E00, OSGetCodegenVirtAddrRange: guest storage for the title's code generator.
 void sc_get_codegen_range(PPCContext *c, KProcess &p) {
     c->r[3] = p.codegen_addr;
-    c->r[4] = p.codegen_addr ? p.codegen.size : 0;
+    c->r[4] = p.codegen_addr ? p.memory.codegen_size : 0;
 }
 
 void sc_set_codegen_mode(PPCContext *c, KProcess &p) {
@@ -446,13 +447,13 @@ void sc_set_codegen_mode(PPCContext *c, KProcess &p) {
     RETURN(0);
 }
 
-void sc_get_codegen_core(PPCContext *c, KProcess &p) { RETURN(p.codegen_addr ? p.codegen.core : 0); }
+void sc_get_codegen_core(PPCContext *c, KProcess &p) { RETURN(p.codegen_addr ? p.memory.codegen_core : 0); }
 void sc_get_codegen_mode(PPCContext *c, KProcess &p) { RETURN(p.codegen_mode); }
 
 void sc_codegen_copy(PPCContext *c, KProcess &p) {
     uint32_t dst = ARG(0), src = ARG(1), size = ARG(2);
     uint32_t offset = dst - p.codegen_addr;
-    if (!p.codegen_addr || offset > p.codegen.size || size > p.codegen.size - offset) RETURN(kError);
+    if (!p.codegen_addr || offset > p.memory.codegen_size || size > p.memory.codegen_size - offset) RETURN(kError);
     if (size) {
         uint8_t *source = mapped_memory(src, size);
         if (!source) RETURN(kError);
@@ -742,6 +743,23 @@ void sc_force_full_relaunch(PPCContext *, KProcess &) {}
 // The shared fonts are read from storage by the host, so there is no shared area to reload.
 void sc_root_load_shared(PPCContext *c, KProcess &) { RETURN(0); }
 
+// The overlay arena belongs to the master partition (0xFFEE1D70, 0xFFEE05E0).
+void sc_enable_overlay(PPCContext *c, KProcess &p) {
+    if (p.overlay_enabled || (p.upid != kUpidGame && p.upid != kUpidMenu)) return return_u64(c, UINT32_MAX);
+    if (!p.memory.overlay_arena) return return_u64(c, uint32_t(-2));
+    if (mapped_memory(kOverlayBase, kOverlaySize)) memset(MEM(kOverlayBase), 0, kOverlaySize);
+    else mem_commit(kOverlayBase, kOverlaySize);
+    p.overlay_enabled = true;
+    c->r[3] = kOverlayBase;
+    c->r[4] = kOverlaySize;
+}
+
+void sc_disable_overlay(PPCContext *c, KProcess &p) {
+    if (!p.overlay_enabled) RETURN(kError);
+    p.overlay_enabled = false;
+    RETURN(0);
+}
+
 // (RAM partition): no other process has memory to clear.
 void sc_zero_process_memory(PPCContext *c, KProcess &) { RETURN(0); }
 
@@ -810,6 +828,11 @@ constexpr SystemCall kSystemCalls[] = {
     {0x77, "GetSecCodeGenMode", sc_get_codegen_mode},
     {0x78, "CodegenCopy", sc_codegen_copy},
     {0x79, "RootLoadShared", sc_root_load_shared},
+    // OSSetExceptionCallbackEx stores the callbacks in coreinit. The kernel marks the exception
+    // in a process mask (0xFFF13AB4), but the host does not deliver these exceptions.
+    {0x7A, "SetExceptionCallback", sc_return_zero},
+    {0x7D, "EnableOverlayArena", sc_enable_overlay},
+    {0x7E, "DisableOverlayArena", sc_disable_overlay},
     {0x7F, "GetSystemMode", sc_get_system_mode},
     {0x80, "SetShellCallback", sc_set_shell_callback},
     {0x81, "ZeroProcessMemory", sc_zero_process_memory},
@@ -898,15 +921,15 @@ void create_process(Process *process, uint32_t upid, uint64_t title_id, bool del
     auto p = std::make_unique<KProcess>(KProcess{process, upid, title_id});
     // Standalone RPX files have no installed title for MCP to prepare.
     if (upid != kUpidRoot && (title_id || g_state.system)) {
-        int32_t result = iosu::launch_title(upid, title_id, p->codegen);
+        int32_t result = iosu::launch_title(upid, title_id, p->memory);
         if (result < 0) fatal("MCP refuses to launch %016llX: %d", (unsigned long long)title_id, result);
     }
     process->upid = upid;
     {
         ProcessScope scope(process);
-        if (p->codegen.size) {
-            p->codegen_addr = map_codegen_area(p->codegen.size);
-            if (!p->codegen_addr) log("cannot map %u bytes of codegen storage for process %u", p->codegen.size, upid);
+        if (p->memory.codegen_size) {
+            p->codegen_addr = map_codegen_area(p->memory.codegen_size);
+            if (!p->codegen_addr) log("cannot map %u bytes of codegen storage for process %u", p->memory.codegen_size, upid);
         }
         p->kernel_aware = bundle_link_or_zero("Upid") != 0 || runs_coreinit();
     }

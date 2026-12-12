@@ -66,6 +66,8 @@ public:
 
     // The host directory of the SLC volume; empty for the fallback layout, which has none.
     std::string slc_directory() const { return root_.empty() ? std::string() : root_ + "/slc"; }
+    // Zero if the installed tickets identify no single console.
+    uint32_t ticket_device_id() const;
 
     // Changes to the tree go through these, so the directory caches stay right.
     // A writable file is unbuffered: each write reaches the host file before the call returns, so

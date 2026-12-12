@@ -272,8 +272,10 @@ startup request. MCP keeps the lines processes write to its `/dev/syslog`, and t
 The processes reach the host's `/dev/fsa` and other host devices through IPC. The host's `/dev/bsp` and
 `/dev/crypto` (`runtime/ios_bsp.cpp`, `runtime/ios_crypto.cpp`) answer the BSP attributes and CRYPTO
 commands they send. CRYPTO checks certificates against the root key in its read-only data, which the
-bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
-fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
+bundle carries. Its one key in use has a fixed stand-in. CRYPTO and BSP use the console ID from
+the NAND's device-bound application tickets. If none identify a Cafe console or they disagree,
+the runtime uses a stand-in ID and device-bound titles may fail MCP's ticket check.
+The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
 answer as on a console that is offline (`runtime/ios_offline.cpp`), except that `/dev/ac_main` tells
 IOSU's processes whether the network is up.

@@ -1,4 +1,5 @@
 #include "gx2_vk_resources.h"
+#include "gx2_vk_scale.h"
 #include "latte_formats.h"
 #include "platform.h"
 #include <SDL3/SDL_timer.h>
@@ -2639,18 +2640,71 @@ bool Resources::detile(const Surface &s, const ImagePtr &image) {
 
 TextureView Resources::snapshot(const TextureView &from,const Texture &texture) {
     const auto &info = from.image->info;
-    auto image = std::make_shared<Image>(device,info);
     const auto range = from.range;
-    const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    recorder.queue_image_access(from.image,range,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-    recorder.image_access(image,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    for (uint32_t n=0; n<range.levelCount; ++n) {
-        const auto mip = range.baseMipLevel+n;
-        VkImageCopy copy{};
-        copy.srcSubresource = copy.dstSubresource = {range.aspectMask,mip,range.baseArrayLayer,range.layerCount};
-        copy.extent = {std::max(1u,info.extent.width >> mip),std::max(1u,info.extent.height >> mip),
-                       std::max(1u,info.extent.depth >> mip)};
-        vkCmdCopyImage(recorder.commands(),from.image->handle,src,image->handle,dst,1,&copy);
+    if (from.image->scaled) settle_scaled(recorder,from.image);
+    Snapshot *entry = &snapshots.front();
+    bool reuse = false;
+    for (auto &candidate : snapshots) {
+        if (candidate.source.expired()) candidate = {};
+        if (candidate.image && candidate.source.lock() == from.image && same_image_info(candidate.image->info,info)) {
+            entry = &candidate;
+            reuse = true;
+            break;
+        }
+        if (candidate.used < entry->used) entry = &candidate;
+    }
+    entry->used = ++snapshot_uses;
+    if (!reuse) {
+        entry->source.reset();
+        entry->image = std::make_shared<Image>(device,info);
+        entry->synced.assign(from.image->writes.size(),UINT64_MAX);
+        entry->source = from.image;
+    }
+    const auto &image = entry->image;
+    auto stale = [&](uint32_t mip, uint32_t layer) {
+        const size_t idx = size_t(layer)*info.mips+mip;
+        return entry->synced[idx] != from.image->writes[idx];
+    };
+    if (reuse && before_texture_overwrite) {
+        bool any = false;
+        for (uint32_t mip=range.baseMipLevel; !any && mip<range.baseMipLevel+range.levelCount; ++mip)
+            for (uint32_t layer=range.baseArrayLayer; !any && layer<range.baseArrayLayer+range.layerCount; ++layer)
+                any = stale(mip,layer);
+        // Queued draws may still read the previous contents.
+        if (any) before_texture_overwrite();
+    }
+    // Both aspects of a depth/stencil image, so a later view of the other aspect finds it current.
+    std::vector<VkImageCopy> copies;
+    for (uint32_t mip=range.baseMipLevel; mip<range.baseMipLevel+range.levelCount; ++mip)
+        for (uint32_t layer=range.baseArrayLayer; layer<range.baseArrayLayer+range.layerCount; ++layer) {
+            if (!stale(mip,layer)) continue;
+            if (!copies.empty() && copies.back().srcSubresource.mipLevel == mip &&
+                copies.back().srcSubresource.baseArrayLayer+copies.back().srcSubresource.layerCount == layer) {
+                ++copies.back().srcSubresource.layerCount;
+                ++copies.back().dstSubresource.layerCount;
+                continue;
+            }
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {info.aspects,mip,layer,1};
+            copy.extent = {std::max(1u,info.extent.width >> mip),std::max(1u,info.extent.height >> mip),
+                           std::max(1u,info.extent.depth >> mip)};
+            copies.push_back(copy);
+        }
+    if (!copies.empty()) {
+        const auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        for (const auto &copy : copies) {
+            const auto &sub = copy.srcSubresource;
+            const VkImageSubresourceRange part{info.aspects,sub.mipLevel,1,sub.baseArrayLayer,sub.layerCount};
+            recorder.queue_image_access(from.image,part,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.queue_image_access(image,part,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        recorder.flush_barriers();
+        vkCmdCopyImage(recorder.commands(),from.image->handle,src,image->handle,dst,uint32_t(copies.size()),copies.data());
+        for (const auto &copy : copies)
+            for (uint32_t n=0; n<copy.srcSubresource.layerCount; ++n) {
+                const size_t idx = size_t(copy.srcSubresource.baseArrayLayer+n)*info.mips+copy.srcSubresource.mipLevel;
+                entry->synced[idx] = from.image->writes[idx];
+            }
     }
     auto format = guest_format(texture.surface.format);
     if (format != info.alternate) format = info.format;
