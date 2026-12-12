@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+struct stat;
+
 // The item types as the guest numbers them. Calibrated against the items the system titles
 // read (types 1, 2, 3, 6, 7, 8); signed integer and float are inferred from the gaps.
 enum class UcType : uint32_t {
@@ -59,6 +61,8 @@ public:
     // The item's bytes padded with zeros to size. An item that is not stored reads as its factory
     // default, or zero. A RECOMP_SYSCONFIG override wins over the stored value.
     std::vector<uint8_t> read(const std::string &name, uint32_t size);
+    // Whether a file holds the item; a factory default does not count.
+    bool contains(const std::string &name);
     struct WriteOp {
         std::string name;
         UcType type;
@@ -89,15 +93,27 @@ public:
 
 private:
     struct ItemName;
+    // A file's identity on disk; size -1 for no file.
+    struct Stamp {
+        uint64_t inode = 0;
+        int64_t size = -1, modified = 0;
+        bool operator==(const Stamp &) const = default;
+    };
     struct File {
         std::string path; // empty: memory only
         UcXml document;
         bool loaded = false;
         bool present = false; // the document holds a root element
         bool defaulted = true; // items the file lacks read as their factory default
+        // The file as last read or written here. IOSU's own UC writes the same files.
+        Stamp stamp;
+        bool unreadable = false; // reported and left alone until it changes
+        bool unsaved = false;    // changed here since the last save
     };
 
     static ItemName split(const std::string &name);
+    static Stamp stamp_of(const std::string &path);
+    static Stamp stamp_of(const struct stat &info);
     File &open_file(const ItemName &item);
     void load(File &file, const std::string &root_key);
     void create(File &file, const std::string &root_key);

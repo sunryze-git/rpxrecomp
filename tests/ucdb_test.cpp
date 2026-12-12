@@ -291,6 +291,45 @@ static void test_bad_files(const fs::path &base) {
     CHECK(slurp(slc / "proc/prefs/wrong.xml") == "<cafe type=\"complex\"></cafe>\n");
 }
 
+// IOSU's own UC replaces and deletes the same files; a write here keeps what it changed.
+static void test_other_writer(const fs::path &base) {
+    fs::path slc = base / "other";
+    fs::path file = slc / "proc/prefs/demo.xml";
+    spit(file, kSample);
+    UcDb db(slc.string());
+    CHECK(be(db.read("demo.count", 4)) == 7);
+
+    std::string replaced = kSample;
+    replaced.replace(replaced.find(">7<"), 3, ">8<");
+    replaced.replace(replaced.find("</demo>"), 7, "  <theirs type=\"unsignedByte\" length=\"1\">1</theirs>\n</demo>");
+    spit(slc / "proc/prefs/tmp/demo.xml", replaced);
+    fs::rename(slc / "proc/prefs/tmp/demo.xml", file);
+    CHECK(be(db.read("demo.count", 4)) == 8);
+    CHECK(db.write("demo.added", UcType::UnsignedByte, 1, bytes_of(2, 1).data()));
+    std::string text = slurp(file);
+    CHECK(text.find(">8</count>") != std::string::npos);
+    CHECK(text.find("<theirs") != std::string::npos);
+    CHECK(text.find("<added") != std::string::npos);
+
+    // A deleted file stays deleted until the next write, which starts a new one.
+    fs::remove(file);
+    CHECK(db.read("demo.count", 4) == std::vector<uint8_t>(4, 0));
+    CHECK(db.write("demo.fresh", UcType::UnsignedByte, 1, bytes_of(1, 1).data()));
+    text = slurp(file);
+    CHECK(text.find("<fresh") != std::string::npos);
+    CHECK(text.find("<count") == std::string::npos);
+
+    // A file caught half written is left alone, and read again once it is whole.
+    spit(file, "<?xml version=\"1.0\" encoding=\"utf-8\"?> \n<demo type=\"complex\"");
+    CHECK(db.read("demo.fresh", 1) == std::vector<uint8_t>{0});
+    CHECK(db.write("demo.fresh", UcType::UnsignedByte, 1, bytes_of(5, 1).data()));
+    CHECK(slurp(file).find("<fresh") == std::string::npos);
+    spit(file, kSample);
+    CHECK(be(db.read("demo.count", 4)) == 7);
+    CHECK(db.write("demo.count", UcType::UnsignedInt, 4, bytes_of(11, 4).data()));
+    CHECK(slurp(file).find(">11</count>") != std::string::npos);
+}
+
 static bool is_xml(const fs::path &path) { return path.extension() == ".xml"; }
 
 // Every file of the console, byte for byte, then item by item through the database.
@@ -399,6 +438,7 @@ int main() {
     test_volumes(base);
     test_defaults_and_overrides(base);
     test_bad_files(base);
+    test_other_writer(base);
     if (const char *real = getenv("UCDB_REAL_FILES"); real && fs::is_directory(real)) test_real_files(base, real);
     else puts("ucdb_test: UCDB_REAL_FILES not set, real files skipped");
     fs::remove_all(base);

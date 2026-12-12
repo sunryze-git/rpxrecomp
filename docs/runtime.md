@@ -221,13 +221,14 @@ On the recompiled coreinit (`--coreinit all`), UC and the input manager are reco
 themselves. Elsewhere the system configuration (UC and the settings services built on it: eco mode, input
 manager, GamePad audio mode and message LED) is `runtime/ucdb.cpp`. With `RECOMP_NAND` it is the console's own XML files on
 the SLC: `slc/config/{eco,rtc,sys_prod,system}.xml` and `slc/proc/prefs/<root key>.xml` for every other root
-key (`cafe`, `parent`, `im_cfg`, `DRCCfg`, ...), read when first used and written whole, by temporary file and
-rename, at each change, in the file's own formatting. The value of an item is its text in the file; the
+key (`cafe`, `parent`, `im_cfg`, `DRCCfg`, ...), read when first used and again once another writer (AUXIL, MCP's
+format) has replaced or deleted the file, and written whole, by temporary file and rename, at each change, in the
+file's own formatting. The value of an item is its text in the file; the
 type names are those of the guest's item types (1 `unsignedByte`, 2 `unsignedShort`, 3 `unsignedInt`,
 6 `string`, 7 `hexBinary`, 8 `complex` as read from the system titles; 4 `signedInt` and 5 `float` are
 inferred). Items not in a file read as the built-in defaults of a set-up console, else as zero. Keys with
 a volume other than `slc:` (`ram:rootflg...`) and everything without `RECOMP_NAND` stay in memory. A file
-this dialect cannot read is reported and left alone. `ucdb_test` round-trips the console's own files when
+this dialect cannot read is reported and left alone until it changes. `ucdb_test` round-trips the console's own files when
 `UCDB_REAL_FILES` names a directory with `config/` and `proc/prefs/` (the make target defaults to the dump
 in `build/dumps/console/system`).
 
@@ -255,8 +256,12 @@ commands they send. CRYPTO checks certificates against the root key in its read-
 bundle carries. Its one key in use and the device ID, which the console takes from its own data, have
 fixed stand-ins. The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
 ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
-answer as on a console that is offline (`runtime/ios_offline.cpp`). BOSS keeps the news storage the
-Wii U Menu registers, which the HOME Menu's Notifications opens, until the host exits.
+answer as on a console that is offline (`runtime/ios_offline.cpp`). Before the processes run, the host also
+does what NIM does as it starts when the bundle has no NIM: it creates
+`nn.nim.auto_title_delivery.push_delivery_enabled` (0) and `update_list_enabled` (1) if `nn.xml` lacks them,
+as it does after a system format. The Wii U Menu stops in an assert when it cannot read them.
+BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
+host exits.
 
 Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP to prepare the title and
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in

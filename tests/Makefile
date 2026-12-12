@@ -322,6 +322,15 @@ $(BUILD)/ndm_test: ndm_test.cpp ../runtime/hle_netsvc.cpp ../runtime/ucdb.h ../r
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ ndm_test.cpp
 
+.PHONY: check-offline
+check: check-offline
+check-offline: $(BUILD)/offline_test
+	$(BUILD)/offline_test
+
+$(BUILD)/offline_test: offline_test.cpp ../runtime/ios_offline.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h ../runtime/ios.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ offline_test.cpp ../runtime/ucdb.cpp
+
 $(BUILD)/logs_test: logs_test.cpp ../runtime/logs.cpp ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ logs_test.cpp ../runtime/logs.cpp
