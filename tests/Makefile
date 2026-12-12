@@ -283,7 +283,7 @@ $(BUILD)/geometry_test: geometry_test.cpp ../runtime/display_geometry.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ geometry_test.cpp $(shell pkg-config --cflags sdl3)
 
-$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h
+$(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/pad_input.h ../runtime/pad_script.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 

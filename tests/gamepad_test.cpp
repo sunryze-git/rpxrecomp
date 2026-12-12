@@ -1,6 +1,7 @@
 // display_gamepad.h: button and stick mapping, routing to the menu and the guest, and a virtual
 // controller that SDL attaches and detaches.
 #include "display_gamepad.h"
+#include "pad_script.h"
 #include <cstdio>
 
 using namespace display::pad;
@@ -302,6 +303,30 @@ void test_motion() {
     CHECK(std::abs(m.acc.length() - 1) < 1e-5f);
 }
 
+void test_script() {
+    Controller controller;
+    Script script("1,0,1,-0.5,0;4,0,0,0,0", "0,0,0,0;2,30,0,0;4,30,0,0");
+    controller.update({{kA | kLeftStickLeft, -1}, {}});
+    script.apply(controller, 0);
+    CHECK(controller.read().pad.left_x == -1);
+    script.apply(controller, 1);
+    auto [pad, motion] = controller.read();
+    CHECK(pad.buttons == (kA | kLeftStickUp | kRightStickLeft));
+    CHECK(pad.left_y == 1 && pad.right_x == -0.5f && pad.left_x == 0);
+    CHECK(std::abs(motion.angle.x + 15.f / 360) < 1e-6f && std::abs(motion.gyro.x + 2.5f) < 1e-5f);
+    for (int frame = 2; frame <= 6; ++frame) {
+        controller.update({{kB, 1}, {}});
+        script.apply(controller, frame);
+    }
+    auto held = controller.read();
+    CHECK(held.pad.left_x == 0 && held.pad.buttons == kB && held.motion.gyro.length() == 0);
+    CHECK(std::abs(held.motion.dir.z.y - std::sin(Motion::pitch + std::numbers::pi_v<float> / 6)) < 1e-6f);
+    for (auto bad : {"0,0,0,0", "1,0,0,0,2", "0,nan,0,0,0", "1,0,0,0,0;1,1,0,0,0"}) {
+        try { Script invalid(bad, nullptr); CHECK(false); }
+        catch (const std::invalid_argument &) {}
+    }
+}
+
 // A virtual controller stands in for hardware: it shows up as a gamepad, its state is read and it
 // goes away without leaving anything open.
 void test_virtual_controller() {
@@ -387,6 +412,7 @@ int main() {
     test_menu();
     test_guest();
     test_motion();
+    test_script();
     test_virtual_controller();
     std::printf(failures ? "gamepad_test: %d failure(s)\n" : "gamepad_test: ok\n", failures);
     return failures != 0;
