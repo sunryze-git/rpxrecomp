@@ -401,6 +401,11 @@ check: check-hash
 check-hash: $(BUILD)/hash_test
 	$(BUILD)/hash_test
 
+.PHONY: check-shot-diff
+check: check-shot-diff
+check-shot-diff:
+	python3 shot_diff_test.py
+
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp
