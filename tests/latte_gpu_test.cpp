@@ -2399,6 +2399,12 @@ void scaled_recording() {
     auto native = cache.color(s).image;
     rec.clear(native,{1,0,0,1});
     cache.written(s);
+    gx2::Texture tex{};
+    tex.surface = s;
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    auto snapshot = [&] { return cache.snapshot(cache.sample(tex),tex).image; };
+    snapshot();
     rec.submit();
 
     auto fail = [&] {
@@ -2409,6 +2415,7 @@ void scaled_recording() {
     raster.draw(state,4,3,0,0,0,1);
     raster.flush();
     assert(native->scaled && native->scaled->pending);
+    snapshot();
     fail();
     expect_rgba(rec.readback(native),{255,0,0,255});
 
@@ -2429,6 +2436,7 @@ void scaled_recording() {
     retire_scaled(rec,native,1);
     fail();
     expect_rgba(rec.readback(native),{0,255,0,255});
+    expect_rgba(rec.readback(snapshot()),{0,255,0,255});
     set_render_scale(1);
 }
 

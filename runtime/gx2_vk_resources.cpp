@@ -1687,7 +1687,8 @@ Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(de
 
 void Resources::finish_recording(bool submitted) {
     if (!submitted) {
-        // Texture uploads and dummy clears can be reproduced on demand.
+        // A retried scaled resolve can reuse the discarded write count.
+        snapshots = {};
         textures.clear();
         texture_index = {};
         dummy_views.clear();
