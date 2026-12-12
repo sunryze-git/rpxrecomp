@@ -1449,6 +1449,49 @@ void depth_copy_layers() {
     }
 }
 
+void scaled_depth() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device, recorder);
+    constexpr uint32_t width = 13, height = 7;
+    constexpr auto aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const ImageInfo info{{width, height, 1}, resources.depth_format(),
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspects, 1, 2, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY};
+    const VkImageSubresourceRange range{aspects, 0, 1, 1, 1};
+    std::vector<uint8_t> depth(width * height * 4), stencil(width * height);
+    for (unsigned i = 0; i < stencil.size(); ++i) {
+        const uint32_t z = info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? std::bit_cast<uint32_t>(i / 128.f) : i << 15;
+        std::memcpy(&depth[4*i], &z, 4);
+        stencil[i] = uint8_t(i * 37);
+    }
+    for (float scale : {0.5f, 1.5f, 2.f}) {
+        auto image = std::make_shared<Image>(device, info);
+        assert(scales(device, *image, scale));
+        recorder.upload_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, depth);
+        recorder.upload_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, stencil);
+        // Also exercise the fallback on drivers that support depth blits.
+        scaled_target(device, recorder, image, range, scale, true);
+        image->scaled->compute_depth = true;
+        auto copy = scaled_target(device, recorder, image, range, scale);
+        scaled_drawn(image, range);
+        const auto z = recorder.readback_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 4);
+        const auto s = recorder.readback_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 1);
+        const auto round_trip = [](unsigned p, unsigned size, unsigned scaled) {
+            unsigned q = (2*p + 1) * scaled / (2*size);
+            return (2*q + 1) * size / (2*scaled);
+        };
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const auto from = round_trip(y, height, copy->extent.height) * width + round_trip(x, width, copy->extent.width);
+                const auto to = y * width + x;
+                assert(s[to] == stencil[from]);
+                assert(!std::memcmp(&z[4*to], &depth[4*from], info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 3));
+            }
+    }
+}
+
 void depth_readback(bool msaa) {
     if (!msaa) depth_copy_layers();
     constexpr uint32_t src = 0x18000, dst = 0x1e000, desc = 0x8100;
@@ -2939,7 +2982,11 @@ void render_scale(latte::Processor &cp) {
     cf(6,7 | (2 << 16),3 | (0x688 << 9)); cf(7,0,0);
     // Below 1x the columns next to the edge mix both sides.
     auto check = [](unsigned size, bool green, unsigned edge) {
-        const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        const auto frame = display::flip(tls_process).images[display::kTv];
+        const auto scale = gx2::vk::render_scale();
+        const auto expected = size < 128 && scale < 1 ? size : unsigned(size * scale);
+        assert(frame.texture->extent.width == expected && frame.texture->extent.height == expected);
+        const auto pixels = gx2::renderer().read_image(frame);
         assert(pixels.size() == 4*size*size);
         for (unsigned y = 0; y < size; ++y)
             for (unsigned x = 0; x < size; ++x) {
@@ -4671,6 +4718,7 @@ int main(int argc, char **argv) {
             else if (name == "draw-address-lookups") draw_address_lookups(cp);
             else if (name == "osscreen") osscreen();
             else if (name == "render-scale") render_scale(cp);
+            else if (name == "scaled-depth") scaled_depth();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {

@@ -452,6 +452,7 @@ struct TextureUseDesc {
     ViewClass view_class{};
     bool comparison = false;
     bool non_uniform = false;
+    bool native_texels = false;
 
     constexpr bool samplerless() const { return sampler_unit == kSamplerlessSlot; }
     constexpr bool operator==(const TextureUseDesc &) const = default;
@@ -721,7 +722,7 @@ inline void append_textures(std::vector<uint32_t> &out, const std::vector<Textur
         append_u32(out, t.texture_unit);
         append_u32(out, t.sampler_unit);
         append_u32(out, t.view_class.pack());
-        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u));
+        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u));
     }
 }
 

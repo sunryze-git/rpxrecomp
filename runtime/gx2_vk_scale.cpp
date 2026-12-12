@@ -1,4 +1,5 @@
 #include "gx2_vk_scale.h"
+#include <shaderc/shaderc.hpp>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -8,6 +9,114 @@
 #include <optional>
 
 namespace gx2::vk {
+
+// Copy both planes as raw words. This works without depth blits or shader stencil export, and
+// preserves the bits of D24 and D32 alike. One invocation owns a full word of packed stencil.
+struct Recorder::DepthResampler {
+    VkDevice device;
+    VkPipeline pipeline{};
+    std::shared_ptr<TransferBuffer> scratch;
+    explicit DepthResampler(Device &dev) : device(dev.logical()) {
+        constexpr auto source = R"glsl(#version 450
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x=8, local_size_y=8) in;
+layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint data[]; };
+layout(push_constant) uniform Push {
+    Words depthIn, stencilIn, depthOut, stencilOut;
+    uvec2 src, dst;
+};
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy * uvec2(4, 1);
+    if (any(greaterThanEqual(p, dst))) return;
+    uint packed = 0;
+    for (uint i = 0; i < 4 && p.x+i < dst.x; ++i) {
+        uvec2 q = ((2 * (p + uvec2(i, 0)) + 1) * src) / (2 * dst);
+        depthOut.data[p.y * dst.x + p.x + i] = depthIn.data[q.y * src.x + q.x];
+        uint word = stencilIn.data[q.y * ((src.x + 3) / 4) + q.x / 4];
+        packed |= ((word >> (8 * (q.x % 4))) & 255) << (8 * i);
+    }
+    stencilOut.data[p.y * ((dst.x + 3) / 4) + p.x / 4] = packed;
+}
+)glsl";
+        shaderc::CompileOptions options;
+        options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
+        auto shader = shaderc::Compiler().CompileGlslToSpv(source, shaderc_compute_shader, "depth_scale", options);
+        if (shader.GetCompilationStatus() != shaderc_compilation_status_success)
+            throw std::runtime_error(shader.GetErrorMessage());
+        VkShaderModuleCreateInfo mod{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mod.pCode = shader.cbegin();
+        mod.codeSize = (shader.cend() - shader.cbegin()) * sizeof(uint32_t);
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.layout = dev.descriptors().compute;
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.pName = "main";
+        check(vkCreateShaderModule(device, &mod, nullptr, &ci.stage.module), "create depth resample shader");
+        auto result = vkCreateComputePipelines(device, dev.pipeline_cache(), 1, &ci, nullptr, &pipeline);
+        vkDestroyShaderModule(device, ci.stage.module, nullptr);
+        check(result, "create depth resample pipeline");
+    }
+    ~DepthResampler() { vkDestroyPipeline(device, pipeline, nullptr); }
+};
+
+void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
+                              VkExtent2D src, VkExtent2D dst) try {
+    if (!depth_resampler) depth_resampler = std::make_shared<DepthResampler>(device);
+    VkDeviceSize bytes = 0;
+    const auto regions = [&](VkExtent2D size) {
+        std::array<VkBufferImageCopy, 2> planes{};
+        for (unsigned i = 0; i < 2; ++i) {
+            auto &plane = planes[i];
+            plane.imageSubresource = {i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, mip, layer, 1};
+            plane.imageExtent = {size.width, size.height, 1};
+            plane.bufferOffset = bytes;
+            plane.bufferRowLength = i ? (size.width + 3) & ~3u : size.width;
+            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (i ? 1 : 4);
+        }
+        return planes;
+    };
+    const auto input = regions(src), output = regions(dst);
+    auto &scratch = depth_resampler->scratch;
+    auto cmd = commands();
+    const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write,
+                             VkPipelineStageFlags2 after, VkAccessFlags2 read) {
+        VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        b.srcStageMask = before;
+        b.srcAccessMask = write;
+        b.dstStageMask = after;
+        b.dstAccessMask = read;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = scratch->handle;
+        b.size = VK_WHOLE_SIZE;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.bufferMemoryBarrierCount = 1;
+        dep.pBufferMemoryBarriers = &b;
+        device.cmd_pipeline_barrier2(cmd, &dep);
+    };
+    constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT, compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    if (!scratch || scratch->size < bytes) scratch = std::make_shared<TransferBuffer>(device, bytes);
+    else barrier(copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    retain(scratch);
+    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, 2, input.data());
+    barrier(copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    ai.buffer = scratch->handle;
+    const auto base = vkGetBufferDeviceAddress(device.logical(), &ai);
+    struct Push {
+        VkDeviceAddress depth_in, stencil_in, depth_out, stencil_out;
+        VkExtent2D src, dst;
+    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depth_resampler->pipeline);
+    vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (dst.width + 31) / 32, (dst.height + 7) / 8, 1);
+    barrier(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, output.data());
+} catch (const Error &) {
+    discard();
+    throw;
+}
+
 namespace {
 
 constexpr auto blit_stage = VK_PIPELINE_STAGE_2_BLIT_BIT;
@@ -21,11 +130,13 @@ void blit(Recorder &r, const ImagePtr &native, const ScaledCopy &copy, uint32_t 
     const auto &from = up ? native : copy.image;
     const auto &to = up ? copy.image : native;
     const VkImageSubresourceRange range{native->info.aspects, mip, 1, layer, 1};
-    r.image_access(from, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, blit_stage, VK_ACCESS_2_TRANSFER_READ_BIT);
-    r.image_access(to, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit_stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const auto stage = copy.compute_depth ? VK_PIPELINE_STAGE_2_COPY_BIT : blit_stage;
+    r.queue_image_access(from, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_READ_BIT);
+    r.image_access(to, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     const auto native_size = mip_extent(*native, mip), copy_size = scale_extent(native_size, copy.scale);
     const auto &src = up ? native_size : copy_size;
     const auto &dst = up ? copy_size : native_size;
+    if (copy.compute_depth) return r.resample_depth(from, to, mip, layer, src, dst);
     VkImageBlit region{};
     region.srcSubresource = region.dstSubresource = {native->info.aspects, mip, layer, 1};
     region.srcOffsets[1] = {int32_t(src.width), int32_t(src.height), 1};
@@ -84,6 +195,11 @@ VkExtent2D scale_extent(VkExtent2D extent, float scale) {
     return {std::max(1u, uint32_t(extent.width * scale)), std::max(1u, uint32_t(extent.height * scale))};
 }
 
+bool scale_size(VkExtent2D extent, float scale) {
+    // Keep the last steps of reduction chains such as exposure at native size.
+    return scale > 1 || (scale < 1 && std::min(extent.width, extent.height) >= 128);
+}
+
 void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent) {
     d.viewport.x *= scale;
     d.viewport.y *= scale;
@@ -104,20 +220,25 @@ void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2
 
 bool scales(const Device &device, const Image &image, float scale) {
     constexpr auto blits = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const auto scaled = uint32_t(std::ceil(std::max(image.info.extent.width, image.info.extent.height) * scale));
+    const auto extent = scale_extent(image.extent, scale);
+    const auto scaled = std::max(extent.width, extent.height);
     return image.info.samples == VK_SAMPLE_COUNT_1_BIT && image.info.extent.depth == 1 &&
-           image.info.type != VK_IMAGE_VIEW_TYPE_3D && (device.optimal_features(image.format) & blits) == blits &&
+           image.info.type != VK_IMAGE_VIEW_TYPE_3D &&
+           ((device.optimal_features(image.format) & blits) == blits || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            image.format == VK_FORMAT_D24_UNORM_S8_UINT) &&
            scaled <= device.properties.limits.maxImageDimension2D && image.info.mips <= uint32_t(std::bit_width(scaled));
 }
 
-VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
-                         VkFormat format, float scale) {
+const ImagePtr &scaled_target(Device &device, Recorder &r, const ImagePtr &native, const VkImageSubresourceRange &range,
+                              float scale, bool discard) {
     r.preserve_scaled(native);
     retire_scaled(r, native, scale);
     if (!native->scaled) {
         auto info = native->info;
-        info.extent = {uint32_t(std::ceil(info.extent.width * scale)), uint32_t(std::ceil(info.extent.height * scale)), 1};
-        info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) |
+        const auto extent = scale_extent(native->extent, scale);
+        info.extent = {extent.width, extent.height, 1};
+        info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT)) |
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         // Depth, stencil and integer formats blit only with the nearest filter. Above 1x, nearest
         // enlarging keeps whole pixels, so a native pixel survives the trip back at integer scales.
@@ -127,6 +248,8 @@ VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, c
         auto copy = std::make_shared<ScaledCopy>();
         copy->image = std::make_shared<Image>(device, info);
         copy->scale = scale;
+        constexpr auto blits = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        copy->compute_depth = (device.optimal_features(native->format) & blits) != blits;
         copy->up = scale > 1 ? VK_FILTER_NEAREST : linear;
         copy->down = linear;
         copy->synced.assign(native->writes.size(), 0);
@@ -134,6 +257,7 @@ VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, c
         native->scaled = std::move(copy);
     }
     auto &copy = *native->scaled;
+    if (discard) return copy.image;
     for (uint32_t layer = range.baseArrayLayer; layer < range.baseArrayLayer + range.layerCount; ++layer)
         for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip) {
             const size_t idx = size_t(layer) * native->info.mips + mip;
@@ -141,7 +265,21 @@ VkImageView scaled_target(Device &device, Recorder &r, const ImagePtr &native, c
             blit(r, native, copy, mip, layer, true);
             copy.synced[idx] = native->writes[idx];
         }
-    return copy.image->subview(format, VK_IMAGE_VIEW_TYPE_2D, range);
+    return copy.image;
+}
+
+ImagePtr scaled_source(const ImagePtr &native, const VkImageSubresourceRange &range) {
+    if (!native->scaled || native->scaled->scale != render_scale()) return {};
+    const auto &copy = *native->scaled;
+    for (uint32_t layer = range.baseArrayLayer; layer < range.baseArrayLayer + range.layerCount; ++layer)
+        for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip) {
+            const size_t idx = size_t(layer) * native->info.mips + mip;
+            if (!copy.newer[idx] && copy.synced[idx] != native->writes[idx]) return {};
+            const auto used = scale_extent(mip_extent(*native, mip), copy.scale);
+            const auto actual = mip_extent(*copy.image, mip);
+            if (used.width != actual.width || used.height != actual.height) return {};
+        }
+    return copy.image;
 }
 
 void scaled_drawn(const ImagePtr &native, const VkImageSubresourceRange &range) {

@@ -205,7 +205,7 @@ void Display::prune_fronts() {
     }
 }
 
-void Display::Producer::copy_scan(display::Output output, const ImagePtr &from) {
+void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native) {
     if (!from || (output != display::kTv && output != display::kDrc))
         throw std::invalid_argument("invalid scan source or output");
     auto &scan = scans[output];
@@ -227,6 +227,7 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from) 
     recorder.copy(from, target);
     recorder.scan_source(target);
     scan.receipt = recorder.submission_receipt();
+    scan.native = native.width ? native : from->extent;
     scan.pending = std::move(target);
 }
 
@@ -239,6 +240,7 @@ Display::Frame Display::Producer::flip() {
         auto &scan = scans[i];
         if (scan.receipt && *scan.receipt) {
             frame.images[i] = std::move(scan.pending);
+            frame.native[i] = scan.native;
             copied = true;
         }
         scan.pending.reset();
@@ -269,12 +271,16 @@ Display::Frame Display::front(Process *process) const {
 }
 
 bool Display::save_frame(Process *process, display::Output output, unsigned set, uint32_t max_width, uint32_t max_height) {
-    auto image = front(process).images.at(output);
+    auto frame = front(process);
+    auto image = frame.images.at(output);
     if (!image || !max_width || !max_height) return false;
-    if (image->extent.width > max_width || image->extent.height > max_height) {
-        const double scale = std::min(double(max_width)/image->extent.width,double(max_height)/image->extent.height);
-        VkExtent2D extent{uint32_t(std::max(1l,std::lround(image->extent.width*scale))),
-                          uint32_t(std::max(1l,std::lround(image->extent.height*scale)))};
+    auto extent = frame.native[output];
+    if (extent.width > max_width || extent.height > max_height) {
+        const double scale = std::min(double(max_width)/extent.width,double(max_height)/extent.height);
+        extent = {uint32_t(std::max(1l,std::lround(extent.width*scale))),
+                  uint32_t(std::max(1l,std::lround(extent.height*scale)))};
+    }
+    if (!same(extent, image->extent)) {
         auto scaled = std::make_shared<Image>(device,extent);
         Recorder copy(device);
         copy.blit(image,scaled,{{},extent});

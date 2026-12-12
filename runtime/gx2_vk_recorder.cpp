@@ -90,6 +90,18 @@ struct Recorder::ImmutablePage : Chunk {
     using Chunk::Chunk;
 };
 
+TransferBuffer::TransferBuffer(Device &device, VkDeviceSize bytes) : device(device), size(bytes) {
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = bytes;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    check(vmaCreateBuffer(device.vma(), &ci, &ai, &handle, &allocation, nullptr), "allocate transfer buffer");
+}
+
+TransferBuffer::~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
+
 Image::Image(Device &device, VkExtent2D size, VkFormat fmt, VkImage borrowed)
     : device(device), committed(1), handle(borrowed), extent(size), format(fmt), info{{size.width,size.height,1},fmt,0},
       writes(1) {}

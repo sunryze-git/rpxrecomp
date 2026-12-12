@@ -441,7 +441,7 @@ Frame flip(Process *process) {
     Frame result{};
     for (auto output : {kTv, kDrc}) {
         const auto &image = frame.images[output];
-        if (image) result.images[output] = {image, image->extent.width, image->extent.height};
+        if (image) result.images[output] = {image, frame.native[output].width, frame.native[output].height};
     }
     return result;
 }

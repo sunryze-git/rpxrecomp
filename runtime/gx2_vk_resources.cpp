@@ -219,22 +219,6 @@ std::optional<uint64_t> guest_contents(const Surface &s) {
     return hash;
 }
 
-struct TransferBuffer {
-    Device &device;
-    VkBuffer handle{};
-    VmaAllocation allocation{};
-    TransferBuffer(Device &device, VkDeviceSize bytes) : device(device) {
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = bytes;
-        ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VmaAllocationCreateInfo ai{};
-        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        check(vmaCreateBuffer(device.vma(), &ci, &ai, &handle, &allocation, nullptr), "allocate BC block transfer");
-    }
-    ~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
-};
-
 void copy_bc_blocks(Device &device, Recorder &r, const ImagePtr &from, const ImagePtr &to, uint32_t guest_format,
                     BcDecoder *decoder) {
     const auto block_bytes = format_bits(guest_format) / 8;

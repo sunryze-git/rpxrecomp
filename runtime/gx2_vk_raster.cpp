@@ -1246,12 +1246,8 @@ struct Raster::Impl {
     const bool sync = getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
     Compiler compiler;
 
-    // Multisampled and feedback scopes draw at native size. So do small targets below 1x, where the
-    // reduction chains of effects such as exposure would lose pixels altogether.
     bool scales_attachments(const AttachmentSet &att, float scale) const {
-        constexpr uint32_t smallest_reduced = 128;
-        if (att.depth_feedback) return false;
-        if (scale < 1 && std::min(att.extent.width, att.extent.height) < smallest_reduced) return false;
+        if (att.depth_feedback || !scale_size(att.extent, scale)) return false;
         for (unsigned i = 0; i < att.color_count; ++i)
             if (att.colors[i].image && !scales(device, *att.colors[i].image, scale)) return false;
         return !att.depth.image || scales(device, *att.depth.image, scale);
@@ -1932,8 +1928,8 @@ struct Raster::Impl {
                 if (image->scaled) [[unlikely]] retire_scaled(r, image, render_scale());
                 return {image, v.view};
             }
-            const auto view = scaled_target(device, r, image, v.range, v.format, att.scale);
-            return {image->scaled->image, view};
+            const auto &copy = scaled_target(device, r, image, v.range, att.scale);
+            return {copy, copy->subview(v.format, VK_IMAGE_VIEW_TYPE_2D, v.range)};
         };
         rendering.layerCount = 1;
         std::array<VkRenderingAttachmentInfo,8> colors{};
@@ -2237,6 +2233,11 @@ struct Raster::Impl {
                     tex_layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
                 } else if (overlaps_depth || overlaps_color) {
                     owned_snap = resources.snapshot({*v_owner, v_handle, v_range, v_fmt}, texture);
+                } else if (!use.native_texels && v_img->scaled) {
+                    if (auto copy = scaled_source(*v_owner, v_range))
+                        owned_snap = resources.view(copy, texture, v_fmt, v_range.aspectMask, !use.comparison);
+                }
+                if (owned_snap.image) {
                     v_img = owned_snap.image.get();
                     v_handle = owned_snap.view;
                     v_range = owned_snap.range;

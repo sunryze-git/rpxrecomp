@@ -27,6 +27,17 @@ struct ImageInfo {
 
 struct ScaledCopy;
 
+struct TransferBuffer {
+    Device &device;
+    VkBuffer handle{};
+    VmaAllocation allocation{};
+    VkDeviceSize size;
+    TransferBuffer(Device &, VkDeviceSize);
+    ~TransferBuffer();
+    TransferBuffer(const TransferBuffer &) = delete;
+    TransferBuffer &operator=(const TransferBuffer &) = delete;
+};
+
 class Image {
     Device &device;
     VmaAllocation memory{};
@@ -87,6 +98,8 @@ public:
 private:
     struct Slot;
     struct ImmutablePage;
+    struct DepthResampler;
+    std::shared_ptr<DepthResampler> depth_resampler;
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
     std::thread::id owner;
@@ -161,6 +174,8 @@ public:
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
+    void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
+                        VkExtent2D src, VkExtent2D dst);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void flush_barriers();
     VkCommandBuffer commands();

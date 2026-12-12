@@ -67,23 +67,20 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 
 Settings > Graphics > Internal resolution draws guest render targets at 0.5x to 4x their size, in
 steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each
-target gets a scaled copy, and draws go to the copy. Sizes, copies, readbacks and sampling still see
-the native target. Before anything other than a draw uses the target, the copy is blitted back into it,
-with linear filtering for color formats that support it. Shaders that read `gl_FragCoord` see guest
+target gets a scaled copy. Draws and clears go to the copy. Normalized texture reads, including
+shadow comparisons, and the TV and GamePad outputs can use it directly. Guest transfers, size
+queries and texel loads still see the native target. Shaders that read `gl_FragCoord` see guest
 pixel positions, and occlusion queries count guest pixels.
 
 - Below 1x, fragment work drops with the pixel count, so this helps weak GPUs. The image is softer.
-- Above 1x, each target is supersampled down to native size, which smooths edges in the passes that
-  draw geometry. Post-processing that samples an earlier target reads it at native size, and the
-  display shows native size.
+- Above 1x, post-processing and display can keep the extra detail from geometry passes.
 - Only integer scales above 1x carry a pixel through the copy and back unchanged. At other scales, a
   target that is drawn over across frames, such as a history buffer, is filtered again on each trip.
-- These stay at native size: multisampled and 3D targets, draws that sample their own depth buffer,
-  formats that cannot be blitted, targets whose scaled size the device does not allow, and below 1x,
+- Multisampled and 3D targets, draws that sample their own depth buffer, color formats that cannot
+  be blitted and targets too large for the device stay at native size. Below 1x, so do
   targets under 128 pixels on a side, which are often the last steps of a reduction chain.
-- RADV cannot blit into `D32_SFLOAT_S8_UINT`, the depth format guest depth buffers get, so on RADV a
-  pass with a depth buffer stays at native size. That covers most 3D scenes; until depth and stencil
-  get a resampling path of their own, the scale mostly reaches post-processing and 2D passes there.
+- When a driver cannot blit depth and stencil, a compute shader resamples both planes with nearest
+  filtering. Full clears skip the transfer from the native target.
 
 A change takes effect with the next draw. Each target's copy at the old scale is blitted back and
 freed the next time the target is drawn.

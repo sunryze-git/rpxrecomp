@@ -374,8 +374,6 @@ private:
     void reload_target(Target &, bool depth);
     void reload_reconciled(Target &, bool depth);
     uint64_t frame = 1, revision = 0;
-    TextureView view(const ImagePtr &image, const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
-                     bool allow_swizzle = true);
     BorrowedView view_borrowed(const ImagePtr &image, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
                                bool allow_swizzle = true);
@@ -388,6 +386,8 @@ private:
     InvalidationCounts invalidation_counts;
 public:
     Resources(Device &device, Recorder &recorder, uint8_t *guest_mem = nullptr);
+    TextureView view(const ImagePtr &image, const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
+                     bool allow_swizzle = true);
     ~Resources();
     void detach_watches();
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);

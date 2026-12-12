@@ -1,6 +1,7 @@
 #include "gx2_vk_raster.h"
 #include "gx2_frame_stats.h"
 #include "gx2_vk_scan.h"
+#include "gx2_vk_scale.h"
 #include "latte_stats.h"
 #include <bit>
 #include <charconv>
@@ -139,6 +140,15 @@ class Renderer final : public Backend {
             }
         }
     }
+    ImagePtr clear_target(Context &c, const TextureView &view, bool discard) {
+        const auto scale = render_scale();
+        const auto mip = view.range.baseMipLevel;
+        const VkExtent2D extent{view.image->extent.width >> mip, view.image->extent.height >> mip};
+        if (!scale_size(extent, scale) || !scales(graphics.device, *view.image, scale)) return view.image;
+        auto copy = scaled_target(graphics.device, c.recorder, view.image, view.range, scale, discard);
+        scaled_drawn(view.image, view.range);
+        return copy;
+    }
     void clear_depth_plane(Context &c, const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
         auto layout = surface;
         if (!(c.resources.supported_samples(c.resources.depth_format(),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
@@ -146,11 +156,12 @@ class Renderer final : public Backend {
         const uint32_t base_fmt = layout.format & 63;
         const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
         auto view = c.resources.depth(layout, layer, {}, full_clear);
-        c.recorder.image_access(view.image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        auto image = clear_target(c, view, (mode & 3) == 3);
+        c.recorder.image_access(image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         view.range.aspectMask = ((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         VkClearDepthStencilValue value{std::isnan(depth) ? 0.f : std::clamp(depth,0.f,1.f),stencil};
-        vkCmdClearDepthStencilImage(c.recorder.commands(),view.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdClearDepthStencilImage(c.recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                     &value,1,&view.range);
         c.resources.written(surface,0,layer,true);
     }
@@ -220,7 +231,8 @@ public:
         auto &c = context();
         c.raster.flush();
         auto target = c.resources.color(cb.surface, cb.view_mip, cb.view_first_slice, {}, true);
-        c.recorder.image_access(target.image, target.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        auto image = clear_target(c, target, true);
+        c.recorder.image_access(image, target.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearColorValue value{};
         for (unsigned n = 0; n < 4; ++n) {
@@ -230,7 +242,7 @@ public:
             case abi::NumericClass::SInt: value.int32[n] = static_cast<int32_t>(rgba[n]); break;
             }
         }
-        vkCmdClearColorImage(c.recorder.commands(), target.image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &target.range);
+        vkCmdClearColorImage(c.recorder.commands(), image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &target.range);
         c.resources.written(cb.surface,cb.view_mip,cb.view_first_slice);
     }
     void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) override {
@@ -293,6 +305,13 @@ public:
         if (!source) source = upload_scan(graphics.device, c.recorder, s, {width, height});
         if (width > source->extent.width || height > source->extent.height)
             throw std::invalid_argument("scan exceeds its backing image");
+        const VkExtent2D native{width, height};
+        if (auto scaled = scaled_source(source, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1})) {
+            const auto extent = scale_extent(native, source->scaled->scale);
+            width = extent.width;
+            height = extent.height;
+            source = std::move(scaled);
+        }
         const size_t out_idx = output == display::kDrc ? 1 : 0;
         if (source->info.samples != VK_SAMPLE_COUNT_1_BIT) {
             auto &pooled = c.resolved_pool[out_idx];
@@ -321,7 +340,7 @@ public:
             }
             source = scan;
         }
-        c.scans.copy_scan(output, source);
+        c.scans.copy_scan(output, source, native);
     }
     void store_surface(const Surface &s) override {
         RenderGuard guard(render_lock);
@@ -447,6 +466,11 @@ public:
         if (!image.texture) return {};
         auto &c = context();
         c.raster.flush();
+        if (image.width != image.texture->extent.width || image.height != image.texture->extent.height) {
+            auto native = std::make_shared<Image>(graphics.device, VkExtent2D{image.width, image.height});
+            c.recorder.blit(image.texture, native, {{}, native->extent});
+            return c.recorder.readback(native);
+        }
         return c.recorder.readback(image.texture);
     }
     void swap() override {

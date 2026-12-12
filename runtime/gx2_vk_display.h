@@ -15,7 +15,11 @@ Window create_window(int width, int height);
 
 class Display {
 public:
-    struct Frame { std::array<ImagePtr, 2> images{}; uint64_t ready = 0; };
+    struct Frame {
+        std::array<ImagePtr, 2> images{};
+        std::array<VkExtent2D, 2> native{};
+        uint64_t ready = 0;
+    };
 
     // One producer per guest renderer. Process and recorder are required and
     // outlive the producer. Published images stay read-only for all consumers.
@@ -23,6 +27,7 @@ public:
         struct Scan {
             std::vector<ImagePtr> pool;
             ImagePtr pending;
+            VkExtent2D native{};
             std::shared_ptr<const uint64_t> receipt;
         };
         Display &display;
@@ -34,7 +39,7 @@ public:
         ~Producer();
         Producer(const Producer &) = delete;
         Producer &operator=(const Producer &) = delete;
-        void copy_scan(display::Output output, const ImagePtr &from);
+        void copy_scan(display::Output output, const ImagePtr &from, VkExtent2D native = {});
         Frame flip();
     };
 private:
