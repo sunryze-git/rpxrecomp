@@ -255,6 +255,32 @@ void filters(Device &device, Recorder &recorder, Display &display, Process &proc
     require(matches(16, VK_FILTER_NEAREST), "sharp bilinear at an integer scale");
     display.set_filter(Filter::Fsr);
     require(matches(5, VK_FILTER_LINEAR), "FSR downscale");
+    // A thin stripe in every three columns must survive reduction, regardless of its phase.
+    display.set_filter(Filter::Bilinear);
+    auto stripes = std::make_shared<Image>(device, VkExtent2D{12, 12});
+    std::vector<uint8_t> bands;
+    for (unsigned i = 0; i < 12 * 12; ++i)
+        bands.insert(bands.end(), {uint8_t(i % 3 == 0 ? 240 : 0), uint8_t(i / 12 % 3 == 1 ? 240 : 0), 0, 255});
+    recorder.upload(stripes, bands, 12);
+    output.copy_scan(::display::kTv, stripes, {4, 4});
+    output.flip();
+    for (unsigned size : {4, 2, 1}) {
+        auto reduced = std::make_shared<Image>(device, VkExtent2D{size, size});
+        display.compose_offscreen(reduced, 1);
+        pixels(recorder, reduced, [](auto, auto) { return Pixel{80, 80, 0, 255}; }, "3x supersampling");
+    }
+    auto fractional = std::make_shared<Image>(device, VkExtent2D{8, 8});
+    display.compose_offscreen(fractional, 1);
+    pixels(recorder, fractional, [](unsigned x, unsigned) {
+        return Pixel{uint8_t(x % 2 ? 0 : 160), 80, 0, 255};
+    }, "3x supersampling at twice native size");
+    require(compose(12) == bands, "supersampled 1:1 image changed");
+    display.set_filter(Filter::Nearest);
+    const auto point = compose(4);
+    display.set_filter(Filter::Bilinear);
+    output.copy_scan(::display::kTv, stripes);
+    output.flip();
+    require(compose(4) == point, "native 3:1 bilinear blit changed");
     // A flat picture stays flat through each shader filter, on both screens of one composition.
     const std::array<uint8_t, 4> flat{200, 40, 120, 255};
     recorder.clear(source, {200 / 255.f, 40 / 255.f, 120 / 255.f, 1});

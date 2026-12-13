@@ -522,9 +522,14 @@ Display::Composition Display::composition(unsigned screens) const {
     const ImagePtr drc = screens & (1u << display::kDrc) ? frame.images[display::kDrc] : ImagePtr{};
     const bool show_drc = screens == 1u << display::kDrc || gamepad;
     const bool both = tv && drc && show_drc;
+    auto supersampled = [&](display::Output output) {
+        const auto &image = frame.images[output];
+        return image && image->extent.width > frame.native[output].width;
+    };
     return {tv, show_drc ? drc : ImagePtr{}, both ? arrangement.load() : display::Arrangement::Auto,
             both && swap_screens, filter.load(), tv || drc, both ? gamepad_scale.load() : 1.0,
-            {antialias, sharpening, brightness, contrast, saturation}};
+            {antialias, sharpening, brightness, contrast, saturation},
+            {supersampled(display::kTv), supersampled(display::kDrc)}};
 }
 
 VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
@@ -563,11 +568,12 @@ display::ScreenLayout Display::compose(const ImagePtr &to, float density, const 
     auto layout = display::screen_layout(size(source.tv), size(source.drc), to->extent.width, to->extent.height, density,
                                          source.arrangement, source.swapped, source.scale);
     recorder.clear(to, {0, 0, 0, 1});
-    auto draw = [&](const ImagePtr &im, SDL_Rect r) {
-        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}}, source.filter, source.picture);
+    auto draw = [&](display::Output output, const ImagePtr &im, SDL_Rect r) {
+        if (im) output_filter.draw(recorder, im, to, {{r.x, r.y}, {uint32_t(r.w), uint32_t(r.h)}},
+                                   source.filter, source.picture, source.supersampled[output]);
     };
-    draw(source.tv, layout.tv);
-    draw(source.drc, layout.drc);
+    draw(display::kTv, source.tv, layout.tv);
+    draw(display::kDrc, source.drc, layout.drc);
     return layout;
 }
 
