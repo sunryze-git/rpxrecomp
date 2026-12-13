@@ -107,16 +107,18 @@ int main(int argc, char **argv) {
         waiting.quit();
     });
 
-    qputenv("FAKE_ID", "0005000010176900");
+    int listed = 0;
+    NandStore::onTitlesBuilt = [&] { ++listed; };
+    qputenv("FAKE_ID", "0005000012345600");
     importer.importTitle(QUrl::fromLocalFile(dump).toString());
     assert(importer.busy() && importer.job() == "import" && importer.step() == "Adding to the NAND");
     waiting.exec();
-    assert(importer.succeeded() && message == "Added Gambit. Restart Cafe to play it.");
+    assert(importer.succeeded() && message == "Added Gambit to your library." && !importer.staleBuild() && listed == 1);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));
     const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
     assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand);
-    assert(lines[1] == nand + "/mlc/usr/title/00050000/10176900 -o " + output + "/bundles/0005000010176900 --nand --coreinit all --gx2 real --clean");
+    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real --clean");
     assert(lines[2] == "HOST=" + QCoreApplication::applicationDirPath());
 
     importer.importTitle(scratch.path() + "/missing");
@@ -124,15 +126,18 @@ int main(int argc, char **argv) {
     assert(!importer.succeeded() && message == "Could not add the title: no code/title.tmd");
 
     // An update has no program to build.
-    qputenv("FAKE_ID", "0005000e10176900");
+    qputenv("FAKE_ID", "0005000e12345600");
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && message == "Added Gambit to the NAND. It has no program to build.");
 
-    // A title that is already installed is built again, which retries a build that failed.
-    qputenv("FAKE_ID", "0005000010176900");
+    // A title that is already installed is built again, which retries a build that failed. One whose
+    // bundle is loaded needs a restart to use the new build.
+    qputenv("FAKE_ID", "0005000012345600");
     qputenv("FAKE_WORD", "already installed");
+    NandStore::isListed = [](const QString &id) { return id == "0005000012345600"; };
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && message == "Added Gambit. Restart Cafe to play it.");
+    assert(importer.succeeded() && importer.staleBuild() && listed == 2);
+    assert(message == "Rebuilt Gambit. Restart Cafe to use the new build.");
 }

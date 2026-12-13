@@ -50,9 +50,10 @@ NAND; the library's Options menu backs up one title's saves.
 folder, which holds `code`, `content` and `meta` (with `code/app.xml`, the RPX and `code/title.tmd`), or
 drop the folder on the Cafe window. Cafe runs `rpxrecomp nand install`, which copies the title into the
 NAND and gives it a ticket ([runtime](runtime.md#virtual-nand)), then recompiles the installed copy into
-`bundles/<title ID>`, inside the dev shell when Cafe runs from the source tree. Restart Cafe afterwards
-to see the game in the library. An update dump is installed without a build. A title that is already
-installed is left as it is and built again, which is how to retry after a failed or canceled build.
+`bundles/<title ID>`, inside the dev shell when Cafe runs from the source tree. The game appears in the
+library when the build ends. An update dump is installed without a build. A title that is already
+installed is left as it is and built again, which is how to retry after a failed or canceled build. A
+rebuilt game that Cafe has already loaded runs its old build until you restart Cafe.
 
 **Settings → Console** changes what the system software reads from the NAND's settings files
 (`slc/proc/prefs`): language, country, initial setup, parental controls and the GamePad's rumble

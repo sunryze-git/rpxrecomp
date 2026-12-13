@@ -34,6 +34,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QString pullBlocked READ pullBlocked CONSTANT)
     Q_PROPERTY(QString buildBlocked READ buildBlocked NOTIFY changed)
     Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
+    // The last import rebuilt a title the running Cafe had loaded, so it needs a restart to use the new build.
+    Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
 
 public:
     explicit NandStore(QObject *parent = nullptr);
@@ -62,6 +64,11 @@ public:
     QString pullBlocked() const;
     QString buildBlocked() const;
     QString importBlocked() const;
+    bool staleBuild() const { return stale; }
+    // Called after an import built a title, to list it. Set by the interface.
+    static inline std::function<void()> onTitlesBuilt;
+    // Whether the library lists a title (id in hex), so that a build of it replaces one in use.
+    static inline std::function<bool(const QString &)> isListed;
 
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();
@@ -101,7 +108,7 @@ private:
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix;
-    bool initialized = false, dumped = false, success = false, canceled = false;
+    bool initialized = false, dumped = false, success = false, canceled = false, stale = false;
     int installed = 0;
     QProcess *process = nullptr;
 };

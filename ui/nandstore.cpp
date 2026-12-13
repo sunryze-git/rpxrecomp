@@ -317,6 +317,7 @@ void NandStore::importTitle(const QString &location) {
     const QUrl url(location);
     const QString source = url.isLocalFile() ? url.toLocalFile() : location;
     reasonPrefix = "Could not add the title";
+    stale = false;
     run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title, see Logs",
         [this] {
             const auto installed = QRegularExpression(R"(: (?:already )?installed ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
@@ -333,11 +334,18 @@ void NandStore::buildInstalled(const QString &id, const QString &name) {
     const QString directory = titleDirectory(id);
     if (directory.isEmpty()) return finish("Could not find " + name + " in the NAND, see Logs", false);
     reasonPrefix.clear();
-    QStringList arguments{directory, "-o", output_directory() + "/bundles/" + id, "--nand", "--coreinit", "all",
-                          "--gx2", "real", "--clean"};
+    const QString bundle = output_directory() + "/bundles/" + id;
+    // A bundle Cafe has loaded keeps running its old build.
+    const bool loaded = isListed && isListed(id);
+    QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real", "--clean"};
     // The generated build needs the compiler of the dev shell.
     if (!shell.isEmpty()) arguments.prepend(tool);
-    run("import", shell.isEmpty() ? tool : shell, arguments, "Added " + name + ". Restart Cafe to play it.",
+    run("import", shell.isEmpty() ? tool : shell, arguments, {},
         "Added " + name + " to the NAND, but building it failed. See Logs",
-        {}, {"HOST=" + QCoreApplication::applicationDirPath()}, "Recompiling " + name);
+        [this, name, loaded] {
+            stale = loaded;
+            if (onTitlesBuilt) onTitlesBuilt();
+            finish(loaded ? "Rebuilt " + name + ". Restart Cafe to use the new build." : "Added " + name + " to your library.", true);
+        },
+        {"HOST=" + QCoreApplication::applicationDirPath()}, "Recompiling " + name);
 }

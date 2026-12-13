@@ -18,8 +18,13 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
+    static void setHost(const CafeUiHost *host);
     // Reads the titles' meta.xml files. Call before the interface loads.
     static void setTitles(const CafeUiTitle *titles, uint32_t count);
+    // Has the host load the titles built since, and offers them. The next library page lists them.
+    static void reload();
+    // Whether the library lists the title.
+    static bool contains(uint64_t id);
     // The title's iconTex.tga as an image, or a null image.
     static QImage icon(uint64_t id);
     // The title's name: the library's, else its meta.xml in the NAND, else empty.

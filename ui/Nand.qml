@@ -81,7 +81,7 @@ ScrollPage {
     SettingGroup { text: "Games" }
     SettingRow {
         id: importRow
-        readonly property bool restart: NandStore.lastJob === "import" && NandStore.succeeded && !NandStore.busy
+        readonly property bool restart: NandStore.lastJob === "import" && NandStore.succeeded && NandStore.staleBuild && !NandStore.busy
         title: "Add a game"
         detail: page.detail("import", NandStore.importBlocked
                 || "Choose a decrypted game dump (code, content and meta), or drop its folder on the window")
