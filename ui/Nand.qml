@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import Cafe.Ui
 
 // The virtual NAND, its saves, and the console dump the titles are built from. Commands that touch the
@@ -75,6 +76,34 @@ ScrollPage {
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap
+    }
+
+    SettingGroup { text: "Games" }
+    SettingRow {
+        id: importRow
+        readonly property bool restart: NandStore.lastJob === "import" && NandStore.succeeded && !NandStore.busy
+        title: "Add a game"
+        detail: page.detail("import", NandStore.importBlocked
+                || "Choose a decrypted game dump (code, content and meta), or drop its folder on the window")
+        Row {
+            spacing: Theme.s2
+            CafeButton {
+                visible: importRow.restart
+                text: "Restart"
+                primary: true
+                onClicked: Preferences.restart()
+            }
+            CafeButton {
+                text: NandStore.job === "import" ? "Cancel" : "Add game…"
+                enabled: NandStore.job === "import" || (!page.locked && NandStore.importBlocked.length === 0)
+                onClicked: NandStore.job === "import" ? NandStore.cancel() : chooser.open()
+            }
+        }
+    }
+    FolderDialog {
+        id: chooser
+        title: "Choose a decrypted game dump"
+        onAccepted: NandStore.importTitle(selectedFolder.toString())
     }
 
     SettingGroup { text: "Saves" }
