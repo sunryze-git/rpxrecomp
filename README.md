@@ -45,6 +45,15 @@ under Wine, but that port is less complete ([host platforms](docs/internals.md#h
 - Controller support through SDL3, with GamePad motion from a controller's gyro, the mouse or a stick.
 - Crash reports with guest and host call stacks, registers and thread states.
 
+## Contributing
+
+You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
+On Linux x86_64 with current Rust, GCC/G++, GNU Make, binutils and Python 3 with Pillow, run
+`make test-core`. If you use Nix, run `make shell` first to get the tools.
+
+The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
+problem. The [source layout](docs/internals.md#layout) is a good place to start reading the code.
+
 ## Quick start
 
 You need:
@@ -82,6 +91,8 @@ To run a single title or drive the recompiler by hand, see [Building and running
 
 ## Testing
 
+GitHub Actions runs `make test-core` on pull requests and pushes to `main`. For the full suite, run
+
 ```sh
 make test
 ```
@@ -97,11 +108,6 @@ You dump the files from your own console and build locally. The recompiled outpu
 your dump, so do not redistribute it.
 
 rpxrecomp is not affiliated with or endorsed by Nintendo.
-
-## Contributing
-
-Issues and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Do not attach dumps,
-keys or other copyrighted files to an issue.
 
 ## License
 
