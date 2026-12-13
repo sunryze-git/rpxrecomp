@@ -157,7 +157,7 @@ conversion pass of their own.
 ## Fast shader math
 
 Latte's MUL, MULADD and DOT4 give 0 for 0 times anything, infinity and NaN included. Shaders check
-both operands of each of these multiplies to match. Settings > Advanced > Speed > Fast shader math,
+both operands of each of these multiplies to match. Settings > Graphics > Hacks > Fast shader math,
 or `RECOMP_LATTE_FAST_MATH=1`, drops the check, so the multiplies follow IEEE rules and the driver can
 fuse them with the following add. It applies at the next start and is off by default, because a title
 that multiplies an infinity or NaN by 0 then gets NaN where the console gets 0.
@@ -190,7 +190,8 @@ first, take effect with the next draw and are kept for the next start. Restore p
 ## Hacks
 
 Settings > Graphics > Hacks holds options that trade accuracy for speed. They are off by default, take
-effect the next time a texture is rebuilt and can break games. Restore in Graphics turns them off again.
+effect the next time a texture is rebuilt (Fast shader math at the next start) and can break games.
+Restore in Graphics turns them off again. [Fast shader math](#fast-shader-math) is the other hack.
 
 - Fast cube maps. Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and
   sample the cube between faces. The first sample writes the drawn faces back to guest memory, and from
