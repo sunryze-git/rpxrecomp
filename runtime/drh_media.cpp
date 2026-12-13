@@ -12,6 +12,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace drh {
 namespace {
@@ -25,7 +26,9 @@ constexpr size_t kWidth = bd::DrcVideoWidth, kHeight = bd::DrcVideoHeight, kRawF
 constexpr size_t kMaxVideoPayload = 1694;
 // Real-console PCM: 416 stereo frames at 48 kHz (1664 bytes per packet).
 constexpr size_t kAudioSamplesPerPacket = 416 * 2;
-constexpr size_t kMaxQueuedSamples = 48000 * 2 / 25;
+// As Barista's AppHook queue: at most 100 ms, and about 26 ms gathered before playing after an underrun,
+// so that the guest's mixing jitter does not reach the speakers as gaps.
+constexpr size_t kMaxQueuedSamples = 48000 * 2 / 10, kPrefillSamples = 3 * kAudioSamplesPerPacket;
 constexpr auto kAudioPacketPeriod = std::chrono::nanoseconds(416 * 1000000000ULL / 48000);
 constexpr auto kVideoFramePeriod = 16683us;
 // Without an IDR for this many frames the next one is forced, as the reference chain is never long.
@@ -97,6 +100,12 @@ void StampVideoFrame(uint32_t timestamp, std::vector<uint8_t> &format, std::vect
 
 // The init bit is set on the first session frame and on every IDR.
 constexpr bool VideoInitFlag(bool initialized, bool idr) { return !initialized || idr; }
+// Video and audio leave on the pad's clock; a few milliseconds of scheduling delay show on the pad.
+// SDL asks RealtimeKit when the process may not raise the priority itself.
+void raise_priority(const char *name) {
+    if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL))
+        log_line("GamePad: %s thread keeps normal priority (%s)", name, SDL_GetError());
+}
 } // namespace
 
 Media::Media(Sockets sockets, Peer peer)
@@ -300,6 +309,8 @@ void Media::video_loop(std::atomic_bool &halt) {
         if (!sender.Submit([&, frame_packets = std::move(frame_packets), packet_offsets = std::move(packet_offsets),
                             idr, frame_deadline, frame_recovery_generation] {
             // Only video runs here. All video stays serialized with immutable timestamps.
+            static thread_local bool raised = false;
+            if (!std::exchange(raised, true)) raise_priority("video send");
             std::this_thread::sleep_until(frame_deadline);
             if (halt) return;
             const auto send_started = Clock::now();
@@ -372,9 +383,11 @@ void Media::video_loop(std::atomic_bool &halt) {
 }
 
 void Media::audio_loop(std::atomic_bool &halt) {
+    raise_priority("audio");
     std::array<uint8_t, kAudioSamplesPerPacket * sizeof(int16_t)> pcm;
     std::vector<int16_t> samples, chunk;
     uint16_t sequence = 0;
+    bool primed = false;
     auto next_packet = Clock::now();
     while (!halt) {
         // Missed slots are never replayed as a burst: schedule from now after a stall.
@@ -383,10 +396,11 @@ void Media::audio_loop(std::atomic_bool &halt) {
         if (halt) break;
         display::barista::audio.take(chunk);
         samples.insert(samples.end(), chunk.begin(), chunk.end());
-        // Keep at most 40 ms so that latency cannot build up when the guest runs ahead of the packet clock.
         if (samples.size() > kMaxQueuedSamples) samples.erase(samples.begin(), samples.end() - kMaxQueuedSamples);
-        // A short queue plays what it has and pads the packet with silence.
-        const size_t count = std::min(samples.size(), kAudioSamplesPerPacket);
+        if (samples.size() >= kPrefillSamples) primed = true;
+        // An underrun plays what is left, padded with silence, and waits for the prefill again.
+        const size_t count = primed ? std::min(samples.size(), kAudioSamplesPerPacket) : 0;
+        if (count < kAudioSamplesPerPacket) primed = false;
         std::fill(pcm.begin(), pcm.end(), 0);
         for (size_t i = 0; i < count; ++i) {
             pcm[2 * i] = uint8_t(samples[i]);
