@@ -1,0 +1,16 @@
+changelog:
+  categories:
+    - title: Compatibility
+      labels: [compatibility]
+    - title: Performance
+      labels: [performance]
+    - title: Bug fixes
+      labels: [bug, regression]
+    - title: New features
+      labels: [enhancement]
+    - title: Documentation
+      labels: [documentation]
+    - title: Build and testing
+      labels: ["area: build"]
+    - title: Other changes
+      labels: ["*"]

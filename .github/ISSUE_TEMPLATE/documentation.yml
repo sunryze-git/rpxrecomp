@@ -1,0 +1,19 @@
+name: Documentation issue
+description: Flag missing instructions, a broken link or an inaccurate explanation.
+type: Task
+labels: [documentation, needs triage]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page, section or topic
+      description: Link the affected page or tell us where you looked.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What needs to change?
+      description: Explain what was unclear or incorrect. Keep console files, keys and private information out of examples.
+    validations:
+      required: true

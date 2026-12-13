@@ -1,0 +1,55 @@
+name: Title compatibility
+description: Report how far a game, system applet or homebrew program runs.
+type: Task
+labels: [compatibility, needs triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search for the title first. Add new results to an existing report when possible.
+        Use one title per report and include its name in the issue title.
+        Keep dumps, firmware, keys, console data, generated code and captured assets private.
+  - type: input
+    id: title-details
+    attributes:
+      label: Title, region and version
+      description: Include the title ID if known. For homebrew, link the public project if available.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: rpxrecomp revision
+      description: Run git rev-parse --short HEAD and mention any local changes.
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Observed status
+      options:
+        - Works
+        - Partial
+        - Doesn't boot
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Host and settings
+      description: Include OS, CPU, GPU, driver, GX2 mode and any settings you changed.
+    validations:
+      required: true
+  - type: textarea
+    id: progress
+    attributes:
+      label: What did you test?
+      description: Describe the launch steps, the furthest point reached and any issues with graphics, audio, input or saves.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant log excerpt
+      description: Remove personal paths, account details and console identifiers before pasting.
+      render: text

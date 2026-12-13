@@ -408,9 +408,10 @@ $(BUILD)/ppc_diff_cases.o: $(BUILD)/ppc_diff_cases.c ppc_diff_cases.h ../runtime
 	test -n "$$flags" || { echo "ppc_diff_test: recomp.mk gave no flags (its error is above)"; exit 1; }; \
 	$(CC) $$flags -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $@ $<
 
-$(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h
+# The reference changes rounding modes. Negating an FMA before rounding changes its result.
+$(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Makefile
 	mkdir -p $(BUILD)
-	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -Wall -Wextra -I../runtime -I. -c -o $@ $<
+	$(CC) -O1 -g -std=gnu2x -ffp-contract=off -frounding-math -Wall -Wextra -I../runtime -I. -c -o $@ $<
 
 $(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
 	$(CC) -o $@ $^ -lm
@@ -424,9 +425,8 @@ $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp
 	$(foreach level,$(OLDER_LEVELS),$(CC) $(call FLAGS_AT,-march=$(level)) -UPPC_MEM_BASE -DPPC_GATHER_PIPE=1 \
 		-o $@-$(level) ppc_helpers_test.c -lm && ) true
 
-# Build flags of the generated code (recomp.mk): the shipped flags must give the same bits as the flags
-# used before -march and -fno-math-errno, and leave no libm call for fma, nearbyint or sqrt.
-FLAGS_OLD := -O1 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
+# Keep the original libm baseline even when the compiler defaults to hardware FMA.
+FLAGS_OLD := -O1 -march=x86-64 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
 FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
 # Programs built for a CPU below x86-64-v3 must give the same bits.
 OLDER_LEVELS := x86-64 x86-64-v2

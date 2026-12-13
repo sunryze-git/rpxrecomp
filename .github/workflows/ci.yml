@@ -15,7 +15,8 @@ concurrency:
 jobs:
   core:
     name: Core tests (Linux x86_64)
-    runs-on: ubuntu-24.04
+    # Generated C uses musttail, which requires GCC 15 or newer.
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
