@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QUrl>
 #include <cassert>
 
 namespace {
@@ -84,4 +85,59 @@ int main(int argc, char **argv) {
     assert(store.succeeded() && all.size() == 1);
     const QString both = listing(store.backupsPath() + "/" + all[0]);
     assert(both.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && both.contains("usr/save/00050010/1004d100/meta/meta.xml"));
+
+    // Importing a game installs it, then builds the installed copy. The tool is a script that logs
+    // its arguments and environment.
+    const QString log = scratch.path() + "/tool.log", tool = scratch.path() + "/repo/target/release/rpxrecomp";
+    write(tool, "#!/bin/sh\n"
+                "echo \"$@\" >> " + log.toUtf8() + "\n"
+                "if [ \"$1 $2\" = \"nand install\" ]; then\n"
+                "  [ -d \"$3/code\" ] || { echo \"$3: no code/title.tmd\"; exit 1; }\n"
+                "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
+                "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
+                "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "; fi\n");
+    QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
+    NandStore importer;
+    assert(importer.importBlocked().isEmpty());
+    const QString dump = scratch.path() + "/dump";
+    write(dump + "/code/title.tmd", "tmd");
+    const QString output = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..");
+    QObject::connect(&importer, &NandStore::finished, [&](const QString &text) {
+        message = text;
+        waiting.quit();
+    });
+
+    int listed = 0;
+    NandStore::onTitlesBuilt = [&] { ++listed; };
+    qputenv("FAKE_ID", "0005000012345600");
+    importer.importTitle(QUrl::fromLocalFile(dump).toString());
+    assert(importer.busy() && importer.job() == "import" && importer.step() == "Adding to the NAND");
+    waiting.exec();
+    assert(importer.succeeded() && message == "Added Gambit to your library." && !importer.staleBuild() && listed == 1);
+    QFile logged(log);
+    assert(logged.open(QIODevice::ReadOnly));
+    const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
+    assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand);
+    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real --clean");
+    assert(lines[2] == "HOST=" + QCoreApplication::applicationDirPath());
+
+    importer.importTitle(scratch.path() + "/missing");
+    waiting.exec();
+    assert(!importer.succeeded() && message == "Could not add the title: no code/title.tmd");
+
+    // An update has no program to build.
+    qputenv("FAKE_ID", "0005000e12345600");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && message == "Added Gambit to the NAND. It has no program to build.");
+
+    // A title that is already installed is built again, which retries a build that failed. One whose
+    // bundle is loaded needs a restart to use the new build.
+    qputenv("FAKE_ID", "0005000012345600");
+    qputenv("FAKE_WORD", "already installed");
+    NandStore::isListed = [](const QString &id) { return id == "0005000012345600"; };
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && importer.staleBuild() && listed == 2);
+    assert(message == "Rebuilt Gambit. Restart Cafe to use the new build.");
 }

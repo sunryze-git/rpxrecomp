@@ -237,7 +237,10 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     Session::setHost(&window_host);
     Preferences::setHost(&window_host);
     NandStore::setHost(host);
+    TitleLibrary::setHost(host);
     TitleLibrary::setTitles(host->titles, host->title_count);
+    NandStore::onTitlesBuilt = [] { TitleLibrary::reload(); };
+    NandStore::isListed = [](const QString &id) { return TitleLibrary::contains(id.toULongLong(nullptr, 16)); };
 
     TeardownHold teardown;
     QQuickView view;

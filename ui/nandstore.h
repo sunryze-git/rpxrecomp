@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QQmlEngine>
+#include <functional>
 
 class NandStore : public QObject {
     Q_OBJECT
@@ -19,7 +20,7 @@ class NandStore : public QObject {
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(int built READ built CONSTANT)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
-    // The running command (verify, init, reset, backup, pull or build), or empty.
+    // The running command (verify, init, reset, backup, pull, build or import), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // What a running setup.sh is doing, from its step lines.
     Q_PROPERTY(QString step READ step NOTIFY changed)
@@ -32,6 +33,9 @@ class NandStore : public QObject {
     // Why pulling or building is unavailable, or empty.
     Q_PROPERTY(QString pullBlocked READ pullBlocked CONSTANT)
     Q_PROPERTY(QString buildBlocked READ buildBlocked NOTIFY changed)
+    Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
+    // The last import rebuilt a title the running Cafe had loaded, so it needs a restart to use the new build.
+    Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
 
 public:
     explicit NandStore(QObject *parent = nullptr);
@@ -59,6 +63,12 @@ public:
     QString missingTools() const;
     QString pullBlocked() const;
     QString buildBlocked() const;
+    QString importBlocked() const;
+    bool staleBuild() const { return stale; }
+    // Called after an import built a title, to list it. Set by the interface.
+    static inline std::function<void()> onTitlesBuilt;
+    // Whether the library lists a title (id in hex), so that a build of it replaces one in use.
+    static inline std::function<bool(const QString &)> isListed;
 
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();
@@ -77,6 +87,8 @@ public:
     Q_INVOKABLE void pull(const QString &console);
     // Builds the runtime and every system title from the dump next to the running Cafe.
     Q_INVOKABLE void build();
+    // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
+    Q_INVOKABLE void importTitle(const QString &location);
     Q_INVOKABLE void cancel();
 
 signals:
@@ -87,12 +99,16 @@ signals:
 private:
     void refresh();
     void finish(const QString &message, bool ok);
+    // `then` runs after a command that succeeded, in place of ending the job. `environment` holds
+    // NAME=value entries added to the command's environment, and `step` is what the job shows meanwhile.
     void run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
-             const QString &failed);
+             const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
+             const QString &step = {});
+    void buildInstalled(const QString &id, const QString &name);
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
-    QString root, repo, tool, setup, agent, dumps, firmware, running, status, ended, outcome;
-    bool initialized = false, dumped = false, success = false, canceled = false;
+    QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix;
+    bool initialized = false, dumped = false, success = false, canceled = false, stale = false;
     int installed = 0;
     QProcess *process = nullptr;
 };

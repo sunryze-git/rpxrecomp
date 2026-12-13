@@ -49,6 +49,8 @@ QImage decode_tga(const QByteArray &file) {
     return image;
 }
 
+const CafeUiHost *host;
+
 QString text_of(QXmlStreamReader &xml) { return xml.readElementText().simplified(); }
 
 } // namespace
@@ -74,6 +76,16 @@ TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
     return entry;
 }
 
+void TitleLibrary::setHost(const CafeUiHost *value) { host = value; }
+
+void TitleLibrary::reload() {
+    if (!host || !host->rescan) return;
+    const CafeUiTitle *titles = nullptr;
+    uint32_t count = 0;
+    host->rescan(host->user, &titles, &count);
+    setTitles(titles, count);
+}
+
 void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     auto &list = entries();
     list.clear();
@@ -85,6 +97,10 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
         list.push_back(std::move(entry));
     }
     std::ranges::sort(list, [](const Entry &a, const Entry &b) { return a.name.localeAwareCompare(b.name) < 0; });
+}
+
+bool TitleLibrary::contains(uint64_t id) {
+    return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id; });
 }
 
 QString TitleLibrary::name(uint64_t id) {

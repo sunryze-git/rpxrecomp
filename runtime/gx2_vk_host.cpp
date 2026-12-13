@@ -126,6 +126,9 @@ struct EventLoop {
     std::atomic<uint64_t> shown_title{0};
     std::optional<Ui> ui;
     Library library;
+    // The list the interface got from its last rescan.
+    std::vector<Title> rescanned;
+    std::vector<CafeUiTitle> rescanned_ui;
     Diagnostics diagnostics;
     std::unique_ptr<Session> session;
     std::exception_ptr failure;
@@ -232,6 +235,22 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
     host.titles = titles.data();
     host.title_count = uint32_t(titles.size());
+    if (library.rescan) host.rescan = [](void *, const CafeUiTitle **list, uint32_t *count) {
+        std::function<std::vector<Title>()> rescan;
+        {
+            std::lock_guard guard(loop.mutex);
+            rescan = loop.library.rescan;
+        }
+        // Loading a bundle takes long, so it runs without the lock the guest's threads use.
+        auto titles = rescan();
+        std::lock_guard guard(loop.mutex);
+        loop.rescanned = std::move(titles);
+        loop.rescanned_ui.clear();
+        for (const auto &title : loop.rescanned)
+            loop.rescanned_ui.push_back({title.id, title.meta.c_str(), title.name.c_str()});
+        *list = loop.rescanned_ui.data();
+        *count = uint32_t(loop.rescanned_ui.size());
+    };
     if (library.launch) host.launch = [](void *, uint64_t id) {
         std::lock_guard guard(loop.mutex);
         if (loop.library.launch) loop.library.launch(id);

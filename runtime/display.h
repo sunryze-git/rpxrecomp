@@ -25,6 +25,8 @@ struct Title {
 struct Library {
     std::vector<Title> titles;
     std::function<void(uint64_t)> launch;
+    // Loads the titles built since the library opened and returns the whole list.
+    std::function<std::vector<Title>()> rescan;
 };
 // Whether the host will use its Qt window.
 bool has_window();

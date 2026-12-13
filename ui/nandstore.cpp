@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QUrl>
 #include <cstdio>
@@ -90,6 +91,7 @@ NandStore::NandStore(QObject *parent)
         if (tool.isEmpty() && QFileInfo(candidate).isExecutable()) tool = candidate;
     }
     if (QFileInfo(repo + "/scripts/setup.sh").isExecutable()) setup = repo + "/scripts/setup.sh";
+    if (QFileInfo(repo + "/scripts/shell.sh").isExecutable()) shell = repo + "/scripts/shell.sh";
     agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
     dumps = QDir::cleanPath(qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console"));
     firmware = qEnvironmentVariable("FW_BODY", repo + "/build/dumps/fw/fw-body.bin");
@@ -127,6 +129,12 @@ QString NandStore::buildBlocked() const {
     return {};
 }
 
+QString NandStore::importBlocked() const {
+    if (tool.isEmpty()) return "rpxrecomp is not built (make recompiler)";
+    if (!initialized) return "Create the NAND first";
+    return {};
+}
+
 void NandStore::refresh() {
     initialized = QFileInfo::exists(root + "/nand.json");
     dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
@@ -148,6 +156,7 @@ void NandStore::finish(const QString &message, bool ok) {
     ended = running;
     running.clear();
     status.clear();
+    reasonPrefix.clear();
     outcome = message;
     success = ok;
     if (process) {
@@ -159,10 +168,16 @@ void NandStore::finish(const QString &message, bool ok) {
 }
 
 void NandStore::run(const QString &name, const QString &program, const QStringList &arguments, const QString &done,
-                    const QString &failed) {
+                    const QString &failed, std::function<void()> then, const QStringList &environment,
+                    const QString &step) {
     if (process) return;
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
+    if (!environment.isEmpty()) {
+        QProcessEnvironment values = QProcessEnvironment::systemEnvironment();
+        for (const QString &entry : environment) values.insert(entry.section('=', 0, 0), entry.section('=', 1));
+        process->setProcessEnvironment(values);
+    }
     // In a process group of their own, so that cancel reaches everything they start.
 #ifndef Q_OS_WIN
     process->setChildProcessModifier([] { setpgid(0, 0); });
@@ -171,6 +186,7 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
             report(line);
+            if (!line.isEmpty()) lastLine = line;
             if (const QString step = describeStep(line); !step.isEmpty()) {
                 status = step;
                 emit changed();
@@ -180,16 +196,31 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     connect(process, &QProcess::errorOccurred, this, [this, failed](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) finish(failed, false);
     });
-    connect(process, &QProcess::finished, this, [this, done, failed](int code, QProcess::ExitStatus exit) {
-        if (const QString rest = QString::fromUtf8(process->readAll()).trimmed(); !rest.isEmpty()) report(rest);
+    connect(process, &QProcess::finished, this, [this, done, failed, then](int code, QProcess::ExitStatus exit) {
+        if (const QString rest = QString::fromUtf8(process->readAll()).trimmed(); !rest.isEmpty()) {
+            report(rest);
+            lastLine = rest.section('\n', -1).trimmed();
+        }
         const bool ok = code == 0 && exit == QProcess::NormalExit;
-        finish(canceled ? QString("Canceled") : ok ? done : failed, ok && !canceled);
+        if (ok && !canceled && then) {
+            process->deleteLater();
+            process = nullptr;
+            return then();
+        }
+        // The tool's errors end with the reason, after the path they name.
+        const QString reason = lastLine.section(": ", -1);
+        finish(canceled ? QString("Canceled")
+               : ok     ? done
+               : !reasonPrefix.isEmpty() && !reason.isEmpty() ? reasonPrefix + ": " + reason
+                                                              : failed,
+               ok && !canceled);
     });
     report(QFileInfo(program).fileName() + " " + arguments.join(' '));
     running = name;
-    status.clear();
+    status = step;
     outcome.clear();
     canceled = false;
+    lastLine.clear();
     process->start(program, arguments);
     emit changed();
 }
@@ -279,4 +310,42 @@ void NandStore::build() {
     if (process || !buildBlocked().isEmpty()) return;
     run("build", setup, {"--dumps", dumps, "--fw", firmware, "--nand", root, "--out", output_directory()},
         "Titles built. Restart Cafe to see them.", "Could not build the titles, see Logs");
+}
+
+void NandStore::importTitle(const QString &location) {
+    if (process || !importBlocked().isEmpty()) return;
+    const QUrl url(location);
+    const QString source = url.isLocalFile() ? url.toLocalFile() : location;
+    reasonPrefix = "Could not add the title";
+    stale = false;
+    run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title, see Logs",
+        [this] {
+            const auto installed = QRegularExpression(R"(: (?:already )?installed ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
+            if (!installed.hasMatch()) return finish("Could not add the title, see Logs", false);
+            buildInstalled(installed.captured(1), installed.captured(2));
+        },
+        {}, "Adding to the NAND");
+}
+
+// Only games have a program to recompile; an update's files are installed alone.
+void NandStore::buildInstalled(const QString &id, const QString &name) {
+    if (!id.startsWith("00050000"))
+        return finish("Added " + name + " to the NAND. It has no program to build.", true);
+    const QString directory = titleDirectory(id);
+    if (directory.isEmpty()) return finish("Could not find " + name + " in the NAND, see Logs", false);
+    reasonPrefix.clear();
+    const QString bundle = output_directory() + "/bundles/" + id;
+    // A bundle Cafe has loaded keeps running its old build.
+    const bool loaded = isListed && isListed(id);
+    QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real", "--clean"};
+    // The generated build needs the compiler of the dev shell.
+    if (!shell.isEmpty()) arguments.prepend(tool);
+    run("import", shell.isEmpty() ? tool : shell, arguments, {},
+        "Added " + name + " to the NAND, but building it failed. See Logs",
+        [this, name, loaded] {
+            stale = loaded;
+            if (onTitlesBuilt) onTitlesBuilt();
+            finish(loaded ? "Rebuilt " + name + ". Restart Cafe to use the new build." : "Added " + name + " to your library.", true);
+        },
+        {"HOST=" + QCoreApplication::applicationDirPath()}, "Recompiling " + name);
 }

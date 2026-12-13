@@ -58,7 +58,7 @@ Item {
             anchors.horizontalCenter: parent.horizontalCenter
             visible: !page.starting
             text: page.running ? "Open Cafe without a title to choose from your library."
-                               : "Build titles from your console dump on the NAND page."
+                               : "Build titles from your console dump, or add a game, on the NAND page."
             color: Theme.muted
             font.pixelSize: Theme.tBody
         }

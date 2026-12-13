@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
@@ -843,22 +844,39 @@ bool cpu_runs_x86_level(unsigned level) {
 }
 #endif
 
-// Loads a recompiled program. It stays loaded until the host exits.
-const RecompBundle *load_program(const std::string &path) {
+// Loads a recompiled program, or returns null with the reason in `error`. It stays loaded until the
+// host exits.
+const RecompBundle *open_program(const std::string &path, std::string &error) {
+    char text[1024];
     void *handle = platform::library_open(path);
-    if (!handle) fatal("%s", platform::library_error().c_str());
+    if (!handle) return error = platform::library_error(), nullptr;
     auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
-    if (!bundle) fatal("%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
-    if (bundle->abi_version != RECOMP_ABI_VERSION)
-        fatal("%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(), bundle->abi_version,
-              RECOMP_ABI_VERSION);
+    if (!bundle) {
+        snprintf(text, sizeof text, "%s is not a recompiled program: %s", path.c_str(), platform::library_error().c_str());
+        return error = text, nullptr;
+    }
+    if (bundle->abi_version != RECOMP_ABI_VERSION) {
+        snprintf(text, sizeof text, "%s was recompiled for runtime ABI %u, this runtime is ABI %u", path.c_str(),
+                 bundle->abi_version, RECOMP_ABI_VERSION);
+        return error = text, nullptr;
+    }
 #if defined(__x86_64__)
     // Programs built before the level was recorded have none.
     if (auto level = (const unsigned *)platform::library_symbol(handle, "recomp_x86_level");
-        level && !cpu_runs_x86_level(*level))
-        fatal("%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
-              "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
+        level && !cpu_runs_x86_level(*level)) {
+        snprintf(text, sizeof text,
+                 "%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
+                 "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
+        return error = text, nullptr;
+    }
 #endif
+    return bundle;
+}
+
+const RecompBundle *load_program(const std::string &path) {
+    std::string error;
+    const RecompBundle *bundle = open_program(path, error);
+    if (!bundle) fatal("%s", error.c_str());
     return bundle;
 }
 
@@ -899,8 +917,14 @@ Process *create_program(const RecompBundle *bundle) {
 
 // The whole system: root, the OS title's supervisor, and the recompiled titles it starts.
 constexpr uint64_t kOsTitle = 0x000500101000400Aull;
+// The recompiled titles by ID. A rescan adds titles while guest threads look them up.
+std::mutex g_titles_mutex;
 std::unordered_map<uint64_t, const RecompBundle *> g_titles;
 std::vector<const RecompBundle *> g_standalone;
+// One scan at a time, and only a scan reads the paths it has loaded. Loading a bundle takes long, so
+// the titles' lock is held only to add one.
+std::mutex g_scan_mutex;
+std::set<std::string> g_loaded_bundles;
 
 // Root, the bundles and IOSU beside the host program (build/recomp/{host,root,bundles,iosu}), or
 // RECOMP_ROOT, RECOMP_BUNDLES and RECOMP_IOSU.
@@ -912,29 +936,57 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
-void find_titles(bool required) {
+// Loads the bundles that are not loaded yet. At the start any bundle that fails stops the host. Later
+// one that cannot load, such as a build that has not finished, is skipped and tried again next time.
+void scan_titles(bool start) {
     namespace fs = std::filesystem;
-    if (!g_titles.empty()) return;
-    std::string bundles = system_directory("RECOMP_BUNDLES", "bundles");
+    std::lock_guard scan(g_scan_mutex);
     std::error_code error;
-    for (const fs::directory_entry &entry : fs::directory_iterator(bundles, error)) {
+    for (const fs::directory_entry &entry : fs::directory_iterator(system_directory("RECOMP_BUNDLES", "bundles"), error)) {
         if (!entry.is_directory()) continue;
-        for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error))
-            if (file.path().extension() == platform::kLibrarySuffix) {
-                const RecompBundle *bundle = load_program(file.path().string());
-                if (bundle->title_id) g_titles[bundle->title_id] = bundle;
-                else g_standalone.push_back(bundle);
+        for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error)) {
+            const std::string path = file.path().string();
+            if (file.path().extension() != platform::kLibrarySuffix || g_loaded_bundles.contains(path)) continue;
+            std::string reason;
+            const RecompBundle *bundle = open_program(path, reason);
+            if (!bundle && start) fatal("%s", reason.c_str());
+            if (!bundle) {
+                log_line("skipping %s: %s", path.c_str(), reason.c_str());
+                continue;
             }
+            g_loaded_bundles.insert(path);
+            std::lock_guard guard(g_titles_mutex);
+            if (bundle->title_id) g_titles[bundle->title_id] = bundle;
+            else g_standalone.push_back(bundle);
+        }
     }
-    if (required && g_titles.empty()) fatal("no recompiled titles in %s", bundles.c_str());
 }
 
-bool has_title(uint64_t title_id) { return g_titles.contains(title_id); }
+void find_titles(bool required) {
+    {
+        std::lock_guard guard(g_titles_mutex);
+        if (!g_titles.empty()) return;
+    }
+    scan_titles(true);
+    std::lock_guard guard(g_titles_mutex);
+    if (required && g_titles.empty())
+        fatal("no recompiled titles in %s", system_directory("RECOMP_BUNDLES", "bundles").c_str());
+}
+
+bool has_title(uint64_t title_id) {
+    std::lock_guard guard(g_titles_mutex);
+    return g_titles.contains(title_id);
+}
 
 Process *load_title(uint64_t title_id) {
-    auto found = g_titles.find(title_id);
-    if (found == g_titles.end()) return nullptr;
-    return create_program(found->second);
+    const RecompBundle *bundle;
+    {
+        std::lock_guard guard(g_titles_mutex);
+        auto found = g_titles.find(title_id);
+        if (found == g_titles.end()) return nullptr;
+        bundle = found->second;
+    }
+    return create_program(bundle);
 }
 
 // MCP starts system.xml's default_title_id; the title chosen in the library or RECOMP_COLDBOOT_TITLE
@@ -1029,20 +1081,37 @@ std::string title_meta_directory(uint64_t title_id) {
     return {};
 }
 
+// The library's entries for the recompiled titles. HOME Menu is not launched as a title.
+std::vector<display::Title> installed_titles() {
+    constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
+    std::lock_guard guard(g_titles_mutex);
+    std::vector<display::Title> titles;
+    for (const auto &[id, bundle] : g_titles) {
+        if (id != kHomeMenu) titles.push_back({id, title_meta_directory(id), {}});
+    }
+    return titles;
+}
+
 // Standalone programs have no NAND title ID. Their keys are local to the library.
 display::Library make_library() {
-    constexpr uint64_t kHomeMenu = 0x000500301001010Aull;
     display::Library library;
-    for (const auto &[id, bundle] : g_titles) {
-        if (id != kHomeMenu) library.titles.push_back({id, title_meta_directory(id), {}});
-    }
+    library.titles = installed_titles();
+    std::vector<display::Title> standalone;
     std::unordered_map<uint64_t, const RecompBundle *> direct;
     uint64_t key = UINT64_MAX;
     for (const auto *bundle : g_standalone) {
         while (g_titles.contains(key)) --key;
-        library.titles.push_back({key, {}, bundle->modules[0].name});
+        standalone.push_back({key, {}, bundle->modules[0].name});
         direct.emplace(key--, bundle);
     }
+    library.titles.insert(library.titles.end(), standalone.begin(), standalone.end());
+    // Titles built while the library is open join it. Programs built meanwhile are not offered.
+    library.rescan = [standalone = std::move(standalone)] {
+        scan_titles(false);
+        auto titles = installed_titles();
+        titles.insert(titles.end(), standalone.begin(), standalone.end());
+        return titles;
+    };
     library.launch = [direct = std::move(direct)](uint64_t title) {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;

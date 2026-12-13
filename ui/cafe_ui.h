@@ -31,6 +31,9 @@ struct CafeUiHost {
     // The titles to offer while none runs. With none, the window shows only the running guest.
     const CafeUiTitle *titles;
     uint32_t title_count;
+    // Loads the titles built since the library opened and returns the whole list, which stays valid until
+    // the next call. Null when booting directly.
+    void (*rescan)(void *user, const CafeUiTitle **titles, uint32_t *count);
     // Starts the system on a title. Null when booting directly.
     void (*launch)(void *user, uint64_t id);
     // Applies a preference. Keys:

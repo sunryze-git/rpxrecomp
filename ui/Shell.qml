@@ -222,6 +222,17 @@ Item {
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
+    // A dropped dump folder is added to the NAND, whichever page is open.
+    DropArea {
+        anchors.fill: parent
+        enabled: !shell.running && !shell.starting && !NandStore.busy
+        onDropped: drop => {
+            if (!drop.hasUrls) return
+            nav.current = 1
+            shell.focusTab()
+            NandStore.importTitle(drop.urls[0].toString())
+        }
+    }
     Component {
         id: library
         Library {
