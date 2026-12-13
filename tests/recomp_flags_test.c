@@ -1,6 +1,6 @@
 // Floating-point results of the ppc.h helpers and of the arithmetic the translator emits, hashed per
-// rounding mode and operation. The Makefile builds this once with the flags recomp.mk used before
-// -march and -fno-math-errno and once with its current flags, and the two outputs must be identical.
+// rounding mode and operation. The generated code flags must match the original x86-64 libm
+// baseline bit for bit.
 #include <fenv.h>
 #include <math.h>
 #include <stdint.h>
