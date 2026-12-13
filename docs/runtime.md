@@ -248,8 +248,11 @@ title, loading screens and titles that disable the HOME button included.
 
 Started without arguments in a window, the host first shows the library: the titles found in the bundles
 with their `meta.xml` names and `meta/iconTex.tga` icons (`ui/titles.cpp`). Launching one runs the whole
-system in a child process with its own window. The original library window stays hidden until the
-runtime exits. A crash returns to that library with an error dialog and the runtime log. For a direct boot, Stop exits. The UI reaches the host through the
+system in a child process, so the window stays open and never changes. The child has no window: it composes the
+picture the window asks for, sends it as pixels over a local socket (`ui/remote.cpp`), and takes the window's input
+and settings from the same socket. Stop, or the window's close button while a title runs, ends the child and
+returns to the library, and a crash does the same with an error dialog and the runtime log. For a direct boot, Stop
+and the close button exit. The UI reaches the host through the
 `CafeUiHost` table in `ui/cafe_ui.h` (`launch`, `stop`, `restart`, `setting`): the `setting` keys
 (volume per device, GamePad placement, layout, order and size, scaling filter, internal resolution,
 controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in

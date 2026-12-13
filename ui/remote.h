@@ -1,0 +1,140 @@
+// The window stays open while titles come and go, so it lives in the library's process and each title
+// runs in a process of its own. The title's process composes the picture the window asks for, sends it
+// as pixels, and takes the window's input and settings over a local socket.
+#pragma once
+#include "cafe_ui.h"
+#include <QImage>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QPointer>
+#include <QProcess>
+#include <array>
+#include <atomic>
+#include <functional>
+
+namespace remote {
+
+enum class Message : quint8 {
+    // Window to title.
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start,
+    // Title to window.
+    Frame, Title, Performance,
+};
+
+// What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
+// Negative in any other process.
+extern std::atomic<int> input_target;
+
+// Length-prefixed messages over one connection.
+class Channel : public QObject {
+    Q_OBJECT
+public:
+    using QObject::QObject;
+    bool connected() const { return socket && socket->state() == QLocalSocket::ConnectedState; }
+
+signals:
+    void closed();
+
+protected:
+    void adopt(QLocalSocket *connection);
+    void send(Message type, const std::function<void(QDataStream &)> &fill = {});
+    virtual void handle(Message type, QDataStream &in) = 0;
+    QPointer<QLocalSocket> socket;
+
+private:
+    void read();
+    QByteArray buffer;
+};
+
+// The window's side. Stands in for the host's callbacks while a title runs in another process.
+class Link : public Channel {
+    Q_OBJECT
+public:
+    explicit Link(QObject *parent = nullptr);
+    // Starts listening and returns the name for the title's process to connect to.
+    QString open();
+    void close();
+    void follow(QProcess *started) { process = started; }
+    bool running() const { return process && process->state() != QProcess::NotRunning; }
+    // Asks the title to stop, and ends it if it does not.
+    void stop();
+    void terminate();
+    // Whether the user asked the title to stop since it started, so that ending it is no failure.
+    bool stopped() const { return stop_requested; }
+    // The title may boot: it has the window's settings.
+    void start();
+
+    void setting(const char *key, double value);
+    void key(int qt_key, bool down);
+    void aim(float dx, float dy);
+    void pointer(uint32_t screens, float x, float y, float width, float height, bool pressed);
+    void input(bool guest);
+    // Asks for the picture of that view at that size, or a newer one.
+    void want(uint32_t screens, uint32_t width, uint32_t height);
+    const QImage &frame(uint32_t screens) const { return pictures[screens & 3].image; }
+    // Changes with each picture of that view.
+    quint64 serial(uint32_t screens) const { return pictures[screens & 3].serial; }
+    uint64_t title() const { return title_id; }
+    void performance(bool show, CafeUiPerformance *out);
+
+    static Link *current() { return window; }
+    static void setCurrent(Link *link) { window = link; }
+
+signals:
+    void ready();
+    void pictureArrived();
+
+protected:
+    void handle(Message type, QDataStream &in) override;
+
+private:
+    struct Picture {
+        QImage image;
+        quint64 serial = 0;
+        uint32_t width = 0, height = 0;
+        bool outstanding = false;
+    };
+    void reset();
+    QLocalServer server;
+    QPointer<QProcess> process;
+    std::array<Picture, 4> pictures;
+    uint64_t title_id = 0;
+    bool statistics = false, stop_requested = false;
+    CafeUiPerformance latest{};
+    static inline Link *window = nullptr;
+};
+
+// The host's table for a window that may show a title in another process: each call goes to the
+// title while one is connected, and to the library's own host otherwise.
+CafeUiHost through(const CafeUiHost &real, Link &link);
+
+// The title's side.
+class Client : public Channel {
+    Q_OBJECT
+public:
+    explicit Client(const CafeUiHost *host);
+    // Boots this title once the window has sent its settings.
+    void connectTo(const QString &name, uint64_t title);
+    // Any thread.
+    void frameReady();
+
+protected:
+    void handle(Message type, QDataStream &in) override;
+
+private:
+    struct View {
+        uint32_t width = 0, height = 0;
+        bool wanted = false, stale = false;
+    };
+    void pump();
+    void poll();
+    const CafeUiHost *host;
+    uint64_t title = 0;
+    std::array<View, 4> views;
+    std::atomic<bool> queued{false};
+    uint64_t sent_title = 0;
+    bool statistics = false;
+    QLocalSocket connection;
+};
+
+} // namespace remote

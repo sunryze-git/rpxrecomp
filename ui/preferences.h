@@ -50,6 +50,8 @@ public:
     // Binds a key to a keyboard button. A key another button holds goes to this one's old key.
     Q_INVOKABLE bool bind(const QString &button, int key);
     Q_INVOKABLE QString keyName(int key) const;
+    // Tells the host every setting again, as when a new runtime starts.
+    void resend();
     Q_INVOKABLE void restart();
 
 signals:

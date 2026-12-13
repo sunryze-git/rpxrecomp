@@ -550,6 +550,12 @@ VkImage Display::ui_frame(unsigned screens, VkExtent2D extent) {
     return target->handle;
 }
 
+std::vector<uint8_t> Display::ui_pixels(unsigned screens, VkExtent2D extent) {
+    if (!ui_frame(screens, extent)) return {};
+    const auto &ring = ui_rings[screens & 3];
+    return recorder.readback(ring.images[ring.current]);
+}
+
 display::ScreenLayout Display::compose(const ImagePtr &to, float density, const Composition &source) {
     auto size = [](const ImagePtr &im) {
         return im ? SDL_Point{int(im->extent.width), int(im->extent.height)} : SDL_Point{};

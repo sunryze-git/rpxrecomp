@@ -138,6 +138,10 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     }
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
+    resend();
+}
+
+void Preferences::resend() {
     for (const Entry &entry : entries()) send(entry.name);
 }
 

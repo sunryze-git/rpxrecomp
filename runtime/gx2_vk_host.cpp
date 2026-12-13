@@ -84,6 +84,7 @@ struct Session {
     pad::Gamepads pads;
     pad::Router router;
     pad::SharedTuning tuning;
+    std::vector<uint8_t> captured;
 
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
@@ -271,6 +272,17 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
             return image != VK_NULL_HANDLE;
         } catch (const std::exception &e) {
             log_line("Frame composition failed: %s", e.what());
+            return false;
+        }
+    };
+    host.capture = [](void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels) {
+        try {
+            auto &session = *static_cast<Session *>(user);
+            session.captured = session.display.ui_pixels(screens, {width, height});
+            *pixels = session.captured.data();
+            return !session.captured.empty();
+        } catch (const std::exception &e) {
+            log_line("Frame capture failed: %s", e.what());
             return false;
         }
     };
