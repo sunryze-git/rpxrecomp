@@ -15,6 +15,9 @@ ifdef WINDOWS
 # format(printf) means msvcrt's printf to MinGW's GCC, but libstdc++ selects MinGW's C99 one, which
 # takes %zu and %lld; Linux builds check the formats.
 CXXFLAGS += -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS -Wno-format
+else
+# The vendored GamePad encoder (see drh/README.md) is Linux only.
+RUNTIME_SOURCES += $(shell find $(RUNTIME)/drh -name '*.cpp')
 endif
 OBJECTS := $(patsubst $(RUNTIME)/%.cpp,$(HOST)/%.o,$(RUNTIME_SOURCES))
 
@@ -32,7 +35,7 @@ host: $(OBJECTS)
 	@cmake --build $(UI_BUILD) $(if $(JOBS),--parallel $(JOBS))
 
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
-	@mkdir -p $(HOST)
+	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c -o $@ $<
 
 GX2_EMITTER_SOURCES := $(sort $(wildcard $(RUNTIME)/gx2_shader*.cpp $(RUNTIME)/gx2_shader*.h))
