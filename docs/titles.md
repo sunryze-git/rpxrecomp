@@ -16,7 +16,7 @@ launched from Cafe's library, "from Menu" means launched by the Wii U Menu the w
 
 | Title | Title ID | Status | Notes |
 |---|---|---|---|
-| Splatoon | `0005000010176900` | Partial | Boots and reaches the tutorial. Occlusion queries never complete, so swimming in ink fails. The tutorial freezes at "Reset the camera with Y" (SNRYZ-213). Inkling skin and clothes look too glossy, and scene brightness changes with internal resolution |
+| Splatoon | `0005000010176900` | Partial | Boots and reaches the tutorial. Inkling skin and clothes look too glossy, and scene brightness changes with internal resolution |
 | Mario Kart 8 | `000500001010EC00` | Works | Title screen and menus render. A boot crash in `SaveDataManager` on one `main` build did not reproduce on later builds (SNRYZ-206) |
 | New Super Mario Bros. U | `0005000010101D00` | Works | Boots. No faults are recorded in the task list |
 | BIT.TRIP Presents... Runner2 | `000500001011AF00` | Unchecked | Its ticket is fake-signed. Fake-signed tickets are accepted since SNRYZ-200, and the title has not been rechecked since |
