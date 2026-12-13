@@ -408,7 +408,10 @@ bundle carries. Its one key in use has a fixed stand-in. CRYPTO and BSP use the 
 the NAND's device-bound application tickets. If none identify a Cafe console or they disagree,
 the runtime uses a stand-in ID and device-bound titles may fail MCP's ticket check.
 The host's `/dev/ccr_cdc` (`runtime/ios_ccr.cpp`) reports one associated GamePad, which
-ACP checks for before a launch that needs one. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
+ACP checks for before a launch that needs one. The virtual DRH behind it (`runtime/drh_backend.cpp`)
+answers the DRH's own commands, keeps the GamePad settings that nsysccr's HLE shares, and, when a
+physical GamePad link is set, forwards the GamePad's reads and harmless settings. Firmware, EEPROM,
+reboot, shutdown, Wi-Fi key and unlisted commands are refused and never forwarded. `/dev/nim`, `/dev/boss`, `/dev/ac_main` and `/dev/ndm`
 answer as on a console that is offline (`runtime/ios_offline.cpp`), except that `/dev/ac_main` tells
 IOSU's processes whether the network is up.
 BOSS keeps the news storage the Wii U Menu registers, which the HOME Menu's Notifications opens, until the
