@@ -158,12 +158,17 @@ impl<'a> Output<'a> {
 }
 
 // Match identity() for files created by make, including manual builds after --no-build.
-const OWNERSHIP_RULES: &str = r#"RPX_STAMP = stat --printf='%d:%i:%s:%.9Y\t%n\n' --
-RPX_RECORD = $(RPX_STAMP) "$@" >> .rpxrecomp-files
+// uutils 0.10 rounds %.9Y through a float. %y preserves all nine fractional digits.
+const OWNERSHIP_RULES: &str = r#"define RPX_STAMP
+info=$$(LC_ALL=C stat -c '%d:%i:%s:%Y %y' -- "$(1)") && \
+    fraction=$${info##*.} && \
+    printf '%s.%s\t%s\n' "$${info%% *}" "$${fraction%% *}" "$(1)"
+endef
+RPX_RECORD = $(call RPX_STAMP,$@) >> .rpxrecomp-files
 define RPX_CLEAN
 set -e; for file in $(1); do \
     test -e "$$file" || continue; \
-    stamp=$$($(RPX_STAMP) "$$file"); \
+    stamp=$$($(call RPX_STAMP,$$file)); \
     if grep -Fqx -- "$$stamp" .rpxrecomp-files; then rm -f -- "$$file"; fi; \
 done
 endef
@@ -213,6 +218,36 @@ mod tests {
         fs::write(&path, "handwritten").unwrap();
         assert!(generate().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "handwritten");
+    }
+
+    #[test]
+    fn make_records_exact_nanoseconds_and_preserves_newer_files() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let scratch = Staging::new(&std::env::temp_dir().join("stamp")).unwrap();
+        let dir = &scratch.path;
+        fs::write(
+            dir.join("Makefile"),
+            format!("{OWNERSHIP_RULES}object:\n\t@$(RPX_RECORD)\nclean:\n\t@$(call RPX_CLEAN,object)\n.PHONY: object clean\n"),
+        )
+        .unwrap();
+        let path = dir.join("object");
+        let file = fs::File::create(&path).unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        file.set_modified(time).unwrap();
+        crate::run_make(dir, "object").unwrap();
+        let recorded = file.metadata().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(MANIFEST)).unwrap(),
+            format!("{}\tobject\n", identity(&recorded))
+        );
+        file.set_modified(time + Duration::from_nanos(1)).unwrap();
+        if file.metadata().unwrap().modified().unwrap() == recorded.modified().unwrap() {
+            // Some filesystems store timestamps at a coarser resolution.
+            file.set_modified(time + Duration::from_secs(2)).unwrap();
+        }
+        crate::run_make(dir, "clean").unwrap();
+        assert!(path.exists());
     }
 
     #[test]
