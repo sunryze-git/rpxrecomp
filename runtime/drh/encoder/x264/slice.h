@@ -27,6 +27,9 @@ public:
         const auto* top = m_count >= 54 ? &m_top[x] : nullptr;
         if (m_count)
             m_writer.EncodeTerminal();
+        // A chunk ends once its last macroblock and that macroblock's end_of_slice_flag decode.
+        if (m_count % 324 == 0 && m_count)
+            m_ends[m_count / 324 - 1] = m_writer.DecodableBytes();
         EncodeMacroblockHeader(m_writer, m_contexts, m_kind, mb, left, top, qpDelta, m_previousQpDelta);
         m_previousQpDelta = (mb.cbp || mb.type >= 6) && qpDelta != 0;
         profile::frame.mark(profile::Residual);
@@ -35,8 +38,6 @@ public:
         m_topLeftType = m_top[x].type;
         m_top[x] = mb;
         ++m_count;
-        if (m_count % 324 == 0 && m_count < 1620)
-            m_ends[m_count / 324 - 1] = m_writer.BytePosition() + 2;
     }
 
     EncodedVideoFrame Finish(unsigned frameIndex)

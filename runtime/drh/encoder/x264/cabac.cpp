@@ -129,6 +129,13 @@ size_t H264CabacWriter::BytePosition() const
     return m_buffer.size() - 1U + m_outstandingBytes;
 }
 
+size_t H264CabacWriter::DecodableBytes() const
+{
+    // The decoder reads nine bits, then one per renormalization shift: 8 * BytePosition() +
+    // m_queue + 18 bits in all.
+    return BytePosition() + size_t(m_queue + 25) / 8U;
+}
+
 uint8_t H264CabacWriter::PrecedingByte() const
 {
     return m_buffer.front();

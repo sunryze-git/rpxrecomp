@@ -22,6 +22,8 @@ public:
     void Finish(unsigned frameIndex);
 
     size_t BytePosition() const;
+    // Bytes a decoder reads to decode every bin written so far.
+    size_t DecodableBytes() const;
     uint8_t PrecedingByte() const;
     std::span<const uint8_t> Payload() const;
     bool IsFinished() const;
