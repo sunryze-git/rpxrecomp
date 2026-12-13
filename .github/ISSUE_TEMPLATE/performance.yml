@@ -1,0 +1,40 @@
+name: Performance regression
+description: Report a slowdown or increased resource use compared with an earlier build.
+type: Bug
+labels: [bug, performance, regression, needs triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Compare the same scene or workload with the same settings and cache state.
+        Keep dumps, keys, firmware, console data, generated code and captured assets private.
+        Redact personal information from any log excerpts.
+  - type: input
+    id: revisions
+    attributes:
+      label: Earlier and current revisions
+      description: Give both commit IDs if available, or the current commit and when you first noticed the change.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software
+      description: Include CPU, GPU, driver, OS, build options and relevant graphics settings.
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: How to repeat the measurement
+      description: Give the command or scene, duration, number of runs and whether caches were warm or cold.
+    validations:
+      required: true
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Before and after
+      description: Include units and the measurement method. Estimates are fine if marked as such.
+      placeholder: "Median frame time rose from 16 ms to 24 ms across three runs."
+    validations:
+      required: true
