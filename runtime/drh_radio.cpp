@@ -59,6 +59,7 @@ bool Radio::start(const RadioOptions &options) {
         status_ = {};
     }
     peer_uid_ = options.peer_uid;
+    connected_ = false;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     std::string elevate = getenv("RECOMP_DRH_ELEVATE") ? getenv("RECOMP_DRH_ELEVATE") : "pkexec";
     std::string helper = helper_path();
@@ -120,10 +121,12 @@ void Radio::stop() {
         thread_.join();
     }
     if (helper_ > 0) {
-        // The helper undoes its changes when the connection closes, which can take a few seconds.
+        // A connected helper undoes its changes when the connection closes, which can take a few seconds.
+        // One that has not connected yet (the polkit prompt is open) exits by itself once the socket is gone.
         int status = 0;
         pid_t done = 0;
-        for (int i = 0; i < 300 && (done = waitpid(helper_, &status, WNOHANG)) == 0; ++i) std::this_thread::sleep_for(50ms);
+        for (int i = 0; i < (connected_ ? 300 : 1) && (done = waitpid(helper_, &status, WNOHANG)) == 0; ++i)
+            std::this_thread::sleep_for(50ms);
         if (done == 0) log_line("GamePad: radio helper is still shutting down");
         helper_ = -1;
     }
@@ -163,7 +166,7 @@ void Radio::apply(const RadioEvent &event, std::vector<int> &fds) {
     switch (event.kind) {
     case RadioEvent::ApEnabled: set(RadioState::Starting, "access point enabled"); break;
     case RadioEvent::Sockets: {
-        if (fds.size() != 6 && fds.size() != 7) {
+        if ((fds.size() != 6 && fds.size() != 7) || sockets().message >= 0) {
             close_all(fds);
             set(RadioState::Failed, "the radio helper sent an unexpected set of sockets");
             break;
@@ -204,6 +207,7 @@ void Radio::worker(std::stop_token stop) {
         }
     }
     if (connection < 0) return;
+    connected_ = true;
     ucred peer{};
     socklen_t length = sizeof peer;
     if (getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &peer, &length) != 0 || peer.uid != peer_uid_) {

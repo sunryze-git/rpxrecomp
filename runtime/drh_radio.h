@@ -74,6 +74,7 @@ private:
     std::string dir_, path_;
     pid_t helper_ = -1;
     uid_t peer_uid_ = 0;
+    bool connected_ = false;
     int listener_ = -1, wake_ = -1;
     std::jthread thread_;
 };

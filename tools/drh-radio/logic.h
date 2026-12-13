@@ -225,7 +225,7 @@ inline std::optional<std::string> regulatory_country(std::string_view info) {
         std::string_view line = info.substr(pos, end - pos);
         pos = end + 1;
         size_t marker = line.find("country ");
-        if (marker == line.npos || marker + 10 > line.size() || line[marker + 10] != ':') continue;
+        if (marker == line.npos || marker + 10 >= line.size() || line[marker + 10] != ':') continue;
         std::string_view code = line.substr(marker + 8, 2);
         if (code == "00" || (std::isalpha((unsigned char)code[0]) && std::isalpha((unsigned char)code[1])))
             return std::string(code);
