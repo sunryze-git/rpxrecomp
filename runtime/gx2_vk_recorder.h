@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gx2_vk_bindings.h"
+#include "gx2_frame_stats.h"
 #include <array>
 #include <cstdlib>
 #include <functional>
@@ -112,7 +113,7 @@ private:
     uint64_t gfx_state_epoch{1};
     std::vector<uint64_t> desc_image_epoch, desc_sampler_epoch;
     uint64_t desc_epoch{};
-    const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
+    const bool profile = frame_profiling_requested();
     bool collect_timings = false;
     Activity activity;
     bool recording = false;

@@ -258,7 +258,7 @@ check-import-trace: $(BUILD)/import_trace_test
 
 $(BUILD)/import_trace_test: import_trace_test.cpp ../runtime/import_trace.h ../runtime/recomp_abi.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $< -pthread
+	$(CXX) $(CXXFLAGS) -o $@ $< -pthread -lz
 
 .PHONY: check-input
 check: check-input

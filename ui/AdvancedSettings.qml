@@ -84,7 +84,7 @@ Column {
     SettingGroup { text: "Diagnostics" }
     SettingRow {
         title: "Async import tracing"
-        detail: "Record calls and returns in the logs folder. Each run keeps up to 256 MiB."
+        detail: "Save frame timings and GPU activity for the whole run, plus about 256 MiB of compressed calls and returns."
         CafeSwitch {
             label: "Async import tracing"
             checked: values.asyncTrace

@@ -1,6 +1,7 @@
 #include "gx2_vk_raster.h"
 #include "gx2_frame_stats.h"
 #include "gx2_vk_debug.h"
+#include "import_trace.h"
 #include "gx2_vk_scan.h"
 #include "gx2_vk_scale.h"
 #include "latte_stats.h"
@@ -26,7 +27,7 @@ struct Context {
         : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
           scans(graphics.display, recorder, process) {
-        if (std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
+        if (g_import_trace || std::getenv("RECOMP_LATTE_FRAME_STATS")) recorder.enable_timings();
     }
 };
 
@@ -223,7 +224,7 @@ public:
               uint32_t offset, uint32_t instances) override {
         RenderGuard guard(render_lock);
         const bool masked = draw_masked(draws++);
-        const bool measure = stats || frame_stats.enabled.load(std::memory_order_relaxed);
+        const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
         const uint64_t start = measure ? SDL_GetTicksNS() : 0;
         context().raster.draw(s, mode, count, type, index, offset, instances, masked);
         if (measure) draw_ns += SDL_GetTicksNS() - start;
@@ -463,7 +464,7 @@ public:
         display::frame_ready();
         const auto now = SDL_GetTicksNS();
         const auto cur_tid = std::this_thread::get_id();
-        const bool measure = stats || frame_stats.enabled.load(std::memory_order_relaxed);
+        const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
         uint64_t frame_cpu_ns = 0;
         if (measure) {
             const uint64_t cpu_now = thread_time();
@@ -480,6 +481,14 @@ public:
         const uint64_t pause_gen = guest_pause_generation();
         const bool after_pause = pause_gen != last_pause_gen;
         last_pause_gen = pause_gen;
+        if (g_import_trace)
+            g_import_trace->frame({frame, draws, last_flip ? now - last_flip : 0, frame_cpu_ns, draw_ns,
+                                   activity.wait_ns, activity.readback_wait_ns, activity.submissions,
+                                   activity.upload_bytes, activity.readback_bytes, counts.stages, counts.pipelines,
+                                   counts.deferred, counts.shader_wait_ns, activity.gpu_batches, activity.gpu_ms,
+                                   after_pause, activity.submit_ns, counts.flush_ns, counts.cached, invalidates.calls,
+                                   invalidates.elapsed_ns, invalidates.target_bytes, invalidates.requested_bytes,
+                                   invalidates.scans, invalidates.watch_bytes, invalidates.baseline_bytes});
         if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
                                activity.wait_ns, activity.readback_wait_ns, activity.submissions,

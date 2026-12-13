@@ -82,14 +82,28 @@ To choose a new trace directory from the command line, run
 RECOMP_TRACE_DIR="build/run-output/splatoon-$(date +%s)" build/recomp/bundles/splatoon/Gambit
 ```
 
-A background thread alternates between `0.log` and `1.log`, replacing the older file
-every 128 MiB. Keep both files. The first columns give microseconds since trace startup,
-the most recent display frame (`f`) and a host thread number (`t`). Calls include r3
-through r6 and the link register. Returns show r3. Match calls and returns on the same thread.
+Keep the whole directory. Start with `frames.csv`, which covers the run even when
+the import logs rotate. Each Vulkan flip records time since trace startup (`us`),
+frame number, flip interval, CPU and draw time, waits, upload and readback bytes,
+shader and pipeline activity, and memory invalidations. Durations ending in `_ns`
+are nanoseconds. The first interval is zero. Skip rows marked `after_pause` when
+looking for hitches. `gpu_ms` sums completed GPU batches collected at that flip,
+which can include work submitted earlier. Zero batches means no timing sample.
 
-The queue holds 524,288 events. If it fills, the runtime skips events and reports
-`# dropped` counts in the log. Normal exit drains the queue. A crash or forced exit
-can lose the last batch. Busy titles can write tens of MiB per second.
+The background writer alternates between `0.log.gz` and `1.log.gz` at about
+128 MiB of compressed data per file. Use `gzip -cd 0.log.gz | less` to read one.
+Check the first timestamps to put the files in order. Each event gives microseconds
+since trace startup, the most recent display frame (`f`) and a host thread number
+(`t`). Match calls (r3 through r6 and link register) and returns (r3) on the same thread.
+The root process keeps a sample of repeated nonblocking receives and yields each
+frame. Successful receives stay in the log. The CSV counts omitted empty receives
+and yields per flip in `empty_polls` and `yields`.
+
+If the 524,288-event queue fills, the runtime skips events and reports `# dropped`
+in the log. The CSV tracks cumulative `dropped_events` and `missed_frames` separately.
+Delaying import capture with `RECOMP_TRACE` leaves frame recording enabled from startup.
+Normal exit drains both queues. A crash or forced exit can lose the last batch
+and leave a partial gzip stream.
 
 ## Environment variables
 
@@ -183,6 +197,11 @@ button and drag over a guest view to aim. Mouse forces that behavior even with a
 Stick uses the right stick for motion and keeps its guest axes centered. Off holds the virtual
 GamePad still. The left mouse button remains available for the stylus.
 
+Vibration: `VPADControlMotor` plays the program's pattern (one bit per 1/60 s, high bit first, played
+once) on every connected controller with rumble, but only while the guest has the input. `VPADStopMotor`
+ends it. The pattern's bit rate is assumed, and the console's vibration setting is not consulted.
+The Steam Controller needs no setup: SDL opens it as a gamepad with its gyro, accelerometer and rumble.
+
 For scripted runs, separate entries with `;` in increasing frame order. Each script takes over
 its input from its first frame through the end of the run. Motion starts relative to the holding
 pose (screen raised 35 degrees). Positive pitch aims up, positive yaw turns right, and positive
@@ -197,11 +216,6 @@ RECOMP_PRESS='0040,150' build/recomp/host/cafe build/recomp/bundles/example
 ```
 
 Qt does not see SDL's events. In Qt mode, a thread of the host reads the controllers and asks
-Vibration: `VPADControlMotor` plays the program's pattern (one bit per 1/60 s, high bit first, played
-once) on every connected controller with rumble, but only while the guest has the input. `VPADStopMotor`
-ends it. The pattern's bit rate is assumed, and the console's vibration setting is not consulted.
-The Steam Controller needs no setup: SDL opens it as a gamepad with its gyro, accelerometer and rumble.
-
 `cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written
 straight into `g_input`), to the menu while the window is active and the menu has the focus, and nowhere
 while no window is active. For the menu the host calls `cafe_ui_key`, which delivers a `Qt::Key` event

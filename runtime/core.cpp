@@ -60,7 +60,6 @@ uint32_t new_hle_address(const char *name) {
 // frame of the program on the screen.
 std::atomic<bool> g_trace;
 uint32_t g_trace_frame;
-ImportTrace *g_import_trace;
 std::atomic<uint32_t> g_display_frame;
 const bool g_summary = getenv("RECOMP_SUMMARY") != nullptr;
 
@@ -543,9 +542,12 @@ void hle_dispatch(PPCContext *c, uint32_t index) {
     if (__builtin_expect(g_summary, 0)) __atomic_fetch_add(&state.calls, 1, __ATOMIC_RELAXED);
     if (__builtin_expect(g_trace.load(std::memory_order_relaxed), 0)) {
         const RecompImport &import = process.bundle->imports[index];
-        if (g_import_trace)
-            g_import_trace->record(import, *c, g_display_frame.load(std::memory_order_relaxed), false);
-        else
+        if (g_import_trace) {
+            uint32_t frame = g_display_frame.load(std::memory_order_relaxed);
+            if (process.upid == kernel::kUpidRoot && g_import_trace->root_poll(import, c, frame, state.fn))
+                return;
+            g_import_trace->record(import, *c, frame, false);
+        } else
             log_line("%s::%s(%08X, %08X, %08X, %08X) lr=%08X", import.lib, import.name, c->r[3], c->r[4],
                      c->r[5], c->r[6], c->lr);
     }
