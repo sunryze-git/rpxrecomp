@@ -2133,14 +2133,14 @@ int view_type_slot(VkImageViewType t) {
 }
 }
 
-BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleCopy *queued) {
+BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool scaled_crop, SampleCopy *queued) {
     const Surface &s = tex.surface;
     if (s.dim == 3 && s.depth > 6 && !device.enabled.imageCubeArray) {
         // Keep the array's mip addresses but expose only its first cube.
         auto first = tex;
         first.surface.depth = first.view_num_slices = 6;
         first.view_first_slice = 0;
-        return sample_fast(first,comparison,queued);
+        return sample_fast(first,comparison,scaled_crop,queued);
     }
     uint32_t sc_hash = (s.image.raw * 0x9E3779B1u) ^ (tex.component_map.raw * 0x85EBCA6Bu) ^
                        (s.format.raw * 0xC2B2AE35u) ^ (tex.view_first_mip.raw * 0x27D4EB2Fu) ^
@@ -2305,17 +2305,20 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
         return bv;
     }
     float scale = 1;
-    if (queued) {
-        if (!color_pixels || comparison || type != VK_IMAGE_VIEW_TYPE_2D || s.aa ||
-            rt->second.image->info.samples != VK_SAMPLE_COUNT_1_BIT || rt->second.image->info.mips != 1 ||
-            rt->second.image->info.layers != 1 || is_block_compressed(s.format)) return {};
-        queued->from = rt->second.image;
-        if (queued->scale != 1) {
-            auto copy = scaled_source(queued->from, {color_aspect,0,1,0,1});
-            if (copy && queued->from->scaled->scale == queued->scale) {
-                queued->from = std::move(copy);
-                scale = queued->scale;
-            }
+    ImagePtr crop;
+    if (queued || scaled_crop) {
+        const bool simple = color_pixels && !comparison && type == VK_IMAGE_VIEW_TYPE_2D && !s.aa &&
+            rt->second.image->info.samples == VK_SAMPLE_COUNT_1_BIT && rt->second.image->info.mips == 1 &&
+            rt->second.image->info.layers == 1 && !is_block_compressed(s.format);
+        if (scaled_crop && simple) {
+            const auto &source = rt->second.image;
+            crop = scaled_source(source, {color_aspect,0,1,0,1});
+            if (crop) scale = source->scaled->scale;
+            else if (queued) return {}; // The pending draw can create the first scaled copy.
+        }
+        if (queued) {
+            if (!simple) return {};
+            queued->from = crop ? crop : rt->second.image;
         }
     }
     const bool compressed = is_block_compressed(s.format);
@@ -2560,7 +2563,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, SampleC
         } else if (queued) {
             queued->to = image;
         } else if (color_pixels) {
-            copy_pixels(rt->second.image,image);
+            copy_pixels(crop ? crop : rt->second.image,image);
         } else {
             const bool need_level0_guest = !by_level || ((gpu_levels & 1) && !level_targets[0] &&
                 (!reuse_image || !(cached.guest_levels & 1u) || !(cached.levels & 1u)));

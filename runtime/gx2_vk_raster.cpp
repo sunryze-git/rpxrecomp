@@ -717,6 +717,33 @@ struct Packet {
     uint32_t count{}, instances{};
     uint16_t attachment_idx{}, dynamic_idx{}, back_dynamic_idx = UINT16_MAX;
 };
+
+// The Menu's edge filter gathers native luma and samples scaled color on either side of an edge.
+// The two offsets in C3 must follow the color texels or they jump across thin lines.
+using AaConstants = std::array<uint32_t,6*4>;
+std::span<const uint32_t> scale_aa_filter(const AttachmentSet &att, const abi::PsReflection &ps,
+                                          std::span<const Packet::TextureUse> textures,
+                                          const uint32_t *words, AaConstants &adjusted) {
+    const auto &uses = ps.textures;
+    if (!words || att.depth.image || att.color_count != 1 || ps.caps.alu_vector_count != adjusted.size()/4 ||
+        uses.size() != 2 || textures.size() != 2 || uses[0].texture_unit != 0 || uses[1].texture_unit != 1 ||
+        uses[0].native_texels || uses[0].samplerless() || !uses[1].native_texels || uses[1].samplerless()) return {};
+    const auto &color = textures[0].view;
+    const auto &luma = textures[1].view;
+    const auto native = att.extent, scaled = scale_extent(native,att.scale);
+    if (color.format != VK_FORMAT_R8G8B8A8_UNORM || luma.format != VK_FORMAT_R8_UNORM ||
+        color.image->extent.width != scaled.width || color.image->extent.height != scaled.height ||
+        luma.image->extent.width != native.width || luma.image->extent.height != native.height) return {};
+    for (unsigned i = 0; i < 4; ++i) {
+        const float distance = std::bit_cast<float>(words[12+i]) * (i & 1 ? native.height : native.width);
+        if (!(std::abs(distance - (i < 2 ? 0.5f : 0.15f)) < 1e-6f)) return {};
+    }
+    std::copy_n(words,adjusted.size(),adjusted.begin());
+    for (unsigned i = 12; i < 16; ++i)
+        adjusted[i] = std::bit_cast<uint32_t>(std::bit_cast<float>(words[i]) / att.scale);
+    return adjusted;
+}
+
 ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
                     uint32_t address, uint32_t offset, bool last) {
     ConvertedIndices result{};
@@ -2299,25 +2326,25 @@ struct Raster::Impl {
         return false;
     }
     BorrowedView sample_texture(const Texture &texture, const abi::TextureUseDesc &use) {
+        const float scale = use.native_texels ? 1 : render_scale();
         if (samples_pending(texture.surface)) {
             // Direct reads get their barrier when the consumer's rendering scope starts. Resolves,
             // conversions and alias copies record commands now and need their producer first.
             SampleCopy crop;
-            const float scale = render_scale();
-            if (!use.native_texels && scale != 1 && std::ranges::all_of(batch_attachments,
-                    [scale](const AttachmentSet &a) { return a.scale == scale; })) crop.scale = scale;
-            auto direct = resources.sample_fast(texture, use.comparison, &crop);
+            const bool same_scale = scale == 1 || std::ranges::all_of(batch_attachments,
+                    [scale](const AttachmentSet &a) { return a.scale == scale; });
+            auto direct = same_scale ? resources.sample_fast(texture, use.comparison, scale != 1, &crop) : BorrowedView{};
             if (crop.from) {
                 if (crop.to) pending_crops.push_back({pending.size(), std::move(crop.from), std::move(crop.to)});
                 return direct;
             }
             if (direct.target_token) {
                 if (use.native_texels || (scale == 1 && !direct.image()->scaled)) return direct;
-                if (crop.scale != 1 && scaled_source(*direct.owner, direct.range)) return direct;
+                if (scale != 1 && scaled_source(*direct.owner, direct.range)) return direct;
             }
             flush_queued_draws();
         }
-        return resources.sample_fast(texture, use.comparison);
+        return resources.sample_fast(texture, use.comparison, scale != 1);
     }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
@@ -2538,7 +2565,8 @@ struct Raster::Impl {
     }
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
-                                  bool tex_soft_border = false, VkDeviceAddress ring_address = 0) {
+                                  bool tex_soft_border = false, VkDeviceAddress ring_address = 0,
+                                  std::span<const uint32_t> adjusted_alu = {}) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
         if (staged_cb_epoch != cb_epoch || staged_batch != batch) sync_cb_caches(cb_epoch, batch);
@@ -2567,7 +2595,10 @@ struct Raster::Impl {
         const uint32_t *alu_src_words = nullptr;
         uint32_t alu_wc = 0;
         data.alu_vector_count = std::min(caps.alu_vector_count,256u);
-        if (data.alu_vector_count) {
+        if (!adjusted_alu.empty()) {
+            // Derived constants must not enter the guest register generation cache.
+            add(data.alu_constants,adjusted_alu);
+        } else if (data.alu_vector_count) {
             const uint32_t word_count = data.alu_vector_count * 4;
             alu_wc = word_count;
             const auto *words = regs ? (vertex ? regs->vs_constants : regs->ps_constants) : nullptr;
@@ -3404,8 +3435,13 @@ struct Raster::Impl {
         const uint16_t dyn_idx = uint16_t(batch_draw_states.size()-1);
         abi::PushConstants push{};
         if (ring.owner) retain_batch_owner(ring.owner);
+        AaConstants aa_constants;
+        std::span<const uint32_t> adjusted;
+        if (att.scale > 1 && regs && count == 3 && tex_count == 2)
+            adjusted = scale_aa_filter(att,prog.ps.reflection,std::span(pending_textures).subspan(tex_first,tex_count),
+                                       regs->ps_constants,aa_constants);
         push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,ring.slice.address);
-        push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft);
+        push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft,0,adjusted);
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
         fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);

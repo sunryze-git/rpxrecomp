@@ -6,7 +6,7 @@
 namespace gx2::vk {
 namespace {
 
-enum Mode : uint32_t { kSharpBilinear, kBicubic, kEasu, kRcas, kFxaa, kFinish };
+enum Mode : uint32_t { kSharpBilinear, kBicubic, kEasu, kRcas, kFxaa, kFinish, kArea };
 
 // Texel centers sit on integer positions. Edges clamp, as a blit does.
 constexpr auto kSource = R"glsl(#version 450
@@ -17,6 +17,21 @@ layout(set = 1, binding = 1, rgba8) uniform writeonly image2D target;
 layout(push_constant) uniform Push { ivec2 src, dst; uint mode; float sharpening, brightness, contrast, saturation; };
 
 vec4 texel(ivec2 p) { return texelFetch(source, clamp(p, ivec2(0), src - 1), 0); }
+
+// Measure coverage in units of 1/dst of a source texel so adjacent pixels share exact boundaries.
+vec4 area(ivec2 o) {
+    ivec2 lo = o * src, hi = lo + src;
+    ivec2 first = lo / dst, end = (hi - 1) / dst + 1;
+    vec4 sum = vec4(0.0);
+    for (int y = first.y; y < end.y; ++y) {
+        float h = float(min(hi.y, (y + 1) * dst.y) - max(lo.y, y * dst.y));
+        for (int x = first.x; x < end.x; ++x) {
+            float w = float(min(hi.x, (x + 1) * dst.x) - max(lo.x, x * dst.x));
+            sum += texelFetch(source, ivec2(x, y), 0) * (w * h);
+        }
+    }
+    return sum / (float(src.x) * float(src.y));
+}
 
 vec4 bilinear(vec2 p) {
     ivec2 i = ivec2(floor(p));
@@ -189,7 +204,8 @@ void main() {
     else if (mode == 2u) c = easu(p);
     else if (mode == 3u) c = rcas(o);
     else if (mode == 4u) c = fxaa(o);
-    else c = finish(o);
+    else if (mode == 5u) c = finish(o);
+    else c = area(o);
     imageStore(target, o, clamp(c, 0.0, 1.0));
 }
 )glsl";
@@ -325,12 +341,16 @@ void OutputFilter::run(Recorder &recorder, const ImagePtr &from, const ImagePtr 
 }
 
 void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter,
-                        const display::Picture &picture) {
+                        const display::Picture &picture, bool supersampled) {
     using enum display::Filter;
     const auto [width, height] = dest.extent;
     const bool upscale = width >= from->extent.width && height >= from->extent.height &&
                          (width > from->extent.width || height > from->extent.height);
-    const bool blits = filter == Nearest || filter == Bilinear || (filter == Fsr && !upscale);
+    // A linear blit already averages a 2x2 footprint exactly.
+    const auto [w, h] = from->extent;
+    const bool area = supersampled && filter == Bilinear && width <= w && height <= h &&
+                      (width < w || height < h) && (w != 2 * width || h != 2 * height);
+    const bool blits = filter == Nearest || (filter == Bilinear && !area) || (filter == Fsr && !upscale);
     const bool smooths = picture.antialias != display::Antialias::Off, finishes = picture.finishes();
     const VkFilter blit_filter = filter == Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     if ((blits && !smooths && !finishes) || !width || !height) {
@@ -350,6 +370,15 @@ void OutputFilter::draw(Recorder &recorder, const ImagePtr &from, const ImagePtr
     auto out = image(dest.extent, 0);
     if (blits) {
         recorder.blit(source, out, {{}, dest.extent}, blit_filter);
+    } else if (area) {
+        // Bound the work per invocation when the window is very small.
+        while (source->extent.width > 4 * width || source->extent.height > 4 * height) {
+            auto half = image({std::max(width, source->extent.width / 2),
+                               std::max(height, source->extent.height / 2)}, 5);
+            dispatch(recorder, source, half, kArea);
+            source = half;
+        }
+        dispatch(recorder, source, out, kArea);
     } else if (filter == Fsr) {
         auto edges = image(dest.extent, 1);
         dispatch(recorder, source, edges, kEasu);

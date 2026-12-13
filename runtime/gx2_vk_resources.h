@@ -38,7 +38,6 @@ struct BorrowedView {
 // A padded render target can be cropped between queued rendering scopes.
 struct SampleCopy {
     ImagePtr from, to;
-    float scale = 1;
 };
 
 // count is zero for raw vertex bytes. The remaining fields distinguish the
@@ -472,7 +471,8 @@ public:
     }
     TextureView sample(const Texture &texture, bool comparison = false);
     void copy_pixels(const ImagePtr &from, const ImagePtr &to);
-    BorrowedView sample_fast(const Texture &texture, bool comparison = false, SampleCopy *queued = nullptr);
+    BorrowedView sample_fast(const Texture &texture, bool comparison = false, bool scaled_crop = false,
+                             SampleCopy *queued = nullptr);
     TextureView snapshot(const TextureView &,const Texture &);
     TextureView dummy(abi::ViewClass);
     BorrowedView dummy_fast(abi::ViewClass);

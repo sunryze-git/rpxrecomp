@@ -92,6 +92,7 @@ private:
         bool live;
         double scale;
         display::Picture picture;
+        std::array<bool, 2> supersampled;
         bool operator==(const Composition &) const = default;
     };
     struct UiRing {

@@ -68,9 +68,14 @@ VK_EXT_host_image_copy" make -C tests check-vulkan
 Settings → Graphics → Internal resolution draws guest render targets at 0.5x to 4x their size, in
 steps of 0.5. A valid `RECOMP_LATTE_RENDER_SCALE` sets the same scale and overrides the setting. Each
 target gets a scaled copy. Draws and clears go to the copy. Normalized texture reads, including
-shadow comparisons, and the TV and GamePad outputs can use it directly. Guest transfers, size
+shadow comparisons, and the TV and GamePad outputs can use it directly. Cropping a padded 2D color
+target for a normalized read keeps the scaled pixels across draw submissions. Guest transfers, size
 queries, gathers and texel loads still see the native target. Shaders that read `gl_FragCoord` see guest
 pixel positions, and occlusion queries count guest pixels.
+
+Above 1x, the renderer recognizes the Wii U Menu's edge filter and adjusts its two color sample
+distances to the scaled pixel size. This keeps the filter from sampling across thin edges on Miis.
+The luma gather still reads the native image.
 
 - Below 1x, fragment work drops with the pixel count, so this helps weak GPUs. The image is softer.
 - Above 1x, post-processing and display can keep the extra detail from geometry passes.
@@ -100,7 +105,10 @@ samplers resolved from the next draw on.
 Settings → Display → Scaling picks the filter that scales the TV and GamePad pictures to their place
 in the window. A valid `RECOMP_OUTPUT_FILTER` sets the same filter and overrides the setting.
 
-- Nearest and Bilinear (the default) blit the picture straight into the window's image.
+- Nearest and Bilinear (the default) normally blit straight into the window. When shrinking a picture
+  rendered above native resolution, Bilinear averages the source pixels by how much of the output
+  pixel they cover. An exact 2:1 reduction gets that average from the blit itself. Other reductions
+  use a compute shader, in stages for reductions larger than 4:1.
 - Sharp bilinear scales by the largest whole multiple that fits as Nearest would, then blends only
   across pixel boundaries, so pixels stay crisp and even at any size. Bicubic uses Catmull-Rom weights.
 - FSR runs AMD FidelityFX Super Resolution 1: EASU upscales and RCAS sharpens. It only helps when the

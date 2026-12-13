@@ -14,9 +14,7 @@ struct HdrOutput {
     bool operator==(const HdrOutput &) const = default;
 };
 
-// Scales a display image into a rect of another. Nearest and Bilinear blit, as does FSR unless it
-// upscales. The other filters and the picture effects run compute passes into scratch images and
-// blit the result 1:1, so the target needs no storage support.
+// Compute filters use scratch images and blit the result 1:1, so the target needs no storage support.
 class OutputFilter {
     struct Kernel;
     struct Sets;
@@ -37,7 +35,7 @@ class OutputFilter {
 public:
     explicit OutputFilter(Device &device) : device(device) {}
     void draw(Recorder &, const ImagePtr &from, const ImagePtr &to, VkRect2D dest, display::Filter filter,
-              const display::Picture &picture = {});
+              const display::Picture &picture, bool supersampled);
     // Converts a whole composed RGBA8 picture into a same-size image that takes a blit, such as an HDR swapchain's.
     void encode_hdr(Recorder &, const ImagePtr &from, const ImagePtr &to, const HdrOutput &);
 };
