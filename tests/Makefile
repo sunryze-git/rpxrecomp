@@ -306,6 +306,20 @@ DRH_SOURCES := ../runtime/drh_transport.cpp ../runtime/drh_media.cpp $(shell fin
 $(BUILD)/drh_transport_test: drh_transport_test.cpp $(DRH_SOURCES) $(shell find ../runtime/drh -name '*.h') $(wildcard ../runtime/drh_*.h) ../runtime/drc_report.h ../runtime/barista.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs sdl3) -lpthread
+
+# Encodes synthetic sequences with each GamePad encoder and decodes them with FFmpeg under the pad's
+# implicit headers. The check codes a few frames; the benchmark codes 120 per sequence.
+check: check-drh-encoder
+.PHONY: check-drh-encoder bench-drh-encoder
+check-drh-encoder: $(BUILD)/drh_encoder_test
+	$< 16
+bench-drh-encoder: $(BUILD)/drh_encoder_test
+	$<
+
+DRH_ENCODER_SOURCES := $(shell find ../runtime/drh/encoder -name '*.cpp')
+$(BUILD)/drh_encoder_test: drh_encoder_test.cpp $(DRH_ENCODER_SOURCES) $(shell find ../runtime/drh/encoder -name '*.h')
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -O2 -o $@ drh_encoder_test.cpp $(DRH_ENCODER_SOURCES) $(shell pkg-config --cflags --libs libavcodec libavutil)
 endif
 
 check: check-input
