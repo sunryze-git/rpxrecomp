@@ -1,7 +1,10 @@
 { pkgs ? import <nixpkgs> { } }:
 
 pkgs.mkShell {
-  nativeBuildInputs = with pkgs; [ cargo rustc pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook ] ++
+  nativeBuildInputs = with pkgs; [
+    cargo rustc pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
+    (python3.withPackages (ps: [ ps.pillow ]))
+  ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ weston xwayland openbox xauth xprop ];
   buildInputs = with pkgs; [
     sdl3
