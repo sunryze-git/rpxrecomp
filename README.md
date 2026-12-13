@@ -85,6 +85,7 @@ To run a single title or drive the recompiler by hand, see [Building and running
 
 | | |
 |---|---|
+| [Architecture](docs/architecture.md) | Which parts of the Wii U software run as recompiled code and which the host implements |
 | [Building and running](docs/usage.md) | Inputs, make targets, bundles, the `rpxrecomp` options and Windows builds |
 | [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
 | [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, picture settings, the pipeline cache and graphics tests |

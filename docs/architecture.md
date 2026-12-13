@@ -1,0 +1,81 @@
+# Architecture
+
+A Wii U title runs on the PowerPC side of the console, under Cafe OS. It asks IOSU,
+the software on the ARM processor, for services such as opening files and launching
+other titles.
+
+rpxrecomp translates the title, its libraries and selected IOSU processes into C.
+The host program `cafe` loads the compiled code and implements both kernels. For example,
+the console's own management process (MCP) handles title launches, while host code
+handles filesystem requests.
+
+In the diagrams, blue marks recompiled code, orange marks host code and gray marks
+data or build steps.
+
+![The Cafe OS and IOSU stacks: console code is recompiled to C, and each side's kernel, the devices and the graphics, audio and input are host code. The stacks talk over IPC.](architecture.svg)
+
+[System boot](system.md#booting-the-whole-system) · [Process memory](memory.md) ·
+[Guest threads](threading.md) · [IOSU and IPC](iosu.md) · [AX audio](audio.md)
+
+## Build time
+
+![RPX and RPL files and the decrypted fw.img body become C, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
+
+A [bundle](usage.md#what-a-bundle-holds) contains a compiled program and the files it needs.
+The recompiler writes C and a Makefile for each bundle. The C compiler builds
+`set.so` for a PowerPC program and `iosu.so` for the ARM processes.
+Follow [PowerPC function discovery](internals.md#function-discovery) or see the
+[build options](usage.md) and [IOSU process selection](runtime.md#iosu-processes).
+
+## Recompiled code and host implementations
+
+| Layer | Recompiled | Host code |
+|---|---|---|
+| PowerPC programs | The title, root, the HOME Menu, system applets and the libraries they use | Library exports not bound to a recompiled library |
+| coreinit | The exports named by `--coreinit` (`all` for every export) | The remaining exports (`runtime/coreinit.cpp`, `runtime/hle_*.cpp`) |
+| GX2 and TCL | GX2 and TCL’s address library (AddrLib) with `--gx2 real` | TCL hardware calls in real mode, or the GX2 layer in `runtime/gx2.cpp` with `--gx2 hle` |
+| IOSU processes | MCP, ACP, FPD and AUXIL by default, others with `--process` | Processes the bundle leaves out, such as NET, PAD, FS and NIM |
+| Kernels | None | The PowerPC kernel and the IOSU kernel |
+| Devices | None | `/dev/fsa`, `/dev/bsp`, `/dev/crypto`, `/dev/socket`, the offline nodes and the rest of `runtime/ios_*.cpp` |
+
+## The kernels
+
+During [system boot](system.md#booting-the-whole-system), the PowerPC supervisor
+`root` starts the HOME Menu and the first title. The host implementation of the
+PowerPC kernel tracks which process owns the foreground and passes messages between
+processes. When the foreground changes hands, the kernel copies [shared data](memory.md)
+to the new owner. [Guest threads](threading.md) share three PowerPC cores.
+
+The IOSU kernel runs [one ARM thread at a time](threading.md#iosu-scheduling) by priority.
+It manages queues, timers, heaps, semaphores and access to services.
+
+## How the two sides talk
+
+PowerPC programs use interprocess communication (IPC) to call IOSU services. A client
+opens a device by name, then sends requests through the handle it receives. For an
+installed title, the PowerPC kernel itself acts as a client of `/dev/mcp`.
+
+![For an installed title, the PowerPC kernel sends PartitionTitles, PrepareTitle and LaunchTitle to MCP. PrepareTitle returns the memory layout. The kernel maps code generation memory if requested.](architecture-launch.svg)
+
+MCP returns the memory layout when it prepares the title. If any request fails,
+the kernel stops the launch sequence.
+Follow [one request and its reply](iosu.md) or see how [root replaces a running title](system.md#launching-titles).
+
+## Graphics, audio and input
+
+![The graphics path: with --gx2 real, recompiled GX2 writes Latte packets for the command processor and Vulkan renderer. With --gx2 hle, the host GX2 layer feeds the renderer.](architecture-graphics.svg)
+
+GX2 is the Wii U graphics API. With `--gx2 real`, recompiled GX2 generates commands
+for Latte, the Wii U GPU. The host handles [TCL hardware calls](../runtime/latte_tcl.cpp)
+and decodes the commands. With `--gx2 hle`, the host implements GX2 calls directly. Both paths use the
+[Vulkan renderer](graphics.md#renderer). The host mixes
+[AX audio](audio.md) for the TV and GamePad and takes [input](runtime.md#window-and-input)
+from the Qt Quick or SDL3 window.
+
+## Storage
+
+![Guest storage volumes map to mlc and slc. Title content and saves use the title ID under mlc. IOSU also maps system volumes to slc, ram and slccmpt.](architecture-storage.svg)
+
+The [virtual NAND](runtime.md#virtual-nand) holds multiple titles in one directory tree.
+Follow [a save request](runtime.md#following-a-save-request) to see how the runtime chooses
+a directory for the current title and user.

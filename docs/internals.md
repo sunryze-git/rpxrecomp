@@ -1,10 +1,28 @@
 # Internals and limits
 
+## Function discovery
+
+![The PowerPC analysis starts with entry points and relocated code pointers. It tracks reachable branches and switch cases within a function and treats call targets as separate entries.](internals-discovery.svg)
+
+System titles have no function symbols. After the loader applies relocations,
+[analysis.rs](../src/analysis.rs) collects possible function starts from the program's
+entry point, call targets and pointers to code.
+
+For each entry, `trace` follows the instructions it can reach. At a conditional branch,
+it saves the target for later and continues with the next instruction. At an indirect
+jump, it follows any cases it found in a jump table. A path ends when it reaches a
+return, an instruction already visited or the start of another known function.
+
+[ppc.rs](../src/ppc.rs) translates instructions into C statements. [emit.rs](../src/emit.rs)
+writes those statements and the tables the loader needs. At run time, `bind_imports` in
+[core.cpp](../runtime/core.cpp) looks for a function export in the named module first,
+then checks the host function registry. See [how guest addresses reach native functions](memory.md)
+and the [two build paths](architecture.md#build-time).
+
 ## Layout
 
 - `src/rpx.rs` loads the RPX: inflates sections, reads imports, applies relocations.
-- `src/analysis.rs` finds functions and jump tables. System titles carry no function symbols, so
-  entries come from the entry point, call targets and relocated code pointers.
+- `src/analysis.rs` finds functions and jump tables.
 - `src/ppc.rs` decodes instructions and translates them to C statements.
 - `src/emit.rs` writes the C sources, the import and function tables, and the section images.
 - `src/title.rs` finds a title's program, libraries and ID, and copies its `vol` directory.

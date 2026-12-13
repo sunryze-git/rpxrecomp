@@ -325,6 +325,25 @@ The router is `runtime/nand.cpp`; `make -C tests check` runs its host tests and 
 layer, the kernel stand-in and the window's main thread (the last with SDL's offscreen driver and
 injected events).
 
+### Following a save request
+
+![For example title 1122334455667788, /vol/save/common/settings.bin resolves under mlc/usr/save/11223344/55667788/user/common in the virtual NAND.](runtime-save.svg)
+
+Two titles can open `/vol/save/common/settings.bin` and get different files.
+The `common` directory belongs to one title and all its users. The recompiled coreinit filesystem
+client sends the request to [the FSA server](../runtime/ios_fsa.cpp) over [IPC](iosu.md).
+Titles using the host filesystem functions go through [fs.cpp](../runtime/fs.cpp).
+Both paths use the caller's title ID.
+
+By default, the runtime splits the title ID into two eight-digit hexadecimal directory
+names. In the example, `1122334455667788` becomes `11223344/55667788`. Changing just the
+last digit to `9` selects `11223344/55667789` for the same guest path.
+
+The IOSU application service (ACP) can assign a different directory to `/vol/save`.
+In [nand.cpp](../runtime/nand.cpp), `save_directory` uses that assignment when present.
+`Nand::resolve` then maps the resulting path to the storage volume. The [NAND tests](../tests/nand_test.cpp)
+cover both cases. See the [volume map](architecture.md#storage) for other mounts.
+
 ## System configuration
 
 On the recompiled coreinit (`--coreinit all`), UC and the input manager are recompiled AUXIL's
@@ -344,6 +363,8 @@ this dialect cannot read is reported and left alone until it changes. `ucdb_test
 in `build/dumps/console/system`).
 
 ## IOSU processes
+
+For the request and reply path, see [IOSU and IPC](iosu.md).
 
 ```sh
 target/release/rpxrecomp iosu build/dumps/fw/fw-body.bin -o build/recomp/iosu --clean

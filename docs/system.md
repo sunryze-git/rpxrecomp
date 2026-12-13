@@ -1,7 +1,11 @@
 # System boot
 
-Besides single titles, rpxrecomp runs the console's own OS: `root`, the HOME Menu and the system
-applets, on top of a recompiled coreinit and the [IOSU processes](runtime.md#iosu-processes).
+During [system boot](#booting-the-whole-system), the PowerPC supervisor `root` starts
+the HOME Menu and a main application called the *master title*. The HOME Menu runs as an
+overlay that can take the foreground while the master stays loaded. The Wii U Menu,
+where you select a title, can itself be the master.
+
+These programs use the console's coreinit library and [IOSU services](runtime.md#iosu-processes).
 
 ## Recompiled coreinit
 
@@ -12,17 +16,15 @@ process and title-switch code runs.
 Functions it calls that need the host scheduler, heaps or logging (`src/overrides.rs`) become calls to
 `host_*` functions in `runtime/coreinit_host.cpp`.
 
-The system calls the recompiled code makes go to a host stand-in for the PowerPC kernel
-(`runtime/kernel.cpp`). It covers:
+The [host PowerPC kernel](../runtime/kernel.cpp) handles coreinit's system calls. It
+tracks the foreground owner, switches between processes and delivers kernel messages.
+It also manages the 64 MiB foreground bucket and coreinit's drivers, including the
+runtime's audio driver. The implementation follows the behavior inferred from how
+coreinit uses each call.
 
-- the foreground owner and the switches between processes
-- kernel messages
-- the 64 MiB foreground bucket
-- coreinit's drivers, with the runtime's audio as one of them
+### Running root on its own
 
-What each call does is inferred from coreinit's callers.
-
-To run root's boot this way:
+To build root without the rest of the system, select the coreinit exports it uses.
 
 ```sh
 C=build/dumps/console/system/title/00050010/1000400a/code
@@ -38,6 +40,11 @@ A run of root alone has no master title. The error display does not run yet: a s
 the foreground from root and hands it straight back.
 
 ## Booting the whole system
+
+![For an installed title, cafe starts IOSU and root. Root starts the HOME Menu first and the master title second. A standalone RPX skips root.](system-boot.svg)
+
+Before root runs, MCP starts the [IOSU services](iosu.md) and answers the PowerPC kernel's
+startup request.
 
 With no arguments, `build/recomp/host/cafe` shows a library of titles from
 `build/recomp/bundles`. Standalone RPX bundles have no installed title ID and start directly.
@@ -64,14 +71,29 @@ Nintendo's `proc_ui` runs on top.
 
 ## Launching titles
 
+![The running title requests a replacement and exits. Root recycles the master. The new coreinit reads the arguments saved by the kernel.](system-switch.svg)
+
+When the master requests another title, `prepare` in [kernel.cpp](../runtime/kernel.cpp) copies the title ID
+and arguments before asking the master to exit. The caller can free its argument buffer
+as soon as the request returns.
+
+Root can request the default title while the old master is still running. The kernel
+keeps the pending choice and waits for the master to exit before sending root the
+recycle message. Once all three cores enter the recycle call, the kernel creates the
+new process and [asks MCP to launch it](architecture.md#how-the-two-sides-talk).
+[The launch test](../tests/kernel_test.cpp) checks that the new process receives the
+original arguments.
+
+### Launch paths and special cases
+
 - The Menu checks the installed version with `nn_vctl` before launching a tile. Rebuild older Menu
   bundles that lack this library if installed titles incorrectly ask for an update.
 - `_SYSLaunchTitleByPathFromLauncher` calls `OSLaunchTitleByPathl` with the title directory.
   Launches by path, by title ID (`OSLaunchTitlel/v`) and restarts (`OSRestartGame`) all prepare
-  the next master and tell the current one to exit. Root recycles and starts the prepared title
-  through MCP. Its request for the default title preserves the pending launch and its arguments.
+  the next master and tell the current one to exit.
 - The new coreinit reads the NUL-separated argument list with `__KernelGetInfo(3)`. Without an
-  explicit list it gets the RPX name. Sysapp also passes structured data in the foreground bucket.
+  explicit list it gets the RPX name. Sysapp also passes structured data in the
+  [foreground bucket](memory.md#switching-the-active-view).
 - To return to the Menu, System Settings switches to HOME, which launches the default title.
   If the master exits on its own, root also starts the default title.
 - The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers them
