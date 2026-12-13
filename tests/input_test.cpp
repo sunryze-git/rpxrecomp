@@ -11,6 +11,7 @@ __thread Process *tls_process;
 void ppc_no_process(const char *) { abort(); }
 bool kernel::in_foreground() { return true; }
 void iosu::press_home_button(const Process &) { abort(); }
+void log_line(const char *, ...) {}
 void sched_enter() {}
 void sched_leave() {}
 uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { abort(); }

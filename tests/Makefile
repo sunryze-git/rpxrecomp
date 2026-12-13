@@ -277,6 +277,15 @@ $(BUILD)/drh_radio_test: drh_radio_test.cpp ../runtime/drh_radio.cpp ../runtime/
 	$(CXX) $(CXXFLAGS) -o $@ drh_radio_test.cpp ../runtime/drh_radio.cpp -lpthread
 endif
 
+.PHONY: check-drh-backend
+check: check-drh-backend
+check-drh-backend: $(BUILD)/drh_backend_test
+	$<
+
+$(BUILD)/drh_backend_test: drh_backend_test.cpp ../runtime/drh_backend.cpp ../runtime/drh_backend.h ../runtime/drh_link.h ../runtime/ios.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ drh_backend_test.cpp ../runtime/drh_backend.cpp -lpthread
+
 .PHONY: check-input
 ifeq ($(shell uname -s),Linux)
 check: check-barista
@@ -303,9 +312,9 @@ check: check-input
 check-input: $(BUILD)/input_test
 	$<
 
-$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
+$(BUILD)/input_test: input_test.cpp ../runtime/input.cpp ../runtime/hle_wpad.cpp ../runtime/hle_drc.cpp ../runtime/drh_backend.cpp ../runtime/drh_backend.h ../runtime/drh_link.h ../runtime/runtime.h ../runtime/pad_input.h ../runtime/ppc.h ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ input_test.cpp ../runtime/drh_backend.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp -lpthread
 
 $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/kernel.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

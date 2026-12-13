@@ -1,0 +1,128 @@
+#pragma once
+// The virtual DRH: the GamePad radio as IOS-PAD's /dev/ccr_cdc and the nsysccr HLE see it. It answers
+// the DRH's own commands itself and keeps the GamePad settings both sides share. With a physical link
+// (drh_link.h) it also forwards the commands for the GamePad that are known to be safe; without one it
+// behaves as the virtual pad always did.
+#include "drh_link.h"
+#include "ios.h"
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <span>
+#include <vector>
+
+namespace drh {
+
+struct Entry;
+struct Attempt;
+
+// IOS-PAD's own errors (console.md 1.4) beyond the ones in drh_link.h.
+constexpr int32_t kWrongCount = int32_t(0xFFEE0066), kWrongSize = int32_t(0xFFEE0069);
+constexpr int32_t kReplyTooLong = int32_t(0xFFEE006E), kBadMagic = int32_t(0xFFEE0071);
+constexpr int32_t kBadFlags = int32_t(0xFFEE0076), kBadService = int32_t(0xFFEE0079);
+constexpr int32_t kBadMethod = int32_t(0xFFEE007A), kBadSize = int32_t(0xFFEE007C);
+
+constexpr uint32_t kPairingFinished = 0;
+
+// The result of one command: the IOS-PAD result and, when it is 0, the reply's 12-byte generic header
+// and payload.
+struct Answer {
+    int32_t result = 0;
+    std::vector<uint8_t> packet;
+    std::span<const uint8_t> payload() const {
+        return packet.size() > 12 ? std::span<const uint8_t>(packet).subspan(12) : std::span<const uint8_t>();
+    }
+};
+
+// A guest buffer of an ioctlv: where it is on the host and in the guest, and its length.
+struct Span {
+    uint8_t *data = nullptr;
+    uint32_t addr = 0, len = 0;
+};
+
+// What an ioctlv gives back: its result and the bytes for the guest's output buffers. The adapter
+// applies the writes where the guest's memory may be touched, which is not where a reply arrives.
+struct Completion {
+    int32_t result = 0;
+    struct Write {
+        uint8_t *to;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Write> writes;
+    void apply() const;
+};
+
+class Backend {
+public:
+    static Backend &get();
+
+    // The physical GamePad, or null for the virtual one. Returns once no call is entering the old link;
+    // commands in flight finish with the link's own answer, so clear it before destroying the link.
+    void set_link(Link *link);
+    bool has_link() const;
+
+    // A /dev/ccr_cdc ioctlv. Returns true with `now` filled when the answer is known at once.
+    // Otherwise returns false and `done` runs once, later, on another thread: a forwarded command
+    // waits for the GamePad.
+    bool ioctlv(uint32_t cmd, std::span<const Span> in, std::span<const Span> out, Completion &now,
+                std::function<void(Completion)> done);
+
+    // One typed command. `done` may run before this returns. A command that is not known to be safe is
+    // refused with ios::kInvalid and logged once.
+    void perform(uint32_t cmd, Dest dest, std::vector<uint8_t> payload, std::function<void(Answer)> done);
+    // As perform, waiting for the answer for at most the command's own bound.
+    Answer perform_wait(uint32_t cmd, Dest dest, std::vector<uint8_t> payload);
+
+    // The GamePad is on the access point and speaks the protocol. Always true for the virtual one.
+    bool associated() const;
+    // The input report's NFC status nibble and TV menu button; 0 without a GamePad link.
+    uint32_t nfc_status() const;
+    bool tv_menu() const;
+    struct PadStatus {
+        bool connected = false;
+        std::optional<uint8_t> battery;
+        uint8_t power_status = 0, volume = 0;
+    };
+    PadStatus pad_status() const;
+
+    // Settings shared with the HLE.
+    uint32_t pairing_state() const { return kPairingFinished; }
+    uint32_t lcd_power() const { return lcd_power_; }
+    void set_lcd_power(uint32_t value) { lcd_power_ = value; }
+    uint32_t cabc_mode() const { return cabc_mode_; }
+    void set_cabc_mode(uint32_t value) { cabc_mode_ = value; }
+    // The LCD mode (1 to 5) is the GamePad's brightness level.
+    uint32_t lcd_mode();
+    void set_lcd_mode(uint32_t level);
+    void reset_lcd_settings();
+    uint8_t drh_state() const { return drh_state_; }
+    bool eco() const { return drh_state_ == kStateEco; }
+
+    static constexpr uint8_t kStateEco = 4, kStateCafe = 0xFF;
+
+private:
+    friend struct Attempt;
+    Backend() = default;
+    void send(std::vector<uint8_t> request, std::chrono::milliseconds timeout, std::function<void(CdcReply)> done);
+    void perform(const Entry &entry, Dest dest, std::vector<uint8_t> payload, std::function<void(Answer)> done);
+    Answer local(const Entry &entry, std::span<const uint8_t> payload);
+    void report_once(uint32_t cmd, const char *what, const char *name);
+
+    // The link is used outside the lock, so that a link's own locks cannot invert with ours; set_link waits
+    // for the calls in progress. A link callback must not call it.
+    struct Use;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable idle_;
+    Link *link_ = nullptr;
+    mutable int in_use_ = 0;
+    std::set<uint32_t> reported_;
+    std::atomic<uint32_t> lcd_power_{1}, lcd_mode_{1}, cabc_mode_{0};
+    std::atomic<bool> lcd_mode_synced_{false};
+    std::atomic<uint8_t> drh_state_{kStateCafe};
+    // The values of IOS-PAD's local controls (ioctls 901 to 903), which the virtual DRH only records.
+    std::atomic<uint32_t> drh_check_{1}, power_button_{1}, compat_mode_{0};
+};
+
+} // namespace drh
