@@ -7,7 +7,7 @@ HOST := $(OUT)/host
 RPXRECOMP := $(REPO)/target/release/rpxrecomp
 JOBS ?= $(shell nproc)
 
-.PHONY: all host recompiler system run test shell clean-intermediates help
+.PHONY: all host recompiler system run test test-core shell clean-intermediates help
 
 all: host
 
@@ -19,6 +19,7 @@ help:
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
+	  '  test-core            Run CI checks with local tools (no Nix, GPU or dump needed)' \
 	  '  test                 Run the Rust + C++ + Vulkan unit test suite' \
 	  '  shell                Open an interactive recomp dev shell' \
 	  '  clean-intermediates  Remove intermediate C/object files from $(OUT) bundles'
@@ -34,6 +35,10 @@ system:
 
 run: host
 	@$(SHELL_WRAP) $(HOST)/cafe $(ARGS)
+
+test-core:
+	cargo test --locked
+	$(MAKE) -C tests check-ppc-helpers check-ppc-diff check-recomp-flags check-hash check-shot-diff check-render-gate
 
 test:
 	@$(REPO)/scripts/check.sh
