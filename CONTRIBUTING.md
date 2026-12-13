@@ -71,6 +71,25 @@ To build the graphical host without a dump, run `make host`. See the
 - Describe the console's behavior in your own words and name the evidence, such as an address in a
   dump or a measurement on hardware.
 
+## AI-assisted contributions
+
+AI tools are welcome. A contribution made with one is held to the same standard as any other,
+and the person who submits it is its author. That means:
+
+- Understand the change. Be ready to explain what it does, why it is needed and how you
+  tested it, in your own words and without asking the tool.
+- Read the full diff before you submit it. Remove unrelated edits, filler comments and
+  generated text that says nothing. Do not state results, measurements or console behavior
+  you did not check yourself.
+- Follow every rule in this guide: use the issue forms and the PR template, keep each PR to one
+  problem, add tests and report what you ran. A tool skipping a rule is not a reason to skip it.
+- Keep console files, keys, dumps and captured assets away from AI tools, as you would from
+  commits and issues. See [Rules for content](#rules-for-content).
+- Agents working in this repository also follow [AGENTS.md](AGENTS.md).
+
+Maintainers may close issues and PRs that are unchecked, padded or that the author cannot
+explain, and ask for a smaller, verified version instead.
+
 ## Choosing tests
 
 Use the [source layout](docs/internals.md#layout) to find the implementation. The commands
