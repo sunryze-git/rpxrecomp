@@ -1,6 +1,8 @@
 #pragma once
+#include "host_workers.h"
 #include "runtime.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
 #include <span>
@@ -63,16 +65,21 @@ inline uint64_t fold_stripes(const uint64_t (&lanes)[8], const uint8_t *tail, ui
     return tail_size ? hash_small(tail,tail_size,hash) : hash;
 }
 
-// The scalar form of the AVX2 kernel: both return the same value. Each lane takes a position-dependent
-// key, so reordered stripes hash differently, and adds the product of the halves of its word and the
-// neighbor lane's word.
-inline uint64_t hash_stripes_scalar(const uint8_t *data, uint32_t size, uint64_t seed) {
-    uint64_t lanes[8], keys[8];
+// The lanes and keys a seed starts from.
+inline void seed_lanes(uint64_t seed, uint64_t (&lanes)[8]) {
     std::copy(std::begin(kLaneKeys),std::end(kLaneKeys),lanes);
     lanes[0] ^= seed;
-    std::copy(std::begin(lanes),std::end(lanes),keys);
-    size_t n = 0;
-    for (; n + 64 <= size; n += 64) {
+}
+
+// The scalar form of the AVX2 kernel: both add the same values. Each lane takes a position-dependent
+// key, so reordered stripes hash differently, and adds the product of the halves of its word and the
+// neighbor lane's word. Stripe first's keys are start plus first steps. A stripe adds to the lanes
+// without reading them, so sums over separate runs of stripes add up to one pass over all of them.
+inline void add_stripes_scalar(const uint8_t *data, size_t count, uint64_t first, const uint64_t (&start)[8],
+                               uint64_t (&lanes)[8]) {
+    uint64_t keys[8];
+    for (int i = 0; i < 8; ++i) keys[i] = start[i] + first * kStripeStep;
+    for (size_t n = 0; n < count * 64; n += 64) {
         uint64_t words[8];
         memcpy(words,data+n,64);
         for (int i = 0; i < 8; ++i) {
@@ -81,6 +88,14 @@ inline uint64_t hash_stripes_scalar(const uint8_t *data, uint32_t size, uint64_t
             keys[i] += kStripeStep;
         }
     }
+}
+
+inline uint64_t hash_stripes_scalar(const uint8_t *data, uint32_t size, uint64_t seed) {
+    uint64_t start[8], lanes[8];
+    seed_lanes(seed,start);
+    std::copy(std::begin(start),std::end(start),lanes);
+    add_stripes_scalar(data,size/64,0,start,lanes);
+    const uint32_t n = size & ~63u;
     return fold_stripes(lanes,data+n,size-n,size);
 }
 
@@ -90,14 +105,15 @@ inline bool has_avx2() {
     return __builtin_cpu_supports("avx2");
 }
 
-__attribute__((target("avx2"))) inline uint64_t hash_stripes_avx2(const uint8_t *data, uint32_t size, uint64_t seed) {
-    __m256i low = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(kLaneKeys)),
-                                   _mm256_set_epi64x(0,0,0,int64_t(seed)));
-    __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(kLaneKeys+4));
-    __m256i low_keys = low, high_keys = high;
+__attribute__((target("avx2"))) inline void add_stripes_avx2(const uint8_t *data, size_t count, uint64_t first,
+                                                              const uint64_t (&start)[8], uint64_t (&lanes)[8]) {
+    const __m256i offset = _mm256_set1_epi64x(int64_t(first * kStripeStep));
+    __m256i low_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start)),offset);
+    __m256i high_keys = _mm256_add_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(start+4)),offset);
+    __m256i low = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes));
+    __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes+4));
     const __m256i step = _mm256_set1_epi64x(int64_t(kStripeStep));
-    size_t n = 0;
-    for (; n + 64 <= size; n += 64) {
+    for (size_t n = 0; n < count * 64; n += 64) {
         const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n));
         const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+n+32));
         const __m256i x = _mm256_xor_si256(a,low_keys), y = _mm256_xor_si256(b,high_keys);
@@ -108,20 +124,52 @@ __attribute__((target("avx2"))) inline uint64_t hash_stripes_avx2(const uint8_t 
         low = _mm256_add_epi64(low,_mm256_add_epi64(px,_mm256_shuffle_epi32(a,_MM_SHUFFLE(1,0,3,2))));
         high = _mm256_add_epi64(high,_mm256_add_epi64(py,_mm256_shuffle_epi32(b,_MM_SHUFFLE(1,0,3,2))));
     }
-    uint64_t lanes[8];
     _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes),low);
     _mm256_storeu_si256(reinterpret_cast<__m256i *>(lanes+4),high);
+}
+
+inline uint64_t hash_stripes_avx2(const uint8_t *data, uint32_t size, uint64_t seed) {
+    uint64_t start[8], lanes[8];
+    seed_lanes(seed,start);
+    std::copy(std::begin(start),std::end(start),lanes);
+    add_stripes_avx2(data,size/64,0,start,lanes);
+    const uint32_t n = size & ~63u;
     return fold_stripes(lanes,data+n,size-n,size);
 }
 #endif
 
 // Runs the AVX2 kernel when the CPU has it.
-inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) {
+inline void add_stripes(const uint8_t *data, size_t count, uint64_t first, const uint64_t (&start)[8],
+                        uint64_t (&lanes)[8]) {
 #if defined(__x86_64__) && defined(__GNUC__)
     static const bool avx2 = has_avx2();
-    if (avx2) return hash_stripes_avx2(data,size,seed);
+    if (avx2) return add_stripes_avx2(data,count,first,start,lanes);
 #endif
-    return hash_stripes_scalar(data,size,seed);
+    add_stripes_scalar(data,count,first,start,lanes);
+}
+
+// Large ranges are summed in runs on host workers, which gives the same value as one pass.
+inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) {
+    constexpr size_t kParallelBytes = 2u << 20, kRunStripes = (512u << 10) / 64;
+    uint64_t start[8], lanes[8];
+    seed_lanes(seed,start);
+    std::copy(std::begin(start),std::end(start),lanes);
+    const size_t stripes = size / 64;
+    auto &workers = host_workers::shared();
+    if (size < kParallelBytes || !workers.size()) {
+        add_stripes(data,stripes,0,start,lanes);
+    } else {
+        std::vector<std::array<uint64_t,8>> sums((stripes + kRunStripes - 1) / kRunStripes);
+        workers.parallel_for(stripes,kRunStripes,[&](size_t first, size_t end) {
+            uint64_t run[8]{};
+            add_stripes(data+first*64,end-first,first,start,run);
+            std::copy(std::begin(run),std::end(run),sums[first / kRunStripes].begin());
+        });
+        for (const auto &run : sums)
+            for (int i = 0; i < 8; ++i) lanes[i] += run[i];
+    }
+    const uint32_t n = size & ~63u;
+    return fold_stripes(lanes,data+n,size-n,size);
 }
 
 }
