@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a build failure, crash, incorrect behavior or performance regression.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Keep dumps, keys, firmware, console data, generated code
+        and screenshots of captured assets out of this report. Share only short, redacted log excerpts.
+  - type: input
+    id: revision
+    attributes:
+      label: Revision
+      description: Run git rev-parse --short HEAD. Mention any local changes and the last working revision if known.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, CPU and build method. For graphics issues include GPU, driver and non-default graphics settings.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the command or UI steps, how often it happens and, if relevant, the title name, region and version.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: For a slowdown, include measurements for the same scene and settings on both revisions if available.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant log excerpt
+      description: Remove personal paths, account information and console identifiers before pasting.
+      render: text
