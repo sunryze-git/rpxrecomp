@@ -51,7 +51,7 @@ All changes go through pull requests to `main`. Start with a [topic branch](CONT
 and keep each PR focused on one change.
 
 You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
-On Linux x86_64 with current Rust, GCC/G++, GNU Make, binutils and Python 3 with Pillow, run
+On Linux x86_64 with current Rust, GCC 15 or newer, G++, GNU Make, binutils and Python 3 with Pillow, run
 `make test-core`. If you use Nix, run `make shell` first to get the tools.
 
 The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
