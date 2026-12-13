@@ -73,6 +73,10 @@ target for a normalized read keeps the scaled pixels across draw submissions. Gu
 queries, gathers and texel loads still see the native target. Shaders that read `gl_FragCoord` see guest
 pixel positions, and occlusion queries count guest pixels.
 
+Above 1x, the renderer recognizes the Wii U Menu's edge filter and adjusts its two color sample
+distances to the scaled pixel size. This keeps the filter from sampling across thin edges on Miis.
+The luma gather still reads the native image.
+
 - Below 1x, fragment work drops with the pixel count, so this helps weak GPUs. The image is softer.
 - Above 1x, post-processing and display can keep the extra detail from geometry passes.
 - Only integer scales above 1x carry a pixel through the copy and back unchanged. At other scales, a

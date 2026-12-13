@@ -3341,6 +3341,69 @@ void scaled_crop(latte::Processor &cp) {
     }
 }
 
+void scaled_aa_filter() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    const auto color = fixture_surface(0x18000);
+    auto source = resources.color(color);
+    const float scale = render_scale();
+    if (scale > 1) {
+        rec.clear(scaled_target(device,rec,source.image,source.range,scale,true),{0,0,0,1});
+        scaled_drawn(source.image,source.range);
+    } else rec.clear(source.image,{0,0,0,1});
+    resources.written(color);
+    for (unsigned i : {0,1}) {
+        state.pixel_texture_set[i] = true;
+        auto &tex = state.pixel_textures[i];
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = 0x00010203;
+    }
+    state.pixel_textures[0].surface = color;
+    // SAMPLE color, GATHER4 luma, then export the sample distance C3.x times C5.x.
+    auto cf = [](unsigned pc, uint32_t lo, uint32_t hi) {
+        gpu_word(ps+8*pc,lo); gpu_word(ps+8*pc+4,hi);
+    };
+    cf(0,4,(1u<<23) | (1u<<10));
+    cf(1,3,8u<<26);
+    cf(2,0,(0x28u<<23) | (1u<<21) | (4<<3) | (4<<6) | (5<<9));
+    cf(3,(1u<<31) | 259 | (261<<13),(1<<7) | (1<<4));
+    cf(4,0x10,(0x688u<<9) | (0xfu<<28)); cf(5,0x924u<<20,0);
+    cf(6,0x0f | (1<<8),1 | (0x688u<<9) | (0xfu<<28)); cf(7,0x924u<<20,0);
+    std::array<uint32_t,24> words{};
+    words[12] = words[13] = std::bit_cast<uint32_t>(0.5f/32);
+    words[14] = words[15] = std::bit_cast<uint32_t>(0.15f/32);
+    words[20] = std::bit_cast<uint32_t>(24.f);
+    regs.ps_size = 64;
+    regs.ps_constants = words.data();
+    auto draw = [&](uint32_t address, uint32_t format) {
+        state.pixel_textures[1].surface = fixture_surface(format == 1 ? 0x20000 : 0x24000,format);
+        state.color_buffers[0].surface = fixture_surface(address);
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    // Changing just the gather format must not leak the correction through the ALU cache.
+    draw(target,0x1a);
+    draw(0x28000,1);
+    draw(0x2c000,0x1a);
+    // A different C3.w leaves even a matching pair of textures alone.
+    words[15] = 0;
+    ++regs.ps_alu_gen;
+    draw(0x30000,1);
+    raster.flush();
+    auto check = [&](uint32_t address, uint8_t red) {
+        expect_rgba(rec.readback(resources.drawn_color(fixture_surface(address))),{red,0,0,255});
+    };
+    check(target,96);
+    check(0x28000,uint8_t(std::lround(255.f*0.375f/std::max(scale,1.f))));
+    check(0x2c000,96);
+    check(0x30000,96);
+    assert(words[12] == std::bit_cast<uint32_t>(0.5f/32));
+}
+
 // At any render scale gl_FragCoord counts guest pixels: KILLGT R0.x, C0.x keeps the columns left of C0.x.
 void render_scale(latte::Processor &cp) {
     using gx2::vk::parse_render_scale;
@@ -3405,10 +3468,13 @@ void render_scale(latte::Processor &cp) {
         for (const double scale : {1.5,2.0,3.0,4.0}) {
             gx2::vk::set_render_scale(scale);
             scaled_crop(cp);
+            scaled_aa_filter();
         }
         gx2::vk::set_render_scale(1);
+        scaled_aa_filter();
     } else if (gx2::vk::render_scale() > 1) {
         scaled_crop(cp);
+        scaled_aa_filter();
     }
 }
 
