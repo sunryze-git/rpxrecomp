@@ -205,7 +205,7 @@ int main() {
         if (!std::strcmp(name, "RECOMP_LATTE_FAST_MATH")) fast = !std::strcmp(value, "1");
     });
     assert(fast);
-    prefs.reset("engine");
+    prefs.reset("graphics");
     assert(!prefs.integer("fastShaderMath") && !prefs.restartNeeded());
 
     assert(prefs.integer("allowFakesigned"));

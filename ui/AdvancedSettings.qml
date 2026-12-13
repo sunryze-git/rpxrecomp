@@ -48,17 +48,6 @@ Column {
         }
     }
 
-    SettingGroup { text: "Speed" }
-    SettingRow {
-        title: "Fast shader math"
-        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games."
-        CafeSwitch {
-            label: "Fast shader math"
-            checked: values.fastShaderMath
-            onToggled: Preferences.set("fastShaderMath", checked)
-        }
-    }
-
     SettingGroup { text: "Installed titles" }
     SettingRow {
         title: "Allow fake-signed titles"
