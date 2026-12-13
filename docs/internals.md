@@ -84,21 +84,25 @@ exception table encodings are ignored.
 
 - Indirect jumps outside recognized tables require a known function entry at the target.
 - Guest threads run in parallel, and threads pinned to one core take turns. A thread gives up its
-  core only when it blocks, so a higher-priority thread does not preempt a running one. The one
-  exception is the audio thread, which like snd_core's AX thread runs at priority 14 on the core
-  that called `AXInit`: a lower-priority thread of that core hands it over at its next runtime
-  call and gets it back first.
+  core only when it blocks, so a higher-priority thread does not preempt a running one. The only
+  exception is an interrupt thread, which today means the audio thread: like snd_core's AX thread
+  it runs at priority 14 on the core that called `AXInit`, and a lower-priority thread of that core
+  hands it the core at its next runtime call and gets it back first.
 - Vertex and pixel shaders can sample tiled textures and rendered mip levels. Guest-memory
-  texture uploads include the mip chain, except for volume textures, which keep only the base
-  level. The real GX2 path emulates 2D border colors for point, bilinear and trilinear filtering.
-  Mirror-clamp and other border/filter combinations fall back to clamp-to-edge.
-  Geometry shaders and dual-source blending are unsupported, and
-  stencil uses one set of masks and a reference shared by both faces.
+  texture uploads include the mip chain, volume textures included. Border colors are native
+  except for a custom color past the device's custom border sampler limit or without
+  `VK_EXT_custom_border_color`, and a texture view with a swizzle on a device without
+  `borderColorSwizzleFromImage`. The
+  real GX2 path then emulates the border of 2D textures in the shader, and other cases clamp to the
+  edge. Mirror-clamp is native with `samplerMirrorClampToEdge` and clamps to the edge without it.
+  Draws that need dual-source blending, logic ops or sample shading are rejected on a device
+  without `dualSrcBlend`, `logicOp` or `sampleRateShading`.
 - Audio mixes AX voices into the TV and GamePad buses. Each 3 ms AX frame passes 96 signed 32-bit
   samples per channel to each registered aux callback and mixes its output back at the aux return
   volume. The runtime upsamples to 48 kHz, runs final-mix callbacks, and folds both devices to stereo.
   The Wii Remote speakers, interaural delay and the GamePad's virtual surround do nothing.
-  Resampling is linear where the console uses a 4-tap filter.
+  Resampling is linear unless `RECOMP_AUDIO_RESAMPLER=cubic` (or the Resampling setting) selects
+  cubic, where the console uses a 4-tap filter.
 - The HOME button opens the HOME Menu only from titles on the recompiled coreinit with AUXIL running;
   otherwise only sysapp requests reach it.
 - Friend List needs a Nintendo Network ID, which the local accounts lack, and the HOME Menu says so.
