@@ -34,6 +34,15 @@ host: $(OBJECTS)
 	    -DCAFE_OBJECTS="$(abspath $(OBJECTS))" -DCAFE_PACKAGES="$(RUNTIME_PACKAGES)"
 	@cmake --build $(UI_BUILD) $(if $(JOBS),--parallel $(JOBS))
 
+# The privileged GamePad radio helper, started through pkexec (tools/drh-radio).
+ifndef WINDOWS
+DRH_RADIO := $(abspath $(RUNTIME)/../tools/drh-radio)
+host: $(HOST)/cafe-drh-radio
+$(HOST)/cafe-drh-radio: $(wildcard $(DRH_RADIO)/*.cpp $(DRH_RADIO)/*.h)
+	@mkdir -p $(HOST)
+	$(CXX) -O2 -g -std=c++20 -Wall -o $@ $(DRH_RADIO)/main.cpp
+endif
+
 $(HOST)/%.o: $(RUNTIME)/%.cpp $(RUNTIME)/host.mk
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c -o $@ $<
