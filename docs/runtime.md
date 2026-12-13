@@ -149,6 +149,8 @@ and leave a partial gzip stream.
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
+| `RECOMP_BARISTA` | On Linux, `1` enables the [physical GamePad](#physical-wii-u-gamepad-on-linux) and `0` disables it, overriding the Controls setting |
+| `BARISTA_MUG_SOCKET` | Barista AppHook socket path (default `/run/barista/media-<uid>.sock`) |
 | `RECOMP_PRESS` | `buttons,frame`: hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |
 | `RECOMP_STICKS` | Set both sticks with `frame,leftX,leftY,rightX,rightY`. Each axis ranges from -1 to 1, positive right and up. The values hold until the next entry |
 | `RECOMP_MOTION` | Set GamePad motion with `frame,pitch,yaw,roll` in degrees. The first entry sets the starting pose. Later entries interpolate rotation at 60 frames per second |
@@ -297,6 +299,44 @@ When another process takes the foreground, the window keeps the last frame until
 frame it copied to a scan buffer. A process that gives up the foreground saves the frame it shows, as
 GX2's foreground release does, and the next process reads it with `GX2GetLastFrame`: the HOME Menu draws
 over the title it covers, and a title that fades in starts from the previous screen.
+
+### Physical Wii U GamePad on Linux
+
+This experimental option uses [Barista](https://github.com/BetaZay/Barista/blob/main/docs/user-guide.md)
+to pair the GamePad directly with the PC. It needs a compatible 5 GHz Wi-Fi adapter that Barista
+can reserve for the session. Use Ethernet or another adapter for Internet access. Pairing with the
+PC may require syncing the GamePad again when you return to the console.
+
+1. Turn off the console. In Barista, pair the pad and start **Screen + controller** mode.
+   For an already paired pad, run `barista-cli --start --interface wlan0 --mode real` with your
+   adapter name in place of `wlan0`. Keep the session running and turn on the pad.
+2. In Cafe, enable **Settings → Controls → Physical Wii U GamePad**. The status shows when
+   Cafe connects to Barista, when input starts arriving and when the pad reports active
+   video playback. Cafe retries automatically.
+3. To keep just the TV on the PC, set **Display → Placement** to **Hidden** and
+   **Audio → Play audio on** to **TV**. The pad still receives the game's GamePad picture and
+   stereo audio. The master and GamePad volume settings apply to its speakers.
+
+The pad shares VPAD input with the keyboard and SDL controllers. Use **Auto** for motion.
+Touch uses a fixed calibration. Barista can reserve HOME for its overlay, so press H for the
+guest's HOME button. Cafe sends vibration to the pad while the game has focus. Microphone,
+camera and NFC input are unsupported.
+
+If Cafe stays on **Waiting for Barista**, check `barista-cli --status`. A saved pairing alone
+does not establish a session. If Barista reports no GamePad, check its
+[adapter requirements](https://github.com/BetaZay/Barista/blob/main/docs/hardware.md) and
+[firewall guidance](https://github.com/BetaZay/Barista/blob/main/docs/troubleshooting.md#radio-blocks-and-firewalls).
+Stop the CLI session with Ctrl+C to release the adapter.
+
+#### MediaTek MT7922
+
+On a Linux MT7922 using `mt7921e`, the pad repeatedly joined the access point and left
+before DHCP. If you see the same symptom, stop the current session, power on the paired pad
+and run `scripts/barista-mt7921.py wlan0` from a terminal with your adapter name.
+This starts Barista and uses `sudo` and `wpa_cli` to restart its access point once the
+timing interface is up. It watches for new attempts during the first 90 seconds. Keep the
+terminal open while playing. Video can take about a minute to synchronize after input starts.
+If the pad gives up, retry with the power button. Press Ctrl+C to stop the session.
 
 ## Storage and `/vol`
 
