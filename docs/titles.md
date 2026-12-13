@@ -26,7 +26,7 @@ launched from Cafe's library, "from Menu" means launched by the Wii U Menu the w
 | Title | Title ID | Status | Notes |
 |---|---|---|---|
 | Wii U Menu | `0005001010040100` | Works | The default title. Launches the others |
-| HOME Menu | `000500301001010A` | Needs the Menu | Runs only as root's process 5, opened with the HOME button |
+| HOME Menu | `000500301001010A` | Works | Opens with the HOME button over a running title. Like on the console, it is not launched as a title |
 | System Settings | `0005001010047100` | Works | Shows the system version when the NAND has the version title |
 | Mii Maker | `000500101004A100` | Works | |
 | Parental Controls | `0005001010048100` | Works | |
