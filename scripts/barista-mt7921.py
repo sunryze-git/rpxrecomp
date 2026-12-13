@@ -2,6 +2,7 @@
 """Start a paired GamePad on a MediaTek adapter that associates but never gets a lease."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -12,25 +13,27 @@ import sys
 import time
 
 
-def timing_interface(adapter: Path) -> int | None:
-    timing = adapter.parent / "drcdtsf"
+@contextmanager
+def prepare_radio(adapter: Path):
+    # On the MT7922, enabling monitor mode after AP startup can stop data traffic.
+    # Enable it first, then hand off to Barista's own timing interface.
+    temporary = adapter.parent / "cafetsf"
+    iw = shutil.which("iw", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    ip = shutil.which("ip", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    if not iw or not ip:
+        raise RuntimeError("install iw and iproute2 first")
+    print("Using sudo to prepare a temporary timing interface. Turn on the paired GamePad.", flush=True)
+    subprocess.run(["sudo", *(["-A"] if os.getenv("SUDO_ASKPASS") else []), "-v"], check=True)
+    subprocess.run(["sudo", "-n", iw, "dev", adapter.name, "interface", "add", temporary.name,
+                    "type", "monitor", "flags", "none"], check=True)
+    index = None
     try:
-        if int((timing / "flags").read_text(), 16) & 1 and (timing / "phy80211").samefile(adapter / "phy80211"):
-            return int((timing / "ifindex").read_text())
-    except OSError:
-        pass
-    return None
-
-
-def restart_ap(interface: str, client: str) -> None:
-    # On mt7921e the AP can lose data traffic when Barista brings up its timing monitor.
-    # Restart just this AP before the media clock has had time to advance.
-    command = ["sudo", "-n", client, "-p/run/barista/hostapd", "-i" + interface, "raw"]
-    for action in ("DISABLE", "ENABLE"):
-        result = subprocess.run([*command, action], check=True, stdout=subprocess.PIPE, text=True)
-        if result.stdout.strip() != "OK":
-            raise RuntimeError(f"Barista AP {action} failed on {interface}")
-    print("Restarted Barista’s access point. Keep the pad on while video synchronizes.", flush=True)
+        index = (temporary / "ifindex").read_text()
+        subprocess.run(["sudo", "-n", ip, "link", "set", "dev", temporary.name, "up"], check=True)
+        yield
+    finally:
+        if temporary.exists() and (index is None or (temporary / "ifindex").read_text() == index):
+            subprocess.run(["sudo", "-n", iw, "dev", temporary.name, "del"], check=True)
 
 
 def main() -> int:
@@ -41,32 +44,33 @@ def main() -> int:
     if os.geteuid() == 0:
         parser.error("run as your desktop user so Barista can see Cafe")
     adapter = Path("/sys/class/net") / args.interface
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", args.interface) or (adapter / "device/driver").resolve().name != "mt7921e":
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", args.interface)
+            or (adapter / "device/driver").resolve().name != "mt7921e"):
         parser.error("select a Wi-Fi interface using the mt7921e driver")
-    if (adapter.parent / "drcdtsf").exists():
+    endpoint = Path(f"/run/barista/media-{os.getuid()}.sock")
+    if (adapter.parent / "drcdtsf").exists() or endpoint.is_socket():
         parser.error("stop the existing Barista session first")
-    client = shutil.which("wpa_cli", path="/usr/sbin:/usr/bin:/sbin:/bin")
-    if not client or not shutil.which("barista-cli"):
-        parser.error("install Barista and wpa_cli first")
+    if not shutil.which("barista-cli"):
+        parser.error("install Barista first")
     command = ["barista-cli", "--start", "--interface", args.interface, "--mode", "real"]
     if args.country:
         command.extend(["--country", args.country])
-    print("Only the two access point commands need sudo. Start with the GamePad powered on.", flush=True)
-    subprocess.run(["sudo", *(["-A"] if os.getenv("SUDO_ASKPASS") else []), "-v"], check=True)
-    with subprocess.Popen(command) as session:
-        try:
-            last = None
-            deadline = time.monotonic() + 90
-            while session.poll() is None and time.monotonic() < deadline:
-                current = timing_interface(adapter)
-                if current is not None and current != last:
-                    restart_ap(args.interface, client)
-                    last = current
-                time.sleep(0.1 if current else 0.002)
-            return session.wait()
-        finally:
-            if session.poll() is None:
-                session.send_signal(signal.SIGINT)
+    session = None
+    try:
+        with prepare_radio(adapter):
+            session = subprocess.Popen(command)
+            deadline = time.monotonic() + 120
+            while not endpoint.is_socket():
+                if session.poll() is not None:
+                    return session.returncode
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("no GamePad media session within two minutes")
+                time.sleep(0.1)
+        return session.wait()
+    finally:
+        if session and session.poll() is None:
+            session.send_signal(signal.SIGINT)
+            session.wait()
 
 
 if __name__ == "__main__":

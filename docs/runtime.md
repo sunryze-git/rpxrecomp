@@ -333,10 +333,10 @@ Stop the CLI session with Ctrl+C to release the adapter.
 On a Linux MT7922 using `mt7921e`, the pad repeatedly joined the access point and left
 before DHCP. If you see the same symptom, stop the current session, power on the paired pad
 and run `scripts/barista-mt7921.py wlan0` from a terminal with your adapter name.
-This starts Barista and uses `sudo` and `wpa_cli` to restart its access point once the
-timing interface is up. It watches for new attempts during the first 90 seconds. Keep the
-terminal open while playing. Video can take about a minute to synchronize after input starts.
-If the pad gives up, retry with the power button. Press Ctrl+C to stop the session.
+The helper uses `sudo`, `iw` and `ip` to bring up a temporary monitor interface before
+Barista starts its access point. It removes that interface when Barista opens its media
+socket or the connection attempt ends. Barista runs as your desktop user and keeps its
+own timing interface. Keep the terminal open while playing and press Ctrl+C to stop.
 
 ## Storage and `/vol`
 
