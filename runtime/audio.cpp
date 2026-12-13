@@ -6,6 +6,7 @@
 // buses are then upsampled to the 48 kHz output rate, as the console does, for the final-mix
 // callbacks, the two devices are folded down to one stereo stream, and the program's frame
 // callbacks run.
+#include "barista.h"
 #include "kernel.h"
 #include "runtime.h"
 #include <SDL3/SDL.h>
@@ -657,6 +658,16 @@ void publish_dma(Ax &ax, const OutputBus output[kDevices]) {
                 st16(ax.dma[d] + 4 * n + 2 * ch, int16_t(std::clamp(output[d][ch][n], -32768.f, 32767.f)));
 }
 
+void stream_gamepad_audio(const OutputBus &drc) {
+    if (!display::barista::audio.active()) return;
+    int16_t pcm[kOutputSamples * 2];
+    const float volume = g_device_volume[1] * g_master_volume;
+    for (int n = 0; n < kOutputSamples; ++n)
+        for (int ch = 0; ch < 2; ++ch)
+            pcm[2 * n + ch] = int16_t(std::clamp(drc[ch][n] * volume, -32768.f, 32767.f));
+    display::barista::audio.push(pcm);
+}
+
 // Folds the TV's six channels (left, right, surround left, surround right, center, subwoofer)
 // and the GamePad's left and right into one stereo frame.
 void fold_down(const OutputBus output[kDevices], int16_t *out) {
@@ -784,6 +795,7 @@ void audio_thread(PPCContext *c) {
         if (ax.background.load(std::memory_order_relaxed)) {
             memset(samples, 0, sizeof samples);
         } else {
+            stream_gamepad_audio(output[1]);
             fold_down(output, samples);
             if (const float master = g_master_volume; master != 1.0f)
                 for (int16_t &sample : samples) sample = int16_t(sample * master);

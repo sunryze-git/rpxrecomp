@@ -65,6 +65,7 @@ const std::vector<Entry> &entries() {
             {"invertRightY", "controls", false, 0, 0, "pad.invertRightY"},
             {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
+            {"barista", "controls", false, 0, 0, "barista"},
 
             {"theme", "appearance", 0, 0, 3},
             {"corners", "appearance", 1, 0, 2},
@@ -154,6 +155,10 @@ void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     for (const Entry &entry : entries())
         if (entry.env && saved(entry.name) != entry.fallback)
             set(entry.env, entry.env_value ? entry.env_value : saved(entry.name).toString().toUtf8().constData());
+}
+
+int Preferences::gamepadStatus() const {
+    return host && host->gamepad_status ? host->gamepad_status(host->user) : 0;
 }
 
 void Preferences::sendVolume() {

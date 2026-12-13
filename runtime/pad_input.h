@@ -83,9 +83,14 @@ inline uint32_t directions(const PadState &state) {
            stick_buttons(state.right_x, state.right_y, kRightStickLeft, kRightStickRight, kRightStickUp, kRightStickDown);
 }
 
+struct Touch {
+    uint16_t x, y; // Calibrated 1280x720 coordinates.
+};
+
 struct Sample {
     PadState pad;
     Motion motion;
+    std::optional<Touch> touch{};
 };
 
 // The window and scripted input publish independently. A read sees one complete sample.

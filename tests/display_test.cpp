@@ -182,6 +182,19 @@ void test_ui_frames(gx2::vk::Device &device) {
         CHECK(image && display.ui_frame(3, resized) == image);
     }
     CHECK(presenter.take_activity().submissions == 8);
+
+    // The physical screen still receives the DRC scan when it is hidden in the window.
+    std::shared_ptr<Recorder::Download> download;
+    for (int channel : {0, 1}) {
+        guest.clear(source, {float(!channel), float(channel), 0, 1});
+        scans.copy_scan(display::kDrc, source);
+        scans.flip();
+        presenter.download(display.snapshot().images[display::kDrc], download);
+        presenter.finish(true);
+        auto pixels = presenter.poll_download(download);
+        CHECK(pixels.size() == 32 * 32 * 4 && pixels[channel] == 255 && pixels[1 - channel] == 0);
+        CHECK(presenter.poll_download(download).empty());
+    }
 }
 
 // After test_scan_buffers: the app shows a 32x32 TV frame and no GamePad frame.

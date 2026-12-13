@@ -310,7 +310,8 @@ void test_script() {
     script.apply(controller, 0);
     CHECK(controller.read().pad.left_x == -1);
     script.apply(controller, 1);
-    auto [pad, motion] = controller.read();
+    auto [pad, motion, touch] = controller.read();
+    CHECK(!touch);
     CHECK(pad.buttons == (kA | kLeftStickUp | kRightStickLeft));
     CHECK(pad.left_y == 1 && pad.right_x == -0.5f && pad.left_x == 0);
     CHECK(std::abs(motion.angle.x + 15.f / 360) < 1e-6f && std::abs(motion.gyro.x + 2.5f) < 1e-5f);

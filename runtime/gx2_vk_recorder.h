@@ -157,6 +157,10 @@ public:
     void resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2D size, uint32_t layers = 1);
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
     std::vector<uint8_t> readback(const ImagePtr &image);
+    // One reusable staging buffer for a consumer that can skip frames while the GPU is busy.
+    struct Download;
+    void download(const ImagePtr &image, std::shared_ptr<Download> &buffer);
+    std::vector<uint8_t> poll_download(const std::shared_ptr<Download> &buffer);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                                         uint32_t texel_bytes);
     VkSemaphore acquire_semaphore();

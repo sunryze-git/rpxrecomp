@@ -130,7 +130,7 @@ ifeq ($(shell uname -s),Linux)
 	RECOMP_VK_VALIDATION=1 $< shutdown-tracked-watches
 endif
 
-VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_surface.cpp \
+VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/barista.cpp ../runtime/gx2_surface.cpp \
     ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/latte_render.cpp ../runtime/latte_cp.cpp \
     ../runtime/logs.cpp ../runtime/platform_posix.cpp
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
@@ -262,6 +262,17 @@ $(BUILD)/import_trace_test: import_trace_test.cpp ../runtime/import_trace.h ../r
 	$(CXX) $(CXXFLAGS) -o $@ $< -pthread -lz
 
 .PHONY: check-input
+ifeq ($(shell uname -s),Linux)
+check: check-barista
+.PHONY: check-barista
+check-barista: $(BUILD)/barista_test
+	$<
+
+$(BUILD)/barista_test: barista_test.cpp ../runtime/barista.cpp ../runtime/barista.h ../runtime/display_gamepad.h ../runtime/pad_input.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ barista_test.cpp ../runtime/barista.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
+endif
+
 check: check-input
 check-input: $(BUILD)/input_test
 	$<
@@ -318,11 +329,11 @@ $(BUILD)/gamepad_test: gamepad_test.cpp ../runtime/display_gamepad.h ../runtime/
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ gamepad_test.cpp $(shell pkg-config --cflags --libs sdl3)
 
-$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/audio_test: audio_test.cpp ../runtime/audio.cpp ../runtime/barista.h ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ audio_test.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 
-DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
+DISPLAY_TEST_SOURCES := ../runtime/gx2_vk_host.cpp ../runtime/barista.cpp $(filter-out ../runtime/gx2_vk_scan.cpp ../runtime/gx2_surface.cpp,$(VULKAN_SOURCES))
 $(BUILD)/display_test: display_test.cpp $(DISPLAY_TEST_SOURCES) $(wildcard ../runtime/gx2_vk_*.h) ../runtime/display.h ../runtime/display_geometry.h ../runtime/runtime.h Makefile
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ display_test.cpp $(DISPLAY_TEST_SOURCES) $(shell pkg-config --cflags --libs sdl3 vulkan shaderc) -lpthread

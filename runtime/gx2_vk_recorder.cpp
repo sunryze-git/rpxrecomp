@@ -670,6 +670,36 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
     throw;
 }
 
+struct Recorder::Download : Chunk {
+    uint64_t ready = 0;
+    using Chunk::Chunk;
+};
+
+void Recorder::download(const ImagePtr &image, std::shared_ptr<Download> &buffer) {
+    validate(image);
+    if (image->format != VK_FORMAT_R8G8B8A8_UNORM || (buffer && buffer->ready))
+        throw std::invalid_argument("expected RGBA8 image and idle download");
+    const auto [width, height] = image->extent;
+    const size_t bytes = rgba_size(width, height);
+    if (!buffer || buffer->size != bytes) buffer = std::make_shared<Download>(device, bytes, true);
+    scan_source(image);
+    retain(buffer);
+    VkBufferImageCopy region{};
+    region.imageSubresource = layer;
+    region.imageExtent = {width, height, 1};
+    vkCmdCopyImageToBuffer(commands(), image->handle, src, buffer->buffer, 1, &region);
+    make_host_visible(device, commands(), buffer->buffer, 0, bytes);
+    buffer->ready = submit();
+    activity.readback_bytes += bytes;
+}
+
+std::vector<uint8_t> Recorder::poll_download(const std::shared_ptr<Download> &buffer) {
+    if (!buffer || !buffer->ready || device.completed() < buffer->ready) return {};
+    check(vmaInvalidateAllocation(device.vma(), buffer->memory, 0, buffer->size), "invalidate download");
+    buffer->ready = 0;
+    return {buffer->mapped, buffer->mapped + buffer->size};
+}
+
 std::vector<uint8_t> Recorder::readback(const ImagePtr &image) {
     validate(image);
     if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");

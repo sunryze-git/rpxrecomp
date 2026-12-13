@@ -14,6 +14,29 @@ Column {
 
     SettingGroup { text: "Controller"; topPadding: Theme.s2 }
     SettingRow {
+        id: physical
+        visible: Qt.platform.os === "linux"
+        property int connection: 0
+        title: "Physical Wii U GamePad"
+        detail: ["Pair in Barista using Screen + controller mode",
+                 "Waiting for Barista. Start a Screen + controller session.",
+                 "Connected to Barista. Waiting for GamePad input.",
+                 "Receiving GamePad input. Waiting for video playback.",
+                 "GamePad connected. Video playback is active."][connection]
+        Timer {
+            interval: 500
+            running: physical.visible
+            triggeredOnStart: true
+            repeat: true
+            onTriggered: physical.connection = Preferences.gamepadStatus()
+        }
+        CafeSwitch {
+            label: "Physical Wii U GamePad"
+            checked: values.barista
+            onToggled: Preferences.set("barista", checked)
+        }
+    }
+    SettingRow {
         title: "Stick dead zone"
         detail: "Ignore small movements near the center of each stick"
         ValueSlider {

@@ -573,6 +573,29 @@ void test_routing() {
     audio_set_routing(kRouteBoth);
 }
 
+void test_gamepad_stream() {
+    auto &stream = display::barista::audio;
+    OutputBus drc{};
+    drc[0][0] = 2000;
+    drc[1][0] = -4000;
+    assert(!stream.active());
+    audio_set_routing(kRouteTv);
+    audio_set_volume(0.5);
+    audio_set_device_volume(1, 0.25);
+    stream.enable(true);
+    stream_gamepad_audio(drc);
+    std::vector<int16_t> pcm;
+    stream.take(pcm);
+    assert(pcm.size() == kOutputSamples * 2 && pcm[0] == 250 && pcm[1] == -500);
+    stream_gamepad_audio(drc);
+    stream.enable(false);
+    stream.take(pcm);
+    assert(pcm.empty());
+    audio_set_routing(kRouteBoth);
+    audio_set_volume(1);
+    audio_set_device_volume(1, 1);
+}
+
 // A name picks the playback device whose name contains it, in any case; anything else is the default.
 void test_output_device() {
     assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
@@ -616,6 +639,7 @@ int main() {
     test_resampler(memory);
     test_latency();
     test_routing();
+    test_gamepad_stream();
     test_output_device();
     memset(memory, 0, sizeof memory);
     ppc_mem = memory;

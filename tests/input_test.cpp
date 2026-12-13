@@ -96,6 +96,17 @@ int main() {
     assert(ldf32(out + 0x34) > 0 && ldf32(out + 0x38) == 0 && ldf32(out + 0x44) == 0);
     assert(ldf32(out + 0x6C) == 1 && ldf32(out + 0x88) == -ldf32(out + 0x24));
     display::pad::Sample sample;
+    sample.touch = display::pad::Touch{673, 319};
+    g_input.controller.update(sample);
+    read();
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t point = out + 0x52 + i * 8;
+        assert(ld16(point) == 673 && ld16(point + 2) == 319 && ld32(point + 4) == 0x10000);
+    }
+    sample.touch.reset();
+    g_input.controller.update(sample);
+    read();
+    assert(!ld16(out + 0x56));
     sample.pad.left_y = 0.75f;
     sample.motion.move({-0.125f, 0, 0}, 0.25f);
     g_input.controller.update(sample);

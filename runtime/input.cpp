@@ -123,7 +123,7 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
-    const auto [pad, motion] = g_input.controller.read();
+    const auto [pad, motion, stylus] = g_input.controller.read();
     uint32_t buttons = g_input.buttons | pad.buttons;
     uint32_t &previous = *g_previous_buttons;
     // One press reaches one process: the HOME Menu it opens must not see it again.
@@ -142,9 +142,9 @@ HLE(VPADRead) {
     previous = buttons;
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};
-    touch.touched = g_input.touched ? 1 : 0;
-    touch.x = (uint16_t)g_input.touch_x.load();
-    touch.y = (uint16_t)g_input.touch_y.load();
+    touch.touched = stylus || g_input.touched ? 1 : 0;
+    touch.x = stylus ? stylus->x : uint16_t(g_input.touch_x.load());
+    touch.y = stylus ? stylus->y : uint16_t(g_input.touch_y.load());
     for (uint32_t n = 0; n < 3; n++) memcpy(MEM(status + kTouchOffset + 8 * n), &touch, sizeof touch);
     if (uint32_t callback = calibration_sample()) {
         sched_leave();

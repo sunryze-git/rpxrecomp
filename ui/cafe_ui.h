@@ -20,6 +20,8 @@ struct CafeUiTitle {
 };
 
 struct CafeUiHost {
+    // 0 disabled, 1 waiting for Barista, 2 connected, 3 receiving input, 4 pad playing video.
+    int (*gamepad_status)(void *user);
     void (*performance)(bool show, CafeUiPerformance *out);
     void *user;
     VkInstance instance;
@@ -64,6 +66,7 @@ struct CafeUiHost {
     //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
     //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.
     //   "stylus": 1 lets the mouse touch the GamePad's screen.
+    //   "barista": 1 connects to a physical GamePad through Barista on Linux.
     //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
     //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);

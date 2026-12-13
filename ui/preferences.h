@@ -53,6 +53,7 @@ public:
     // Tells the host every setting again, as when a new runtime starts.
     void resend();
     Q_INVOKABLE void restart();
+    Q_INVOKABLE int gamepadStatus() const;
 
 signals:
     void changed();

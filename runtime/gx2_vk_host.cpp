@@ -1,4 +1,5 @@
 #include "display.h"
+#include "barista.h"
 #include "gx2_frame_stats.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
@@ -85,10 +86,56 @@ struct Session {
     pad::Router router;
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
+    std::unique_ptr<barista::Client> gamepad;
+    ImagePtr last_drc, scaled_drc;
+    std::shared_ptr<Recorder::Download> download;
+    bool downloading = false;
+    Uint64 next_capture = 0;
 
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
-          device(window.get(), options(ui), diagnostics) {}
+          device(window.get(), options(ui), diagnostics) { connect_gamepad(false); }
+    void connect_gamepad(bool enabled) {
+#ifdef __linux__
+        if (const char *value = getenv("RECOMP_BARISTA")) enabled = std::string_view(value) == "1";
+        if (enabled && !gamepad) gamepad = std::make_unique<barista::Client>(barista::socket_path());
+        if (!enabled) {
+            gamepad.reset();
+            reset_capture();
+        }
+#endif
+    }
+    void reset_capture() {
+        last_drc.reset();
+        scaled_drc.reset();
+        download.reset();
+        downloading = false;
+    }
+#ifdef __linux__
+    void stream_gamepad() {
+        if (!gamepad->connected()) return reset_capture();
+        if (downloading) {
+            auto pixels = presenter.poll_download(download);
+            if (pixels.empty()) return;
+            gamepad->video(std::move(pixels));
+            downloading = false;
+        }
+        const auto now = SDL_GetTicksNS();
+        if (now < next_capture) return;
+        auto image = display.snapshot().images[kDrc];
+        if (!image || last_drc == image) return;
+        last_drc = image;
+        constexpr VkExtent2D size{barista::kWidth, barista::kHeight};
+        if (image->extent.width != size.width || image->extent.height != size.height) {
+            if (!scaled_drc) scaled_drc = std::make_shared<gx2::vk::Image>(device, size);
+            presenter.blit(image, scaled_drc, {{}, size});
+            image = scaled_drc;
+        }
+        presenter.download(image, download);
+        downloading = true;
+        next_capture = now + 16'000'000;
+    }
+#endif
     static Options options(const Ui *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
@@ -106,10 +153,23 @@ struct Session {
     template<class Send> void route_pads(pad::Target target, Send send) {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
-        auto state = pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned);
-        auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
-        on_pad(state, motion);
-        pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
+        auto state = pads.state(tuned);
+        const bool guest = target == pad::Target::Guest;
+        const bool motor = guest && g_input.rumble.on();
+        std::optional<pad::Sample> physical;
+#ifdef __linux__
+        if (gamepad) {
+            physical = gamepad->input(tuned.deadzone);
+            if (physical) state = pad::merge(state, physical->pad);
+            gamepad->vibrate(motor);
+            stream_gamepad();
+        }
+#endif
+        state = pad::orient(router.update(state, target, SDL_GetTicks(), keys), tuned);
+        auto motion = pads.motion(state, tuned.motion, guest, SDL_GetTicksNS());
+        if (guest && physical && tuned.motion == pad::MotionMode::Auto) motion = physical->motion;
+        g_input.controller.update({state, motion, guest && physical ? physical->touch : std::nullopt});
+        pads.rumble(motor);
         for (const auto &key : keys) send(key);
     }
 };
@@ -201,6 +261,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "graphics.maskLast") gx2::vk::set_mask_last(value);
     else if (name == "graphics.fastCubeMaps") gx2::vk::set_fast_cube_maps(value);
     else if (name == "stylus") g_stylus = value == 1;
+    else if (name == "barista") session.connect_gamepad(value == 1);
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.
         if (g_keys.set(name.substr(5), int(value)) == KeyBindings::Result::Changed) g_input.buttons = 0;
@@ -232,6 +293,12 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
     std::vector<CafeUiTitle> titles;
     for (const auto &title : library.titles) titles.push_back({title.id, title.meta.c_str(), title.name.c_str()});
     CafeUiHost host{};
+    host.gamepad_status = [](void *user) {
+#ifdef __linux__
+        if (auto &pad = static_cast<Session *>(user)->gamepad) return pad->status();
+#endif
+        return 0;
+    };
     host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
     host.titles = titles.data();
     host.title_count = uint32_t(titles.size());
@@ -325,6 +392,7 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         session.route_pads(target, [&](const pad::MenuKey &key) {
             ui.key(key.key, key.down, key.repeat);
         });
+        if (session.gamepad && session.gamepad->connected()) return 4;
         return session.pads.connected() || target == pad::Target::Guest ? 16 : 250;
     };
     const int status = ui.run(&host);
@@ -423,7 +491,7 @@ int run(bool *user_quit) {
                                                         (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))
                 frame_ready();
             SDL_Event e;
-            if (SDL_WaitEventTimeout(&e, 100)) {
+            if (SDL_WaitEventTimeout(&e, session.gamepad && session.gamepad->connected() ? 4 : 100)) {
                 handle(e, session);
                 for (unsigned i = 0; i < 64 && SDL_PollEvent(&e); ++i) handle(e, session);
             }
