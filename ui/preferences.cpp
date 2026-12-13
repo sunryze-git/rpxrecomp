@@ -65,7 +65,7 @@ const std::vector<Entry> &entries() {
             {"invertRightY", "controls", false, 0, 0, "pad.invertRightY"},
             {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
-            {"barista", "controls", false, 0, 0, "barista"},
+            {"barista", "controls", 0, 0, 2, "barista"},
 
             {"theme", "appearance", 0, 0, 3},
             {"corners", "appearance", 1, 0, 2},
@@ -137,6 +137,9 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
         if (!settings.contains("display/scaling")) settings.setValue("display/scaling", settings.value("display/sharp").toBool() ? 0 : 1);
         settings.remove("display/sharp");
     }
+    // The physical GamePad switch became a choice of connection.
+    if (const QVariant pad = settings.value("controls/barista"); pad.toString() == "true" || pad.toString() == "false")
+        settings.setValue("controls/barista", pad.toBool() ? 1 : 0);
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
     resend();

@@ -18,11 +18,20 @@ Column {
         visible: Qt.platform.os === "linux"
         property int connection: 0
         title: "Physical Wii U GamePad"
-        detail: ["Pair in Barista using Screen + controller mode",
-                 "Waiting for Barista. Start a Screen + controller session.",
-                 "Connected to Barista. Waiting for GamePad input.",
-                 "Receiving GamePad input. Waiting for video playback.",
-                 "GamePad connected. Video playback is active."][connection]
+        property int mode: Number(values.barista)
+        detail: mode === 2
+            ? ["Cafe runs the paired GamePad's radio on a dedicated Wi-Fi adapter",
+               "Starting the GamePad radio. Approve the system prompt, then turn on the GamePad.",
+               "Radio ready. Turn on the paired GamePad.",
+               "Receiving GamePad input. Waiting for video playback.",
+               "GamePad connected. Video playback is active.",
+               "The GamePad radio stopped. Check the log, then turn it off and on to retry."][connection]
+            : ["Pair in Barista using Screen + controller mode",
+               "Waiting for Barista. Start a Screen + controller session.",
+               "Connected to Barista. Waiting for GamePad input.",
+               "Receiving GamePad input. Waiting for video playback.",
+               "GamePad connected. Video playback is active.",
+               ""][connection]
         Timer {
             interval: 500
             running: physical.visible
@@ -30,10 +39,11 @@ Column {
             repeat: true
             onTriggered: physical.connection = Preferences.gamepadStatus()
         }
-        CafeSwitch {
+        Segmented {
             label: "Physical Wii U GamePad"
-            checked: values.barista
-            onToggled: Preferences.set("barista", checked)
+            model: ["Off", "Barista", "Cafe radio"]
+            currentIndex: physical.mode
+            onActivated: index => Preferences.set("barista", index)
         }
     }
     SettingRow {

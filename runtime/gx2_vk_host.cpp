@@ -1,5 +1,6 @@
 #include "display.h"
 #include "barista.h"
+#include "drh_gamepad.h"
 #include "gx2_frame_stats.h"
 #include "display_controls.h"
 #include "gx2_vk_display.h"
@@ -86,7 +87,8 @@ struct Session {
     pad::Router router;
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
-    std::unique_ptr<barista::Client> gamepad;
+    std::unique_ptr<PhysicalPad> gamepad;
+    int gamepad_mode = 0;
     ImagePtr last_drc, scaled_drc;
     std::shared_ptr<Recorder::Download> download;
     bool downloading = false;
@@ -94,15 +96,17 @@ struct Session {
 
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
-          device(window.get(), options(ui), diagnostics) { connect_gamepad(false); }
-    void connect_gamepad(bool enabled) {
+          device(window.get(), options(ui), diagnostics) { connect_gamepad(0); }
+    // 0 none, 1 through the Barista service, 2 on Cafe's own radio.
+    void connect_gamepad(int mode) {
 #ifdef __linux__
-        if (const char *value = getenv("RECOMP_BARISTA")) enabled = std::string_view(value) == "1";
-        if (enabled && !gamepad) gamepad = std::make_unique<barista::Client>(barista::socket_path());
-        if (!enabled) {
-            gamepad.reset();
-            reset_capture();
-        }
+        if (const char *value = getenv("RECOMP_BARISTA")) mode = std::clamp(atoi(value), 0, 2);
+        if (mode == gamepad_mode) return;
+        gamepad.reset();
+        reset_capture();
+        gamepad_mode = mode;
+        if (mode == 1) gamepad = std::make_unique<barista::Client>(barista::socket_path());
+        if (mode == 2) gamepad = std::make_unique<drh::Gamepad>();
 #endif
     }
     void reset_capture() {
@@ -261,7 +265,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "graphics.maskLast") gx2::vk::set_mask_last(value);
     else if (name == "graphics.fastCubeMaps") gx2::vk::set_fast_cube_maps(value);
     else if (name == "stylus") g_stylus = value == 1;
-    else if (name == "barista") session.connect_gamepad(value == 1);
+    else if (name == "barista") session.connect_gamepad(int(value));
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.
         if (g_keys.set(name.substr(5), int(value)) == KeyBindings::Result::Changed) g_input.buttons = 0;

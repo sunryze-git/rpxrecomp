@@ -1,5 +1,5 @@
 #pragma once
-#include "pad_input.h"
+#include "physical_pad.h"
 #include <atomic>
 #include <memory>
 #include <span>
@@ -40,7 +40,7 @@ public:
 };
 inline Audio audio;
 
-class Client {
+class Client : public PhysicalPad {
     using Clock = std::chrono::steady_clock;
     std::mutex mutex;
     std::atomic<bool> linked{false}, rumble{false};
@@ -55,11 +55,11 @@ class Client {
 
 public:
     explicit Client(std::string endpoint);
-    bool connected() const { return linked.load(); }
-    int status();
-    void vibrate(bool on) { rumble = on; }
-    void video(std::vector<uint8_t> rgba);
-    std::optional<pad::Sample> input(float deadzone);
+    bool connected() const override { return linked.load(); }
+    int status() override;
+    void vibrate(bool on) override { rumble = on; }
+    void video(std::vector<uint8_t> rgba) override;
+    std::optional<pad::Sample> input(float deadzone) override;
 };
 
 std::string socket_path();
