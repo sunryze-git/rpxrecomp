@@ -67,6 +67,8 @@ public:
         return frame;
     }
 
+    size_t BytePosition() const { return m_writer.BytePosition(); }
+
     unsigned IntraAvailability() const
     {
         const unsigned x = m_count % 54;

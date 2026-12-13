@@ -1,9 +1,11 @@
 // Adapted from Barista (https://github.com/BetaZay/Barista), GPLv2
+#include "rate_control.h"
 #include "slice.h"
 
 struct H264E_persist_tag;
 static void barista_minih264_macroblock(H264E_persist_tag*, int, int);
 static unsigned barista_minih264_intra_availability(H264E_persist_tag*);
+static int barista_minih264_macroblock_qp(H264E_persist_tag*);
 #define BARISTA_MINIH264_CABAC
 #define BARISTA_PROFILE_BLOCK(n) barista::drh::x264::profile::frame.block(n)
 #define BARISTA_PROFILE_STAGE(s) barista::drh::x264::profile::frame.mark(barista::drh::x264::profile::s)
@@ -21,6 +23,15 @@ static unsigned barista_minih264_intra_availability(H264E_persist_tag* enc)
 {
     return enc->run_param.drh_cabac_context ?
         static_cast<barista::drh::x264::CabacSlice*>(enc->run_param.drh_cabac_context)->IntraAvailability() : 15;
+}
+
+static int barista_minih264_macroblock_qp(H264E_persist_tag* enc)
+{
+    using namespace barista::drh::x264;
+    const auto* slice = static_cast<CabacSlice*>(enc->run_param.drh_cabac_context);
+    // MinQp..MaxQp keeps every mb_qp_delta within its [-26, 25] range.
+    return static_cast<RateControl*>(enc->run_param.drh_qp_context)->MacroblockQp(
+        enc->mb.num, slice->BytePosition());
 }
 
 static void barista_minih264_macroblock(H264E_persist_tag* enc, int cbpl, int cbpc)

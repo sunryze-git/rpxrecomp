@@ -192,12 +192,21 @@ void Media::stream(std::stop_token stop) {
 }
 
 void Media::video_loop(std::atomic_bool &halt) {
-    auto encoder = bd::x264::CreateEncoder(bd::x264::OptionsFromEnvironment());
+    const auto options = bd::x264::OptionsFromEnvironment();
+    auto encoder = bd::x264::CreateEncoder(options);
     if (!encoder || !encoder->IsValid()) {
         log_line("GamePad: could not initialize the video encoder");
         halt = true;
         return;
     }
+    if (options.quality)
+        log_line("GamePad: quality video encoder, %s motion, %d kbit/s",
+                 options.motion == bd::x264::Motion::Zero      ? "zero"
+                 : options.motion == bd::x264::Motion::Integer ? "integer"
+                                                               : "quarter-pel",
+                 options.kbps);
+    else
+        log_line("GamePad: native video encoder, QP %d", options.gamepadQp);
     std::vector<uint8_t> frame(kRawFrameSize), rgba, converted;
     std::fill(frame.begin(), frame.begin() + kWidth * kHeight, 16);
     std::fill(frame.begin() + kWidth * kHeight, frame.end(), 128);

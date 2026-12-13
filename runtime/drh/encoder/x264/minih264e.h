@@ -146,6 +146,10 @@ typedef struct H264E_create_param_tag
     // Default zero preserves motion search and interpolation.
     int zero_motion_flag;
 
+    // If set, motion vectors keep every visible predicted pixel, interpolation taps included,
+    // inside the first drh_visible_width columns of the reference: no edge extension.
+    int drh_visible_width;
+
 #if H264E_SVC_API
     //          SVC extension
     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -251,6 +255,10 @@ typedef struct H264E_run_param_tag
     // Native adapter discards CAVLC output. Diagnostic callers leave this zero
     // to retain the complete CAVLC stream alongside the CABAC slice sink.
     int skip_unused_cavlc_residual_flag;
+
+    // Internal Barista rate control, valid for the duration of Encode. With a CABAC sink it
+    // chooses each macroblock's quantizer within [qp_min, qp_max].
+    void *drh_qp_context;
 
 } H264E_run_param_t;
 
@@ -9237,7 +9245,10 @@ static void mb_write(h264e_enc_t *enc, int enc_type, int base_mode)
 
     if (enc->mb.type != 5)
     {
-        enc->i4x4mode[0] = enc->i4x4mode[enc->mb.x + 1] = 0x02020202;
+        // With constrained intra prediction (the DRH PPS) an inter neighbor makes the predicted
+        // Intra4x4 mode DC whatever the other neighbor is, as an unavailable one does.
+        enc->i4x4mode[0] = enc->i4x4mode[enc->mb.x + 1] =
+            enc->mb.type < 5 && enc->run_param.drh_cabac_context ? -1 : 0x02020202;
     }
 
     enc->df.nzflag = ((enc->df.nzflag >> 4) & 0x84210) | enc->df.df_nzflag[enc->mb.x];
@@ -11403,6 +11414,17 @@ int H264E_init(h264e_enc_t *enc, const H264E_create_param_t *opt)
     return ret;
 }
 
+static void drh_set_mv_limits(h264e_enc_t *enc)
+{
+    // Limits apply to the macroblock origin. The last column's visible pixels end at the
+    // visible width, so it may reference up to its own position.
+    int right = MAX(enc->param.drh_visible_width - 16, enc->mb.x*16);
+    enc->frame.mv_limit.tl = point(0, 0);
+    enc->frame.mv_limit.br = point(right*4, (enc->frame.h - 16)*4);
+    enc->frame.mv_qpel_limit.tl = point(4*4, 4*4);
+    enc->frame.mv_qpel_limit.br = mv_add(enc->frame.mv_limit.br, point(-4*4, -4*4));
+}
+
 static void encode_slice(h264e_enc_t *enc, int frame_type, int long_term_idx_use, int long_term_idx_update, int pps_id, int enc_type)
 {
     int i, k;
@@ -11419,6 +11441,16 @@ static void encode_slice(h264e_enc_t *enc, int frame_type, int long_term_idx_use
                 nal_end(enc);
                 encode_slice_header(enc, frame_type, long_term_idx_use, long_term_idx_update, pps_id, enc_type);
             }
+            if (enc->param.drh_visible_width)
+            {
+                drh_set_mv_limits(enc);
+            }
+#ifdef BARISTA_MINIH264_CABAC
+            if (enc->run_param.drh_cabac_context && enc->run_param.drh_qp_context)
+            {
+                rc_set_qp(enc, barista_minih264_macroblock_qp(enc));
+            }
+#endif
 
             mb_encode(enc, enc_type);
 
@@ -11753,7 +11785,7 @@ int H264E_encode(H264E_persist_t *enc, H264E_scratch_t *scratch, const H264E_run
     {
         enc->run_param.qp_min = MIN_QP;
     }
-    if (enc->param.b_drh_mode)
+    if (enc->param.b_drh_mode && !(enc->run_param.drh_cabac_context && enc->run_param.drh_qp_context))
     {
         int qp = enc->run_param.qp_min;
         if (!enc->run_param.drh_cabac_context || qp != enc->run_param.qp_max ||

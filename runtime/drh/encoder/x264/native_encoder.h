@@ -3,6 +3,7 @@
 
 #include "drh/encoder/x264/encoder.h"
 #include "drh/encoder/x264/minih264e.h"
+#include "drh/encoder/x264/rate_control.h"
 #include "drh/encoder/x264/slice.h"
 #include "drh/encoder/x264/reconstruction.h"
 
@@ -14,8 +15,10 @@ namespace barista::drh::x264
 class NativeEncoder final : public VideoEncoder
 {
 public:
-    explicit NativeEncoder(const EncoderOptions& options) : m_qp(options.gamepadQp)
+    explicit NativeEncoder(const EncoderOptions& options)
+        : m_qp(options.gamepadQp), m_quality(options.quality), m_rate(options.kbps)
     {
+        const Motion motion = m_quality ? options.motion : Motion::Zero;
         H264E_create_param_t parameters{};
         parameters.width = DrcVideoWidth;
         parameters.height = DrcVideoHeight;
@@ -23,9 +26,10 @@ public:
         parameters.const_input_flag = 1;
         parameters.b_drh_mode = 1;
         parameters.disable_planar_prediction_flag = options.disablePlanarPrediction;
-        parameters.disable_subpixel_motion_flag = 1;
+        parameters.disable_subpixel_motion_flag = motion != Motion::Subpel;
         parameters.disable_pskip_flag = 1;
-        parameters.zero_motion_flag = 1;
+        parameters.zero_motion_flag = motion == Motion::Zero;
+        parameters.drh_visible_width = m_quality ? 854 : 0;
         int persistentSize = 0, scratchSize = 0;
         if (H264E_sizeof(&parameters, &persistentSize, &scratchSize))
             return;
@@ -34,7 +38,9 @@ public:
         m_input = static_cast<unsigned char*>(Allocate(DrcVideoFrameBytes));
         m_valid = m_encoder && m_scratch && m_input && !H264E_init(m_encoder, &parameters);
         // Presets which disable deblocking cannot match the implicit slice header.
-        m_speed = options.fastSearch ? 9 : 5;
+        // Speed 1 searches quarter-pel 16x16 motion and tries Intra4x4 in P frames; speed 0's
+        // smaller partitions added little in the encoder benchmark.
+        m_speed = m_quality ? 1 : options.fastSearch ? 9 : 5;
     }
 
     ~NativeEncoder() override
@@ -83,6 +89,13 @@ public:
         run.encode_speed = m_speed;
         run.qp_min = run.qp_max = m_qp;
         run.drh_cabac_context = &slice;
+        if (m_quality)
+        {
+            run.qp_min = RateControl::MinQp;
+            run.qp_max = RateControl::MaxQp;
+            run.drh_qp_context = &m_rate;
+            m_rate.BeginFrame(idr);
+        }
         run.skip_unused_cavlc_residual_flag = 1;
         unsigned char* diagnosticOutput = nullptr;
         int diagnosticSize = 0;
@@ -94,6 +107,8 @@ public:
                 throw std::runtime_error("MiniH264 frame encoding failed");
             if (stages) profile::frame.finish();
             auto frame = slice.Finish(m_frameIndex++);
+            if (m_quality)
+                m_rate.EndFrame(slice.BytePosition());
             m_firstFrame = false;
             return frame;
         }
@@ -115,5 +130,7 @@ private:
     unsigned m_frameIndex = 0;
     int m_speed = 5;
     int m_qp;
+    bool m_quality;
+    RateControl m_rate;
 };
 }
