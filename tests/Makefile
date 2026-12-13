@@ -271,6 +271,16 @@ check-barista: $(BUILD)/barista_test
 $(BUILD)/barista_test: barista_test.cpp ../runtime/barista.cpp ../runtime/barista.h ../runtime/drc_report.h ../runtime/display_gamepad.h ../runtime/pad_input.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ barista_test.cpp ../runtime/barista.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
+
+check: check-drh-transport
+.PHONY: check-drh-transport
+check-drh-transport: $(BUILD)/drh_transport_test
+	$<
+
+DRH_SOURCES := ../runtime/drh_transport.cpp ../runtime/drh_media.cpp $(shell find ../runtime/drh -name '*.cpp')
+$(BUILD)/drh_transport_test: drh_transport_test.cpp $(DRH_SOURCES) $(shell find ../runtime/drh -name '*.h') $(wildcard ../runtime/drh_*.h) ../runtime/drc_report.h ../runtime/barista.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs sdl3) -lpthread
 endif
 
 check: check-input
