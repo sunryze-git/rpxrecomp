@@ -450,6 +450,7 @@ abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = fa
     if (has_snapshot && use_direct_emitter()) {
         options.emitter = abi::SpirvEmitter::Direct;
         options.use_demote = use_demote;
+        options.fast_math = fast_shader_math();
     }
     return options;
 }
@@ -1301,7 +1302,7 @@ struct Raster::Impl {
     uint32_t img_slot_mask{}, samp_slot_mask{};
     uint64_t scope{};
     Counts counts{};
-    const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS");
+    const bool profile = frame_profiling_requested();
     const bool shader_times = std::getenv("RECOMP_LATTE_SHADER_TIMES");
     const bool sync = getenv("RECOMP_LATTE_SYNC_SHADERS") && std::string_view(getenv("RECOMP_LATTE_SYNC_SHADERS")) == "1";
     Compiler compiler;

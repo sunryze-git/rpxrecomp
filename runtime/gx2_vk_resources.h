@@ -407,7 +407,7 @@ private:
 public:
     struct InvalidationCounts { uint64_t calls{}, target_bytes{}, requested_bytes{}, elapsed_ns{}, scans{}, watch_bytes{}, baseline_bytes{}; };
 private:
-    const bool profile = std::getenv("RECOMP_LATTE_FRAME_STATS") != nullptr;
+    const bool profile = frame_profiling_requested();
     InvalidationCounts invalidation_counts;
 public:
     Resources(Device &device, Recorder &recorder, uint8_t *guest_mem = nullptr);

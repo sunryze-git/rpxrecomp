@@ -44,6 +44,7 @@ const std::vector<Entry> &entries() {
             {"overlayGpu", "graphics", false},
             {"overlayDetails", "graphics", true},
             {"overlayCorner", "graphics", 0, 0, 3},
+            {"fastCubeMaps", "graphics", false, 0, 0, "graphics.fastCubeMaps"},
 
             {"volume", "audio", 1.0, 0, 1},
             {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},
@@ -80,6 +81,7 @@ const std::vector<Entry> &entries() {
             {"syncShaders", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_SYNC_SHADERS", "1", true},
             {"gpuDetile", "engine", true, 0, 0, nullptr, "RECOMP_VK_GPU_DETILE", "0", true},
             {"safeMode", "engine", false, 0, 0, nullptr, "RECOMP_VK_DISABLE_OPTIONAL", "1", true},
+            {"fastShaderMath", "engine", false, 0, 0, nullptr, "RECOMP_LATTE_FAST_MATH", "1", true},
             {"allowFakesigned", "engine", true, 0, 0, nullptr, "RECOMP_ALLOW_FAKESIGNED", "0", true},
             {"network", "engine", true, 0, 0, nullptr, "RECOMP_NETWORK", "0", true},
             {"asyncTrace", "engine", false, 0, 0, nullptr, "RECOMP_TRACE_ASYNC", "1", true},

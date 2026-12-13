@@ -2,10 +2,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include "../ui/performance.h"
 #include <mutex>
 
 namespace gx2::vk {
+// The UI can create its Vulkan device before the title opens the trace directory.
+inline bool frame_profiling_requested() {
+    const char *async = std::getenv("RECOMP_TRACE_ASYNC");
+    return std::getenv("RECOMP_LATTE_FRAME_STATS") || std::getenv("RECOMP_TRACE_DIR") ||
+           (async && std::string_view(async) == "1");
+}
+
 struct FrameStats {
     std::atomic<bool> enabled{};
     std::mutex lock;

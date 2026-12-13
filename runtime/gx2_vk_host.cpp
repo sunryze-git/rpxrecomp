@@ -92,7 +92,7 @@ struct Session {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
         result.disable_optional = flag && std::string_view(flag) == "1";
-        result.gpu_timing = ui || std::getenv("RECOMP_LATTE_FRAME_STATS");
+        result.gpu_timing = ui || frame_profiling_requested();
         if (ui) {
             uint32_t count;
             const auto *names = ui->extensions(&count);
@@ -108,6 +108,7 @@ struct Session {
         auto state = pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
+        pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
         for (const auto &key : keys) send(key);
     }
 };
@@ -194,6 +195,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "graphics.maskDraws") gx2::vk::set_mask_draws(value);
     else if (name == "graphics.maskFirst") gx2::vk::set_mask_first(value);
     else if (name == "graphics.maskLast") gx2::vk::set_mask_last(value);
+    else if (name == "graphics.fastCubeMaps") gx2::vk::set_fast_cube_maps(value);
     else if (name == "stylus") g_stylus = value == 1;
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.

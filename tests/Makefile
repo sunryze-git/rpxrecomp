@@ -72,6 +72,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
 	RECOMP_VK_VALIDATION=1 $< render-to-mip
 	RECOMP_VK_VALIDATION=1 $< cube-mips
+	RECOMP_VK_VALIDATION=1 $< fast-cube-maps
 	RECOMP_VK_VALIDATION=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< cube-array
 	RECOMP_VK_VALIDATION=1 $< array-slice-2d-view
@@ -257,7 +258,7 @@ check-import-trace: $(BUILD)/import_trace_test
 
 $(BUILD)/import_trace_test: import_trace_test.cpp ../runtime/import_trace.h ../runtime/recomp_abi.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $< -pthread
+	$(CXX) $(CXXFLAGS) -o $@ $< -pthread -lz
 
 .PHONY: check-input
 check: check-input
@@ -476,6 +477,35 @@ check: check-hash
 check-hash: $(BUILD)/hash_test
 	$(BUILD)/hash_test
 
+.PHONY: check-surface
+check: check-surface
+check-surface: $(BUILD)/surface_test $(BUILD)/surface_test_tsan
+	RECOMP_HOST_WORKERS=0 $(BUILD)/surface_test > $(BUILD)/surface_serial.txt
+	RECOMP_HOST_WORKERS=4 $(BUILD)/surface_test > $(BUILD)/surface_workers.txt
+	cmp $(BUILD)/surface_serial.txt $(BUILD)/surface_workers.txt
+	RECOMP_HOST_WORKERS=4 TSAN_OPTIONS=halt_on_error=1 $(BUILD)/surface_test_tsan > /dev/null
+
+.PHONY: check-host-workers
+check: check-host-workers
+check-host-workers: $(BUILD)/host_workers_test $(BUILD)/host_workers_test_tsan
+	$(BUILD)/host_workers_test
+	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_workers_test_tsan
+
+$(BUILD)/host_workers_test: host_workers_test.cpp ../runtime/host_workers.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ host_workers_test.cpp -lpthread
+$(BUILD)/host_workers_test_tsan: host_workers_test.cpp ../runtime/host_workers.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ host_workers_test.cpp -lpthread
+
+SURFACE_TEST_DEPS := surface_test.cpp ../runtime/gx2_surface.cpp ../runtime/gx2.h ../runtime/host_workers.h
+$(BUILD)/surface_test: $(SURFACE_TEST_DEPS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+$(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
+
 .PHONY: check-shot-diff check-render-gate
 check: check-shot-diff check-render-gate
 check-shot-diff:
@@ -483,6 +513,6 @@ check-shot-diff:
 check-render-gate:
 	python3 render_gate_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h ../runtime/host_workers.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp
+	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread

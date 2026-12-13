@@ -154,6 +154,22 @@ swapchain (`QSG_RHI_HDR` or the window's `_qt_sg_hdr_format` property), but it d
 SDR content for it. The library, the menus and the GamePad window would each need a full-window
 conversion pass of their own.
 
+## Fast shader math
+
+Latte's MUL, MULADD and DOT4 give 0 for 0 times anything, infinity and NaN included. Shaders check
+both operands of each of these multiplies to match. Settings > Advanced > Speed > Fast shader math,
+or `RECOMP_LATTE_FAST_MATH=1`, drops the check, so the multiplies follow IEEE rules and the driver can
+fuse them with the following add. It applies at the next start and is off by default, because a title
+that multiplies an infinity or NaN by 0 then gets NaN where the console gets 0.
+
+- It covers the shaders emitted directly as SPIR-V, the default. Shaders compiled through shaderc
+  (`RECOMP_SHADER_EMITTER=shaderc`) keep the exact rules.
+- Exact and fast shaders have different stage keys and separate pipeline cache files, so neither
+  prewarms the other.
+- On an RX 9070 XT at 4x internal resolution it took 2% to 3% off the GPU time of the Mario Kart 8
+  menu and Splatoon's character setup. Their frame rates did not change, because neither was limited
+  by the GPU.
+
 ## Debug views
 
 Settings → Advanced → Debug holds two views for finding which draw makes an effect. Both are off at
@@ -170,6 +186,31 @@ first, take effect with the next draw and are kept for the next start. Restore p
   less than `draws` in `RECOMP_LATTE_FRAME_STATS`. A masked draw is not skipped: it still writes depth
   and stencil, so later passes that depend on them behave as before. Only its color is missing, and an
   offscreen target keeps what it held before the draw.
+
+## Hacks
+
+Settings > Graphics > Hacks holds options that trade accuracy for speed. They are off by default, take
+effect the next time a texture is rebuilt and can break games. Restore in Graphics turns them off again.
+
+- Fast cube maps. Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and
+  sample the cube between faces. The first sample writes the drawn faces back to guest memory, and from
+  then on the renderer no longer treats the target as the only copy of those faces. Each later sample
+  reads the target back and uploads the whole cube with all its mips again. With the hack, a cube map
+  level whose six faces a target drew is copied from the target on the GPU, as if no face had been
+  written back. A face that changed in guest memory without the renderer noticing then shows the
+  target's older pixels. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) sets it and overrides the setting.
+
+Measured on RADV with `RECOMP_FRAME_CLOCK=1`, three runs each, the hack off and on:
+
+| Loading frames | Hack | Readbacks | Readback wait | Uploads | Submits | Frame interval |
+|---|---|---|---|---|---|---|
+| Splatoon boot, two frames | Off | 220, 39 MB | 31-36 ms | 452 MB | 224-225 | 181-200 ms each |
+| Splatoon boot, two frames | On | 16, 29 MB | 3.7-5.5 ms | 8 MB | 20-21 | 45-48 ms, then 80-155 ms |
+| Mario Kart 8 title, one frame | Off | 98, 3.3 MB | 10.8-14.3 ms | 50 MB | 100 | 68-72 ms |
+| Mario Kart 8 title, one frame | On | 8, 2.0 MB | 0.8-1.0 ms | 1 MB | 11 | 39-52 ms |
+
+The captures at Splatoon frame 1500 and Mario Kart 8 frame 400 matched with the hack on and off, pixel
+for pixel, in the runs that reached the same screen.
 
 ## GX2 modes
 

@@ -89,6 +89,7 @@ To run a single title or drive the recompiler by hand, see [Building and running
 | [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
 | [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, picture settings, the pipeline cache and graphics tests |
 | [Runtime reference](docs/runtime.md) | Virtual NAND, crash reports, tracing, environment variables, window and input, IOSU processes |
+| [Title compatibility](docs/titles.md) | Which titles run, their status and known faults |
 | [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
 | [Forced MSAA](docs/msaa-investigation.md) | A study of forcing MSAA on guest render targets, which is not implemented |
 

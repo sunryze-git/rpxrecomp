@@ -389,7 +389,8 @@ void compile_stage(StreamCaptureKernel &kernel, const abi::StageCompileOptions &
             kernel.recipe.error = "missing StageSourceSnapshot for Direct SPIR-V emission";
             return;
         }
-        kernel.recipe.spirv = detail::emit_stage_spirv_direct(*kernel.source_snapshot, nullptr, nullptr, &kernel, kernel.recipe.error);
+        kernel.recipe.spirv = detail::emit_stage_spirv_direct(*kernel.source_snapshot, nullptr, nullptr, &kernel, kernel.recipe.error,
+                                                              options);
         return;
     }
     if (kernel.glsl.empty()) {

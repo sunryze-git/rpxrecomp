@@ -48,6 +48,17 @@ Column {
         }
     }
 
+    SettingGroup { text: "Speed" }
+    SettingRow {
+        title: "Fast shader math"
+        detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games."
+        CafeSwitch {
+            label: "Fast shader math"
+            checked: values.fastShaderMath
+            onToggled: Preferences.set("fastShaderMath", checked)
+        }
+    }
+
     SettingGroup { text: "Installed titles" }
     SettingRow {
         title: "Allow fake-signed titles"
@@ -73,7 +84,7 @@ Column {
     SettingGroup { text: "Diagnostics" }
     SettingRow {
         title: "Async import tracing"
-        detail: "Record calls and returns in the logs folder. Each run keeps up to 256 MiB."
+        detail: "Save frame timings and GPU activity for the whole run, plus about 256 MiB of compressed calls and returns."
         CafeSwitch {
             label: "Async import tracing"
             checked: values.asyncTrace
