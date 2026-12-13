@@ -2,6 +2,7 @@
 // window and the GamePad's window each have one.
 #pragma once
 #include "cafe_ui.h"
+#include <QImage>
 #include <QQuickItem>
 #include <QSet>
 #include <atomic>
@@ -34,6 +35,8 @@ public:
     static void setHost(const CafeUiHost *host);
     // Whether a view of the guest has the keyboard focus, so keys reach the guest.
     static bool hasInput();
+    // Tells a title in another process whether the guest has the keyboard. Main thread.
+    static void syncInput();
 
 signals:
     void liveChanged();
@@ -60,6 +63,8 @@ private:
     bool dragging = false;
     std::optional<QPointF> aim_start;
     CafeUiFrame frame{};
+    QImage picture; // the title's picture when it runs in another process
+    quint64 picture_serial = 0, texture_serial = 0;
     int screens_ = CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD;
     std::atomic<bool> has_frame{false}, focused{false};
 };

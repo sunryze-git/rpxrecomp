@@ -16,7 +16,7 @@ find_package(PkgConfig REQUIRED)
 separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
 pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
 separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
-qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp discord.cpp titles.cpp preferences.cpp logs.cpp nandstore.cpp consolestore.cpp shadercache.cpp)
+qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp consolestore.cpp shadercache.cpp)
 qt_add_qml_module(cafe
     URI Cafe.Ui
     VERSION 1.0
@@ -29,7 +29,7 @@ qt_add_qml_module(cafe
         ControlsSettings.qml PerformanceOverlay.qml
         AppearanceSettings.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
         ScreenPreview.qml StickPreview.qml
-    SOURCES guestview.h session.h titles.h preferences.h logs.h nandstore.h consolestore.h shadercache.h)
+    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h consolestore.h shadercache.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)

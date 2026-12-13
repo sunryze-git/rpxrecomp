@@ -78,6 +78,9 @@ struct CafeUiHost {
     // the GamePad together (CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, which leaves the GamePad out
     // while it is hidden or in a window of its own) or the GamePad alone.
     bool (*frame)(void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out);
+    // Main thread. Like frame, but reads the picture back as width * height RGBA8 pixels, which stay valid
+    // until the next call. For a window in another process.
+    bool (*capture)(void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels);
     // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
     // has the window.
     void (*key)(void *user, int qt_key, bool down);

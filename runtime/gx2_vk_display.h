@@ -145,6 +145,8 @@ public:
     }
     // The Qt view samples this image on the same queue. Empty until the first flip.
     VkImage ui_frame(unsigned screens, VkExtent2D extent);
+    // The same picture as RGBA8 rows, for a window in another process. Empty until the first flip.
+    std::vector<uint8_t> ui_pixels(unsigned screens, VkExtent2D extent);
     // Where the last composition put the screens of that set.
     const display::ScreenLayout &layout_for(unsigned screens) const { return ui_layouts[screens & 3]; }
     // Returns false while hidden/minimized, on acquire timeout, or during surface recovery.
