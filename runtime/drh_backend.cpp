@@ -538,6 +538,7 @@ bool Backend::ioctlv(uint32_t cmd, std::span<const Span> in, std::span<const Spa
         if (in[0].data[2] > 3) return immediate(fail(ios::kInvalid));
         dest = Dest(in[0].data[2]);
         entry = find_wire(in[0].data[5], in[0].data[6]);
+        if (in[1].len > kMaxPayload) return immediate(fail(kWrongSize));
         payload.assign(in[1].data, in[1].data + in[1].len);
         reply = out[0];
         if (!entry) {
@@ -558,6 +559,7 @@ bool Backend::ioctlv(uint32_t cmd, std::span<const Span> in, std::span<const Spa
         uint32_t dest_word = be32(in[0].data + kDestOffset);
         if (dest_word > 3) return immediate(fail(ios::kInvalid));
         dest = Dest(dest_word);
+        if (split && in[1].len > kMaxPayload) return immediate(fail(kWrongSize));
         if (split) payload.assign(in[1].data, in[1].data + in[1].len);
         else if (in[0].len < kPayloadOffset + entry->in) return immediate(fail(kWrongSize));
         else payload.assign(in[0].data + kPayloadOffset, in[0].data + kPayloadOffset + entry->in);
