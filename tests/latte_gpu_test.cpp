@@ -3312,6 +3312,35 @@ void whole_quad_gradient(latte::Processor &cp) {
     draw(cp,false);
 }
 
+// Split the first guest pixel in half so a normalized read can distinguish it from a native texel.
+void scaled_crop(latte::Processor &cp) {
+    submit(cp,{0x286CC/4,0},false);
+    auto sample = [&](uint32_t height) {
+        // Nearest normalized SAMPLE at (0,0) sees the first subpixel.
+        gpu_word(ps,2); gpu_word(ps+4,1u<<23);
+        gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+        gpu_word(ps+16,0x10); gpu_word(ps+20,(0x688u<<9) | (0xfu<<28));
+        gpu_word(ps+24,0x924u<<20); gpu_word(ps+28,0);
+        submit(cp,{0x28040/4,0x18000>>8,0x28844/4,4,0x38000/4,1 | (3<<8) | (31<<19),
+                   0x38004/4,(0x1au<<26) | (height-1),0x38008/4,target>>8,0x38010/4,0x688u<<16,
+                   0x38018/4,2u<<30,0xC0012D00,3,2},false);
+        expect_scan(fixture_surface(0x18000),{255,0,0,255});
+    };
+    for (bool flush : {false,true}) {
+        submit_triangle(cp,false,0,target,false);
+        for (auto offset : {0,16}) st32(positions+offset,std::bit_cast<uint32_t>(-0.96875f));
+        submit_triangle(cp,true,0,target,false);
+        for (auto offset : {0,16}) st32(positions+offset,std::bit_cast<uint32_t>(-1.f));
+        if (flush) gx2::renderer().submit_work(true);
+        sample(24);
+        sample(32);
+        if (gx2::vk::render_scale() == 2) {
+            sample_texel(cp,target,0x18000,32,0x1a,false,24);
+            expect_scan(fixture_surface(0x18000),{128,128,0,255});
+        }
+    }
+}
+
 // At any render scale gl_FragCoord counts guest pixels: KILLGT R0.x, C0.x keeps the columns left of C0.x.
 void render_scale(latte::Processor &cp) {
     using gx2::vk::parse_render_scale;
@@ -3373,6 +3402,13 @@ void render_scale(latte::Processor &cp) {
             assert(gx2::vk::render_scale() == scale);
             draw_wide(edge += 16);
         }
+        for (const double scale : {1.5,2.0,3.0,4.0}) {
+            gx2::vk::set_render_scale(scale);
+            scaled_crop(cp);
+        }
+        gx2::vk::set_render_scale(1);
+    } else if (gx2::vk::render_scale() > 1) {
+        scaled_crop(cp);
     }
 }
 

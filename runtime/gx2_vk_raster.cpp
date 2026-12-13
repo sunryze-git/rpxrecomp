@@ -2299,25 +2299,25 @@ struct Raster::Impl {
         return false;
     }
     BorrowedView sample_texture(const Texture &texture, const abi::TextureUseDesc &use) {
+        const float scale = use.native_texels ? 1 : render_scale();
         if (samples_pending(texture.surface)) {
             // Direct reads get their barrier when the consumer's rendering scope starts. Resolves,
             // conversions and alias copies record commands now and need their producer first.
             SampleCopy crop;
-            const float scale = render_scale();
-            if (!use.native_texels && scale != 1 && std::ranges::all_of(batch_attachments,
-                    [scale](const AttachmentSet &a) { return a.scale == scale; })) crop.scale = scale;
-            auto direct = resources.sample_fast(texture, use.comparison, &crop);
+            const bool same_scale = scale == 1 || std::ranges::all_of(batch_attachments,
+                    [scale](const AttachmentSet &a) { return a.scale == scale; });
+            auto direct = same_scale ? resources.sample_fast(texture, use.comparison, scale != 1, &crop) : BorrowedView{};
             if (crop.from) {
                 if (crop.to) pending_crops.push_back({pending.size(), std::move(crop.from), std::move(crop.to)});
                 return direct;
             }
             if (direct.target_token) {
                 if (use.native_texels || (scale == 1 && !direct.image()->scaled)) return direct;
-                if (crop.scale != 1 && scaled_source(*direct.owner, direct.range)) return direct;
+                if (scale != 1 && scaled_source(*direct.owner, direct.range)) return direct;
             }
             flush_queued_draws();
         }
-        return resources.sample_fast(texture, use.comparison);
+        return resources.sample_fast(texture, use.comparison, scale != 1);
     }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
