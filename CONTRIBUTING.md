@@ -4,6 +4,27 @@ Bug reports, tests, documentation, fixes and new features are welcome. Search ex
 and pull requests before starting. For a larger change, open an issue first to agree on the
 problem, scope and how to test it. Small fixes can go straight to a pull request.
 
+## Where to post
+
+- [Ask a question](https://github.com/sunryze-git/rpxrecomp/discussions/categories/q-a) for help with setup or running software.
+- [Open an issue](https://github.com/sunryze-git/rpxrecomp/issues/new/choose) for a bug, feature, documentation correction, performance regression or title compatibility report.
+- [Report a security issue privately](SECURITY.md).
+
+For compatibility reports, search by title and add results to the existing issue when possible.
+Choose **Works** if the title boots, renders and supports basic navigation, **Partial** if it
+launches with issues, or **Doesn't boot** if it fails to launch. Describe what you tested so
+readers know how far you got.
+
+## Triaging reports
+
+New reports start with `needs triage`. Check for duplicates, add the relevant `area:` labels
+and remove `needs triage` after review. Use `needs info` for a specific unanswered question
+and `confirmed` once a maintainer verifies the report or someone independently reproduces it.
+
+Use the [Next release milestone](https://github.com/sunryze-git/rpxrecomp/milestone/1) for work
+selected for release. Apply the relevant labels to the PR as well as the issue. GitHub groups
+generated release notes by PR labels using [the release configuration](.github/release.yml).
+
 ## Start a branch
 
 Everyone, including maintainers, submits changes through pull requests to `main`.
