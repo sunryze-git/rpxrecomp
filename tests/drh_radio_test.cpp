@@ -365,6 +365,17 @@ int dry_run(const std::string &helper, const std::string &arguments, std::string
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+void test_radiotap() {
+    // Version 0, length 24, two presence words (TSFT, extended), padding to 16, then the TSF.
+    uint8_t frame[32] = {0, 0, 24, 0, 0x01, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+                         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01};
+    CHECK(drh_radio::radiotap_tsf(frame, sizeof frame) == 0x0102030405060708ull);
+    frame[4] = 0;  // no TSFT
+    CHECK(!drh_radio::radiotap_tsf(frame, sizeof frame));
+    frame[4] = 1;
+    CHECK(!drh_radio::radiotap_tsf(frame, 20));  // header longer than the frame
+}
+
 void test_helper(const std::string &helper) {
     // A real socket owned by this user, as Cafe's would be.
     std::string path = scratch_dir + "/helper.sock";
@@ -401,6 +412,7 @@ int main(int argc, char **argv) {
     test_pairing();
     test_hostapd();
     test_dhcp();
+    test_radiotap();
     test_radio();
     if (argc > 1) test_helper(argv[1]);
     std::filesystem::remove_all(scratch_dir);

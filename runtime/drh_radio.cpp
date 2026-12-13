@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 extern char **environ;
 
@@ -29,6 +31,22 @@ std::string helper_path() {
     std::error_code ec;
     auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::string() : (self.parent_path() / "cafe-drh-radio").string();
+}
+
+// Helpers still undoing their changes after stop(). A new helper would refuse to run beside one.
+std::mutex g_reap_mutex;
+std::condition_variable g_reaped;
+int g_reaping = 0;
+
+void reap_later(pid_t pid) {
+    std::lock_guard lock(g_reap_mutex);
+    ++g_reaping;
+    std::thread([pid] {
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        std::lock_guard lock(g_reap_mutex);
+        --g_reaping;
+        g_reaped.notify_all();
+    }).detach();
 }
 
 void close_all(std::vector<int> &fds) {
@@ -54,6 +72,10 @@ Radio::~Radio() { stop(); }
 
 bool Radio::start(const RadioOptions &options) {
     stop();
+    {
+        std::unique_lock lock(g_reap_mutex);
+        g_reaped.wait_for(lock, 20s, [] { return g_reaping == 0; });
+    }
     {
         std::lock_guard lock(mutex_);
         status_ = {};
@@ -120,16 +142,9 @@ void Radio::stop() {
         (void)!write(wake_, &one, sizeof one);
         thread_.join();
     }
-    if (helper_ > 0) {
-        // A connected helper undoes its changes when the connection closes, which can take a few seconds.
-        // One that has not connected yet (the polkit prompt is open) exits by itself once the socket is gone.
-        int status = 0;
-        pid_t done = 0;
-        for (int i = 0; i < (connected_ ? 300 : 1) && (done = waitpid(helper_, &status, WNOHANG)) == 0; ++i)
-            std::this_thread::sleep_for(50ms);
-        if (done == 0) log_line("GamePad: radio helper is still shutting down");
-        helper_ = -1;
-    }
+    // A connected helper undoes its changes when the connection closes, which takes a few seconds. One
+    // that has not connected yet (the polkit prompt is open) exits by itself once the socket is gone.
+    if (helper_ > 0) reap_later(std::exchange(helper_, -1));
     std::lock_guard lock(mutex_);
     for (int *fd : {&sockets_.message, &sockets_.video, &sockets_.audio, &sockets_.input, &sockets_.command, &sockets_.unknown, &sockets_.tsf, &listener_, &wake_})
         if (*fd >= 0) close(*fd), *fd = -1;

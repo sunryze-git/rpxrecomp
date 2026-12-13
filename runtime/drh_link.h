@@ -13,8 +13,9 @@ namespace drh {
 
 // Sockets the privileged helper creates on the access point interface and passes with SCM_RIGHTS,
 // in this order. The UDP sockets are bound to the console address (192.168.1.10) at the console
-// ports and to the device. tsf is an AF_PACKET socket on a monitor interface of the same PHY with
-// SO_TIMESTAMPNS, or -1 when there is no monitor interface.
+// ports and to the device. tsf is a SOCK_SEQPACKET socket of TsfSample records the helper reads from a
+// monitor interface of the same PHY, or -1 when there is no monitor interface. The raw monitor socket
+// stays in the helper: it could capture and inject any frame on the channel.
 struct Sockets {
     int message = -1;  // 50010
     int video = -1;    // 50020
@@ -24,6 +25,12 @@ struct Sockets {
     int unknown = -1;  // 50025
     int tsf = -1;
     static constexpr size_t kCount = 7;
+};
+
+// The radio's TSF in a frame's radiotap header and the kernel's CLOCK_REALTIME receive time.
+struct TsfSample {
+    int64_t received_ns;
+    uint64_t tsf;
 };
 
 // IOS-PAD's CDC destinations (byte 5 of the generic header is dest << 5).

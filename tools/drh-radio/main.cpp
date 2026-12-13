@@ -154,7 +154,7 @@ private:
     Pairing pairing_;
     int channel_ = 0;
     std::string error_, wiphy_, work_dir_, config_path_, line_buffer_, country_requested_, country_before_;
-    int link_ = -1, signals_ = -1, control_ = -1, dhcp_ = -1, hostapd_out_ = -1;
+    int link_ = -1, signals_ = -1, control_ = -1, dhcp_ = -1, hostapd_out_ = -1, monitor_ = -1, tsf_ = -1;
     pid_t hostapd_ = -1;
     bool stop_ = false, cleaned_ = false, nm_claimed_ = false, saved_ = false, monitor_made_ = false,
          tidconf_ = false, rts_ = false, bitrates_ = false, ap_up_ = false;
@@ -243,6 +243,13 @@ private:
         wiphy_ = *wiphy;
         if (std::string type = interface_type(out); type != "managed") return fail(opt_.interface + " is in " + type + " mode");
         if (!iw({"dev"}, out) || ap_on_phy(out, wiphy_)) return fail("an access point is already running on the adapter");
+        // The adapter must be dedicated to the GamePad: never take down a connection in use.
+        if (capture({"nmcli", "-g", "GENERAL.STATE", "device", "show", opt_.interface}, out) && out.starts_with("100"))
+            return fail(opt_.interface + " is connected to a network; use a dedicated adapter");
+        std::ifstream routes("/proc/net/route");
+        for (std::string name, destination, rest; routes >> name >> destination && std::getline(routes, rest);)
+            if (name == opt_.interface && destination == "00000000")
+                return fail(opt_.interface + " carries the default route; use a dedicated adapter");
         return true;
     }
 
@@ -580,6 +587,7 @@ private:
         return fd;
     }
 
+    // The raw monitor socket stays here; Cafe gets only the samples (drh::TsfSample) over a socket pair.
     int tsf_socket() {
         unsigned index = if_nametoindex(std::string(kMonitorName).c_str());
         if (!monitor_made_ || index == 0) return -1;
@@ -588,11 +596,45 @@ private:
         address.sll_family = AF_PACKET;
         address.sll_protocol = htons(ETH_P_ALL);
         address.sll_ifindex = index;
-        if (fd >= 0 && (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on) != 0 || bind(fd, (sockaddr *)&address, sizeof address) != 0)) {
-            close(fd);
-            fd = -1;
+        int pair[2];
+        if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on) != 0 ||
+            bind(fd, (sockaddr *)&address, sizeof address) != 0 ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) != 0) {
+            if (fd >= 0) close(fd);
+            return -1;
         }
-        return fd;
+        monitor_ = fd;
+        tsf_ = pair[0];
+        return pair[1];
+    }
+
+    void relay_tsf() {
+        uint8_t packet[512];
+        for (int n = 0; n < 64; ++n) {
+            alignas(cmsghdr) char control[CMSG_SPACE(sizeof(timespec))]{};
+            iovec buffer{packet, sizeof packet};
+            msghdr message{};
+            message.msg_iov = &buffer;
+            message.msg_iovlen = 1;
+            message.msg_control = control;
+            message.msg_controllen = sizeof control;
+            // Only the radiotap header matters, so a truncated frame is fine.
+            ssize_t size = recvmsg(monitor_, &message, 0);
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) return;
+            cmsghdr *header = CMSG_FIRSTHDR(&message);
+            if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_TIMESTAMPNS) continue;
+            timespec received;
+            memcpy(&received, CMSG_DATA(header), sizeof received);
+            auto tsf = radiotap_tsf(packet, size_t(size));
+            if (!tsf) continue;
+            struct { int64_t received_ns; uint64_t tsf; } sample{int64_t(received.tv_sec) * 1000000000 + received.tv_nsec, *tsf};
+            if (send(tsf_, &sample, sizeof sample, MSG_NOSIGNAL) < 0 && errno != EAGAIN) {
+                close(monitor_);
+                monitor_ = -1;
+                return;
+            }
+        }
     }
 
     // One message carries the sockets in the order of drh::Sockets; the TSF socket is left out when there
@@ -645,16 +687,20 @@ private:
                 event("error " + error_);
                 return;
             }
-            pollfd fds[4] = {{signals_, POLLIN, 0}, {link_, POLLIN, 0}, {hostapd_out_, POLLIN, 0}, {dhcp_, POLLIN, 0}};
-            poll(fds, 4, -1);
+            pollfd fds[5] = {{signals_, POLLIN, 0}, {link_, POLLIN, 0}, {hostapd_out_, POLLIN, 0}, {dhcp_, POLLIN, 0},
+                             {monitor_, POLLIN, 0}};
+            poll(fds, 5, -1);
             if (fds[0].revents || fds[1].revents) poll_stop(0);
             if (fds[3].revents) serve_dhcp();
+            if (fds[4].revents) relay_tsf();
         }
     }
 
     // Idempotent. Undoes only what this run did, in Barista's order.
     void cleanup() {
         if (std::exchange(cleaned_, true)) return;
+        for (int *fd : {&monitor_, &tsf_})
+            if (*fd >= 0) close(std::exchange(*fd, -1));
         drop_monitor();
         if (dhcp_ >= 0) close(dhcp_);
         dhcp_ = -1;

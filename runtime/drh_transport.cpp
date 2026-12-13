@@ -33,12 +33,11 @@ constexpr auto kCommandTimeout = 1s;
 constexpr int kCommandMaxAttempts = 10;
 constexpr auto kTrafficTimeout = 3s;
 constexpr int kMediaSocketPriority = 5, kMediaIpTos = 0xa0;
-constexpr size_t kMaxCommandPacket = 1024;
+constexpr size_t kMaxCommandPacket = 12 + 0x400; // generic header and IOS-PAD's largest payload
 // IOS-PAD's error for a request of the wrong size (console.md 1.4).
 constexpr int32_t kCdcBadSize = int32_t(0xFFEE0067);
 
 uint16_t ReadLe16(const uint8_t *data) { return data[0] | (data[1] << 8); }
-uint32_t ReadLe32(const uint8_t *data) { return ReadLe16(data) | (uint32_t(ReadLe16(data + 2)) << 16); }
 void WriteLe16(uint8_t *data, uint16_t value) {
     data[0] = uint8_t(value);
     data[1] = uint8_t(value >> 8);
@@ -46,24 +45,6 @@ void WriteLe16(uint8_t *data, uint16_t value) {
 
 int64_t SteadyMicroseconds() {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
-}
-
-std::optional<uint64_t> ReadRadiotapTsf(std::span<const uint8_t> packet) {
-    // Radiotap version, pad, length, then one or more presence words. TSFT is field zero and is
-    // aligned to an eight-byte boundary from the start of the radiotap header.
-    if (packet.size() < 8 || packet[0] != 0) return std::nullopt;
-    const size_t length = ReadLe16(packet.data() + 2);
-    if (length < 8 || length > packet.size() || (ReadLe32(packet.data() + 4) & 1u) == 0) return std::nullopt;
-    size_t offset = 4;
-    uint32_t presence;
-    do {
-        if (offset + 4 > length) return std::nullopt;
-        presence = ReadLe32(packet.data() + offset);
-        offset += 4;
-    } while (presence & 0x80000000u);
-    offset = (offset + 7u) & ~size_t{7u};
-    if (offset + sizeof(uint64_t) > length) return std::nullopt;
-    return ReadLe32(packet.data() + offset) | (uint64_t(ReadLe32(packet.data() + offset + 4)) << 32);
 }
 
 std::vector<uint8_t> BuildCommand(uint16_t type, uint16_t query_type, uint16_t sequence,
@@ -687,45 +668,26 @@ struct Transport::Impl {
         return true;
     }
 
-    // The monitor interface hears the GamePad's frames with the radio's TSF in the radiotap header.
-    // SO_TIMESTAMPNS gives the kernel receive time, which removes the socket queue delay.
+    // The helper relays the radio's TSF from frames its monitor interface hears, with the kernel receive
+    // time, which removes the socket queue delay.
     void drain_tsf() {
-        std::array<uint8_t, 8192> packet;
-        for (;;) {
-            alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(timespec))> control{};
-            iovec buffer{packet.data(), packet.size()};
-            msghdr message{};
-            message.msg_iov = &buffer;
-            message.msg_iovlen = 1;
-            message.msg_control = control.data();
-            message.msg_controllen = control.size();
-            const ssize_t size = recvmsg(fds.tsf, &message, 0);
+        TsfSample sample;
+        for (int n = 0; n < 64; ++n) {
+            const ssize_t size = recv(fds.tsf, &sample, sizeof sample, 0);
             if (size < 0 && errno == EINTR) continue;
-            if (size <= 0) break;
-            if (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) continue;
-            std::optional<int64_t> received_ns;
-            for (auto *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
-                if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_TIMESTAMPNS &&
-                    header->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
-                    timespec received{};
-                    std::memcpy(&received, CMSG_DATA(header), sizeof received);
-                    received_ns = int64_t(received.tv_sec) * 1000000000 + received.tv_nsec;
-                }
-            }
-            if (!received_ns) continue;
+            if (size != ssize_t(sizeof sample)) break;
             const auto steady_before = SteadyMicroseconds();
             const auto realtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
             const auto steady_after = SteadyMicroseconds();
             if (steady_after - steady_before > 100) continue;
             const auto sampled_at = barista::drh::MonitorTsfSampleTime(
-                steady_before + (steady_after - steady_before) / 2, realtime_ns, *received_ns);
-            const auto tsf = ReadRadiotapTsf({packet.data(), size_t(size)});
-            if (!sampled_at || !tsf) continue;
+                steady_before + (steady_after - steady_before) / 2, realtime_ns, sample.received_ns);
+            if (!sampled_at) continue;
             std::lock_guard guard(clock_mutex);
             const bool first = !monitor_clock.Initialized();
-            if (monitor_clock.Update(*tsf, *sampled_at) && first)
-                log_line("GamePad: media clock synchronized to hardware TSF %llu", static_cast<unsigned long long>(*tsf));
+            if (monitor_clock.Update(sample.tsf, *sampled_at) && first)
+                log_line("GamePad: media clock synchronized to hardware TSF %llu", static_cast<unsigned long long>(sample.tsf));
         }
     }
 };

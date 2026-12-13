@@ -340,4 +340,23 @@ inline std::vector<uint8_t> dhcp_reply(const DhcpRequest &request) {
     return out;
 }
 
+// The TSFT field of a radiotap header: field zero, eight-byte aligned from the header's start.
+inline std::optional<uint64_t> radiotap_tsf(const uint8_t *packet, size_t size) {
+    auto le16 = [&](size_t at) { return uint32_t(packet[at] | packet[at + 1] << 8); };
+    auto le32 = [&](size_t at) { return le16(at) | le16(at + 2) << 16; };
+    if (size < 8 || packet[0] != 0) return std::nullopt;
+    const size_t length = le16(2);
+    if (length < 8 || length > size || !(le32(4) & 1)) return std::nullopt;
+    size_t offset = 4;
+    uint32_t presence;
+    do {
+        if (offset + 4 > length) return std::nullopt;
+        presence = le32(offset);
+        offset += 4;
+    } while (presence & 0x80000000u);
+    offset = (offset + 7) & ~size_t{7};
+    if (offset + 8 > length) return std::nullopt;
+    return le32(offset) | uint64_t(le32(offset + 4)) << 32;
+}
+
 }  // namespace drh_radio
