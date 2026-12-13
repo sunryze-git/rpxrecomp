@@ -268,7 +268,7 @@ check: check-barista
 check-barista: $(BUILD)/barista_test
 	$<
 
-$(BUILD)/barista_test: barista_test.cpp ../runtime/barista.cpp ../runtime/barista.h ../runtime/display_gamepad.h ../runtime/pad_input.h
+$(BUILD)/barista_test: barista_test.cpp ../runtime/barista.cpp ../runtime/barista.h ../runtime/drc_report.h ../runtime/display_gamepad.h ../runtime/pad_input.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ barista_test.cpp ../runtime/barista.cpp $(shell pkg-config --cflags --libs sdl3) -lpthread
 endif
