@@ -33,7 +33,8 @@ make test-core
 ```
 
 This target uses the tools on your PATH. You need current stable Rust with Cargo (edition 2024),
-GCC and G++ with GNU C2x and C++20 support, GNU Make, binutils, Python 3 and Pillow.
+GCC 15 or newer, G++ with C++20 support, GNU Make, binutils, Python 3 and Pillow.
+The Rust tests invoke `cc` directly to compile generated C that uses `musttail`.
 With Nix, run `make shell` first. No console files, Vulkan driver or display are needed.
 For a smaller first run, `cargo test --locked` runs the Rust tests, some of which compile C.
 
