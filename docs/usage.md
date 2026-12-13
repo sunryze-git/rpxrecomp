@@ -205,13 +205,16 @@ Opening Cafe without arguments also lists these bundles by RPX name. Each starts
 without a NAND title installation. List extra RPLs after the RPX as described below.
 
 `cargo test --test homebrew` builds and analyzes the fixtures when devkitPPC, wut and
-`elf2rpl` are available. Otherwise the test skips. To use a separate Nix development shell
-for the toolchain and build runnable copies of the fixtures, run
+`elf2rpl` are available. Otherwise the test skips. With `DEVKITPRO` set and the toolchain
+on your PATH, run the test and build runnable copies of the fixtures with
 
 ```sh
-scripts/shell.sh env WIIU_FLAKE="$HOME/flake#wiiu" cargo test --test homebrew
-nix develop ~/flake#wiiu --command bash tests/homebrew/build.sh build/homebrew
+cargo test --test homebrew
+bash tests/homebrew/build.sh build/homebrew
 ```
+
+If the toolchain lives in a separate Nix dev shell, set `WIIU_FLAKE` to its flake reference
+when running the Cargo test. The test runs the fixture build inside that shell.
 
 ### Libraries loaded at run time
 

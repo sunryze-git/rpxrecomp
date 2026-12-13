@@ -1,5 +1,21 @@
 build/
 target/
 
+# Local worktrees and per-machine settings
+/.claude/worktrees/
+/.claude/settings.local.json
+/.worktrees/
+
+# Local console inputs and generated bundles
+/dumps/
+/storage_mlc01/
+/storage_slc01/
+/nand/
+/fw.img
+/fw-body.bin
+/otp.bin
+/seeprom.bin
+/bundles/
+
 __pycache__/
 *.py[cod]
