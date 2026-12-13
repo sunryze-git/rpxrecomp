@@ -197,6 +197,11 @@ RECOMP_PRESS='0040,150' build/recomp/host/cafe build/recomp/bundles/example
 ```
 
 Qt does not see SDL's events. In Qt mode, a thread of the host reads the controllers and asks
+Vibration: `VPADControlMotor` plays the program's pattern (one bit per 1/60 s, high bit first, played
+once) on every connected controller with rumble, but only while the guest has the input. `VPADStopMotor`
+ends it. The pattern's bit rate is assumed, and the console's vibration setting is not consulted.
+The Steam Controller needs no setup: SDL opens it as a gamepad with its gyro, accelerometer and rumble.
+
 `cafe_ui_input_target` where they go: to the guest while a view of it has the keyboard focus (written
 straight into `g_input`), to the menu while the window is active and the menu has the focus, and nowhere
 while no window is active. For the menu the host calls `cafe_ui_key`, which delivers a `Qt::Key` event

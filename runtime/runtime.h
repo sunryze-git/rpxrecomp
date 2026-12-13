@@ -228,6 +228,7 @@ struct InputState {
     // Keyboard buttons and controller buttons are kept apart so neither releases the other's.
     std::atomic<uint32_t> buttons{0};
     display::pad::Controller controller;
+    display::pad::Rumble rumble;
     std::atomic<bool> touched{false};
     // Touch position in the 1280x720 space the calibrated touch functions report.
     std::atomic<int> touch_x{0}, touch_y{0};

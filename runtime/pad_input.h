@@ -1,9 +1,11 @@
 #pragma once
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <vector>
 
 namespace display::pad {
 
@@ -112,6 +114,30 @@ public:
         }
         if (motion) result.motion = *motion;
         return result;
+    }
+};
+
+// The GamePad's vibration, as VPADControlMotor sets it: a bit pattern, high bit first, one bit per
+// kStep, which plays once.
+class Rumble {
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::microseconds kStep{16667};
+    std::mutex mutex;
+    std::vector<uint8_t> pattern;
+    Clock::time_point start;
+
+public:
+    void play(std::vector<uint8_t> bits, Clock::time_point now = Clock::now()) {
+        std::lock_guard guard(mutex);
+        pattern = std::move(bits);
+        start = now;
+    }
+    void stop() { play({}); }
+    bool on(Clock::time_point now = Clock::now()) {
+        std::lock_guard guard(mutex);
+        if (now < start) return false;
+        size_t bit = (now - start) / kStep;
+        return bit / 8 < pattern.size() && pattern[bit / 8] >> (7 - bit % 8) & 1;
     }
 };
 

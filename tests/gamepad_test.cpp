@@ -357,6 +357,14 @@ void test_virtual_controller() {
         desc.sensors = sensors;
         desc.nsensors = 2;
         desc.SetSensorsEnabled = [](void *, bool) { return true; };
+        struct Motors {
+            uint16_t low = 0, high = 0;
+        } motors;
+        desc.userdata = &motors;
+        desc.Rumble = [](void *user, Uint16 low, Uint16 high) {
+            *static_cast<Motors *>(user) = {low, high};
+            return true;
+        };
         SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
         CHECK(id != 0);
         if (id) {
@@ -399,6 +407,10 @@ void test_virtual_controller() {
             auto turned = pads.motion(state, MotionMode::Auto, true, SDL_GetTicksNS());
             CHECK(std::abs(turned.acc.z + std::cos(Motion::pitch)) < 1e-5f && turned.acc.y > 0);
             CHECK((turned.gyro + Motion{}.acc * 0.5f).length() < 1e-5f);
+            pads.rumble(true);
+            CHECK(motors.low && motors.high);
+            pads.rumble(false);
+            CHECK(!motors.low && !motors.high);
             SDL_CloseJoystick(joystick);
             SDL_DetachVirtualJoystick(id);
             SDL_PumpEvents();

@@ -164,6 +164,18 @@ int main() {
     assert(call(impl_WPADSaveConfig) && ucdb().read("rmtCfg.volume", 1)[0] == 60);
     call(impl_WPADEnableMotor, {1});
     assert(call(impl_WPADIsMotorEnabled) == 1);
+    using namespace std::chrono_literals;
+    st8(0x90, 0xA0);
+    st8(0x91, 0x01);
+    call(impl_VPADControlMotor, {0, 0x90, 2});
+    assert(g_input.rumble.on());
+    call(impl_VPADStopMotor, {0});
+    assert(!g_input.rumble.on());
+    display::pad::Rumble rumble;
+    const auto t0 = std::chrono::steady_clock::now();
+    rumble.play({0xA0, 0x01}, t0);
+    assert(rumble.on(t0) && !rumble.on(t0 + 17ms) && rumble.on(t0 + 34ms) && !rumble.on(t0 + 51ms));
+    assert(!rumble.on(t0 + 16 * 17ms - 1ms) && rumble.on(t0 + 16 * 17ms - 17ms) && !rumble.on(t0 + 17 * 17ms));
     assert(call(impl_CCRSysSetLCDMode, {5}) == 0);
     assert(call(impl_CCRSysSetCurrentLCDMode, {6}) == UINT32_MAX);
     assert(call(impl_CCRSysGetCurrentLCDMode, {0x80}) == 0 && ld32(0x80) == 5);

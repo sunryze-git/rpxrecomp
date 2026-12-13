@@ -60,9 +60,16 @@ HLE_UNLOCKED(VPADGetGyroZeroDriftMode) {
     if (ARG(1)) st32(ARG(1), g_drc.gyro_zero_drift.load(std::memory_order_relaxed));
 }
 
-// The GamePad has no rumble motor here.
-HLE_UNLOCKED(VPADControlMotor) { RETURN(0); }
-HLE_UNLOCKED(VPADStopMotor) {}
+// The host vibrates the controllers that can. The system's vibration setting is not consulted.
+HLE_UNLOCKED(VPADControlMotor) {
+    if (ARG(0) == 0 && ARG(1)) {
+        const uint8_t *bits = MEM(ARG(1));
+        g_input.rumble.play({bits, bits + (ARG(2) & 0xFF)});
+    }
+}
+HLE_UNLOCKED(VPADStopMotor) {
+    if (ARG(0) == 0) g_input.rumble.stop();
+}
 
 HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(0); }
 HLE_UNLOCKED(VPADSetLcdMode) {

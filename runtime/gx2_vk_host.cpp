@@ -108,6 +108,7 @@ struct Session {
         auto state = pad::orient(router.update(pads.state(tuned), target, SDL_GetTicks(), keys), tuned);
         auto motion = pads.motion(state, tuned.motion, target == pad::Target::Guest, SDL_GetTicksNS());
         on_pad(state, motion);
+        pads.rumble(target == pad::Target::Guest && g_input.rumble.on());
         for (const auto &key : keys) send(key);
     }
 };

@@ -323,6 +323,13 @@ class Gamepads {
     bool started = false;
     SDL_JoystickID sensor_pad = 0;
     Aim aim;
+    bool rumbling = false;
+
+    void rumble_pad(SDL_Gamepad *pad, bool on) {
+        // The strength and the duration cap a pattern that stays on; stopping is explicit.
+        if (on) SDL_RumbleGamepad(pad, 0x8000, 0xC000, 60'000);
+        else SDL_RumbleGamepad(pad, 0, 0, 0);
+    }
 
     void select_sensor() {
         for (const auto &[id, pad] : open) {
@@ -337,8 +344,10 @@ class Gamepads {
 
     void add(SDL_JoystickID id) {
         if (open.contains(id)) return;
-        if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) open[id] = gamepad;
-        else SDL_Log("Cannot open the controller: %s", SDL_GetError());
+        if (SDL_Gamepad *gamepad = SDL_OpenGamepad(id)) {
+            open[id] = gamepad;
+            if (rumbling) rumble_pad(gamepad, true);
+        } else SDL_Log("Cannot open the controller: %s", SDL_GetError());
         if (!sensor_pad) select_sensor();
     }
 
@@ -364,6 +373,12 @@ public:
     bool available() const { return started; }
     bool connected() const { return !open.empty(); }
     void drag(float dx, float dy) { aim.drag(dx, dy); }
+    // Vibrates every controller that can, or stops them. Only a change reaches the controllers.
+    void rumble(bool on) {
+        if (on == rumbling) return;
+        rumbling = on;
+        for (const auto &[id, gamepad] : open) rumble_pad(gamepad, on);
+    }
     Motion motion(PadState &pad, MotionMode source, bool guest, uint64_t now) {
         if (source == MotionMode::Auto && !sensor_pad) source = MotionMode::Mouse;
         return aim.update(pad, source, guest, now);
