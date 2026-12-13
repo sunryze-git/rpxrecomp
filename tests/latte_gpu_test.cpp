@@ -794,6 +794,28 @@ void subpage_cpu_write(latte::Processor &cp) {
     check_case(0x20000,gx2::kInvalidateTexture,true);
 }
 
+// A CPU write elsewhere on a page the target only partly covers must not discard the GPU pixels.
+void shared_page_cpu_write(latte::Processor &cp) {
+    constexpr uint32_t base = 0x18800, other = 0x18000;
+    const auto s = fixture_surface(base);
+    std::fill_n(MEM(other),uint32_t(s.image_size)+0x1000,uint8_t(23));
+    auto &backend = gx2::renderer();
+    submit_triangle(cp,true,0,base,false);
+    backend.submit_work(true);
+    st8(other,7);
+    backend.invalidate(gx2::kInvalidateTexture,base,s.image_size);
+    backend.store_surface(s);
+    assert(MEM(other)[0] == 7);
+    assert(MEM(base)[0] == 0 && MEM(base)[1] == 255 && MEM(base)[2] == 0 && MEM(base)[3] == 255);
+    // A write that changes the target's own bytes still wins.
+    submit_triangle(cp,false,0,base,false);
+    backend.submit_work(true);
+    st8(base,9);
+    backend.invalidate(gx2::kInvalidateTexture,base,s.image_size);
+    backend.store_surface(s);
+    assert(MEM(base)[0] == 9);
+}
+
 // Storing a target that ends mid-page must not drop an adjacent target's GPU pixels on that shared
 // page, nor hide an unannounced CPU write to an adjacent or overlapping target on that page.
 void adjacent_target_store(latte::Processor &cp) {
@@ -5165,6 +5187,7 @@ int main(int argc, char **argv) {
             else if (name == "cpu-target-rebind") cpu_target_rebind(cp);
             else if (name == "unannounced-cpu-write") unannounced_cpu_write(cp);
             else if (name == "subpage-cpu-write") subpage_cpu_write(cp);
+            else if (name == "shared-page-cpu-write") shared_page_cpu_write(cp);
             else if (name == "adjacent-target-store") adjacent_target_store(cp);
             else if (name == "shrunk-target-coverage") shrunk_target_coverage();
             else if (name == "foreground-free-area-discard") foreground_free_area_discard(cp);
