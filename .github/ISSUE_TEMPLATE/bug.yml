@@ -1,7 +1,7 @@
 name: Bug report
 description: Report a build failure, crash or incorrect behavior across the project.
 type: Bug
-labels: [bug, needs triage]
+labels: [needs triage]
 body:
   - type: markdown
     attributes:
