@@ -1,7 +1,7 @@
 name: Performance regression
 description: Report a slowdown or increased resource use compared with an earlier build.
 type: Bug
-labels: [bug, performance, regression, needs triage]
+labels: [performance, regression, needs triage]
 body:
   - type: markdown
     attributes:
