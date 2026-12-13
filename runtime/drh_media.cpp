@@ -25,6 +25,7 @@ constexpr size_t kWidth = bd::DrcVideoWidth, kHeight = bd::DrcVideoHeight, kRawF
 constexpr size_t kMaxVideoPayload = 1694;
 // Real-console PCM: 416 stereo frames at 48 kHz (1664 bytes per packet).
 constexpr size_t kAudioSamplesPerPacket = 416 * 2;
+constexpr size_t kMaxQueuedSamples = 48000 * 2 / 25;
 constexpr auto kAudioPacketPeriod = std::chrono::nanoseconds(416 * 1000000000ULL / 48000);
 constexpr auto kVideoFramePeriod = 16683us;
 // Without an IDR for this many frames the next one is forced, as the reference chain is never long.
@@ -382,6 +383,8 @@ void Media::audio_loop(std::atomic_bool &halt) {
         if (halt) break;
         display::barista::audio.take(chunk);
         samples.insert(samples.end(), chunk.begin(), chunk.end());
+        // Keep at most 40 ms so that latency cannot build up when the guest runs ahead of the packet clock.
+        if (samples.size() > kMaxQueuedSamples) samples.erase(samples.begin(), samples.end() - kMaxQueuedSamples);
         // A short queue plays what it has and pads the packet with silence.
         const size_t count = std::min(samples.size(), kAudioSamplesPerPacket);
         std::fill(pcm.begin(), pcm.end(), 0);

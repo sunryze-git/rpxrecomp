@@ -213,7 +213,7 @@ struct Transport::Impl {
     Peer ports;
     InputHandler on_input;
     std::thread thread;
-    std::atomic_bool stopping{false}, associated{false}, ready{false}, session{false}, link_reset{false};
+    std::atomic_bool stopping{false}, associated{false}, left{false}, ready{false}, session{false}, link_reset{false};
     std::atomic_bool resync{false}, waiting{true}, battery_valid{false};
     std::atomic_uint8_t battery{0}, power_status{0}, volume{0};
     std::atomic_uint64_t retries{0}, timeouts{0}, input_packets{0}, video_sent{0}, audio_sent{0},
@@ -223,6 +223,7 @@ struct Transport::Impl {
     std::atomic_uint64_t brightness_generation{0};
     std::atomic_bool refresh_uic{false};
 
+    std::mutex stop_mutex;
     mutable std::mutex mutex; // submitted and closed
     std::deque<Request> submitted;
     bool closed = false;
@@ -293,6 +294,8 @@ struct Transport::Impl {
     void stop() {
         stopping = true;
         poke();
+        if (std::this_thread::get_id() == thread.get_id()) return; // From a callback: the worker exits on its own.
+        std::lock_guard guard(stop_mutex);
         if (thread.joinable()) thread.join();
     }
 
@@ -373,6 +376,7 @@ struct Transport::Impl {
             calibration = {};
         }
         refresh_uic = true;
+        brightness_done = 0;
         if (active) Complete(active->done, kCdcNoDevice);
         for (auto &transaction : queue) Complete(transaction.done, kCdcNoDevice);
         active.reset();
@@ -539,7 +543,12 @@ struct Transport::Impl {
         Transaction *transaction = find(query_type, sequence);
         if (!transaction) return true; // Stale or duplicate.
         if (type == 1) {
-            if (size == 0) transaction->stage = Stage::AwaitingReply;
+            // Once acked, the query is only resent after Barista's one second, not the short generic interval.
+            if (size == 0 && transaction->stage == Stage::AwaitingAck) {
+                transaction->stage = Stage::AwaitingReply;
+                transaction->next_due = std::max(transaction->next_due,
+                                                 std::min(transaction->last_sent + kCommandTimeout, transaction->deadline));
+            }
             return true;
         }
         if (type != 2) return true;
@@ -603,7 +612,7 @@ struct Transport::Impl {
         socklen_t source_size = sizeof source;
         const ssize_t count = recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr *>(&source), &source_size);
         if (count <= 0) return false;
-        if (source.sin_addr.s_addr != peer.sin_addr.s_addr) return true;
+        if (source.sin_addr.s_addr != peer.sin_addr.s_addr || left) return true;
         const std::span<const uint8_t> payload(buffer.data(), size_t(count));
         switch (channel) {
         case Channel::Command:
@@ -754,6 +763,7 @@ std::optional<std::vector<uint8_t>> Transport::input(std::chrono::milliseconds *
 
 void Transport::set_associated(bool associated) {
     impl_->associated = associated;
+    impl_->left = !associated;
     if (!associated) {
         impl_->link_reset = true;
         impl_->poke();
@@ -786,10 +796,15 @@ TransportStats Transport::stats() const {
 void Transport::set_lcd_brightness(uint8_t level) {
     impl_->requested_brightness = uint8_t(std::clamp<int>(level, 1, 5));
     ++impl_->brightness_generation;
+    impl_->poke();
 }
-void Transport::set_camera_enabled(bool enabled) { impl_->requested_camera = enabled ? MediaSwitch::On : MediaSwitch::Off; }
+void Transport::set_camera_enabled(bool enabled) {
+    impl_->requested_camera = enabled ? MediaSwitch::On : MediaSwitch::Off;
+    impl_->poke();
+}
 void Transport::set_microphone_enabled(bool enabled) {
     impl_->requested_microphone = enabled ? MediaSwitch::On : MediaSwitch::Off;
+    impl_->poke();
 }
 
 } // namespace drh

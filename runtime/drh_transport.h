@@ -38,14 +38,15 @@ public:
     Transport(const Transport &) = delete;
     Transport &operator=(const Transport &) = delete;
 
-    // Completes queued and in-flight commands with kCdcCancelled and joins the worker.
+    // Completes queued and in-flight commands with kCdcCancelled and joins the worker. Called from a
+    // callback it only asks the worker to exit.
     void stop();
 
     LinkStatus status() const override;
     // Command results: a reply is matched by sequence and by the txid the transport assigned. The
-    // first retransmission follows after min(1 s, timeout / 3); the command times out `timeout`
-    // after submission. A command still pending when the link drops completes with kCdcNoDevice;
-    // one submitted after stop() completes inline with kCdcCancelled.
+    // query is resent after min(1 s, timeout / 3) until the GamePad acks it, then every second. The
+    // command times out `timeout` after submission. A command still pending when the link drops
+    // completes with kCdcNoDevice; one submitted after stop() completes inline with kCdcCancelled.
     void command(std::vector<uint8_t> packet, std::chrono::milliseconds timeout,
                  std::function<void(CdcReply)> done) override;
     std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *age = nullptr) const override;
