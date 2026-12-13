@@ -4,9 +4,28 @@ Bug reports, tests, documentation, fixes and new features are welcome. Search ex
 and pull requests before starting. For a larger change, open an issue first to agree on the
 problem, scope and how to test it. Small fixes can go straight to a pull request.
 
-## First checkout
+## Start a branch
 
-Fork the repository, clone your fork and create a branch from an up-to-date `main`.
+Everyone, including maintainers, submits changes through pull requests to `main`.
+Start each independent change from the latest upstream `main` to keep unrelated local work
+out of the review.
+
+If you use a fork, clone it and add the project as a remote once:
+
+```sh
+git remote add upstream https://github.com/sunryze-git/rpxrecomp.git
+```
+
+Then start a topic branch. Replace `fix-ppc-rounding` with a name for your change.
+If you cloned the project directly and have write access, use `origin` in place of `upstream`.
+
+```sh
+git fetch upstream
+git switch -c fix-ppc-rounding upstream/main --no-track
+```
+
+## First checks
+
 On Linux x86_64, run the same checks as CI from the repository root:
 
 ```sh
@@ -60,6 +79,27 @@ Keep each PR focused on one problem and split independent changes into separate 
 Match the surrounding code and use rustfmt for changed Rust code. Leave unrelated formatting
 alone. Keep comments short and limited to constraints the code cannot show.
 
-Target `main`. Link the issue if there is one, explain the behavior change and include test
-commands and results. For a UI change, describe the interaction and expected result so a reviewer
-can repeat it. Check the diff for accidental files before pushing.
+Review the commits and files that will appear in the PR, then push your branch to your fork
+or the project. Use the same remote substitution as above.
+
+```sh
+git log --oneline upstream/main..HEAD
+git diff --check upstream/main...HEAD
+git diff upstream/main...HEAD
+git push -u origin HEAD
+```
+
+Open a PR against the project's `main`. Link the issue if there is one, explain the behavior
+change and include test commands and results. For a UI change, describe the interaction and
+expected result so a reviewer can repeat it. Push follow-up commits to the same branch.
+
+## Reviewing and merging
+
+Review the full diff, reproduce the reported behavior where possible and check the tests cover
+the change. Call out blocking issues separately from optional suggestions. Keep design decisions
+and the reason for any skipped checks in the PR.
+
+Maintainers merge through GitHub when CI passes and blocking feedback is resolved. Check the
+latest revision after follow-up commits. For changes outside CI coverage, look for the relevant
+manual or hardware test results before merging. If a regression needs a revert, send it through
+a focused PR that links the original change.
