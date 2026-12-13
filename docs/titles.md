@@ -1,0 +1,50 @@
+# Title compatibility
+
+The titles this project has been run against, with where each one stands. Status comes from boot
+surveys and fixes recorded in the project's task list, last updated 2026-12-12. "Direct" means
+launched from Cafe's library, "from Menu" means launched by the Wii U Menu the way the console does.
+
+| Status | Meaning |
+|---|---|
+| Works | Reaches its main screen and is usable |
+| Partial | Runs, with a known fault or a missing feature |
+| Needs the Menu | Only starts when the Wii U Menu launches it |
+| Broken | Does not get past boot |
+| Unchecked | No result since the last relevant fix |
+
+## Games
+
+| Title | Title ID | Status | Notes |
+|---|---|---|---|
+| Splatoon | `0005000010176900` | Partial | Boots and reaches the tutorial. Occlusion queries never complete, so swimming in ink fails. The tutorial freezes at "Reset the camera with Y" (SNRYZ-213). Inkling skin and clothes look too glossy, and scene brightness changes with internal resolution |
+| Mario Kart 8 | `000500001010EC00` | Works | Title screen and menus render. A boot crash in `SaveDataManager` on one `main` build did not reproduce on later builds (SNRYZ-206) |
+| New Super Mario Bros. U | `0005000010101D00` | Works | Boots. No faults are recorded in the task list |
+| BIT.TRIP Presents... Runner2 | `000500001011AF00` | Unchecked | Its ticket is fake-signed. Fake-signed tickets are accepted since SNRYZ-200, and the title has not been rechecked since |
+
+## System titles
+
+| Title | Title ID | Status | Notes |
+|---|---|---|---|
+| Wii U Menu | `0005001010040100` | Works | The default title. Launches the others |
+| HOME Menu | `000500301001010A` | Needs the Menu | Runs only as root's process 5, opened with the HOME button |
+| System Settings | `0005001010047100` | Works | Shows the system version when the NAND has the version title |
+| Mii Maker | `000500101004A100` | Works | |
+| Parental Controls | `0005001010048100` | Works | |
+| User Settings | `0005001010049100` | Works | |
+| Notifications | `000500101004D100` | Works | |
+| Daily Log | `000500101004C100` | Works | Play records written before the timestamp fix keep bad dates |
+| Download Management | `000500301001810A` | Works | Overlay applet |
+| Internet Browser | `000500301001210A` | Partial | Loads `https://example.com`. Google's start page crashes in the page engine (SNRYZ-191) |
+| Friend List | `000500301001510A` | Partial | Shows its error screen, since the local accounts have no Nintendo Network ID |
+| Miiverse | `000500301001610A` | Partial | Starts, but its online features need Nintendo Network, which is gone |
+| Nintendo eShop | `000500301001410A` | Partial | Starts with a valid network time, then stops at error 111-1809 when it connects |
+| Wii U Chat | `000500101005A100` | Needs the Menu | Reads the frame the Menu saved, and the Menu asks for an NNID first |
+| Health and Safety Information | `000500101004E100` | Unchecked | The screen stayed black on one NAND, where the title was the homebrew payload loader |
+
+Not built by `make system`: System Updater, Account Settings, System Transfer and the Wii U Electronic
+Manual.
+
+## Keeping this current
+
+Update a row when a fix or a regression changes what a title does, and put the task ID in the notes
+so the claim can be traced. Move the date at the top only after rechecking, not when editing a note.
