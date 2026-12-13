@@ -1,6 +1,7 @@
 // GamePad hardware services: vpad extras, vpadbase, nn_ccr and nsysccr (pairing and settings), mic.
 // The simulated console has one GamePad on channel 0, already paired and with no TV remote set up.
 // Its microphone produces silence: it never reports captured data.
+#include "drh_backend.h"
 #include "runtime.h"
 #include "ucdb.h"
 #include <atomic>
@@ -11,7 +12,6 @@ namespace {
 
 // Values as wut's vpad/input.h and mic/mic.h number them.
 constexpr uint32_t kGyroZeroDriftStandard = 1;
-constexpr uint32_t kPairingFinished = 0;
 constexpr int32_t kNoRemoteInfo = -3;
 constexpr int32_t kMicErrorNotOpened = -1, kMicErrorInvalidHandle = -2;
 constexpr int32_t kMicErrorInitFailed = -5, kMicErrorInvalidInstance = -8;
@@ -27,13 +27,14 @@ constexpr const char *kDrcRumble = "DRCCfg.rumble";
 constexpr uint32_t kWlWorkSize = 496;
 ProcessLocal<uint32_t> g_wl_work;
 struct DrcSettings {
-    std::atomic<uint32_t> lcd_power{1}, video_quality{0};
+    std::atomic<uint32_t> video_quality{0};
     std::atomic<uint32_t> gyro_zero_drift{kGyroZeroDriftStandard};
     std::atomic<uint32_t> language{1};
     std::atomic<uint16_t> notification_read_count{0};
-    std::atomic<uint32_t> lcd_mode{1}, cabc_mode{0};
 };
 DrcSettings g_drc;
+// The LCD, NFC and pairing state is the virtual DRH's (drh_backend.h), shared with /dev/ccr_cdc.
+drh::Backend &drh_backend() { return drh::Backend::get(); }
 
 // The handle of a microphone is its instance number.
 struct Microphone {
@@ -74,18 +75,30 @@ HLE_UNLOCKED(VPADStopMotor) {
 HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(0); }
 HLE_UNLOCKED(VPADSetLcdMode) {
     if (ARG(0)) RETURN(-1);
-    g_drc.lcd_power = uint8_t(ARG(1));
+    drh_backend().set_lcd_power(uint8_t(ARG(1)));
     RETURN(0);
 }
-HLE_UNLOCKED(VPADBASEGetLCDStatus) { RETURN(g_drc.lcd_power.load()); }
+HLE_UNLOCKED(VPADBASEGetLCDStatus) { RETURN(drh_backend().lcd_power()); }
 HLE_UNLOCKED(VPADBASEIsInit) { RETURN(1); }
-HLE_UNLOCKED(VPADBASEGetTVMenuStatus) { RETURN(0); }
+HLE_UNLOCKED(VPADBASEGetTVMenuStatus) { RETURN(drh_backend().tv_menu()); }
 HLE_UNLOCKED(VPADGetTVMenuStatus) { impl_VPADBASEGetTVMenuStatus(c); }
-// No tag reader is attached to the virtual GamePad.
-HLE_UNLOCKED(VPADBASEGetNFCStatus) { RETURN(0); }
+// No tag reader is attached to the virtual GamePad. A physical one reports its status in the input
+// report and takes the NFC requests that read.
+HLE_UNLOCKED(VPADBASEGetNFCStatus) { RETURN(drh_backend().nfc_status()); }
 HLE_UNLOCKED(VPADBASEClearNFCEvent) {}
 HLE_UNLOCKED(VPADBASEClearNFCMode) {}
-HLE_UNLOCKED(CCRCDCPerNfcControl) { RETURN(-1); }
+// (destination, request, request size, reply, reply size)
+HLE_UNLOCKED(CCRCDCPerNfcControl) {
+    constexpr uint32_t kMaxRequest = 2048;
+    drh::Backend &backend = drh_backend();
+    if (!backend.has_link() || ARG(0) > 3 || (ARG(2) && !ARG(1)) || ARG(2) > kMaxRequest) RETURN(-1);
+    const uint8_t *request = ARG(1) ? MEM(ARG(1)) : nullptr;
+    drh::Answer answer = backend.perform_wait(516, drh::Dest(ARG(0)), {request, request + ARG(2)});
+    if (answer.result) RETURN(answer.result);
+    if (answer.payload().size() > ARG(4) || (!answer.payload().empty() && !ARG(3))) RETURN(drh::kReplyTooLong);
+    if (!answer.payload().empty()) memcpy(MEM(ARG(3)), answer.payload().data(), answer.payload().size());
+    RETURN(0);
+}
 
 // The nn_ccr functions return 0 on success. The program retries a call that returns -1.
 // nsysccr 0x02003cdc reads all ten items, falling back to 0x02003c6c on a missing file.
@@ -107,8 +120,7 @@ HLE_UNLOCKED(CCRSysExit) {}
 HLE(CCRSysInitializeSettings) {
     g_drc.gyro_zero_drift.store(kGyroZeroDriftStandard, std::memory_order_relaxed);
     g_drc.language.store(1, std::memory_order_relaxed);
-    g_drc.lcd_mode = 1;
-    g_drc.cabc_mode = 0;
+    drh_backend().reset_lcd_settings();
     ucdb().set_u32(kDrcRumble, 1);
     ucdb().set_u32(kDrcAudioMode, 2);
     ucdb().set_u32(kDrcMessageLedMode, 1);
@@ -155,24 +167,25 @@ HLE_UNLOCKED(CCRSysNeedsDRCFWUpdate) {
 }
 HLE_UNLOCKED(CCRSysSetSystemTime) { RETURN(0); }
 
-// The simulated GamePad keeps its LCD settings for the run, without a separate EEPROM.
+// The simulated GamePad keeps its LCD settings for the run, without a separate EEPROM. A physical one
+// takes the mode as its brightness level.
 HLE_UNLOCKED(CCRSysGetCurrentLCDMode) {
-    if (ARG(0)) st32(ARG(0), g_drc.lcd_mode);
+    if (ARG(0)) st32(ARG(0), drh_backend().lcd_mode());
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetCurrentLCDMode) {
     if (ARG(0) < 1 || ARG(0) > 5) RETURN(-1);
-    g_drc.lcd_mode = ARG(0);
+    drh_backend().set_lcd_mode(ARG(0));
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetLCDMode) { impl_CCRSysSetCurrentLCDMode(c); }
 HLE_UNLOCKED(CCRSysGetLCDCabcMode) {
-    if (ARG(0)) st32(ARG(0), g_drc.cabc_mode);
+    if (ARG(0)) st32(ARG(0), drh_backend().cabc_mode());
     RETURN(0);
 }
 HLE_UNLOCKED(CCRSysSetLCDCabcMode) {
     if (ARG(0) > 1) RETURN(-1);
-    g_drc.cabc_mode = ARG(0);
+    drh_backend().set_cabc_mode(ARG(0));
     RETURN(0);
 }
 HLE(CCRSysGetRumbleMode) {
@@ -252,7 +265,7 @@ HLE(CCRSysSetMessageLEDMode) {
 HLE_UNLOCKED(CCRSysStartPairing) { RETURN(0); }
 HLE_UNLOCKED(CCRSysStopPairing) { RETURN(0); }
 HLE_UNLOCKED(CCRSysInvalidatePairing) { RETURN(-1); }
-HLE_UNLOCKED(CCRSysGetPairingState) { RETURN(kPairingFinished); }
+HLE_UNLOCKED(CCRSysGetPairingState) { RETURN(drh_backend().pairing_state()); }
 HLE_UNLOCKED(CCRSysGetPincode) {
     if (ARG(0)) st32(ARG(0), 0);
     RETURN(0);
