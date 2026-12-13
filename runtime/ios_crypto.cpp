@@ -323,9 +323,9 @@ int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const u
     }
     int result = rsa_verify(*key, hash, hash_size, signature);
     if (result == 1) return ios::kOk;
-    // Mocha overrides MCP's IOSC_VerifyPubkeySign (0x05052c44). Limit it to ES title signers.
+    // Only MCP's IOSC_VerifyPubkeySign (0x05052c44) for ES title signers accepts a mismatch.
     if (result == 0 && mcp_signature && key->title_signer) {
-        const char *setting = getenv("RECOMP_ALLOW_FAKESIGNED");
+        const char *setting = getenv("RECOMP_ALLOW_UNSIGNED");
         if (!setting || strcmp(setting, "0") != 0) return ios::kOk;
     }
     return kFailCheckValue;

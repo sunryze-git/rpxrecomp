@@ -44,7 +44,7 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
   Dumps carry no ticket, so it writes one for MCP in `slc/rights/ticket/apps`, at the file ES derives
   from the SHA-1 of the title ID, and adds the title to `slc/rights/sys/title.list`. A ticket the
   NAND has, such as the console's own, is kept. The new one has no signature, title key or console
-  ID, which the host accepts while Allow fake-signed titles is on. `install` records the title's
+  ID, which the host accepts while Allow unsigned titles is on. `install` records the title's
   files in `nand.json`, and the bundle is built from the installed copy, as in
   [Building and running](usage.md#title-directories).
 - `migrate` copies saves out of the `vol` directories of the bundles in a directory. It reads
@@ -167,7 +167,7 @@ and leave a partial gzip stream.
 | `RECOMP_IOSU` | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | File for the IOSU processes' system log, each line tagged with the process; default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | Log every IOSU system call with its arguments and result |
-| `RECOMP_ALLOW_FAKESIGNED` | Accept invalid ES ticket and title metadata signatures for installed titles (default `1`). Set to `0` for stock signature checks. |
+| `RECOMP_ALLOW_UNSIGNED` | Accept ES tickets and title metadata whose signatures do not verify (default `1`). Set to `0` to verify them. |
 | `RECOMP_NETWORK` | Set to `0` to keep titles offline: connecting, sending to an address, DNS lookups and listening fail with "network unreachable", so TLS connections fail too, and `nn_ac` does not connect. On by default |
 | `RECOMP_NSSL_VERIFY` | Set to `0` to accept any TLS server certificate. By default a server must chain to a certificate the title added, as on the console |
 | `RECOMP_NET_LOG` | Log socket commands, connections, DNS lookups and TLS handshakes |
@@ -267,8 +267,8 @@ and the close button exit. The UI reaches the host through the
 controller tuning, key bindings and the stylus, all listed in the header) take effect immediately and are stored in
 `~/.config/cafe` by the UI, which sends them all at start. Settings → Advanced holds the engine
 settings that are read once, at start: compatibility mode (`RECOMP_VK_DISABLE_OPTIONAL`), waiting for
-shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`), fake-signed
-titles (`RECOMP_ALLOW_FAKESIGNED`) and internet access (`RECOMP_NETWORK`). At
+shaders (`RECOMP_LATTE_SYNC_SHADERS`), GPU texture decoding (`RECOMP_VK_GPU_DETILE`), unsigned
+titles (`RECOMP_ALLOW_UNSIGNED`) and internet access (`RECOMP_NETWORK`). At
 startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for and
 sets those not already in its environment, so a variable set by hand wins. `restart` re-executes the host
 with its own arguments, and Clear shader cache deletes `~/.cache/rpxrecomp/latte/vulkan` (not a
@@ -378,10 +378,9 @@ Every title but root launches through MCP: the runtime's PowerPC kernel asks MCP
 launch it into the process's RAM partition, as the console's kernel does (`launch_title` in
 `runtime/iosu_ipc.cpp`). That sets the title the process's requests carry, its policies and its file
 system access. MCP requires the title's ES ticket in `slc/rights`. Settings → Advanced → Allow
-fake-signed titles is on by default for NANDs with titles installed by homebrew. The host accepts
-signature mismatches from MCP for tickets (XS) and title metadata (CP or SP), as on a console running
-Mocha. Certificate chains, device IDs and content hashes are still checked. Turn the setting off
-and restart Cafe, or set `RECOMP_ALLOW_FAKESIGNED=0`, to require valid signatures.
+unsigned titles is on by default. The host accepts signature mismatches from MCP for tickets (XS)
+and title metadata (CP or SP). Certificate chains, device IDs and content hashes are still checked.
+Turn the setting off and restart Cafe, or set `RECOMP_ALLOW_UNSIGNED=0`, to require valid signatures.
 A title whose TMD has no certificate chain
 appended, such as Mii Maker, also needs `slc/rights/sys/cert.sys` (copied by `nand init` from
 `system/rights` in the dump).

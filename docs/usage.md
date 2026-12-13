@@ -82,7 +82,7 @@ read at start, and Cafe offers a restart.
 | Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | The menu's theme, corners, transparency and blur, and whether the guest pauses while the menu is open |
 | Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
-| Advanced | Compatibility mode, shader waiting, GPU texture conversion, fake-signed titles, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, unsigned titles, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 The settings are stored in `~/.config/cafe`.
 

@@ -108,8 +108,8 @@ fn ticket_id(record: &[u8]) -> Option<u64> {
 }
 
 /// A ticket for `id` that belongs to no console and carries no signature or title key. The host
-/// accepts the bad signature (`RECOMP_ALLOW_FAKESIGNED`), and the content is already decrypted.
-fn fake_ticket(id: u64) -> Vec<u8> {
+/// accepts it (`RECOMP_ALLOW_UNSIGNED`), and the content is already decrypted.
+fn placeholder_ticket(id: u64) -> Vec<u8> {
     const ISSUER: &[u8] = b"Root-CA00000003-XS0000000c";
     const EXTENSION: [u8; 0x14] = [
         0, 1, 0, 0x14, 0, 0, 0, 0x14, 0, 0, 0, 0x14, 0, 0, 0, 0x14, 0, 0, 0, 0,
@@ -139,7 +139,7 @@ fn add_ticket(rights: &Path, id: u64) -> Result<(), String> {
     {
         return Ok(());
     }
-    file.extend(fake_ticket(id));
+    file.extend(placeholder_ticket(id));
     stage_file(&path, |out| std::io::Write::write_all(out, &file))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -243,8 +243,8 @@ mod tests {
 
     #[test]
     fn a_ticket_file_holds_several_records() {
-        let mut file = fake_ticket(1);
-        file.extend(fake_ticket(2));
+        let mut file = placeholder_ticket(1);
+        file.extend(placeholder_ticket(2));
         let records = tickets(&file);
         assert_eq!(records.len(), 2);
         assert_eq!(

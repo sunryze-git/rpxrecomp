@@ -486,8 +486,8 @@ fn meta_number(meta: &str, name: &str) -> Option<u64> {
     u64::from_str_radix(&value[..value.find('<')?], 16).ok()
 }
 
-/// Aroma's coldboot setup makes Health and Safety, whose program it replaces with its payload loader,
-/// the coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does.
+/// A homebrew setup can make Health and Safety, whose program it replaces with a payload loader, the
+/// coldboot title in system.xml. The NAND boots the installed Wii U Menu, as a stock console does.
 fn boot_the_menu(mlc: &Path, system: &Path) -> io::Result<()> {
     let titles = title::list(&mlc.join("sys/title/00050010")).unwrap_or_default();
     let menu = titles.iter().find_map(|title| {
