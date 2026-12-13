@@ -158,13 +158,19 @@ struct Session {
         std::vector<pad::MenuKey> keys;
         const pad::Tuning tuned = tuning.load();
         auto state = pads.state(tuned);
-        const bool guest = target == pad::Target::Guest;
-        const bool motor = guest && g_input.rumble.on();
         std::optional<pad::Sample> physical;
 #ifdef __linux__
         if (gamepad) {
             physical = gamepad->input(tuned.deadzone);
             if (physical) state = pad::merge(state, physical->pad);
+            // The player holds the real GamePad, so it drives the guest whichever window has the focus.
+            if (physical && target == pad::Target::None) target = pad::Target::Guest;
+        }
+#endif
+        const bool guest = target == pad::Target::Guest;
+        const bool motor = guest && g_input.rumble.on();
+#ifdef __linux__
+        if (gamepad) {
             gamepad->vibrate(motor);
             stream_gamepad();
         }
