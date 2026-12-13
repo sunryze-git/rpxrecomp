@@ -1938,10 +1938,15 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
                 const auto part = plane.page(i);
                 const auto *bytes = mapped_memory(part.addr,part.size);
                 if (!bytes) return true;
+                // A page the plane only partly covers may have been written outside it. Unchanged plane bytes say so.
+                if (part.size < kBlockBytes && baseline && !std::memcmp(bytes,baseline+part.addr,part.size)) {
+                    old.epoch = epoch;
+                    continue;
+                }
                 const auto clipped = intersect(part,range);
                 const bool partial = clipped.addr != part.addr || clipped.size != part.size;
                 const bool outside = partial && outside_differs_from_baseline(part,clipped,bytes,baseline);
-                // A tracked page counts as written even when the CPU restored its old bytes.
+                // A tracked page the plane fully covers counts as written even when the CPU restored its old bytes.
                 if (patches) {
                     patches->push_back(outside ? part : clipped);
                     old.epoch = epoch;
