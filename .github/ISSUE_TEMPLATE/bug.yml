@@ -1,5 +1,7 @@
 name: Bug report
-description: Report a build failure, crash, incorrect behavior or performance regression.
+description: Report a build failure, crash or incorrect behavior across the project.
+type: Bug
+labels: [bug, needs triage]
 body:
   - type: markdown
     attributes:
@@ -31,7 +33,7 @@ body:
     id: result
     attributes:
       label: Expected and actual behavior
-      description: For a slowdown, include measurements for the same scene and settings on both revisions if available.
+      description: Describe what you expected and what happened instead.
     validations:
       required: true
   - type: textarea

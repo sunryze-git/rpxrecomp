@@ -1,5 +1,7 @@
 name: Feature proposal
 description: Discuss a new capability or a larger change before starting work.
+type: Feature
+labels: [enhancement, needs triage]
 body:
   - type: markdown
     attributes:
