@@ -116,6 +116,7 @@ rpxrecomp is not affiliated with or endorsed by Nintendo.
 
 ## License
 
-GPL-2.0-or-later, see [LICENSE](LICENSE).
+Copyright (C) 2026 the rpxrecomp authors. Licensed under GPL-2.0-or-later, either version 2 of
+the License or, at your option, any later version. See [LICENSE](LICENSE).
 
 AI tools were involved in development.
