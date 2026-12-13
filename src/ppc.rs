@@ -132,6 +132,36 @@ pub fn branch_condition(insn: Insn) -> Option<String> {
     }
 }
 
+/// A load-reserve followed by a comparison with zero and a branch while the word is busy.
+pub fn polls_reserved_word(code: &[u32]) -> bool {
+    let [setup @ .., load, compare, branch] = code else {
+        return false;
+    };
+    let (load, compare, branch) = (Insn(*load), Insn(*compare), Insn(*branch));
+    // Some loops form a constant address with li/lis and an optional addi before lwarx.
+    let fixed_address = if setup.is_empty() {
+        load.d() != load.b() && (load.a() == 0 || load.a() != load.d())
+    } else {
+        load.a() == 0
+            && setup.iter().enumerate().all(|(index, &word)| {
+                let insn = Insn(word);
+                insn.d() == load.b()
+                    && insn.a() == if index == 0 { 0 } else { load.b() }
+                    && matches!((index, insn.op()), (0, 14 | 15) | (1, 14))
+            })
+    };
+    load.op() == 31
+        && load.xo() == 20
+        && fixed_address
+        && matches!(compare.op(), 10 | 11)
+        && compare.a() == load.d()
+        && compare.uimm() == 0
+        && branch.op() == 16
+        && !branch.rc()
+        && branch.bo() & 0x1C == 4
+        && branch.bi() == 4 * compare.crf() + 2
+}
+
 /// The register `mflr rD` copies LR into.
 pub fn mflr(word: u32) -> Option<u32> {
     (word & 0xFC1F_FFFF == 0x7C08_02A6).then_some(Insn(word).d())

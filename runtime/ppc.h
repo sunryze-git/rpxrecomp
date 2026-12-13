@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <xmmintrin.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #ifdef _WIN32
 // A null frame makes longjmp restore the registers without an SEH unwind, as _longjmp does on Linux.
@@ -168,6 +171,13 @@ static inline void st64(uint32_t ea, uint64_t v) { PPC_GATHER(ea, v, 8); v = __b
 // A compiler barrier. Recompiled code has one at every backward branch, so a loop that waits for
 // another guest thread to write memory reads it again on each pass. sync, eieio and isync use it too.
 static inline void ppc_barrier(void) { __asm__ volatile("" ::: "memory"); }
+
+// Let a descheduled lock holder run without changing guest scheduling or its reservation.
+static inline void ppc_spin_wait(void) {
+#ifdef __linux__
+    sched_yield();
+#endif
+}
 
 static inline uint64_t f64_bits(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }
 static inline double bits_f64(uint64_t b) { double v; memcpy(&v, &b, 8); return v; }
