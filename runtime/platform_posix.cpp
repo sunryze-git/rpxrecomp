@@ -145,6 +145,16 @@ void describe(Fault &fault, int signal, const siginfo_t *info, const ucontext_t 
     fault.pc = (void *)gregs[REG_RIP];
     fault.register_names = names;
     for (int i = 0; i < 16; i++) fault.registers[i] = (uint64_t)gregs[i];
+#elif defined(__aarch64__)
+    const mcontext_t &machine = context->uc_mcontext;
+    static const char *const names[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                                        "x8", "x9", "x10", "x11", "x12", "x29", "x30", "sp"};
+    fault.pc = (void *)machine.pc;
+    fault.register_names = names;
+    for (int i = 0; i < 13; i++) fault.registers[i] = machine.regs[i];
+    fault.registers[13] = machine.regs[29];
+    fault.registers[14] = machine.regs[30];
+    fault.registers[15] = machine.sp;
 #endif
     char *text = fault.reason;
     size_t size = sizeof fault.reason;
@@ -158,6 +168,9 @@ void describe(Fault &fault, int signal, const siginfo_t *info, const ucontext_t 
         fault.access = error & 16 ? "jump to" : error & 2 ? "write to" : "read from";
         uint64_t sp = gregs[REG_RSP];
         if (fault.address - sp + 0x10000 < 0x20000)
+            snprintf(text, size, "host stack overflow (%s %p)", fault.access, info->si_addr);
+#elif defined(__aarch64__)
+        if (fault.address - context->uc_mcontext.sp + 0x10000 < 0x20000)
             snprintf(text, size, "host stack overflow (%s %p)", fault.access, info->si_addr);
 #endif
     }
