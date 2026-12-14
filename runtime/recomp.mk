@@ -11,7 +11,10 @@ WINDOWS := $(findstring mingw,$(shell $(CC) -dumpmachine))
 # build for another machine; the host refuses a program built for a level its CPU lacks.
 LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
 ifeq ($(origin MARCH),undefined)
-ifdef WINDOWS
+ifneq ($(findstring x86_64,$(shell $(CC) -dumpmachine)),x86_64)
+# Other architectures build for the compiler's default target.
+MARCH :=
+else ifdef WINDOWS
 # The probe cannot run a Windows program.
 MARCH := -march=x86-64
 else

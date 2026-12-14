@@ -6,7 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__x86_64__)
 #include <xmmintrin.h>
+#endif
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -187,7 +189,17 @@ static inline double bits_f64(uint64_t b) { double v; memcpy(&v, &b, 8); return 
 static inline __attribute__((noinline, cold)) double f32_load_nan_(uint32_t b) {
     return bits_f64((uint64_t)(b & 0x80000000u) << 32 | 0x7FF0000000000000ull | (uint64_t)(b & 0x7FFFFFu) << 29);
 }
+#if defined(__aarch64__)
+// FPCR.FZ flushes a denormal single on conversion, so it is widened by integer arithmetic.
+static inline __attribute__((noinline, cold)) double f32_load_denormal_(uint32_t b) {
+    double v = (double)(b & 0x7FFFFFu) * 0x1p-149;
+    return (b & 0x80000000u) ? -v : v;
+}
+#endif
 static inline double f32_load_(uint32_t b) {
+#if defined(__aarch64__)
+    if (__builtin_expect(!(b & 0x7F800000u) && (b & 0x7FFFFFu), 0)) return f32_load_denormal_(b);
+#endif
     float f;
     memcpy(&f, &b, 4);
     double v = f;
@@ -330,7 +342,17 @@ static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 static inline void ppc_apply_rounding(uint32_t fpscr) {
     static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
     fesetround(modes[fpscr & 3]);
+#if defined(__x86_64__)
     _MM_SET_FLUSH_ZERO_MODE((fpscr & FPSCR_NI) ? _MM_FLUSH_ZERO_ON : _MM_FLUSH_ZERO_OFF);
+#elif defined(__aarch64__)
+    // FPCR.FZ (bit 24). Unlike x86 FTZ it also flushes denormal inputs.
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr = (fpscr & FPSCR_NI) ? fpcr | (1ull << 24) : fpcr & ~(1ull << 24);
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+#else
+#error "ppc_apply_rounding needs a flush-to-zero path for this architecture"
+#endif
 }
 
 // A write by mtfsf, mtfsfi, mtfsb0, mtfsb1 or mcrfs. FEX and VX follow the other bits, since these
