@@ -175,6 +175,9 @@ FMA), `x86-64-v2` or the baseline. Every level gives the same results. To build 
 machine, set `MARCH`, for example `MARCH=-march=x86-64 make system` for any x86-64 CPU. The host
 refuses to load a program built for a level its CPU lacks.
 
+On arm64 Linux, such as the Steam Frame, `MARCH` has no default and the generated code uses the
+compiler's default target.
+
 ### Title directories
 
 - The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`).

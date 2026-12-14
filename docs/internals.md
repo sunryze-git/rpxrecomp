@@ -163,6 +163,10 @@ Linux is the primary host. Windows x86-64 builds with MinGW-w64, and under Wine 
 and boots the Wii U Menu to its plaza (see [Windows](usage.md#windows)). It has not been tested on
 Windows itself.
 
+On aarch64 Linux, the `NI` bit of FPSCR sets `FPCR.FZ` where x86 sets flush-to-zero. `FZ` also
+flushes denormal inputs, so `f32_load_` in `runtime/ppc.h` widens a denormal single by integer
+arithmetic. Other operations on denormal doubles may differ from x86 and are not audited.
+
 `runtime/platform.h` holds what the runtime takes from the OS:
 
 | Need | Linux | Windows |
