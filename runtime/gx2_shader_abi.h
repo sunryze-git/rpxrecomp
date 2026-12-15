@@ -1,4 +1,4 @@
-// Shared Vulkan 1.3 shader ABI v2 contract for GX2 shader translation and recording.
+// Shared Vulkan 1.3 shader ABI contract for GX2 shader translation and recording.
 #pragma once
 
 #include <algorithm>
@@ -14,7 +14,7 @@
 
 namespace gx2::abi {
 
-inline constexpr uint32_t kShaderAbiVersion = 4;
+inline constexpr uint32_t kShaderAbiVersion = 5;
 
 // Descriptor sets and bindings.
 inline constexpr uint32_t kBindlessSet = 0;
@@ -35,6 +35,11 @@ inline constexpr uint32_t kSpecIdZRemap = 0;
 inline constexpr uint32_t kSpecIdZClamp = 1;
 inline constexpr uint32_t kSpecIdAlphaTest = 2;
 inline constexpr uint32_t kSpecIdSoftBorder = 3;
+// kSpecIdAlphaTest bits: run the alpha test, discard by DB_ALPHA_TO_MASK at one sample, and the
+// register's OFFSET0-3 in bits 8-15.
+inline constexpr uint32_t kAlphaTestEnable = 1u;
+inline constexpr uint32_t kAlphaToMaskDiscard = 2u;
+inline constexpr uint32_t kAlphaToMaskOffsets = 0xFF00u;
 
 // Sentinel in TextureRecord::sampler_slot and TextureUseDesc::sampler_unit for samplerless fetches.
 inline constexpr uint32_t kSamplerlessSlot = 0xFFFFFFFFu;
@@ -56,8 +61,8 @@ inline constexpr uint32_t kStreamCaptureJobStride = 80;
 inline constexpr uint32_t kConversionJobStride = 80;
 
 inline constexpr uint32_t kMaxColorOutputs = 8;
-// Six user clip planes and the Z plane that stays clipped when only the other is disabled.
-inline constexpr uint32_t kMaxClipDistances = 7;
+// Up to eight distances, including user planes and any one-sided depth clip.
+inline constexpr uint32_t kMaxClipDistances = 8;
 inline constexpr uint32_t kMaxParams = 32;
 inline constexpr uint32_t kMaxAttributes = 32;
 inline constexpr uint32_t kMaxBlocks = 32;
@@ -65,7 +70,7 @@ inline constexpr uint32_t kMaxLoopWords = 32;
 inline constexpr uint32_t kMaxTextureUnits = 16;
 inline constexpr uint32_t kMaxSamplerUnits = 16;
 
-// FetchRecord::format bit layout (bits 14..31 are zero).
+// FetchRecord::format bit layout (bits 15..31 are zero).
 inline constexpr uint32_t kFetchDataFormatShift = 0;
 inline constexpr uint32_t kFetchDataFormatMask = 0x3Fu << kFetchDataFormatShift;
 inline constexpr uint32_t kFetchNumFormatShift = 6;
@@ -76,7 +81,12 @@ inline constexpr uint32_t kFetchEndianMask = 0x3u << kFetchEndianShift;
 inline constexpr uint32_t kFetchEndianEnableBit = 1u << 11;
 inline constexpr uint32_t kFetchIndexModeShift = 12;
 inline constexpr uint32_t kFetchIndexModeMask = 0x3u << kFetchIndexModeShift;
-inline constexpr uint32_t kFetchValidBitsMask = 0x3FFFu;
+// SRF_MODE_ALL NO_ZERO: signed normalized lanes read (2x+1)/(2^n-1).
+inline constexpr uint32_t kFetchSrfNoZeroBit = 1u << 14;
+// What the fetch adds to its index, a FetchIndexOffset.
+inline constexpr uint32_t kFetchIndexOffsetShift = 15;
+inline constexpr uint32_t kFetchIndexOffsetMask = 0x3u << kFetchIndexOffsetShift;
+inline constexpr uint32_t kFetchValidBitsMask = 0x1FFFFu;
 
 // FetchRecord::selectors bit layout (4 x 3-bit component selectors, bits 12..31 are zero).
 inline constexpr uint32_t kFetchSelectorWidth = 3;
@@ -100,6 +110,14 @@ enum class IndexMode : uint32_t {
     Missing = 3,
 };
 
+// Natural adds the base vertex to a vertex index and the start instance to an instance index.
+enum class FetchIndexOffset : uint32_t {
+    Natural = 0,
+    BaseVertex = 1,
+    StartInstance = 2,
+    None = 3,
+};
+
 enum class FetchSelector : uint32_t {
     X = 0,
     Y = 1,
@@ -108,6 +126,104 @@ enum class FetchSelector : uint32_t {
     Zero = 4,
     One = 5,
 };
+
+// How a vertex fetch decodes each lane. Zero supplies a zero before number conversion.
+enum class FetchLaneKind : uint32_t {
+    Int = 0,
+    Half = 1,
+    UFloat = 2,
+    Zero = 3,
+};
+
+// Vertex fetch layout of a data format, packed for shader lookup. Lanes sit back to back from bit 0
+// of the swapped element. Bits 0-19: four 5-bit (width - 1); 20-21: lanes - 1; 22-23: FetchLaneKind;
+// 24-28: element bytes, 0 for formats the fetch leaves unsupported; 29-30: the xor mask of the
+// format's own big-endian byte order; 31: w reads one instead of repeating x.
+inline constexpr uint32_t kFetchDescLanesShift = 20;
+inline constexpr uint32_t kFetchDescKindShift = 22;
+inline constexpr uint32_t kFetchDescBytesShift = 24;
+inline constexpr uint32_t kFetchDescSwapShift = 29;
+inline constexpr uint32_t kFetchDescOneW = 1u << 31;
+
+inline constexpr std::array<uint32_t, 64> kFetchFormatDescs = [] {
+    std::array<uint32_t, 64> t{};
+    auto set = [&](uint32_t format, std::array<uint32_t, 4> widths, uint32_t lanes, FetchLaneKind kind,
+                   uint32_t bytes, uint32_t unit) {
+        uint32_t desc = 0;
+        for (uint32_t k = 0; k < 4; ++k) desc |= ((k < lanes ? widths[k] : 1u) - 1u) << (5u * k);
+        t[format] = desc | (lanes - 1u) << kFetchDescLanesShift | static_cast<uint32_t>(kind) << kFetchDescKindShift |
+                    bytes << kFetchDescBytesShift | (unit - 1u) << kFetchDescSwapShift;
+    };
+    using enum FetchLaneKind;
+    // Depth pairs and these reserved encodings return zero words regardless of number conversion.
+    for (uint32_t format : {0x00, 0x04, 0x11, 0x12, 0x13, 0x14, 0x21, 0x24,
+                            0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3F})
+        set(format, {32}, 1, Zero, 4, 4);
+    set(0x01, {8}, 1, Int, 1, 1);
+    set(0x02, {4, 4}, 2, Int, 1, 1);
+    set(0x03, {8}, 1, Zero, 1, 1);
+    set(0x05, {16}, 1, Int, 2, 2);
+    set(0x06, {16}, 1, Half, 2, 2);
+    set(0x07, {8, 8}, 2, Int, 2, 1);
+    set(0x08, {5, 6, 5}, 3, Int, 2, 2);
+    set(0x09, {5, 5, 6}, 3, Int, 2, 2);
+    set(0x0A, {5, 5, 5, 1}, 4, Int, 2, 2);
+    set(0x0B, {4, 4, 4, 4}, 4, Int, 2, 2);
+    set(0x0C, {1, 5, 5, 5}, 4, Int, 2, 2);
+    // 32-bit components pass their bits through in every number format.
+    set(0x0D, {32}, 1, Int, 4, 4);
+    set(0x0E, {32}, 1, Int, 4, 4);
+    set(0x0F, {16, 16}, 2, Int, 4, 2);
+    set(0x10, {16, 16}, 2, Half, 4, 2);
+    set(0x15, {8}, 1, Zero, 4, 4);
+    set(0x16, {11, 11, 10}, 3, UFloat, 4, 4);
+    set(0x17, {8}, 1, Zero, 4, 4);
+    set(0x18, {10, 11, 11}, 3, UFloat, 4, 4);
+    set(0x19, {10, 10, 10, 2}, 4, Int, 4, 4);
+    set(0x1A, {8, 8, 8, 8}, 4, Int, 4, 1);
+    set(0x1B, {2, 10, 10, 10}, 4, Int, 4, 4);
+    set(0x1D, {32, 32}, 2, Int, 8, 4);
+    set(0x1E, {32, 32}, 2, Int, 8, 4);
+    set(0x1F, {16, 16, 16, 16}, 4, Int, 8, 2);
+    set(0x20, {16, 16, 16, 16}, 4, Half, 8, 2);
+    set(0x22, {32, 32, 32, 32}, 4, Int, 16, 4);
+    set(0x23, {32, 32, 32, 32}, 4, Int, 16, 4);
+    set(0x25, {1}, 1, Int, 4, 4);
+    set(0x26, {1}, 1, Int, 4, 4);
+    set(0x2B, {9, 9, 9}, 3, UFloat, 4, 4);
+    // Undefined on the console. Keep the old reads, with w at one.
+    set(0x2C, {8, 8, 8}, 3, Int, 3, 1);
+    set(0x2D, {16, 16, 16}, 3, Int, 6, 2);
+    set(0x2E, {16, 16, 16}, 3, Half, 6, 2);
+    for (uint32_t format : {0x2Cu, 0x2Du, 0x2Eu}) t[format] |= kFetchDescOneW;
+    set(0x2F, {32, 32, 32}, 3, Int, 12, 4);
+    set(0x30, {32, 32, 32}, 3, Int, 12, 4);
+    return t;
+}();
+
+inline constexpr uint32_t kFetchZeroWords = kFetchFormatDescs[0x11];
+
+struct FetchFormatDesc {
+    std::array<uint32_t, 4> widths{}, shifts{};
+    uint32_t lanes = 0, bytes = 0, swap = 0;
+    FetchLaneKind kind{};
+};
+
+inline constexpr FetchFormatDesc fetch_format_desc(uint32_t data_format) {
+    const uint32_t d = kFetchFormatDescs[data_format & 0x3Fu];
+    FetchFormatDesc desc;
+    uint32_t shift = 0;
+    for (uint32_t k = 0; k < 4; ++k) {
+        desc.widths[k] = ((d >> (5u * k)) & 31u) + 1u;
+        desc.shifts[k] = shift;
+        shift += desc.widths[k];
+    }
+    desc.lanes = ((d >> kFetchDescLanesShift) & 3u) + 1u;
+    desc.kind = static_cast<FetchLaneKind>((d >> kFetchDescKindShift) & 3u);
+    desc.bytes = (d >> kFetchDescBytesShift) & 31u;
+    desc.swap = (d >> kFetchDescSwapShift) & 3u;
+    return desc;
+}
 
 enum class ViewDim : uint8_t {
     D2 = 0,
@@ -156,13 +272,17 @@ enum class GplSubset : uint8_t {
 };
 
 inline constexpr uint32_t pack_fetch_format(uint32_t data_format, FetchNumFormat num_format, bool is_signed,
-                                            uint32_t endian_mode, bool fetch_endian, IndexMode index_mode) {
+                                            uint32_t endian_mode, bool fetch_endian, IndexMode index_mode,
+                                            bool srf_no_zero = false,
+                                            FetchIndexOffset index_offset = FetchIndexOffset::Natural) {
     return ((data_format & 0x3Fu) << kFetchDataFormatShift) |
            ((static_cast<uint32_t>(num_format) & 0x3u) << kFetchNumFormatShift) |
            (is_signed ? kFetchSignedBit : 0u) |
            ((endian_mode & 0x3u) << kFetchEndianShift) |
            (fetch_endian ? kFetchEndianEnableBit : 0u) |
-           ((static_cast<uint32_t>(index_mode) & 0x3u) << kFetchIndexModeShift);
+           ((static_cast<uint32_t>(index_mode) & 0x3u) << kFetchIndexModeShift) |
+           (srf_no_zero ? kFetchSrfNoZeroBit : 0u) |
+           (static_cast<uint32_t>(index_offset) << kFetchIndexOffsetShift);
 }
 
 inline constexpr uint32_t normalize_fetch_selector(uint32_t raw) {
@@ -296,7 +416,7 @@ struct alignas(16) ConversionJobRecord {
 // Compile-time ABI layout and encoding verification.
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4, "IEEE-754 binary32 float required");
 
-static_assert(kShaderAbiVersion == 4);
+static_assert(kShaderAbiVersion == 5);
 static_assert(kBindlessSet == 0 && kBindlessImageBinding == 0 && kBindlessSamplerBinding == 1);
 static_assert(kConversionSet == 1 && kConversionSourceBinding == 0 && kConversionDestBinding == 1);
 static_assert(kSpecIdZRemap == 0 && kSpecIdZClamp == 1 && kSpecIdAlphaTest == 2 && kSpecIdSoftBorder == 3);
@@ -308,7 +428,9 @@ static_assert(kFetchSignedBit == 0x00000100u);
 static_assert(kFetchEndianMask == 0x00000600u);
 static_assert(kFetchEndianEnableBit == 0x00000800u);
 static_assert(kFetchIndexModeMask == 0x00003000u);
-static_assert(kFetchValidBitsMask == 0x00003FFFu);
+static_assert(kFetchSrfNoZeroBit == 0x00004000u);
+static_assert(kFetchIndexOffsetMask == 0x00018000u);
+static_assert(kFetchValidBitsMask == 0x0001FFFFu);
 static_assert(kFetchSelectorsValidMask == 0x00000FFFu);
 
 static_assert(static_cast<uint32_t>(FetchNumFormat::Normalized) == 0);
@@ -530,9 +652,17 @@ inline InlineBlocks inline_blocks(const StageCapabilities &caps) {
     return layout;
 }
 
+// Fetch records after the semantic inputs are indexed by VS instructions.
+struct VertexFetch {
+    uint32_t buffer{}, format{}, offset{};
+    bool no_stride{};
+    bool operator==(const VertexFetch &) const = default;
+};
+
 struct VsReflection {
     uint32_t abi_version = kShaderAbiVersion;
     std::vector<uint32_t> attribute_semantics;
+    std::vector<VertexFetch> vertex_fetches;
     std::vector<VaryingDesc> varyings;
     std::vector<TextureUseDesc> textures;
     StageCapabilities caps{};
@@ -630,7 +760,6 @@ enum class SpirvEmitter : uint8_t {
 
 struct FetchLayout {
     uint32_t format{}, selectors{};
-    bool word_aligned{};
     constexpr bool operator==(const FetchLayout &) const = default;
 };
 
@@ -703,7 +832,7 @@ struct FragmentShaderGplKey {
     uint32_t dynamic_state_mask = 0;
     uint32_t depth_stencil_state_bits = 0;
     uint32_t multisample_samples = 0; // Non-zero only when sample shading is enabled.
-    uint32_t sample_shading_bits = 0;
+    uint32_t sample_shading_bits = 0; // Bit 1: alpha to coverage, kept only with sample shading.
     std::vector<PsInputDesc> inputs;
     std::vector<OutputDesc> outputs;
 
@@ -726,6 +855,7 @@ struct FragmentOutputGplKey {
     uint32_t sample_count = 1;
     uint32_t sample_shading_enable = 0;
     float min_sample_shading = 0.0f;
+    uint32_t alpha_to_coverage = 0;
     uint32_t logic_op_enable = 0;
     uint32_t logic_op = 0;
     uint32_t color_attachment_count = 0;
@@ -791,6 +921,14 @@ inline void VsReflection::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
     append_u32(out, static_cast<uint32_t>(attribute_semantics.size()));
     for (uint32_t s : attribute_semantics) append_u32(out, s);
+    if (!vertex_fetches.empty()) {
+        append_u32(out, 0x80000000u | uint32_t(vertex_fetches.size()));
+        for (const auto &f : vertex_fetches) {
+            append_u32(out, f.buffer);
+            append_u32(out, f.format);
+            append_u32(out, f.offset | (uint32_t(f.no_stride) << 16));
+        }
+    }
     append_u32(out, static_cast<uint32_t>(varyings.size()));
     for (const auto &v : varyings) {
         append_u32(out, v.param);
@@ -872,7 +1010,6 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
         for (const auto &fetch : fetch_formats) {
             append_u32(out, fetch.format);
             append_u32(out, fetch.selectors);
-            append_u32(out, fetch.word_aligned);
         }
     }
 }
@@ -948,6 +1085,7 @@ inline void FragmentOutputGplKey::serialize(std::vector<uint32_t> &out) const {
     uint32_t mss = 0;
     std::memcpy(&mss, &min_sample_shading, sizeof(mss));
     append_u32(out, mss);
+    append_u32(out, alpha_to_coverage);
     append_u32(out, logic_op_enable);
     append_u32(out, logic_op);
     append_u32(out, color_attachment_count);

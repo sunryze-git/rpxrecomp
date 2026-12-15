@@ -202,7 +202,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     VkSpecializationMapEntry vs_offsets[] = {
         {abi::kSpecIdZRemap, 0, 4}, {abi::kSpecIdZClamp, 4, 4}, {abi::kSpecIdSoftBorder, 8, 4}};
     VkSpecializationInfo vs_specialize{3, vs_offsets, sizeof(vs_spec), vs_spec.data()};
-    std::array<uint32_t, 2> ps_spec{s.alpha_test, s.ps_soft_border};
+    std::array<uint32_t, 2> ps_spec{s.alpha_test, s.ps_textures != PsTextureMode::Normal};
     VkSpecializationMapEntry ps_offsets[] = {
         {abi::kSpecIdAlphaTest, 0, 4}, {abi::kSpecIdSoftBorder, 4, 4}};
     VkSpecializationInfo ps_specialize{2, ps_offsets, sizeof(ps_spec), ps_spec.data()};
@@ -255,6 +255,14 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     raster.polygonMode = s.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.depthClampEnable = !dynamic_depth_clamp && s.clamp_z && device.enabled.depthClamp;
     if (!dynamic_provoking && s.provoking_last) raster.pNext = &provoking;
+    VkPipelineRasterizationLineStateCreateInfoEXT line{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
+    const bool bresenham = device.bresenham_lines && ia.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
+                           s.samples == VK_SAMPLE_COUNT_1_BIT && !s.sample_shading && !s.alpha_to_coverage;
+    if (bresenham) {
+        line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT;
+        line.pNext = raster.pNext;
+        raster.pNext = &line;
+    }
     // XY clipping always stays on; this only states the Z clipping depth clamp implies. A dynamic
     // depth clamp keeps the implied rule.
     VkPipelineRasterizationDepthClipStateCreateInfoEXT depth_clip{
@@ -268,6 +276,8 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     ms.rasterizationSamples = s.samples;
     ms.sampleShadingEnable = s.sample_shading;
     ms.minSampleShading = s.sample_shading ? 1.f : 0.f;
+    ms.alphaToCoverageEnable = s.alpha_to_coverage;
+    if (s.sample_mask != ~0u) ms.pSampleMask = &s.sample_mask;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = s.color_count;
@@ -285,6 +295,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     std::vector<VkDynamicState> output_states{VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    if (s.dynamic_sample_mask(device)) output_states.push_back(VK_DYNAMIC_STATE_SAMPLE_MASK_EXT);
     if (dynamic_blend) {
         output_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
         output_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
@@ -403,7 +414,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     const VkSampleCountFlags fragment_samples = s.sample_shading ? s.samples : 0;
     auto fragment_key = make_fragment_shader_gpl_key(ps.reflection,ps_hash,
                                                       0,dynamic_mask(fragment_states.size()),0,fragment_samples,
-                                                      ps_spec[0],ps_spec[1]);
+                                                      ps_spec[0],ps_spec[1],s.alpha_to_coverage);
     auto fragment = [&] {
         std::shared_ptr<Module> module;
         VkShaderModuleCreateInfo mod_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -426,8 +437,12 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         ci.layout = layout;
         return library(ci,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,fragment_states);
     };
-    parallel([&] { parts[1] = cached_library(libraries_lock,libraries[1],words(pre_key),vertex); },
-             [&] { parts[2] = cached_library(libraries_lock,libraries[2],words(fragment_key),fragment); });
+    auto fragment_words = words(fragment_key);
+    if (s.sample_shading) fragment_words.push_back(s.sample_mask);
+    auto pre_words = words(pre_key);
+    if (bresenham) pre_words.push_back(line.lineRasterizationMode);
+    parallel([&] { parts[1] = cached_library(libraries_lock,libraries[1],std::move(pre_words),vertex); },
+             [&] { parts[2] = cached_library(libraries_lock,libraries[2],std::move(fragment_words),fragment); });
     std::array<abi::FragmentOutputAttachmentKey,abi::kMaxColorOutputs> output_attachments{};
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &color = s.colors[i];
@@ -435,11 +450,14 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         else output_attachments[i] = {uint32_t(color.format),color.mask,color.blend_enable,color.blend};
     }
     const uint32_t out_dynamic_mask = 1u | (dynamic_blend ? (7u << 1) : 0u) | (dynamic_logic ? (3u << 4) : 0u) |
-                                      (dynamic_feedback_loop ? (1u << 6) : 0u);
+                                      (dynamic_feedback_loop ? (1u << 6) : 0u) |
+                                      (s.dynamic_sample_mask(device) ? (1u << 7) : 0u);
     auto output_key = make_fragment_output_gpl_key(ps.reflection,s.color_count,output_attachments,s.depth,s.stencil,
         s.samples,s.sample_shading,ms.minSampleShading,dynamic_logic ? false : bool(blend.logicOpEnable),
-        dynamic_logic ? 0u : uint32_t(blend.logicOp),out_dynamic_mask);
-    parts[3] = cached_library(libraries_lock,libraries[3],words(output_key),[&] {
+        dynamic_logic ? 0u : uint32_t(blend.logicOp),out_dynamic_mask,s.alpha_to_coverage);
+    auto output_words = words(output_key);
+    output_words.push_back(s.sample_mask);
+    parts[3] = cached_library(libraries_lock,libraries[3],std::move(output_words),[&] {
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,&rendering};
         ci.pMultisampleState = &ms;
         ci.pColorBlendState = &blend;
@@ -525,6 +543,8 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
         if (!previous || logic_op != previous->logic_op)
             device.cmd_set_logic_op(cmd, logic_op);
     }
+    if (mask_samples && (!previous || mask_samples != previous->mask_samples || sample_mask != previous->sample_mask))
+        device.cmd_set_sample_mask(cmd, mask_samples, &sample_mask);
     if (device.attachment_feedback_loop_dynamic && (!previous || feedback_aspects != previous->feedback_aspects))
         device.cmd_set_attachment_feedback_loop_enable(cmd, feedback_aspects);
     if (device.eds3_blend && color_count > 0) {

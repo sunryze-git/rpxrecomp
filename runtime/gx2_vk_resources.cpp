@@ -639,12 +639,12 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
                              VkExtent2D size) {
     VkImageSubresourceRange source_range{color_aspect,0,1,src_layer,1}, dest_range{color_aspect,0,1,dst_layer,1};
     auto &pipeline = copy_pipelines[{to->format,to->info.samples}];
+    PipelineState state;
+    state.samples = to->info.samples;
     if (!pipeline) {
         const auto numeric = numeric_class(to->format);
         auto [it,fresh] = copy_shaders.try_emplace(numeric);
         if (fresh) it->second = build_fullscreen_copy_recipe(numeric);
-        PipelineState state;
-        state.samples = to->info.samples;
         state.color_count = 1;
         state.colors[0].format = to->format;
         state.colors[0].mask = 15;
@@ -674,6 +674,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     device.cmd_begin_rendering(cmd,&info);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle);
     DrawState dynamic{};
+    if (state.dynamic_sample_mask(device)) dynamic.mask_samples = state.samples;
     dynamic.viewport = {0,0,float(size.width),float(size.height),0,1};
     dynamic.scissor.extent = size;
     dynamic.color_count = 1;

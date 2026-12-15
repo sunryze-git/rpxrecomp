@@ -364,6 +364,8 @@ int main() {
     stream_offsets();
     ring_wrap();
     invalid({0xC0033D00, 2}); // truncated
+    invalid({0xC0002A00, 4, 0xC0022E00, 3, 1, 0x10000}); // missing final halfword
+    invalid({0xC0002A00, 9, 0xC0022E00, 0xFFFFFFFF, 1, 0}); // oversized immediate count
     invalid({0xC0023200, 0xF00, 0, 128}); // IB crosses mapped RAM
     invalid({0xC0023200, 0, 0, 4}); // recursive IB
     invalid({0xC0026900, 0x3FF, 1, 2}); // register block crosses the context bank

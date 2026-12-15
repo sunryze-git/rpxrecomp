@@ -173,6 +173,7 @@ public:
     PFN_vkSetHdrMetadataEXT set_hdr_metadata{};
     VkPhysicalDeviceFeatures enabled{};
     bool provoking_last = false;
+    bool bresenham_lines = false;
     bool fast_pipeline_link = false;
     bool independent_interpolation = false;
     bool compatible_views = false;
@@ -198,6 +199,7 @@ public:
     bool attachment_feedback_loop = false;
     bool attachment_feedback_loop_dynamic = false;
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};
+    PFN_vkCmdSetSampleMaskEXT cmd_set_sample_mask{};
     PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation{};
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask{};
     PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable{};
@@ -230,7 +232,7 @@ public:
         return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
                (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |
                (eds3_depth_clip_neg1_to_1 ? 16u : 0u) |
-               (attachment_feedback_loop_dynamic ? 32u : 0u);
+               (attachment_feedback_loop_dynamic ? 32u : 0u) | (cmd_set_sample_mask ? 64u : 0u);
     }
     uint32_t timestamp_bits = 0;
     VkPhysicalDeviceProperties properties{};

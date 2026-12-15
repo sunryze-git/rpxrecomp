@@ -177,15 +177,20 @@ struct Translator {
     bool register_draw = false;
     std::vector<std::string> approximations{};
     bool dispatched = false;
+    bool static_exports = true;
+    std::array<StreamCaptureKernel::StaticExports,4> exports{};
     RingStage ring_stage = RingStage::None;
     bool defers_kill = false;
     bool vulkan_abi = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
     bool emit_glsl = true;
     bool writes_frag_depth = false;
     bool has_discard = false;
     const abi::ViewClass *vk_texture_classes = nullptr;
     std::vector<abi::TextureUseDesc> vk_textures{};
     uint32_t vk_image_array_mask = 0;
+    std::vector<abi::VertexFetch> vertex_fetches;
     uint32_t cube_index_mask = 0;
     bool vk_uses_plain_sampler = false;
     bool vk_uses_shadow_sampler = false;
@@ -405,6 +410,7 @@ struct Translator {
                 uint32_t w0 = word(first + 2 * n), w1 = word(first + 2 * n + 1);
                 index_mode = (w0 >> 26) & 7;
                 bool three = ((w1 >> 15) & 7) != 0;
+                if (!three && (w1 & 4u)) static_exports = false;
                 source(w0 & 0x1FF, (w0 >> 9) & 1, (w0 >> 10) & 3, literals);
                 source((w0 >> 13) & 0x1FF, (w0 >> 22) & 1, (w0 >> 23) & 3, literals);
                 uint32_t pred_sel = register_draw ? (w0 >> 29) & 3 : 0;
@@ -497,6 +503,7 @@ struct Translator {
             uint32_t w0 = word(first + 2 * n), w1 = word(first + 2 * n + 1);
             index_mode = (w0 >> 26) & 7;
             bool three = ((w1 >> 15) & 7) != 0;
+            if (!three && (w1 & 4u)) static_exports = false;
             auto operand = [&](uint32_t select, bool relative, uint32_t channel, bool negate, bool absolute) {
                 std::string text = source(select, relative, channel, literals);
                 if (!absolute && !negate) return text;
@@ -857,6 +864,37 @@ struct Translator {
         if (mask) line("{ bool saved = act; act = " + cf_condition(hi) + ";");
         tex_clause(lo, count);
         if (mask) line("act = saved; }");
+    }
+
+    void vertex_clause(uint32_t addr, uint32_t count) {
+        if (use_ring_fetch()) return tex_clause(addr, count);
+        if (!vertex || !register_draw || !vulkan_abi || uint64_t(addr) * 8 + uint64_t(count) * 16 > size) {
+            fail("unsupported vertex fetch clause");
+            return;
+        }
+        for (uint32_t n = 0; n < count; ++n) {
+            const auto pos = (addr + n * 2) * 2;
+            const auto w0 = word(pos), w1 = word(pos+1), w2 = word(pos+2);
+            const auto fetch = detail::vertex_fetch(w0, w1, w2);
+            if (fetch.buffer >= 16 || !fetch.format) { fail("vertex fetch descriptor"); continue; }
+            const auto it = std::find(vertex_fetches.begin(), vertex_fetches.end(), fetch);
+            const auto index = uint32_t(it - vertex_fetches.begin());
+            if (it == vertex_fetches.end()) vertex_fetches.push_back(fetch);
+            const auto src = (w0 >> 16) & 127u, dst = w1 & 127u;
+            touch(src); touch(dst);
+            if (!emit_glsl) continue;
+            line(format("if (act && has_bda(push.fetch_records) && kVertexFetchBase + %uu < push.fetch_record_count) {", index));
+            line(format("    FetchRecord rec = FetchRecordSpan(push.fetch_records).recs[kVertexFetchBase + %uu];", index));
+            line(format("    vec4 value = pull_attribute(rec, floatBitsToInt(R[%u].%c), 0u);", src, kChannels[(w0 >> 24) & 3u]));
+            for (unsigned k = 0; k < 4; ++k) {
+                const auto sel = (w1 >> (9 + 3*k)) & 7u;
+                if (sel >= 6) continue;
+                const char *one = ((w1 >> 28) & 3u) == 1 ? "intBitsToFloat(1)" : "1.0";
+                const auto value = sel < 4 ? format("value.%c", kChannels[sel]) : sel == 5 ? one : "0.0";
+                line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
+            }
+            line("}");
+        }
     }
 
     void tex_clause(uint32_t addr, uint32_t count) {
@@ -1379,7 +1417,7 @@ struct Translator {
             if (implicit) line("    if (act) {");
             for (uint32_t k = 0; k < 4; k++) {
                 uint32_t select = (w1 >> (9 + 3 * k)) & 7;
-                if (select == 7) continue;
+                if (select >= 6) continue;
                 std::string value = select < 4 ? format("t.%c", kChannels[select])
                                   : select == 5 ? (query ? "intBitsToFloat(1)" : "1.0") : "0.0";
                 line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
@@ -1401,7 +1439,7 @@ struct Translator {
         for (uint32_t n = 0; n < burst; n++) {
             uint32_t index = base + n;
             if (!emit_glsl) {
-                if (vertex && type == 1 && index == 60) {}
+                if (vertex && type == 1 && (index == 60 || (index == 61 && vertex_point_size) || clip_exports.handles(index))) {}
                 else if (vertex && type == 2 && index < 32) use.params |= 1u << index;
                 else if (!vertex && type == 0 && index < 8) use.colors |= 1u << index;
                 else if (!vertex && type == 0 && index == 61) writes_frag_depth = true;
@@ -1416,7 +1454,12 @@ struct Translator {
             }
             value += ")";
             if (vertex && type == 1 && index == 60) line(vulkan_abi ? "exported_position = " + value + ";" : "gl_Position = " + value + ";");
-            else if (vertex && type == 2 && index < 32) {
+            else if (vertex && type == 1 && index == 61 && vertex_point_size) line("point_extent = " + value + ".x;");
+            else if (vertex && type == 1 && clip_exports.handles(index)) {
+                for (unsigned bank = 0; bank < 2; ++bank)
+                    if (clip_exports.used(bank) && index == clip_exports.slot(bank))
+                        line(format("exported_clip%u = %s;", bank, value.c_str()));
+            } else if (vertex && type == 2 && index < 32) {
                 use.params |= 1u << index;
                 line(format("param%u = %s;", index, value.c_str()));
             } else if (!vertex && type == 0 && index < 8) {
@@ -1438,7 +1481,8 @@ struct Translator {
             approximate(op == 0x24 ? "scratch ring unavailable" : "reduction ring unavailable");
             return;
         }
-        if (!register_draw || !vertex || type >= 2 || elem == 3) {
+        // ELEM_SIZE 2 is valid for direct, single-register stream writes.
+        if (!register_draw || !vertex || type >= 2 || (elem == 3 && (op >= 0x24 || type || burst != 1))) {
             fail(format("memory instruction %02X type %u element %u", op, type, elem));
             return;
         }
@@ -1451,6 +1495,15 @@ struct Translator {
             fail("stream export outside vertex or copy stage"); return;
         }
         use.streams |= 1u << slot;
+        if (ring || type || relative || burst != 1 || base > 60 || slot >= exports.size()) {
+            static_exports = false;
+        } else {
+            auto &layout = exports[slot];
+            const unsigned lanes = mask & ((1u << std::min(4u, size * elem)) - 1);
+            if (lanes && base + std::countr_zero(lanes) < unsigned(std::bit_width(layout.words))) static_exports = false;
+            layout.words |= uint64_t(lanes) << base;
+            layout.export_ends |= uint64_t(std::bit_floor(lanes)) << base;
+        }
         touch(reg + burst - 1, relative);
         std::string index = "0u";
         if (type & 1) {
@@ -1559,8 +1612,7 @@ struct Translator {
                 case 0: break;
                 case 1: texture_cf(lo, hi, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1); break;
                 case 2: case 3:
-                    if (use_ring_fetch()) tex_clause(lo, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1);
-                    else fail("vertex fetch clause outside ring stage");
+                    vertex_clause(lo, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1);
                     break;
                 case 4: case 6: case 7: {
                     if (!lo || lo > size/8) { fail("loop exit outside shader"); break; }
@@ -1639,7 +1691,7 @@ struct Translator {
             std::find(approximations.begin(), approximations.end(), "unstructured or boolean JUMP") != approximations.end())) {
             body.clear(); error.clear(); use = {}; approximations.clear();
             defers_kill = false; writes_frag_depth = false; has_discard = false;
-            vk_textures.clear(); vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
+            vertex_fetches.clear(); vk_textures.clear(); vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
             cube_index_mask = 0;
             dispatch();
         }
@@ -1670,6 +1722,7 @@ struct Translator {
             if ((w1 >> 29) & 1) {
                 uint32_t op = (w1 >> 26) & 15;
                 bool loop_alu = register_draw && !loops.empty() && (op == 13 || op == 14);
+                if (op != 8) static_exports = false;
                 if (loop_alu && op == 14) loops.back().explicit_break = true;
                 if (loop_alu) line("{ bool was_active = act;");
                 if (op == 9) line("stk[sp++] = act;");
@@ -1695,6 +1748,7 @@ struct Translator {
                 else fail(format("export instruction %02X", op));
             } else {
                 uint32_t count = (((w1 >> 10) & 7) | (register_draw ? (w1 >> 16) & 8 : 0)) + 1, pop = w1 & 7;
+                if (op != 0 && op != 0x13) static_exports = false;
                 if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target)
                     detail::share_branch_pops({code, size}, jumps.back().target, w0, pop);
                 uint32_t cf_const = (w1 >> 3) & 31;
@@ -1705,8 +1759,7 @@ struct Translator {
                 case 0x00: break;
                 case 0x01: texture_cf(w0, w1, count); break;
                 case 0x02: case 0x03:
-                    if (use_ring_fetch()) tex_clause(w0, count);
-                    else fail("vertex fetch clause outside ring stage");
+                    vertex_clause(w0, count);
                     break;
                 case 0x15: case 0x16: case 0x17: emit_vertex(op); break;
                 case 0x04: case 0x06: case 0x07: {
@@ -2286,7 +2339,8 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
         inputs += format("    R[%u] = sem%u;\n", n, semantic);
     }
     // The fragment position can be requested in a register of its own.
-    if ((pixel.regs[2] >> 8) & 1) inputs += format("    R[%u] = gl_FragCoord;\n", (pixel.regs[2] >> 10) & 31);
+    if ((pixel.regs[2] >> 8) & 1)
+        inputs += format("    R[%u] = vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w);\n", (pixel.regs[2] >> 10) & 31);
     for (uint32_t n = 0; n < 8; n++) {
         if (!(ps.use.colors & (1u << n))) continue;
         uint32_t location = std::popcount(ps.use.colors & ((1u << n) - 1));
@@ -2520,134 +2574,116 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
              "    return mix(a, b, f.y);\n"
              "}\n";
     }
-    if ((is_vs || is_compute) && attribute_count > 0) {
-        s += "uint read_guest_byte(WordSpan buf, uint off) {\n"
+    if ((is_vs || is_compute) && (attribute_count || !t.vertex_fetches.empty())) {
+        if (!t.vertex_fetches.empty()) s += format("const uint kVertexFetchBase = %uu;\n", attribute_count);
+        s += "const uint kFetchDescs[64] = uint[](";
+        for (size_t n = 0; n < abi::kFetchFormatDescs.size(); ++n)
+            s += format("%s%uu", n ? ", " : "", abi::kFetchFormatDescs[n]);
+        s += ");\n"
+             "uint read_guest_byte(WordSpan buf, uint off) {\n"
              "    return (buf.words[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;\n"
              "}\n"
-             "uint convert_fetch_lane(uint raw, uint bits, uint num_format, bool is_signed) {\n"
-             "    if (num_format == 1u) {\n"
-             "        if (is_signed && bits < 32u) return uint(int(raw << (32u - bits)) >> (32u - bits));\n"
-             "        return raw;\n"
-             "    }\n"
-             "    if (num_format == 2u) {\n"
-             "        if (is_signed) {\n"
-             "            int sv = bits < 32u ? (int(raw << (32u - bits)) >> (32u - bits)) : int(raw);\n"
-             "            return floatBitsToUint(float(sv));\n"
-             "        }\n"
-             "        return floatBitsToUint(float(raw));\n"
-             "    }\n"
+             "uint swap_guest_word(uint w, uint xor_mask) {\n"
+             "    if ((xor_mask & 1u) != 0u) w = ((w & 0x00FF00FFu) << 8u) | ((w >> 8u) & 0x00FF00FFu);\n"
+             "    if ((xor_mask & 2u) != 0u) w = (w << 16u) | (w >> 16u);\n"
+             "    return w;\n"
+             "}\n"
+             // A float with a 5-bit exponent and mbits of mantissa. Bit mbits + 5 is the sign of a half.
+             "uint decode_small_float(uint raw, uint mbits) {\n"
+             "    uint sign = ((raw >> (mbits + 5u)) & 1u) << 31u;\n"
+             "    uint e = (raw >> mbits) & 31u, m = raw & ((1u << mbits) - 1u);\n"
+             "    if (e == 31u) return m != 0u ? 0xFFC00000u : sign | 0x7F800000u;\n"
+             "    if (e != 0u) return sign | ((e + 112u) << 23u) | (m << (23u - mbits));\n"
+             "    if (m == 0u) return sign;\n"
+             "    uint msb = uint(findMSB(m));\n"
+             "    return sign | ((msb + 113u - mbits) << 23u) | ((m << (23u - msb)) & 0x7FFFFFu);\n"
+             "}\n"
+             // x / (2^m - 1) correctly rounded, in integers: the console's normalized result for m of 1
+             // to 10 and 13 to 16. The reciprocal repeats every m bits, so x times its first w bits holds
+             // the quotient with enough bits to round once.
+             "uint unorm_bits(uint x, uint m) {\n"
+             "    uint w = 32u - 32u % m;\n"
+             "    uint y = x * ((0xFFFFFFFFu >> (32u - w)) / ((1u << m) - 1u));\n"
+             "    if (y == 0u) return 0u;\n"
+             "    uint msb = uint(findMSB(y));\n"
+             "    uint g = (y << (31u - msb)) | 1u;\n"
+             "    return ((126u - w + msb) << 23u) + (((g >> 7u) + 1u) >> 1u);\n"
+             "}\n"
+             "uint convert_fetch_lane(uint raw, uint bits, uint num_format, bool is_signed, bool no_zero) {\n"
+             "    if (bits == 32u) return raw;\n"
+             "    int sv = int(raw << (32u - bits)) >> (32u - bits);\n"
+             "    if (num_format == 1u) return is_signed ? uint(sv) : raw;\n"
+             "    if (num_format == 2u) return floatBitsToUint(is_signed ? float(sv) : float(raw));\n"
              "    if (is_signed) {\n"
-             "        int sv = bits < 32u ? (int(raw << (32u - bits)) >> (32u - bits)) : int(raw);\n"
-             "        float denom = (bits == 32u) ? 2147483647.0 : float((1u << (bits - 1u)) - 1u);\n"
-             "        return floatBitsToUint(max(float(sv) / denom, -1.0));\n"
+             "        if (no_zero) {\n"
+             "            int t = 2 * sv + 1;\n"
+             "            return (t < 0 ? 0x80000000u : 0u) | unorm_bits(uint(abs(t)), bits);\n"
+             "        }\n"
+             "        if (sv == -(1 << (bits - 1u))) return 0xBF800000u;\n"
+             "        return (sv < 0 ? 0x80000000u : 0u) | unorm_bits(uint(abs(sv)), bits - 1u);\n"
              "    }\n"
-             "    float denom = (bits == 32u) ? 4294967295.0 : float((1u << bits) - 1u);\n"
-             "    return floatBitsToUint(float(raw) / denom);\n"
+             "    return unorm_bits(raw, bits);\n"
              "}\n"
              "vec4 pull_attribute(FetchRecord rec, int local_vertex, uint local_instance) {\n"
              "    uint data_format = rec.format & 0x3Fu;\n"
              "    uint num_format = (rec.format >> 6u) & 3u;\n"
              "    bool is_signed = (rec.format & 0x100u) != 0u;\n"
+             "    bool no_zero = (rec.format & 0x4000u) != 0u;\n"
              "    uint endian_mode = (rec.format >> 9u) & 3u;\n"
              "    bool fetch_endian = (rec.format & 0x800u) != 0u;\n"
              "    uint index_mode = (rec.format >> 12u) & 3u;\n"
              "    uint one_bits = (num_format == 1u) ? 0x00000001u : 0x3F800000u;\n"
-             "    vec4 missing_val = uintBitsToFloat(uvec4(0u, 0u, 0u, one_bits));\n"
-             "    if (index_mode == 3u || !has_bda(rec.address)) return missing_val;\n"
-             "    uint elem = 0u;\n"
-             "    if (index_mode == 0u) {\n"
-             "        if (local_vertex < 0) return missing_val;\n"
-             "        uint uv = uint(local_vertex);\n"
-             "        if (push.base_vertex >= 0) {\n"
-             "            uint carry;\n"
-             "            elem = uaddCarry(uv, uint(push.base_vertex), carry);\n"
-             "            if (carry != 0u) return missing_val;\n"
-             "        } else {\n"
-             "            uint neg = (~uint(push.base_vertex)) + 1u;\n"
-             "            if (uv < neg) return missing_val;\n"
-             "            elem = uv - neg;\n"
-             "        }\n"
-             "    } else if (index_mode == 1u) {\n"
-             "        if (rec.divisor == 0u) return missing_val;\n"
-             "        uint carry;\n"
-             "        elem = uaddCarry(push.start_instance, local_instance / rec.divisor, carry);\n"
-             "        if (carry != 0u) return missing_val;\n"
-             "    } else {\n"
-             "        elem = push.start_instance;\n"
-             "    }\n"
-             "    uint prod_hi, prod_lo;\n"
-             "    umulExtended(elem, rec.stride, prod_hi, prod_lo);\n"
-             "    uint c1;\n"
-             "    uint byte_off = uaddCarry(rec.attribute_offset, prod_lo, c1);\n"
-             "    if (prod_hi != 0u || c1 != 0u) return missing_val;\n"
-             "    uint components = 0u, bits = 0u;\n"
-             "    bool is_float = false, is_packed = false;\n"
-             "    switch (data_format) {\n"
-             "    case 0x01u: components = 1u; bits = 8u; break;\n"
-             "    case 0x07u: components = 2u; bits = 8u; break;\n"
-             "    case 0x2Cu: components = 3u; bits = 8u; break;\n"
-             "    case 0x1Au: components = 4u; bits = 8u; break;\n"
-             "    case 0x05u: components = 1u; bits = 16u; break;\n"
-             "    case 0x06u: components = 1u; bits = 16u; is_float = true; break;\n"
-             "    case 0x0Fu: components = 2u; bits = 16u; break;\n"
-             "    case 0x10u: components = 2u; bits = 16u; is_float = true; break;\n"
-             "    case 0x2Du: components = 3u; bits = 16u; break;\n"
-             "    case 0x2Eu: components = 3u; bits = 16u; is_float = true; break;\n"
-             "    case 0x1Fu: components = 4u; bits = 16u; break;\n"
-             "    case 0x20u: components = 4u; bits = 16u; is_float = true; break;\n"
-             "    case 0x0Du: components = 1u; bits = 32u; break;\n"
-             "    case 0x0Eu: components = 1u; bits = 32u; is_float = true; break;\n"
-             "    case 0x1Du: components = 2u; bits = 32u; break;\n"
-             "    case 0x1Eu: components = 2u; bits = 32u; is_float = true; break;\n"
-             "    case 0x2Fu: components = 3u; bits = 32u; break;\n"
-             "    case 0x30u: components = 3u; bits = 32u; is_float = true; break;\n"
-             "    case 0x22u: components = 4u; bits = 32u; break;\n"
-             "    case 0x23u: components = 4u; bits = 32u; is_float = true; break;\n"
-             "    case 0x19u: case 0x1Bu: components = 4u; bits = 32u; is_packed = true; break;\n"
-             "    default: return vec4(0.0, 0.0, 0.0, 1.0);\n"
-             "    }\n"
-             "    uint elem_bytes = is_packed ? 4u : (bits * components) / 8u;\n"
-             "    uint unit = (fetch_endian || bits == 8u) ? (endian_mode == 1u ? 2u : endian_mode >= 2u ? 4u : 1u) : 1u;\n"
-             "    uint req_bytes = (elem_bytes + unit - 1u) & ~(unit - 1u);\n"
-             "    if (byte_off > rec.byte_length || (rec.byte_length - byte_off) < req_bytes) return missing_val;\n"
+             "    if (index_mode == 3u) return uintBitsToFloat(uvec4(0u, 0u, 0u, one_bits));\n"
+             // The index wraps at 32 bits. An instance divided by a zero step rate is 0.
+             "    uint elem = index_mode == 0u ? uint(local_vertex) :\n"
+             "        index_mode == 1u && rec.divisor != 0u ? local_instance / max(rec.divisor, 1u) : 0u;\n"
+             "    uint index_offset = (rec.format >> 15u) & 3u;\n"
+             "    if (index_offset == 0u) index_offset = index_mode == 0u ? 1u : 2u;\n"
+             "    elem += index_offset == 1u ? uint(push.base_vertex) : index_offset == 2u ? push.start_instance : 0u;\n"
+             // The element offset wraps at 32 bits, as on the console.
+             "    uint byte_off = rec.attribute_offset + elem * rec.stride;\n"
+             "    bool bitmap = data_format == 0x25u || data_format == 0x26u;\n"
+             "    uint first_bit = bitmap ? ((byte_off & 31u) ^ (data_format == 0x26u ? 7u : 0u)) : 0u;\n"
+             "    if (bitmap) byte_off = (byte_off >> 5u) << 2u;\n"
+             "    uint desc = kFetchDescs[data_format];\n"
+             "    uint elem_bytes = (desc >> 24u) & 31u;\n"
+             "    if (elem_bytes == 0u) return vec4(0.0, 0.0, 0.0, 1.0);\n"
+             "    uint lanes = ((desc >> 20u) & 3u) + 1u;\n"
+             "    uint kind = (desc >> 22u) & 3u;\n"
+             "    uint natural_swap = (desc >> 29u) & 3u;\n"
+             "    bool mode_swap = fetch_endian || natural_swap == 0u;\n"
+             "    uint xor_mask = mode_swap ? (endian_mode == 2u ? 3u : endian_mode != 0u ? 1u : 0u) : natural_swap;\n"
+             "    uint vals[6] = uint[](0u, 0u, 0u, 0u, 0u, one_bits);\n"
+             // An element that does not end inside the buffer reads zero in every lane.
+             "    if (desc != " + std::to_string(abi::kFetchZeroWords) + "u && byte_off <= rec.byte_length && rec.byte_length - byte_off >= elem_bytes) {\n"
              "    WordSpan buf = WordSpan(rec.address);\n"
-             "    uint xor_mask = (fetch_endian || bits == 8u)\n"
-             "        ? (endian_mode == 1u ? 1u : endian_mode == 2u ? 3u : endian_mode == 3u ? 2u : 0u)\n"
-             "        : (bits == 16u ? 1u : 3u);\n"
-             "    uint vals[6] = uint[](0u, 0u, 0u, one_bits, 0u, one_bits);\n"
-             "    if (is_packed) {\n"
-             "        uint packed = 0u;\n"
-             "        for (uint i = 0u; i < 4u; ++i) packed |= read_guest_byte(buf, byte_off + (i ^ xor_mask)) << (8u * i);\n"
-             "        // 0x1B keeps x in the low 2 bits. The 2-bit lane always reads unsigned.\n"
-             "        if (data_format == 0x1Bu) {\n"
-             "            vals[0] = convert_fetch_lane(packed & 3u, 2u, num_format, false);\n"
-             "            vals[1] = convert_fetch_lane((packed >> 2u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[2] = convert_fetch_lane((packed >> 12u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[3] = convert_fetch_lane(packed >> 22u, 10u, num_format, is_signed);\n"
-             "        } else {\n"
-             "            vals[0] = convert_fetch_lane(packed & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[1] = convert_fetch_lane((packed >> 10u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[2] = convert_fetch_lane((packed >> 20u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[3] = convert_fetch_lane(packed >> 30u, 2u, num_format, false);\n"
-             "        }\n"
-             "    } else if (bits == 32u) {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint raw = 0u;\n"
-             "            for (uint i = 0u; i < 4u; ++i) raw |= read_guest_byte(buf, byte_off + ((4u * k + i) ^ xor_mask)) << (8u * i);\n"
-             "            vals[k] = is_float ? raw : convert_fetch_lane(raw, 32u, num_format, is_signed);\n"
-             "        }\n"
-             "    } else if (bits == 16u) {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint b0 = read_guest_byte(buf, byte_off + ((2u * k) ^ xor_mask));\n"
-             "            uint b1 = read_guest_byte(buf, byte_off + ((2u * k + 1u) ^ xor_mask));\n"
-             "            uint raw = b0 | (b1 << 8u);\n"
-             "            vals[k] = is_float ? floatBitsToUint(unpackHalf2x16(raw).x) : convert_fetch_lane(raw, 16u, num_format, is_signed);\n"
-             "        }\n"
+             "    uint words[4] = uint[](0u, 0u, 0u, 0u);\n"
+             // The address rounds down to the element size, or to a word for elements of 4 bytes or more.
+             "    uint align = elem_bytes >= 4u ? 4u : elem_bytes == 2u ? 2u : 1u;\n"
+             "    uint read_off = byte_off & ~(align - 1u);\n"
+             "    if ((read_off & 3u) == 0u && (elem_bytes & 3u) == 0u) {\n"
+             "        for (uint j = 0u; j < elem_bytes >> 2u; ++j) words[j] = swap_guest_word(buf.words[(read_off >> 2u) + j], xor_mask);\n"
              "    } else {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint raw = read_guest_byte(buf, byte_off + (k ^ xor_mask));\n"
-             "            vals[k] = convert_fetch_lane(raw, 8u, num_format, is_signed);\n"
+             "        for (uint i = 0u; i < elem_bytes; ++i) {\n"
+             "            uint off = (read_off + i) ^ xor_mask;\n"
+             "            words[i >> 2u] |= read_guest_byte(buf, off) << ((i & 3u) * 8u);\n"
              "        }\n"
+             "    }\n"
+             "    uint shift = first_bit;\n"
+             "    for (uint k = 0u; k < lanes; ++k) {\n"
+             "        uint width = ((desc >> (5u * k)) & 31u) + 1u;\n"
+             "        uint raw = kind == 3u ? 0u : bitfieldExtract(words[shift >> 5u], int(shift & 31u), int(width));\n"
+             "        shift += width;\n"
+             "        // Packed lanes narrower than 6 bits always read unsigned.\n"
+             "        bool wide = width >= 6u;\n"
+             "        if (kind == 1u) vals[k] = decode_small_float(raw, 10u);\n"
+             "        else if (kind == 2u && width == 9u) vals[k] = floatBitsToUint(float(raw) * uintBitsToFloat(((words[0] >> 27u) + 103u) << 23u));\n"
+             "        else if (kind == 2u) vals[k] = decode_small_float(raw, width - 5u);\n"
+             "        else vals[k] = convert_fetch_lane(raw, width, num_format, is_signed && wide, no_zero && wide);\n"
+             "    }\n"
+             // A lane the format does not store repeats stored component k mod n.
+             "    for (uint k = lanes; k < 4u; ++k) vals[k] = vals[k % lanes];\n"
+             "    if ((desc & 0x80000000u) != 0u) vals[3] = one_bits;\n"
              "    }\n"
              "    uint s0 = min(rec.selectors & 7u, 5u);\n"
              "    uint s1 = min((rec.selectors >> 3u) & 7u, 5u);\n"
@@ -2712,6 +2748,9 @@ std::shared_ptr<StageSourceSnapshot> make_vs_snapshot(const VsTranslateInput &in
     snap->vertex_id = input.vertex_id;
     snap->rectangle = input.rectangle;
     snap->points = input.points;
+    snap->native_points = input.native_points;
+    snap->vertex_point_size = input.vertex_point_size;
+    snap->clip_exports = input.clip_exports;
     snap->clip_disabled = input.clip_disabled;
     snap->zero_to_one = input.zero_to_one;
     snap->ring_stage = input.ring_stage;
@@ -2761,6 +2800,12 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     vs.ring_stage = input.ring_stage;
     vs.vulkan_abi = true;
     vs.emit_glsl = emit_glsl;
+    vs.vertex_point_size = input.vertex_point_size;
+    vs.clip_exports = input.clip_exports;
+    if (input.clip_exports.count() > std::min(input.clip_distances, abi::kMaxClipDistances)) {
+        out.error = "vertex shader: inconsistent clip export mask";
+        return out;
+    }
     vs.vk_texture_classes = input.texture_classes;
     vs.run();
     if (vs.use.ring_read) {
@@ -2787,12 +2832,13 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     out.reflection.textures = std::move(vs.vk_textures);
     fill_stage_caps(vs, out.reflection.caps);
+    out.reflection.vertex_fetches = vs.vertex_fetches;
     out.reflection.caps.uses_vertex_id = true;
     out.reflection.caps.uses_instance_id = input.vertex_id;
     const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
     const uint32_t clip_varyings = input.fragment_clip ? (clips + 3) / 4 : 0;
     out.reflection.caps.declared_varying_components = (next_loc + clip_varyings) * 4;
-    out.reflection.caps.built_in_components = 8 + (input.fragment_clip ? 0 : clips); // gl_Position + gl_PointSize
+    out.reflection.caps.built_in_components = 8 + (input.fragment_clip ? 0 : clips) + input.clip_exports.culls(); // gl_Position + gl_PointSize
     out.reflection.caps.uses_clip_distance = clips && !input.fragment_clip;
 
     if (emit_glsl) {
@@ -2804,8 +2850,16 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     for (uint32_t i = 0; i < clip_varyings; ++i)
         text += format("layout(location = %u) out vec4 clip_varying%u;\n", next_loc + i, i);
-    if (clips && !input.fragment_clip)
-        text += format("out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[%u]; };\n", clips);
+    if ((clips && !input.fragment_clip) || input.clip_exports.cull) {
+        text += "out gl_PerVertex { vec4 gl_Position; float gl_PointSize;";
+        if (clips && !input.fragment_clip) text += format(" float gl_ClipDistance[%u];", clips);
+        if (input.clip_exports.cull) text += format(" float gl_CullDistance[%u];", input.clip_exports.culls());
+        text += " };\n";
+    }
+    for (unsigned bank = 0; bank < 2; ++bank)
+        if (input.clip_exports.used(bank))
+            text += format("vec4 exported_clip%u = vec4(1.0);\n", bank);
+    if (input.vertex_point_size) text += "float point_extent = 0.0;\n";
     text += "invariant gl_Position;\n"
             "vec4 exported_position = vec4(0.0);\n"
             "int current_vertex_index = 0;\n"
@@ -2839,7 +2893,21 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     if (input.rectangle)
         text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0; loop_steps = 0u;\n";
     text += body + "}\nvoid main() {\n";
-    if (input.rectangle) {
+    if (input.rectangle && attribute_count) {
+        // Each axis uses the first and third coordinates unless those coincide.
+        // Corner zero keeps the first flat exports and all others keep the third.
+        text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
+                "    run_vertex(base);\n"
+                "    if (corner != 0) {\n"
+                "        vec4 p = exported_position; vec2 a = p.xy / p.w;\n"
+                "        run_vertex(base + 1); vec2 b = exported_position.xy / exported_position.w;\n"
+                "        run_vertex(base + 2); vec2 c = exported_position.xy / exported_position.w;\n"
+                "        vec2 u = b - a, v = c - a; precise float det = u.x * v.y - u.y * v.x;\n"
+                "        vec2 edge = mix(c, b, equal(a, c));\n"
+                "        vec2 xy = mix(a, edge, bvec2(corner != 3, corner != 1));\n"
+                "        exported_position = det == 0.0 ? p : vec4(xy * p.w, p.zw);\n"
+                "    }\n";
+    } else if (input.rectangle) {
         text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
                 "    if (corner != 3) { run_vertex(base + corner); } else {\n"
                 "        run_vertex(base); vec4 pos = exported_position;\n";
@@ -2859,6 +2927,12 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     for (const auto &v : out.reflection.varyings)
         text += format("    varying%u = param%u;\n", v.location, v.param);
+    if (input.clip_exports.cull) {
+        unsigned dst = 0;
+        for (unsigned lane = 0; lane < 8; ++lane)
+            if (input.clip_exports.cull & (1u << lane))
+                text += format("    gl_CullDistance[%u] = exported_clip%u[%u];\n", dst++, lane / 4, lane % 4);
+    }
     if (clips) {
         // Clip distances come from the guest clip-space position, before the viewport and Z remap.
         text += "    vec4 clip_distance[2] = vec4[2](vec4(1.0), vec4(1.0));\n"
@@ -2866,7 +2940,13 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
                 "        Vec4Span planes = Vec4Span(StageDataBuf(push.vertex_stage).clip_planes);\n";
         text += format("        for (int i = 0; i < %u; ++i)\n"
                        "            clip_distance[i >> 2][i & 3] = dot(exported_position, uintBitsToFloat(planes.vecs[i]));\n"
-                       "    }\n", clips);
+                       "    }\n", clips - input.clip_exports.count());
+        unsigned dst = clips - input.clip_exports.count();
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            if (!(input.clip_exports.mask & (1u << lane))) continue;
+            text += format("    clip_distance[%u][%u] = exported_clip%u[%u];\n", dst / 4, dst % 4, lane / 4, lane % 4);
+            ++dst;
+        }
         for (uint32_t i = 0; i < clip_varyings; ++i) text += format("    clip_varying%u = clip_distance[%u];\n", i, i);
         for (uint32_t i = 0; i < clips && !input.fragment_clip; ++i)
             text += format("    gl_ClipDistance[%u] = clip_distance[%u][%u];\n", i, i / 4, i % 4);
@@ -2879,14 +2959,15 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
             "        al = st.alpha;\n"
             "    }\n"
             "    exported_position.xy = exported_position.xy * vp.xy + exported_position.w * vp.zw;\n";
+    if (input.vertex_point_size) text += "    al.zw *= clamp(point_extent, al.x, al.y);\n";
     if (input.points)
         text += "    vec2 corner[4] = vec2[](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));\n"
                 "    exported_position.xy += corner[gl_VertexIndex & 3] * al.zw * exported_position.w;\n";
     text += "    if (kSpecZRemap != 0u) exported_position.z = (exported_position.z + exported_position.w) * 0.5;\n"
             "    if (kSpecZClamp != 0u && exported_position.w > 0.0) exported_position.z = clamp(exported_position.z, 0.0, exported_position.w);\n"
-            "    gl_Position = exported_position;\n"
-            "    gl_PointSize = 1.0;\n"
-            "}\n";
+            "    gl_Position = exported_position;\n";
+    text += input.native_points ? "    gl_PointSize = al.z;\n" : "    gl_PointSize = 1.0;\n";
+    text += "}\n";
     out.glsl = std::move(text);
     }
     if (out.error.empty()) {
@@ -2986,7 +3067,7 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     bool uses_frag_coord = ((input.regs[2] >> 8) & 1u) != 0u;
     if (uses_frag_coord && emit_glsl) {
         input_assigns += format("    R[%u] = vec4(gl_FragCoord.xy * (has_bda(push.fragment_stage) ? "
-                                "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.zw);\n",
+                                "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.z, 1.0 / gl_FragCoord.w);\n",
                                 (input.regs[2] >> 10) & 31u);
     }
 
@@ -3053,7 +3134,14 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     if (ps.use.colors & 1u) {
         text += "    if (kSpecAlphaTest != 0u) {\n"
                 "        vec4 al = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).alpha : vec4(7.0, 0.0, 0.0, 0.0);\n"
-                "        if (!alpha_passes(color0.a, al)) discard;\n"
+                "        if ((kSpecAlphaTest & 1u) != 0u && !alpha_passes(color0.a, al)) discard;\n"
+                "    }\n"
+                // DB_ALPHA_TO_MASK keeps a pixel once alpha plus its 2x2 quad offset / 4 reaches 1.
+                "    if ((kSpecAlphaTest & 2u) != 0u) {\n"
+                "        vec2 scale = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0);\n"
+                "        uvec2 quad = uvec2(gl_FragCoord.xy * scale) & 1u;\n"
+                "        uint offset = (kSpecAlphaTest >> (8u + 2u * (quad.x | (quad.y << 1u)))) & 3u;\n"
+                "        if (color0.a + float(offset) * 0.25 < 1.0) discard;\n"
                 "    }\n";
     }
     for (const auto &o : out.reflection.outputs) {
@@ -3098,6 +3186,7 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     cs.emit_glsl = emit_glsl;
     cs.vk_texture_classes = input.texture_classes;
     cs.run();
+    if (cs.static_exports && !cs.dispatched && cs.ring_stage == RingStage::None) out.exports = cs.exports;
     if (cs.use.ring_read) {
         if (cs.use.blocks & (1u << 15)) cs.fail("ring fetch and uniform block 15");
         cs.use.blocks |= 1u << 15;
@@ -3116,6 +3205,7 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     for (uint32_t n = 0; n < attribute_count; ++n)
         out.attribute_semantics.push_back(input.regs[17 + n] & 0xFFu);
     fill_stage_caps(cs, out.caps);
+    out.vertex_fetches = cs.vertex_fetches;
     recipe.uses_bindless_set0 = !cs.vk_textures.empty();
     recipe.active_stream_mask = cs.use.streams;
     recipe.textures = cs.vk_textures;

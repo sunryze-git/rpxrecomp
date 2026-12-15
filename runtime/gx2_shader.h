@@ -35,6 +35,18 @@ T max4(const std::array<T,4> &v, unsigned width, Compare pick) {
     return v[0];
 }
 bool shader_needs_dispatch(std::span<const uint8_t> code);
+// VTX_FETCH uses a shader-computed index and the instruction's format.
+constexpr abi::VertexFetch vertex_fetch(uint32_t w0, uint32_t w1, uint32_t w2) {
+    const auto type = (w0 >> 5) & 3u;
+    const auto fmt = (w1 >> 22) & 63u;
+    const auto num = (w1 >> 28) & 3u;
+    if ((w0 & (31u | (1u << 23))) || (w1 & ((1u << 7) | (1u << 21))) || (w2 >> 20) ||
+        (type != 0 && type != 2) || num == 3 || !abi::kFetchFormatDescs[fmt] || fmt == 0x25 || fmt == 0x26) return {};
+    const auto base = type == 0 ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::None;
+    const auto format = abi::pack_fetch_format(fmt, abi::FetchNumFormat(num), (w1 >> 30) & 1u,
+                                               (w2 >> 16) & 3u, true, abi::IndexMode::Vertex, w1 >> 31, base);
+    return {((w0 >> 8) & 255u) - 160, format, w2 & 65535u, bool(w2 & (1u << 18))};
+}
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.
 constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
@@ -98,6 +110,19 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
                                     uint32_t unsigned_color_targets = 0);
 
 // Vulkan 1.3 ABI v1 separate stage translation inputs and outputs.
+// POS1..3 pack the enabled miscellaneous and distance vectors in order.
+struct ClipExports {
+    uint8_t mask = 0, vectors = 0, cull = 0;
+    bool used(unsigned bank) const { return (mask | cull) & (15u << (4 * bank)); }
+    uint32_t culls() const { return std::popcount(cull); }
+    uint32_t count() const { return std::popcount(mask); }
+    uint32_t key() const { return mask | (uint32_t(vectors) << 8) | (uint32_t(cull) << 11); }
+    uint32_t slot(uint32_t bank) const { return 61 + std::popcount(vectors & (bank ? 3u : 1u)); }
+    bool handles(uint32_t index) const {
+        return index > 60 && index <= 60u + std::popcount(vectors);
+    }
+};
+
 struct VsTranslateInput {
     const uint8_t *code = nullptr;
     uint32_t size = 0;
@@ -117,6 +142,9 @@ struct VsTranslateInput {
     // As abi::StageCompileOptions, which must match for the direct emitter.
     uint32_t clip_distances = 0;
     bool fragment_clip = false;
+    bool native_points = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
 };
 
 struct PsTranslateInput {
@@ -161,6 +189,9 @@ struct StageSourceSnapshot {
     bool sample_shading = false;
     uint32_t dual_source_slots = 0;
     bool dispatched = false;
+    bool native_points = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
 };
 
 struct TranslatedVs {
@@ -193,6 +224,12 @@ struct StreamCaptureKernel {
     abi::StageCompileOptions compile_options{};
     std::shared_ptr<const StageSourceSnapshot> source_snapshot;
     std::vector<uint32_t> attribute_semantics;
+    std::vector<abi::VertexFetch> vertex_fetches;
+    struct StaticExports {
+        uint64_t words = 0;
+        uint64_t export_ends = 0;
+    };
+    std::array<StaticExports,4> exports{};
     std::vector<std::string> unsupported;
     std::string glsl;
 };
@@ -351,7 +388,8 @@ abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &
                                                        uint32_t depth_stencil_bits = 0,
                                                        uint32_t multisample_samples = 0,
                                                        uint32_t spec_alpha_test = 0,
-                                                       uint32_t spec_soft_border = 0);
+                                                       uint32_t spec_soft_border = 0,
+                                                       bool alpha_to_coverage = false);
 FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
                                                         const std::array<uint32_t, 8> &ps_hash,
                                                         uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
@@ -364,7 +402,7 @@ abi::FragmentOutputGplKey make_fragment_output_gpl_key(
     std::span<const abi::FragmentOutputAttachmentKey> attachments, uint32_t depth_format = 0,
     uint32_t stencil_format = 0, uint32_t sample_count = 1, bool sample_shading_enable = false,
     float min_sample_shading = 0.0f, bool logic_op_enable = false, uint32_t logic_op = 0,
-    uint32_t dynamic_state_mask = 0);
+    uint32_t dynamic_state_mask = 0, bool alpha_to_coverage = false);
 abi::GplPairCompatibility check_gpl_pair_compatibility(const abi::VsReflection &vs, const abi::PsReflection &ps,
                                                        bool independent_interpolation_decoration,
                                                        uint32_t max_vs_out_components = 0,

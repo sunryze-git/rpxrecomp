@@ -14,6 +14,7 @@ struct ColorState {
     bool blend_enable{};
     auto operator<=>(const ColorState &) const = default;
 };
+enum class PsTextureMode : uint8_t { Normal, SoftBorder, MinorAxis };
 struct PipelineState {
     std::array<ColorState, abi::kMaxColorOutputs> colors{};
     uint32_t color_count{}, logic = 0xcc;
@@ -21,10 +22,18 @@ struct PipelineState {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkPrimitiveTopology primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool remap_z{}, clamp_z{}, provoking_last{}, sample_shading{};
-    bool alpha_test{}, vs_soft_border{}, ps_soft_border{};
+    // The kSpecIdAlphaTest value.
+    uint32_t alpha_test{};
+    uint32_t sample_mask = ~0u;
+    bool alpha_to_coverage{}, vs_soft_border{};
+    PsTextureMode ps_textures{};
     // Debug view; never stored in the pipeline archive.
     bool wireframe{};
     auto operator<=>(const PipelineState &) const = default;
+    bool dynamic_sample_mask(const Device &device) const {
+        return device.cmd_set_sample_mask && !sample_shading &&
+               (samples == VK_SAMPLE_COUNT_2_BIT || samples == VK_SAMPLE_COUNT_4_BIT);
+    }
 };
 
 bool uses_second_source(const Blend &blend);
@@ -106,6 +115,8 @@ struct DrawState {
     bool logic_op_enable{};
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
     VkImageAspectFlags feedback_aspects{};
+    VkSampleCountFlagBits mask_samples{};
+    VkSampleMask sample_mask = ~0u;
     void record(const Device &device, VkCommandBuffer cmd, const DrawState *previous = nullptr) const;
 };
 }

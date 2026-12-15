@@ -135,6 +135,7 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -177,7 +178,8 @@ struct Candidate {
         sync2.pNext = &demote;
         demote.pNext = &eds1;
         eds1.pNext = &provoking;
-        provoking.pNext = &maintenance;
+        provoking.pNext = &lines;
+        lines.pNext = &maintenance;
         maintenance.pNext = &gpl;
         gpl.pNext = &eds;
         eds.pNext = &eds2;
@@ -225,6 +227,7 @@ struct Candidate {
             {"wideLines", &core.wideLines},
             {"samplerAnisotropy", &core.samplerAnisotropy},
             {"shaderClipDistance", &core.shaderClipDistance},
+            {"shaderCullDistance", &core.shaderCullDistance},
             {"sampleRateShading", &core.sampleRateShading},
             {"occlusionQueryPrecise", &core.occlusionQueryPrecise},
             {"shaderStorageImageExtendedFormats", &core.shaderStorageImageExtendedFormats},
@@ -241,6 +244,7 @@ struct Candidate {
             {"extendedDynamicState2", &eds2.extendedDynamicState2},
             {"depthClipEnable", &clip_enable.depthClipEnable},
             {"depthBiasControl", &bias.depthBiasControl},
+            {"bresenhamLines", &lines.bresenhamLines},
         };
         for (auto [name, value] : named)
             if (hidden_by_environment(name)) *value = VK_FALSE;
@@ -560,6 +564,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
     enabled.independentBlend = enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -618,8 +623,10 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         enabled.logicOp = available_features.logicOp;
         enabled.fillModeNonSolid = available_features.fillModeNonSolid;
         enabled.wideLines = available_features.wideLines;
+        enabled.largePoints = available_features.largePoints;
         enabled.samplerAnisotropy = available_features.samplerAnisotropy;
         enabled.shaderClipDistance = available_features.shaderClipDistance;
+        enabled.shaderCullDistance = available_features.shaderCullDistance;
         enabled.sampleRateShading = available_features.sampleRateShading;
         enabled.occlusionQueryPrecise = available_features.occlusionQueryPrecise;
         enabled.shaderStorageImageExtendedFormats = available_features.shaderStorageImageExtendedFormats;
@@ -641,6 +648,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             provoking.pNext = sync2.pNext;
             sync2.pNext = &provoking;
             provoking_last = true;
+        }
+        if (properties.limits.strictLines && selected.lines.bresenhamLines &&
+            extension(selected.extensions, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+            lines.bresenhamLines = VK_TRUE;
+            lines.pNext = sync2.pNext;
+            sync2.pNext = &lines;
+            bresenham_lines = true;
         }
         if (enabled.depthClamp && selected.depth_clip_ctl.depthClipControl &&
             extension(selected.extensions, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
@@ -671,6 +686,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         }
         const bool allow_eds3 = !std::getenv("RECOMP_VK_DISABLE_EDS3");
         if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            eds3_features.extendedDynamicState3SampleMask = selected.eds.extendedDynamicState3SampleMask;
             if (selected.eds.extendedDynamicState3ColorBlendEnable &&
                 selected.eds.extendedDynamicState3ColorBlendEquation &&
                 selected.eds.extendedDynamicState3ColorWriteMask) {
@@ -699,7 +715,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                 eds3_features.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
                 eds3_depth_clip_neg1_to_1 = true;
             }
-            if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1) {
+            if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1 ||
+                eds3_features.extendedDynamicState3SampleMask) {
                 extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
                 eds3_features.pNext = sync2.pNext;
                 sync2.pNext = &eds3_features;
@@ -810,6 +827,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
         set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
+    if (eds3_features.extendedDynamicState3SampleMask)
+        cmd_set_sample_mask = reinterpret_cast<PFN_vkCmdSetSampleMaskEXT>(vkGetDeviceProcAddr(handle, "vkCmdSetSampleMaskEXT"));
     if (eds3_blend) {
         cmd_set_color_blend_enable = reinterpret_cast<PFN_vkCmdSetColorBlendEnableEXT>(
             vkGetDeviceProcAddr(handle, "vkCmdSetColorBlendEnableEXT"));

@@ -502,10 +502,12 @@ void fetch_formats() {
     gpu_word(x_only+20,(0x0eu << 22) | 1 << 12 | 4 << 15 | 5 << 18);
     std::memcpy(ram+flat,ram+fs,regs.fs_size);
     gpu_word(flat+20,(0x1eu << 22) | 4 << 12 | 4 << 15 | 5 << 18);
-    // Three floats at an 8-byte stride: the last vertex's element ends past the buffer.
+    // Four floats at an 8-byte stride: the last vertex's element ends past the buffer, but the console
+    // checks only its first 4 bytes.
     std::memcpy(ram+wide,ram+fs,regs.fs_size);
-    gpu_word(wide+20,(0x30u << 22) | 1 << 12 | 4 << 15 | 5 << 18);
-    for (unsigned n = 0; n < 3; ++n) std::memcpy(ram+odd+9*n,ram+positions+8*n,8);
+    gpu_word(wide+20,(0x23u << 22) | 1 << 12 | 4 << 15 | 5 << 18);
+    // At a 9-byte stride each element reads from the word its address rounds down to.
+    for (unsigned n = 0; n < 3; ++n) std::memcpy(ram+odd+(9*n & ~3u),ram+positions+8*n,8);
     std::array<ImagePtr,6> images;
     resources.begin_batch();
     for (unsigned i = 0; i < images.size(); ++i) {
@@ -1516,39 +1518,94 @@ void transcendental_turns() {
     }
 }
 
+// Draws a quad whose attribute from resource 161 reaches PS R0 unchanged.
+struct AttributeDraw {
+    gx2::vk::Recorder rec;
+    gx2::vk::Resources resources;
+    gx2::vk::Raster raster;
+    gx2::ShaderRegisters regs{};
+    gx2::State state;
+    static constexpr uint32_t fetch = fs + 0x100, data = positions + 0x100;
+    explicit AttributeDraw(gx2::vk::Device &device) : rec(device), resources(device,rec), raster(device,rec,resources) {
+        state = triangle_state(regs);
+        // Position from resource 160 into R1, the attribute into R2.
+        std::memcpy(ram+fetch,ram+fs,32);
+        gpu_word(fetch+4,(2u << 23) | (1u << 21) | (1u << 10));
+        gpu_word(fetch+44,0);
+        regs.fs_size = 48;
+        state.fetch_shader = fetch;
+        regs.vs[16] = 2;
+        regs.vs[18] = 1;
+        // Export the position, then R2 as PARAM0 with semantic 7, read flat into PS R0.
+        constexpr uint32_t attribute_vs = vs + 0x100;
+        gpu_word(attribute_vs,0); gpu_word(attribute_vs+4,0x13u << 23);
+        gpu_word(attribute_vs+8,60 | (1 << 13) | (1 << 15));
+        gpu_word(attribute_vs+12,(0x27u << 23) | (1 << 3) | (4 << 6) | (5 << 9));
+        gpu_word(attribute_vs+16,(2 << 13) | (2 << 15)); gpu_word(attribute_vs+20,export_rgba);
+        regs.vs_size = 24;
+        state.vertex_shader = attribute_vs;
+        regs.vs[4] = 7 | (99 << 8) | (99 << 16) | (99u << 24);
+        regs.ps[4] = 1;
+        regs.ps[5] = 7 | (1 << 10);
+        regs.provoking_last = true;
+        write_ps(regs,{0,export_rgba});
+    }
+    // Fetch word 1 takes the format bits from bit 22 up. The provoking last vertex reads `words` and the
+    // others their complement, so a fetch that reads the wrong vertex shows.
+    uint32_t endian = 2, size_trim = 0, base_shift = 0, index_bits = 0, index_address = 0, instances = 1;
+    uint32_t mode = 4, count = 3, index_type = 0;
+    // An integer target keeps every bit the shader exports, a float target may not keep NaN payloads.
+    std::vector<uint8_t> draw(uint32_t format_bits, std::span<const uint32_t> words, uint32_t target_format = 0x23) {
+        gpu_word(fetch+32,(161 << 8) | index_bits);
+        gpu_word(fetch+40,endian << 16);
+        gpu_word(fetch+36,format_bits | 1 | (1 << 12) | (2 << 15) | (3 << 18));
+        const uint32_t stride = uint32_t(words.size()*4);
+        for (unsigned n = 0; n < 3; ++n)
+            for (size_t k = 0; k < words.size(); ++k) st32(data+n*stride+4*uint32_t(k),n == 2 ? words[k] : ~words[k]);
+        state.attrib_buffers[1] = {data+base_shift,3*stride-size_trim,stride};
+        resources.invalidate(data,3*stride);
+        auto &out = state.color_buffers[0].surface;
+        out = fixture_surface(0x40000,target_format);
+        raster.draw(state,mode,count,index_type,index_address,0,instances);
+        raster.flush();
+        return rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16);
+    }
+    void expect(uint32_t format_bits, std::span<const uint32_t> words, std::array<float,4> want, const char *what) {
+        expect_f32(draw(format_bits,words),want,1e-6f,what);
+    }
+    void expect_bits(uint32_t format_bits, std::span<const uint32_t> words, std::array<uint32_t,4> want, const char *what) {
+        const auto pixels = draw(format_bits,words,0x122);
+        assert(pixels.size() == 32*32*16);
+        for (size_t i = 0; i < pixels.size(); i += 16) {
+            std::array<uint32_t,4> got;
+            std::memcpy(got.data(),pixels.data()+i,16);
+            if (got != want) {
+                std::fprintf(stderr,"%s format %08X pixel %zu: %08X %08X %08X %08X, expected %08X %08X %08X %08X\n",what,
+                             format_bits,i/16,got[0],got[1],got[2],got[3],want[0],want[1],want[2],want[3]);
+                assert(false);
+            }
+        }
+    }
+};
+enum Number : uint32_t { Unorm = 0, Snorm = 1u << 30, Uint = 1u << 28, Sscaled = (2u << 28) | (1u << 30), Uscaled = 2u << 28 };
+
+void flat_rectangles() {
+    AttributeDraw draw(display::open_vulkan().device);
+    constexpr uint32_t xy = positions + 0x200;
+    unsigned n = 0;
+    for (float x : {-1.f,-1.f,0.5f,0.25f,1.f,1.f}) st32(xy + 4*n++,f(x));
+    draw.state.attrib_buffers[0] = {xy,24,8};
+    draw.mode = 0x11;
+    draw.regs.rectangle = true;
+    const std::array words{1u,2u,3u,4u};
+    draw.expect_bits((0x22u << 22) | Uint,words,words,"flat rectangle last vertex");
+    draw.regs.provoking_last = false;
+    draw.expect_bits((0x22u << 22) | Uint,words,{~1u,~2u,~3u,~4u},"flat rectangle first vertex");
+}
+
 // 0x19 keeps the 2-bit field in w and 0x1B in x. The 2-bit field always reads unsigned.
 void packed_vertex_formats() {
-    using namespace gx2::vk;
-    auto &device = display::open_vulkan().device;
-    Recorder rec(device);
-    Resources resources(device,rec);
-    Raster raster(device,rec,resources);
-    gx2::ShaderRegisters regs{};
-    auto state = triangle_state(regs);
-    constexpr uint32_t packed_fs = fs + 0x100, packed = positions + 0x100;
-    // Position from resource 160 into R1, the packed attribute from resource 161 into R2.
-    std::memcpy(ram+packed_fs,ram+fs,32);
-    gpu_word(packed_fs+4,(2u << 23) | (1u << 21) | (1u << 10));
-    gpu_word(packed_fs+32,161 << 8);
-    gpu_word(packed_fs+40,2u << 16);
-    gpu_word(packed_fs+44,0);
-    regs.fs_size = 48;
-    state.fetch_shader = packed_fs;
-    regs.vs[16] = 2;
-    regs.vs[18] = 1;
-    // Export the position, then R2 as PARAM0 with semantic 7, read flat into PS R0.
-    constexpr uint32_t packed_vs = vs + 0x100;
-    gpu_word(packed_vs,0); gpu_word(packed_vs+4,0x13u << 23);
-    gpu_word(packed_vs+8,60 | (1 << 13) | (1 << 15)); gpu_word(packed_vs+12,(0x27u << 23) | (1 << 3) | (4 << 6) | (5 << 9));
-    gpu_word(packed_vs+16,(2 << 13) | (2 << 15)); gpu_word(packed_vs+20,export_rgba);
-    regs.vs_size = 24;
-    state.vertex_shader = packed_vs;
-    regs.vs[4] = 7 | (99 << 8) | (99 << 16) | (99u << 24);
-    regs.ps[4] = 1;
-    regs.ps[5] = 7 | (1 << 10);
-    write_ps(regs,{0,export_rgba});
-    state.attrib_buffers[1] = {packed,12,4};
-    enum Number { Unorm, Snorm, Sscaled };
+    AttributeDraw draw(display::open_vulkan().device);
     struct Case { uint32_t format, word; Number number; std::array<float,4> want; };
     // 0x19: x 511, y -512 (512 unsigned), z 1, w 2. 0x1B: x 3, y 511, z -512, w 1.
     const uint32_t w19 = 511 | (0x200 << 10) | (1 << 20) | (2u << 30);
@@ -1565,17 +1622,412 @@ void packed_vertex_formats() {
         {0x1B,(w1b & ~3u) | 2,Snorm,{2/3.f,1.f,-1.f,1/511.f}},
         {0x1B,(w1b & ~3u) | 2,Sscaled,{2.f,511.f,-512.f,1.f}},
     };
-    auto &out = state.color_buffers[0].surface;
+    for (const Case &c : cases) draw.expect((c.format << 22) | c.number,std::array{c.word},c.want,"packed vertex format");
+}
+
+// 32-bit integer formats pass their bits through in every number format.
+void raw_r32_vertex_format() {
+    AttributeDraw draw(display::open_vulkan().device);
+    const uint32_t bits = f(3.25f);
+    for (Number number : {Unorm,Snorm,Uscaled,Sscaled}) {
+        draw.expect((0x0Du << 22) | number,std::array{bits},{3.25f,3.25f,3.25f,3.25f},"32-bit vertex format");
+        draw.expect_bits((0x1Du << 22) | number,std::array{2u,0x80000001u},{2,0x80000001u,2,0x80000001u},"32_32 vertex format");
+        draw.expect_bits((0x2Fu << 22) | number,std::array{2u,3u,0xFFFFFFFFu},{2,3,0xFFFFFFFFu,2},"32_32_32 vertex format");
+        draw.expect_bits((0x22u << 22) | number,std::array{1u,2u,3u,0x7FFFFFFFu},{1,2,3,0x7FFFFFFFu},"32_32_32_32 vertex format");
+    }
+}
+
+void vertex_resource_format() {
+    AttributeDraw draw(display::open_vulkan().device);
+    constexpr uint32_t fetch = (1u << 21) | (0x23u << 22);
+    draw.endian = 0;
+    // Only word 2 changes. The cached fetch must follow the new format and swap.
+    for (uint16_t fmt : {0x1a, 0x0f, 0x1a}) {
+        draw.regs.attrib_formats[1] = fmt | (1u << 6) | (2u << 10);
+        const std::array<uint32_t,4> bytes{4,3,2,1}, halves{0x304,0x102,0x304,0x102};
+        draw.expect_bits(fetch,std::array{0x01020304u},fmt == 0x1a ? bytes : halves,"resource format");
+    }
+}
+
+// A lane the format does not store repeats stored component k mod n, on the console in every number format.
+void missing_vertex_components() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    struct Case { uint32_t bits; std::vector<uint32_t> words; std::array<uint32_t,4> want; };
+    const Case cases[] = {
+        {0x0Eu << 22,{f(5)},{f(5),f(5),f(5),f(5)}},
+        {0x1Eu << 22,{f(1),f(2)},{f(1),f(2),f(1),f(2)}},
+        {0x30u << 22,{f(1),f(2),f(3)},{f(1),f(2),f(3),f(1)}},
+        {(0x01u << 22) | Uint,{0x7Fu},{0x7F,0x7F,0x7F,0x7F}},
+        {(0x07u << 22) | Uint,{0x0201u},{1,2,1,2}},
+        {(0x0Fu << 22) | Uscaled,{0x00030004u},{f(4),f(3),f(4),f(3)}},
+        {(0x1Du << 22) | Uint,{5,6},{5,6,5,6}},
+    };
     for (const Case &c : cases) {
-        const uint32_t number = c.number == Sscaled ? 2 : 0, sign = c.number != Unorm;
-        gpu_word(packed_fs+36,(c.format << 22) | (number << 28) | (sign << 30) | 1 | (1 << 12) | (2 << 15) | (3 << 18));
-        for (unsigned n = 0; n < 3; ++n) st32(packed+4*n,c.word);
-        resources.invalidate(packed,12);
-        out = fixture_surface(0x40000,0x23);
+        AttributeDraw(device).expect_bits(c.bits,c.words,c.want,"specialized missing component");
+        generic.expect_bits(c.bits,c.words,c.want,"generic missing component");
+    }
+}
+
+// Packed lanes sit back to back from bit 0. Lanes narrower than 6 bits read unsigned in signed formats.
+// 3_3_2 reads a zero lane. 10_11_11_FLOAT holds unsigned floats with 6 and 5 mantissa bits.
+void packed_vertex_lanes() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    constexpr uint32_t Sint = Uint | (1u << 30);
+    struct Case { uint32_t bits, word; std::array<uint32_t,4> want; };
+    const Case cases[] = {
+        {(0x02u << 22) | Uint,0xA5,{5,0xA,5,0xA}},
+        {(0x08u << 22) | Uint,3 | (0x2Au << 5) | (0x11u << 11),{3,0x2A,0x11,3}},
+        {(0x09u << 22) | Uint,3 | (0x15u << 5) | (0x2Au << 10),{3,0x15,0x2A,3}},
+        {(0x0Au << 22) | Uint,1 | (2u << 5) | (3u << 10) | (1u << 15),{1,2,3,1}},
+        {(0x0Bu << 22) | Uint,0x4321,{1,2,3,4}},
+        {(0x0Cu << 22) | Uint,1 | (2u << 1) | (3u << 6) | (4u << 11),{1,2,3,4}},
+        {(0x08u << 22) | Sint,0x1F | (0x3Fu << 5) | (0x10u << 11),{0x1F,0xFFFFFFFF,0x10,0x1F}},
+        {(0x03u << 22) | Uint,0xFF,{0,0,0,0}},
+        {(0x11u << 22) | Snorm | (1u << 31),0xFFFFFFFFu,{0,0,0,0}},
+        {(0x14u << 22) | Uint,0x98765432u,{0,0,0,0}},
+        {(0x36u << 22) | Uscaled,0xFEDCBA98u,{0,0,0,0}},
+        // Vertex two is eight bits into the first (complemented) word.
+        {(0x25u << 22) | Uint,0xFFFFFEFFu,{1,1,1,1}},
+        {(0x26u << 22) | Uint,0xFFFF7FFFu,{1,1,1,1}},
+        {(0x27u << 22) | Uint,0x44332211u,{0x11,0x22,0x33,0}},
+        {(0x28u << 22) | Uint,0x44332211u,{0x22,0x11,0x44,0}},
+        {(0x1Cu << 22) | Sint,0x443322FEu,{0xFFFFFFFE,0xFFFFFFFE,0xFFFFFFFE,0xFFFFFFFE}},
+        {(0x1Cu << 22) | Uscaled,0x443322FEu,{0x443322FE,0x443322FE,0x443322FE,0x443322FE}},
+        {(0x2Bu << 22) | Uint,(24u << 27) | (3u << 18) | (2u << 9) | 1,{f(1),f(2),f(3),f(1)}},
+        {0x2Bu << 22,1,{f(0x1p-24f),0,0,f(0x1p-24f)}},
+        {0x16u << 22,0x3C0 | (0x400u << 11) | (0x1C0u << 22),{f(1),f(2),f(0.5f),f(1)}},
+        {0x16u << 22,1,{0x35800000,0,0,0x35800000}},
+    };
+    for (const Case &c : cases) {
+        AttributeDraw(device).expect_bits(c.bits,std::array{c.word},c.want,"packed vertex lanes");
+        generic.expect_bits(c.bits,std::array{c.word},c.want,"generic packed vertex lanes");
+    }
+}
+
+// Normalized lanes are correctly rounded quotients. These values round the other way as x * (1 / max).
+void exact_normalized_vertex_lanes() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    constexpr uint32_t no_zero = 1u << 31;
+    struct Case { uint32_t bits, word; std::array<uint32_t,4> want; };
+    const Case cases[] = {
+        {(0x1Au << 22) | Unorm,0x0C070603,{0x3C40C0C1,0x3CC0C0C1,0x3CE0E0E1,0x3D40C0C1}},
+        {(0x1Au << 22) | Snorm,0x1A120D09,{0x3D912245,0x3DD1A347,0x3E112245,0x3E51A347}},
+        {(0x1Au << 22) | Snorm,0x7F818000,{0,0xBF800000,0xBF800000,0x3F800000}},
+        {(0x1Au << 22) | Snorm | no_zero,0x7FFC0380,{0xBF800000,0x3CE0E0E1,0xBCE0E0E1,0x3F800000}},
+        {(0x0Fu << 22) | Unorm,0x01050101,{0x3B808081,0x3B828083,0x3B808081,0x3B828083}},
+        {(0x19u << 22) | Unorm,17 | (21u << 10) | (25u << 20) | (1u << 30),{0x3C882209,0x3CA82A0B,0x3CC8320D,0x3EAAAAAB}},
+    };
+    for (const Case &c : cases) {
+        AttributeDraw(device).expect_bits(c.bits,std::array{c.word},c.want,"specialized normalized lanes");
+        generic.expect_bits(c.bits,std::array{c.word},c.want,"generic normalized lanes");
+    }
+}
+
+// Half lanes widen exactly, denormals included. Any NaN reads 0xFFC00000.
+void exact_half_vertex_lanes() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    for (uint32_t format : {0x10u,0x20u}) {
+        const std::array words{0x80010001u,0x7E01FC00u};
+        const std::array<uint32_t,4> want{0x33800000,0xB3800000,0xFF800000,0xFFC00000};
+        const auto got = format == 0x10 ? std::array{want[0],want[1],want[0],want[1]} : want;
+        const auto bits = format << 22;
+        AttributeDraw(device).expect_bits(bits,std::span(words).first(format == 0x10 ? 1 : 2),got,"specialized half lanes");
+        generic.expect_bits(bits,std::span(words).first(format == 0x10 ? 1 : 2),got,"generic half lanes");
+    }
+}
+
+// An element that does not end inside the buffer reads zero in every lane, w included. The 4-byte
+// check of 32_32_32_32_FLOAT below a 16-byte stride lets its last element read past the end.
+void vertex_element_bounds() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    generic.size_trim = 1;
+    AttributeDraw specialized(device);
+    specialized.size_trim = 1;
+    const std::array words{f(1),f(2),f(3),f(4)};
+    specialized.expect_bits(0x23u << 22,words,{0,0,0,0},"specialized element past the end");
+    generic.expect_bits((0x22u << 22) | Uint,words,{0,0,0,0},"generic element past the end");
+    generic.expect_bits((0x1Au << 22) | Snorm | (1u << 31),std::array{0u},{0,0,0,0},"generic NO_ZERO element past the end");
+    st32(AttributeDraw::data + 36,f(9));
+    AttributeDraw(device).expect_bits(0x23u << 22,std::array{f(1),f(2),f(3)},{f(1),f(2),f(3),f(9)},
+                                      "32_32_32_32_FLOAT at a 12-byte stride");
+}
+
+// The fetch address rounds down to the element size, or to a word for elements of 4 bytes or more,
+// whatever the buffer base.
+void vertex_address_alignment() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    AttributeDraw specialized(device);
+    for (AttributeDraw *draw : {&specialized,&generic}) {
+        draw->base_shift = 2;
+        draw->expect_bits(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{f(1),f(2),f(3),f(4)},"word-aligned element");
+    }
+    generic.base_shift = 1;
+    generic.endian = 1;
+    generic.expect_bits((0x05u << 22) | Uint,std::array{0x12345678u},{0x1234,0x1234,0x1234,0x1234},"half-aligned element");
+}
+
+// The fetch index is R0 = (vertex, instance / step rate 0, instance / step rate 1, instance)[SRC_SEL_X] plus the
+// base vertex (FETCH_TYPE 0), the start instance (1) or nothing (2). An instance divided by a zero step rate is
+// 0. Each case below reads element 2, the last vertex's.
+void vertex_fetch_index_modes() {
+    auto &device = display::open_vulkan().device;
+    struct Case { uint32_t type, sel, base_vertex, start_instance, step_rate; };
+    const Case cases[] = {
+        {2,0,5,0,1},
+        {1,0,5,0,1},
+        {0,3,2,7,1},
+        {1,1,5,2,0},
+        {0,2,2,9,0},
+    };
+    const std::array words{1u,2u,3u,4u};
+    for (const Case &c : cases) {
+        AttributeDraw draw(device);
+        // The position fetch reads its vertex without an offset.
+        gpu_word(AttributeDraw::fetch+16,(160 << 8) | (2 << 5));
+        draw.index_bits = (c.type << 5) | (c.sel << 24);
+        draw.regs.base_vertex = c.base_vertex;
+        draw.regs.start_instance = c.start_instance;
+        draw.regs.step_rates[0] = draw.regs.step_rates[1] = c.step_rate;
+        const auto what = std::format("fetch type {} select {}",c.type,c.sel);
+        draw.expect_bits((0x22u << 22) | Uint,words,{1,2,3,4},what.c_str());
+    }
+    // A 12-byte stride checks only the first word of the final four-word fetch.
+    AttributeDraw wide(device);
+    const std::array triple{17u,21u,33u};
+    st32(AttributeDraw::data+36,55);
+    wide.size_trim = 8;
+    wide.expect_bits((0x22u << 22) | Uint,triple,{17,21,33,55},"wide fetch first word in range");
+    wide.size_trim = 9;
+    wide.expect_bits((0x22u << 22) | Uint,triple,{0,0,0,0},"wide fetch first word truncated");
+    // Instance indices wrap at 32 bits: the second instance after UINT32_MAX fetches element 0.
+    AttributeDraw draw(device);
+    gpu_word(AttributeDraw::fetch+16,(160 << 8) | (2 << 5));
+    draw.index_bits = 1 << 5;
+    draw.regs.start_instance = UINT32_MAX;
+    draw.regs.step_rates[0] = draw.regs.step_rates[1] = 1;
+    draw.instances = 2;
+    draw.expect_bits((0x22u << 22) | Uint,words,{~1u,~2u,~3u,~4u},"wrapped start instance");
+}
+
+void indexed_vertex_clause() {
+    AttributeDraw draw(display::open_vulkan().device);
+    // Only position comes from CALL_FS. The VS itself pulls buffer 1 with R0.x.
+    draw.regs.vs[16] = 1;
+    constexpr uint32_t code = vs + 0x100;
+    std::memmove(ram+code+16,ram+code+8,16);
+    gpu_word(code+8,4); gpu_word(code+12,2u << 23);
+    gpu_word(code+32,(161 << 8) | (2 << 5) | (15u << 26));
+    gpu_word(code+36,(0x22u << 22) | Uint | 2 | (0x688u << 9));
+    gpu_word(code+40,(2 << 16) | (1 << 19)); gpu_word(code+44,0);
+    draw.regs.vs_size = 48;
+    const std::array words{17u,21u,33u,55u};
+    draw.expect_bits((0x22u << 22) | Uint,words,words,"VS buffer fetch");
+    draw.size_trim = 1;
+    draw.expect_bits((0x22u << 22) | Uint,words,{0,0,0,0},"VS buffer bound");
+    draw.size_trim = 0;
+    draw.expect_bits((0x22u << 22) | Uint,words,words,"VS buffer rebound");
+    // A no-stride fetch can only reach one element, even with a large binding.
+    gpu_word(code+40,32 | (2 << 16) | (1 << 18) | (1 << 19));
+    draw.state.attrib_buffers[1].size = 65536;
+    draw.rec.take_activity();
+    draw.raster.draw(draw.state,4,3,0,0,0,1);
+    draw.raster.flush();
+    const auto &out = draw.state.color_buffers[0].surface;
+    const auto pixels = draw.rec.readback_plane(draw.resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16);
+    assert(pixels.size() == 32*32*16 && !std::memcmp(pixels.data(),words.data(),16));
+    const auto bytes = draw.rec.take_activity().upload_bytes;
+    assert(bytes < 65536);
+}
+
+// The console reads 16-bit indices from the address rounded down to 2 bytes.
+void odd_index_address() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw draw(device);
+    constexpr uint32_t indices = AttributeDraw::data + 0x100;
+    // Index type 0 reads little-endian indices.
+    for (uint16_t n = 0; n < 4; ++n) std::memcpy(ram + indices + 2*n,&n,2);
+    draw.index_address = indices + 1;
+    draw.expect_bits((0x22u << 22) | Uint,std::array{1u,2u,3u,4u},{1,2,3,4},"u16 indices at an odd address");
+}
+
+// A restart index ends the primitive in progress, so the triangle list {0, R, 0, 1, 2} draws (0, 1, 2).
+void rasterized_primitive_restart() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw draw(device);
+    constexpr uint32_t indices = AttributeDraw::data + 0x100;
+    const std::array<uint32_t,5> raw{0,UINT32_MAX,0,1,2};
+    for (size_t n = 0; n < raw.size(); ++n) st32(indices + 4*uint32_t(n),raw[n]);
+    draw.index_address = indices;
+    draw.index_type = 9;
+    draw.count = uint32_t(raw.size());
+    draw.state.primitive_restart_enable = true;
+    draw.state.primitive_restart = UINT32_MAX;
+    draw.expect_bits((0x22u << 22) | Uint,std::array{1u,2u,3u,4u},{1,2,3,4},"restarted triangle list");
+    // The odd triangle (1, 0, 2) of the strip after the restart index provokes from vertex 2.
+    AttributeDraw strip(device);
+    const std::array<uint32_t,6> strip_raw{0,UINT32_MAX,0,1,0,2};
+    for (size_t n = 0; n < strip_raw.size(); ++n) st32(indices + 4*uint32_t(n),strip_raw[n]);
+    strip.index_address = indices;
+    strip.index_type = 9;
+    strip.mode = 6;
+    strip.count = uint32_t(strip_raw.size());
+    strip.state.primitive_restart_enable = true;
+    strip.state.primitive_restart = UINT32_MAX;
+    strip.expect_bits((0x22u << 22) | Uint,std::array{1u,2u,3u,4u},{1,2,3,4},"restarted triangle strip");
+}
+
+// The console swaps 8IN64 like 8IN16.
+void endian_8in64_vertex_fetch() {
+    auto &device = display::open_vulkan().device;
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    generic.endian = 3;
+    AttributeDraw specialized(device);
+    specialized.endian = 3;
+    const std::array words{0x11223344u,0x55667788u};
+    const std::array want{0x33441122u,0x77885566u,0x33441122u,0x77885566u};
+    specialized.expect_bits(0x1Eu << 22,words,want,"specialized 8IN64");
+    generic.expect_bits((0x1Du << 22) | Uint,words,want,"generic 8IN64");
+    generic.endian = 2;
+    generic.base_shift = 1;
+    generic.size_trim = 3;
+    generic.expect_bits((0x01u << 22) | Uint,std::array{0x11223344u},{0x33,0x33,0x33,0x33},"swapped byte at bound");
+    generic.size_trim = 4;
+    generic.expect_bits((0x01u << 22) | Uint,std::array{0x11223344u},{0,0,0,0},"swapped byte outside bound");
+}
+
+// SRF_MODE_ALL (fetch word 1 bit 31) NO_ZERO reads signed normalized x as (2x+1)/(2^n-1).
+// ZERO_CLAMP reads max(x/(2^(n-1)-1), -1). The 2-bit field of 0x19 stays unsigned.
+void signed_normalized_modes() {
+    auto &device = display::open_vulkan().device;
+    // A program specializes the first attribute layout it draws and fetches later ones generically.
+    AttributeDraw generic(device);
+    generic.expect(0x23u << 22,std::array{f(1),f(2),f(3),f(4)},{1.f,2.f,3.f,4.f},"generic fetch primer");
+    struct Case { uint32_t format; std::vector<uint32_t> words; bool no_zero; std::array<float,4> want; };
+    // x, y, z, w = -128, -127, 0, 127 and -32768, -32767, 0, 32767.
+    const std::vector<uint32_t> s8{0x7F008180u}, s16{0x80018000u, 0x7FFF0000u};
+    // x 511, y -512, z 1, w 2.
+    const std::vector<uint32_t> s10{511 | (0x200 << 10) | (1 << 20) | (2u << 30)};
+    const Case cases[] = {
+        {0x1A,s8,true,{-1.f,-253/255.f,1/255.f,1.f}},
+        {0x1A,s8,false,{-1.f,-1.f,0.f,1.f}},
+        {0x1F,s16,true,{-1.f,-65533/65535.f,1/65535.f,1.f}},
+        {0x1F,s16,false,{-1.f,-1.f,0.f,1.f}},
+        {0x19,s10,true,{1.f,-1.f,3/1023.f,2/3.f}},
+        {0x19,s10,false,{1.f,-1.f,1/511.f,2/3.f}},
+    };
+    for (const Case &c : cases) {
+        const uint32_t bits = (c.format << 22) | Snorm | (c.no_zero ? 1u << 31 : 0u);
+        AttributeDraw(device).expect(bits,c.words,c.want,"specialized signed normalized fetch");
+        generic.expect(bits,c.words,c.want,"generic signed normalized fetch");
+    }
+}
+
+// The PS writes (1, 1, 1, alpha) to R0 with one MOV of a literal per channel.
+void write_constant_ps(gx2::ShaderRegisters &regs, float alpha) {
+    std::vector<uint32_t> words{2, (8u << 26) | (7u << 18), 0, export_rgba};
+    for (unsigned k = 0; k < 4; ++k)
+        words.insert(words.end(), {alu_w0(253,0,248,0,true), alu_op2(0x19,0,k), f(k == 3 ? alpha : 1.f), 0});
+    write_ps(regs,words);
+}
+
+// DB_ALPHA_TO_MASK at one sample keeps a pixel once alpha + OFFSETn / 4 reaches 1, OFFSET0-3 covering
+// a 2x2 quad in row order. NON_DITHERED keeps alpha 0.5 and drops 0.49. DITHER_0 keeps 1, 2 or 3
+// pixels of each quad at 0.25, 0.5 or 0.75, and DITHER_90, 180 and 270 rotate its pattern.
+void alpha_to_mask() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &out = state.color_buffers[0].surface;
+    const float black[4] = {0,0,0,0};
+    // GX2SetAlphaToMask offsets for NON_DITHERED and DITHER_0, 90, 180 and 270.
+    const uint32_t modes[5] = {0xAA, 0x78, 0xC6, 0x2D, 0x93};
+    auto enabled = [&](unsigned mode) { return 1 | (modes[mode] << 8); };
+    // The kept pixels of one quad, bit x + 2y, or -1 when quads differ.
+    auto draw_quads = [&](uint32_t alpha_to_mask, float alpha) {
+        write_constant_ps(regs,alpha);
+        state.alpha_to_mask = alpha_to_mask;
+        out = fixture_surface(0x30000);
+        raster.clear_color(out,0,0,black);
         raster.draw(state,4,3,0,0,0,1);
         raster.flush();
-        expect_f32(rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16),c.want,1e-6f,"packed vertex format");
+        const auto pixels = rec.readback(resources.drawn_color(out));
+        assert(pixels.size() == 32*32*4);
+        int pattern = -1;
+        for (unsigned y = 0; y < 32; y += 2)
+            for (unsigned x = 0; x < 32; x += 2) {
+                int quad = 0;
+                for (unsigned k = 0; k < 4; ++k) quad |= (pixels[4*((y + k/2)*32 + x + k%2)] == 255) << k;
+                if (pattern >= 0 && quad != pattern) return -1;
+                pattern = quad;
+            }
+        return pattern;
+    };
+    assert(draw_quads(enabled(0),0.49f) == 0);
+    assert(draw_quads(enabled(0),0.5f) == 15);
+    // Quad bit x + 2y: rotating a quarter turn maps (x, y) to (y, 1 - x).
+    auto rotate = [](int quad) {
+        int turned = 0;
+        for (unsigned k = 0; k < 4; ++k)
+            if (quad & (1 << k)) turned |= 1 << ((k >> 1) | ((1 - (k & 1)) << 1));
+        return turned;
+    };
+    for (float alpha : {0.f, 0.25f, 0.5f, 0.75f, 1.f}) {
+        int quads[4];
+        for (unsigned n = 0; n < 4; ++n) {
+            quads[n] = draw_quads(enabled(n+1),alpha);
+            if (quads[n] < 0 || std::popcount(unsigned(quads[n])) != int(alpha*4)) {
+                std::fprintf(stderr,"alpha to mask mode %u alpha %g: quad pattern %d\n",n+1,alpha,quads[n]);
+                assert(false);
+            }
+        }
+        assert(quads[2] == rotate(rotate(quads[0])));
+        assert((quads[1] == rotate(quads[0]) && quads[3] == rotate(quads[2])) ||
+               (quads[3] == rotate(quads[0]) && quads[1] == rotate(quads[2])));
+        // The quarter turns differ from DITHER_0 whenever a quad is partly kept.
+        if (alpha == 0.25f) assert(quads[1] != quads[0]);
     }
+    // Disabled, the offsets have no effect.
+    assert(draw_quads(modes[1] << 8,0.f) == 15);
+
+    // With samples, coverage follows alpha: none at 0, all at 1, part at 0.5.
+    regs.sample_log2 = 2;
+    const auto resolved = fixture_surface(0x48000);
+    for (float alpha : {0.f, 0.5f, 1.f}) {
+        write_constant_ps(regs,alpha);
+        state.alpha_to_mask = enabled(0);
+        out = fixture_surface(0x40000,0x1a,2);
+        raster.clear_color(out,0,0,black);
+        raster.draw(state,4,3,0,0,0,1);
+        assert(raster.resolve_color(out,resolved,{32,32}));
+        raster.flush();
+        assert(resources.drawn_color(out)->info.samples == VK_SAMPLE_COUNT_4_BIT);
+        const auto pixels = rec.readback(resources.color(resolved).image);
+        assert(pixels.size() == 32*32*4);
+        uint64_t red = 0;
+        for (size_t i = 0; i < pixels.size(); i += 4) red += pixels[i];
+        const double mean = double(red) / (32*32);
+        if (alpha == 0.f) assert(mean == 0);
+        else if (alpha == 1.f) assert(mean == 255);
+        else assert(mean > 32 && mean < 224);
+    }
+    regs.sample_log2 = 0;
 }
 
 // The TEX instruction LOD bias (word 1 bits 21-27, sixteenths) adds to the computed, explicit or operand LOD.
@@ -1677,6 +2129,22 @@ void compare_results() {
         raster.flush();
         expect_rgba(rec.readback(resources.drawn_color(out)),c.want);
     }
+}
+
+// DB_ALPHA_TO_MASK reaches draws from the command stream: NON_DITHERED drops alpha 0.
+void alpha_to_mask_register(latte::Processor &cp) {
+    for (bool enable : {false,true}) {
+        submit_triangle(cp,false);
+        auto commands = triangle_commands(true);
+        gpu_word(ps+4,(0x28u << 23) | (1u << 21) | 4 | (5 << 3) | (4 << 6) | (4 << 9));
+        commands.insert(commands.end()-3,{0x28D44/4,enable ? 0xAA01u : 0u});
+        submit(cp,commands);
+        const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixels.size() == 32*32*4);
+        for (size_t i = 0; i < pixels.size(); i += 4)
+            assert(pixels[i] == (enable ? 255 : 0) && pixels[i+1] == (enable ? 0 : 255) && pixels[i+2] == 0);
+    }
+    cp.write(0x28D44,0);
 }
 
 // CB_COLORn_INFO BLEND_BYPASS writes the shader color even while the target's blending is enabled.
@@ -2184,11 +2652,43 @@ void output_clamp() {
         }
     }
 }
+
+void fragment_position_w() {
+    AluRig rig;
+    constexpr uint32_t fetch = fs+0x100, shader = vs+0x100, data = positions+0x100;
+    std::memcpy(ram+fetch,ram+fs,rig.regs.fs_size);
+    std::memcpy(ram+shader,ram+vs,rig.regs.vs_size);
+    gpu_word(fetch+20,(0x23u << 22) | (1 << 12) | (2 << 15) | (3 << 18));
+    gpu_word(shader+12,export_rgba);
+    unsigned n = 0;
+    for (float v : {-2.f,-2.f,0.f,2.f, 6.f,-2.f,0.f,2.f, -2.f,6.f,0.f,2.f}) st32(data+4*n++,f(v));
+    rig.state.fetch_shader = fetch;
+    rig.state.vertex_shader = shader;
+    rig.state.attrib_buffers[0] = {data,48,16};
+    rig.regs.ps[2] = (1u << 28) | (1u << 8) | 1;
+    expect_f32(rig.draw({0,export_rgba | 0x6dbu}),{2,2,2,2},0,"fragment position W");
+}
 }
 
 void hardware_measurements(latte::Processor &cp) {
     hw::transcendental_turns();
+    hw::flat_rectangles();
     hw::packed_vertex_formats();
+    hw::raw_r32_vertex_format();
+    hw::vertex_resource_format();
+    hw::missing_vertex_components();
+    hw::endian_8in64_vertex_fetch();
+    hw::packed_vertex_lanes();
+    hw::exact_normalized_vertex_lanes();
+    hw::exact_half_vertex_lanes();
+    hw::vertex_element_bounds();
+    hw::vertex_address_alignment();
+    hw::vertex_fetch_index_modes();
+    hw::indexed_vertex_clause();
+    hw::odd_index_address();
+    hw::rasterized_primitive_restart();
+    hw::signed_normalized_modes();
+    hw::alpha_to_mask();
     hw::tex_lod_bias();
     hw::compare_results();
     hw::blend_bypass(cp);
@@ -2211,10 +2711,12 @@ void hardware_measurements(latte::Processor &cp) {
     hw::reciprocal_ff();
     hw::minmax_nan();
     hw::output_clamp();
+    hw::alpha_to_mask_register(cp);
     hw::integer_reciprocals();
     hw::max4_reduction();
     hw::scaled_muladd_ieee();
     hw::multiply_lit();
+    hw::fragment_position_w();
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -4767,7 +5269,8 @@ void foreground_msaa_raw_depth() {
 struct StateBackend : gx2::Backend {
     std::function<void(const gx2::State &)> check;
     unsigned draws{};
-    void draw(const gx2::State &state, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {
+    void draw(const gx2::State &state, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+              std::span<const uint8_t>) override {
         ++draws;
         check(state);
     }
@@ -5601,6 +6104,13 @@ void canonical_pipeline_key(latte::Processor &cp, bool async) {
     submit(cp,{0x28808/4,0x00cc0000,0x28780/4,0,0x28238/4,4,0xC0012D00,3,2});
     auto masked = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     assert(masked[0] == 255 && masked[1] == 255 && masked[2] == 255 && masked[3] == 255);
+    if (dev.enabled.logicOp) {
+        // GX2 ROP3 0x66 is XOR. White XOR white must clear the destination.
+        submit(cp,{0x28808/4,0x00660000,0x28238/4,15,0xC0012D00,3,2});
+        auto logic_xor = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(logic_xor[0] == 0 && logic_xor[1] == 0 && logic_xor[2] == 0 && logic_xor[3] == 0);
+        submit(cp,{0x28808/4,0x00cc0000,0xC0012D00,3,2});
+    }
     // Toggle depth clamp (clip_disabled) and provoking vertex last -> expect (255,255,255,255).
     submit(cp,{0x28238/4,15,0x28810/4,1u<<16,0x28814/4,1u<<19,0xC0012D00,3,2});
     auto clamped = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
@@ -5725,6 +6235,21 @@ void clip_control(latte::Processor &cp) {
     shader_planes.back() = 0;
     draw("ucp from registers",shader_planes,[](float x, float y) { return x >= 12 && y < 24; });
 
+    // POS1 supplies x and y to the first distance vector. Reuse the shader with different masks.
+    gpu_word(vs + 12, (0x27u << 23) | 0x688);
+    gpu_word(vs + 16, 61 | 1 << 13 | 1 << 15);
+    gpu_word(vs + 20, export_done | 0x688);
+    constexpr uint32_t vec0 = 1u << 22;
+    draw("clip x",{0x28810/4,0,0x2885C/4,3,0x2881C/4,vec0 | 1},columns(16,32));
+    draw("clip y",{0x2881C/4,vec0 | 2},[](float, float y) { return y >= 16; });
+    draw("clip x with ucp 2",{0x28810/4,4,0x2881C/4,vec0 | 1},[](float x, float y) { return x >= 16 && y < 24; });
+    if (device.enabled.shaderCullDistance) {
+        vertices(-0.5f,-0.5f);
+        draw("cull z",{0x28810/4,0,0x2881C/4,vec0 | (4 << 8)},columns(0,0));
+        vertices(0,0);
+    }
+    gpu_word(vs + 12, export_done | 0x688);
+    submit(cp, {0x2881C/4,0,0x2885C/4,2});
     // Each VPORT enable alone: a disabled scale is 1 and a disabled offset 0, with no viewport clip.
     const auto mapped = [](float sx, float ox, float sy, float oy) {
         return [=](float px, float py) {
@@ -6506,6 +7031,17 @@ void draw_mask(latte::Processor &cp) {
 
 void stream_capture(latte::Processor &cp) {
     constexpr uint32_t address = 0x8000, saved = 0x4100;
+    // VTX_FETCH can write R1 with every semantic disabled.
+    constexpr uint32_t fetch_xy = (0x1Eu << 22) | 1 << 12 | 4 << 15 | 5 << 18;
+    gpu_word(fs+20,fetch_xy | 1);
+    auto direct = triangle_commands(true);
+    direct.insert(direct.end()-3,{0x288E0/4,UINT32_MAX});
+    submit(cp,direct);
+    const auto direct_pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(direct_pixels.size() == 32*32*4);
+    for (size_t k = 0; k < direct_pixels.size(); k += 4) assert(direct_pixels[k+1] == 255);
+    gpu_word(fs+20,fetch_xy);
+    draw(cp,false);
     uint32_t end = (0x28u << 23) | (1u << 21) | (1 << 3) | (4 << 6) | (5 << 9);
     gpu_word(vs + 8, 1 << 15);
     gpu_word(vs + 12, (0x21u << 23) | (3 << 12) | 1); // stream 1, R1.xy
@@ -6540,7 +7076,8 @@ void stream_capture(latte::Processor &cp) {
     draw(cp, false);
     std::vector<uint32_t> cmds{0xC0014600,0x320,0x4403, 0x28AB0/4,1, 0x28B20/4,15, 0x2885C/4,6};
     for (unsigned slot = 0; slot < 4; ++slot) {
-        gpu_word(vs+8*(slot+1), 1u << 15);
+        // Exercise every ELEM_SIZE on a direct single-register stream write.
+        gpu_word(vs+8*(slot+1), (1u << 15) | (slot << 30));
         gpu_word(vs+8*(slot+1)+4, ((0x20u+slot) << 23) | (1 << 12));
         uint32_t reg = 0x28AD0 + slot*16, addr = 0x8800 + slot*256;
         cmds.insert(cmds.end(), {reg/4,3u, (reg+4)/4,1, 0xC0017200,slot,addr >> 8,
@@ -6555,6 +7092,35 @@ void stream_capture(latte::Processor &cp) {
         uint32_t raw;
         memcpy(&raw,ram+0x8800+256*slot+4,4);
         assert(raw == ld32(positions+8) && cp.read(0x28ADC+16*slot) == 3);
+    }
+    // Two lanes in one export share a one-word stride. The tail has a single writer.
+    gpu_word(vs+8,1u << 15); gpu_word(vs+12,(0x20u << 23) | (3u << 12) | 1u);
+    gpu_word(vs+16,60 | (1 << 13) | (1 << 15)); gpu_word(vs+20,end);
+    memset(ram+address,0x55,20);
+    submit(cp,{0x2885C/4,3, 0x28AB0/4,1, 0x28B20/4,1, 0x28AD0/4,4, 0x28AD4/4,1,
+               0x28AD8/4,address >> 8, 0xC0043400,0,0,0,0,0, 0xC0012D00,3,2, 0x28AB0/4,0});
+    assert(cp.read(0x28ADC) == 3);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t word;
+        std::memcpy(&word,ram+address+4*i,4);
+        assert((i < 3 && word == ld32(positions+8*i)) || (i && word == ld32(positions+8*i-4)));
+    }
+    assert(ld32(address+16) == 0x55555555);
+    // The second export overlaps the next vertex's first word. It can reach
+    // beyond the filled size but must stop at the end of the buffer.
+    gpu_word(vs+8,1u << 15); gpu_word(vs+12,(0x20u << 23) | (1u << 12));
+    gpu_word(vs+16,1u << 15); gpu_word(vs+20,(0x20u << 23) | (2u << 12) | 1u);
+    gpu_word(vs+24,60 | (1 << 13) | (1 << 15)); gpu_word(vs+28,end);
+    for (uint32_t capacity : {3u,4u}) {
+        memset(ram+address,0x55,20);
+        submit(cp,{0x2885C/4,4, 0x28AB0/4,1, 0x28B20/4,1, 0x28AD0/4,capacity, 0x28AD4/4,1,
+                   0x28AD8/4,address >> 8, 0xC0043400,0,0,0,0,0, 0xC0012D00,3,2, 0x28AB0/4,0});
+        assert(cp.read(0x28ADC) == 3);
+        for (unsigned i = 0; i < capacity; ++i) {
+            const auto expected = ld32(positions + (i ? 8*i-4 : 0));
+            assert(!memcmp(ram+address+4*i,&expected,4));
+        }
+        assert(ld32(address+4*capacity) == 0x55555555);
     }
     gpu_word(vs + 8,60 | (1 << 13) | (1 << 15)); gpu_word(vs + 12,end);
     draw(cp,false);
@@ -6642,6 +7208,38 @@ void stream_capture(latte::Processor &cp) {
     draw(cp,false);
 }
 
+// A draw that assembles a primitive sets every stream-out filled size, disabled buffers included, to
+// the buffer offset plus what the draw wrote. One that assembles none leaves them. Expects a vertex
+// shader that streams one word per vertex.
+void stream_filled_sizes(latte::Processor &cp) {
+    constexpr uint32_t stream = 0x8800, saved = 0x8A00;
+    auto save = [&](uint32_t slot) {
+        submit(cp,{0xC0043400,(slot << 8) | 7,saved,0,0,0});
+        uint32_t value;
+        std::memcpy(&value,ram+saved,4);
+        return value;
+    };
+    auto run = [&](uint32_t count) {
+        submit(cp,{0x28AB0/4,1, 0x28B20/4,1, 0x28AD0/4,64, 0x28AD4/4,1, 0x28AD8/4,stream>>8,
+                   0xC0012D00,count,2});
+    };
+    submit(cp,{0xC0043400,0,0,0,0,0, 0xC0043400,1u << 8,0,0,0,0});
+    run(3);
+    assert(save(0) == 3);
+    submit(cp,{0xC0043400,0,0,0,0,0});
+    run(2);
+    assert(save(0) == 3);
+    cp.write(0x8964,5);
+    run(3);
+    assert(save(0) == 3 && save(1) == 0);
+    cp.write(0x8964,5);
+    submit(cp,{0x28B20/4,0, 0xC0012D00,2,2});
+    assert(save(1) == 5);
+    submit(cp,{0xC0012D00,3,2});
+    assert(save(0) == 3 && save(1) == 0);
+    submit(cp,{0x28AB0/4,0});
+}
+
 void stream_statistics(latte::Processor &cp) {
     draw(cp,false);
     constexpr uint32_t stream = 0x8800;
@@ -6659,6 +7257,7 @@ void stream_statistics(latte::Processor &cp) {
     gpu_word(vs+20,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
     cp.write(0x2885C,3);
     measure(1);
+    stream_filled_sizes(cp);
 }
 
 void geometry_rings(latte::Processor &cp, bool high = false) {
@@ -6758,7 +7357,18 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
         assert(x == float(i));
     }
     assert(ram[input+256] == 0 && ram[output+240] == 0xDA);
-    submit(cp,{0x28A40/4,0, 0x28AB0/4,0});
+    // A restart index ends the primitive in progress, so the second primitive starts at vertex 6.
+    const uint16_t indices[] = {0,1,2,3,4,5,0xFFFF,6,7,8,9,10,11};
+    memcpy(ram+0x4700,indices,sizeof indices);
+    submit(cp,{0x28A94/4,1, 0x2840C/4,0xFFFF, 0xC0043400,0,0,0,0,0,
+               0xC0002A00,0, 0xC0032B00,0x4700,0,uint32_t(std::size(indices)),0});
+    assert(cp.read(0x28ADC) == 6);
+    for (unsigned i = 0; i < 6; ++i) {
+        float x;
+        memcpy(&x,ram+0xB000+4*i,4);
+        assert(x == float(6*(i/3)+3+i%3));
+    }
+    submit(cp,{0x28A40/4,0, 0x28AB0/4,0, 0x28A94/4,0});
     draw(cp,false);
 }
 
@@ -7433,7 +8043,9 @@ void formats_and_indices() {
         assert(latte::assemble_indices(in, mode, last) == expected_mode && in == expected);
     };
     assemble(5, true, {8,4,9,2}, 4, {9,8,4,2,8,9});
+    assemble(5, false, {8,4,9,2}, 4, {4,9,8,9,2,8});
     assemble(0x13, true, {8,4,9,2}, 4, {2,8,4,2,4,9});
+    assemble(0x14, true, {0,1,2,3,4,5}, 4, {3,2,0,3,0,1,5,4,2,5,2,3});
     assemble(0x14, false, {0,1,2,3,4,5}, 4, {0,1,3,0,3,2,2,3,5,2,5,4});
     assemble(0x15, true, {0,1,2,3,4}, 4, {4,0,1,4,1,2,4,2,3});
     assemble(0x12, false, {7,4,1}, 3, {7,4,1,7});
@@ -7445,6 +8057,32 @@ void formats_and_indices() {
     assert(latte::geometry_vertices({0,1,2,3,4,5},13) == V({0,1,2,5,4,3}));
     assert(latte::geometry_vertices({0,1,2,3,4,5,6,7,8,9},13) ==
            V({0,1,2,6,4,3, 2,5,6,8,4,0, 4,2,6,9,8,7}));
+    // Stream-out assembly as the console streams it, from captures with GX2's restart index 0xFFFF.
+    constexpr uint32_t R = 0xFFFF;
+    const V restarts{0,1,2,3,R,4,5,6,R,R,7,8,9,10,11,R,12,13};
+    assert(latte::stream_vertices(restarts,6,true,R,0) == V({0,1,2, 2,1,3, 4,5,6, 7,8,9, 9,8,10, 9,10,11}));
+    assert(latte::stream_vertices(restarts,0x12,true,R,0) ==
+           V({0,1,1,2,2,3,3,0, 4,5,5,6,6,4, 7,8,8,9,9,10,10,11,11,7, 12,13,13,12}));
+    assert(latte::stream_vertices(restarts,4,true,R,0) == V({0,1,2, 4,5,6, 7,8,9}));
+    assert(latte::stream_vertices(restarts,5,true,R,0) == V({0,1,2, 0,2,3, 4,5,6, 7,8,9, 7,9,10, 7,10,11}));
+    assert(latte::stream_vertices({0,1,2,3,4,5,6,7},0x13,false,R,0) == V({0,1,3,1,2,3, 4,5,7,5,6,7}));
+    assert(latte::stream_vertices({0,1,2,3,4,5},0x14,false,R,0) == V({0,1,3,2,0,3, 2,3,5,4,2,5}));
+    assert(latte::stream_vertices({0,1,2,3,4,5,6},0x11,false,R,0) == V({0,1,2, 3,4,5}));
+    assert(latte::stream_vertices({0,R},1,false,R,2) == V({2,R+2}));
+    // Rasterized and geometry draws end the primitive in progress at a restart index too.
+    const auto restarted = [&](uint32_t mode, uint32_t offset, uint32_t want_mode, const V &want) {
+        V in = restarts;
+        assert(latte::assemble_restarted_indices(in,mode,false,false,R,offset) == want_mode && in == want);
+    };
+    restarted(6,0,4,{0,1,2, 1,3,2, 4,5,6, 7,8,9, 8,10,9, 9,10,11});
+    V strips = restarts;
+    assert(latte::assemble_restarted_indices(strips,6,false,true,R,0) == 4 &&
+           strips == V({0,1,2, 2,1,3, 4,5,6, 7,8,9, 9,8,10, 9,10,11}));
+    restarted(4,1,4,{1,2,3, 5,6,7, 8,9,10});
+    restarted(3,0,2,{0,1,1,2,2,3, 4,5,5,6, 7,8,8,9,9,10,10,11, 12,13});
+    restarted(1,0,1,{0,1,2,3,4,5,6,7,8,9,10,11,12,13});
+    assert(latte::restarted_geometry_vertices(restarts,6,R,0) == V({0,1,2, 2,1,3, 4,5,6, 7,8,9, 9,8,10, 9,10,11}));
+    assert(latte::restarted_geometry_vertices(restarts,4,R,2) == V({2,3,4, 6,7,8, 9,10,11}));
     assert((latte::expand_packed({0xE3}, 3) == std::vector<uint8_t>{255,0,255,255}));
     assert((latte::expand_packed({0xF1}, 2) == std::vector<uint8_t>{17,255,0,255}));
     assert((latte::expand_packed({0x1F,0x80}, 10) == std::vector<uint8_t>{255,0,0,255}));
@@ -7503,6 +8141,28 @@ void point(latte::Processor &cp) {
             bool inside = x >= 13 && x < 19 && y >= 14 && y < 18;
             assert(pixels[4*(y*32+x)+1] == (inside ? 255 : 0));
         }
+    // POS1.x exports one pixel. The point limits raise it to four, then two.
+    for (unsigned size : {4u, 2u, 0u}) {
+        st32(positions, std::bit_cast<uint32_t>(-1.f));
+        st32(positions+4, std::bit_cast<uint32_t>(-1.f));
+        draw(cp, false);
+        st32(positions, 0); st32(positions + 4, 0);
+        gpu_word(ps + 4, (0x28u << 23) | (1u << 21) | 4 | (5 << 3) | (4 << 6) | (5 << 9));
+        gpu_word(vs + 12, (0x27u << 23) | 1 << 3 | 4 << 6 | 5 << 9);
+        gpu_word(vs + 16, 61 | 1 << 13 | 1 << 15);
+        gpu_word(vs + 20, (0x28u << 23) | (1u << 21) | 5);
+        submit(cp, {0x8958/4, 1, 0x2885C/4, 3, 0x2881C/4, (1u << 16) | (size ? 1u << 21 : 0),
+                    0x28A04/4, (64 << 16) | (size * 8), 0xC0012D00, 1, 2});
+        pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixels.size() == 32*32*4);
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                bool inside = x >= 16-size/2 && x < 16+size/2 && y >= 16-size/2 && y < 16+size/2;
+                assert(pixels[4*(y*32+x)+1] == (inside ? 255 : 0));
+            }
+        gpu_word(vs + 12, (0x28u << 23) | (1u << 21) | 1 << 3 | 4 << 6 | 5 << 9);
+    }
+    submit(cp, {0x2881C/4, 0});
     st32(positions, std::bit_cast<uint32_t>(-1.f));
     st32(positions+4, std::bit_cast<uint32_t>(-1.f));
     draw(cp, false);
@@ -7966,7 +8626,7 @@ void rectangle(latte::Processor &cp) {
     for (unsigned i = 4; i < 7; i++) {
         reg(0x31000 + 16*i, std::bit_cast<uint32_t>(0.5f));
         reg(0x31004 + 16*i, std::bit_cast<uint32_t>(0.5f));
-        reg(0x31008 + 16*i, std::bit_cast<uint32_t>(1.0f));
+        reg(0x31008 + 16*i, std::bit_cast<uint32_t>(0.75f));
     }
     commands.insert(commands.end(), {0xC0012D00, 3, 2});
     submit(cp, commands);
@@ -9146,6 +9806,23 @@ int main(int argc, char **argv) {
         submit(cp, {0x28040/4, 0, 0x280A0/4, 0x1A << 2, 0xC0012D00, 3, 2});
         assert(features.at({"no attachment", 0x1A << 2}) == 1);
         draw(cp, false);
+        // Equal-length immediate packets can carry different triangles, including an odd final index.
+        for (uint32_t type : {4u, 9u, 1u}) {
+            auto commands = triangle_commands(true);
+            commands.resize(commands.size() - 3);
+            commands.insert(commands.end(), {0xC0002A00, type});
+            if (type == 4) commands.insert(commands.end(), {0xC0032E00, 3, 1, 0x10000, 0xFFFF0001});
+            else commands.insert(commands.end(), {0xC0042E00, 3, 1, 0, 1, 1});
+            submit(cp, commands);
+            auto image = display::flip(tls_process).images[display::kTv];
+            assert(gx2::renderer().read_image(image).at(0) == 255);
+            commands.back() += 1;
+            submit(cp, commands);
+            image = display::flip(tls_process).images[display::kTv];
+            assert(gx2::renderer().read_image(image).at(1) == 255);
+            draw(cp, false);
+        }
+        submit(cp, {0xC0002A00, 0}, false);
         // CB_SHADER_MASK suppresses the new green channel. Disabling RT0 in
         // CB_SHADER_CONTROL then preserves that result on the next export.
         gpu_word(ps + 4,(0x28u << 23) | (1u << 21) | 4 | (5 << 3) | (4 << 6) | (5 << 9));
@@ -9171,6 +9848,12 @@ int main(int argc, char **argv) {
         submit(cp,{0xC0032B00,0x4700,0,3,0});
         pixel = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
         assert(pixel[0] == 0 && pixel[1] == 255);
+        // The index address rounds down before its range check, so indices ending at the end of
+        // guest memory draw from an odd address.
+        memcpy(ram+sizeof low_ram-sizeof triangle,triangle,sizeof triangle);
+        submit(cp,{0xC0032B00,uint32_t(sizeof low_ram-sizeof triangle+1),0,3,0});
+        pixel = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixel[0] == 255 && pixel[1] == 0);
         draw(cp,false);
         // The right edge bisects a column of pixels. Its samples resolve to a mix of red and green.
         st32(positions, std::bit_cast<uint32_t>(-4.f));

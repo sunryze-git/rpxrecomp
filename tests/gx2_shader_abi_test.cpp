@@ -331,14 +331,11 @@ void test_sample_vs_and_ps() {
     auto vertex = build_sample_vs(false);
     direct.omit_soft_border = false;
     const auto generic = gx2::make_stage_module_digest(vertex, direct);
-    direct.fetch_formats = {{0xc1e, 0xb08, true}, {0xc0e, 0xb20, true}};
-    const auto aligned = gx2::make_stage_module_digest(vertex, direct);
-    assert(aligned != generic);
-    direct.fetch_formats[0].word_aligned = false;
-    assert(gx2::make_stage_module_digest(vertex, direct) != aligned);
-    direct.fetch_formats[0].word_aligned = true;
+    direct.fetch_formats = {{0xc1e, 0xb08}, {0xc0e, 0xb20}};
+    const auto fixed = gx2::make_stage_module_digest(vertex, direct);
+    assert(fixed != generic);
     direct.fetch_formats[0].selectors = 0x688;
-    assert(gx2::make_stage_module_digest(vertex, direct) != aligned);
+    assert(gx2::make_stage_module_digest(vertex, direct) != fixed);
     gx2::compile_stage(vertex, direct);
     assert(vertex.error.empty());
     run_spirv_val(vertex.spirv, "fixed_fetch_vs");
@@ -801,6 +798,13 @@ void test_compute_kernels_and_gpl_keys() {
     assert(pr_recipe.key.static_provoking_last == 1u);
     assert(pr_recipe.spec_values[0] == 1u && pr_recipe.spec_values[1] == 0u);
     assert(!fs_recipe.include_multisample_state && fs_recipe.multisample_samples == 0);
+    // Alpha-to-mask offsets and alpha to coverage reach the fragment library keys.
+    auto key_words = [](const auto &key) { std::vector<uint32_t> w; key.serialize(w); return w; };
+    const uint32_t dither0 = gx2::abi::kAlphaToMaskDiscard | 0x7800u, dither90 = gx2::abi::kAlphaToMaskDiscard | 0xC600u;
+    assert(key_words(gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 0, dither0)) !=
+           key_words(gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 0, dither90)));
+    assert(key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, true)) !=
+           key_words(gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, 0, 0, 4, false, 0.0f, false, 0, 0, false)));
 
     auto mod_k0 = gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Zero, gx2::abi::SpirvEmitter::Shaderc});
     auto mod_k1 = gx2::make_stage_module_key("void main(){}", {gx2::abi::kShaderAbiVersion, gx2::abi::ShaderOptLevel::Performance, gx2::abi::SpirvEmitter::Shaderc});
@@ -2345,6 +2349,9 @@ void test_fetch_and_constant_blocks() {
     assert(((f_packed & gx2::abi::kFetchEndianMask) >> gx2::abi::kFetchEndianShift) == 2u);
     assert((f_packed & gx2::abi::kFetchEndianEnableBit) != 0u);
     assert(((f_packed & gx2::abi::kFetchIndexModeMask) >> gx2::abi::kFetchIndexModeShift) == 0u);
+    assert((f_packed & gx2::abi::kFetchSrfNoZeroBit) == 0u);
+    assert((gx2::abi::pack_fetch_format(0x1Au, gx2::abi::FetchNumFormat::Normalized, true, 0u, true,
+                                        gx2::abi::IndexMode::Vertex, true) & gx2::abi::kFetchSrfNoZeroBit) != 0u);
 
     uint32_t f_inst_div = gx2::abi::pack_fetch_format(0x01u, gx2::abi::FetchNumFormat::Normalized, false, 1u, true,
                                                        gx2::abi::IndexMode::InstanceDivided);
@@ -5109,7 +5116,7 @@ void test_direct_vs_shaderc_vulkan_parity() {
     auto compare_fetch = [&](int32_t base = 0, uint32_t start = 0, uint32_t instances = 1) {
         std::memcpy(mapped + 0x0900, frecs, sizeof(frecs));
         auto fixed = opt_d;
-        for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors, true});
+        for (const auto &rec : frecs) fixed.fetch_formats.push_back({rec.format, rec.selectors});
         auto stage = gx2::translate_vs(vs_a_in, fixed);
         assert(stage.error.empty() && stage.spirv.size() < vs_a_d.spirv.size());
         run_spirv_val(stage.spirv, "parity_vs_fixed");

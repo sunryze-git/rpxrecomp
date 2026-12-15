@@ -88,8 +88,8 @@ constexpr bool unused_draw_register(uint32_t r) {
     case 0x28238: case 0x2823C: case 0x287A0: case 0x28240: case 0x28244: case 0x282D0: case 0x282D4: case 0x28408:
     case 0x286CC: case 0x28800: case 0x28808: case 0x2880C: case 0x28810: case 0x28814: case 0x2881C:
     case 0x28818: case 0x28840: case 0x28844: case 0x28858: case 0x2885C: case 0x28894:
-    case 0x28898: case 0x288E0: case 0x28A00: case 0x28A90: case 0x28AA0: case 0x28AA4: case 0x28C04: case 0x28C08:
-    case 0x28D0C: case 0x28D10: case 0x28DF8: case 0x28DFC:
+    case 0x28898: case 0x288E0: case 0x28A00: case 0x28A04: case 0x28A90: case 0x28AA0: case 0x28AA4: case 0x28C04: case 0x28C08:
+    case 0x28C48: case 0x28D0C: case 0x28D10: case 0x28D44: case 0x28DF8: case 0x28DFC:
     case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C: return false;
     case 0x2886C: case 0x28870: case 0x28880: case 0x28884: case 0x288A8: case 0x288AC:
     case 0x288C8: case 0x28A40: case 0x28A6C: case 0x28AB0: case 0x28B20: return false;
@@ -124,7 +124,7 @@ constexpr auto context_masks() {
     set(0x287A0, 0xFF);
     set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF78); set(0x2880C, 1);
     set(0x28810, 0x0C49003F); set(0x28814, 0x81807); set(0x28818, 0x13F);
-    set(0x28C04, 3); set(0x28C08, 1); set(0x28D0C, 0x76F); set(0x28D10, 0x10000);
+    set(0x28C04, 3); set(0x28C08, 1); set(0x28D0C, 0x76F); set(0x28D10, 0x10000); set(0x28D44, 0x1FF01);
     set(0x28004, 0xFFE7FF); set(0x28AB0, 1); set(0x28B20, 15);
     return masks;
 }
@@ -183,6 +183,7 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
     registers[0x28C08 / 4] = 1;
+    registers[0x28C48 / 4] = ~0u;
 }
 
 void Processor::reset() {
@@ -212,6 +213,7 @@ void Processor::reset() {
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
     registers[0x28C08 / 4] = 1;
+    registers[0x28C48 / 4] = ~0u;
     queue.clear();
     stack.clear();
     queued_words = read_index = write_index = 0;
@@ -731,12 +733,15 @@ Result Processor::packet(Cursor &cursor) {
             if (op == 0x2A) index_type = arg(0);
             else instances = std::max(1u, arg(0));
             break;
-        case 0x27: case 0x2B: case 0x2D: {
-            uint32_t length = op == 0x27 ? 5 : op == 0x2B ? 4 : 2;
-            if (count != length) return fail("draw length");
+        case 0x27: case 0x2B: case 0x2D: case 0x2E: {
+            const bool immediate = op == 0x2E;
+            if (immediate) {
+                uint32_t words = index_type & 1 ? arg(0) : arg(0) / 2 + (arg(0) & 1);
+                if (count < 2 || words != count - 2) return fail("immediate draw length");
+            } else if (count != (op == 0x27 ? 5u : op == 0x2B ? 4u : 2u)) return fail("draw length");
             if (predicated_out()) break;
-            last_draw = {op, registers[0x8958 / 4], arg(count - 2), instances, index_type,
-                         op == 0x2D ? 0 : arg(op == 0x27 ? 1 : 0)};
+            last_draw = {op, registers[0x8958 / 4], immediate ? arg(0) : arg(count - 2), instances, index_type,
+                         op == 0x2D || immediate ? 0 : arg(op == 0x27 ? 1 : 0)};
             if (op == 0x2D && (arg(1) & 64)) {
                 uint32_t offset = registers[0x28B28 / 4], filled = registers[0x28B2C / 4], stride = registers[0x28B30 / 4];
                 last_draw.count = stride && filled > offset ? (filled - offset) / stride : 0;
@@ -747,7 +752,11 @@ Result Processor::packet(Cursor &cursor) {
             last_draw.vertex = registers[0x28858 / 4] << 8;
             last_draw.pixel = registers[0x28840 / 4] << 8;
             draws++;
-            if (draw_sink) draw_sink(*this);
+            if (draw_sink && immediate) {
+                struct Reset { Draw &draw; ~Reset() { draw.immediate = {}; } } reset{last_draw};
+                last_draw.immediate = {p + 12, (count - 2) * 4};
+                draw_sink(*this);
+            } else if (draw_sink) draw_sink(*this);
             if (trace_draws && draws <= 40) {
                 const Draw &d = last_draw;
                 fprintf(stderr, "Latte draw %llu primitive=%X count=%u target=%08X %ux%u "

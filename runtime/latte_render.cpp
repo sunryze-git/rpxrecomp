@@ -4,6 +4,7 @@
 #include "latte_stats.h"
 #include "avm.h"
 #include "gx2.h"
+#include "gx2_fetch.h"
 #include "gx2_vk_debug.h"
 #include "kernel.h"
 #include <algorithm>
@@ -34,6 +35,7 @@ struct Surfaces {
     bool logged_depth_clear = false;
     gx2::State draw_state{};
     gx2::ShaderRegisters draw_shaders{};
+    std::vector<gx2::Stream> direct_streams;
     gx2::Geometry gs_storage{};
     struct ProgMemo { uint32_t address = 0, qwords = 0, result = 0; };
     ProgMemo last_prog[3]{};
@@ -46,6 +48,7 @@ struct Surfaces {
     uint32_t cached_db_width = 0, cached_db_height = 0;
     bool depth_overridden = false;
     bool last_has_fetch = false;
+    bool direct_fetch = false;
     uint16_t active_attrib_mask = 0;
     std::array<std::array<uint32_t, 7>, 16> state_tex_words[2]{};
     bool state_tex_valid[2][16]{};
@@ -218,7 +221,7 @@ void resolve_box(const Processor &cp) {
     if (found == surfaces->targets.end() || src.format != dst.format || src.number_type != dst.number_type ||
         src.component_swap != dst.component_swap || src.write_mask != 15 ||
         cp.read(0x28080) || cp.read(0x28084) || cp.last_draw.primitive != 0x11 ||
-        cp.last_draw.fetch || cp.last_draw.address || cp.last_draw.count != 4)
+        cp.last_draw.fetch || cp.last_draw.indexed() || cp.last_draw.count != 4)
         return unsupported("box resolve attachments", dst.format);
     gx2::Surface source = found->second, dest{};
     if (!surface(dest, dst.address, dst.pitch, dst.height, dst.pitch, dst.array_mode, source.format))
@@ -263,6 +266,7 @@ void render_draw(Processor &cp) {
         sf.cached_db_width = sf.cached_db_height = 0;
         sf.depth_overridden = false;
         sf.last_has_fetch = false;
+        sf.direct_fetch = false;
         sf.active_attrib_mask = 0;
         std::memset(sf.state_tex_valid, 0, sizeof(sf.state_tex_valid));
         cp.dirty.attrib = 0xFFFFu;
@@ -521,7 +525,8 @@ void render_draw(Processor &cp) {
             geometry.output.stride < geometry.vertex_stride || (cp.reg(0x28A40) & 4))
             return unsupported("geometry stage or ring configuration",cp.reg(0x28A40));
     }
-    uint32_t enabled = (cp.reg(0x28AB0) & 1) ? cp.reg(0x28B20) & 15 : 0;
+    // Primitive assembly updates filled sizes even when no stream buffer accepts writes.
+    const bool enabled = cp.reg(0x28AB0) & 1;
     stream.rasterize = target_width && !(cp.reg(0x28810) & (1u << 22));
     if (!target_width && !enabled && !gs_mode) {
         if (!(db & 3) && !(db_render & (1u << 15))) {
@@ -538,8 +543,9 @@ void render_draw(Processor &cp) {
     }
     if (!stream.rasterize && !enabled && !gs_mode) return;
     if (enabled) {
+        const uint32_t buffers = cp.reg(0x28B20) & 15;
         for (unsigned i = 0; i < 4; i++) {
-            if (!(enabled & (1u << i))) continue;
+            if (!(buffers & (1u << i))) continue;
             unsigned reg = 0x28AD0 + i * 16;
             uint32_t size = cp.reg(reg), offset = cp.reg(reg + 12);
             uint64_t base = uint64_t(cp.reg(reg + 8)) << 8;
@@ -556,12 +562,16 @@ void render_draw(Processor &cp) {
     bool adjacency = gs_mode && d.primitive >= 10 && d.primitive <= 13;
     if (!adjacency && (d.primitive < 1 || (d.primitive > 6 && (d.primitive < 0x11 || d.primitive > 0x15))))
         return unsupported("primitive", d.primitive);
-    if (d.primitive == 0x11 && (d.fetch || d.address)) return unsupported("indexed or fetched RECTLIST", d.primitive);
+    if (d.primitive == 0x11 && d.indexed() && (stream.rasterize || !enabled))
+        return unsupported("indexed RECTLIST", d.primitive);
     if (!d.count || d.count > 0x100000) return unsupported("draw count", d.count);
     if (d.instances > 0x10000 || uint64_t(d.instances) * d.count > 0x10000000)
         return unsupported("instance count", d.instances);
+    // Both 32-bit modes consume the literal PM4 word, regardless of DMA byte swapping.
+    if (!d.immediate.empty() && d.index_type != 1 && d.index_type != 4 && d.index_type != 9)
+        return unsupported("immediate index type", d.index_type);
     uint32_t index_width = (d.index_type & 1) ? 4 : 2;
-    uint32_t indices = d.address ? effective_address_sf(sf, d.address, index_width * d.count) : 0;
+    uint32_t indices = d.address ? effective_address_sf(sf, d.address & ~1u, index_width * d.count) : 0;
     if (d.address && !indices) return unsupported("index range", d.index_type);
     if (d.address && (d.index_type & ~13u)) unsupported("index type", d.index_type);
 
@@ -573,10 +583,13 @@ void render_draw(Processor &cp) {
     shaders.primitive_base = 0;
     shaders.ring_tail = {};
     shaders.sample_log2 = aa;
+    shaders.sample_mask = cp.reg(0x28C48);
     shaders.base_vertex = cp.reg(0x3CFF0);
     shaders.start_instance = cp.reg(0x3CFF4);
     shaders.step_rates[0] = cp.reg(0x28AA0);
     shaders.step_rates[1] = cp.reg(0x28AA4);
+    s.primitive_restart_enable = cp.reg(0x28A94) & 1;
+    s.primitive_restart = cp.reg(0x2840C);
     s.vertex_shader = program_sf(sf, 0, d.vertex, cp.reg(0x2885C), shaders.vs_size);
     s.pixel_shader = program_sf(sf, 1, d.pixel, cp.reg(0x28844), shaders.ps_size);
     s.fetch_shader = program_sf(sf, 2, d.fetch, cp.reg(0x28898), shaders.fs_size);
@@ -584,7 +597,11 @@ void render_draw(Processor &cp) {
         return unsupported("shader range", d.primitive);
     shaders.rectangle = d.primitive == 0x11;
     shaders.point_size = cp.reg(0x28A00);
-    shaders.points = d.primitive == 1 && shaders.point_size != 0x00080008;
+    const uint32_t vs_out = cp.reg(0x2881C);
+    shaders.vertex_point_size = d.primitive == 1 && !gs && (vs_out & (1u << 16));
+    shaders.points = d.primitive == 1 && (shaders.vertex_point_size || shaders.point_size != 0x00080008);
+    // Without the miscellaneous vector the point has no extent.
+    shaders.point_limits = shaders.vertex_point_size && (vs_out & (1u << 21)) ? cp.reg(0x28A04) : 0;
     uint32_t vte = cp.reg(0x28818);
     // A disabled VPORT_*_SCALE_ENA scales by 1 and a disabled VPORT_*_OFFSET_ENA adds 0.
     const auto vport = [&](uint32_t bit, uint32_t reg, float unset) { return vte & bit ? reg_float(reg) : unset; };
@@ -599,8 +616,16 @@ void render_draw(Processor &cp) {
     shaders.depth_unclipped = clip_off ? 3 : (clip >> 26) & 3;
     shaders.zero_to_one = clip & (1u << 19);
     shaders.clip_planes = 0;
+    shaders.clip_exports = {};
+    if (!gs && (vs_out & (3u << 22)) && !(vs_out & (15u << 17))) {
+        const unsigned vectors = (vs_out >> 21) & 7;
+        const unsigned available = ((vectors & 2) ? 15 : 0) | ((vectors & 4) ? 240 : 0);
+        shaders.clip_exports.vectors = vectors;
+        const unsigned active = clip_off ? 0 : available & ~(clip & 63u);
+        shaders.clip_exports.mask = vs_out & active;
+        shaders.clip_exports.cull = (vs_out >> 8) & active & ~vs_out;
+    }
     // A plane whose CLIP_DIST_ENA_i or CULL_DIST_ENA_i is set takes the shader's distance instead.
-    const uint32_t vs_out = cp.reg(0x2881C);
     for (unsigned i = 0; i < 6 && !clip_off; ++i) {
         if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
         for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
@@ -616,7 +641,35 @@ void render_draw(Processor &cp) {
     }
     s.shader_regs = &shaders;
     const bool has_fetch = d.fetch != 0;
-    if (cp.dirty.vs_regs || has_fetch != sf.last_has_fetch) {
+    // Direct fetch decoding can use the format fields of the bound attribute buffer.
+    if (!has_fetch) {
+        for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1))
+            s.attrib_buffers[std::countr_zero(m)] = {};
+        sf.active_attrib_mask = 0;
+    } else {
+        uint16_t amask = uint16_t(cp.dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
+        uint16_t keep_attrib = 0;
+        for (; amask; amask &= uint16_t(amask - 1)) {
+            const unsigned i = std::countr_zero(amask);
+            const uint32_t at = 0x38000u + 28u * (320u + i);
+            const auto word2 = cp.reg(at + 8);
+            shaders.attrib_formats[i] = word2 >> 20;
+            if (cp.reg(at + 24) >> 30 == 3) {
+                auto &b = s.attrib_buffers[i];
+                const uint32_t raw_addr = cp.reg(at);
+                b = {raw_addr, cp.reg(at + 4) + 1, (word2 >> 8) & 0x7FF};
+                b.addr = b.size ? effective_address_sf(sf, raw_addr, b.size) : 0;
+                sf.active_attrib_mask |= uint16_t(1u << i);
+                if (raw_addr && raw_addr < 0x02000000u && b.addr == raw_addr)
+                    keep_attrib |= uint16_t(1u << i);
+            } else {
+                s.attrib_buffers[i] = {};
+                sf.active_attrib_mask &= uint16_t(~(1u << i));
+            }
+        }
+        cp.dirty.attrib = keep_attrib;
+    }
+    if (cp.dirty.vs_regs || sf.direct_fetch || has_fetch != sf.last_has_fetch) {
         for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4*i);
         uint32_t prev_cnt = shaders.vs[16];
         shaders.vs[16] = 0;
@@ -624,14 +677,45 @@ void render_draw(Processor &cp) {
             shaders.vs[17 + i] = cp.reg(0x28380 + 4*i) & 255;
             if (has_fetch && shaders.vs[17 + i] != 255) shaders.vs[16] = i + 1;
         }
-        if (shaders.vs[16] != prev_cnt) ++cp.dirty.shader_regs_gen;
+        // A direct VTX_FETCH names R1..Rn without a semantic table. In this
+        // case the fetch program, which can change independently, sets the count.
+        const bool direct = has_fetch && !shaders.vs[16];
+        if (direct) {
+            auto &streams = sf.direct_streams;
+            streams.clear();
+            bool unsupported_fetch = false;
+            gx2::read_fetch_program(s.fetch_shader,shaders.fs_size,streams,&shaders,unsupported_fetch);
+            uint32_t mask = 0;
+            for (const auto &stream : streams) {
+                if (!stream.direct_gpr || stream.location == 0 || stream.location > 32) {
+                    unsupported_fetch = true;
+                    break;
+                }
+                mask |= 1u << (stream.location-1);
+            }
+            if (!unsupported_fetch && !(mask & (mask+1)) && std::popcount(mask) == int(streams.size())) {
+                shaders.vs[16] = std::popcount(mask);
+                for (unsigned i = 0; i < shaders.vs[16]; ++i) shaders.vs[17 + i] = i + 1;
+            }
+        }
+        if (shaders.vs[16] != prev_cnt || direct != sf.direct_fetch) ++cp.dirty.shader_regs_gen;
+        sf.direct_fetch = direct;
         cp.dirty.vs_regs = false;
     }
+    sf.last_has_fetch = has_fetch;
     if (cp.dirty.ps_regs) {
         for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
         shaders.ps[2] = cp.reg(0x286CC);
         shaders.ps[4] = shaders.ps[2] & 63;
         cp.dirty.ps_regs = false;
+    }
+    if (shaders.rectangle && has_fetch && (stream.rasterize || !enabled)) {
+        // The fetched rectangle path reconstructs coverage and flat parameters only.
+        if (gs_mode || !shaders.vs[16] || s.depth_set || shaders.clip_planes || shaders.clip_exports.key() ||
+            (cp.reg(0x28814) & 3) || (shaders.ps[2] & (1u << 8)) || shaders.ps[4] > 32)
+            return unsupported("fetched RECTLIST state", d.primitive);
+        for (unsigned i = 0; i < shaders.ps[4]; ++i)
+            if (!(shaders.ps[5+i] & (1u << 10))) return unsupported("interpolated RECTLIST", d.primitive);
     }
     shaders.regs_gen = cp.dirty.shader_regs_gen;
     shaders.vs_alu_gen = cp.dirty.alu_gen[0];
@@ -666,7 +750,7 @@ void render_draw(Processor &cp) {
         s.stencil_front_mask[1] = 255;
         s.stencil_front_mask[2] = cp.reg(0x28028) & 255;
     }
-    if (shaders.rectangle && shaders.window_xy && !d.address && d.count == 4 && db == 0x76 &&
+    if (shaders.rectangle && shaders.window_xy && !d.indexed() && d.count == 4 && db == 0x76 &&
         (info & 7) == 6 && !(info & (1 << 25)) && !cp.reg(0x280A0) && ((ctl >> 4) & 7) == 1 &&
         !(cp.reg(0x28D0C) & 1) && !(cp.reg(0x2880C) & 1)) {
         const auto &depth = s.depth_buffer.surface;
@@ -703,7 +787,6 @@ void render_draw(Processor &cp) {
         s.viewport[4] = s.viewport[5] = clamped_z;
     }
     s.logic_op = (ctl >> 16) & 255;
-    if (s.logic_op != 0xCC && target_mask) unsupported("color logic operation", s.logic_op);
     s.blend_enable_mask = 0;
     for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1) {
         const unsigned slot = std::countr_zero(bits);
@@ -712,6 +795,7 @@ void render_draw(Processor &cp) {
     for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
     uint32_t alpha = cp.reg(0x28410);
     s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
+    s.alpha_to_mask = cp.reg(0x28D44);
     uint32_t cull = cp.reg(0x28814);
     shaders.provoking_last = (cull >> 19) & 1;
     s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
@@ -729,34 +813,6 @@ void render_draw(Processor &cp) {
         s.polygon_offset[4] = reg_float(0x28DFC);
     }
     if (d.primitive == 1) s.cull_front = s.cull_back = false;
-
-    // Incrementally update only dirty attribute buffers, textures, samplers, and constant blocks.
-    if (!has_fetch) {
-        for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1))
-            s.attrib_buffers[std::countr_zero(m)] = {};
-        sf.active_attrib_mask = 0;
-    } else {
-        uint16_t amask = uint16_t(cp.dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
-        uint16_t keep_attrib = 0;
-        for (; amask; amask &= uint16_t(amask - 1)) {
-            const unsigned i = std::countr_zero(amask);
-            const uint32_t at = 0x38000u + 28u * (320u + i);
-            if (cp.reg(at + 24) >> 30 == 3) {
-                auto &b = s.attrib_buffers[i];
-                const uint32_t raw_addr = cp.reg(at);
-                b = {raw_addr, cp.reg(at + 4) + 1, (cp.reg(at + 8) >> 8) & 0x7FF};
-                b.addr = b.size ? effective_address_sf(sf, raw_addr, b.size) : 0;
-                sf.active_attrib_mask |= uint16_t(1u << i);
-                if (raw_addr && raw_addr < 0x02000000u && b.addr == raw_addr)
-                    keep_attrib |= uint16_t(1u << i);
-            } else {
-                s.attrib_buffers[i] = {};
-                sf.active_attrib_mask &= uint16_t(~(1u << i));
-            }
-        }
-        cp.dirty.attrib = keep_attrib;
-    }
-    sf.last_has_fetch = has_fetch;
 
     constexpr unsigned first_tex_res[] = {0, 160, 336};
     constexpr unsigned first_ubo_res[] = {128, 288, 464};
@@ -917,12 +973,15 @@ void render_draw(Processor &cp) {
     shaders.vs_borders = cp.border_colors(true);
     shaders.ps_borders = cp.border_colors(false);
     uint32_t index_type = (d.index_type & 1) | (((d.index_type >> 2) & 3) << 2);
-    gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, cp.reg(0x28408), d.instances);
+    gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, cp.reg(0x28408), d.instances, d.immediate);
     if (enabled || gs_mode) {
         cp.stream_needed += stream.primitives_needed;
         cp.stream_written += stream.primitives_written;
+        // A draw that assembles a primitive sets every filled size, disabled buffers included, to its
+        // offset plus what the draw wrote. One that assembles none leaves them.
+        const bool assembled = enabled && stream.primitives_needed;
         for (unsigned i = 0; i < 4; i++) {
-            if (!stream.written[i]) continue;
+            if (!stream.written[i] && !assembled) continue;
             uint32_t reg = 0x28ADC + i * 16, filled = cp.reg(reg) + stream.written[i];
             cp.write(reg, filled);
             cp.write(0x8960 + i * 4, filled);

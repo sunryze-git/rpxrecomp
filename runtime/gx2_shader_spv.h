@@ -236,10 +236,11 @@ struct SpvBuilder {
     uint32_t c_v4i_zero() { uint32_t z = c_i32(0); return c_comp(t_v4i(), {z, z, z, z}); }
     uint32_t c_v4u_zero() { uint32_t z = c_u32(0u); return c_comp(t_v4u(), {z, z, z, z}); }
 
-    uint32_t global_var(spv::StorageClass sc, uint32_t pointee_type, const char *var_name = nullptr) {
+    uint32_t global_var(spv::StorageClass sc, uint32_t pointee_type, const char *var_name = nullptr, uint32_t init = 0) {
         uint32_t pt = t_ptr(sc, pointee_type);
         uint32_t id = fresh();
-        emit(globals, spv::Op::OpVariable, pt, id, static_cast<uint32_t>(sc));
+        if (init) emit(globals, spv::Op::OpVariable, pt, id, static_cast<uint32_t>(sc), init);
+        else emit(globals, spv::Op::OpVariable, pt, id, static_cast<uint32_t>(sc));
         if (var_name) name(id, var_name);
         entry_interfaces.push_back(id);
         return id;
@@ -477,6 +478,8 @@ struct DirectSpvTranslator {
     std::array<uint32_t, 16> v_cube_indices{};
     std::array<uint32_t, 128> v_R_elem{};
     uint32_t v_AR = 0, v_aL = 0, v_act = 0, v_pred = 0, v_stk = 0, v_sp = 0, v_loop_steps = 0;
+    uint32_t v_point_extent = 0;
+    std::array<uint32_t, 2> v_clip_export{};
     uint32_t v_exported_pos = 0, v_cur_vert_idx = 0, v_killed = 0, v_emitted = 0;
     uint32_t v_gl_VertexIndex = 0, v_gl_InstanceIndex = 0, v_gl_PerVertex = 0;
     std::array<uint32_t, 2> v_clip_varying{};
@@ -498,7 +501,8 @@ struct DirectSpvTranslator {
     uint32_t fn_read_alu_ref = 0, fn_read_block_ref = 0, fn_read_block_ref_from = 0, fn_read_vec4_ref = 0;
     uint32_t fn_read_tex_rec = 0, fn_read_tex_slots = 0, fn_read_tex_border = 0, fn_map_comp = 0, fn_cube_addr = 0, fn_cube_dir = 0;
     uint32_t fn_border_idx = 0, fn_border_tap = 0, fn_border_lvl = 0;
-    uint32_t fn_convert_fetch_lane = 0, fn_pull_attr = 0, fn_pull_attr_slow = 0;
+    uint32_t fn_convert_fetch_lane = 0, fn_pull_attr = 0, fn_decode_small_float = 0, fn_fetch_lane = 0;
+    uint32_t v_fetch_descs = 0;
     uint32_t fn_quad_active = 0, fn_alpha_passes = 0, fn_stream_word = 0;
     uint32_t fn_fetch_attrs = 0, fn_run_vertex = 0;
     uint32_t fn_latte_product = 0, fn_latte_add = 0, fn_latte_round = 0, fn_latte_muladd = 0, fn_latte_dot = 0;
@@ -942,6 +946,12 @@ struct DirectSpvTranslator {
                             uint32_t w0 = word((lo + n * 2) * 2), w1 = word((lo + n * 2) * 2 + 1), w2 = word((lo + n * 2) * 2 + 2);
                             uint32_t top = w0 & 31u, unit = (w0 >> 8) & 0xFFu;
                             uint32_t src = (w0 >> 16) & 0x7Fu, dst = w1 & 0x7Fu;
+                            if ((op == 2 || op == 3) && !use_ring_fetch()) {
+                                mark_r(src);
+                                mark_r(dst);
+                                if (src == 0) r0_read_ch_mask |= 1u << ((w0 >> 24) & 3);
+                                continue;
+                            }
                             if (top == 0x0E) {
                                 if (snap.is_vertex && unit >= 160 && unit < 176) unit -= 160;
                                 if (unit < abi::kMaxTextureUnits) cube_index_mask |= 1u << unit;
@@ -1102,7 +1112,7 @@ struct DirectSpvTranslator {
         }
 
         // WordSpan (used by pull_attribute)
-        if (attribute_count > 0) {
+        if (attribute_count || (is_vs && !vs_ref->vertex_fetches.empty()) || (is_cs && !cs_ref->vertex_fetches.empty())) {
             uint32_t ra = m.t_rarr(u32, 4);
             t_word_span = m.t_struct({ra});
             m.name(t_word_span, "WordSpan");
@@ -1265,6 +1275,10 @@ struct DirectSpvTranslator {
         }
 
         if (is_vs || is_cs) {
+            for (unsigned bank = 0; bank < 2; ++bank)
+                if (snap.clip_exports.used(bank))
+                    v_clip_export[bank] = m.global_var(spv::StorageClass::Private, vec4);
+            if (snap.vertex_point_size) v_point_extent = m.global_var(spv::StorageClass::Private, m.t_f32());
             v_exported_pos = m.global_var(spv::StorageClass::Private, vec4, "exported_position");
             for (uint32_t p = 0; p < 32; ++p) {
                 if (params_written_mask & (1u << p)) v_param[p] = m.global_var(spv::StorageClass::Private, vec4);
@@ -1279,8 +1293,9 @@ struct DirectSpvTranslator {
 
             const bool clip_builtin = clip_distances && !fragment_clip;
             if (clip_builtin) m.cap(spv::Capability::ClipDistance);
+            if (snap.clip_exports.cull) m.cap(spv::Capability::CullDistance);
             uint32_t t_per_vertex = m.t_struct({vec4, m.t_f32(), m.t_arr(m.t_f32(), clip_builtin ? clip_distances : 1),
-                                                m.t_arr(m.t_f32(), 1)});
+                                                m.t_arr(m.t_f32(), std::max(1u, snap.clip_exports.culls()))});
             m.decorate(t_per_vertex, spv::Decoration::Block);
             m.member_decorate(t_per_vertex, 0, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::Position));
             // Pipelines sharing a vertex shader must agree on depth, as in a Z prepass with EQUAL tests.
@@ -1299,7 +1314,8 @@ struct DirectSpvTranslator {
                 m.decorate(v_clip_varying[i], spv::Decoration::Location, uint32_t(vs_ref->varyings.size()) + i);
             }
         } else if (is_ps) {
-            if (ps_ref->caps.uses_frag_coord || uses_frag_depth) {
+            // Alpha to mask reads the pixel position.
+            if (ps_ref->caps.uses_frag_coord || uses_frag_depth || (colors_written_mask & 1u)) {
                 v_gl_FragCoord = m.global_var(spv::StorageClass::Input, vec4, "gl_FragCoord");
                 m.decorate(v_gl_FragCoord, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::FragCoord));
             }
@@ -1524,7 +1540,8 @@ struct DirectSpvTranslator {
     void emit_clip_distances(FnBuilder &fn, uint32_t position) {
         const uint32_t f32 = m.t_f32(), one = m.c_f32(1.0f);
         std::array<uint32_t, abi::kMaxClipDistances> vars{};
-        for (uint32_t i = 0; i < clip_distances; ++i) vars[i] = fn.local_var(f32, one);
+        const unsigned planes_count = clip_distances - snap.clip_exports.count();
+        for (uint32_t i = 0; i < planes_count; ++i) vars[i] = fn.local_var(f32, one);
         const auto psb = [&](uint32_t type) { return m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, type); };
         uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
         uint32_t l_st = m.fresh(), l_sd = m.fresh();
@@ -1536,7 +1553,7 @@ struct DirectSpvTranslator {
         fn.if_cond(emit_has_bda(fn, planes_addr), l_pd, l_pl, l_pd);
         fn.label(l_pl);
         uint32_t planes = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, planes_addr);
-        for (uint32_t i = 0; i < clip_distances; ++i) {
+        for (uint32_t i = 0; i < planes_count; ++i) {
             uint32_t bits = fn.load_psb(m.t_v4u(), fn.ac(psb(m.t_v4u()), planes, m.c_i32(0), m.c_i32(int32_t(i))), 16);
             uint32_t plane = fn.res(m.t_v4f(), spv::Op::OpBitcast, bits);
             fn.store(vars[i], fn.res(f32, spv::Op::OpDot, position, plane));
@@ -1546,7 +1563,11 @@ struct DirectSpvTranslator {
         fn.branch(l_sd);
         fn.label(l_sd);
         std::array<uint32_t, 8> d{};
-        for (uint32_t i = 0; i < 8; ++i) d[i] = i < clip_distances ? fn.load(f32, vars[i]) : one;
+        for (uint32_t i = 0; i < 8; ++i) d[i] = i < planes_count ? fn.load(f32, vars[i]) : one;
+        unsigned dst = planes_count;
+        for (unsigned lane = 0; lane < 8; ++lane)
+            if (snap.clip_exports.mask & (1u << lane))
+                d[dst++] = fn.res(f32, spv::Op::OpCompositeExtract, fn.load(m.t_v4f(), v_clip_export[lane / 4]), lane % 4);
         if (fragment_clip) {
             for (uint32_t i = 0; i < (clip_distances + 3) / 4; ++i)
                 fn.store(v_clip_varying[i], fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, d[4*i], d[4*i+1], d[4*i+2], d[4*i+3]));
@@ -1566,8 +1587,9 @@ struct DirectSpvTranslator {
         const bool need_bools = uses_bool_const;
         const bool need_sr0 = is_vs && snap.vertex_id && ((r0_read_ch_mask & 2u) != 0u);
         const bool need_sr1 = is_vs && snap.vertex_id && ((r0_read_ch_mask & 4u) != 0u);
-        const bool need_vp = (is_vs && !in_run_vertex) || (is_ps && ps_ref->caps.uses_frag_coord);
-        const bool need_alpha = (is_vs && snap.points && !in_run_vertex) || (is_ps && (colors_written_mask & 1u));
+        const bool need_vp = (is_vs && !in_run_vertex) || (is_ps && (ps_ref->caps.uses_frag_coord || (colors_written_mask & 1u)));
+        const bool need_alpha = (is_vs && (snap.points || snap.native_points) && !in_run_vertex) ||
+                                (is_ps && (colors_written_mask & 1u));
         if (!(need_alu || need_blks || need_tex || need_loops || need_bools || need_sr0 || need_sr1 || need_vp || need_alpha))
             return;
 
@@ -2413,206 +2435,148 @@ struct DirectSpvTranslator {
         return fn_border_lvl;
     }
 
+    // x / (2^m - 1) correctly rounded, in integers: the console's normalized result for m of 1 to 10
+    // and 13 to 16. The reciprocal repeats every m bits, so x times its first W bits holds the
+    // quotient with enough bits to round once. Callers select the result away for other widths, but
+    // the clamp keeps the division defined: lavapipe traps on an integer division by zero.
+    uint32_t emit_unorm_bits(FnBuilder &fn, uint32_t x, uint32_t width) {
+        using enum spv::Op;
+        const auto u = m.t_u32();
+        const auto m_bits = fn.glsl(u, GLSLstd450UClamp, width, m.c_u32(1), m.c_u32(31));
+        const auto w = fn.res(u, OpISub, m.c_u32(32), fn.res(u, OpUMod, m.c_u32(32), m_bits));
+        const auto ones = fn.res(u, OpShiftRightLogical, m.c_u32(0xFFFFFFFFu), fn.res(u, OpISub, m.c_u32(32), w));
+        const auto max = fn.res(u, OpISub, fn.res(u, OpShiftLeftLogical, m.c_u32(1), m_bits), m.c_u32(1));
+        const auto y = fn.res(u, OpIMul, x, fn.res(u, OpUDiv, ones, max));
+        const auto msb = fn.res(u, OpBitcast, fn.glsl(m.t_i32(), GLSLstd450FindUMsb, y));
+        const auto g = fn.res(u, OpBitwiseOr, fn.res(u, OpShiftLeftLogical, y, fn.res(u, OpISub, m.c_u32(31), msb)), m.c_u32(1));
+        const auto exponent = fn.res(u, OpShiftLeftLogical, fn.res(u, OpIAdd, fn.res(u, OpISub, m.c_u32(126), w), msb), m.c_u32(23));
+        const auto mantissa = fn.res(u, OpShiftRightLogical, fn.res(u, OpIAdd, fn.res(u, OpShiftRightLogical, g, m.c_u32(7)), m.c_u32(1)),
+                                     m.c_u32(1));
+        return fn.res(u, OpSelect, fn.res(m.t_bool(), OpIEqual, y, m.c_u32(0)), m.c_u32(0), fn.res(u, OpIAdd, exponent, mantissa));
+    }
+
+    // A signed or unsigned normalized lane of width bits. SNORM reads max(v / (2^(n-1) - 1), -1) and
+    // NO_ZERO (2v + 1) / (2^n - 1).
+    uint32_t emit_norm_lane(FnBuilder &fn, uint32_t raw, uint32_t width, uint32_t is_signed, uint32_t no_zero) {
+        using enum spv::Op;
+        const auto u = m.t_u32(), i = m.t_i32(), b = m.t_bool();
+        const auto sh = fn.res(u, OpISub, m.c_u32(32), width);
+        const auto sv = fn.res(i, OpShiftRightArithmetic, fn.res(i, OpShiftLeftLogical, fn.res(i, OpBitcast, raw), sh), sh);
+        const auto t = fn.res(i, OpIAdd, fn.res(i, OpShiftLeftLogical, sv, m.c_i32(1)), m.c_i32(1));
+        const auto value = fn.res(i, OpSelect, no_zero, t, sv);
+        const auto clamp = fn.res(b, OpLogicalAnd, fn.res(b, OpLogicalNot, no_zero),
+                                  fn.res(b, OpIEqual, fn.res(u, OpBitcast, sv),
+                                         fn.res(u, OpShiftLeftLogical, m.c_u32(0xFFFFFFFFu), fn.res(u, OpISub, width, m.c_u32(1)))));
+        const auto x = fn.res(u, OpSelect, is_signed, fn.res(u, OpBitcast, fn.glsl(i, GLSLstd450SAbs, value)), raw);
+        const auto m_bits = fn.res(u, OpSelect, fn.res(b, OpLogicalAnd, is_signed, fn.res(b, OpLogicalNot, no_zero)),
+                                   fn.res(u, OpISub, width, m.c_u32(1)), width);
+        const auto sign = fn.res(u, OpSelect, fn.res(b, OpLogicalAnd, is_signed, fn.res(b, OpSLessThan, value, m.c_i32(0))),
+                                 m.c_u32(0x80000000u), m.c_u32(0));
+        const auto r = fn.res(u, OpBitwiseOr, sign, emit_unorm_bits(fn, x, m_bits));
+        return fn.res(u, OpSelect, fn.res(b, OpLogicalAnd, is_signed, clamp), m.c_u32(0xBF800000u), r);
+    }
+
     uint32_t get_fn_convert_fetch_lane() {
         if (fn_convert_fetch_lane) return fn_convert_fetch_lane;
-        std::vector<uint32_t> ptypes{m.t_u32(), m.t_u32(), m.t_u32(), m.t_bool()};
+        using enum spv::Op;
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_u32(), m.t_u32(), m.t_bool(), m.t_bool()};
         FnBuilder fn(m, m.t_u32(), ptypes, "convert_fetch_lane");
         fn_convert_fetch_lane = fn.fn_id;
         uint32_t raw = fn.params[0], bits = fn.params[1], num_fmt = fn.params[2], is_signed = fn.params[3];
-        uint32_t u32 = m.t_u32(), i32 = m.t_i32(), f32 = m.t_f32();
-        uint32_t sh = fn.res(u32, spv::Op::OpISub, m.c_u32(32u), bits);
-        uint32_t lt32 = fn.res(m.t_bool(), spv::Op::OpULessThan, bits, m.c_u32(32u));
-        uint32_t s_ext = fn.res(i32, spv::Op::OpShiftRightArithmetic,
-                                fn.res(i32, spv::Op::OpShiftLeftLogical, fn.res(i32, spv::Op::OpBitcast, raw), sh), sh);
-        uint32_t sv = fn.res(i32, spv::Op::OpSelect, lt32, s_ext, fn.res(i32, spv::Op::OpBitcast, raw));
-
-        uint32_t v_res = fn.local_var(u32, m.c_u32(0u));
-        uint32_t l_nf1 = m.fresh(), l_n1 = m.fresh(), l_nf2 = m.fresh(), l_nf0 = m.fresh();
-        uint32_t l_done = m.fresh(), l_done_n1 = m.fresh(), l_done_nf0 = m.fresh();
-        fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, num_fmt, m.c_u32(1u)), l_done, l_nf1, l_n1);
-        fn.label(l_nf1);
-        {
-            uint32_t c_s = fn.res(m.t_bool(), spv::Op::OpLogicalAnd, is_signed, lt32);
-            fn.store(v_res, fn.res(u32, spv::Op::OpSelect, c_s, fn.res(u32, spv::Op::OpBitcast, sv), raw));
-            fn.branch(l_done);
-        }
-        fn.label(l_n1);
-        {
-            fn.if_cond(fn.res(m.t_bool(), spv::Op::OpIEqual, num_fmt, m.c_u32(2u)), l_done_n1, l_nf2, l_nf0);
-            fn.label(l_nf2);
-            {
-                uint32_t fs = fn.res(f32, spv::Op::OpConvertSToF, sv);
-                uint32_t fu = fn.res(f32, spv::Op::OpConvertUToF, raw);
-                uint32_t fv = fn.res(f32, spv::Op::OpSelect, is_signed, fs, fu);
-                fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, fv));
-                fn.branch(l_done_n1);
-            }
-            fn.label(l_nf0);
-            {
-                uint32_t is_32 = fn.res(m.t_bool(), spv::Op::OpIEqual, bits, m.c_u32(32u));
-                uint32_t l_s = m.fresh(), l_u = m.fresh();
-                fn.if_cond(is_signed, l_done_nf0, l_s, l_u);
-                fn.label(l_s);
-                {
-                    uint32_t bm1 = fn.res(u32, spv::Op::OpISub, bits, m.c_u32(1u));
-                    uint32_t max_u = fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), bm1), m.c_u32(1u));
-                    uint32_t denom = fn.res(f32, spv::Op::OpSelect, is_32, m.c_f32(2147483647.0f), fn.res(f32, spv::Op::OpConvertUToF, max_u));
-                    uint32_t q = fn.res(f32, spv::Op::OpFDiv, fn.res(f32, spv::Op::OpConvertSToF, sv), denom);
-                    fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, fn.glsl(f32, GLSLstd450FMax, q, m.c_f32(-1.0f))));
-                    fn.branch(l_done_nf0);
-                }
-                fn.label(l_u);
-                {
-                    uint32_t max_u = fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), bits), m.c_u32(1u));
-                    uint32_t denom = fn.res(f32, spv::Op::OpSelect, is_32, m.c_f32(4294967295.0f), fn.res(f32, spv::Op::OpConvertUToF, max_u));
-                    uint32_t q = fn.res(f32, spv::Op::OpFDiv, fn.res(f32, spv::Op::OpConvertUToF, raw), denom);
-                    fn.store(v_res, fn.res(u32, spv::Op::OpBitcast, q));
-                    fn.branch(l_done_nf0);
-                }
-                fn.label(l_done_nf0);
-                fn.branch(l_done_n1);
-            }
-            fn.label(l_done_n1);
-            fn.branch(l_done);
-        }
-        fn.label(l_done);
-        fn.ret_val(fn.load(u32, v_res));
+        uint32_t no_zero = fn.params[4];
+        const auto u = m.t_u32(), i = m.t_i32(), f = m.t_f32(), b = m.t_bool();
+        const auto sh = fn.res(u, OpISub, m.c_u32(32u), bits);
+        const auto sv = fn.res(i, OpShiftRightArithmetic, fn.res(i, OpShiftLeftLogical, fn.res(i, OpBitcast, raw), sh), sh);
+        const auto integer = fn.res(u, OpSelect, is_signed, fn.res(u, OpBitcast, sv), raw);
+        const auto scaled = fn.res(u, OpBitcast, fn.res(f, OpSelect, is_signed, fn.res(f, OpConvertSToF, sv), fn.res(f, OpConvertUToF, raw)));
+        // 32-bit lanes pass through. The normalized decode costs a division, so only its lanes run it.
+        const auto narrow = fn.res(b, OpULessThan, bits, m.c_u32(32u));
+        const auto cheap = fn.res(u, OpSelect, narrow,
+                                  fn.res(u, OpSelect, fn.res(b, OpIEqual, num_fmt, m.c_u32(1u)), integer, scaled), raw);
+        const auto normalized = fn.res(b, OpLogicalAnd, narrow,
+                                       fn.res(b, OpLogicalAnd, fn.res(b, OpINotEqual, num_fmt, m.c_u32(1u)),
+                                              fn.res(b, OpINotEqual, num_fmt, m.c_u32(2u))));
+        const uint32_t l_norm = m.fresh(), l_other = m.fresh();
+        fn.if_cond(normalized, l_other, l_norm, l_other);
+        fn.label(l_norm);
+        fn.ret_val(emit_norm_lane(fn, raw, bits, is_signed, no_zero));
+        fn.label(l_other);
+        fn.ret_val(cheap);
         fn.finish(ptypes);
         return fn_convert_fetch_lane;
     }
 
-    uint32_t get_fn_pull_attr_slow() {
-        if (fn_pull_attr_slow) return fn_pull_attr_slow;
-        uint32_t conv_fn = get_fn_convert_fetch_lane();
-        uint32_t u32 = m.t_u32(), b_t = m.t_bool();
-        std::vector<uint32_t> ptypes{m.t_v2u(), u32, u32, u32, u32, b_t, b_t, u32, b_t, u32, b_t};
-        FnBuilder fn(m, m.t_v4u(), ptypes, "pull_attribute_slow");
-        fn_pull_attr_slow = fn.fn_id;
-        uint32_t rec_addr = fn.params[0], byte_off = fn.params[1], xor_mask = fn.params[2];
-        uint32_t comp = fn.params[3], bits = fn.params[4], is_flt = fn.params[5], is_pck = fn.params[6];
-        uint32_t num_fmt = fn.params[7], is_signed = fn.params[8], one_bits = fn.params[9];
-        uint32_t two_bit_x = fn.params[10];
+    // A float with a 5-bit exponent and mbits of mantissa. Bit mbits + 5 is the sign of a half.
+    uint32_t get_fn_decode_small_float() {
+        if (fn_decode_small_float) return fn_decode_small_float;
+        using enum spv::Op;
+        std::vector<uint32_t> ptypes{m.t_u32(), m.t_u32()};
+        FnBuilder fn(m, m.t_u32(), ptypes, "decode_small_float");
+        fn_decode_small_float = fn.fn_id;
+        const auto u = m.t_u32(), b = m.t_bool();
+        const uint32_t raw = fn.params[0], mbits = fn.params[1];
+        const auto sign = fn.res(u, OpShiftLeftLogical,
+                                 fn.res(u, OpBitFieldUExtract, raw, fn.res(u, OpIAdd, mbits, m.c_u32(5)), m.c_u32(1)), m.c_u32(31));
+        const auto e = fn.res(u, OpBitFieldUExtract, raw, mbits, m.c_u32(5));
+        const auto mant = fn.res(u, OpBitFieldUExtract, raw, m.c_u32(0), mbits);
+        const auto normal = fn.res(u, OpBitwiseOr,
+                                   fn.res(u, OpShiftLeftLogical, fn.res(u, OpIAdd, e, m.c_u32(112)), m.c_u32(23)),
+                                   fn.res(u, OpShiftLeftLogical, mant, fn.res(u, OpISub, m.c_u32(23), mbits)));
+        const auto msb = fn.res(u, OpBitcast, fn.glsl(m.t_i32(), GLSLstd450FindUMsb, mant));
+        const auto denormal = fn.res(u, OpBitwiseOr,
+                                     fn.res(u, OpShiftLeftLogical, fn.res(u, OpISub, fn.res(u, OpIAdd, msb, m.c_u32(113)), mbits), m.c_u32(23)),
+                                     fn.res(u, OpBitwiseAnd, fn.res(u, OpShiftLeftLogical, mant, fn.res(u, OpISub, m.c_u32(23), msb)),
+                                            m.c_u32(0x7FFFFF)));
+        const auto has_mant = fn.res(b, OpINotEqual, mant, m.c_u32(0));
+        auto r = fn.res(u, OpSelect, fn.res(b, OpIEqual, e, m.c_u32(0)), fn.res(u, OpSelect, has_mant, denormal, m.c_u32(0)), normal);
+        r = fn.res(u, OpBitwiseOr, sign, r);
+        const auto special = fn.res(u, OpSelect, has_mant, m.c_u32(0xFFC00000u), fn.res(u, OpBitwiseOr, sign, m.c_u32(0x7F800000u)));
+        fn.ret_val(fn.res(u, OpSelect, fn.res(b, OpIEqual, e, m.c_u32(31)), special, r));
+        fn.finish(ptypes);
+        return fn_decode_small_float;
+    }
 
-        uint32_t buf_ptr = fn.res(ptr_psb_word_span, spv::Op::OpBitcast, rec_addr);
-        auto read_byte = [&](uint32_t off) -> uint32_t {
-            uint32_t widx = fn.res(u32, spv::Op::OpShiftRightLogical, off, m.c_u32(2u));
-            uint32_t wptr = fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), buf_ptr, m.c_i32(0), widx);
-            uint32_t w = fn.load_psb(u32, wptr, 4);
-            uint32_t sh = fn.res(u32, spv::Op::OpShiftLeftLogical, fn.res(u32, spv::Op::OpBitwiseAnd, off, m.c_u32(3u)), m.c_u32(3u));
-            return fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, w, sh), m.c_u32(0xFFu));
-        };
-
-        uint32_t v_c0 = fn.local_var(u32, m.c_u32(0u));
-        uint32_t v_c1 = fn.local_var(u32, m.c_u32(0u));
-        uint32_t v_c2 = fn.local_var(u32, m.c_u32(0u));
-        uint32_t v_c3 = fn.local_var(u32, one_bits);
-        auto set_lane = [&](uint32_t k, uint32_t val) {
-            fn.store(v_c0, fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, k, m.c_u32(0u)), val, fn.load(u32, v_c0)));
-            fn.store(v_c1, fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, k, m.c_u32(1u)), val, fn.load(u32, v_c1)));
-            fn.store(v_c2, fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, k, m.c_u32(2u)), val, fn.load(u32, v_c2)));
-            fn.store(v_c3, fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, k, m.c_u32(3u)), val, fn.load(u32, v_c3)));
-        };
-
-        uint32_t l_pck = m.fresh(), l_npck = m.fresh(), l_done = m.fresh();
-        fn.if_cond(is_pck, l_done, l_pck, l_npck);
-        fn.label(l_pck);
+    // One lane of a fetched element: raw holds width bits, kind is an abi::FetchLaneKind.
+    uint32_t get_fn_fetch_lane() {
+        if (fn_fetch_lane) return fn_fetch_lane;
+        using enum spv::Op;
+        const uint32_t conv_fn = get_fn_convert_fetch_lane(), float_fn = get_fn_decode_small_float();
+        const auto u = m.t_u32(), b = m.t_bool();
+        std::vector<uint32_t> ptypes{u, u, u, u, b, b, u};
+        FnBuilder fn(m, u, ptypes, "fetch_lane");
+        fn_fetch_lane = fn.fn_id;
+        const uint32_t raw = fn.params[0], width = fn.params[1], kind = fn.params[2], num = fn.params[3];
+        const uint32_t sign = fn.params[4], no_zero = fn.params[5];
+        const auto l_int = m.fresh(), l_float = m.fresh(), l_done = m.fresh();
+        const auto is_float = fn.res(b, OpLogicalAnd, fn.res(b, OpUGreaterThanEqual, kind, m.c_u32(1)),
+                                     fn.res(b, OpULessThanEqual, kind, m.c_u32(2)));
+        fn.if_cond(is_float, l_done, l_float, l_int);
+        fn.label(l_float);
         {
-            uint32_t p = m.c_u32(0u);
-            for (uint32_t i = 0; i < 4; ++i) {
-                uint32_t b = read_byte(fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, m.c_u32(i), xor_mask)));
-                p = fn.res(u32, spv::Op::OpBitwiseOr, p, fn.res(u32, spv::Op::OpShiftLeftLogical, b, m.c_u32(8u * i)));
-            }
-            uint32_t v_k = fn.local_var(u32, m.c_u32(0u));
-            uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
-            fn.branch(lh);
-            fn.label(lh);
-            uint32_t k = fn.load(u32, v_k);
-            uint32_t cond_k = fn.res(b_t, spv::Op::OpULessThan, k, m.c_u32(4u));
-            fn.loop_merge(lm, lc);
-            fn.branch_cond(cond_k, lb, lm);
-            fn.label(lb);
-            // 0x19 holds x,y,z in 10 bits from bit 0 and w in the top 2; 0x1B holds x in the low 2 bits.
-            // The 2-bit lane always reads unsigned.
-            uint32_t is2 = fn.res(b_t, spv::Op::OpIEqual, k, fn.res(u32, spv::Op::OpSelect, two_bit_x, m.c_u32(0u), m.c_u32(3u)));
-            uint32_t sh10 = fn.res(u32, spv::Op::OpIMul, k, m.c_u32(10u));
-            uint32_t sh = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpLogicalAnd, two_bit_x, fn.res(b_t, spv::Op::OpLogicalNot, is2)),
-                                 fn.res(u32, spv::Op::OpISub, sh10, m.c_u32(8u)), sh10);
-            uint32_t mask = fn.res(u32, spv::Op::OpSelect, is2, m.c_u32(3u), m.c_u32(0x3FFu));
-            uint32_t wbits = fn.res(u32, spv::Op::OpSelect, is2, m.c_u32(2u), m.c_u32(10u));
-            uint32_t lane_signed = fn.res(b_t, spv::Op::OpLogicalAnd, is_signed, fn.res(b_t, spv::Op::OpLogicalNot, is2));
-            uint32_t raw = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, p, sh), mask);
-            uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, wbits, num_fmt, lane_signed);
-            set_lane(k, cv);
-            fn.branch(lc);
-            fn.label(lc);
-            fn.store(v_k, fn.res(u32, spv::Op::OpIAdd, k, m.c_u32(1u)));
-            fn.branch(lh);
-            fn.label(lm);
-            fn.branch(l_done);
+            // RGB9E5 scales all three mantissas by 2^(exponent - 24).
+            const auto shared = m.fresh(), separate = m.fresh();
+            fn.if_cond(fn.res(b, OpIEqual, width, m.c_u32(9)), separate, shared, separate);
+            fn.label(shared);
+            const auto exponent = fn.res(u, OpShiftRightLogical, fn.params[6], m.c_u32(27));
+            const auto bits = fn.res(u, OpShiftLeftLogical, fn.res(u, OpIAdd, exponent, m.c_u32(103)), m.c_u32(23));
+            const auto f = m.t_f32();
+            fn.ret_val(fn.res(u, OpBitcast, fn.res(f, OpFMul, fn.res(f, OpConvertUToF, raw), fn.res(f, OpBitcast, bits))));
+            fn.label(separate);
+            // A half has a sign bit above its 5-bit exponent; the unsigned floats do not.
+            const auto mbits = fn.res(u, OpISub, width, fn.res(u, OpSelect, fn.res(b, OpIEqual, kind, m.c_u32(1)), m.c_u32(6), m.c_u32(5)));
+            fn.ret_val(fn.res(u, OpFunctionCall, float_fn, raw, mbits));
         }
-        fn.label(l_npck);
+        fn.label(l_int);
         {
-            uint32_t bpc = fn.res(u32, spv::Op::OpShiftRightLogical, bits, m.c_u32(3u));
-            uint32_t v_k = fn.local_var(u32, m.c_u32(0u));
-            uint32_t lh = m.fresh(), lb = m.fresh(), lc = m.fresh(), lm = m.fresh();
-            fn.branch(lh);
-            fn.label(lh);
-            uint32_t k = fn.load(u32, v_k);
-            uint32_t cond_k = fn.res(b_t, spv::Op::OpULessThan, k, comp);
-            fn.loop_merge(lm, lc);
-            fn.branch_cond(cond_k, lb, lm);
-            fn.label(lb);
-            uint32_t base = fn.res(u32, spv::Op::OpIMul, k, bpc);
-            uint32_t v_raw = fn.local_var(u32, m.c_u32(0u));
-            uint32_t v_i = fn.local_var(u32, m.c_u32(0u));
-            uint32_t ih = m.fresh(), ib = m.fresh(), ic = m.fresh(), im = m.fresh();
-            fn.branch(ih);
-            fn.label(ih);
-            uint32_t iv = fn.load(u32, v_i);
-            uint32_t cond_i = fn.res(b_t, spv::Op::OpULessThan, iv, bpc);
-            fn.loop_merge(im, ic);
-            fn.branch_cond(cond_i, ib, im);
-            fn.label(ib);
-            uint32_t off = fn.res(u32, spv::Op::OpIAdd, byte_off, fn.res(u32, spv::Op::OpBitwiseXor, fn.res(u32, spv::Op::OpIAdd, base, iv), xor_mask));
-            uint32_t bval = read_byte(off);
-            uint32_t sh = fn.res(u32, spv::Op::OpShiftLeftLogical, iv, m.c_u32(3u));
-            fn.store(v_raw, fn.res(u32, spv::Op::OpBitwiseOr, fn.load(u32, v_raw), fn.res(u32, spv::Op::OpShiftLeftLogical, bval, sh)));
-            fn.branch(ic);
-            fn.label(ic);
-            fn.store(v_i, fn.res(u32, spv::Op::OpIAdd, iv, m.c_u32(1u)));
-            fn.branch(ih);
-            fn.label(im);
-
-            uint32_t raw = fn.load(u32, v_raw);
-            uint32_t v_lane = fn.local_var(u32, raw);
-            uint32_t l_flt = m.fresh(), l_nflt = m.fresh(), l_fd = m.fresh();
-            fn.if_cond(is_flt, l_fd, l_flt, l_nflt);
-            fn.label(l_flt);
-            {
-                uint32_t uh = fn.res(u32, spv::Op::OpBitcast,
-                                     fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fn.glsl(m.t_v2f(), GLSLstd450UnpackHalf2x16, raw), 0u));
-                fn.store(v_lane, fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(16u)), uh, raw));
-                fn.branch(l_fd);
-            }
-            fn.label(l_nflt);
-            {
-                fn.store(v_lane, fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, bits, num_fmt, is_signed));
-                fn.branch(l_fd);
-            }
-            fn.label(l_fd);
-            set_lane(k, fn.load(u32, v_lane));
-            fn.branch(lc);
-            fn.label(lc);
-            fn.store(v_k, fn.res(u32, spv::Op::OpIAdd, k, m.c_u32(1u)));
-            fn.branch(lh);
-            fn.label(lm);
-            fn.branch(l_done);
+            // Packed lanes narrower than 6 bits always read unsigned.
+            const auto wide = fn.res(b, OpUGreaterThanEqual, width, m.c_u32(6));
+            fn.ret_val(fn.res(u, OpFunctionCall, conv_fn, raw, width, num,
+                              fn.res(b, OpLogicalAnd, sign, wide), fn.res(b, OpLogicalAnd, no_zero, wide)));
         }
         fn.label(l_done);
-        fn.ret_val(fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct,
-                          fn.load(u32, v_c0), fn.load(u32, v_c1), fn.load(u32, v_c2), fn.load(u32, v_c3)));
+        fn.ret_val(m.c_u32(0));
         fn.finish(ptypes);
-        return fn_pull_attr_slow;
+        return fn_fetch_lane;
     }
 
     uint32_t fetch_word(FnBuilder &fn, uint32_t buf_ptr, uint32_t widx, uint32_t swap_b, uint32_t swap_h) {
@@ -2633,16 +2597,21 @@ struct DirectSpvTranslator {
     uint32_t fixed_fetch(FnBuilder &fn, const abi::FetchLayout &layout, uint32_t rec, uint32_t vertex, uint32_t instance) {
         using enum spv::Op;
         const auto fmt = layout.format & abi::kFetchDataFormatMask;
-        const auto mode = abi::IndexMode(layout.format >> abi::kFetchIndexModeShift);
+        const auto mode = abi::IndexMode((layout.format & abi::kFetchIndexModeMask) >> abi::kFetchIndexModeShift);
         const auto num = abi::FetchNumFormat((layout.format & abi::kFetchNumFormatMask) >> abi::kFetchNumFormatShift);
         const bool sign = layout.format & abi::kFetchSignedBit;
-        if (!layout.word_aligned || !(layout.format & abi::kFetchEndianEnableBit) || mode == abi::IndexMode::Missing) return 0;
+        const bool no_zero = sign && (layout.format & abi::kFetchSrfNoZeroBit);
+        if (!(layout.format & abi::kFetchEndianEnableBit) || mode == abi::IndexMode::Missing) return 0;
         unsigned words;
         switch (fmt) {
         case 0x0e: words = 1; break;
         case 0x1e: words = 2; break;
         case 0x30: words = 3; break;
         case 0x23: words = 4; break;
+        case 0x22:
+            if (num != abi::FetchNumFormat::Integer) return 0;
+            words = 4;
+            break;
         case 0x10: words = 1; break;
         case 0x20: words = 2; break;
         case 0x1a: case 0x19: case 0x1b: case 0x0f:
@@ -2651,75 +2620,69 @@ struct DirectSpvTranslator {
             break;
         default: return 0;
         }
-        const auto u = m.t_u32(), i = m.t_i32(), b = m.t_bool(), f = m.t_f32();
+        const auto u = m.t_u32(), i = m.t_i32(), b = m.t_bool();
         const auto zero = m.c_u32(0), one = m.c_u32(num == abi::FetchNumFormat::Integer ? abi::kLaneOneIntBits : abi::kLaneOneFloatBits);
-        const auto result = fn.local_var(m.t_v4u(), m.c_comp(m.t_v4u(), {zero, zero, zero, one}));
+        auto selected = [&](const std::array<uint32_t,6> &lanes, unsigned k) {
+            return lanes[abi::normalize_fetch_selector(layout.selectors >> (3*k))];
+        };
+        // An element outside the buffer reads zero in every lane before the selects.
+        const std::array<uint32_t,6> outside{zero,zero,zero,zero,zero,one};
+        const auto result = fn.local_var(m.t_v4u(), m.c_comp(m.t_v4u(), {selected(outside,0), selected(outside,1), selected(outside,2),
+                                                                         selected(outside,3)}));
         auto field = [&](unsigned n) { return fn.res(u, OpCompositeExtract, rec, n); };
         const auto addr = fn.res(m.t_v2u(), OpCompositeExtract, rec, 0u);
-        uint32_t valid = emit_has_bda(fn, addr);
-        auto require = [&](uint32_t test) { valid = fn.res(b, OpLogicalAnd, valid, test); };
-        uint32_t elem;
+        // The index wraps at 32 bits. An instance divided by a zero step rate is 0.
+        uint32_t elem = zero;
         if (mode == abi::IndexMode::Vertex) {
-            const auto base = fn.load(i, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, i), v_push, m.c_i32(6)));
-            require(fn.res(b, OpSGreaterThanEqual, vertex, m.c_i32(0)));
-            require(fn.res(b, OpSGreaterThanEqual, base, fn.res(i, OpSNegate, vertex)));
-            elem = fn.res(u, OpBitcast, fn.res(i, OpIAdd, vertex, base));
-        } else {
-            const auto start = fn.load(u, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u), v_push, m.c_i32(7)));
-            elem = start;
-            if (mode == abi::IndexMode::InstanceDivided) {
-                const auto divisor = field(4);
-                require(fn.res(b, OpINotEqual, divisor, zero));
-                const auto step = fn.res(u, OpUDiv, instance, fn.glsl(u, GLSLstd450UMax, divisor, m.c_u32(1)));
-                elem = fn.res(u, OpIAdd, start, step);
-                require(fn.res(b, OpUGreaterThanEqual, elem, start));
-            }
+            elem = fn.res(u, OpBitcast, vertex);
+        } else if (mode == abi::IndexMode::InstanceDivided) {
+            const auto divisor = field(4);
+            elem = fn.res(u, OpSelect, fn.res(b, OpINotEqual, divisor, zero),
+                          fn.res(u, OpUDiv, instance, fn.glsl(u, GLSLstd450UMax, divisor, m.c_u32(1))), zero);
         }
-        const auto length = field(1), offset = field(3);
-        const auto product = fn.res(get_t_mul_u(), OpUMulExtended, elem, field(2));
-        const auto bytes = fn.res(u, OpIAdd, offset, fn.res(u, OpCompositeExtract, product, 0u));
-        require(fn.res(b, OpIEqual, fn.res(u, OpCompositeExtract, product, 1u), zero));
-        require(fn.res(b, OpUGreaterThanEqual, bytes, offset));
-        require(fn.res(b, OpULessThanEqual, bytes, length));
-        require(fn.res(b, OpUGreaterThanEqual, fn.res(u, OpISub, length, bytes), m.c_u32(4 * words)));
+        auto offset = abi::FetchIndexOffset((layout.format & abi::kFetchIndexOffsetMask) >> abi::kFetchIndexOffsetShift);
+        if (offset == abi::FetchIndexOffset::Natural)
+            offset = mode == abi::IndexMode::Vertex ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::StartInstance;
+        if (offset == abi::FetchIndexOffset::BaseVertex)
+            elem = fn.res(u, OpIAdd, elem, fn.res(u, OpBitcast, fn.load(i, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, i), v_push, m.c_i32(6)))));
+        else if (offset == abi::FetchIndexOffset::StartInstance)
+            elem = fn.res(u, OpIAdd, elem, fn.load(u, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u), v_push, m.c_i32(7))));
+        const auto length = field(1);
+        const auto bytes = fn.res(u, OpIAdd, field(3), fn.res(u, OpIMul, elem, field(2)));
+        const auto inside = fn.res(b, OpLogicalAnd, fn.res(b, OpULessThanEqual, bytes, length),
+                                   fn.res(b, OpUGreaterThanEqual, fn.res(u, OpISub, length, bytes), m.c_u32(4 * words)));
         const auto load = m.fresh(), done = m.fresh();
-        fn.if_cond(valid, done, load, done);
+        fn.if_cond(inside, done, load, done);
         fn.label(load);
+        // The console reads elements of 4 bytes or more from the word their address rounds down to.
         const auto ptr = fn.res(ptr_psb_word_span, OpBitcast, addr);
         const auto base = fn.res(u, OpShiftRightLogical, bytes, m.c_u32(2));
-        const auto endian = (layout.format & abi::kFetchEndianMask) >> abi::kFetchEndianShift;
+        // 8IN64 swaps like 8IN16, as in the generic fetch.
+        auto endian = (layout.format & abi::kFetchEndianMask) >> abi::kFetchEndianShift;
+        if (endian == 3) endian = 1;
         std::array<uint32_t,6> lanes{zero,zero,zero,one,zero,one};
         for (unsigned n = 0; n < words; ++n) {
             const auto word = fetch_word(fn, ptr, fn.res(u, OpIAdd, base, m.c_u32(n)),
                                          m.c_bool(endian == 1 || endian == 2), m.c_bool(endian >= 2));
-            if (fmt == 0x1a) {
-                const auto v = fn.glsl(m.t_v4f(), sign ? GLSLstd450UnpackSnorm4x8 : GLSLstd450UnpackUnorm4x8, word);
-                const auto bits = fn.res(m.t_v4u(), OpBitcast, v);
-                for (unsigned k = 0; k < 4; ++k) lanes[k] = fn.res(u, OpCompositeExtract, bits, k);
-            } else if (fmt == 0x10 || fmt == 0x20) {
-                const auto v = fn.res(m.t_v2u(), OpBitcast, fn.glsl(m.t_v2f(), GLSLstd450UnpackHalf2x16, word));
-                for (unsigned k = 0; k < 2; ++k) lanes[2*n+k] = fn.res(u, OpCompositeExtract, v, k);
-            } else if (fmt == 0x19 || fmt == 0x1b || fmt == 0x0f) {
-                for (unsigned k = 0; k < (fmt == 0x0f ? 2u : 4u); ++k) {
-                    // The 2-bit lane (w of 0x19, x of 0x1B) always reads unsigned.
-                    const unsigned two_bit = fmt == 0x1b ? 0 : 3;
-                    const bool narrow = fmt != 0x0f && k == two_bit;
-                    const bool lane_sign = sign && !narrow;
-                    const unsigned width = fmt == 0x0f ? 16 : narrow ? 2 : 10;
-                    const auto shift = m.c_u32(fmt == 0x0f ? k * 16 : fmt == 0x1b && k ? k * 10 - 8 : k * 10);
-                    const auto raw = fn.res(lane_sign ? i : u, lane_sign ? OpBitFieldSExtract : OpBitFieldUExtract,
-                                            lane_sign ? fn.res(i, OpBitcast, word) : word, shift, m.c_u32(width));
-                    const auto value = fn.res(f, lane_sign ? OpConvertSToF : OpConvertUToF, raw);
-                    const auto scale = m.c_f32(float((1u << (width - lane_sign)) - 1));
-                    const auto q = fn.res(f, OpFDiv, value, scale);
-                    lanes[k] = fn.res(u, OpBitcast, lane_sign ? fn.glsl(f, GLSLstd450FMax, q, m.c_f32(-1)) : q);
+            if (fmt == 0x10 || fmt == 0x20) {
+                for (unsigned k = 0; k < 2; ++k)
+                    lanes[2*n+k] = fn.res(u, OpFunctionCall, get_fn_decode_small_float(),
+                                          fn.res(u, OpBitFieldUExtract, word, m.c_u32(16 * k), m.c_u32(16)), m.c_u32(10));
+            } else if (fmt == 0x1a || fmt == 0x19 || fmt == 0x1b || fmt == 0x0f) {
+                const auto desc = abi::fetch_format_desc(fmt);
+                for (unsigned k = 0; k < desc.lanes; ++k) {
+                    // Packed lanes narrower than 6 bits always read unsigned.
+                    const bool wide = desc.widths[k] >= 6;
+                    const auto raw = fn.res(u, OpBitFieldUExtract, word, m.c_u32(desc.shifts[k]), m.c_u32(desc.widths[k]));
+                    lanes[k] = emit_norm_lane(fn, raw, m.c_u32(desc.widths[k]), m.c_bool(sign && wide), m.c_bool(no_zero && wide));
                 }
             } else {
                 lanes[n] = word;
             }
         }
-        auto select = [&](unsigned k) { return lanes[abi::normalize_fetch_selector(layout.selectors >> (3*k))]; };
-        fn.store(result, fn.res(m.t_v4u(), OpCompositeConstruct, select(0), select(1), select(2), select(3)));
+        const unsigned stored = fmt == 0x0e ? 1 : fmt == 0x1e || fmt == 0x10 || fmt == 0x0f ? 2 : fmt == 0x30 ? 3 : 4;
+        for (unsigned k = stored; k < 4; ++k) lanes[k] = lanes[k % stored];
+        fn.store(result, fn.res(m.t_v4u(), OpCompositeConstruct, selected(lanes,0), selected(lanes,1), selected(lanes,2), selected(lanes,3)));
         fn.branch(done);
         fn.label(done);
         return fn.res(m.t_v4f(), OpBitcast, fn.load(m.t_v4u(), result));
@@ -2727,13 +2690,12 @@ struct DirectSpvTranslator {
 
     uint32_t get_fn_pull_attr() {
         if (fn_pull_attr) return fn_pull_attr;
-        uint32_t slow_fn = get_fn_pull_attr_slow();
+        uint32_t lane_fn = get_fn_fetch_lane();
         std::vector<uint32_t> ptypes{t_fetch_rec, m.t_i32(), m.t_u32()};
         FnBuilder fn(m, m.t_v4f(), ptypes, "pull_attribute");
         fn_pull_attr = fn.fn_id;
         uint32_t rec = fn.params[0], local_v = fn.params[1], local_inst = fn.params[2];
         uint32_t u32 = m.t_u32(), b_t = m.t_bool();
-        uint32_t t_u2_pair = m.t_struct({u32, u32});
 
         uint32_t rec_addr = fn.res(m.t_v2u(), spv::Op::OpCompositeExtract, rec, 0u);
         uint32_t rec_len = fn.res(u32, spv::Op::OpCompositeExtract, rec, 1u);
@@ -2746,6 +2708,7 @@ struct DirectSpvTranslator {
         uint32_t data_fmt = fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x3Fu));
         uint32_t num_fmt = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(6u)), m.c_u32(3u));
         uint32_t is_signed = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x100u)), m.c_u32(0u));
+        uint32_t no_zero = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(abi::kFetchSrfNoZeroBit)), m.c_u32(0u));
         uint32_t endian_mode = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(9u)), m.c_u32(3u));
         uint32_t fetch_endian = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, rec_fmt, m.c_u32(0x800u)), m.c_u32(0u));
         uint32_t index_mode = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, rec_fmt, m.c_u32(12u)), m.c_u32(3u));
@@ -2755,9 +2718,7 @@ struct DirectSpvTranslator {
         uint32_t missing_val = fn.res(m.t_v4f(), spv::Op::OpBitcast,
                                       fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, m.c_u32(0u), m.c_u32(0u), m.c_u32(0u), one_bits));
 
-        uint32_t bad_hdr = fn.res(b_t, spv::Op::OpLogicalOr,
-                                  fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(3u)),
-                                  fn.res(b_t, spv::Op::OpLogicalNot, emit_has_bda(fn, rec_addr)));
+        uint32_t bad_hdr = fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(3u));
         auto early_ret_if = [&](uint32_t cond, uint32_t val) {
             uint32_t l_then = m.fresh(), l_cont = m.fresh();
             fn.if_cond(cond, l_cont, l_then, l_cont);
@@ -2768,273 +2729,167 @@ struct DirectSpvTranslator {
 
         early_ret_if(bad_hdr, missing_val);
 
-        uint32_t v_elem = fn.local_var(u32, m.c_u32(0u));
-        {
-            uint32_t l_im0 = m.fresh(), l_im_other = m.fresh(), l_im1 = m.fresh(), l_im2 = m.fresh(), l_im_done = m.fresh();
-            fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(0u)), l_im_done, l_im0, l_im_other);
-            fn.label(l_im0);
-            {
-                early_ret_if(fn.res(b_t, spv::Op::OpSLessThan, local_v, m.c_i32(0)), missing_val);
-                uint32_t uv = fn.res(u32, spv::Op::OpBitcast, local_v);
-                uint32_t p_bv = fn.ac(m.t_ptr(spv::StorageClass::PushConstant, m.t_i32()), v_push, m.c_i32(6));
-                uint32_t bv = fn.load(m.t_i32(), p_bv);
-                uint32_t l_posbv = m.fresh(), l_negbv = m.fresh(), l_vdone = m.fresh();
-                fn.if_cond(fn.res(b_t, spv::Op::OpSGreaterThanEqual, bv, m.c_i32(0)), l_vdone, l_posbv, l_negbv);
-                fn.label(l_posbv);
-                {
-                    uint32_t add_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, uv, fn.res(u32, spv::Op::OpBitcast, bv));
-                    uint32_t sum = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 0u);
-                    uint32_t car = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 1u);
-                    early_ret_if(fn.res(b_t, spv::Op::OpINotEqual, car, m.c_u32(0u)), missing_val);
-                    fn.store(v_elem, sum);
-                    fn.branch(l_vdone);
-                }
-                fn.label(l_negbv);
-                {
-                    uint32_t ubv = fn.res(u32, spv::Op::OpBitcast, bv);
-                    uint32_t neg = fn.res(u32, spv::Op::OpIAdd, fn.res(u32, spv::Op::OpNot, ubv), m.c_u32(1u));
-                    early_ret_if(fn.res(b_t, spv::Op::OpULessThan, uv, neg), missing_val);
-                    fn.store(v_elem, fn.res(u32, spv::Op::OpISub, uv, neg));
-                    fn.branch(l_vdone);
-                }
-                fn.label(l_vdone);
-                fn.branch(l_im_done);
-            }
-            fn.label(l_im_other);
-            {
-                uint32_t p_si = fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(7));
-                uint32_t si = fn.load(u32, p_si);
-                uint32_t l_im_sub = m.fresh();
-                fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(1u)), l_im_sub, l_im1, l_im2);
-                fn.label(l_im1);
-                {
-                    early_ret_if(fn.res(b_t, spv::Op::OpIEqual, rec_div, m.c_u32(0u)), missing_val);
-                    uint32_t q = fn.res(u32, spv::Op::OpUDiv, local_inst, rec_div);
-                    uint32_t add_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, si, q);
-                    uint32_t sum = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 0u);
-                    uint32_t car = fn.res(u32, spv::Op::OpCompositeExtract, add_c, 1u);
-                    early_ret_if(fn.res(b_t, spv::Op::OpINotEqual, car, m.c_u32(0u)), missing_val);
-                    fn.store(v_elem, sum);
-                    fn.branch(l_im_sub);
-                }
-                fn.label(l_im2);
-                {
-                    fn.store(v_elem, si);
-                    fn.branch(l_im_sub);
-                }
-                fn.label(l_im_sub);
-                fn.branch(l_im_done);
-            }
-            fn.label(l_im_done);
+        // The index wraps at 32 bits. An instance divided by a zero step rate is 0.
+        const auto has_divisor = fn.res(b_t, spv::Op::OpINotEqual, rec_div, m.c_u32(0u));
+        const auto divided = fn.res(u32, spv::Op::OpSelect, has_divisor,
+                                    fn.res(u32, spv::Op::OpUDiv, local_inst, fn.glsl(u32, GLSLstd450UMax, rec_div, m.c_u32(1u))), m.c_u32(0u));
+        const auto vertex_mode = fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(0u));
+        const auto source = fn.res(u32, spv::Op::OpSelect, vertex_mode, fn.res(u32, spv::Op::OpBitcast, local_v),
+                                   fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, index_mode, m.c_u32(1u)), divided, m.c_u32(0u)));
+        auto offset_kind = fn.res(u32, spv::Op::OpBitFieldUExtract, rec_fmt, m.c_u32(abi::kFetchIndexOffsetShift), m.c_u32(2u));
+        offset_kind = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, offset_kind, m.c_u32(0u)),
+                             fn.res(u32, spv::Op::OpSelect, vertex_mode, m.c_u32(1u), m.c_u32(2u)), offset_kind);
+        const auto base_vertex = fn.res(u32, spv::Op::OpBitcast,
+                                        fn.load(m.t_i32(), fn.ac(m.t_ptr(spv::StorageClass::PushConstant, m.t_i32()), v_push, m.c_i32(6))));
+        const auto start_instance = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(7)));
+        const auto index_offset = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, offset_kind, m.c_u32(1u)), base_vertex,
+                                         fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, offset_kind, m.c_u32(2u)),
+                                                start_instance, m.c_u32(0u)));
+        const auto elem = fn.res(u32, spv::Op::OpIAdd, source, index_offset);
+        uint32_t byte_off = fn.res(u32, spv::Op::OpIAdd, rec_off, fn.res(u32, spv::Op::OpIMul, elem, rec_stride));
+
+        using enum spv::Op;
+        // Bitmap offsets and strides count bits within endian-swapped words.
+        const auto bitmap = fn.res(b_t, OpULessThan, fn.res(u32, OpISub, data_fmt, m.c_u32(0x25)), m.c_u32(2));
+        const auto reverse = fn.res(b_t, OpIEqual, data_fmt, m.c_u32(0x26));
+        const auto bit = fn.res(u32, OpBitwiseXor, fn.res(u32, OpBitwiseAnd, byte_off, m.c_u32(31)),
+                                fn.res(u32, OpSelect, reverse, m.c_u32(7), m.c_u32(0)));
+        byte_off = fn.res(u32, OpSelect, bitmap, fn.res(u32, OpShiftLeftLogical,
+                          fn.res(u32, OpShiftRightLogical, byte_off, m.c_u32(5)), m.c_u32(2)), byte_off);
+        if (!v_fetch_descs) {
+            std::vector<uint32_t> descs;
+            for (uint32_t d : abi::kFetchFormatDescs) descs.push_back(m.c_u32(d));
+            const auto t_descs = m.t_arr(u32, uint32_t(descs.size()));
+            v_fetch_descs = m.global_var(spv::StorageClass::Private, t_descs, "fetch_descs", m.c_comp(t_descs, descs));
         }
-
-        uint32_t elem = fn.load(u32, v_elem);
-        uint32_t mul_r = fn.res(t_u2_pair, spv::Op::OpUMulExtended, elem, rec_stride);
-        uint32_t prod_lo = fn.res(u32, spv::Op::OpCompositeExtract, mul_r, 0u);
-        uint32_t prod_hi = fn.res(u32, spv::Op::OpCompositeExtract, mul_r, 1u);
-        uint32_t off_c = fn.res(t_u2_pair, spv::Op::OpIAddCarry, rec_off, prod_lo);
-        uint32_t byte_off = fn.res(u32, spv::Op::OpCompositeExtract, off_c, 0u);
-        uint32_t c1 = fn.res(u32, spv::Op::OpCompositeExtract, off_c, 1u);
-        uint32_t bad_mul = fn.res(b_t, spv::Op::OpLogicalOr,
-                                  fn.res(b_t, spv::Op::OpINotEqual, prod_hi, m.c_u32(0u)),
-                                  fn.res(b_t, spv::Op::OpINotEqual, c1, m.c_u32(0u)));
-        early_ret_if(bad_mul, missing_val);
-
-        // Branchless 64-bit bitmask format decode matching gx2_shader.cpp:1885-1908.
-        struct FmtCase { uint32_t fmt, comp, bits; bool flt, pck; };
-        static constexpr FmtCase kCases[] = {
-            {0x01, 1, 8, false, false}, {0x07, 2, 8, false, false}, {0x2C, 3, 8, false, false}, {0x1A, 4, 8, false, false},
-            {0x05, 1, 16, false, false}, {0x06, 1, 16, true, false}, {0x0F, 2, 16, false, false}, {0x10, 2, 16, true, false},
-            {0x2D, 3, 16, false, false}, {0x2E, 3, 16, true, false}, {0x1F, 4, 16, false, false}, {0x20, 4, 16, true, false},
-            {0x0D, 1, 32, false, false}, {0x0E, 1, 32, true, false}, {0x1D, 2, 32, false, false}, {0x1E, 2, 32, true, false},
-            {0x2F, 3, 32, false, false}, {0x30, 3, 32, true, false}, {0x22, 4, 32, false, false}, {0x23, 4, 32, true, false},
-            {0x19, 4, 32, false, true}, {0x1B, 4, 32, false, true},
-        };
-        uint64_t mask_valid = 0, mask_flt = 0, mask_pck = 0, mask_b8 = 0, mask_b16 = 0, mask_c1 = 0, mask_c2 = 0, mask_c3 = 0;
-        for (const auto &fc : kCases) {
-            uint64_t bit = 1ull << fc.fmt;
-            mask_valid |= bit;
-            if (fc.flt) mask_flt |= bit;
-            if (fc.pck) mask_pck |= bit;
-            if (fc.bits == 8) mask_b8 |= bit;
-            else if (fc.bits == 16) mask_b16 |= bit;
-            if (fc.comp == 1) mask_c1 |= bit;
-            else if (fc.comp == 2) mask_c2 |= bit;
-            else if (fc.comp == 3) mask_c3 |= bit;
-        }
-        uint32_t fmt_lo = fn.res(u32, spv::Op::OpBitwiseAnd, data_fmt, m.c_u32(31u));
-        uint32_t fmt_bit = fn.res(u32, spv::Op::OpShiftLeftLogical, m.c_u32(1u), fmt_lo);
-        uint32_t fmt_hi = fn.res(b_t, spv::Op::OpUGreaterThanEqual, data_fmt, m.c_u32(32u));
-        auto test_mask64 = [&](uint64_t mask) -> uint32_t {
-            uint32_t lo = static_cast<uint32_t>(mask & 0xFFFFFFFFull);
-            uint32_t hi = static_cast<uint32_t>(mask >> 32);
-            if (hi == 0u) {
-                uint32_t m_ok = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, fmt_bit, m.c_u32(lo)), m.c_u32(0u));
-                return fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpLogicalNot, fmt_hi), m_ok);
-            }
-            if (lo == 0u) {
-                uint32_t m_ok = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, fmt_bit, m.c_u32(hi)), m.c_u32(0u));
-                return fn.res(b_t, spv::Op::OpLogicalAnd, fmt_hi, m_ok);
-            }
-            uint32_t w = fn.res(u32, spv::Op::OpSelect, fmt_hi, m.c_u32(hi), m.c_u32(lo));
-            return fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, w, fmt_bit), m.c_u32(0u));
-        };
-
-        uint32_t valid_fmt = test_mask64(mask_valid);
-        early_ret_if(fn.res(b_t, spv::Op::OpLogicalNot, valid_fmt),
+        const auto desc = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::Private, u32), v_fetch_descs, data_fmt));
+        const auto elem_bytes = fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(abi::kFetchDescBytesShift), m.c_u32(5));
+        early_ret_if(fn.res(b_t, OpIEqual, elem_bytes, m.c_u32(0)),
                      m.c_comp(m.t_v4f(), {m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(1.0f)}));
+        const auto lanes = fn.res(u32, OpIAdd, fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(abi::kFetchDescLanesShift), m.c_u32(2)), m.c_u32(1));
+        const auto kind = fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(abi::kFetchDescKindShift), m.c_u32(2));
+        const auto natural_swap = fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(abi::kFetchDescSwapShift), m.c_u32(2));
+        const auto mode_swap = fn.res(b_t, OpLogicalOr, fetch_endian, fn.res(b_t, OpIEqual, natural_swap, m.c_u32(0)));
+        const auto mode_mask = fn.res(u32, OpSelect, fn.res(b_t, OpIEqual, endian_mode, m.c_u32(2)), m.c_u32(3),
+                                      fn.res(u32, OpSelect, fn.res(b_t, OpINotEqual, endian_mode, m.c_u32(0)), m.c_u32(1), m.c_u32(0)));
+        const auto xor_mask = fn.res(u32, OpSelect, mode_swap, mode_mask, natural_swap);
+        // An element that does not end inside the buffer reads zero in every lane.
+        const auto inside = fn.res(b_t, OpLogicalAnd, fn.res(b_t, OpULessThanEqual, byte_off, rec_len),
+                                   fn.res(b_t, OpUGreaterThanEqual, fn.res(u32, OpISub, rec_len, byte_off), elem_bytes));
+        std::array<uint32_t, 4> v_lane{};
+        for (uint32_t k = 0; k < 4; ++k) v_lane[k] = fn.local_var(u32, m.c_u32(0));
+        const auto l_fetch = m.fresh(), l_fetched = m.fresh();
+        const auto reads = fn.res(b_t, OpINotEqual, desc, m.c_u32(abi::kFetchZeroWords));
+        fn.if_cond(fn.res(b_t, OpLogicalAnd, inside, reads), l_fetched, l_fetch, l_fetched);
+        fn.label(l_fetch);
 
-        uint32_t is_flt = test_mask64(mask_flt);
-        uint32_t is_pck = test_mask64(mask_pck);
-        uint32_t bits = fn.res(u32, spv::Op::OpSelect, test_mask64(mask_b8), m.c_u32(8u),
-                               fn.res(u32, spv::Op::OpSelect, test_mask64(mask_b16), m.c_u32(16u), m.c_u32(32u)));
-        uint32_t comp = fn.res(u32, spv::Op::OpSelect, test_mask64(mask_c1), m.c_u32(1u),
-                               fn.res(u32, spv::Op::OpSelect, test_mask64(mask_c2), m.c_u32(2u),
-                                      fn.res(u32, spv::Op::OpSelect, test_mask64(mask_c3), m.c_u32(3u), m.c_u32(4u))));
-
-        uint32_t elem_bytes = fn.res(u32, spv::Op::OpSelect, is_pck, m.c_u32(4u),
-                                     fn.res(u32, spv::Op::OpShiftRightLogical, fn.res(u32, spv::Op::OpIMul, bits, comp), m.c_u32(3u)));
-        uint32_t fe_or_8 = fn.res(b_t, spv::Op::OpLogicalOr, fetch_endian, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(8u)));
-        uint32_t unit_end = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(1u)), m.c_u32(2u),
-                                   fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpUGreaterThanEqual, endian_mode, m.c_u32(2u)), m.c_u32(4u), m.c_u32(1u)));
-        uint32_t unit = fn.res(u32, spv::Op::OpSelect, fe_or_8, unit_end, m.c_u32(1u));
-        uint32_t req_bytes = fn.res(u32, spv::Op::OpBitwiseAnd,
-                                    fn.res(u32, spv::Op::OpISub, fn.res(u32, spv::Op::OpIAdd, elem_bytes, unit), m.c_u32(1u)),
-                                    fn.res(u32, spv::Op::OpNot, fn.res(u32, spv::Op::OpISub, unit, m.c_u32(1u))));
-        uint32_t bad_len = fn.res(b_t, spv::Op::OpLogicalOr,
-                                  fn.res(b_t, spv::Op::OpUGreaterThan, byte_off, rec_len),
-                                  fn.res(b_t, spv::Op::OpULessThan, fn.res(u32, spv::Op::OpISub, rec_len, byte_off), req_bytes));
-        early_ret_if(bad_len, missing_val);
-
-        uint32_t buf_ptr = fn.res(ptr_psb_word_span, spv::Op::OpBitcast, rec_addr);
-        uint32_t xmask_fe = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(1u)), m.c_u32(1u),
-                                   fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(2u)), m.c_u32(3u),
-                                          fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, endian_mode, m.c_u32(3u)), m.c_u32(2u), m.c_u32(0u))));
-        uint32_t xmask_nfe = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(16u)), m.c_u32(1u), m.c_u32(3u));
-        uint32_t xor_mask = fn.res(u32, spv::Op::OpSelect, fe_or_8, xmask_fe, xmask_nfe);
-
-        uint32_t swap_b = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, xor_mask, m.c_u32(1u)), m.c_u32(0u));
-        uint32_t swap_h = fn.res(b_t, spv::Op::OpINotEqual, fn.res(u32, spv::Op::OpBitwiseAnd, xor_mask, m.c_u32(2u)), m.c_u32(0u));
-        auto load_word_swapped = [&](uint32_t widx) -> uint32_t {
-            return fetch_word(fn, buf_ptr, widx, swap_b, swap_h);
+        const auto buf_ptr = fn.res(ptr_psb_word_span, OpBitcast, rec_addr);
+        const auto swap_b = fn.res(b_t, OpINotEqual, fn.res(u32, OpBitwiseAnd, xor_mask, m.c_u32(1)), m.c_u32(0));
+        const auto swap_h = fn.res(b_t, OpINotEqual, fn.res(u32, OpBitwiseAnd, xor_mask, m.c_u32(2)), m.c_u32(0));
+        const auto t_words = m.t_arr(u32, 4);
+        const auto p_word = m.t_ptr(spv::StorageClass::Function, u32);
+        const auto v_words = fn.local_var(t_words, m.c_comp(t_words, {m.c_u32(0), m.c_u32(0), m.c_u32(0), m.c_u32(0)}));
+        // The address rounds down to the element size, or to a word for elements of 4 bytes or more.
+        const auto align = fn.res(u32, OpSelect, fn.res(b_t, OpUGreaterThanEqual, elem_bytes, m.c_u32(4)), m.c_u32(4),
+                                  fn.res(u32, OpSelect, fn.res(b_t, OpIEqual, elem_bytes, m.c_u32(2)), m.c_u32(2), m.c_u32(1)));
+        const auto read_off = fn.res(u32, OpBitwiseAnd, byte_off, fn.res(u32, OpNot, fn.res(u32, OpISub, align, m.c_u32(1))));
+        const auto word_count = fn.res(u32, OpShiftRightLogical, elem_bytes, m.c_u32(2));
+        const auto wbase = fn.res(u32, OpShiftRightLogical, read_off, m.c_u32(2));
+        const auto whole_words = fn.res(b_t, OpIEqual, fn.res(u32, OpBitwiseAnd, fn.res(u32, OpBitwiseOr, read_off, elem_bytes), m.c_u32(3)),
+                                        m.c_u32(0));
+        auto counted_loop = [&](uint32_t count, auto &&body) {
+            const auto v_i = fn.local_var(u32, m.c_u32(0));
+            const auto head = m.fresh(), loop_body = m.fresh(), cont = m.fresh(), merge = m.fresh();
+            fn.branch(head);
+            fn.label(head);
+            const auto i = fn.load(u32, v_i);
+            const auto more = fn.res(b_t, OpULessThan, i, count);
+            fn.loop_merge(merge, cont);
+            fn.branch_cond(more, loop_body, merge);
+            fn.label(loop_body);
+            body(i);
+            fn.branch(cont);
+            fn.label(cont);
+            fn.store(v_i, fn.res(u32, OpIAdd, i, m.c_u32(1)));
+            fn.branch(head);
+            fn.label(merge);
         };
+        const auto l_words = m.fresh(), l_bytes = m.fresh(), l_loaded = m.fresh();
+        fn.if_cond(whole_words, l_loaded, l_words, l_bytes);
+        fn.label(l_words);
+        counted_loop(word_count, [&](uint32_t j) {
+            fn.store(fn.ac(p_word, v_words, j), fetch_word(fn, buf_ptr, fn.res(u32, OpIAdd, wbase, j), swap_b, swap_h));
+        });
+        fn.branch(l_loaded);
+        fn.label(l_bytes);
+        counted_loop(elem_bytes, [&](uint32_t i) {
+            // Swap the byte address within its word, even for a sub-word element.
+            const auto off = fn.res(u32, OpBitwiseXor, fn.res(u32, OpIAdd, read_off, i), xor_mask);
+            const auto wptr = fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), buf_ptr, m.c_i32(0),
+                                    fn.res(u32, OpShiftRightLogical, off, m.c_u32(2)));
+            const auto shift = fn.res(u32, OpShiftLeftLogical, fn.res(u32, OpBitwiseAnd, off, m.c_u32(3)), m.c_u32(3));
+            const auto byte = fn.res(u32, OpBitFieldUExtract, fn.load_psb(u32, wptr, 4), shift, m.c_u32(8));
+            const auto dst = fn.ac(p_word, v_words, fn.res(u32, OpShiftRightLogical, i, m.c_u32(2)));
+            const auto shifted = fn.res(u32, OpShiftLeftLogical, byte, fn.res(u32, OpShiftLeftLogical, fn.res(u32, OpBitwiseAnd, i, m.c_u32(3)), m.c_u32(3)));
+            fn.store(dst, fn.res(u32, OpBitwiseOr, fn.load(u32, dst), shifted));
+        });
+        fn.branch(l_loaded);
+        fn.label(l_loaded);
 
-        uint32_t aligned4 = fn.res(b_t, spv::Op::OpIEqual, fn.res(u32, spv::Op::OpBitwiseAnd, byte_off, m.c_u32(3u)), m.c_u32(0u));
-        uint32_t wbase = fn.res(u32, spv::Op::OpShiftRightLogical, byte_off, m.c_u32(2u));
-        uint32_t v_raw4 = fn.local_var(m.t_v4u(), m.c_v4u_zero());
-
-        uint32_t fast_f32 = fn.res(b_t, spv::Op::OpLogicalAnd, aligned4,
-                                   fn.res(b_t, spv::Op::OpLogicalAnd, is_flt, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(32u))));
-        uint32_t l_f32 = m.fresh(), l_nf32 = m.fresh(), l_sel = m.fresh();
-        fn.if_cond(fast_f32, l_sel, l_f32, l_nf32);
-        fn.label(l_f32);
+        // 32-bit integer lanes pass through; skip the per-lane decode for them.
+        const auto width0 = fn.res(u32, OpIAdd, fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(0), m.c_u32(5)), m.c_u32(1));
+        const auto raw_words = fn.res(b_t, OpLogicalAnd, fn.res(b_t, OpIEqual, kind, m.c_u32(0)), fn.res(b_t, OpIEqual, width0, m.c_u32(32)));
+        for (uint32_t k = 0; k < 4; ++k) fn.store(v_lane[k], fn.load(u32, fn.ac(p_word, v_words, m.c_u32(k))));
+        const auto l_decode = m.fresh(), l_decoded = m.fresh();
+        fn.if_cond(raw_words, l_decoded, l_decoded, l_decode);
+        fn.label(l_decode);
         {
-            uint32_t c0 = load_word_swapped(wbase);
-            uint32_t v_c1 = fn.local_var(u32, m.c_u32(0u));
-            uint32_t v_c2 = fn.local_var(u32, m.c_u32(0u));
-            uint32_t v_c3 = fn.local_var(u32, one_bits);
-            uint32_t l_g2 = m.fresh(), l_g2d = m.fresh();
-            fn.if_cond(fn.res(b_t, spv::Op::OpUGreaterThanEqual, comp, m.c_u32(2u)), l_g2d, l_g2, l_g2d);
-            fn.label(l_g2);
-            fn.store(v_c1, load_word_swapped(fn.res(u32, spv::Op::OpIAdd, wbase, m.c_u32(1u))));
-            uint32_t l_g3 = m.fresh(), l_g3d = m.fresh();
-            fn.if_cond(fn.res(b_t, spv::Op::OpUGreaterThanEqual, comp, m.c_u32(3u)), l_g3d, l_g3, l_g3d);
-            fn.label(l_g3);
-            fn.store(v_c2, load_word_swapped(fn.res(u32, spv::Op::OpIAdd, wbase, m.c_u32(2u))));
-            uint32_t l_g4 = m.fresh(), l_g4d = m.fresh();
-            fn.if_cond(fn.res(b_t, spv::Op::OpUGreaterThanEqual, comp, m.c_u32(4u)), l_g4d, l_g4, l_g4d);
-            fn.label(l_g4);
-            fn.store(v_c3, load_word_swapped(fn.res(u32, spv::Op::OpIAdd, wbase, m.c_u32(3u))));
-            fn.branch(l_g4d);
-            fn.label(l_g4d);
-            fn.branch(l_g3d);
-            fn.label(l_g3d);
-            fn.branch(l_g2d);
-            fn.label(l_g2d);
-            fn.store(v_raw4, fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, c0, fn.load(u32, v_c1), fn.load(u32, v_c2), fn.load(u32, v_c3)));
-            fn.branch(l_sel);
+            uint32_t shift = fn.res(u32, OpSelect, bitmap, bit, m.c_u32(0));
+            const auto zero_kind = fn.res(b_t, OpIEqual, kind, m.c_u32(uint32_t(abi::FetchLaneKind::Zero)));
+            // Only stored lanes decode: the width of a lane past them is a placeholder.
+            for (uint32_t k = 0; k < 4; ++k) {
+                const auto width = fn.res(u32, OpIAdd, fn.res(u32, OpBitFieldUExtract, desc, m.c_u32(5 * k), m.c_u32(5)), m.c_u32(1));
+                const auto l_lane = m.fresh(), l_next = m.fresh();
+                if (k) {
+                    fn.if_cond(fn.res(b_t, OpULessThan, m.c_u32(k), lanes), l_next, l_lane, l_next);
+                    fn.label(l_lane);
+                }
+                const auto word = fn.load(u32, fn.ac(p_word, v_words, fn.res(u32, OpShiftRightLogical, shift, m.c_u32(5))));
+                auto raw = fn.res(u32, OpBitFieldUExtract, word, fn.res(u32, OpBitwiseAnd, shift, m.c_u32(31)), width);
+                raw = fn.res(u32, OpSelect, zero_kind, m.c_u32(0), raw);
+                fn.store(v_lane[k], fn.res(u32, OpFunctionCall, lane_fn, raw, width, kind, num_fmt, is_signed, no_zero, word));
+                if (k) {
+                    fn.branch(l_next);
+                    fn.label(l_next);
+                }
+                shift = fn.res(u32, OpIAdd, shift, width);
+            }
+            fn.branch(l_decoded);
         }
-        fn.label(l_nf32);
+        fn.label(l_decoded);
         {
-            uint32_t fast_n8 = fn.res(b_t, spv::Op::OpLogicalAnd, aligned4,
-                                      fn.res(b_t, spv::Op::OpLogicalAnd,
-                                             fn.res(b_t, spv::Op::OpIEqual, data_fmt, m.c_u32(0x1Au)),
-                                             fn.res(b_t, spv::Op::OpIEqual, num_fmt, m.c_u32(0u))));
-            uint32_t l_n8 = m.fresh(), l_nn8 = m.fresh(), l_nf32_m = m.fresh();
-            fn.if_cond(fast_n8, l_nf32_m, l_n8, l_nn8);
-            fn.label(l_n8);
-            {
-                uint32_t w = load_word_swapped(wbase);
-                uint32_t fu = fn.glsl(m.t_v4f(), GLSLstd450UnpackUnorm4x8, w);
-                uint32_t fs = fn.glsl(m.t_v4f(), GLSLstd450UnpackSnorm4x8, w);
-                uint32_t fv = fn.res(m.t_v4f(), spv::Op::OpSelect, is_signed, fs, fu);
-                fn.store(v_raw4, fn.res(m.t_v4u(), spv::Op::OpBitcast, fv));
-                fn.branch(l_nf32_m);
-            }
-            fn.label(l_nn8);
-            {
-                uint32_t c24 = fn.res(b_t, spv::Op::OpLogicalOr,
-                                      fn.res(b_t, spv::Op::OpIEqual, comp, m.c_u32(2u)),
-                                      fn.res(b_t, spv::Op::OpIEqual, comp, m.c_u32(4u)));
-                uint32_t fast_f16 = fn.res(b_t, spv::Op::OpLogicalAnd, aligned4,
-                                           fn.res(b_t, spv::Op::OpLogicalAnd, is_flt,
-                                                  fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpIEqual, bits, m.c_u32(16u)), c24)));
-                uint32_t l_f16 = m.fresh(), l_slow = m.fresh(), l_nn8_m = m.fresh();
-                fn.if_cond(fast_f16, l_nn8_m, l_f16, l_slow);
-                fn.label(l_f16);
-                {
-                    uint32_t w0 = load_word_swapped(wbase);
-                    uint32_t f01 = fn.glsl(m.t_v2f(), GLSLstd450UnpackHalf2x16, w0);
-                    uint32_t u01 = fn.res(m.t_v2u(), spv::Op::OpBitcast, f01);
-                    uint32_t c0 = fn.res(u32, spv::Op::OpCompositeExtract, u01, 0u);
-                    uint32_t c1_v = fn.res(u32, spv::Op::OpCompositeExtract, u01, 1u);
-                    uint32_t v_c2 = fn.local_var(u32, m.c_u32(0u));
-                    uint32_t v_c3 = fn.local_var(u32, one_bits);
-                    uint32_t l_h4 = m.fresh(), l_h4d = m.fresh();
-                    fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, comp, m.c_u32(4u)), l_h4d, l_h4, l_h4d);
-                    fn.label(l_h4);
-                    uint32_t w1 = load_word_swapped(fn.res(u32, spv::Op::OpIAdd, wbase, m.c_u32(1u)));
-                    uint32_t f23 = fn.glsl(m.t_v2f(), GLSLstd450UnpackHalf2x16, w1);
-                    uint32_t u23 = fn.res(m.t_v2u(), spv::Op::OpBitcast, f23);
-                    fn.store(v_c2, fn.res(u32, spv::Op::OpCompositeExtract, u23, 0u));
-                    fn.store(v_c3, fn.res(u32, spv::Op::OpCompositeExtract, u23, 1u));
-                    fn.branch(l_h4d);
-                    fn.label(l_h4d);
-                    fn.store(v_raw4, fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, c0, c1_v, fn.load(u32, v_c2), fn.load(u32, v_c3)));
-                    fn.branch(l_nn8_m);
-                }
-                fn.label(l_slow);
-                {
-                    fn.store(v_raw4, fn.res(m.t_v4u(), spv::Op::OpFunctionCall, slow_fn,
-                                            rec_addr, byte_off, xor_mask, comp, bits, is_flt, is_pck, num_fmt, is_signed, one_bits,
-                                            fn.res(b_t, spv::Op::OpIEqual, data_fmt, m.c_u32(0x1Bu))));
-                    fn.branch(l_nn8_m);
-                }
-                fn.label(l_nn8_m);
-                fn.branch(l_nf32_m);
-            }
-            fn.label(l_nf32_m);
-            fn.branch(l_sel);
+            // A lane the format does not store repeats stored component k mod n.
+            const auto l0 = fn.load(u32, v_lane[0]);
+            const auto l1 = fn.res(u32, OpSelect, fn.res(b_t, OpIEqual, lanes, m.c_u32(1u)), l0, fn.load(u32, v_lane[1]));
+            fn.store(v_lane[1], l1);
+            fn.store(v_lane[2], fn.res(u32, OpSelect, fn.res(b_t, OpULessThanEqual, lanes, m.c_u32(2u)), l0, fn.load(u32, v_lane[2])));
+            const auto l3 = fn.res(u32, OpSelect, fn.res(b_t, OpULessThan, lanes, m.c_u32(4u)),
+                                   fn.res(u32, OpSelect, fn.res(b_t, OpIEqual, lanes, m.c_u32(2u)), l1, l0), fn.load(u32, v_lane[3]));
+            fn.store(v_lane[3], fn.res(u32, OpSelect, fn.res(b_t, OpINotEqual, fn.res(u32, OpBitwiseAnd, desc, m.c_u32(abi::kFetchDescOneW)),
+                                                                m.c_u32(0)), one_bits, l3));
         }
-
-        fn.label(l_sel);
-        uint32_t raw4 = fn.load(m.t_v4u(), v_raw4);
+        fn.branch(l_fetched);
+        fn.label(l_fetched);
+        uint32_t r0 = fn.load(u32, v_lane[0]);
+        uint32_t r1 = fn.load(u32, v_lane[1]);
+        uint32_t r2 = fn.load(u32, v_lane[2]);
+        uint32_t r3 = fn.load(u32, v_lane[3]);
         uint32_t rsel12 = fn.res(u32, spv::Op::OpBitwiseAnd, rec_sel, m.c_u32(0xFFFu));
-        uint32_t id_xyzw = fn.res(b_t, spv::Op::OpIEqual, rsel12, m.c_u32(0x688u));
-        uint32_t id_xyz1 = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpIEqual, comp, m.c_u32(3u)),
-                                  fn.res(b_t, spv::Op::OpIEqual, rsel12, m.c_u32(0xA88u)));
-        uint32_t id_xy01 = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpIEqual, comp, m.c_u32(2u)),
-                                  fn.res(b_t, spv::Op::OpIEqual, rsel12, m.c_u32(0xB08u)));
-        uint32_t is_id = fn.res(b_t, spv::Op::OpLogicalOr, id_xyzw, fn.res(b_t, spv::Op::OpLogicalOr, id_xyz1, id_xy01));
         uint32_t l_id = m.fresh(), l_swz = m.fresh();
-        fn.if_cond(is_id, l_swz, l_id, l_swz);
+        fn.if_cond(fn.res(b_t, spv::Op::OpIEqual, rsel12, m.c_u32(0x688u)), l_swz, l_id, l_swz);
         fn.label(l_id);
-        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, raw4));
+        fn.ret_val(fn.res(m.t_v4f(), spv::Op::OpBitcast, fn.res(m.t_v4u(), spv::Op::OpCompositeConstruct, r0, r1, r2, r3)));
         fn.label(l_swz);
-        uint32_t r0 = fn.res(u32, spv::Op::OpCompositeExtract, raw4, 0u);
-        uint32_t r1 = fn.res(u32, spv::Op::OpCompositeExtract, raw4, 1u);
-        uint32_t r2 = fn.res(u32, spv::Op::OpCompositeExtract, raw4, 2u);
-        uint32_t r3 = fn.res(u32, spv::Op::OpCompositeExtract, raw4, 3u);
         std::array<uint32_t, 4> sel_vals{};
         for (uint32_t i = 0; i < 4; ++i) {
             uint32_t sh = i ? fn.res(u32, spv::Op::OpShiftRightLogical, rec_sel, m.c_u32(3u * i)) : rec_sel;
@@ -4094,15 +3949,16 @@ struct DirectSpvTranslator {
         }
     }
 
-    void emit_tex_clause(FnBuilder &fn, uint32_t addr, uint32_t count, bool act_known_true) {
+    void emit_tex_clause(FnBuilder &fn, uint32_t addr, uint32_t count, bool act_known_true, bool vertex_clause = false) {
         if (uint64_t(addr) * 8 + uint64_t(count) * 16 > snap.code.size()) return;
         uint32_t f32 = m.t_f32(), i32 = m.t_i32(), u32 = m.t_u32(), v4f = m.t_v4f(), v4i = m.t_v4i(), v4u = m.t_v4u();
 
-        auto store_dst_channels = [&](uint32_t dst, uint32_t w1, uint32_t t_v4f, bool query) {
+        // TEX leaves a lane with DST_SEL 6 unchanged, like 7.
+        auto store_dst_channels = [&](uint32_t dst, uint32_t w1, uint32_t t_v4f, bool query, bool tex) {
             uint32_t one = query ? fn.res(f32, spv::Op::OpBitcast, m.c_i32(1)) : m.c_f32(1.0f);
             for (uint32_t k = 0; k < 4; ++k) {
                 uint32_t sel = (w1 >> (9 + 3 * k)) & 7u;
-                if (sel == 7) continue;
+                if (sel == 7 || (tex && sel == 6)) continue;
                 uint32_t v = (sel < 4) ? fn.res(f32, spv::Op::OpCompositeExtract, t_v4f, sel) : (sel == 5) ? one : m.c_f32(0.0f);
                 fn.store(reg_ch_ptr(fn, dst, k), v);
                 if (dst < 128u) cube_reg_tags[dst][k] = {};
@@ -4112,6 +3968,38 @@ struct DirectSpvTranslator {
         for (uint32_t n = 0; n < count; ++n) {
             uint32_t w0 = word((addr + n * 2) * 2), w1 = word((addr + n * 2) * 2 + 1), w2 = word((addr + n * 2) * 2 + 2);
             uint32_t op = w0 & 31u, unit = (w0 >> 8) & 0xFFu, src = (w0 >> 16) & 0x7Fu, dst = w1 & 0x7Fu;
+            if (vertex_clause && !use_ring_fetch()) {
+                using enum spv::Op;
+                const auto fetch = detail::vertex_fetch(w0, w1, w2);
+                if ((!is_vs && !is_cs) || fetch.buffer >= 16 || !fetch.format) {
+                    error = "invalid vertex fetch descriptor";
+                    continue;
+                }
+                const auto &fetches = is_vs ? vs_ref->vertex_fetches : cs_ref->vertex_fetches;
+                const auto it = std::find(fetches.begin(), fetches.end(), fetch);
+                if (it == fetches.end()) {
+                    error = "missing vertex fetch descriptor";
+                    continue;
+                }
+                const auto slot = m.c_u32(attribute_count + uint32_t(it - fetches.begin()));
+                const auto base = load_push_uvec2(fn, 3u);
+                const auto limit = fn.load(u32, fn.ac(m.t_ptr(spv::StorageClass::PushConstant, u32), v_push, m.c_i32(5)));
+                auto valid = fn.res(m.t_bool(), OpLogicalAnd, emit_has_bda(fn, base), fn.res(m.t_bool(), OpULessThan, slot, limit));
+                if (!act_known_true) valid = fn.res(m.t_bool(), OpLogicalAnd, valid, fn.load(m.t_bool(), v_act));
+                const auto pull = m.fresh(), done = m.fresh();
+                fn.if_cond(valid, done, pull, done);
+                fn.label(pull);
+                const auto span = fn.res(ptr_psb_fetch_rec_span, OpBitcast, base);
+                const auto ptr = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_fetch_rec);
+                auto rec = fn.load_psb(t_fetch_rec, fn.ac(ptr, span, m.c_i32(0), slot), 16);
+                const auto index = fn.res(i32, OpBitcast, fn.load(f32, reg_ch_ptr(fn, src, (w0 >> 24) & 3u)));
+                auto value = fixed_fetch(fn, {fetch.format,0x688}, rec, index, m.c_u32(0));
+                if (!value) value = fn.res(v4f, OpFunctionCall, get_fn_pull_attr(), rec, index, m.c_u32(0));
+                store_dst_channels(dst, w1, value, ((w1 >> 28) & 3u) == 1, true);
+                fn.branch(done);
+                fn.label(done);
+                continue;
+            }
 
             if (op == 0 && unit == 159 && use_ring_fetch()) {
                 uint32_t l_done = 0;
@@ -4138,7 +4026,7 @@ struct DirectSpvTranslator {
                     fetched[k] = fn.load(f32, fn.ac(m.t_ptr(spv::StorageClass::Function, f32), v_tmp, rem));
                 }
                 uint32_t fv4 = fn.res(v4f, spv::Op::OpCompositeConstruct, fetched[0], fetched[1], fetched[2], fetched[3]);
-                store_dst_channels(dst, w1, fv4, false);
+                store_dst_channels(dst, w1, fv4, false, false);
                 if (l_done) {
                     fn.branch(l_done);
                     fn.label(l_done);
@@ -4161,7 +4049,7 @@ struct DirectSpvTranslator {
                 uint32_t t = bref
                     ? fn.res(v4f, spv::Op::OpFunctionCall, get_fn_read_vec4_ref(), bref, fn.res(u32, spv::Op::OpBitcast, bidx))
                     : fn.res(v4f, spv::Op::OpFunctionCall, get_fn_read_block(), m.c_u32(block), bidx);
-                store_dst_channels(dst, w1, t, false);
+                store_dst_channels(dst, w1, t, false, false);
                 if (l_done) {
                     fn.branch(l_done);
                     fn.label(l_done);
@@ -4216,12 +4104,12 @@ struct DirectSpvTranslator {
                 } else {
                     uint32_t tv = fn.res(v4f, horiz ? spv::Op::OpDPdxFine : spv::Op::OpDPdyFine, coords);
                     if (act_known_true) {
-                        store_dst_channels(dst, w1, tv, false);
+                        store_dst_channels(dst, w1, tv, false, true);
                     } else {
                         uint32_t l_a = m.fresh(), l_d = m.fresh();
                         fn.if_cond(fn.load(m.t_bool(), v_act), l_d, l_a, l_d);
                         fn.label(l_a);
-                        store_dst_channels(dst, w1, tv, false);
+                        store_dst_channels(dst, w1, tv, false, true);
                         fn.branch(l_d);
                         fn.label(l_d);
                     }
@@ -4646,7 +4534,7 @@ struct DirectSpvTranslator {
                 fn.if_cond(fn.load(m.t_bool(), v_act), l_done, l_a, l_done);
                 fn.label(l_a);
             }
-            store_dst_channels(dst, w1, final_t, query);
+            store_dst_channels(dst, w1, final_t, query, true);
             if (l_done) {
                 fn.branch(l_done);
                 fn.label(l_done);
@@ -4669,6 +4557,11 @@ struct DirectSpvTranslator {
             uint32_t index = base + n;
             if (snap.is_vertex && type == 1 && index == 60) {
                 fn.store(v_exported_pos, val);
+            } else if (v_point_extent && type == 1 && index == 61) {
+                fn.store(v_point_extent, c[0]);
+            } else if (snap.is_vertex && type == 1 && snap.clip_exports.handles(index)) {
+                for (unsigned bank = 0; bank < 2; ++bank)
+                    if (v_clip_export[bank] && index == snap.clip_exports.slot(bank)) fn.store(v_clip_export[bank], val);
             } else if (snap.is_vertex && type == 2 && index < 32 && (params_written_mask & (1u << index))) {
                 fn.store(v_param[index], val);
             } else if (!snap.is_vertex && type == 0 && index < 8 && v_color[index]) {
@@ -4684,7 +4577,8 @@ struct DirectSpvTranslator {
         const bool relative = (w0 & (1u << 22)) != 0;
         const unsigned index_gpr = (w0 >> 23) & 127u, elem = (w0 >> 30) + 1u;
         const unsigned size = (w1 & 4095u) + 1u, mask = (w1 >> 12) & 15u, burst = ((w1 >> 17) & 15u) + 1u;
-        if (!is_cs || !snap.register_draw || !snap.is_vertex || type >= 2 || elem == 3 || op == 0x24 || op == 0x25) return;
+        if (!is_cs || !snap.register_draw || !snap.is_vertex || type >= 2 || op == 0x24 || op == 0x25 ||
+            (elem == 3 && (op >= 0x24 || type || burst != 1))) return;
         bool ring = op == 0x26;
         if (ring && snap.ring_stage != RingStage::Export && snap.ring_stage != RingStage::Geometry) return;
         unsigned slot = ring ? 0u : op - 0x20u;
@@ -4890,7 +4784,7 @@ struct DirectSpvTranslator {
                     if (mask) fn.store(v_act, saved);
                     break;
                 }
-                case 0x02: case 0x03: emit_tex_clause(fn, w0, count, act_known_true); break;
+                case 0x02: case 0x03: emit_tex_clause(fn, w0, count, act_known_true, true); break;
                 case 0x15: case 0x16: case 0x17: emit_emit_vertex(fn, op); break;
                 case 0x04: case 0x06: case 0x07: {
                     act_known_true = false;
@@ -5169,7 +5063,7 @@ struct DirectSpvTranslator {
                     if (mask) fn.store(v_act, saved);
                     break;
                 }
-                case 2: case 3: emit_tex_clause(fn, lo, count, false); break;
+                case 2: case 3: emit_tex_clause(fn, lo, count, false, true); break;
                 case 4: case 6: case 7: {
                     uint32_t cond = emit_cf_condition(fn, hi);
                     uint32_t left = m.c_i32(-1), step = m.c_i32(0), cfg = 0;
@@ -5454,6 +5348,9 @@ struct DirectSpvTranslator {
         if (v_loop_steps) fn.store(v_loop_steps, m.c_u32(0u));
         if (v_killed) fn.store(v_killed, m.c_bool(false));
         if (v_emitted) fn.store(v_emitted, m.c_u32(0u));
+        for (auto var : v_clip_export)
+            if (var) fn.store(var, m.c_comp(m.t_v4f(), {m.c_f32(1),m.c_f32(1),m.c_f32(1),m.c_f32(1)}));
+        if (v_point_extent) fn.store(v_point_extent, m.c_f32(0));
         if (v_exported_pos) fn.store(v_exported_pos, m.c_v4f_zero());
         if (v_cur_vert_idx) fn.store(v_cur_vert_idx, m.c_i32(0));
         for (uint32_t p = 0; p < 32; ++p) {
@@ -5536,6 +5433,33 @@ struct DirectSpvTranslator {
         return rvf;
     }
 
+    void fetched_rectangle(FnBuilder &fn, uint32_t run, uint32_t base, uint32_t corner) {
+        using enum spv::Op;
+        const auto f = m.t_f32(), v = m.t_v4f(), b = m.t_bool();
+        auto position = [&](unsigned n) {
+            fn.res(m.t_void(), OpFunctionCall, run, fn.res(m.t_i32(), OpIAdd, base, m.c_i32(n)));
+            return fn.load(v, v_exported_pos);
+        };
+        auto lane = [&](uint32_t p, unsigned k) { return fn.res(f, OpCompositeExtract, p, k); };
+        const auto p = position(0), q = position(1), r = position(2);
+        const auto w = lane(p,3);
+        std::array<uint32_t,2> xy{}, u{}, delta{};
+        for (unsigned k = 0; k < 2; ++k) {
+            auto a = fn.res(f, OpFDiv, lane(p,k), w);
+            auto other = fn.res(f, OpFDiv, lane(q,k), lane(q,3));
+            auto c = fn.res(f, OpFDiv, lane(r,k), lane(r,3));
+            u[k] = fn.res(f, OpFSub, other, a);
+            delta[k] = fn.res(f, OpFSub, c, a);
+            auto edge = fn.res(f, OpSelect, fn.res(b, OpFOrdEqual, a, c), other, c);
+            auto keep = fn.res(b, OpIEqual, corner, m.c_i32(k ? 1 : 3));
+            xy[k] = fn.res(f, OpSelect, keep, lane(p,k), fn.res(f, OpFMul, edge, w));
+        }
+        auto det = fn.res(f, OpFSub, fn.res(f, OpFMul, u[0], delta[1]), fn.res(f, OpFMul, u[1], delta[0]));
+        m.decorate(det, spv::Decoration::NoContraction);
+        auto pos = fn.res(v, OpCompositeConstruct, xy[0], xy[1], lane(p,2), w);
+        fn.store(v_exported_pos, fn.res(v, OpSelect, fn.res(b, OpFOrdEqual, det, m.c_f32(0)), p, pos));
+    }
+
     std::vector<uint32_t> build() {
         prescan();
         setup_abi_and_globals();
@@ -5551,12 +5475,18 @@ struct DirectSpvTranslator {
                 uint32_t base = main_fn.res(m.t_i32(), spv::Op::OpShiftRightArithmetic, vid, m.c_i32(2));
                 uint32_t corner = main_fn.res(m.t_i32(), spv::Op::OpBitwiseAnd, vid, m.c_i32(3));
                 uint32_t l_c3 = m.fresh(), l_nc3 = m.fresh(), l_d = m.fresh();
-                main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpINotEqual, corner, m.c_i32(3)), l_d, l_nc3, l_c3);
+                const bool fetched = !vs_ref->attribute_semantics.empty();
+                auto simple = fetched ? main_fn.res(m.t_bool(), spv::Op::OpIEqual, corner, m.c_i32(0))
+                                      : main_fn.res(m.t_bool(), spv::Op::OpINotEqual, corner, m.c_i32(3));
+                main_fn.if_cond(simple, l_d, l_nc3, l_c3);
                 main_fn.label(l_nc3);
                 main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, main_fn.res(m.t_i32(), spv::Op::OpIAdd, base, corner));
                 main_fn.branch(l_d);
                 main_fn.label(l_c3);
-                {
+                if (fetched) {
+                    fetched_rectangle(main_fn, run_v_fn, base, corner);
+                    main_fn.branch(l_d);
+                } else {
                     main_fn.res(m.t_void(), spv::Op::OpFunctionCall, run_v_fn, base);
                     uint32_t pos = main_fn.local_var(m.t_v4f(), main_fn.load(m.t_v4f(), v_exported_pos));
                     std::array<uint32_t, 32> pv{};
@@ -5593,7 +5523,7 @@ struct DirectSpvTranslator {
                     : vid;
                 emit_vertex_body(main_fn, vert_idx, false);
                 vp = main_fn.hoisted_vp;
-                if (snap.points) al = main_fn.hoisted_al;
+                if (snap.points || snap.native_points) al = main_fn.hoisted_al;
             }
             for (const auto &v : vs_ref->varyings) {
                 main_fn.store(v_varying[v.param], main_fn.load(m.t_v4f(), v_param[v.param]));
@@ -5601,6 +5531,16 @@ struct DirectSpvTranslator {
 
             uint32_t ep = main_fn.load(m.t_v4f(), v_exported_pos);
             if (clip_distances) emit_clip_distances(main_fn, ep);
+            if (snap.clip_exports.cull) {
+                const auto ptr = m.t_ptr(spv::StorageClass::Output, m.t_f32());
+                unsigned dst = 0;
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    if (!(snap.clip_exports.cull & (1u << lane))) continue;
+                    auto vec = main_fn.load(m.t_v4f(), v_clip_export[lane / 4]);
+                    auto value = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, vec, lane % 4);
+                    main_fn.store(main_fn.ac(ptr, v_gl_PerVertex, m.c_i32(3), m.c_i32(dst++)), value);
+                }
+            }
             uint32_t epx = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 0u);
             uint32_t epy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 1u);
             uint32_t epz = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 2u);
@@ -5626,6 +5566,14 @@ struct DirectSpvTranslator {
                 uint32_t cy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, cv, 1u);
                 uint32_t alzw_x = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 2u);
                 uint32_t alzw_y = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 3u);
+                if (v_point_extent) {
+                    const auto f = m.t_f32();
+                    auto lo = main_fn.res(f, spv::Op::OpCompositeExtract, al, 0u);
+                    auto hi = main_fn.res(f, spv::Op::OpCompositeExtract, al, 1u);
+                    auto size = main_fn.glsl(f, GLSLstd450FClamp, main_fn.load(f, v_point_extent), lo, hi);
+                    alzw_x = main_fn.res(f, spv::Op::OpFMul, alzw_x, size);
+                    alzw_y = main_fn.res(f, spv::Op::OpFMul, alzw_y, size);
+                }
                 epx = main_fn.res(m.t_f32(), spv::Op::OpFAdd, epx, main_fn.res(m.t_f32(), spv::Op::OpFMul, main_fn.res(m.t_f32(), spv::Op::OpFMul, cx, alzw_x), epw));
                 epy = main_fn.res(m.t_f32(), spv::Op::OpFAdd, epy, main_fn.res(m.t_f32(), spv::Op::OpFMul, main_fn.res(m.t_f32(), spv::Op::OpFMul, cy, alzw_y), epw));
             }
@@ -5639,7 +5587,9 @@ struct DirectSpvTranslator {
             epz = main_fn.res(m.t_f32(), spv::Op::OpSelect, do_cl, z_cl, epz);
             uint32_t final_pos = main_fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, epx, epy, epz, epw);
             main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Output, m.t_v4f()), v_gl_PerVertex, m.c_i32(0)), final_pos);
-            main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Output, m.t_f32()), v_gl_PerVertex, m.c_i32(1)), m.c_f32(1.0f));
+            const uint32_t point_size = snap.native_points
+                ? main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, al, 2u) : m.c_f32(1.0f);
+            main_fn.store(main_fn.ac(m.t_ptr(spv::StorageClass::Output, m.t_f32()), v_gl_PerVertex, m.c_i32(1)), point_size);
             main_fn.ret();
             main_fn.finish({});
         } else if (is_ps) {
@@ -5676,7 +5626,11 @@ struct DirectSpvTranslator {
                 uint32_t fc = main_fn.load(m.t_v4f(), v_gl_FragCoord);
                 uint32_t scale = main_fn.res(m.t_v4f(), spv::Op::OpVectorShuffle, main_fn.hoisted_vp,
                                                 m.c_comp(m.t_v4f(), {m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f), m.c_f32(1.0f)}), 0u, 1u, 4u, 4u);
-                main_fn.store(reg_vec_ptr(main_fn, dst_r), main_fn.res(m.t_v4f(), spv::Op::OpFMul, fc, scale));
+                // GX2 supplies clip W, while FragCoord.w holds its reciprocal.
+                const auto inv_w = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, fc, 3u);
+                const auto w = main_fn.res(m.t_f32(), spv::Op::OpFDiv, m.c_f32(1.f), inv_w);
+                const auto scaled = main_fn.res(m.t_v4f(), spv::Op::OpFMul, fc, scale);
+                main_fn.store(reg_vec_ptr(main_fn, dst_r), main_fn.res(m.t_v4f(), spv::Op::OpCompositeInsert, w, scaled, 3u));
             }
             if (uses_frag_depth) {
                 uint32_t fcz = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Input, m.t_f32()), v_gl_FragCoord, m.c_u32(2u)));
@@ -5703,10 +5657,34 @@ struct DirectSpvTranslator {
                 uint32_t l_at = m.fresh(), l_at_done = m.fresh();
                 main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpINotEqual, c_spec_alpha_test, m.c_u32(0u)), l_at_done, l_at, l_at_done);
                 main_fn.label(l_at);
+                const auto u32 = m.t_u32(), b_t = m.t_bool();
+                auto spec_bit = [&](uint32_t bit) {
+                    return main_fn.res(b_t, spv::Op::OpINotEqual,
+                                       main_fn.res(u32, spv::Op::OpBitwiseAnd, c_spec_alpha_test, m.c_u32(bit)), m.c_u32(0u));
+                };
                 uint32_t c0a = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Private, m.t_f32()), v_color[0], m.c_u32(3u)));
-                uint32_t pass = main_fn.res(m.t_bool(), spv::Op::OpFunctionCall, get_fn_alpha_passes(), c0a, main_fn.hoisted_al);
+                uint32_t pass = main_fn.res(b_t, spv::Op::OpFunctionCall, get_fn_alpha_passes(), c0a, main_fn.hoisted_al);
+                uint32_t test_fails = main_fn.res(b_t, spv::Op::OpLogicalAnd, spec_bit(abi::kAlphaTestEnable),
+                                                  main_fn.res(b_t, spv::Op::OpLogicalNot, pass));
+                // DB_ALPHA_TO_MASK keeps a pixel once alpha plus its 2x2 quad offset / 4 reaches 1.
+                uint32_t fc = main_fn.load(m.t_v4f(), v_gl_FragCoord);
+                uint32_t scale = main_fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, main_fn.hoisted_vp, main_fn.hoisted_vp, 0u, 1u);
+                uint32_t px = main_fn.res(m.t_v2f(), spv::Op::OpFMul,
+                                          main_fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, fc, fc, 0u, 1u), scale);
+                uint32_t q = main_fn.res(m.t_v2u(), spv::Op::OpBitwiseAnd, main_fn.res(m.t_v2u(), spv::Op::OpConvertFToU, px),
+                                         m.c_comp(m.t_v2u(), {m.c_u32(1u), m.c_u32(1u)}));
+                uint32_t index = main_fn.res(u32, spv::Op::OpBitwiseOr, main_fn.res(u32, spv::Op::OpCompositeExtract, q, 0u),
+                                             main_fn.res(u32, spv::Op::OpShiftLeftLogical,
+                                                         main_fn.res(u32, spv::Op::OpCompositeExtract, q, 1u), m.c_u32(1u)));
+                uint32_t shift = main_fn.res(u32, spv::Op::OpIAdd, m.c_u32(8u), main_fn.res(u32, spv::Op::OpShiftLeftLogical, index, m.c_u32(1u)));
+                uint32_t offset = main_fn.res(u32, spv::Op::OpBitwiseAnd,
+                                              main_fn.res(u32, spv::Op::OpShiftRightLogical, c_spec_alpha_test, shift), m.c_u32(3u));
+                uint32_t level = main_fn.glsl(m.t_f32(), GLSLstd450Fma, main_fn.res(m.t_f32(), spv::Op::OpConvertUToF, offset),
+                                              m.c_f32(0.25f), c0a);
+                uint32_t mask_fails = main_fn.res(b_t, spv::Op::OpLogicalAnd, spec_bit(abi::kAlphaToMaskDiscard),
+                                                  main_fn.res(b_t, spv::Op::OpFOrdLessThan, level, m.c_f32(1.0f)));
                 uint32_t l_k = m.fresh(), l_d = m.fresh();
-                main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpLogicalNot, pass), l_d, l_k, l_d);
+                main_fn.if_cond(main_fn.res(b_t, spv::Op::OpLogicalOr, test_fails, mask_fails), l_d, l_k, l_d);
                 main_fn.label(l_k);
                 if (use_demote) { enable_demote(); main_fn.demote(); main_fn.ret(); }
                 else main_fn.kill();
@@ -5812,6 +5790,10 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
         tr.clip_distances = std::min(options.clip_distances, abi::kMaxClipDistances);
         tr.fragment_clip = options.fragment_clip && tr.clip_distances;
         if (ps_ref && !tr.fragment_clip) tr.clip_distances = 0;
+    }
+    if (snap.clip_exports.count() > tr.clip_distances) {
+        error = "vertex shader: inconsistent clip export mask";
+        return {};
     }
     auto spv = tr.build();
     if (!tr.error.empty()) {

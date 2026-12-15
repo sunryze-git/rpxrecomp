@@ -1287,7 +1287,8 @@ std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, cons
     resolved.serialize(out);
     const uint32_t flags = (snap.is_vertex ? 1u : 0u) | (snap.register_draw ? 2u : 0u) | (snap.dispatched ? 4u : 0u) |
                            (snap.vertex_id ? 8u : 0u) | (snap.rectangle ? 16u : 0u) | (snap.points ? 32u : 0u) |
-                           (static_cast<uint32_t>(snap.ring_stage) << 6u);
+                           (static_cast<uint32_t>(snap.ring_stage) << 6u) | (snap.native_points ? 256u : 0u) |
+                           (snap.vertex_point_size ? 512u : 0u) | (snap.clip_exports.key() << 10);
     out.push_back(flags);
     out.push_back(snap.copy_stride);
     const auto &caps = stage.reflection.caps;
@@ -1454,17 +1455,18 @@ abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &
                                                        uint32_t depth_stencil_bits,
                                                        uint32_t multisample_samples,
                                                        uint32_t spec_alpha_test,
-                                                       uint32_t spec_soft_border) {
+                                                       uint32_t spec_soft_border,
+                                                       bool alpha_to_coverage) {
     abi::FragmentShaderGplKey key{};
     key.abi_version = abi::kShaderAbiVersion;
     key.ps_hash = ps_hash;
-    key.spec_alpha_test = spec_alpha_test ? 1u : 0u;
+    key.spec_alpha_test = spec_alpha_test;
     key.spec_soft_border = spec_soft_border ? 1u : 0u;
     key.view_mask = view_mask;
     key.dynamic_state_mask = dynamic_state_mask;
     key.depth_stencil_state_bits = depth_stencil_bits;
     key.multisample_samples = ps.caps.uses_sample_shading ? multisample_samples : 0u;
-    key.sample_shading_bits = ps.caps.uses_sample_shading ? 1u : 0u;
+    key.sample_shading_bits = ps.caps.uses_sample_shading ? 1u | (alpha_to_coverage ? 2u : 0u) : 0u;
     key.inputs = ps.inputs;
     key.outputs = ps.outputs;
     return key;
@@ -1493,13 +1495,14 @@ abi::FragmentOutputGplKey make_fragment_output_gpl_key(
     std::span<const abi::FragmentOutputAttachmentKey> attachments, uint32_t depth_format,
     uint32_t stencil_format, uint32_t sample_count, bool sample_shading_enable,
     float min_sample_shading, bool logic_op_enable, uint32_t logic_op,
-    uint32_t dynamic_state_mask) {
+    uint32_t dynamic_state_mask, bool alpha_to_coverage) {
     abi::FragmentOutputGplKey key{};
     key.abi_version = abi::kShaderAbiVersion;
     key.dynamic_state_mask = dynamic_state_mask;
     key.sample_count = sample_count ? sample_count : 1u;
     key.sample_shading_enable = sample_shading_enable ? 1u : 0u;
     key.min_sample_shading = sample_shading_enable ? min_sample_shading : 0.0f;
+    key.alpha_to_coverage = alpha_to_coverage ? 1u : 0u;
     key.logic_op_enable = logic_op_enable ? 1u : 0u;
     key.logic_op = logic_op_enable ? logic_op : 0u;
     key.color_attachment_count = std::min<uint32_t>(color_attachment_count, abi::kMaxColorOutputs);

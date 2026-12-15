@@ -452,7 +452,11 @@ GX2_STRUCT_COMMAND(GX2SetAlphaTestReg, 1, Words2) {
     g_gx2->registers.alpha_test = (reg.w[0] >> 3) & 1;
     g_gx2->registers.alpha_ref = word_float(reg.w[1]);
 }
-GX2_COMMAND(GX2SetAlphaToMask, 2, 0) {}
+GX2_COMMAND(GX2SetAlphaToMask, 2, 0) {
+    // DB_ALPHA_TO_MASK offsets of NON_DITHERED and DITHER_0, 90, 180 and 270.
+    static constexpr uint8_t offsets[5] = {0xAA, 0x78, 0xC6, 0x2D, 0x93};
+    g_gx2->registers.alpha_to_mask = (a.i[0] ? 1u : 0u) | uint32_t(offsets[a.i[1] < 5 ? a.i[1] : 0]) << 8;
+}
 GX2_COMMAND(GX2SetBlendConstantColor, 0, 4) { memcpy(g_gx2->registers.blend_constant, a.f, sizeof g_gx2->registers.blend_constant); }
 GX2_STRUCT_COMMAND(GX2SetBlendConstantColorReg, 1, Words4) {
     for (int n = 0; n < 4; n++) g_gx2->registers.blend_constant[n] = word_float(((const Words4 *)a.data)->w[n]);

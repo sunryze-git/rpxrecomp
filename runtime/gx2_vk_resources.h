@@ -49,16 +49,16 @@ struct SampleCopy {
 // count is zero for raw vertex bytes. The remaining fields distinguish the
 // assembled index streams a single guest byte range can produce.
 struct GeometryKey {
-    uint32_t address{}, size{}, count{}, mode{}, type{}, offset{}, flags{};
+    uint32_t address{}, size{}, count{}, mode{}, type{}, offset{}, flags{}, restart{};
     bool operator==(const GeometryKey &) const = default;
 };
 struct GeometryHash {
     size_t operator()(const GeometryKey &key) const noexcept {
-        static_assert(sizeof key == 7*sizeof(uint32_t));
+        static_assert(sizeof key == 8*sizeof(uint32_t));
         uint64_t hash = (uint64_t(key.address) << 32 | key.size) * 0x9E3779B97F4A7C15ull;
         hash ^= (uint64_t(key.count) << 32 | key.mode) * 0xC2B2AE3D27D4EB4Full;
         hash ^= (uint64_t(key.type) << 32 | key.offset) * 0x165667B19E3779F9ull;
-        hash ^= uint64_t(key.flags) * 0x27D4EB2F165667C5ull;
+        hash ^= (uint64_t(key.flags) << 32 | key.restart) * 0x27D4EB2F165667C5ull;
         // The products only carry low bits upward: fold the high half down so every bit depends on every field.
         hash ^= hash >> 32;
         hash *= 0xFF51AFD7ED558CCDull;
