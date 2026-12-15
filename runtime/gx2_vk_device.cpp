@@ -476,6 +476,10 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
         extension(selected.extensions, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME));
     extensions.clear();
+    const auto capacity = descriptor_capacity(selected.limits);
+    const bool push_textures = !options.disable_optional && extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
+                               fits_push_textures(selected.limits, capacity);
+    if (push_textures) extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (present_fences) extensions.push_back(maintenance_ext);
     const bool hdr_metadata = swapchain_colorspace && extension(selected.extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -732,6 +736,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
     load_promoted_commands();
+    if (push_textures)
+        cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
         set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
     if (eds3_blend) {
@@ -808,7 +814,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     }
     last_saved_cache_size = initial_cache.size();
     last_saved_cache_hash = hash_cache_bytes(initial_cache);
-    bindings = std::make_unique<Bindings>(*this, descriptor_capacity(selected.limits));
+    bindings = std::make_unique<Bindings>(*this, capacity);
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
     std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) demote=%u host_copy=%u 4444=%u "

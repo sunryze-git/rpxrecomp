@@ -20,6 +20,7 @@ inline constexpr uint32_t kShaderAbiVersion = 3;
 inline constexpr uint32_t kBindlessSet = 0;
 inline constexpr uint32_t kBindlessImageBinding = 0;
 inline constexpr uint32_t kBindlessSamplerBinding = 1;
+inline constexpr uint32_t kFragmentTextureSet = 1;
 inline constexpr uint32_t kConversionSet = 1;
 inline constexpr uint32_t kConversionSourceBinding = 0;
 inline constexpr uint32_t kConversionDestBinding = 1;
@@ -37,6 +38,13 @@ inline constexpr uint32_t kSpecIdSoftBorder = 3;
 
 // Sentinel in TextureRecord::sampler_slot and TextureUseDesc::sampler_unit for samplerless fetches.
 inline constexpr uint32_t kSamplerlessSlot = 0xFFFFFFFFu;
+
+// Graphics can reuse the compute and copy fields for eight image slots (two per
+// word) and their sampler slots (three per word). Samplerless reads ignore the latter.
+inline constexpr uint32_t kPushTextureCount = 8;
+inline constexpr uint32_t kPushSamplerBits = 10;
+static_assert(kTargetBindlessImages <= (1u << 16));
+static_assert(kTargetBindlessSamplers <= (1u << kPushSamplerBits));
 
 // Fixed record byte strides and stage limits.
 inline constexpr uint32_t kPushConstantsSize = 64;
@@ -492,6 +500,27 @@ struct StageCapabilities {
     bool operator==(const StageCapabilities &) const = default;
 };
 
+struct InlineBlocks {
+    uint32_t mask{}, vectors{};
+};
+
+// Pack static blocks after StageData in bank order. Indexed and loop reads
+// reflect the full 4096 vectors and keep their checked BlockRef entries.
+inline InlineBlocks inline_blocks(const StageCapabilities &caps) {
+    constexpr uint32_t limit = 256;
+    if (!caps.block_mask || caps.uses_ring_read) return {};
+    InlineBlocks layout{};
+    for (uint32_t i = 0; i < kMaxBlocks; ++i) {
+        if (!(caps.block_mask & (1u << i))) continue;
+        const auto entries = caps.block_entries[i];
+        if (entries == 4096) continue;
+        if (!entries || entries > limit-layout.vectors) return {};
+        layout.mask |= 1u << i;
+        layout.vectors += entries;
+    }
+    return layout;
+}
+
 struct VsReflection {
     uint32_t abi_version = kShaderAbiVersion;
     std::vector<uint32_t> attribute_semantics;
@@ -596,12 +625,18 @@ struct FetchLayout {
     constexpr bool operator==(const FetchLayout &) const = default;
 };
 
+enum class TextureBinding : uint8_t { Records, PackedSlots, PushDescriptors };
+enum class RegisterBinding : uint8_t { Checked, Stage, Push };
+
 struct StageCompileOptions {
     uint32_t abi_version = kShaderAbiVersion;
     ShaderOptLevel opt_level = ShaderOptLevel::Zero;
     SpirvEmitter emitter = SpirvEmitter::Shaderc;
     bool use_demote = false;
     bool omit_soft_border = false;
+    TextureBinding texture_binding = TextureBinding::Records;
+    RegisterBinding register_binding = RegisterBinding::Checked;
+    bool inline_blocks = false;
     // Plain IEEE multiplies instead of R700's 0 * x = 0 rule (RECOMP_LATTE_FAST_MATH).
     bool fast_math = false;
     std::vector<FetchLayout> fetch_formats;
@@ -811,7 +846,9 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, static_cast<uint32_t>(opt_level));
     append_u32(out, static_cast<uint32_t>(emitter));
     const uint32_t flags = (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u) | (!fetch_formats.empty() ? 4u : 0u) |
-                           (fast_math ? 8u : 0u);
+                           (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
+                           (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
+                           (uint32_t(register_binding) << 7);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

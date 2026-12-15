@@ -10,6 +10,7 @@ namespace gx2::vk {
 class Recorder;
 struct Capacity { uint32_t images, samplers; };
 Capacity descriptor_capacity(const VkPhysicalDeviceVulkan12Properties &limits);
+bool fits_push_textures(const VkPhysicalDeviceVulkan12Properties &limits, Capacity capacity);
 
 // Slot references own the image view/sampler and its backing. Recorders keep
 // these references in their frame slots until the last GPU use completes.
@@ -43,6 +44,7 @@ public:
     public:
         const uint32_t index;
         uint32_t binding_kind() const { return binding; }
+        VkSampler sampler() const { return key.sampler; }
         bool belongs_to(const Bindings &bindings) const { return &owner == &bindings; }
         ~Slot();
         Slot(const Slot &) = delete;
@@ -65,7 +67,7 @@ private:
     Ref write(uint32_t binding, VkDescriptorImageInfo descriptor, std::shared_ptr<void> owner, Recorder &recorder);
     explicit Bindings(Device &dev) : device(dev) {}
 public:
-    VkDescriptorSetLayout bindless{}, conversion{};
+    VkDescriptorSetLayout bindless{}, conversion{}, fragment{};
     VkPipelineLayout graphics{}, compute{};
     VkDescriptorSet set{};
     Capacity capacity{};

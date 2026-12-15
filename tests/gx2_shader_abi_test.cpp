@@ -294,6 +294,23 @@ void test_sample_vs_and_ps() {
     gx2::compile_stage(sampled, direct);
     assert(sampled.error.empty() && sampled.spirv.size() < words);
     run_spirv_val(sampled.spirv, "hardware_border_ps");
+    const auto table_key = gx2::make_stage_module_digest(sampled, direct);
+    const auto table_words = sampled.spirv;
+    direct.texture_binding = gx2::abi::TextureBinding::PackedSlots;
+    const auto packed_key = gx2::make_stage_module_digest(sampled, direct);
+    assert(packed_key != table_key);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv != table_words);
+    run_spirv_val(sampled.spirv, "push_texture_slots_ps");
+    const auto packed_words = sampled.spirv;
+    direct.texture_binding = gx2::abi::TextureBinding::PushDescriptors;
+    const auto fixed_key = gx2::make_stage_module_digest(sampled, direct);
+    assert(fixed_key != table_key && fixed_key != packed_key);
+    gx2::compile_stage(sampled, direct);
+    assert(sampled.error.empty() && sampled.spirv != table_words && sampled.spirv != packed_words);
+    run_spirv_val(sampled.spirv, "push_descriptors_ps");
+    direct.texture_binding = gx2::abi::TextureBinding::Records;
+    gx2::compile_stage(sampled, direct);
     // Fast math has its own module key, so exact and fast stages never share a cache entry.
     const auto exact = gx2::make_stage_module_digest(sampled, direct);
     const auto exact_words = sampled.spirv;
@@ -320,6 +337,36 @@ void test_sample_vs_and_ps() {
     gx2::compile_stage(vertex, direct);
     assert(vertex.error.empty());
     run_spirv_val(vertex.spirv, "fixed_fetch_vs");
+    const auto refs = gx2::make_stage_module_digest(vertex, direct);
+    const auto ref_words = vertex.spirv;
+    assert(gx2::abi::inline_blocks(vertex.reflection.caps).vectors == 1);
+    auto banks = vertex.reflection.caps;
+    banks.block_mask |= 1u << 7;
+    banks.block_entries[7] = 255;
+    assert(gx2::abi::inline_blocks(banks).vectors == 256);
+    ++banks.block_entries[7];
+    assert(!gx2::abi::inline_blocks(banks).mask);
+    direct.inline_blocks = true;
+    assert(gx2::make_stage_module_digest(vertex, direct) != refs);
+    gx2::compile_stage(vertex, direct);
+    assert(vertex.error.empty() && vertex.spirv != ref_words);
+    run_spirv_val(vertex.spirv, "inline_blocks_vs");
+    assert(vertex.reflection.caps.alu_vector_count == 1);
+    const auto checked_key = gx2::make_stage_module_digest(vertex, direct);
+    const auto checked_words = vertex.spirv;
+    direct.register_binding = gx2::abi::RegisterBinding::Stage;
+    const auto stage_key = gx2::make_stage_module_digest(vertex, direct);
+    assert(stage_key != checked_key);
+    gx2::compile_stage(vertex, direct);
+    assert(vertex.error.empty() && vertex.spirv != checked_words);
+    run_spirv_val(vertex.spirv, "stage_registers_vs");
+    const auto stage_words = vertex.spirv;
+    direct.register_binding = gx2::abi::RegisterBinding::Push;
+    const auto push_key = gx2::make_stage_module_digest(vertex, direct);
+    assert(push_key != stage_key && push_key != checked_key);
+    gx2::compile_stage(vertex, direct);
+    assert(vertex.error.empty() && vertex.spirv != checked_words && vertex.spirv != stage_words);
+    run_spirv_val(vertex.spirv, "push_registers_vs");
 
     auto ps_mod = gx2::abi::reflect_spirv_module(ps.spirv);
     if (!gx2::abi::verify_spirv_abi(ps_mod, diag, nullptr, &ps.reflection, nullptr)) {
@@ -2351,11 +2398,24 @@ void test_fetch_and_constant_blocks() {
     run_spirv_val(rect_vs.spirv, "fetch_blocks_rect_vs");
     assert(rect_vs.reflection.caps.block_mask == (1u | (1u << 2) | (1u << 19)));
     assert(rect_vs.reflection.caps.block_entries[19] == 4096u);
+    const auto layout = gx2::abi::inline_blocks(rect_vs.reflection.caps);
+    assert(layout.mask == (1u | (1u << 2)) && layout.vectors == 2);
     assert(rect_vs.glsl.find("read_guest_byte") != std::string::npos);
     assert(rect_vs.glsl.find("one_bits = (num_format == 1u) ? 0x00000001u : 0x3F800000u") != std::string::npos);
     assert(rect_vs.glsl.find("read_block(19u,") != std::string::npos);
     assert(rect_vs.glsl.find("st.step_rate0") != std::string::npos);
     std::string diag;
+    assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(rect_vs.spirv), diag, &rect_vs.reflection));
+
+    gx2::abi::StageCompileOptions direct{};
+    direct.emitter = gx2::abi::SpirvEmitter::Direct;
+    gx2::compile_stage(rect_vs, direct);
+    assert(rect_vs.error.empty());
+    const auto checked = rect_vs.spirv;
+    direct.inline_blocks = true;
+    gx2::compile_stage(rect_vs, direct);
+    assert(rect_vs.error.empty() && rect_vs.spirv != checked);
+    run_spirv_val(rect_vs.spirv, "mixed_blocks_rect_vs");
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(rect_vs.spirv), diag, &rect_vs.reflection));
 
     in.rectangle = false;
@@ -2947,6 +3007,7 @@ void test_stream_capture_plan_and_reflection() {
     run_spirv_val(copy_vs.spirv, "copy_vs");
     assert(copy_vs.reflection.attribute_semantics.empty());
     assert(copy_vs.reflection.caps.uses_ring_read);
+    assert(!gx2::abi::inline_blocks(copy_vs.reflection.caps).mask);
     assert(copy_vs.reflection.caps.stream_mask == 1u);
     assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(copy_vs.spirv), diag, &copy_vs.reflection));
 
@@ -5557,6 +5618,146 @@ void test_direct_spv_lean_and_no_glsl_fast_path() {
     std::puts("gx2_shader_abi_test: lean direct SPIR-V and emit_glsl=false fast path passed");
 }
 
+void test_direct_cube_address_folding() {
+    auto has_op_name = [](const std::vector<uint32_t> &spv, const char *want) {
+        constexpr uint16_t kOpName = 5;
+        for (size_t pos = 5; pos < spv.size();) {
+            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            uint16_t wc = static_cast<uint16_t>(spv[pos] >> 16);
+            if (!wc) break;
+            if (op == kOpName && wc >= 3) {
+                const char *name = reinterpret_cast<const char *>(&spv[pos + 2]);
+                if (std::strcmp(name, want) == 0) return true;
+            }
+            pos += wc;
+        }
+        return false;
+    };
+
+    struct CubeCase {
+        uint32_t bias_bits = 0x3FC00000u;
+        uint32_t muladd_op = 0x10u;
+        uint32_t rcp_op = 0x65u;
+        bool rcp_abs = true;
+        bool muladd_neg = false;
+        bool swap_muladd = false;
+        bool use_mov = false;
+        bool mov_neg = false;
+        bool use_pv_ps = false;
+        bool branch_before = false;
+        bool branch_between = false;
+        bool overwrite_u = false;
+        bool swap_tex_swizzle = false;
+        bool cube_array = false;
+        bool fast_math = false;
+    };
+
+    auto build_cube_ps = [](const CubeCase &cfg) {
+        ProgramBuilder pb;
+        uint32_t cf_alu_idx = 0;
+        if (cfg.branch_before) {
+            pb.add_cf(1u, (0x0Au << 23));
+            pb.add_cf(0u, cf_nop());
+            cf_alu_idx = pb.add_cf(0u, 0u);
+        } else {
+            cf_alu_idx = pb.add_cf(0u, 0u);
+        }
+        uint32_t cf_tex_idx = 0;
+        if (cfg.branch_between) {
+            uint32_t jmp_pc = pb.add_cf(0u, 0u);
+            pb.add_cf(0u, cf_nop());
+            pb.words[jmp_pc * 2] = jmp_pc + 1u;
+            pb.words[jmp_pc * 2 + 1] = (0x0Au << 23);
+        }
+        cf_tex_idx = pb.add_cf(0u, 0u);
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+
+        std::vector<uint32_t> alu = {
+            alu_w0(0, 2, 0, 0, false), alu_op2_w1(0x52, 1, 0),
+            alu_w0(0, 2, 0, 0, false), alu_op2_w1(0x52, 1, 1),
+            alu_w0(0, 0, 0, 0, false), alu_op2_w1(0x52, 1, 2),
+            alu_w0(0, 1, 0, 0, true),  alu_op2_w1(0x52, 1, 3),
+
+            alu_w0(cfg.use_pv_ps ? 254u : 1u, 2, 0, 0, true),
+            alu_op2_w1(cfg.rcp_op, 2, 0) | (cfg.rcp_abs ? 1u : 0u),
+        };
+        uint32_t rcp_sel = cfg.use_pv_ps ? 255u : 2u;
+        uint32_t neg_bit = cfg.muladd_neg ? (1u << 12) : 0u;
+        uint32_t m0_w0 = cfg.swap_muladd ? alu_w0(rcp_sel, 0, 1, 1, false) : alu_w0(1, 1, rcp_sel, 0, false);
+        uint32_t m1_w0 = cfg.swap_muladd ? alu_w0(rcp_sel, 0, 1, 0, false) : alu_w0(1, 0, rcp_sel, 0, false);
+        alu.push_back(m0_w0 | neg_bit); alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 0));
+        alu.push_back(m1_w0);           alu.push_back(alu_op3_w1(cfg.muladd_op, 253, 3, 1));
+        alu.push_back(alu_w0(1, 3, 0, 0, true)); alu.push_back(alu_op2_w1(0x19, 3, 2));
+        alu.push_back(cfg.bias_bits); alu.push_back(0u);
+        uint32_t tex_src = 3;
+        if (cfg.use_mov) {
+            alu.push_back(alu_w0(3, 0, 0, 0, false) | (cfg.mov_neg ? (1u << 12) : 0u)); alu.push_back(alu_op2_w1(0x19, 4, 0));
+            alu.push_back(alu_w0(3, 1, 0, 0, false)); alu.push_back(alu_op2_w1(0x19, 4, 1));
+            alu.push_back(alu_w0(3, 2, 0, 0, true));  alu.push_back(alu_op2_w1(0x19, 4, 2));
+            tex_src = 4;
+        }
+        if (cfg.overwrite_u) {
+            alu.push_back(alu_w0(249, 0, 0, 0, true)); alu.push_back(alu_op2_w1(0x19, tex_src, 0));
+        }
+        uint32_t alu_q = pb.append_qwords(alu);
+        pb.words[cf_alu_idx * 2] = alu_q;
+        pb.words[cf_alu_idx * 2 + 1] = cf_alu(static_cast<uint32_t>(alu.size() / 2));
+
+        std::vector<uint32_t> tex;
+        push_tex_sample(tex, 0x11, 0, 0, tex_src, 2);
+        if (cfg.swap_tex_swizzle) {
+            tex[2] = (tex[2] & ~(0x3Fu << 20)) | (1u << 20) | (0u << 23);
+        }
+        uint32_t tex_q = pb.append_qwords(tex);
+        pb.words[cf_tex_idx * 2] = tex_q;
+        pb.words[cf_tex_idx * 2 + 1] = cf_tex(1);
+
+        uint32_t regs[52]{};
+        regs[4] = 1u;
+        regs[5] = 0u;
+        gx2::abi::ViewClass vc[16]{};
+        vc[0].dim = cfg.cube_array ? gx2::abi::ViewDim::CubeArray : gx2::abi::ViewDim::Cube;
+        auto code = pb.bytes();
+        gx2::PsTranslateInput in{};
+        in.code = code.data();
+        in.size = static_cast<uint32_t>(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.texture_classes = vc;
+        in.register_draw = true;
+        gx2::abi::StageCompileOptions opts{};
+        opts.emitter = gx2::abi::SpirvEmitter::Direct;
+        opts.fast_math = cfg.fast_math;
+        auto ps = gx2::translate_ps(in, opts);
+        assert(ps.error.empty() && ps.unsupported.empty());
+        run_spirv_val(ps.spirv, "direct_cube_fold");
+        return ps.spirv;
+    };
+
+    // Positive folds: standard, MOV, PV/PS, swapped MULADD, CubeArray.
+    assert(!has_op_name(build_cube_ps({}), "cube_direction"));
+    assert(!has_op_name(build_cube_ps({.use_mov = true}), "cube_direction"));
+    assert(!has_op_name(build_cube_ps({.use_pv_ps = true}), "cube_direction"));
+    assert(!has_op_name(build_cube_ps({.swap_muladd = true}), "cube_direction"));
+    assert(!has_op_name(build_cube_ps({.cube_array = true}), "cube_direction"));
+
+    // Negative non-folds: modified bias, MULADD_IEEE, fast_math, RCP without abs, RECIP_CLAMPED,
+    // negated MULADD/MOV, control flow before/between, overwritten coord, swapped TEX swizzle.
+    assert(has_op_name(build_cube_ps({.bias_bits = 0x3F800000u}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.muladd_op = 0x14u}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.fast_math = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.rcp_abs = false}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.rcp_op = 0x64u}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.muladd_neg = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.use_mov = true, .mov_neg = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.branch_before = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.branch_between = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.overwrite_u = true}), "cube_direction"));
+    assert(has_op_name(build_cube_ps({.swap_tex_swizzle = true}), "cube_direction"));
+
+    std::puts("gx2_shader_abi_test: direct cube address folding passed");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5594,6 +5795,7 @@ int main(int argc, char **argv) {
     test_direct_step_rate_division_is_guarded();
     test_export_burst_past_last_register_is_rejected();
     test_direct_spv_lean_and_no_glsl_fast_path();
+    test_direct_cube_address_folding();
     test_negative_mismatched_offset(fixtures_dir);
 
     if (fs::exists(fixtures_dir / "sample_vs.spv") && fs::exists(fixtures_dir / "sample_ps.spv")) {

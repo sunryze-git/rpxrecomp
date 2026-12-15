@@ -183,6 +183,7 @@ public:
     PFN_vkCopyMemoryToImageEXT cmd_copy_memory_to_image{};
     PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
     PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT cmd_set_attachment_feedback_loop_enable{};
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set{};
     PFN_vkCmdBeginRendering cmd_begin_rendering{};
     PFN_vkCmdEndRendering cmd_end_rendering{};
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2{};

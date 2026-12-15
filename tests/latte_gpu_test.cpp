@@ -16,6 +16,7 @@
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
+#include "gx2_vk_bindings.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include <sys/mman.h>
@@ -425,6 +426,53 @@ void fetch_formats() {
     expect_rgba(rec.readback(images[5]),{0,255,0,255});
 }
 
+void long_draw_batch() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    Raster raster(device,recorder,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    auto &surface = state.color_buffers[0].surface;
+    auto first = resources.color(surface).image;
+    recorder.clear(first,{1,0,0,1});
+    auto receipt = recorder.submission_receipt();
+    resources.begin_batch();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    // The fast link is usable even while the optimized link is still pending.
+    {
+        std::lock_guard lock(pipeline_mutex);
+        hold_optimization = device.fast_pipeline_link;
+    }
+#endif
+    // A resource batch can span many render scopes. Work should reach the queue
+    // before the guest asks for completion, even when each scope is small.
+    for (unsigned i = 0; i < 512; ++i) {
+        raster.draw(state,4,3,0,0,0,1);
+        if (i%64 == 63) raster.flush();
+    }
+    assert(*receipt);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    {
+        std::lock_guard lock(pipeline_mutex);
+        hold_optimization = false;
+    }
+    pipeline_ready.notify_all();
+#endif
+    surface = fixture_surface(target+0x4000);
+    auto second = resources.color(surface).image;
+    recorder.clear(second,{1,0,0,1});
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    resources.end_batch();
+    assert(recorder.finish(true) > *receipt);
+    expect_rgba(recorder.readback(first),{0,255,0,255});
+    expect_rgba(recorder.readback(second),{0,255,0,255});
+}
+
 void geometry_eviction(bool byte_limit) {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -446,6 +494,324 @@ void geometry_eviction(bool byte_limit) {
     raster.draw(state,4,3,0,0,0,1);
     raster.flush();
     expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{0,255,0,255});
+}
+
+void inline_uniform_blocks() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 32;
+    // Copy red from bank 2 vector 16 and green from bank 5 vector 0.
+    gpu_word(ps,2 | (2u<<22) | (5u<<26) | (1u<<30));
+    gpu_word(ps+4,(8u<<26) | (1<<18) | (1<<2) | 1);
+    gpu_word(ps+8,0);
+    gpu_word(ps+12,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(ps+16,128); gpu_word(ps+20,(0x19<<7) | (1<<4));
+    gpu_word(ps+24,(1u<<31) | 160); gpu_word(ps+28,(0x19<<7) | (1<<4) | (1<<29));
+    auto &out = state.color_buffers[0].surface;
+    auto draw = [&](uint32_t address) {
+        out = fixture_surface(address);
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(out);
+    };
+    resources.begin_batch();
+    gpu_word(0x7100,std::bit_cast<uint32_t>(0.25f));
+    gpu_word(0x7200,std::bit_cast<uint32_t>(0.75f));
+    state.pixel_blocks[2] = {0x7000,260};
+    state.pixel_blocks[5] = {0x7200,4};
+    auto full = draw(target);
+    state.pixel_blocks[2].size = 256;
+    auto short_block = draw(target+0x1000);
+    state.pixel_blocks[2].size = 260;
+    state.pixel_blocks[5] = {};
+    auto missing = draw(target+0x2000);
+    state.pixel_blocks[2] = {UINT32_MAX,260};
+    auto unmapped = draw(target+0x3000);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(full),{64,191,0,255});
+    expect_rgba(rec.readback(short_block),{0,191,0,255});
+    expect_rgba(rec.readback(missing),{64,0,0,255});
+    expect_rgba(rec.readback(unmapped),{0,0,0,255});
+
+    // Bank 2 supplies red and bank 5 selects a vector in dynamically indexed bank 19.
+    const uint32_t mixed = ps+0x100;
+    state.pixel_shader = mixed;
+    regs.ps_size = 56;
+    gpu_word(mixed,3 | (2u<<22) | (5u<<26) | (1u<<30));
+    gpu_word(mixed+4,(8u<<26) | (1<<18) | (1<<2) | 1);
+    gpu_word(mixed+8,5); gpu_word(mixed+12,1<<23);
+    std::memcpy(ram+mixed+16,ram+ps+8,24);
+    gpu_word(mixed+40,(2<<5) | (131<<8) | (1<<24));
+    gpu_word(mixed+44,(7<<9) | (7<<15) | (7<<18));
+    gpu_word(mixed+48,16); gpu_word(mixed+52,0);
+    gpu_word(0x7220,1);
+    gpu_word(0x7230,0);
+    gpu_word(0x7410,std::bit_cast<uint32_t>(0.5f));
+    gpu_word(0x7420,std::bit_cast<uint32_t>(0.75f));
+    resources.begin_batch();
+    state.pixel_blocks[2] = {0x7000,260};
+    state.pixel_blocks[5] = {0x7220,4};
+    state.pixel_blocks[19] = {0x7400,36};
+    auto indexed = draw(target+0x4000);
+    state.pixel_blocks[19].size = 32;
+    auto outside = draw(target+0x5000);
+    state.pixel_blocks[5] = {0x7230,4};
+    auto previous = draw(target+0x6000);
+    state.pixel_blocks[19] = {};
+    auto unbound = draw(target+0x7000);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(indexed),{64,191,0,255});
+    expect_rgba(rec.readback(outside),{64,0,0,255});
+    expect_rgba(rec.readback(previous),{64,128,0,255});
+    expect_rgba(rec.readback(unbound),{64,0,0,255});
+
+    // An indexed bank before a static one takes no space in the inline payload.
+    state.pixel_shader = ps+0x80;
+    regs.ps_size = 32;
+    std::memcpy(ram+state.pixel_shader,ram+ps,32);
+    gpu_word(state.pixel_shader+16,128 | (1<<9) | (4<<26));
+    state.pixel_blocks[5] = {0x7200,4};
+    auto relative = draw(target+0x8000);
+    raster.flush();
+    expect_rgba(rec.readback(relative),{64,191,0,255});
+}
+
+void cube_address_fold() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    uint32_t pixel_alu[4]{};
+    regs.ps_constants = pixel_alu;
+    // 4x4x6 linear RGBA8 cubemap, one distinct solid color per face.
+    gx2::Texture cube{};
+    auto &cs = cube.surface;
+    cs.dim = 3; cs.width = 4; cs.height = 4; cs.depth = 6; cs.mip_levels = 1;
+    cs.format = 0x1A; cs.use = 1; cs.tile_mode = 16; cs.image = 0x40000;
+    gx2::calc_surface(cs);
+    cube.view_num_mips = 1; cube.view_num_slices = 6; cube.component_map = 0x00010203;
+    const std::array<std::array<uint8_t,4>,6> face_colors{{
+        {200, 10, 20, 255}, {10, 200, 20, 255}, {10, 20, 200, 255},
+        {200, 200, 10, 255}, {200, 10, 200, 255}, {10, 200, 200, 255},
+    }};
+    for (uint32_t face = 0; face < 6; ++face) {
+        std::vector<uint8_t> pixels(4 * 4 * 4);
+        for (size_t p = 0; p < 16; ++p) std::copy_n(face_colors[face].data(), 4, pixels.data() + p * 4);
+        gx2::write_level(cs, 0, face, pixels);
+    }
+    state.pixel_textures[0] = cube;
+    state.pixel_texture_set[0] = true;
+    state.pixel_samplers[0][0] = 2u | (2u << 3);
+
+    // PS: CUBE R1 = cube(c0.z, c0.z, c0.x, c0.y); RCP_e R2.x = 1/|R1.z|;
+    //     MULADD R3.x = R1.y*R2.x + 1.5, R3.y = R1.x*R2.x + 1.5, MOV R3.z = R1.w, MOV R3.w = 0;
+    //     SAMPLE_L R0 = tex0(R3); EXP R0.
+    const uint32_t cube_ps = 0x1C00;
+    state.pixel_shader = cube_ps;
+    auto put = [&](uint32_t off, uint32_t w) { gpu_word(cube_ps + off, w); };
+    put(0, 3u); put(4, (8u << 26) | (9u << 18));  // CF_ALU at q3, 10 qwords (q3..q12)
+    put(8, 14u); put(12, (1u << 23));             // CF_TEX at q14, 1 inst
+    put(16, 0u); put(20, (0x28u << 23) | (1u << 21) | 0u | (1u << 3) | (2u << 6) | (3u << 9));
+    auto aw0 = [](uint32_t s0, uint32_t c0, uint32_t s1, uint32_t c1, bool last) {
+        return (s0 & 0x1FFu) | ((c0 & 3u) << 10) | ((s1 & 0x1FFu) << 13) | ((c1 & 3u) << 23) | (last ? (1u << 31) : 0u);
+    };
+    auto aw1_op2 = [](uint32_t op, uint32_t dst, uint32_t ch) {
+        return ((op & 0x7FFu) << 7) | (1u << 4) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
+    };
+    auto aw1_op3 = [](uint32_t op, uint32_t s2, uint32_t dst, uint32_t ch) {
+        return (s2 & 0x1FFu) | ((op & 31u) << 13) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
+    };
+    put(24, aw0(256, 2, 0, 0, false)); put(28, aw1_op2(0x52, 1, 0));
+    put(32, aw0(256, 2, 0, 0, false)); put(36, aw1_op2(0x52, 1, 1));
+    put(40, aw0(256, 0, 0, 0, false)); put(44, aw1_op2(0x52, 1, 2));
+    put(48, aw0(256, 1, 0, 0, true));  put(52, aw1_op2(0x52, 1, 3));
+    put(56, aw0(1, 2, 0, 0, true));    put(60, aw1_op2(0x65, 2, 0) | 1u);
+    put(64, aw0(1, 1, 2, 0, false));   put(68, aw1_op3(0x10, 253, 3, 0));
+    put(72, aw0(1, 0, 2, 0, false));   put(76, aw1_op3(0x10, 253, 3, 1));
+    put(80, aw0(1, 3, 0, 0, false));   put(84, aw1_op2(0x19, 3, 2));
+    put(88, aw0(248, 0, 0, 0, true));  put(92, aw1_op2(0x19, 3, 3));
+    put(96, 0x3FC00000u);              put(100, 0u);
+    put(104, 0u);                      put(108, 0u);
+    put(112, 0x11u | (3u << 16));
+    put(116, 0u | (0u << 9) | (1u << 12) | (2u << 15) | (3u << 18) | (0xFu << 28));
+    put(120, (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29));
+    put(124, 0u);
+    regs.ps_size = 128;
+
+    struct DirCase { float x, y, z; uint32_t face; };
+    const DirCase cases[] = {
+        { 2.0f,  0.3f, -0.2f, 0},
+        {-2.0f,  0.3f,  0.2f, 1},
+        { 0.1f,  3.0f, -0.4f, 2},
+        {-0.1f, -3.0f,  0.4f, 3},
+        { 0.2f, -0.1f,  4.0f, 4},
+        {-0.2f,  0.1f, -4.0f, 5},
+        { 0.0f,  0.0f,  0.0f, 0},
+        {-0.0f, -0.0f, -0.0f, 0},
+    };
+    auto &out = state.color_buffers[0].surface;
+    resources.begin_batch();
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        pixel_alu[0] = std::bit_cast<uint32_t>(cases[i].x);
+        pixel_alu[1] = std::bit_cast<uint32_t>(cases[i].y);
+        pixel_alu[2] = std::bit_cast<uint32_t>(cases[i].z);
+        pixel_alu[3] = 0u;
+        ++regs.ps_alu_gen;
+        out = fixture_surface(target + uint32_t(i) * 0x1000u);
+        raster.draw(state, 4, 3, 0, 0, 0, 1);
+        auto img = resources.drawn_color(out);
+        raster.flush();
+        expect_rgba(rec.readback(img), face_colors[cases[i].face]);
+    }
+    resources.end_batch();
+}
+
+void raster_registers() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    uint32_t vertex[4]{}, pixel[256*4]{};
+    regs.vs_constants = vertex;
+    regs.ps_constants = pixel;
+    regs.vs_size = 32;
+    regs.ps_size = 40;
+    // Translate R1.x by VS C0.x before the position export.
+    gpu_word(vs+8,3); gpu_word(vs+12,8u<<26);
+    gpu_word(vs+16,60 | (1<<13) | (1<<15));
+    gpu_word(vs+20,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(vs+24,(1u<<31) | 1 | (256<<13));
+    gpu_word(vs+28,(1<<4) | (1<<21));
+    // Mix a static read of the last vector with a relative read of C[AR.x+2].
+    gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (2<<18));
+    gpu_word(ps+8,0);
+    gpu_word(ps+12,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(ps+16,(1u<<31) | 256); gpu_word(ps+20,0x15<<7);
+    gpu_word(ps+24,511); gpu_word(ps+28,(0x19<<7) | (1<<4));
+    gpu_word(ps+32,(1u<<31) | 258 | (1<<9) | (1<<10));
+    gpu_word(ps+36,(0x19<<7) | (1<<4) | (1<<29));
+    auto draw = [&](uint32_t address, float x, float red, float offset) {
+        auto &out = state.color_buffers[0].surface;
+        out = fixture_surface(address);
+        rec.clear(resources.color(out).image,{0,0,1,1});
+        vertex[0] = std::bit_cast<uint32_t>(x);
+        pixel[255*4] = std::bit_cast<uint32_t>(red);
+        pixel[0] = std::bit_cast<uint32_t>(offset);
+        pixel[2*4+1] = std::bit_cast<uint32_t>(0.75f);
+        pixel[3*4+1] = std::bit_cast<uint32_t>(0.25f);
+        ++regs.vs_alu_gen;
+        ++regs.ps_alu_gen;
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(out);
+    };
+    resources.begin_batch();
+    auto first = draw(target,0,0.25f,0);
+    auto clipped = draw(target+0x1000,4,1,1);
+    auto last = draw(target+0x2000,0,0.5f,1);
+    auto below = draw(target+0x3000,0,1,-3);
+    auto above = draw(target+0x4000,0,1,254);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(first),{64,191,0,255});
+    expect_rgba(rec.readback(clipped),{0,0,255,255});
+    expect_rgba(rec.readback(last),{128,64,0,255});
+    expect_rgba(rec.readback(below),{255,0,0,255});
+    expect_rgba(rec.readback(above),{255,0,0,255});
+}
+
+void fragment_texture_slots() {
+    using namespace gx2::vk;
+    VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    limits.maxDescriptorSetUpdateAfterBindSampledImages = limits.maxPerStageDescriptorUpdateAfterBindSampledImages = 72;
+    limits.maxDescriptorSetUpdateAfterBindSamplers = limits.maxPerStageDescriptorUpdateAfterBindSamplers = 72;
+    limits.maxPerStageUpdateAfterBindResources = 81;
+    assert(fits_push_textures(limits,{64,64}));
+    assert(!fits_push_textures(limits,{65,64}) && !fits_push_textures(limits,{64,65}));
+    limits.maxPerStageUpdateAfterBindResources = 79;
+    assert(!fits_push_textures(limits,{64,64}));
+    auto &device = display::open_vulkan().device;
+    if (hidden_by_environment(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) assert(!device.cmd_push_descriptor_set);
+    static PFN_vkCmdPushDescriptorSetKHR push;
+    static unsigned pushed;
+    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
+    const bool direct = !emitter || std::string_view(emitter) != "shaderc";
+    push = device.cmd_push_descriptor_set;
+    std::fprintf(stderr,"fragment_texture_slots: direct=%d push=%d\n",direct,push != nullptr);
+    if (push)
+        device.cmd_push_descriptor_set = +[](VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                            uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes) {
+            assert(point == VK_PIPELINE_BIND_POINT_GRAPHICS && set == 1 && count == 2);
+            assert(writes[0].descriptorCount == writes[1].descriptorCount);
+            pushed = writes[0].descriptorCount;
+            push(cmd,point,layout,set,count,writes);
+        };
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    for (unsigned i = 0; i < 9; ++i) {
+        auto &tex = state.pixel_textures[i];
+        tex.surface = fixture_surface(0x20000+i*0x1000,0xe);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        state.pixel_texture_set[i] = true;
+        state.pixel_samplers[i][0] = (i == 8 ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_NEVER) << 26;
+        for (uint32_t offset = 0; offset < tex.surface.image_size; offset += 4)
+            gpu_word(tex.surface.image+offset,i == 8 ? 0x3f000000u : 0);
+    }
+    // Only the last image and sampler together pass SAMPLE_C. Start with the
+    // table fallback so neither passing slot is zero in the packed draws.
+    const auto &out = state.color_buffers[0].surface;
+    uint32_t pixel[4]{std::bit_cast<uint32_t>(0.25f)};
+    regs.ps_constants = pixel;
+    for (unsigned count = 9; count; --count) {
+        pushed = 0;
+        const unsigned last = count-1;
+        regs.ps_size = 32+16*count;
+        gpu_word(ps,4);
+        gpu_word(ps+4,(1u<<23) | ((last&7)<<10) | ((last&8)<<16));
+        // Replace green with C0.x. Register addresses and packed texture indices share push fields.
+        gpu_word(ps+8,3); gpu_word(ps+12,8u<<26);
+        gpu_word(ps+16,last<<15);
+        gpu_word(ps+20,(0x28u<<23) | (1u<<21) | 0x688);
+        gpu_word(ps+24,(1u<<31) | 256);
+        gpu_word(ps+28,(0x19<<7) | (1<<4) | (last<<21) | (1<<29));
+        for (unsigned i = 0; i < count; ++i) {
+            const bool load = i == 0 && count == 5;
+            const uint32_t unit = i == last || load ? 8 : i;
+            const uint32_t op = ps+32+16*i;
+            gpu_word(op,(load ? 3 : 0x18) | (unit<<8));
+            gpu_word(op+4,i | (0x688u<<9) | (0xfu<<28));
+            gpu_word(op+8,(0x924u<<20) | (unit<<15));
+            gpu_word(op+12,0);
+        }
+        rec.clear(resources.color(out).image,{1,0,0,1});
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
+        assert(pushed == (push && direct && count <= 8 ? count : 0));
+        if (count == 5) {
+            // Export the samplerless LD from the same table as SAMPLE_C.
+            gpu_word(ps+16,0);
+            gpu_word(ps+20,(0x28u<<23) | (1u<<21));
+            raster.draw(state,4,3,0,0,0,1);
+            raster.flush();
+            expect_rgba(rec.readback(resources.drawn_color(out)),{128,128,128,128});
+        }
+    }
+    device.cmd_push_descriptor_set = push;
 }
 
 void shadow_draws() {
@@ -3592,8 +3958,8 @@ void wireframe_view(latte::Processor &cp) {
 // Draws 0 to 2 of a frame go to separate cleared targets. The masked ones draw no color.
 void draw_mask(latte::Processor &cp) {
     using namespace gx2::vk;
-    assert(parse_draw_range("7") == std::pair<uint32_t,uint32_t>(7,7));
-    assert(parse_draw_range("0-12") == std::pair<uint32_t,uint32_t>(0,12));
+    assert((parse_draw_range("7") == std::pair<uint32_t,uint32_t>(7,7)));
+    assert((parse_draw_range("0-12") == std::pair<uint32_t,uint32_t>(0,12)));
     assert(!parse_draw_range(nullptr) && !parse_draw_range("") && !parse_draw_range("-3") && !parse_draw_range("3-") &&
            !parse_draw_range("5-4") && !parse_draw_range("1-2-3") && !parse_draw_range("x") && !parse_draw_range("1 ") &&
            !parse_draw_range("+1") && !parse_draw_range("9999999"));
@@ -5339,6 +5705,11 @@ int main(int argc, char **argv) {
             else if (name == "draw-mask") draw_mask(cp);
             else if (name == "scaled-depth") scaled_depth();
             else if (name == "fetch-formats") fetch_formats();
+            else if (name == "long-draw-batch") long_draw_batch();
+            else if (name == "fragment-texture-slots") fragment_texture_slots();
+            else if (name == "inline-uniform-blocks") inline_uniform_blocks();
+            else if (name == "cube-address-fold") cube_address_fold();
+            else if (name == "raster-registers") raster_registers();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {

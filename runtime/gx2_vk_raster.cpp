@@ -305,6 +305,8 @@ using PipelinePromise = std::promise<std::shared_ptr<PipelineChoice>>;
 struct PipelineSlot {
     Future future;
     bool from_archive{};
+    abi::TextureBinding texture_binding{};
+    abi::InlineBlocks vs_inline{}, ps_inline{};
     PipelinePtr ready;
     bool settled{};
     uint64_t last_used{};
@@ -716,6 +718,7 @@ struct Packet {
     uint32_t tex_first{}, tex_count{};
     uint32_t count{}, instances{};
     uint16_t attachment_idx{}, dynamic_idx{}, back_dynamic_idx = UINT16_MAX;
+    uint8_t pushed_textures{};
 };
 
 // The Menu's edge filter gathers native luma and samples scaled color on either side of an edge.
@@ -1168,6 +1171,7 @@ struct Raster::Impl {
     uint64_t program_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
     std::vector<Packet> pending;
+    unsigned recorded_draws{};
     std::vector<AttachmentSet> batch_attachments;
     std::vector<DrawState> batch_draw_states;
     std::vector<Packet::TextureUse> pending_textures;
@@ -1370,6 +1374,7 @@ struct Raster::Impl {
     void sync_cb_caches(uint64_t cb_epoch, uint64_t batch) {
         if (staged_cb_epoch != cb_epoch) {
             staged_cb_epoch = cb_epoch;
+            recorded_draws = 0;
             staged_batch = batch;
             ++ubo_cache_epoch;
             ++stage_dedup_epoch;
@@ -1598,18 +1603,26 @@ struct Raster::Impl {
         return *fixed;
     }
 
-    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, bool &from_archive) {
-        from_archive = false;
+    Future request_pipeline(Program &program, PipelineSet &set, const PipelineState &state, PipelineSlot &slot) {
+        slot.from_archive = false;
         // Avoid making the driver inline the software border taps only to specialize them away.
-        const auto options = [this](const auto &stage, bool border) {
+        const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
             using S = std::decay_t<decltype(stage)>;
             auto opt = compile_options(bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
-            opt.omit_soft_border = !border && opt.emitter == abi::SpirvEmitter::Direct && !stage.reflection.textures.empty();
+            const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
+            opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
+            if (direct && stage.reflection.caps.alu_vector_count)
+                opt.register_binding = device.cmd_push_descriptor_set ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
+            layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
+            opt.inline_blocks = layout.mask != 0;
             return opt;
         };
-        auto vs_opt = options(program.vs, state.vs_soft_border);
+        auto vs_opt = options(program.vs, state.vs_soft_border, slot.vs_inline);
         vs_opt.fetch_formats = set.fetch_formats;
-        const auto ps_opt = options(program.ps, state.ps_soft_border);
+        auto ps_opt = options(program.ps, state.ps_soft_border, slot.ps_inline);
+        if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
+            ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
+        slot.texture_binding = ps_opt.texture_binding;
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
         auto &ps = program.compiled_ps[ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
@@ -1619,12 +1632,12 @@ struct Raster::Impl {
             key = WarmPipelineKey{*vs.digest,*ps.digest,state};
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
-                from_archive = true;
+                slot.from_archive = true;
                 found->second.requested = true;
                 return found->second.future;
             }
             if (auto future = archive.live(*key)) {
-                from_archive = true;
+                slot.from_archive = true;
                 return *future;
             }
         }
@@ -1636,7 +1649,7 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future,true);
             if (!inserted) {
-                from_archive = true;
+                slot.from_archive = true;
                 it->second.requested = true;
                 return it->second.future;
             }
@@ -1980,6 +1993,29 @@ struct Raster::Impl {
         store_fast_cap(&entry);
         return entry.program;
     }
+    void push_descriptors(VkCommandBuffer cmd, std::span<const Packet::TextureUse> textures) {
+        std::array<VkDescriptorImageInfo,abi::kPushTextureCount> info;
+        VkSampler sampler{};
+        const auto count = uint32_t(textures.size());
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &t = textures[i];
+            info[i] = {t.sampler ? t.sampler->sampler() : VK_NULL_HANDLE, t.view.view, t.layout};
+            if (t.sampler) sampler = info[i].sampler;
+        }
+        // A fetch without a sampler can share a table with sampled images.
+        // Keep its unused slot valid when writing the entire sampler array.
+        if (sampler)
+            for (uint32_t i = 0; i < count; ++i)
+                if (!info[i].sampler) info[i].sampler = sampler;
+        const VkWriteDescriptorSet writes[] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessImageBinding,
+             0, count, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.data()},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessSamplerBinding,
+             0, count, VK_DESCRIPTOR_TYPE_SAMPLER, info.data()}
+        };
+        device.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics,
+                                       abi::kFragmentTextureSet, sampler ? 2 : 1, writes);
+    }
     void issue(std::span<Packet> group, const AttachmentSet &att, std::span<const DrawState> draw_states,
                std::span<const Packet::TextureUse> all_textures, std::span<const ImagePtr> images,
                std::span<Future> futures) {
@@ -2127,6 +2163,11 @@ struct Raster::Impl {
                 vkCmdBindIndexBuffer(cmd, indices.buffer, indices.offset, VK_INDEX_TYPE_UINT32);
                 last_ib = indices.buffer;
                 last_ib_off = indices.offset;
+            }
+            if (draw.pushed_textures) {
+                // Fragment uses follow the vertex uses in reflection order.
+                auto textures = all_textures.subspan(draw.tex_first,draw.tex_count);
+                push_descriptors(cmd,textures.last(draw.pushed_textures));
             }
             vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, 0, sizeof(draw.push), &draw.push);
             if (draw.back_dynamic_idx != UINT16_MAX) {
@@ -2563,10 +2604,36 @@ struct Raster::Impl {
         }
         return any_soft_border;
     }
+    static void push_textures(abi::PushConstants &push, std::span<const abi::TextureRecord> textures) {
+        uint32_t images[4]{}, samplers[3]{};
+        constexpr uint32_t mask = (1u << abi::kPushSamplerBits)-1;
+        for (size_t i = 0; i < textures.size(); ++i) {
+            images[i/2] |= textures[i].image_slot << (16*(i%2));
+            samplers[i/3] |= (textures[i].sampler_slot & mask) << (abi::kPushSamplerBits*(i%3));
+        }
+        push.compute_stage = {images[0],images[1]};
+        push.job_records = {images[2],images[3]};
+        push.copy_image_slot = samplers[0];
+        push.reserved[0] = samplers[1];
+        push.reserved[1] = samplers[2];
+    }
+    static void copy_inline_blocks(std::byte *dest, const Binding *blocks, const abi::StageCapabilities &caps, uint32_t mask) {
+        for (; mask; mask &= mask-1) {
+            const unsigned i = std::countr_zero(mask);
+            const auto &block = blocks[i];
+            const uint32_t size = caps.block_entries[i]*16;
+            const uint32_t bytes = std::min(block.size,size);
+            const auto *src = block.addr && bytes ? mapped_memory(block.addr,bytes) : nullptr;
+            const uint32_t copied = src ? bytes : 0;
+            if (copied) std::memcpy(dest,src,copied);
+            if (copied < size) std::memset(dest+copied,0,size-copied);
+            dest += size;
+        }
+    }
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
                                   bool tex_soft_border = false, VkDeviceAddress ring_address = 0,
-                                  std::span<const uint32_t> adjusted_alu = {}) {
+                                  abi::InlineBlocks layout = {}, std::span<const uint32_t> adjusted_alu = {}) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
         if (staged_cb_epoch != cb_epoch || staged_batch != batch) sync_cb_caches(cb_epoch, batch);
@@ -2580,7 +2647,7 @@ struct Raster::Impl {
         // and texture records. Resolve every address before copying the table.
         std::array<Payload,36> parts;
         unsigned count = 0;
-        size_t size = sizeof(data);
+        size_t size = sizeof(data)+layout.vectors*16;
         auto add = [&](abi::DeviceAddressWords &field, auto span, uint64_t ubo_key = 0) {
             if (span.empty()) return;
             parts[count++] = {span.data(),span.size_bytes(),size,&field,ubo_key};
@@ -2653,12 +2720,12 @@ struct Raster::Impl {
         int blk_cache_slot = -1;
         uint64_t blk_cache_hash = 0;
         unsigned blk_count = 0;
-        if (caps.block_mask) {
-            const unsigned block_count = 32u - std::countl_zero(caps.block_mask);
+        if (const auto refs = caps.block_mask & ~layout.mask) {
+            const unsigned block_count = 32u - std::countl_zero(refs);
             blk_count = block_count;
             for (unsigned i = 0; i < block_count; ++i) blocks[i] = {};
             bool all_ubos_resolved = true;
-            for (uint32_t mask = caps.block_mask; mask; mask &= mask-1) {
+            for (uint32_t mask = refs; mask; mask &= mask-1) {
                 unsigned i = std::countr_zero(mask);
                 const auto &block = (vertex ? s.vertex_blocks : s.pixel_blocks)[i];
                 if (!block.addr) continue;
@@ -2789,7 +2856,7 @@ struct Raster::Impl {
             if (set[1].epoch != cur_ep) return set[1];
             return set[cache_rr++ & 1u];
         };
-        if (count == 0) {
+        if (count == 0 && !layout.mask) {
             const uint64_t sh = hash_stage_data(data);
             auto &sset = stage_data_cache[stage_idx][sh & 255u];
             for (unsigned w = 0; w < 2u; ++w) {
@@ -2859,7 +2926,9 @@ struct Raster::Impl {
             const auto padding = -part.size & 15;
             if (padding) std::memset(dest+part.size,0,padding);
         }
-        {
+        if (layout.mask) {
+            copy_inline_blocks(upload.bytes+sizeof(data),vertex ? s.vertex_blocks : s.pixel_blocks,caps,layout.mask);
+        } else {
             const uint64_t sh = hash_stage_data(data);
             auto &sc = pick_way(stage_data_cache[stage_idx][sh & 255u], stage_dedup_epoch);
             sc.epoch = stage_dedup_epoch;
@@ -3360,7 +3429,7 @@ struct Raster::Impl {
                     }
                 }
                 ++counts.pipelines;
-                slot.future = request_pipeline(prog,set,state,slot.from_archive);
+                slot.future = request_pipeline(prog,set,state,slot);
                 counts.cached += slot.from_archive;
                 if (!pending_prewarm.empty()) prewarm_next();
             }
@@ -3377,7 +3446,7 @@ struct Raster::Impl {
             try {
                 slot.future.get();
             } catch (...) {
-                slot.future = request_pipeline(prog,set,state,slot.from_archive);
+                slot.future = request_pipeline(prog,set,state,slot);
             }
         }
         constexpr size_t max_pending_draws = 1024;
@@ -3440,8 +3509,19 @@ struct Raster::Impl {
         if (att.scale > 1 && regs && count == 3 && tex_count == 2)
             adjusted = scale_aa_filter(att,prog.ps.reflection,std::span(pending_textures).subspan(tex_first,tex_count),
                                        regs->ps_constants,aa_constants);
-        push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,ring.slice.address);
-        push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_tex_records,ps_soft,0,adjusted);
+        push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,
+                                  ring.slice.address,slot.vs_inline);
+        std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
+        if (slot.texture_binding != abi::TextureBinding::Records) {
+            if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
+            ps_textures = {};
+        }
+        push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
+        // Without push descriptors these two fields may hold packed texture slots.
+        if (device.cmd_push_descriptor_set) {
+            push.job_records = vs.alu_constants;
+            push.compute_stage = ps.alu_constants;
+        }
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
         fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);
@@ -3535,11 +3615,24 @@ struct Raster::Impl {
         pkt.deferred_idx = deferred_idx;
         pkt.tex_first = tex_first;
         pkt.tex_count = tex_count;
+        if (slot.texture_binding == abi::TextureBinding::PushDescriptors) pkt.pushed_textures = uint8_t(ps_tex_records.size());
         pkt.count = index.count;
         pkt.instances = instances;
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
         pkt.back_dynamic_idx = back_dyn_idx;
+        // Start GPU work while the command processor is still recording the rest of
+        // a long submission. Don't force a wait on a pipeline that's still compiling.
+        constexpr unsigned draws_per_submission = 192;
+        if (++recorded_draws == draws_per_submission) {
+            recorded_draws = 0;
+            if (std::ranges::all_of(batch_futures,[](const Future &future) {
+                    return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                })) {
+                flush();
+                r.finish(false);
+            }
+        }
     }
 };
 
