@@ -99,6 +99,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< sparse-color-exports
 	RECOMP_VK_VALIDATION=1 $< polygon-offset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< polygon-offset
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< polygon-offset
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< depth-array-views
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
 	RECOMP_VK_VALIDATION=1 $< cpu-overlap-write
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
@@ -111,6 +113,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< device-capabilities
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< device-capabilities
 	RECOMP_VK_VALIDATION=1 $< tiling-parity
+	RECOMP_VK_VALIDATION=1 $< texel-pipe-parity
+	RECOMP_VK_VALIDATION=1 $< depth-transcode
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< strict-readback
 	RECOMP_VK_VALIDATION=1 $< color-resolve
 	RECOMP_VK_VALIDATION=1 $< depth-readback

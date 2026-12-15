@@ -247,6 +247,20 @@ StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vert
                                       uint32_t host_only_mask = 0);
 abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass &src_class = {},
                                           uint32_t dst_vk_format = 0);
+// Texel conversion kernels for vk::TexelPipe, dispatched with ConversionJobRecord.
+enum class TexelKernel : uint32_t {
+    // Tiled packed 8 or 16-bit color elements of src_format to linear RGBA8 words, as
+    // latte::expand_packed widens them.
+    UnpackPacked,
+    // Tiled depth elements of src_format (5, 0x0e, 0x11, 0x12 or 0x1c) to linear words of
+    // TexelDepthOut dst_format and, with kConvFlagWriteStencil, the stencil bytes after them.
+    UnpackDepth,
+    // Linear depth words (src_format 0 float, 1 D24 unorm) and stencil bytes after them to linear
+    // guest elements of dst_format, as the CPU depth copy packs them.
+    PackDepth,
+};
+enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2 };
+abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 
 // Versioned module key, hash, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).

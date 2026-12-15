@@ -1,6 +1,7 @@
 #pragma once
 #include "gx2_vk_bc.h"
 #include "gx2_texture_tracker.h"
+#include "gx2_vk_texel.h"
 #include <bit>
 #include <optional>
 #include <set>
@@ -77,7 +78,7 @@ class Resources {
     std::array<std::array<int8_t,5>,10> native_bc_cache{};
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
-    VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat cached_depth_format = VK_FORMAT_UNDEFINED, cached_d24_format = VK_FORMAT_UNDEFINED;
     struct GuestWatch;
     struct TargetWatch {
         struct Page { uint64_t hash{}, epoch{}; };
@@ -241,6 +242,13 @@ class Resources {
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;
+        // The target and conversion a GPU transcode loaded the image from.
+        struct TranscodeKey {
+            const void *source{};
+            uint64_t revision{}, layers{};
+            uint32_t conversion{}, aspect{};
+            bool operator==(const TranscodeKey &) const = default;
+        } transcode;
         std::array<ViewMemo, 2> view_memos{};
         uint8_t view_memo_pos{};
         uint32_t cached_fmt_raw{};
@@ -400,9 +408,19 @@ private:
     uint32_t custom_border_samplers{};
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
-    struct DetileKernel;
-    std::shared_ptr<DetileKernel> detile_kernel;
-    bool detile(const Surface &, const ImagePtr &);
+    std::unique_ptr<TexelPipe> texels;
+    // Loads one guest slice of a level into an image plane through the GPU texel pipe. False when
+    // RECOMP_VK_GPU_DETILE=0 or the pipe does not cover the layout, leaving the load to the CPU.
+    bool gpu_upload(const Surface &, uint32_t mip, uint32_t slice, const ImagePtr &, VkImageAspectFlagBits,
+                    uint32_t dst_mip, uint32_t layer, bool depth_order, bool stencil = false);
+    // Reloads a color or depth target's planes on the GPU: the guest's bytes where the target owns
+    // none, its own texels elsewhere, so no store and readback precede the reload. False leaves it to
+    // the store.
+    bool merge_reconciled(Target &, bool depth);
+    // Loads a depth target's drawn layers into to, a new image for layout s at the same coverage, on
+    // the GPU through the guest bytes they store. False, with nothing recorded, when not covered.
+    bool transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, const std::function<void()> &consume);
+    void reloaded(Target &, uint64_t planes);
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
                     uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size);
@@ -512,7 +530,9 @@ public:
     }
     abi::ViewClass classify(const Texture &) const;
     VkSampleCountFlags supported_samples(VkFormat, VkImageUsageFlags attachment);
-    VkFormat depth_format();
+    // The host format of a depth target of guest format: D16 for 0x05, D24S8 for 0x11 where the device
+    // samples and copies it, and D32F_S8 otherwise.
+    VkFormat depth_format(uint32_t guest_format);
     bool supports_depth_comparison(VkFormat format);
     struct SamplerResolution {
         SamplerKey key{};

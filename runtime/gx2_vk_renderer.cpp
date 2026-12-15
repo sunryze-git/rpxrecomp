@@ -155,7 +155,7 @@ class Renderer final : public Backend {
     }
     void clear_depth_plane(Context &c, const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
         auto layout = surface;
-        if (!(c.resources.supported_samples(c.resources.depth_format(),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
+        if (!(c.resources.supported_samples(c.resources.depth_format(layout.format),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
               (1u << std::min(uint32_t(layout.aa),3u)))) layout.aa = 0;
         const uint32_t base_fmt = layout.format & 63;
         const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
@@ -163,7 +163,9 @@ class Renderer final : public Backend {
         auto image = clear_target(c, view, (mode & 3) == 3);
         c.recorder.image_access(image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        view.range.aspectMask = ((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        view.range.aspectMask = (((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) &
+            image->info.aspects;
+        if (!view.range.aspectMask) return;
         VkClearDepthStencilValue value{std::isnan(depth) ? 0.f : std::clamp(depth,0.f,1.f),stencil};
         vkCmdClearDepthStencilImage(c.recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                     &value,1,&view.range);

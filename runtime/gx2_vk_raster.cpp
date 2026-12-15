@@ -1056,21 +1056,24 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
     extent.height = std::min(extent.height, std::max(1u, target.image->extent.height >> mip));
 }
 
-void polygon_offset(Device &dev, const State &s, DrawState &d, bool back) {
+// The guest's constant offset counts units of 2^exponent, -16 for D16 and -24 for D24 buffers.
+// UNORM attachments bias in units of 2^-bits. A float attachment's unit depends on the depth, so it
+// takes an absolute offset where VK_EXT_depth_bias_control allows one, else the D24 unit near 1.
+void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, bool back) {
     const unsigned face = back ? 2 : 0;
     d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
     d.bias_slope = s.polygon_offset[face];
     d.bias_constant = s.polygon_offset[face+1];
     d.float_bias = false;
     if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
-        // Preserve the guest's fixed-point depth unit even on a floating-point attachment.
-        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
-        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : 24));
+        const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
+        d.float_bias = !bits && dev.cmd_set_depth_bias2 != nullptr;
+        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : bits ? bits : 24));
     }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
 }
 
-bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, abi::StageData &vs) {
+bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, DrawState &d, abi::StageData &vs) {
     const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
     const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
     const float left = std::max(0.f, x), top = std::max(0.f, y);
@@ -1104,7 +1107,7 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, ab
     d.back = s.back_stencil ? stencil_state(s.stencil_back, s.stencil_back_mask) : d.front;
     d.front_face = s.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     d.cull = (s.cull_front ? VK_CULL_MODE_FRONT_BIT : 0) | (s.cull_back ? VK_CULL_MODE_BACK_BIT : 0);
-    polygon_offset(dev,s,d,s.cull_front);
+    polygon_offset(dev,s,depth,d,s.cull_front);
     d.line_width = dev.enabled.wideLines ? std::clamp(s.line_width, dev.properties.limits.lineWidthRange[0],
                                                       dev.properties.limits.lineWidthRange[1]) : 1.f;
     std::copy_n(s.blend_constant, 4, d.constants);
@@ -2160,7 +2163,8 @@ struct Raster::Impl {
                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
             }
-            rendering.pDepthAttachment = rendering.pStencilAttachment = &ds;
+            rendering.pDepthAttachment = &ds;
+            if (image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.pStencilAttachment = &ds;
         }
         r.flush_barriers();
         auto cmd = r.commands();
@@ -3382,7 +3386,8 @@ struct Raster::Impl {
                     aa = 0;
             }
             if (s.depth_set && (s.depth_test || s.stencil_test) &&
-                !(resources.supported_samples(resources.depth_format(),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) & requested))
+                !(resources.supported_samples(resources.depth_format(s.depth_buffer.surface.format),
+                                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) & requested))
                 aa = 0;
             if (!aa && latte::count_feature("single-sample attachment fallback",requested) == 1)
                 log_line("Vulkan uses single-sample backing for unsupported %ux attachment combination",requested);
@@ -3482,7 +3487,8 @@ struct Raster::Impl {
             att.depth = {dv.image(), dv.view, dv.range, dv.format, UINT32_MAX};
             depth_owner = dv.owner;
             depth_token = dv.target_token;
-            state.depth = state.stencil = att.depth.image->format;
+            state.depth = att.depth.image->format;
+            state.stencil = (att.depth.image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? state.depth : VK_FORMAT_UNDEFINED;
             state.samples = att.depth.image->info.samples;
             limit_extent(att.extent,att.depth);
         }
@@ -3491,7 +3497,8 @@ struct Raster::Impl {
         ps.viewport[0] = ps.viewport[1] = 1;
         ps.alpha[0] = s.alpha_test ? s.alpha_func : 7;
         ps.alpha[1] = s.alpha_ref;
-        if (!draw_state(device,s,att.extent,dyn,vs)) return;
+        if (!draw_state(device,s,att.extent,state.depth,dyn,vs)) return;
+        if (!state.stencil) dyn.stencil_test = false;
         dyn.primitive = index.primitive;
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,resources.current_batch());
@@ -3578,7 +3585,7 @@ struct Raster::Impl {
                                          s.polygon_offset[1] != s.polygon_offset[3])))) {
             auto back = dyn;
             back.cull = VK_CULL_MODE_FRONT_BIT;
-            polygon_offset(device,s,back,true);
+            polygon_offset(device,s,state.depth,back,true);
             back.bias_slope *= att.scale;
             back_dyn_idx = uint16_t(batch_draw_states.size());
             batch_draw_states.push_back(back);

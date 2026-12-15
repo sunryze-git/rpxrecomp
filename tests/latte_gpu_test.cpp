@@ -19,6 +19,7 @@
 #include "gx2_vk_bindings.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
+#include "gx2_vk_texel.h"
 #include "gx2_shader.h"
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -391,6 +392,35 @@ gx2::Surface fixture_surface(uint32_t address, uint32_t format = 0x1a, unsigned 
     s.tile_mode = 1;
     gx2::calc_surface(s);
     return s;
+}
+
+uint16_t d16(float z) { return uint16_t(std::lround(std::clamp(double(z),0.,1.)*65535)); }
+
+uint32_t depth_texel_bytes(VkFormat format) { return format == VK_FORMAT_D16_UNORM ? 2 : 4; }
+
+// A depth texel of an image of this format, as its depth aspect copies to a buffer.
+uint32_t depth_word(VkFormat format, float z) {
+    if (format == VK_FORMAT_D16_UNORM) return d16(z);
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT) return uint32_t(std::lround(std::clamp(double(z),0.,1.)*16777215));
+    return std::bit_cast<uint32_t>(z);
+}
+
+float depth_value(VkFormat format, const uint8_t *texel) {
+    uint32_t word = 0;
+    std::memcpy(&word,texel,depth_texel_bytes(format));
+    if (format == VK_FORMAT_D16_UNORM) return word / 65535.f;
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT) return (word & 0xffffffu) / 16777215.f;
+    return std::bit_cast<float>(word);
+}
+
+std::vector<uint8_t> depth_plane(VkFormat format, std::span<const float> z) {
+    const uint32_t bytes = depth_texel_bytes(format);
+    std::vector<uint8_t> plane(z.size()*bytes);
+    for (size_t i = 0; i < z.size(); ++i) {
+        const uint32_t word = depth_word(format,z[i]);
+        std::memcpy(&plane[i*bytes],&word,bytes);
+    }
+    return plane;
 }
 
 void expect_rgba(const std::vector<uint8_t> &pixels, std::array<uint8_t,4> rgba) {
@@ -955,6 +985,23 @@ void shadow_draws() {
         assert(resources.sample(tex).image == plain.image);
         draw();
         expect_rgba(pixels(),{255,255,255,255});
+    }
+    // A D16 depth target has no stencil aspect and compares its own texels.
+    auto d16_target = fixture_surface(0x24000,5);
+    for (float z : {0.5f,0.f}) {
+        auto target_view = resources.depth(d16_target,0,{},true);
+        assert(target_view.format == VK_FORMAT_D16_UNORM && target_view.range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+        rec.image_access(target_view.image,target_view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearDepthStencilValue value{z,0};
+        vkCmdClearDepthStencilImage(rec.commands(),target_view.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &value,1,&target_view.range);
+        resources.written(d16_target,0,0,true);
+        tex.surface = d16_target;
+        assert(resources.sample(tex,true).image == target_view.image);
+        draw();
+        const uint8_t lit = z > 0 ? 255 : 0;
+        expect_rgba(pixels(),{lit,lit,lit,lit});
     }
     // A copy to a tiled texture uses color addressing even when sampled with comparison.
     auto source = fixture_surface(0x28000,0xe);
@@ -2102,40 +2149,46 @@ void scaled_depth() {
     Recorder recorder(device);
     Resources resources(device, recorder);
     constexpr uint32_t width = 13, height = 7;
-    constexpr auto aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    const ImageInfo info{{width, height, 1}, resources.depth_format(),
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspects, 1, 2, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY};
-    const VkImageSubresourceRange range{aspects, 0, 1, 1, 1};
-    std::vector<uint8_t> depth(width * height * 4), stencil(width * height);
-    for (unsigned i = 0; i < stencil.size(); ++i) {
-        const uint32_t z = info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? std::bit_cast<uint32_t>(i / 128.f) : i << 15;
-        std::memcpy(&depth[4*i], &z, 4);
-        stencil[i] = uint8_t(i * 37);
-    }
-    for (float scale : {0.5f, 1.5f, 2.f}) {
-        auto image = std::make_shared<Image>(device, info);
-        assert(scales(device, *image, scale));
-        recorder.upload_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, depth);
-        recorder.upload_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, stencil);
-        // Also exercise the fallback on drivers that support depth blits.
-        scaled_target(device, recorder, image, range, scale, true);
-        image->scaled->compute_depth = true;
-        auto copy = scaled_target(device, recorder, image, range, scale);
-        scaled_drawn(image, range);
-        const auto z = recorder.readback_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 4);
-        const auto s = recorder.readback_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 1);
-        const auto round_trip = [](unsigned p, unsigned size, unsigned scaled) {
-            unsigned q = (2*p + 1) * scaled / (2*size);
-            return (2*q + 1) * size / (2*scaled);
-        };
-        for (unsigned y = 0; y < height; ++y)
-            for (unsigned x = 0; x < width; ++x) {
-                const auto from = round_trip(y, height, copy->extent.height) * width + round_trip(x, width, copy->extent.width);
-                const auto to = y * width + x;
-                assert(s[to] == stencil[from]);
-                assert(!std::memcmp(&z[4*to], &depth[4*from], info.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 4 : 3));
-            }
+    for (uint32_t guest : {0x11u, 5u}) {
+        const auto format = resources.depth_format(guest);
+        const bool stencils = format != VK_FORMAT_D16_UNORM;
+        const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (stencils ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        const ImageInfo info{{width, height, 1}, format,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, aspects, 1, 2, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY};
+        const VkImageSubresourceRange range{aspects, 0, 1, 1, 1};
+        const uint32_t texel = depth_texel_bytes(format);
+        std::vector<uint8_t> depth(width * height * texel), stencil(width * height);
+        for (unsigned i = 0; i < stencil.size(); ++i) {
+            const uint32_t z = format == VK_FORMAT_D32_SFLOAT_S8_UINT ? std::bit_cast<uint32_t>(i / 128.f) :
+                format == VK_FORMAT_D16_UNORM ? i * 601 : i << 15;
+            std::memcpy(&depth[texel*i], &z, texel);
+            stencil[i] = uint8_t(i * 37);
+        }
+        for (float scale : {0.5f, 1.5f, 2.f}) {
+            auto image = std::make_shared<Image>(device, info);
+            assert(scales(device, *image, scale));
+            recorder.upload_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, depth);
+            if (stencils) recorder.upload_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, stencil);
+            // Also exercise the fallback on drivers that support depth blits.
+            scaled_target(device, recorder, image, range, scale, true);
+            image->scaled->compute_depth = true;
+            auto copy = scaled_target(device, recorder, image, range, scale);
+            scaled_drawn(image, range);
+            const auto z = recorder.readback_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, texel);
+            const auto s = stencils ? recorder.readback_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 1) : stencil;
+            const auto round_trip = [](unsigned p, unsigned size, unsigned scaled) {
+                unsigned q = (2*p + 1) * scaled / (2*size);
+                return (2*q + 1) * size / (2*scaled);
+            };
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto from = round_trip(y, height, copy->extent.height) * width + round_trip(x, width, copy->extent.width);
+                    const auto to = y * width + x;
+                    assert(!stencils || s[to] == stencil[from]);
+                    assert(!std::memcmp(&z[texel*to], &depth[texel*from], format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : texel));
+                }
+        }
     }
 }
 
@@ -2144,9 +2197,10 @@ void depth_readback(bool msaa) {
     constexpr uint32_t src = 0x18000, dst = 0x1e000, desc = 0x8100;
     auto &backend = gx2::renderer();
     auto &db = *host<gx2::DepthBuffer>(desc);
-    for (auto format : {0x11u,0x12u,0x1cu}) {
+    for (auto format : {5u,0x11u,0x12u,0x1cu}) {
         auto from = fixture_surface(src,format,msaa ? 2 : 0), to = fixture_surface(dst,format);
         db.surface = from;
+        // D16 has no stencil to clear or copy.
         backend.clear_depth(desc,0.75f,0x51,3);
         MEM(dst)[-1] = 0xac;
         MEM(dst)[to.image_size] = 0x7e;
@@ -2156,8 +2210,8 @@ void depth_readback(bool msaa) {
             uint32_t width, height;
             auto rows = gx2::read_level(to,0,0,width,height);
             size_t bytes = gx2::format_bits(format) / 8;
-            uint32_t depth = format == 0x11 ? 0xbfffff : format == 0x12 ? 0xe80000 : 0x3f400000;
-            size_t stencil = bytes == 4 ? 3 : 4;
+            uint32_t depth = format == 5 ? 0xbfff : format == 0x11 ? 0xbfffff : format == 0x12 ? 0xe80000 : 0x3f400000;
+            size_t stencil = format == 5 ? bytes : bytes == 4 ? 3 : 4;
             for (uint32_t y = 0; y < height; ++y)
                 for (uint32_t x = 0; x < width; ++x)
                     for (size_t i = 0; i < bytes; ++i) {
@@ -2172,38 +2226,47 @@ void depth_readback(bool msaa) {
     }
 }
 
+// The guest offsets depth in units of 2^-16 on D16 (DB format 1) and of the same unit on a D24S8 buffer
+// (DB format 3) whose host format may be D32F_S8. D16 rounds the result to its own precision. The
+// stencil test, which always passes, has no stencil attachment to use on D16.
 void polygon_offset(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
-    auto depth = fixture_surface(0x18000,5), to = fixture_surface(0x20000,0x0e);
-    for (uint32_t enable : {0x1800u,0u}) {
-        submit(cp,{0x28000/4,(15 << 10) | 3,0x2800C/4,depth.image >> 8,0x28010/4,1,0x28800/4,0x76,
-                   0x28818/4,0x3F,0x2844C/4,0,0x28450/4,std::bit_cast<uint32_t>(0.5f),
-                   0x28814/4,enable,0x28DF8/4,0xF0,0x28E04/4,std::bit_cast<uint32_t>(180.f),
-                   0x28E0C/4,std::bit_cast<uint32_t>(180.f),0xC0012D00,3,2},false);
-        assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
-        float value;
-        std::memcpy(&value,MEM(to.image),4);
-        if (enable && display::open_vulkan().device.cmd_set_depth_bias2)
-            assert(std::abs(value - (0.5f + 180.f/65536)) < 0.00001f);
-        else if (enable) assert(value > 0.5f);
-        else assert(std::abs(value - 0.5f) < 0.00001f);
+    for (auto [db_format,guest] : {std::pair{1u,5u},std::pair{3u,0x11u}}) {
+        auto depth = fixture_surface(0x18000,guest), to = fixture_surface(0x20000,0x0e);
+        const float precision = guest == 5 ? 2.f/65535 : 0.00001f;
+        for (uint32_t enable : {0x1800u,0u}) {
+            submit(cp,{0x28000/4,(15 << 10) | 3,0x2800C/4,depth.image >> 8,0x28010/4,db_format,0x28800/4,0x777,
+                       0x28818/4,0x3F,0x2844C/4,0,0x28450/4,std::bit_cast<uint32_t>(0.5f),
+                       0x28814/4,enable,0x28DF8/4,0xF0,0x28E04/4,std::bit_cast<uint32_t>(180.f),
+                       0x28E0C/4,std::bit_cast<uint32_t>(180.f),0xC0012D00,3,2},false);
+            assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
+            float value;
+            std::memcpy(&value,MEM(to.image),4);
+            if (enable && (guest == 5 || display::open_vulkan().device.cmd_set_depth_bias2))
+                assert(std::abs(value - (0.5f + 180.f/65536)) < precision);
+            else if (enable) assert(value > 0.5f);
+            else assert(std::abs(value - 0.5f) < precision);
+        }
+        const auto read_depth = [&](uint32_t enable) {
+            submit(cp,{0x28814/4,enable,0x28E0C/4,std::bit_cast<uint32_t>(-180.f),0xC0012D00,3,2},false);
+            assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
+            float value;
+            std::memcpy(&value,MEM(to.image),4);
+            return value;
+        };
+        const auto front_only = read_depth(0x800);
+        const auto both = read_depth(0x1800);
+        for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
+        const auto reverse_front_only = read_depth(0x800);
+        const auto reverse_both = read_depth(0x1800);
+        for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
+        const float rest = std::min(front_only,reverse_front_only);
+        assert(guest == 5 ? std::abs(rest - 0.5f) < precision : rest == 0.5f);
+        assert(std::max(front_only,reverse_front_only) > rest);
+        assert(std::min(both,reverse_both) < rest && std::max(both,reverse_both) > rest);
+        assert((front_only > rest) == (both > rest));
     }
-    const auto read_depth = [&](uint32_t enable) {
-        submit(cp,{0x28814/4,enable,0x28E0C/4,std::bit_cast<uint32_t>(-180.f),0xC0012D00,3,2},false);
-        assert(gx2::renderer().copy_depth(depth,0,to,0,4,{0,0,32,32}));
-        float value;
-        std::memcpy(&value,MEM(to.image),4);
-        return value;
-    };
-    const auto front_only = read_depth(0x800);
-    const auto both = read_depth(0x1800);
-    for (unsigned n = 0; n < 8; ++n) std::swap(ram[positions+8+n],ram[positions+16+n]);
-    const auto reverse_front_only = read_depth(0x800);
-    const auto reverse_both = read_depth(0x1800);
-    assert(std::min(front_only,reverse_front_only) == 0.5f);
-    assert(std::max(front_only,reverse_front_only) > 0.5f);
-    assert(std::min(both,reverse_both) < 0.5f && std::max(both,reverse_both) > 0.5f);
-    assert((front_only > 0.5f) == (both > 0.5f));
+    std::printf("polygon-offset: float depth bias %s\n",display::open_vulkan().device.cmd_set_depth_bias2 ? "on" : "off");
 }
 
 void depth_as_r16() {
@@ -2227,16 +2290,12 @@ void depth_as_r16() {
     gx2::calc_surface(tex.surface);
     tex.view_num_slices = 2;
     tex.view_num_mips = 1;
-    std::vector<uint8_t> data(832*832*4);
+    std::vector<float> z(832*832);
     for (unsigned layer = 0; layer < 2; ++layer) {
         auto target = resources.depth(surface,layer);
-        for (unsigned i = 0; i < data.size()/4; ++i) {
-            const uint32_t n = (i*2654435761u + layer*73u) & 0xffffffu;
-            const uint32_t word = target.format == VK_FORMAT_D24_UNORM_S8_UINT ? n :
-                std::bit_cast<uint32_t>(n/16777215.f);
-            std::memcpy(data.data()+i*4,&word,4);
-        }
-        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,data);
+        assert(target.format == VK_FORMAT_D16_UNORM && target.range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+        for (unsigned i = 0; i < z.size(); ++i) z[i] = ((i*2654435761u + layer*73u) & 0xffffffu) / 16777215.f;
+        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,depth_plane(target.format,z));
         resources.written(surface,0,layer,true);
     }
     recorder.finish(true);
@@ -2244,8 +2303,8 @@ void depth_as_r16() {
     auto view = resources.sample(tex);
     recorder.finish(true);
     const auto activity = recorder.take_activity();
-    if (resources.depth_format() == VK_FORMAT_D32_SFLOAT_S8_UINT)
-        assert(!activity.readback_bytes && !activity.upload_bytes && activity.submissions == 1);
+    // Only the texel kernels' job records upload; the transcode stages no guest bytes.
+    assert(!activity.readback_bytes && activity.upload_bytes < 1024 && activity.submissions == 1);
     assert(resources.sample(tex).image == view.image);
     resources.store_surface(surface);
     for (unsigned layer = 0; layer < 2; ++layer) {
@@ -2254,10 +2313,10 @@ void depth_as_r16() {
         assert(recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,2) == expected);
     }
     // Redraw both layers, then let the CPU replace just the first one.
-    std::ranges::fill(data,0);
+    std::ranges::fill(z,0.f);
     for (unsigned layer = 0; layer < 2; ++layer) {
         auto target = resources.depth(surface,layer);
-        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,data);
+        recorder.upload_plane(target.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,depth_plane(target.format,z));
         resources.written(surface,0,layer,true);
     }
     auto redrawn = resources.sample(tex);
@@ -2502,7 +2561,7 @@ void depth_copy_gpu() {
     gx2::calc_surface(array);
     std::fill_n(MEM(to.image),uint32_t(to.image_size),uint8_t(0xa5));
     std::fill_n(MEM(array.image),uint32_t(array.image_size),uint8_t(0xa5));
-    const bool unorm = resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT;
+    const bool unorm = resources.depth_format(0x0e) == VK_FORMAT_D24_UNORM_S8_UINT;
     auto pattern = [&](uint32_t seed) {
         std::vector<uint8_t> data(32*32*4);
         for (uint32_t i = 0; i < 32*32; ++i) {
@@ -2563,7 +2622,7 @@ void tiled_depth_copy_gpu() {
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
     // The GPU path keeps float depth. A D24 backing converts on the CPU.
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
+    if (resources.depth_format(0x0e) == VK_FORMAT_D24_UNORM_S8_UINT) return;
     auto from = fixture_surface(0x30000,0x0e), first_layer = fixture_surface(0x40000,0x0e);
     first_layer.tile_mode = 4;
     gx2::calc_surface(first_layer);
@@ -2618,7 +2677,6 @@ void tiled_d16_copy_gpu() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
     auto from = fixture_surface(0x30000,5), first_layer = fixture_surface(0x40000,5);
     from.tile_mode = first_layer.tile_mode = 4;
     from.use = 4;
@@ -2652,7 +2710,9 @@ void tiled_d16_copy_gpu() {
     }
     recorder.take_activity();
     for (uint32_t layer : {0u,1u}) {
-        recorder.upload_plane(resources.depth(from).image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depths[layer]);
+        const auto target = resources.depth(from).image;
+        assert(target->format == VK_FORMAT_D16_UNORM);
+        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,texels[layer]);
         resources.written(from,0,0,true);
         assert(resources.copy_depth(from,0,layer ? to : first_layer,layer,12,{0,0,32,32}));
     }
@@ -2722,8 +2782,7 @@ void layered_depth_discard() {
     gx2::calc_surface(first);
     const uint32_t half = array.image_size / 2;
     assert(first.image_size == half);
-    const bool unorm = resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT;
-    auto word = [&](float z) { return unorm ? uint32_t(std::lround(z*16777215.)) : std::bit_cast<uint32_t>(z); };
+    const auto format = resources.depth_format(array.format);
     auto clear = [&](const gx2::Surface &s, uint32_t layer, float z) {
         const auto view = resources.depth(s,layer,{},true);
         recorder.image_access(view.image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -2735,11 +2794,12 @@ void layered_depth_discard() {
         resources.written(s,0,layer,true);
     };
     auto expect_layer = [&](const ImagePtr &image, uint32_t layer, float z) {
-        auto bytes = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,4);
-        for (size_t i = 0; i < bytes.size(); i += 4) {
-            uint32_t value;
-            std::memcpy(&value,&bytes[i],4);
-            assert((unorm ? value & 0xffffffu : value) == word(z));
+        const uint32_t texel = depth_texel_bytes(format), expected = depth_word(format,z);
+        auto bytes = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,layer,texel);
+        for (size_t i = 0; i < bytes.size(); i += texel) {
+            uint32_t value = 0;
+            std::memcpy(&value,&bytes[i],texel);
+            assert((format == VK_FORMAT_D24_UNORM_S8_UINT ? value & 0xffffffu : value) == expected);
         }
     };
     std::fill_n(MEM(array.image),uint32_t(array.image_size),uint8_t(0));
@@ -2822,8 +2882,6 @@ struct DepthArrayFixture {
     }
 };
 
-uint16_t d16(float z) { return uint16_t(std::lround(std::clamp(double(z),0.,1.)*65535)); }
-
 void expect_r16_layer(const std::vector<uint8_t> &rows, uint16_t expected) {
     assert(rows.size() == 32*32*2);
     for (size_t i = 0; i < rows.size(); i += 2) {
@@ -2840,7 +2898,6 @@ void dim1_dim5_pingpong() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
     DepthArrayFixture depth(recorder,resources,0x30000,5,4), copy(recorder,resources,0x40000,5,0);
     assert(copy.array.use == 0);
     std::fill_n(MEM(depth.array.image),uint32_t(depth.array.image_size),uint8_t(0));
@@ -2899,7 +2956,6 @@ void mem1_reshape() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
     DepthArrayFixture depth(recorder,resources,0x30000,5,4), copy(recorder,resources,0x40000,5,0);
     std::fill_n(MEM(depth.array.image),uint32_t(depth.array.image_size),uint8_t(0));
     std::fill_n(MEM(copy.array.image),uint32_t(copy.array.image_size),uint8_t(0xa5));
@@ -2969,7 +3025,6 @@ void per_layer_reload() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
     DepthArrayFixture depth(recorder,resources,0x30000,5,4), copy(recorder,resources,0x40000,5,0);
     std::fill_n(MEM(depth.array.image),uint32_t(depth.array.image_size),uint8_t(0));
     std::fill_n(MEM(copy.array.image),uint32_t(copy.array.image_size),uint8_t(0xa5));
@@ -3017,7 +3072,6 @@ void depth_sampled_as_color() {
     auto &device = display::open_vulkan().device;
     gx2::vk::Recorder recorder(device);
     gx2::vk::Resources resources(device,recorder);
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) return;
     // Half steps, out of range values, both ends and values below the D24F exponent range.
     auto depth_of = [](uint32_t i) {
         switch (i % 7) {
@@ -3029,10 +3083,10 @@ void depth_sampled_as_color() {
         default: return float(i*7 % 1021 + 1) / 1024;
         }
     };
-    std::vector<uint8_t> depths(32*32*4), stencils(32*32);
+    std::vector<float> depths(32*32);
+    std::vector<uint8_t> stencils(32*32);
     for (uint32_t i = 0; i < 32*32; ++i) {
-        const float z = depth_of(i);
-        std::memcpy(&depths[4*i],&z,4);
+        depths[i] = depth_of(i);
         stencils[i] = uint8_t(i*37 + 11);
     }
     const std::pair<uint32_t,std::array<uint32_t,2>> cases[] = {
@@ -3048,7 +3102,8 @@ void depth_sampled_as_color() {
         assert(from.image_size <= 0x8000);
         std::fill_n(MEM(from.image),uint32_t(from.image_size),uint8_t(0xa5));
         const auto target = resources.depth(from).image;
-        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depths);
+        assert(target->format == resources.depth_format(depth_format));
+        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(target->format,depths));
         if (depth_format != 5 && depth_format != 0x0e)
             recorder.upload_plane(target,VK_IMAGE_ASPECT_STENCIL_BIT,0,0,stencils);
         resources.written(from,0,0,true);
@@ -3243,7 +3298,7 @@ void color_discard_reloads() {
     expect_words(gx2::read_level(retiled,0,0,width,height),0xfff00000);
 
     // The same holds for depth targets of another size and of another tiling.
-    if (resources.depth_format() == VK_FORMAT_D24_UNORM_S8_UINT) {
+    if (resources.depth_format(0x0e) == VK_FORMAT_D24_UNORM_S8_UINT) {
         recorder.finish(true);
         return;
     }
@@ -6969,6 +7024,444 @@ void tiling_parity() {
     assert(ok);
 }
 
+// TexelPipe uploads, tiling and dirty-byte merges against the CPU read_level and write_level reference.
+// The pipe itself must not read back: only the checks below do.
+// Each guest depth format drawn as a tiled target, then sampled as each raw color format of its texel
+// size, converts on the GPU. A CPU write to part of the target first merges into it on the GPU, and the
+// sample transcodes the target's guest bytes, neither with a readback. The CPU's store of the target
+// gives the expected texels and keeps the CPU's bytes.
+void depth_transcode_matrix() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    std::vector<float> depths(64*32);
+    std::vector<uint8_t> stencils(64*32);
+    for (uint32_t i = 0; i < depths.size(); ++i) {
+        depths[i] = i % 9 ? float(i*977 % 65521 + 1) / 65536 : float(i % 2);
+        stencils[i] = uint8_t(i*37 + 11);
+    }
+    // A valid element of each format: depth 0.375 and stencil 0x5a.
+    auto element = [](uint32_t format) {
+        std::vector<uint8_t> bytes(gx2::format_bits(format) / 8);
+        uint32_t word = format == 5 ? d16(0.375f) : format == 0x11 ? 0x5a000000u | 0x600000u :
+            format == 0x12 ? 0x5a000000u | latte::pack_depth24_float(0.375f) : std::bit_cast<uint32_t>(0.375f);
+        std::memcpy(bytes.data(),&word,std::min<size_t>(bytes.size(),4));
+        if (format == 0x1c) bytes[4] = 0x5a;
+        return bytes;
+    };
+    const std::pair<uint32_t,std::vector<uint32_t>> formats[] = {
+        {5,{5,7}},{0x0e,{0x0d,0x1a,0x19}},{0x11,{0x1a,0x0d}},{0x12,{0x0d,0x41a}},{0x1c,{0x1e,0x1f}},
+    };
+    // Byte ranges the CPU writes before the sample, as multiples of every element size.
+    const std::pair<uint32_t,uint32_t> rects[] = {{0,0},{0,64},{1032,40}};
+    uint32_t cases = 0;
+    for (const auto &[format,sampled] : formats)
+    for (uint32_t mode : {2u,4u})
+    for (auto [offset,bytes] : rects)
+    for (uint32_t color : sampled) {
+        Resources resources(device,recorder);
+        auto from = fixture_surface(0x30000,format);
+        from.width = 64;
+        from.tile_mode = mode;
+        from.use = 4;
+        gx2::calc_surface(from);
+        assert(from.image_size <= 0x10000);
+        std::fill_n(MEM(from.image),uint32_t(from.image_size),uint8_t(0xa5));
+        const auto target = resources.depth(from).image;
+        assert(target->format == resources.depth_format(format));
+        recorder.upload_plane(target,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(target->format,depths));
+        if (target->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            recorder.upload_plane(target,VK_IMAGE_ASPECT_STENCIL_BIT,0,0,stencils);
+        resources.written(from,0,0,true);
+        const auto patch = element(format);
+        for (uint32_t n = 0; n < bytes; ++n) MEM(from.image+offset)[n] = patch[n % patch.size()];
+        if (bytes) resources.guest_changed(from.image+offset,bytes,0,0,true);
+        recorder.take_activity();
+        // The next use of the target merges the CPU's bytes into it, and a draw owns them again.
+        resources.depth(from);
+        resources.written(from,0,0,true);
+        assert(recorder.take_activity().readback_bytes == 0);
+        gx2::Texture tex{};
+        tex.surface = from;
+        tex.surface.use = 0;
+        tex.surface.format = color;
+        tex.view_num_mips = tex.view_num_slices = 1;
+        const auto view = resources.sample(tex);
+        assert(recorder.take_activity().readback_bytes == 0);
+        assert(view.image->format == guest_format(color));
+        assert(resources.sample(tex).image == view.image && recorder.take_activity().readback_bytes == 0);
+        const auto texels = recorder.readback_plane(view.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,gx2::format_bits(color)/8,
+                                                    ReadbackReason::Internal);
+        assert(MEM(from.image)[from.image_size-1] == 0xa5);
+        resources.store_surface(from);
+        uint32_t width, height;
+        if (gx2::read_level(tex.surface,0,0,width,height) != texels) {
+            std::printf("depth-transcode: format %#x as %#x mode %u patch %u+%u differs\n",format,color,mode,offset,bytes);
+            std::fflush(stdout);
+            assert(false);
+        }
+        for (uint32_t n = 0; n < bytes; ++n) assert(MEM(from.image+offset)[n] == patch[n % patch.size()]);
+        recorder.finish(true);
+        ++cases;
+    }
+    std::printf("depth-transcode: %u cases passed\n",cases);
+}
+
+void texel_pipe_parity() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    // Small enough that the larger 128-bit levels overflow it.
+    TexelPipe pipe(device, recorder, 64u << 10);
+    constexpr uint32_t base = 0x20000000, mips_at = 0x24000000, copy_at = 0x30000000;
+    uint32_t seed = 0x2545f491u;
+    auto next = [&] {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        return seed;
+    };
+    auto fill = [&](uint32_t address, uint32_t bytes) {
+        for (uint32_t i = 0; i < bytes; ++i) ram[address + i] = uint8_t(next() >> 24);
+    };
+    auto level_base = [](const gx2::Surface &s, uint32_t mip) -> uint32_t {
+        return mip ? s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip - 1])) : uint32_t(s.image);
+    };
+    auto level_bytes = [&](const gx2::Surface &s, uint32_t mip) {
+        return std::span<const uint8_t>(ram + level_base(s, mip), gx2::surface_level_info(s, mip).size);
+    };
+    auto surface = [](uint32_t format, uint32_t mode, uint32_t width, uint32_t height, uint32_t layers, uint32_t mips) {
+        gx2::Surface s{};
+        s.image = base;
+        s.dim = layers > 1 ? 5 : 1;
+        s.depth = layers;
+        s.mip_levels = mips;
+        s.width = width;
+        s.height = height;
+        s.format = format;
+        s.tile_mode = mode ? mode : 1;
+        gx2::calc_surface(s);
+        s.tile_mode = mode;
+        s.swizzle = (s.swizzle & ~0x700u) | 0x300u;
+        s.mipmaps = mips > 1 ? mips_at : 0;
+        return s;
+    };
+    // The CPU reference of a tiled write: the same surface at copy_at, starting from these bytes.
+    auto relocated = [](gx2::Surface s) {
+        s.image = copy_at;
+        if (s.mipmaps) s.mipmaps = copy_at + 0x4000000;
+        return s;
+    };
+    auto tiled_buffer = [&](std::span<const uint8_t> bytes) {
+        auto buffer = std::make_shared<TransferBuffer>(device, (bytes.size() + 255) & ~size_t(255));
+        VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        info.buffer = buffer->handle;
+        Recorder::BufferSlice slice{buffer->handle, 0, vkGetBufferDeviceAddress(device.logical(), &info)};
+        const auto staged = recorder.upload_data(std::as_bytes(bytes), 4);
+        recorder.retain(buffer);
+        const VkBufferCopy copy{staged.offset, 0, bytes.size()};
+        vkCmdCopyBuffer(recorder.commands(), staged.buffer, buffer->handle, 1, &copy);
+        return std::pair(buffer, slice);
+    };
+    auto expect_no_readback = [&] { assert(recorder.take_activity().readback_bytes == 0); };
+    auto color_image = [&](VkFormat format, uint32_t width, uint32_t height, uint32_t layers, uint32_t mips) {
+        ImageInfo info{{width, height, 1}, format,
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        info.layers = layers;
+        info.mips = mips;
+        info.type = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        return std::make_shared<Image>(device, info);
+    };
+    unsigned cases = 0;
+
+    // Raw elements: upload against read_level, tile back against write_level.
+    const std::pair<uint32_t, VkFormat> raw[] = {{0x01, VK_FORMAT_R8_UINT}, {0x07, VK_FORMAT_R16_UINT},
+        {0x1a, VK_FORMAT_R32_UINT}, {0x1f, VK_FORMAT_R32G32_UINT}, {0x22, VK_FORMAT_R32G32B32A32_UINT}};
+    const VkExtent2D sizes[] = {{13, 7}, {64, 64}, {200, 40}};
+    for (uint32_t mode : {0u, 1u, 2u, 4u, 5u, 6u})
+    for (auto [format, vk_format] : raw)
+    for (auto size : sizes) {
+        auto s = surface(format, mode, size.width, size.height, 3, 2);
+        fill(base, s.image_size);
+        if (s.mipmap_size) fill(mips_at, s.mipmap_size);
+        auto image = color_image(vk_format, size.width, size.height, 3, 2);
+        const uint32_t bpe = gx2::format_bits(format) / 8;
+        for (uint32_t mip : {0u, 1u})
+        for (uint32_t slice : {0u, 2u}) {
+            const auto level = TexelLevel::of(s, mip);
+            assert(level && TexelPipe::conversion(*level, vk_format, VK_IMAGE_ASPECT_COLOR_BIT) == TexelConversion::Raw);
+            uint32_t width, height;
+            const auto expected = gx2::read_level(s, mip, slice, width, height);
+            recorder.take_activity();
+            assert(pipe.upload(*level, slice, level_bytes(s, mip), TexelConversion::Raw, image, VK_IMAGE_ASPECT_COLOR_BIT,
+                               mip, slice));
+            expect_no_readback();
+            if (recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, mip, slice, bpe, ReadbackReason::Internal) != expected) {
+                std::printf("texel-pipe-parity: upload mode %u format %#x %ux%u mip %u slice %u differs\n", mode, format,
+                            size.width, size.height, mip, slice);
+                assert(false);
+            }
+            // Different guest bytes underneath, so a write outside the elements would show.
+            const auto copy = relocated(s);
+            const uint32_t bytes = gx2::surface_level_info(s, mip).size;
+            fill(level_base(copy, mip), bytes);
+            auto [buffer, slice_buffer] = tiled_buffer(std::span(ram + level_base(copy, mip), bytes));
+            recorder.take_activity();
+            assert(pipe.tile(image, mip, slice, *level, slice, slice_buffer, bytes));
+            expect_no_readback();
+            gx2::write_level(copy, mip, slice, expected);
+            const auto actual = recorder.readback_storage(slice_buffer, bytes, ReadbackReason::Internal);
+            if (!std::equal(actual.begin(), actual.end(), ram + level_base(copy, mip))) {
+                std::printf("texel-pipe-parity: tile mode %u format %#x %ux%u mip %u slice %u differs\n", mode, format,
+                            size.width, size.height, mip, slice);
+                assert(false);
+            }
+            cases += 2;
+        }
+    }
+
+    // Packed color widened to RGBA8, as latte::expand_packed does.
+    for (uint32_t format : {0x02u, 0x08u, 0x0au, 0x0bu})
+    for (uint32_t mode : {1u, 2u, 4u})
+    for (auto size : sizes) {
+        auto s = surface(format, mode, size.width, size.height, 1, 1);
+        fill(base, s.image_size);
+        auto image = color_image(VK_FORMAT_R8G8B8A8_UNORM, size.width, size.height, 1, 1);
+        const auto level = TexelLevel::of(s, 0);
+        assert(TexelPipe::conversion(*level, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT) == TexelConversion::Rgba8);
+        uint32_t width, height;
+        const auto expected = latte::expand_packed(gx2::read_level(s, 0, 0, width, height), format);
+        recorder.take_activity();
+        assert(pipe.upload(*level, 0, level_bytes(s, 0), TexelConversion::Rgba8, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        expect_no_readback();
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4, ReadbackReason::Internal) == expected);
+        ++cases;
+    }
+
+    // Depth: random guest words whose depth is within 0 to 1, as D32 copies require.
+    auto fill_depth = [&](const gx2::Surface &s) {
+        const uint32_t format = s.format & 63;
+        const uint32_t stride = gx2::format_bits(format) / 8;
+        for (uint32_t at = 0; at < s.image_size; at += stride) {
+            uint32_t word = next();
+            const float unit = (next() >> 8) / 16777215.f;
+            if (format == 0x0e || format == 0x1c) word = std::bit_cast<uint32_t>(unit);
+            else if (format == 0x12) word = (word & 0xFF000000u) | latte::pack_depth24_float(unit);
+            std::memcpy(ram + s.image + at, &word, std::min(stride, 4u));
+            if (stride == 8) {
+                const uint32_t high = next();
+                std::memcpy(ram + s.image + at + 4, &high, 4);
+            }
+        }
+    };
+    auto depth_z = [](uint32_t format, const uint8_t *p) {
+        switch (format) {
+        case 5: return (p[0] | uint32_t(p[1]) << 8) / 65535.f;
+        case 0x11: case 0x12: {
+            const uint32_t packed = p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16;
+            return format == 0x12 ? latte::unpack_depth24_float(packed) : packed / 16777215.f;
+        }
+        default: {
+            float z;
+            std::memcpy(&z, p, 4);
+            return z;
+        }
+        }
+    };
+    auto supported = [&](VkFormat format) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device.gpu(), format, &properties);
+        constexpr auto needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        return (properties.optimalTilingFeatures & needed) == needed;
+    };
+    for (uint32_t format : {0x11u, 0x12u, 0x1cu})
+    for (uint32_t mode : {2u, 4u})
+    for (auto size : sizes) {
+        auto s = surface(format, mode, size.width, size.height, 1, 1);
+        fill_depth(s);
+        const uint32_t stride = gx2::format_bits(format) / 8;
+        // Sampled as color: depth and stencil / 255 as floats.
+        auto image = color_image(VK_FORMAT_R32G32_SFLOAT, size.width, size.height, 1, 1);
+        const auto level = TexelLevel::of(s, 0);
+        uint32_t width, height;
+        const auto rows = gx2::read_level(s, 0, 0, width, height);
+        std::vector<uint8_t> expected(size_t(width) * height * 8);
+        for (size_t i = 0; i < size_t(width) * height; ++i) {
+            const float rg[2] = {depth_z(format, rows.data() + i * stride), rows[i * stride + (stride == 8 ? 4 : 3)] / 255.f};
+            std::memcpy(expected.data() + i * 8, rg, 8);
+        }
+        recorder.take_activity();
+        assert(pipe.upload(*level, 0, level_bytes(s, 0), TexelConversion::DepthStencil, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        expect_no_readback();
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 8, ReadbackReason::Internal) == expected);
+        ++cases;
+    }
+    for (VkFormat image_format : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM}) {
+        if (!supported(image_format)) {
+            std::printf("texel-pipe-parity: %s unsupported, skipped\n",
+                        image_format == VK_FORMAT_D24_UNORM_S8_UINT ? "D24_UNORM_S8_UINT" :
+                        image_format == VK_FORMAT_D16_UNORM ? "D16_UNORM" : "D32_SFLOAT_S8_UINT");
+            continue;
+        }
+        const bool unorm = image_format == VK_FORMAT_D24_UNORM_S8_UINT, d16 = image_format == VK_FORMAT_D16_UNORM;
+        const uint32_t texel = depth_texel_bytes(image_format);
+        for (uint32_t format : {5u, 0x0eu, 0x11u, 0x12u, 0x1cu})
+        for (uint32_t mode : {2u, 4u})
+        for (auto size : sizes) {
+            // D16 holds only the guest's D16 elements, which are its texels.
+            if (d16 && format != 5) continue;
+            auto s = surface(format, mode, size.width, size.height, 1, 1);
+            fill_depth(s);
+            const uint32_t stride = gx2::format_bits(format) / 8;
+            const bool has_stencil = format == 0x11 || format == 0x12 || format == 0x1c;
+            ImageInfo info{{size.width, size.height, 1}, image_format,
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+            info.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (d16 ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT);
+            auto image = std::make_shared<Image>(device, info);
+            // Targets load in depth sample order, like Resources::reload_target.
+            const auto level = TexelLevel::of(s, 0, true);
+            const auto conversion = TexelPipe::conversion(*level, image_format, VK_IMAGE_ASPECT_DEPTH_BIT);
+            assert(conversion == (d16 ? TexelConversion::Raw : unorm ? TexelConversion::DepthUnorm24 : TexelConversion::DepthFloat));
+            uint32_t width, height;
+            const auto rows = gx2::read_level(s, 0, 0, width, height, true);
+            const size_t texels = size_t(width) * height;
+            std::vector<uint8_t> depth_plane(texels * texel), stencil_plane(texels);
+            for (size_t i = 0; i < texels; ++i) {
+                const float z = depth_z(format, rows.data() + i * stride);
+                const uint32_t word = d16 ? uint32_t(rows[i * 2] | rows[i * 2 + 1] << 8) : depth_word(image_format, z);
+                std::memcpy(depth_plane.data() + i * texel, &word, texel);
+                if (has_stencil) stencil_plane[i] = rows[i * stride + (stride == 8 ? 4 : 3)];
+            }
+            recorder.take_activity();
+            assert(pipe.upload(*level, 0, level_bytes(s, 0), *conversion, image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, true));
+            expect_no_readback();
+            auto depths = recorder.readback_plane(image, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, texel, ReadbackReason::Internal);
+            if (unorm) for (size_t i = 0; i < texels; ++i) depths[i * 4 + 3] = 0;
+            assert(depths == depth_plane);
+            if (has_stencil)
+                assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1, ReadbackReason::Internal) == stencil_plane);
+            ++cases;
+
+            // Packed back into guest elements as Resources::copy_depth's CPU path packs them.
+            const auto copy = relocated(s);
+            fill(copy.image, s.image_size);
+            auto [buffer, slice_buffer] = tiled_buffer(std::span(ram + copy.image, s.image_size));
+            for (bool depth_only : {false, true}) {
+                if (depth_only && !has_stencil) continue;
+                recorder.take_activity();
+                assert(pipe.tile_depth(image, 0, *level, 0, slice_buffer, s.image_size, true, !depth_only));
+                expect_no_readback();
+                auto reference = gx2::read_level(copy, 0, 0, width, height, true);
+                for (size_t i = 0; i < texels; ++i) {
+                    const float z = depth_value(image_format, depth_plane.data() + i * texel);
+                    uint32_t value;
+                    const unsigned count = format == 5 ? 2u : (format == 0x11 || format == 0x12) ? 3u : 4u;
+                    if (format == 0x12) value = latte::pack_depth24_float(z);
+                    else if (count < 4) value = std::lround(std::clamp(double(z), 0., 1.) * ((1u << (8 * count)) - 1));
+                    else value = std::bit_cast<uint32_t>(z);
+                    auto *dst = reference.data() + i * stride;
+                    for (unsigned n = 0; n < count; ++n) dst[n] = uint8_t(value >> (8 * n));
+                    if (has_stencil && !depth_only) dst[stride == 8 ? 4 : 3] = stencil_plane[i];
+                }
+                gx2::write_level(copy, 0, 0, reference, true);
+                const auto actual = recorder.readback_storage(slice_buffer, s.image_size, ReadbackReason::Internal);
+                if (!std::equal(actual.begin(), actual.end(), ram + copy.image)) {
+                    size_t first = 0;
+                    while (actual[first] == ram[copy.image + first]) ++first;
+                    std::printf("texel-pipe-parity: tile_depth format %#x into %s mode %u %ux%u depth only %d differs at byte %zu\n",
+                                format, d16 ? "D16" : unorm ? "D24" : "D32", mode, size.width, size.height, depth_only, first);
+                    std::fflush(stdout);
+                    assert(false);
+                }
+                ++cases;
+            }
+        }
+    }
+
+    // A CPU write to part of a page replaces only its bytes; the rest of the page keeps the GPU's.
+    for (auto [format, vk_format] : {raw[0], raw[1], raw[2]})
+    for (uint32_t mode : {2u, 4u}) {
+        auto s = surface(format, mode, 128, 64, 1, 1);
+        const auto level = TexelLevel::of(s, 0);
+        auto image = color_image(vk_format, 128, 64, 1, 1);
+        fill(base, s.image_size);
+        uint32_t width, height;
+        // What the GPU drew: different bytes than the guest holds.
+        const auto relocated_s = relocated(s);
+        fill(copy_at, s.image_size);
+        const auto drawn = gx2::read_level(relocated_s, 0, 0, width, height);
+        assert(pipe.upload(*level, 0, std::span<const uint8_t>(ram + copy_at, s.image_size), TexelConversion::Raw, image,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        const std::pair<uint32_t, uint32_t> writes[] = {{4096 + 100, 37}, {8192 + 3, 1}, {8192 + 4000, 96}};
+        std::vector<TexelPipe::Patch> patches;
+        for (auto [offset, bytes] : writes) {
+            if (offset + bytes > s.image_size) continue;
+            patches.push_back({offset, std::span<const uint8_t>(ram + base + offset, bytes)});
+            // The reference: the drawn bytes with the CPU's bytes over them.
+            std::memcpy(ram + copy_at + offset, ram + base + offset, bytes);
+        }
+        recorder.take_activity();
+        assert(pipe.merge(image, 0, 0, *level, 0, patches));
+        expect_no_readback();
+        const auto expected = gx2::read_level(relocated_s, 0, 0, width, height);
+        assert(expected != drawn);
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, gx2::format_bits(format) / 8,
+                                       ReadbackReason::Internal) == expected);
+        ++cases;
+    }
+    // A guest pitch can leave small 8- and 16-bit linear slices off a word boundary.
+    for (auto [format, vk_format] : {raw[0], raw[1]}) {
+        auto s = surface(format, 1, 5, 3, 3, 1);
+        s.pitch = 5;
+        fill(base, s.image_size);
+        auto image = color_image(vk_format, 5, 3, 3, 1);
+        const auto level = TexelLevel::of(s, 0);
+        assert(level && level->pitch == 5 && level->slice_bytes % 4);
+        for (uint32_t slice : {1u, 2u}) {
+            uint32_t width, height;
+            const auto expected = gx2::read_level(s, 0, slice, width, height);
+            recorder.take_activity();
+            assert(pipe.upload(*level, slice, level_bytes(s, 0), TexelConversion::Raw, image, VK_IMAGE_ASPECT_COLOR_BIT,
+                               0, slice));
+            expect_no_readback();
+            assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, slice, gx2::format_bits(format) / 8,
+                                           ReadbackReason::Internal) == expected);
+            ++cases;
+        }
+    }
+    const auto stats = pipe.take_stats();
+    assert(stats.ring_bytes && stats.overflow_bytes && stats.dispatches);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    // Several allocations of a discarded recording give their ring space back together.
+    {
+        TexelPipe ring(device, recorder, 64u << 10);
+        auto small = surface(0x1a, 1, 32, 32, 1, 1);
+        fill(base, small.image_size);
+        auto image = color_image(VK_FORMAT_R32_UINT, 32, 32, 1, 1);
+        const auto level = TexelLevel::of(small, 0);
+        for (int n = 0; n < 2; ++n)
+            assert(ring.upload(*level, 0, level_bytes(small, 0), TexelConversion::Raw, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        fail_staging = true;
+        try { recorder.reserve_stage(2u << 20); assert(false); }
+        catch (const Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+        ring.take_stats();
+        // 60 KiB fits only once the discarded 8 KiB is free.
+        auto large = surface(0x1a, 1, 128, 120, 1, 1);
+        fill(base, large.image_size);
+        auto large_image = color_image(VK_FORMAT_R32_UINT, 128, 120, 1, 1);
+        const auto large_level = TexelLevel::of(large, 0);
+        assert(ring.upload(*large_level, 0, level_bytes(large, 0), TexelConversion::Raw, large_image,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        const auto ring_stats = ring.take_stats();
+        assert(ring_stats.ring_bytes && !ring_stats.overflow_bytes);
+        recorder.finish(true);
+    }
+#endif
+    std::printf("texel-pipe-parity: %u cases match, %llu KiB through the ring, %llu KiB overflow, %llu dispatches\n", cases,
+                (unsigned long long)(stats.ring_bytes >> 10), (unsigned long long)(stats.overflow_bytes >> 10),
+                (unsigned long long)stats.dispatches);
+}
+
 void strict_readback() {
     using namespace gx2::vk;
     const char *strict = std::getenv("RECOMP_VK_READBACK_STRICT");
@@ -7054,7 +7547,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tiling-parity"))) {
+                     !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }
@@ -7135,6 +7628,8 @@ int main(int argc, char **argv) {
             else if (name == "tiled-texture-upload") tiled_texture_upload();
             else if (name == "device-capabilities") device_capabilities();
             else if (name == "tiling-parity") tiling_parity();
+            else if (name == "texel-pipe-parity") texel_pipe_parity();
+            else if (name == "depth-transcode") depth_transcode_matrix();
             else if (name == "strict-readback") strict_readback();
             else if (name == "color-resolve") color_resolve(cp);
             else if (name == "depth-readback" || name == "msaa-depth-readback") depth_readback(name == "msaa-depth-readback");

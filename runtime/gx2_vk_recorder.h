@@ -224,10 +224,6 @@ public:
     // destination width must be even.
     void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
                       VkExtent2D src, VkExtent2D dst);
-    // The texels that a color view of a tiled depth layer's guest bytes reads, packed like the CPU's
-    // depth store of guest format 5, 0x0e, 0x11 or 0x12. The destination extent must be a multiple of 8.
-    void depth_as_color(const ImagePtr &from, uint32_t format, const ImagePtr &to, uint32_t layer,
-                        VkExtent2D src, VkExtent2D dst);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
                             VkRenderingAttachmentInfo *full_color = nullptr);
     void flush_barriers();

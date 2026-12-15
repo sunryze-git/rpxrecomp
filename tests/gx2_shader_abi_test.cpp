@@ -661,6 +661,13 @@ void test_compute_kernels_and_gpl_keys() {
         assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
     }
 
+    for (auto kernel : {gx2::TexelKernel::UnpackPacked, gx2::TexelKernel::UnpackDepth, gx2::TexelKernel::PackDepth}) {
+        auto recipe = gx2::build_texel_kernel(kernel);
+        assert(recipe.error.empty());
+        run_spirv_val(recipe.spirv, "texel_kernel");
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
+    }
+
     // Native 8-bit and 16-bit elements + padded mip dispatch bounds.
     for (uint32_t bpp : {8u, 16u, 32u, 64u, 128u}) {
         uint32_t bpe = bpp / 8u;

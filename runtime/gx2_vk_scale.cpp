@@ -11,7 +11,7 @@
 namespace gx2::vk {
 
 // Copy both planes as raw words. This works without depth blits or shader stencil export, and
-// preserves the bits of D24 and D32 alike. One invocation owns a full word of packed stencil.
+// preserves the bits of D16, D24 and D32 alike. One invocation owns a full word of packed stencil.
 struct Recorder::DepthResampler {
     VkDevice device;
     VkPipeline pipeline{};
@@ -24,8 +24,8 @@ layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint d
 layout(push_constant) uniform Push {
     Words depthIn, stencilIn, depthOut, stencilOut;
     uvec2 src, dst;
-    // 0 scales both planes. 1 packs D16 into R16 microtile order and 2 packs each D16 texel in place.
-    // 3, 4 and 5 pack 32-bit depth into 32-bit color microtile order as float bits, D24 or D24F.
+    // 0 scales both planes, 1 packs float depth into R16 texels in place and 2 scales a D16 plane,
+    // whose rows are padded to 4 texels.
     uint mode;
 };
 // Round z * (range - 1) like the CPU's double-precision conversion, including near half steps.
@@ -38,43 +38,28 @@ uint unorm(float z, float range) {
     if (z - 0.5 > f) return v - 1;
     return v;
 }
-// latte::pack_depth24_float.
-uint float24(float z) {
-    if (!(z > 0.0)) return 0u;
-    if (z >= 1.0) return 0xF00000u;
-    if (z < 1.0 / 16384.0) return uint(z * 17179869184.0);
-    return (floatBitsToUint(z) - (112u << 23)) >> 3;
-}
 uint colorWord(uvec2 p) {
-    uint x = p.x, y = p.y;
-    if (mode == 1u) {
-        // The same 8x8 microtile uses row-major R16 and Morton-ordered D16 texels.
-        x = (p.x & ~6u) | ((p.x & 4u) >> 1) | ((p.y & 2u) << 1);
-        y = (p.y & ~3u) | ((p.x & 2u) >> 1) | ((p.y & 1u) << 1);
-    }
-    return unorm(uintBitsToFloat(depthIn.data[y * src.x + x]), 65536.0);
+    return unorm(uintBitsToFloat(depthIn.data[p.y * src.x + p.x]), 65536.0);
 }
 uint stencil(uvec2 q) {
     return (stencilIn.data[q.y * ((src.x + 3) / 4) + q.x / 4] >> (8 * (q.x % 4))) & 255;
 }
+uint depth16(uvec2 q) {
+    uint i = min(q.y, src.y - 1) * ((src.x + 3) & ~3u) + min(q.x, src.x - 1);
+    return (depthIn.data[i / 2] >> (16 * (i & 1))) & 0xffffu;
+}
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy * uvec2(4, 1);
     if (any(greaterThanEqual(p, dst))) return;
-    if (mode >= 3u) {
-        for (uint i = 0; i < 4 && p.x+i < dst.x; ++i) {
-            uvec2 t = p + uvec2(i, 0);
-            // A 32-bit color microtile interleaves x0 x1 y0 x2 y1 y2, depth x0 y0 x1 y1 x2 y2.
-            uvec2 q = uvec2((t.x & ~7u) | (t.x & 1u) | ((t.y & 3u) << 1), (t.y & ~3u) | ((t.x >> 1) & 3u));
-            uint word = depthIn.data[q.y * src.x + q.x];
-            if (mode != 3u) {
-                float z = uintBitsToFloat(word);
-                word = (stencil(q) << 24) | (mode == 4u ? unorm(z, 16777216.0) : float24(z));
-            }
-            depthOut.data[t.y * dst.x + t.x] = word;
+    if (mode == 2u) {
+        for (uint i = 0; i < 4; i += 2) {
+            uvec2 a = ((2 * (p + uvec2(i, 0)) + 1) * src) / (2 * dst);
+            uvec2 b = ((2 * (p + uvec2(i + 1, 0)) + 1) * src) / (2 * dst);
+            depthOut.data[(p.y * ((dst.x + 3) & ~3u) + p.x + i) / 2] = depth16(a) | (depth16(b) << 16);
         }
         return;
     }
-    if (mode != 0u) {
+    if (mode == 1u) {
         for (uint i = 0; i < 4 && p.x+i < dst.x; i += 2) {
             uint lo = colorWord(p + uvec2(i, 0));
             uint hi = colorWord(p + uvec2(i + 1, 0));
@@ -119,20 +104,14 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
 
 void Recorder::depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
                             VkExtent2D src, VkExtent2D dst) {
-    run_depth_resampler(from, to, 0, src_layer, dst_layer, src, dst, 2);
-}
-
-void Recorder::depth_as_color(const ImagePtr &from, uint32_t format, const ImagePtr &to, uint32_t layer,
-                              VkExtent2D src, VkExtent2D dst) {
-    const uint32_t mode = format == 5 ? 1 : format == 0x0e ? 3 : format == 0x11 ? 4 : 5;
-    run_depth_resampler(from, to, 0, layer, layer, src, dst, mode);
+    run_depth_resampler(from, to, 0, src_layer, dst_layer, src, dst, 1);
 }
 
 void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t src_layer,
                                    uint32_t dst_layer, VkExtent2D src, VkExtent2D dst, uint32_t mode) try {
     if (!depth_resampler) depth_resampler = std::make_shared<DepthResampler>(device);
+    if (!mode && from->format == VK_FORMAT_D16_UNORM) mode = 2;
     VkDeviceSize bytes = 0;
-    const uint32_t color_bytes = mode >= 3 ? 4 : 2;
     const auto regions = [&](VkExtent2D size, bool color, uint32_t layer, uint32_t count) {
         std::array<VkBufferImageCopy, 2> planes{};
         for (unsigned i = 0; i < count; ++i) {
@@ -141,13 +120,13 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
             plane.imageSubresource = {aspect, mip, layer, 1};
             plane.imageExtent = {size.width, size.height, 1};
             plane.bufferOffset = bytes;
-            plane.bufferRowLength = i ? (size.width + 3) & ~3u : size.width;
-            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (color ? color_bytes : i ? 1 : 4);
+            plane.bufferRowLength = i || mode == 2 ? (size.width + 3) & ~3u : size.width;
+            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (color || mode == 2 ? 2 : i ? 1 : 4);
         }
         return planes;
     };
-    const uint32_t inputs = mode == 0 || mode >= 4 ? 2 : 1, outputs = mode ? 1 : 2;
-    const auto input = regions(src, false, src_layer, inputs), output = regions(dst, mode != 0, dst_layer, outputs);
+    const uint32_t inputs = mode ? 1 : 2, outputs = mode ? 1 : 2;
+    const auto input = regions(src, false, src_layer, inputs), output = regions(dst, mode == 1, dst_layer, outputs);
     auto &scratch = depth_resampler->scratch;
     auto cmd = commands();
     const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write,
@@ -336,7 +315,7 @@ bool scales(const Device &device, const Image &image, float scale) {
     return image.info.samples == VK_SAMPLE_COUNT_1_BIT && image.info.extent.depth == 1 &&
            image.info.type != VK_IMAGE_VIEW_TYPE_3D &&
            ((device.optimal_features(image.format) & blits) == blits || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-            image.format == VK_FORMAT_D24_UNORM_S8_UINT) &&
+            image.format == VK_FORMAT_D24_UNORM_S8_UINT || image.format == VK_FORMAT_D16_UNORM) &&
            scaled <= device.properties.limits.maxImageDimension2D && image.info.mips <= uint32_t(std::bit_width(scaled));
 }
 

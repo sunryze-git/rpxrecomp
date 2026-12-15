@@ -7,7 +7,7 @@
 
 namespace gx2::vk {
 namespace {
-constexpr uint32_t magic = 0x47585033; // GXP3: deduplicated VS/PS stage tables + spec flags + compact recipe list
+constexpr uint32_t magic = 0x47585034; // GXP4: GXP3 with per-guest-format depth and stencil attachment formats
 constexpr size_t max_words = (128u << 20) / sizeof(uint32_t);
 constexpr size_t max_stage_words = (4u << 20) / sizeof(uint32_t);
 
@@ -84,7 +84,8 @@ bool valid_spirv(const std::vector<uint32_t> &words) {
 bool valid_recipe(const WarmPipelineRecipe &recipe) {
     const auto &s = recipe.key.state;
     if (s.color_count > s.colors.size() || s.logic > 255 || s.primitive > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
-        !std::has_single_bit(uint32_t(s.samples)) || s.samples > VK_SAMPLE_COUNT_8_BIT) return false;
+        !std::has_single_bit(uint32_t(s.samples)) || s.samples > VK_SAMPLE_COUNT_8_BIT ||
+        (s.stencil != VK_FORMAT_UNDEFINED && (s.stencil != s.depth || s.depth == VK_FORMAT_D16_UNORM))) return false;
     if (s.color_count != recipe.fragment.reflection.attachment_count()) return false;
     for (unsigned i = 0; i < s.color_count; ++i) {
         const auto &c = s.colors[i];
