@@ -1,0 +1,39 @@
+# Guest threads and core ownership
+
+[Architecture](architecture.md) / [PowerPC process memory](memory.md)
+
+When thread A waits for an event, it gives up its PowerPC core. Thread B can take
+that core while A sleeps. If the event fires while B is running, A must wait for B to
+release the core.
+
+![Thread A releases its core while blocked. B takes it. A receives a notification and waits again until B releases the core.](threading-wait.svg)
+
+## Two reasons to wait
+
+In [threads.cpp](../runtime/threads.cpp), the runtime groups threads waiting for the same
+event by a key. For example, `OSWaitEventWithTimeout` uses the address of the event
+object as its key. While holding the lock that protects the wait lists, `wait_on` adds the thread to the list
+for that key. It then calls `core_release` and sleeps on a condition variable.
+By the time another thread can take the lock and signal the event, the waiting thread
+is already on the list.
+
+A call to `sched_notify` with a non-null key signals all waiters on that key. A timed wait can
+also end at its deadline. On return, the thread leaves the wait list and checks for process
+exit, pause and suspension before calling `core_acquire`.
+
+If the assigned core is busy, the thread waits on that core's availability condition.
+Releasing a core wakes the threads waiting for it. Threads waiting for unrelated events
+stay asleep. The runtime tracks ownership separately for each of the three PowerPC cores.
+After waking, `OSWaitEventWithTimeout` checks the event again. It returns 1 for a signal
+or 0 if the deadline passes without one.
+
+## IOSU scheduling
+
+[IOSU](../runtime/iosu.cpp) gives each ARM thread a host thread, but only one executes
+ARM code at a time. If a PowerPC request makes a higher-priority thread ready, that
+thread takes over at the next IOSU system call.
+
+For a [synchronous request to MCP](iosu.md#following-a-reply), the PowerPC caller waits
+using the request itself as the key. When the reply arrives, `finish` copies the output,
+records the result and calls `sched_notify` with that key. The caller can then compete
+for its core again.

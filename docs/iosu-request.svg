@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="472" viewBox="0 0 880 472" role="img" aria-labelledby="title desc">
+  <title id="title">A PowerPC request to /dev/mcp</title>
+  <desc id="desc">The bridge forwards a request to the registered MCP manager, then restores the original process view before returning output buffers.</desc>
+  <style>
+    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
+    .title { font-size: 24px; font-weight: bold }
+    .name { font-size: 18px; font-weight: bold }
+    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
+    .note { font-size: 15px; fill: #8b949e }
+    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
+    .guest { fill: #0f2238; stroke: #58a6ff }
+    .host { fill: #2b1d0e; stroke: #e3883e }
+    .plain { fill: #161b22; stroke: #6e7681 }
+    .rule { stroke: #6e7681 }
+    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    .dashed { stroke-dasharray: 5 5 }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="880" height="472" fill="#0d1117"/>
+  <text x="28" y="43" class="title" text-anchor="start">A PowerPC request to /dev/mcp</text>
+  <text x="852" y="41" class="label" text-anchor="end">IOSU IPC</text>
+  <path class="rule" d="M28 63 L852 63"/>
+  <rect class="guest" x="28" y="86" width="224" height="66"/>
+  <text x="140" y="115" class="name" text-anchor="middle" style="fill: #cfe3ff">PowerPC client</text>
+  <text x="140" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">coreinit IPC driver</text>
+  <path class="rule dashed" d="M140 152 L140 440"/>
+  <rect class="host" x="328" y="86" width="224" height="66"/>
+  <text x="440" y="115" class="name" text-anchor="middle" style="fill: #ffd9b3">IPC bridge</text>
+  <text x="440" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">iosu_ipc.cpp</text>
+  <path class="rule dashed" d="M440 152 L440 440"/>
+  <rect class="guest" x="628" y="86" width="224" height="66"/>
+  <text x="740" y="115" class="name" text-anchor="middle" style="fill: #cfe3ff">MCP</text>
+  <text x="740" y="137" class="note" text-anchor="middle" style="fill: #c9d1d9">Resource manager</text>
+  <path class="rule dashed" d="M740 152 L740 440"/>
+  <text x="290" y="189" class="note" text-anchor="middle" style="fill: #c9d1d9">Request and buffers</text>
+  <path class="wire" d="M143 198 H435"/>
+  <rect class="host" x="287" y="221" width="306" height="66"/>
+  <text x="440" y="250" class="name" text-anchor="middle" style="fill: #ffd9b3">Copy into IOSU memory</text>
+  <text x="440" y="272" class="note" text-anchor="middle" style="fill: #c9d1d9">Keep the caller’s instance ID</text>
+  <text x="590" y="318" class="note" text-anchor="middle" style="fill: #c9d1d9">Queue the request</text>
+  <path class="wire" d="M443 327 H735"/>
+  <text x="590" y="366" class="note" text-anchor="middle" style="fill: #c9d1d9">Result and output buffers</text>
+  <path class="wire dashed" d="M737 375 H445"/>
+  <text x="290" y="415" class="note" text-anchor="middle" style="fill: #c9d1d9">Copy back if still active</text>
+  <path class="wire dashed" d="M437 424 H145"/>
+</svg>

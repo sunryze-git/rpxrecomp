@@ -1,5 +1,9 @@
 # Graphics
 
+Wii U titles draw through GX2, the graphics API for the console's Latte GPU.
+The [GX2 mode](#gx2-modes) determines how those calls reach the [Vulkan renderer](#renderer).
+A scan buffer holds the image to display on the TV or GamePad (DRC).
+
 The host renders with Vulkan. A Qt-enabled build opens the Qt interface by default. Set `CAFE_UI=sdl`
 for the SDL3 window, which is also used by builds without Qt. `SDL_VIDEO_DRIVER=offscreen` skips both
 windows.
@@ -232,9 +236,26 @@ drawing them.
 
 ## Renderer
 
-- Vertex data is pulled from GPU buffers, and sampled images are bound by index.
-- Shaders and pipelines compile on a pool of workers. A draw keeps its inputs while its compile is pending. A
-  scan copy, or a draw that samples those pixels, waits for the earlier draw.
+![In real mode, the Latte command processor decodes draw state. Shader stages, vertex buffers and texture views feed a Vulkan draw. A scan copy supplies the TV or GamePad image.](graphics-pipeline.svg)
+
+In [real GX2 mode](#gx2-modes), the [Latte command processor](../runtime/latte_cp.cpp)
+decodes the packets that GX2 writes. To draw a textured surface, the renderer
+needs a Vulkan pipeline for the active shaders and an image for the texture. [Surface layout](../runtime/gx2_surface.cpp)
+determines the size and alignment of each mip level. [Resource tracking](../runtime/gx2_vk_resources.cpp)
+connects the guest memory ranges to images and views. The renderer pulls vertex data from
+GPU buffers and binds sampled images by index. A render target can feed another draw
+as a texture before anything reaches the [display](#output-scaling).
+
+### When compilation blocks a draw
+
+![A worker builds a missing pipeline while the renderer retains draw inputs. A dependent scan copy waits for the draw. Reusing a ready pipeline skips the compile.](graphics-draw.svg)
+
+When a draw needs a new pipeline, the renderer keeps its inputs while a worker compiles
+the shaders and builds the pipeline. In this example the renderer needs to copy the
+result to a display buffer before the pipeline is ready. That copy has to wait for the
+draw to finish. A later draw that samples the same pixels would also have to wait.
+The bars show the order of events. Their lengths are illustrative.
+
 - `RECOMP_LATTE_SYNC_SHADERS=1` waits for the compile at each draw instead.
 - With or without that flag, stage and program caches in memory are bounded.
 - On devices with fast graphics pipeline linking, workers can build the vertex and fragment libraries

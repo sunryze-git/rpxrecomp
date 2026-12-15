@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="420" viewBox="0 0 880 420" role="img" aria-labelledby="title desc">
+  <title id="title">One 3 ms audio frame</title>
+  <desc id="desc">AX mixes voices into TV and GamePad buses. Each device has its own effects and final mix. The host folds both down to a single 48 kHz stereo stream.</desc>
+  <style>
+    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
+    .title { font-size: 24px; font-weight: bold }
+    .name { font-size: 18px; font-weight: bold }
+    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
+    .note { font-size: 15px; fill: #8b949e }
+    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
+    .guest { fill: #0f2238; stroke: #58a6ff }
+    .host { fill: #2b1d0e; stroke: #e3883e }
+    .plain { fill: #161b22; stroke: #6e7681 }
+    .rule { stroke: #6e7681 }
+    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    .dashed { stroke-dasharray: 5 5 }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="880" height="420" fill="#0d1117"/>
+  <text x="28" y="43" class="title" text-anchor="start">One 3 ms audio frame</text>
+  <text x="852" y="41" class="label" text-anchor="end">AX AUDIO</text>
+  <path class="rule" d="M28 63 L852 63"/>
+  <rect class="host" x="28" y="94" width="206" height="66"/>
+  <text x="131" y="123" class="name" text-anchor="middle" style="fill: #ffd9b3">Active voices</text>
+  <text x="131" y="145" class="note" text-anchor="middle" style="fill: #c9d1d9">Decode and resample</text>
+  <path class="wire" d="M238 127 H286"/>
+  <rect class="host" x="292" y="94" width="270" height="66"/>
+  <text x="427" y="123" class="name" text-anchor="middle" style="fill: #ffd9b3">Mix into buses</text>
+  <text x="427" y="145" class="note" text-anchor="middle" style="fill: #c9d1d9">Main and auxiliary sends</text>
+  <path class="wire" d="M427 164 V188 H216 V206"/>
+  <path class="wire" d="M427 188 H653 V206"/>
+  <rect class="plain" x="28" y="212" width="376" height="66"/>
+  <text x="216" y="241" class="name" text-anchor="middle" style="fill: #e6edf3">TV</text>
+  <text x="216" y="263" class="note" text-anchor="middle" style="fill: #c9d1d9">Auxiliary effects and final mix</text>
+  <rect class="plain" x="454" y="212" width="398" height="66"/>
+  <text x="653" y="241" class="name" text-anchor="middle" style="fill: #e6edf3">GamePad</text>
+  <text x="653" y="263" class="note" text-anchor="middle" style="fill: #c9d1d9">Auxiliary effects and final mix</text>
+  <path class="wire" d="M216 282 V302 H427 V322"/>
+  <path class="rule" fill="none" d="M653 282 V302 H427"/>
+  <rect class="host" x="292" y="328" width="270" height="66"/>
+  <text x="427" y="357" class="name" text-anchor="middle" style="fill: #ffd9b3">Stereo fold-down</text>
+  <text x="427" y="379" class="note" text-anchor="middle" style="fill: #c9d1d9">144 samples per channel</text>
+  <rect class="host" x="620" y="328" width="232" height="66"/>
+  <text x="736" y="357" class="name" text-anchor="middle" style="fill: #ffd9b3">SDL audio stream</text>
+  <text x="736" y="379" class="note" text-anchor="middle" style="fill: #c9d1d9">48 kHz, signed 16-bit</text>
+  <path class="wire" d="M566 361 H614"/>
+  <text x="620" y="105" class="label">MIX RATE</text>
+  <text x="620" y="131" class="note" style="fill: #c9d1d9">32 kHz · 96 samples</text>
+  <text x="620" y="154" class="note" style="fill: #c9d1d9">48 kHz · 144 samples</text>
+  <text x="28" y="352" class="label">BEFORE FOLD-DOWN</text>
+  <text x="28" y="378" class="note" style="fill: #c9d1d9">Publish DMA, run frame callbacks</text>
+</svg>

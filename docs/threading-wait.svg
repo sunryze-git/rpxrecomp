@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="373" viewBox="0 0 880 373" role="img" aria-labelledby="title desc">
+  <title id="title">Waking up on a busy core</title>
+  <desc id="desc">In this example B uses the core while A waits for an event. After notification A still has to wait until B releases the core.</desc>
+  <style>
+    text { font: 16px "Segoe UI", Arial, sans-serif; fill: #e6edf3 }
+    .title { font-size: 24px; font-weight: bold }
+    .name { font-size: 18px; font-weight: bold }
+    .label { font-size: 13px; font-weight: bold; letter-spacing: 1.6px; fill: #8b949e }
+    .note { font-size: 15px; fill: #8b949e }
+    .code { font: 15px "DejaVu Sans Mono", Consolas, monospace }
+    .guest { fill: #0f2238; stroke: #58a6ff }
+    .host { fill: #2b1d0e; stroke: #e3883e }
+    .plain { fill: #161b22; stroke: #6e7681 }
+    .rule { stroke: #6e7681 }
+    .wire { fill: none; stroke: #8b949e; stroke-width: 1.7; marker-end: url(#tip) }
+    .dashed { stroke-dasharray: 5 5 }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8 1.8 4Z" fill="#8b949e"/>
+    </marker>
+  </defs>
+  <rect width="880" height="373" fill="#0d1117"/>
+  <text x="28" y="43" class="title" text-anchor="start">Waking up on a busy core</text>
+  <text x="852" y="41" class="label" text-anchor="end">POWERPC THREADS</text>
+  <path class="rule" d="M28 63 L852 63"/>
+  <path class="wire" d="M176 104 H848"/>
+  <text x="308" y="130" class="note" text-anchor="middle" style="fill: #c9d1d9">A blocks</text>
+  <path class="rule dashed" d="M308 141 L308 322"/>
+  <text x="506" y="130" class="note" text-anchor="middle" style="fill: #c9d1d9">A notified</text>
+  <path class="rule dashed" d="M506 141 L506 322"/>
+  <text x="684" y="130" class="note" text-anchor="middle" style="fill: #c9d1d9">B releases core</text>
+  <path class="rule dashed" d="M684 141 L684 322"/>
+  <text x="28" y="180" class="name" text-anchor="start">Thread A</text>
+  <rect class="guest" x="176" y="154" width="132" height="42"/>
+  <text x="242" y="181" class="note" text-anchor="middle" style="fill: #cfe3ff">Running</text>
+  <rect class="plain" x="308" y="154" width="198" height="42"/>
+  <text x="407" y="181" class="note" text-anchor="middle" style="fill: #e6edf3">Wait on key</text>
+  <rect class="host" x="506" y="154" width="178" height="42"/>
+  <text x="595" y="181" class="note" text-anchor="middle" style="fill: #ffd9b3">Wait for core</text>
+  <rect class="guest" x="684" y="154" width="164" height="42"/>
+  <text x="766" y="181" class="note" text-anchor="middle" style="fill: #cfe3ff">Running</text>
+  <text x="28" y="240" class="name" text-anchor="start">Thread B</text>
+  <rect class="guest" x="308" y="214" width="376" height="42"/>
+  <text x="496" y="241" class="note" text-anchor="middle" style="fill: #cfe3ff">Running on the released core</text>
+  <text x="28" y="300" class="name" text-anchor="start">Core owner</text>
+  <rect class="plain" x="176" y="274" width="132" height="42"/>
+  <text x="242" y="301" class="note" text-anchor="middle" style="fill: #e6edf3">A</text>
+  <rect class="plain" x="308" y="274" width="376" height="42"/>
+  <text x="496" y="301" class="note" text-anchor="middle" style="fill: #e6edf3">B</text>
+  <rect class="plain" x="684" y="274" width="164" height="42"/>
+  <text x="766" y="301" class="note" text-anchor="middle" style="fill: #e6edf3">A</text>
+  <text x="28" y="348" class="note" text-anchor="start" style="fill: #c9d1d9">The event and the core have separate wait queues. A signal only wakes waiters on the matching key.</text>
+</svg>
