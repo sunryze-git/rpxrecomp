@@ -8,6 +8,13 @@ UCDB_REAL_FILES ?= ../build/dumps/console/system
 CXXFLAGS := -O1 -g -std=c++20 -Wall -I../runtime
 
 .PHONY: check check-latte-menu check-vulkan
+# A CPU readback inside a GPU-only scope fails the Vulkan checks. strict-readback turns it off itself
+# to cover the warning path. Cases with RECOMP_VK_READBACK_STRICT=0 still reach CPU fallbacks during
+# draws: format reinterpretation in sample_fast, and coverage reconciliation or target replacement in
+# color_fast.
+CHECK_VULKAN_TARGETS := check-vulkan check-vulkan-plan check-vulkan-raster check-vulkan-uma check-vulkan-hle \
+    check-draw-lookups check-vulkan-resources
+$(CHECK_VULKAN_TARGETS): export RECOMP_VK_READBACK_STRICT := 1
 .PHONY: check-vulkan-wsi
 check-vulkan-wsi: $(BUILD)/gx2_vk_display_test
 	python3 gx2_vk_wsi.py $< $(VK_ICDS)
@@ -28,9 +35,9 @@ $(BUILD)/gx2_vk_plan_test: gx2_vk_plan_test.cpp ../runtime/gx2_vk_plan.h
 check-vulkan: check-vulkan-raster
 .PHONY: check-vulkan-raster
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
-	RECOMP_VK_VALIDATION=1 $<
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $<
-	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_OPTIONAL=1 $<
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_LATTE_RENDER_SCALE=2 $<
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< cpu-target-rebind
 	RECOMP_VK_VALIDATION=1 $< render-scale
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< render-scale
@@ -49,51 +56,53 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 $< initial-color-clear
+	RECOMP_VK_VALIDATION=1 $< tbdr-render-passes
+	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< tbdr-render-passes
 	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
 	RECOMP_VK_VALIDATION=1 $< cube-address-fold
 	RECOMP_VK_VALIDATION=1 $< raster-registers
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< raster-registers
 	RECOMP_VK_VALIDATION=1 $< signed-viewport
-	RECOMP_VK_VALIDATION=1 $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthClamp $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp $< clip-control
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=depthClipEnable $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_EDS3=1 $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=depthClamp $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_HIDE=shaderClipDistance $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_SHADER_EMITTER=shaderc $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 RECOMP_VK_DISABLE_OPTIONAL=1 $< clip-control
 	RECOMP_VK_VALIDATION=1 $< shadow-lod-ops
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=direct $< shadow-lod-ops
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	RECOMP_VK_VALIDATION=1 $< sync-icon
 	RECOMP_VK_VALIDATION=1 $< async
-	RECOMP_VK_VALIDATION=1 $< async-full
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< async-full
 	RECOMP_VK_VALIDATION=1 $< surface-cache
 	RECOMP_VK_VALIDATION=1 $< bucket-cache
 	RECOMP_VK_VALIDATION=1 $< srgb-resolve
 	RECOMP_VK_VALIDATION=1 $< srgb-scan
 	RECOMP_VK_VALIDATION=1 $< degamma-srgb
-	RECOMP_VK_VALIDATION=1 $< cpu-target-write
-	RECOMP_VK_VALIDATION=1 $< cpu-target-same-value
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-target-write
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-target-same-value
 	RECOMP_VK_VALIDATION=1 $< cpu-restored-byte
 	RECOMP_VK_VALIDATION=1 $< cpu-target-rebind
-	RECOMP_VK_VALIDATION=1 $< offset-target-pending
-	RECOMP_VK_VALIDATION=1 $< offset-target-resident
-	RECOMP_VK_VALIDATION=1 $< offset-target-readback
-	RECOMP_VK_VALIDATION=1 $< offset-target-latest
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-pending
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-resident
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-readback
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< offset-target-latest
 	RECOMP_VK_VALIDATION=1 $< offset-target-reverse
 	RECOMP_VK_VALIDATION=1 $< target-format-alias
 	RECOMP_VK_VALIDATION=1 $< unannounced-cpu-write
-	RECOMP_VK_VALIDATION=1 $< subpage-cpu-write
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
 	RECOMP_VK_VALIDATION=1 $< shared-page-cpu-write
-	RECOMP_VK_VALIDATION=1 $< adjacent-target-store
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< adjacent-target-store
 	RECOMP_VK_VALIDATION=1 $< shrunk-target-coverage
 	RECOMP_VK_VALIDATION=1 $< foreground-free-area-discard
 	RECOMP_VK_VALIDATION=1 $< release-exited-process
-	RECOMP_VK_VALIDATION=1 $< global-uniform-sync
-	RECOMP_VK_VALIDATION=1 $< guest-thread-invalidate
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< global-uniform-sync
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< guest-thread-invalidate
 	RECOMP_VK_VALIDATION=1 $< bounded-target-hash
 	RECOMP_VK_VALIDATION=1 $< coalesced-target-scan
 	RECOMP_VK_VALIDATION=1 $< replaced-target-mips
@@ -114,7 +123,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< polygon-offset
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthBiasControl $< depth-array-views
 	RECOMP_VK_VALIDATION=1 $< masked-target-store
-	RECOMP_VK_VALIDATION=1 $< cpu-overlap-write
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< cpu-overlap-write
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy
@@ -127,13 +136,13 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< tiling-parity
 	RECOMP_VK_VALIDATION=1 $< texel-pipe-parity
 	RECOMP_VK_VALIDATION=1 $< depth-transcode
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< strict-readback
+	RECOMP_VK_VALIDATION=1 $< strict-readback
 	RECOMP_VK_VALIDATION=1 $< color-resolve
 	RECOMP_VK_VALIDATION=1 $< depth-readback
 	RECOMP_VK_VALIDATION=1 $< msaa-depth-readback
 	RECOMP_VK_VALIDATION=1 $< depth-clear-words
 	RECOMP_VK_VALIDATION=1 $< foreground-depth-words
-	RECOMP_VK_VALIDATION=1 $< depth-clear-replaced-target
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< depth-clear-replaced-target
 	RECOMP_VK_VALIDATION=1 $< foreground-surfaces
 	RECOMP_VK_VALIDATION=1 $< foreground-msaa
 	RECOMP_VK_VALIDATION=1 $< foreground-msaa-raw-depth
@@ -183,7 +192,7 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdResolveImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
 endif
 $(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile

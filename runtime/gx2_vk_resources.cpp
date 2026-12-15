@@ -81,15 +81,6 @@ inline bool same_mip_mapping(const Surface &a, const Surface &b) {
                                 !std::memcmp(a.mip_offsets, b.mip_offsets, sizeof(a.mip_offsets))));
 }
 
-// RECOMP_VK_GPU_DETILE=0 keeps guest texel loads on the CPU reference path.
-bool gpu_detile() {
-    static const bool enabled = [] {
-        const char *mode = std::getenv("RECOMP_VK_GPU_DETILE");
-        return !mode || std::string_view(mode) == "1";
-    }();
-    return enabled;
-}
-
 bool raw_color_transfer(const Surface &s) {
     const uint32_t base = s.format & 63;
     return !latte::packed_widths(base)[0] && (base < 0x2c || base > 0x2e) &&
@@ -331,6 +322,21 @@ void copy_planes(Recorder &r, const ImagePtr &from, const ImagePtr &to) {
         vkCmdCopyImage(r.commands(),from->handle,src,to->handle,dst,regions.size(),regions.data());
     }
 }
+}
+
+bool gpu_detile() {
+    static const bool enabled = [] {
+        const char *mode = std::getenv("RECOMP_VK_GPU_DETILE");
+        return !mode || std::string_view(mode) == "1";
+    }();
+    return enabled;
+}
+
+std::span<const ReadbackReason> gpu_readbacks() {
+    static constexpr ReadbackReason gpu[] = {ReadbackReason::StreamAlias, ReadbackReason::StreamOut};
+    static constexpr ReadbackReason cpu[] = {ReadbackReason::StreamAlias, ReadbackReason::StreamOut, ReadbackReason::CopyDepth,
+                                             ReadbackReason::Reinterpret, ReadbackReason::ReloadReconciled};
+    return gpu_detile() ? std::span<const ReadbackReason>(gpu) : std::span<const ReadbackReason>(cpu);
 }
 
 std::array<TextureSpan,2> surface_spans(const Surface &s) {
@@ -763,11 +769,9 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             }
             throw;
         }
-        VkImageSubresourceRange all{aspect,0,1,0,info.layers};
-        recorder.image_access(next,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkClearDepthStencilValue initial{1,0};
-        vkCmdClearDepthStencilImage(recorder.commands(),next->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
-        next->initial_clear = VkClearValue{.depthStencil = initial};
+        const VkClearValue initial{.depthStencil = {1,0}};
+        recorder.clear_image(next,{aspect,0,1,0,info.layers},initial);
+        next->initial_clear = initial;
         // A new host format at the same coverage keeps the drawn depth through its guest bytes.
         const bool transcoded = !compatible && t.image && t.layout.width == s.width && t.layout.height == s.height &&
             t.layout.aa == s.aa && transcode_depth(t,s,next,consume);
@@ -1404,11 +1408,17 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
     }
     std::vector<uint8_t> depth_values, stencils;
     const uint32_t depth_bytes = d16 ? 2 : 4;
+    // The CPU reads a linear destination directly, so a copy into one reads the depth back.
+    static constexpr ReadbackReason linear_copy[] = {ReadbackReason::CopyDepth};
+    const uint32_t tile_mode = to.tile_mode;
+    std::optional<NoReadbackScope> linear;
+    if (!depth_order && (tile_mode <= 1 || tile_mode == 16)) linear.emplace(linear_copy);
     if (mode & 4)
         depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,depth_bytes,reason ? reason : "copy_depth");
     // A source without stencil, like D16, copies zero stencil.
     if (stencil && (image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
-        stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1,"copy_depth_stencil");
+        stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1,
+                                           depth_order && reason ? reason : "copy_depth_stencil");
     else if (stencil)
         stencils.assign(size_t(image->extent.width)*image->extent.height,0);
     if (!depth_order) {

@@ -30,7 +30,7 @@ struct ImageInfo {
 struct ScaledCopy;
 
 enum class ReadbackReason {
-    Export, ProcessSave, StreamAlias, ForegroundScan, Capture, ReadImage, UiPixels, CopyDepth, Reinterpret,
+    Export, ProcessSave, StreamAlias, StreamOut, ForegroundScan, Capture, ReadImage, UiPixels, CopyDepth, Reinterpret,
     ReloadReconciled, Internal
 };
 inline constexpr size_t readback_reason_count = size_t(ReadbackReason::Internal) + 1;
@@ -50,6 +50,24 @@ public:
     NoReadbackScope(const NoReadbackScope &) = delete;
     NoReadbackScope &operator=(const NoReadbackScope &) = delete;
     static void check(ReadbackReason);
+};
+
+// A readback recorded and submitted without a wait. Its bytes are ready once that submission retires.
+class PendingReadback {
+    struct Buffer;
+    Device &device;
+    std::shared_ptr<Buffer> buffer;
+    uint64_t submission;
+    size_t bytes;
+    friend class Recorder;
+    PendingReadback(Device &, std::shared_ptr<Buffer>, uint64_t submission, size_t bytes);
+public:
+    ~PendingReadback();
+    PendingReadback(const PendingReadback &) = delete;
+    PendingReadback &operator=(const PendingReadback &) = delete;
+    bool ready() const;
+    // Waits for the submission when it has not retired yet.
+    std::vector<uint8_t> take();
 };
 
 struct TransferBuffer {
@@ -93,7 +111,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
-    // A fresh single-plane color target can defer this clear until its first layout transition.
+    // A fresh single-plane target can defer this clear until its first layout transition.
     std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
@@ -157,7 +175,8 @@ private:
     void validate(const ImagePtr &image) const;
     bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
                     VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0,
-                    VkRenderingAttachmentInfo *full_color = nullptr);
+                    VkRenderingAttachmentInfo *full_attachment = nullptr);
+    void record_clear(const ImagePtr &, VkImageSubresourceRange, const VkClearValue &);
     void transfer_pair(const ImagePtr &from, const ImagePtr &to);
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
     void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
@@ -188,6 +207,11 @@ public:
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
     std::vector<uint8_t> readback(const ImagePtr &image, ReadbackReason reason);
     std::vector<uint8_t> readback(const ImagePtr &image, const char *label = nullptr);
+    // An RGBA8 readback that submits without waiting.
+    std::shared_ptr<PendingReadback> readback_async(const ImagePtr &image, ReadbackReason reason);
+    // A clear of every aspect of a single-plane image waits for the image's next use, so a rendering
+    // scope covering the whole image can load the clear instead. Other clears record now.
+    void clear_image(const ImagePtr &, VkImageSubresourceRange, const VkClearValue &);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                                         uint32_t texel_bytes, ReadbackReason reason, const char *label = nullptr);
     std::vector<uint8_t> readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip,
@@ -224,8 +248,9 @@ public:
     // destination width must be even.
     void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
                       VkExtent2D src, VkExtent2D dst);
+    // A full_attachment covering the image's only plane can take its pending clear as a load clear.
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
-                            VkRenderingAttachmentInfo *full_color = nullptr);
+                            VkRenderingAttachmentInfo *full_attachment = nullptr);
     void flush_barriers();
     VkCommandBuffer commands();
     void retain(const std::shared_ptr<void> &resource);

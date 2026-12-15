@@ -31,16 +31,27 @@ struct Context {
     }
 };
 
-void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
-    if (!image) throw std::runtime_error(std::string("missing scan for ") + path);
-    auto bytes = recorder.readback(image, ReadbackReason::Capture);
+// A scan capture copies the image now and writes its PNG once the copy retires.
+struct Capture {
+    std::shared_ptr<PendingReadback> pixels;
+    VkExtent2D extent;
+    std::string path;
+};
+
+Capture capture(Recorder &recorder, const ImagePtr &image, std::string path) {
+    if (!image) throw std::runtime_error("missing scan for " + path);
+    return {recorder.readback_async(image, ReadbackReason::Capture), image->extent, std::move(path)};
+}
+
+void write_capture(Capture &shot) {
+    auto bytes = shot.pixels->take();
     // Physical TV/DRC displays ignore scanout alpha (XRGB8888); keep captured PNGs opaque.
     for (size_t i = 3; i < bytes.size(); i += 4) bytes[i] = 255;
+    const auto [width, height] = shot.extent;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
-        SDL_CreateSurfaceFrom(image->extent.width, image->extent.height, SDL_PIXELFORMAT_RGBA32,
-                              bytes.data(), image->extent.width * 4), SDL_DestroySurface);
-    if (!surface || !SDL_SavePNG(surface.get(), path)) throw std::runtime_error(SDL_GetError());
-    log_line("wrote %s (%ux%u)", path, image->extent.width, image->extent.height);
+        SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, bytes.data(), width * 4), SDL_DestroySurface);
+    if (!surface || !SDL_SavePNG(surface.get(), shot.path.c_str())) throw std::runtime_error(SDL_GetError());
+    log_line("wrote %s (%ux%u)", shot.path.c_str(), width, height);
 }
 
 std::deque<uint32_t> capture_frames() {
@@ -106,6 +117,14 @@ class Renderer final : public Backend {
         return uint64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
     }
     std::deque<uint32_t> shots = capture_frames();
+    std::deque<Capture> captures;
+    void write_captures(bool wait) {
+        while (!captures.empty() && (wait || captures.front().pixels->ready())) {
+            auto shot = std::move(captures.front());
+            captures.pop_front();
+            write_capture(shot);
+        }
+    }
     struct Tap { int x, y; unsigned frame; };
     struct Press { unsigned mask, frame; };
     std::vector<Tap> taps;
@@ -143,33 +162,6 @@ class Renderer final : public Backend {
                 c->recorder.finish(true);
             }
         }
-    }
-    ImagePtr clear_target(Context &c, const TextureView &view, bool discard) {
-        const auto scale = render_scale();
-        const auto mip = view.range.baseMipLevel;
-        const VkExtent2D extent{view.image->extent.width >> mip, view.image->extent.height >> mip};
-        if (!scale_size(extent, scale) || !scales(graphics.device, *view.image, scale)) return view.image;
-        auto copy = scaled_target(graphics.device, c.recorder, view.image, view.range, scale, discard);
-        scaled_drawn(view.image, view.range);
-        return copy;
-    }
-    void clear_depth_plane(Context &c, const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
-        auto layout = surface;
-        if (!(c.resources.supported_samples(c.resources.depth_format(layout.format),VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
-              (1u << std::min(uint32_t(layout.aa),3u)))) layout.aa = 0;
-        const uint32_t base_fmt = layout.format & 63;
-        const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
-        auto view = c.resources.depth(layout, layer, {}, full_clear);
-        auto image = clear_target(c, view, (mode & 3) == 3);
-        c.recorder.image_access(image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        view.range.aspectMask = (((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) &
-            image->info.aspects;
-        if (!view.range.aspectMask) return;
-        VkClearDepthStencilValue value{std::isnan(depth) ? 0.f : std::clamp(depth,0.f,1.f),stencil};
-        vkCmdClearDepthStencilImage(c.recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    &value,1,&view.range);
-        c.resources.written(surface,0,layer,true);
     }
     void script_input() {
         pad_script.apply(g_input.controller, frame);
@@ -217,6 +209,9 @@ public:
         if (std::exchange(shutdown_drained,true)) return;
         try { drain(); }
         catch (const std::exception &e) { log_line("Vulkan shutdown drain failed: %s",e.what()); }
+        try { write_captures(true); }
+        catch (const std::exception &e) { log_line("Vulkan capture failed: %s",e.what()); }
+        captures.clear();
     }
     void prepare_startup() override {
         RenderGuard guard(render_lock);
@@ -236,31 +231,14 @@ public:
         if (!buffer) return;
         const auto &cb = *host<ColorBuffer>(buffer);
         if (!cb.surface.image) return;
-        auto &c = context();
-        c.raster.flush();
-        auto target = c.resources.color(cb.surface, cb.view_mip, cb.view_first_slice, {}, true);
-        auto image = clear_target(c, target, true);
-        c.recorder.image_access(image, target.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkClearColorValue value{};
-        for (unsigned n = 0; n < 4; ++n) {
-            switch (numeric_class(target.image->format)) {
-            case abi::NumericClass::Float: value.float32[n] = rgba[n]; break;
-            case abi::NumericClass::UInt: value.uint32[n] = static_cast<uint32_t>(rgba[n]); break;
-            case abi::NumericClass::SInt: value.int32[n] = static_cast<int32_t>(rgba[n]); break;
-            }
-        }
-        vkCmdClearColorImage(c.recorder.commands(), image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &target.range);
-        c.resources.written(cb.surface,cb.view_mip,cb.view_first_slice);
+        context().raster.clear_color(cb.surface, cb.view_mip, cb.view_first_slice, rgba);
     }
     void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) override {
         RenderGuard guard(render_lock);
         if (!buffer || !(mode & 3)) return;
         const auto &db = *host<DepthBuffer>(buffer);
         if (!db.surface.image || db.view_first_slice >= db.surface.depth) return;
-        auto &c = context();
-        c.raster.flush();
-        clear_depth_plane(c,db.surface,db.view_first_slice,depth,stencil,mode);
+        context().raster.clear_depth(db.surface, db.view_first_slice, depth, stencil, mode);
     }
     void clear_depth_words(const Surface &s, uint32_t word, uint32_t layer) override {
         RenderGuard guard(render_lock);
@@ -268,22 +246,22 @@ public:
         if (!span.size) return;
         if (!mapped_memory(span.addr,span.size)) return;
         auto &c = context();
+        // The guest words change now, so the clear may not wait behind queued draws.
         c.raster.flush();
-        clear_depth_plane(c,s,layer,std::bit_cast<float>(word),0,1);
+        c.raster.clear_depth(s,layer,std::bit_cast<float>(word),0,1);
         c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(s,span,word));
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {
         RenderGuard guard(render_lock);
+        NoReadbackScope gpu_only(gpu_readbacks());
         auto &c = context();
         c.raster.flush();
         return c.resources.copy_depth(from,src_layer,to,dst_layer,mode,rect);
     }
     bool resolve_color(const Surface &from, const Surface &to, uint32_t width, uint32_t height) override {
         RenderGuard guard(render_lock);
-        auto &c = context();
-        c.raster.flush();
-        return c.resources.resolve_color(from,to,{width,height});
+        return context().raster.resolve_color(from,to,{width,height});
     }
     void copy_to_scan(uint32_t buffer, uint32_t target) override {
         RenderGuard guard(render_lock);
@@ -402,6 +380,7 @@ public:
         if (!src || !dst) return;
         const auto &from = *host<Surface>(src), &to = *host<Surface>(dst);
         if (!to.image) return;
+        NoReadbackScope gpu_only(gpu_readbacks());
         auto &c = context();
         if (c.resources.drawn_color(from) || c.resources.drawn_color(to)) c.raster.flush();
         const bool copied = c.resources.copy_surface(from,src_mip,src_layer,to,dst_mip,dst_layer);
@@ -515,14 +494,16 @@ public:
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();
             auto prefix = shots.empty() ? std::string("shot_") : "shot_" + std::to_string(frame) + "_";
-            capture(c.recorder, shown.images[display::kTv], shot_output_path(prefix + "tv.png").c_str());
-            capture(c.recorder, shown.images[display::kDrc], shot_output_path(prefix + "drc.png").c_str());
+            captures.push_back(capture(c.recorder, shown.images[display::kTv], shot_output_path(prefix + "tv.png")));
+            captures.push_back(capture(c.recorder, shown.images[display::kDrc], shot_output_path(prefix + "drc.png")));
             if (shots.empty()) {
+                write_captures(true);
                 guard.unlock();
                 display::quit(0);
                 return;
             }
         }
+        write_captures(false);
         draws = 0;
         draw_ns = 0;
         c.resources.next_frame();

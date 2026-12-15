@@ -43,6 +43,10 @@ std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
 std::atomic<unsigned> color_load_clears{};
+std::atomic<unsigned> depth_load_clears{}, depth_dropped_stores{}, color_dropped_stores{}, inline_resolves{};
+std::atomic<unsigned> transfer_depth_clears{}, transfer_resolves{};
+// While set, D per dispatch and R per rendering scope, in recording order.
+thread_local std::string *command_order{};
 std::atomic<float> last_min_depth{-1.f}, last_max_depth{-1.f};
 std::atomic<unsigned> depth_clip_states{}, depth_clip_disabled{};
 std::set<VkQueryPool> occlusion_pools;
@@ -81,9 +85,18 @@ void count_barrier(const VkDependencyInfo *info) {
 void count_render_scope(const VkRenderingInfo *info) {
     if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
     ++render_scopes;
-    for (unsigned i = 0; i < info->colorAttachmentCount; ++i)
-        if (info->pColorAttachments[i].imageView && info->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-            ++color_load_clears;
+    if (command_order) *command_order += 'R';
+    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
+        const auto &color = info->pColorAttachments[i];
+        if (!color.imageView) continue;
+        if (color.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++color_load_clears;
+        if (color.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) ++color_dropped_stores;
+        if (color.resolveImageView) ++inline_resolves;
+    }
+    if (const auto *depth = info->pDepthAttachment; depth && depth->imageView) {
+        if (depth->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++depth_load_clears;
+        if (depth->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) ++depth_dropped_stores;
+    }
 }
 // A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
 PFN_vkCmdPipelineBarrier2 barrier2_khr;
@@ -259,9 +272,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBindPipeline(VkCommandBuffer c
     if (pipeline == optimized_pipeline) ++optimized_binds;
     __real_vkCmdBindPipeline(cmd,point,pipeline);
 }
+extern "C" decltype(vkCmdClearDepthStencilImage) __real_vkCmdClearDepthStencilImage;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdClearDepthStencilImage(VkCommandBuffer cmd, VkImage image,
+    VkImageLayout layout, const VkClearDepthStencilValue *value, uint32_t count, const VkImageSubresourceRange *ranges) {
+    ++transfer_depth_clears;
+    __real_vkCmdClearDepthStencilImage(cmd,image,layout,value,count,ranges);
+}
+extern "C" decltype(vkCmdResolveImage) __real_vkCmdResolveImage;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdResolveImage(VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout,
+    VkImage to, VkImageLayout to_layout, uint32_t count, const VkImageResolve *regions) {
+    ++transfer_resolves;
+    __real_vkCmdResolveImage(cmd,from,from_layout,to,to_layout,count,regions);
+}
 extern "C" decltype(vkCmdDispatch) __real_vkCmdDispatch;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z) {
     ++compute_dispatches;
+    if (command_order) *command_order += 'D';
     __real_vkCmdDispatch(cmd,x,y,z);
 }
 #endif
@@ -641,6 +667,192 @@ void initial_color_clear() {
                 assert(std::equal(expected.begin(),expected.end(),pixels.begin() + 4*(y*32+x)));
             }
     }
+}
+
+// Clears and resolves wait in the draw batch. The scope after a full clear loads it, a scope whose depth
+// or samples the next use clears drops its store, and a multisampled scope resolves as it ends.
+void tbdr_render_passes() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    constexpr std::array<uint8_t,4> green{0,255,0,255}, red{255,0,0,255};
+#ifdef GX2_TEST_WRAP_PIPELINE
+    struct Counts { unsigned load_depth, drop_depth, load_color, drop_color, resolve_views, clears, resolves; };
+    const auto counts = [] {
+        return Counts{depth_load_clears, depth_dropped_stores, color_load_clears, color_dropped_stores,
+                      inline_resolves, transfer_depth_clears, transfer_resolves};
+    };
+    // Other render scales draw to scaled copies, so only native scopes keep these counts.
+    const auto expect = [](const Counts &before, const Counts &after, Counts delta) {
+        if (render_scale() != 1) return;
+        assert(after.load_depth - before.load_depth == delta.load_depth);
+        assert(after.drop_depth - before.drop_depth == delta.drop_depth);
+        assert(after.load_color - before.load_color == delta.load_color);
+        assert(after.drop_color - before.drop_color == delta.drop_color);
+        assert(after.resolve_views - before.resolve_views == delta.resolve_views);
+        assert(after.clears - before.clears == delta.clears);
+        assert(after.resolves - before.resolves == delta.resolves);
+    };
+#endif
+    const auto draw = [&](uint32_t width) {
+        state.scissor[2] = width;
+        raster.draw(state,4,3,0,0,0,1);
+    };
+
+    auto &depth = state.depth_buffer.surface;
+    depth = fixture_surface(0x30000,0x0e);
+    state.depth_set = state.depth_test = state.depth_write = true;
+    state.depth_func = 7;
+    const auto image = resources.depth(depth).image;
+    const auto format = image->format;
+    const auto read_depth = [&] {
+        return rec.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_texel_bytes(format),ReadbackReason::Internal);
+    };
+    // Left of x = 16 holds the drawn depth, the rest the given value.
+    const auto expect_depth = [&](float drawn, float rest) {
+        const auto plane = read_depth();
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x)
+                assert(depth_value(format,&plane[(y*32+x)*depth_texel_bytes(format)]) == (x < 16 ? drawn : rest));
+    };
+#ifdef GX2_TEST_WRAP_PIPELINE
+    auto before = counts();
+#endif
+    // The new depth target's initial clear loads with its first scope.
+    draw(32);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto first = counts();
+    assert(render_scale() != 1 || (first.load_depth - before.load_depth == 1 && first.clears == before.clears));
+#endif
+    const float z = depth_value(format,read_depth().data());
+    assert(z != 0.25f && z != 0.75f);
+    expect_depth(z,z);
+
+    // Draw, clear, draw in one batch: the clear replaces the first scope's depth unread.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    draw(32);
+    raster.clear_depth(depth,0,0.25f,0,3);
+    draw(16);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {1,1,0,0,0,0,0});
+#endif
+    expect_depth(z,0.25f);
+
+    // A clear with no draws before it still loads with the next scope, which keeps its store.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    raster.clear_depth(depth,0,0.75f,0,3);
+    draw(16);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {1,0,0,0,0,0,0});
+#endif
+    expect_depth(z,0.75f);
+
+    // A readback of a cleared target records the clear first.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    raster.clear_depth(depth,0,0.125f,0,3);
+    const auto cleared = read_depth();
+    for (size_t i = 0; i < cleared.size(); i += depth_texel_bytes(format)) assert(depth_value(format,&cleared[i]) == 0.125f);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {0,0,0,0,0,1,0});
+#endif
+
+    // Resolve, clear and draw a multisampled target in one batch.
+    state.depth_set = state.depth_test = state.depth_write = false;
+    regs.sample_log2 = 2;
+    auto &color = state.color_buffers[0].surface;
+    color = fixture_surface(0x40000,0x1a,2);
+    const auto resolved = fixture_surface(0x48000), later = fixture_surface(0x4c000);
+    const auto halves = [](const std::vector<uint8_t> &pixels, std::array<uint8_t,4> left, std::array<uint8_t,4> right) {
+        assert(pixels.size() == 32*32*4);
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                const auto &expected = x < 16 ? left : right;
+                assert(std::equal(expected.begin(),expected.end(),pixels.begin() + 4*(y*32+x)));
+            }
+    };
+    draw(32);
+    raster.flush();
+    assert(resources.drawn_color(color)->info.samples == VK_SAMPLE_COUNT_4_BIT);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    const float clear_red[4] = {1,0,0,1};
+    draw(32);
+    assert(raster.resolve_color(color,resolved,{32,32}));
+    raster.clear_color(color,0,0,clear_red);
+    draw(16);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {0,0,1,1,1,0,0});
+#endif
+    expect_rgba(rec.readback(resources.color(resolved).image),green);
+    // With no scope before it the resolve records on its own, and the samples it reads were stored.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    assert(raster.resolve_color(color,later,{32,32}));
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {0,0,0,0,0,0,1});
+#endif
+    halves(rec.readback(resources.color(later).image),green,red);
+    // A partial resolve stays a separate resolve after the scope, which keeps its samples.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    draw(32);
+    assert(raster.resolve_color(color,resolved,{16,32}));
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    expect(before, counts(), {0,0,0,0,0,0,1});
+#endif
+    expect_rgba(rec.readback(resources.color(resolved).image),green);
+
+    // A tiled texture load queued between two draws to one target records before their one scope.
+    regs.sample_log2 = 0;
+    color = fixture_surface(target);
+    gx2::Texture texture{};
+    texture.surface = fixture_surface(0xe3500000);
+    texture.surface.width = texture.surface.height = 512;
+    texture.surface.tile_mode = 4;
+    texture.surface.swizzle = 0x300;
+    gx2::calc_surface(texture.surface);
+    texture.view_num_mips = texture.view_num_slices = 1;
+    std::vector<uint8_t> texels(512*512*4);
+    for (size_t i = 0; i < texels.size(); ++i) texels[i] = (i ^ (i / 503)) & 255;
+    gx2::write_level(texture.surface,0,0,texels);
+    resources.invalidate(texture.surface.image,texture.surface.image_size);
+    draw(32);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    std::string order;
+    command_order = &order;
+#endif
+    draw(32);
+    const auto loaded = resources.sample(texture).image;
+    draw(16);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    command_order = nullptr;
+    if (render_scale() == 1) assert(order == (gpu_detile() ? "DR" : "R"));
+#endif
+    assert(rec.readback(loaded) == texels);
+    expect_rgba(rec.readback(resources.drawn_color(color)),green);
+    std::printf("tbdr-render-passes: clears load in scopes, dead stores dropped, resolves inline\n");
 }
 
 void inline_uniform_blocks() {
@@ -7777,6 +7989,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1],"surface-cache") || !strcmp(argv[1],"bucket-cache") ||
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
+                     !strcmp(argv[1],"tbdr-render-passes") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
                      !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
@@ -7904,6 +8117,7 @@ int main(int argc, char **argv) {
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
             else if (name == "initial-color-clear") initial_color_clear();
+            else if (name == "tbdr-render-passes") tbdr_render_passes();
             else if (name == "inline-uniform-blocks") inline_uniform_blocks();
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();

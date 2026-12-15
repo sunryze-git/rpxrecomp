@@ -11,6 +11,11 @@ namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
 abi::ViewClass texture_class(const Texture &texture);
 abi::NumericClass numeric_class(VkFormat format);
+// RECOMP_VK_GPU_DETILE=0 keeps guest texel loads on the CPU reference path.
+bool gpu_detile();
+// The readbacks GPU-only work may make: stream-out results the guest reads at once, and the CPU tiling
+// path when gpu_detile() is off.
+std::span<const ReadbackReason> gpu_readbacks();
 std::array<TextureSpan,2> surface_spans(const Surface &surface);
 bool overlaps(TextureSpan a, TextureSpan b);
 struct TextureView {
