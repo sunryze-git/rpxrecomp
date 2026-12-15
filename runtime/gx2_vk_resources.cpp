@@ -421,7 +421,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         (t.image->format == format || t.image->info.alternate == format);
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, false, false);
+            store_target(t, t.layout, false, false,{},"reload_incompatible");
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
@@ -441,7 +441,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         if (consume) consume();
         auto old_mips = t;
         old_mips.planes.erase_zero_mip();
-        store_target(old_mips,old_mips.layout,false,false);
+        store_target(old_mips,old_mips.layout,false,false,{},"remapped_mips");
         t.owned = std::move(old_mips.owned);
     }
     const bool prefix = compatible && !remapped && layer < s.depth && array_prefix(t.layout,s);
@@ -677,7 +677,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         t.layout.aa == s.aa;
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, true, false);
+            store_target(t, t.layout, true, false,{},"reload_incompatible");
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
@@ -933,7 +933,7 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
     if (!dropped.ranges.empty()) {
         const auto limits = dropped.parts();
         if (consume) consume();
-        store_target(t,t.layout,depth,false,limits);
+        store_target(t,t.layout,depth,false,limits,"reconcile_coverage");
         for (auto part : limits) t.owned.remove(part);
         ++target_version_epoch;
     }
@@ -1020,7 +1020,7 @@ ImagePtr Resources::drawn_color(const Surface &s) {
     auto it = colors.find(s.image);
     if (it == colors.end() || !it->second.revision) return nullptr;
     if (!it->second.reload) return it->second.image;
-    store_target(it->second,it->second.layout,false,false);
+    store_target(it->second,it->second.layout,false,false,{},"drawn_color_reload");
     return nullptr;
 }
 
@@ -1164,8 +1164,8 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         src_layer = 0;
     }
     std::vector<uint8_t> depth_values, stencils;
-    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4);
-    if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1);
+    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4,"copy_depth");
+    if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1,"copy_depth_stencil");
     if (!depth_order) {
         // write_level rewrites the slice, including untouched pixels and channels.
         // Its read-modify-write must start with the latest bytes of every overlapping target.
@@ -1175,7 +1175,7 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
             for (auto key : keys) {
                 auto &target = targets.at(key);
                 if (target.owned.overlaps(destination) &&
-                    !store_target(target,target.layout,depth,false,std::span(&destination,1))) return false;
+                    !store_target(target,target.layout,depth,false,std::span(&destination,1),"copy_depth_preserve")) return false;
             }
             return true;
         };
@@ -1231,7 +1231,7 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
 }
 
 bool Resources::store_target(Target &target, const Surface &s, bool depth, bool exported,
-                             std::span<const TextureSpan> limits) {
+                             std::span<const TextureSpan> limits, const char *reason) {
     // An export keeps this target's bytes but must not hide the CPU's writes to other targets.
     auto claim_spans = [&] {
         for (auto span : surface_spans(s))
@@ -1295,7 +1295,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
                 if (!copy_color(source,plane,mip,layer,0,0,source->extent)) return false;
                 src_layer = 0;
             }
-            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8);
+            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
             MemoryScope scope(shadow_base);
             write_level(s,mip,layer,rows);
         }
@@ -1460,7 +1460,7 @@ void Resources::store_surface(const Surface &s) {
     if (it == targets.end()) return;
     // A target the CPU claimed bytes of stores the rest in its own layout, as the claim's guest bytes use it.
     auto &target = it->second;
-    if (store_target(target,target.reload ? target.layout : s,s.use & 4,true)) {
+    if (store_target(target,target.reload ? target.layout : s,s.use & 4,true,{},"store_surface")) {
         target.saved_hash = guest_contents(target.layout);
         ++target_version_epoch;
     }
@@ -1481,7 +1481,7 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
     collect(depths,true);
     std::ranges::sort(saved,{},[](auto item) { return item.first->revision; });
     for (auto [target,depth] : saved)
-        target->saved_hash = store_target(*target,target->layout,depth,true) ? guest_contents(target->layout) : std::nullopt;
+        target->saved_hash = store_target(*target,target->layout,depth,true,{},"store_surfaces") ? guest_contents(target->layout) : std::nullopt;
     std::vector<MultisampleBacking> multisample;
     for (auto [target,depth] : saved) {
         if (!target->saved_hash || target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) continue;
@@ -1651,7 +1651,7 @@ void Resources::reload_target(Target &target, bool depth) {
 
 void Resources::reload_reconciled(Target &target, bool depth) {
     if (!target.reload) return;
-    store_target(target,target.layout,depth,false);
+    store_target(target,target.layout,depth,false,{},"reload_reconciled");
     (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
     reload_target(target,depth);
     target.reload = false;
@@ -1675,7 +1675,7 @@ void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
     collect(depths,true);
     std::ranges::sort(aliased,{},[](auto item) { return item.first->revision; });
     for (auto [target,depth] : aliased)
-        if (!store_target(*target,target->layout,depth,true)) throw std::invalid_argument("stream alias format");
+        if (!store_target(*target,target->layout,depth,true,{},"stream_alias")) throw std::invalid_argument("stream alias format");
 }
 
 void Resources::reload_stream(std::span<const TextureSpan> ranges) {
@@ -2534,7 +2534,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         // Store only the producers' bytes this texture reads.
         std::ranges::sort(producers,{},order);
         for (auto [target,depth] : producers)
-            if (!store_target(*target,target->layout,depth,false,spans))
+            if (!store_target(*target,target->layout,depth,false,spans,"reinterpret"))
                 throw std::invalid_argument("unsupported render target reinterpretation");
     }
     bool guest_dirty = false;
@@ -3345,7 +3345,7 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
             continue;
         }
         // A multisample image cannot load guest memory. Store what it still owns and drop it.
-        if (!covered) store_target(*target,s,depth,false);
+        if (!covered) store_target(*target,s,depth,false,{},"msaa_evict");
         (depth ? previous_depths : previous_colors).erase(base);
         (depth ? depth_index : color_index).erase(s);
         (depth ? depths : colors).erase(base);

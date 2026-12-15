@@ -162,7 +162,7 @@ public:
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
     std::vector<uint8_t> readback(const ImagePtr &image);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
-                                        uint32_t texel_bytes);
+                                        uint32_t texel_bytes, const char *reason = nullptr);
     VkSemaphore acquire_semaphore();
     // Transfer ownership of an acquired signal to the failed swapchain generation.
     VkSemaphore abandon_acquire() noexcept;

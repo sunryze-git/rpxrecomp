@@ -405,7 +405,8 @@ private:
     // An export writes the owned bytes the guest asked for. Other stores first give up pages the CPU wrote
     // since the last check, as heap reuse can skip the invalidate. Limits restrict the store to the owned
     // bytes inside them.
-    bool store_target(Target &, const Surface &, bool depth, bool exported, std::span<const TextureSpan> limits = {});
+    bool store_target(Target &, const Surface &, bool depth, bool exported,
+                      std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
     void reload_target(Target &, bool depth);
     void reload_reconciled(Target &, bool depth);
     uint64_t frame = 1, revision = 0;

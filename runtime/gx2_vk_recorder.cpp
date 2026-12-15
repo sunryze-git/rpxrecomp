@@ -6,10 +6,16 @@
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <new>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -719,11 +725,32 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
 std::vector<uint8_t> Recorder::readback(const ImagePtr &image) {
     validate(image);
     if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");
-    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,"readback");
+}
+
+static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint32_t height,
+                          VkFormat format, uint32_t mip, uint32_t layer_index) {
+    if (bytes <= 64 * 1024) return;
+    const char *log = std::getenv("RECOMP_LATTE_LOG_READBACKS");
+    if (!reason) reason = "readback_plane";
+    if (!log || std::strcmp(log,"1") != 0) {
+        if (bytes <= 256 * 1024) return;
+        using Key = std::tuple<std::string,uint32_t,uint32_t,VkFormat>;
+        static std::map<Key,Uint64> warnings;
+        static std::mutex mutex;
+        std::lock_guard lock(mutex);
+        const auto now = SDL_GetTicks();
+        auto [it, inserted] = warnings.try_emplace(Key{reason,width,height,format},now);
+        if (!inserted && now - it->second < 1000) return;
+        it->second = now;
+    }
+    std::fprintf(stderr,"Vulkan warning: large CPU readback (%zu KiB) reason=%s %ux%u fmt=%d mip=%u layer=%u\n",
+                 bytes / 1024,reason,width,height,int(format),mip,layer_index);
 }
 
 std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
-                                               uint32_t mip, uint32_t layer_index, uint32_t texel_bytes) try {
+                                               uint32_t mip, uint32_t layer_index, uint32_t texel_bytes,
+                                               const char *reason) try {
     validate(image);
     if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
         image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
@@ -731,6 +758,7 @@ std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspe
     if (drain_draws) drain_draws();
     const uint32_t width = std::max(1u,image->extent.width >> mip), height = std::max(1u,image->extent.height >> mip);
     const size_t bytes = size_t(width) * height * texel_bytes;
+    warn_readback(bytes,reason,width,height,image->format,mip,layer_index);
     auto [chunk, offset] = begin().allocate(bytes,true);
     image_access(image,{image->info.aspects,mip,1,layer_index,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferImageCopy region{};
