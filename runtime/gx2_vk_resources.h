@@ -244,6 +244,8 @@ class Resources {
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
         bool invalidated{};
+        // Depth tile order of a shadow texture's guest upload.
+        bool depth_order{};
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;

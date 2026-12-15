@@ -314,8 +314,8 @@ void submit(latte::Processor &cp, const std::vector<uint32_t> &commands, bool fl
     ++frame;
     if (flip) latte::present();
 }
-void submit_triangle(latte::Processor &cp, bool green, unsigned edge_samples = 0,
-                     uint32_t output = target, bool flip = true) {
+std::vector<uint32_t> triangle_commands(bool green, unsigned edge_samples = 0, uint32_t output = target,
+                                        uint32_t width = 32) {
     constexpr uint32_t export_done = (0x28u << 23) | (1u << 21);
     gpu_word(ps, 0);
     gpu_word(ps + 4, export_done | (green ? 4 | 5 << 3 : 5 | 4 << 3) | (4 << 6) | (5 << 9));
@@ -330,7 +330,7 @@ void submit_triangle(latte::Processor &cp, bool green, unsigned edge_samples = 0
     reg(0x28238, 0xF);
     reg(0x28808, 0x00CC0000);
     reg(0x28C04, edge_samples);
-    reg(0x28244, (32 << 16) | 32);
+    reg(0x28244, (32 << 16) | width);
     for (uint32_t addr : {0x2843C, 0x28440, 0x28444, 0x28448}) reg(addr, std::bit_cast<uint32_t>(16.f));
     reg(0x28818, 0x0F);
     reg(0x28894, fs >> 8); reg(0x28898, 4);
@@ -341,7 +341,11 @@ void submit_triangle(latte::Processor &cp, bool green, unsigned edge_samples = 0
     reg(resource, positions); reg(resource + 4, 23); reg(resource + 8, 8 << 8); reg(resource + 24, 3u << 30);
     reg(0x8958, 4);
     commands.insert(commands.end(), {0xC0012D00, 3, 2});
-    submit(cp, commands, flip);
+    return commands;
+}
+void submit_triangle(latte::Processor &cp, bool green, unsigned edge_samples = 0,
+                     uint32_t output = target, bool flip = true) {
+    submit(cp, triangle_commands(green, edge_samples, output), flip);
 }
 
 void draw(latte::Processor &cp, bool green, unsigned edge_samples = 0) {
@@ -1331,6 +1335,64 @@ void shadow_draws() {
 #endif
 }
 
+// A non-comparison TEX of a depth target honors the descriptor's DST_SEL.
+void depth_component_maps() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 32;
+    // SAMPLE reads the texel at (0,0) and exports it.
+    gpu_word(ps,2); gpu_word(ps+4,1u<<23);
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    gpu_word(ps+16,0x10); gpu_word(ps+20,(0x688u<<9) | (0xfu<<28));
+    gpu_word(ps+24,0x924u<<20); gpu_word(ps+28,0);
+    state.pixel_texture_set[0] = true;
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.surface = fixture_surface(0x24000,0xe);
+    auto target = resources.depth(tex.surface,0,{},true);
+    rec.image_access(target.image,target.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkClearDepthStencilValue value{0.2f,0};
+    vkCmdClearDepthStencilImage(rec.commands(),target.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                &value,1,&target.range);
+    resources.written(tex.surface,0,0,true);
+    const auto &out = state.color_buffers[0].surface;
+    const std::pair<uint32_t,std::array<uint8_t,4>> maps[] = {
+        {0x00010203u,{51,0,0,255}}, {0x00000000u,{51,51,51,51}}, {0x05000400u,{255,51,0,51}},
+    };
+    for (auto [map,rgba] : maps) {
+        tex.component_map = map;
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),rgba);
+    }
+}
+
+// A depth compare reads only the red channel of a custom border, which maps to a fixed border.
+void shadow_border_colors() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    // CLAMP_BORDER on every axis, a custom border color and LESS.
+    const uint32_t words[3] = {6u | (6u << 3) | (6u << 6) | (3u << 22) | (VK_COMPARE_OP_LESS << 26), 0, 0};
+    const std::pair<std::array<float,4>,uint32_t> borders[] = {
+        {{1,0,0,0},2}, {{1,0,0,1},2}, {{0,1,1,0},1}, {{0,0,0,0},1},
+    };
+    for (auto [color,kind] : borders) {
+        std::array<uint32_t,4> bits;
+        for (unsigned i = 0; i < 4; ++i) bits[i] = std::bit_cast<uint32_t>(color[i]);
+        const auto resolved = resources.resolve_sampler(words,true,true,false,false,0x00010203u,bits.data());
+        assert(resolved.hw_border && !resolved.soft_border && (resolved.key.flags >> 4 & 3) == kind);
+        resources.sampler(resolved.key);
+    }
+}
+
 // Compare and gradient TEX variants pick level 0 (0.0) or level 1 (1.0) by where they read the LOD.
 void shadow_lod_ops() {
     using namespace gx2::vk;
@@ -1386,6 +1448,254 @@ void shadow_lod_ops() {
         const uint8_t v = c.one ? 255 : 0;
         expect_rgba(pixels,{v,v,v,v});
     }
+}
+
+// Behavior measured on a Wii U console. Shaders write to an RGBA32F target or export a 0/1 result.
+namespace hw {
+constexpr uint32_t export_rgba = (0x28u << 23) | (1u << 21) | (1u << 3) | (2u << 6) | (3u << 9);
+uint32_t alu_w0(uint32_t s0, uint32_t c0, uint32_t s1, uint32_t c1, bool last) {
+    return (s0 & 0x1FFu) | ((c0 & 3u) << 10) | ((s1 & 0x1FFu) << 13) | ((c1 & 3u) << 23) | (last ? (1u << 31) : 0u);
+}
+uint32_t alu_op2(uint32_t op, uint32_t dst, uint32_t ch) {
+    return ((op & 0x7FFu) << 7) | (1u << 4) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
+}
+uint32_t f(float v) { return std::bit_cast<uint32_t>(v); }
+void write_ps(gx2::ShaderRegisters &regs, const std::vector<uint32_t> &words) {
+    for (size_t i = 0; i < words.size(); ++i) gpu_word(ps + 4*uint32_t(i), words[i]);
+    regs.ps_size = uint32_t(words.size()*4);
+}
+void expect_f32(const std::vector<uint8_t> &pixels, std::array<float,4> want, float tolerance, const char *what) {
+    assert(pixels.size() == 32*32*16);
+    for (size_t i = 0; i < pixels.size(); i += 16) {
+        float got[4];
+        std::memcpy(got,pixels.data()+i,16);
+        for (unsigned k = 0; k < 4; ++k) {
+            if (!(std::abs(got[k] - want[k]) <= tolerance)) {
+                std::fprintf(stderr,"%s pixel %zu: %g %g %g %g, expected %g %g %g %g\n",what,i/16,
+                             got[0],got[1],got[2],got[3],want[0],want[1],want[2],want[3]);
+                assert(false);
+            }
+        }
+    }
+}
+
+// SIN and COS take revolutions.
+void transcendental_turns() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    struct Op { uint32_t op; float in, out; };
+    const std::array<std::array<Op,4>,2> cases{{
+        {{{0x6E,0.25f,1.f}, {0x6F,0.25f,0.f}, {0x6E,0.5f,0.f}, {0x6F,0.5f,-1.f}}},
+        {{{0x6E,1.25f,1.f}, {0x6E,-0.25f,-1.f}, {0x6E,1.5707963f,-0.430300742f}, {0x6F,0.f,1.f}}},
+    }};
+    auto &out = state.color_buffers[0].surface;
+    for (unsigned n = 0; n < cases.size(); ++n) {
+        // One transcendental per group, each with its argument as a literal.
+        std::vector<uint32_t> words{2, (8u << 26) | (7u << 18), 0, export_rgba};
+        for (unsigned k = 0; k < 4; ++k)
+            words.insert(words.end(), {alu_w0(253,0,248,0,true), alu_op2(cases[n][k].op,0,k), f(cases[n][k].in), 0});
+        write_ps(regs,words);
+        out = fixture_surface(0x40000,0x23);
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        std::array<float,4> want;
+        for (unsigned k = 0; k < 4; ++k) want[k] = cases[n][k].out;
+        // Vulkan bounds sin and cos to 2^-11 absolute error.
+        expect_f32(rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16),want,5e-4f,"SIN/COS");
+    }
+}
+
+// 0x19 keeps the 2-bit field in w and 0x1B in x. The 2-bit field always reads unsigned.
+void packed_vertex_formats() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t packed_fs = fs + 0x100, packed = positions + 0x100;
+    // Position from resource 160 into R1, the packed attribute from resource 161 into R2.
+    std::memcpy(ram+packed_fs,ram+fs,32);
+    gpu_word(packed_fs+4,(2u << 23) | (1u << 21) | (1u << 10));
+    gpu_word(packed_fs+32,161 << 8);
+    gpu_word(packed_fs+40,2u << 16);
+    gpu_word(packed_fs+44,0);
+    regs.fs_size = 48;
+    state.fetch_shader = packed_fs;
+    regs.vs[16] = 2;
+    regs.vs[18] = 1;
+    // Export the position, then R2 as PARAM0 with semantic 7, read flat into PS R0.
+    constexpr uint32_t packed_vs = vs + 0x100;
+    gpu_word(packed_vs,0); gpu_word(packed_vs+4,0x13u << 23);
+    gpu_word(packed_vs+8,60 | (1 << 13) | (1 << 15)); gpu_word(packed_vs+12,(0x27u << 23) | (1 << 3) | (4 << 6) | (5 << 9));
+    gpu_word(packed_vs+16,(2 << 13) | (2 << 15)); gpu_word(packed_vs+20,export_rgba);
+    regs.vs_size = 24;
+    state.vertex_shader = packed_vs;
+    regs.vs[4] = 7 | (99 << 8) | (99 << 16) | (99u << 24);
+    regs.ps[4] = 1;
+    regs.ps[5] = 7 | (1 << 10);
+    write_ps(regs,{0,export_rgba});
+    state.attrib_buffers[1] = {packed,12,4};
+    enum Number { Unorm, Snorm, Sscaled };
+    struct Case { uint32_t format, word; Number number; std::array<float,4> want; };
+    // 0x19: x 511, y -512 (512 unsigned), z 1, w 2. 0x1B: x 3, y 511, z -512, w 1.
+    const uint32_t w19 = 511 | (0x200 << 10) | (1 << 20) | (2u << 30);
+    const uint32_t w1b = 3 | (511 << 2) | (0x200 << 12) | (1u << 22);
+    const Case cases[] = {
+        {0x19,w19,Unorm,{511/1023.f,512/1023.f,1/1023.f,2/3.f}},
+        {0x19,w19,Snorm,{1.f,-1.f,1/511.f,2/3.f}},
+        {0x19,w19,Sscaled,{511.f,-512.f,1.f,2.f}},
+        {0x19,w19 | (3u << 30),Snorm,{1.f,-1.f,1/511.f,1.f}},
+        {0x19,w19 | (3u << 30),Sscaled,{511.f,-512.f,1.f,3.f}},
+        {0x1B,w1b,Unorm,{1.f,511/1023.f,512/1023.f,1/1023.f}},
+        {0x1B,w1b,Snorm,{1.f,1.f,-1.f,1/511.f}},
+        {0x1B,w1b,Sscaled,{3.f,511.f,-512.f,1.f}},
+        {0x1B,(w1b & ~3u) | 2,Snorm,{2/3.f,1.f,-1.f,1/511.f}},
+        {0x1B,(w1b & ~3u) | 2,Sscaled,{2.f,511.f,-512.f,1.f}},
+    };
+    auto &out = state.color_buffers[0].surface;
+    for (const Case &c : cases) {
+        const uint32_t number = c.number == Sscaled ? 2 : 0, sign = c.number != Unorm;
+        gpu_word(packed_fs+36,(c.format << 22) | (number << 28) | (sign << 30) | 1 | (1 << 12) | (2 << 15) | (3 << 18));
+        for (unsigned n = 0; n < 3; ++n) st32(packed+4*n,c.word);
+        resources.invalidate(packed,12);
+        out = fixture_surface(0x40000,0x23);
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_f32(rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16),c.want,1e-6f,"packed vertex format");
+    }
+}
+
+// The TEX instruction LOD bias (word 1 bits 21-27, sixteenths) adds to the computed, explicit or operand LOD.
+void tex_lod_bias() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // Level 0 holds 0.0 and level 1 holds 1.0.
+    auto &tex = state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0xe);
+    tex.surface.mip_levels = 2;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0);
+    for (uint32_t i = 0; i < tex.surface.mipmap_size; i += 4) gpu_word(tex.surface.mipmaps+i,0x3f800000);
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    resources.invalidate(tex.surface.mipmaps,tex.surface.mipmap_size);
+    tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    // Point mip filter with a maximum LOD of one; sampler 0 compares with LESS.
+    state.pixel_samplers[0][0] = (VK_COMPARE_OP_LESS << 26) | (1u << 17);
+    state.pixel_samplers[1][0] = 1u << 17;
+    state.pixel_samplers[0][1] = state.pixel_samplers[1][1] = 64u << 10;
+    // R1 = gl_FragCoord, so R2.xy = R1.xy / 32 computes LOD 0 on the 32x32 level.
+    regs.ps[2] = (1u << 8) | (1u << 10);
+    const auto &out = state.color_buffers[0].surface;
+    auto sel = [](unsigned x, unsigned y, unsigned z, unsigned w) { return x | (y << 3) | (z << 6) | (w << 9); };
+    struct Case { uint32_t op, bias; unsigned z, w; bool one; };
+    // Selects 4 and 5 read 0.0 and 1.0. Compare ops take the reference (0.0) from w and an LOD or bias from z.
+    const Case cases[] = {
+        {0x10,0,4,4,false}, {0x10,16,4,4,true}, {0x10,0x70,4,4,false},
+        {0x11,16,4,4,true}, {0x11,0x70,4,5,false}, {0x11,0x74,4,5,false}, {0x11,4,4,5,true},
+        {0x12,16,4,4,true}, {0x12,0x70,4,5,false}, {0x12,0,4,5,true},
+        {0x18,0,4,4,false}, {0x18,16,4,4,true},
+        {0x19,16,4,4,true}, {0x19,0x70,5,4,false},
+        {0x1A,16,4,4,true}, {0x1A,0x70,5,4,false},
+    };
+    for (const Case &c : cases) {
+        const bool compare = c.op >= 0x18;
+        write_ps(regs,{
+            3, (8u << 26) | (2u << 18), 6, 1u << 23, 0, export_rgba,
+            alu_w0(1,0,253,0,false), alu_op2(0x01,2,0), alu_w0(1,1,253,0,true), alu_op2(0x01,2,1), f(1/32.f), 0,
+            c.op | (2u << 16), (0x688u << 9) | (c.bias << 21) | (0xfu << 28),
+            ((compare ? 0u : 1u) << 15) | (sel(0,1,c.z,c.w) << 20), 0,
+        });
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        const uint8_t v = c.one ? 255 : 0;
+        expect_rgba(rec.readback(resources.drawn_color(out)),{v,v,v,v});
+    }
+}
+
+// SAMPLE_C routes its result through the component map as red, with green, blue and alpha reading 0.
+// D16 clamps the reference to [0, 1]; D32F compares it unclamped.
+void compare_results() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    const auto &out = state.color_buffers[0].surface;
+    struct Case { uint32_t format; float depth, dref; uint32_t func, map; std::array<uint8_t,4> want; };
+    constexpr uint32_t rrrr = 0, r001 = 0x00040405;
+    const Case cases[] = {
+        {0x0e,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,rrrr,{0,0,0,0}},
+        {0x05,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,rrrr,{255,255,255,255}},
+        {0x0e,0.f,-0.5f,VK_COMPARE_OP_GREATER_OR_EQUAL,rrrr,{0,0,0,0}},
+        {0x05,0.f,-0.5f,VK_COMPARE_OP_GREATER_OR_EQUAL,rrrr,{255,255,255,255}},
+        {0x0e,1.f,0.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{255,0,0,255}},
+        {0x0e,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{0,0,0,255}},
+        {0x05,1.f,0.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{255,0,0,255}},
+    };
+    uint32_t address = 0x20000;
+    for (const Case &c : cases) {
+        // R1.w = dref, then SAMPLE_C R0 = compare(tex0(0, 0), R1.w).
+        write_ps(regs,{
+            3, (8u << 26) | (1u << 18), 6, 1u << 23, 0, export_rgba,
+            alu_w0(253,0,248,0,true), alu_op2(0x19,1,3), f(c.dref), 0, 0, 0,
+            0x18 | (1u << 16), (0x688u << 9) | (0xfu << 28), (4u << 20) | (4u << 23) | (4u << 26) | (3u << 29), 0,
+        });
+        tex.surface = fixture_surface(address,c.format);
+        address += 0x2000;
+        const uint32_t word = c.format == 5 ? (c.depth ? 0xffffffffu : 0u) : f(c.depth);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,word);
+        resources.invalidate(tex.surface.image,tex.surface.image_size);
+        tex.component_map = c.map;
+        state.pixel_samplers[0][0] = c.func << 26;
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),c.want);
+    }
+}
+
+// CB_COLORn_INFO BLEND_BYPASS writes the shader color even while the target's blending is enabled.
+void blend_bypass(latte::Processor &cp) {
+    submit_triangle(cp,false);
+    for (bool bypass : {false,true}) {
+        // ZERO * source + ONE * destination keeps the red target while blending applies.
+        auto commands = triangle_commands(true);
+        commands.insert(commands.end()-3,{0x280A0/4,(0x1Au << 2) | (bypass ? 1u << 22 : 0u),
+                                          0x28808/4,0x00CC0100,0x28780/4,1u << 8});
+        submit(cp,commands);
+        expect_rgba(gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]),
+                    bypass ? std::array<uint8_t,4>{0,255,0,255} : std::array<uint8_t,4>{255,0,0,255});
+    }
+    cp.write(0x28780,0);
+    cp.write(0x28808,0x00CC0000);
+}
+}
+
+void hardware_measurements(latte::Processor &cp) {
+    hw::transcendental_turns();
+    hw::packed_vertex_formats();
+    hw::tex_lod_bias();
+    hw::compare_results();
+    hw::blend_bypass(cp);
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -2505,6 +2815,41 @@ void scaled_depth() {
                     assert(!std::memcmp(&z[texel*to], &depth[texel*from], format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : texel));
                 }
         }
+    }
+}
+
+// A comparison sample settles a shadow map's scaled copy, texel for texel, and keeps it native.
+void native_shadow_maps() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    gx2::Texture tex{};
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.surface = fixture_surface(0x24000,0xe);
+    const auto image = resources.depth(tex.surface,0,{},true).image;
+    const VkImageSubresourceRange range{image->info.aspects,0,1,0,1};
+    resources.written(tex.surface,0,0,true);
+    assert(scales(device,*image,2));
+    const auto copy = scaled_target(device,rec,image,range,2);
+    scaled_drawn(image,range);
+    // The copy's draw: each native texel's value sits at the copy sample a downsample keeps.
+    std::vector<float> drawn(64*64,1.f), native(32*32);
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            drawn[(2*y+1)*64 + 2*x+1] = native[y*32+x] = float(y*32+x) / 1024;
+    rec.upload_plane(copy,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(image->format,drawn));
+    // A plain sample leaves the target scaled.
+    assert(resources.sample(tex).image == image && image->scaled && !image->no_scale);
+    assert(resources.sample(tex,true).image == image);
+    assert(image->no_scale && !image->scaled && !scales(device,*image,2));
+    const auto texel = depth_texel_bytes(image->format);
+    const auto z = rec.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,texel);
+    const uint32_t mask = image->format == VK_FORMAT_D24_UNORM_S8_UINT ? 0xffffffu : ~0u;
+    for (unsigned i = 0; i < native.size(); ++i) {
+        uint32_t word = 0;
+        std::memcpy(&word,&z[texel*i],texel);
+        assert((word & mask) == depth_word(image->format,native[i]));
     }
 }
 
@@ -4157,6 +4502,66 @@ void async_occlusion() {
     std::memcpy(&end,MEM(result+8),8);
     assert(end-begin == 32*32);
     submit(cp,{0xc0012000,0,0},false);
+}
+
+// Queries in one submission share its command buffer and still resolve to their own counts.
+void batched_occlusion() {
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },latte::render_draw,latte::invalidate_textures,
+                        latte::wait_work,latte::sample_occlusion,latte::submit_work,latte::completed_work,
+                        latte::invalidate_texture_cache,latte::queue_occlusion);
+    cp.write(0x287A0,255);
+    cp.write(0x2823C,UINT32_MAX);
+    constexpr uint32_t first = 0x5200, stride = 0x40, queries = 12;
+    const auto result = [](uint32_t i) { return first + i * stride; };
+    std::vector<uint32_t> commands;
+    // The last query wraps no draw.
+    for (uint32_t i = 0; i <= queries; ++i) {
+        std::fill_n(MEM(result(i))-1,kOcclusionBytes+2,uint8_t(0x6d));
+        commands.insert(commands.end(),{0xc0024600,0x115,result(i),0});
+        if (i < queries) std::ranges::copy(triangle_commands(true,0,target,i + 1),std::back_inserter(commands));
+        commands.insert(commands.end(),{0xc0024600,0x115,result(i) + 8,0});
+    }
+    const auto run = [&](const std::vector<uint32_t> &words) {
+        for (unsigned i = 0; i < words.size(); ++i) st32(0x3000 + 4*i, words[i]);
+        uint64_t stamp;
+        assert(cp.submit({ram + 0x3000, words.size()*4}, 0x20000000, stamp));
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        latte::Result state;
+        while ((state = cp.pump(100000)) != latte::Result::Idle) {
+            assert(state == latte::Result::Waiting && std::chrono::steady_clock::now() < deadline);
+            cp.publish_completed_writes();
+        }
+    };
+    latte::wait_work();
+    const uint64_t before = latte::completed_work();
+    run(commands);
+    latte::wait_work();
+    const uint64_t submissions = latte::completed_work() - before;
+    std::printf("%u occlusion queries in %llu submissions\n",queries + 1,(unsigned long long)submissions);
+    assert(submissions <= 2);
+    cp.publish_completed_writes();
+    for (uint32_t i = 0; i <= queries; ++i) expect_occlusion(result(i),i < queries ? (i + 1) * 32 : 0);
+
+    // Reading a result in the submission that queued it, and HINT_WAIT predication on it, wait for
+    // commands that were not submitted yet.
+    constexpr uint32_t scratch = 0x8500;
+    for (uint32_t i : {0u, 1u, queries}) std::fill_n(MEM(result(i))-1,kOcclusionBytes+2,uint8_t(0x6d));
+    commands = {0xc0024600,0x115,result(0),0};
+    std::ranges::copy(triangle_commands(true),std::back_inserter(commands));
+    commands.insert(commands.end(),{0xc0024600,0x115,result(0) + 8,0,
+                                    0xc0024600,0x115,result(queries),0,0xc0024600,0x115,result(queries) + 8,0,
+                                    0xc0043b00,1,result(0) + 12,0,scratch / 4,0,
+                                    0xc0012000,result(queries),(1u << 16) | 0x100 | 0x1000,
+                                    0xc0024600,0x115,result(1),0});
+    // The empty query predicates this draw out, so the query around it passes no samples.
+    std::ranges::copy(triangle_commands(true),std::back_inserter(commands));
+    commands.insert(commands.end(),{0xc0024600,0x115,result(1) + 8,0,0xc0012000,0,0});
+    run(commands);
+    cp.publish_completed_writes();
+    expect_occlusion(result(0),32*32);
+    expect_occlusion(result(1),0);
+    expect_occlusion(result(queries),0);
+    assert(cp.reg(scratch) >> 31);
 }
 
 void pipeline_libraries(latte::Processor &cp) {
@@ -8061,7 +8466,13 @@ int main(int argc, char **argv) {
             else if (name == "cube-array") cube_array();
             else if (name == "array-slice-2d-view") array_slice_2d_view();
             else if (name == "depth-clear-layers") { depth_clear_layers(1); depth_clear_layers(16); depth_clear_layers(1,true); }
-            else if (name == "depth-array-views") { target_array_views(true); shadow_draws(); depth_as_r16(); }
+            else if (name == "depth-array-views") {
+                target_array_views(true);
+                shadow_draws();
+                depth_component_maps();
+                shadow_border_colors();
+                depth_as_r16();
+            }
             else if (name == "color-array-views") { target_array_views(false); texel_reinterpret_gpu(); mip_texel_reinterpret_gpu(); depth_sampled_as_color(); }
             else if (name == "sparse-color-exports") sparse_color_exports(cp);
             else if (name == "polygon-offset") polygon_offset(cp);
@@ -8112,7 +8523,7 @@ int main(int argc, char **argv) {
             else if (name == "anisotropy") anisotropic_samplers();
             else if (name == "wireframe") wireframe_view(cp);
             else if (name == "draw-mask") draw_mask(cp);
-            else if (name == "scaled-depth") scaled_depth();
+            else if (name == "scaled-depth") { scaled_depth(); native_shadow_maps(); }
             else if (name == "fetch-formats") fetch_formats();
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
@@ -8123,6 +8534,7 @@ int main(int argc, char **argv) {
             else if (name == "raster-registers") raster_registers();
             else if (name == "signed-viewport") signed_viewport(cp);
             else if (name == "shadow-lod-ops") shadow_lod_ops();
+            else if (name == "hardware-measurements") hardware_measurements(cp);
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
@@ -8145,7 +8557,10 @@ int main(int argc, char **argv) {
             else if (name == "ordered-crops") ordered_crops(cp);
             else if (name == "completion-event") completion_event();
             else if (name == "occlusion-event") occlusion_event(cp);
-            else if (name == "async-occlusion") async_occlusion();
+            else if (name == "async-occlusion") {
+                async_occlusion();
+                batched_occlusion();
+            }
             else if (name == "pipeline-libraries") pipeline_libraries(cp);
             else if (name == "program-retention") program_retention(cp);
             else if (name == "clip-control") clip_control(cp);

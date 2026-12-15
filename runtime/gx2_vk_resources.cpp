@@ -2135,8 +2135,7 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
-    const uint32_t swizzle = (!allow_swizzle || aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
-        ? 0x00010203u : normalize_component_map(t.component_map);
+    const uint32_t swizzle = allow_swizzle ? normalize_component_map(t.component_map) : 0x00010203u;
     const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle);
     return {&i, h, sub, format};
 }
@@ -2150,8 +2149,7 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
-    const uint32_t swizzle = (!allow_swizzle || aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
-        ? 0x00010203u : normalize_component_map(t.component_map);
+    const uint32_t swizzle = allow_swizzle ? normalize_component_map(t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
     return {i, i->subview(format, vtype, sub, usage, swizzle), sub, format};
@@ -2600,7 +2598,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     sc_hash ^= sc_hash >> 16;
     auto &sc = sample_cache[sc_hash & 255u];
     const uint32_t *sh = reinterpret_cast<const uint32_t *>(&s);
-    if (sc.epoch == sample_cache_epoch && sc.comparison == comparison &&
+    if (sc.epoch == sample_cache_epoch && sc.comparison == comparison && (!comparison || sc.hdr_raw[7] == sh[7]) &&
         sc.component_map_raw == tex.component_map.raw &&
         sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
         sc.hdr_raw[1] == sh[1] && sc.hdr_raw[2] == sh[2] &&
@@ -2680,11 +2678,44 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (spans[1].size && entry.first->owned.overlaps(spans[1])))
             producers.push_back(entry);
     auto ds = depths.empty() ? depths.end() : depths.find(s.image);
-    if (!offset_alias && ds != depths.end() && ds->second.image && (comparison || classify(tex).aspect == abi::ViewAspect::Depth)) {
+    // The descriptor reads only levels and layers the depth target drew, in a shape its image can view.
+    const auto depth_view = [&] {
+        const auto &target = ds->second;
+        const auto &info = target.image->info;
+        const auto type = view_type(s);
+        const auto flat = [](VkImageViewType t) { return t == VK_IMAGE_VIEW_TYPE_2D || t == VK_IMAGE_VIEW_TYPE_2D_ARRAY; };
+        if (type != info.type && !(flat(type) && flat(info.type))) return false;
+        if (info.samples != VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) ||
+            s.width != target.layout.width || s.height != target.layout.height) return false;
+        const uint32_t first_mip = tex.view_first_mip, first_layer = tex.view_first_slice;
+        const uint32_t mip_end = first_mip + std::min(std::max(1u, uint32_t(tex.view_num_mips)),
+                                                      std::max(1u, uint32_t(s.mip_levels)));
+        const uint32_t layer_end = first_layer + (type == VK_IMAGE_VIEW_TYPE_2D ? 1u :
+            type == VK_IMAGE_VIEW_TYPE_CUBE ? 6u : std::max(1u, uint32_t(tex.view_num_slices)));
+        if (mip_end > info.mips || layer_end > info.layers) return false;
+        for (uint32_t mip = first_mip; mip < mip_end; ++mip)
+            for (uint32_t layer = first_layer; layer < layer_end; ++layer)
+                if (!target.planes.contains({mip, layer})) return false;
+        return true;
+    };
+    if (!offset_alias && ds != depths.end() && ds->second.image &&
+        (comparison || classify(tex).aspect == abi::ViewAspect::Depth) && depth_view()) {
         if (queued && ds->second.reload) return {};
+        const auto &image = ds->second.image;
+        if (comparison) {
+            // Shadow maps stay native: a scaled copy settles back with nearest texels that miss the
+            // depth an offset compare reads. A pending draw may still create or write the copy.
+            if (queued && (!image->no_scale || image->scaled)) return {};
+            image->no_scale = true;
+            if (image->scaled) {
+                recorder.preserve_scaled(image);
+                settle_scaled(recorder, image);
+                image->scaled.reset();
+            }
+        }
         reload_reconciled(ds->second,true);
         auto bv = view_borrowed(ds->second.image, ds->second.view_memos, ds->second.view_memo_pos,
-                                tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+                                tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT, !comparison);
         bv.target_token = &ds->second;
         if (drawn.size() <= 1 && matches(ds->second.layout, s)) store_sc(&ds->second.layout, bv, &ds->second);
         return bv;
@@ -2807,11 +2838,13 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     const auto mips = info_for(s,storage_format,sampled,aspect).mips;
     // A level-zero copy and a later sample of a full mip chain can share the guest descriptor.
     const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->second.image->info.mips) : mips;
+    // The guest surface usage determines the tile order even for shadow samplers.
+    const bool depth_order = comparison && (s.use & 4);
     auto &bucket = textures[s.image];
     Cached *slot = nullptr;
     auto slot_matches = [&](const Cached &c) {
         return c.image && c.scale == scale && matches(c.layout, s) && c.image->format == storage_format &&
-               c.image->info.mips == stored_mips;
+               c.image->info.mips == stored_mips && c.depth_order == depth_order;
     };
     if (slot_matches(bucket.primary)) slot = &bucket.primary;
     else {
@@ -2945,7 +2978,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             image->info.type == VK_IMAGE_VIEW_TYPE_3D || !target->owned.contains(spans[0]) ||
             (!depth && !raw_color_transfer(from))) return std::nullopt;
         const auto from_level = TexelLevel::of(from,0,depth);
-        const auto to_level = TexelLevel::of(s,0,comparison && (s.use & 4));
+        const auto to_level = TexelLevel::of(s,0,depth_order);
         if (!from_level || !to_level || to_level->slices < s.depth) return std::nullopt;
         const auto conversion = TexelPipe::conversion(*to_level,storage_format,aspect);
         if (!conversion ||
@@ -3071,7 +3104,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         } else {
             // The GPU texel pipe loads the levels it covers. Host copies stay for the rest.
             const auto gpu_level = gpu_detile() && !decode_bc && !compressed
-                ? TexelLevel::of(s,0,comparison && (s.use & 4)) : std::nullopt;
+                ? TexelLevel::of(s,0,depth_order) : std::nullopt;
             const bool gpu_texels = gpu_level && TexelPipe::conversion(*gpu_level,image->format,aspect);
             const bool use_host_copy = !reuse_image && !gpu_texels && !decode_bc && !by_level && allow_host_copy;
             if (use_host_copy) {
@@ -3109,12 +3142,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 }
                 for (uint32_t slice = 0; slice < slices; ++slice) {
-                    // The guest surface usage determines the tile order even for shadow samplers.
                     if (gpu_texels && !use_host_copy &&
-                        gpu_upload(s,mip,slice,image,VkImageAspectFlagBits(aspect),mip,slice,comparison && (s.use & 4)))
+                        gpu_upload(s,mip,slice,image,VkImageAspectFlagBits(aspect),mip,slice,depth_order))
                         continue;
                     uint32_t cols, rows;
-                    auto data = read_level(s, mip, slice, cols, rows, comparison && (s.use & 4));
+                    auto data = read_level(s, mip, slice, cols, rows, depth_order);
                     if (decode_bc) {
                         auto blocks = recorder.upload_data(std::as_bytes(std::span(data)),4);
                         bc.decode(s.format,blocks.address,cols,data.size(),image,mip,slice);
@@ -3184,6 +3216,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             texture_index.insert(s,nullptr);
         }
         cached.layout = s;
+        cached.depth_order = depth_order;
         cached.revision = gpu_pixels ? rt->second.revision : alias_revision;
         cached.levels = by_level ? gpu_levels : ~0u;
     }
@@ -3350,7 +3383,9 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
         } else {
             const float b0 = std::bit_cast<float>(border_words[0]), b1 = std::bit_cast<float>(border_words[1]);
             const float b2 = std::bit_cast<float>(border_words[2]), b3 = std::bit_cast<float>(border_words[3]);
-            if (b0 == 0.f && b1 == 0.f && b2 == 0.f && b3 == 0.f) border_kind = 0u;
+            // A depth compare reads only the red border channel.
+            if (compare && (b0 == 0.f || b0 == 1.f)) border_kind = b0 == 0.f ? 1u : 2u;
+            else if (b0 == 0.f && b1 == 0.f && b2 == 0.f && b3 == 0.f) border_kind = 0u;
             else if (b0 == 0.f && b1 == 0.f && b2 == 0.f && b3 == 1.f) border_kind = 1u;
             else if (b0 == 1.f && b1 == 1.f && b2 == 1.f && b3 == 1.f) border_kind = 2u;
             else std::copy_n(border_words, 4, border_bits.begin());

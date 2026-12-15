@@ -114,6 +114,8 @@ public:
     // A fresh single-plane target can defer this clear until its first layout transition.
     std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
+    // A shadow map, which draws at native size.
+    bool no_scale = false;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImageUsageFlags extra_usage);
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);

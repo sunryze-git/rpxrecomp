@@ -4,6 +4,7 @@
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
 #include "gx2_fetch.h"
+#include "latte_cp.h"
 #include "latte_indices.h"
 #include <bit>
 #include <cmath>
@@ -1061,17 +1062,24 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
 // The guest's constant offset counts units of 2^exponent, -16 for D16 and -24 for D24 buffers.
 // With VK_EXT_depth_bias_control every attachment takes the exact absolute offset, since UNORM
 // units may be up to twice 2^-bits without depthBiasExact. Otherwise UNORM attachments bias in
-// units of 2^-bits and float attachments use the D24 unit near 1.
+// units of 2^-bits and float attachments use the D24 unit near 1. A float guest buffer counts
+// units of 2^(e+exponent) for the primitive's largest exponent e, where Vulkan's float unit is
+// 2^(e-23).
 void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, bool back) {
     const unsigned face = back ? 2 : 0;
     d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
     d.bias_slope = s.polygon_offset[face];
     d.bias_constant = s.polygon_offset[face+1];
     d.float_bias = false;
-    if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
-        const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
-        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
-        d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : bits ? bits : 24));
+    if (d.depth_bias && s.polygon_offset_exponent < 0) {
+        if (s.polygon_offset_float) {
+            if (depth == VK_FORMAT_D32_SFLOAT || depth == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + 23);
+        } else {
+            const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
+            d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
+            d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : bits ? bits : 24));
+        }
     }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
 }
@@ -1093,8 +1101,7 @@ uint32_t clip_planes(const ShaderRegisters *regs, std::array<float, 4*abi::kMaxC
 }
 
 bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, DrawState &d, abi::StageData &vs) {
-    const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
-    const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
+    const float x = s.viewport[0], y = s.viewport[1], w = s.viewport[2], h = s.viewport[3];
     const float x0 = std::min(x, x+w), y0 = std::min(y, y+h), aw = std::abs(w), ah = std::abs(h);
     const float left = std::max(0.f, x0), top = std::max(0.f, y0);
     const float width = std::min(x0+aw, float(extent.width)) - left;
@@ -1144,12 +1151,11 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, 
 // The pixels a draw can write (with optional padding for linear-filter/derivative borders),
 // clamped to the attachment.
 VkRect2D draw_scissor_rect(const State &s, VkExtent2D extent, uint32_t pad = 0) {
-    const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
-    const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
+    const float x = s.viewport[0], y = s.viewport[1], w = s.viewport[2], h = s.viewport[3];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return {{0, 0}, extent};
     const auto span = [pad](float from, float size, uint32_t scissor, uint32_t scissor_size, uint32_t limit) {
-        const float lo = std::clamp(std::min(from, from + size), 0.f, float(limit));
-        const float hi = std::clamp(std::max(from, from + size), 0.f, float(limit));
+        const float lo = std::clamp(std::floor(std::min(from, from + size)), 0.f, float(limit));
+        const float hi = std::clamp(std::ceil(std::max(from, from + size)), 0.f, float(limit));
         const uint32_t first = std::max(uint32_t(lo), std::min(scissor, limit));
         const uint32_t last = std::min(uint32_t(hi), uint32_t(std::min<uint64_t>(uint64_t(scissor) + scissor_size, limit)));
         if (last <= first) return std::pair{first, 0u};
@@ -1357,7 +1363,6 @@ struct Raster::Impl {
     };
     std::vector<std::shared_ptr<OcclusionScope>> occlusion_scopes;
     std::shared_ptr<OcclusionCounter> occlusion_counter;
-    uint64_t last_occlusion_work{};
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
     // A copy, clear or resolve queued between draws. Clears and resolves cover one image plane.
@@ -2531,29 +2536,17 @@ struct Raster::Impl {
             std::lock_guard guard(occlusion_counter->lock);
             out.samples = occlusion_counter->samples;
         } else {
-            const uint64_t work = !occlusion_scopes.empty() ? r.finish(false) : last_occlusion_work;
-            if (!work) {
+            // The scopes stay in the open command buffer. Each sample resolves in queue order once
+            // the command processor's next submission completes.
+            {
                 std::lock_guard guard(occlusion_counter->lock);
-                while (!occlusion_counter->queue.empty()) {
-                    auto scopes = std::move(occlusion_counter->queue.front());
-                    occlusion_counter->queue.pop_front();
-                    occlusion_counter->pending.fetch_sub(1, std::memory_order_release);
-                    occlusion_counter->read_scopes(scopes);
-                }
-                out.samples = occlusion_counter->read_scopes(occlusion_scopes);
-                occlusion_scopes.clear();
-            } else {
-                last_occlusion_work = work;
-                {
-                    std::lock_guard guard(occlusion_counter->lock);
-                    occlusion_counter->queue.push_back(std::move(occlusion_scopes));
-                    occlusion_counter->pending.fetch_add(1, std::memory_order_release);
-                }
-                occlusion_scopes.clear();
-                out.work = work;
-                out.state = occlusion_counter;
-                out.resolve = &OcclusionCounter::resolve;
+                occlusion_counter->queue.push_back(std::move(occlusion_scopes));
+                occlusion_counter->pending.fetch_add(1, std::memory_order_release);
             }
+            occlusion_scopes.clear();
+            out.work = latte::kNextSubmission;
+            out.state = occlusion_counter;
+            out.resolve = &OcclusionCounter::resolve;
         }
         if (begin) ++open_queries;
         else if (open_queries) --open_queries;
@@ -2562,7 +2555,6 @@ struct Raster::Impl {
     void reset_occlusion() {
         open_queries = 0;
         occlusion_scopes.clear();
-        last_occlusion_work = 0;
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
@@ -2717,19 +2709,25 @@ struct Raster::Impl {
             rec.image_slot = img_slot_ptr->index;
             tex_out.emplace_back(raw_view, img_slot_ptr, nullptr,
                 vertex ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, tex_layout);
-            uint32_t view_swizzle;
-            if (!bound || use.view_class.aspect == abi::ViewAspect::Depth || use.comparison ||
-                texture.component_map.raw == kDefaultMapRaw) {
-                rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
-                view_swizzle = 0x00010203u;
-            } else {
+            // Compare views keep an identity swizzle; the shader routes the result through rec.map instead.
+            uint32_t view_swizzle = 0x00010203u;
+            rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
+            if (bound && texture.component_map.raw != kDefaultMapRaw) {
                 const uint32_t map = uint32_t(texture.component_map);
-                view_swizzle = 0;
+                uint32_t swizzle = 0;
                 for (unsigned i = 0; i < 4; ++i) {
                     const uint32_t sel = std::min(5u, (map >> (24 - i * 8)) & 255u);
                     rec.map[i] = sel;
-                    view_swizzle = (view_swizzle << 8) | sel;
+                    swizzle = (swizzle << 8) | sel;
                 }
+                if (!use.comparison) view_swizzle = swizzle;
+            }
+            // Guest float depth (measured: 0x0E, 0x12) compares an unclamped reference; UNORM depth clamps it to [0, 1].
+            // The slots do not determine this map, so the records are cached by content as with soft borders.
+            if (use.comparison) {
+                const uint32_t base = uint32_t(texture.surface.format) & 63u;
+                if (base != 0x0eu && base != 0x12u) rec.map[2] |= abi::kTexMapClampDref;
+                any_soft_border = true;
             }
             if (use.samplerless()) continue;
             const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
@@ -3581,7 +3579,7 @@ struct Raster::Impl {
                 if (tex.surface.dim.raw != kDim1Raw) continue;
                 if (hw_border_headroom) return true;
                 uint32_t view_swizzle = 0x00010203u;
-                if (use.view_class.aspect != abi::ViewAspect::Depth && tex.component_map.raw != kDefaultMapRaw) {
+                if (tex.component_map.raw != kDefaultMapRaw) {
                     const uint32_t raw = uint32_t(tex.component_map);
                     view_swizzle = 0;
                     for (unsigned i = 0; i < 4; ++i)
@@ -3831,7 +3829,9 @@ struct Raster::Impl {
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
-            ps_textures = {};
+            // Compare reads still take their component map and reference clamp from the records.
+            const auto &uses = prog.ps.reflection.textures;
+            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) { return use.comparison; })) ps_textures = {};
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
         // Without push descriptors these two fields may hold packed texture slots.

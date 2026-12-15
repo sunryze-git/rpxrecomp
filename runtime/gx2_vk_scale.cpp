@@ -287,7 +287,8 @@ VkExtent2D scale_extent(VkExtent2D extent, float scale) {
 
 bool scale_size(VkExtent2D extent, float scale) {
     // Keep the last steps of reduction chains such as exposure at native size.
-    return scale > 1 || (scale < 1 && std::min(extent.width, extent.height) >= 128);
+    const uint32_t side = std::min(extent.width, extent.height);
+    return scale > 1 ? side >= 32 : scale < 1 && side >= 128;
 }
 
 void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent) {
@@ -312,7 +313,7 @@ bool scales(const Device &device, const Image &image, float scale) {
     constexpr auto blits = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const auto extent = scale_extent(image.extent, scale);
     const auto scaled = std::max(extent.width, extent.height);
-    return image.info.samples == VK_SAMPLE_COUNT_1_BIT && image.info.extent.depth == 1 &&
+    return !image.no_scale && image.info.samples == VK_SAMPLE_COUNT_1_BIT && image.info.extent.depth == 1 &&
            image.info.type != VK_IMAGE_VIEW_TYPE_3D &&
            ((device.optimal_features(image.format) & blits) == blits || image.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
             image.format == VK_FORMAT_D24_UNORM_S8_UINT || image.format == VK_FORMAT_D16_UNORM) &&

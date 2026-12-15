@@ -88,7 +88,7 @@ constexpr bool unused_draw_register(uint32_t r) {
     case 0x28238: case 0x2823C: case 0x287A0: case 0x28240: case 0x28244: case 0x282D0: case 0x282D4: case 0x28408:
     case 0x286CC: case 0x28800: case 0x28808: case 0x2880C: case 0x28810: case 0x28814: case 0x2881C:
     case 0x28818: case 0x28840: case 0x28844: case 0x28858: case 0x2885C: case 0x28894:
-    case 0x28898: case 0x288E0: case 0x28A00: case 0x28A90: case 0x28AA0: case 0x28AA4: case 0x28C04:
+    case 0x28898: case 0x288E0: case 0x28A00: case 0x28A90: case 0x28AA0: case 0x28AA4: case 0x28C04: case 0x28C08:
     case 0x28D0C: case 0x28D10: case 0x28DF8: case 0x28DFC:
     case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C: return false;
     case 0x2886C: case 0x28870: case 0x28880: case 0x28884: case 0x288A8: case 0x288AC:
@@ -117,14 +117,14 @@ constexpr auto context_masks() {
     };
     set(0x28000, 0x3FFFFFFF); set(0x28010, 0x02078007); set(0x28028, 0xFF);
     set(0x28060, 0x3FFFFFFF, 8); set(0x28080, 0x00FFE7FF, 8);
-    set(0x280A0, 0x000F7FFC, 8);
+    set(0x280A0, 0x004F7FFC, 8);
     set(0x28140, 0x1FF, 48); set(0x28240, 0x3FFF3FFF, 2);
     set(0x28380, 0xFF, 32); set(0x28410, 0xF); set(0x28430, 0xFFFFFF, 2);
     set(0x28644, 0x4FF, 32); set(0x286CC, 0x7D3F); set(0x28780, 0x3FFF1FFF, 8);
     set(0x287A0, 0xFF);
     set(0x28800, 0xFFFFFFF7); set(0x28808, 0xFFFF78); set(0x2880C, 1);
     set(0x28810, 0x0C49003F); set(0x28814, 0x81807); set(0x28818, 0x13F);
-    set(0x28C04, 3); set(0x28D0C, 0x76F); set(0x28D10, 0x10000);
+    set(0x28C04, 3); set(0x28C08, 1); set(0x28D0C, 0x76F); set(0x28D10, 0x10000);
     set(0x28004, 0xFFE7FF); set(0x28AB0, 1); set(0x28B20, 15);
     return masks;
 }
@@ -182,6 +182,7 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
     for (unsigned i = 0; i < 32; i++) registers[0x28380/4 + i] = 0xFF;
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
+    registers[0x28C08 / 4] = 1;
 }
 
 void Processor::reset() {
@@ -192,6 +193,7 @@ void Processor::reset() {
         interrupts.clear();
         queries.clear();
         query_samples.clear();
+        unsubmitted_writes = false;
         pending_writes.store(false, std::memory_order_release);
         pending_interrupts.store(false, std::memory_order_release);
         pending_wb_interrupts.store(false, std::memory_order_release);
@@ -209,6 +211,7 @@ void Processor::reset() {
     for (unsigned i = 0; i < 32; i++) registers[0x28380 / 4 + i] = 0xFF;
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
+    registers[0x28C08 / 4] = 1;
     queue.clear();
     stack.clear();
     queued_words = read_index = write_index = 0;
@@ -494,7 +497,8 @@ ColorTarget Processor::color_target(unsigned slot) const {
     uint32_t pitch = ((size & 0x3FF) + 1) * 8;
     uint32_t pixels = (((size >> 10) & 0xFFFFF) + 1) * 64;
     return {registers[(0x28040 + offset) / 4] << 8, pitch, pixels / pitch, (info >> 2) & 63,
-            (info >> 8) & 15, (info >> 12) & 7, (info >> 16) & 3, (registers[0x28238 / 4] >> (slot * 4)) & 15};
+            (info >> 8) & 15, (info >> 12) & 7, (info >> 16) & 3, (registers[0x28238 / 4] >> (slot * 4)) & 15,
+            ((info >> 22) & 1) != 0};
 }
 
 void Processor::push_interrupt(uint32_t source) {
@@ -608,14 +612,38 @@ void Processor::publish_completed_writes(uint64_t done) {
     }
 }
 
+void Processor::assign_unsubmitted(uint64_t work) {
+    if (!std::exchange(unsubmitted_writes, false)) return;
+    std::lock_guard guard(wb_lock);
+    for (auto &write : writebacks)
+        if (write.work == kNextSubmission) write.work = work;
+}
+
+void Processor::submit_unsubmitted() {
+    if (unsubmitted_writes) assign_unsubmitted(submit_work(false));
+}
+
+// Unsubmitted writes get the waited work, so the next publish includes them.
+void Processor::wait_for_gpu() {
+    submit_unsubmitted();
+    if (wait_work) wait_work();
+}
+
 bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     if (!pending_writes.load(std::memory_order_acquire)) return false;
     publish_completed_writes();
-    std::lock_guard guard(wb_lock);
-    return std::any_of(writebacks.begin(), writebacks.end(), [=](const Writeback &write) {
-        return write.size && uint64_t(write.address) < uint64_t(address) + bytes &&
-               uint64_t(address) < uint64_t(write.address) + write.size;
-    });
+    bool unsubmitted = false;
+    {
+        std::lock_guard guard(wb_lock);
+        auto it = std::find_if(writebacks.begin(), writebacks.end(), [=](const Writeback &write) {
+            return write.size && uint64_t(write.address) < uint64_t(address) + bytes &&
+                   uint64_t(address) < uint64_t(write.address) + write.size;
+        });
+        if (it == writebacks.end()) return false;
+        unsubmitted = it->work == kNextSubmission;
+    }
+    if (unsubmitted) submit_unsubmitted();
+    return true;
 }
 
 // A query without a result yet draws when the no-wait hint is set; with HINT_WAIT (bit 12), wait for it.
@@ -635,7 +663,7 @@ bool Processor::predicated_out() {
                 }
             }
             if (need_wait) {
-                if (wait_work) wait_work();
+                wait_for_gpu();
                 publish_completed_writes();
             }
         }
@@ -762,7 +790,7 @@ Result Processor::packet(Cursor &cursor) {
                 offset = swapped(offset, arg(3) & 3);
             }
             if (dst) {
-                if (wait_work) wait_work();
+                wait_for_gpu();
                 publish_completed_writes();
                 uint32_t value = swapped(filled, arg(1) & 3);
                 memcpy(dst, &value, 4);
@@ -828,7 +856,10 @@ Result Processor::packet(Cursor &cursor) {
                     word(cursor.data) == 0xC0023200 &&
                     uint32_t(data) == uint64_t(word(cursor.data+4))+4ull*word(cursor.data+12);
                 if (read_pointer && wait_for_writeback(job.address,job.size)) return Result::Waiting;
-                if ((eop || counter || !read_pointer) && submit_work && completed_work) job.work = submit_work(false);
+                if ((eop || counter || !read_pointer) && submit_work && completed_work) {
+                    job.work = submit_work(false);
+                    assign_unsubmitted(job.work);
+                }
                 if (job.work) {
                     std::lock_guard guard(wb_lock);
                     writebacks.push_back(job);
@@ -884,7 +915,7 @@ Result Processor::packet(Cursor &cursor) {
                     store_occlusion(dst, sample, mode);
                     if (invalidate) invalidate(address, kOcclusionSpan);
                 };
-                if (queue_occlusion && completed_work) {
+                if (queue_occlusion && completed_work && submit_work) {
                     auto queued = queue_occlusion(begin);
                     if (!queued) return fail("precise occlusion unavailable");
                     if (begin) open_queries.insert(address);
@@ -894,6 +925,7 @@ Result Processor::packet(Cursor &cursor) {
                         writebacks.push_back({queued->work, 0, address, 8, mode, false, false, true, begin,
                                               std::move(queued->state), queued->resolve});
                         pending_writes.store(true, std::memory_order_release);
+                        if (queued->work == kNextSubmission) unsubmitted_writes = true;
                     } else {
                         apply_immediate(queued->samples);
                     }
@@ -908,7 +940,7 @@ Result Processor::packet(Cursor &cursor) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address, 16);
                 if ((arg(1) & 4) || !dst) return fail("stream statistics address");
-                if (wait_work) wait_work();
+                wait_for_gpu();
                 publish_completed_writes();
                 uint64_t sample[] = {stream_needed | (1ull << 63), stream_written | (1ull << 63)};
                 for (auto value : sample) {
@@ -948,7 +980,7 @@ Result Processor::packet(Cursor &cursor) {
                 if (i / 2 - 1 < std::size(sources)) sources[i / 2 - 1] = memory;
                 if (wait_for_writeback(base+offset*4,n*4)) {
                     if (!idle) return Result::Waiting;
-                    wait_work();
+                    wait_for_gpu();
                     if (wait_for_writeback(base+offset*4,n*4)) return Result::Waiting;
                 }
             }
@@ -1027,7 +1059,15 @@ Result Processor::packet(Cursor &cursor) {
     return Result::Busy;
 }
 
+// Occlusion results still in unsubmitted commands go to the GPU before the processor stops, so
+// nothing the guest waits on stays unsubmitted.
 Result Processor::pump(unsigned budget) {
+    const Result result = run(budget);
+    if (result != Result::Fault) submit_unsubmitted();
+    return result;
+}
+
+Result Processor::run(unsigned budget) {
     if (error) return Result::Fault;
     ++batch_epoch;
     publish_completed_writes();

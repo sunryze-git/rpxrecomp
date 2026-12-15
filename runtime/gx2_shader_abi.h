@@ -224,6 +224,9 @@ struct alignas(16) BlockRef {
     uint32_t reserved = 0;
 };
 
+// TextureRecord::map[2] bit: clamp a compare reference to [0, 1] before the compare.
+inline constexpr uint32_t kTexMapClampDref = 1u << 8;
+
 struct alignas(16) TextureRecord {
     uint32_t image_slot = 0;
     uint32_t sampler_slot = kSamplerlessSlot;

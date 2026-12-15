@@ -43,7 +43,7 @@ bool scale_size(VkExtent2D extent, float scale);
 // Viewport, scissor, line width and slope bias of a draw to scaled attachments of a native extent.
 void scale_draw_state(const Device &device, DrawState &d, float scale, VkExtent2D extent);
 
-// Whether a single-sample 2D attachment can be resampled within device limits.
+// Whether a single-sample 2D attachment other than a shadow map can be resampled within device limits.
 bool scales(const Device &device, const Image &image, float scale);
 
 // Preserve native writes unless a clear will replace the whole subresource.

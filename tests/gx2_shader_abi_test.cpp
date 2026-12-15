@@ -2530,15 +2530,18 @@ void test_array_shadow_and_cube_index() {
         assert(ps.reflection.textures[1].comparison);
         run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
         if (emitter == gx2::abi::SpirvEmitter::Direct) {
-            std::vector<bool> clamped(ps.spirv[3]);
+            // The reference is the clamped value when the texture record asks for the clamp.
+            std::vector<bool> clamped(ps.spirv[3]), selected(ps.spirv[3]);
             bool implicit = false, explicit_lod = false;
             for (size_t i = 5; i < ps.spirv.size(); i += ps.spirv[i] >> 16) {
                 const auto *inst = ps.spirv.data() + i;
                 const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
                 if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp)
                     clamped[inst[2]] = true;
+                if (op == spv::Op::OpSelect && clamped[inst[4]])
+                    selected[inst[2]] = true;
                 if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
-                    assert(clamped[inst[5]]);
+                    assert(selected[inst[5]]);
                     implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
                     explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
                 }
@@ -2548,16 +2551,83 @@ void test_array_shadow_and_cube_index() {
     }
 }
 
-// Count Direct SPIR-V instructions and check every Dref is clamped.
+// Vertex positions are Invariant and MULADD_IEEE is never contracted, so pipelines that share a
+// vertex shader agree on depth (Z prepass followed by EQUAL tests).
+void test_vertex_depth_invariance() {
+    ProgramBuilder pb;
+    pb.add_cf(0, cf_call_fs());
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(60, 1, 3), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> alu;
+    for (uint32_t c = 0; c < 4; ++c) { // R3.c = MULADD_IEEE(R1.c, R1.c, R1.x)
+        alu.push_back(alu_w0(1, c, 1, c, c == 3));
+        alu.push_back(alu_op3_w1(0x14, 1, 3, c));
+    }
+    pb.words[2] = pb.append_qwords(alu);
+    pb.words[3] = cf_alu(4);
+    uint32_t vs_regs[52]{};
+    vs_regs[16] = 1;
+    auto code = pb.bytes();
+    gx2::VsTranslateInput in{};
+    in.code = code.data();
+    in.size = static_cast<uint32_t>(code.size());
+    in.regs = vs_regs;
+    in.reg_count = 52;
+    in.register_draw = true;
+    struct Decorations { bool invariant_position = false, fmul = false, fadd = false; };
+    const auto scan = [](const std::vector<uint32_t> &spirv) {
+        std::vector<spv::Op> result_op(spirv[3]);
+        std::vector<bool> no_contraction(spirv[3]);
+        std::map<uint32_t, bool> position, invariant;
+        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
+            const auto *inst = spirv.data() + i;
+            const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+            if (op == spv::Op::OpDecorate && inst[2] == static_cast<uint32_t>(spv::Decoration::NoContraction))
+                no_contraction[inst[1]] = true;
+            if (op == spv::Op::OpMemberDecorate && inst[2] == 0) {
+                if (inst[3] == static_cast<uint32_t>(spv::Decoration::BuiltIn) &&
+                    inst[4] == static_cast<uint32_t>(spv::BuiltIn::Position)) position[inst[1]] = true;
+                if (inst[3] == static_cast<uint32_t>(spv::Decoration::Invariant)) invariant[inst[1]] = true;
+            }
+            if (op == spv::Op::OpFMul || op == spv::Op::OpFAdd) result_op[inst[2]] = op;
+        }
+        Decorations d;
+        for (const auto &[block, _] : position) d.invariant_position |= invariant.contains(block);
+        for (uint32_t id = 0; id < spirv[3]; ++id) {
+            d.fmul |= no_contraction[id] && result_op[id] == spv::Op::OpFMul;
+            d.fadd |= no_contraction[id] && result_op[id] == spv::Op::OpFAdd;
+        }
+        return d;
+    };
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        auto vs = gx2::translate_vs(in, options);
+        assert(vs.error.empty());
+        run_spirv_val(vs.spirv, "vertex_depth_invariance");
+        const auto d = scan(vs.spirv);
+        assert(d.invariant_position && d.fmul && d.fadd);
+        // MUL and ADD may still contract.
+        auto plain = build_sample_vs(false);
+        gx2::compile_stage(plain, options);
+        assert(plain.error.empty());
+        const auto plain_d = scan(plain.spirv);
+        assert(plain_d.invariant_position);
+        if (emitter == gx2::abi::SpirvEmitter::Direct) assert(!plain_d.fmul && !plain_d.fadd);
+    }
+}
+
+// Count Direct SPIR-V instructions and check every Dref can take the clamped reference.
 std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv) {
     std::map<spv::Op, unsigned> counts;
-    std::vector<bool> clamped(spirv[3]);
+    std::vector<bool> clamped(spirv[3]), selected(spirv[3]);
     for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
         const auto *inst = spirv.data() + i;
         const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
         if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp) clamped[inst[2]] = true;
+        if (op == spv::Op::OpSelect && clamped[inst[4]]) selected[inst[2]] = true;
         if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod)
-            assert(clamped[inst[5]]);
+            assert(selected[inst[5]]);
         ++counts[op];
     }
     return counts;
@@ -2653,6 +2723,83 @@ void test_shadow_lod_and_query_ops() {
         }
     }
     std::puts("gx2_shader_abi_test: compare LOD/gradient, GET_LOD, cube and vertex shadow ops passed");
+}
+
+// Latte TEX offsets are in half texels; odd ones shift the coordinates instead of being dropped.
+void test_half_texel_offsets() {
+    using gx2::abi::ViewDim;
+    using gx2::abi::NumericClass;
+    using gx2::abi::ViewAspect;
+    gx2::abi::ViewClass vc[16]{};
+    vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
+    vc[1] = {ViewDim::D2, NumericClass::Float, ViewAspect::Depth, false};
+    vc[2] = {ViewDim::D3, NumericClass::Float, ViewAspect::Color, false};
+    vc[3] = {ViewDim::Cube, NumericClass::Float, ViewAspect::Color, false};
+    struct Op { uint32_t op, unit; int x, y, z; bool normalized; };
+    auto offset = [](int v) { return uint32_t(v) & 31u; };
+    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter) {
+        ProgramBuilder pb;
+        pb.add_cf(0, 0);
+        pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+        std::vector<uint32_t> tex;
+        for (size_t n = 0; n < ops.size(); ++n) {
+            push_tex_sample(tex, ops[n].op, ops[n].unit, ops[n].unit, 0, uint32_t(n + 1), ops[n].normalized);
+            if (with_offsets) tex[n*4 + 2] |= offset(ops[n].x) | offset(ops[n].y) << 5 | offset(ops[n].z) << 10;
+        }
+        pb.words[0] = pb.append_qwords(tex);
+        pb.words[1] = cf_tex(uint32_t(ops.size()));
+        auto code = pb.bytes();
+        uint32_t regs[41]{};
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        gx2::PsTranslateInput in{};
+        in.code = code.data(); in.size = uint32_t(code.size());
+        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        return gx2::translate_ps(in, options);
+    };
+    auto approximated = [](const gx2::TranslatedPs &ps) {
+        return std::find(ps.unsupported.begin(), ps.unsupported.end(), "PS fractional or cube TEX offset") != ps.unsupported.end();
+    };
+    auto has_float = [](const std::vector<uint32_t> &spirv, float value) {
+        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
+            if ((spirv[i] & 0xffff) == uint32_t(spv::Op::OpConstant) && (spirv[i] >> 16) == 4 &&
+                spirv[i + 3] == std::bit_cast<uint32_t>(value))
+                return true;
+        return false;
+    };
+    const Op ops[] = {
+        {0x10, 0, 1, -1, 0, true},   // SAMPLE, +0.5 / -0.5 texel
+        {0x18, 1, 1, 1, 0, true},    // SAMPLE_C, the PCF tap case
+        {0x11, 2, 0, 0, -1, true},   // SAMPLE_L on a 3D texture, -0.5 texel in z
+        {0x10, 0, -1, 0, 0, false},  // unnormalized SAMPLE
+        {0x10, 0, 2, -2, 0, true},   // whole texels keep the constant offset
+    };
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
+        auto ps = translate(ops, true, emitter);
+        if (!ps.error.empty()) std::fprintf(stderr, "half texel offsets: %s\n", ps.error.c_str());
+        assert(ps.error.empty() && !approximated(ps));
+        run_spirv_val(ps.spirv, direct ? "half_texel_offset_direct" : "half_texel_offset_shaderc");
+        if (direct) {
+            auto base = translate(ops, false, emitter);
+            assert(base.error.empty());
+            // Each normalized odd offset reads the base level size; unnormalized reads already did.
+            auto with = count_texture_ops(ps.spirv), without = count_texture_ops(base.spirv);
+            assert(with[spv::Op::OpImageQuerySizeLod] == without[spv::Op::OpImageQuerySizeLod] + 3);
+            assert(with[spv::Op::OpFAdd] >= without[spv::Op::OpFAdd] + 7);
+            assert(has_float(ps.spirv, 0.5f) && has_float(ps.spirv, -0.5f));
+        } else {
+            assert(ps.glsl.find("c.xy += vec2(0.5, -0.5) / vec2(textureSize(") != std::string::npos);
+            assert(ps.glsl.find("c.xy += vec2(0.5, 0.5) / vec2(textureSize(") != std::string::npos);
+            assert(ps.glsl.find("c.z += -0.5 / float(textureSize(") != std::string::npos);
+            assert(ps.glsl.find("c.xy += vec2(-0.5, 0.0);") != std::string::npos);
+            assert(ps.glsl.find("ivec2(1,-1)") != std::string::npos);
+        }
+        // Cube offsets are still approximated.
+        const Op cube[] = {{0x10, 3, 1, 0, 0, true}};
+        assert(approximated(translate(cube, true, emitter)));
+    }
+    std::puts("gx2_shader_abi_test: half texel TEX offsets passed");
 }
 
 void test_cube_array_sampling() {
@@ -5913,7 +6060,9 @@ int main(int argc, char **argv) {
     test_fetch_and_constant_blocks();
     test_sparse_mrt_and_typed_sampling();
     test_array_shadow_and_cube_index();
+    test_vertex_depth_invariance();
     test_shadow_lod_and_query_ops();
+    test_half_texel_offsets();
     test_cube_array_sampling();
     test_msaa_depth_fetch_sample_zero();
     test_msaa_color_filtered_use();

@@ -86,8 +86,8 @@ The luma gather still reads the native image.
 - Only integer scales above 1x carry a pixel through the copy and back unchanged. At other scales, a
   target that is drawn over across frames, such as a history buffer, is filtered again on each trip.
 - Multisampled and 3D targets, draws that sample their own depth buffer, color formats that cannot
-  be blitted and targets too large for the device stay at native size. Below 1x, so do
-  targets under 128 pixels on a side, which are often the last steps of a reduction chain.
+  be blitted and targets too large for the device stay at native size. So do targets under 32
+  pixels on a side, or under 128 below 1x, which are often the last steps of a reduction chain.
 - When a driver cannot blit depth and stencil, a compute shader resamples both planes with nearest
   filtering. Full clears and freshly cleared allocations skip the transfer from the native target.
 

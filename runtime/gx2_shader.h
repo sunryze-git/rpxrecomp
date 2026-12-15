@@ -15,6 +15,14 @@ bool shader_needs_dispatch(std::span<const uint8_t> code);
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.
 constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
+// TEX opcodes whose instruction LOD bias was measured on hardware: SAMPLE, SAMPLE_L, SAMPLE_LB and
+// their compare forms.
+constexpr bool tex_measured_bias(uint32_t op) { return op == 0x10 || op == 0x11 || op == 0x12 || (op >= 0x18 && op <= 0x1A); }
+// Instruction LOD bias in word 1 bits 21-27, signed with 4 fraction bits. It adds to the LOD or bias operand.
+constexpr float tex_lod_bias(uint32_t op, uint32_t w1) {
+    const int bits = int((w1 >> 21) & 0x7Fu);
+    return tex_measured_bias(op) ? float(bits >= 64 ? bits - 128 : bits) / 16.0f : 0.0f;
+}
 }
 
 enum class RingStage { None, Export, Geometry, Copy };

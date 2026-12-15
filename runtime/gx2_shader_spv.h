@@ -940,7 +940,10 @@ struct DirectSpvTranslator {
                                 top != 0x06 && vc.numeric == abi::NumericClass::Float) {
                                 uses_border = true;
                             }
-                            if (query || top == 0x06 || (!load && !((w1 >> 28) & 1) && !vc.is_cube()) || uses_border) {
+                            const bool half_texel_offset = snap.register_draw && !query && !load && !vc.is_cube() &&
+                                                           (w2 & (vc.dim == abi::ViewDim::D3 ? 0x421u : 0x21u));
+                            if (query || top == 0x06 || (!load && !((w1 >> 28) & 1) && !vc.is_cube()) || uses_border ||
+                                half_texel_offset) {
                                 uses_image_query = true;
                             }
                         }
@@ -1228,6 +1231,8 @@ struct DirectSpvTranslator {
                                                 m.t_arr(m.t_f32(), 1)});
             m.decorate(t_per_vertex, spv::Decoration::Block);
             m.member_decorate(t_per_vertex, 0, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::Position));
+            // Pipelines sharing a vertex shader must agree on depth, as in a Z prepass with EQUAL tests.
+            m.member_decorate(t_per_vertex, 0, spv::Decoration::Invariant);
             m.member_decorate(t_per_vertex, 1, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::PointSize));
             m.member_decorate(t_per_vertex, 2, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::ClipDistance));
             m.member_decorate(t_per_vertex, 3, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::CullDistance));
@@ -2245,12 +2250,13 @@ struct DirectSpvTranslator {
         if (fn_pull_attr_slow) return fn_pull_attr_slow;
         uint32_t conv_fn = get_fn_convert_fetch_lane();
         uint32_t u32 = m.t_u32(), b_t = m.t_bool();
-        std::vector<uint32_t> ptypes{m.t_v2u(), u32, u32, u32, u32, b_t, b_t, u32, b_t, u32};
+        std::vector<uint32_t> ptypes{m.t_v2u(), u32, u32, u32, u32, b_t, b_t, u32, b_t, u32, b_t};
         FnBuilder fn(m, m.t_v4u(), ptypes, "pull_attribute_slow");
         fn_pull_attr_slow = fn.fn_id;
         uint32_t rec_addr = fn.params[0], byte_off = fn.params[1], xor_mask = fn.params[2];
         uint32_t comp = fn.params[3], bits = fn.params[4], is_flt = fn.params[5], is_pck = fn.params[6];
         uint32_t num_fmt = fn.params[7], is_signed = fn.params[8], one_bits = fn.params[9];
+        uint32_t two_bit_x = fn.params[10];
 
         uint32_t buf_ptr = fn.res(ptr_psb_word_span, spv::Op::OpBitcast, rec_addr);
         auto read_byte = [&](uint32_t off) -> uint32_t {
@@ -2290,12 +2296,17 @@ struct DirectSpvTranslator {
             fn.loop_merge(lm, lc);
             fn.branch_cond(cond_k, lb, lm);
             fn.label(lb);
-            uint32_t is3 = fn.res(b_t, spv::Op::OpIEqual, k, m.c_u32(3u));
-            uint32_t sh = fn.res(u32, spv::Op::OpIMul, k, m.c_u32(10u));
-            uint32_t mask = fn.res(u32, spv::Op::OpSelect, is3, m.c_u32(3u), m.c_u32(0x3FFu));
-            uint32_t wbits = fn.res(u32, spv::Op::OpSelect, is3, m.c_u32(2u), m.c_u32(10u));
+            // 0x19 holds x,y,z in 10 bits from bit 0 and w in the top 2; 0x1B holds x in the low 2 bits.
+            // The 2-bit lane always reads unsigned.
+            uint32_t is2 = fn.res(b_t, spv::Op::OpIEqual, k, fn.res(u32, spv::Op::OpSelect, two_bit_x, m.c_u32(0u), m.c_u32(3u)));
+            uint32_t sh10 = fn.res(u32, spv::Op::OpIMul, k, m.c_u32(10u));
+            uint32_t sh = fn.res(u32, spv::Op::OpSelect, fn.res(b_t, spv::Op::OpLogicalAnd, two_bit_x, fn.res(b_t, spv::Op::OpLogicalNot, is2)),
+                                 fn.res(u32, spv::Op::OpISub, sh10, m.c_u32(8u)), sh10);
+            uint32_t mask = fn.res(u32, spv::Op::OpSelect, is2, m.c_u32(3u), m.c_u32(0x3FFu));
+            uint32_t wbits = fn.res(u32, spv::Op::OpSelect, is2, m.c_u32(2u), m.c_u32(10u));
+            uint32_t lane_signed = fn.res(b_t, spv::Op::OpLogicalAnd, is_signed, fn.res(b_t, spv::Op::OpLogicalNot, is2));
             uint32_t raw = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpShiftRightLogical, p, sh), mask);
-            uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, wbits, num_fmt, is_signed);
+            uint32_t cv = fn.res(u32, spv::Op::OpFunctionCall, conv_fn, raw, wbits, num_fmt, lane_signed);
             set_lane(k, cv);
             fn.branch(lc);
             fn.label(lc);
@@ -2455,14 +2466,18 @@ struct DirectSpvTranslator {
                 for (unsigned k = 0; k < 2; ++k) lanes[2*n+k] = fn.res(u, OpCompositeExtract, v, k);
             } else if (fmt == 0x19 || fmt == 0x1b || fmt == 0x0f) {
                 for (unsigned k = 0; k < (fmt == 0x0f ? 2u : 4u); ++k) {
-                    const unsigned width = fmt == 0x0f ? 16 : k == 3 ? 2 : 10;
-                    const auto shift = m.c_u32(k * (fmt == 0x0f ? 16 : 10));
-                    const auto raw = fn.res(sign ? i : u, sign ? OpBitFieldSExtract : OpBitFieldUExtract,
-                                            sign ? fn.res(i, OpBitcast, word) : word, shift, m.c_u32(width));
-                    const auto value = fn.res(f, sign ? OpConvertSToF : OpConvertUToF, raw);
-                    const auto scale = m.c_f32(float((1u << (width - sign)) - 1));
+                    // The 2-bit lane (w of 0x19, x of 0x1B) always reads unsigned.
+                    const unsigned two_bit = fmt == 0x1b ? 0 : 3;
+                    const bool narrow = fmt != 0x0f && k == two_bit;
+                    const bool lane_sign = sign && !narrow;
+                    const unsigned width = fmt == 0x0f ? 16 : narrow ? 2 : 10;
+                    const auto shift = m.c_u32(fmt == 0x0f ? k * 16 : fmt == 0x1b && k ? k * 10 - 8 : k * 10);
+                    const auto raw = fn.res(lane_sign ? i : u, lane_sign ? OpBitFieldSExtract : OpBitFieldUExtract,
+                                            lane_sign ? fn.res(i, OpBitcast, word) : word, shift, m.c_u32(width));
+                    const auto value = fn.res(f, lane_sign ? OpConvertSToF : OpConvertUToF, raw);
+                    const auto scale = m.c_f32(float((1u << (width - lane_sign)) - 1));
                     const auto q = fn.res(f, OpFDiv, value, scale);
-                    lanes[k] = fn.res(u, OpBitcast, sign ? fn.glsl(f, GLSLstd450FMax, q, m.c_f32(-1)) : q);
+                    lanes[k] = fn.res(u, OpBitcast, lane_sign ? fn.glsl(f, GLSLstd450FMax, q, m.c_f32(-1)) : q);
                 }
             } else {
                 lanes[n] = word;
@@ -2756,7 +2771,8 @@ struct DirectSpvTranslator {
                 fn.label(l_slow);
                 {
                     fn.store(v_raw4, fn.res(m.t_v4u(), spv::Op::OpFunctionCall, slow_fn,
-                                            rec_addr, byte_off, xor_mask, comp, bits, is_flt, is_pck, num_fmt, is_signed, one_bits));
+                                            rec_addr, byte_off, xor_mask, comp, bits, is_flt, is_pck, num_fmt, is_signed, one_bits,
+                                            fn.res(b_t, spv::Op::OpIEqual, data_fmt, m.c_u32(0x1Bu))));
                     fn.branch(l_nn8_m);
                 }
                 fn.label(l_nn8_m);
@@ -3230,6 +3246,12 @@ struct DirectSpvTranslator {
                 uint32_t at_zero = fn.res(f32, spv::Op::OpSelect, zero_sign, m.c_f32(-FLT_MAX), m.c_f32(FLT_MAX));
                 return domain_clamped(x, at_zero, fn.glsl(f32, GLSLstd450InverseSqrt, x));
             };
+            // Reduce to [-pi, pi), where Vulkan bounds the sin and cos error.
+            auto turns_to_radians = [&](uint32_t x) {
+                uint32_t turn = fn.res(f32, spv::Op::OpFSub,
+                                       fn.glsl(f32, GLSLstd450Fract, fn.res(f32, spv::Op::OpFAdd, x, m.c_f32(0.5f))), m.c_f32(0.5f));
+                return fn.res(f32, spv::Op::OpFMul, turn, m.c_f32(6.2831853f));
+            };
 
             SpvSlot slot;
             slot.index_mode = index_mode;
@@ -3262,7 +3284,14 @@ struct DirectSpvTranslator {
                     }
                     break;
                 }
-                case 0x14: val = fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c); break;
+                case 0x14: {
+                    // Keep the separately rounded product, so no driver fuses it differently per pipeline.
+                    const uint32_t product = fn.res(f32, spv::Op::OpFMul, a, b);
+                    m.decorate(product, spv::Decoration::NoContraction);
+                    val = fn.res(f32, spv::Op::OpFAdd, product, c);
+                    m.decorate(val, spv::Decoration::NoContraction);
+                    break;
+                }
                 case 0x11: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c), m.c_f32(2.0f)); break;
                 case 0x12: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c), m.c_f32(4.0f)); break;
                 case 0x13: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c), m.c_f32(0.5f)); break;
@@ -3472,8 +3501,9 @@ struct DirectSpvTranslator {
                     case 0x6B: val = from_i(fn.res(i32, spv::Op::OpConvertFToS, a)); break;
                     case 0x6C: val = fn.res(f32, spv::Op::OpConvertSToF, to_i(a)); break;
                     case 0x6D: val = fn.res(f32, spv::Op::OpConvertUToF, to_u(a)); break;
-                    case 0x6E: val = fn.glsl(f32, GLSLstd450Sin, a); break;
-                    case 0x6F: val = fn.glsl(f32, GLSLstd450Cos, a); break;
+                    // SIN and COS take revolutions.
+                    case 0x6E: val = fn.glsl(f32, GLSLstd450Sin, turns_to_radians(a)); break;
+                    case 0x6F: val = fn.glsl(f32, GLSLstd450Cos, turns_to_radians(a)); break;
                     case 0x70: val = from_i(fn.res(i32, spv::Op::OpShiftRightArithmetic, to_i(a), shift_count_i(b))); break;
                     case 0x71: val = from_u(fn.res(u32, spv::Op::OpSelect, count_over_31(b), m.c_u32(0u),
                                                    fn.res(u32, spv::Op::OpShiftRightLogical, to_u(a), shift_count_u(b)))); break;
@@ -3775,6 +3805,10 @@ struct DirectSpvTranslator {
             uint32_t sampler_unit = abi::kSamplerlessSlot;
             if (!load && !query) sampler_unit = snap.register_draw ? ((w2 >> 15) & 31u) : unit;
             uint32_t rec_idx = find_tex_rec_idx(unit, sampler_unit, vc, compare);
+            const float lod_bias = detail::tex_lod_bias(op, w1);
+            auto add_bias = [&](uint32_t lod) {
+                return lod_bias != 0.0f ? fn.res(f32, spv::Op::OpFAdd, lod, m.c_f32(lod_bias)) : lod;
+            };
             unsigned arr_bit = vk_image_array_bit(vc);
             uint32_t img_t = t_img_arr[arr_bit];
             uint32_t img_arr_v = v_img_arr[arr_bit];
@@ -3782,12 +3816,18 @@ struct DirectSpvTranslator {
 
             int32_t off_x = 0, off_y = 0, off_z = 0;
             bool has_offset = false;
+            // Offsets are in half texels. Odd ones cannot be a ConstOffset and shift the coordinates instead.
+            bool half_offset = false;
+            float half_x = 0.0f, half_y = 0.0f, half_z = 0.0f;
             if (snap.register_draw && !query && (w2 & 0x7FFFu)) {
                 auto toff = [&](unsigned sh) { int bits = (w2 >> sh) & 31; return bits >= 16 ? bits - 32 : bits; };
                 int x = toff(0), y = toff(5), z = vc.dim == abi::ViewDim::D3 ? toff(10) : 0;
                 if (!vc.is_cube() && !((x | y | z) & 1)) {
                     has_offset = true;
                     off_x = x / 2; off_y = y / 2; off_z = z / 2;
+                } else if (!vc.is_cube() && !load) {
+                    half_offset = true;
+                    half_x = x * 0.5f; half_y = y * 0.5f; half_z = z * 0.5f;
                 }
             }
             uint32_t const_off = 0;
@@ -3865,15 +3905,32 @@ struct DirectSpvTranslator {
                 uint32_t c1 = folded_cube_dir ? 0u : src_comp(1, load);
                 uint32_t c2 = folded_cube_dir ? 0u : src_comp(2, load);
                 uint32_t c3 = src_comp(3, load);
-                uint32_t cx = c0, cy = c1;
-                if (!load && !((w1 >> 28) & 1) && !vc.is_cube()) {
+                uint32_t cx = c0, cy = c1, cz = c2;
+                const bool unnormalized = !load && !((w1 >> 28) & 1) && !vc.is_cube();
+                if (unnormalized || half_offset) {
                     uint32_t sz_t = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array) ? m.t_v3i() : m.t_v2i();
                     uint32_t sz = vc.msaa ? fn.res(sz_t, spv::Op::OpImageQuerySize, img_val)
                                           : fn.res(sz_t, spv::Op::OpImageQuerySizeLod, img_val, m.c_i32(0));
                     uint32_t sx = fn.res(f32, spv::Op::OpConvertSToF, fn.res(i32, spv::Op::OpCompositeExtract, sz, 0u));
                     uint32_t sy = fn.res(f32, spv::Op::OpConvertSToF, fn.res(i32, spv::Op::OpCompositeExtract, sz, 1u));
-                    cx = fn.res(f32, spv::Op::OpFDiv, cx, sx);
-                    cy = fn.res(f32, spv::Op::OpFDiv, cy, sy);
+                    if (half_offset) {
+                        if (unnormalized) {
+                            cx = fn.res(f32, spv::Op::OpFAdd, cx, m.c_f32(half_x));
+                            cy = fn.res(f32, spv::Op::OpFAdd, cy, m.c_f32(half_y));
+                        } else {
+                            cx = fn.res(f32, spv::Op::OpFAdd, cx, fn.res(f32, spv::Op::OpFDiv, m.c_f32(half_x), sx));
+                            cy = fn.res(f32, spv::Op::OpFAdd, cy, fn.res(f32, spv::Op::OpFDiv, m.c_f32(half_y), sy));
+                        }
+                        if (vc.dim == abi::ViewDim::D3 && half_z != 0.0f) {
+                            // Unnormalized 3D reads only scale x and y, so z is always normalized.
+                            uint32_t sd = fn.res(f32, spv::Op::OpConvertSToF, fn.res(i32, spv::Op::OpCompositeExtract, sz, 2u));
+                            cz = fn.res(f32, spv::Op::OpFAdd, cz, fn.res(f32, spv::Op::OpFDiv, m.c_f32(half_z), sd));
+                        }
+                    }
+                    if (unnormalized) {
+                        cx = fn.res(f32, spv::Op::OpFDiv, cx, sx);
+                        cy = fn.res(f32, spv::Op::OpFDiv, cy, sy);
+                    }
                 }
 
                 uint32_t coord = 0;
@@ -3902,7 +3959,7 @@ struct DirectSpvTranslator {
                         if (vc.dim == abi::ViewDim::CubeArray)
                             coord = fn.res(v4f, spv::Op::OpCompositeConstruct, coord, fn.load(f32, v_cube_indices[unit]));
                     } else {
-                        coord = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
+                        coord = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, cz);
                     }
                 }
 
@@ -3965,15 +4022,23 @@ struct DirectSpvTranslator {
                         }
                         int_result = false;
                     } else if (compare) {
-                        uint32_t dref = fn.glsl(f32, GLSLstd450FClamp, c3, m.c_f32(0.0f), m.c_f32(1.0f));
+                        uint32_t tr_c = fn.hoisted_tex_addr
+                            ? fn.res(t_tex_rec, spv::Op::OpFunctionCall, get_fn_read_tex_border(), fn.hoisted_tex_addr, m.c_u32(rec_idx))
+                            : fn.res(t_tex_rec, spv::Op::OpFunctionCall, get_fn_read_tex_rec(), m.c_u32(rec_idx));
+                        uint32_t tr_map = fn.res(v4u, spv::Op::OpCompositeExtract, tr_c, 4u);
+                        uint32_t clamp_dref = fn.res(m.t_bool(), spv::Op::OpINotEqual,
+                                                     fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 2u),
+                                                            m.c_u32(abi::kTexMapClampDref)), m.c_u32(0u));
+                        uint32_t dref = fn.res(f32, spv::Op::OpSelect, clamp_dref,
+                                               fn.glsl(f32, GLSLstd450FClamp, c3, m.c_f32(0.0f), m.c_f32(1.0f)), c3);
                         std::vector<uint32_t> ops{make_combined(), coord, dref};
                         uint32_t mask = 0;
                         spv::Op sample = spv::Op::OpImageSampleDrefExplicitLod;
                         if ((op == 0x18 || op == 0x1A) && !snap.is_vertex) {
                             sample = spv::Op::OpImageSampleDrefImplicitLod;
-                            if (op == 0x1A) {
+                            if (op == 0x1A || lod_bias != 0.0f) {
                                 mask |= static_cast<uint32_t>(spv::ImageOperandsMask::Bias);
-                                ops.push_back(c2);
+                                ops.push_back(op == 0x1A ? add_bias(c2) : m.c_f32(lod_bias));
                             }
                         } else if (op == 0x1C || op == 0x1E) {
                             uint32_t gh = fn.load(v4f, v_gradH), gv = fn.load(v4f, v_gradV);
@@ -3990,7 +4055,7 @@ struct DirectSpvTranslator {
                         } else {
                             const bool level = op == 0x19 || op == 0x1D || op == 0x1A;
                             mask |= static_cast<uint32_t>(spv::ImageOperandsMask::Lod);
-                            ops.push_back(level ? c2 : m.c_f32(0.0f));
+                            ops.push_back(add_bias(level ? c2 : m.c_f32(0.0f)));
                         }
                         if (has_offset) {
                             mask |= static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset);
@@ -3998,16 +4063,26 @@ struct DirectSpvTranslator {
                         }
                         if (mask) ops.insert(ops.begin() + 3, mask);
                         uint32_t d = fn.res_vec(f32, sample, ops);
-                        fetched = fn.res(v4f, spv::Op::OpCompositeConstruct, d, d, d, d);
+                        // The result takes the place of red in the component map; green, blue and alpha read 0.
+                        std::array<uint32_t, 4> lanes{};
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            uint32_t sel = fn.res(u32, spv::Op::OpBitwiseAnd, fn.res(u32, spv::Op::OpCompositeExtract, tr_map, k), m.c_u32(7u));
+                            uint32_t one_or_zero = fn.res(f32, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, sel, m.c_u32(5u)),
+                                                          m.c_f32(1.0f), m.c_f32(0.0f));
+                            lanes[k] = fn.res(f32, spv::Op::OpSelect, fn.res(m.t_bool(), spv::Op::OpIEqual, sel, m.c_u32(0u)), d, one_or_zero);
+                        }
+                        fetched = fn.res(v4f, spv::Op::OpCompositeConstruct, lanes[0], lanes[1], lanes[2], lanes[3]);
                     } else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
                         uint32_t comb = make_combined();
-                        uint32_t mask = (op == 0x12 ? static_cast<uint32_t>(spv::ImageOperandsMask::Bias) : 0u) |
+                        const bool biased = op == 0x12 || lod_bias != 0.0f;
+                        uint32_t bias = op == 0x12 ? add_bias(c3) : m.c_f32(lod_bias);
+                        uint32_t mask = (biased ? static_cast<uint32_t>(spv::ImageOperandsMask::Bias) : 0u) |
                                         (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
                         if (mask == 0u) fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord);
-                        else if (op == 0x12 && has_offset)
-                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, c3, const_off);
-                        else if (op == 0x12)
-                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, c3);
+                        else if (biased && has_offset)
+                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, bias, const_off);
+                        else if (biased)
+                            fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, bias);
                         else
                             fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, const_off);
                     } else if (op == 0x14 || op == 0x16) {
@@ -4028,7 +4103,7 @@ struct DirectSpvTranslator {
                             : fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, swz(gh), swz(gv));
                     } else {
                         uint32_t comb = make_combined();
-                        uint32_t lod_v = (op == 0x11 || op == 0x15 || (op == 0x12 && snap.is_vertex)) ? c3 : m.c_f32(0.0f);
+                        uint32_t lod_v = add_bias((op == 0x11 || op == 0x15 || (op == 0x12 && snap.is_vertex)) ? c3 : m.c_f32(0.0f));
                         uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
                                         (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
                         fetched = has_offset
@@ -4073,6 +4148,7 @@ struct DirectSpvTranslator {
                                 lvl = fn.glsl(f32, GLSLstd450Log2, fn.glsl(f32, GLSLstd450FMax, lh, lv));
                                 if (op == 0x16) lvl = fn.res(f32, spv::Op::OpFAdd, lvl, c3);
                             }
+                            lvl = add_bias(lvl);
                             uint32_t limits = fn.res(u32, spv::Op::OpShiftRightLogical,
                                                      fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 1u), m.c_u32(8u));
                             uint32_t lo = fn.res(f32, spv::Op::OpFDiv,

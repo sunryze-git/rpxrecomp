@@ -148,7 +148,9 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
         if ((w5 & 15) > 3 || (!surfaces->targets.contains(image) &&
             !(format == 0x0E && surfaces->multisample_depth.contains(image)))) return false;
     }
-    if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (w4 >> 28) || (first_slice && dim != 7)) return false;
+    const uint32_t base_level = w4 >> 28;
+    if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (multisample && base_level) ||
+        (first_slice && dim != 5 && dim != 7)) return false;
     const uint32_t count = ((w1 >> 13) & 0x1FFF) + 1;
     uint32_t depth = dim == 3 ? 6 * count : (dim == 2 || dim == 5 || dim == 7) ? count : 1;
     if (last_slice < first_slice || last_slice >= depth) return false;
@@ -197,6 +199,11 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
         t.surface.mipmaps = effective_address(mip, t.surface.mipmap_size);
         if (!t.surface.mipmaps) return false;
         t.view_num_mips = t.surface.mip_levels;
+    }
+    if (base_level) {
+        // A base level past the last one samples the last level.
+        t.view_first_mip = std::min<uint32_t>(base_level, t.surface.mip_levels - 1);
+        t.view_num_mips = t.surface.mip_levels - t.view_first_mip;
     }
     uint32_t swizzle = 0;
     for (unsigned c = 0; c < 4; ++c) swizzle = (swizzle << 8) | ((w4 >> (16 + 3*c)) & 7);
@@ -374,7 +381,7 @@ void render_draw(Processor &cp) {
                 uint32_t format = t.format | (srgb ? 0x400 : t.number_type == 7 ? 0x800 :
                                               t.number_type == 4 ? 0x100 : 0);
                 if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
-                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 &&
+                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 && format != 0x810 &&
                     format != 0x11F && format != 0x122 && format != 1 && format != 7) {
                     cp.dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
@@ -636,7 +643,9 @@ void render_draw(Processor &cp) {
         const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
         if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
             return unsupported("viewport", vte);
-        s.viewport[0] = reg_float(0x28440) - xs; s.viewport[1] = reg_float(0x28448) + ys;
+        // PIX_CENTER 0 samples pixel i at window coordinate i, where Vulkan samples i + 0.5.
+        const float center = (cp.reg(0x28C08) & 1) ? 0.f : 0.5f;
+        s.viewport[0] = reg_float(0x28440) - xs + center; s.viewport[1] = reg_float(0x28448) + ys + center;
         s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
     }
     uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
@@ -696,8 +705,10 @@ void render_draw(Processor &cp) {
     s.logic_op = (ctl >> 16) & 255;
     if (s.logic_op != 0xCC && target_mask) unsupported("color logic operation", s.logic_op);
     s.blend_enable_mask = 0;
-    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1)
-        s.blend_enable_mask |= 1u << export_index(std::countr_zero(bits));
+    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1) {
+        const unsigned slot = std::countr_zero(bits);
+        if (!cp.color_target(slot).blend_bypass) s.blend_enable_mask |= 1u << export_index(slot);
+    }
     for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
     uint32_t alpha = cp.reg(0x28410);
     s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
@@ -708,7 +719,8 @@ void render_draw(Processor &cp) {
     s.polygon_offset_back = cull & (1u << 12);
     if (s.polygon_offset_front || s.polygon_offset_back) {
         const uint32_t fmt = cp.reg(0x28DF8);
-        s.polygon_offset_exponent = (fmt & 0x100) ? 0 : int8_t(fmt);
+        s.polygon_offset_float = fmt & 0x100;
+        s.polygon_offset_exponent = int8_t(fmt);
         // PA_SU stores the slope factors in sixteenths.
         s.polygon_offset[0] = reg_float(0x28E00) / 16.f;
         s.polygon_offset[1] = reg_float(0x28E04);

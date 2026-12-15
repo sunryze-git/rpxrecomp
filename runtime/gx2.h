@@ -126,7 +126,9 @@ struct State {
     bool front_face_cw = false, cull_front = false, cull_back = false;
     bool polygon_offset_front = false, polygon_offset_back = false;
     float polygon_offset[5] = {};
+    // PA_SU_POLY_OFFSET_DB_FMT_CNTL: negated depth bits, and whether the buffer is float.
     int polygon_offset_exponent = 0;
+    bool polygon_offset_float = false;
     bool alpha_test = false;
     uint32_t alpha_func = 7;
     float alpha_ref = 0;
