@@ -344,6 +344,175 @@ It reports medians and ranges for graphics pipeline creation and shaderc. These 
 can overlap. Review them alongside GPU measurements and frame captures before drawing
 performance conclusions.
 
+## Functional regression gate
+
+Use the same BASE and CANDIDATE layout as above. To run a new binary on a local driver,
+choose a fresh candidate directory. Both emitters run. Repeat `--driver` for another local ICD.
+
+```sh
+python3 tests/conformance/functional_gate.py BASE CANDIDATE --evidence EVIDENCE \
+    --binary build/recomp/tests/gx2_vk_raster_test --driver radv=ICD_JSON --suite tex_inst
+python3 tests/conformance/functional_gate.py BASE FULL_REPLAY --evidence EVIDENCE --exclude tex_risky:29
+```
+
+The second command scores both emitters on RADV, ANV and Turnip. Repeat `--config` to
+specify a different list for an existing replay. Lavapipe has a separate diagnostic
+summary and affects the exit status only when no hardware is selected.
+Keep the reference, evidence and replay directories separate.
+Never include hang suites. An exclusion skips scoring an individual case after its suite runs.
+
+Use a frozen evidence directory from the same tests. Its `ledger.csv` maps `id` to `suite`,
+zero-based `index`, `name` and `finding`. The findings `Suite context` and `Variable on GX2`
+require review. For each variable case, `variable-words.csv` lists the same `id` and one
+zero-based `word_index` per changing word in the concatenated stream readbacks. Other
+words remain exact. The stride fixtures also constrain values to possible writers.
+
+Version 2 reports exact observable bits and equivalent outputs separately. Every sample
+and channel must pass. Discrete results, including query counts, coverage, depth and
+stencil decisions, stay exact. Notes and timing dependence require review. Unavailable
+results are blocked. A case must pass on every selected hardware configuration.
+
+The budgets in `functional.py` compare two devices. Vulkan specifies precision for
+[individual operations](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html),
+[sampling](https://docs.vulkan.org/spec/latest/chapters/textures.html) and
+[fixed-point conversion](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html).
+Eligible float lanes allow NaN payload differences, subnormal flush to zero and
+arithmetic zero signs. Basic operations allow two ULP, special functions eight ULP
+or 2^-20 absolute error. Point loads allow two ULP for float, 1/512 for normalized
+and 1/128 for compressed or sRGB formats. Filtered samples allow 1/255 absolute
+error, or 1/63 for low-bit packed formats. UNORM color exports allow one step per
+channel. Integer textures, unrecognized outputs and padding stay exact.
+
+Open `progress.html` for case changes and per-configuration sample counts. `cases.csv`
+and `scope.json` retain the rows and selection. A zero exit means no new regression
+signals, even if the baseline contains failures. Status changes, new notes and loss
+of a functional pass require review. Lost exact samples and changed misses remain
+visible and require review when the candidate fails the functional comparison.
+Invalid or incomplete inputs stop the run.
+
+## Arithmetic consumer tests
+
+Start with an arithmetic gate directory containing `cases.csv` and the four ALU suites
+in `inputs`, including both holdouts. Keep the console reference and all eight Vulkan
+configurations from that gate. Generate into a fresh directory.
+
+```sh
+python3 tests/conformance/gen_downstream.py GATE RUN/console
+```
+
+The generator reconstructs and checks the original suite bytes. The `use_` suites cover
+operations with a mismatch on any configuration and float identity controls. The
+`check_` suites cover the other RGBA32F draws, since equal raw exports can hide a
+difference in a shader that consumes the result before export. Each group starts
+with the original shader. The other draws append Latte instructions before export.
+The programs run independently on GX2 and Vulkan with identical inputs.
+
+- Color and depth clamp to the unit interval, scale to 8 or 24 bits and round to
+  nearest even. Screen maps [-1, 1] to a 1920-unit grid with the same rounding.
+- Positive and alpha compare against zero (strictly greater) and one half (inclusive).
+- Lighting scales a clamped value by 0.75 and adds 0.125 before color conversion.
+  Feedback adds 1/256 sixteen times to a clamped value before color conversion.
+- Integer reciprocals expose the low byte and upper 16 bits. Their raw results
+  must still match, as must mixed integer and sentinel lanes.
+
+Use the console procedure above with the generated `run.txt`. Save the first results in
+`RUN/console` and repeat in reverse suite order into `RUN/repeat` with the same filenames.
+Replay each driver with both emitters, then score the captures.
+
+```sh
+python3 tests/conformance/run_host.py BINARY RUN/console RUN/radv --driver radv=ICD_JSON
+python3 tests/conformance/downstream.py GATE RUN REPORT
+```
+
+For a later build, reuse the same suites and console captures. Supply the new arithmetic
+gate as GATE and add `--selection ORIGINAL_GATE` to keep the original cohort. Check the
+ordinary gate for new failures outside that cohort. The scorer verifies repeated console
+bytes, the original raw results on every device and the identity controls. It writes
+`consumers.csv` with per-configuration word counts and the first differing word, and
+`cases.csv` with one verdict per source case including controls. A mismatch, diagnostic
+or invalid capture returns nonzero. The `same_raw_differences` column counts downstream
+differences where the separate raw draw matched in that lane. A standalone export
+can hide an intermediate difference. These counts do not assign a cause.
+
+“Matches tested consumers” requires exact results for every selected downstream draw
+on every configuration. The raw gate stays separate. These are shader computations.
+They do not establish what happens in fixed-function depth testing, triangle coverage,
+other shader paths or a particular game.
+
+## Depth-buffer consumer tests
+
+Use a frozen downstream replay and its scored cases. These tests select cases whose
+only failing profile was `depth24`. For each case they take the union of lanes whose
+depth code differed on any driver or emitter. The generator supports the unary float
+operations listed in `gen_depth_use.py` and the masked PVPS fixture.
+
+```sh
+python3 tests/conformance/gen_depth_use.py RUN REPORT/cases.csv DEPTH/console
+```
+
+Run the generated suites on GX2, then repeat in reverse suite order into `DEPTH/repeat`.
+Use matching filenames. Replay the same version 3 suites with the first console
+capture for command data. Repeat the host command for each of the four drivers.
+
+```sh
+python3 tests/conformance/run_host.py BINARY DEPTH/console DEPTH/radv --console DEPTH/console --driver radv=ICD_JSON
+python3 tests/conformance/check_depth_use.py RUN REPORT/cases.csv DEPTH RESULTS
+```
+
+Each pixel starts black with depth written unconditionally. A second point runs the
+source ALU in a vertex shader on the original operand tuple and exports the selected
+lane as clamped position Z. White means this point passed. Each draw uses either
+D24S8 or D32F with less or less-or-equal. Known depths check the comparisons and
+channel selection. Always and never check coverage. Repeated padding must agree and
+does not contribute to the counts.
+
+The seed is the original GX2 raw float at offsets 0, ±1 and ±16 units of 1/(2^24-1).
+Add `--intermediate` to both generator and scorer with fresh directories to test
+±2, ±4 and ±8. The unit is the same on both formats. It is not a D32F ULP.
+The report separates ties, clamped ties and gaps shortened by clipping from full
+requested gaps. The offset describes the seed relative to the original console value,
+before the depth attachment stores it.
+
+`depth.csv` counts tested pixels and changes in either direction. `differences.csv`
+records each changed winner with its original zero-based word index (four words per
+tuple). A changed winner, failed control, unstable reference or diagnostic returns
+nonzero. The test deliberately stresses near ties. It cannot estimate the frequency
+of visible differences in games.
+
+## Texture consumer tests
+
+Use a frozen full gate with original and holdout texture inputs and all eight
+configurations. Generate a fresh set of fixtures for floating-point texture
+mismatches. Existing review-only cases remain outside the new score.
+
+```sh
+python3 tests/conformance/gen_texture_use.py GATE RUN/console
+```
+
+Capture the generated suites twice on GX2, keeping risky cases last on both passes.
+Put the second results in `RUN/repeat`. Run both emitters on each driver with the
+same generated suites, then check the results.
+
+```sh
+python3 tests/conformance/run_host.py BINARY RUN/console RUN/radv --driver radv=ICD_JSON
+python3 tests/conformance/check_texture_use.py GATE RUN REPORT
+```
+
+Each group replays the original shader and appends two independent uses of its
+result. The first packs 8-bit color, a shader blend over 50% gray using clamped
+source alpha, and the decisions x > 0 and x >= 0.5 into each output word.
+The second uses the original result as coordinates for two parallel nearest-filtered
+lookups into a 256 by 256 ramp. One reads clamped RG, the other clamped BA.
+The ramp encodes the selected texel in RG.
+This tests shader computations, not fixed-function blending or game visibility.
+
+`details.csv` counts changed channels per configuration. Alpha is the fourth-lane
+subset of the half-threshold check. `cases.csv` summarizes each case across all
+configurations. Only cases with finite raw differences at most 1/255, identical
+consumer outputs, unchanged raw controls and no diagnostics count as matching these
+uses. A difference of one output code remains a difference. The original gate
+is unaffected. Missing data, failed controls or any unresolved case return nonzero.
+
 ## Diagnose differences offline
 
 Run `python3 tests/conformance/discrepancies.py MATRIX.sqlite NEW.csv` with Python and NumPy.
