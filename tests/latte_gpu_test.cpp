@@ -1300,6 +1300,21 @@ void shadow_draws() {
         draw();
         expect_rgba(pixels(),{255,255,255,255});
     }
+    // The same D24 shader alternates between broadcast and routed comparisons in one batch.
+    tex.surface = fixture_surface(0x20000,0x11);
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0x00800000);
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    state.scissor[2] = 8;
+    for (uint32_t map : {0u, 0x00010203u, 0x05000400u, 0u}) {
+        tex.component_map = map;
+        draw();
+        state.scissor[0] += 8;
+    }
+    const auto mapped = pixels();
+    const uint8_t expected[4][4] = {{255,255,255,255}, {255,0,255,0}, {255,255,0,255}, {255,255,255,255}};
+    for (size_t i = 0; i < mapped.size(); ++i) assert(mapped[i] == expected[i/4%32/8][i%4]);
+    state.scissor[0] = 0;
+    state.scissor[2] = 32;
     // A D16 depth target has no stencil aspect and compares its own texels.
     auto d16_target = fixture_surface(0x24000,5);
     for (float z : {0.5f,0.f}) {

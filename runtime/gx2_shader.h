@@ -54,6 +54,8 @@ constexpr bool tex_zero_result(uint32_t op, uint32_t w0, uint32_t w1) {
     return (op == 0x09 || op == 0x0a || op == 0x0d || op == 0x0e) && !(w0 & (1u << 23)) && !(w1 & (1u << 7));
 }
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+// SRC1_SEL 256..511 with SRC1_REL clear. NEG and ABS leave the exponent unchanged.
+constexpr bool static_alu_multiplier(uint32_t w0) { return ((w0 >> 13) & 0x300u) == 0x100u; }
 // GET_LERP_FACTORS always writes float one. The other zero-result operations use the texture type.
 constexpr bool tex_typed_one(uint32_t op, uint32_t w1) {
     if (op == 9) return false;

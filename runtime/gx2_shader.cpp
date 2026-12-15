@@ -188,6 +188,7 @@ struct Translator {
     bool has_discard = false;
     const abi::ViewClass *vk_texture_classes = nullptr;
     std::vector<abi::TextureUseDesc> vk_textures{};
+    std::map<uint32_t, bool> static_alu_regs{};
     uint32_t vk_image_array_mask = 0;
     uint16_t typed_constant_mask = 0;
     std::vector<abi::VertexFetch> vertex_fetches;
@@ -363,6 +364,10 @@ struct Translator {
             if (!emit_glsl) {
                 if (relative) index(true);
                 return {};
+            }
+            if (vulkan_abi && !relative) {
+                static_alu_regs.try_emplace(select - 256, false);
+                return format("alu_reg_%u.%c", select - 256, chan);
             }
             std::string address = std::to_string(select - 256) + (relative ? index(true) : "");
             if (vulkan_abi) return format("read_alu_reg(%s).%c", address.c_str(), chan);
@@ -542,6 +547,12 @@ struct Translator {
             auto mask = [](const std::string &test) { return "intBitsToFloat((" + test + ") ? -1 : 0)"; };
             auto from_int = [](const std::string &expr) { return "intBitsToFloat(" + expr + ")"; };
             auto from_uint = [](const std::string &expr) { return "uintBitsToFloat(" + expr + ")"; };
+            auto multiplier_mask = [&]() -> std::string {
+                if (!vulkan_abi || !detail::static_alu_multiplier(w0)) return {};
+                const uint32_t reg = (w0 >> 13) & 255u;
+                static_alu_regs[reg] = true;
+                return format(", alu_mask_%u.%c", reg, kChannels[(w0 >> 23) & 3u]);
+            };
             std::string value;
 
             if (three) {
@@ -552,13 +563,13 @@ struct Translator {
                 case 0x0C: case 0x0D: case 0x0E: case 0x0F:
                     value = scale_output(format("mul_lit(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
                     break;
-                case 0x10: value = format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x10: case 0x11: case 0x12: case 0x13:
+                    value = scale_output(format("muladd_dx9(%s, %s, %s%s)", a.c_str(), b.c_str(), c.c_str(),
+                                                multiplier_mask().c_str()), (op & 3) << 5);
+                    break;
                 case 0x14: case 0x15: case 0x16: case 0x17:
                     value = scale_output(format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
                     break;
-                case 0x11: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 1u << 5); break;
-                case 0x12: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 2u << 5); break;
-                case 0x13: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 3u << 5); break;
                 case 0x18: value = format("cnd(cnd_zero(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x19: value = format("cnd(cnd_positive(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x1A: value = format("cnd(cnd_zero(%s) || cnd_positive(%s), %s, %s)", a.c_str(), a.c_str(), b.c_str(), c.c_str()); break;
@@ -590,7 +601,7 @@ struct Translator {
                 };
                 switch (op) {
                 case 0x00: value = format("add_ieee(%s, %s)", A, B); break;
-                case 0x01: value = format("mul_dx9(%s, %s)", A, B); break;
+                case 0x01: value = format("mul_dx9(%s, %s%s)", A, B, multiplier_mask().c_str()); break;
                 case 0x02: value = format("mul_ieee(%s, %s)", A, B); break;
                 case 0x03: value = format("max_dx9(%s, %s)", A, B); break;
                 case 0x04: value = format("min_dx9(%s, %s)", A, B); break;
@@ -1156,6 +1167,7 @@ struct Translator {
                 vk_textures[rec_idx].half_offset |= (half_x | half_y | half_z) != 0;
                 vk_textures[rec_idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
                 vk_textures[rec_idx].lod_query |= gradient_lod;
+                const bool broadcast_depth = compare && vc.unorm_shadow_rrrr && !vk_textures[rec_idx].half_offset;
                 const char *arr = vk_image_array_name(vc);
                 std::string img_slot_expr = format("%s[tr.image_slot]", arr);
                 const char *sampler_prefix = vc.numeric == abi::NumericClass::SInt ? "isampler"
@@ -1293,7 +1305,9 @@ struct Translator {
                     line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
                     // Normalize the operand order so the comparison below always reads its reference from w.
                     if (tex_compare_level(op)) line("    c.zw = c.wz;");
-                    if (compare) {
+                    if (broadcast_depth) {
+                        line("    c.w = clamp(c.w, 0.0, 1.0);");
+                    } else if (compare) {
                         line(format("    if ((tr.map.z & %uu) != 0u) c.w = clamp(c.w, 0.0, 1.0);", abi::kTexMapClampDref));
                     }
                     if (!load && !vc.is_cube()) {
@@ -1511,7 +1525,7 @@ struct Translator {
                             line(format("        t = border_point_vk_%s(tr.image_slot, c.xy, %s, wrap, tr.border, int(level)); } }",
                                         vc.numeric == abi::NumericClass::SInt ? "S" : "U", offset.empty() ? "ivec2(0)" : offset.c_str()));
                         }
-                    } else if (compare && register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa) {
+                    } else if (compare && !broadcast_depth && register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa) {
                         // The compare of a color view's texels, where the record asks for it.
                         line(format("    vec4 t; if ((tr.map.z >> %uu & 15u) != 0u) { uint wrap = tr.map.x >> 8;",
                                     abi::kTexMapCompareShift));
@@ -1556,7 +1570,7 @@ struct Translator {
                         }
                     }
                 }
-                if (compare) {
+                if (compare && !broadcast_depth) {
                     if (array_layer)
                         line(format("    if (uint(slice) >= uint(layers)) t.x = compare_vk(c.w, tr.border.x, ((tr.map.z >> %uu) & 15u) - 1u);",
                                     abi::kTexMapCompareShift));
@@ -1992,12 +2006,25 @@ struct Translator {
     bool use_ring_fetch() const { return ring_stage == RingStage::Geometry || ring_stage == RingStage::Copy; }
 
     void run() {
+        translate_body();
+        if (static_alu_regs.empty()) return;
+        std::string locals;
+        for (auto [reg, needs_mask] : static_alu_regs) {
+            locals += format("    vec4 alu_reg_%u = read_alu_reg(%u);\n", reg, reg);
+            if (needs_mask)
+                locals += format("    uvec4 alu_mask_%u = multiplier_mask(alu_reg_%u);\n", reg, reg);
+        }
+        body.insert(0, locals);
+    }
+
+    void translate_body() {
         if (register_draw && detail::shader_needs_dispatch({code, size})) return dispatch();
         straight_line();
         if (register_draw && (error.find("loop") != std::string::npos || error == "unstructured ELSE" ||
             error == "JUMP outside control-flow program" ||
             std::find(approximations.begin(), approximations.end(), "unstructured or boolean JUMP") != approximations.end())) {
             body.clear(); error.clear(); use = {}; approximations.clear();
+            static_alu_regs.clear();
             defers_kill = false; writes_frag_depth = false; has_discard = false;
             vertex_fetches.clear(); vk_textures.clear(); typed_constant_mask = 0; vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
             cube_index_mask = 0;
@@ -2254,6 +2281,18 @@ constexpr const char *kAluHelpers =
     "float muladd_ieee(float a, float b, float c) { return native_muladd_ieee(a, b, c); }\n"
     "float dot_dx9(vec4 a, vec4 b) { return native_dot_dx9(a, b); }\n"
     "float dot_ieee(vec4 a, vec4 b) { return dot(a, b); }\n"
+    "#endif\n"
+    // A zero multiplier exponent makes every multiplicand test as zero, including infinity and NaN.
+    "uvec4 multiplier_mask(vec4 b) {\n"
+    "    uvec4 exponent = uvec4(0x7F800000u);\n"
+    "    return mix(exponent, uvec4(0u), equal(floatBitsToUint(b) & exponent, uvec4(0u)));\n"
+    "}\n"
+    "#if defined(RECOMP_FAST_MATH) || defined(RECOMP_EXACT_MULADD)\n"
+    "float mul_dx9(float a, float b, uint mask) { return mul_dx9(a, b); }\n"
+    "float muladd_dx9(float a, float b, float c, uint mask) { return muladd_dx9(a, b, c); }\n"
+    "#else\n"
+    "float mul_dx9(float a, float b, uint mask) { precise float p = a * b; return (floatBitsToUint(a) & mask) == 0u ? 0.0 : p; }\n"
+    "float muladd_dx9(float a, float b, float c, uint mask) { return ((floatBitsToUint(a) & mask) == 0u ? 0.0 : a * b) + c; }\n"
     "#endif\n"
     // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
     // +0.0 and positive subnormals stay.
@@ -2952,7 +2991,7 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
              "    vec4 b = mix(border_tap_vk(img, i + ivec2(0, 1), size, wrap, border, mip), border_tap_vk(img, i + ivec2(1, 1), size, wrap, border, mip), f.x);\n"
              "    return mix(a, b, f.y);\n"
              "}\n";
-        if (t.vk_uses_shadow_sampler) {
+        if (t.body.find("compare_level_vk(") != std::string::npos) {
             // The software compare of one level: ref against the point texel or the four linear taps, which weigh
             // their results at the position rounded to 1/64 texel. func is a VkCompareOp.
             s += "float compare_level_vk(uint img, vec2 uv, ivec2 offset, uint wrap, vec4 border, float ref, uint func, int mip) {\n"
