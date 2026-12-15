@@ -42,12 +42,44 @@ gx2::Surface make_surface(const Case &c, uint32_t address) {
     return s;
 }
 
+void check_dirty_rows() {
+    for (uint32_t mode : {0u,1u,2u,3u,4u,5u,6u,7u,16u})
+    for (uint32_t format : {0x1au,0x31u,0x33u,0x05u,0x11u})
+    for (uint32_t swizzle = 0; swizzle < 0x800; swizzle += 0x100) {
+        const bool depth = format == 5 || format == 0x11;
+        const bool volume = swizzle & 0x100;
+        auto s = make_surface({format,mode ? mode : 16,131,97,4,volume ? 2u : 5u,3,depth},0x100000);
+        s.swizzle = swizzle;
+        gx2::calc_surface(s);
+        s.tile_mode = mode;
+        s.mipmaps = 0x200000;
+        for (uint32_t mip = 0; mip < s.mip_levels; ++mip) {
+            const auto info = gx2::surface_level_info(s,mip);
+            const uint32_t base = !mip ? uint32_t(s.image) : s.mipmaps + (mip == 1 ? 0u : uint32_t(s.mip_offsets[mip-1]));
+            const uint32_t slices = volume ? 4 >> mip : 4;
+            for (uint32_t slice = 0; slice < slices; ++slice) {
+                uint32_t width, height;
+                auto old = gx2::read_level(s,mip,slice,width,height,depth);
+                const uint32_t offset = (swizzle / 256 * 4093 + slice * (info.size / info.depth)) % info.size;
+                const uint32_t bytes = std::min(info.size-offset,swizzle & 0x200 ? 8201u : 1u);
+                for (uint32_t i = 0; i < bytes; ++i) ppc_mem[base+offset+i] ^= 0x5a;
+                const auto band = gx2::level_rows(s,mip,slice,offset,bytes);
+                const auto patch = gx2::read_level(s,mip,slice,width,height,depth,band);
+                if (!patch.empty())
+                    std::copy(patch.begin(),patch.end(),old.begin()+size_t(band.first)*width*(info.bpp/8));
+                assert(old == gx2::read_level(s,mip,slice,width,height,depth));
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     void *map = mmap(nullptr, size_t{1} << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (map == MAP_FAILED) return 1;
     ppc_mem = static_cast<uint8_t *>(map);
+    check_dirty_rows();
     std::mt19937_64 rng(11);
     const Case cases[] = {
         {0x1a, 1, 1280, 720, 1, 1, 1, false},  {0x1a, 2, 1280, 720, 1, 1, 1, false},

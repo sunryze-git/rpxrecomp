@@ -262,24 +262,59 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
     return read_level(surface, level, slice, width, height, false);
 }
 
-std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, bool depth_order) {
+static LevelInfo read_layout(const Surface &surface, uint32_t level) {
     LevelInfo info = surface_level_info(surface, level);
+    uint32_t width = surface.width;
+    if (is_block_compressed(surface.format)) width = (width + 3) / 4;
+    if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
+        uint64_t(surface.pitch) * info.height * info.depth * (info.bpp / 8) <= surface.image_size)
+        info.pitch = surface.pitch;
+    return info;
+}
+
+LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uint32_t offset, uint32_t size) {
+    const auto info = read_layout(surface, level);
+    const uint32_t bytes = info.bpp / 8;
+    const uint64_t stride = uint64_t(info.pitch) * bytes;
+    const uint64_t start = slice * stride * info.height;
+    uint64_t first = offset, end = first + size;
+    uint32_t rows = 1;
+    if (is_macro(info.tile_mode)) {
+        if (!std::has_single_bit(bytes)) return {};
+        // for_each_element inserts pipe and bank at bits 8..10. Above them the
+        // address follows the unswizzled macro tiles, even across slice boundaries.
+        constexpr uint64_t mask = 8 * kPipeInterleaveBytes - 1;
+        first &= ~mask;
+        end = (end + mask) & ~mask;
+        rows = kMacroTileHeight * aspect_ratio(info.tile_mode);
+    } else if (info.tile_mode >= kMicroThin) {
+        rows = kMicroTile;
+    }
+    end = std::min(end, start + stride * info.height);
+    if (first >= end || end <= start) return {0, 0};
+    const uint64_t band = stride * rows;
+    return {uint32_t((std::max(first, start) - start) / band * rows),
+            uint32_t(((end - start - 1) / band + 1) * rows)};
+}
+
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height,
+                                bool depth_order, LevelRows rows) {
+    const LevelInfo info = read_layout(surface, level);
     width = std::max<uint32_t>(surface.width >> level, 1);
     height = std::max<uint32_t>(surface.height >> level, 1);
     if (is_block_compressed(surface.format)) {
         width = (width + 3) / 4;
         height = (height + 3) / 4;
     }
+    const uint32_t end_row = std::min(height, rows.end);
+    height = end_row - std::min(rows.first, end_row);
     uint32_t bytes = info.bpp / 8;
     std::vector<uint8_t> out((size_t)width * height * bytes);
     if (out.empty()) return out;
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
-        if (!level && info.tile_mode == kLinearAligned && surface.pitch >= width &&
-            uint64_t(surface.pitch) * info.height * info.depth * bytes <= surface.image_size)
-            info.pitch = surface.pitch;
         const uint32_t base = level == 0 ? (uint32_t)surface.image
                                          : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
-        const uint64_t slice_offset = (uint64_t)slice * info.pitch * info.height * bytes;
+        const uint64_t slice_offset = (uint64_t(slice) * info.height + rows.first) * info.pitch * bytes;
         const uint64_t row_stride = (uint64_t)info.pitch * bytes;
         const size_t row_bytes = (size_t)width * bytes;
         const uint8_t *mem = MEM(0);
@@ -293,8 +328,9 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
     with_element_bytes(bytes, [&](auto element_bytes) {
         constexpr uint32_t b = element_bytes();
         for_rows(height, (size_t)width * b, [&](uint32_t first, uint32_t end) {
-            for_each_element<b>(surface, level, slice, depth_order, out.size() / b, first, end, [&](size_t index, uint32_t addr, uint32_t size) {
-                memcpy(out.data() + index * b, mem + addr, size);
+            for_each_element<b>(surface, level, slice, depth_order, size_t(end_row) * width, first + rows.first, end + rows.first,
+                                [&](size_t index, uint32_t addr, uint32_t size) {
+                memcpy(out.data() + (index - size_t(rows.first) * width) * b, mem + addr, size);
             });
         });
     });

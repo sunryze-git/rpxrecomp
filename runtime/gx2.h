@@ -184,7 +184,13 @@ void calc_surface(Surface &surface);
 // Reads one slice of one mip level out of its tiled layout into rows of elements.
 // Width and height are returned in elements.
 std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height);
-std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height, bool depth_order);
+struct LevelRows {
+    uint32_t first = 0, end = UINT32_MAX;
+};
+// Rows of a slice touched by a byte range relative to the start of the level.
+LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uint32_t offset, uint32_t size);
+std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height,
+                                bool depth_order, LevelRows rows = {});
 // The reverse: stores rows of elements into the surface's tiled layout.
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data);
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order);

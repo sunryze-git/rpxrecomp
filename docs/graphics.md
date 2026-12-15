@@ -11,6 +11,13 @@ windows.
 Shader stages with a source snapshot emit SPIR-V directly by default. Set `RECOMP_SHADER_EMITTER=shaderc`
 to compile GLSL with shaderc for comparison. Stages without a snapshot use shaderc in either mode.
 
+Guest texture uploads use GPU detiling for supported full slices on discrete GPUs with separate
+memory. The CPU detiles partial rows and handles uploads on shared-memory devices. The renderer checks changed
+pages per mip and keeps unaffected slices resident. The BC decoder needs a whole slice when
+the device cannot sample compressed blocks directly. Set `RECOMP_VK_GPU_DETILE=1` to force the
+compute path wherever supported or `0` for the CPU reference path. Only `0` also disables GPU
+conversions between render targets and textures.
+
 ## Requirements
 
 The renderer needs a Vulkan 1.2 device. On a 1.2 driver, the 1.3 features come from their extensions.

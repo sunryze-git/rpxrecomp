@@ -865,7 +865,7 @@ void tbdr_render_passes() {
     raster.flush();
 #ifdef GX2_TEST_WRAP_PIPELINE
     command_order = nullptr;
-    if (render_scale() == 1) assert(order == (gpu_detile() ? "DR" : "R"));
+    if (render_scale() == 1) assert(order == (gpu_guest_upload(device) ? "DR" : "R"));
 #endif
     assert(rec.readback(loaded) == texels);
     expect_rgba(rec.readback(resources.drawn_color(color)),green);
@@ -6069,6 +6069,10 @@ void mip_texel_reinterpret_gpu() {
     resources.written(base);
     tex.surface = mipped;
     expect(tex,{texels[0],guest_level});
+    const auto replacement = pattern(1,19);
+    gx2::write_level(mipped,1,0,replacement);
+    resources.invalidate(mipped.mipmaps,mipped.mipmap_size);
+    expect(tex,{texels[0],replacement});
     recorder.finish(true);
 }
 
@@ -7631,8 +7635,14 @@ void tiled_texture_upload() {
     std::vector<uint8_t> expected(512*512*4);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = (i ^ (i / 503)) & 255;
     std::vector<double> ms;
-    const bool gpu = std::string_view(std::getenv("RECOMP_VK_GPU_DETILE") ?
-                                     std::getenv("RECOMP_VK_GPU_DETILE") : "1") == "1";
+    const auto *mode = std::getenv("RECOMP_VK_GPU_DETILE");
+    const bool forced = mode && !std::strcmp(mode,"1"), disabled = mode && !std::strcmp(mode,"0");
+    const bool gpu = forced || (!disabled && !device.hardware.is_uma &&
+                                device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    assert(gpu_guest_upload(device) == gpu && gpu_guest_upload(device,true) == forced);
+    assert(gpu_detile() == !disabled);
+    for (auto reason : {ReadbackReason::CopyDepth, ReadbackReason::Reinterpret, ReadbackReason::ReloadReconciled})
+        assert((std::ranges::find(gpu_readbacks(),reason) != gpu_readbacks().end()) == disabled);
     for (unsigned i = 0; i < 9; ++i) {
         expected[i] ^= 0xff;
         gx2::write_level(surface,0,0,expected);
@@ -7646,9 +7656,157 @@ void tiled_texture_upload() {
     }
     std::ranges::sort(ms);
 #ifdef GX2_TEST_WRAP_PIPELINE
-    assert(compute_dispatches == (gpu ? 9u : 0u));
+    assert(compute_dispatches == (forced ? 9u : unsigned(gpu)));
 #endif
     std::printf("512x512 tiled RGBA8 %s upload and exact readback median %.3f ms\n",gpu ? "GPU" : "CPU",ms[ms.size()/2]);
+}
+
+void dirty_texture_levels() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    gx2::Texture tex{};
+    auto &s = tex.surface;
+    s = fixture_surface(0xe3500000);
+    s.width = s.height = 256;
+    s.dim = 5;
+    s.depth = tex.view_num_slices = 3;
+    s.mip_levels = tex.view_num_mips = 5;
+    s.tile_mode = 4;
+    s.swizzle = 0x700;
+    gx2::calc_surface(s);
+    s.mipmaps = 0xe3600080;
+    const auto image = resources.sample(tex).image;
+    recorder.finish(true);
+    auto verify = [&](uint32_t max_bytes) {
+        recorder.take_activity();
+        assert(resources.sample(tex).image == image);
+        recorder.finish(true);
+        auto activity = recorder.take_activity();
+        // Compute uploads also stage a small dispatch record per slice.
+        assert(!activity.readback_bytes && activity.upload_bytes <= max_bytes + (max_bytes ? 1024 : 0));
+        for (uint32_t mip = 0; mip < s.mip_levels; ++mip)
+            for (uint32_t slice = 0; slice < s.depth; ++slice) {
+                uint32_t width, height;
+                assert(recorder.readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,mip,slice,4) ==
+                       gx2::read_level(s,mip,slice,width,height));
+            }
+    };
+    const uint32_t page = s.image + 256*256*4 + 9*4096;
+    ram[page+11] ^= 0xff;
+    resources.invalidate(page,4096);
+    verify(gpu_guest_upload(device,true) ? 256*256*4 : 256*16*4);
+    resources.invalidate(0,0);
+    verify(0);
+    ram[s.image+1] ^= 1;
+    ram[s.image+2*256*256*4+1] ^= 2;
+    resources.invalidate(s.image,2);
+    resources.invalidate(s.image+2*256*256*4,2);
+    verify(2*(gpu_guest_upload(device,true) ? 256*256*4 : 256*16*4));
+    // Two tail levels share a host page. A single invalidation crosses their boundary.
+    const uint32_t boundary = s.mipmaps + s.mip_offsets[3];
+    std::fill_n(ram+boundary-8192,12288,0x7c);
+    resources.invalidate(boundary-8192,12288);
+    verify(3*(32*32+16*16)*4);
+    ram[s.image+5] ^= 0xaa;
+    ram[s.mipmaps+7] ^= 0x55;
+    resources.invalidate(0,0);
+    verify((256*256+128*128)*4);
+    // Repeated full-base rewrites disarm page tracking; a global invalidation must still reload.
+    for (unsigned round = 0; round < 5; ++round) {
+        std::fill_n(ram+s.image,s.image_size,uint8_t(0x20 + round));
+        resources.invalidate(s.image,s.image_size);
+        verify(s.image_size);
+    }
+    ram[s.image+19] ^= 0x3c;
+    ram[s.mipmaps+13] ^= 0xc3;
+    resources.invalidate(0,0);
+    verify(gpu_guest_upload(device,true) ? (256*256+128*128)*4 : (256*16+128*16)*4);
+
+    gx2::Texture linear{};
+    linear.surface = fixture_surface(0xe36f0000);
+    linear.view_num_mips = linear.view_num_slices = 1;
+    const auto source = resources.sample(linear).image;
+    recorder.sampled(source,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    recorder.finish(true);
+    recorder.take_activity();
+    ram[linear.surface.image] = 47;
+    resources.invalidate(linear.surface.image,1);
+    assert(resources.sample(linear).image == source);
+    recorder.finish(true);
+    if (!gpu_guest_upload(device) && (source->info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
+        assert(recorder.take_activity().upload_bytes == 0);
+    // A pending copy must see the old texels even if the committed layout permits host writes.
+    auto previous = std::make_shared<Image>(device,VkExtent2D{32,32});
+    recorder.copy(source,previous);
+    ram[linear.surface.image] = 91;
+    resources.invalidate(linear.surface.image,1);
+    assert(resources.sample(linear).image == source);
+    assert(recorder.readback(previous)[0] == 47 && recorder.readback(source)[0] == 91);
+
+    // A volume uses one Vulkan subresource for all its z slices.
+    gx2::Texture volume{};
+    volume.surface = fixture_surface(0xe3610000);
+    auto &v = volume.surface;
+    v.dim = 2;
+    v.depth = 4;
+    v.width = v.height = 128;
+    v.tile_mode = 7;
+    v.swizzle = 0x300;
+    gx2::calc_surface(v);
+    volume.view_num_mips = volume.view_num_slices = 1;
+    auto volume_image = resources.sample(volume).image;
+    recorder.finish(true);
+    recorder.take_activity();
+    const auto write = v.image + 2*128*128*4 + 4095;
+    std::fill_n(ram+write,5000,0xab);
+    resources.invalidate(write,5000);
+    assert(resources.sample(volume).image == volume_image);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes < 128*128*4);
+    auto plane = std::make_shared<Image>(device,VkExtent2D{128,128});
+    constexpr auto color = VK_IMAGE_ASPECT_COLOR_BIT;
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.image_access(volume_image,{color,0,1,0,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+    for (uint32_t z = 0; z < 4; ++z) {
+        recorder.image_access(plane,{color,0,1,0,1},dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageCopy copy{{color,0,0,1},{0,0,int32_t(z)},{color,0,0,1},{},{128,128,1}};
+        vkCmdCopyImage(recorder.commands(),volume_image->handle,src,plane->handle,dst,1,&copy);
+        uint32_t width, height;
+        assert(recorder.readback(plane) == gx2::read_level(v,0,z,width,height));
+    }
+
+    for (uint32_t format : {0x31u,0x33u,5u,0x11u}) {
+        const bool depth = !gx2::is_block_compressed(format);
+        gx2::Texture t{};
+        auto &surface = t.surface;
+        surface = fixture_surface(0xe3650000,format);
+        surface.width = 253;
+        surface.height = 251;
+        surface.tile_mode = 4;
+        surface.swizzle = 0x500;
+        surface.use = depth ? 5 : 1;
+        gx2::calc_surface(surface);
+        t.view_num_mips = t.view_num_slices = 1;
+        resources.sample(t,depth);
+        recorder.finish(true);
+        std::fill_n(ram+surface.image+8191,4217,uint8_t(format));
+        resources.invalidate(surface.image+8191,4217);
+        const auto updated = resources.sample(t,depth).image;
+        Resources fresh(device,recorder);
+        const auto full = fresh.sample(t,depth).image;
+        auto read = [&](const ImagePtr &source) {
+            const auto aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+            auto data = recorder.readback_plane(source,aspect,0,0,depth ? depth_texel_bytes(source->format) : 4);
+            if (source->format == VK_FORMAT_D24_UNORM_S8_UINT)
+                for (size_t i = 3; i < data.size(); i += 4) data[i] = 0;
+            if (source->format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || source->format == VK_FORMAT_BC3_UNORM_BLOCK)
+                data.resize(64*63*(gx2::format_bits(format)/8));
+            return data;
+        };
+        assert(read(updated) == read(full));
+    }
 }
 
 void geometry_uploads() {
@@ -10903,7 +11061,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1],"surface-cache") || !strcmp(argv[1],"bucket-cache") ||
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
-                     !strcmp(argv[1],"tbdr-render-passes") ||
+                     !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
                      !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
@@ -10991,6 +11149,7 @@ int main(int argc, char **argv) {
             else if (name == "cpu-surface-copy" || name == "gpu-surface-copy") copy_drawn_target(cp,name == "gpu-surface-copy");
             else if (name == "narrow-mip-copy") copy_narrow_mip();
             else if (name == "tiled-texture-upload") tiled_texture_upload();
+            else if (name == "dirty-texture-levels") dirty_texture_levels();
             else if (name == "device-capabilities") device_capabilities();
             else if (name == "tiling-parity") tiling_parity();
             else if (name == "texel-pipe-parity") texel_pipe_parity();
