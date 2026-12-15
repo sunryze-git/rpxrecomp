@@ -4,6 +4,7 @@
 #include "latte_stats.h"
 #include "avm.h"
 #include "gx2.h"
+#include "gx2_vk_debug.h"
 #include "kernel.h"
 #include <algorithm>
 #include <bit>
@@ -969,6 +970,7 @@ void invalidate_texture_cache() {
 uint64_t submit_work(bool wait) { return surfaces->rendered ? gx2::renderer().submit_work(wait) : 0; }
 uint64_t completed_work() { return gx2::renderer().completed_work(); }
 void wait_work() { submit_work(true); }
+bool speculative_retirement() { return gx2::vk::speculative_retirement(); }
 std::optional<uint64_t> sample_occlusion(bool begin) {
     surfaces->rendered = true;
     return gx2::renderer().sample_occlusion(begin);

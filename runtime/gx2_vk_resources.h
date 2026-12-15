@@ -90,6 +90,8 @@ class Resources {
         };
         WriteTracker &tracker;
         std::array<Plane,2> planes;
+        uint64_t uniform_epoch{};
+        uint32_t uniform_word{};
         TargetWatch(WriteTracker &, const Surface &, uint64_t &hashed_bytes);
         ~TargetWatch();
         TargetWatch(const TargetWatch &) = delete;
@@ -99,7 +101,7 @@ class Resources {
         bool changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned = false,
                               std::vector<TextureSpan> *patches = nullptr, const uint8_t *baseline = nullptr,
                               bool *scanned_range = nullptr);
-        void refresh(TextureSpan range = {}, const uint8_t *baseline = nullptr);
+        void refresh(TextureSpan range = {}, const uint8_t *baseline = nullptr, bool *scanned_range = nullptr);
         void detach();
     };
     // Sorted, disjoint guest byte ranges.
@@ -254,12 +256,12 @@ class Resources {
         ~Sampler();
     };
     struct SurfaceIndex {
-        struct Entry { uint32_t start, key; uint64_t end; };
+        struct Entry { uint32_t start, key; uint64_t end; bool tracked; };
         std::vector<Entry> entries;
         std::vector<uint64_t> prefix_max_end;
-        void insert(const Surface &);
+        void insert(const Surface &, const TargetWatch *);
         void erase(const Surface &);
-        void replace(const Surface &, const Surface &);
+        void replace(const Target &, const Surface &, const std::shared_ptr<TargetWatch> &);
         void find(TextureSpan, std::vector<uint32_t> &) const;
     };
     std::unordered_map<uint32_t, Target> colors, depths;
@@ -283,7 +285,7 @@ class Resources {
         uint64_t submission{}, since{};
         Intervals scanned, cpu;
     } submission_writes;
-    const Intervals &cpu_writes_after_gpu(TextureSpan);
+    const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);
     void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
@@ -312,6 +314,15 @@ class Resources {
         VkImageView view{};
         VkImageSubresourceRange range{};
         VkFormat vk_format{};
+        struct MipSource { const Target *target{}; uint64_t revision{}; };
+        std::array<MipSource,2> mip_sources{};
+        uint64_t mip_epoch{};
+        bool mips_current(uint64_t epoch) const {
+            if (mip_epoch != epoch) return false;
+            for (const auto &[target,revision] : mip_sources)
+                if (target && (target->reload || target->revision != revision)) return false;
+            return true;
+        }
     };
     std::array<SampleCacheEntry, 256> sample_cache{};
     void clear_target_mru() {
@@ -394,7 +405,8 @@ private:
     // An export writes the owned bytes the guest asked for. Other stores first give up pages the CPU wrote
     // since the last check, as heap reuse can skip the invalidate. Limits restrict the store to the owned
     // bytes inside them.
-    bool store_target(Target &, const Surface &, bool depth, bool exported, std::span<const TextureSpan> limits = {});
+    bool store_target(Target &, const Surface &, bool depth, bool exported,
+                      std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
     void reload_target(Target &, bool depth);
     void reload_reconciled(Target &, bool depth);
     uint64_t frame = 1, revision = 0;
@@ -470,10 +482,12 @@ public:
         return binding;
     }
     TextureView sample(const Texture &texture, bool comparison = false);
+    struct PixelCopy { ImagePtr from, to; };
+    void copy_pixels_batch(std::span<const PixelCopy> copies);
     void copy_pixels(const ImagePtr &from, const ImagePtr &to);
     BorrowedView sample_fast(const Texture &texture, bool comparison = false, bool scaled_crop = false,
                              SampleCopy *queued = nullptr);
-    TextureView snapshot(const TextureView &,const Texture &);
+    TextureView snapshot(const TextureView &,const Texture &,std::optional<VkRect2D> region = std::nullopt);
     TextureView dummy(abi::ViewClass);
     BorrowedView dummy_fast(abi::ViewClass);
     bool has_custom_border_headroom() const {
@@ -499,13 +513,12 @@ public:
     void next_frame();
     InvalidationCounts take_invalidations() { return std::exchange(invalidation_counts,{}); }
     void invalidate(uint32_t address, uint32_t bytes);
-    void guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
+    // Returns whether a kept target's write watch scanned the entire range.
+    bool guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
                        bool published = false, const std::function<void()> &consume = {});
     static TextureSpan depth_word_span(const Surface &, uint32_t layer);
-    // Unprotect after the GPU clear has installed its watch and before filling guest memory.
-    void prepare_depth_words(const Surface &, TextureSpan);
     // Returns whether every word of span now holds word.
-    bool fill_depth_words(TextureSpan, uint32_t word);
+    bool fill_depth_words(const Surface &, TextureSpan, uint32_t word);
     void depth_words_written(const Surface &, uint32_t word, uint32_t layer = 0, bool complete = true);
     void bucket_acquired(uint32_t address, uint32_t bytes);
     // The command processor's current submission is about to draw or clear. It may stall on host

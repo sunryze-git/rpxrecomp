@@ -18,6 +18,17 @@ std::atomic<bool (*)()> g_sched_unlock_raw{nullptr};
 std::atomic<void (*)(bool)> g_sched_relock_raw{nullptr};
 } // namespace
 
+bool Device::HardwareProfile::classify_uma(VkPhysicalDeviceType device_type,
+                                           const VkPhysicalDeviceMemoryProperties &memory) noexcept {
+    if (device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+        device_type == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        return true;
+    if (!memory.memoryHeapCount) return false;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i)
+        if (!(memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return false;
+    return true;
+}
+
 void set_sched_lock_hooks(SchedLockHooks hooks) {
     g_sched_relock_raw.store(hooks.relock_raw, std::memory_order_release);
     g_sched_unlock_raw.store(hooks.unlock_raw, std::memory_order_release);
@@ -448,6 +459,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     if (core13(api_version) || extension(selected.extensions, VK_EXT_4444_FORMATS_EXTENSION_NAME))
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
     properties = selected.props.properties;
+    linear_small_targets = !options.disable_optional && selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
+                           properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     family = selected.graphics;
     present_family = selected.present;
     timestamp_bits = options.gpu_timing && !options.disable_optional ? selected.timestamp_bits : 0;
@@ -476,6 +489,10 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
         extension(selected.extensions, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME));
     extensions.clear();
+    const auto capacity = descriptor_capacity(selected.limits);
+    const bool push_textures = !options.disable_optional && extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
+                               fits_push_textures(selected.limits, capacity);
+    if (push_textures) extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (present_fences) extensions.push_back(maintenance_ext);
     const bool hdr_metadata = swapchain_colorspace && extension(selected.extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -542,6 +559,15 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         sync2.pNext = &eds1_features;
     }
     if (!options.disable_optional) {
+        if (extension(selected.extensions, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &host};
+            vkGetPhysicalDeviceProperties2(physical, &p2);
+            hardware.min_imported_host_pointer_alignment = host.minImportedHostPointerAlignment;
+            hardware.has_external_memory_host = true;
+        }
         if (selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
             extension(selected.extensions,VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
             extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
@@ -732,6 +758,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     di.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(physical, &di, nullptr, &handle), "create logical device");
     load_promoted_commands();
+    if (hardware.has_external_memory_host) {
+        get_memory_host_pointer_properties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+            vkGetDeviceProcAddr(handle, "vkGetMemoryHostPointerPropertiesEXT"));
+        hardware.has_external_memory_host = get_memory_host_pointer_properties != nullptr;
+        if (!hardware.has_external_memory_host) hardware.min_imported_host_pointer_alignment = 0;
+    }
+    if (push_textures)
+        cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
         set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
     if (eds3_blend) {
@@ -782,6 +816,23 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             vkGetDeviceProcAddr(handle, "vkCmdSetAttachmentFeedbackLoopEnableEXT"));
         if (!cmd_set_attachment_feedback_loop_enable) attachment_feedback_loop_dynamic = false;
     }
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    hardware.is_uma = HardwareProfile::classify_uma(properties.deviceType, memory);
+    using Model = HardwareProfile::MemoryModel;
+    if (hardware.is_uma)
+        hardware.memory_model = hardware.has_external_memory_host && hardware.min_imported_host_pointer_alignment
+            ? Model::UmaExternalHost : Model::UmaCoherent;
+    {
+        const char *model = hardware.memory_model == Model::Discrete ? "Discrete" :
+                            hardware.memory_model == Model::UmaExternalHost ? "UmaExternalHost" : "UmaCoherent";
+        std::string alignment;
+        if (hardware.has_external_memory_host)
+            alignment = " minImportedHostPointerAlignment=" + std::to_string(hardware.min_imported_host_pointer_alignment);
+        std::fprintf(stderr, "Vulkan memory=%s%s push_descriptors=%d feedback_loop=%d host_image_copy=%d\n",
+                     model, alignment.c_str(), cmd_push_descriptor_set != nullptr, attachment_feedback_loop,
+                     host_image_copy);
+    }
     vkGetDeviceQueue(handle, family, 0, &graphics);
     vkGetDeviceQueue(handle, present_family, 0, &present_queue);
     VmaAllocatorCreateInfo ai{};
@@ -808,7 +859,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     }
     last_saved_cache_size = initial_cache.size();
     last_saved_cache_hash = hash_cache_bytes(initial_cache);
-    bindings = std::make_unique<Bindings>(*this, descriptor_capacity(selected.limits));
+    bindings = std::make_unique<Bindings>(*this, capacity);
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
     std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) demote=%u host_copy=%u 4444=%u "

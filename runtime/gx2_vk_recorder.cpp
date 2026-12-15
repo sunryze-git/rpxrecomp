@@ -6,10 +6,16 @@
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <new>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -44,16 +50,16 @@ struct Chunk {
             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO;
-        alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | (read ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT :
-                                                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+        const bool cached = read || (batch_writes && device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                      (cached ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
         VmaAllocationInfo mapping{};
         check(vmaCreateBufferWithAlignment(device.vma(), &info, &alloc, 16, &buffer, &memory, &mapping), "allocate staging buffer");
         mapped = static_cast<uint8_t *>(mapping.pMappedData);
         VkMemoryPropertyFlags properties;
         vmaGetAllocationMemoryProperties(device.vma(),memory,&properties);
         coherent = properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        // Assemble small per-draw records in cached RAM. A single sequential
-        // copy per submitted chunk fills the uncached device mapping.
+        // For uncached mappings, assemble small records in RAM and copy once per submitted chunk.
         if (batch_writes && !(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
             write_combining.reset(new (std::nothrow) uint8_t[size]);
         if (!read) {
@@ -147,17 +153,40 @@ Image::Image(Device &device, const ImageInfo &desc)
     query.flags = ci.flags;
     VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
     check(vkGetPhysicalDeviceImageFormatProperties2(device.gpu(),&query,&properties),"query guest image format/usage");
-    const auto &limits = properties.imageFormatProperties;
+    auto fits = [&](const VkImageFormatProperties &limits) {
+        return extent.width <= limits.maxExtent.width && extent.height <= limits.maxExtent.height &&
+               info.extent.depth <= limits.maxExtent.depth && info.mips <= limits.maxMipLevels &&
+               info.layers <= limits.maxArrayLayers && (limits.sampleCounts & ci.samples);
+    };
     if (!extent.width || !extent.height || !info.extent.depth || !info.mips || !info.layers ||
-        extent.width > limits.maxExtent.width || extent.height > limits.maxExtent.height ||
-        info.extent.depth > limits.maxExtent.depth || info.mips > limits.maxMipLevels ||
-        info.layers > limits.maxArrayLayers || !(limits.sampleCounts & ci.samples))
+        !fits(properties.imageFormatProperties))
         throw std::invalid_argument("unsupported guest image dimensions or sample count");
+    // On ANV each compressed color target can add a private buffer to every queue submission.
+    if (device.linear_small_targets && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        info.type == VK_IMAGE_VIEW_TYPE_2D && info.samples == VK_SAMPLE_COUNT_1_BIT &&
+        info.layers == 1 && info.block_view == VK_FORMAT_UNDEFINED && uint64_t(extent.width) * extent.height <= 128 * 128) {
+        auto same_features = [&](VkFormat fmt) {
+            VkFormatProperties caps;
+            vkGetPhysicalDeviceFormatProperties(device.gpu(), fmt, &caps);
+            return (caps.linearTilingFeatures & caps.optimalTilingFeatures) == caps.optimalTilingFeatures;
+        };
+        query.tiling = VK_IMAGE_TILING_LINEAR;
+        if (std::all_of(formats.begin(), formats.begin() + list.viewFormatCount, same_features) &&
+            vkGetPhysicalDeviceImageFormatProperties2(device.gpu(),&query,&properties) == VK_SUCCESS &&
+            fits(properties.imageFormatProperties))
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+    }
     committed.resize(size_t(info.mips) * info.layers);
     writes.resize(committed.size());
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    check(vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr), "allocate guest image");
+    VkResult result = vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr);
+    if (ci.tiling == VK_IMAGE_TILING_LINEAR && (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+        result == VK_ERROR_FORMAT_NOT_SUPPORTED || result == VK_ERROR_FEATURE_NOT_PRESENT)) {
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        result = vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr);
+    }
+    check(result, "allocate guest image");
     view = subview(format, info.type, {info.aspects, 0, info.mips, 0, info.layers});
 }
 
@@ -480,7 +509,8 @@ void Recorder::validate(const ImagePtr &image) const {
 }
 
 bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage,
-                          VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index) {
+                          VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index,
+                          VkRenderingAttachmentInfo *full_color) {
     Slot &slot = begin();
     auto [img_it, img_new] = slot.images.try_emplace(image.get());
     auto &entry = img_it->second;
@@ -557,6 +587,28 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image->handle;
     barrier.subresourceRange = {image->info.aspects, mip, 1, layer_index, 1};
+    // The recorded layout also tracks the clear across a discarded command buffer.
+    if (barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && total == 1 &&
+        image->info.aspects == VK_IMAGE_ASPECT_COLOR_BIT && image->initial_clear) {
+        if (full_color) {
+            full_color->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            full_color->clearValue = *image->initial_clear;
+        } else {
+            auto prepare = barrier;
+            prepare.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            prepare.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            prepare.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &prepare;
+            device.cmd_pipeline_barrier2(slot.commands, &dep);
+            vkCmdClearColorImage(slot.commands, image->handle, prepare.newLayout,
+                                 &image->initial_clear->color, 1, &prepare.subresourceRange);
+            barrier.oldLayout = prepare.newLayout;
+            barrier.srcStageMask = prepare.dstStageMask;
+            barrier.srcAccessMask = prepare.dstAccessMask;
+        }
+    }
     use.state = {layout, stage, access, stage};
     use.changed = true;
     entry.dirty = true;
@@ -673,11 +725,32 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
 std::vector<uint8_t> Recorder::readback(const ImagePtr &image) {
     validate(image);
     if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");
-    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,"readback");
+}
+
+static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint32_t height,
+                          VkFormat format, uint32_t mip, uint32_t layer_index) {
+    if (bytes <= 64 * 1024) return;
+    const char *log = std::getenv("RECOMP_LATTE_LOG_READBACKS");
+    if (!reason) reason = "readback_plane";
+    if (!log || std::strcmp(log,"1") != 0) {
+        if (bytes <= 256 * 1024) return;
+        using Key = std::tuple<std::string,uint32_t,uint32_t,VkFormat>;
+        static std::map<Key,Uint64> warnings;
+        static std::mutex mutex;
+        std::lock_guard lock(mutex);
+        const auto now = SDL_GetTicks();
+        auto [it, inserted] = warnings.try_emplace(Key{reason,width,height,format},now);
+        if (!inserted && now - it->second < 1000) return;
+        it->second = now;
+    }
+    std::fprintf(stderr,"Vulkan warning: large CPU readback (%zu KiB) reason=%s %ux%u fmt=%d mip=%u layer=%u\n",
+                 bytes / 1024,reason,width,height,int(format),mip,layer_index);
 }
 
 std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
-                                               uint32_t mip, uint32_t layer_index, uint32_t texel_bytes) try {
+                                               uint32_t mip, uint32_t layer_index, uint32_t texel_bytes,
+                                               const char *reason) try {
     validate(image);
     if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
         image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
@@ -685,6 +758,7 @@ std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspe
     if (drain_draws) drain_draws();
     const uint32_t width = std::max(1u,image->extent.width >> mip), height = std::max(1u,image->extent.height >> mip);
     const size_t bytes = size_t(width) * height * texel_bytes;
+    warn_readback(bytes,reason,width,height,image->format,mip,layer_index);
     auto [chunk, offset] = begin().allocate(bytes,true);
     image_access(image,{image->info.aspects,mip,1,layer_index,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferImageCopy region{};
@@ -702,13 +776,32 @@ std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspe
     throw;
 }
 
+std::optional<Recorder::BufferSlice> Recorder::try_import_host_bytes(
+    std::span<const std::byte> bytes, VkBufferUsageFlags usage, std::shared_ptr<const void> host_owner) {
+    if (!host_owner || bytes.empty()) return std::nullopt;
+    auto imported = importer.import_slice(bytes.data(), bytes.size(), usage);
+    if (!imported) return std::nullopt;
+    // Release the Vulkan allocation before its backing storage, regardless of slot destruction order.
+    struct ImportLifetime {
+        std::shared_ptr<const void> host;
+        std::shared_ptr<void> slab;
+    };
+    auto lifetime = std::make_shared<ImportLifetime>(std::move(host_owner), std::move(imported->owner));
+    retain(lifetime);
+    return BufferSlice{imported->buffer, imported->offset, imported->address};
+}
+
 void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
-                            uint32_t mip, uint32_t layer_index, std::span<const uint8_t> data) {
+                            uint32_t mip, uint32_t layer_index, std::span<const uint8_t> data,
+                            std::shared_ptr<const void> host_owner) {
     validate(image);
     if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
         image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
         throw std::invalid_argument("invalid image plane upload");
-    auto upload = upload_copy_data(std::as_bytes(data));
+    std::optional<BufferSlice> imported;
+    if (host_owner && !(reinterpret_cast<uintptr_t>(data.data()) & 15u))
+        imported = try_import_host_bytes(std::as_bytes(data), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_owner);
+    auto upload = imported ? *imported : upload_copy_data(std::as_bytes(data));
     image_access(image,{image->info.aspects,mip,1,layer_index,1},dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferImageCopy region{};
     region.bufferOffset = upload.offset;
@@ -909,7 +1002,7 @@ bool coalesce_barrier(VkImageMemoryBarrier2 &prev, const VkImageMemoryBarrier2 &
 } // namespace
 
 void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange range, VkImageLayout layout,
-                                  VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
+                                  VkPipelineStageFlags2 stages, VkAccessFlags2 access, VkRenderingAttachmentInfo *full_color) try {
     validate(image);
     if (image->scaled) [[unlikely]] settle_scaled(*this, image);
     const auto &i = image->info;
@@ -923,7 +1016,7 @@ void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange
         const size_t layer_start = slot.pending_barriers.size();
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
-            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
+            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n, full_color))
                 continue;
             if (slot.pending_barriers.size() > layer_start &&
                 coalesce_barrier(slot.pending_barriers.back(), barrier))

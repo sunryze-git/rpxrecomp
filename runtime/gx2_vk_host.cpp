@@ -200,6 +200,8 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "graphics.maskFirst") gx2::vk::set_mask_first(value);
     else if (name == "graphics.maskLast") gx2::vk::set_mask_last(value);
     else if (name == "graphics.fastCubeMaps") gx2::vk::set_fast_cube_maps(value);
+    else if (name == "graphics.rendererMode")
+        gx2::vk::set_renderer_mode(value == 1 ? gx2::vk::RendererMode::Performance : gx2::vk::RendererMode::Accurate);
     else if (name == "stylus") g_stylus = value == 1;
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.

@@ -17,6 +17,14 @@ check-vulkan: $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_shader_abi_test
 	python3 gx2_vk_gate.py $(BUILD)/gx2_vk_display_test
 	python3 gx2_vk_validation_test.py $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_vk_raster_test
 
+check-vulkan: check-vulkan-plan
+.PHONY: check-vulkan-plan
+check-vulkan-plan: $(BUILD)/gx2_vk_plan_test
+	$<
+$(BUILD)/gx2_vk_plan_test: gx2_vk_plan_test.cpp ../runtime/gx2_vk_plan.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ gx2_vk_plan_test.cpp
+
 check-vulkan: check-vulkan-raster
 .PHONY: check-vulkan-raster
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
@@ -37,6 +45,14 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=2 $< draw-mask
 	RECOMP_VK_VALIDATION=1 $< scaled-depth
 	RECOMP_VK_VALIDATION=1 $< fetch-formats
+	RECOMP_VK_VALIDATION=1 $< long-draw-batch
+	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 $< initial-color-clear
+	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
+	RECOMP_VK_VALIDATION=1 $< cube-address-fold
+	RECOMP_VK_VALIDATION=1 $< raster-registers
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< raster-registers
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	RECOMP_VK_VALIDATION=1 $< sync-icon
@@ -88,6 +104,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy
+	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 $< color-resolve
@@ -103,11 +120,13 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< osscreen
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
+	RECOMP_VK_VALIDATION=1 $< tracked-page-ranges
 	RECOMP_VK_VALIDATION=1 $< stream-capture
 	RECOMP_VK_VALIDATION=1 $< stream-statistics
 	RECOMP_VK_VALIDATION=1 $< geometry-rings
 	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
 ifeq ($(shell uname -s),Linux)
+	RECOMP_VK_VALIDATION=1 $< small-target-tiling
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
 	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< pipeline-libraries
@@ -139,6 +158,7 @@ ifeq ($(shell uname -s),Linux)
 VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE
 VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2,--wrap=vmaCreateImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
@@ -161,8 +181,15 @@ $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-ob
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
-VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_uma.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
+check-vulkan: check-vulkan-uma
+.PHONY: check-vulkan-uma
+check-vulkan-uma: $(BUILD)/gx2_vk_uma_test
+	RECOMP_VK_VALIDATION=1 $<
+$(BUILD)/gx2_vk_uma_test: gx2_vk_uma_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES)
 	mkdir -p $(BUILD)
@@ -464,6 +491,8 @@ check-draw-lookups: $(BUILD)/gx2_vk_raster_test
 .PHONY: check-vulkan-resources
 check-vulkan: check-vulkan-resources
 check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
+	RECOMP_VK_VALIDATION=1 $< hardware-profile
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_EXT_external_memory_host $< hardware-profile-hidden
 	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap

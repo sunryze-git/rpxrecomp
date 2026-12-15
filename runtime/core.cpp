@@ -372,7 +372,11 @@ void fatal(const char *format, ...) {
 }
 
 namespace {
-using RangeList = std::vector<std::pair<uint64_t, uint64_t>>;
+struct RangeList {
+    using Range = std::pair<uint64_t, uint64_t>;
+    Range largest;
+    std::vector<Range> sorted;
+};
 struct Mappings {
     std::mutex lock;
     std::map<uint64_t, uint64_t> ranges;
@@ -385,11 +389,14 @@ ProcessLocal<Mappings> g_mappings;
 
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     const RangeList *snap = g_mappings->snapshot.load(std::memory_order_acquire);
-    if (!snap || snap->empty()) return nullptr;
-    uint64_t key = addr;
-    auto after = std::upper_bound(snap->begin(), snap->end(), key,
-                                  [](uint64_t a, const std::pair<uint64_t, uint64_t> &r) { return a < r.first; });
-    if (after == snap->begin() || key + size > std::prev(after)->second) return nullptr;
+    if (!snap) return nullptr;
+    // Most draw data lives in the largest contiguous mapping.
+    const uint64_t end = uint64_t(addr) + size;
+    if (addr >= snap->largest.first && end <= snap->largest.second) return MEM(addr);
+    const auto &ranges = snap->sorted;
+    auto after = std::upper_bound(ranges.begin(), ranges.end(), addr,
+                                  [](uint64_t a, const RangeList::Range &r) { return a < r.first; });
+    if (after == ranges.begin() || end > std::prev(after)->second) return nullptr;
     return MEM(addr);
 }
 
@@ -408,7 +415,9 @@ void mem_commit(uint32_t addr, uint32_t size) {
         it = memory.ranges.erase(it);
     }
     memory.ranges.emplace(start, end);
-    auto next = std::make_unique<RangeList>(memory.ranges.begin(), memory.ranges.end());
+    auto next = std::make_unique<RangeList>();
+    next->sorted.assign(memory.ranges.begin(), memory.ranges.end());
+    next->largest = std::ranges::max(next->sorted, {}, [](const auto &r) { return r.second - r.first; });
     const RangeList *raw = next.get();
     memory.retired.push_back(std::move(next));
     memory.snapshot.store(raw, std::memory_order_release);

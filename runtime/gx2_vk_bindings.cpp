@@ -21,6 +21,17 @@ Capacity descriptor_capacity(const VkPhysicalDeviceVulkan12Properties &l) {
     return c;
 }
 
+bool fits_push_textures(const VkPhysicalDeviceVulkan12Properties &l, Capacity capacity) {
+    // The graphics layout counts both sets against the update-after-bind limits.
+    constexpr auto count = abi::kPushTextureCount;
+    static_assert(count*2 <= 32); // Minimum maxPushDescriptors.
+    return capacity.images+count <= std::min(l.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                            l.maxDescriptorSetUpdateAfterBindSampledImages) &&
+           capacity.samplers+count <= std::min(l.maxPerStageDescriptorUpdateAfterBindSamplers,
+                                              l.maxDescriptorSetUpdateAfterBindSamplers) &&
+           capacity.images+count+abi::kMaxColorOutputs <= l.maxPerStageUpdateAfterBindResources;
+}
+
 Bindings::Bindings(Device &dev, Capacity target) : Bindings(dev) {
     std::array<VkDescriptorBindingFlags, 2> flags{image_flags, sampler_flags};
     VkDescriptorSetLayoutBindingFlagsCreateInfo bf{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -76,14 +87,23 @@ Bindings::Bindings(Device &dev, Capacity target) : Bindings(dev) {
     li.flags = 0;
     li.pNext = nullptr;
     check(vkCreateDescriptorSetLayout(dev.logical(), &li, nullptr, &conversion), "create conversion layout");
-    std::array layouts{bindless, conversion};
+    if (dev.cmd_push_descriptor_set) {
+        entries[0] = {abi::kBindlessImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, abi::kPushTextureCount, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        entries[1] = {abi::kBindlessSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, abi::kPushTextureCount, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        flags.fill(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+        li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        li.pNext = &bf;
+        check(vkCreateDescriptorSetLayout(dev.logical(), &li, nullptr, &fragment), "create fragment texture layout");
+    }
+    std::array layouts{bindless, fragment};
     VkPushConstantRange push{stages, 0, sizeof(abi::PushConstants)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pli.setLayoutCount = 1;
+    pli.setLayoutCount = fragment ? 2 : 1;
     pli.pSetLayouts = layouts.data();
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &push;
     check(vkCreatePipelineLayout(dev.logical(), &pli, nullptr, &graphics), "create graphics pipeline layout");
+    layouts[1] = conversion;
     pli.setLayoutCount = 2;
     check(vkCreatePipelineLayout(dev.logical(), &pli, nullptr, &compute), "create compute pipeline layout");
 }
@@ -100,6 +120,7 @@ Bindings::~Bindings() {
     if (compute) vkDestroyPipelineLayout(device.logical(), compute, nullptr);
     if (pool) vkDestroyDescriptorPool(device.logical(), pool, nullptr);
     if (conversion) vkDestroyDescriptorSetLayout(device.logical(), conversion, nullptr);
+    if (fragment) vkDestroyDescriptorSetLayout(device.logical(), fragment, nullptr);
     if (bindless) vkDestroyDescriptorSetLayout(device.logical(), bindless, nullptr);
 }
 

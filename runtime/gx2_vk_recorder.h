@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gx2_vk_bindings.h"
+#include "gx2_vk_uma.h"
 #include "gx2_frame_stats.h"
 #include <array>
 #include <cstdlib>
@@ -69,6 +70,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
+    // A fresh single-plane color target can defer this clear until its first layout transition.
     std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
@@ -104,6 +106,7 @@ private:
     std::shared_ptr<DepthResampler> depth_resampler;
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
+    HostMemoryImporter importer{device};
     std::thread::id owner;
     using Slots = std::array<std::unique_ptr<Slot>, 24>;
     Slots frames;
@@ -127,7 +130,8 @@ private:
     void discard() noexcept;
     void validate(const ImagePtr &image) const;
     bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
-                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0);
+                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0,
+                    VkRenderingAttachmentInfo *full_color = nullptr);
     void transfer_pair(const ImagePtr &from, const ImagePtr &to);
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
     void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
@@ -158,7 +162,7 @@ public:
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
     std::vector<uint8_t> readback(const ImagePtr &image);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
-                                        uint32_t texel_bytes);
+                                        uint32_t texel_bytes, const char *reason = nullptr);
     VkSemaphore acquire_semaphore();
     // Transfer ownership of an acquired signal to the failed swapchain generation.
     VkSemaphore abandon_acquire() noexcept;
@@ -173,13 +177,20 @@ public:
     struct StageUpload { VkDeviceAddress address; std::byte *bytes; };
     StageUpload reserve_stage(size_t bytes);
     BufferSlice upload_copy_data(std::span<const std::byte> bytes);
-    void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer, std::span<const uint8_t>);
+    // The owner must cover the full aligned, guest-invisible host allocation and keep the bytes
+    // unchanged until Vulkan command-buffer retirement (never import live guest RAM directly while
+    // speculative frame-ahead retirement can let the guest recycle memory early).
+    std::optional<BufferSlice> try_import_host_bytes(std::span<const std::byte>, VkBufferUsageFlags,
+                                                     std::shared_ptr<const void> host_owner);
+    void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
+                      std::span<const uint8_t>, std::shared_ptr<const void> host_owner = {});
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
                         VkExtent2D src, VkExtent2D dst);
-    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
+                            VkRenderingAttachmentInfo *full_color = nullptr);
     void flush_barriers();
     VkCommandBuffer commands();
     void retain(const std::shared_ptr<void> &resource);

@@ -1,9 +1,9 @@
 #include "gx2_vk_pipeline.h"
+#include "gx2_vk_debug.h"
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
-#include <string_view>
 
 namespace gx2::vk {
 namespace {
@@ -97,7 +97,7 @@ Module::~Module() { vkDestroyShaderModule(device, handle, nullptr); }
 bool fast_shader_math() {
     static const bool on = [] {
         const char *text = std::getenv("RECOMP_LATTE_FAST_MATH");
-        return text && std::string_view(text) == "1";
+        return text && text[0] == '1' && !text[1];
     }();
     return on;
 }

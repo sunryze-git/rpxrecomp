@@ -421,7 +421,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         (t.image->format == format || t.image->info.alternate == format);
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, false, false);
+            store_target(t, t.layout, false, false,{},"reload_incompatible");
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
@@ -441,7 +441,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         if (consume) consume();
         auto old_mips = t;
         old_mips.planes.erase_zero_mip();
-        store_target(old_mips,old_mips.layout,false,false);
+        store_target(old_mips,old_mips.layout,false,false,{},"remapped_mips");
         t.owned = std::move(old_mips.owned);
     }
     const bool prefix = compatible && !remapped && layer < s.depth && array_prefix(t.layout,s);
@@ -463,8 +463,6 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             }
             throw;
         }
-        VkImageSubresourceRange all{color_aspect,0,info.mips,0,info.layers};
-        recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkClearColorValue initial{};
         // This backing may contain a raw depth clear written for the color view. A replaced target of
         // another size or format at the same address keeps no pixels, so only a draw after the clear rules it out.
@@ -473,7 +471,15 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             uint32_t word = depth_clear_color(s,t.drawn);
             for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
         }
-        vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        if (!compatible && !discard_reload && info.mips == 1 && info.layers == 1) {
+            // Keep the logical write visible to snapshots and scaled copies before the first use.
+            (void)recorder.commands();
+            ++image->writes[0];
+        } else {
+            VkImageSubresourceRange all{color_aspect,0,info.mips,0,info.layers};
+            recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
+        }
         image->initial_clear = VkClearValue{.color = initial};
         if (compatible && t.revision) {
             if (consume) consume();
@@ -481,7 +487,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         }
         previous_colors.try_emplace(s.image,t);
         auto watch = compatible && same_coverage(t.layout,s) ? t.guest : watch_target(s);
-        color_index.replace(t.layout,s);
+        color_index.replace(t,s,watch);
         bump_target_coverage();
         auto owned = compatible ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = compatible ? t.drawn : 0;
@@ -491,9 +497,12 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         t.drawn = prev_drawn;
     } else if (!prefix && !matches(t.layout,s)) {
         previous_colors.try_emplace(s.image,t);
-        color_index.replace(t.layout,s);
+        if (!same_coverage(t.layout,s)) {
+            auto watch = watch_target(s);
+            color_index.replace(t,s,watch);
+            t.guest = std::move(watch);
+        }
         bump_target_coverage();
-        if (!same_coverage(t.layout,s)) t.guest = watch_target(s);
         t.layout = s;
         t.saved_hash.reset();
     }
@@ -528,6 +537,45 @@ TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, con
     auto b = color_fast(s, mip, layer, consume ? +[](void *p) { (*static_cast<const std::function<void()> *>(p))(); } : nullptr,
                         const_cast<std::function<void()> *>(&consume), discard_reload);
     return {*b.owner, b.view, b.range, b.format};
+}
+
+void Resources::copy_pixels_batch(std::span<const PixelCopy> copies) {
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr VkImageSubresourceRange range{color_aspect,0,1,0,1};
+    auto simple = [](const ImagePtr &image) {
+        const auto &i = image->info;
+        return !image->scaled && i.samples == VK_SAMPLE_COUNT_1_BIT && i.aspects == color_aspect &&
+               i.type == VK_IMAGE_VIEW_TYPE_2D && i.mips == 1 && i.layers == 1 && i.extent.depth == 1;
+    };
+    while (!copies.empty()) {
+        size_t count = 0;
+        if (copies.size() > 1) for (const auto &[from,to] : copies) {
+            if (from == to || !simple(from) || !simple(to) || from->info.format != to->info.format ||
+                from->info.extent.width != to->info.extent.width || from->info.extent.height != to->info.extent.height) break;
+            if (std::ranges::any_of(copies.first(count),[&](const PixelCopy &prior) {
+                    return prior.to == from || prior.to == to || prior.from == to;
+                })) break;
+            ++count;
+        }
+        if (count < 2) {
+            copy_pixels(copies.front().from,copies.front().to);
+            copies = copies.subspan(1);
+            continue;
+        }
+        const auto run = copies.first(count);
+        for (const auto &[from,to] : run) {
+            recorder.queue_image_access(from,range,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.queue_image_access(to,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        recorder.flush_barriers();
+        for (const auto &[from,to] : run) {
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {color_aspect,0,0,1};
+            copy.extent = from->info.extent;
+            vkCmdCopyImage(recorder.commands(),from->handle,src,to->handle,dst,1,&copy);
+        }
+        copies = copies.subspan(count);
+    }
 }
 
 void Resources::copy_pixels(const ImagePtr &from, const ImagePtr &to) {
@@ -629,7 +677,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         t.layout.aa == s.aa;
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, true, false);
+            store_target(t, t.layout, true, false,{},"reload_incompatible");
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
@@ -684,7 +732,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         }
         previous_depths.try_emplace(s.image,t);
         auto watch = compatible && same_coverage(t.layout,s) ? t.guest : watch_target(s);
-        depth_index.replace(t.layout,s);
+        depth_index.replace(t,s,watch);
         bump_target_coverage();
         auto owned = compatible ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = compatible ? t.drawn : 0;
@@ -695,8 +743,9 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     } else if (!prefix && !matches(t.layout,s)) {
         previous_depths.try_emplace(s.image,t);
         if (!same_coverage(t.layout,s)) {
-            t.guest = watch_target(s);
-            depth_index.replace(t.layout,s);
+            auto watch = watch_target(s);
+            depth_index.replace(t,s,watch);
+            t.guest = std::move(watch);
             bump_target_coverage();
         }
         t.layout = s;
@@ -781,22 +830,30 @@ void Resources::submission_draw() {
     const uint64_t submission = latte::current_submission();
     auto &w = submission_writes;
     if (!submission || w.submission == submission) return;
-    w = {submission};
-    for (const auto *targets : {&colors,&depths})
-        for (const auto &[key,target] : *targets) {
-            if (!target.guest) continue;
-            for (const auto &plane : target.guest->planes) {
-                if (!plane.tracked || !plane.guest.size) continue;
-                const uint32_t first = plane.guest.addr & ~(kBlockBytes-1u);
-                const uint64_t last = (uint64_t(plane.guest.addr)+plane.guest.size+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
-                w.scanned.add({first,uint32_t(last-first)});
-            }
-        }
-    for (auto part : w.scanned.parts()) writes.written(part);
+    w.submission = submission;
+    w.cpu.ranges.clear();
+    auto &ranges = w.scanned.ranges;
+    ranges.clear();
+    // Merge the two address-ordered indexes before scanning. Each tracked page must be
+    // sampled again at this submission, even when the set of targets hasn't changed.
+    auto color = color_index.entries.begin(), depth = depth_index.entries.begin();
+    const auto color_end = color_index.entries.end(), depth_end = depth_index.entries.end();
+    while (color != color_end || depth != depth_end) {
+        const auto &plane = depth == depth_end || (color != color_end && color->start < depth->start)
+                          ? *color++ : *depth++;
+        if (!plane.tracked) continue;
+        const uint32_t first = plane.start & ~(kBlockBytes-1u);
+        const uint64_t last = (plane.end+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+        if (!ranges.empty() && first <= ranges.back().second)
+            ranges.back().second = std::max(ranges.back().second,last);
+        else
+            ranges.emplace_back(first,last);
+    }
+    refresh_tracked_pages(writes,ranges);
     w.since = writes.current_epoch();
 }
 
-const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span) {
+const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bool *scanned_range) {
     static const Intervals none;
     auto &w = submission_writes;
     if (!w.submission || w.submission != latte::current_submission()) return none;
@@ -804,6 +861,7 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span) {
     bool scanned = false;
     writes.written(span,nullptr,&scanned);
     if (!scanned) return w.cpu;
+    if (scanned_range) *scanned_range = true;
     std::vector<uint32_t> keys;
     auto disown = [&](TextureSpan part, SurfaceIndex &index, auto &targets, bool depth) {
         index.find(part,keys);
@@ -875,7 +933,7 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
     if (!dropped.ranges.empty()) {
         const auto limits = dropped.parts();
         if (consume) consume();
-        store_target(t,t.layout,depth,false,limits);
+        store_target(t,t.layout,depth,false,limits,"reconcile_coverage");
         for (auto part : limits) t.owned.remove(part);
         ++target_version_epoch;
     }
@@ -962,7 +1020,7 @@ ImagePtr Resources::drawn_color(const Surface &s) {
     auto it = colors.find(s.image);
     if (it == colors.end() || !it->second.revision) return nullptr;
     if (!it->second.reload) return it->second.image;
-    store_target(it->second,it->second.layout,false,false);
+    store_target(it->second,it->second.layout,false,false,{},"drawn_color_reload");
     return nullptr;
 }
 
@@ -1106,8 +1164,8 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         src_layer = 0;
     }
     std::vector<uint8_t> depth_values, stencils;
-    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4);
-    if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1);
+    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4,"copy_depth");
+    if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1,"copy_depth_stencil");
     if (!depth_order) {
         // write_level rewrites the slice, including untouched pixels and channels.
         // Its read-modify-write must start with the latest bytes of every overlapping target.
@@ -1117,7 +1175,7 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
             for (auto key : keys) {
                 auto &target = targets.at(key);
                 if (target.owned.overlaps(destination) &&
-                    !store_target(target,target.layout,depth,false,std::span(&destination,1))) return false;
+                    !store_target(target,target.layout,depth,false,std::span(&destination,1),"copy_depth_preserve")) return false;
             }
             return true;
         };
@@ -1173,7 +1231,7 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
 }
 
 bool Resources::store_target(Target &target, const Surface &s, bool depth, bool exported,
-                             std::span<const TextureSpan> limits) {
+                             std::span<const TextureSpan> limits, const char *reason) {
     // An export keeps this target's bytes but must not hide the CPU's writes to other targets.
     auto claim_spans = [&] {
         for (auto span : surface_spans(s))
@@ -1237,7 +1295,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
                 if (!copy_color(source,plane,mip,layer,0,0,source->extent)) return false;
                 src_layer = 0;
             }
-            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8);
+            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
             MemoryScope scope(shadow_base);
             write_level(s,mip,layer,rows);
         }
@@ -1402,7 +1460,7 @@ void Resources::store_surface(const Surface &s) {
     if (it == targets.end()) return;
     // A target the CPU claimed bytes of stores the rest in its own layout, as the claim's guest bytes use it.
     auto &target = it->second;
-    if (store_target(target,target.reload ? target.layout : s,s.use & 4,true)) {
+    if (store_target(target,target.reload ? target.layout : s,s.use & 4,true,{},"store_surface")) {
         target.saved_hash = guest_contents(target.layout);
         ++target_version_epoch;
     }
@@ -1423,7 +1481,7 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
     collect(depths,true);
     std::ranges::sort(saved,{},[](auto item) { return item.first->revision; });
     for (auto [target,depth] : saved)
-        target->saved_hash = store_target(*target,target->layout,depth,true) ? guest_contents(target->layout) : std::nullopt;
+        target->saved_hash = store_target(*target,target->layout,depth,true,{},"store_surfaces") ? guest_contents(target->layout) : std::nullopt;
     std::vector<MultisampleBacking> multisample;
     for (auto [target,depth] : saved) {
         if (!target->saved_hash || target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) continue;
@@ -1450,10 +1508,11 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
         auto &s = backing.layout;
         if (guest_contents(s) != backing.saved_hash) continue;
         auto &target = (backing.depth ? depths : colors)[s.image];
-        (backing.depth ? depth_index : color_index).replace(target.layout,s);
+        auto watch = watch_target(s);
+        (backing.depth ? depth_index : color_index).replace(target,s,watch);
         bump_target_coverage();
         clear_target_mru();
-        target = {s,std::move(backing.image),++revision,watch_target(s),PlaneSet::from_set(backing.planes),backing.saved_hash};
+        target = {s,std::move(backing.image),++revision,std::move(watch),PlaneSet::from_set(backing.planes),backing.saved_hash};
         target.drawn = target.revision;
         if (backing.raw_depth_word && target.guest)
             depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,*backing.raw_depth_word,target.revision,target.guest});
@@ -1592,7 +1651,7 @@ void Resources::reload_target(Target &target, bool depth) {
 
 void Resources::reload_reconciled(Target &target, bool depth) {
     if (!target.reload) return;
-    store_target(target,target.layout,depth,false);
+    store_target(target,target.layout,depth,false,{},"reload_reconciled");
     (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
     reload_target(target,depth);
     target.reload = false;
@@ -1616,7 +1675,7 @@ void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
     collect(depths,true);
     std::ranges::sort(aliased,{},[](auto item) { return item.first->revision; });
     for (auto [target,depth] : aliased)
-        if (!store_target(*target,target->layout,depth,true)) throw std::invalid_argument("stream alias format");
+        if (!store_target(*target,target->layout,depth,true,{},"stream_alias")) throw std::invalid_argument("stream alias format");
 }
 
 void Resources::reload_stream(std::span<const TextureSpan> ranges) {
@@ -1783,7 +1842,7 @@ void Resources::finish_recording(bool submitted) {
         auto restore = [](auto &targets, auto &previous, auto &index) {
             for (auto &[addr,old] : previous) {
                 auto current = targets.find(addr);
-                index.replace(current->second.layout,old.layout);
+                index.replace(current->second,old.layout,old.guest);
                 if (old.image) current->second = std::move(old);
                 else targets.erase(current);
             }
@@ -1906,9 +1965,9 @@ void Resources::TargetWatch::detach() {
     for (auto &plane : planes) plane.tracked = false;
 }
 
-void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline) {
+void Resources::TargetWatch::refresh(TextureSpan range, const uint8_t *baseline, bool *scanned_range) {
     uint64_t bytes{};
-    changed_in_range(range,bytes,false,nullptr,baseline);
+    changed_in_range(range,bytes,false,nullptr,baseline,scanned_range);
 }
 
 bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashed_bytes, bool scanned,
@@ -2069,8 +2128,7 @@ void Resources::commit_index_data(IndexBinding &binding, const ConvertedIndices 
 Resources::GuestWatch::~GuestWatch() { disarm(); }
 bool Resources::GuestWatch::changed(uint64_t frame) {
     if (tracked) {
-        auto dirty = tracker.written(base,&seen[0]);
-        if (mips.size) dirty = std::max(dirty,tracker.written(mips,&seen[1]));
+        auto dirty = texture_writes(tracker,base,mips,seen);
         if (dirty == WriteTracker::Dirty::Image) {
             if (++written_checks >= kWrittenChecksBeforeHashing) {
                 disarm();
@@ -2160,7 +2218,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         sc.view_first_mip_raw == tex.view_first_mip.raw && sc.view_num_mips_raw == tex.view_num_mips.raw &&
         sc.view_first_slice_raw == tex.view_first_slice.raw && sc.view_num_slices_raw == tex.view_num_slices.raw &&
         (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
-        (!sc.rt_target || !sc.rt_target->reload)) {
+        (!sc.rt_target || !sc.rt_target->reload) &&
+        (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
         return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target};
     }
     auto store_sc = [&](const Surface *layout_ptr, const BorrowedView &bv, Target *rt_ptr) {
@@ -2475,7 +2534,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         // Store only the producers' bytes this texture reads.
         std::ranges::sort(producers,{},order);
         for (auto [target,depth] : producers)
-            if (!store_target(*target,target->layout,depth,false,spans))
+            if (!store_target(*target,target->layout,depth,false,spans,"reinterpret"))
                 throw std::invalid_argument("unsupported render target reinterpretation");
     }
     bool guest_dirty = false;
@@ -2494,6 +2553,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         changed |= guest_dirty;
     }
     if (changed) {
+        // Other views can still point to the primary image and its old mip contents.
+        if (slot == &bucket.primary && cached.image) ++sample_cache_epoch;
         auto info = info_for(s, storage_format, sampled, aspect);
         info.mips = stored_mips;
         if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
@@ -2671,7 +2732,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         }
         cached.image = std::move(image);
         cached.scale = scale;
-        texture_index.replace(cached.layout,s);
+        if (!same_coverage(cached.layout,s)) {
+            texture_index.erase(cached.layout);
+            texture_index.insert(s,nullptr);
+        }
         cached.layout = s;
         cached.revision = gpu_pixels ? rt->second.revision : alias_revision;
         cached.levels = by_level ? gpu_levels : ~0u;
@@ -2682,8 +2746,16 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     cached.frame = frame;
     cached.invalidated = false;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, aspect, !comparison);
-    if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch)
-        store_sc(&bucket.primary.layout, bv, nullptr);
+    if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch) {
+        store_sc(&cached.layout, bv, nullptr);
+    } else if (slot == &bucket.primary && by_level && !packed_depth && !queued && !changed &&
+               drawn.size() <= sc.mip_sources.size()) {
+        // A draw can make any overlapping target the newest writer, even if it owns no levels now.
+        store_sc(&cached.layout, bv, nullptr);
+        sc.mip_epoch = target_version_epoch;
+        for (size_t i = 0; i < drawn.size(); ++i)
+            sc.mip_sources[i] = {drawn[i].first,drawn[i].first->revision};
+    }
     return bv;
 }
 
@@ -2769,7 +2841,7 @@ bool Resources::detile(const Surface &s, const ImagePtr &image) {
     return true;
 }
 
-TextureView Resources::snapshot(const TextureView &from,const Texture &texture) {
+TextureView Resources::snapshot(const TextureView &from,const Texture &texture,std::optional<VkRect2D> region) {
     const auto &info = from.image->info;
     const auto range = from.range;
     if (from.image->scaled) settle_scaled(recorder,from.image);
@@ -2804,6 +2876,8 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
         // Queued draws may still read the previous contents.
         if (any) before_texture_overwrite();
     }
+    const bool tight = region && reuse && info.mips == 1 && info.layers == 1 && info.extent.depth == 1 &&
+                       tight_feedback_snapshots();
     // Both aspects of a depth/stencil image, so a later view of the other aspect finds it current.
     std::vector<VkImageCopy> copies;
     for (uint32_t mip=range.baseMipLevel; mip<range.baseMipLevel+range.levelCount; ++mip)
@@ -2819,6 +2893,17 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
             copy.srcSubresource = copy.dstSubresource = {info.aspects,mip,layer,1};
             copy.extent = {std::max(1u,info.extent.width >> mip),std::max(1u,info.extent.height >> mip),
                            std::max(1u,info.extent.depth >> mip)};
+            if (tight) {
+                auto clip = [](int32_t start, uint32_t size, uint32_t limit) {
+                    const auto end = std::clamp<int64_t>(int64_t(start)+size,0,limit);
+                    return uint32_t(std::max<int64_t>(0,end-std::max(0,start)));
+                };
+                const auto [x,y] = region->offset;
+                copy.srcOffset = copy.dstOffset = {std::max(0,x),std::max(0,y),0};
+                copy.extent = {clip(x,region->extent.width,info.extent.width),
+                               clip(y,region->extent.height,info.extent.height),1};
+                if (!copy.extent.width || !copy.extent.height) continue;
+            }
             copies.push_back(copy);
         }
     if (!copies.empty()) {
@@ -2834,7 +2919,9 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
         for (const auto &copy : copies)
             for (uint32_t n=0; n<copy.srcSubresource.layerCount; ++n) {
                 const size_t idx = size_t(copy.srcSubresource.baseArrayLayer+n)*info.mips+copy.srcSubresource.mipLevel;
-                entry->synced[idx] = from.image->writes[idx];
+                // A later draw may sample a different rectangle without another source write.
+                if (!tight || (copy.extent.width == info.extent.width && copy.extent.height == info.extent.height))
+                    entry->synced[idx] = from.image->writes[idx];
             }
     }
     auto format = guest_format(texture.surface.format);
@@ -3041,13 +3128,13 @@ std::vector<TextureSpan> Resources::Intervals::parts(TextureSpan within) const {
     return out;
 }
 
-void Resources::SurfaceIndex::insert(const Surface &s) {
-    auto add = [&](uint32_t start, uint32_t size) {
+void Resources::SurfaceIndex::insert(const Surface &s, const TargetWatch *watch) {
+    auto add = [&](uint32_t start, uint32_t size, unsigned plane) {
         if (!size) return;
         const uint64_t end = uint64_t(start) + size;
         auto it = std::ranges::lower_bound(entries, start, {}, &Entry::start);
         const size_t idx = size_t(it - entries.begin());
-        entries.insert(it, {start, s.image, end});
+        entries.insert(it, {start, s.image, end, watch && watch->planes[plane].tracked});
         const uint64_t prev = idx ? prefix_max_end[idx - 1] : 0;
         const uint64_t val = std::max(prev, end);
         prefix_max_end.insert(prefix_max_end.begin() + ptrdiff_t(idx), val);
@@ -3056,8 +3143,8 @@ void Resources::SurfaceIndex::insert(const Surface &s) {
             prefix_max_end[k] = val;
         }
     };
-    add(s.image,s.image_size);
-    add(s.mipmaps,s.mipmap_size);
+    add(s.image,s.image_size,0);
+    add(s.mipmaps,s.mipmap_size,1);
 }
 
 void Resources::SurfaceIndex::erase(const Surface &s) {
@@ -3084,10 +3171,11 @@ void Resources::SurfaceIndex::erase(const Surface &s) {
     remove(s.mipmaps,s.mipmap_size);
 }
 
-void Resources::SurfaceIndex::replace(const Surface &old, const Surface &next) {
-    if (same_coverage(old,next)) return;
-    erase(old);
-    insert(next);
+void Resources::SurfaceIndex::replace(const Target &old, const Surface &next,
+                                      const std::shared_ptr<TargetWatch> &watch) {
+    if (same_coverage(old.layout,next) && old.guest == watch) return;
+    erase(old.layout);
+    insert(next,watch.get());
 }
 
 void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &keys) const {
@@ -3155,7 +3243,7 @@ bool Resources::scan_target_writes(TextureSpan range, uint32_t keep_color, uint3
     return true;
 }
 
-void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color, uint32_t keep_depth,
+bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color, uint32_t keep_depth,
                               bool published, const std::function<void()> &consume) {
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
     const auto scans = writes.scan_count();
@@ -3168,7 +3256,7 @@ void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
             ++invalidation_counts.calls;
             invalidation_counts.requested_bytes += bytes;
             if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
-            return;
+            return false;
         }
     } else {
         auto all = [](const auto &targets, auto &keys) {
@@ -3257,19 +3345,20 @@ void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
             continue;
         }
         // A multisample image cannot load guest memory. Store what it still owns and drop it.
-        if (!covered) store_target(*target,s,depth,false);
+        if (!covered) store_target(*target,s,depth,false,{},"msaa_evict");
         (depth ? previous_depths : previous_colors).erase(base);
         (depth ? depth_index : color_index).erase(s);
         (depth ? depths : colors).erase(base);
         bump_target_coverage();
         clear_target_mru();
     }
+    bool kept_scanned = false;
     for (auto [targets,keep] : {std::pair{&colors,keep_color},std::pair{&depths,keep_depth}})
         if (auto it = targets->find(keep); it != targets->end()) {
             for (auto span : surface_spans(it->second.layout))
                 if (const auto within = intersect(span,range); within.size)
                     for (auto part : it->second.owned.parts(within)) record_baseline(part);
-            if (it->second.guest) it->second.guest->refresh(range,baseline.get());
+            if (it->second.guest) it->second.guest->refresh(range,baseline.get(),&kept_scanned);
         }
     // Other targets compare the rest of a shared page against the baseline, so bytes the kept target does not
     // own, written onto pages they still own, must be current in it.
@@ -3298,6 +3387,7 @@ void Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     invalidation_counts.scans += writes.scan_count()-scans;
     invalidation_counts.requested_bytes += bytes;
     if (start) invalidation_counts.elapsed_ns += SDL_GetTicksNS()-start;
+    return kept_scanned;
 }
 
 TextureSpan Resources::depth_word_span(const Surface &s, uint32_t layer) {
@@ -3308,21 +3398,36 @@ TextureSpan Resources::depth_word_span(const Surface &s, uint32_t layer) {
     return span;
 }
 
-void Resources::prepare_depth_words(const Surface &s, TextureSpan span) {
+bool Resources::fill_depth_words(const Surface &s, TextureSpan span, uint32_t word) {
     submission_draw();
-    cpu_writes_after_gpu(span);
+    bool scanned = false;
+    const auto &cpu = cpu_writes_after_gpu(span,&scanned);
     const auto it = depths.find(s.image);
-    if (it == depths.end() || !it->second.guest) return;
-    const auto &plane = it->second.guest->planes[0];
-    if (plane.tracked && plane.guest.addr <= span.addr &&
-        uint64_t(span.addr)+span.size <= uint64_t(plane.guest.addr)+plane.guest.size)
-        writes.unprotect(span);
-}
-
-bool Resources::fill_depth_words(TextureSpan span, uint32_t word) {
-    const auto &w = submission_writes;
-    const bool ordered = w.submission && w.submission == latte::current_submission();
+    auto *watch = it == depths.end() ? nullptr : it->second.guest.get();
+    const auto *plane = watch ? &watch->planes[0] : nullptr;
+    const bool tracked = plane && plane->tracked && plane->guest.addr <= span.addr &&
+        uint64_t(span.addr)+span.size <= uint64_t(plane->guest.addr)+plane->guest.size;
     auto *dest = mapped_memory(span.addr,span.size);
+    if (span.size >= 4 && !cpu.overlaps(span)) {
+        const bool whole = tracked && scanned && plane->guest.addr == span.addr && plane->guest.size == span.size;
+        if (whole && watch->uniform_epoch && watch->uniform_word == word) {
+            // Another scan may have rearmed a modified page since the last full comparison.
+            const size_t first = span.addr/kBlockBytes, last = first+plane->pages.size();
+            if (writes.next_written_page(first,last,watch->uniform_epoch) == last) return true;
+        }
+        // The first word and a four-byte shift compare every adjacent pair.
+        if (!std::memcmp(dest,&word,4) && !std::memcmp(dest,dest+4,span.size-4)) {
+            if (whole) {
+                watch->uniform_epoch = writes.current_epoch();
+                watch->uniform_word = word;
+            }
+            return true;
+        }
+    }
+    if (tracked) {
+        watch->uniform_epoch = 0;
+        writes.unprotect(span);
+    }
     auto fill = [&](uint32_t from, uint32_t to) {
         if (word == (word & 0xff) * 0x01010101u) {
             std::memset(dest+from,int(word & 0xff),to-from);
@@ -3333,7 +3438,7 @@ bool Resources::fill_depth_words(TextureSpan span, uint32_t word) {
         if (from < to) std::memcpy(dest+from,&word,4);
     };
     uint32_t at = 0;
-    for (auto part : ordered ? w.cpu.parts(span) : std::vector<TextureSpan>{}) {
+    for (auto part : cpu.parts(span)) {
         const uint32_t from = (part.addr-span.addr) & ~3u;
         if (from > at) fill(at,from);
         at = std::max<uint32_t>(at,std::min<uint64_t>((uint64_t(part.addr)-span.addr+part.size+3) & ~3ull,span.size));
@@ -3352,13 +3457,13 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
     // Guest memory holds the cleared words, so the target owns none of them.
     target.owned.remove(span);
     ++target_version_epoch;
-    guest_changed(span.addr,span.size,0,s.image,true);
+    const bool scanned = guest_changed(span.addr,span.size,0,s.image,true);
     cpu_claims.push_back(span);
     if (target.guest && !layer && complete)
         depth_clears.insert_or_assign(s.image,DepthClear{span.size,word,target.revision,target.guest});
     else if (!layer)
         depth_clears.erase(s.image);
-    if (latte::current_submission()) record_baseline(span);
+    if (latte::current_submission()) record_baseline(span,scanned);
     ++target_version_epoch;
 }
 

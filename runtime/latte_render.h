@@ -18,6 +18,8 @@ void invalidate_texture_cache();
 uint64_t submit_work(bool wait = false);
 uint64_t completed_work();
 void wait_work();
+// Lets the CP retire pure GPU submissions a bounded distance ahead of the GPU.
+bool speculative_retirement();
 std::optional<uint64_t> sample_occlusion(bool begin);
 std::optional<OcclusionSample> queue_occlusion(bool begin);
 void reset_occlusion();

@@ -528,8 +528,38 @@ struct DirectSpvTranslator {
     bool uses_flow_constants = false;
     bool uses_cube_addr = false;
     bool uses_cube_dir = false;
+    struct CubeTag {
+        uint32_t id = 0;
+        // 0=none, 1=sc(ch0), 2=tc(ch1), 3=ma2(ch2), 4=face(ch3), 5=inv_abs_ma2, 6=norm_tc, 7=norm_sc
+        uint8_t kind = 0;
+    };
+    std::array<std::array<CubeTag, 4>, 128> cube_reg_tags{};
+    std::array<CubeTag, 4> cube_pv_tags{};
+    CubeTag cube_ps_tag{};
+    std::vector<uint32_t> cube_dirs;
+
+    void clear_cube_tags() {
+        cube_reg_tags = {};
+        cube_pv_tags = {};
+        cube_ps_tag = {};
+    }
+
+    CubeTag read_cube_tag(uint32_t sel, bool rel, uint32_t ch) const {
+        if (rel) return {};
+        if (sel < 128u && ch < 4u) return cube_reg_tags[sel][ch];
+        if (sel == 254u && ch < 4u) return cube_pv_tags[ch];
+        if (sel == 255u) return cube_ps_tag;
+        return {};
+    }
+
+    static bool is_lit_1_5(uint32_t sel, bool rel, uint32_t ch, bool neg, bool absv, const uint32_t *literals) {
+        return !rel && !neg && !absv && sel == 253u && literals[ch] == 0x3FC00000u;
+    }
     bool uses_border = false;
     bool omit_soft_border = false;
+    abi::TextureBinding texture_binding = abi::TextureBinding::Records;
+    abi::RegisterBinding register_binding = abi::RegisterBinding::Checked;
+    uint32_t inline_block_mask = 0;
     bool fast_math = false;
     std::span<const abi::FetchLayout> fetch_formats;
     bool uses_quad_active = false;
@@ -645,7 +675,7 @@ struct DirectSpvTranslator {
         const auto &caps = is_vs ? vs_ref->caps : is_ps ? ps_ref->caps : cs_ref->caps;
         working_regs = std::max(1u, caps.working_registers);
         uses_alu_constants = caps.uses_alu_constants;
-        uses_blocks = caps.block_mask != 0;
+        uses_blocks = (caps.block_mask & ~inline_block_mask) != 0;
         uses_ring_read = caps.uses_ring_read;
         uses_flow_constants = caps.uses_flow_constants;
         uses_frag_depth = caps.uses_frag_depth;
@@ -1110,7 +1140,11 @@ struct DirectSpvTranslator {
             ptr_psb_sc_job = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, t_sc_job);
         }
 
-        // Bindless descriptor arrays (set 0, binding 0 & 1).
+        const bool fixed = texture_binding == abi::TextureBinding::PushDescriptors;
+        const uint32_t texture_set = fixed ? abi::kFragmentTextureSet : abi::kBindlessSet;
+        auto texture_array = [&](uint32_t type) {
+            return fixed ? m.t_arr(type, uint32_t(ps_ref->textures.size())) : m.t_rarr(type);
+        };
         for (unsigned i = 0; i < t_img_arr.size(); ++i) {
             if (!(vk_image_array_mask & (1u << i))) continue;
             unsigned dim_idx = i / 3u;
@@ -1123,23 +1157,23 @@ struct DirectSpvTranslator {
             SpvBuilder::emit(m.globals, spv::Op::OpTypeImage, img_t, sampled_t, static_cast<uint32_t>(dim),
                              0u, arrayed, ms, 1u, static_cast<uint32_t>(spv::ImageFormat::Unknown));
             t_img_arr[i] = img_t;
-            uint32_t ra = m.t_rarr(img_t);
+            uint32_t ra = texture_array(img_t);
             v_img_arr[i] = m.global_var(spv::StorageClass::UniformConstant, ra);
-            m.decorate(v_img_arr[i], spv::Decoration::DescriptorSet, abi::kBindlessSet);
+            m.decorate(v_img_arr[i], spv::Decoration::DescriptorSet, texture_set);
             m.decorate(v_img_arr[i], spv::Decoration::Binding, abi::kBindlessImageBinding);
         }
         if (vk_uses_plain_sampler || vk_uses_shadow_sampler) {
             t_sampler = m.fresh();
             SpvBuilder::emit(m.globals, spv::Op::OpTypeSampler, t_sampler);
-            uint32_t ra = m.t_rarr(t_sampler);
+            uint32_t ra = texture_array(t_sampler);
             if (vk_uses_plain_sampler) {
                 v_samplers = m.global_var(spv::StorageClass::UniformConstant, ra, "uSamplers");
-                m.decorate(v_samplers, spv::Decoration::DescriptorSet, abi::kBindlessSet);
+                m.decorate(v_samplers, spv::Decoration::DescriptorSet, texture_set);
                 m.decorate(v_samplers, spv::Decoration::Binding, abi::kBindlessSamplerBinding);
             }
             if (vk_uses_shadow_sampler) {
                 v_shadow_samplers = m.global_var(spv::StorageClass::UniformConstant, ra, "uShadowSamplers");
-                m.decorate(v_shadow_samplers, spv::Decoration::DescriptorSet, abi::kBindlessSet);
+                m.decorate(v_shadow_samplers, spv::Decoration::DescriptorSet, texture_set);
                 m.decorate(v_shadow_samplers, spv::Decoration::Binding, abi::kBindlessSamplerBinding);
             }
         }
@@ -1392,10 +1426,35 @@ struct DirectSpvTranslator {
         return fn_read_tex_border;
     }
 
+    void emit_push_texture_slots(FnBuilder &fn) {
+        const uint32_t u32 = m.t_u32();
+        const uint32_t ptr = m.t_ptr(spv::StorageClass::PushConstant, u32);
+        const auto &textures = ps_ref->textures;
+        for (uint32_t i = 0; i < textures.size(); ++i) {
+            if (texture_binding == abi::TextureBinding::PushDescriptors) {
+                const uint32_t sampler = textures[i].samplerless() ? abi::kSamplerlessSlot : i;
+                fn.hoisted_tex_slots.push_back(m.c_comp(m.t_v2u(), {m.c_u32(i), m.c_u32(sampler)}));
+                continue;
+            }
+            const uint32_t pair = load_push_uvec2(fn, i < 4 ? 2u : 4u);
+            const uint32_t word = fn.res(u32, spv::Op::OpCompositeExtract, pair, (i/2)%2);
+            const uint32_t image = fn.res(u32, spv::Op::OpBitFieldUExtract, word, m.c_u32(16*(i%2)), m.c_u32(16));
+            uint32_t sampler = m.c_u32(abi::kSamplerlessSlot);
+            if (!textures[i].samplerless()) {
+                const uint32_t slots = fn.load(u32, fn.ac(ptr, v_push, m.c_i32(8+i/3)));
+                sampler = fn.res(u32, spv::Op::OpBitFieldUExtract, slots,
+                                 m.c_u32(abi::kPushSamplerBits*(i%3)), m.c_u32(abi::kPushSamplerBits));
+            }
+            fn.hoisted_tex_slots.push_back(fn.res(m.t_v2u(), spv::Op::OpCompositeConstruct, image, sampler));
+        }
+    }
+
     void emit_hoist_stage_data(FnBuilder &fn, bool in_run_vertex) {
+        const bool push_textures = texture_binding != abi::TextureBinding::Records;
+        if (push_textures) emit_push_texture_slots(fn);
         const bool need_alu = uses_alu_constants;
         const bool need_blks = uses_blocks || uses_ring_read;
-        const bool need_tex = (vk_image_array_mask != 0);
+        const bool need_tex = vk_image_array_mask && !push_textures;
         const bool need_loops = uses_loop_const;
         const bool need_bools = uses_bool_const;
         const bool need_sr0 = is_vs && snap.vertex_id && ((r0_read_ch_mask & 2u) != 0u);
@@ -1461,7 +1520,7 @@ struct DirectSpvTranslator {
             fn.hoisted_blks_addr = fn.load(m.t_v2u(), v_blks_addr);
             uint32_t rbf = get_fn_read_block_ref_from();
             for (uint32_t blk = 0; blk < 32u; ++blk) {
-                if (static_block_mask & (1u << blk))
+                if ((static_block_mask & ~inline_block_mask) & (1u << blk))
                     fn.hoisted_block_ref[blk] = fn.res(m.t_v4u(), spv::Op::OpFunctionCall, rbf, fn.hoisted_blks_addr, m.c_u32(blk));
             }
         }
@@ -1657,11 +1716,29 @@ struct DirectSpvTranslator {
         return fn_read_vec4_ref;
     }
 
+    uint32_t load_static_vec(FnBuilder &fn, uint32_t addr, uint32_t offset) {
+        const uint32_t span = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, addr);
+        const uint32_t ptr = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v4u());
+        const uint32_t bits = fn.load_psb(m.t_v4u(), fn.ac(ptr, span, m.c_i32(0), m.c_u32(offset)), 16);
+        return fn.res(m.t_v4f(), spv::Op::OpBitcast, bits);
+    }
+
     uint32_t emit_const_block_vec(FnBuilder &fn, uint32_t block, uint32_t const_addr) {
         const uint64_t cache_key = (uint64_t(block) << 32) | const_addr;
         if (!fn.terminated) {
             if (auto it = fn.bb_const_vec_cache.find(cache_key); it != fn.bb_const_vec_cache.end())
                 return it->second;
+        }
+        if (block < abi::kMaxBlocks && (inline_block_mask & (1u << block))) {
+            const auto &caps = is_vs ? vs_ref->caps : ps_ref->caps;
+            if (const_addr >= caps.block_entries[block]) return m.c_v4f_zero();
+            uint32_t offset = abi::kStageDataStride/16 + const_addr;
+            for (uint32_t i = 0; i < block; ++i)
+                if (inline_block_mask & (1u << i)) offset += caps.block_entries[i];
+            const uint32_t addr = load_push_uvec2(fn, push_stage_member);
+            const uint32_t v = load_static_vec(fn, addr, offset);
+            if (!fn.terminated) fn.bb_const_vec_cache.emplace(cache_key, v);
+            return v;
         }
         uint32_t bref = (block < 32u) ? fn.hoisted_block_ref[block] : 0u;
         if (!bref && !fn.terminated) {
@@ -1684,6 +1761,22 @@ struct DirectSpvTranslator {
         if (!fn.terminated) {
             if (auto it = fn.bb_const_vec_cache.find(cache_key); it != fn.bb_const_vec_cache.end())
                 return it->second;
+        }
+        if (register_binding != abi::RegisterBinding::Checked) {
+            // Raster uploads the entire reflected register range. Relative reads keep their bounds check.
+            const auto &caps = is_vs ? vs_ref->caps : ps_ref->caps;
+            if (const_addr >= std::min(caps.alu_vector_count, 256u)) return m.c_v4f_zero();
+            uint32_t addr;
+            if (register_binding == abi::RegisterBinding::Push) {
+                addr = load_push_uvec2(fn, is_vs ? 4 : 2);
+            } else {
+                const uint32_t data = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, load_push_uvec2(fn, push_stage_member));
+                const uint32_t ptr = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u());
+                addr = fn.load_psb(m.t_v2u(), fn.ac(ptr, data, m.c_i32(0)), 8);
+            }
+            const uint32_t v = load_static_vec(fn, addr, const_addr);
+            if (!fn.terminated) fn.bb_const_vec_cache.emplace(cache_key, v);
+            return v;
         }
         uint32_t aref = fn.hoisted_alu_ref;
         if (!aref && !fn.terminated) aref = fn.bb_alu_ref;
@@ -3025,10 +3118,12 @@ struct DirectSpvTranslator {
             int after_kind = 0; // 0=none, 1=pred_set(!reg), 2=kill, 3=ar_nonreg
             uint32_t after_arg = 0;
             bool after_update_exec = false;
+            CubeTag cube_tag{};
         };
 
         uint32_t l_skip = 0;
         if (group_guard) {
+            clear_cube_tags();
             uint32_t l_act = m.fresh();
             l_skip = m.fresh();
             fn.if_cond(group_guard, l_skip, l_act, l_skip);
@@ -3101,7 +3196,22 @@ struct DirectSpvTranslator {
                 slot.write = true;
                 uint32_t val = m.c_f32(0.0f);
                 switch (op) {
-                case 0x10: val = fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c); break;
+                case 0x10: {
+                    val = fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c);
+                    if (!fast_math && act_known_true && !group_guard && !slot.pred_sel && !clamp &&
+                        !((w0 >> 12) & 1) && !((w0 >> 25) & 1) &&
+                        is_lit_1_5(w1 & 0x1FFu, (w1 >> 9) & 1, (w1 >> 10) & 3u, (w1 >> 12) & 1, false, literals)) {
+                        CubeTag ta = read_cube_tag(w0 & 0x1FFu, (w0 >> 9) & 1, (w0 >> 10) & 3u);
+                        CubeTag tb = read_cube_tag((w0 >> 13) & 0x1FFu, (w0 >> 22) & 1, (w0 >> 23) & 3u);
+                        if (ta.id && ta.id == tb.id) {
+                            if ((ta.kind == 2 && tb.kind == 5) || (tb.kind == 2 && ta.kind == 5))
+                                slot.cube_tag = {ta.id, 6};
+                            else if ((ta.kind == 1 && tb.kind == 5) || (tb.kind == 1 && ta.kind == 5))
+                                slot.cube_tag = {ta.id, 7};
+                        }
+                    }
+                    break;
+                }
                 case 0x14: val = fn.res(f32, spv::Op::OpFAdd, fn.res(f32, spv::Op::OpFMul, a, b), c); break;
                 case 0x11: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c), m.c_f32(2.0f)); break;
                 case 0x12: val = fn.res(f32, spv::Op::OpFMul, fn.res(f32, spv::Op::OpFAdd, mul_dx9(a, b), c), m.c_f32(4.0f)); break;
@@ -3183,8 +3293,13 @@ struct DirectSpvTranslator {
                             index_mode = (v0 >> 26) & 7u;
                             p[k] = emit_operand(fn, v0 & 0x1FFu, (v0 >> 9) & 1, (v0 >> 10) & 3u, (v0 >> 12) & 1, (v1 & 1) != 0, literals);
                         }
-                        uint32_t cvec = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, get_fn_cube_addr(),
-                                               fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, p[2], p[3], p[0]));
+                        uint32_t cdir = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, p[2], p[3], p[0]);
+                        uint32_t cvec = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, get_fn_cube_addr(), cdir);
+                        uint32_t cid = 0;
+                        if (act_known_true && !group_guard) {
+                            cid = uint32_t(cube_dirs.size()) + 1u;
+                            cube_dirs.push_back(cdir);
+                        }
                         for (uint32_t k = 0; k < 4; ++k) {
                             uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                             SpvSlot part;
@@ -3200,6 +3315,8 @@ struct DirectSpvTranslator {
                             }
                             part.dst = (v1 >> 21) & 0x7Fu;
                             part.write = (v1 >> 4) & 1;
+                            if (cid && !part.pred_sel && !part.relative && ((v1 >> 5) & 3u) == 0u && !(v1 >> 31))
+                                part.cube_tag = {cid, uint8_t(part.channel + 1u)};
                             unit_used[part.channel] = true;
                             slots.push_back(part);
                         }
@@ -3245,7 +3362,14 @@ struct DirectSpvTranslator {
                         if (!snap.register_draw) { slot.after_kind = 3; slot.after_arg = to_i(a); val = m.c_f32(0.0f); }
                         break;
                     }
-                    case 0x19: val = a; break;
+                    case 0x19: {
+                        val = a;
+                        if (act_known_true && !group_guard && !slot.pred_sel && !clamp && ((w1 >> 5) & 3u) == 0u &&
+                            !((w0 >> 12) & 1) && !(w1 & 1)) {
+                            slot.cube_tag = read_cube_tag(w0 & 0x1FFu, (w0 >> 9) & 1, (w0 >> 10) & 3u);
+                        }
+                        break;
+                    }
                     case 0x1A: val = m.c_f32(0.0f); break;
                     case 0x20: val = pred_op(fn.res(b_t, spv::Op::OpFOrdEqual, a, b)); break;
                     case 0x21: val = pred_op(fn.res(b_t, spv::Op::OpFOrdGreaterThan, a, b)); break;
@@ -3283,7 +3407,15 @@ struct DirectSpvTranslator {
                     case 0x62: val = log_clamped(a); break;
                     case 0x63: val = fn.glsl(f32, GLSLstd450Log2, a); break;
                     case 0x64: val = recip_clamped(a); break;
-                    case 0x65: case 0x66: val = fn.res(f32, spv::Op::OpFDiv, m.c_f32(1.0f), a); break;
+                    case 0x65: case 0x66: {
+                        val = fn.res(f32, spv::Op::OpFDiv, m.c_f32(1.0f), a);
+                        if (act_known_true && !group_guard && !slot.pred_sel && !clamp && ((w1 >> 5) & 3u) == 0u &&
+                            !((w0 >> 12) & 1) && (w1 & 1)) {
+                            CubeTag ta = read_cube_tag(w0 & 0x1FFu, (w0 >> 9) & 1, (w0 >> 10) & 3u);
+                            if (ta.id && ta.kind == 3) slot.cube_tag = {ta.id, 5};
+                        }
+                        break;
+                    }
                     case 0x67: val = rsq_clamped(a); break;
                     case 0x68: case 0x69: val = fn.glsl(f32, GLSLstd450InverseSqrt, a); break;
                     case 0x6A: val = fn.glsl(f32, GLSLstd450Sqrt, a); break;
@@ -3315,7 +3447,18 @@ struct DirectSpvTranslator {
         }
 
         uint32_t old_pred = any_pred_sel ? fn.load(b_t, v_pred) : 0u;
+        std::array<CubeTag, 4> next_pv{};
+        CubeTag next_ps{};
         for (const auto &slot : slots) {
+            const CubeTag tag = (act_known_true && !group_guard && !slot.pred_sel) ? slot.cube_tag : CubeTag{};
+            if (slot.write) {
+                if (!slot.relative && slot.dst < 128u && slot.channel < 4u)
+                    cube_reg_tags[slot.dst][slot.channel] = tag;
+                else if (slot.relative)
+                    cube_reg_tags = {};
+            }
+            if (slot.to_scalar) next_ps = tag;
+            else if (slot.channel < 4u) next_pv[slot.channel] = tag;
             uint32_t l_ps = 0, l_pe = 0;
             if (slot.pred_sel) {
                 uint32_t pcond = slot.pred_sel == 2 ? fn.res(b_t, spv::Op::OpLogicalNot, old_pred) : old_pred;
@@ -3350,6 +3493,7 @@ struct DirectSpvTranslator {
                 if (slot.after_update_exec) {
                     fn.store(v_act, slot.after_arg);
                     act_known_true = false;
+                clear_cube_tags();
                 }
             } else if (slot.after_kind == 2) {
                 uint32_t l_k = m.fresh(), l_kd = m.fresh();
@@ -3371,12 +3515,19 @@ struct DirectSpvTranslator {
             if (slot.update_exec) {
                 fn.store(v_act, fn.res(b_t, spv::Op::OpFUnordNotEqual, slot.value, m.c_f32(0.0f)));
                 act_known_true = false;
+                clear_cube_tags();
             }
 
             if (slot.pred_sel) {
                 fn.branch(l_pe);
                 fn.label(l_pe);
             }
+        }
+        if (!act_known_true || group_guard) {
+            clear_cube_tags();
+        } else {
+            cube_pv_tags = next_pv;
+            cube_ps_tag = next_ps;
         }
         if (l_skip) {
             fn.branch(l_skip);
@@ -3394,6 +3545,7 @@ struct DirectSpvTranslator {
         kcache_addr[0] = (w1 >> 2) & 0xFFu;
         kcache_addr[1] = (w1 >> 10) & 0xFFu;
         uint32_t l_clause_skip = 0;
+        if (!act_known_true) clear_cube_tags();
         if (snap.register_draw && !act_known_true) {
             uint32_t clause_act = fn.load(m.t_bool(), v_act);
             if (whole_quad(w1)) {
@@ -3427,6 +3579,7 @@ struct DirectSpvTranslator {
             slot += length + (literal_words + 1) / 2;
         }
         if (l_clause_skip) {
+            clear_cube_tags();
             fn.branch(l_clause_skip);
             fn.label(l_clause_skip);
         }
@@ -3443,6 +3596,7 @@ struct DirectSpvTranslator {
                 if (sel == 7) continue;
                 uint32_t v = (sel < 4) ? fn.res(f32, spv::Op::OpCompositeExtract, t_v4f, sel) : (sel == 5) ? one : m.c_f32(0.0f);
                 fn.store(reg_ch_ptr(fn, dst, k), v);
+                if (dst < 128u) cube_reg_tags[dst][k] = {};
             }
         };
 
@@ -3648,7 +3802,19 @@ struct DirectSpvTranslator {
                     final_t = fn.res(v4f, spv::Op::OpBitcast, iv);
                 }
             } else {
-                uint32_t c0 = src_comp(0, load), c1 = src_comp(1, load), c2 = src_comp(2, load), c3 = src_comp(3, load);
+                uint32_t folded_cube_dir = 0;
+                if (!load && vc.is_cube()) {
+                    const uint32_t s0 = (w2 >> 20) & 7u, s1 = (w2 >> 23) & 7u, s2 = (w2 >> 26) & 7u;
+                    CubeTag t0 = (src < 128u && s0 < 4u) ? cube_reg_tags[src][s0] : CubeTag{};
+                    CubeTag t1 = (src < 128u && s1 < 4u) ? cube_reg_tags[src][s1] : CubeTag{};
+                    CubeTag t2 = (src < 128u && s2 < 4u) ? cube_reg_tags[src][s2] : CubeTag{};
+                    if (t0.id && t0.kind == 6 && t1.id == t0.id && t1.kind == 7 && t2.id == t0.id && t2.kind == 4)
+                        folded_cube_dir = cube_dirs[t0.id - 1u];
+                }
+                uint32_t c0 = folded_cube_dir ? 0u : src_comp(0, load);
+                uint32_t c1 = folded_cube_dir ? 0u : src_comp(1, load);
+                uint32_t c2 = folded_cube_dir ? 0u : src_comp(2, load);
+                uint32_t c3 = src_comp(3, load);
                 uint32_t cx = c0, cy = c1;
                 if (!load && !((w1 >> 28) & 1) && !vc.is_cube()) {
                     uint32_t sz_t = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array) ? m.t_v3i() : m.t_v2i();
@@ -3667,8 +3833,22 @@ struct DirectSpvTranslator {
                 } else {
                     if (vc.dim == abi::ViewDim::D2) coord = fn.res(m.t_v2f(), spv::Op::OpCompositeConstruct, cx, cy);
                     else if (vc.is_cube()) {
-                        uint32_t cv3 = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
-                        coord = fn.res(m.t_v3f(), spv::Op::OpFunctionCall, get_fn_cube_dir(), cv3);
+                        if (folded_cube_dir) {
+                            // Match cube_address(0,0,0) -> (0,0,0,0) -> cube_direction(1.5,1.5,0) = (1,0,0).
+                            // Avoids the +1.5/-1.5 round-trip precision loss on finite directions.
+                            uint32_t dx = fn.res(u32, spv::Op::OpBitcast, fn.res(f32, spv::Op::OpCompositeExtract, folded_cube_dir, 0u));
+                            uint32_t dy = fn.res(u32, spv::Op::OpBitcast, fn.res(f32, spv::Op::OpCompositeExtract, folded_cube_dir, 1u));
+                            uint32_t dz = fn.res(u32, spv::Op::OpBitcast, fn.res(f32, spv::Op::OpCompositeExtract, folded_cube_dir, 2u));
+                            uint32_t mag = fn.res(u32, spv::Op::OpBitwiseAnd,
+                                                  fn.res(u32, spv::Op::OpBitwiseOr, fn.res(u32, spv::Op::OpBitwiseOr, dx, dy), dz),
+                                                  m.c_u32(0x7FFFFFFFu));
+                            uint32_t isz = fn.res(m.t_bool(), spv::Op::OpIEqual, mag, m.c_u32(0u));
+                            uint32_t fallback = m.c_comp(m.t_v3f(), {m.c_f32(1.0f), m.c_f32(0.0f), m.c_f32(0.0f)});
+                            coord = fn.res(m.t_v3f(), spv::Op::OpSelect, isz, fallback, folded_cube_dir);
+                        } else {
+                            uint32_t cv3 = fn.res(m.t_v3f(), spv::Op::OpCompositeConstruct, cx, cy, c2);
+                            coord = fn.res(m.t_v3f(), spv::Op::OpFunctionCall, get_fn_cube_dir(), cv3);
+                        }
                         if (vc.dim == abi::ViewDim::CubeArray)
                             coord = fn.res(v4f, spv::Op::OpCompositeConstruct, coord, fn.load(f32, v_cube_indices[unit]));
                     } else {
@@ -4001,10 +4181,13 @@ struct DirectSpvTranslator {
         std::vector<Loop> loops;
         uint32_t i32 = m.t_i32(), b_t = m.t_bool();
         bool act_known_true = true;
+        clear_cube_tags();
+        cube_dirs.clear();
 
         for (uint32_t pc = 0; pc * 8 < snap.code.size(); ++pc) {
             while (!jumps.empty() && jumps.back().target == pc) {
                 act_known_true = false;
+                clear_cube_tags();
                 auto j = jumps.back();
                 jumps.pop_back();
                 if (j.pop) {
@@ -4030,6 +4213,7 @@ struct DirectSpvTranslator {
                 emit_alu_clause(fn, w0, w1, act_known_true);
                 if (loop_alu) {
                     act_known_true = false;
+                clear_cube_tags();
                     uint32_t test = fn.res(b_t, spv::Op::OpLogicalAnd, was_act, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)));
                     uint32_t l_br = m.fresh(), l_ok = m.fresh();
                     fn.if_cond(test, l_ok, l_br, l_ok);
@@ -4037,9 +4221,10 @@ struct DirectSpvTranslator {
                     fn.branch(op == 14 ? loops.back().merge_lbl : loops.back().cont_lbl);
                     fn.label(l_ok);
                 }
-                if (op == 10 || op == 11) { act_known_true = false; emit_pops(fn, op - 9u); }
+                if (op == 10 || op == 11) { act_known_true = false; clear_cube_tags(); emit_pops(fn, op - 9u); }
                 if (op == 15) {
                     act_known_true = false;
+                clear_cube_tags();
                     emit_pops(fn, 0u);
                     if (snap.register_draw) {
                         uint32_t cur_sp = fn.load(i32, v_sp);
@@ -4097,6 +4282,7 @@ struct DirectSpvTranslator {
                 case 0x15: case 0x16: case 0x17: emit_emit_vertex(fn, op); break;
                 case 0x04: case 0x06: case 0x07: {
                     act_known_true = false;
+                clear_cube_tags();
                     Loop lp{};
                     lp.first = pc + 1;
                     lp.end = w0 - 1;
@@ -4156,6 +4342,7 @@ struct DirectSpvTranslator {
                 }
                 case 0x05: {
                     act_known_true = false;
+                clear_cube_tags();
                     Loop lp = loops.back();
                     loops.pop_back();
                     if ((w1 >> 8) & 3u) {
@@ -4192,6 +4379,7 @@ struct DirectSpvTranslator {
                 }
                 case 0x0A:
                     act_known_true = false;
+                clear_cube_tags();
                     if (snap.register_draw) {
                         uint32_t l_then = m.fresh(), l_else = pop ? m.fresh() : 0u, l_merge = m.fresh();
                         fn.if_cond(emit_cf_condition(fn, w1), l_merge, l_then, pop ? l_else : l_merge);
@@ -4207,6 +4395,7 @@ struct DirectSpvTranslator {
                 }
                 case 0x0D:
                     act_known_true = false;
+                clear_cube_tags();
                     if (!snap.register_draw) {
                         uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
                         uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
@@ -4228,8 +4417,8 @@ struct DirectSpvTranslator {
                         jumps.push_back({w0, pop, l_else, l_merge});
                     }
                     break;
-                case 0x0E: act_known_true = false; emit_pops(fn, pop); break;
-                case 0x13: fn.res(m.t_void(), spv::Op::OpFunctionCall, get_fn_fetch_attrs()); break;
+                case 0x0E: act_known_true = false; clear_cube_tags(); emit_pops(fn, pop); break;
+                case 0x13: clear_cube_tags(); fn.res(m.t_void(), spv::Op::OpFunctionCall, get_fn_fetch_attrs()); break;
                 case 0x14: break;
                 default: break;
                 }
@@ -4320,6 +4509,8 @@ struct DirectSpvTranslator {
                 if (a == 9) push_stk();
                 uint32_t was_act = (a == 13 || a == 14) ? fn.load(b_t, v_act) : 0u;
                 bool disp_act_known = false;
+        clear_cube_tags();
+        cube_dirs.clear();
                 emit_alu_clause(fn, lo, hi, disp_act_known);
                 if (a == 10 || a == 11) emit_pops(fn, a - 9u, v_pc, l_sw_merge);
                 if (a == 15) {
@@ -4987,6 +5178,11 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
                                                      const abi::StageCompileOptions &options = {}) {
     DirectSpvTranslator tr(snap, vs_ref, ps_ref, cs_ref, options.use_demote);
     tr.omit_soft_border = options.omit_soft_border;
+    if (ps_ref && options.omit_soft_border && !ps_ref->textures.empty() && ps_ref->textures.size() <= abi::kPushTextureCount)
+        tr.texture_binding = options.texture_binding;
+    const auto *caps = vs_ref ? &vs_ref->caps : ps_ref ? &ps_ref->caps : nullptr;
+    if (caps && caps->alu_vector_count) tr.register_binding = options.register_binding;
+    if (caps && options.inline_blocks) tr.inline_block_mask = abi::inline_blocks(*caps).mask;
     tr.fast_math = options.fast_math;
     tr.fetch_formats = options.fetch_formats;
     auto spv = tr.build();

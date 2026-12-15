@@ -39,6 +39,17 @@ bool compare(uint32_t value, uint32_t ref, uint32_t function) {
     }
 }
 
+// Inline the common SET packet sizes. A display list can overlap its shadow.
+inline void copy_shadow(uint8_t *dst, const uint8_t *src, uint32_t words) {
+    switch (words) {
+    case 1: memmove(dst, src, 4); break;
+    case 3: memmove(dst, src, 12); break;
+    case 4: memmove(dst, src, 16); break;
+    case 7: memmove(dst, src, 28); break;
+    default: memmove(dst, src, words * 4u); break;
+    }
+}
+
 struct Bank { uint32_t start, end; };
 constexpr Bank banks[] = {
     {0x8000, 0xAC00},   {0x28000, 0x29000}, {0x30000, 0x32000}, {0x3E380, 0x40000},
@@ -977,7 +988,7 @@ Result Processor::packet(Cursor &cursor) {
                     dst = map(base + offset, (count - 1) * 4);
                     if (!dst) return fail("unmapped register shadow");
                 }
-                memmove(dst, p + 8, (count - 1) * 4);
+                copy_shadow(dst, p + 8, count - 1);
             }
             const uint32_t start_reg = bank.start + offset;
             const uint32_t n = count - 1;
@@ -1105,9 +1116,11 @@ Result Processor::pump(unsigned budget) {
                                     const uint32_t byte_off = reg_off * 4u;
                                     const bool shadowed = (shadow_enable & (1u << bank_idx)) != 0;
                                     if (!shadowed || uint64_t(byte_off) + n * 4u <= shadow_len[bank_idx]) {
-                                        if (shadowed) memmove(shadow_host[bank_idx] + byte_off, p + 8, n * 4u);
+                                        if (shadowed) copy_shadow(shadow_host[bank_idx] + byte_off, p + 8, n);
                                         const uint32_t start_reg = bank.start + byte_off;
-                                        if (bank_idx == 2u) {
+                                        if (bank_idx == 1u && n == 1u) {
+                                            write(start_reg, word(p + 8));
+                                        } else if (bank_idx == 2u) {
                                             uint32_t *dst_regs = regs + (start_reg >> 2);
                                             const uint8_t *src = p + 8;
                                             uint32_t diff = 0;
@@ -1131,43 +1144,13 @@ Result Processor::pump(unsigned budget) {
                                 continue;
                             }
                         }
-                    }
-                    if ((header >> 30) == 3u) {
-                        const uint32_t count = ((header >> 16) & 0x3FFFu) + 1u;
-                        const uint32_t op = (header >> 8) & 0xFFu;
                         if (pos + count < words) {
                             if (op == 0x10u) {
                                 --budget;
                                 pos += count + 1u;
                                 continue;
                             }
-                            if (op >= 0x69u && op <= 0x6Eu && count >= 2u) {
-                                const unsigned bank_idx = op - 0x68u;
-                                if (!(shadow_enable & (1u << bank_idx))) {
-                                    const Bank bank = banks[bank_idx];
-                                    const uint32_t off_words = word(base + size_t(pos + 1) * 4);
-                                    const uint32_t n = count - 1u;
-                                    if (uint64_t(off_words) + n <= (bank.end - bank.start) / 4) {
-                                        const uint32_t start_reg = bank.start + off_words * 4u;
-                                        const uint8_t *src = base + size_t(pos + 2) * 4;
-                                        if (bank_idx == 2u) {
-                                            uint32_t *dst_regs = regs + (start_reg >> 2);
-                                            uint32_t diff = 0;
-                                            for (uint32_t j = 0; j < n; ++j) {
-                                                const uint32_t v = word(src + j * 4);
-                                                diff |= dst_regs[j] ^ v;
-                                                dst_regs[j] = v;
-                                            }
-                                            if (diff) mark_dirty_range(start_reg, n);
-                                        } else {
-                                            write_words(start_reg, src, n);
-                                        }
-                                        --budget;
-                                        pos += count + 1u;
-                                        continue;
-                                    }
-                                }
-                            } else if (op == 0x74u && count == 2u) {
+                            if (op == 0x74u && count == 2u) {
                                 const uint32_t off = word(base + size_t(pos + 1) * 4);
                                 if (off < (banks[1].end - banks[1].start) / 4) {
                                     const uint32_t val = word(base + size_t(pos + 2) * 4);

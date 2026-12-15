@@ -88,9 +88,16 @@ void register_side_effects() {
     cp.write(0x288E0, 1);
     assert(cp.read(0x28380) == 0xFF && cp.dirty.vs_regs && cp.dirty.shader_regs_gen != gen);
 
-    cp.dirty.sampler[0] = 0;
-    uint32_t n = put(0x100, {0x10000u + 0x3BFFCu / 4, 0, 7});
     uint64_t stamp;
+    cp.write(0x28380, 7);
+    cp.dirty.vs_regs = false;
+    gen = cp.dirty.shader_regs_gen;
+    uint32_t n = put(0x100, {0xC0016900, 0x238, 1});
+    assert(cp.submit({ram + 0x100, n * 4}, 0, stamp) && cp.pump(10) == Result::Idle);
+    assert(cp.read(0x28380) == 0xFF && cp.dirty.vs_regs && cp.dirty.shader_regs_gen != gen);
+
+    cp.dirty.sampler[0] = 0;
+    n = put(0x100, {0x10000u + 0x3BFFCu / 4, 0, 7});
     assert(cp.submit({ram + 0x100, n * 4}, 0, stamp));
     assert(cp.pump(10) == Result::Idle);
     assert(cp.read(0x3C000) == 7 && (cp.dirty.sampler[0] & 1));
@@ -249,6 +256,17 @@ void shadow_cache() {
     assert(map_calls == before);
     for (uint32_t k = 0; k < 4; k++)
         assert(load(0x400 + 4 * k) == 0x110 + k && cp.read(0x3E200 + 4 * k) == 0x110 + k);
+    for (uint32_t n : {1u, 3u, 4u, 6u, 7u}) {
+        const uint32_t words = put(0x600, {0xC0006C00u | (n << 16), 19, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        run({0xC0023200, 0x600, 0, n + 2});
+        for (uint32_t i = 0; i < n; ++i)
+            assert(cp.read(0x3E24C + 4 * i) == i + 1 && load(0x44C + 4 * i) == i + 1);
+        // Check the copy itself when the SET payload starts one word before its shadow.
+        std::memcpy(ram + 0x440, ram + 0x600, words * 4);
+        run({0xC0023200, 0x440, 0, n + 2});
+        for (uint32_t i = 0; i < n; ++i) assert(load(0x44C + 4 * i) == i + 1);
+        assert(load(0x44C + 4 * n) == n + 2);
+    }
     // LOAD moves the shadow area between SETs.
     put(0x800, {0x22});
     run({0xC0036400, 0x800, 0, 0, 1, 0xC0016C00, 1, 0xBEEF});
