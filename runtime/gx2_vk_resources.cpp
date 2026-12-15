@@ -539,6 +539,45 @@ TextureView Resources::color(const Surface &s, uint32_t mip, uint32_t layer, con
     return {*b.owner, b.view, b.range, b.format};
 }
 
+void Resources::copy_pixels_batch(std::span<const PixelCopy> copies) {
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr VkImageSubresourceRange range{color_aspect,0,1,0,1};
+    auto simple = [](const ImagePtr &image) {
+        const auto &i = image->info;
+        return !image->scaled && i.samples == VK_SAMPLE_COUNT_1_BIT && i.aspects == color_aspect &&
+               i.type == VK_IMAGE_VIEW_TYPE_2D && i.mips == 1 && i.layers == 1 && i.extent.depth == 1;
+    };
+    while (!copies.empty()) {
+        size_t count = 0;
+        if (copies.size() > 1) for (const auto &[from,to] : copies) {
+            if (from == to || !simple(from) || !simple(to) || from->info.format != to->info.format ||
+                from->info.extent.width != to->info.extent.width || from->info.extent.height != to->info.extent.height) break;
+            if (std::ranges::any_of(copies.first(count),[&](const PixelCopy &prior) {
+                    return prior.to == from || prior.to == to || prior.from == to;
+                })) break;
+            ++count;
+        }
+        if (count < 2) {
+            copy_pixels(copies.front().from,copies.front().to);
+            copies = copies.subspan(1);
+            continue;
+        }
+        const auto run = copies.first(count);
+        for (const auto &[from,to] : run) {
+            recorder.queue_image_access(from,range,src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.queue_image_access(to,range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        recorder.flush_barriers();
+        for (const auto &[from,to] : run) {
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {color_aspect,0,0,1};
+            copy.extent = from->info.extent;
+            vkCmdCopyImage(recorder.commands(),from->handle,src,to->handle,dst,1,&copy);
+        }
+        copies = copies.subspan(count);
+    }
+}
+
 void Resources::copy_pixels(const ImagePtr &from, const ImagePtr &to) {
     if (from->info.samples == to->info.samples) return copy_planes(recorder,from,to);
     if (from->info.samples != VK_SAMPLE_COUNT_1_BIT && to->info.samples != VK_SAMPLE_COUNT_1_BIT)
@@ -2802,7 +2841,7 @@ bool Resources::detile(const Surface &s, const ImagePtr &image) {
     return true;
 }
 
-TextureView Resources::snapshot(const TextureView &from,const Texture &texture) {
+TextureView Resources::snapshot(const TextureView &from,const Texture &texture,std::optional<VkRect2D> region) {
     const auto &info = from.image->info;
     const auto range = from.range;
     if (from.image->scaled) settle_scaled(recorder,from.image);
@@ -2837,6 +2876,8 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
         // Queued draws may still read the previous contents.
         if (any) before_texture_overwrite();
     }
+    const bool tight = region && reuse && info.mips == 1 && info.layers == 1 && info.extent.depth == 1 &&
+                       tight_feedback_snapshots();
     // Both aspects of a depth/stencil image, so a later view of the other aspect finds it current.
     std::vector<VkImageCopy> copies;
     for (uint32_t mip=range.baseMipLevel; mip<range.baseMipLevel+range.levelCount; ++mip)
@@ -2852,6 +2893,17 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
             copy.srcSubresource = copy.dstSubresource = {info.aspects,mip,layer,1};
             copy.extent = {std::max(1u,info.extent.width >> mip),std::max(1u,info.extent.height >> mip),
                            std::max(1u,info.extent.depth >> mip)};
+            if (tight) {
+                auto clip = [](int32_t start, uint32_t size, uint32_t limit) {
+                    const auto end = std::clamp<int64_t>(int64_t(start)+size,0,limit);
+                    return uint32_t(std::max<int64_t>(0,end-std::max(0,start)));
+                };
+                const auto [x,y] = region->offset;
+                copy.srcOffset = copy.dstOffset = {std::max(0,x),std::max(0,y),0};
+                copy.extent = {clip(x,region->extent.width,info.extent.width),
+                               clip(y,region->extent.height,info.extent.height),1};
+                if (!copy.extent.width || !copy.extent.height) continue;
+            }
             copies.push_back(copy);
         }
     if (!copies.empty()) {
@@ -2867,7 +2919,9 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture) 
         for (const auto &copy : copies)
             for (uint32_t n=0; n<copy.srcSubresource.layerCount; ++n) {
                 const size_t idx = size_t(copy.srcSubresource.baseArrayLayer+n)*info.mips+copy.srcSubresource.mipLevel;
-                entry->synced[idx] = from.image->writes[idx];
+                // A later draw may sample a different rectangle without another source write.
+                if (!tight || (copy.extent.width == info.extent.width && copy.extent.height == info.extent.height))
+                    entry->synced[idx] = from.image->writes[idx];
             }
     }
     auto format = guest_format(texture.surface.format);

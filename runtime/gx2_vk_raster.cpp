@@ -1,4 +1,5 @@
 #include "gx2_vk_raster.h"
+#include "gx2_vk_plan.h"
 #include "gx2_vk_prewarm.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
@@ -10,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <cassert>
 #include <numeric>
 #include <set>
 #include <unordered_map>
@@ -1108,6 +1110,27 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, DrawState &d, ab
     std::copy_n(s.blend_constant, 4, d.constants);
     return true;
 }
+
+// The pixels a draw can write (with optional padding for linear-filter/derivative borders),
+// clamped to the attachment.
+VkRect2D draw_scissor_rect(const State &s, VkExtent2D extent, uint32_t pad = 0) {
+    const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
+    const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return {{0, 0}, extent};
+    const auto span = [pad](float from, float size, uint32_t scissor, uint32_t scissor_size, uint32_t limit) {
+        const float lo = std::clamp(std::min(from, from + size), 0.f, float(limit));
+        const float hi = std::clamp(std::max(from, from + size), 0.f, float(limit));
+        const uint32_t first = std::max(uint32_t(lo), std::min(scissor, limit));
+        const uint32_t last = std::min(uint32_t(hi), uint32_t(std::min<uint64_t>(uint64_t(scissor) + scissor_size, limit)));
+        if (last <= first) return std::pair{first, 0u};
+        const uint32_t pfirst = first > pad ? first - pad : 0u;
+        const uint32_t plast = uint32_t(std::min<uint64_t>(uint64_t(last) + pad, limit));
+        return std::pair{pfirst, plast - pfirst};
+    };
+    const auto [sx, width] = span(x, w, s.scissor[0], s.scissor[2], extent.width);
+    const auto [sy, height] = span(y, h, s.scissor[1], s.scissor[3], extent.height);
+    return {{int32_t(sx), int32_t(sy)}, {width, height}};
+}
 }
 
 struct Raster::Impl {
@@ -1312,6 +1335,12 @@ struct Raster::Impl {
         ImagePtr from, to;
     };
     std::vector<Crop> pending_crops;
+    // flush() scratch: what each draw writes and samples, and the order the planner chose.
+    std::vector<PlanDraw> plan_draws;
+    std::vector<PlanCrop> plan_crops;
+    std::vector<const void *> plan_images;
+    Plan plan;
+    std::vector<Resources::PixelCopy> crop_batch;
     uint64_t pending_writes_lo{UINT64_MAX}, pending_writes_hi{0};
     std::vector<uint64_t> image_scope;
     std::vector<VkPipelineStageFlags2> image_stages;
@@ -2234,6 +2263,49 @@ struct Raster::Impl {
         for (const auto &slot : slots)
             register_batch_slot(slot, slot->binding_kind() == abi::kBindlessImageBinding);
     }
+    // Crops are ordered only against the images draws write and sample, including scaled copies.
+    void plan_batch(std::span<const Packet> group, std::span<const Crop> crops,
+                    std::span<const AttachmentSet> attachments, std::span<const Packet::TextureUse> textures,
+                    std::span<const ImagePtr> images) {
+        plan_draws.clear();
+        plan_crops.clear();
+        plan_images.clear();
+        for (const auto &crop : crops) plan_crops.push_back({crop.before_draw, crop.from.get(), crop.to.get()});
+        if (crops.empty()) {
+            for (const auto &draw : group) plan_draws.push_back({draw.attachment_idx, {}, {}});
+            return plan_submission(plan_draws, plan_crops, plan);
+        }
+        // Spans point into plan_images, so it must not grow past this.
+        plan_images.reserve(attachments.size() * 18 + textures.size() * 3);
+        const size_t plan_images_cap = plan_images.capacity();
+        const auto add = [this](const ImagePtr &image) {
+            plan_images.push_back(image.get());
+            if (image->scaled) plan_images.push_back(image->scaled->image.get());
+        };
+        const auto since = [this](size_t first) {
+            return std::span<const void *const>(plan_images.data() + first, plan_images.size() - first);
+        };
+        // Attachment writes, one run per attachment set; the draws share them.
+        for (const auto &att : attachments) {
+            const size_t first = plan_images.size();
+            for (unsigned i = 0; i < att.color_count; ++i)
+                if (att.colors[i].image) add(images[att.colors[i].batch_idx]);
+            if (att.depth.image) add(images[att.depth.batch_idx]);
+            plan_draws.push_back({0, since(first), {}});
+        }
+        const size_t att_count = plan_draws.size();
+        for (const auto &draw : group) {
+            const size_t first = plan_images.size();
+            for (uint32_t t = draw.tex_first; t < draw.tex_first + draw.tex_count; ++t) {
+                const auto &view = textures[t].view;
+                add(images[view.batch_idx]);
+                if (view.image != images[view.batch_idx].get()) plan_images.push_back(view.image);
+            }
+            plan_draws.push_back({draw.attachment_idx, plan_draws[draw.attachment_idx].writes, since(first)});
+        }
+        assert(plan_images.capacity() == plan_images_cap);
+        plan_submission(std::span(plan_draws).subspan(att_count), plan_crops, plan);
+    }
     void flush() {
         if (pending.empty()) return;
         const auto start = profile ? SDL_GetTicksNS() : 0;
@@ -2255,27 +2327,35 @@ struct Raster::Impl {
         for (const auto &pipe : pipelines) r.retain(pipe);
         for (const auto &owner : owners) r.retain(owner);
         r.bind_graphics(slots);
-        auto rest = std::span(group);
-        auto crop = crops.begin();
-        for (;;) {
-            const size_t first = group.size() - rest.size();
-            while (crop != crops.end() && crop->before_draw == first) {
-                resources.copy_pixels(crop->from, crop->to);
-                ++crop;
+        plan_batch(group, crops, attachments, textures, images);
+        auto steps = std::move(plan);
+        for (const auto &step : steps.steps) {
+            if (step.kind == PlanStep::Kind::Crops) {
+                if (step.count == 1) {
+                    const auto &crop = crops[steps.crop_order[step.first]];
+                    resources.copy_pixels(crop.from, crop.to);
+                } else {
+                    crop_batch.clear();
+                    crop_batch.reserve(step.count);
+                    for (size_t i = step.first; i < step.first + step.count; ++i) {
+                        const auto &crop = crops[steps.crop_order[i]];
+                        crop_batch.push_back({crop.from, crop.to});
+                    }
+                    resources.copy_pixels_batch(crop_batch);
+                    crop_batch.clear();
+                }
+                continue;
             }
-            if (rest.empty()) break;
-            const uint16_t att_idx = rest.front().attachment_idx;
-            size_t n = 1;
-            const auto limit = crop == crops.end() ? rest.size() : crop->before_draw - first;
-            while (n < limit && rest[n].attachment_idx == att_idx) ++n;
-            try { issue(rest.first(n), attachments[att_idx], draw_states, textures, images, futures); }
-            catch (const std::invalid_argument &e) {
+            try {
+                issue(std::span(group).subspan(step.first, step.count), attachments[step.attachment_idx],
+                      draw_states, textures, images, futures);
+            } catch (const std::invalid_argument &e) {
                 // This failure belongs to previously accepted packets, even
                 // when allocation during the current draw triggered the flush.
                 throw std::logic_error(std::string("issuing queued Vulkan draws: ") + e.what());
             }
-            rest = rest.subspan(n);
         }
+        plan = std::move(steps);
         group.clear(); pending.swap(group);
         crops.clear(); pending_crops.swap(crops);
         attachments.clear(); batch_attachments.swap(attachments);
@@ -2444,7 +2524,10 @@ struct Raster::Impl {
                     tex_layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
                 } else if (overlaps_depth || overlaps_color) {
                     if (samples_pending(texture.surface)) flush_queued_draws();
-                    owned_snap = resources.snapshot({*v_owner, v_handle, v_range, v_fmt}, texture);
+                    std::optional<VkRect2D> region;
+                    // Pad by 2 px so linear filtering and 2x2 quad derivatives at scissor edges read fresh texels.
+                    if (tight_feedback_snapshots()) region = draw_scissor_rect(s, att.extent, 2);
+                    owned_snap = resources.snapshot({*v_owner, v_handle, v_range, v_fmt}, texture, region);
                 } else if (!use.native_texels && v_img->scaled) {
                     if (auto copy = scaled_source(*v_owner, v_range))
                         owned_snap = resources.view(copy, texture, v_fmt, v_range.aspectMask, !use.comparison);

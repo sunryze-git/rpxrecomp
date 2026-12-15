@@ -481,10 +481,12 @@ public:
         return binding;
     }
     TextureView sample(const Texture &texture, bool comparison = false);
+    struct PixelCopy { ImagePtr from, to; };
+    void copy_pixels_batch(std::span<const PixelCopy> copies);
     void copy_pixels(const ImagePtr &from, const ImagePtr &to);
     BorrowedView sample_fast(const Texture &texture, bool comparison = false, bool scaled_crop = false,
                              SampleCopy *queued = nullptr);
-    TextureView snapshot(const TextureView &,const Texture &);
+    TextureView snapshot(const TextureView &,const Texture &,std::optional<VkRect2D> region = std::nullopt);
     TextureView dummy(abi::ViewClass);
     BorrowedView dummy_fast(abi::ViewClass);
     bool has_custom_border_headroom() const {

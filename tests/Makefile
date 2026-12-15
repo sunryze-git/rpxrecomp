@@ -17,6 +17,14 @@ check-vulkan: $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_shader_abi_test
 	python3 gx2_vk_gate.py $(BUILD)/gx2_vk_display_test
 	python3 gx2_vk_validation_test.py $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_vk_raster_test
 
+check-vulkan: check-vulkan-plan
+.PHONY: check-vulkan-plan
+check-vulkan-plan: $(BUILD)/gx2_vk_plan_test
+	$<
+$(BUILD)/gx2_vk_plan_test: gx2_vk_plan_test.cpp ../runtime/gx2_vk_plan.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ gx2_vk_plan_test.cpp
+
 check-vulkan: check-vulkan-raster
 .PHONY: check-vulkan-raster
 check-vulkan-raster: $(BUILD)/gx2_vk_raster_test

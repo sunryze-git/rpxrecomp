@@ -1872,7 +1872,7 @@ void render_to_mip() {
             assert(full.image == mixed.image && full.range.baseMipLevel == 0 && full.range.levelCount == 3);
         }
         gx2::vk::SampleCopy queued;
-        assert(!resources.sample_fast(tex,false,&queued).owner);
+        assert(!resources.sample_fast(tex,false,false,&queued).owner);
     };
     auto check = [&](uint32_t level, const std::array<uint8_t,4> &expected) {
         const auto fresh = resources.sample(tex);
@@ -3231,6 +3231,56 @@ void interrupted_flush(latte::Processor &cp) {
     }
     assert(propagated);
     expect_scan(fixture_surface(target),{255,64,0,255});
+}
+
+void copy_pixels_batch() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    auto image = [&] { return std::make_shared<Image>(device,VkExtent2D{32,32}); };
+    auto red = image(), green = image(), a = image(), b = image();
+    rec.clear(red,{1,0,0,1});
+    rec.clear(green,{0,1,0,1});
+    const auto writes = a->writes[0];
+    const Resources::PixelCopy copies[] = {{red,a},{green,b},{a,green},{b,red}};
+    resources.copy_pixels_batch(copies);
+    assert(a->writes[0] == writes+1);
+    expect_rgba(rec.readback(a),{255,0,0,255});
+    expect_rgba(rec.readback(b),{0,255,0,255});
+    expect_rgba(rec.readback(green),{255,0,0,255});
+    expect_rgba(rec.readback(red),{0,255,0,255});
+}
+
+void tight_feedback_snapshot() {
+    using namespace gx2::vk;
+    const auto previous = renderer_mode();
+    set_renderer_mode(RendererMode::Performance);
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    auto image = std::make_shared<Image>(device,VkExtent2D{32,32});
+    TextureView source{image,{}, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    gx2::Texture tex{};
+    tex.surface = fixture_surface(target);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    const VkRect2D region{{-2,7},{12,30}};
+    rec.clear(image,{1,0,0,1});
+    auto first = resources.snapshot(source,tex,region).image;
+    expect_rgba(rec.readback(first),{255,0,0,255});
+    rec.clear(image,{0,1,0,1});
+    auto next = resources.snapshot(source,tex,region).image;
+    assert(next == first);
+    const auto pixels = rec.readback(next);
+    assert(pixels.size() == 32*32*4);
+    for (size_t i=0; i<32*32; ++i) {
+        const bool updated = !tight_feedback_snapshots() || (i%32 < 10 && i/32 >= 7);
+        assert(pixels[4*i] == (updated ? 0 : 255) && pixels[4*i+1] == (updated ? 255 : 0));
+        assert(pixels[4*i+2] == 0 && pixels[4*i+3] == 255);
+    }
+    expect_rgba(rec.readback(resources.snapshot(source,tex).image),{0,255,0,255});
+    set_renderer_mode(previous);
 }
 
 void scaled_recording() {
@@ -6080,6 +6130,8 @@ int main(int argc, char **argv) {
             else if (name == "shader-failure" || name == "async-shader-failure") shader_failure(cp);
             else if (name == "discarded-recording") {
                 discarded_recording();
+                copy_pixels_batch();
+                tight_feedback_snapshot();
                 scaled_recording();
             }
             else if (name == "discarded-ownership") discarded_ownership();
