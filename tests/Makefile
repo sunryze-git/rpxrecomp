@@ -584,6 +584,7 @@ check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:
 	python3 render_gate_test.py
+	python3 conformance/regression_test.py
 check-compare-vtx:
 	python3 compare_vtx_test.py
 
