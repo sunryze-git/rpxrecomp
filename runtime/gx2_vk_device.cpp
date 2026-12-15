@@ -118,6 +118,7 @@ bool core13(uint32_t api) { return api >= VK_API_VERSION_1_3; }
 
 struct Candidate {
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
     VkPhysicalDevice physical{};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -189,6 +190,7 @@ struct Candidate {
         maint5.pNext = &feedback_layout;
         feedback_layout.pNext = &feedback_dyn;
         feedback_dyn.pNext = &bias;
+        bias.pNext = &clip_enable;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         hide_features();
         uint32_t n = 0;
@@ -351,6 +353,35 @@ struct Device::Surface {
 };
 
 VkSurfaceKHR Device::surface() const { return surface_owner ? surface_owner->value : VK_NULL_HANDLE; }
+
+Device::Capabilities Device::capabilities() const {
+    const Candidate selected(physical, surface());
+    const auto depth_attachment = [&](VkFormat format) {
+        return (optimal_features(format) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    };
+    return {
+        .api = selected.api,
+        .max_color_attachments = selected.props.properties.limits.maxColorAttachments,
+        .buffer_device_address = selected.f12.bufferDeviceAddress != VK_FALSE,
+        .dynamic_rendering = selected.promoted(selected.dynamic_rendering.dynamicRendering,
+                                               VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME),
+        .synchronization2 = selected.promoted(selected.sync2.synchronization2, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME),
+        .extended_dynamic_state = core13(selected.api) ||
+            selected.promoted(selected.eds1.extendedDynamicState, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME),
+        .extended_dynamic_state2 = core13(selected.api) ||
+            selected.promoted(selected.eds2.extendedDynamicState2, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME),
+        .descriptor_indexing = selected.f12.descriptorIndexing != VK_FALSE,
+        .depth_bias_control = selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
+            extension(selected.extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME),
+        .depth_clip_enable = selected.clip_enable.depthClipEnable &&
+            extension(selected.extensions, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME),
+        .shader_clip_distance = selected.features.features.shaderClipDistance != VK_FALSE,
+        .d16_unorm = depth_attachment(VK_FORMAT_D16_UNORM),
+        .d24_unorm_s8_uint = depth_attachment(VK_FORMAT_D24_UNORM_S8_UINT),
+    };
+}
+
+std::string Device::missing() const { return Candidate(physical, surface()).missing(surface()); }
 
 void Device::replace_surface() {
     if (!surface_owner) throw std::logic_error("cannot replace an offscreen surface");

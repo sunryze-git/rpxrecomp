@@ -117,7 +117,7 @@ uint32_t thin_layer_bytes(const Surface &s) {
 // Color and depth view registers give the last selected slice, not the array's capacity.
 // A shorter view of the same thin-tiled array keeps the backing and its other layers.
 bool array_prefix(const Surface &array, const Surface &view) {
-    if (array.dim != 5 || array.depth <= view.depth || array.format != view.format ||
+    if (array.dim != 5 || array.depth <= view.depth || array.format != view.format || array.aa != view.aa ||
         array.width != view.width || array.height != view.height || array.pitch != view.pitch ||
         array.tile_mode != view.tile_mode || array.swizzle != view.swizzle) return false;
     const uint32_t stride = thin_layer_bytes(array);
@@ -131,9 +131,22 @@ TextureSpan target_span(const Surface &s, uint32_t mip, uint32_t layer) {
     return level_span(s,mip);
 }
 
-// The bit of Target::discarded for a plane: the level of a mipmapped target, else the layer.
+// The index of a plane in Target::reload: the level of a mipmapped target, else the layer.
 uint32_t discard_bit(const Image &image, uint32_t mip, uint32_t layer) {
     return image.info.mips > 1 ? mip : layer;
+}
+
+uint32_t plane_count(const Image &image) {
+    return image.info.mips > 1 ? image.info.mips : image.info.layers;
+}
+
+uint64_t plane_bit(uint32_t n) {
+    return 1ull << std::min(n,63u);
+}
+
+// The guest bytes of the planes at one Target::reload index.
+TextureSpan plane_span(const Surface &s, const Image &image, uint32_t n) {
+    return image.info.mips > 1 ? level_span(s,n) : target_span(s,0,n);
 }
 
 // The guest bytes a full clear of one plane replaces, or none when the plane shares them.
@@ -407,7 +420,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
-        if (t.image && !t.reload && matches(t.layout, s) &&
+        if (t.image && !t.reload && (matches(t.layout, s) || (layer < s.depth && array_prefix(t.layout, s))) &&
             mip < t.image->info.mips && layer < t.image->info.layers) {
             const VkFormat format = (s.format.raw == t.cached_fmt_raw && t.cached_fmt_vk != VK_FORMAT_UNDEFINED)
                 ? t.cached_fmt_vk : guest_format(s.format);
@@ -438,11 +451,11 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     if (t.reload) {
         if (!compatible) {
             store_replaced(t, discard_reload ? cleared_span(s,mip,layer) : TextureSpan{}, false);
-            t.reload = false;
+            t.reload = 0;
             ++sample_cache_epoch;
             ++target_version_epoch;
         } else if (replaced) {
-            t.reload = false;
+            t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
             ++sample_cache_epoch;
@@ -505,11 +518,12 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         color_index.replace(t,s,watch);
         bump_target_coverage();
         auto owned = compatible ? std::move(t.owned) : Intervals{};
-        const uint64_t prev_drawn = compatible ? t.drawn : 0;
+        const uint64_t prev_drawn = compatible ? t.drawn : 0, pending = compatible ? t.reload : 0;
         t = {s,std::move(image),compatible ? t.revision : 0,std::move(watch),
              compatible ? std::move(t.planes) : PlaneSet{},{}};
         t.owned = std::move(owned);
         t.drawn = prev_drawn;
+        t.reload = pending;
     } else if (!prefix && !matches(t.layout,s)) {
         previous_colors.try_emplace(s.image,t);
         if (!same_coverage(t.layout,s)) {
@@ -680,7 +694,8 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     auto &mru = depth_mru[(s.image.raw * 0x9E3779B1u) >> 30];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
-        if (t.image && !t.reload && matches(t.layout, s) && layer < t.image->info.layers) {
+        if (t.image && !t.reload && (matches(t.layout, s) || (layer < s.depth && array_prefix(t.layout, s))) &&
+            layer < t.image->info.layers) {
             const VkImageSubresourceRange sub{t.image->info.aspects, 0, 1, layer, 1};
             const auto format = t.image->format;
             return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
@@ -694,11 +709,11 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     if (t.reload) {
         if (!compatible) {
             store_replaced(t, discard_reload ? cleared_span(s,0,layer) : TextureSpan{}, true);
-            t.reload = false;
+            t.reload = 0;
             ++sample_cache_epoch;
             ++target_version_epoch;
         } else if (replaced) {
-            t.reload = false;
+            t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
             ++sample_cache_epoch;
@@ -750,11 +765,12 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         depth_index.replace(t,s,watch);
         bump_target_coverage();
         auto owned = compatible ? std::move(t.owned) : Intervals{};
-        const uint64_t prev_drawn = compatible ? t.drawn : 0;
+        const uint64_t prev_drawn = compatible ? t.drawn : 0, pending = compatible ? t.reload : 0;
         t = {s,std::move(next),compatible ? t.revision : 0,std::move(watch),
              compatible ? std::move(t.planes) : PlaneSet{},{}};
         t.owned = std::move(owned);
         t.drawn = prev_drawn;
+        t.reload = pending;
     } else if (!prefix && !matches(t.layout,s)) {
         previous_depths.try_emplace(s.image,t);
         if (!same_coverage(t.layout,s)) {
@@ -886,7 +902,7 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
             target.owned.remove(part);
             target.saved_hash.reset();
             if (depth) depth_clears.erase(key);
-            if (target.image && target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
+            if (target.image && target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) mark_reload(target,part);
             ++target_version_epoch;
         }
     };
@@ -937,7 +953,7 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
             t.saved_hash.reset();
             if (depth) depth_clears.erase(t.layout.image);
             if (t.image->info.samples == VK_SAMPLE_COUNT_1_BIT && !replaced) {
-                t.mark_reload();
+                for (auto part : written) mark_reload(t,part);
                 ++target_version_epoch;
                 if (consume) consume();
                 reload_reconciled(t,depth);
@@ -993,7 +1009,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
         const bool had_owned = !owner.owned.ranges.empty();
         owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr,&scanned);
         if (had_owned && !stale.empty()) {
-            bool outside = false;
+            std::vector<TextureSpan> outside;
             const uint64_t s_end = uint64_t(span.addr)+span.size;
             auto drop = [&](uint32_t a, uint64_t b) {
                 if (b <= a) return;
@@ -1001,15 +1017,15 @@ void Resources::claim(Target &owner, TextureSpan span) {
                 if (!owner.owned.overlaps(piece)) return;
                 owner.owned.remove(piece);
                 cpu_claims.push_back(piece);
-                outside = true;
+                outside.push_back(piece);
             };
             for (auto part : stale) {
                 const uint64_t p_end = uint64_t(part.addr)+part.size;
                 if (part.addr < span.addr) drop(part.addr,std::min(p_end,uint64_t(span.addr)));
                 if (p_end > s_end) drop(uint32_t(std::max<uint64_t>(part.addr,s_end)),p_end);
             }
-            if (outside && owner.image && owner.image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
-                owner.mark_reload();
+            if (!outside.empty() && owner.image && owner.image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
+                for (auto piece : outside) mark_reload(owner,piece);
                 ++target_version_epoch;
             }
         }
@@ -1035,7 +1051,8 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
             claims.insert(claims.end(),written.begin(),written.end());
             target.saved_hash.reset();
             if (depth) depth_clears.erase(key);
-            if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
+            if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT)
+                for (auto part : written) mark_reload(target,part);
             ++target_version_epoch;
         }
     };
@@ -1216,7 +1233,9 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
     const uint64_t layer_bytes = uint64_t(layout.pitch)*layout.height*stride;
     if (!depth_order && (!destination.size || !mapped_memory(destination.addr,destination.size) ||
         layer_bytes > to.image_size || layer_bytes*(dst_layer+1) > to.image_size)) return false;
-    reload_reconciled(found->second,true);
+    // Other layers' reloads wait for their own use. A copy within the array also writes dst_layer.
+    if (found->second.reloads(src_layer) || (same_array && found->second.reloads(dst_layer)))
+        reload_reconciled(found->second,true);
     auto image = found->second.image;
     if (image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
         auto desc = image->info;
@@ -1298,12 +1317,12 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
             if (existing == colors.end()) return false;
             const auto &t = existing->second;
             const auto span = target_span(to,0,layer), held = target_span(t.layout,0,layer);
-            return t.image && !t.reload && t.revision && t.image->format == texels &&
+            return t.image && t.revision && t.image->format == texels &&
                 t.image->info.samples == VK_SAMPLE_COUNT_1_BIT && t.image->info.type != VK_IMAGE_VIEW_TYPE_3D &&
                 t.image->extent.width == to.width && t.image->extent.height == to.height &&
                 layer < t.image->info.layers && t.layout.format == to.format && t.layout.tile_mode == to.tile_mode &&
                 t.layout.pitch == to.pitch && t.layout.swizzle == to.swizzle &&
-                held.addr == span.addr && held.size == span.size &&
+                held.addr == span.addr && held.size == span.size && !t.reloads(discard_bit(*t.image,0,layer)) &&
                 t.planes.contains({0,layer}) && t.owned.contains(span);
         };
         bool kept = true;
@@ -1435,7 +1454,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         Surface packed = s;
         packed.format = base;
         // copy_depth reconciles its source first, which is this target.
-        const bool reload = std::exchange(target.reload,false);
+        const uint64_t reload = std::exchange(target.reload,0);
         for (auto [mip,layer] : planes) {
             if (layer >= s.depth ||
                 !copy_depth(target.layout,layer,packed,layer,12,{0,0,s.width,s.height},true,shadow_base,reason)) {
@@ -1684,13 +1703,18 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
     return imported;
 }
 
-void Resources::reload_target(Target &target, bool depth, uint64_t skip) {
+void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
     const auto &s = target.layout;
     const auto &image = target.image;
     const uint32_t format = s.format & 63;
+    auto loads = [&](uint32_t mip, uint32_t layer) {
+        return (planes & plane_bit(discard_bit(*image,mip,layer))) != 0;
+    };
+    bool all = true;
+    target.planes.for_each([&](uint32_t mip, uint32_t layer) { all = all && loads(mip,layer); });
     // A raw clear through a depth view can cover a color or depth target.
     // A zero fill (or uniform-word fill for depth) is invariant under tiling.
-    if (!skip && !depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) && raw_color_transfer(s) &&
+    if (all && !depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) && raw_color_transfer(s) &&
         image->info.mips == 1 && image->info.layers == s.depth && s.image_size) {
         const auto *data = mapped_memory(s.image,s.image_size);
         if (data && !data[0] && !std::memcmp(data,data+1,s.image_size-1)) {
@@ -1705,7 +1729,7 @@ void Resources::reload_target(Target &target, bool depth, uint64_t skip) {
             return;
         }
     }
-    if (!skip && depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) &&
+    if (all && depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) &&
         image->info.mips == 1 && image->info.layers == s.depth &&
         s.image_size >= 4 && !(s.image_size & 3u)) {
         const auto *data = mapped_memory(s.image, s.image_size);
@@ -1772,7 +1796,7 @@ void Resources::reload_target(Target &target, bool depth, uint64_t skip) {
         }
     }
     target.planes.for_each([&](uint32_t mip, uint32_t layer) {
-        if (const uint32_t n = discard_bit(*image,mip,layer); n < 64 && (skip >> n & 1)) return;
+        if (!loads(mip,layer)) return;
         uint32_t width, height;
         auto rows = read_level(s,mip,layer,width,height,depth);
         if (!depth) {
@@ -1808,59 +1832,67 @@ void Resources::reload_target(Target &target, bool depth, uint64_t skip) {
             recorder.upload_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,layer,stencil_plane);
     });
     target.revision = ++revision;
-    if (target.guest) target.guest->refresh();
+    // The watch keeps CPU writes on the planes that kept their pixels.
+    const uint32_t count = plane_count(*image);
+    const bool every = planes == ~0ull || (count < 64 && !(~planes & (plane_bit(count)-1)));
+    if (target.guest && every) target.guest->refresh();
+    else if (target.guest)
+        for (uint32_t n = 0; n < count; ++n)
+            if (planes & plane_bit(n)) target.guest->refresh(plane_span(s,*image,n),baseline.get());
     target.saved_hash.reset();
 }
 
 // A full clear of one layer of a thin array, or of one level of a single-layer target, replaces that
-// plane, so a pending reload can skip it until the CPU claims more bytes. Returns whether this view
-// needs no reload now: the clear itself or a later view of a replaced plane. The clear's own write
-// claims the CPU changes inside it.
+// plane, so a pending reload skips it until the CPU claims more of its bytes. Returns whether this view
+// needs no reload now: the clear itself or a view of a plane that has none pending. The clear's own
+// write claims the CPU changes inside it.
 bool Resources::discard_plane(Target &t, const Surface &s, uint32_t mip, uint32_t layer, bool discard_reload) {
     const auto &info = t.image->info;
     const bool levels = info.mips > 1;
-    if (levels ? mip >= info.mips || mip >= 64 || layer || info.layers != 1 || t.layout.dim != 1 ||
+    if (levels ? mip >= info.mips || mip >= 63 || layer || info.layers != 1 || t.layout.dim != 1 ||
                      t.layout.depth != 1 || !matches(t.layout,s)
-               : mip || layer >= 64 || layer >= t.layout.depth || layer >= info.layers || !thin_layer_bytes(t.layout) ||
+               : mip || layer >= 63 || layer >= t.layout.depth || layer >= info.layers || !thin_layer_bytes(t.layout) ||
                      (!matches(t.layout,s) && !array_prefix(t.layout,s)))
         return false;
     const uint64_t bit = 1ull << discard_bit(*t.image,mip,layer);
-    if (!discard_reload) return t.discarded & bit;
-    t.discarded |= bit;
+    if (!discard_reload) return !(t.reload & bit);
     t.saved_hash.reset();
-    bool pending = false;
-    t.planes.for_each([&](uint32_t plane_mip, uint32_t plane_layer) {
-        const uint32_t n = discard_bit(*t.image,plane_mip,plane_layer);
-        pending |= n >= 64 || !(t.discarded >> n & 1);
-    });
-    if (!pending) {
-        t.reload = false;
-        t.discarded = 0;
+    if ((t.reload &= ~bit) == 0) {
         ++sample_cache_epoch;
         ++target_version_epoch;
     }
     return true;
 }
 
+// Claimed bytes outside every plane still reload all of them.
+void Resources::mark_reload(Target &t, TextureSpan claimed) {
+    const uint32_t count = plane_count(*t.image);
+    uint64_t planes = 0;
+    if (t.image->info.mips > 1 || thin_layer_bytes(t.layout)) {
+        for (uint32_t n = 0; n < count; ++n)
+            if (overlaps(plane_span(t.layout,*t.image,n),claimed)) planes |= plane_bit(n);
+    }
+    t.reload |= planes ? planes : count >= 64 ? ~0ull : plane_bit(count)-1;
+}
+
 void Resources::reload_reconciled(Target &target, bool depth) {
     if (!target.reload) return;
-    // Store only planes that the reload replaces. A CPU claim during the store resets discarded,
-    // and then the other planes need their stores too.
-    const bool levels = target.image->info.mips > 1;
-    const uint32_t planes = levels ? target.image->info.mips : uint32_t(target.layout.depth);
-    uint64_t skip;
+    // Store only planes that the reload replaces. A CPU claim during the store can add planes.
+    uint64_t planes;
     do {
-        skip = target.discarded;
+        planes = target.reload;
         std::vector<TextureSpan> kept;
-        for (uint32_t n = 0; skip && n < planes; ++n)
-            if (n >= 64 || !(skip >> n & 1))
-                kept.push_back(levels ? target_span(target.layout,n,0) : target_span(target.layout,0,n));
-        if (!skip || !kept.empty()) store_target(target,target.layout,depth,false,kept,"reload_reconciled");
-    } while (target.discarded != skip);
+        bool all = true;
+        target.planes.for_each([&](uint32_t mip, uint32_t layer) {
+            if (target.reloads(discard_bit(*target.image,mip,layer))) kept.push_back(target_span(target.layout,mip,layer));
+            else all = false;
+        });
+        if (all) store_target(target,target.layout,depth,false,{},"reload_reconciled");
+        else if (!kept.empty()) store_target(target,target.layout,depth,false,kept,"reload_reconciled");
+    } while (target.reload != planes);
     (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
-    reload_target(target,depth,skip);
-    target.reload = false;
-    target.discarded = 0;
+    reload_target(target,depth,planes);
+    target.reload = 0;
     ++sample_cache_epoch;
     ++target_version_epoch;
 }
@@ -2060,7 +2092,7 @@ void Resources::finish_recording(bool submitted) {
                 for (auto &[address,target] : *targets) {
                     if (!target.image || !overlaps(target.layout,span.addr,span.size)) continue;
                     target.owned.remove(span);
-                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
+                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) mark_reload(target,span);
             ++target_version_epoch;
                 }
     } else {
@@ -3605,15 +3637,18 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     bool consumed = false;
     for (auto [base,target,depth] : changed) {
         const auto &s = target->layout;
+        const bool reloads = target->image->info.samples == VK_SAMPLE_COUNT_1_BIT;
         for (auto span : surface_spans(s))
-            if (span.size) for (auto part : claimed(span)) target->owned.remove(part);
+            if (span.size) for (auto part : claimed(span)) {
+                target->owned.remove(part);
+                if (reloads) mark_reload(*target,part);
+            }
         if (depth) depth_clears.erase(base);
         target->saved_hash.reset();
         const bool covered = covers({s.image,s.image_size}) && covers({s.mipmaps,s.mipmap_size});
         // Draws recorded before this write must reach the images before a reload or store uses them.
         if (!covered && consume && !std::exchange(consumed,true)) consume();
-        if (!covered && target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
-            target->mark_reload();
+        if (!covered && reloads) {
             ++target_version_epoch;
             continue;
         }

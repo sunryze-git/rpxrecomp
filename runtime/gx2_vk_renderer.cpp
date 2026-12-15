@@ -33,7 +33,7 @@ struct Context {
 
 void capture(Recorder &recorder, const ImagePtr &image, const char *path) {
     if (!image) throw std::runtime_error(std::string("missing scan for ") + path);
-    auto bytes = recorder.readback(image, "capture");
+    auto bytes = recorder.readback(image, ReadbackReason::Capture);
     // Physical TV/DRC displays ignore scanout alpha (XRGB8888); keep captured PNGs opaque.
     for (size_t i = 3; i < bytes.size(); i += 4) bytes[i] = 255;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
@@ -451,9 +451,9 @@ public:
         if (image.width != image.texture->extent.width || image.height != image.texture->extent.height) {
             auto native = std::make_shared<Image>(graphics.device, VkExtent2D{image.width, image.height});
             c.recorder.blit(image.texture, native, {{}, native->extent});
-            return c.recorder.readback(native, "read_image_scaled");
+            return c.recorder.readback(native, ReadbackReason::ReadImage);
         }
-        return c.recorder.readback(image.texture, "read_image");
+        return c.recorder.readback(image.texture, ReadbackReason::ReadImage);
     }
     void swap() override {
         RenderGuard guard(render_lock);

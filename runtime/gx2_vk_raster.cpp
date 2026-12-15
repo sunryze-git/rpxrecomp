@@ -3157,7 +3157,7 @@ struct Raster::Impl {
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline);
             vkCmdPushConstants(cmd,device.descriptors().compute,Bindings::stages,0,sizeof(push),&push);
             vkCmdDispatch(cmd,dispatch.recipe.group_count[0],dispatch.recipe.group_count[1],dispatch.recipe.group_count[2]);
-            auto result = r.readback_storage(capture,contents.size());
+            auto result = r.readback_storage(capture,contents.size(),ReadbackReason::Internal);
             capture_images.clear();
             refs.clear();
             for (const auto &output : dispatch.recipe.publication_ranges) {

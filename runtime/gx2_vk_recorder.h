@@ -29,6 +29,29 @@ struct ImageInfo {
 
 struct ScaledCopy;
 
+enum class ReadbackReason {
+    Export, ProcessSave, StreamAlias, ForegroundScan, Capture, ReadImage, UiPixels, CopyDepth, Reinterpret,
+    ReloadReconciled, Internal
+};
+inline constexpr size_t readback_reason_count = size_t(ReadbackReason::Internal) + 1;
+const char *readback_reason_name(ReadbackReason);
+// Maps the free-form labels older callers pass; unknown or null labels are Internal.
+ReadbackReason readback_reason_from(const char *label);
+
+// Marks a region where CPU readbacks are unexpected. Readbacks on this thread with a reason
+// outside `allowed` throw std::logic_error when RECOMP_VK_READBACK_STRICT=1 and are logged
+// once per reason otherwise.
+class NoReadbackScope {
+    const NoReadbackScope *outer;
+    std::span<const ReadbackReason> allowed;
+public:
+    explicit NoReadbackScope(std::span<const ReadbackReason> allowed = {});
+    ~NoReadbackScope();
+    NoReadbackScope(const NoReadbackScope &) = delete;
+    NoReadbackScope &operator=(const NoReadbackScope &) = delete;
+    static void check(ReadbackReason);
+};
+
 struct TransferBuffer {
     Device &device;
     VkBuffer handle{};
@@ -96,6 +119,7 @@ class Recorder {
 public:
     struct Activity {
         uint64_t submissions{}, submit_ns{}, wait_ns{}, readback_wait_ns{}, upload_bytes{}, readback_bytes{};
+        std::array<uint64_t, readback_reason_count> readback_reason_bytes{};
         uint64_t gpu_batches{};
         double gpu_ms{};
     };
@@ -162,9 +186,14 @@ public:
     void copy(const ImagePtr &from, const ImagePtr &to);
     void resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2D size, uint32_t layers = 1);
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
-    std::vector<uint8_t> readback(const ImagePtr &image, const char *reason = "readback");
+    std::vector<uint8_t> readback(const ImagePtr &image, ReadbackReason reason);
+    std::vector<uint8_t> readback(const ImagePtr &image, const char *label = nullptr);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
-                                        uint32_t texel_bytes, const char *reason = nullptr);
+                                        uint32_t texel_bytes, ReadbackReason reason, const char *label = nullptr);
+    std::vector<uint8_t> readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip,
+                                        uint32_t layer, uint32_t texel_bytes, const char *label = nullptr) {
+        return readback_plane(image,aspect,mip,layer,texel_bytes,readback_reason_from(label),label);
+    }
     VkSemaphore acquire_semaphore();
     // Transfer ownership of an acquired signal to the failed swapchain generation.
     VkSemaphore abandon_acquire() noexcept;
@@ -186,7 +215,7 @@ public:
                                                      std::shared_ptr<const void> host_owner);
     void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                       std::span<const uint8_t>, std::shared_ptr<const void> host_owner = {});
-    std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes);
+    std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes, ReadbackReason reason);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,

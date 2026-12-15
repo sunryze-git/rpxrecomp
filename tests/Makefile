@@ -107,6 +107,11 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
+	RECOMP_VK_VALIDATION=1 $< device-capabilities
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< device-capabilities
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< device-capabilities
+	RECOMP_VK_VALIDATION=1 $< tiling-parity
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< strict-readback
 	RECOMP_VK_VALIDATION=1 $< color-resolve
 	RECOMP_VK_VALIDATION=1 $< depth-readback
 	RECOMP_VK_VALIDATION=1 $< msaa-depth-readback

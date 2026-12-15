@@ -108,6 +108,17 @@ public:
                                  const VkPhysicalDeviceMemoryProperties &memory) noexcept;
     };
     HardwareProfile hardware{};
+    // The selected GPU as device selection sees it, before optional features are enabled.
+    struct Capabilities {
+        uint32_t api = 0, max_color_attachments = 0;
+        bool buffer_device_address = false, dynamic_rendering = false, synchronization2 = false;
+        bool extended_dynamic_state = false, extended_dynamic_state2 = false, descriptor_indexing = false;
+        bool depth_bias_control = false, depth_clip_enable = false, shader_clip_distance = false;
+        bool d16_unorm = false, d24_unorm_s8_uint = false;
+    };
+    Capabilities capabilities() const;
+    // The baseline requirements the selected GPU lacks, empty when it meets them.
+    std::string missing() const;
 
     Device(SDL_Window *window, Options options, Diagnostics &diagnostics);
     ~Device();

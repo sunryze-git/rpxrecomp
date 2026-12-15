@@ -187,15 +187,10 @@ class Resources {
         std::shared_ptr<TargetWatch> guest;
         PlaneSet planes;
         std::optional<uint64_t> saved_hash;
-        // The CPU claimed some of this target's bytes. Store what it still owns, then load guest memory.
-        bool reload{};
-        // Planes below 64 that a full clear replaced while reload was pending: levels of a mipmapped
-        // target, else layers. The reload skips them.
-        uint64_t discarded{};
-        void mark_reload() {
-            reload = true;
-            discarded = 0;
-        }
+        // Planes the CPU claimed bytes of: levels of a mipmapped target, else layers, with bit 63 also
+        // standing for later planes. A reload stores what they still own, then loads guest memory.
+        uint64_t reload{};
+        bool reloads(uint32_t plane) const { return reload >> std::min(plane,63u) & 1; }
         // Bytes this target drew last and has not stored. A store writes only these and releases them.
         Intervals owned;
         // Last GPU draw/clear revision (unlike revision, not bumped by guest-memory reloads).
@@ -424,8 +419,9 @@ private:
     // bytes inside them.
     bool store_target(Target &, const Surface &, bool depth, bool exported,
                       std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
-    // Skip holds the Target::discarded planes that keep their pixels.
-    void reload_target(Target &, bool depth, uint64_t skip = 0);
+    // Planes holds the Target::reload bits of the planes to load. The others keep their pixels.
+    void reload_target(Target &, bool depth, uint64_t planes = ~0ull);
+    void mark_reload(Target &, TextureSpan claimed);
     void reload_reconciled(Target &, bool depth);
     bool discard_plane(Target &, const Surface &, uint32_t mip, uint32_t layer, bool discard_reload);
     uint64_t frame = 1, revision = 0;

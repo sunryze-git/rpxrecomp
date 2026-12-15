@@ -5,6 +5,7 @@
 #include "gx2_shader_abi.h"
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -722,17 +724,76 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
     throw;
 }
 
-std::vector<uint8_t> Recorder::readback(const ImagePtr &image, const char *reason) {
+const char *readback_reason_name(ReadbackReason reason) {
+    switch (reason) {
+    case ReadbackReason::Export: return "export";
+    case ReadbackReason::ProcessSave: return "process_save";
+    case ReadbackReason::StreamAlias: return "stream_alias";
+    case ReadbackReason::ForegroundScan: return "foreground_scan";
+    case ReadbackReason::Capture: return "capture";
+    case ReadbackReason::ReadImage: return "read_image";
+    case ReadbackReason::UiPixels: return "ui_pixels";
+    case ReadbackReason::CopyDepth: return "copy_depth";
+    case ReadbackReason::Reinterpret: return "reinterpret";
+    case ReadbackReason::ReloadReconciled: return "reload_reconciled";
+    case ReadbackReason::Internal: return "internal";
+    }
+    return "internal";
+}
+
+ReadbackReason readback_reason_from(const char *label) {
+    static constexpr std::pair<std::string_view, ReadbackReason> labels[] = {
+        {"store_surface", ReadbackReason::Export},
+        {"store_surfaces", ReadbackReason::ProcessSave},
+        {"stream_alias", ReadbackReason::StreamAlias},
+        {"copy_depth", ReadbackReason::CopyDepth},
+        {"copy_depth_stencil", ReadbackReason::CopyDepth},
+        {"copy_depth_preserve", ReadbackReason::CopyDepth},
+        {"reinterpret", ReadbackReason::Reinterpret},
+        {"reload_reconciled", ReadbackReason::ReloadReconciled},
+    };
+    if (!label) return ReadbackReason::Internal;
+    for (const auto &[name, reason] : labels)
+        if (name == label) return reason;
+    return ReadbackReason::Internal;
+}
+
+static thread_local const NoReadbackScope *active_no_readback{};
+
+NoReadbackScope::NoReadbackScope(std::span<const ReadbackReason> allowed)
+    : outer(active_no_readback), allowed(allowed) {
+    active_no_readback = this;
+}
+
+NoReadbackScope::~NoReadbackScope() { active_no_readback = outer; }
+
+void NoReadbackScope::check(ReadbackReason reason) {
+    const auto *scope = active_no_readback;
+    if (!scope || std::ranges::find(scope->allowed, reason) != scope->allowed.end()) return;
+    const char *strict = std::getenv("RECOMP_VK_READBACK_STRICT");
+    if (strict && std::strcmp(strict,"1") == 0)
+        throw std::logic_error(std::string("readback inside NoReadbackScope: ") + readback_reason_name(reason));
+    static std::array<std::atomic<bool>, readback_reason_count> logged{};
+    if (!logged[size_t(reason)].exchange(true,std::memory_order_relaxed))
+        std::fprintf(stderr,"Vulkan warning: readback inside NoReadbackScope reason=%s\n",readback_reason_name(reason));
+}
+
+std::vector<uint8_t> Recorder::readback(const ImagePtr &image, ReadbackReason reason) {
     validate(image);
     if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");
-    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,reason ? reason : "readback");
+    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,reason);
+}
+
+std::vector<uint8_t> Recorder::readback(const ImagePtr &image, const char *label) {
+    validate(image);
+    if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");
+    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,readback_reason_from(label),label ? label : "readback");
 }
 
 static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint32_t height,
                           VkFormat format, uint32_t mip, uint32_t layer_index) {
     if (bytes <= 64 * 1024) return;
     const char *log = std::getenv("RECOMP_LATTE_LOG_READBACKS");
-    if (!reason) reason = "readback_plane";
     if (!log || std::strcmp(log,"1") != 0) {
         if (bytes <= 256 * 1024) return;
         using Key = std::tuple<std::string,uint32_t,uint32_t,VkFormat>;
@@ -750,15 +811,16 @@ static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint
 
 std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
                                                uint32_t mip, uint32_t layer_index, uint32_t texel_bytes,
-                                               const char *reason) try {
+                                               ReadbackReason reason, const char *label) try {
     validate(image);
+    NoReadbackScope::check(reason);
     if (!(image->info.aspects & aspect) || mip >= image->info.mips || layer_index >= image->info.layers ||
         image->info.samples != VK_SAMPLE_COUNT_1_BIT || image->info.type == VK_IMAGE_VIEW_TYPE_3D)
         throw std::invalid_argument("invalid image plane readback");
     if (drain_draws) drain_draws();
     const uint32_t width = std::max(1u,image->extent.width >> mip), height = std::max(1u,image->extent.height >> mip);
     const size_t bytes = size_t(width) * height * texel_bytes;
-    warn_readback(bytes,reason,width,height,image->format,mip,layer_index);
+    warn_readback(bytes,label ? label : readback_reason_name(reason),width,height,image->format,mip,layer_index);
     auto [chunk, offset] = begin().allocate(bytes,true);
     image_access(image,{image->info.aspects,mip,1,layer_index,1},src,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferImageCopy region{};
@@ -769,6 +831,7 @@ std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspe
     make_host_visible(device, begin().commands, chunk.buffer, offset, bytes);
     wait_for(submit(),activity.readback_wait_ns);
     activity.readback_bytes += bytes;
+    activity.readback_reason_bytes[size_t(reason)] += bytes;
     check(vmaInvalidateAllocation(device.vma(), chunk.memory, offset, bytes), "invalidate readback");
     return {chunk.mapped + offset, chunk.mapped + offset + bytes};
 } catch (const Error &) {
@@ -810,7 +873,8 @@ void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
     vkCmdCopyBufferToImage(commands(),upload.buffer,image->handle,dst,1,&region);
 }
 
-std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes) try {
+std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes, ReadbackReason reason) try {
+    NoReadbackScope::check(reason);
     auto [chunk,offset] = begin().allocate(bytes,true);
     auto cmd = commands();
     VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
@@ -833,6 +897,7 @@ std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes)
     make_host_visible(device,cmd,chunk.buffer,offset,bytes);
     wait_for(submit(),activity.readback_wait_ns);
     activity.readback_bytes += bytes;
+    activity.readback_reason_bytes[size_t(reason)] += bytes;
     check(vmaInvalidateAllocation(device.vma(),chunk.memory,offset,bytes),"invalidate shader storage readback");
     return {chunk.mapped+offset,chunk.mapped+offset+bytes};
 } catch (const Error &) {
