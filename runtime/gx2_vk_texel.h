@@ -19,19 +19,29 @@ namespace gx2::vk {
 struct TexelLevel {
     uint32_t format{}, bpp{}, width{}, height{}, pitch{}, padded_height{}, tile_mode{}, swizzle{};
     uint32_t slice_bytes{}, slices{};
-    bool depth_order{};
+    bool depth_order{}, scaled_d24s8{};
     static std::optional<TexelLevel> of(const Surface &s, uint32_t mip, bool depth_order = false);
 };
 
 // How guest elements become the texels of the image they load into.
 enum class TexelConversion {
     Raw,           // guest bytes are the texels, also D16 elements of a D16_UNORM aspect
+    RotateA2,      // move the low two bits of 0x1B to the high end of a Vulkan packed texel
     Rgba8,         // packed 8 or 16-bit color widened to RGBA8
-    DepthStencil,  // depth and stencil / 255 as two floats (R32G32_SFLOAT)
+    Rgba32f,       // packed 8 or 16-bit color widened to RGBA32F, exactly
+    DepthStencil,  // two floats, unnormalized for FLOAT_D24_S8 (R32G32_SFLOAT)
+    DepthStencilUint, // raw 24-bit depth and 8-bit stencil (R32G32_UINT)
+    StencilUint,      // stencil from a 64-bit depth/stencil texel (R32_UINT)
     DepthFloat,    // depth as float, for a D32 aspect or R32_SFLOAT
     DepthUnorm24,  // depth rounded to D24, for a D24_UNORM_S8_UINT aspect
 };
 
+// Whether `image_format` stores the packed guest format `base` in its own bit layout.
+constexpr bool native_packed(uint32_t base, VkFormat image_format) {
+    return (base == 0x08 && image_format == VK_FORMAT_B5G6R5_UNORM_PACK16) ||
+           (base == 0x0a && image_format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR) ||
+           (base == 0x0b && image_format == VK_FORMAT_A4B4G4R4_UNORM_PACK16);
+}
 
 class TexelPipe {
 public:

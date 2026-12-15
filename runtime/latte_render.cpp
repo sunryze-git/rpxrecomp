@@ -160,17 +160,21 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     if (dim == 3 && depth > 6 && (last_slice + 1) % 6) return false;
     switch (format) {
     case 1: case 5: case 6: case 7: case 8: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12:
-    case 0x16: case 0x19: case 0x1A: case 0x1C: case 0x1E: case 0x1F: case 0x20: case 0x23:
+    case 0x16: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1E: case 0x1F: case 0x20: case 0x23:
     case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: break;
     case 0x2C: case 0x2D: case 0x2E: case 0x30:
         // AddrLib tiles three-component images as expanded single components.
         if (((w0 >> 3) & 15) != 0) return false;
         [[fallthrough]];
-    case 2: case 3: case 9: case 10: case 11: case 12:
+    case 2: case 3: case 9: case 10: case 11: case 12: case 0x13:
         if (w4 & 0x3FF) return false;
         break;
     default: return false;
     }
+    if ((format == 0x11 || format == 0x1B || format == 0x1C) && (w4 & 0xBFF) == 0x100) format |= 0x100;
+    if (format == 0x19 && (w4 & 0xBFF) == 0x100) format = 0x119;
+    if (format == 0x19 && (w4 & 0xBFF) == 0x055) format = 0x219;
+    if (format == 0x19 && (w4 & 0xBFF) == 0x155) format = 0x319;
     if (w4 & (1 << 11)) format |= 0x400;
     unsigned channels = format == 1 || format == 5 || format == 0x34 ? 1 :
                         format == 7 || format == 0x0F || format == 0x35 ? 2 :
@@ -378,15 +382,17 @@ void render_draw(Processor &cp) {
                     s.channel_masks[output] = 15;
                     continue;
                 }
-                if (t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
+                const bool snorm = t.number_type == 1 && t.format == 0x1A;
+                if (!snorm && t.number_type != 0 && t.number_type != 4 && t.number_type != 6 && t.number_type != 7)
                     unsupported("color number type", t.number_type);
-                if (t.component_swap) unsupported("color component swap", t.component_swap);
+                const bool a2_low = t.format == 0x1B && t.number_type == 0 && t.component_swap == 2;
+                if (t.component_swap && !a2_low) unsupported("color component swap", t.component_swap);
                 const bool srgb = t.number_type == 6 || (degamma && t.number_type == 0 && t.format == 0x1A);
                 uint32_t format = t.format | (srgb ? 0x400 : t.number_type == 7 ? 0x800 :
-                                              t.number_type == 4 ? 0x100 : 0);
-                if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
+                                              t.number_type == 4 ? 0x100 : snorm ? 0x200 : 0);
+                if (!a2_low && format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
                     format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 && format != 0x810 &&
-                    format != 0x11F && format != 0x122 && format != 1 && format != 7) {
+                    format != 0x21A && format != 0x1F && format != 0x11F && format != 0x122 && format != 1 && format != 7) {
                     cp.dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
                 }

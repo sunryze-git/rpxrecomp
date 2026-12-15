@@ -331,7 +331,7 @@ struct PipelineSet {
 struct Program {
     TranslatedVs vs;
     TranslatedPs ps;
-    std::array<StageVariant<TranslatedPs>,2> compiled_ps;
+    std::array<StageVariant<TranslatedPs>,3> compiled_ps;
     PipelineSet generic;
     std::unique_ptr<PipelineSet> specialized;
     uint8_t clip_distances{};
@@ -1780,6 +1780,7 @@ struct Raster::Impl {
         const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
             using S = std::decay_t<decltype(stage)>;
             auto opt = compile_options(bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
+            opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
             const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
             opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
             if (direct && stage.reflection.caps.alu_vector_count)
@@ -1793,6 +1794,7 @@ struct Raster::Impl {
         vs_opt.clip_distances = program.clip_distances;
         vs_opt.fragment_clip = program.fragment_clip;
         auto ps_opt = options(program.ps, state.ps_textures != PsTextureMode::Normal, slot.ps_inline);
+        ps_opt.minor_axis = state.ps_textures == PsTextureMode::MinorAxis;
         if (program.fragment_clip) {
             ps_opt.clip_distances = program.clip_distances;
             ps_opt.fragment_clip = true;
@@ -1801,7 +1803,7 @@ struct Raster::Impl {
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
-        auto &ps = program.compiled_ps[ps_opt.omit_soft_border];
+        auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
         std::optional<WarmPipelineKey> key;
@@ -2082,6 +2084,7 @@ struct Raster::Impl {
             if (out.vs.error.empty() && out.ps.error.empty()) {
                 for (const auto &u : out.vs.reflection.textures)
                     if (u.texture_unit < 16) out.vs_tex_mask |= uint16_t(1u << u.texture_unit);
+                out.ps_tex_mask |= out.ps.typed_constant_mask;
                 for (const auto &u : out.ps.reflection.textures)
                     if (u.texture_unit < 16) out.ps_tex_mask |= uint16_t(1u << u.texture_unit);
                 for (const auto &o : out.ps.reflection.outputs)
@@ -2680,6 +2683,13 @@ struct Raster::Impl {
         }
         return false;
     }
+    // Without VK_EXT_depth_range_unrestricted a D32F image clamps the guest's float depths to [0, 1], so the
+    // shader compares the texels of the color view itself.
+    bool software_compare(const Texture &texture, const abi::TextureUseDesc &use) const {
+        const uint32_t base = uint32_t(texture.surface.format) & 63u;
+        return use.comparison && !device.depth_range_unrestricted && (base == 0x0eu || base == 0x1cu) &&
+               texture.surface.dim.raw == kDim1Raw && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
+    }
     BorrowedView sample_texture(const Texture &texture, const abi::TextureUseDesc &use) {
         const float scale = use.native_texels ? 1 : render_scale();
         if (samples_pending(texture.surface)) {
@@ -2701,6 +2711,43 @@ struct Raster::Impl {
         }
         return resources.sample_fast(texture, use.comparison, scale != 1);
     }
+    static std::array<uint32_t, 3> sampler_words(const uint32_t *words, bool one_dimensional, uint8_t texel_axes) {
+        uint32_t mode = words[0];
+        // In texel units, repeat clamps and mirrored repeat reflects only once.
+        if ((texel_axes & 1) && (mode & 7) < 2) mode |= 2;
+        if ((texel_axes & 2) && ((mode >> 3) & 7) < 2) mode |= 2u << 3;
+        // A 1D image occupies a single row of a Vulkan 2D view. Y cannot select the border.
+        if (one_dimensional) mode = (mode & ~(7u << 3)) | (2u << 3);
+        return {mode, words[1], words[2]};
+    }
+    // The border bits each lane of a texture use reads.
+    static std::array<uint32_t, 4> sampler_border(const State &s, bool vertex, const abi::TextureUseDesc &use, bool bound,
+                                                  uint32_t view_swizzle) {
+        const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
+        const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
+        const uint32_t numeric = use.view_class.numeric == abi::NumericClass::SInt ? 0x300u
+                               : use.view_class.numeric == abi::NumericClass::UInt ? 0x100u : 0u;
+        const uint32_t format = bound ? uint32_t((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit].surface.format)
+                                      : 0x1au | numeric;
+        return lane_border(format, view_swizzle, words[0] >> 22 & 3, borders ? borders + use.sampler_unit * 4 : nullptr);
+    }
+    static const Texture &sampling_view(const Texture &texture, const abi::TextureUseDesc &use, std::optional<Texture> &view) {
+        // RGBA8 comparisons interpret the complete stored word as float depth.
+        if (use.comparison && texture.surface.format == 0x1a && texture.surface.dim == 1 && !use.view_class.msaa) {
+            view = texture;
+            view->surface.format = 0x80e;
+            return *view;
+        }
+        // A scalar gather reads the stored channel even when ordinary selectors are constants.
+        if (!use.gather || texture.component_map.raw == kDefaultMapRaw) return texture;
+        switch (uint32_t(texture.surface.format) & 63u) {
+        case 1: case 5: case 6: case 0xd: case 0xe:
+            view = texture;
+            view->component_map.raw = kDefaultMapRaw;
+            return *view;
+        default: return texture;
+        }
+    }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
                          std::vector<Packet::TextureUse> &tex_out,
@@ -2712,11 +2759,22 @@ struct Raster::Impl {
         bool any_soft_border = false;
         for (const auto &use : uses) {
             const auto unit = use.texture_unit;
-            const auto &texture = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
+            std::optional<Texture> view;
+            const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
+            const auto &texture = sampling_view(source, use, view);
             const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[unit];
             BorrowedView bview{};
             TextureView owned_snap{};
-            if (!bound) bview = resources.dummy_fast(use.view_class);
+            const uint32_t base_format = uint32_t(texture.surface.format) & 63u;
+            const bool soft_compare = bound && s.shader_regs && software_compare(texture, use);
+            if (soft_compare) {
+                // The shader routes the compare result through the component map, so the view keeps an identity one.
+                auto plain = use;
+                plain.comparison = false;
+                auto identity = texture;
+                identity.component_map.raw = kDefaultMapRaw;
+                bview = sample_texture(identity, plain);
+            } else if (!bound) bview = resources.dummy_fast(use.view_class);
             else if (!use.view_class.msaa && (texture.surface.dim.raw == kDim6Raw || texture.surface.dim.raw == kDim7Raw)) {
                 auto filtered = texture;
                 filtered.surface.dim = texture.surface.dim.raw == kDim6Raw ? 1 : 5;
@@ -2727,7 +2785,7 @@ struct Raster::Impl {
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
-            if (use.comparison && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
+            if (use.comparison && !soft_compare && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
                                    !resources.supports_depth_comparison(v_fmt)))
                 throw std::invalid_argument("unsupported GX2 shadow texture comparison");
             const ImagePtr *v_owner = bview.owner;
@@ -2771,6 +2829,10 @@ struct Raster::Impl {
                     v_fmt = owned_snap.format;
                     v_owner = &owned_snap.image;
                 }
+            }
+            if (bound && use.view_class.dim == abi::ViewDim::D2Array && texture.surface.dim == 3) {
+                const auto swizzle = component_swizzle(texture.surface.format, texture.component_map);
+                v_handle = v_img->subview(v_fmt,VK_IMAGE_VIEW_TYPE_2D_ARRAY,v_range,VK_IMAGE_USAGE_SAMPLED_BIT,swizzle);
             }
             auto &rec = records[use.record_index];
             rec = {};
@@ -2819,39 +2881,115 @@ struct Raster::Impl {
             // Compare views keep an identity swizzle; the shader routes the result through rec.map instead.
             uint32_t view_swizzle = 0x00010203u;
             rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
-            if (bound && texture.component_map.raw != kDefaultMapRaw) {
-                const uint32_t map = uint32_t(texture.component_map);
-                uint32_t swizzle = 0;
-                for (unsigned i = 0; i < 4; ++i) {
-                    const uint32_t sel = std::min(5u, (map >> (24 - i * 8)) & 255u);
-                    rec.map[i] = sel;
-                    swizzle = (swizzle << 8) | sel;
-                }
+            if (bound) {
+                const uint32_t swizzle = component_swizzle(source.surface.format, texture.component_map);
+                for (unsigned i = 0; i < 4; ++i) rec.map[i] = (swizzle >> (24 - i * 8)) & 255u;
                 if (!use.comparison) view_swizzle = swizzle;
             }
-            // Guest float depth (measured: 0x0E, 0x12) compares an unclamped reference; UNORM depth clamps it to [0, 1].
+            // Only UNORM depth clamps the comparison reference.
             // The slots do not determine this map, so the records are cached by content as with soft borders.
             if (use.comparison) {
-                const uint32_t base = uint32_t(texture.surface.format) & 63u;
-                if (base != 0x0eu && base != 0x12u) rec.map[2] |= abi::kTexMapClampDref;
+                if (base_format != 0x0eu && base_format != 0x12u && base_format != 0x1cu) rec.map[2] |= abi::kTexMapClampDref;
                 any_soft_border = true;
             }
+            if (use.size_query && bound && (texture.surface.dim == 0 || texture.surface.dim == 4)) {
+                rec.map[2] |= abi::kTexMap1D;
+                if (texture.surface.dim == 4)
+                    rec.map[2] |= uint32_t(texture.view_num_slices) << abi::kTexMap1DSlicesShift;
+                any_soft_border = true;
+            }
+            // On multichannel color views GATHER4 returns a bilinear sample at level 0 regardless of
+            // the sampler filter, or the nearest texel for integer formats.
+            if (use.gather && bound && !use.view_class.cube_linear_gather) {
+                const uint32_t base = uint32_t(texture.surface.format) & 63u;
+                const bool plane = use.view_class.dim == abi::ViewDim::D2 || use.view_class.dim == abi::ViewDim::D2Array;
+                const bool depth = base == 0x11u || base == 0x12u || base == 0x1cu;
+                uint32_t mode = 0;
+                if (plane && !depth && guest_channels(texture.surface.format) > 1) {
+                    mode = use.view_class.numeric == abi::NumericClass::Float ? abi::kTexGatherLinear : abi::kTexGatherNearest;
+                } else if (use.view_class.numeric == abi::NumericClass::Float &&
+                           (base == 0x19u || base == 0x1au || base == 0x1bu || base == 0x1fu || base == 0x20u || base == 0x23u)) {
+                    mode = abi::kTexGatherAverage;
+                }
+                rec.map[3] |= mode << abi::kTexMapGatherShift;
+                any_soft_border = true;
+            }
+            if (use.view_class.snorm_rgb10()) any_soft_border = true;
             if (use.samplerless()) continue;
-            const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
+            auto sampler = sampler_words((vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit],
+                                         bound && texture.surface.dim == 0, use.texel_axes);
+            // RGBA cube gathers filter at level zero independently of the guest sampler.
+            if (use.gather && use.view_class.cube_linear_gather) {
+                sampler[0] = (sampler[0] & 0x1ffu) | (1u << 9) | (1u << 12);
+                sampler[1] = 0;
+            }
+            const auto *words = sampler.data();
+            // Without mip filtering only the minimum level is visible to GX2 queries.
+            const uint32_t lod_limits = (words[0] >> 17 & 3) ? (words[1] & 0xfffff) : (words[1] & 1023) * 1025;
+            const bool minor = use.implicit_lod_2d && bound && (words[0] & (1u << 31));
+            if (minor) {
+                rec.map[2] |= abi::kTexMapMinorAxis;
+                any_soft_border = true;
+            }
+            if (use.lod_query || minor)
+                rec.map[3] |= (words[1] & 0xfff00000u) | (((words[0] >> 17) & 3u) << abi::kTexMapMipShift);
+            if (use.half_offset || use.lod_query || use.explicit_volume_lod) {
+                rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
+                any_soft_border = true;
+            }
             const bool linear = (device.optimal_features(v_fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
             const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
+            if (use.explicit_volume_lod) {
+                const int limit = int(device.properties.limits.maxSamplerLodBias * 64.f);
+                const int bias = std::clamp(int32_t(words[1]) >> 20, -limit, limit);
+                rec.map[3] |= uint32_t(bias) << 20;
+                if (linear && ((words[0] >> 17) & 3u) <= 1 && ((words[0] >> 15) & 3u) == 1) {
+                    // The shader resolves the biased and clamped level once for both Z and the native fetch.
+                    sampler[0] |= 1u << 17;
+                    sampler[1] = 1023u << 10;
+                    rec.map[3] |= 4u << abi::kTexMapVolumePointShift;
+                    const unsigned mode = (words[0] >> 6) & 7u;
+                    if (mode == 5 || mode == 7) rec.map[3] |= 4u << abi::kTexMapVolumeMirrorShift;
+                    if (mode == 4 || mode == 5) sampler[0] = (sampler[0] & ~(7u << 6)) | (2u << 6);
+                }
+            }
+            if (use.view_class.dim == abi::ViewDim::D3 && use.level_zero_only && linear && !is_int &&
+                !(words[1] & 1023u) && !(words[0] & ((6u << 9) | (6u << 12)))) {
+                const bool xy = words[0] & (1u << 9);
+                const auto filter = (words[0] >> 15) & 3u;
+                const bool z = filter == 0 ? xy : filter == 2;
+                if (xy || z) sampler[0] |= (1u << 9) | (1u << 12);
+                const unsigned point = (xy ? 0u : 3u) | (z ? 0u : 4u);
+                rec.map[3] |= point << abi::kTexMapVolumePointShift;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const unsigned shift = 3 * axis, mode = (sampler[0] >> shift) & 7u;
+                    if (mode == 5 || mode == 7) rec.map[3] |= 1u << (abi::kTexMapVolumeMirrorShift + axis);
+                    if (mode != 4 && mode != 5) continue;
+                    // A half border reads the edge texel for point filtering and half the border for linear.
+                    if (point & (1u << axis)) sampler[0] = (sampler[0] & ~(7u << shift)) | (2u << shift);
+                    else rec.map[3] |= 1u << (abi::kTexMapVolumeClampShift + axis);
+                }
+                any_soft_border = true;
+            }
             const uint32_t w0 = words[0];
+            if (use.view_class.dim == abi::ViewDim::D2Array && !use.view_class.msaa) {
+                rec.map[3] |= ((w0 >> 6) & 7u) << abi::kTexMapLayerWrapShift;
+                const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
+                std::memcpy(rec.border, border.data(), sizeof rec.border);
+                any_soft_border = true;
+            }
+            if (use.view_class.snorm_rgb10() && !(w0 & ((1u << 9) | (1u << 12) | (2u << 17))))
+                rec.map[3] |= abi::kTexMapPoint;
             const uint32_t max_fast_wrap = device.sampler_mirror_clamp ? 3u : 2u;
             Resources::SamplerResolution resolved{};
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
                 resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int);
             } else {
-                const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim.raw == kDim1Raw &&
-                    use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa && !is_int;
-                const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
-                const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                resolved = resources.resolve_sampler(words, linear, use.comparison, is_int,
-                                                     can_soft_border, view_swizzle, border_words);
+                const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim <= 1 &&
+                    use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
+                resolved = resources.resolve_sampler(words, linear, use.comparison, is_int, can_soft_border, view_swizzle,
+                                                     sampler_border(s, vertex, use, bound, view_swizzle),
+                                                     !bound || border_exact(texture.surface.format, v_fmt), v_fmt);
             }
             const Bindings::Slot *samp_slot_ptr = nullptr;
             const bool has_custom_border = (resolved.key.flags & 0x38u) == 0x38u;
@@ -2905,24 +3043,16 @@ struct Raster::Impl {
             }
             rec.sampler_slot = samp_slot_ptr->index;
             tex_out.back().sampler = samp_slot_ptr;
-            if (resolved.soft_border) {
+            if (soft_compare || (use.comparison && use.view_class.dim == abi::ViewDim::D2Array))
+                rec.map[2] |= ((words[0] >> 26 & 7u) + 1u) << abi::kTexMapCompareShift;
+            if (resolved.soft_border || soft_compare) {
                 any_soft_border = true;
-                const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7, color = mode >> 22 & 3;
-                rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7)) << 8;
-                rec.map[1] |= (words[1] & 0xfffff) << 8;
-                const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
-                const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                float raw_border[4];
-                if (color == 3 && border_words) std::memcpy(raw_border, border_words, 16);
-                else {
-                    raw_border[0] = raw_border[1] = raw_border[2] = color == 2 ? 1.f : 0.f;
-                    raw_border[3] = color != 0 ? 1.f : 0.f;
-                }
-                // Software border fallback fetches from the already-swizzled VkImageView, so pre-swizzle border here.
-                for (unsigned i = 0; i < 4; ++i) {
-                    const uint32_t sel = (view_swizzle >> (24 - i * 8)) & 7u;
-                    rec.border[i] = sel < 4u ? raw_border[sel] : sel == 5u ? 1.f : 0.f;
-                }
+                const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7;
+                // Bit 6 holds the magnification filter and bit 9 the minification one, which the shader swaps in above LOD 0.
+                rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7) | ((mode>>12 & 1)<<9)) << 8;
+                if (!use.half_offset) rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
+                const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
+                std::memcpy(rec.border, border.data(), sizeof rec.border);
             }
         }
         return any_soft_border;
@@ -3747,37 +3877,40 @@ struct Raster::Impl {
             const auto *borders = vertex ? regs->vs_borders : regs->ps_borders;
             for (const auto &use : uses) {
                 if (use.samplerless()) continue;
-                const auto *words = samplers[use.sampler_unit];
+                const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[use.texture_unit];
+                std::optional<Texture> view;
+                const auto &tex = sampling_view((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit], use, view);
+                if (bound && software_compare(tex, use)) return true;
+                const auto sampler = sampler_words(samplers[use.sampler_unit], bound && tex.surface.dim == 0, use.texel_axes);
+                const auto *words = sampler.data();
                 const uint32_t w0 = words[0];
                 const uint32_t x = w0 & 7u, y = (w0 >> 3) & 7u;
-                if (hw_border_headroom) {
-                    if (x != 4u && y != 4u) continue;
-                } else {
-                    if (x < border_min && y < border_min) continue;
-                }
-                if (use.comparison || use.view_class.dim != abi::ViewDim::D2 ||
-                    use.view_class.msaa || use.view_class.numeric != abi::NumericClass::Float) continue;
-                const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[use.texture_unit];
+                if (x < border_min && y < border_min) continue;
+                if (use.comparison || use.view_class.dim != abi::ViewDim::D2 || use.view_class.msaa) continue;
+                const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
                 if (!bound) continue;
-                const auto &tex = (vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit];
-                if (tex.surface.dim.raw != kDim1Raw) continue;
-                if (hw_border_headroom) return true;
-                uint32_t view_swizzle = 0x00010203u;
-                if (tex.component_map.raw != kDefaultMapRaw) {
-                    const uint32_t raw = uint32_t(tex.component_map);
-                    view_swizzle = 0;
-                    for (unsigned i = 0; i < 4; ++i)
-                        view_swizzle = (view_swizzle << 8) | std::min(5u, (raw >> (24 - i * 8)) & 255u);
-                }
+                if (tex.surface.dim > 1) continue;
+                if (hw_border_headroom && (Resources::shader_border_mode(x) || Resources::shader_border_mode(y))) return true;
+                // Packed formats may have a native view; assume the RGBA8 one here.
+                const bool exact = border_exact(tex.surface.format, VK_FORMAT_R8G8B8A8_UNORM);
+                // A component map can leave no hardware border that matches.
+                if (hw_border_headroom && tex.component_map.raw == kDefaultMapRaw && exact) continue;
+                const uint32_t view_swizzle = component_swizzle(tex.surface.format, tex.component_map);
                 const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                if (resources.resolve_sampler(words, true, false, false, true, view_swizzle, border_words).soft_border)
+                const auto border = lane_border(tex.surface.format, view_swizzle, w0 >> 22 & 3, border_words);
+                if (resources.resolve_sampler(words, !is_int, false, is_int, true, view_swizzle, border, exact).soft_border)
                     return true;
             }
             return false;
         };
         state.vs_soft_border = stage_needs_soft_border(true, prog.vs.reflection.textures);
         const auto &ps_uses = prog.ps.reflection.textures;
-        if (stage_needs_soft_border(false, ps_uses))
+        if (std::ranges::any_of(ps_uses, [&](const auto &use) {
+                return use.implicit_lod_2d && s.pixel_texture_set[use.texture_unit] &&
+                       (s.pixel_samplers[use.sampler_unit][0] & (1u << 31));
+            }))
+            state.ps_textures = PsTextureMode::MinorAxis;
+        else if (stage_needs_soft_border(false, ps_uses))
             state.ps_textures = PsTextureMode::SoftBorder;
         AttachmentSet att{};
         DrawState dyn{};
@@ -4038,9 +4171,14 @@ struct Raster::Impl {
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
-            // Compare reads still take their component map and reference clamp from the records.
+            // Compare reads, gathers, odd offsets and RESINFO still take their modes, LOD limits and 1D flag from
+            // the records.
             const auto &uses = prog.ps.reflection.textures;
-            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) { return use.comparison; })) ps_textures = {};
+            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) {
+                    return use.comparison || use.gather || use.half_offset || use.size_query || use.lod_query ||
+                           use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
+                           use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); }))
+                ps_textures = {};
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
         // Without push descriptors these two fields may hold packed texture slots.

@@ -126,6 +126,7 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
     VkPhysicalDeviceCustomBorderColorPropertiesEXT border_props{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -171,6 +172,7 @@ struct Candidate {
         props.pNext = vulkan12 ? static_cast<void *>(&limits) : &gpl_props;
         limits.pNext = &gpl_props;
         gpl_props.pNext = &border_props;
+        border_props.pNext = &subgroup;
         vkGetPhysicalDeviceProperties2(gpu, &props);
         features.pNext = vulkan12 ? static_cast<void *>(&f12) : &dynamic_rendering;
         f12.pNext = &dynamic_rendering;
@@ -245,6 +247,7 @@ struct Candidate {
             {"depthClipEnable", &clip_enable.depthClipEnable},
             {"depthBiasControl", &bias.depthBiasControl},
             {"bresenhamLines", &lines.bresenhamLines},
+            {"customBorderColorWithoutFormat", &border_features.customBorderColorWithoutFormat},
         };
         for (auto [name, value] : named)
             if (hidden_by_environment(name)) *value = VK_FALSE;
@@ -495,7 +498,17 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         query_format(static_cast<VkFormat>(i), optimal_formats[i], optimal_formats2[i]);
     if (core13(api_version) || extension(selected.extensions, VK_EXT_4444_FORMATS_EXTENSION_NAME))
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
+    if (extension(selected.extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
+        query_format(VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, a1b5g5r5_features, a1b5g5r5_features2);
+    // RECOMP_VK_HIDE takes the packed formats that hold guest formats natively by name.
+    if (hidden_by_environment("VK_FORMAT_B5G6R5_UNORM_PACK16"))
+        optimal_formats[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0, optimal_formats2[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0;
+    if (hidden_by_environment("VK_FORMAT_A4B4G4R4_UNORM_PACK16")) a4b4g4r4_features = 0, a4b4g4r4_features2 = 0;
+    if (hidden_by_environment("VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR")) a1b5g5r5_features = 0, a1b5g5r5_features2 = 0;
     properties = selected.props.properties;
+    fragment_quad_ops = !hidden_by_environment("fragmentQuadOperations") &&
+        (selected.subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        (selected.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
     linear_small_targets = !options.disable_optional && selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
                            properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     family = selected.graphics;
@@ -613,6 +626,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             bias.depthBiasControl = bias.floatRepresentation = VK_TRUE;
             bias.pNext = sync2.pNext;
             sync2.pNext = &bias;
+        }
+        // Guest D32F textures hold depths outside [0, 1], which compares read unclamped.
+        if (extension(selected.extensions, VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+            depth_range_unrestricted = true;
         }
         compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
         enabled.textureCompressionBC = available_features.textureCompressionBC;

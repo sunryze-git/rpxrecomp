@@ -47,15 +47,44 @@ constexpr abi::VertexFetch vertex_fetch(uint32_t w0, uint32_t w1, uint32_t w2) {
                                                (w2 >> 16) & 3u, true, abi::IndexMode::Vertex, w1 >> 31, base);
     return {((w0 >> 8) & 255u) - 160, format, w2 & 65535u, bool(w2 & (1u << 18))};
 }
+// Both queries return mip dimensions. GET_NUMBER_OF_SAMPLES puts the sample count in W.
+constexpr bool tex_size_query(uint32_t op) { return op == 0x04 || op == 0x05; }
+// These pixel TEX operations supply zero before destination selection.
+constexpr bool tex_zero_result(uint32_t op, uint32_t w0, uint32_t w1) {
+    return (op == 0x09 || op == 0x0a || op == 0x0d || op == 0x0e) && !(w0 & (1u << 23)) && !(w1 & (1u << 7));
+}
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+// GET_LERP_FACTORS always writes float one. The other zero-result operations use the texture type.
+constexpr bool tex_typed_one(uint32_t op, uint32_t w1) {
+    if (op == 9) return false;
+    for (unsigned k = 0; k < 4; ++k)
+        if (((w1 >> (9 + 3*k)) & 7u) == 5) return true;
+    return false;
+}
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.
 constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
-// TEX opcodes whose instruction LOD bias was measured on hardware: SAMPLE, SAMPLE_L, SAMPLE_LB and
-// their compare forms.
-constexpr bool tex_measured_bias(uint32_t op) { return op == 0x10 || op == 0x11 || op == 0x12 || (op >= 0x18 && op <= 0x1A); }
+constexpr bool explicit_volume_lod(const abi::ViewClass &vc, uint32_t op) {
+    return vc.dim == abi::ViewDim::D3 && vc.numeric == abi::NumericClass::Float && (op == 0x11 || op == 0x15);
+}
+constexpr bool implicit_lod_2d(const abi::ViewClass &vc, uint32_t op) {
+    return vc.dim == abi::ViewDim::D2 && !vc.msaa && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+}
+constexpr uint8_t texel_axes(const abi::ViewClass &vc, uint32_t op, uint32_t w1) {
+    return vc.dim == abi::ViewDim::D2 && (op == 0x13 || op == 0x17) ? (~w1 >> 28) & 3u : 0;
+}
+constexpr bool tex_compare_level(uint32_t op) { return op == 0x19 || op == 0x1A || op == 0x1D || op == 0x1E; }
+constexpr float tex_layer_offset(uint32_t w2) {
+    const int bits = (w2 >> 10) & 31;
+    return (bits >= 16 ? bits - 32 : bits) * 0.5f;
+}
+// SAMPLE through SAMPLE_LZ and the measured comparison forms through SAMPLE_C_LB.
+constexpr bool tex_measured_bias(uint32_t op) { return (op >= 0x10 && op <= 0x13) || (op >= 0x18 && op <= 0x1A); }
+constexpr float query_bias(uint32_t w1) { return float((int32_t(w1 << 4) >> 25) * 4); }
 // Instruction LOD bias in word 1 bits 21-27, signed with 4 fraction bits. It adds to the LOD or bias operand.
 constexpr float tex_lod_bias(uint32_t op, uint32_t w1) {
     const int bits = int((w1 >> 21) & 0x7Fu);
+    // Negative SAMPLE_LZ biases stay on the base level, including its coordinate grid.
+    if (op == 0x13 && bits >= 64) return 0.0f;
     return tex_measured_bias(op) ? float(bits >= 64 ? bits - 128 : bits) / 16.0f : 0.0f;
 }
 }
@@ -212,6 +241,8 @@ struct TranslatedPs {
     bool has_spirv_hash = false;
     std::string glsl;
     abi::PsReflection reflection{};
+    // Units whose numeric class affects constants without requiring an image binding.
+    uint16_t typed_constant_mask = 0;
     abi::StageCompileOptions compile_options{};
     std::shared_ptr<const StageSourceSnapshot> source_snapshot;
     std::string error;
@@ -334,7 +365,7 @@ enum class TexelKernel : uint32_t {
     // guest elements of dst_format, as the CPU depth copy packs them.
     PackDepth,
 };
-enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2 };
+enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2, DepthStencilUint = 3, StencilUint = 4 };
 abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 

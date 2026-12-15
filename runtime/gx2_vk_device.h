@@ -85,6 +85,8 @@ class Device {
     std::array<VkFormatFeatureFlags2, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> optimal_formats2{};
     VkFormatFeatureFlags a4b4g4r4_features{};
     VkFormatFeatureFlags2 a4b4g4r4_features2{};
+    VkFormatFeatureFlags a1b5g5r5_features{};
+    VkFormatFeatureFlags2 a1b5g5r5_features2{};
     bool format_flags2 = false;
     VkDevice handle{};
     VkQueue graphics{}, present_queue{};
@@ -135,6 +137,7 @@ public:
         const auto index = static_cast<uint32_t>(format);
         if (index < optimal_formats.size()) return optimal_formats[index];
         if (format == VK_FORMAT_A4B4G4R4_UNORM_PACK16) return a4b4g4r4_features;
+        if (format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR) return a1b5g5r5_features;
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(physical, format, &props);
         return props.optimalTilingFeatures;
@@ -153,6 +156,8 @@ public:
             return (optimal_formats2[index] & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
         if (format == VK_FORMAT_A4B4G4R4_UNORM_PACK16)
             return (a4b4g4r4_features2 & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
+        if (format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR)
+            return (a1b5g5r5_features2 & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) != 0;
         VkFormatProperties3 p3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 p2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
         vkGetPhysicalDeviceFormatProperties2(physical, format, &p2);
@@ -178,6 +183,7 @@ public:
     bool independent_interpolation = false;
     bool compatible_views = false;
     bool custom_border_color = false;
+    bool depth_range_unrestricted = false;
     bool custom_border_color_without_format = false;
     bool border_color_swizzle_from_image = false;
     uint32_t max_custom_border_samplers = 0;
@@ -196,6 +202,8 @@ public:
     bool host_copy_dst_shader_read = false;
     bool format_a4b4g4r4 = false;
     bool maintenance5 = false;
+    // Quad subgroup operations in the fragment stage.
+    bool fragment_quad_ops = false;
     bool attachment_feedback_loop = false;
     bool attachment_feedback_loop_dynamic = false;
     PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable{};

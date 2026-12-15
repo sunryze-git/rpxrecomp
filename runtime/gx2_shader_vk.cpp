@@ -1,6 +1,7 @@
 // Vulkan 1.3 / SPIR-V 1.5 shader compilation, compute conversion kernels, and GPL stage keys.
 #include "gx2_shader.h"
 #include "gx2_shader_spv.h"
+#include "latte_formats.h"
 #include <shaderc/shaderc.hpp>
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -32,6 +33,8 @@ std::vector<uint32_t> compile_glsl_to_spv(const std::string &glsl, shaderc_shade
     }
     if (opts.fast_math) options.AddMacroDefinition("RECOMP_FAST_MATH");
     if (opts.exact_muladd) options.AddMacroDefinition("RECOMP_EXACT_MULADD");
+    if (opts.quad_derivatives) options.AddMacroDefinition("RECOMP_QUAD_DERIVATIVES");
+    if (opts.minor_axis) options.AddMacroDefinition("RECOMP_MINOR_AXIS");
     auto result = compiler.CompileGlslToSpv(glsl, kind, label, options);
     if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
         error = result.GetErrorMessage();
@@ -635,8 +638,14 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
             : "        uint src_byte = linear_byte, dst_byte = tiled_byte;\n";
         glsl += "        if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) return;\n"
                 "        if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < bpe) return;\n"
-                "        uint src_word = src_byte >> 2u, dst_word = dst_byte >> 2u;\n"
-                "        for (uint i = 0u; i < (bpp >> 5u); ++i) dst_buf.words[dst_word + i] = src_buf.words[src_word + i];\n"
+                "        uint src_word = src_byte >> 2u, dst_word = dst_byte >> 2u;\n";
+        if (!to_linear)
+            glsl += "        if ((job.flags & " + std::to_string(abi::kConvFlagRotateA2) + "u) != 0u) {\n"
+                    "            uint w = src_buf.words[src_word];\n"
+                    "            dst_buf.words[dst_word] = (w << 2u) | (w >> 30u);\n"
+                    "            return;\n"
+                    "        }\n";
+        glsl += "        for (uint i = 0u; i < (bpp >> 5u); ++i) dst_buf.words[dst_word + i] = src_buf.words[src_word + i];\n"
                 "        return;\n"
                 "    }\n";
         // Each 8 or 16-bit invocation owns one destination word and fills it from its 4 or 2
@@ -885,17 +894,21 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
             "    return (job.tiled_slice_stride != 0u) ? job.tiled_slice_stride : pitch * padded_h * bpe;\n"
             "}\n";
     switch (kernel) {
-    case TexelKernel::UnpackPacked:
-        // One RGBA8 word per pixel, expanded like latte::expand_packed.
-        glsl += "uvec4 packed_widths(uint f) {\n"
-                "    if (f == 2u) return uvec4(4u, 4u, 0u, 0u);\n"
-                "    if (f == 3u) return uvec4(2u, 3u, 3u, 0u);\n"
-                "    if (f == 8u) return uvec4(5u, 6u, 5u, 0u);\n"
-                "    if (f == 9u) return uvec4(5u, 5u, 6u, 0u);\n"
-                "    if (f == 10u) return uvec4(5u, 5u, 5u, 1u);\n"
-                "    if (f == 11u) return uvec4(4u, 4u, 4u, 4u);\n"
-                "    if (f == 12u) return uvec4(1u, 5u, 5u, 5u);\n"
-                "    return uvec4(0u);\n"
+    case TexelKernel::UnpackPacked: {
+        // One RGBA8 word per pixel, expanded like latte::expand_packed, or four RGBA32F words like
+        // latte::expand_packed_float. A table holds c / (2^b - 1) correctly rounded at c + 2^b - 2.
+        glsl += "const uint kUnorm[126] = uint[](";
+        for (unsigned bits = 1, n = 0; bits <= 6; ++bits)
+            for (unsigned c = 0, mask = (1u << bits) - 1; c <= mask; ++c, ++n)
+                glsl += std::to_string(std::bit_cast<uint32_t>(float(c) / float(mask))) + (n < 125 ? "u, " : "u);\n");
+        glsl += "uvec4 packed_widths(uint f) {\n";
+        for (unsigned f = 0; f < 64; ++f) {
+            if (const auto w = latte::packed_widths(f); w[0]) {
+                glsl += "    if (f == " + std::to_string(f) + "u) return uvec4(" + std::to_string(w[0]) + "u, " +
+                        std::to_string(w[1]) + "u, " + std::to_string(w[2]) + "u, " + std::to_string(w[3]) + "u);\n";
+            }
+        }
+        glsl += "    return uvec4(0u);\n"
                 "}\n"
                 "void main() {\n"
                 "    if (!has_bda(push.job_records)) return;\n"
@@ -905,26 +918,38 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
                 "    if (x >= job.width || y >= job.height) return;\n"
                 "    uint fmt = job.src_format & 0x3Fu;\n"
                 "    uvec4 widths = packed_widths(fmt);\n"
-                "    uint bpp = widths.x + widths.y + widths.z + widths.w;\n"
-                "    if (bpp != 8u && bpp != 16u) return;\n"
+                "    uint bpp = fmt == 0x1Bu ? 32u : widths.x + widths.y + widths.z + widths.w;\n"
+                "    if (bpp != 8u && bpp != 16u && fmt != 0x1Bu) return;\n"
                 "    uint bpe = bpp >> 3u;\n"
                 "    uint pitch = max(job.src_pitch, job.width);\n"
                 "    uint src_byte = tiled_byte_offset(x, y, job.depth_or_slice, pitch, slice_stride(job, pitch, bpe), bpp,\n"
                 "                                      job.tile_mode, job.swizzle, (job.flags & 0x100u) != 0u);\n"
                 "    if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) return;\n"
-                "    uint dst_byte = (y * max(job.dst_pitch, job.width) + x) * 4u;\n"
-                "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < 4u) return;\n"
+                "    bool floats = (job.flags & " + std::to_string(abi::kConvFlagFloatOut) + "u) != 0u;\n"
+                "    uint out_bytes = floats ? 16u : 4u;\n"
+                "    uint dst_byte = (y * max(job.dst_pitch, job.width) + x) * out_bytes;\n"
+                "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < out_bytes) return;\n"
+                "    if (fmt == 0x1Bu) {\n"
+                "        uint w = WordInSpan(job.src_bda).words[src_byte >> 2u];\n"
+                "        WordRWSpan(job.dst_bda).words[dst_byte >> 2u] = (w >> 2u) | (w << 30u);\n"
+                "        return;\n"
+                "    }\n"
                 "    uint v = load_small(WordInSpan(job.src_bda), src_byte, bpe);\n"
                 "    uint rgba = 0u;\n"
                 "    for (uint k = 0u; k < 4u; ++k) {\n"
                 "        uint mask = (1u << widths[k]) - 1u;\n"
+                "        if (floats) {\n"
+                "            uint f = mask != 0u ? kUnorm[(v & mask) + mask - 1u] : (k == 3u ? 0x3F800000u : 0u);\n"
+                "            WordRWSpan(job.dst_bda).words[(dst_byte >> 2u) + k] = f;\n"
+                "        }\n"
                 "        uint c = mask != 0u ? ((v & mask) * 255u + mask / 2u) / mask : (k == 3u ? 255u : 0u);\n"
                 "        v >>= widths[k];\n"
                 "        rgba |= c << (8u * k);\n"
                 "    }\n"
-                "    WordRWSpan(job.dst_bda).words[dst_byte >> 2u] = rgba;\n"
+                "    if (!floats) WordRWSpan(job.dst_bda).words[dst_byte >> 2u] = rgba;\n"
                 "}\n";
         break;
+    }
     case TexelKernel::UnpackDepth:
         // Four pixels per invocation, so the stencil plane gets whole words.
         glsl += "float unpack_depth24_float(uint w) {\n"
@@ -942,7 +967,7 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
                 "    uint bpp = fmt == 5u ? 16u : fmt == 0x1Cu ? 64u : 32u;\n"
                 "    uint bpe = bpp >> 3u;\n"
                 "    uint mode = job.dst_format;\n"
-                "    uint out_words = mode == 0u ? 2u : 1u;\n"
+                "    uint out_words = mode == 0u || mode == 3u ? 2u : 1u;\n"
                 "    bool stencil = (job.flags & 0x800u) != 0u && (fmt == 0x11u || fmt == 0x12u || fmt == 0x1Cu);\n"
                 "    uint pitch = max(job.src_pitch, job.width);\n"
                 "    uint slice_bytes = slice_stride(job, pitch, bpe);\n"
@@ -957,14 +982,30 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
                 "        uint src_byte = tiled_byte_offset(x, y, job.depth_or_slice, pitch, slice_bytes, bpp, job.tile_mode,\n"
                 "                                          job.swizzle, (job.flags & 0x100u) != 0u);\n"
                 "        if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) continue;\n"
+                "        if (mode == 3u || mode == 4u) {\n"
+                "            uint dst = (y * dst_pitch + x) * out_words;\n"
+                "            if (mode == 3u) {\n"
+                "                uint w = src_buf.words[src_byte >> 2u];\n"
+                "                dst_buf.words[dst] = w & 0xFFFFFFu;\n"
+                "                dst_buf.words[dst + 1u] = w >> 24u;\n"
+                "            } else dst_buf.words[dst] = src_buf.words[(src_byte >> 2u) + 1u] & 0xFFu;\n"
+                "            continue;\n"
+                "        }\n"
                 "        float z;\n"
                 "        uint s = 0u;\n"
                 "        if (fmt == 5u) {\n"
                 "            z = ratio(load_small(src_buf, src_byte, 2u), 65535u);\n"
                 "        } else {\n"
                 "            uint w = src_buf.words[src_byte >> 2u];\n"
+                "            if (fmt == 0x13u && mode == 0u) {\n"
+                "                uint dst = (y * dst_pitch + x) * 2u;\n"
+                "                dst_buf.words[dst] = floatBitsToUint(ratio(w & 255u, 255u));\n"
+                "                dst_buf.words[dst + 1u] = floatBitsToUint(ratio(w >> 8u, 0xFFFFFFu));\n"
+                "                continue;\n"
+                "            }\n"
                 "            if (fmt == 0x11u || fmt == 0x12u) {\n"
-                "                z = fmt == 0x12u ? unpack_depth24_float(w & 0xFFFFFFu) : ratio(w & 0xFFFFFFu, 0xFFFFFFu);\n"
+                "                z = job.src_format == 0x811u ? float(w & 0xFFFFFFu) :\n"
+                "                    fmt == 0x12u ? unpack_depth24_float(w & 0xFFFFFFu) : ratio(w & 0xFFFFFFu, 0xFFFFFFu);\n"
                 "                s = w >> 24u;\n"
                 "            } else {\n"
                 "                z = uintBitsToFloat(w);\n"
@@ -974,7 +1015,7 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
                 "        uint idx = y * dst_pitch + x;\n"
                 "        if (mode == 0u) {\n"
                 "            dst_buf.words[idx * 2u] = floatBitsToUint(z);\n"
-                "            dst_buf.words[idx * 2u + 1u] = floatBitsToUint(ratio(s, 255u));\n"
+                "            dst_buf.words[idx * 2u + 1u] = floatBitsToUint(job.src_format == 0x811u ? float(s) : ratio(s, 255u));\n"
                 "        } else {\n"
                 "            dst_buf.words[idx] = mode == 2u ? unorm(z, 16777216.0) : floatBitsToUint(z);\n"
                 "        }\n"
@@ -1253,8 +1294,7 @@ void append_code_words(std::vector<uint32_t> &out, const std::vector<uint8_t> &c
 }
 
 void append_used_textures(std::vector<uint32_t> &out, const StageSourceSnapshot &snap,
-                          const std::vector<abi::TextureUseDesc> &textures) {
-    uint32_t sampler_mask = 0;
+                          const std::vector<abi::TextureUseDesc> &textures, uint32_t sampler_mask = 0) {
     out.push_back(static_cast<uint32_t>(textures.size()));
     for (const auto &t : textures) {
         if (t.texture_unit < abi::kMaxTextureUnits) sampler_mask |= 1u << t.texture_unit;
@@ -1347,7 +1387,7 @@ std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, cons
     for (const auto &o : stage.reflection.outputs) {
         out.push_back((o.guest_cb_slot << 16u) | (o.location << 8u) | (o.index << 4u) | static_cast<uint32_t>(o.numeric));
     }
-    append_used_textures(out, snap, stage.reflection.textures);
+    append_used_textures(out, snap, stage.reflection.textures, stage.typed_constant_mask);
     append_code_words(out, snap.code);
     return hash_spirv_words(out);
 }

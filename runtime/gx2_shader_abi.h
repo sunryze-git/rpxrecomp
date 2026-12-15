@@ -346,6 +346,31 @@ struct alignas(16) BlockRef {
 
 // TextureRecord::map[2] bit: clamp a compare reference to [0, 1] before the compare.
 inline constexpr uint32_t kTexMapClampDref = 1u << 8;
+inline constexpr uint32_t kTexMapMinorAxis = 1u << 9;
+// RESINFO reports zero for 1D and the visible slice count for 1D arrays, both backed by 2D views.
+inline constexpr uint32_t kTexMap1D = 1u << 11;
+inline constexpr uint32_t kTexMap1DSlicesShift = 16;
+// TextureRecord::map[2] bits 12-15: the compare function plus one for software comparisons
+// of color views or the border depth of an out-of-range array layer.
+inline constexpr uint32_t kTexMapCompareShift = 12;
+// TextureRecord::map[3] bits 8-10: the GATHER4 mode. 0 to 3 gather that view component; kTexGatherAverage
+// returns the average of the four taps in each component, kTexGatherLinear their bilinear filter at the
+// sample position and kTexGatherNearest the tap nearest to it.
+inline constexpr uint32_t kTexMapGatherShift = 8;
+inline constexpr uint32_t kTexMapPoint = 1u << 11;
+inline constexpr uint32_t kTexMapLayerWrapShift = 12;
+// Volumes have no gather mode. Keep all three axis masks below the signed bias at bits 20..31.
+inline constexpr uint32_t kTexMapVolumeClampShift = 8;
+inline constexpr uint32_t kTexMapVolumePointShift = 12;
+inline constexpr uint32_t kTexMapVolumeMirrorShift = 15;
+inline constexpr uint32_t kTexGatherAverage = 4;
+inline constexpr uint32_t kTexGatherLinear = 5;
+inline constexpr uint32_t kTexGatherNearest = 6;
+// TextureRecord::map[1] bits 8-27: the sampler MIN_LOD and MAX_LOD in 1/64 steps, MAX_LOD equal to MIN_LOD
+// without mip filtering. Used by soft borders, odd TEX offsets and GET_LOD.
+inline constexpr uint32_t kTexMapLodLimitsShift = 8;
+// map.w on 2D views, alongside the sampler's signed 12-bit bias at bits 20..31.
+inline constexpr uint32_t kTexMapMipShift = 16;
 
 struct alignas(16) TextureRecord {
     uint32_t image_slot = 0;
@@ -373,6 +398,9 @@ inline constexpr uint32_t kConvFlagDepthOrder = 1u << 8;
 inline constexpr uint32_t kConvFlagPreserveStencil = 1u << 9;
 inline constexpr uint32_t kConvFlagWriteDepth = 1u << 10;
 inline constexpr uint32_t kConvFlagWriteStencil = 1u << 11;
+// UnpackPacked writes RGBA32F instead of RGBA8.
+inline constexpr uint32_t kConvFlagFloatOut = 1u << 12;
+inline constexpr uint32_t kConvFlagRotateA2 = 1u << 13;
 inline constexpr uint32_t kConvFlagSampleShift = 16u;
 inline constexpr uint32_t kConvFlagSampleMask = 0xFFu << kConvFlagSampleShift;
 
@@ -547,10 +575,26 @@ struct ViewClass {
     NumericClass numeric = NumericClass::Float;
     ViewAspect aspect = ViewAspect::Color;
     bool msaa = false;
+    bool cube_linear_gather = false;
+    bool signed_rgb10 = false;
+
+    constexpr bool snorm_rgb10() const { return signed_rgb10 && numeric == NumericClass::Float; }
+    constexpr bool decode_snorm_rgb10(unsigned op) const {
+        return snorm_rgb10() && (op == 3 || (op >= 0x10 && op <= 0x17));
+    }
+    constexpr bool gradient_lod() const {
+        return dim == ViewDim::D2 || dim == ViewDim::D2Array || dim == ViewDim::D3 || dim == ViewDim::Cube;
+    }
 
     constexpr bool operator==(const ViewClass &) const = default;
 
     constexpr bool is_cube() const { return dim == ViewDim::Cube || dim == ViewDim::CubeArray; }
+    constexpr ViewClass instruction_view(uint32_t op) const {
+        auto view = *this;
+        // LD addresses a cube by integer X, Y and face, without direction projection.
+        if (op == 0x03 && dim == ViewDim::Cube) view.dim = ViewDim::D2Array;
+        return view;
+    }
 
     constexpr bool is_valid() const {
         if (msaa && dim != ViewDim::D2 && dim != ViewDim::D2Array) return false;
@@ -560,10 +604,8 @@ struct ViewClass {
     }
 
     constexpr uint32_t pack() const {
-        return static_cast<uint32_t>(dim) |
-               (static_cast<uint32_t>(numeric) << 8) |
-               (static_cast<uint32_t>(aspect) << 16) |
-               (msaa ? (1u << 24) : 0u);
+        return uint32_t(dim) | (uint32_t(numeric) << 3) | (uint32_t(aspect) << 5) |
+               (uint32_t(msaa) << 7) | (uint32_t(cube_linear_gather) << 8) | (uint32_t(signed_rgb10) << 9);
     }
 };
 
@@ -592,6 +634,16 @@ struct TextureUseDesc {
     bool comparison = false;
     bool non_uniform = false;
     bool native_texels = false;
+    bool gather = false;
+    // An odd TEX offset reads the sampled level's size, which depends on the sampler LOD limits.
+    bool half_offset = false;
+    // RESINFO reads whether the guest texture is 1D from the record.
+    bool size_query = false;
+    bool level_zero_only = true;
+    uint8_t texel_axes = 0;
+    bool lod_query = false;
+    bool implicit_lod_2d = false;
+    bool explicit_volume_lod = false;
 
     constexpr bool samplerless() const { return sampler_unit == kSamplerlessSlot; }
     constexpr bool operator==(const TextureUseDesc &) const = default;
@@ -772,6 +824,7 @@ struct StageCompileOptions {
     SpirvEmitter emitter = SpirvEmitter::Shaderc;
     bool use_demote = false;
     bool omit_soft_border = false;
+    bool minor_axis = false;
     TextureBinding texture_binding = TextureBinding::Records;
     RegisterBinding register_binding = RegisterBinding::Checked;
     bool inline_blocks = false;
@@ -780,6 +833,9 @@ struct StageCompileOptions {
     // The console's MULADD and DOT4 rounding instead of the driver's multiply-add and dot product
     // (RECOMP_LATTE_EXACT_MULADD).
     bool exact_muladd = false;
+    // Coarse derivatives as the fine derivative of the quad's first invocation, for devices whose
+    // fragment stage has quad subgroup operations.
+    bool quad_derivatives = false;
     // Clip distances the vertex stage writes. With fragment_clip they reach the fragment stage as
     // varyings after the guest's, which discards a fragment with any negative distance.
     uint32_t clip_distances = 0;
@@ -913,7 +969,10 @@ inline void append_textures(std::vector<uint32_t> &out, const std::vector<Textur
         append_u32(out, t.texture_unit);
         append_u32(out, t.sampler_unit);
         append_u32(out, t.view_class.pack());
-        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u));
+        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u) | (t.gather ? 8u : 0u) |
+                       (t.half_offset ? 16u : 0u) | (t.size_query ? 32u : 0u) |
+                       (t.implicit_lod_2d ? 64u : 0u) | (t.level_zero_only ? 128u : 0u) |
+                       (uint32_t(t.texel_axes) << 8) | (t.lod_query ? 1u << 16 : 0u) | (t.explicit_volume_lod ? 1u << 17 : 0u));
     }
 }
 
@@ -1003,7 +1062,8 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
                            (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
                            (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
                            (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) |
-                           (clip_distances << 10) | (exact_muladd ? 1u << 16 : 0u);
+                           (clip_distances << 10) | (exact_muladd ? 1u << 16 : 0u) |
+                           (quad_derivatives ? 1u << 18 : 0u) | (minor_axis ? 1u << 19 : 0u);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

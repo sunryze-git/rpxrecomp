@@ -11,6 +11,17 @@ namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
 abi::ViewClass texture_class(const Texture &texture);
 abi::NumericClass numeric_class(VkFormat format);
+// Channels a guest format stores. The hardware fills the other lanes from channel k mod n.
+uint32_t guest_channels(uint32_t format);
+// The view swizzle for a guest component map, one byte per lane: 0-3 read that view channel, 4 reads 0
+// and 5 reads 1.
+uint32_t component_swizzle(uint32_t format, uint32_t component_map);
+// The border bits each lane of a view with `view_swizzle` reads for a sampler border type (0 transparent
+// black, 1 opaque black, 2 opaque white, 3 the custom color `custom`).
+std::array<uint32_t, 4> lane_border(uint32_t format, uint32_t view_swizzle, uint32_t type, const uint32_t *custom);
+// Whether a view of `view_format` holds every border lane_border gives for the guest format exactly. Packed
+// formats stored as RGBA8 do not: a driver may round their border to 8 bits.
+bool border_exact(uint32_t format, VkFormat view_format);
 // RECOMP_VK_GPU_DETILE=0 keeps guest texel loads on the CPU reference path.
 bool gpu_detile();
 // The readbacks GPU-only work may make: stream-out results the guest reads at once, and the CPU tiling
@@ -395,6 +406,8 @@ public:
     struct SamplerKey {
         uint32_t w0{}, w1{}, flags{};
         std::array<uint32_t, 4> border{};
+        // The view format of a custom border on a device that needs one.
+        VkFormat format = VK_FORMAT_UNDEFINED;
         bool operator==(const SamplerKey &) const = default;
     };
     struct SamplerKeyHash {
@@ -404,6 +417,7 @@ public:
             h ^= (uint64_t(k.border[0]) << 32) | k.border[1];
             h *= 0xC4CEB9FE1A85EC53ull;
             h ^= (uint64_t(k.border[2]) << 32) | k.border[3];
+            h = (h ^ uint64_t(k.format)) * 0x9E3779B97F4A7C15ull;
             return size_t(h ^ (h >> 29));
         }
     };
@@ -540,14 +554,23 @@ public:
     // The host format of a depth target of guest format: D16 for 0x05, D24S8 for 0x11 where the device
     // samples and copies it, and D32F_S8 otherwise.
     VkFormat depth_format(uint32_t guest_format);
+    // The image format that holds a packed guest format in its own layout when the device samples and copies
+    // it, else RGBA32F for channels that RGBA8 cannot hold exactly, else `fallback`.
+    VkFormat native_packed_format(uint32_t format, VkFormat fallback) const;
     bool supports_depth_comparison(VkFormat format);
+    // Clamp modes that only the software border implements: the half borders and the mirror-once borders.
+    static constexpr bool shader_border_mode(uint32_t mode) { return mode == 4u || mode == 5u || mode == 7u; }
     struct SamplerResolution {
         SamplerKey key{};
         bool hw_border = false;
         bool soft_border = false;
     };
+    // `border` holds the lane_border bits of the view. A custom border that is not border_exact takes the soft
+    // border when it can. Devices without customBorderColorWithoutFormat create custom borders for `view_format`.
     SamplerResolution resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int,
-                                      bool can_soft_border, uint32_t view_swizzle, const uint32_t *border_words) const;
+                                      bool can_soft_border, uint32_t view_swizzle,
+                                      const std::array<uint32_t, 4> &border, bool border_exact,
+                                      VkFormat view_format = VK_FORMAT_UNDEFINED) const;
     // The key of a sampler whose wraps need no border.
     static SamplerKey plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int);
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const SamplerKey &key);

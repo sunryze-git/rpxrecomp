@@ -609,6 +609,17 @@ void initial_color_clear() {
     Raster raster(device,rec,resources);
     gx2::ShaderRegisters regs{};
     auto state = triangle_state(regs);
+    {
+        const auto s = fixture_surface(0x40000,0x122);
+        const std::array<uint32_t,4> color{0x12345678,0xabcdef01,0x80000000,0xffffffff};
+        for (uint32_t i = 0; i < s.image_size; i += sizeof(color))
+            std::memcpy(ram+s.image+i,color.data(),sizeof(color));
+        resources.guest_changed(s.image,s.image_size,0,0,true,[]{});
+        const auto bytes = rec.readback_plane(resources.color(s).image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,16);
+        assert(bytes.size() == 32*32*sizeof(color));
+        for (size_t i = 0; i < bytes.size(); i += sizeof(color))
+            assert(std::memcmp(bytes.data()+i,color.data(),sizeof(color)) == 0);
+    }
     gpu_word(ps,0);
     gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
     constexpr uint32_t word = 0xef753213;
@@ -1210,7 +1221,8 @@ void fragment_texture_slots() {
         raster.draw(state,4,3,0,0,0,1);
         raster.flush();
         expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
-        assert(pushed == (push && direct && count <= 8 ? count : 0));
+        // Without unrestricted depth the shader compares the D32F texels itself, which the pushed layout omits.
+        assert(pushed == (push && direct && count <= 8 && device.depth_range_unrestricted ? count : 0));
         if (count == 5) {
             // Export the samplerless LD from the same table as SAMPLE_C.
             gpu_word(ps+16,0);
@@ -1328,6 +1340,7 @@ void shadow_draws() {
 #endif
     // Sample layer one through a two-layer view while layer zero is bound read-only.
     clear_layer(1);
+    gpu_word(ps+20,(0x688u<<9) | (0xbu<<28));
     gpu_word(ps+24,0x964u<<20);
     tex.view_first_slice = 0;
     tex.view_num_slices = 2;
@@ -1371,13 +1384,41 @@ void depth_component_maps() {
     resources.written(tex.surface,0,0,true);
     const auto &out = state.color_buffers[0].surface;
     const std::pair<uint32_t,std::array<uint8_t,4>> maps[] = {
-        {0x00010203u,{51,0,0,255}}, {0x00000000u,{51,51,51,51}}, {0x05000400u,{255,51,0,51}},
+        {0x00010203u,{51,51,51,51}}, {0x00000000u,{51,51,51,51}}, {0x05000400u,{255,51,0,51}},
     };
     for (auto [map,rgba] : maps) {
         tex.component_map = map;
         raster.draw(state,4,3,0,0,0,1);
         raster.flush();
         expect_rgba(rec.readback(resources.drawn_color(out)),rgba);
+    }
+}
+
+// Through a view swizzle other than the identity only transparent black and opaque white are defined, unless
+// the device swizzles borders. Opaque black under an RGB permutation needs a software border, and opaque black
+// with alpha forced to one reads like transparent black.
+void swizzled_border_kinds() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    // CLAMP_BORDER on every axis with a custom border.
+    const uint32_t words[3] = {6u | (6u << 3) | (6u << 6) | (3u << 22), 0, 0};
+    const uint32_t one = std::bit_cast<uint32_t>(1.f), black[4] = {0,0,0,one};
+    struct Case { uint32_t swizzle; bool hw; uint32_t kind; };
+    for (const Case &c : {Case{0x02010003u,false,0}, Case{0x00010205u,true,0}, Case{0x05050505u,true,2}}) {
+        std::array<uint32_t,4> bits;
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t sel = (c.swizzle >> (24 - i * 8)) & 255u;
+            bits[i] = sel < 4 ? black[sel] : sel == 5 ? one : 0u;
+        }
+        const auto resolved = resources.resolve_sampler(words,true,false,false,true,c.swizzle,bits,true);
+        if (device.border_color_swizzle_from_image) {
+            assert(resolved.hw_border != resolved.soft_border);
+        } else {
+            assert(resolved.hw_border == c.hw && resolved.soft_border == !c.hw);
+            if (c.hw) assert((resolved.key.flags >> 4 & 3) == c.kind);
+        }
     }
 }
 
@@ -1393,9 +1434,9 @@ void shadow_border_colors() {
         {{1,0,0,0},2}, {{1,0,0,1},2}, {{0,1,1,0},1}, {{0,0,0,0},1},
     };
     for (auto [color,kind] : borders) {
-        std::array<uint32_t,4> bits;
+        std::array<uint32_t, 4> bits;
         for (unsigned i = 0; i < 4; ++i) bits[i] = std::bit_cast<uint32_t>(color[i]);
-        const auto resolved = resources.resolve_sampler(words,true,true,false,false,0x00010203u,bits.data());
+        const auto resolved = resources.resolve_sampler(words,true,true,false,false,0x00010203u,bits,true);
         assert(resolved.hw_border && !resolved.soft_border && (resolved.key.flags >> 4 & 3) == kind);
         resources.sampler(resolved.key);
     }
@@ -1447,8 +1488,8 @@ void shadow_lod_ops() {
         const unsigned g = 4 + c.gradient, l = 4 + c.level;
         tex_op(ps+16,0x0B,0,sel(g,g,g,g));
         tex_op(ps+32,0x0C,0,sel(g,g,g,g));
-        // Compare ops take the reference (0.0) from w and an LOD or bias from z; the others read w.
-        tex_op(ps+48,c.op,compare ? 0 : 1,compare ? sel(4,4,l,4) : sel(4,4,4,l));
+        // Explicit levels and biases use w, leaving z for the reference.
+        tex_op(ps+48,c.op,compare ? 0 : 1,sel(4,4,4,l));
         raster.draw(state,4,3,0,0,0,1);
         raster.flush();
         auto pixels = rec.readback(resources.drawn_color(out));
@@ -2061,14 +2102,16 @@ void tex_lod_bias() {
     const auto &out = state.color_buffers[0].surface;
     auto sel = [](unsigned x, unsigned y, unsigned z, unsigned w) { return x | (y << 3) | (z << 6) | (w << 9); };
     struct Case { uint32_t op, bias; unsigned z, w; bool one; };
-    // Selects 4 and 5 read 0.0 and 1.0. Compare ops take the reference (0.0) from w and an LOD or bias from z.
+    // Selects 4 and 5 read 0.0 and 1.0.
     const Case cases[] = {
         {0x10,0,4,4,false}, {0x10,16,4,4,true}, {0x10,0x70,4,4,false},
         {0x11,16,4,4,true}, {0x11,0x70,4,5,false}, {0x11,0x74,4,5,false}, {0x11,4,4,5,true},
         {0x12,16,4,4,true}, {0x12,0x70,4,5,false}, {0x12,0,4,5,true},
+        {0x13,16,4,4,true}, {0x13,63,4,4,true}, {0x13,64,4,5,false}, {0x13,0x7f,4,5,false},
+        {0x0F,63,4,4,false}, {0x0F,64,4,4,false},
         {0x18,0,4,4,false}, {0x18,16,4,4,true},
-        {0x19,16,4,4,true}, {0x19,0x70,5,4,false},
-        {0x1A,16,4,4,true}, {0x1A,0x70,5,4,false},
+        {0x19,16,4,4,true}, {0x19,0x70,4,5,false},
+        {0x1A,16,4,4,true}, {0x1A,0x70,4,5,false},
     };
     for (const Case &c : cases) {
         const bool compare = c.op >= 0x18;
@@ -2083,10 +2126,28 @@ void tex_lod_bias() {
         const uint8_t v = c.one ? 255 : 0;
         expect_rgba(rec.readback(resources.drawn_color(out)),{v,v,v,v});
     }
+    // The footprint spans four texels across and one down. Alternate the same shader between
+    // major and minor axes, including a sampler bias and a fractional mip blend.
+    for (auto [op,minor,bias,w,want] : {std::array{0x10u,0u,0u,4u,255u},
+                                       {0x10u,1u,0u,4u,0u}, {0x10u,1u,16u,4u,64u},
+                                       {0x10u,0u,0u,4u,255u}, {0x12u,1u,0u,5u,255u},
+                                       {0x11u,1u,0u,5u,255u}, {0x13u,1u,0u,5u,0u}}) {
+        state.pixel_samplers[1][0] = (minor << 31) | (2u << 17);
+        state.pixel_samplers[1][1] = (64u << 10) | (bias << 20);
+        write_ps(regs,{
+            3, (8u << 26) | (2u << 18), 6, 1u << 23, 0, export_rgba,
+            alu_w0(1,0,253,0,false), alu_op2(0x01,2,0), alu_w0(1,1,253,1,true), alu_op2(0x01,2,1), f(1/8.f), f(1/32.f),
+            op | (2u << 16), (0x688u << 9) | (0xfu << 28), (1u << 15) | (sel(0,1,4,w) << 20), 0,
+        });
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        const auto v = uint8_t(want);
+        expect_rgba(rec.readback(resources.drawn_color(out)),{v,v,v,v});
+    }
 }
 
 // SAMPLE_C routes its result through the component map as red, with green, blue and alpha reading 0.
-// D16 clamps the reference to [0, 1]; D32F compares it unclamped.
+// D16 clamps the reference to [0, 1]; D32F and D32F_S8 compare it unclamped, with texels outside [0, 1] too.
 void compare_results() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -2100,15 +2161,21 @@ void compare_results() {
     state.pixel_texture_set[0] = true;
     const auto &out = state.color_buffers[0].surface;
     struct Case { uint32_t format; float depth, dref; uint32_t func, map; std::array<uint8_t,4> want; };
-    constexpr uint32_t rrrr = 0, r001 = 0x00040405;
+    constexpr uint32_t rrrr = 0, r001 = 0x00040405, one_r00 = 0x05000404;
     const Case cases[] = {
         {0x0e,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,rrrr,{0,0,0,0}},
         {0x05,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,rrrr,{255,255,255,255}},
+        {0x1c,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,rrrr,{0,0,0,0}},
+        {0x0e,1.5f,1.25f,VK_COMPARE_OP_LESS,rrrr,{255,255,255,255}},
+        {0x0e,-0.5f,-0.25f,VK_COMPARE_OP_LESS,rrrr,{0,0,0,0}},
         {0x0e,0.f,-0.5f,VK_COMPARE_OP_GREATER_OR_EQUAL,rrrr,{0,0,0,0}},
         {0x05,0.f,-0.5f,VK_COMPARE_OP_GREATER_OR_EQUAL,rrrr,{255,255,255,255}},
         {0x0e,1.f,0.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{255,0,0,255}},
         {0x0e,1.f,1.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{0,0,0,255}},
         {0x05,1.f,0.5f,VK_COMPARE_OP_LESS_OR_EQUAL,r001,{255,0,0,255}},
+        {0x0e,0.5f,0.75f,VK_COMPARE_OP_LESS,one_r00,{255,0,0,0}},
+        {0x1a,0.75f,0.5f,VK_COMPARE_OP_LESS,0x00010203,{255,0,0,0}},
+        {0x1a,-2.f,-1.f,VK_COMPARE_OP_GREATER,0x03020100,{0,0,0,255}},
     };
     uint32_t address = 0x20000;
     for (const Case &c : cases) {
@@ -2128,6 +2195,62 @@ void compare_results() {
         raster.draw(state,4,3,0,0,0,1);
         raster.flush();
         expect_rgba(rec.readback(resources.drawn_color(out)),c.want);
+    }
+}
+
+// Check D16 and D24 comparison order away from implementation-dependent rounding boundaries.
+void unorm_compare_refs() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    const auto &out = state.color_buffers[0].surface;
+    struct Case { uint32_t format, word; float dref; uint32_t func; uint8_t want; };
+    const Case cases[] = {
+        {0x05,36351u * 0x10001u,0.5f,VK_COMPARE_OP_LESS,255},
+        {0x05,36351u * 0x10001u,0.6f,VK_COMPARE_OP_LESS,0},
+        {0x05,0xffffffffu,1.f,VK_COMPARE_OP_EQUAL,255},
+        {0x11,131072u | (0x5Au << 24),0.007f,VK_COMPARE_OP_LESS,255},
+        {0x11,131072u | (0x5Au << 24),0.008f,VK_COMPARE_OP_LESS,0},
+        {0x11,0x5A000000u,0.f,VK_COMPARE_OP_EQUAL,255},
+    };
+    uint32_t address = 0x20000;
+    for (const Case &c : cases) {
+        // R1.w = dref, then SAMPLE_C R0 = compare(tex0(0, 0), R1.w).
+        write_ps(regs,{
+            3, (8u << 26) | (1u << 18), 6, 1u << 23, 0, export_rgba,
+            alu_w0(253,0,248,0,true), alu_op2(0x19,1,3), f(c.dref), 0, 0, 0,
+            0x18 | (1u << 16), (0x688u << 9) | (0xfu << 28), (4u << 20) | (4u << 23) | (4u << 26) | (3u << 29), 0,
+        });
+        tex.surface = fixture_surface(address,c.format);
+        address += 0x2000;
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,c.word);
+        resources.invalidate(tex.surface.image,tex.surface.image_size);
+        tex.component_map = 0;
+        if (c.format == 0x11) {
+            constexpr auto d24 = VK_FORMAT_D24_UNORM_S8_UINT;
+            constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                      VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            const bool native = (device.optimal_features(d24) & required) == required && device.depth_comparison(d24);
+            const auto view = resources.sample(tex,true);
+            assert(view.range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+            assert(view.format == (native ? d24 : VK_FORMAT_D32_SFLOAT));
+            const auto plane = rec.readback_plane(view.image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,4);
+            uint32_t word;
+            std::memcpy(&word,plane.data(),4);
+            if (native) assert((word & 0xffffffu) == (c.word & 0xffffffu));
+            else assert(std::bit_cast<float>(word) == (c.word & 0xffffffu) / 16777215.f);
+        }
+        state.pixel_samplers[0][0] = c.func << 26;
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{c.want,c.want,c.want,c.want});
     }
 }
 
@@ -2653,6 +2776,596 @@ void output_clamp() {
     }
 }
 
+// GET_GRADIENTS_H and GET_GRADIENTS_V take coarse derivatives, one per 2x2 quad: the fine derivative at its
+// top-left pixel. Of x * y at pixel centers that is y + 0.5 across and x + 0.5 down from the quad origin (x, y).
+void coarse_gradients() {
+    AluRig rig;
+    rig.regs.ps[2] = (1u << 8) | (1u << 10); // R1 = gl_FragCoord
+    for (uint32_t op : {0x07u,0x08u}) {
+        // R2.x = x * y, so a per-pixel derivative would differ across the rows or columns of a quad.
+        const auto pixels = rig.draw({
+            3, (8u << 26), 4, 1u << 23, 0, export_rgba,
+            alu_w0(1,0,1,1,true), alu_op2(0x02,2,0),
+            op | (2u << 16), (0x688u << 9) | (0xfu << 28), (4u << 23) | (4u << 26) | (4u << 29), 0,
+        });
+        auto value = [&](unsigned x, unsigned y) { float v; std::memcpy(&v,pixels.data() + (y*32 + x)*16,4); return v; };
+        for (unsigned y = 0; y < 32; y += 2) {
+            for (unsigned x = 0; x < 32; x += 2) {
+                const float want = (op == 0x07u ? y : x) + 0.5f;
+                for (unsigned k = 0; k < 4; ++k) {
+                    if (value(x + (k & 1),y + (k >> 1)) == want) continue;
+                    std::fprintf(stderr,"GET_GRADIENTS %02X quad %u,%u: pixel %u reads %g, expected %g\n",
+                                 op,x,y,k,value(x + (k & 1),y + (k >> 1)),want);
+                    assert(false);
+                }
+            }
+        }
+    }
+}
+
+// GET_LOD returns (computed, clamped, computed, clamped).
+void get_lod() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0x1a);
+    tex.surface.mip_levels = 2;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    rig.state.pixel_texture_set[0] = true;
+    // Sampler 1 has a point mip filter and a maximum LOD of one.
+    rig.state.pixel_samplers[1][0] = 1u << 17;
+    rig.state.pixel_samplers[1][1] = 64u << 10;
+    rig.regs.ps[2] = (1u << 8) | (1u << 10); // R1 = gl_FragCoord
+    // R2.xy = R1.xy / 8 steps four texels of the 32x32 level per pixel, which is LOD 2.
+    const auto pixels = rig.draw({
+        3, (8u << 26) | (2u << 18), 6, 1u << 23, 0, export_rgba,
+        alu_w0(1,0,253,0,false), alu_op2(0x01,2,0), alu_w0(1,1,253,0,true), alu_op2(0x01,2,1), f(1/8.f), 0,
+        0x06 | (2u << 16), (0x688u << 9) | (0xfu << 28), (1u << 15) | (0u << 20) | (1u << 23) | (4u << 26) | (4u << 29), 0,
+    });
+    expect_f32(pixels,{2.f,1.f,2.f,1.f},0.05f,"GET_LOD");
+    // Equal slopes along one axis contribute half a level. Apply the instruction
+    // and sampler biases before the nearest-level clamp.
+    rig.state.pixel_samplers[1][1] = (64u << 10) | (8u << 20);
+    const auto diagonal = rig.draw({
+        3, (8u << 26) | (2u << 18), 6, 1u << 23, 0, export_rgba,
+        alu_w0(1,0,253,0,false), alu_op2(0x01,2,0), alu_w0(1,0,253,0,true), alu_op2(0x01,2,1), f(1/32.f), 0,
+        0x06 | (2u << 16), (0x688u << 9) | (1u << 21) | (0xfu << 28),
+        (1u << 15) | (1u << 23) | (4u << 26) | (4u << 29), 0,
+    });
+    expect_f32(diagonal,{0.6875f,1.f,0.6875f,1.f},0.f,"GET_LOD diagonal");
+    // Three equal gradients add 32 and 16 steps of 1/64 to the major axis.
+    tex.surface = fixture_surface(0x60000);
+    tex.surface.dim = 2;
+    tex.surface.depth = 32;
+    gx2::calc_surface(tex.surface);
+    tex.view_num_mips = 1;
+    rig.state.pixel_samplers[1][1] = 64u << 10;
+    const auto volume = rig.draw({
+        3, (8u << 26) | (1u << 18), 5, 1u << 23, 0, export_rgba,
+        alu_w0(1,0,253,0,true), alu_op2(0x01,2,0), f(1/32.f), 0,
+        0x06 | (2u << 16), (0x688u << 9) | (0xfu << 28), (1u << 15) | (4u << 29), 0,
+    });
+    expect_f32(volume,{0.75f,0.f,0.75f,0.f},0.f,"GET_LOD volume");
+}
+
+// R1.xy = (u, v), then TEX op R0 = tex0(R1.xyzw) with sampler 0. Selects 4 and 5 read 0.0 and 1.0.
+std::vector<uint32_t> tex_at(uint32_t op, float u, float v, uint32_t w2 = 0, unsigned z = 4, unsigned w = 4) {
+    return {
+        3, (8u << 26) | (2u << 18), 6, 1u << 23, 0, export_rgba,
+        alu_w0(253,0,248,0,false), alu_op2(0x19,1,0), alu_w0(253,1,248,0,true), alu_op2(0x19,1,1), f(u), f(v),
+        op | (1u << 16), (0x688u << 9) | (0xfu << 28), w2 | (1u << 23) | (z << 26) | (w << 29), 0,
+    };
+}
+
+// GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
+// gather red whatever the component map says; RGBA8 returns the average of the taps in each component.
+void gather4_taps() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000,0x0e);
+    // Texel (x, y) holds ((x & 1) + 2 * (y & 1)) / 3.
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x)
+            gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),f(float((x & 1) + 2*(y & 1))/3));
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    // (1/32, 1/32) is the corner shared by texels (0, 0) to (1, 1).
+    write_ps(regs,tex_at(0x0F,1/32.f,1/32.f));
+    const auto &out = state.color_buffers[0].surface;
+    for (uint32_t map : {0x00010203u, 0x04040400u, 0x05050005u, 0x04040404u, 0x05050505u}) {
+        tex.component_map = map;
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{85,170,255,0});
+    }
+    // MIRROR_ONCE_BORDER with an opaque white border: at -1/32 the footprint mirrors onto texels 1 and 0, and (3, 3)
+    // reads only border.
+    tex.component_map = 0x00010203;
+    state.pixel_samplers[0][0] = 7 | (7 << 3) | (2u << 22);
+    for (const auto &[u, want] : {std::pair{-1/32.f,std::array<uint8_t,4>{0,255,170,85}}, std::pair{3.f,std::array<uint8_t,4>{255,255,255,255}}}) {
+        write_ps(regs,tex_at(0x0F,u,u < 0 ? 1/32.f : u));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),want);
+    }
+    state.pixel_samplers[0][0] = 0;
+    write_ps(regs,tex_at(0x0F,1/32.f,1/32.f));
+    // RGBA8 texel n = (x & 1) + 2 * (y & 1) holds (68n, 255 - 68n, 0, 255).
+    tex.surface = fixture_surface(0x24000,0x1a);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) {
+            const uint32_t n = (x & 1) + 2*(y & 1);
+            gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),(68*n) | ((255 - 68*n) << 8) | (255u << 24));
+        }
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    tex.component_map = 0x00010203;
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    expect_rgba(rec.readback(resources.drawn_color(out)),{102,153,0,255});
+}
+
+// Border routing with repeated channels, both channel orders and constant selectors.
+void border_component_maps() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    const uint32_t borders[4] = {f(0.2f),f(0.4f),f(0.6f),f(1)};
+    regs.ps_borders = borders;
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000);
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0x80808080u);
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    struct Case { uint32_t color, map; std::array<uint8_t,4> want; };
+    const Case cases[] = {
+        {3,0x00010203,{51,102,153,255}}, {3,0x02010005,{51,102,153,255}}, {3,0x03020100,{51,102,153,255}},
+        {3,0x00030102,{102,255,153,51}}, {3,0x02020202,{102,102,102,102}},
+        {3,0x04000005,{0,51,51,255}}, {1,0x03020100,{0,0,0,255}}, {2,0x04050100,{0,255,255,255}},
+    };
+    for (const Case &c : cases) {
+        // CLAMP_BORDER on every axis.
+        state.pixel_samplers[0][0] = 6u | (6u << 3) | (6u << 6) | (c.color << 22);
+        tex.component_map = c.map;
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),c.want);
+    }
+}
+
+// UINT 10_10_10_2 reads its raw fields, and 32_32 is an integer format whatever its numeric flags say.
+void integer_formats() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    struct Case { uint32_t format, even, odd; std::array<uint32_t,4> want; };
+    const Case cases[] = {
+        {0x119,0xc0300401u,0xc0300401u,{1,1,3,3}},
+        {0x319,0xffd803ffu,0xffd803ffu,{~0u,uint32_t(-512),uint32_t(-3),3}},
+        {0x11d,5,7,{5,7,5,7}},
+        {0x31d,~0u,9,{~0u,9,~0u,9}},
+    };
+    for (const Case &c : cases) {
+        tex.surface = fixture_surface(0x20000,c.format);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,i & 4 ? c.odd : c.even);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const auto pixels = rig.draw(tex_at(0x10,0.5f,0.5f));
+        std::array<uint32_t,4> got;
+        std::memcpy(got.data(),pixels.data(),16);
+        if (got == c.want) continue;
+        std::fprintf(stderr,"format %03X: %u %u %u %u\n",c.format,got[0],got[1],got[2],got[3]);
+        assert(false);
+    }
+    tex.surface = fixture_surface(0x20000,0x219);
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0xffd803ffu);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    tex.component_map = 0x03020100;
+    for (unsigned op : {0x03,0x13})
+        expect_f32(rig.draw(tex_at(op,0,0)),{1.f,-3.f/511,-1.f,-1.f/511},0,"signed RGB10 with unsigned alpha");
+    // The border generator encodes signed one in two bits. Texel reads interpret that code as unsigned.
+    tex.component_map = 0x00010203;
+    rig.state.pixel_samplers[0][0] = 6u | (1u << 22);
+    expect_f32(rig.draw(tex_at(0x13,-0.5f,0)),{0,0,0,1.f/3},0,"signed RGB10 opaque border");
+}
+
+void depth_texel_scale() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010405;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned format : {0x811,0x11}) {
+        tex.surface = fixture_surface(0x20000,format);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0x80abcdefu);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const float z = 0xabcdef, s = 128;
+        for (unsigned op : {0x03,0x13})
+            expect_f32(rig.draw(tex_at(op,0,0)),{format == 0x811 ? z : z/16777215.f,
+                format == 0x811 ? s : s/255.f,0,1},0,"depth texture scale");
+    }
+}
+
+void texture_coordinate_units() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned dim : {1,2}) {
+        tex.surface = fixture_surface(0x20000,0x80e);
+        tex.surface.dim = dim;
+        tex.surface.depth = dim == 2 ? 4 : 1;
+        gx2::calc_surface(tex.surface);
+        for (unsigned z = 0; z < tex.surface.depth; ++z) {
+            std::vector<uint8_t> pixels(32*32*4);
+            for (unsigned i = 0; i < 32*32; ++i) {
+                const float value = i + 1024*z;
+                std::memcpy(pixels.data()+i*4,&value,4);
+            }
+            gx2::write_level(tex.surface,0,z,pixels);
+        }
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        if (dim == 1) {
+            for (uint32_t wrap : {1u,3u}) {
+                rig.state.pixel_samplers[0][0] = wrap | (2u << 3);
+                expect_f32(rig.draw(tex_at(0x13,-2.5f/32,0.5f/32)),{2,2,2,2},0,"mirrored texel center");
+                rig.state.pixel_samplers[0][0] = 2u | (wrap << 3);
+                expect_f32(rig.draw(tex_at(0x13,0.5f/32,-2.5f/32)),{64,64,64,64},0,"mirrored Y center");
+            }
+            rig.state.pixel_samplers[0][0] = 0;
+            auto words = tex_at(0x13,37.5f,1.5f/32);
+            words[13] &= ~(1u << 28);
+            expect_f32(rig.draw(words),{63,63,63,63},0,"texel units clamp repeat");
+            rig.state.pixel_samplers[0][0] = 1;
+            expect_f32(rig.draw(words),{63,63,63,63},0,"texel units mirror only once");
+            rig.state.pixel_samplers[0][0] = 0;
+            auto mixed = tex_at(0x13,37.5f,1.5f/32);
+            mixed[3] |= 1u << 10;
+            mixed.insert(mixed.end(),{words[12],words[13] | (7u << 9),words[14],0});
+            expect_f32(rig.draw(mixed),{48,63,63,63},0,"same sampler in normalized and texel units");
+        }
+        for (unsigned axis = 0; axis <= dim; ++axis) {
+            auto words = tex_at(0x13,axis == 0 ? 12.5f : 12.5f/32,axis == 1 ? 20.5f : 20.5f/32,0,axis == 2 ? 0 : 4);
+            words[13] &= ~(1u << (28+axis));
+            expect_f32(rig.draw(words),{652,652,652,652},0,"independent texture coordinate units");
+        }
+        if (dim == 2) {
+            auto filtered = [&](unsigned xy, unsigned z, float expected) {
+                rig.state.pixel_samplers[0][0] = (xy << 9) | (xy << 12) | (z << 15);
+                expect_f32(rig.draw(tex_at(0x13,0.25f,20.5f/32,0,0)),{expected,expected,expected,expected},0,"volume filter");
+            };
+            filtered(0,2,1160.f);
+            filtered(1,1,1671.5f);
+            filtered(1,0,1159.5f);
+            auto border = [&](unsigned mode, unsigned linear, float z, float expected) {
+                rig.state.pixel_samplers[0][0] = 2u | (mode << 6) | (linear << 9) | (linear << 12);
+                expect_f32(rig.draw(tex_at(0x13,z,20.5f/32,0,0)),{expected,expected,expected,expected},0,"volume border");
+            };
+            border(4,0,-2.f,640.f);
+            border(4,1,-2.f,320.f);
+            border(5,0,-2.f,3712.f);
+            border(5,1,-2.f,1856.f);
+            border(7,0,-0.375f,1664.f);
+            border(7,1,-0.0625f,640.f);
+            border(7,0,-2.f,0.f);
+            border(7,0,2.f,0.f);
+            rig.state.pixel_samplers[0][0] = 5u | (4u << 3) | (2u << 6);
+            expect_f32(rig.draw(tex_at(0x13,-0.25f,2.f,2)),{998,998,998,998},0,"volume offset before mirror");
+        }
+    }
+}
+
+void volume_mip_filter() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0x80e);
+    tex.surface.dim = 2;
+    tex.surface.depth = 8;
+    tex.surface.mip_levels = tex.view_num_mips = 3;
+    tex.view_num_slices = 1;
+    tex.component_map = 0;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned mip = 0; mip < 3; ++mip) {
+        const unsigned width = 32 >> mip;
+        for (unsigned z = 0; z < (8u >> mip); ++z) {
+            std::vector<uint8_t> data(width*width*4);
+            for (unsigned i = 0; i < width*width; ++i) {
+                const float value = 100*mip + 10*z + i%width;
+                std::memcpy(data.data()+i*4,&value,4);
+            }
+            gx2::write_level(tex.surface,mip,z,data);
+        }
+    }
+    // At 9/16 the point slice is 4, 2 or 1. X still interpolates between adjacent texels.
+    auto sample = [&](unsigned op, float lod, int bias, unsigned lo, unsigned hi, float want, unsigned mip = 1) {
+        auto &sampler = rig.state.pixel_samplers[0];
+        sampler[0] = (1u << 9) | (1u << 12) | (1u << 15) | (mip << 17);
+        sampler[1] = lo | (hi << 10) | (uint32_t(bias) << 20);
+        expect_f32(rig.draw(tex_at(op,9.f/16,lod,0,0,1)),{want,want,want,want},0,"volume mip filter");
+    };
+    for (unsigned op : {0x11,0x15}) {
+        sample(op,0.f,0,0,1023,57.5f);
+        sample(op,0.49f,0,0,1023,57.5f);
+        sample(op,0.493f,0,0,1023,128.5f);
+        sample(op,0.75f,0,0,1023,128.5f);
+        sample(op,1.f,64,0,1023,214.f);
+        sample(op,2.f,-64,0,1023,128.5f);
+        sample(op,0.f,0,64,1023,128.5f);
+        sample(op,2.f,0,0,64,128.5f);
+        sample(op,8.f,0,0,1023,214.f);
+        sample(op,2.f,0,64,1023,128.5f,0);
+        sample(op,1.f,0,0,1023,126.f,2);
+        sample(op,1.f,0,0,1023,128.5f);
+        auto &mode = rig.state.pixel_samplers[0][0];
+        mode |= 5u << 6;
+        const auto words = tex_at(op,9.f/16,1.f,24u << 10,0,1);
+        expect_f32(rig.draw(words),{118.5f,118.5f,118.5f,118.5f},0,"volume mip offset before mirror");
+    }
+    auto words = tex_at(0x11,9.f/16,0.f,31u << 10,0,1);
+    words[13] |= 16u << 21;
+    expect_f32(rig.draw(words),{118.5f,118.5f,118.5f,118.5f},0,"volume mip instruction bias and half offset");
+}
+
+void array_layers() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0x80e);
+    tex.surface.dim = 5;
+    tex.surface.depth = tex.view_num_slices = 4;
+    tex.view_num_mips = 1;
+    tex.component_map = 0;
+    gx2::calc_surface(tex.surface);
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        std::vector<uint8_t> data(32*32*4);
+        const float value = i + 1;
+        for (size_t j = 0; j < data.size(); j += 4) std::memcpy(data.data()+j,&value,4);
+        gx2::write_level(tex.surface,0,i,data);
+    }
+    auto sample = [&](unsigned op, float z, bool norm, unsigned wrap, float want, unsigned offset = 0) {
+        rig.state.pixel_samplers[0][0] = wrap << 6;
+        auto words = tex_at(op,z,0.5f,offset << 10,0);
+        if (!norm) words[13] &= ~(1u << 30);
+        expect_f32(rig.draw(words),{want,want,want,want},0,"array layer");
+    };
+    for (unsigned op = 0x10; op <= 0x17; ++op) {
+        sample(op,0.65f,true,0,3);
+        sample(op,0.5f,false,0,1);
+        sample(op,0.75f,false,0,1);
+        sample(op,0.75f,false,0,2,2);
+        sample(op,1.f,true,0,1);
+        sample(op,1.f,true,2,4);
+        sample(op,1.f,true,6,0);
+    }
+    tex.component_map = 0x00040405;
+    for (unsigned op : {0x18,0x1b,0x1c,0x1f}) {
+        rig.state.pixel_samplers[0][0] = (6u << 6) | (VK_COMPARE_OP_GREATER << 26);
+        auto words = tex_at(op,0.75f,1.5f,0,0,1);
+        words[13] &= ~(1u << 30);
+        expect_f32(rig.draw(words),{1,0,0,1},0,"array depth layer");
+        words[10] = f(4.f);
+        expect_f32(rig.draw(words),{1,0,0,1},0,"array depth border");
+    }
+}
+
+// Packed texels read c / (2^bits - 1).
+void packed_precision() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    struct Case { uint32_t format, texel; std::array<float,4> want; };
+    const Case cases[] = {
+        {0x08,23u | (49u << 5) | (19u << 11),{23/31.f,49/63.f,19/31.f,23/31.f}},
+        {0x0a,23u | (17u << 5) | (7u << 10) | (1u << 15),{23/31.f,17/31.f,7/31.f,1}},
+        {0x09,23u | (17u << 5) | (49u << 10),{23/31.f,17/31.f,49/63.f,23/31.f}},
+        {0x0b,7u | (11u << 4) | (2u << 8) | (13u << 12),{7/15.f,11/15.f,2/15.f,13/15.f}},
+        {0x0c,1u | (23u << 1) | (17u << 6) | (7u << 11),{1,23/31.f,17/31.f,7/31.f}},
+    };
+    for (const Case &c : cases) {
+        tex.surface = fixture_surface(0x20000,c.format);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,c.texel * 0x10001u);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const bool floats = rig.resources.native_packed_format(c.format,VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_R32G32B32A32_SFLOAT;
+        // LD, since some drivers filter packed formats at 8 bits.
+        expect_f32(rig.draw(tex_at(0x03,0,0)),c.want,floats ? 0 : 0x1p-24f,"packed texel");
+        if (c.format == 8 || c.format == 0x0a) {
+            tex.component_map = 0x01020001;
+            const std::array<float,4> swizzled{c.want[1],c.want[2],c.want[0],c.want[1]};
+            for (unsigned op : {0x03,0x13})
+                expect_f32(rig.draw(tex_at(op,0,0)),swizzled,op == 0x03 ? 0x1p-24f : 1.f/255,"swizzled packed point read");
+            tex.component_map = 0x00010203;
+        }
+    }
+}
+
+// A custom border takes the precision of the format: normalized channels round to their bits, integer channels
+// take round(b * max) of the clamped value and 32-bit integer channels read 0. Two-channel formats hold the
+// border alpha in their second channel. Format 0x0C stores red in its low bit.
+void border_formats() {
+    AluRig rig;
+    const uint32_t borders[4] = {f(0.25f),f(0.5f),f(0.75f),f(1)};
+    rig.regs.ps_borders = borders;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    rig.state.pixel_samplers[0][0] = 6u | (6u << 3) | (6u << 6) | (3u << 22);
+    struct Case { uint32_t format; std::array<uint32_t,4> want; };
+    const Case cases[] = {
+        {0x08,{f(8/31.f),f(32/63.f),f(23/31.f),f(8/31.f)}},
+        {0x0c,{0,f(16/31.f),f(23/31.f),f(1)}},
+        {0x07,{f(64/255.f),f(1),f(64/255.f),f(1)}},
+        {0x11a,{64,128,191,255}},
+        {0x31a,{32,64,95,127}},
+        {0x122,{0,0,0,0}},
+    };
+    for (const Case &c : cases) {
+        tex.surface = fixture_surface(0x20000,c.format);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const auto pixels = rig.draw(tex_at(0x10,-0.5f,0.5f));
+        std::array<uint32_t,4> got;
+        std::memcpy(got.data(),pixels.data(),16);
+        if (got == c.want) continue;
+        std::fprintf(stderr,"border of format %03X: %08x %08x %08x %08x\n",c.format,got[0],got[1],got[2],got[3]);
+        assert(false);
+    }
+}
+
+// Devices without customBorderColorWithoutFormat create custom borders for the view format, and devices
+// without custom borders take an integer border in the shader.
+void custom_border_view_format() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    // CLAMP_BORDER on every axis with a custom border.
+    const uint32_t words[3] = {6u | (6u << 3) | (6u << 6) | (3u << 22), 0, 0};
+    const auto resolved = resources.resolve_sampler(words,false,false,true,true,0x00010203u,{64,128,191,255},true,
+                                                    VK_FORMAT_R8G8B8A8_UINT);
+    if (!device.custom_border_color) {
+        assert(!resolved.hw_border && resolved.soft_border);
+        return;
+    }
+    assert(resolved.hw_border && !resolved.soft_border);
+    assert(resolved.key.format == (device.custom_border_color_without_format ? VK_FORMAT_UNDEFINED : VK_FORMAT_R8G8B8A8_UINT));
+    resources.sampler(resolved.key);
+    const auto packed = resources.resolve_sampler(words,true,false,false,true,0x00010203u,
+                                                  {f(0.25f),f(0.5f),f(0.75f),0},true,VK_FORMAT_B5G6R5_UNORM_PACK16);
+    assert(packed.hw_border && packed.key.format == VK_FORMAT_B5G6R5_UNORM_PACK16);
+    resources.sampler(packed.key);
+}
+
+// A lane that selects a channel the format does not store reads channel k mod n, in texels and in borders.
+void missing_channels() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    const uint32_t borders[4] = {f(0.2f),f(0.4f),f(0.6f),f(1)};
+    regs.ps_borders = borders;
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    struct Case { uint32_t format, word, map; float u; std::array<uint8_t,4> want; };
+    // Selectors 6 and 7 read the words 1 and 0, which a float view takes as 0.
+    const Case cases[] = {
+        {0x01,0x33333333u,0x00010203,0.5f,{51,51,51,51}}, {0x07,0x66336633u,0x00010203,0.5f,{51,102,51,102}},
+        {0x01,0x66666666u,0x00010203,-0.5f,{51,51,51,51}}, {0x01,0x33333333u,0x00070605,0.5f,{51,0,0,255}},
+        {0x01,0x66666666u,0x04000005,-0.5f,{0,255,255,255}},
+        {0x07,0x66336633u,0x01000400,-0.5f,{51,102,0,102}},
+        {0x09,0xffe0ffe0u,0x00010203,0.5f,{0,255,255,0}},
+    };
+    for (const Case &c : cases) {
+        tex.component_map = c.map;
+        tex.surface = fixture_surface(0x20000,c.format);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,c.word);
+        resources.invalidate(tex.surface.image,tex.surface.image_size);
+        // CLAMP_BORDER on every axis with the custom border.
+        state.pixel_samplers[0][0] = 6u | (6u << 3) | (6u << 6) | (3u << 22);
+        write_ps(regs,tex_at(0x10,c.u,0.5f));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),c.want);
+    }
+}
+
+// GET_TEXTURE_RESINFO returns a zero size for a mip outside the view.
+void resinfo_out_of_range() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0x1a);
+    tex.surface.mip_levels = 2;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    auto bits = [](const std::vector<uint8_t> &pixels) {
+        std::array<uint32_t,4> out;
+        std::memcpy(out.data(),pixels.data(),16);
+        return out;
+    };
+    // The mip is 0 from source select 4, or the bits of 2.0 in R1.y.
+    assert((bits(rig.draw(tex_at(0x05,0,0))) == std::array<uint32_t,4>{32,32,0,1}));
+    assert((bits(rig.draw(tex_at(0x05,0,0,0,4,5))) == std::array<uint32_t,4>{16,16,0,1}));
+    for (const auto &[w, want] : {std::pair{4u,std::array<uint32_t,4>{32,32,0,2}}, std::pair{1u,std::array<uint32_t,4>{0,0,0,2}}}) {
+        const auto got = bits(rig.draw(tex_at(0x04,0,2,0,4,w)));
+        if (got == want) continue;
+        std::fprintf(stderr,"RESINFO mip select %u: %u %u %u %u\n",w,got[0],got[1],got[2],got[3]);
+        assert(false);
+    }
+    tex.view_num_mips = 1;
+    const float black[4] = {};
+    const auto supported = rig.resources.supported_samples(VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    for (unsigned aa : {1u,2u}) {
+        const unsigned samples = 1u << aa;
+        if (!(supported & samples)) continue;
+        tex.surface = fixture_surface(0x50000+aa*0x10000,0x1a,aa);
+        rig.raster.clear_color(tex.surface,0,0,black);
+        assert((bits(rig.draw(tex_at(0x04,0,0))) == std::array<uint32_t,4>{32,32,0,1}));
+        assert((bits(rig.draw(tex_at(0x04,0,0,0,4,5))) == std::array<uint32_t,4>{0,0,0,1}));
+        assert((bits(rig.draw(tex_at(0x05,0,0,0,4,5))) == std::array<uint32_t,4>{32,32,0,samples}));
+        assert((bits(rig.draw(tex_at(0x05,0,2,0,4,1))) == std::array<uint32_t,4>{0,0,0,samples}));
+    }
+}
+
+void texture_zero_selects() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned op : {0x03,0x13}) {
+        for (uint32_t mask : {0x06070405u,0x07060504u,0x06070405u}) {
+            tex.component_map = mask;
+            const auto pixels = rig.draw(tex_at(op,0,0));
+            const std::array<uint32_t,4> expected = {0,0,mask == 0x07060504u ? f(1) : 0,mask == 0x06070405u ? f(1) : 0};
+            assert(std::memcmp(pixels.data(),expected.data(),16) == 0);
+        }
+    }
+    rig.state.pixel_texture_set[0] = false;
+    for (uint32_t op : {9,10,13,14}) {
+        auto words = tex_at(op,2.f,3.f);
+        words[13] = 1u | ((1u | (7u << 3) | (5u << 6) | (4u << 9)) << 9) | (15u << 28);
+        words[4] = 1u << 15;
+        expect_f32(rig.draw(words),{0,3,1,0},0,"TEX zero result selectors");
+        auto &tex = rig.state.pixel_textures[0];
+        rig.state.pixel_texture_set[0] = true;
+        tex.view_num_mips = tex.view_num_slices = 1;
+        for (unsigned format : {0x11a,0x1a,0x31a,0x11a}) {
+            tex.surface = fixture_surface(0x20000,format);
+            const auto pixels = rig.draw(words);
+            const std::array<uint32_t,4> want{0,f(3),op == 9 || format == 0x1a ? f(1) : 1u,0};
+            assert(std::memcmp(pixels.data(),want.data(),16) == 0);
+        }
+        rig.state.pixel_texture_set[0] = false;
+    }
+}
+
 void fragment_position_w() {
     AluRig rig;
     constexpr uint32_t fetch = fs+0x100, shader = vs+0x100, data = positions+0x100;
@@ -2667,6 +3380,454 @@ void fragment_position_w() {
     rig.state.attrib_buffers[0] = {data,48,16};
     rig.regs.ps[2] = (1u << 28) | (1u << 8) | 1;
     expect_f32(rig.draw({0,export_rgba | 0x6dbu}),{2,2,2,2},0,"fragment position W");
+}
+
+void native_texture_views() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned format : {1,5,8,0x1a,0x21a,0x806,0x816,0x81e,0x820,0x823}) {
+        tex.surface = fixture_surface(0x20000,format);
+        for (unsigned map : {0x00010203u,0x01000201u,0x06070405u}) {
+            tex.component_map = map;
+            assert(rig.resources.classify(tex) == gx2::abi::ViewClass{});
+        }
+    }
+    tex.component_map = 0x00010203;
+    for (unsigned format : {1,0x806,0x10d,0x81e,0x820,0x823}) {
+        tex.surface = fixture_surface(0x20000,format);
+        auto &rejected = latte::feature_stats().features[{"unsupported GX2 shadow texture format",0}];
+        const auto before = rejected;
+        write_ps(rig.regs,tex_at(0x1b,0,0));
+        rig.raster.draw(rig.state,4,3,0,0,0,1);
+        rig.raster.flush();
+        assert(rejected == before + 1);
+    }
+}
+
+void cube_face_index() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000);
+    tex.surface.dim = 3;
+    tex.surface.depth = tex.view_num_slices = 6;
+    gx2::calc_surface(tex.surface);
+    tex.view_num_mips = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned face = 0; face < 6; ++face)
+        gx2::write_level(tex.surface,0,face,std::vector<uint8_t>(32*32*4,face*51));
+    expect_f32(rig.draw(tex_at(0x03,0,0,0,5)),{0.2f,0.2f,0.2f,0.2f},0x1p-26f,"integer cube face load");
+    std::vector<uint8_t> ramp(32*32*4);
+    for (unsigned i = 0; i < ramp.size(); ++i) ramp[i] = ((i / 4) % 32) * 8;
+    gx2::write_level(tex.surface,0,0,ramp);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    const float filtered = 34.f/255;
+    expect_f32(rig.draw(tex_at(0x0F,1.f+4.751f/32,1.5f)),{filtered,filtered,filtered,filtered},1.f/255,"cube gather with point sampler");
+    const float boundary = 160.f/255;
+    expect_f32(rig.draw(tex_at(0x13,1.625f,1.5f)),{boundary,boundary,boundary,boundary},0x1p-24f,"cube interior texel boundary");
+    for (float index : {1.75f,1.984375f,1.9921875f,2.f}) {
+        const float expected = index < 1.9921875f ? 0.2f : 0.4f;
+        expect_f32(rig.draw(tex_at(0x13,index,1.5f,0,0)),{expected,expected,expected,expected},0x1p-25f,"cube face index");
+    }
+}
+
+void gather_filter_precision() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    for (unsigned format : {0x1a,0x21a}) {
+        tex.surface = fixture_surface(0x20000,format);
+        gpu_word(tex.surface.image,format == 0x1a ? 0u : 0x81u);
+        gpu_word(tex.surface.image+4,format == 0x1a ? 255u : 127u);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const float want = format == 0x1a ? 1.f/64 : -1.f + 2.f/64;
+        rig.state.pixel_samplers[0][0] = 0;
+        expect_f32(rig.draw(tex_at(0x0f,(0.5f+1.f/64)/32,0.5f/32)),{want,0,0,0},0,"8-bit gather precision");
+        rig.state.pixel_samplers[0][0] = 4 | (4 << 3) | (1 << 9) | (1 << 12);
+        expect_f32(rig.draw(tex_at(0x13,(0.5f+1.f/64)/32,0.5f/32)),{want,0,0,0},0,"8-bit border precision");
+        rig.state.pixel_samplers[0][0] = (1 << 9) | (1 << 12);
+        expect_f32(rig.draw(tex_at(0x13,(0.5f+1.f/64)/32,0.5f/32)),{want,0,0,0},1.f/255,"8-bit native filter precision");
+    }
+    rig.state.pixel_samplers[0][0] = 4 | (4 << 3) | (1 << 9) | (1 << 12);
+    tex.surface = fixture_surface(0x20000,0x1a);
+    gpu_word(tex.surface.image,0);
+    gpu_word(tex.surface.image+4,1);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    expect_f32(rig.draw(tex_at(0x13,(0.5f+4.f/64)/32,0.5f/32)),{1.f/(16*255),0,0,0},0x1p-30f,
+               "fractional UNORM8 border sample");
+    for (unsigned format : {1,0x201}) {
+        tex.surface = fixture_surface(0x20000,format);
+        gpu_word(tex.surface.image,format == 1 ? 255u : 127u);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const float want = 0.5f + 1.f/64;
+        expect_f32(rig.draw(tex_at(0x13,1.f/64/32,0.5f/32)),{want,want,want,want},0,"scalar half border");
+    }
+}
+
+void normalized_filters() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,5);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0;
+    rig.state.pixel_texture_set[0] = true;
+    rig.state.pixel_samplers[0][0] = (1u << 9) | (1u << 12);
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0xffff0000u);
+    for (float c : {1.f/64,15.f/64,0.25f,0.5f}) {
+        expect_f32(rig.draw(tex_at(0x13,(0.5f+c)/32,0.5f/32)),{c,c,c,c},1.f/65535,"UNORM16 linear filter");
+    }
+    gpu_word(tex.surface.image,3112u);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    rig.state.pixel_samplers[0][0] = 0;
+    const float c = 3112.f / 65535.f;
+    expect_f32(rig.draw(tex_at(0x13,0,0)),{c,c,c,c},0x1p-28f,"UNORM16 point precision");
+    rig.state.pixel_samplers[0][0] = (1u << 9) | (1u << 12);
+    for (unsigned format : {0x205,0x0c,0x19}) {
+        tex.surface = fixture_surface(0x20000,format);
+        tex.component_map = format == 0x0c ? 0x01010101 : 0;
+        if (format == 0x19) {
+            gpu_word(tex.surface.image,0);
+            gpu_word(tex.surface.image+4,1023);
+        } else {
+            gpu_word(tex.surface.image,format == 0x205 ? 0x7fff0000 : 62u << 16);
+        }
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        expect_f32(rig.draw(tex_at(0x13,0.75f/32,0.5f/32)),{0.25f,0.25f,0.25f,0.25f},1.f/255,"normalized linear filter");
+    }
+    tex.surface = fixture_surface(0x20000,0x08);
+    gpu_word(tex.surface.image,0x07e0f81fu);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    tex.component_map = 0x01000201;
+    expect_f32(rig.draw(tex_at(0x13,0.75f/32,0.5f/32)),{0.25f,0.75f,0.75f,0.25f},1.f/255,"swizzled RGB565 filter");
+    tex.component_map = 0x00010200;
+    expect_f32(rig.draw(tex_at(0x13,0.75f/32,0.5f/32)),{0.75f,0.25f,0.75f,0.75f},1.f/255,"remapped RGB565 filter");
+}
+
+void filtered_depth_comparison() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0;
+    rig.state.pixel_texture_set[0] = true;
+    rig.state.pixel_samplers[0][0] = (VK_COMPARE_OP_LESS << 26) | (1u << 9) | (1u << 12);
+    for (unsigned format : {5,0x11}) {
+        tex.surface = fixture_surface(0x20000,format);
+        for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0);
+        gpu_word(tex.surface.image,format == 5 ? 0xffffu : 0xffffffu);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const float d = 0.75f * 0.75f;
+        expect_f32(rig.draw(tex_at(0x1b,0.75f/32,0.75f/32)),{d,d,d,d},0,"filtered depth comparison");
+    }
+}
+
+void float_texture_bits() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    auto check = [&](uint32_t format, uint32_t word, float expected) {
+        tex.surface = fixture_surface(0x20000,format);
+        gpu_word(tex.surface.image,word);
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        for (unsigned op : {0x03,0x13}) {
+            uint32_t got;
+            std::memcpy(&got,rig.draw(tex_at(op,0,0)).data(),4);
+            if (std::isnan(expected)) assert(std::isnan(std::bit_cast<float>(got)));
+            else assert(got == f(expected));
+        }
+    };
+    check(0x806,0x7e15,NAN);
+    check(0x806,0xbc00,-1.f);
+    check(0x80e,0x7fc01234,NAN);
+    for (unsigned format : {0x80e,0x81e,0x823}) check(format,0x80800001,std::bit_cast<float>(0x80800001u));
+}
+
+// RESINFO of a 1D texture returns no height.
+void resinfo_1d() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    tex.view_num_slices = 1;
+    tex.surface = fixture_surface(0x20000,0x1a);
+    tex.surface.dim = 0;
+    tex.surface.height = 1;
+    gx2::calc_surface(tex.surface);
+    gpu_word(tex.surface.image,0xffffffffu);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    rig.state.pixel_samplers[0][0] = 6u | (6u << 3);
+    expect_f32(rig.draw(tex_at(0x13,0.5f/32,-2.f)),{1,1,1,1},0,"1D ignores Y border");
+    expect_f32(rig.draw(tex_at(0x13,-2.f,0.5f)),{0,0,0,0},0,"1D keeps X border");
+    std::array<uint32_t,4> got;
+    std::memcpy(got.data(),rig.draw(tex_at(0x04,0,0)).data(),16);
+    assert((got == std::array<uint32_t,4>{32,0,0,1}));
+
+    // The Y result for a 1D array counts visible layers, even for a slice view.
+    tex.surface.dim = 4;
+    tex.surface.depth = 8;
+    gx2::calc_surface(tex.surface);
+    for (uint32_t count : {8u, 3u, 1u}) {
+        tex.view_first_slice = count == 8 ? 0 : 2;
+        tex.view_num_slices = count;
+        std::memcpy(got.data(),rig.draw(tex_at(0x04,0,2,0,4,4)).data(),16);
+        assert((got == std::array<uint32_t,4>{32,count,0,1}));
+        std::memcpy(got.data(),rig.draw(tex_at(0x04,0,2,0,4,1)).data(),16);
+        assert((got == std::array<uint32_t,4>{0,0,0,1}));
+    }
+}
+
+// TEX leaves a lane with DST_SEL 6 unchanged.
+void tex_dst_sel6() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000,0x01);
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,~0u);
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    // SAMPLE writes R0, then a second SAMPLE writes R0 with DST_SEL (6, 1, 6, 0).
+    auto words = tex_at(0x10,0.5f,0.5f);
+    words[3] |= 1u << 10;
+    words.insert(words.end(),{words[12], (6u | (5u << 3) | (6u << 6) | (4u << 9)) << 9 | (0xfu << 28), words[14], 0});
+    const auto pixels = rig.draw(words);
+    std::array<uint32_t,4> got;
+    std::memcpy(got.data(),pixels.data(),16);
+    const std::array<uint32_t,4> want{f(1),f(1),f(1),0};
+    if (got != want) {
+        std::fprintf(stderr,"DST_SEL 6: %08x %08x %08x %08x\n",got[0],got[1],got[2],got[3]);
+        assert(false);
+    }
+}
+
+// GATHER4 of a color format with more than one channel returns a bilinear sample at level 0, or the nearest
+// texel for integer formats.
+void gather4_filters() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    rig.state.pixel_samplers[0][0] = 0;
+    // Texel (x, y) holds (x, y, 0, 7). (1.25, 1.75) texels sit 3/4 of the way from texel 0 to 1 across and 1/4
+    // of the way from texel 1 to 2 down; texel (1, 1) is the nearest.
+    for (const uint32_t format : {0x23u, 0x11au}) {
+        tex.surface = fixture_surface(0x20000,format);
+        const uint32_t bytes = format == 0x23u ? 16 : 4;
+        for (uint32_t y = 0; y < 32; ++y)
+            for (uint32_t x = 0; x < 32; ++x) {
+                const uint32_t at = tex.surface.image + bytes*(y*tex.surface.pitch + x);
+                if (format == 0x23u) {
+                    for (uint32_t k = 0; k < 4; ++k) gpu_word(at + 4*k,f(std::array{float(x),float(y),0.f,7.f}[k]));
+                } else {
+                    gpu_word(at,x | (y << 8) | (7u << 24));
+                }
+            }
+        rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+        const auto pixels = rig.draw(tex_at(0x0F,1.25f/32,1.75f/32));
+        std::array<uint32_t,4> got;
+        std::memcpy(got.data(),pixels.data(),16);
+        const std::array<uint32_t,4> want = format == 0x23u ? std::array{f(0.75f),f(1.25f),0u,f(7)}
+                                                             : std::array<uint32_t,4>{1,1,0,7};
+        if (got == want) continue;
+        std::fprintf(stderr,"GATHER4 format %03X: %08x %08x %08x %08x\n",format,got[0],got[1],got[2],got[3]);
+        assert(false);
+    }
+    // The filter rounds the position to 1/64 texel and takes its taps from the rounded position: 1.8 texels
+    // weighs texel 2 by 19/64, and 2.495 texels rounds onto texel 2.
+    tex.surface = fixture_surface(0x20000,0x23);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x)
+            for (uint32_t k = 0; k < 4; ++k)
+                gpu_word(tex.surface.image + 16*(y*tex.surface.pitch + x) + 4*k,f(std::array{float(x),float(y),0.f,7.f}[k]));
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    expect_f32(rig.draw(tex_at(0x0F,1.8f/32,2.495f/32)),{1 + 19/64.f,2,0,7},0,"GATHER4 filter weights");
+    // The same through CLAMP_BORDER with a custom border, which devices without custom borders filter in the shader.
+    const uint32_t borders[4] = {f(0.25f),f(0.5f),f(0.75f),f(1)};
+    rig.regs.ps_borders = borders;
+    rig.state.pixel_samplers[0][0] = 6u | (6u << 3) | (6u << 6) | (3u << 22);
+    expect_f32(rig.draw(tex_at(0x0F,1.8f/32,2.495f/32)),{1 + 19/64.f,2,0,7},0,"GATHER4 filter weights in border mode");
+    rig.state.pixel_samplers[0][0] = 0;
+    rig.regs.ps_borders = nullptr;
+}
+
+// A point sample in CLAMP_HALF_BORDER (4) or MIRROR_ONCE_HALF_BORDER (5) reads the edge texel past the edge, and
+// mode 5 mirrors the texel index: u = -0.75 on 32 texels reads texel 23.
+void half_border_points() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000,0x0e);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),f(float(x + 1)));
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    for (const auto &[mode, u, want] : {std::tuple{4u,1.5f,32.f}, std::tuple{5u,1.5f,32.f}, std::tuple{5u,-0.75f,24.f}}) {
+        rig.state.pixel_samplers[0][0] = mode | (mode << 3) | (mode << 6);
+        expect_f32(rig.draw(tex_at(0x10,u,0.5f)),{want,want,want,want},0,"half border point");
+    }
+    // The texel index rounds u * width before it adds the offset: 0.7f * 10 is 7.0, and the -3 texel offset
+    // reads texel 4 (value 5), where a fused 6.99999988 - 3 would read texel 3.
+    tex.surface.width = 10;
+    gx2::calc_surface(tex.surface);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 10; ++x) gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),f(float(x + 1)));
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    rig.state.pixel_samplers[0][0] = 4u | (4u << 3) | (4u << 6);
+    expect_f32(rig.draw(tex_at(0x10,0.7f,0.5f,uint32_t(-6) & 31u)),{5,5,5,5},0,"half border point offset");
+}
+
+// LD offsets are in half texels like SAMPLE ones, but an odd offset reads offset >> 1 texels away: from
+// texel 5, offsets 1, 3, -1 and -3 read texels 5, 6, 4 and 3.
+void ld_odd_offsets() {
+    AluRig rig;
+    auto &tex = rig.state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    tex.component_map = 0x00010203;
+    rig.state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000,0x0e);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),f(float(x)));
+    rig.resources.invalidate(tex.surface.image,tex.surface.image_size);
+    for (const auto &[offset, want] : {std::pair{1,5.f}, std::pair{3,6.f}, std::pair{-1,4.f}, std::pair{-3,3.f}}) {
+        const auto pixels = rig.draw(tex_at(0x03,std::bit_cast<float>(5),0,uint32_t(offset) & 31u));
+        expect_f32(pixels,{want,want,want,want},0,"LD odd offset");
+    }
+    for (uint32_t op : {0x13u, 0x17u}) {
+        expect_f32(rig.draw(tex_at(op,(5.f - 1.f/128)/32,0.5f)),{4,4,4,4},0,"LZ below texel boundary");
+        expect_f32(rig.draw(tex_at(op,(5.f + 1.f/128)/32,0.5f)),{5,5,5,5},0,"LZ above texel boundary");
+    }
+}
+
+// MIRROR_ONCE_HALF_BORDER (5) and MIRROR_ONCE_BORDER (7) mirror [-1, 0] onto [0, 1] before the border.
+// Linear taps past the edge in mode 5 take half the border, as in CLAMP_HALF_BORDER (4).
+void mirror_once_borders() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &tex = state.pixel_textures[0];
+    tex.view_num_mips = tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    tex.surface = fixture_surface(0x20000);
+    // Column x holds (8x + 4, 0, 0, 255).
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x)
+            gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),(8*x + 4) | (255u << 24));
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    tex.component_map = 0x00010203;
+    struct Case { uint32_t mode; bool linear; float u; uint8_t red; };
+    const Case cases[] = {
+        {7,false,-2.5f/32,20}, {7,false,-1.25f,0}, {7,true,-0.25f/32,4}, {7,true,-1.25f,0},
+        {5,false,-2.5f/32,20}, {5,true,-2.5f/32,20}, {5,true,-1.25f,126}, {4,true,1.25f,126},
+    };
+    for (const Case &c : cases) {
+        // Opaque black border; y and z clamp to the last texel.
+        state.pixel_samplers[0][0] = c.mode | (2u << 3) | (2u << 6) | (c.linear ? (1u << 9) | (1u << 12) : 0u) | (1u << 22);
+        write_ps(regs,tex_at(0x10,c.u,0.5f/32));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{c.red,0,0,255});
+    }
+    // Linear magnification with point minification: SAMPLE_L at LOD 0 blends texels 0 and 1 at their shared edge,
+    // and at LOD 1 picks texel 1.
+    state.pixel_samplers[0][0] = 7 | (2u << 3) | (2u << 6) | (1u << 9) | (1u << 17) | (1u << 22);
+    state.pixel_samplers[0][1] = 64u << 10;
+    for (const auto &[lod, red] : {std::pair{4u,uint8_t(8)}, std::pair{5u,uint8_t(12)}}) {
+        write_ps(regs,tex_at(0x11,1/32.f,0.5f/32,0,4,lod));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{red,0,0,255});
+    }
+}
+
+// Odd TEX offsets move the coordinates by half a texel of the sampled level, not of level 0.
+void mip_half_texel_offsets() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // Texel x of the 32x32 level 0 and of the 16x16 level 1 holds x & 1.
+    auto &tex = state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0xe);
+    tex.surface.mip_levels = 2;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) gpu_word(tex.surface.image + 4*(y*tex.surface.pitch + x),f(float(x & 1)));
+    const uint32_t pitch1 = tex.surface.mipmap_size / 4 / 16;
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x) gpu_word(tex.surface.mipmaps + 4*(y*pitch1 + x),f(float(x & 1)));
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    resources.invalidate(tex.surface.mipmaps,tex.surface.mipmap_size);
+    tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    tex.component_map = 0x00040405;
+    state.pixel_texture_set[0] = true;
+    // Point filters with a maximum LOD of one.
+    state.pixel_samplers[0][0] = 1u << 17;
+    state.pixel_samplers[0][1] = 64u << 10;
+    const auto &out = state.color_buffers[0].surface;
+    // SAMPLE_L at LOD 1 (select 5): +0.5 texel moves 0.6 to texel 1, -0.5 moves 1.4 to texel 0.
+    struct Case { float u; uint32_t half; uint8_t red; };
+    for (const Case &c : {Case{0.6f,1,255}, Case{1.4f,31,0}}) {
+        write_ps(regs,tex_at(0x11,c.u/16,0.5f/16,c.half,4,5));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{c.red,0,0,255});
+    }
+    // Sample either side of the nearest-mip transition without relying on the driver's tie rule.
+    for (auto [level,red] : {std::pair{0.49f,255u},std::pair{0.51f,0u}}) {
+        write_ps(regs,tex_at(0x11,0.6f/16,level,0,4,1));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{uint8_t(red),0,0,255});
+    }
+    // A MAX_LOD of 0, or no mip filter, samples level 0 at LOD 1, where +0.5 texel moves 0.3 to 0.8, still texel 0.
+    for (const auto &sampler : {std::array<uint32_t,2>{1u << 17, 0}, std::array<uint32_t,2>{0, 64u << 10}}) {
+        state.pixel_samplers[0][0] = sampler[0];
+        state.pixel_samplers[0][1] = sampler[1];
+        write_ps(regs,tex_at(0x11,0.3f/32,0.5f/32,1,4,5));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        expect_rgba(rec.readback(resources.drawn_color(out)),{0,0,0,255});
+    }
+    state.pixel_samplers[0][0] = 1u << 17;
+    state.pixel_samplers[0][1] = 64u << 10;
+    // R1 = gl_FragCoord, and SAMPLE reads (R1.xy + 0.2) / 16, which computes LOD 1. Pixel x lands at x + 0.7
+    // on level 1, which +0.5 texel moves to texel x + 1.
+    regs.ps[2] = (1u << 8) | (1u << 10);
+    write_ps(regs,{
+        3, (8u << 26) | (5u << 18), 10, 1u << 23, 0, export_rgba,
+        alu_w0(1,0,253,0,false), alu_op2(0x00,2,0), alu_w0(1,1,253,0,true), alu_op2(0x00,2,1), f(0.2f), 0,
+        alu_w0(2,0,253,0,false), alu_op2(0x01,2,0), alu_w0(2,1,253,0,true), alu_op2(0x01,2,1), f(1/16.f), 0,
+        0, 0,
+        0x10 | (2u << 16), (0x688u << 9) | (0xfu << 28), 1u | (1u << 23) | (4u << 26) | (4u << 29), 0,
+    });
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    const auto pixels = rec.readback(resources.drawn_color(out));
+    assert(pixels.size() == 32*32*4);
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        const uint8_t red = (i/4 % 32 + 1) & 1 ? 255 : 0;
+        if (pixels[i] != red || pixels[i+1] || pixels[i+2] || pixels[i+3] != 255) {
+            std::fprintf(stderr,"pixel %zu is %u,%u,%u,%u, expected %u,0,0,255\n",i/4,pixels[i],pixels[i+1],pixels[i+2],pixels[i+3],red);
+            assert(false);
+        }
+    }
 }
 }
 
@@ -2691,6 +3852,7 @@ void hardware_measurements(latte::Processor &cp) {
     hw::alpha_to_mask();
     hw::tex_lod_bias();
     hw::compare_results();
+    hw::unorm_compare_refs();
     hw::blend_bypass(cp);
     hw::predicate_destination();
     hw::nop_destination();
@@ -2711,12 +3873,40 @@ void hardware_measurements(latte::Processor &cp) {
     hw::reciprocal_ff();
     hw::minmax_nan();
     hw::output_clamp();
+    hw::coarse_gradients();
+    hw::get_lod();
     hw::alpha_to_mask_register(cp);
+    hw::gather4_taps();
+    hw::gather4_filters();
+    hw::border_component_maps();
+    hw::missing_channels();
+    hw::border_formats();
+    hw::custom_border_view_format();
+    hw::packed_precision();
     hw::integer_reciprocals();
     hw::max4_reduction();
     hw::scaled_muladd_ieee();
     hw::multiply_lit();
+    hw::array_layers();
+    hw::volume_mip_filter();
+    hw::texture_coordinate_units();
+    hw::depth_texel_scale();
+    hw::integer_formats();
+    hw::resinfo_out_of_range();
+    hw::resinfo_1d();
+    hw::float_texture_bits();
+    hw::filtered_depth_comparison();
+    hw::normalized_filters();
+    hw::texture_zero_selects();
     hw::fragment_position_w();
+    hw::native_texture_views();
+    hw::cube_face_index();
+    hw::gather_filter_precision();
+    hw::tex_dst_sel6();
+    hw::half_border_points();
+    hw::ld_odd_offsets();
+    hw::mirror_once_borders();
+    hw::mip_half_texel_offsets();
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -2811,7 +4001,7 @@ void cpu_target_write(latte::Processor &cp, bool same_value) {
     sample_texel(cp, image, target, 40);
     expect_scan(fixture_surface(target), {value,value,value,value});
     sample_texel(cp, image, target, 40, 1);
-    expect_scan(fixture_surface(target), {value,0,0,255});
+    expect_scan(fixture_surface(target), {value,value,value,value});
     sample_texel(cp,image,target,40,0x1a,true);
     expect_scan(fixture_surface(target), {0,255,0,255});
 }
@@ -3144,7 +4334,7 @@ void target_format_alias(latte::Processor &cp) {
     std::fill_n(MEM(source),uint32_t(fixture_surface(source).image_size),uint8_t(23));
     submit_triangle(cp,true,0,source,false);
     sample_texel(cp,source,target,32,1,true);
-    expect_scan(fixture_surface(target),{255,0,0,255});
+    expect_scan(fixture_surface(target),{255,255,255,255});
 
     // A narrower texture needs a copy. Reusing it flushes the preceding textured draw.
     auto wide = fixture_surface(0x20000);
@@ -5326,6 +6516,24 @@ void draw_address_lookups(latte::Processor &cp) {
     const unsigned calls = mapped_calls - before;
     std::printf("%u mapped_memory calls in %u identical draws\n", calls, draws);
     assert(states.draws == 2 + draws && calls <= 2 * draws);
+    auto check_addresses = states.check;
+    uint32_t expected_format = 0x21A;
+    states.check = [&](const gx2::State &state) {
+        assert(state.color_set[0] && uint32_t(state.color_buffers[0].surface.format) == expected_format);
+    };
+    submit(cp, {0x280A0/4, (1 << 12) | (0x1A << 2), 0xC0012D00, 3, 2}, false);
+    expected_format = 0x1F;
+    submit(cp, {0x280A0/4, 0x1F << 2, 0xC0012D00, 3, 2}, false);
+    assert(states.draws == 4 + draws);
+    for (uint32_t format : {0x11u, 0x1Bu, 0x1Cu}) {
+        states.check = [&](const gx2::State &state) {
+            assert(state.pixel_texture_set[0] && state.pixel_textures[0].surface.format == (format | 0x100));
+        };
+        submit(cp, {0x38004/4, (format << 26) | 31, 0x38010/4, (0x688u << 16) | 0x100, 0xC0012D00, 3, 2}, false);
+    }
+    assert(states.draws == 7 + draws);
+    states.check = check_addresses;
+    submit(cp, {0x38004/4, (0x1Au << 26) | 31, 0x38010/4, 0x688u << 16}, false);
     // A low address that resolved to itself follows the MEM1 alias once that is mapped.
     expected_vs = 0x1000;
     submit(cp, {0x28858 / 4, 0x1000 >> 8, 0xC0012D00, 3, 2}, false);
@@ -6366,6 +7574,26 @@ void texture_alias_reuse() {
     auto &device = display::open_vulkan().device;
     Recorder recorder(device);
     Resources resources(device,recorder);
+    if (device.optimal_features(VK_FORMAT_A2R10G10B10_UNORM_PACK32) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+        gx2::Texture tex{};
+        tex.surface = fixture_surface(0x1C000, 0x1B);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = 0x03020100;
+        auto target = resources.color(tex.surface);
+        recorder.clear(target.image, {1,0,0,1});
+        resources.written(tex.surface);
+        assert(resources.sample(tex).image == target.image);
+        resources.store_surface(tex.surface);
+        uint32_t word;
+        std::memcpy(&word, MEM(0x1C000), 4);
+        assert(word == 0xFFC00003);
+        gpu_word(0x1C000, 0x00000FFC);
+        resources.guest_changed(0x1C000, 4, 0, 0, true);
+        auto reloaded = resources.sample(tex);
+        auto bytes = recorder.readback_plane(reloaded.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4, ReadbackReason::Internal);
+        std::memcpy(&word, bytes.data(), 4);
+        assert(word == 0x3FF);
+    }
     auto sample = [&](unsigned width) {
         gx2::Texture texture{};
         texture.surface = fixture_surface(0x18000);
@@ -6898,7 +8126,7 @@ void anisotropic_samplers() {
     for (const uint32_t wrap : {0u, 4u}) {
         auto key = [&](const uint32_t *base, bool compare = false) {
             const uint32_t words[3] = {base[0] | wrap | (wrap << 3), base[1], base[2]};
-            return wrap ? resources.resolve_sampler(words,true,compare,false,false,0x00010203u,nullptr).key
+            return wrap ? resources.resolve_sampler(words,true,compare,false,false,0x00010203u,{},true).key
                         : Resources::plain_sampler_key(words,true,compare,false);
         };
         assert(anisotropy() == 1);
@@ -8083,12 +9311,27 @@ void formats_and_indices() {
     restarted(1,0,1,{0,1,2,3,4,5,6,7,8,9,10,11,12,13});
     assert(latte::restarted_geometry_vertices(restarts,6,R,0) == V({0,1,2, 2,1,3, 4,5,6, 7,8,9, 9,8,10, 9,10,11}));
     assert(latte::restarted_geometry_vertices(restarts,4,R,2) == V({2,3,4, 6,7,8, 9,10,11}));
+    for (uint32_t format : {1u, 7u, 8u, 0x1Au, 0x11Cu, 0x81Cu}) {
+        const unsigned channels = gx2::vk::guest_channels(format);
+        uint32_t expected = 0;
+        for (unsigned i = 0; i < 4; ++i) expected = (expected << 8) | (i % channels);
+        assert(gx2::vk::component_swizzle(format, 0x00010203) == expected);
+    }
+    assert(gx2::vk::component_swizzle(0x111, 0x07060302) == 0x04050100);
+    assert(gx2::vk::component_swizzle(0x011, 0x07060302) == 0x04040100);
     assert((latte::expand_packed({0xE3}, 3) == std::vector<uint8_t>{255,0,255,255}));
     assert((latte::expand_packed({0xF1}, 2) == std::vector<uint8_t>{17,255,0,255}));
     assert((latte::expand_packed({0x1F,0x80}, 10) == std::vector<uint8_t>{255,0,0,255}));
     assert((latte::expand_packed({0xF0,0xF0}, 11) == std::vector<uint8_t>{0,255,0,255}));
     assert((latte::expand_packed({0x1F,0xFC}, 9) == std::vector<uint8_t>{255,0,255,255}));
     assert((latte::expand_packed({1,0}, 12) == std::vector<uint8_t>{255,0,0,0}));
+    {
+        // 0x09 texel (23, 17, 49) as 23/31, 17/31, 49/63 and alpha 1.
+        const auto floats = latte::expand_packed_float({0x37, 0xC6}, 9);
+        float v[4];
+        std::memcpy(v, floats.data(), 16);
+        assert(floats.size() == 16 && v[0] == 23 / 31.f && v[1] == 17 / 31.f && v[2] == 49 / 63.f && v[3] == 1);
+    }
     assert((latte::expand_rgb({10,20,30,40,50,60}, 0x2C) == std::vector<uint8_t>{10,20,30,255,40,50,60,255}));
     for (unsigned fmt : {0x2D, 0x2E, 0x30}) {
         unsigned bytes = fmt == 0x30 ? 4 : 2;
@@ -8460,8 +9703,11 @@ void rectangle(latte::Processor &cp) {
             pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
             auto *p = pixels.data() + 4*(16*32+16);
             int red = fmt <= 0x33 ? (variant ? 59 : 132) : (variant ? 129 : 64);
-            assert(std::abs(int(p[0])-red) <= 1 && p[1] == (fmt == 0x35 ? (variant ? 255 : 127) : 0));
-            assert(!p[2] && p[3] == 255);
+            // BC4 and BC5 fill the lanes they lack from channel k mod n.
+            assert(std::abs(int(p[0])-red) <= 1);
+            if (fmt == 0x34) assert(p[1] == p[0] && p[2] == p[0] && p[3] == p[0]);
+            else if (fmt == 0x35) assert(p[1] == (variant ? 255 : 127) && p[2] == p[0] && p[3] == p[1]);
+            else assert(!p[1] && !p[2] && p[3] == 255);
         }
     }
     // The compression pass writes one integer pixel per BC block into a 32x16 allocation.
@@ -9273,6 +10519,59 @@ void texel_pipe_parity() {
         ++cases;
     }
 
+    for (uint32_t format : {0x1Bu, 0x11Bu})
+    for (uint32_t mode : {1u, 2u, 4u}) {
+        auto s = surface(format, mode, 13, 7, 1, 1);
+        fill(base, s.image_size);
+        const auto level = TexelLevel::of(s, 0);
+        const auto vk_format = guest_format(format);
+        assert(component_swizzle(format, 0x00010203) == (format == 0x1B ? 0x03020100u : 0x03000102u));
+        assert(component_swizzle(format, 0x03040500) == (format == 0x1B ? 0x00040503u : 0x02040503u));
+        const auto conversion = TexelPipe::conversion(*level, vk_format, VK_IMAGE_ASPECT_COLOR_BIT);
+        assert(conversion == TexelConversion::RotateA2);
+        uint32_t width, height;
+        auto expected = gx2::read_level(s, 0, 0, width, height);
+        for (size_t i = 0; i < expected.size(); i += 4) {
+            uint32_t word;
+            std::memcpy(&word, expected.data() + i, 4);
+            word = (word >> 2) | (word << 30);
+            std::memcpy(expected.data() + i, &word, 4);
+        }
+        auto image = color_image(vk_format, width, height, 1, 1);
+        recorder.take_activity();
+        assert(pipe.upload(*level, 0, level_bytes(s, 0), *conversion, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        expect_no_readback();
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4, ReadbackReason::Internal) == expected);
+        const auto copy = relocated(s);
+        const uint32_t bytes = gx2::surface_level_info(s, 0).size;
+        fill(level_base(copy, 0), bytes);
+        auto [buffer, slice] = tiled_buffer(std::span(ram + level_base(copy, 0), bytes));
+        recorder.take_activity();
+        assert(pipe.tile(image, 0, 0, *level, 0, slice, bytes));
+        expect_no_readback();
+        gx2::write_level(copy, 0, 0, gx2::read_level(s, 0, 0, width, height));
+        const auto actual = recorder.readback_storage(slice, bytes, ReadbackReason::Internal);
+        assert(std::equal(actual.begin(), actual.end(), ram + level_base(copy, 0)));
+        cases += 2;
+    }
+
+    // Packed color widened to RGBA32F, as latte::expand_packed_float does.
+    for (uint32_t format : {0x02u, 0x08u, 0x09u, 0x0au, 0x0bu, 0x0cu})
+    for (auto size : sizes) {
+        auto s = surface(format, 4, size.width, size.height, 1, 1);
+        fill(base, s.image_size);
+        auto image = color_image(VK_FORMAT_R32G32B32A32_SFLOAT, size.width, size.height, 1, 1);
+        const auto level = TexelLevel::of(s, 0);
+        assert(TexelPipe::conversion(*level, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT) == TexelConversion::Rgba32f);
+        uint32_t width, height;
+        const auto expected = latte::expand_packed_float(gx2::read_level(s, 0, 0, width, height), format);
+        recorder.take_activity();
+        assert(pipe.upload(*level, 0, level_bytes(s, 0), TexelConversion::Rgba32f, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        expect_no_readback();
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 16, ReadbackReason::Internal) == expected);
+        ++cases;
+    }
+
     // Depth: random guest words whose depth is within 0 to 1, as D32 copies require.
     auto fill_depth = [&](const gx2::Surface &s) {
         const uint32_t format = s.format & 63;
@@ -9292,8 +10591,9 @@ void texel_pipe_parity() {
     auto depth_z = [](uint32_t format, const uint8_t *p) {
         switch (format) {
         case 5: return (p[0] | uint32_t(p[1]) << 8) / 65535.f;
-        case 0x11: case 0x12: {
+        case 0x811: case 0x11: case 0x12: {
             const uint32_t packed = p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16;
+            if (format == 0x811) return float(packed);
             return format == 0x12 ? latte::unpack_depth24_float(packed) : packed / 16777215.f;
         }
         default: {
@@ -9310,26 +10610,46 @@ void texel_pipe_parity() {
                                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         return (properties.optimalTilingFeatures & needed) == needed;
     };
-    for (uint32_t format : {0x11u, 0x12u, 0x1cu})
+    for (uint32_t format : {0x11u, 0x12u, 0x1cu, 0x811u, 0x13u})
     for (uint32_t mode : {2u, 4u})
     for (auto size : sizes) {
         auto s = surface(format, mode, size.width, size.height, 1, 1);
         fill_depth(s);
         const uint32_t stride = gx2::format_bits(format) / 8;
-        // Sampled as color: depth and stencil / 255 as floats.
+        // FLOAT_D24_S8 keeps both channels in their integer range.
         auto image = color_image(VK_FORMAT_R32G32_SFLOAT, size.width, size.height, 1, 1);
         const auto level = TexelLevel::of(s, 0);
         uint32_t width, height;
         const auto rows = gx2::read_level(s, 0, 0, width, height);
         std::vector<uint8_t> expected(size_t(width) * height * 8);
         for (size_t i = 0; i < size_t(width) * height; ++i) {
-            const float rg[2] = {depth_z(format, rows.data() + i * stride), rows[i * stride + (stride == 8 ? 4 : 3)] / 255.f};
+            const auto *p = rows.data() + i * stride;
+            const float rg[2] = {format == 0x13 ? p[0] / 255.f : depth_z(format, p),
+                                 format == 0x13 ? depth_z(0x11,p+1) : p[stride == 8 ? 4 : 3] / (format == 0x811 ? 1.f : 255.f)};
             std::memcpy(expected.data() + i * 8, rg, 8);
         }
         recorder.take_activity();
         assert(pipe.upload(*level, 0, level_bytes(s, 0), TexelConversion::DepthStencil, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
         expect_no_readback();
         assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 8, ReadbackReason::Internal) == expected);
+        ++cases;
+        if (format == 0x12 || format == 0x811 || format == 0x13) continue;
+        const uint32_t bytes = format == 0x11 ? 8 : 4;
+        const auto vk_format = guest_format(format | 0x100);
+        auto integers = color_image(vk_format, width, height, 1, 1);
+        auto conversion = TexelPipe::conversion(*level, vk_format, VK_IMAGE_ASPECT_COLOR_BIT);
+        assert(conversion && vk_format == (format == 0x11 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32_UINT));
+        expected.resize(size_t(width) * height * bytes);
+        for (size_t i = 0; i < size_t(width) * height; ++i) {
+            uint32_t w;
+            std::memcpy(&w, rows.data() + i * stride + (stride - 4), 4);
+            uint32_t lanes[]{format == 0x11 ? w & 0xFFFFFFu : w & 255u, w >> 24};
+            std::memcpy(expected.data() + i * bytes, lanes, bytes);
+        }
+        recorder.take_activity();
+        assert(pipe.upload(*level, 0, level_bytes(s, 0), *conversion, integers, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0));
+        expect_no_readback();
+        assert(recorder.readback_plane(integers, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bytes, ReadbackReason::Internal) == expected);
         ++cases;
     }
     for (VkFormat image_format : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM}) {
@@ -9660,6 +10980,7 @@ int main(int argc, char **argv) {
                 shadow_draws();
                 depth_component_maps();
                 shadow_border_colors();
+                swizzled_border_kinds();
                 depth_as_r16();
             }
             else if (name == "color-array-views") { target_array_views(false); texel_reinterpret_gpu(); mip_texel_reinterpret_gpu(); depth_sampled_as_color(); }

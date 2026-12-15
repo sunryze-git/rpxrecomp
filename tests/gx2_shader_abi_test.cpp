@@ -2506,6 +2506,27 @@ void test_sparse_mrt_and_typed_sampling() {
     std::puts("gx2_shader_abi_test: sparse MRT outputs and typed bindless sampling passed");
 }
 
+// For each SPIR-V value, whether it is computed from an FClamp (bit 0) and from a Floor (bit 1) through
+// arithmetic, selects, composites and extended instructions.
+std::vector<uint8_t> clamp_floor_sources(const std::vector<uint32_t> &spirv) {
+    static const std::set<spv::Op> kFlow = {
+        spv::Op::OpFAdd, spv::Op::OpFSub, spv::Op::OpFMul, spv::Op::OpFDiv, spv::Op::OpSelect, spv::Op::OpPhi,
+        spv::Op::OpCompositeExtract, spv::Op::OpCompositeConstruct, spv::Op::OpBitcast, spv::Op::OpCopyObject,
+        spv::Op::OpExtInst};
+    std::vector<uint8_t> from(spirv[3]);
+    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
+        const auto *inst = spirv.data() + i;
+        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+        if (!kFlow.contains(op)) continue;
+        uint8_t f = 0;
+        if (op == spv::Op::OpExtInst) f = (inst[4] == GLSLstd450FClamp ? 1 : 0) | (inst[4] == GLSLstd450Floor ? 2 : 0);
+        for (uint32_t n = op == spv::Op::OpExtInst ? 5 : 3; n < (inst[0] >> 16); ++n)
+            if (inst[n] < from.size()) f |= from[inst[n]];
+        from[inst[2]] |= f;
+    }
+    return from;
+}
+
 void test_array_shadow_and_cube_index() {
     ProgramBuilder pb;
     pb.add_cf(0, 0);
@@ -2538,23 +2559,22 @@ void test_array_shadow_and_cube_index() {
         assert(ps.reflection.textures[1].comparison);
         run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
         if (emitter == gx2::abi::SpirvEmitter::Direct) {
-            // The reference is the clamped value when the texture record asks for the clamp.
-            std::vector<bool> clamped(ps.spirv[3]), selected(ps.spirv[3]);
+            // Only the optional clamp feeds the comparison reference.
+            const auto from = clamp_floor_sources(ps.spirv);
             bool implicit = false, explicit_lod = false;
             for (size_t i = 5; i < ps.spirv.size(); i += ps.spirv[i] >> 16) {
                 const auto *inst = ps.spirv.data() + i;
                 const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
-                if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp)
-                    clamped[inst[2]] = true;
-                if (op == spv::Op::OpSelect && clamped[inst[4]])
-                    selected[inst[2]] = true;
                 if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
-                    assert(selected[inst[5]]);
+                    assert(from[inst[5]] == 1);
                     implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
                     explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
                 }
             }
             assert(implicit && explicit_lod);
+        } else {
+            assert(ps.glsl.find("c.w = clamp(c.w, 0.0, 1.0);") != std::string::npos);
+            assert(ps.glsl.find("unorm_dref") == std::string::npos);
         }
     }
 }
@@ -2905,17 +2925,15 @@ void test_vertex_depth_invariance() {
     }
 }
 
-// Count Direct SPIR-V instructions and check every Dref can take the clamped reference.
+// Check every Direct Dref uses the optional clamp without rounding to a depth code.
 std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv) {
     std::map<spv::Op, unsigned> counts;
-    std::vector<bool> clamped(spirv[3]), selected(spirv[3]);
+    const auto from = clamp_floor_sources(spirv);
     for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
         const auto *inst = spirv.data() + i;
         const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
-        if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp) clamped[inst[2]] = true;
-        if (op == spv::Op::OpSelect && clamped[inst[4]]) selected[inst[2]] = true;
         if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod)
-            assert(selected[inst[5]]);
+            assert(from[inst[5]] == 1);
         ++counts[op];
     }
     return counts;
@@ -2988,7 +3006,9 @@ void test_shadow_lod_and_query_ops() {
             auto ps_ops = count_texture_ops(ps_spirv);
             assert(ps_ops[spv::Op::OpImageSampleDrefImplicitLod] == 3);
             assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 7);
-            assert(ps_ops[spv::Op::OpImageQueryLod] >= 3);
+            // Cube queries use the sampler. Planar queries measure the two gradients.
+            assert(ps_ops[spv::Op::OpImageQueryLod] >= 1);
+            assert(ps_ops[spv::Op::OpDPdxFine] >= 2 && ps_ops[spv::Op::OpDPdyFine] >= 2);
             // Vertex compares use an explicit LOD, and GET_LOD has no derivatives to query.
             auto vs_ops = count_texture_ops(vs_spirv);
             assert(vs_ops[spv::Op::OpImageSampleDrefImplicitLod] == 0);
@@ -3025,7 +3045,7 @@ void test_half_texel_offsets() {
     vc[3] = {ViewDim::Cube, NumericClass::Float, ViewAspect::Color, false};
     struct Op { uint32_t op, unit; int x, y, z; bool normalized; };
     auto offset = [](int v) { return uint32_t(v) & 31u; };
-    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter) {
+    auto translate = [&](std::span<const Op> ops, bool with_offsets, gx2::abi::SpirvEmitter emitter, bool minor = false) {
         ProgramBuilder pb;
         pb.add_cf(0, 0);
         pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
@@ -3040,13 +3060,14 @@ void test_half_texel_offsets() {
         uint32_t regs[41]{};
         gx2::abi::StageCompileOptions options{};
         options.emitter = emitter;
+        options.minor_axis = minor;
         gx2::PsTranslateInput in{};
         in.code = code.data(); in.size = uint32_t(code.size());
         in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
         return gx2::translate_ps(in, options);
     };
     auto approximated = [](const gx2::TranslatedPs &ps) {
-        return std::find(ps.unsupported.begin(), ps.unsupported.end(), "PS fractional or cube TEX offset") != ps.unsupported.end();
+        return std::find(ps.unsupported.begin(), ps.unsupported.end(), "PS cube TEX offset") != ps.unsupported.end();
     };
     auto has_float = [](const std::vector<uint32_t> &spirv, float value) {
         for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
@@ -3068,19 +3089,42 @@ void test_half_texel_offsets() {
         if (!ps.error.empty()) std::fprintf(stderr, "half texel offsets: %s\n", ps.error.c_str());
         assert(ps.error.empty() && !approximated(ps));
         run_spirv_val(ps.spirv, direct ? "half_texel_offset_direct" : "half_texel_offset_shaderc");
+        auto minor = translate(ops, true, emitter, true);
+        assert(minor.error.empty() && minor.reflection.textures == ps.reflection.textures);
+        run_spirv_val(minor.spirv, direct ? "minor_axis_direct" : "minor_axis_shaderc");
+        // The three textures with odd offsets ask for the sampler LOD limits in their records.
+        assert(std::count_if(ps.reflection.textures.begin(), ps.reflection.textures.end(),
+                             [](const auto &t) { return t.half_offset; }) == 3);
+        const Op volume[] = {{0x11,2}, {0x15,2}, {0x13,2}, {0x06,2}};
+        const auto mixed = translate(volume, false, emitter);
+        assert(mixed.error.empty());
+        run_spirv_val(mixed.spirv, direct ? "volume_lod_direct" : "volume_lod_shaderc");
+        const auto &uses = mixed.reflection.textures;
+        assert(uses.size() == 2 && uses[0].explicit_volume_lod && !uses[0].lod_query);
+        assert(!uses[1].explicit_volume_lod && uses[1].lod_query);
+        assert(count_texture_ops(mixed.spirv)[spv::Op::OpImageSampleExplicitLod] == 3);
         if (direct) {
             auto base = translate(ops, false, emitter);
             assert(base.error.empty());
-            // Each normalized odd offset reads the base level size; unnormalized reads already did.
+            // SAMPLE_L already needs the level size for independent volume filtering.
             auto with = count_texture_ops(ps.spirv), without = count_texture_ops(base.spirv);
+            auto flagged = count_texture_ops(minor.spirv);
+            assert(with[spv::Op::OpDPdxFine] == 0 && flagged[spv::Op::OpDPdxFine] == 4);
+            assert(flagged[spv::Op::OpImageSampleExplicitLod] == with[spv::Op::OpImageSampleExplicitLod] + 3);
+            assert(flagged[spv::Op::OpImageSampleDrefExplicitLod] == with[spv::Op::OpImageSampleDrefExplicitLod] + 1);
             assert(with[spv::Op::OpImageQuerySizeLod] == without[spv::Op::OpImageQuerySizeLod] + 3);
+            assert(with[spv::Op::OpImageQueryLevels] == without[spv::Op::OpImageQueryLevels] + 3);
+            assert(with[spv::Op::OpImageQueryLod] == without[spv::Op::OpImageQueryLod] + 3);
             assert(with[spv::Op::OpFAdd] >= without[spv::Op::OpFAdd] + 7);
             assert(has_float(ps.spirv, 0.5f) && has_float(ps.spirv, -0.5f));
         } else {
             assert(ps.glsl.find("c.xy += vec2(0.5, -0.5) / vec2(textureSize(") != std::string::npos);
             assert(ps.glsl.find("c.xy += vec2(0.5, 0.5) / vec2(textureSize(") != std::string::npos);
             assert(ps.glsl.find("c.z += -0.5 / float(textureSize(") != std::string::npos);
-            assert(ps.glsl.find("c.xy += vec2(-0.5, 0.0);") != std::string::npos);
+            assert(ps.glsl.find("c.xy += vec2(-0.5, 0.0) / vec2(textureSize(") != std::string::npos);
+            assert(ps.glsl.find("uint lod_lim = tr.map.y >> 8u;") != std::string::npos);
+            assert(ps.glsl.find("minorAxis ? minorBiased :\n#endif\ntextureQueryLod(") != std::string::npos);
+            assert(ps.glsl.find("clamp(volumeLod + float(int(tr.map.w) >> 20) / 64.0, lod_lo,") != std::string::npos);
             assert(ps.glsl.find("ivec2(1,-1)") != std::string::npos);
         }
         // Cube offsets are still approximated.
@@ -3088,6 +3132,154 @@ void test_half_texel_offsets() {
         assert(approximated(translate(cube, true, emitter)));
     }
     std::puts("gx2_shader_abi_test: half texel TEX offsets passed");
+}
+
+// The module's declarations and the functions whose names start with one of `names`.
+std::vector<uint32_t> functions_named(const std::vector<uint32_t> &spirv, std::initializer_list<std::string_view> names) {
+    std::map<uint32_t, std::string> name_of;
+    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16)
+        if ((spirv[i] & 0xffff) == uint32_t(spv::Op::OpName))
+            name_of[spirv[i + 1]] = reinterpret_cast<const char *>(spirv.data() + i + 2);
+    std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
+    bool keep = true;
+    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
+        const auto op = static_cast<spv::Op>(spirv[i] & 0xffff);
+        if (op == spv::Op::OpFunction) {
+            const std::string &name = name_of[spirv[i + 2]];
+            keep = std::any_of(names.begin(), names.end(), [&](std::string_view n) { return name.starts_with(n); });
+        }
+        if (keep) out.insert(out.end(), spirv.begin() + i, spirv.begin() + i + (spirv[i] >> 16));
+    }
+    return out;
+}
+
+// The software border rounds uv * size before it adds the texel offset, so no FAdd of its texel positions
+// reads a contractable FMul.
+void test_border_position_contraction() {
+    gx2::abi::ViewClass vc[16]{};
+    vc[0] = {gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Color, false};
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        ProgramBuilder pb;
+        pb.add_cf(0, 0);
+        pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+        std::vector<uint32_t> tex;
+        push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
+        tex[2] |= 2u | (uint32_t(-2) & 31u) << 5;
+        pb.words[0] = pb.append_qwords(tex);
+        pb.words[1] = cf_tex(1);
+        auto code = pb.bytes();
+        uint32_t regs[41]{};
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        gx2::PsTranslateInput in{};
+        in.code = code.data(); in.size = uint32_t(code.size());
+        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        const auto ps = gx2::translate_ps(in, options);
+        assert(ps.error.empty());
+        const auto border = functions_named(ps.spirv, {"border_coord", "border_level_vk"});
+        assert(border.size() > ps.spirv.size() / 8 && !SpvValues(border).add_of_product(false));
+    }
+    std::puts("gx2_shader_abi_test: border texel positions passed");
+}
+
+// Integer 2D views read their custom border through the software border where the device has no hardware one.
+void test_integer_soft_border() {
+    using gx2::abi::NumericClass;
+    gx2::abi::ViewClass vc[16]{};
+    vc[0] = {gx2::abi::ViewDim::D2, NumericClass::UInt, gx2::abi::ViewAspect::Color, false};
+    vc[1] = {gx2::abi::ViewDim::D2, NumericClass::SInt, gx2::abi::ViewAspect::Color, false};
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        ProgramBuilder pb;
+        pb.add_cf(0, 0);
+        pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+        std::vector<uint32_t> tex;
+        push_tex_sample(tex, 0x10, 0, 0, 0, 1, true);
+        push_tex_sample(tex, 0x11, 1, 1, 0, 2, true);
+        pb.words[0] = pb.append_qwords(tex);
+        pb.words[1] = cf_tex(2);
+        auto code = pb.bytes();
+        uint32_t regs[41]{};
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        gx2::PsTranslateInput in{};
+        in.code = code.data(); in.size = uint32_t(code.size());
+        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        const auto ps = gx2::translate_ps(in, options);
+        assert(ps.error.empty());
+        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
+        run_spirv_val(ps.spirv, direct ? "integer_soft_border_direct" : "integer_soft_border_shaderc");
+        for (const char *name : {"border_level_vk_U", "border_level_vk_S"})
+            assert(!direct || functions_named(ps.spirv, {name}).size() > functions_named(ps.spirv, {}).size());
+        for (const char *call : {"t = border_point_vk_U(tr.image_slot, c.xy,", "t = border_point_vk_S(tr.image_slot, c.xy,"})
+            assert(direct || ps.glsl.find(call) != std::string::npos);
+    }
+    std::puts("gx2_shader_abi_test: integer soft borders passed");
+}
+
+// GATHER4 reads its mode from the texture record: a view component, or the tap average for float views.
+void test_gather4_modes() {
+    using gx2::abi::ViewDim;
+    using gx2::abi::NumericClass;
+    using gx2::abi::ViewAspect;
+    gx2::abi::ViewClass vc[16]{};
+    vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
+    vc[1] = {ViewDim::D2, NumericClass::UInt, ViewAspect::Color, false};
+    vc[2] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
+    ProgramBuilder pb;
+    pb.add_cf(0, 0);
+    pb.add_cf(cf_export_lo(0, 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+    std::vector<uint32_t> tex;
+    push_tex_sample(tex, 0x0F, 0, 0, 0, 1);
+    push_tex_sample(tex, 0x0F, 1, 1, 0, 2);
+    push_tex_sample(tex, 0x10, 2, 2, 0, 3);
+    push_tex_sample(tex, 0x10, 0, 0, 0, 4);
+    pb.words[0] = pb.append_qwords(tex);
+    pb.words[1] = cf_tex(4);
+    auto code = pb.bytes();
+    uint32_t regs[41]{};
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        gx2::PsTranslateInput in{};
+        in.code = code.data(); in.size = uint32_t(code.size());
+        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        auto ps = gx2::translate_ps(in, options);
+        if (!ps.error.empty()) std::fprintf(stderr, "gather4 modes: %s\n", ps.error.c_str());
+        assert(ps.error.empty());
+        const auto &uses = ps.reflection.textures;
+        assert(uses.size() == 4 && uses[0].gather && uses[1].gather && !uses[2].gather && !uses[3].gather);
+        assert(uses[0].texture_unit == uses[3].texture_unit && uses[0].record_index != uses[3].record_index);
+        run_spirv_val(ps.spirv, direct ? "gather4_modes_direct" : "gather4_modes_shaderc");
+        if (direct) {
+            // Each gather picks one of four components; only the float one can average or filter all four, and
+            // only it has a software border helper, which averages its own four taps. Both pick the nearest tap.
+            auto ops = count_texture_ops(ps.spirv);
+            assert(ops[spv::Op::OpSwitch] == 2 && ops[spv::Op::OpImageGather] == 24 && ops[spv::Op::OpDot] == 8);
+        } else {
+            assert(ps.glsl.find("case 4u: tg = vec4(dot(") != std::string::npos);
+            assert(ps.glsl.find("case 4u:") == ps.glsl.rfind("case 4u:"));
+            assert(ps.glsl.find(", 0).zxyw; break;") != std::string::npos);
+            const auto border_call = ps.glsl.find("t = border_gather_vk(tr.image_slot, c.xy, ivec2(0), tr.map.x >> 8");
+            assert(border_call != std::string::npos && border_call == ps.glsl.rfind("t = border_gather_vk("));
+        }
+    }
+    std::puts("gx2_shader_abi_test: GATHER4 modes passed");
+}
+
+void test_view_class_keys() {
+    using namespace gx2::abi;
+    std::array<bool, 1024> seen{};
+    for (auto dim : {ViewDim::D2, ViewDim::D2Array, ViewDim::Cube, ViewDim::D3, ViewDim::CubeArray})
+        for (auto numeric : {NumericClass::Float, NumericClass::SInt, NumericClass::UInt})
+            for (auto aspect : {ViewAspect::Color, ViewAspect::Depth, ViewAspect::Stencil})
+                for (unsigned flags = 0; flags < 8; ++flags) {
+                    ViewClass view{dim, numeric, aspect, bool(flags & 1), bool(flags & 2), bool(flags & 4)};
+                    if (!view.is_valid()) continue;
+                    const auto key = view.pack();
+                    assert(key < seen.size() && !seen[key]);
+                    seen[key] = true;
+                }
 }
 
 void test_cube_array_sampling() {
@@ -6406,6 +6598,10 @@ int main(int argc, char **argv) {
     test_sin_cos_reduction();
     test_shadow_lod_and_query_ops();
     test_half_texel_offsets();
+    test_border_position_contraction();
+    test_integer_soft_border();
+    test_gather4_modes();
+    test_view_class_keys();
     test_cube_array_sampling();
     test_msaa_depth_fetch_sample_zero();
     test_msaa_color_filtered_use();

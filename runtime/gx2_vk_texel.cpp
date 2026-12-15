@@ -22,7 +22,8 @@ bool depth_stencil(uint32_t base) { return base == 0x11 || base == 0x12 || base 
 uint32_t out_bytes(TexelConversion conversion, uint32_t bpp) {
     switch (conversion) {
     case TexelConversion::Raw: return bpp / 8;
-    case TexelConversion::DepthStencil: return 8;
+    case TexelConversion::DepthStencil: case TexelConversion::DepthStencilUint: return 8;
+    case TexelConversion::Rgba32f: return 16;
     default: return 4;
     }
 }
@@ -52,6 +53,7 @@ std::optional<TexelLevel> TexelLevel::of(const Surface &s, uint32_t mip, bool de
         info.pitch = s.pitch;
     TexelLevel level;
     level.format = s.format & 63;
+    level.scaled_d24s8 = s.format == 0x811;
     level.bpp = info.bpp;
     level.width = std::max<uint32_t>(s.width >> mip, 1);
     level.height = std::max<uint32_t>(s.height >> mip, 1);
@@ -101,13 +103,22 @@ std::optional<TexelConversion> TexelPipe::conversion(const TexelLevel &level, Vk
     const uint32_t base = level.format;
     const bool packed = latte::packed_widths(base)[0] != 0;
     if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (base == 0x1b && (image_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+                             image_format == VK_FORMAT_A2B10G10R10_UINT_PACK32)) return TexelConversion::RotateA2;
         if (packed) {
-            if (base == 11 && image_format == VK_FORMAT_A4B4G4R4_UNORM_PACK16) return TexelConversion::Raw;
+            if (native_packed(base, image_format)) return TexelConversion::Raw;
             if (image_format == VK_FORMAT_R8G8B8A8_UNORM || image_format == VK_FORMAT_R8G8B8A8_SRGB)
                 return TexelConversion::Rgba8;
+            if (image_format == VK_FORMAT_R32G32B32A32_SFLOAT) return TexelConversion::Rgba32f;
+            return std::nullopt;
+        }
+        if (base == 0x13) {
+            if (image_format == VK_FORMAT_R32G32_SFLOAT) return TexelConversion::DepthStencil;
             return std::nullopt;
         }
         if (depth_stencil(base)) {
+            if (base == 0x11 && image_format == VK_FORMAT_R32G32_UINT) return TexelConversion::DepthStencilUint;
+            if (base == 0x1c && image_format == VK_FORMAT_R32_UINT) return TexelConversion::StencilUint;
             if (image_format == VK_FORMAT_R32G32_SFLOAT) return TexelConversion::DepthStencil;
             if (image_format == VK_FORMAT_R32_SFLOAT) return TexelConversion::DepthFloat;
             return std::nullopt;
@@ -227,12 +238,14 @@ bool TexelPipe::loads(const TexelLevel &level, uint32_t slice, VkDeviceSize tile
                       const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip, uint32_t layer) const {
     const auto &info = image->info;
     const bool depth = conversion == TexelConversion::DepthStencil || conversion == TexelConversion::DepthFloat ||
-        conversion == TexelConversion::DepthUnorm24;
+        conversion == TexelConversion::DepthUnorm24 || conversion == TexelConversion::DepthStencilUint ||
+        conversion == TexelConversion::StencilUint;
     return (info.aspects & aspect) && mip < info.mips && layer < info.layers && slice < level.slices &&
         info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
         std::max(1u, image->extent.width >> mip) == level.width && std::max(1u, image->extent.height >> mip) == level.height &&
-        (conversion != TexelConversion::Rgba8 || level.bpp <= 16) &&
-        (!depth || depth_stencil(level.format) || level.format == 5 || level.format == 0x0e) &&
+        ((conversion != TexelConversion::Rgba8 && conversion != TexelConversion::Rgba32f) || level.bpp <= 16) &&
+        (!depth || depth_stencil(level.format) || level.format == 5 || level.format == 0x0e ||
+         (level.format == 0x13 && conversion == TexelConversion::DepthStencil && aspect == VK_IMAGE_ASPECT_COLOR_BIT)) &&
         VkDeviceSize(slice + 1) * level.slice_bytes <= tiled_bytes && tiled_bytes <= UINT32_MAX;
 }
 
@@ -240,6 +253,10 @@ void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress ti
                      TexelConversion conversion, const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip,
                      uint32_t layer, bool stencil) {
     const auto &info = image->info;
+    // A shadow upload copies X8_D24. The guest stencil byte already occupies the ignored high bits.
+    if (conversion == TexelConversion::DepthUnorm24 && level.format == 0x11 &&
+        !(info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        conversion = TexelConversion::Raw;
     stencil = stencil && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && depth_stencil(level.format) &&
         conversion != TexelConversion::Raw && (info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     const VkDeviceSize hi = std::min(slice_range(level, slice).second, tiled_bytes);
@@ -252,18 +269,25 @@ void TexelPipe::load(const TexelLevel &level, uint32_t slice, VkDeviceAddress ti
     case TexelConversion::Raw:
         detile_into(level, slice, tiled, hi, linear, pitch);
         break;
-    case TexelConversion::Rgba8: {
+    case TexelConversion::RotateA2:
+    case TexelConversion::Rgba8:
+    case TexelConversion::Rgba32f: {
+        const uint32_t flags = (level.depth_order ? abi::kConvFlagDepthOrder : 0u) |
+                               (conversion == TexelConversion::Rgba32f ? abi::kConvFlagFloatOut : 0u);
         const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, level.format,
-            0, level.depth_order ? abi::kConvFlagDepthOrder : 0u, level.pitch, pitch, level.tile_mode, level.swizzle,
+            0, flags, level.pitch, pitch, level.tile_mode, level.swizzle,
             level.padded_height, level.slice_bytes, uint32_t(hi), uint32_t(linear.size), tiled, linear.slice.address);
         dispatch(kUnpackPacked, job, pixel_groups(level.width, level.height));
         break;
     }
     default: {
         const auto out = conversion == TexelConversion::DepthStencil ? TexelDepthOut::DepthStencilFloats
+            : conversion == TexelConversion::DepthStencilUint ? TexelDepthOut::DepthStencilUint
+            : conversion == TexelConversion::StencilUint ? TexelDepthOut::StencilUint
             : conversion == TexelConversion::DepthFloat ? TexelDepthOut::Float : TexelDepthOut::Unorm24;
         const uint32_t flags = (level.depth_order ? abi::kConvFlagDepthOrder : 0u) | (stencil ? abi::kConvFlagWriteStencil : 0u);
-        const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, level.format,
+        const uint32_t src_format = level.scaled_d24s8 && conversion == TexelConversion::DepthStencil ? 0x811u : level.format;
+        const auto job = pack_conversion_job(abi::KernelId::DetileToLinear, level.width, level.height, slice, src_format,
             uint32_t(out), flags, level.pitch, pitch, level.tile_mode, level.swizzle, level.padded_height,
             level.slice_bytes, uint32_t(hi), uint32_t(linear.size), tiled, linear.slice.address);
         dispatch(kUnpackDepth, job, pixel_groups((level.width + 3) / 4, level.height));
@@ -327,7 +351,8 @@ bool TexelPipe::tile(const ImagePtr &image, uint32_t mip, uint32_t layer, const 
     barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    const auto flags = level.bpp | (level.depth_order ? abi::kConvFlagDepthOrder : 0u);
+    const auto flags = level.bpp | (level.depth_order ? abi::kConvFlagDepthOrder : 0u) |
+                       (level.format == 0x1b ? abi::kConvFlagRotateA2 : 0u);
     const auto d = pack_conversion_dispatch(abi::KernelId::TileFromLinear, level.width, level.height, slice, level.format,
         level.format, flags, pitch, level.pitch, level.tile_mode, level.swizzle, level.padded_height, level.slice_bytes,
         uint32_t(linear.size), uint32_t(tiled_bytes), linear.slice.address, tiled.address);
@@ -432,7 +457,7 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
     }
     const bool depth = image->info.aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
     const auto aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    const auto conversion = depth ? TexelPipe::conversion(level, image->format, aspect) : TexelConversion::Raw;
+    const auto conversion = depth || level.format == 0x1b ? TexelPipe::conversion(level, image->format, aspect) : TexelConversion::Raw;
     const bool tiled_ok = depth
         ? !mip && level.depth_order && tiles_depth(image->format, level.format) && layer < image->info.layers &&
           slice < level.slices && image->info.samples == VK_SAMPLE_COUNT_1_BIT &&
