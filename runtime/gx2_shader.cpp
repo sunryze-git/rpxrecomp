@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace gx2 {
@@ -113,6 +114,35 @@ const char kChannels[] = "xyzw";
 // The integer shifts (0x70 to 0x72) sit in this range but run in the vector units: the title's
 // shaders compute int(x) + (int(y) << 1) with the shift read back from PV and the conversion from PS.
 bool is_scalar_only(uint32_t op) { return op >= 0x61 && op <= 0x79 && (op < 0x70 || op > 0x72); }
+
+// OP2 operations with integer results, which the console leaves unchanged by OMOD and CLAMP.
+bool int_result_op(uint32_t op) {
+    return (op >= 0x0C && op <= 0x0F) || op == 0x15 || op == 0x16 || op == 0x18 || (op >= 0x30 && op <= 0x3F) ||
+           op == 0x60 || op == 0x6B || (op >= 0x70 && op <= 0x79);
+}
+
+// Inputs and invalid classes of unary_special in kAluHelpers, per OP2 opcode. invalid: 1 for negative
+// inputs, 2 for infinities.
+struct UnarySpecial { uint32_t at_zero = 0; bool keep_sign = false; uint8_t invalid = 0; };
+std::optional<UnarySpecial> unary_special(uint32_t op) {
+    switch (op) {
+    case 0x10: return UnarySpecial{0, false, 2};                            // FRACT
+    case 0x11: case 0x12: case 0x13: case 0x14: return UnarySpecial{0, true}; // TRUNC, CEIL, RNDNE, FLOOR
+    case 0x61: return UnarySpecial{0x3F800000u};                              // EXP_IEEE
+    case 0x62: return UnarySpecial{0xFF7FFFFFu, false, 1};                  // LOG_CLAMPED
+    case 0x63: return UnarySpecial{0xFF800000u, false, 1};                  // LOG_IEEE
+    case 0x64: return UnarySpecial{0x7F7FFFFFu, true};                        // RECIP_CLAMPED
+    case 0x65: return UnarySpecial{0, true};                                  // RECIP_FF
+    case 0x66: return UnarySpecial{0x7F800000u, true};                        // RECIP_IEEE
+    case 0x67: return UnarySpecial{0x7F7FFFFFu, true, 1};                   // RECIPSQRT_CLAMPED
+    case 0x68: return UnarySpecial{0, true, 1};                             // RECIPSQRT_FF
+    case 0x69: return UnarySpecial{0x7F800000u, true, 1};                   // RECIPSQRT_IEEE
+    case 0x6A: return UnarySpecial{0, true, 1};                             // SQRT_IEEE
+    case 0x6E: return UnarySpecial{0, true, 2};                             // SIN
+    case 0x6F: return UnarySpecial{0x3F800000u, false, 2};                  // COS
+    default: return std::nullopt;
+    }
+}
 
 using detail::tex_gradients;
 
@@ -333,7 +363,12 @@ struct Translator {
         case 250: return "intBitsToFloat(1)";
         case 251: return "intBitsToFloat(-1)";
         case 252: return "0.5";
-        case 253: return format("uintBitsToFloat(0x%08Xu)", literals[channel]);
+        case 253: {
+            // glslang folds float constants through doubles, which quiets signaling NaNs.
+            const uint32_t bits = literals[channel];
+            const bool signaling_nan = (bits & 0x7FC00000u) == 0x7F800000u && (bits & 0x003FFFFFu);
+            return format(signaling_nan ? "literal_bits(0x%08Xu)" : "uintBitsToFloat(0x%08Xu)", bits);
+        }
         case 254: return format("PV.%c", chan);
         case 255: return "PS";
         default:
@@ -348,15 +383,16 @@ struct Translator {
         bool write = false, to_scalar = false, relative = false;
         uint32_t index_mode = 0;
         uint32_t pred_sel = 0;
-        bool update_pred = false, update_exec = false, write_ar = false;
+        bool update_pred = false, update_exec = false;
+        enum ArLoad : uint8_t { ArNone, ArFromValue, ArClampedValue } ar = ArNone; // how MOVA* load AR
         std::string after; // statements run once the slot's value is known
     };
 
     static std::string scale_output(std::string value, uint32_t word) {
         switch ((word >> 5) & 3) {
-        case 1: return "(" + value + " * 2.0)";
-        case 2: return "(" + value + " * 4.0)";
-        case 3: return "(" + value + " * 0.5)";
+        case 1: return "omod_up(" + value + ", 2.0)";
+        case 2: return "omod_up(" + value + ", 4.0)";
+        case 3: return "omod_half(" + value + ")";
         default: return value;
         }
     }
@@ -383,7 +419,8 @@ struct Translator {
                     uint32_t op = (w1 >> 13) & 31;
                     write = true;
                     switch (op) {
-                    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14:
+                    case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+                    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
                     case 0x18: case 0x19: case 0x1A: case 0x1C: case 0x1D: case 0x1E: break;
                     default: fail(format("three-operand opcode %02X", op)); break;
                     }
@@ -416,6 +453,7 @@ struct Translator {
                                 uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                                 index_mode = (v0 >> 26) & 7;
                                 source(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, literals);
+                                if (k != 2) source((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, literals);
                                 bool prel = (v1 >> 28) & 1;
                                 touch((v1 >> 21) & 0x7F, prel);
                                 if (((v1 >> 4) & 1) && prel) index(false);
@@ -424,23 +462,24 @@ struct Translator {
                             n += 3;
                             continue;
                         }
-                    } else if ((op >= 0x2C && op <= 0x2F) || (op >= 0x46 && op <= 0x49)) {
+                    } else if (detail::alu_kill(op)) {
                         if (vertex) fail("kill in a vertex shader");
                         defers_kill = register_draw && !vertex;
                         if (!defers_kill) has_discard = true;
-                    } else {
+                    } else if (!detail::predicate_stack(op)) {
                         switch (op) {
                         case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
                         case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
                         case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16:
-                        case 0x18: case 0x19: case 0x1A:
+                        case 0x18: case 0x19: case 0x1A: case 0x1E: case 0x1F:
                         case 0x20: case 0x21: case 0x22: case 0x23:
                         case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
                         case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F:
                         case 0x42: case 0x43: case 0x44: case 0x45:
+                        case 0x53:
                         case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67:
                         case 0x68: case 0x69: case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6E: case 0x6F:
-                        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x79:
+                        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: case 0x79:
                             break;
                         default: fail(format("opcode %02X", op)); break;
                         }
@@ -460,9 +499,12 @@ struct Translator {
             bool three = ((w1 >> 15) & 7) != 0;
             auto operand = [&](uint32_t select, bool relative, uint32_t channel, bool negate, bool absolute) {
                 std::string text = source(select, relative, channel, literals);
-                if (absolute) text = "abs(" + text + ")";
-                if (negate) text = "(-" + text + ")";
-                return text;
+                if (!absolute && !negate) return text;
+                // NEG and ABS only change the sign bit, which - and abs() may not do for NaN and subnormals.
+                std::string bits = "floatBitsToUint(" + text + ")";
+                if (absolute) bits = "(" + bits + " & 0x7FFFFFFFu)";
+                if (negate) bits = "(" + bits + " ^ 0x80000000u)";
+                return "uintBitsToFloat(" + bits + ")";
             };
             std::string a = operand(w0 & 0x1FF, (w0 >> 9) & 1, (w0 >> 10) & 3, (w0 >> 12) & 1, !three && (w1 & 1));
             std::string b = operand((w0 >> 13) & 0x1FF, (w0 >> 22) & 1, (w0 >> 23) & 3, (w0 >> 25) & 1, !three && (w1 & 2));
@@ -489,17 +531,22 @@ struct Translator {
                 uint32_t op = (w1 >> 13) & 31;
                 slot.write = true;
                 switch (op) {
-                case 0x10: value = format("(mul_dx9(%s, %s) + %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x14: value = format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x11: value = format("((mul_dx9(%s, %s) + %s) * 2.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x12: value = format("((mul_dx9(%s, %s) + %s) * 4.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x13: value = format("((mul_dx9(%s, %s) + %s) * 0.5)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x18: value = format("((%s == 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x19: value = format("((%s > 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1A: value = format("((%s >= 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1C: value = format("((%s == 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1D: value = format("((%s > 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1E: value = format("((%s >= 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+                    value = scale_output(format("mul_lit(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
+                    break;
+                case 0x10: value = format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x14: case 0x15: case 0x16: case 0x17:
+                    value = scale_output(format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
+                    break;
+                case 0x11: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 1u << 5); break;
+                case 0x12: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 2u << 5); break;
+                case 0x13: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 3u << 5); break;
+                case 0x18: value = format("cnd(cnd_zero(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x19: value = format("cnd(cnd_positive(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1A: value = format("cnd(cnd_zero(%s) || cnd_positive(%s), %s, %s)", a.c_str(), a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1C: value = format("cnd(%s == 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1D: value = format("cnd(%s > 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1E: value = format("cnd(%s >= 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
                 default: fail(format("three-operand opcode %02X", op)); value = "0.0";
                 }
                 slot.to_scalar = unit_used[slot.channel];
@@ -508,12 +555,13 @@ struct Translator {
                 bool update_state = (w1 >> 2) & 1;
                 slot.write = (w1 >> 4) & 1;
                 const char *A = a.c_str(), *B = b.c_str();
+                // The PRED_SET* ops write 0.0 to the destination when the predicate holds and 1.0 when it fails.
                 auto predicate = [&](const std::string &test) {
                     if (register_draw) {
                         slot.update_pred = w1 & 8;
                         slot.update_exec = update_state;
                     } else slot.after = "pred = " + test + ";" + (update_state ? " act = pred;" : "");
-                    return boolean(test);
+                    return "((" + test + ") ? 0.0 : 1.0)";
                 };
                 auto kill = [&](const std::string &test) {
                     if (vertex) fail("kill in a vertex shader");
@@ -523,11 +571,13 @@ struct Translator {
                     return std::string("0.0");
                 };
                 switch (op) {
-                case 0x00: value = format("(%s + %s)", A, B); break;
+                case 0x00: value = format("add_ieee(%s, %s)", A, B); break;
                 case 0x01: value = format("mul_dx9(%s, %s)", A, B); break;
-                case 0x02: value = format("(%s * %s)", A, B); break;
-                case 0x03: case 0x05: value = format("max(%s, %s)", A, B); break;
-                case 0x04: case 0x06: value = format("min(%s, %s)", A, B); break;
+                case 0x02: value = format("mul_ieee(%s, %s)", A, B); break;
+                case 0x03: value = format("max_dx9(%s, %s)", A, B); break;
+                case 0x04: value = format("min_dx9(%s, %s)", A, B); break;
+                case 0x05: value = format("max_dx10(%s, %s)", A, B); break;
+                case 0x06: value = format("min_dx10(%s, %s)", A, B); break;
                 case 0x08: value = boolean(format("%s == %s", A, B)); break;
                 case 0x09: value = boolean(format("%s > %s", A, B)); break;
                 case 0x0A: value = boolean(format("%s >= %s", A, B)); break;
@@ -536,27 +586,41 @@ struct Translator {
                 case 0x0D: value = mask(format("%s > %s", A, B)); break;
                 case 0x0E: value = mask(format("%s >= %s", A, B)); break;
                 case 0x0F: value = mask(format("%s != %s", A, B)); break;
-                case 0x10: value = format("fract(%s)", A); break;
+                // Some drivers truncate fract in (-0.5, 0), even for x that round up to 1.0.
+                case 0x10: value = format("fract_exact(%s)", A); break;
                 case 0x11: value = format("trunc(%s)", A); break;
                 case 0x12: value = format("ceil(%s)", A); break;
                 case 0x13: value = format("roundEven(%s)", A); break;
                 case 0x14: value = format("floor(%s)", A); break;
                 case 0x15: case 0x16:
-                    value = format("intBitsToFloat(int(clamp(%s(%s), -256.0, 255.0)))", op == 0x15 ? "roundEven" : "floor", A);
-                    slot.write_ar = register_draw;
-                    if (!register_draw) { slot.after = format("AR.x = int(floor(%s));", A); value = "0.0"; }
+                    value = format("intBitsToFloat(%s(%s))", op == 0x15 ? "mova" : "mova_floor", A);
+                    slot.ar = Slot::ArFromValue;
                     break;
                 case 0x18: case 0x60:
-                    value = from_int("clamp(" + ia + ", -256, 255)");
-                    slot.write_ar = register_draw;
-                    if (!register_draw) { slot.after = "AR.x = " + ia + ";"; value = "0.0"; }
+                    // The destination keeps the source bits.
+                    value = a;
+                    slot.ar = Slot::ArClampedValue;
                     break;
                 case 0x19: value = a; break;
-                case 0x1A: value = "0.0"; break;
+                case 0x1A: value = "0.0"; slot.write = false; break;
+                case 0x1E: value = predicate(ua + " > " + ub); break;
+                case 0x1F: value = predicate(ua + " >= " + ub); break;
                 case 0x20: value = predicate(format("%s == %s", A, B)); break;
                 case 0x21: value = predicate(format("%s > %s", A, B)); break;
                 case 0x22: value = predicate(format("%s >= %s", A, B)); break;
                 case 0x23: value = predicate(format("%s != %s", A, B)); break;
+                case 0x24: value = format("cnd(cnd_zero(%s), 1.0, cnd(%s == 1.0, 0.0, %s))", A, A, A); break;
+                case 0x25: value = format("pred_pop(%s, %s)", A, B); break;
+                case 0x26: value = "uintBitsToFloat(0x7f7fffffu)"; break;
+                case 0x27: value = format("cnd(cnd_zero(%s), 0.0, %s)", A, A); break;
+                case 0x28: case 0x29: case 0x2A: case 0x2B:
+                case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+                    static constexpr const char *ops[] = {"==", ">", ">=", "!=", "<", "<="};
+                    std::string test = op < 0x4A ? format("cnd(cnd_zero(%s), 0.0, %s) %s 0.0", B, B, ops[op-0x28])
+                                                 : format("%s %s 0", ib.c_str(), ops[op-0x4A]);
+                    value = format("pred_push(%s, %s)", A, test.c_str());
+                    break;
+                }
                 case 0x2C: value = kill(format("%s == %s", A, B)); break;
                 case 0x2D: value = kill(format("%s > %s", A, B)); break;
                 case 0x2E: value = kill(format("%s >= %s", A, B)); break;
@@ -577,6 +641,8 @@ struct Translator {
                 case 0x3D: value = mask(ia + " != " + ib); break;
                 case 0x3E: value = mask(ua + " > " + ub); break;
                 case 0x3F: value = mask(ua + " >= " + ub); break;
+                case 0x40: value = kill(ua + " > " + ub); break;
+                case 0x41: value = kill(ua + " >= " + ub); break;
                 case 0x42: value = predicate(ia + " == " + ib); break;
                 case 0x43: value = predicate(ia + " > " + ib); break;
                 case 0x44: value = predicate(ia + " >= " + ib); break;
@@ -585,23 +651,37 @@ struct Translator {
                 case 0x47: value = kill(ia + " > " + ib); break;
                 case 0x48: value = kill(ia + " >= " + ib); break;
                 case 0x49: value = kill(ia + " != " + ib); break;
-                case 0x50: case 0x51: {
+                case 0x50: case 0x51: case 0x53: {
+                    const unsigned width = op == 0x53 ? detail::max4_width(count-n, [&](unsigned k) {
+                        return word(first + 2 * (n + k) + 1);
+                    }) : 4;
                     // A dot product spans four slots, one component pair each.
-                    if (n + 4 > count) {
+                    if (n + width > count) {
                         fail("short dot product");
                         value = "0.0";
                         break;
                     }
                     std::string left, right;
-                    for (uint32_t k = 0; k < 4; k++) {
+                    std::array<std::string,4> inputs;
+                    for (uint32_t k = 0; k < width; k++) {
                         uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                         index_mode = (v0 >> 26) & 7;
-                        left += (k ? ", " : "") + operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        inputs[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        if (op == 0x53) continue;
+                        left += (k ? ", " : "") + inputs[k];
                         right += (k ? ", " : "") + operand((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, (v0 >> 25) & 1, v1 & 2);
                     }
-                    value = std::string(op == 0x50 ? "dot_dx9" : "dot") + "(vec4(" + left + "), vec4(" + right + "))";
-                    // Each lane applies its output modifier to the same reduction.
-                    for (uint32_t k = 0; k < 4; k++) {
+                    if (op == 0x53) {
+                        value = detail::max4(inputs, width, [](const std::string &x, const std::string &y, bool first) {
+                            return std::string(first ? "max_first(" : "max_dx9(") + x + ", " + y + ")";
+                        });
+                    } else value = std::string(op == 0x50 ? "dot_dx9" : "dot_ieee") + "(vec4(" + left + "), vec4(" + right + "))";
+                    // Only a two-slot MAX4 applies the second slot's own modifiers.
+                    uint32_t first_lane = word(first + 2 * n + 1);
+                    value = scale_output(value, first_lane);
+                    if (first_lane >> 31) value = "saturate_output(" + value + ")";
+                    const size_t first_slot = slots.size();
+                    for (uint32_t k = 0; k < width; k++) {
                         uint32_t lane = word(first + 2 * (n + k) + 1);
                         Slot part;
                         part.index_mode = (word(first + 2 * (n + k)) >> 26) & 7;
@@ -611,28 +691,32 @@ struct Translator {
                         touch(part.dst, part.relative);
                         part.channel = (lane >> 29) & 3;
                         part.write = (lane >> 4) & 1;
-                        part.value = scale_output(value, lane);
-                        if (lane >> 31) part.value = "clamp(" + part.value + ", 0.0, 1.0)";
+                        if (width == 2 && k == 1) {
+                            part.value = scale_output("max_dx9(" + inputs[1] + ", " + inputs[0] + ")", lane);
+                            if (lane >> 31) part.value = "saturate_output(" + part.value + ")";
+                        } else part.value = k ? format("t%zu", first_slot) : value;
                         unit_used[part.channel] = true;
                         slots.push_back(part);
                     }
-                    n += 3;
+                    n += width - 1;
                     continue;
                 }
                 case 0x52: {
-                    // Cube map addressing spans four slots whose first operands are (z, z, x, y).
+                    // Slots XY supply the projected coordinates. ZW choose the major axis and face.
                     if (n + 4 > count) {
                         fail("short cube instruction");
                         value = "0.0";
                         break;
                     }
-                    std::string parts[4];
+                    std::string a0[4], a1[4];
                     for (uint32_t k = 0; k < 4; k++) {
                         uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                         index_mode = (v0 >> 26) & 7;
-                        parts[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        a0[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        if (k != 2) a1[k] = operand((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, (v0 >> 25) & 1, v1 & 2);
                     }
-                    std::string cube = "cube_address(vec3(" + parts[2] + ", " + parts[3] + ", " + parts[0] + "))";
+                    std::string cube = "cube_address(vec3(" + a0[2] + ", " + a0[3] + ", " + a1[3] + "), vec4(" +
+                                       a0[0] + ", " + a1[0] + ", " + a0[1] + ", " + a1[1] + "))";
                     for (uint32_t k = 0; k < 4; k++) {
                         uint32_t v1 = word(first + 2 * (n + k) + 1);
                         Slot part;
@@ -643,7 +727,7 @@ struct Translator {
                         part.value = cube + "." + kChannels[part.channel];
                         if (part.channel != 3) {
                             part.value = scale_output(part.value, v1);
-                            if (v1 >> 31) part.value = "clamp(" + part.value + ", 0.0, 1.0)";
+                            if (v1 >> 31) part.value = "saturate_output(" + part.value + ")";
                         }
                         part.dst = (v1 >> 21) & 0x7F;
                         touch(part.dst, part.relative);
@@ -655,33 +739,45 @@ struct Translator {
                     continue;
                 }
                 case 0x61: value = format("exp2(%s)", A); break;
-                case 0x62: value = format("log_clamped(%s)", A); break;
+                case 0x62: value = format("log2(%s)", A); break;
                 case 0x63: value = format("log2(%s)", A); break;
-                case 0x64: value = format("recip_clamped(%s)", A); break;
-                case 0x65: case 0x66: value = format("(1.0 / %s)", A); break;
-                case 0x67: value = format("rsq_clamped(%s)", A); break;
-                case 0x68: case 0x69: value = format("inversesqrt(%s)", A); break;
+                case 0x64: case 0x65: value = format("(1.0 / %s)", A); break;
+                case 0x66: value = format("(1.0 / %s)", A); break;
+                case 0x67: case 0x68: value = format("inversesqrt(%s)", A); break;
+                case 0x69: value = format("inversesqrt(%s)", A); break;
                 case 0x6A: value = format("sqrt(%s)", A); break;
                 case 0x6B: value = from_int("int(" + a + ")"); break;
-                case 0x6C: value = "float(" + ia + ")"; break;
-                case 0x6D: value = "float(" + ua + ")"; break;
+                case 0x6C: value = "int_to_flt(" + ia + ")"; break;
+                case 0x6D: value = "uint_to_flt(" + ua + ")"; break;
                 // SIN and COS take revolutions, reduced to [-pi, pi) where Vulkan bounds their error.
-                case 0x6E: value = format("sin((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
-                case 0x6F: value = format("cos((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
+                case 0x6E: value = format("sin_turns(%s)", A); break;
+                case 0x6F: value = format("cos_turns(%s)", A); break;
+                // The shifts use the low 5 bits of the count.
                 case 0x70: value = from_int(ia + " >> (" + ib + " & 31)"); break;
-                case 0x71: value = from_uint("(" + ub + " > 31u ? 0u : " + ua + " >> (" + ub + " & 31u))"); break;
-                case 0x72: value = from_int("(" + ub + " > 31u ? 0 : " + ia + " << (" + ib + " & 31))"); break;
+                case 0x71: value = from_uint(ua + " >> (" + ub + " & 31u)"); break;
+                case 0x72: value = from_int(ia + " << (" + ib + " & 31)"); break;
                 case 0x73: value = from_int(ia + " * " + ib); break;
                 case 0x74: value = from_int("mul_high(" + ia + ", " + ib + ")"); break;
                 case 0x75: value = from_uint(ua + " * " + ub); break;
                 case 0x76: value = from_uint("mul_high(" + ua + ", " + ub + ")"); break;
+                case 0x77: value = from_int("(" + ua + " <= 1u ? 2147483647 : int(2147483648.0 / float(" + ia + ")))"); break;
+                case 0x78: value = from_uint("(" + ua + " <= 1u ? 0xffffffffu : uint(4294967296.0 / float(" + ua + ")))"); break;
                 case 0x79: value = from_uint("uint(" + a + ")"); break;
                 default: fail(format("opcode %02X", op)); value = "0.0";
                 }
-                value = scale_output(value, w1);
+                if (detail::predicate_stack(op)) {
+                    slot.update_pred = !register_draw || (w1 & 8);
+                    slot.update_exec = update_state;
+                }
+                if (const auto special = unary_special(op))
+                    value = format("unary_special(%s, %s, 0x%08Xu, %s, %uu, %s)", A, value.c_str(), special->at_zero,
+                                   special->keep_sign ? "true" : "false", unsigned(special->invalid),
+                                   special->keep_sign && op != 0x6E ? "true" : "false");
+                if (int_result_op(op)) clamp = false;
+                else value = scale_output(value, w1);
                 slot.to_scalar = is_scalar_only(op) || unit_used[slot.channel];
             }
-            if (clamp) value = "clamp(" + value + ", 0.0, 1.0)";
+            if (clamp) value = "saturate_output(" + value + ")";
             if (!slot.to_scalar) unit_used[slot.channel] = true;
             slot.value = value;
             slots.push_back(slot);
@@ -704,9 +800,14 @@ struct Translator {
             if (slot.to_scalar) line(format("    PS = t%zu;", n));
             else line(format("    PV.%c = t%zu;", kChannels[slot.channel], n));
             if (!slot.after.empty()) line("    " + slot.after);
-            if (slot.write_ar) line(format("    AR.%c = floatBitsToInt(t%zu);", kChannels[slot.channel], n));
-            if (slot.update_pred) line(format("    pred = t%zu != 0.0;", n));
-            if (slot.update_exec) line(format("    act = t%zu != 0.0;", n));
+            // AR comes from the evaluated value, since the slot may have overwritten its source. Without register
+            // draws every relative access reads AR.x.
+            if (slot.ar != Slot::ArNone)
+                line(format(slot.ar == Slot::ArFromValue ? "    AR.%c = floatBitsToInt(t%zu);"
+                                                            : "    AR.%c = clamp(floatBitsToInt(t%zu), -256, 255);",
+                            register_draw ? kChannels[slot.channel] : 'x', n));
+            if (slot.update_pred) line(format("    pred = t%zu == 0.0;", n));
+            if (slot.update_exec) line(format("    act = t%zu == 0.0;", n));
             if (slot.pred_sel) line("    }");
         }
         line("}");
@@ -1685,22 +1786,237 @@ struct Translator {
     }
 };
 
-// R700 MUL, MULADD and DOT4 treat 0 * x as 0 even for inf and NaN (the *_IEEE opcodes do not). The *_CLAMPED
-// transcendentals replace only infinities with +-FLT_MAX, and are defined here for the inputs where GLSL
-// log2 and inversesqrt are not (x <= 0).
 constexpr const char *kAluHelpers =
-    "float mul_dx9(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
-    "float dot_dx9(vec4 a, vec4 b) { return mul_dx9(a.x, b.x) + mul_dx9(a.y, b.y) + mul_dx9(a.z, b.z) + mul_dx9(a.w, b.w); }\n"
-    // Unfused, so pipelines sharing a vertex shader compute the same depth.
-    "float muladd_ieee(float a, float b, float c) { precise float r = a * b + c; return r; }\n"
-    "float recip_clamped(float x) { float r = 1.0 / x; return isinf(r) ? (r > 0.0 ? 3.4028235e38 : -3.4028235e38) : r; }\n"
-    "float rsq_clamped(float x) {\n"
-    "    if (x == 0.0) return floatBitsToInt(x) < 0 ? -3.4028235e38 : 3.4028235e38;\n"
-    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : inversesqrt(x);\n"
+    // MUL, MULADD and DOT4 give +0.0 when either operand is zero or subnormal. The console rounds a MUL or ADD
+    // before a later instruction reads it, so those stay unfused.
+    "bool zero_exponent(float a, float b) {\n"
+    "    return (floatBitsToUint(a) & 0x7F800000u) == 0u || (floatBitsToUint(b) & 0x7F800000u) == 0u;\n"
     "}\n"
-    "float log_clamped(float x) {\n"
-    "    if (x == 0.0) return -3.4028235e38;\n"
-    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : log2(x);\n"
+    // Fast shader math drops the zero rule, as in the direct emitter.
+    "#ifdef RECOMP_FAST_MATH\n"
+    "float product_dx9(float a, float b) { return a * b; }\n"
+    "float mul_dx9(float a, float b) { precise float p = a * b; return p; }\n"
+    "#else\n"
+    "float product_dx9(float a, float b) { return zero_exponent(a, b) ? 0.0 : a * b; }\n"
+    "float mul_dx9(float a, float b) { precise float p = a * b; return zero_exponent(a, b) ? 0.0 : p; }\n"
+    "#endif\n"
+    "float add_ieee(float a, float b) { precise float r = a + b; return r; }\n"
+    "float mul_ieee(float a, float b) { precise float r = a * b; return r; }\n"
+    "float native_dot_dx9(vec4 a, vec4 b) {\n"
+    "    return product_dx9(a.w, b.w) + product_dx9(a.z, b.z) + product_dx9(a.y, b.y) + product_dx9(a.x, b.x);\n"
+    "}\n"
+    // Unfused, so pipelines sharing a vertex shader compute the same depth.
+    "float native_muladd_ieee(float a, float b, float c) { precise float r = a * b + c; return r; }\n"
+    "#ifdef RECOMP_EXACT_MULADD\n"
+    // The console's MULADD and DOT4 datapath (docs/graphics.md, "Multiply-add rounding") on integers. A value
+    // is ivec4(sign, magnitude in units of 2^(exponent - 28), unbiased exponent, bits lost).
+    "ivec4 latte_product(uint a, uint b) {\n"
+    "    uint hi, lo;\n"
+    "    umulExtended(((a & 0x7FFFFFu) | 0x800000u) << 8, ((b & 0x7FFFFFu) | 0x800000u) << 8, hi, lo);\n"
+    "    uint top = hi >> 31, shift = 5u + top;\n"
+    "    bool lost = ((hi & ((1u << shift) - 1u)) | lo) != 0u;\n"
+    "    int e = int(((a >> 23) & 255u) + ((b >> 23) & 255u) + top) - 254;\n"
+    "    return ivec4((a ^ b) >> 31, (hi >> shift) << 3, e, lost ? 1 : 0);\n"
+    "}\n"
+    // The exact sum truncated toward zero to 26 bits below the larger operand's exponent, or the carry's.
+    "ivec4 latte_add(ivec4 x, ivec4 y) {\n"
+    "    bool swap = x.z < y.z;\n"
+    "    ivec4 h = swap ? y : x, l = swap ? x : y;\n"
+    "    int gap = min(h.z - l.z, 31);\n"
+    "    uint l_mag = uint(l.y);\n"
+    "    int aligned = int(l_mag >> gap);\n"
+    "    bool l_lost = (l_mag & ((1u << gap) - 1u)) != 0u;\n"
+    "    int sum = (h.x != 0 ? -h.y : h.y) + (l.x != 0 ? -aligned : aligned);\n"
+    // Bits lost from an operand of the other sign borrow one unit from the sum.
+    "    if (l_lost && sum != 0 && (sum < 0) != (l.x != 0)) sum += sum < 0 ? 1 : -1;\n"
+    "    int magnitude = abs(sum);\n"
+    "    bool carry = magnitude >= (1 << 29);\n"
+    "    int unit = carry ? 15 : 7;\n"
+    "    bool lost = l_lost || (magnitude & unit) != 0;\n"
+    "    magnitude &= ~unit;\n"
+    "    return ivec4(sum < 0 ? 1 : 0, carry ? magnitude >> 1 : magnitude, h.z + (carry ? 1 : 0), lost ? 1 : 0);\n"
+    "}\n"
+    // Round to nearest, ties to even or away from zero, and flush below FLT_MIN after rounding.
+    "float latte_round(ivec4 v, bool away) {\n"
+    "    uint magnitude = uint(v.y);\n"
+    "    int msb = findMSB(magnitude);\n"
+    "    int e = v.z + msb - 28;\n"
+    "    int right = max(msb - 23, 0), left = max(23 - msb, 0);\n"
+    "    uint q = (magnitude >> right) << left;\n"
+    "    uint one_right = 1u << right;\n"
+    "    uint rest = magnitude & (one_right - 1u), half_unit = one_right >> 1;\n"
+    "    if (right > 0 && (rest > half_unit || (rest == half_unit && (away || (q & 1u) != 0u)))) q++;\n"
+    "    if (q == 0x1000000u) { q >>= 1; e++; }\n"
+    "    uint sign = uint(v.x) << 31;\n"
+    "    uint bits = sign | (uint(e + 127) << 23) | (q & 0x7FFFFFu);\n"
+    "    if (e > 127) bits = sign | 0x7F800000u;\n"
+    "    if (e < -126) bits = sign;\n"
+    "    return uintBitsToFloat(magnitude == 0u ? 0u : bits);\n"
+    "}\n"
+    "bool latte_exponent_is(uint x, uint e) { return (x & 0x7F800000u) == e; }\n"
+    // MULADD of a finite nonzero product; native otherwise. The product does not overflow, so an infinite
+    // addend passes through.
+    "float latte_muladd(float fa, float fb, float fc, float native) {\n"
+    "    uint a = floatBitsToUint(fa), b = floatBitsToUint(fb), c = floatBitsToUint(fc);\n"
+    "    if (latte_exponent_is(a, 0x7F800000u) || latte_exponent_is(b, 0x7F800000u) || latte_exponent_is(a, 0u) ||\n"
+    "        latte_exponent_is(b, 0u) || (c & 0x7FFFFFFFu) > 0x7F800000u) return native;\n"
+    "    if ((c & 0x7FFFFFFFu) == 0x7F800000u) return fc;\n"
+    "    ivec4 p = latte_product(a, b);\n"
+    "    ivec4 cv = ivec4(c >> 31, ((c & 0x7FFFFFu) | 0x800000u) << 5, int((c >> 23) & 255u) - 127, 0);\n"
+    "    ivec4 v = latte_exponent_is(c, 0u) ? p : latte_add(p, cv);\n"
+    "    return latte_round(v, (v.w | p.w) != 0);\n"
+    "}\n"
+    // DOT4 of finite operands: products from w to x into an accumulator at the largest exponent so far.
+    // Only bits lost by the last add round ties away from zero. Native when no product is nonzero.
+    "float latte_dot(vec4 fa, vec4 fb, float native) {\n"
+    "    uvec4 a = floatBitsToUint(fa), b = floatBitsToUint(fb);\n"
+    "    ivec4 acc = ivec4(0);\n"
+    "    bool special = false, any_product = false, last = false;\n"
+    "    for (int k = 3; k >= 0; k--) {\n"
+    "        special = special || latte_exponent_is(a[k], 0x7F800000u) || latte_exponent_is(b[k], 0x7F800000u);\n"
+    "        bool zero = latte_exponent_is(a[k], 0u) || latte_exponent_is(b[k], 0u);\n"
+    "        ivec4 p = latte_product(a[k], b[k]);\n"
+    "        ivec4 sum = latte_add(acc, p);\n"
+    "        bool empty = acc.y == 0;\n"
+    "        last = !zero && !empty && sum.w != 0;\n"
+    "        acc = zero ? acc : empty ? p : sum;\n"
+    "        any_product = any_product || !zero;\n"
+    "    }\n"
+    "    return special || !any_product ? native : latte_round(acc, last);\n"
+    "}\n"
+    "float muladd_dx9(float a, float b, float c) { return latte_muladd(a, b, c, product_dx9(a, b) + c); }\n"
+    "float muladd_ieee(float a, float b, float c) { return latte_muladd(a, b, c, native_muladd_ieee(a, b, c)); }\n"
+    "float dot_dx9(vec4 a, vec4 b) { return latte_dot(a, b, native_dot_dx9(a, b)); }\n"
+    "float dot_ieee(vec4 a, vec4 b) { return latte_dot(a, b, dot(a, b)); }\n"
+    "#else\n"
+    "float muladd_dx9(float a, float b, float c) { return product_dx9(a, b) + c; }\n"
+    "float muladd_ieee(float a, float b, float c) { return native_muladd_ieee(a, b, c); }\n"
+    "float dot_dx9(vec4 a, vec4 b) { return native_dot_dx9(a, b); }\n"
+    "float dot_ieee(vec4 a, vec4 b) { return dot(a, b); }\n"
+    "#endif\n"
+    // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
+    // +0.0 and positive subnormals stay.
+    "float saturate_output(float x) {\n"
+    "    int i = floatBitsToInt(x);\n"
+    "    return intBitsToFloat(i > 0x7F800000 ? 0 : clamp(i, 0, 0x3F800000));\n"
+    "}\n"
+    // OMOD gives +0.0 for a zero or subnormal result and keeps NaN bits. Halving flushes anything below
+    // 2 * FLT_MIN to a signed zero, so tininess is detected before rounding.
+    "float omod_up(float x, float scale) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return x;\n"
+    "    return (u & 0x7F800000u) == 0u ? 0.0 : x * scale;\n"
+    "}\n"
+    "float omod_half(float x) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return x;\n"
+    "    if ((u & 0x7F800000u) == 0u) return 0.0;\n"
+    "    return (u & 0x7FFFFFFFu) < 0x01000000u ? uintBitsToFloat(u & 0x80000000u) : x * 0.5;\n"
+    "}\n"
+    // INT_TO_FLT and UINT_TO_FLT round to nearest even, which Vulkan does not require of the conversions.
+    // Both halves convert exactly (at most 24 significant bits), so the rounded add gives the result.
+    "float uint_to_flt(uint u) { return float(u & 0xFFFFFF00u) + float(u & 0xFFu); }\n"
+    "float int_to_flt(int i) { return float(i & -256) + float(i & 255); }\n"
+    // SIN and COS take turns. x - roundEven(x) reduces them exactly to [-0.5, 0.5], and so to [-pi, pi]
+    // where Vulkan bounds the error. On quarter turns the console gives exact 0.0 and +-1.0, SIN +0.0 at
+    // half turns. From 256 turns on it gives SIN +0.0 and COS 1.0.
+    "bool large_turns(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) >= 0x43800000u; }\n"
+    "float sin_turns(float x) {\n"
+    "    float turn = x - roundEven(x), quarters = turn * 4.0;\n"
+    "    float r = abs(turn) == 0.5 ? 0.0 : abs(turn) == 0.25 ? quarters : sin(turn * 6.2831853);\n"
+    // Only [2^-24, 256) turns can have nonzero sine. The unary input rule handles signed zero.
+    "    return (floatBitsToUint(x) & 0x7fffffffu) - 0x33800000u >= 0x10000000u ? 0.0 : r;\n"
+    "}\n"
+    "float cos_turns(float x) {\n"
+    "    float turn = x - roundEven(x), quarters = turn * 4.0;\n"
+    "    float r = quarters == roundEven(quarters) ? 1.0 - abs(quarters) : cos(turn * 6.2831853);\n"
+    "    return large_turns(x) ? 1.0 : r;\n"
+    "}\n"
+    "float fract_exact(float x) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    return u - 0x80000001u < 0x3effffffu ? 1.0 + x : fract(x);\n"
+    "}\n"
+    "float literal_bits(uint bits) { return uintBitsToFloat(bits); }\n"
+    // CND* read a subnormal condition as zero and pass the raw bits of the chosen operand.
+    "float cnd(bool test, float b, float c) { return uintBitsToFloat(test ? floatBitsToUint(b) : floatBitsToUint(c)); }\n"
+    "bool cnd_zero(float x) { return (floatBitsToUint(x) & 0x7F800000u) == 0u; }\n"
+    // Positive normals and +infinity: bits 0x00800000 to 0x7F800000.
+    "bool cnd_positive(float x) { return floatBitsToUint(x) - 0x00800000u <= 0x7F000000u; }\n"
+    // MUL_LIT rejects a nonpositive condition and an unordered or negative-infinite second operand.
+    "float mul_lit(float a, float b, float c) {\n"
+    "    if (!cnd_positive(c) || !(b > uintBitsToFloat(0xff800000u))) return uintBitsToFloat(0xff7fffffu);\n"
+    "    float p = mul_dx9(a, b);\n"
+    "    if (cnd_zero(p)) return 0.0;\n"
+    "    return cnd((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u, a, p);\n"
+    "}\n"
+    // The stack depth is a float even for the signed integer comparisons.
+    "float pred_push(float a, bool test) {\n"
+    "    if (cnd_zero(a)) return test ? 0.0 : 1.0;\n"
+    "    return cnd((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u, a, a + 1.0);\n"
+    "}\n"
+    "float pred_pop(float a, float b) {\n"
+    "    if ((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u) return a;\n"
+    "    if ((floatBitsToUint(b) & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(floatBitsToUint(b) ^ 0x80000000u);\n"
+    "    float d = (cnd_zero(a) ? 0.0 : a) - (cnd_zero(b) ? 0.0 : b);\n"
+    "    if (isnan(d)) return uintBitsToFloat(0xffc00000u);\n"
+    "    return cnd_positive(d) ? d : 0.0;\n"
+    "}\n"
+    // MOVA rounds as floor(x + 0.5) and MOVA_FLOOR reads subnormals as zero. Results outside [-256, 255],
+    // infinities and NaN give -256.
+    // |x| >= 512, infinities and NaN are tested on the bits, so only finite values reach floor and compares.
+    "bool mova_large(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) >= 0x44000000u; }\n"
+    "int mova_range(float x, float r) { return (!mova_large(x) && r >= -256.0 && r <= 255.0) ? int(r) : -256; }\n"
+    "int mova(float x) {\n"
+    "    float s = mova_large(x) ? 0.0 : x, r = floor(s);\n"
+    "    return mova_range(x, s - r >= 0.5 ? r + 1.0 : r);\n"
+    "}\n"
+    "int mova_floor(float x) {\n"
+    "    return mova_range(x, (floatBitsToUint(x) & 0x7F800000u) == 0u || mova_large(x) ? 0.0 : floor(x));\n"
+    "}\n"
+    // MAX and MIN compare with subnormals read as zero and return the raw bits of an operand. DX9 orders
+    // -0.0 equal to +0.0 and returns src1 for any NaN. DX10 orders -0.0 below +0.0 and returns the operand
+    // that is not NaN, or src0 when both are.
+    "bool minmax_nan(uint u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }\n"
+    "int minmax_key(uint u, bool dx10) {\n"
+    "    int mag = int(u & 0x7FFFFFFFu);\n"
+    "    mag = mag < 0x00800000 ? 0 : mag;\n"
+    "    return int(u) < 0 ? (dx10 ? -1 - mag : -mag) : mag;\n"
+    "}\n"
+    "float max_dx9(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) >= minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float max_first(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_b = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) < minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_b ? ub : ua);\n"
+    "}\n"
+    "float min_dx9(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) < minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float max_dx10(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = minmax_nan(ub) || (!minmax_nan(ua) && minmax_key(ua, true) >= minmax_key(ub, true));\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float min_dx10(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = minmax_nan(ub) || (!minmax_nan(ua) && minmax_key(ua, true) < minmax_key(ub, true));\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    // Unary float ops read a zero or subnormal input as a signed zero and give at_zero for it, with its sign
+    // when keep_sign. They pass NaN inputs unchanged, give 0xFFC00000 for invalid inputs (negative ones when
+    // invalid is 1, infinities when it is 2) and flush subnormal results to a signed zero, with the input's
+    // sign when zero_sign.
+    "float unary_special(float x, float r, uint at_zero, bool keep_sign, uint invalid, bool zero_sign) {\n"
+    "    uint u = floatBitsToUint(x), magnitude = u & 0x7FFFFFFFu, bits = floatBitsToUint(r);\n"
+    "    if ((bits & 0x7F800000u) == 0u) bits = (zero_sign ? u : bits) & 0x80000000u;\n"
+    "    if (magnitude < 0x00800000u) bits = keep_sign ? (u & 0x80000000u) | at_zero : at_zero;\n"
+    "    if ((invalid == 1u && u > 0x807FFFFFu) || (invalid == 2u && magnitude == 0x7F800000u)) bits = 0xFFC00000u;\n"
+    "    return uintBitsToFloat(magnitude > 0x7F800000u ? u : bits);\n"
     "}\n";
 
 std::string cube_index_state(uint32_t mask, bool declare) {
@@ -1748,17 +2064,21 @@ std::string preamble(uint32_t registers, bool dispatched, uint32_t cube_indices)
            "    vec4 b = mix(border_tap(tex,i+ivec2(0,1),size,wrap,border,mip),border_tap(tex,i+ivec2(1),size,wrap,border,mip),f.x);\n"
            "    return mix(a,b,f.y);\n"
            "}\n"
-           // The hardware's cube map form: (t, s, 2 * major axis, face), each scaled by the major axis.
-           "vec4 cube_address(vec3 d) {\n"
+           // The hardware's cube map form: (t, s, 2 * major axis, face), each scaled by the major axis. Ties go to z, then y, then x.
+           "vec4 cube_address(vec3 d, vec4 p) {\n"
+           "    d = mix(d, vec3(0.0), equal(floatBitsToUint(d) & 0x7f800000u, uvec3(0u)));\n"
            "    vec3 a = abs(d);\n"
-           "    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? vec4(-d.y, -d.z, 2.0 * d.x, 0.0) : vec4(-d.y, d.z, 2.0 * d.x, 1.0);\n"
-           "    if (a.y >= a.z) return d.y >= 0.0 ? vec4(d.z, d.x, 2.0 * d.y, 2.0) : vec4(-d.z, d.x, 2.0 * d.y, 3.0);\n"
-           "    return d.z >= 0.0 ? vec4(-d.y, d.x, 2.0 * d.z, 4.0) : vec4(-d.y, -d.x, 2.0 * d.z, 5.0);\n"
+           "    vec4 n = uintBitsToFloat(floatBitsToUint(p) ^ 0x80000000u);\n"
+           "    if (a.z >= a.x && a.z >= a.y) return floatBitsToInt(d.z) >= 0 ? vec4(n.y, p.w, 2.0 * d.z, 4.0) : vec4(n.y, n.w, 2.0 * d.z, 5.0);\n"
+           "    if (a.y >= a.x) return floatBitsToInt(d.y) >= 0 ? vec4(p.x, p.w, 2.0 * d.y, 2.0) : vec4(n.x, p.w, 2.0 * d.y, 3.0);\n"
+           "    return d.x < 0.0 ? vec4(n.y, p.z, 2.0 * d.x, 1.0) : vec4(n.y, n.z, 2.0 * d.x, 0.0);\n"
            "}\n"
            // The reverse, from the (s, t, face) a cube fetch receives, with s and t in 1 to 2.
            "vec3 cube_direction(vec3 c) {\n"
            "    float s = (c.x - 1.5) * 2.0, t = (c.y - 1.5) * 2.0;\n"
-           "    int face = int(c.z + 0.5);\n"
+           // Keep the face's axis strictly longest, since Vulkan picks tied faces as it likes.
+           "    s *= 0.99999994; t *= 0.99999994;\n"
+           "    int face = int(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));\n"
            "    if (face == 0) return vec3(1.0, -t, -s);\n"
            "    if (face == 1) return vec3(-1.0, -t, s);\n"
            "    if (face == 2) return vec3(s, 1.0, t);\n"
@@ -2156,15 +2476,20 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
          "    uint c[6] = uint[](color_bits.r, color_bits.g, color_bits.b, color_bits.a, 0u, one_bits);\n"
          "    return uvec4(c[selectors.r], c[selectors.g], c[selectors.b], c[selectors.a]);\n"
          "}\n"
-         "vec4 cube_address(vec3 d) {\n"
+         "vec4 cube_address(vec3 d, vec4 p) {\n"
+         "    d = mix(d, vec3(0.0), equal(floatBitsToUint(d) & 0x7f800000u, uvec3(0u)));\n"
          "    vec3 a = abs(d);\n"
-         "    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? vec4(-d.y, -d.z, 2.0 * d.x, 0.0) : vec4(-d.y, d.z, 2.0 * d.x, 1.0);\n"
-         "    if (a.y >= a.z) return d.y >= 0.0 ? vec4(d.z, d.x, 2.0 * d.y, 2.0) : vec4(-d.z, d.x, 2.0 * d.y, 3.0);\n"
-         "    return d.z >= 0.0 ? vec4(-d.y, d.x, 2.0 * d.z, 4.0) : vec4(-d.y, -d.x, 2.0 * d.z, 5.0);\n"
+         "    vec4 n = uintBitsToFloat(floatBitsToUint(p) ^ 0x80000000u);\n"
+         "    if (a.z >= a.x && a.z >= a.y) return floatBitsToInt(d.z) >= 0 ? vec4(n.y, p.w, 2.0 * d.z, 4.0) : vec4(n.y, n.w, 2.0 * d.z, 5.0);\n"
+         "    if (a.y >= a.x) return floatBitsToInt(d.y) >= 0 ? vec4(p.x, p.w, 2.0 * d.y, 2.0) : vec4(n.x, p.w, 2.0 * d.y, 3.0);\n"
+         "    return d.x < 0.0 ? vec4(n.y, p.z, 2.0 * d.x, 1.0) : vec4(n.y, n.z, 2.0 * d.x, 0.0);\n"
          "}\n"
          "vec3 cube_direction(vec3 c) {\n"
          "    float s = (c.x - 1.5) * 2.0, t = (c.y - 1.5) * 2.0;\n"
-         "    int face = int(c.z + 0.5);\n"
+         // Break face ties without moving interior points across nearest texel boundaries.
+         "    if (abs(s) == 1.0) s *= 0.99999994;\n"
+         "    if (abs(t) == 1.0) t *= 0.99999994;\n"
+         "    int face = int(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));\n"
          "    if (face == 0) return vec3(1.0, -t, -s);\n"
          "    if (face == 1) return vec3(-1.0, -t, s);\n"
          "    if (face == 2) return vec3(s, 1.0, t);\n"

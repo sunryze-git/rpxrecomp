@@ -648,6 +648,9 @@ struct StageCompileOptions {
     bool inline_blocks = false;
     // Plain IEEE multiplies instead of R700's 0 * x = 0 rule (RECOMP_LATTE_FAST_MATH).
     bool fast_math = false;
+    // The console's MULADD and DOT4 rounding instead of the driver's multiply-add and dot product
+    // (RECOMP_LATTE_EXACT_MULADD).
+    bool exact_muladd = false;
     // Clip distances the vertex stage writes. With fragment_clip they reach the fragment stage as
     // varyings after the guest's, which discards a fragment with any negative distance.
     uint32_t clip_distances = 0;
@@ -862,7 +865,7 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
                            (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
                            (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
                            (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) |
-                           (clip_distances << 10);
+                           (clip_distances << 10) | (exact_muladd ? 1u << 16 : 0u);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

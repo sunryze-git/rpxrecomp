@@ -125,6 +125,17 @@ Column {
         }
     }
 
+    SettingGroup { text: "Accuracy" }
+    SettingRow {
+        title: "Exact multiply-add"
+        detail: "Round multiply-adds and dot products in shaders like the console, to the last bit. Takes 3 to 4 times the GPU time in tested games. Needs a restart."
+        CafeSwitch {
+            label: "Exact multiply-add"
+            checked: values.exactMultiplyAdd
+            onToggled: Preferences.set("exactMultiplyAdd", checked)
+        }
+    }
+
     SettingGroup { text: "Hacks (may break games)" }
     SettingRow {
         title: "Fast cube maps"

@@ -454,10 +454,11 @@ bool use_direct_emitter() {
 
 abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = false) {
     abi::StageCompileOptions options;
+    options.fast_math = fast_shader_math();
+    options.exact_muladd = exact_multiply_add();
     if (has_snapshot && use_direct_emitter()) {
         options.emitter = abi::SpirvEmitter::Direct;
         options.use_demote = use_demote;
-        options.fast_math = fast_shader_math();
     }
     return options;
 }

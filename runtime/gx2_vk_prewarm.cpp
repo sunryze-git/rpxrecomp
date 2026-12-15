@@ -114,6 +114,7 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     if (device.shader_demote) id += "-dm";
     if (device.cmd_push_descriptor_set) id += "-pd";
     if (fast_shader_math()) id += "-fm";
+    if (exact_multiply_add()) id += "-em";
     id += "-" + std::to_string(title);
     path = base/"vulkan"/(id+".recipes");
 }

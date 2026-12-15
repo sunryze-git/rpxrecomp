@@ -2,6 +2,8 @@
 #pragma once
 #include "gx2_shader_abi.h"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -11,6 +13,27 @@
 
 namespace gx2 {
 namespace detail {
+constexpr bool alu_kill(uint32_t op) {
+    return (op >= 0x2C && op <= 0x2F) || op == 0x40 || op == 0x41 || (op >= 0x46 && op <= 0x49);
+}
+constexpr bool predicate_stack(uint32_t op) {
+    return (op >= 0x24 && op <= 0x2B) || (op >= 0x4A && op <= 0x4F);
+}
+// Only consecutive MAX4 slots participate. A scalar instruction may follow the reduction.
+template<class Read>
+unsigned max4_width(unsigned remaining, Read word1) {
+    unsigned width = 1;
+    while (width < std::min(remaining, 4u) && ((word1(width) >> 7) & 0x7ff) == 0x53) ++width;
+    return width;
+}
+// Full groups compare from W back to X. Short groups favor the earlier operand on unordered pairs.
+template<class T, class Compare>
+T max4(const std::array<T,4> &v, unsigned width, Compare pick) {
+    if (width == 4) return pick(v[0], pick(v[1], pick(v[2], v[3], false), false), false);
+    if (width == 3) return pick(pick(v[0], v[1], true), v[2], true);
+    if (width == 2) return pick(v[0], v[1], true);
+    return v[0];
+}
 bool shader_needs_dispatch(std::span<const uint8_t> code);
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.

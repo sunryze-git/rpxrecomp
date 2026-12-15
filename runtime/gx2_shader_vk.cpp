@@ -30,6 +30,8 @@ std::vector<uint32_t> compile_glsl_to_spv(const std::string &glsl, shaderc_shade
         options.SetOptimizationLevel(shaderc_optimization_level_zero);
         break;
     }
+    if (opts.fast_math) options.AddMacroDefinition("RECOMP_FAST_MATH");
+    if (opts.exact_muladd) options.AddMacroDefinition("RECOMP_EXACT_MULADD");
     auto result = compiler.CompileGlslToSpv(glsl, kind, label, options);
     if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
         error = result.GetErrorMessage();

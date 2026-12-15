@@ -102,6 +102,14 @@ bool fast_shader_math() {
     return on;
 }
 
+bool exact_multiply_add() {
+    static const bool on = [] {
+        const char *text = std::getenv("RECOMP_LATTE_EXACT_MULADD");
+        return text && text[0] == '1' && !text[1];
+    }();
+    return on;
+}
+
 bool uses_second_source(const Blend &blend) {
     auto second = [](uint32_t value) { return value >= 15 && value <= 18; };
     return second(blend.color_src) || second(blend.color_dst) || second(blend.alpha_src) || second(blend.alpha_dst);

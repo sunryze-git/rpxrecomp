@@ -975,7 +975,7 @@ void cube_address_fold() {
     state.pixel_texture_set[0] = true;
     state.pixel_samplers[0][0] = 2u | (2u << 3);
 
-    // PS: CUBE R1 = cube(c0.z, c0.z, c0.x, c0.y); RCP_e R2.x = 1/|R1.z|;
+    // PS: CUBE R1 from direction c0.xyz, RCP_e R2.x = 1/|R1.z|;
     //     MULADD R3.x = R1.y*R2.x + 1.5, R3.y = R1.x*R2.x + 1.5, MOV R3.z = R1.w, MOV R3.w = 0;
     //     SAMPLE_L R0 = tex0(R3); EXP R0.
     const uint32_t cube_ps = 0x1C00;
@@ -993,10 +993,10 @@ void cube_address_fold() {
     auto aw1_op3 = [](uint32_t op, uint32_t s2, uint32_t dst, uint32_t ch) {
         return (s2 & 0x1FFu) | ((op & 31u) << 13) | ((dst & 0x7Fu) << 21) | ((ch & 3u) << 29);
     };
-    put(24, aw0(256, 2, 0, 0, false)); put(28, aw1_op2(0x52, 1, 0));
-    put(32, aw0(256, 2, 0, 0, false)); put(36, aw1_op2(0x52, 1, 1));
+    put(24, aw0(256, 2, 256, 1, false)); put(28, aw1_op2(0x52, 1, 0));
+    put(32, aw0(256, 2, 256, 0, false)); put(36, aw1_op2(0x52, 1, 1));
     put(40, aw0(256, 0, 0, 0, false)); put(44, aw1_op2(0x52, 1, 2));
-    put(48, aw0(256, 1, 0, 0, true));  put(52, aw1_op2(0x52, 1, 3));
+    put(48, aw0(256, 1, 256, 2, true)); put(52, aw1_op2(0x52, 1, 3));
     put(56, aw0(1, 2, 0, 0, true));    put(60, aw1_op2(0x65, 2, 0) | 1u);
     put(64, aw0(1, 1, 2, 0, false));   put(68, aw1_op3(0x10, 253, 3, 0));
     put(72, aw0(1, 0, 2, 0, false));   put(76, aw1_op3(0x10, 253, 3, 1));
@@ -1018,8 +1018,14 @@ void cube_address_fold() {
         {-0.1f, -3.0f,  0.4f, 3},
         { 0.2f, -0.1f,  4.0f, 4},
         {-0.2f,  0.1f, -4.0f, 5},
-        { 0.0f,  0.0f,  0.0f, 0},
-        {-0.0f, -0.0f, -0.0f, 0},
+        // Ties go to z, then y, then x.
+        { 0.0f,  0.0f,  0.0f, 4},
+        {-0.0f, -0.0f, -0.0f, 4},
+        { 1.0f,  1.0f,  0.0f, 2},
+        {-1.0f, -1.0f,  0.0f, 3},
+        { 1.0f,  1.0f,  1.0f, 4},
+        { 1.0f,  0.5f, -1.0f, 5},
+        {-0.5f, -1.0f, -1.0f, 5},
     };
     auto &out = state.color_buffers[0].surface;
     resources.begin_batch();
@@ -1688,6 +1694,496 @@ void blend_bypass(latte::Processor &cp) {
     cp.write(0x28780,0);
     cp.write(0x28808,0x00CC0000);
 }
+
+struct AluOp { uint32_t op; float a, b; uint32_t w1 = 0; };
+// Runs one two-operand ALU instruction per channel on the literals (a, b) and returns the bits of the RGBA32F result.
+struct AluRig {
+    gx2::vk::Recorder rec{display::open_vulkan().device};
+    gx2::vk::Resources resources{display::open_vulkan().device,rec};
+    gx2::vk::Raster raster{display::open_vulkan().device,rec,resources};
+    gx2::ShaderRegisters regs{};
+    gx2::State state = triangle_state(regs);
+    // ALU constants c0..c3 (sources 256..259), which drivers cannot fold like literals.
+    std::array<uint32_t,16> constants{};
+
+    // Draws a pixel shader over the 32x32 target and returns its RGBA32F readback.
+    std::vector<uint8_t> draw(const std::vector<uint32_t> &words) {
+        write_ps(regs,words);
+        regs.ps_constants = constants.data();
+        ++regs.ps_alu_gen;
+        auto &out = state.color_buffers[0].surface;
+        out = fixture_surface(0x40000,0x23);
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        auto pixels = rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16);
+        assert(pixels.size() == 32*32*16);
+        return pixels;
+    }
+    // Runs ALU instructions in one clause that exports R0, and returns the bits every pixel shares.
+    std::array<uint32_t, 4> render(std::vector<uint32_t> alu) {
+        std::vector<uint32_t> words{2, (8u << 26) | ((uint32_t(alu.size())/2 - 1) << 18), 0, export_rgba};
+        words.insert(words.end(),alu.begin(),alu.end());
+        const auto pixels = draw(words);
+        for (size_t i = 16; i < pixels.size(); i += 16) assert(!std::memcmp(pixels.data(),pixels.data()+i,16));
+        std::array<uint32_t, 4> bits;
+        std::memcpy(bits.data(),pixels.data(),16);
+        return bits;
+    }
+    std::array<uint32_t, 4> run(const std::array<AluOp,4> &ops) {
+        std::vector<uint32_t> alu;
+        for (unsigned k = 0; k < 4; ++k)
+            alu.insert(alu.end(), {alu_w0(253,0,253,1,true), alu_op2(ops[k].op,0,k) | ops[k].w1, f(ops[k].a), f(ops[k].b)});
+        return render(std::move(alu));
+    }
+    // Compares exactly, including the sign of zero. Any NaN matches any NaN.
+    void expect(const std::array<AluOp,4> &ops, std::array<float,4> want, const char *what) {
+        const auto got = run(ops);
+        for (unsigned k = 0; k < 4; ++k) {
+            const float value = std::bit_cast<float>(got[k]);
+            if (std::isnan(want[k]) ? std::isnan(value) : got[k] == f(want[k])) continue;
+            std::fprintf(stderr,"%s op %02X(%g, %g): %g, expected %g\n",what,ops[k].op,ops[k].a,ops[k].b,value,want[k]);
+            assert(false);
+        }
+    }
+};
+
+// PRED_SET* keep the predicate as the comparison but write 0.0 to the destination when it holds and 1.0 when it fails.
+void predicate_destination() {
+    AluRig rig;
+    rig.expect({{{0x20,1.f,1.f},{0x21,2.f,1.f},{0x22,1.f,1.f},{0x23,1.f,2.f}}},{0.f,0.f,0.f,0.f},"PRED_SET true");
+    rig.expect({{{0x20,1.f,2.f},{0x21,1.f,2.f},{0x22,0.f,1.f},{0x23,1.f,1.f}}},{1.f,1.f,1.f,1.f},"PRED_SET false");
+    // The integer forms compare the operand bits and invert the destination the same way.
+    rig.expect({{{0x42,1.f,1.f},{0x43,2.f,1.f},{0x44,1.f,1.f},{0x45,1.f,2.f}}},{0.f,0.f,0.f,0.f},"PRED_SET_INT true");
+    rig.expect({{{0x42,1.f,2.f},{0x43,1.f,2.f},{0x44,0.f,1.f},{0x45,1.f,1.f}}},{1.f,1.f,1.f,1.f},"PRED_SET_INT false");
+
+    rig.expect({{{0x1E,-1.f,1.f},{0x1E,1.f,-1.f},{0x1F,1.f,1.f},{0x1E,1.f,1.f}}},
+               {0.f,1.f,0.f,1.f},"PRED_SET_UINT");
+    rig.expect({{{0x24,0.f},{0x24,1.f},{0x25,3.f,2.f},{0x27,2.f}}},
+               {1.f,0.f,1.f,2.f},"predicate stack");
+    rig.expect({{{0x28,0.f,0.f},{0x29,0.f,1.f},{0x2a,2.f,-1.f},{0x2b,0.f,0.f}}},
+               {0.f,0.f,3.f,1.f},"predicate push");
+    rig.expect({{{0x4a,0.f,-0.f},{0x4b,0.f,-1.f},{0x4e,0.f,-1.f},{0x4f,1.f,1.f}}},
+               {1.f,1.f,0.f,2.f},"integer predicate push");
+
+    // The predicate is the comparison, not the destination: R0.y runs when it holds and R0.z when it fails.
+    for (bool holds : {true,false}) {
+        const auto used = rig.render({
+            alu_w0(253,0,253,1,true), alu_op2(0x20,0,0) | (1u << 3), f(1.f), f(holds ? 1.f : 2.f),
+            alu_w0(253,0,248,0,true) | (3u << 29), alu_op2(0x19,0,1), f(5.f), 0,
+            alu_w0(253,0,248,0,true) | (2u << 29), alu_op2(0x19,0,2), f(7.f), 0,
+        });
+        assert(used[1] == f(holds ? 5.f : 0.f) && used[2] == f(holds ? 0.f : 7.f));
+    }
+}
+
+// NOP leaves its destination unwritten.
+void nop_destination() {
+    AluRig rig;
+    const auto got = rig.render({
+        alu_w0(253,0,248,0,true), alu_op2(0x19,0,0), f(5.f), 0,
+        alu_w0(248,0,248,0,true), alu_op2(0x1A,0,0),
+    });
+    assert(got[0] == f(5.f));
+}
+
+// MOVA rounds as floor(x + 0.5) and MOVA_FLOOR reads subnormals as zero. Both give -256 outside [-256, 255].
+// MOVA_INT writes its source bits to the destination.
+void mova_destination() {
+    AluRig rig;
+    const auto as_f = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    auto got = rig.run({{{0x15,2.5f,0.f},{0x15,-3.5f,0.f},{0x15,as_f(0x3EFFFFFFu),0.f},{0x15,300.f,0.f}}});
+    assert(got[0] == 3u && got[1] == 0xFFFFFFFDu && got[2] == 0u && got[3] == 0xFFFFFF00u);
+    got = rig.run({{{0x16,-1e-40f,0.f},{0x16,-0.5f,0.f},{0x16,255.5f,0.f},{0x16,nan,0.f}}});
+    assert(got[0] == 0u && got[1] == 0xFFFFFFFFu && got[2] == 255u && got[3] == 0xFFFFFF00u);
+    const auto inf = std::numeric_limits<float>::infinity();
+    got = rig.run({{{0x15,inf,0.f},{0x15,-inf,0.f},{0x15,nan,0.f},{0x16,-inf,0.f}}});
+    for (uint32_t bits : got) assert(bits == 0xFFFFFF00u);
+    got = rig.run({{{0x18,as_f(0x80000000u),0.f},{0x18,as_f(0x00001000u),0.f},{0x18,-0.f,0.f},{0x18,1.f,0.f}}});
+    assert(got[0] == 0x80000000u && got[1] == 0x1000u && got[2] == 0x80000000u && got[3] == f(1.f));
+
+    // AR from MOVA -3.5 is -3, so R[8 + AR] reads R5.
+    got = rig.render({
+        alu_w0(253,0,248,0,true), alu_op2(0x19,5,0), f(7.f), 0,
+        alu_w0(253,0,248,0,true), alu_op2(0x15,0,0), f(-3.5f), 0,
+        alu_w0(248,0,248,0,true), alu_op2(0x1A,0,0) & ~(1u << 4),
+        alu_w0(8,0,248,0,true) | (1u << 9), alu_op2(0x19,0,1),
+    });
+    assert(got[1] == f(7.f));
+}
+
+// LSHL_INT, LSHR_INT and ASHR_INT use the low 5 bits of the shift count.
+void shift_counts() {
+    AluRig rig;
+    const auto as_f = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+    const auto got = rig.run({{{0x72,as_f(0x80000003u),as_f(33u)},{0x71,as_f(0x80000000u),as_f(36u)},
+                               {0x70,as_f(0x80000000u),as_f(0xFFFFFFFFu)},{0x71,as_f(0x12345678u),as_f(32u)}}});
+    assert(got[0] == 6u && got[1] == 0x08000000u && got[2] == 0xFFFFFFFFu && got[3] == 0x12345678u);
+}
+
+// Source NEG and ABS change only the sign bit, also for subnormals and NaN payloads.
+void source_modifiers() {
+    AluRig rig;
+    constexpr uint32_t neg = 1u << 12, abs = 1u;
+    rig.constants = {0x00000001u, 0xFFC12345u, 0x7F812345u, 0x807FFFFFu};
+    const uint32_t mods[4][2] = {{neg, 0}, {0, abs}, {neg, abs}, {neg, 0}};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k)
+        alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3) | mods[k][0], alu_op2(0x19,0,k) | mods[k][1]});
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == 0x80000001u && got[1] == 0x7FC12345u && got[2] == 0xFF812345u && got[3] == 0x007FFFFFu);
+}
+
+// Literals keep their bits, signaling NaNs included.
+void literal_bits() {
+    AluRig rig;
+    const uint32_t in[4] = {0x7F800001u, 0xFF812345u, 0x7FA00000u, 0x00000001u};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k)
+        alu.insert(alu.end(), {alu_w0(253,k,248,0,k == 3) | (k == 2 ? 1u << 12 : 0u), alu_op2(0x19,0,k)});
+    alu.insert(alu.end(), in, in + 4);
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == 0x7F800001u && got[1] == 0xFF812345u && got[2] == 0xFFA00000u && got[3] == 0x00000001u);
+    rig.constants = {f(1),0xff800002u,0x7f800000u};
+    const auto sum = rig.render({
+        alu_w0(256,0,253,0,false), alu_op2(0,0,0),
+        alu_w0(256,1,253,0,false), alu_op2(0,0,1),
+        alu_w0(253,1,256,1,false) | (1u << 12), alu_op2(0,0,2),
+        alu_w0(256,2,253,1,true), alu_op2(0,0,3),
+        0x7fc12345u,0x7f800003u});
+    for (auto bits : sum) assert(std::isnan(std::bit_cast<float>(bits)));
+}
+
+// CNDE, CNDGT and CNDGE read a subnormal condition as zero and pass the raw bits of the operand they choose.
+void conditional_moves() {
+    AluRig rig;
+    rig.constants = {0x00000001u, 0x80000001u, 0x7F800001u, 0x7F800000u, 0x00000005u, 0x7F812345u};
+    const auto cnd = [](uint32_t op, uint32_t cond, uint32_t ch) {
+        const uint32_t w1 = (257u | (1u << 10)) | (op << 13) | (ch << 29);
+        return std::array<uint32_t,2>{alu_w0(256,cond,257,0,ch == 3), w1};
+    };
+    const auto run = [&](std::array<std::array<uint32_t,2>,4> ops) {
+        std::vector<uint32_t> alu;
+        for (const auto &op : ops) alu.insert(alu.end(), op.begin(), op.end());
+        return rig.render(std::move(alu));
+    };
+    constexpr uint32_t b = 0x00000005u, c = 0x7F812345u;
+    auto got = run({cnd(0x18,0,0), cnd(0x19,0,1), cnd(0x1A,1,2), cnd(0x19,3,3)});
+    assert(got[0] == b && got[1] == c && got[2] == b && got[3] == b);
+    got = run({cnd(0x18,2,0), cnd(0x19,2,1), cnd(0x1A,2,2), cnd(0x1A,3,3)});
+    assert(got[0] == c && got[1] == c && got[2] == c && got[3] == b);
+}
+
+// FRACT is x - floor(x) rounded, so it gives 1.0 for negative x down to -2^-25.
+void fract_rounding() {
+    AluRig rig;
+    rig.constants = {0x80800000u, 0xB3000000u, 0xB3000001u, f(-0.25f)};
+    // c + R0.x * 0 keeps the inputs per pixel.
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(0,0,248,0,k == 3), alu_op2(0x02,1,k)});
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,1,k,k == 3), alu_op2(0x00,1,k)});
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(1,k,248,0,k == 3), alu_op2(0x10,0,k)});
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == f(1.f) && got[1] == f(1.f) && got[2] == 0x3F7FFFFFu && got[3] == f(0.75f));
+    rig.constants = {0xb3800001u,0xbe800001u,0xbf000000u,0x80000000u};
+    alu.clear();
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3), alu_op2(0x10,0,k)});
+    const auto rounded = rig.render(std::move(alu));
+    assert(rounded[0] == f(1.f - 0x1.000002p-24f) && rounded[1] == f(1.f - 0x1.000002p-2f));
+    assert(rounded[2] == f(0.5f) && rounded[3] == 0);
+}
+
+// SIN and COS reduce their turns exactly, give exact 0.0 and +-1.0 on quarter turns and +0.0 and 1.0 from
+// 256 turns on. The reduction itself is checked in gx2_shader_abi_test.
+void sin_cos_range() {
+    AluRig rig;
+    // x + 0.5 rounds for these, which moved the old fract(x + 0.5) - 0.5 reduction by half an ulp. That error is
+    // within the 2^-11 Vulkan allows for Sin and Cos.
+    const float turns[2] = {std::bit_cast<float>(0x427E0001u), std::bit_cast<float>(0x41FE0001u)};
+    rig.constants = {f(turns[0]), f(turns[1]), f(256.f), f(-1.e6f)};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3), alu_op2(k % 2 ? 0x6F : 0x6E,0,k)});
+    const auto got = rig.render(std::move(alu));
+    const double pi = 3.14159265358979323846;
+    assert(std::fabs(std::bit_cast<float>(got[0]) - std::sin(2 * pi * turns[0])) < 0x1p-11);
+    assert(std::fabs(std::bit_cast<float>(got[1]) - std::cos(2 * pi * turns[1])) < 0x1p-11);
+    assert(got[2] == 0u && got[3] == f(1.f));
+
+    // 0.5 turns scale to 3.14159274, past pi, where sin gives -8.7e-8 and the console +0.0.
+    rig.constants = {f(0.5f), f(-0.5f), f(0.25f), f(-0.75f), f(200.75f), f(0.25f), f(0.5f), f(-0.75f)};
+    const auto run = [&](std::array<uint32_t, 4> ops, unsigned first) {
+        std::vector<uint32_t> quarter;
+        for (unsigned k = 0; k < 4; ++k)
+            quarter.insert(quarter.end(), {alu_w0(256 + (first + k) / 4,(first + k) % 4,248,0,k == 3), alu_op2(ops[k],0,k)});
+        return rig.render(std::move(quarter));
+    };
+    auto quarters = run({0x6E,0x6E,0x6E,0x6E}, 0);
+    assert(quarters[0] == 0u && quarters[1] == 0u && quarters[2] == f(1.f) && quarters[3] == f(1.f));
+    quarters = run({0x6E,0x6F,0x6F,0x6F}, 4);
+    assert(quarters[0] == f(-1.f) && quarters[1] == 0u && quarters[2] == f(-1.f) && quarters[3] == 0u);
+    rig.constants = {0x337fffffu,0xb37fffffu,0x33800000u,0x80000001u};
+    const auto tiny = run({0x6E,0x6E,0x6E,0x6E}, 0);
+    assert(tiny[0] == 0 && tiny[1] == 0 && tiny[2] != 0 && tiny[3] == 0x80000000u);
+    rig.constants = {f(1.f),f(-2.f),f(255.75f),f(256.25f)};
+    const auto whole = run({0x6E,0x6E,0x6E,0x6E}, 0);
+    assert((whole == std::array<uint32_t,4>{0,0,f(-1.f),0}));
+}
+
+// Unary float ops read subnormals as signed zeros, pass NaN inputs unchanged and give 0xFFC00000 for invalid inputs.
+// Rounding a negative value to zero gives -0.0.
+void unary_special_inputs() {
+    AluRig rig;
+    rig.constants = {0xC0800000u, 0x7F812345u, 0x80000001u, 0x00000001u, 0x7F800000u, 0x80000000u, 0x80000001u, 0xFF800000u,
+                     0xBF000000u, 0xBE99999Au};
+    const auto run = [&](std::array<std::pair<uint32_t,uint32_t>,4> ops) {
+        std::vector<uint32_t> alu;
+        for (unsigned k = 0; k < 4; ++k)
+            alu.insert(alu.end(), {alu_w0(256 + ops[k].second / 4,ops[k].second % 4,248,0,k == 3), alu_op2(ops[k].first,0,k)});
+        return rig.render(std::move(alu));
+    };
+    // SQRT(-4), LOG_IEEE(NaN), FRACT(-subnormal), RECIP_IEEE(+subnormal).
+    auto got = run({{{0x6A,0},{0x63,1},{0x10,2},{0x66,3}}});
+    assert(got[0] == 0xFFC00000u && got[1] == 0x7F812345u && got[2] == 0u && got[3] == 0x7F800000u);
+    // SIN(+inf), RECIPSQRT_CLAMPED(-0), FLOOR(-subnormal), LOG_CLAMPED(-inf).
+    got = run({{{0x6E,4},{0x67,5},{0x14,6},{0x62,7}}});
+    assert(got[0] == 0xFFC00000u && got[1] == 0xFF7FFFFFu && got[2] == 0x80000000u && got[3] == 0xFFC00000u);
+    // TRUNC(-0.5), CEIL(-0.5), RNDNE(-0.3), TRUNC(-0.3).
+    for (uint32_t bits : run({{{0x11,8},{0x12,8},{0x13,9},{0x11,9}}})) assert(bits == 0x80000000u);
+}
+
+// INT_TO_FLT and UINT_TO_FLT round to nearest even: 2^24 + 3 gives 2^24 + 4, where truncation gives 2^24 + 2.
+void int_to_float_rounding() {
+    AluRig rig;
+    rig.constants = {0x01000003u, 0xFEFFFFFDu, 0x80000000u, 0xFFFFFFFFu};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3), alu_op2(k == 3 ? 0x6D : 0x6C,0,k)});
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == f(16777220.f) && got[1] == f(-16777220.f) && got[2] == f(-2147483648.f) && got[3] == f(4294967296.f));
+}
+
+// MUL gives +0.0 for a subnormal operand, even times infinity or NaN.
+void mul_subnormal_operand() {
+    AluRig rig;
+    rig.constants = {0x00000001u, 0x807FFFFFu, 0x7F800000u, 0x00000001u, 0x7F800000u, 0x7FC00000u, 0x00400000u, 0x4B000000u};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256, k, 257, k, k == 3), alu_op2(0x01,0,k)});
+    for (uint32_t bits : rig.render(std::move(alu))) assert(bits == 0u);
+}
+
+// A MUL or MUL_IEEE result is rounded before a later ADD reads it, so no driver may fuse them. The console gives
+// 0x29800000 here, where a fused multiply-add gives 0x298B7748.
+void unfused_products() {
+    AluRig rig;
+    rig.constants = {0x37CE93C1u, 0x3CD4D64Fu, 0xB52BBF4Au};
+    constexpr uint32_t pv = 254;
+    const auto got = rig.render({alu_w0(256,0,256,1,false), alu_op2(0x02,0,0), alu_w0(256,0,256,1,true), alu_op2(0x01,0,1),
+                                 alu_w0(pv,0,256,2,false), alu_op2(0x00,0,2), alu_w0(pv,1,256,2,true), alu_op2(0x00,0,3)});
+    assert(got[2] == 0x29800000u && got[3] == 0x29800000u);
+}
+
+// MULADD truncates the product to 26 bits and the exact sum toward zero, then rounds. DOT4 adds its products
+// from w to x the same way. Console results that neither a fused nor an unfused multiply-add gives; the
+// product does not overflow, so -2 * FLT_MAX + infinity is infinity. Needs RECOMP_LATTE_EXACT_MULADD=1.
+void muladd_dot_rounding() {
+    assert(gx2::vk::exact_multiply_add());
+    AluRig rig;
+    rig.constants = {0xC27732FDu, 0xBE6A47B1u, 0xC0000000u, 0x49CC1809u, 0x42714D4Eu, 0xC417E263u, 0x7F7FFFFFu,
+                     0x3C5084EDu, 0x456901A6u, 0xC30AFF76u, 0x7F800000u, 0xC6A63D80u};
+    const uint32_t ops[4] = {0x10, 0x14, 0x10, 0x11};
+    std::vector<uint32_t> alu;
+    for (uint32_t k = 0; k < 4; ++k)
+        alu.insert(alu.end(), {alu_w0(256, k, 257, k, k == 3), 258u | (k << 10) | (ops[k] << 13) | (k << 29)});
+    auto got = rig.render(std::move(alu));
+    assert(got[0] == 0x38800000u && got[1] == 0x37A00000u && got[2] == 0x7F800000u && got[3] == 0x3B000000u);
+
+    const auto dot = [&](uint32_t op, std::array<uint32_t, 8> vectors) {
+        std::copy(vectors.begin(), vectors.end(), rig.constants.begin());
+        std::vector<uint32_t> words;
+        for (uint32_t k = 0; k < 4; ++k) words.insert(words.end(), {alu_w0(256, k, 257, k, k == 3), alu_op2(op, 0, k)});
+        return rig.render(std::move(words));
+    };
+    // (1, 2, -3, 2^126) . (4, -1, 0.25, 1): the -0.75 and -2 each borrow below 2^126 before the 4 comes in.
+    for (uint32_t bits : dot(0x50, {f(1.f), f(2.f), f(-3.f), 0x7E800000u, f(4.f), f(-1.f), f(0.25f), f(1.f)}))
+        assert(bits == 0x7E7FFFFFu);
+    for (uint32_t bits : dot(0x51, {f(1.f), f(2.f), 0x3EAAAAABu, f(0.5f), f(4.f), f(-1.f), f(0.25f), f(1.f)}))
+        assert(bits == 0x40255556u);
+}
+
+void integer_reciprocals() {
+    AluRig rig;
+    auto run = [&](unsigned op, std::array<uint32_t,4> inputs) {
+        std::copy(inputs.begin(),inputs.end(),rig.constants.begin());
+        std::vector<uint32_t> alu;
+        for (unsigned k = 0; k < 4; ++k)
+            alu.insert(alu.end(),{alu_w0(256,k,248,0,true),alu_op2(op,0,k)});
+        return rig.render(std::move(alu));
+    };
+    assert((run(0x77,{0,1,~0u,~1u}) == std::array<uint32_t,4>{0x7fffffff,0x7fffffff,0x80000000,0xc0000000}));
+    assert((run(0x78,{0,1,2,~0u}) == std::array<uint32_t,4>{~0u,~0u,0x80000000,1}));
+}
+
+void max4_reduction() {
+    AluRig rig;
+    auto run = [&](unsigned width, std::array<uint32_t,4> inputs, unsigned twice = 4) {
+        std::copy(inputs.begin(),inputs.end(),rig.constants.begin());
+        std::vector<uint32_t> alu;
+        for (unsigned k = 0; k < width; ++k)
+            alu.insert(alu.end(),{alu_w0(256,k,248,0,k+1 == width),alu_op2(0x53,0,k) | (k == twice ? 32u : 0u)});
+        return rig.render(std::move(alu));
+    };
+    const auto pair = run(2,{1,0x80000000,0,0});
+    assert(pair[0] == 1 && pair[1] == 0x80000000);
+    assert(run(2,{f(1),f(3),0,0},1)[1] == f(6));
+    const std::array<uint32_t,4> inputs = {f(2),0x7fc01234,f(-3),f(1)};
+    assert(run(1,inputs)[0] == f(2));
+    assert(run(3,inputs,0)[2] == f(4));
+    for (auto value : run(4,inputs,2)) assert(value == f(2));
+    for (auto value : run(4,{f(2),f(3),f(-1),f(1)},0)) assert(value == f(6));
+}
+
+void scaled_muladd_ieee() {
+    AluRig rig;
+    rig.constants = {f(2),f(-3),f(4),f(5), f(3),f(1),f(0),f(2), f(1),f(2),f(3),f(-4)};
+    for (auto [op,scale] : {std::pair{0x15u,2.f}, {0x16u,4.f}, {0x17u,0.5f}}) {
+        std::vector<uint32_t> alu;
+        for (uint32_t k = 0; k < 4; ++k)
+            alu.insert(alu.end(),{alu_w0(256,k,257,k,k == 3),258u | (k << 10) | (op << 13) | (k << 29)});
+        const auto out = rig.render(std::move(alu));
+        assert((out == std::array<uint32_t,4>{f(7*scale),f(-scale),f(3*scale),f(6*scale)}));
+    }
+}
+
+void multiply_lit() {
+    AluRig rig;
+    auto run = [&](uint32_t op, std::array<uint32_t,12> constants) {
+        std::copy(constants.begin(),constants.end(),rig.constants.begin());
+        std::vector<uint32_t> alu;
+        for (uint32_t k = 0; k < 4; ++k)
+            alu.insert(alu.end(),{alu_w0(256,k,257,k,k == 3),258u | (k << 10) | (op << 13) | (k << 29)});
+        return rig.render(std::move(alu));
+    };
+    const auto out = run(0x0c,{f(2),f(1),0x7fc01234,f(4), f(3),0xff800000,f(1),f(1), f(1),f(1),f(1),1});
+    assert((out == std::array<uint32_t,4>{f(6),0xff7fffff,0x7fc01234,0xff7fffff}));
+    for (uint32_t op = 0x0d; op <= 0x0f; ++op) {
+        const float scale = op == 0x0d ? 2.f : op == 0x0e ? 4.f : 0.5f;
+        auto v = run(op,{f(3),0,1,f(2), f(2),0x7f800000,f(1),f(2), f(1),f(1),f(1),f(-1)});
+        assert(v[0] == f(6*scale) && !v[1] && !v[2] && v[3] == (op == 0x0f ? 0xfeffffff : 0xff800000));
+    }
+}
+
+// DOT4 gives every lane slot x's OMOD and CLAMP, and ignores the other slots'.
+void dot4_output_modifiers() {
+    AluRig rig;
+    rig.constants = {f(1.f), f(2.f), f(-3.f), f(0.5f), f(4.f), f(-1.f), f(0.25f), f(1.f)};
+    const auto dot = [&](std::array<uint32_t, 4> modifiers) {
+        std::vector<uint32_t> words;
+        for (uint32_t k = 0; k < 4; ++k)
+            words.insert(words.end(), {alu_w0(256, k, 257, k, k == 3), alu_op2(0x50, 0, k) | modifiers[k]});
+        return rig.render(std::move(words));
+    };
+    constexpr uint32_t times_two = 1u << 5, half = 3u << 5, clamp = 1u << 31;
+    for (uint32_t bits : dot({0, times_two, clamp, half})) assert(bits == f(1.75f));
+    for (uint32_t bits : dot({times_two, 0, 0, half})) assert(bits == f(3.5f));
+    for (uint32_t bits : dot({clamp, times_two, 0, 0})) assert(bits == f(1.f));
+    // The middle terms cancel before X is added, preserving its low bit.
+    rig.constants = {f(0x1.000002p0f),f(1.f),f(-1.f),0,f(1.f),f(1.f),f(1.f),f(1.f)};
+    for (uint32_t bits : dot({})) assert(bits == f(0x1.000002p0f));
+}
+
+// OMOD gives +0.0 for zero and subnormal results and keeps NaN bits. Halving flushes results below FLT_MIN
+// before rounding, so 0x00FFFFFF / 2 is 0.0 and not FLT_MIN.
+void output_modifiers() {
+    AluRig rig;
+    constexpr uint32_t times_two = 1u << 5, times_four = 2u << 5, half = 3u << 5;
+    rig.expect({{{0x02,0.f,-0.f,times_two},{0x02,3.f,0.5f,half},{0x19,1.5f,0.f,times_four},{0x19,-0.f,0.f,half}}},
+               {0.f,0.75f,6.f,0.f},"OMOD");
+    rig.constants = {0x00000001u, 0x00FFFFFFu, 0x80800000u, 0x7F812345u};
+    const uint32_t modes[4] = {times_two, half, half, times_four};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3), alu_op2(0x19,0,k) | modes[k]});
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == 0u && got[1] == 0u && got[2] == 0x80000000u && got[3] == 0x7F812345u);
+}
+
+// OMOD and CLAMP leave integer results unchanged.
+void integer_modifiers() {
+    AluRig rig;
+    const auto as_f = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+    constexpr uint32_t clamp = 1u << 31, times_two = 1u << 5, half = 3u << 5;
+    const auto got = rig.run({{{0x34,as_f(1u),as_f(2u),times_two},{0x34,as_f(0xFFFFFFFFu),as_f(0u),clamp},
+                               {0x0D,2.f,1.f,clamp},{0x0D,2.f,1.f,half}}});
+    assert(got[0] == 3u && got[1] == 0xFFFFFFFFu && got[2] == 0xFFFFFFFFu && got[3] == 0xFFFFFFFFu);
+}
+
+// RECIP_FF and RECIPSQRT_FF return +-0.0 for +-0.0 and subnormal inputs, where the IEEE forms return infinity.
+void reciprocal_ff() {
+    AluRig rig;
+    constexpr float tiny = 1e-40f;
+    rig.expect({{{0x65,0.f,0.f},{0x65,-0.f,0.f},{0x65,tiny,0.f},{0x65,-tiny,0.f}}},{0.f,-0.f,0.f,-0.f},"RECIP_FF zero");
+    rig.expect({{{0x68,0.f,0.f},{0x68,-0.f,0.f},{0x68,tiny,0.f},{0x68,-tiny,0.f}}},{0.f,-0.f,0.f,-0.f},"RECIPSQRT_FF zero");
+    // Vulkan leaves division by zero and inversesqrt of x <= 0 undefined, so other inputs stay in range.
+    rig.expect({{{0x65,4.f,0.f},{0x65,-0.5f,0.f},{0x68,4.f,0.f},{0x68,0.25f,0.f}}},{0.25f,-2.f,0.5f,2.f},"FF");
+    rig.expect({{{0x66,-0.5f,0.f},{0x66,2.f,0.f},{0x69,0.25f,0.f},{0x69,4.f,0.f}}},{-2.f,0.5f,2.f,0.5f},"IEEE");
+}
+
+// MAX and MIN return src1 when an operand is NaN, so MAX(2, NaN) is NaN. MAX_DX10 and MIN_DX10 return the other operand.
+void minmax_nan() {
+    AluRig rig;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    rig.expect({{{0x03,2.f,nan},{0x04,2.f,nan},{0x03,nan,2.f},{0x04,nan,2.f}}},{nan,nan,2.f,2.f},"MAX/MIN NaN");
+    rig.expect({{{0x05,2.f,nan},{0x06,2.f,nan},{0x05,nan,2.f},{0x06,nan,2.f}}},{2.f,2.f,2.f,2.f},"MAX_DX10/MIN_DX10 NaN");
+    rig.expect({{{0x05,nan,nan},{0x06,nan,nan},{0x03,nan,nan},{0x04,nan,nan}}},{nan,nan,nan,nan},"MAX/MIN both NaN");
+    rig.expect({{{0x03,1.f,3.f},{0x04,1.f,3.f},{0x05,-2.f,-1.f},{0x06,-2.f,-1.f}}},{3.f,1.f,-1.f,-2.f},"MAX/MIN");
+
+    // Subnormals compare as zero but keep their bits. DX9 orders -0.0 equal to +0.0, DX10 below it.
+    rig.constants = {0x80000000u, 0x00000000u, 0x00521897u, 0x7FC00001u, 0x00000001u, 0x80000001u, 0x3544D332u, 0x7FC00002u};
+    const auto run = [&](std::array<uint32_t, 4> ops) {
+        std::vector<uint32_t> alu;
+        for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256, k, 257, k, k == 3), alu_op2(ops[k],0,k)});
+        return rig.render(std::move(alu));
+    };
+    auto got = run({0x05,0x06,0x06,0x05});
+    assert(got[0] == 0x00000001u && got[1] == 0x80000001u && got[2] == 0x00521897u && got[3] == 0x7FC00001u);
+    got = run({0x03,0x04,0x04,0x03});
+    assert(got[0] == 0x80000000u && got[1] == 0x80000001u && got[2] == 0x00521897u && got[3] == 0x7FC00002u);
+    // Both NaN: MIN_DX10 returns src0 and MIN src1, with their payloads.
+    assert(run({0x06,0x06,0x06,0x06})[3] == 0x7FC00001u);
+    assert(run({0x04,0x04,0x04,0x04})[3] == 0x7FC00002u);
+}
+
+// The output CLAMP bit gives 0.0 for NaN and +0.0 for -0.0, after the output modifier.
+void output_clamp() {
+    AluRig rig;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr uint32_t clamp = 1u << 31, times_two = 1u << 5;
+    rig.expect({{{0x19,nan,0.f,clamp},{0x19,-0.f,0.f,clamp},{0x19,2.f,0.f,clamp},{0x19,0.75f,0.f,clamp | times_two}}},
+               {0.f,0.f,1.f,1.f},"MOV clamp");
+    rig.expect({{{0x19,-3.f,0.f,clamp},{0x19,0.25f,0.f,clamp},{0x19,0.25f,0.f,clamp | times_two},{0x19,-nan,0.f,clamp}}},
+               {0.f,0.25f,0.5f,0.f},"MOV clamp");
+    // Positive subnormals stay, from constants the driver cannot fold.
+    rig.constants = {0x00000001u, 0x007FFFFFu, 0x7F812345u, 0x80000001u};
+    std::vector<uint32_t> alu;
+    for (unsigned k = 0; k < 4; ++k) alu.insert(alu.end(), {alu_w0(256,k,248,0,k == 3), alu_op2(0x19,0,k) | clamp});
+    const auto got = rig.render(std::move(alu));
+    assert(got[0] == 0x00000001u && got[1] == 0x007FFFFFu && got[2] == 0u && got[3] == 0u);
+    // DOT4_IEEE spreads one result over four lanes, CUBE gives NaN in all of its parts.
+    for (bool one : {false,true}) {
+        std::vector<uint32_t> dot, cube;
+        for (unsigned k = 0; k < 4; ++k) {
+            dot.insert(dot.end(), {alu_w0(253,0,253,1,k == 3), alu_op2(0x51,0,k) | (one ? 0u : clamp)});
+            cube.insert(cube.end(), {alu_w0(253,0,253,0,k == 3), alu_op2(0x52,0,k) | (one ? 0u : clamp)});
+        }
+        dot.insert(dot.end(), {f(nan),f(1.f)});
+        cube.insert(cube.end(), {f(one ? -nan : nan),0});
+        const auto dotted = rig.render(std::move(dot)), cubed = rig.render(std::move(cube));
+        assert(cubed[3] == 0u);
+        for (unsigned k = 0; k < 4; ++k) {
+            assert(std::isnan(std::bit_cast<float>(dotted[k])) == one);
+            assert(k == 3 || std::isnan(std::bit_cast<float>(cubed[k])) == one);
+            assert(one || (dotted[k] == 0u && (k == 3 || cubed[k] == 0u)));
+        }
+    }
+}
 }
 
 void hardware_measurements(latte::Processor &cp) {
@@ -1696,6 +2192,29 @@ void hardware_measurements(latte::Processor &cp) {
     hw::tex_lod_bias();
     hw::compare_results();
     hw::blend_bypass(cp);
+    hw::predicate_destination();
+    hw::nop_destination();
+    hw::mova_destination();
+    hw::shift_counts();
+    hw::source_modifiers();
+    hw::literal_bits();
+    hw::conditional_moves();
+    hw::fract_rounding();
+    hw::sin_cos_range();
+    hw::unary_special_inputs();
+    hw::int_to_float_rounding();
+    hw::mul_subnormal_operand();
+    hw::unfused_products();
+    hw::dot4_output_modifiers();
+    hw::output_modifiers();
+    hw::integer_modifiers();
+    hw::reciprocal_ff();
+    hw::minmax_nan();
+    hw::output_clamp();
+    hw::integer_reciprocals();
+    hw::max4_reduction();
+    hw::scaled_muladd_ieee();
+    hw::multiply_lit();
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -6530,6 +7049,16 @@ void subroutines(latte::Processor &cp) {
         pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
         assert(pixels.size() == 4096 && pixels[0] == (pred ? 0 : 255) && pixels[1] == (pred ? 255 : 0));
     }
+    // Unsigned -1 exceeds 1. Equal operands discard only for KILLGE_UINT.
+    cf(0, 8, 8u << 26);
+    cf(1, 0, (end & ~63u) | 4 | (5 << 3));
+    for (auto [op,rhs] : {std::pair{0x40u,250u},std::pair{0x41u,251u},std::pair{0x40u,251u}}) {
+        cf(8, (1u << 31) | 251 | (rhs << 13), op << 7);
+        submit(cp, {0xC0012D00,3,2});
+        pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        const bool keep = op == 0x40 && rhs == 251;
+        assert(pixels.size() == 4096 && pixels[0] == (keep ? 0 : 255) && pixels[1] == (keep ? 255 : 0));
+    }
     for (unsigned pc = 0; pc < 20; pc++) cf(pc, 28, 9u << 26);
     cf(20,0,(0x0Eu << 23) | 7); cf(21,0,(0x0Eu << 23) | 7); cf(22,0,(0x0Eu << 23) | 6);
     cf(23,29,8u << 26); cf(24,1 << 15,end);
@@ -8535,6 +9064,7 @@ int main(int argc, char **argv) {
             else if (name == "signed-viewport") signed_viewport(cp);
             else if (name == "shadow-lod-ops") shadow_lod_ops();
             else if (name == "hardware-measurements") hardware_measurements(cp);
+            else if (name == "exact-muladd") hw::muladd_dot_rounding();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
