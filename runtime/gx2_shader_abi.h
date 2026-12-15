@@ -14,7 +14,7 @@
 
 namespace gx2::abi {
 
-inline constexpr uint32_t kShaderAbiVersion = 3;
+inline constexpr uint32_t kShaderAbiVersion = 4;
 
 // Descriptor sets and bindings.
 inline constexpr uint32_t kBindlessSet = 0;
@@ -48,7 +48,7 @@ static_assert(kTargetBindlessSamplers <= (1u << kPushSamplerBits));
 
 // Fixed record byte strides and stage limits.
 inline constexpr uint32_t kPushConstantsSize = 64;
-inline constexpr uint32_t kStageDataStride = 80;
+inline constexpr uint32_t kStageDataStride = 96;
 inline constexpr uint32_t kBlockRefStride = 16;
 inline constexpr uint32_t kTextureRecordStride = 48;
 inline constexpr uint32_t kFetchRecordStride = 32;
@@ -56,6 +56,8 @@ inline constexpr uint32_t kStreamCaptureJobStride = 80;
 inline constexpr uint32_t kConversionJobStride = 80;
 
 inline constexpr uint32_t kMaxColorOutputs = 8;
+// Six user clip planes and the Z plane that stays clipped when only the other is disabled.
+inline constexpr uint32_t kMaxClipDistances = 7;
 inline constexpr uint32_t kMaxParams = 32;
 inline constexpr uint32_t kMaxAttributes = 32;
 inline constexpr uint32_t kMaxBlocks = 32;
@@ -211,6 +213,9 @@ struct alignas(16) StageData {
     float alpha[4]{};
     // Vertex stage: the viewport transform. Fragment stage: xy scales gl_FragCoord to guest pixels.
     float viewport[4]{};
+    // Vertex stage: one vec4 clip plane per clip distance, dotted with the guest clip-space position.
+    DeviceAddressWords clip_planes{};
+    uint32_t reserved[2]{};
 };
 
 struct alignas(16) BlockRef {
@@ -288,7 +293,7 @@ struct alignas(16) ConversionJobRecord {
 // Compile-time ABI layout and encoding verification.
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4, "IEEE-754 binary32 float required");
 
-static_assert(kShaderAbiVersion == 3);
+static_assert(kShaderAbiVersion == 4);
 static_assert(kBindlessSet == 0 && kBindlessImageBinding == 0 && kBindlessSamplerBinding == 1);
 static_assert(kConversionSet == 1 && kConversionSourceBinding == 0 && kConversionDestBinding == 1);
 static_assert(kSpecIdZRemap == 0 && kSpecIdZClamp == 1 && kSpecIdAlphaTest == 2 && kSpecIdSoftBorder == 3);
@@ -349,6 +354,7 @@ static_assert(offsetof(StageData, step_rates) == 40);
 static_assert(sizeof(StageData::step_rates) == 8);
 static_assert(offsetof(StageData, alpha) == 48);
 static_assert(offsetof(StageData, viewport) == 64);
+static_assert(offsetof(StageData, clip_planes) == 80);
 
 static_assert(std::is_standard_layout_v<BlockRef> && std::is_trivially_copyable_v<BlockRef>);
 static_assert(sizeof(BlockRef) == kBlockRefStride && alignof(BlockRef) == 16);
@@ -639,6 +645,10 @@ struct StageCompileOptions {
     bool inline_blocks = false;
     // Plain IEEE multiplies instead of R700's 0 * x = 0 rule (RECOMP_LATTE_FAST_MATH).
     bool fast_math = false;
+    // Clip distances the vertex stage writes. With fragment_clip they reach the fragment stage as
+    // varyings after the guest's, which discards a fragment with any negative distance.
+    uint32_t clip_distances = 0;
+    bool fragment_clip = false;
     std::vector<FetchLayout> fetch_formats;
 
     void serialize(std::vector<uint32_t> &out) const;
@@ -848,7 +858,8 @@ inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     const uint32_t flags = (use_demote ? 1u : 0u) | (omit_soft_border ? 2u : 0u) | (!fetch_formats.empty() ? 4u : 0u) |
                            (fast_math ? 8u : 0u) | (texture_binding == TextureBinding::PackedSlots ? 16u : 0u) |
                            (inline_blocks ? 32u : 0u) | (texture_binding == TextureBinding::PushDescriptors ? 64u : 0u) |
-                           (uint32_t(register_binding) << 7);
+                           (uint32_t(register_binding) << 7) | (fragment_clip ? 1u << 9 : 0u) |
+                           (clip_distances << 10);
     if (flags) append_u32(out, flags);
     if (!fetch_formats.empty()) {
         append_u32(out, uint32_t(fetch_formats.size()));

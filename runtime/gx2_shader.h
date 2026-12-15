@@ -13,6 +13,8 @@ namespace gx2 {
 namespace detail {
 bool shader_needs_dispatch(std::span<const uint8_t> code);
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+// TEX opcodes that sample with the SET_GRADIENTS_H/V values.
+constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
 }
 
 enum class RingStage { None, Export, Geometry, Copy };
@@ -81,6 +83,9 @@ struct VsTranslateInput {
     bool zero_to_one = false;
     RingStage ring_stage = RingStage::None;
     uint32_t copy_stride = 0;
+    // As abi::StageCompileOptions, which must match for the direct emitter.
+    uint32_t clip_distances = 0;
+    bool fragment_clip = false;
 };
 
 struct PsTranslateInput {
@@ -97,6 +102,8 @@ struct PsTranslateInput {
     bool sample_shading = false;
     uint32_t dual_source_slots = 0;
     bool dispatched = false;
+    // Clip distances interpolated from the vertex stage (abi::StageCompileOptions::fragment_clip).
+    uint32_t clip_distances = 0;
 };
 
 // Immutable snapshot of stage translation inputs used by deferred direct SPIR-V emission.

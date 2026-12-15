@@ -479,6 +479,7 @@ struct DirectSpvTranslator {
     uint32_t v_AR = 0, v_aL = 0, v_act = 0, v_pred = 0, v_stk = 0, v_sp = 0, v_loop_steps = 0;
     uint32_t v_exported_pos = 0, v_cur_vert_idx = 0, v_killed = 0, v_emitted = 0;
     uint32_t v_gl_VertexIndex = 0, v_gl_InstanceIndex = 0, v_gl_PerVertex = 0;
+    std::array<uint32_t, 2> v_clip_varying{};
     uint32_t v_gl_FragCoord = 0, v_gl_FragDepth = 0, v_gl_HelperInvocation = 0, v_gl_GlobalInvocationID = 0;
     uint32_t c_spec_z_remap = 0, c_spec_z_clamp = 0, c_spec_alpha_test = 0, c_spec_soft_border = 0;
     std::array<uint32_t, 32> v_param{};
@@ -576,6 +577,8 @@ struct DirectSpvTranslator {
     bool dispatched = false;
     bool defers_kill = false;
     bool use_demote = false;
+    uint32_t clip_distances = 0;
+    bool fragment_clip = false;
     uint32_t static_block_mask = 0;
     uint32_t r0_read_ch_mask = 0;
     uint64_t r_used_mask[2] = {0, 0};
@@ -925,7 +928,7 @@ struct DirectSpvTranslator {
                                 if (get_g) uses_deriv = true;
                                 continue;
                             }
-                            if (top == 0x14) uses_grad = true;
+                            if (detail::tex_gradients(top)) uses_grad = true;
                             if (unit >= abi::kMaxTextureUnits) continue;
                             bool load = top == 0x03, query = top == 0x04;
                             bool cmp = top >= 0x18 && top <= 0x1F;
@@ -934,10 +937,10 @@ struct DirectSpvTranslator {
                                 vc.msaa = false;
                             if (vc.is_cube() && !query && !load) uses_cube_dir = true;
                             if (!omit_soft_border && snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !query && !cmp &&
-                                vc.numeric == abi::NumericClass::Float) {
+                                top != 0x06 && vc.numeric == abi::NumericClass::Float) {
                                 uses_border = true;
                             }
-                            if (query || (!load && !((w1 >> 28) & 1) && !vc.is_cube()) || uses_border) {
+                            if (query || top == 0x06 || (!load && !((w1 >> 28) & 1) && !vc.is_cube()) || uses_border) {
                                 uses_image_query = true;
                             }
                         }
@@ -1016,15 +1019,15 @@ struct DirectSpvTranslator {
         v_push = m.global_var(spv::StorageClass::PushConstant, t_push, "push");
 
         // StageDataBuf
-        t_stage_data = m.t_struct({uvec2, uvec2, uvec2, uvec2, u32, u32, u32, u32, vec4, vec4});
+        t_stage_data = m.t_struct({uvec2, uvec2, uvec2, uvec2, u32, u32, u32, u32, vec4, vec4, uvec2, u32, u32});
         m.name(t_stage_data, "StageDataBuf");
         m.decorate(t_stage_data, spv::Decoration::Block);
-        static constexpr const char *kStNames[10] = {
+        static constexpr const char *kStNames[13] = {
             "alu_constants", "blocks", "textures", "loops", "alu_vector_count",
-            "bool_mask", "step_rate0", "step_rate1", "alpha", "viewport"
+            "bool_mask", "step_rate0", "step_rate1", "alpha", "viewport", "clip_planes", "reserved0", "reserved1"
         };
-        static constexpr uint32_t kStOff[10] = {0, 8, 16, 24, 32, 36, 40, 44, 48, 64};
-        for (uint32_t i = 0; i < 10; ++i) {
+        static constexpr uint32_t kStOff[13] = {0, 8, 16, 24, 32, 36, 40, 44, 48, 64, 80, 88, 92};
+        for (uint32_t i = 0; i < 13; ++i) {
             m.member_name(t_stage_data, i, kStNames[i]);
             m.member_decorate(t_stage_data, i, spv::Decoration::Offset, kStOff[i]);
             m.member_decorate(t_stage_data, i, spv::Decoration::NonWritable);
@@ -1219,7 +1222,10 @@ struct DirectSpvTranslator {
             v_gl_InstanceIndex = m.global_var(spv::StorageClass::Input, i32, "gl_InstanceIndex");
             m.decorate(v_gl_InstanceIndex, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::InstanceIndex));
 
-            uint32_t t_per_vertex = m.t_struct({vec4, m.t_f32(), m.t_arr(m.t_f32(), 1), m.t_arr(m.t_f32(), 1)});
+            const bool clip_builtin = clip_distances && !fragment_clip;
+            if (clip_builtin) m.cap(spv::Capability::ClipDistance);
+            uint32_t t_per_vertex = m.t_struct({vec4, m.t_f32(), m.t_arr(m.t_f32(), clip_builtin ? clip_distances : 1),
+                                                m.t_arr(m.t_f32(), 1)});
             m.decorate(t_per_vertex, spv::Decoration::Block);
             m.member_decorate(t_per_vertex, 0, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::Position));
             m.member_decorate(t_per_vertex, 1, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::PointSize));
@@ -1230,6 +1236,10 @@ struct DirectSpvTranslator {
             for (const auto &v : vs_ref->varyings) {
                 v_varying[v.param] = m.global_var(spv::StorageClass::Output, vec4);
                 m.decorate(v_varying[v.param], spv::Decoration::Location, v.location);
+            }
+            for (uint32_t i = 0; fragment_clip && i < (clip_distances + 3) / 4; ++i) {
+                v_clip_varying[i] = m.global_var(spv::StorageClass::Output, vec4, i ? "clip_varying1" : "clip_varying0");
+                m.decorate(v_clip_varying[i], spv::Decoration::Location, uint32_t(vs_ref->varyings.size()) + i);
             }
         } else if (is_ps) {
             if (ps_ref->caps.uses_frag_coord || uses_frag_depth) {
@@ -1244,6 +1254,10 @@ struct DirectSpvTranslator {
                 v_killed = m.global_var(spv::StorageClass::Private, m.t_bool(), "killed");
                 v_gl_HelperInvocation = m.global_var(spv::StorageClass::Input, m.t_bool(), "gl_HelperInvocation");
                 m.decorate(v_gl_HelperInvocation, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::HelperInvocation));
+            }
+            for (uint32_t i = 0; fragment_clip && i < (clip_distances + 3) / 4; ++i) {
+                v_clip_varying[i] = m.global_var(spv::StorageClass::Input, vec4, i ? "clip_varying1" : "clip_varying0");
+                m.decorate(v_clip_varying[i], spv::Decoration::Location, uint32_t(snap.vs_varyings.size()) + i);
             }
             for (const auto &in : ps_ref->inputs) {
                 uint32_t iv = m.global_var(spv::StorageClass::Input, vec4);
@@ -1447,6 +1461,42 @@ struct DirectSpvTranslator {
             }
             fn.hoisted_tex_slots.push_back(fn.res(m.t_v2u(), spv::Op::OpCompositeConstruct, image, sampler));
         }
+    }
+
+    // Clip distances from the guest clip-space position and StageData::clip_planes, 1 when absent.
+    void emit_clip_distances(FnBuilder &fn, uint32_t position) {
+        const uint32_t f32 = m.t_f32(), one = m.c_f32(1.0f);
+        std::array<uint32_t, abi::kMaxClipDistances> vars{};
+        for (uint32_t i = 0; i < clip_distances; ++i) vars[i] = fn.local_var(f32, one);
+        const auto psb = [&](uint32_t type) { return m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, type); };
+        uint32_t st_addr = load_push_uvec2(fn, push_stage_member);
+        uint32_t l_st = m.fresh(), l_sd = m.fresh();
+        fn.if_cond(emit_has_bda(fn, st_addr), l_sd, l_st, l_sd);
+        fn.label(l_st);
+        uint32_t st_ptr = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, st_addr);
+        uint32_t planes_addr = fn.load_psb(m.t_v2u(), fn.ac(psb(m.t_v2u()), st_ptr, m.c_i32(10)), 8);
+        uint32_t l_pl = m.fresh(), l_pd = m.fresh();
+        fn.if_cond(emit_has_bda(fn, planes_addr), l_pd, l_pl, l_pd);
+        fn.label(l_pl);
+        uint32_t planes = fn.res(ptr_psb_vec4_span, spv::Op::OpBitcast, planes_addr);
+        for (uint32_t i = 0; i < clip_distances; ++i) {
+            uint32_t bits = fn.load_psb(m.t_v4u(), fn.ac(psb(m.t_v4u()), planes, m.c_i32(0), m.c_i32(int32_t(i))), 16);
+            uint32_t plane = fn.res(m.t_v4f(), spv::Op::OpBitcast, bits);
+            fn.store(vars[i], fn.res(f32, spv::Op::OpDot, position, plane));
+        }
+        fn.branch(l_pd);
+        fn.label(l_pd);
+        fn.branch(l_sd);
+        fn.label(l_sd);
+        std::array<uint32_t, 8> d{};
+        for (uint32_t i = 0; i < 8; ++i) d[i] = i < clip_distances ? fn.load(f32, vars[i]) : one;
+        if (fragment_clip) {
+            for (uint32_t i = 0; i < (clip_distances + 3) / 4; ++i)
+                fn.store(v_clip_varying[i], fn.res(m.t_v4f(), spv::Op::OpCompositeConstruct, d[4*i], d[4*i+1], d[4*i+2], d[4*i+3]));
+            return;
+        }
+        for (uint32_t i = 0; i < clip_distances; ++i)
+            fn.store(fn.ac(m.t_ptr(spv::StorageClass::Output, f32), v_gl_PerVertex, m.c_i32(2), m.c_i32(int32_t(i))), d[i]);
     }
 
     void emit_hoist_stage_data(FnBuilder &fn, bool in_run_vertex) {
@@ -3747,7 +3797,7 @@ struct DirectSpvTranslator {
                     : m.c_comp(m.t_v2i(), {m.c_i32(off_x), m.c_i32(off_y)});
             }
 
-            bool implicit = snap.register_draw && !snap.is_vertex && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+            bool implicit = snap.register_draw && !snap.is_vertex && (op == 0x06 || op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
             uint32_t l_done = 0;
             if (!act_known_true) {
                 l_done = m.fresh();
@@ -3898,22 +3948,56 @@ struct DirectSpvTranslator {
                                 ? fn.res(raw_t, spv::Op::OpImageFetch, img_val, coord, mask, c3, const_off)
                                 : fn.res(raw_t, spv::Op::OpImageFetch, img_val, coord, mask, c3);
                         }
-                    } else if (op == 0x18 || op == 0x1B) {
-                        uint32_t dref = c3;
-                        uint32_t comb = make_combined();
-                        uint32_t d = 0;
-                        if (op == 0x18) {
-                            d = has_offset
-                                ? fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, coord, dref,
-                                         static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset), const_off)
-                                : fn.res(f32, spv::Op::OpImageSampleDrefImplicitLod, comb, coord, dref);
+                    } else if (op == 0x06) {
+                        // GET_LOD returns the computed LOD in x and the clamped one in y.
+                        if (snap.is_vertex) {
+                            fetched = m.c_v4f_zero();
                         } else {
-                            uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
-                                            (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
-                            d = has_offset
-                                ? fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, coord, dref, mask, m.c_f32(0.0f), const_off)
-                                : fn.res(f32, spv::Op::OpImageSampleDrefExplicitLod, comb, coord, dref, mask, m.c_f32(0.0f));
+                            uint32_t lod_coord = coord;
+                            if (vc.dim == abi::ViewDim::D2Array)
+                                lod_coord = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, coord, coord, 0u, 1u);
+                            else if (vc.dim == abi::ViewDim::CubeArray)
+                                lod_coord = fn.res(m.t_v3f(), spv::Op::OpVectorShuffle, coord, coord, 0u, 1u, 2u);
+                            uint32_t ql = fn.res(m.t_v2f(), spv::Op::OpImageQueryLod, make_combined(), lod_coord);
+                            fetched = fn.res(v4f, spv::Op::OpCompositeConstruct,
+                                             fn.res(f32, spv::Op::OpCompositeExtract, ql, 1u),
+                                             fn.res(f32, spv::Op::OpCompositeExtract, ql, 0u), m.c_f32(0.0f), m.c_f32(0.0f));
                         }
+                        int_result = false;
+                    } else if (compare) {
+                        uint32_t dref = fn.glsl(f32, GLSLstd450FClamp, c3, m.c_f32(0.0f), m.c_f32(1.0f));
+                        std::vector<uint32_t> ops{make_combined(), coord, dref};
+                        uint32_t mask = 0;
+                        spv::Op sample = spv::Op::OpImageSampleDrefExplicitLod;
+                        if ((op == 0x18 || op == 0x1A) && !snap.is_vertex) {
+                            sample = spv::Op::OpImageSampleDrefImplicitLod;
+                            if (op == 0x1A) {
+                                mask |= static_cast<uint32_t>(spv::ImageOperandsMask::Bias);
+                                ops.push_back(c2);
+                            }
+                        } else if (op == 0x1C || op == 0x1E) {
+                            uint32_t gh = fn.load(v4f, v_gradH), gv = fn.load(v4f, v_gradV);
+                            gh = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, gh, gh, 0u, 1u);
+                            gv = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, gv, gv, 0u, 1u);
+                            if (op == 0x1E) {
+                                // A bias on user gradients scales them, which moves the LOD by the same amount.
+                                uint32_t scale = fn.glsl(f32, GLSLstd450Exp2, c2);
+                                gh = fn.res(m.t_v2f(), spv::Op::OpVectorTimesScalar, gh, scale);
+                                gv = fn.res(m.t_v2f(), spv::Op::OpVectorTimesScalar, gv, scale);
+                            }
+                            mask |= static_cast<uint32_t>(spv::ImageOperandsMask::Grad);
+                            ops.insert(ops.end(), {gh, gv});
+                        } else {
+                            const bool level = op == 0x19 || op == 0x1D || op == 0x1A;
+                            mask |= static_cast<uint32_t>(spv::ImageOperandsMask::Lod);
+                            ops.push_back(level ? c2 : m.c_f32(0.0f));
+                        }
+                        if (has_offset) {
+                            mask |= static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset);
+                            ops.push_back(const_off);
+                        }
+                        if (mask) ops.insert(ops.begin() + 3, mask);
+                        uint32_t d = fn.res_vec(f32, sample, ops);
                         fetched = fn.res(v4f, spv::Op::OpCompositeConstruct, d, d, d, d);
                     } else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
                         uint32_t comb = make_combined();
@@ -3926,14 +4010,16 @@ struct DirectSpvTranslator {
                             fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, c3);
                         else
                             fetched = fn.res(raw_t, spv::Op::OpImageSampleImplicitLod, comb, coord, mask, const_off);
-                    } else if (op == 0x14) {
+                    } else if (op == 0x14 || op == 0x16) {
                         uint32_t comb = make_combined();
                         uint32_t gh = fn.load(v4f, v_gradH), gv = fn.load(v4f, v_gradV);
                         uint32_t g_t = (vc.dim == abi::ViewDim::D3) ? m.t_v3f() : m.t_v2f();
+                        uint32_t scale = op == 0x16 ? fn.glsl(f32, GLSLstd450Exp2, c3) : 0u;
                         auto swz = [&](uint32_t v) {
-                            return (vc.dim == abi::ViewDim::D3)
+                            uint32_t g = (vc.dim == abi::ViewDim::D3)
                                 ? fn.res(g_t, spv::Op::OpVectorShuffle, v, v, 0u, 1u, 2u)
                                 : fn.res(g_t, spv::Op::OpVectorShuffle, v, v, 0u, 1u);
+                            return scale ? fn.res(g_t, spv::Op::OpVectorTimesScalar, g, scale) : g;
                         };
                         uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Grad) |
                                         (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
@@ -3942,7 +4028,7 @@ struct DirectSpvTranslator {
                             : fn.res(raw_t, spv::Op::OpImageSampleExplicitLod, comb, coord, mask, swz(gh), swz(gv));
                     } else {
                         uint32_t comb = make_combined();
-                        uint32_t lod_v = (op == 0x11 || (op == 0x12 && snap.is_vertex)) ? c3 : m.c_f32(0.0f);
+                        uint32_t lod_v = (op == 0x11 || op == 0x15 || (op == 0x12 && snap.is_vertex)) ? c3 : m.c_f32(0.0f);
                         uint32_t mask = static_cast<uint32_t>(spv::ImageOperandsMask::Lod) |
                                         (has_offset ? static_cast<uint32_t>(spv::ImageOperandsMask::ConstOffset) : 0u);
                         fetched = has_offset
@@ -3953,7 +4039,8 @@ struct DirectSpvTranslator {
                     // VkImageView::components applies component swizzling in hardware.
                     if (int_result) {
                         final_t = fn.res(v4f, spv::Op::OpBitcast, fetched);
-                    } else if (!omit_soft_border && snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
+                    } else if (!omit_soft_border && snap.register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare &&
+                               op != 0x06) {
                         uint32_t v_t = fn.local_var(v4f, fetched);
                         uint32_t l_sb = m.fresh(), l_sb_end = m.fresh();
                         fn.if_cond(fn.res(m.t_bool(), spv::Op::OpINotEqual, c_spec_soft_border, m.c_u32(0u)), l_sb_end, l_sb, l_sb_end);
@@ -3971,12 +4058,12 @@ struct DirectSpvTranslator {
                         {
                             uint32_t blvl = get_fn_border_lvl();
                             uint32_t lvl = m.c_f32(0.0f);
-                            if (op == 0x11 || (op == 0x12 && snap.is_vertex)) lvl = c3;
+                            if (op == 0x11 || op == 0x15 || (op == 0x12 && snap.is_vertex)) lvl = c3;
                             else if ((op == 0x10 || op == 0x12) && !snap.is_vertex) {
                                 uint32_t ql = fn.res(m.t_v2f(), spv::Op::OpImageQueryLod, make_combined(), coord);
                                 lvl = fn.res(f32, spv::Op::OpCompositeExtract, ql, 1u);
                                 if (op == 0x12) lvl = fn.res(f32, spv::Op::OpFAdd, lvl, c3);
-                            } else if (op == 0x14) {
+                            } else if (op == 0x14 || op == 0x16) {
                                 uint32_t sz = fn.res(m.t_v2f(), spv::Op::OpConvertSToF,
                                                      fn.res(m.t_v2i(), spv::Op::OpImageQuerySizeLod, img_val, m.c_i32(0)));
                                 uint32_t gh = fn.res(m.t_v2f(), spv::Op::OpVectorShuffle, fn.load(v4f, v_gradH), fn.load(v4f, v_gradH), 0u, 1u);
@@ -3984,6 +4071,7 @@ struct DirectSpvTranslator {
                                 uint32_t lh = fn.glsl(f32, GLSLstd450Length, fn.res(m.t_v2f(), spv::Op::OpFMul, gh, sz));
                                 uint32_t lv = fn.glsl(f32, GLSLstd450Length, fn.res(m.t_v2f(), spv::Op::OpFMul, gv, sz));
                                 lvl = fn.glsl(f32, GLSLstd450Log2, fn.glsl(f32, GLSLstd450FMax, lh, lv));
+                                if (op == 0x16) lvl = fn.res(f32, spv::Op::OpFAdd, lvl, c3);
                             }
                             uint32_t limits = fn.res(u32, spv::Op::OpShiftRightLogical,
                                                      fn.res(u32, spv::Op::OpCompositeExtract, tr_map, 1u), m.c_u32(8u));
@@ -4988,6 +5076,7 @@ struct DirectSpvTranslator {
             }
 
             uint32_t ep = main_fn.load(m.t_v4f(), v_exported_pos);
+            if (clip_distances) emit_clip_distances(main_fn, ep);
             uint32_t epx = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 0u);
             uint32_t epy = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 1u);
             uint32_t epz = main_fn.res(m.t_f32(), spv::Op::OpCompositeExtract, ep, 2u);
@@ -5070,6 +5159,15 @@ struct DirectSpvTranslator {
                 main_fn.store(v_gl_FragDepth, fcz);
             }
             emit_cf_body(main_fn);
+            for (uint32_t i = 0; fragment_clip && i < (clip_distances + 3) / 4; ++i) {
+                uint32_t d = main_fn.load(m.t_v4f(), v_clip_varying[i]);
+                uint32_t neg = main_fn.res(m.t_vec(m.t_bool(), 4), spv::Op::OpFOrdLessThan, d, m.c_comp(m.t_v4f(), {m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f), m.c_f32(0.0f)}));
+                uint32_t l_k = m.fresh(), l_d = m.fresh();
+                main_fn.if_cond(main_fn.res(m.t_bool(), spv::Op::OpAny, neg), l_d, l_k, l_d);
+                main_fn.label(l_k);
+                main_fn.kill();
+                main_fn.label(l_d);
+            }
             if (defers_kill && v_killed) {
                 uint32_t l_k = m.fresh(), l_d = m.fresh();
                 main_fn.if_cond(main_fn.load(m.t_bool(), v_killed), l_d, l_k, l_d);
@@ -5185,6 +5283,11 @@ inline std::vector<uint32_t> emit_stage_spirv_direct(const StageSourceSnapshot &
     if (caps && options.inline_blocks) tr.inline_block_mask = abi::inline_blocks(*caps).mask;
     tr.fast_math = options.fast_math;
     tr.fetch_formats = options.fetch_formats;
+    if (vs_ref || ps_ref) {
+        tr.clip_distances = std::min(options.clip_distances, abi::kMaxClipDistances);
+        tr.fragment_clip = options.fragment_clip && tr.clip_distances;
+        if (ps_ref && !tr.fragment_clip) tr.clip_distances = 0;
+    }
     auto spv = tr.build();
     if (!tr.error.empty()) {
         error = tr.error;

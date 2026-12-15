@@ -187,6 +187,8 @@ public:
     bool sampler_mirror_clamp = false;
     bool shader_demote = false;
     bool depth_clip_control = false;
+    // VK_EXT_depth_clip_enable: pipelines state depth clipping instead of deriving it from depth clamp.
+    bool depth_clip_enable = false;
     bool eds3_depth_clip_neg1_to_1 = false;
     bool linear_small_targets = false;
     bool host_image_copy = false;

@@ -247,6 +247,15 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     raster.polygonMode = s.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.depthClampEnable = !dynamic_depth_clamp && s.clamp_z && device.enabled.depthClamp;
     if (!dynamic_provoking && s.provoking_last) raster.pNext = &provoking;
+    // XY clipping always stays on; this only states the Z clipping depth clamp implies. A dynamic
+    // depth clamp keeps the implied rule.
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT depth_clip{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+    depth_clip.depthClipEnable = !raster.depthClampEnable;
+    if (device.depth_clip_enable && !dynamic_depth_clamp) {
+        depth_clip.pNext = raster.pNext;
+        raster.pNext = &depth_clip;
+    }
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = s.samples;
     ms.sampleShadingEnable = s.sample_shading;

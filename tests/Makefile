@@ -53,6 +53,18 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cube-address-fold
 	RECOMP_VK_VALIDATION=1 $< raster-registers
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< raster-registers
+	RECOMP_VK_VALIDATION=1 $< signed-viewport
+	RECOMP_VK_VALIDATION=1 $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=depthClamp $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp $< clip-control
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< clip-control
+	RECOMP_VK_VALIDATION=1 $< shadow-lod-ops
+	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=direct $< shadow-lod-ops
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< depth-readback
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< occlusion-event
 	RECOMP_VK_VALIDATION=1 $< sync-icon

@@ -44,6 +44,7 @@ std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
 std::atomic<unsigned> color_load_clears{};
 std::atomic<float> last_min_depth{-1.f}, last_max_depth{-1.f};
+std::atomic<unsigned> depth_clip_states{}, depth_clip_disabled{};
 std::set<VkQueryPool> occlusion_pools;
 unsigned allocated_occlusion_pools{};
 bool imprecise_occlusion{};
@@ -216,6 +217,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
     else if (!optimize) ++base_pipelines_created;
     for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext)
         if (!optimize && next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) ++fast_links;
+    const void *raster_next = info->pRasterizationState ? info->pRasterizationState->pNext : nullptr;
+    for (auto *next = static_cast<const VkBaseInStructure *>(raster_next); next; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) continue;
+        ++depth_clip_states;
+        if (!reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT *>(next)->depthClipEnable)
+            ++depth_clip_disabled;
+    }
     {
         std::unique_lock lock(pipeline_mutex);
         if (hold_optimization && (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) && info->stageCount) {
@@ -298,6 +306,7 @@ void submit_triangle(latte::Processor &cp, bool green, unsigned edge_samples = 0
     reg(0x28C04, edge_samples);
     reg(0x28244, (32 << 16) | 32);
     for (uint32_t addr : {0x2843C, 0x28440, 0x28444, 0x28448}) reg(addr, std::bit_cast<uint32_t>(16.f));
+    reg(0x28818, 0x0F);
     reg(0x28894, fs >> 8); reg(0x28898, 4);
     reg(0x28858, vs >> 8); reg(0x2885C, 2);
     reg(0x28840, ps >> 8); reg(0x28844, 1);
@@ -869,6 +878,44 @@ void raster_registers() {
     expect_rgba(rec.readback(above),{255,0,0,255});
 }
 
+// Signed viewport scales move a quadrant triangle, and facing follows the mirrored window winding.
+void signed_viewport(latte::Processor &cp) {
+    constexpr uint32_t export_done = (0x28u << 23) | (1u << 21);
+    const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
+    struct Case { float xs, ys; bool drawn; };
+    // NDC x < 0, y > 0, counterclockwise in NDC and in the default window space.
+    const float quadrant[] = {-3.f,0.f, 0.f,0.f, 0.f,3.f};
+    for (Case c : {Case{16,-16,true}, Case{16,16,false}, Case{-16,-16,false}, Case{-16,16,true}}) {
+        unsigned n = 0;
+        for (float v : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions+4*n++,f(v));
+        submit(cp,{0x28814/4,0},false);
+        submit_triangle(cp,false,0,target,false);
+        n = 0;
+        for (float v : quadrant) st32(positions+4*n++,f(v));
+        gpu_word(ps+4,export_done | 4 | (5 << 3) | (4 << 6) | (5 << 9));
+        // Counterclockwise front faces, cull back faces.
+        submit(cp,{0x2843C/4,f(c.xs), 0x28444/4,f(c.ys), 0x28814/4,2, 0xC0012D00,3,2});
+        auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                const bool inside = c.drawn && (x < 16) == (c.xs > 0) && (y < 16) == (c.ys < 0);
+                const auto *p = &pixels[4*(32*y+x)];
+                if (p[0] != (inside ? 0 : 255) || p[1] != (inside ? 255 : 0)) {
+                    std::fprintf(stderr,"scale %g,%g pixel %u,%u is %u,%u\n",c.xs,c.ys,x,y,p[0],p[1]);
+                    assert(false);
+                }
+            }
+        // The unculled draw lands in the mirrored quadrant.
+        submit(cp,{0x28814/4,0, 0xC0012D00,3,2});
+        pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        const unsigned qx = c.xs > 0 ? 4 : 28, qy = c.ys < 0 ? 4 : 28;
+        assert(pixels[4*(32*qy+qx)+1] == 255 && pixels[4*(32*(31-qy)+(31-qx))] == 255);
+    }
+    unsigned n = 0;
+    for (float v : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions+4*n++,f(v));
+    submit(cp,{0x28814/4,0},false);
+}
+
 void fragment_texture_slots() {
     using namespace gx2::vk;
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -1070,6 +1117,63 @@ void shadow_draws() {
 #ifdef GX2_TEST_WRAP_PIPELINE
     assert(sampled_depth_layers == 3);
 #endif
+}
+
+// Compare and gradient TEX variants pick level 0 (0.0) or level 1 (1.0) by where they read the LOD.
+void shadow_lod_ops() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 64;
+    auto &tex = state.pixel_textures[0];
+    tex.surface = fixture_surface(0x20000,0xe);
+    tex.surface.mip_levels = 2;
+    gx2::calc_surface(tex.surface);
+    tex.surface.mipmaps = tex.surface.image + tex.surface.image_size;
+    for (uint32_t i = 0; i < tex.surface.image_size; i += 4) gpu_word(tex.surface.image+i,0);
+    for (uint32_t i = 0; i < tex.surface.mipmap_size; i += 4) gpu_word(tex.surface.mipmaps+i,0x3f800000);
+    resources.invalidate(tex.surface.image,tex.surface.image_size);
+    resources.invalidate(tex.surface.mipmaps,tex.surface.mipmap_size);
+    tex.view_num_mips = 2;
+    tex.view_num_slices = 1;
+    state.pixel_texture_set[0] = true;
+    // Point mip filter with a maximum LOD of one; sampler 0 compares with LESS.
+    state.pixel_samplers[0][0] = (VK_COMPARE_OP_LESS << 26) | (1u << 17);
+    state.pixel_samplers[1][0] = 1u << 17;
+    state.pixel_samplers[0][1] = state.pixel_samplers[1][1] = 64u << 10;
+    const auto &out = state.color_buffers[0].surface;
+    // Source selects: 4 is 0.0 and 5 is 1.0.
+    auto sel = [](unsigned x, unsigned y, unsigned z, unsigned w) { return x | (y << 3) | (z << 6) | (w << 9); };
+    auto tex_op = [](uint32_t at, uint32_t op, uint32_t sampler, uint32_t source) {
+        gpu_word(at,op); gpu_word(at+4,(0x688u << 9) | (0xfu << 28));
+        gpu_word(at+8,(sampler << 15) | (source << 20)); gpu_word(at+12,0);
+    };
+    gpu_word(ps,2); gpu_word(ps+4,(1u << 23) | (2u << 10));
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u << 23) | (1u << 21) | 0x688);
+    struct Case { uint32_t op; unsigned gradient, level; bool one; };
+    const Case cases[] = {
+        {0x18,0,1,false}, {0x19,0,1,true}, {0x19,0,0,false}, {0x1A,0,1,false}, {0x1B,1,1,false},
+        {0x1C,1,0,true}, {0x1C,0,0,false}, {0x1D,0,1,true}, {0x1E,1,0,true}, {0x1E,0,1,false}, {0x1F,1,1,false},
+        {0x15,0,1,true}, {0x15,1,0,false}, {0x16,1,0,true}, {0x16,0,1,false}, {0x17,1,1,false},
+    };
+    for (const Case &c : cases) {
+        const bool compare = c.op >= 0x18;
+        const unsigned g = 4 + c.gradient, l = 4 + c.level;
+        tex_op(ps+16,0x0B,0,sel(g,g,g,g));
+        tex_op(ps+32,0x0C,0,sel(g,g,g,g));
+        // Compare ops take the reference (0.0) from w and an LOD or bias from z; the others read w.
+        tex_op(ps+48,c.op,compare ? 0 : 1,compare ? sel(4,4,l,4) : sel(4,4,4,l));
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        auto pixels = rec.readback(resources.drawn_color(out));
+        // The compare result and the zero component map both fill every channel.
+        const uint8_t v = c.one ? 255 : 0;
+        expect_rgba(pixels,{v,v,v,v});
+    }
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -4388,11 +4492,138 @@ void non_finite_viewport(latte::Processor &cp) {
     gx2::renderer().submit_work(true);
     assert(viewports == before);
     // The draw still runs and both depth bounds fall back to 0.
-    submit(cp,{0x28440/4,std::bit_cast<uint32_t>(16.f),0x28818/4,0x30,0x2844C/4,nan,0xC0012D00,3,2},false);
+    submit(cp,{0x28440/4,std::bit_cast<uint32_t>(16.f),0x28818/4,0x3F,0x2844C/4,nan,0xC0012D00,3,2},false);
     gx2::renderer().submit_work(true);
     assert(viewports == before + 1);
     assert(last_min_depth == 0.f && last_max_depth == 0.f);
-    submit(cp,{0x28818/4,0},false);
+    submit(cp,{0x28818/4,0x0F},false);
+}
+
+// PA_CL_CLIP_CNTL Z clip disables keep XY clipping, user clip planes clip, and each PA_CL_VTE_CNTL
+// enable bit acts alone.
+void clip_control(latte::Processor &cp) {
+    using gx2::vk::hidden_by_environment;
+    constexpr uint32_t export_done = (0x28u << 23) | (1u << 21), resource = 0x38000 + 320 * 28, cb = 0x8000;
+    const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
+    const auto &device = display::open_vulkan().device;
+    if (hidden_by_environment("depthClipEnable")) assert(!device.depth_clip_enable);
+    if (hidden_by_environment("shaderClipDistance")) assert(!device.enabled.shaderClipDistance);
+    if (hidden_by_environment("depthClamp")) assert(!device.enabled.depthClamp);
+    std::fprintf(stderr,"clip_control: depth_clip_enable=%d dynamic_clamp=%d depth_clamp=%d clip_distance=%d\n",
+                 device.depth_clip_enable,device.eds3_depth_clamp,device.enabled.depthClamp != VK_FALSE,
+                 device.enabled.shaderClipDistance != VK_FALSE);
+    submit_triangle(cp,false,0,target,false);
+    // Fetch XYZW and export all four components, so the vertices choose clip-space z and w.
+    gpu_word(vs + 12,export_done | (1 << 3) | (2 << 6) | (3 << 9));
+    gpu_word(fs + 20,(0x23u << 22) | (1 << 12) | (2 << 15) | (3 << 18));
+    gpu_word(ps + 4,export_done | 4 | (5 << 3) | (4 << 6) | (5 << 9));
+    const auto vertices = [&](float z0, float z1) {
+        // The full-target triangle, with z0 on its left vertices and z1 on the right one.
+        unsigned n = 0;
+        for (float v : {-1.f,-1.f,z0,1.f, 3.f,-1.f,z1,1.f, -1.f,3.f,z0,1.f}) st32(positions + 4*n++,f(v));
+    };
+    host<gx2::ColorBuffer>(cb)->surface = fixture_surface(target);
+    const float red[]{1,0,0,1};
+    // Draws green over red and compares each pixel, skipping those an edge passes through.
+    const auto draw = [&](const char *name, std::vector<uint32_t> regs, auto inside) {
+        gx2::renderer().clear_color(cb,red);
+        regs.insert(regs.end(),{resource/4 + 1,47, resource/4 + 2,16 << 8, 0xC0012D00,3,2});
+        submit(cp,regs);
+        auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+        assert(pixels.size() == 32*32*4);
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                const bool center = inside(x + 0.5f,y + 0.5f);
+                bool edge = false;
+                for (float dx : {0.05f,0.95f}) for (float dy : {0.05f,0.95f}) edge |= inside(x + dx,y + dy) != center;
+                const auto *p = &pixels[4*(32*y + x)];
+                if (edge || (p[0] == (center ? 0 : 255) && p[1] == (center ? 255 : 0))) continue;
+                std::fprintf(stderr,"clip_control %s: pixel %u,%u is %u,%u\n",name,x,y,p[0],p[1]);
+                assert(false);
+            }
+    };
+    const auto columns = [](float first, float last) {
+        return [=](float x, float) { return x >= first && x < last; };
+    };
+
+    // z = 2x reaches the -1..1 Z planes at columns 8 and 24, and z = 0 / z = w at 16 and 24.
+    vertices(-2,6);
+    constexpr uint32_t near = 1u << 26, far = 1u << 27, off = 1u << 16, dx = 1u << 19;
+    const unsigned states_before = depth_clip_states;
+    draw("z clipped",{0x28810/4,0},columns(8,24));
+    draw("near unclipped",{0x28810/4,near},columns(0,24));
+    draw("far unclipped",{0x28810/4,far},columns(8,32));
+    draw("z unclipped",{0x28810/4,near | far},columns(0,32));
+    draw("clip disabled",{0x28810/4,off},columns(0,32));
+    draw("dx z clipped",{0x28810/4,dx},columns(16,24));
+    draw("dx near unclipped",{0x28810/4,dx | near},columns(0,24));
+    draw("dx far unclipped",{0x28810/4,dx | far},columns(16,32));
+    // Unclipped Z still leaves the X clip at a narrower viewport.
+    draw("xy clip, z unclipped",{0x28810/4,near | far,0x2843C/4,f(8)},columns(8,24));
+    draw("xy clip, clip disabled",{0x28810/4,off},columns(8,24));
+    gx2::renderer().submit_work(true);
+    if (device.depth_clip_enable && !device.eds3_depth_clamp) assert(depth_clip_disabled > 0);
+    if (!device.depth_clip_enable) assert(depth_clip_states == states_before);
+
+    // UCP_ENA_0 keeps x >= -0.25 (column 12) and UCP_ENA_2, packed second, y <= 0.5 (row 24).
+    vertices(0,0);
+    std::vector<uint32_t> planes{0x2843C/4,f(16), 0x28E20/4,f(1), 0x28E2C/4,f(0.25f),
+                                 0x28E44/4,f(-1), 0x28E4C/4,f(0.5f)};
+    const auto ucp = [&](uint32_t clip) {
+        auto regs = planes;
+        regs.insert(regs.end(),{0x28810/4,clip});
+        return regs;
+    };
+    draw("ucp",ucp(1 | 4),[](float x, float y) { return x >= 12 && y < 24; });
+    draw("ucp with clip disabled",ucp(1 | 4 | off),columns(0,32));
+    // A user plane and the kept near plane together.
+    vertices(-2,6);
+    draw("ucp far unclipped",ucp(1 | far),columns(12,32));
+    vertices(0,0);
+    // CLIP_DIST_ENA_0 or CULL_DIST_ENA_2 hands that plane to the shader, which writes no distance here.
+    auto shader_planes = ucp(1 | 4);
+    shader_planes.insert(shader_planes.end(),{0x2881C/4,1});
+    draw("ucp 0 from shader",shader_planes,[](float, float y) { return y < 24; });
+    shader_planes.back() = 1u << 10;
+    draw("ucp 2 from shader",shader_planes,columns(12,32));
+    shader_planes.back() = 0;
+    draw("ucp from registers",shader_planes,[](float x, float y) { return x >= 12 && y < 24; });
+
+    // Each VPORT enable alone: a disabled scale is 1 and a disabled offset 0, with no viewport clip.
+    const auto mapped = [](float sx, float ox, float sy, float oy) {
+        return [=](float px, float py) {
+            const float x = (px - ox) / sx, y = (py - oy) / sy;
+            return x >= -1 && y >= -1 && x + y <= 2;
+        };
+    };
+    draw("vte all",{0x28810/4,0,0x28818/4,0x0F},columns(0,32));
+    draw("vte no x offset",{0x28818/4,0x0D},mapped(16,0,16,16));
+    draw("vte no y offset",{0x28818/4,0x07},mapped(16,16,16,0));
+    draw("vte no x scale",{0x28818/4,0x0E},mapped(1,16,16,16));
+    draw("vte no y scale",{0x28818/4,0x0B},mapped(16,16,1,16));
+    draw("vte bypass",{0x28818/4,0},mapped(1,0,1,0));
+    draw("vte window xy",{0x28818/4,0x100},mapped(1,0,1,0));
+    const auto depth_range = [&](uint32_t vte, uint32_t clip, float min, float max) {
+        draw("vte z",{0x28818/4,vte,0x28810/4,clip,0x2844C/4,f(0.25f),0x28450/4,f(0.5f)},columns(0,32));
+        gx2::renderer().submit_work(true);
+        if (last_min_depth != min || last_max_depth != max) {
+            std::fprintf(stderr,"clip_control: vte %#x clip %#x depth %g..%g\n",vte,clip,
+                         last_min_depth.load(),last_max_depth.load());
+            assert(false);
+        }
+    };
+    depth_range(0x0F,0,0,1);
+    depth_range(0x3F,0,0.25f,0.75f);
+    depth_range(0x1F,dx,0,0.25f);
+    depth_range(0x2F,dx,0.5f,1);
+    depth_range(0x1F,0,0,0.25f);
+
+    submit(cp,{0x28818/4,0x0F,0x28810/4,0,0x2844C/4,0,0x28450/4,0,0x28E20/4,0,0x28E2C/4,0,0x28E44/4,0,0x28E4C/4,0,
+               resource/4 + 1,23,resource/4 + 2,8 << 8},false);
+    gpu_word(vs + 12,export_done | (1 << 3) | (4 << 6) | (5 << 9));
+    gpu_word(fs + 20,(0x1Eu << 22) | (1 << 12) | (4 << 15) | (5 << 18));
+    unsigned n = 0;
+    for (float v : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++,f(v));
 }
 #endif
 
@@ -5513,7 +5744,7 @@ void sample_edge(latte::Processor &cp, uint32_t source = target, bool samples_on
                 0x280A0/4,(0x1A << 2) | (2 << 18), 0x28450/4,std::bit_cast<uint32_t>(0.5f), 0xC0012D00,3,2});
     gpu_word(ps,3); gpu_word(ps+4,(8u << 26) | (3 << 18)); gpu_word(ps+64,rgba << 20);
     for (unsigned layer : {0,1}) {
-        submit(cp,{0x28004/4,0, 0x2800C/4,0, 0x28800/4,0, 0x28818/4,0, 0x28C04/4,0,
+        submit(cp,{0x28004/4,0, 0x2800C/4,0, 0x28800/4,0, 0x28818/4,0x0F, 0x28C04/4,0,
                    0x28040/4,scan_address >> 8, 0x280A0/4,0x1A << 2, 0x28844/4,9,
                    0x38000/4,7 | (3 << 8) | (31 << 19), 0x38004/4,(0x0Eu << 26) | (1 << 13) | 31,
                    0x38008/4,depth_addr >> 8, 0x38014/4,2 | (1 << 17), 0x30008/4,layer, 0x3000C/4,3,
@@ -7676,6 +7907,8 @@ int main(int argc, char **argv) {
             else if (name == "inline-uniform-blocks") inline_uniform_blocks();
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
+            else if (name == "signed-viewport") signed_viewport(cp);
+            else if (name == "shadow-lod-ops") shadow_lod_ops();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
@@ -7701,6 +7934,7 @@ int main(int argc, char **argv) {
             else if (name == "async-occlusion") async_occlusion();
             else if (name == "pipeline-libraries") pipeline_libraries(cp);
             else if (name == "program-retention") program_retention(cp);
+            else if (name == "clip-control") clip_control(cp);
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);

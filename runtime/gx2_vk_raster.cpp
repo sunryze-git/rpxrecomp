@@ -331,6 +331,8 @@ struct Program {
     std::array<StageVariant<TranslatedPs>,2> compiled_ps;
     PipelineSet generic;
     std::unique_ptr<PipelineSet> specialized;
+    uint8_t clip_distances{};
+    bool fragment_clip{};
     uint16_t vs_tex_mask{}, ps_tex_mask{};
     uint8_t ps_output_mask{};
     uint64_t last_used{};
@@ -1057,8 +1059,9 @@ void limit_extent(VkExtent2D &extent, const RawView &target) {
 }
 
 // The guest's constant offset counts units of 2^exponent, -16 for D16 and -24 for D24 buffers.
-// UNORM attachments bias in units of 2^-bits. A float attachment's unit depends on the depth, so it
-// takes an absolute offset where VK_EXT_depth_bias_control allows one, else the D24 unit near 1.
+// With VK_EXT_depth_bias_control every attachment takes the exact absolute offset, since UNORM
+// units may be up to twice 2^-bits without depthBiasExact. Otherwise UNORM attachments bias in
+// units of 2^-bits and float attachments use the D24 unit near 1.
 void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, bool back) {
     const unsigned face = back ? 2 : 0;
     d.depth_bias = back ? s.polygon_offset_back : s.polygon_offset_front;
@@ -1067,32 +1070,56 @@ void polygon_offset(Device &dev, const State &s, VkFormat depth, DrawState &d, b
     d.float_bias = false;
     if (d.depth_bias && (s.polygon_offset_exponent == -16 || s.polygon_offset_exponent == -24)) {
         const int bits = depth == VK_FORMAT_D16_UNORM ? 16 : depth == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 0;
-        d.float_bias = !bits && dev.cmd_set_depth_bias2 != nullptr;
+        d.float_bias = dev.cmd_set_depth_bias2 != nullptr;
         d.bias_constant = std::ldexp(d.bias_constant, s.polygon_offset_exponent + (d.float_bias ? 0 : bits ? bits : 24));
     }
     d.bias_clamp = dev.enabled.depthBiasClamp ? s.polygon_offset[4] : 0.f;
 }
 
+// The draw's clip distances: the enabled user planes, then the Z plane that depth clamping would
+// stop clipping when the guest disables only the other one. Planes are in guest clip space.
+uint32_t clip_planes(const ShaderRegisters *regs, std::array<float, 4*abi::kMaxClipDistances> *planes = nullptr) {
+    if (!regs) return 0;
+    uint32_t count = regs->clip_planes;
+    if (planes) std::copy_n(&regs->ucp[0][0], 4*count, planes->begin());
+    if (regs->depth_unclipped == 1 || regs->depth_unclipped == 2) {
+        // Far: z <= w. Near: z >= 0, or z >= -w without DX_CLIP_SPACE_DEF.
+        const bool far = regs->depth_unclipped == 1;
+        const std::array<float,4> plane{0, 0, far ? -1.f : 1.f, far || !regs->zero_to_one ? 1.f : 0.f};
+        if (planes) std::copy(plane.begin(), plane.end(), planes->begin() + 4*count);
+        ++count;
+    }
+    return count;
+}
+
 bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, DrawState &d, abi::StageData &vs) {
     const float x = std::trunc(s.viewport[0]), y = std::trunc(s.viewport[1]);
     const float w = std::trunc(s.viewport[2]), h = std::trunc(s.viewport[3]);
-    const float left = std::max(0.f, x), top = std::max(0.f, y);
-    const float width = std::min(x+w, float(extent.width)) - left;
-    const float height = std::min(y+h, float(extent.height)) - top;
+    const float x0 = std::min(x, x+w), y0 = std::min(y, y+h), aw = std::abs(w), ah = std::abs(h);
+    const float left = std::max(0.f, x0), top = std::max(0.f, y0);
+    const float width = std::min(x0+aw, float(extent.width)) - left;
+    const float height = std::min(y0+ah, float(extent.height)) - top;
     if (!(width > 0 && height > 0 && std::isfinite(w) && std::isfinite(h))) return false;
     const auto unit = [](float depth) { return std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f); };
-    d.viewport = {left, top + height, width, -height, unit(s.viewport[4]), unit(s.viewport[5])};
+    // The Y sign goes to the Vulkan viewport. Its width cannot be negative, so a mirrored X negates clip X
+    // instead. Both reproduce the guest's window coordinates, where facing is decided, so the front face
+    // needs no change.
+    const bool y_down = h > 0;
+    d.viewport = {left, y_down ? top + height : top, width, y_down ? -height : height,
+                  unit(s.viewport[4]), unit(s.viewport[5])};
     uint32_t sx = std::min(s.scissor[0], extent.width), sy = std::min(s.scissor[1], extent.height);
     d.scissor = {{int(sx),int(sy)}, {std::min(s.scissor[2],extent.width-sx),std::min(s.scissor[3],extent.height-sy)}};
     if (!d.scissor.extent.width || !d.scissor.extent.height) return false;
+    const float y_center = (2*(y0-top)+ah)/height-1;
     vs.viewport[0] = w / width;
-    vs.viewport[1] = h / height;
-    vs.viewport[2] = (2*(x-left)+w)/width-1;
-    vs.viewport[3] = 1-(2*(y-top)+h)/height;
+    vs.viewport[1] = ah / height;
+    vs.viewport[2] = (2*(x0-left)+aw)/width-1;
+    vs.viewport[3] = y_down ? -y_center : y_center;
     if (auto *regs = s.shader_regs) {
-        if (regs->window_xy) {
-            vs.viewport[0] = 2/width; vs.viewport[1] = -2/height;
-            vs.viewport[2] = -1; vs.viewport[3] = 1;
+        if (regs->window_map) {
+            const float *map = regs->window;
+            vs.viewport[0] = 2*map[0]/width; vs.viewport[1] = -2*map[1]/height;
+            vs.viewport[2] = 2*map[2]/width - 1; vs.viewport[3] = 1 - 2*map[3]/height;
         }
         if (regs->points) {
             vs.alpha[2] = (regs->point_size >> 16) / (8.f * width);
@@ -1651,7 +1678,13 @@ struct Raster::Impl {
         };
         auto vs_opt = options(program.vs, state.vs_soft_border, slot.vs_inline);
         vs_opt.fetch_formats = set.fetch_formats;
+        vs_opt.clip_distances = program.clip_distances;
+        vs_opt.fragment_clip = program.fragment_clip;
         auto ps_opt = options(program.ps, state.ps_soft_border, slot.ps_inline);
+        if (program.fragment_clip) {
+            ps_opt.clip_distances = program.clip_distances;
+            ps_opt.fragment_clip = true;
+        }
         if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
@@ -1730,8 +1763,10 @@ struct Raster::Impl {
         auto regs = s.shader_regs;
         const uint32_t copy_stride = regs && regs->ring_stage == RingStage::Copy ? regs->geometry->vertex_stride : 0;
         const RingStage ring_stage = copy_stride ? RingStage::Copy : RingStage::None;
+        const uint32_t clips = clip_planes(regs);
+        const bool fragment_clip = clips && !device.enabled.shaderClipDistance;
         const uint32_t flags = dual | (uint32_t(regs != nullptr)<<1) | (uint32_t(regs && regs->rectangle)<<2) |
-            (uint32_t(regs && regs->points)<<3) | (copy_stride << 8);
+            (uint32_t(regs && regs->points)<<3) | (clips<<4) | (uint32_t(fragment_clip)<<7) | (copy_stride << 8);
         const uint32_t vs_addr = regs ? s.vertex_shader : ld32(s.vertex_shader + 0xd4);
         const uint32_t ps_addr = regs ? s.pixel_shader : ld32(s.pixel_shader + 0xa8);
         const uint32_t vs_size = regs ? regs->vs_size : ld32(s.vertex_shader + 0xd0);
@@ -1907,12 +1942,17 @@ struct Raster::Impl {
         v.rectangle = regs && regs->rectangle;
         v.points = regs && regs->points;
         if (copy_stride) { v.ring_stage = RingStage::Copy; v.copy_stride = copy_stride; }
+        v.clip_distances = clips;
+        v.fragment_clip = fragment_clip;
         if (fresh) {
             ++counts.programs;
+            out.clip_distances = uint8_t(clips);
+            out.fragment_clip = fragment_clip;
             const bool emit_glsl = !use_direct_emitter();
             out.vs = translate_vs_glsl(v, emit_glsl);
             PsTranslateInput f{code(ps),uint32_t(ps.code->bytes.size()),ps.regs.data(),41,out.vs.reflection.varyings,
                                pd.data(),ps.views.data(),numeric.data(),regs != nullptr,false,dual};
+            f.clip_distances = fragment_clip ? clips : 0;
             out.ps = translate_ps_glsl(f, emit_glsl);
             if (dual && out.ps.error.empty() && !out.ps.reflection.caps.uses_dual_source_blend)
                 out.ps.error = "GX2 dual-source draw lacks a second fragment export";
@@ -2722,7 +2762,8 @@ struct Raster::Impl {
     abi::DeviceAddressWords stage(const State &s, bool vertex, const abi::StageCapabilities &caps,
                                   abi::StageData &data, std::span<const abi::TextureRecord> textures,
                                   bool tex_soft_border = false, VkDeviceAddress ring_address = 0,
-                                  abi::InlineBlocks layout = {}, std::span<const uint32_t> adjusted_alu = {}) {
+                                  abi::InlineBlocks layout = {}, std::span<const uint32_t> adjusted_alu = {},
+                                  std::span<const float> clip_plane_values = {}) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
         if (staged_cb_epoch != cb_epoch || staged_batch != batch) sync_cb_caches(cb_epoch, batch);
@@ -2732,9 +2773,9 @@ struct Raster::Impl {
             abi::DeviceAddressWords *address;
             uint64_t ubo_key;
         };
-        // Up to 32 individual blocks, plus ALU constants, block table, loops
-        // and texture records. Resolve every address before copying the table.
-        std::array<Payload,36> parts;
+        // Up to 32 individual blocks, plus ALU constants, block table, loops, texture
+        // records and clip planes. Resolve every address before copying the table.
+        std::array<Payload,37> parts;
         unsigned count = 0;
         size_t size = sizeof(data)+layout.vectors*16;
         auto add = [&](abi::DeviceAddressWords &field, auto span, uint64_t ubo_key = 0) {
@@ -2890,6 +2931,7 @@ struct Raster::Impl {
             auto *loops = vertex ? regs->vs_loops : regs->ps_loops;
             if (caps.uses_flow_constants && loops) add(data.loops,std::span(loops,32));
         }
+        if (vertex) add(data.clip_planes,clip_plane_values);
         int tex_part_idx = -1;
         int tex_cache_slot = -1;
         uint64_t tex_cache_hash = 0;
@@ -3329,7 +3371,7 @@ struct Raster::Impl {
         if (!index.count) return;
         state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
-        state.clamp_z = regs && regs->clip_disabled;
+        state.clamp_z = regs && regs->depth_unclipped;
         state.logic = s.logic_op;
         state.wireframe = wireframe();
         state.sample_shading = prog.ps.reflection.caps.uses_sample_shading;
@@ -3601,8 +3643,10 @@ struct Raster::Impl {
         if (att.scale > 1 && regs && count == 3 && tex_count == 2)
             adjusted = scale_aa_filter(att,prog.ps.reflection,std::span(pending_textures).subspan(tex_first,tex_count),
                                        regs->ps_constants,aa_constants);
+        std::array<float,4*abi::kMaxClipDistances> planes;
+        const uint32_t clips = prog.clip_distances ? clip_planes(regs,&planes) : 0;
         push.vertex_stage = stage(s,true,prog.vs.reflection.caps,vs,vs_tex_records,vs_soft,
-                                  ring.slice.address,slot.vs_inline);
+                                  ring.slice.address,slot.vs_inline,{},std::span(planes).first(4*clips));
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);

@@ -6,6 +6,8 @@
 
 #include <vulkan/vulkan.h>
 #include <shaderc/shaderc.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.hpp11>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -16,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2525,7 +2529,130 @@ void test_array_shadow_and_cube_index() {
         assert(ps.reflection.textures.size() == 2);
         assert(ps.reflection.textures[1].comparison);
         run_spirv_val(ps.spirv, "array_shadow_and_cube_index");
+        if (emitter == gx2::abi::SpirvEmitter::Direct) {
+            std::vector<bool> clamped(ps.spirv[3]);
+            bool implicit = false, explicit_lod = false;
+            for (size_t i = 5; i < ps.spirv.size(); i += ps.spirv[i] >> 16) {
+                const auto *inst = ps.spirv.data() + i;
+                const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+                if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp)
+                    clamped[inst[2]] = true;
+                if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod) {
+                    assert(clamped[inst[5]]);
+                    implicit |= op == spv::Op::OpImageSampleDrefImplicitLod;
+                    explicit_lod |= op == spv::Op::OpImageSampleDrefExplicitLod;
+                }
+            }
+            assert(implicit && explicit_lod);
+        }
     }
+}
+
+// Count Direct SPIR-V instructions and check every Dref is clamped.
+std::map<spv::Op, unsigned> count_texture_ops(const std::vector<uint32_t> &spirv) {
+    std::map<spv::Op, unsigned> counts;
+    std::vector<bool> clamped(spirv[3]);
+    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
+        const auto *inst = spirv.data() + i;
+        const auto op = static_cast<spv::Op>(inst[0] & 0xffff);
+        if (op == spv::Op::OpExtInst && inst[4] == GLSLstd450FClamp) clamped[inst[2]] = true;
+        if (op == spv::Op::OpImageSampleDrefImplicitLod || op == spv::Op::OpImageSampleDrefExplicitLod)
+            assert(clamped[inst[5]]);
+        ++counts[op];
+    }
+    return counts;
+}
+
+void test_shadow_lod_and_query_ops() {
+    using gx2::abi::ViewClass;
+    using gx2::abi::ViewDim;
+    using gx2::abi::NumericClass;
+    using gx2::abi::ViewAspect;
+    gx2::abi::ViewClass vc[16]{};
+    vc[0] = {ViewDim::D2, NumericClass::Float, ViewAspect::Depth, false};
+    vc[1] = {ViewDim::D2Array, NumericClass::Float, ViewAspect::Depth, false};
+    vc[2] = {ViewDim::Cube, NumericClass::Float, ViewAspect::Depth, false};
+    vc[3] = {ViewDim::CubeArray, NumericClass::Float, ViewAspect::Depth, false};
+    vc[4] = {ViewDim::D2, NumericClass::Float, ViewAspect::Color, false};
+    vc[5] = {ViewDim::D2Array, NumericClass::UInt, ViewAspect::Color, false};
+    vc[6] = {ViewDim::CubeArray, NumericClass::Float, ViewAspect::Color, false};
+    struct Op { uint32_t op, unit; };
+    auto program = [](std::span<const Op> ops, bool vertex) {
+        // Clauses of at most eight instructions.
+        ProgramBuilder pb;
+        const size_t clauses = (ops.size() + 7) / 8;
+        for (size_t c = 0; c < clauses; ++c) pb.add_cf(0, 0);
+        pb.add_cf(cf_export_lo(vertex ? 60 : 0, vertex ? 1 : 0, 1), cf_export_hi(true, 0, 1, 2, 3));
+        for (size_t c = 0; c < clauses; ++c) {
+            std::vector<uint32_t> tex;
+            const size_t first = c * 8, count = std::min<size_t>(8, ops.size() - first);
+            for (size_t n = first; n < first + count; ++n)
+                push_tex_sample(tex, ops[n].op, ops[n].unit + (vertex ? 160 : 0), ops[n].unit, 0, uint32_t(n + 1));
+            pb.words[2*c] = pb.append_qwords(tex);
+            pb.words[2*c + 1] = cf_tex(uint32_t(count));
+        }
+        return pb.bytes();
+    };
+    uint32_t regs[52]{};
+    auto translate = [&](std::span<const Op> ops, bool vertex, gx2::abi::SpirvEmitter emitter) {
+        auto code = program(ops, vertex);
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        if (vertex) {
+            gx2::VsTranslateInput in{};
+            in.code = code.data(); in.size = uint32_t(code.size());
+            in.regs = regs; in.reg_count = 52; in.texture_classes = vc;
+            auto vs = gx2::translate_vs(in, options);
+            return std::pair{vs.error, vs.spirv};
+        }
+        gx2::PsTranslateInput in{};
+        in.code = code.data(); in.size = uint32_t(code.size());
+        in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+        auto ps = gx2::translate_ps(in, options);
+        return std::pair{ps.error, ps.spirv};
+    };
+    const Op pixel_ops[] = {
+        {0x18, 2}, {0x1B, 2}, {0x1F, 2}, {0x18, 3}, {0x1C, 1}, {0x1F, 1}, {0x19, 0}, {0x1A, 0}, {0x1D, 0}, {0x1E, 0},
+        {0x06, 4}, {0x06, 5}, {0x06, 6}, {0x15, 4}, {0x16, 4}, {0x17, 4},
+    };
+    const Op vertex_ops[] = {{0x18, 0}, {0x18, 1}, {0x18, 2}, {0x1A, 0}, {0x1C, 1}, {0x06, 4}};
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
+        auto [ps_error, ps_spirv] = translate(pixel_ops, false, emitter);
+        if (!ps_error.empty()) std::fprintf(stderr, "shadow/lod ps: %s\n", ps_error.c_str());
+        assert(ps_error.empty());
+        run_spirv_val(ps_spirv, direct ? "shadow_lod_ps_direct" : "shadow_lod_ps_shaderc");
+        auto [vs_error, vs_spirv] = translate(vertex_ops, true, emitter);
+        if (!vs_error.empty()) std::fprintf(stderr, "shadow/lod vs: %s\n", vs_error.c_str());
+        assert(vs_error.empty());
+        run_spirv_val(vs_spirv, direct ? "shadow_lod_vs_direct" : "shadow_lod_vs_shaderc");
+        if (direct) {
+            auto ps_ops = count_texture_ops(ps_spirv);
+            assert(ps_ops[spv::Op::OpImageSampleDrefImplicitLod] == 3);
+            assert(ps_ops[spv::Op::OpImageSampleDrefExplicitLod] == 7);
+            assert(ps_ops[spv::Op::OpImageQueryLod] >= 3);
+            // Vertex compares use an explicit LOD, and GET_LOD has no derivatives to query.
+            auto vs_ops = count_texture_ops(vs_spirv);
+            assert(vs_ops[spv::Op::OpImageSampleDrefImplicitLod] == 0);
+            assert(vs_ops[spv::Op::OpImageSampleDrefExplicitLod] == 5);
+            assert(vs_ops[spv::Op::OpImageQueryLod] == 0);
+        }
+        // An LOD or bias for a compare needs src.z, which arrays and cubes use for coordinates.
+        struct Reject { Op op; bool vertex; const char *error; };
+        const Reject rejects[] = {
+            {{0x19, 1}, false, "shadow sampler dimension or stage"},
+            {{0x1A, 2}, false, "shadow sampler dimension or stage"},
+            {{0x1B, 3}, false, "shadow sampler dimension or stage"},
+            {{0x18, 3}, true, "shadow sampler dimension or stage"},
+            {{0x1C, 2}, false, "gradients for cube or multisample texture"},
+            {{0x16, 6}, false, "gradients for cube or multisample texture"},
+        };
+        for (const auto &r : rejects) {
+            auto error = translate(std::span(&r.op, 1), r.vertex, emitter).first;
+            assert(error.find(r.error) != std::string::npos);
+        }
+    }
+    std::puts("gx2_shader_abi_test: compare LOD/gradient, GET_LOD, cube and vertex shadow ops passed");
 }
 
 void test_cube_array_sampling() {
@@ -5786,6 +5913,7 @@ int main(int argc, char **argv) {
     test_fetch_and_constant_blocks();
     test_sparse_mrt_and_typed_sampling();
     test_array_shadow_and_cube_index();
+    test_shadow_lod_and_query_ops();
     test_cube_array_sampling();
     test_msaa_depth_fetch_sample_zero();
     test_msaa_color_filtered_use();

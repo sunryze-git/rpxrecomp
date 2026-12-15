@@ -579,11 +579,28 @@ void render_draw(Processor &cp) {
     shaders.point_size = cp.reg(0x28A00);
     shaders.points = d.primitive == 1 && shaders.point_size != 0x00080008;
     uint32_t vte = cp.reg(0x28818);
+    // A disabled VPORT_*_SCALE_ENA scales by 1 and a disabled VPORT_*_OFFSET_ENA adds 0.
+    const auto vport = [&](uint32_t bit, uint32_t reg, float unset) { return vte & bit ? reg_float(reg) : unset; };
     shaders.window_xy = !(vte & 15) && (vte & 0x100);
-    shaders.clip_disabled = cp.reg(0x28810) & (1u << 16);
-    shaders.zero_to_one = cp.reg(0x28810) & (1u << 19);
-    if ((vte & 0x30) == 0x30) {
-        float scale = reg_float(0x2844C), offset = reg_float(0x28450);
+    shaders.window_map = (vte & 15) != 15;
+    if (shaders.window_map) {
+        shaders.window[0] = vport(1, 0x2843C, 1); shaders.window[1] = vport(4, 0x28444, 1);
+        shaders.window[2] = vport(2, 0x28440, 0); shaders.window[3] = vport(8, 0x28448, 0);
+    }
+    const uint32_t clip = cp.reg(0x28810);
+    const bool clip_off = clip & (1u << 16);
+    shaders.depth_unclipped = clip_off ? 3 : (clip >> 26) & 3;
+    shaders.zero_to_one = clip & (1u << 19);
+    shaders.clip_planes = 0;
+    // A plane whose CLIP_DIST_ENA_i or CULL_DIST_ENA_i is set takes the shader's distance instead.
+    const uint32_t vs_out = cp.reg(0x2881C);
+    for (unsigned i = 0; i < 6 && !clip_off; ++i) {
+        if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
+        for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
+        ++shaders.clip_planes;
+    }
+    if (vte & 0x30) {
+        const float scale = vport(0x10, 0x2844C, 1), offset = vport(0x20, 0x28450, 0);
         s.viewport[4] = shaders.zero_to_one ? offset : offset - scale;
         s.viewport[5] = offset + scale;
     } else {
@@ -612,14 +629,15 @@ void render_draw(Processor &cp) {
     shaders.regs_gen = cp.dirty.shader_regs_gen;
     shaders.vs_alu_gen = cp.dirty.alu_gen[0];
     shaders.ps_alu_gen = cp.dirty.alu_gen[1];
-    float xs = std::abs(reg_float(0x2843C)), ys = std::abs(reg_float(0x28444));
-    if (shaders.window_xy) {
+    if (shaders.window_map) {
         s.viewport[0] = 0; s.viewport[1] = 0;
         s.viewport[2] = target_width; s.viewport[3] = target_height;
     } else {
-        if (stream.rasterize && (!(xs > 0 && ys > 0) || !std::isfinite(xs + ys))) return unsupported("viewport", vte);
-        s.viewport[0] = reg_float(0x28440) - xs; s.viewport[1] = reg_float(0x28448) - ys;
-        s.viewport[2] = 2 * xs; s.viewport[3] = 2 * ys;
+        const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
+        if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
+            return unsupported("viewport", vte);
+        s.viewport[0] = reg_float(0x28440) - xs; s.viewport[1] = reg_float(0x28448) + ys;
+        s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
     }
     uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
     s.scissor[0] = tl & 0x3FFF;
