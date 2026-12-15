@@ -722,10 +722,10 @@ void Recorder::blit(const ImagePtr &from, const ImagePtr &to, VkRect2D rect, VkF
     throw;
 }
 
-std::vector<uint8_t> Recorder::readback(const ImagePtr &image) {
+std::vector<uint8_t> Recorder::readback(const ImagePtr &image, const char *reason) {
     validate(image);
     if (image->format != VK_FORMAT_R8G8B8A8_UNORM) throw std::invalid_argument("expected RGBA8 capture");
-    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,"readback");
+    return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,reason ? reason : "readback");
 }
 
 static void warn_readback(size_t bytes, const char *reason, uint32_t width, uint32_t height,

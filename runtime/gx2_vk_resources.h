@@ -189,6 +189,13 @@ class Resources {
         std::optional<uint64_t> saved_hash;
         // The CPU claimed some of this target's bytes. Store what it still owns, then load guest memory.
         bool reload{};
+        // Planes below 64 that a full clear replaced while reload was pending: levels of a mipmapped
+        // target, else layers. The reload skips them.
+        uint64_t discarded{};
+        void mark_reload() {
+            reload = true;
+            discarded = 0;
+        }
         // Bytes this target drew last and has not stored. A store writes only these and releases them.
         Intervals owned;
         // Last GPU draw/clear revision (unlike revision, not bumped by guest-memory reloads).
@@ -286,7 +293,9 @@ class Resources {
         Intervals scanned, cpu;
     } submission_writes;
     const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);
-    void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
+    void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume,
+                            bool replaced);
+    void store_replaced(Target &, TextureSpan cleared, bool depth);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
     std::shared_ptr<TargetWatch> watch_target(const Surface &);
@@ -402,13 +411,23 @@ private:
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
                     uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size);
+    // The raw texels of the first layers of single-sample color images with the same texel size.
+    void copy_texels(const ImagePtr &from, uint32_t src_mip, const ImagePtr &to, uint32_t dst_mip,
+                     uint32_t layers, VkExtent2D size);
+    std::shared_ptr<TransferBuffer> aspect_scratch;
+    // Copies 32-bit, or R16 and D16, texels between a depth and a color aspect through a scratch buffer.
+    void copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_aspect, uint32_t src_layer,
+                     const ImagePtr &to, VkImageAspectFlagBits to_aspect, uint32_t dst_layer,
+                     uint32_t layers, VkOffset2D offset, VkExtent2D size);
     // An export writes the owned bytes the guest asked for. Other stores first give up pages the CPU wrote
     // since the last check, as heap reuse can skip the invalidate. Limits restrict the store to the owned
     // bytes inside them.
     bool store_target(Target &, const Surface &, bool depth, bool exported,
                       std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
-    void reload_target(Target &, bool depth);
+    // Skip holds the Target::discarded planes that keep their pixels.
+    void reload_target(Target &, bool depth, uint64_t skip = 0);
     void reload_reconciled(Target &, bool depth);
+    bool discard_plane(Target &, const Surface &, uint32_t mip, uint32_t layer, bool discard_reload);
     uint64_t frame = 1, revision = 0;
     BorrowedView view_borrowed(const ImagePtr &image, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
@@ -450,7 +469,7 @@ public:
     // Memory, when given, holds the destination in place of guest memory.
     bool copy_depth(const Surface &, uint32_t src_layer, const Surface &, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order = false,
-                    uint8_t *memory = nullptr);
+                    uint8_t *memory = nullptr, const char *reason = "copy_depth");
     void store_surface(const Surface &);
     struct MultisampleBacking {
         Surface layout;

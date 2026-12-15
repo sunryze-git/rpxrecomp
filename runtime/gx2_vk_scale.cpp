@@ -24,26 +24,58 @@ layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint d
 layout(push_constant) uniform Push {
     Words depthIn, stencilIn, depthOut, stencilOut;
     uvec2 src, dst;
-    uint packD16;
+    // 0 scales both planes. 1 packs D16 into R16 microtile order and 2 packs each D16 texel in place.
+    // 3, 4 and 5 pack 32-bit depth into 32-bit color microtile order as float bits, D24 or D24F.
+    uint mode;
 };
-uint colorWord(uvec2 p) {
-    // The same 8x8 microtile uses row-major R16 and Morton-ordered D16 texels.
-    uint x = (p.x & ~6u) | ((p.x & 4u) >> 1) | ((p.y & 2u) << 1);
-    uint y = (p.y & ~3u) | ((p.x & 2u) >> 1) | ((p.y & 1u) << 1);
-    float z = clamp(uintBitsToFloat(depthIn.data[y * src.x + x]), 0.0, 1.0);
-    // Round z * 65535 like the CPU's double-precision conversion, including near half steps.
-    float scaled = z * 65536.0;
+// Round z * (range - 1) like the CPU's double-precision conversion, including near half steps.
+uint unorm(float z, float range) {
+    z = clamp(z, 0.0, 1.0);
+    float scaled = z * range;
     uint v = uint(scaled);
     float f = fract(scaled);
     if (f - 0.5 >= z) return v + 1;
     if (z - 0.5 > f) return v - 1;
     return v;
 }
+// latte::pack_depth24_float.
+uint float24(float z) {
+    if (!(z > 0.0)) return 0u;
+    if (z >= 1.0) return 0xF00000u;
+    if (z < 1.0 / 16384.0) return uint(z * 17179869184.0);
+    return (floatBitsToUint(z) - (112u << 23)) >> 3;
+}
+uint colorWord(uvec2 p) {
+    uint x = p.x, y = p.y;
+    if (mode == 1u) {
+        // The same 8x8 microtile uses row-major R16 and Morton-ordered D16 texels.
+        x = (p.x & ~6u) | ((p.x & 4u) >> 1) | ((p.y & 2u) << 1);
+        y = (p.y & ~3u) | ((p.x & 2u) >> 1) | ((p.y & 1u) << 1);
+    }
+    return unorm(uintBitsToFloat(depthIn.data[y * src.x + x]), 65536.0);
+}
+uint stencil(uvec2 q) {
+    return (stencilIn.data[q.y * ((src.x + 3) / 4) + q.x / 4] >> (8 * (q.x % 4))) & 255;
+}
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy * uvec2(4, 1);
     if (any(greaterThanEqual(p, dst))) return;
-    if (packD16 != 0u) {
-        for (uint i = 0; i < 4; i += 2) {
+    if (mode >= 3u) {
+        for (uint i = 0; i < 4 && p.x+i < dst.x; ++i) {
+            uvec2 t = p + uvec2(i, 0);
+            // A 32-bit color microtile interleaves x0 x1 y0 x2 y1 y2, depth x0 y0 x1 y1 x2 y2.
+            uvec2 q = uvec2((t.x & ~7u) | (t.x & 1u) | ((t.y & 3u) << 1), (t.y & ~3u) | ((t.x >> 1) & 3u));
+            uint word = depthIn.data[q.y * src.x + q.x];
+            if (mode != 3u) {
+                float z = uintBitsToFloat(word);
+                word = (stencil(q) << 24) | (mode == 4u ? unorm(z, 16777216.0) : float24(z));
+            }
+            depthOut.data[t.y * dst.x + t.x] = word;
+        }
+        return;
+    }
+    if (mode != 0u) {
+        for (uint i = 0; i < 4 && p.x+i < dst.x; i += 2) {
             uint lo = colorWord(p + uvec2(i, 0));
             uint hi = colorWord(p + uvec2(i + 1, 0));
             depthOut.data[(p.y * dst.x + p.x + i) / 2] = lo | (hi << 16);
@@ -54,8 +86,7 @@ void main() {
     for (uint i = 0; i < 4 && p.x+i < dst.x; ++i) {
         uvec2 q = ((2 * (p + uvec2(i, 0)) + 1) * src) / (2 * dst);
         depthOut.data[p.y * dst.x + p.x + i] = depthIn.data[q.y * src.x + q.x];
-        uint word = stencilIn.data[q.y * ((src.x + 3) / 4) + q.x / 4];
-        packed |= ((word >> (8 * (q.x % 4))) & 255) << (8 * i);
+        packed |= stencil(q) << (8 * i);
     }
     stencilOut.data[p.y * ((dst.x + 3) / 4) + p.x / 4] = packed;
 }
@@ -82,25 +113,41 @@ void main() {
 };
 
 void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
-                              VkExtent2D src, VkExtent2D dst) try {
+                              VkExtent2D src, VkExtent2D dst) {
+    run_depth_resampler(from, to, mip, layer, layer, src, dst, 0);
+}
+
+void Recorder::depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
+                            VkExtent2D src, VkExtent2D dst) {
+    run_depth_resampler(from, to, 0, src_layer, dst_layer, src, dst, 2);
+}
+
+void Recorder::depth_as_color(const ImagePtr &from, uint32_t format, const ImagePtr &to, uint32_t layer,
+                              VkExtent2D src, VkExtent2D dst) {
+    const uint32_t mode = format == 5 ? 1 : format == 0x0e ? 3 : format == 0x11 ? 4 : 5;
+    run_depth_resampler(from, to, 0, layer, layer, src, dst, mode);
+}
+
+void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t src_layer,
+                                   uint32_t dst_layer, VkExtent2D src, VkExtent2D dst, uint32_t mode) try {
     if (!depth_resampler) depth_resampler = std::make_shared<DepthResampler>(device);
     VkDeviceSize bytes = 0;
-    const bool pack_d16 = to->format == VK_FORMAT_R16_UNORM;
-    const uint32_t plane_count = pack_d16 ? 1 : 2;
-    const auto regions = [&](VkExtent2D size, bool color) {
+    const uint32_t color_bytes = mode >= 3 ? 4 : 2;
+    const auto regions = [&](VkExtent2D size, bool color, uint32_t layer, uint32_t count) {
         std::array<VkBufferImageCopy, 2> planes{};
-        for (unsigned i = 0; i < plane_count; ++i) {
+        for (unsigned i = 0; i < count; ++i) {
             auto &plane = planes[i];
             const auto aspect = color ? VK_IMAGE_ASPECT_COLOR_BIT : i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
             plane.imageSubresource = {aspect, mip, layer, 1};
             plane.imageExtent = {size.width, size.height, 1};
             plane.bufferOffset = bytes;
             plane.bufferRowLength = i ? (size.width + 3) & ~3u : size.width;
-            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (color ? 2 : i ? 1 : 4);
+            bytes += VkDeviceSize(plane.bufferRowLength) * size.height * (color ? color_bytes : i ? 1 : 4);
         }
         return planes;
     };
-    const auto input = regions(src,false), output = regions(dst,pack_d16);
+    const uint32_t inputs = mode == 0 || mode >= 4 ? 2 : 1, outputs = mode ? 1 : 2;
+    const auto input = regions(src, false, src_layer, inputs), output = regions(dst, mode != 0, dst_layer, outputs);
     auto &scratch = depth_resampler->scratch;
     auto cmd = commands();
     const auto barrier = [&](VkPipelineStageFlags2 before, VkAccessFlags2 write,
@@ -123,7 +170,7 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
     else barrier(copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                  copy | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     retain(scratch);
-    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, plane_count, input.data());
+    vkCmdCopyImageToBuffer(cmd, from->handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->handle, inputs, input.data());
     barrier(copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     ai.buffer = scratch->handle;
@@ -131,13 +178,13 @@ void Recorder::resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t
     struct Push {
         VkDeviceAddress depth_in, stencil_in, depth_out, stencil_out;
         VkExtent2D src, dst;
-        uint32_t pack_d16;
-    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst, pack_d16};
+        uint32_t mode;
+    } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst, mode};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depth_resampler->pipeline);
     vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (dst.width + 31) / 32, (dst.height + 7) / 8, 1);
     barrier(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
-    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, plane_count, output.data());
+    vkCmdCopyBufferToImage(cmd, scratch->handle, to->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, outputs, output.data());
 } catch (const Error &) {
     discard();
     throw;

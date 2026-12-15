@@ -131,6 +131,18 @@ TextureSpan target_span(const Surface &s, uint32_t mip, uint32_t layer) {
     return level_span(s,mip);
 }
 
+// The bit of Target::discarded for a plane: the level of a mipmapped target, else the layer.
+uint32_t discard_bit(const Image &image, uint32_t mip, uint32_t layer) {
+    return image.info.mips > 1 ? mip : layer;
+}
+
+// The guest bytes a full clear of one plane replaces, or none when the plane shares them.
+TextureSpan cleared_span(const Surface &s, uint32_t mip, uint32_t layer) {
+    if (s.dim == 1 && s.depth == 1 && !layer) return level_span(s,mip);
+    if (s.dim == 5 && !mip && layer < s.depth && thin_layer_bytes(s)) return target_span(s,0,layer);
+    return {};
+}
+
 // How read_level addresses one level's elements.
 LevelInfo level_addressing(const Surface &s, uint32_t mip) {
     auto info = surface_level_info(s,mip);
@@ -419,20 +431,23 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     }
     bool compatible = t.image && t.image->extent.width == s.width && t.image->extent.height == s.height &&
         (t.image->format == format || t.image->info.alternate == format);
+    // A full clear of the only plane replaces every pixel. Bytes outside the new coverage are
+    // stored when the coverage changes.
+    const bool replaced = discard_reload && compatible && t.image->info.layers == 1 && t.image->info.mips == 1 &&
+        info.layers == 1 && info.mips == 1 && !mip && !layer;
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, false, false,{},"reload_incompatible");
+            store_replaced(t, discard_reload ? cleared_span(s,mip,layer) : TextureSpan{}, false);
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
-        } else if (discard_reload && t.image->info.layers == 1 && t.image->info.mips == 1 &&
-                   info.layers == 1 && info.mips == 1 && !mip && !layer && same_coverage(t.layout, s)) {
+        } else if (replaced) {
             t.reload = false;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
             ++sample_cache_epoch;
             ++target_version_epoch;
-        } else {
+        } else if (!discard_plane(t, s, mip, layer, discard_reload)) {
             reload_reconciled(t, false);
         }
     }
@@ -445,7 +460,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         t.owned = std::move(old_mips.owned);
     }
     const bool prefix = compatible && !remapped && layer < s.depth && array_prefix(t.layout,s);
-    if (compatible && !prefix) reconcile_coverage(t,s,false,consume);
+    if (compatible && !prefix) reconcile_coverage(t,s,false,consume,replaced);
     const bool allocate = !compatible || t.image->info.samples != info.samples ||
         t.image->info.layers < info.layers || t.image->info.mips < info.mips;
     if (allocate) {
@@ -675,25 +690,25 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     auto &t = depths[s.image];
     bool compatible = t.image && t.layout.width == s.width && t.layout.height == s.height &&
         t.layout.aa == s.aa;
+    const bool replaced = discard_reload && compatible && t.image->info.layers == 1 && s.depth == 1 && !layer;
     if (t.reload) {
         if (!compatible) {
-            store_target(t, t.layout, true, false,{},"reload_incompatible");
+            store_replaced(t, discard_reload ? cleared_span(s,0,layer) : TextureSpan{}, true);
             t.reload = false;
             ++sample_cache_epoch;
             ++target_version_epoch;
-        } else if (discard_reload && t.image->info.layers == 1 && s.depth == 1 && !layer &&
-                   same_coverage(t.layout, s)) {
+        } else if (replaced) {
             t.reload = false;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
             ++sample_cache_epoch;
             ++target_version_epoch;
-        } else {
+        } else if (!discard_plane(t, s, 0, layer, discard_reload)) {
             reload_reconciled(t, true);
         }
     }
     const bool prefix = compatible && layer < s.depth && array_prefix(t.layout,s);
-    if (compatible && !prefix) reconcile_coverage(t,s,true,consume);
+    if (compatible && !prefix) reconcile_coverage(t,s,true,consume,replaced);
     if (!compatible || layer >= t.image->info.layers) {
         constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         const VkImageUsageFlags depth_usage = sampled | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -871,7 +886,7 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
             target.owned.remove(part);
             target.saved_hash.reset();
             if (depth) depth_clears.erase(key);
-            if (target.image && target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+            if (target.image && target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
             ++target_version_epoch;
         }
     };
@@ -907,8 +922,10 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
 }
 
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
-// old spans and release any owned bytes that fall outside the new surface coverage.
-void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, const std::function<void()> &consume) {
+// old spans and release any owned bytes that fall outside the new surface coverage. A target that the
+// caller replaces needs no reload after the claims.
+void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, const std::function<void()> &consume,
+                                   bool replaced) {
     if (!t.image || !t.revision || same_coverage(t.layout,s)) return;
     if (t.guest && !t.owned.ranges.empty()) {
         std::vector<TextureSpan> written;
@@ -919,8 +936,8 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
             cpu_claims.insert(cpu_claims.end(),written.begin(),written.end());
             t.saved_hash.reset();
             if (depth) depth_clears.erase(t.layout.image);
-            if (t.image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
-                t.reload = true;
+            if (t.image->info.samples == VK_SAMPLE_COUNT_1_BIT && !replaced) {
+                t.mark_reload();
                 ++target_version_epoch;
                 if (consume) consume();
                 reload_reconciled(t,depth);
@@ -937,6 +954,18 @@ void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, cons
         for (auto part : limits) t.owned.remove(part);
         ++target_version_epoch;
     }
+}
+
+// Stores a target that a new surface at its address replaces, except the bytes that the new
+// surface's full clear covers.
+void Resources::store_replaced(Target &t, TextureSpan cleared, bool depth) {
+    if (!cleared.size) {
+        store_target(t,t.layout,depth,false,{},"reload_incompatible");
+        return;
+    }
+    Intervals kept = t.owned;
+    kept.remove(cleared);
+    if (!kept.ranges.empty()) store_target(t,t.layout,depth,false,kept.parts(),"reload_incompatible");
 }
 
 // The newest writer owns the bytes it drew.
@@ -980,7 +1009,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
                 if (p_end > s_end) drop(uint32_t(std::max<uint64_t>(part.addr,s_end)),p_end);
             }
             if (outside && owner.image && owner.image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
-                owner.reload = true;
+                owner.mark_reload();
                 ++target_version_epoch;
             }
         }
@@ -1006,7 +1035,7 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
             claims.insert(claims.end(),written.begin(),written.end());
             target.saved_hash.reset();
             if (depth) depth_clears.erase(key);
-            if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+            if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
             ++target_version_epoch;
         }
     };
@@ -1060,6 +1089,60 @@ bool Resources::copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t sr
     return true;
 }
 
+void Resources::copy_texels(const ImagePtr &from, uint32_t src_mip, const ImagePtr &to, uint32_t dst_mip,
+                            uint32_t layers, VkExtent2D size) {
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.queue_image_access(from,{color_aspect,src_mip,1,0,layers},src,VK_PIPELINE_STAGE_2_COPY_BIT,
+                                VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(to,{color_aspect,dst_mip,1,0,layers},dst,VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkImageSubresourceLayers a{color_aspect,src_mip,0,layers}, b{color_aspect,dst_mip,0,layers};
+    const VkImageCopy region{a,{},b,{},{size.width,size.height,1}};
+    vkCmdCopyImage(recorder.commands(),from->handle,src,to->handle,dst,1,&region);
+}
+
+void Resources::copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_aspect, uint32_t src_layer,
+                            const ImagePtr &to, VkImageAspectFlagBits to_aspect, uint32_t dst_layer,
+                            uint32_t layers, VkOffset2D offset, VkExtent2D size) {
+    const bool texel16 = from->format == VK_FORMAT_R16_UNORM || to->format == VK_FORMAT_D16_UNORM;
+    const VkDeviceSize layer_bytes = VkDeviceSize(size.width)*size.height*(texel16 ? 2 : 4);
+    constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    recorder.queue_image_access(from,{from->info.aspects,0,1,src_layer,layers},src,copy,VK_ACCESS_2_TRANSFER_READ_BIT);
+    recorder.image_access(to,{to->info.aspects,0,1,dst_layer,layers},dst,copy,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const bool reuse = aspect_scratch && aspect_scratch->size >= layer_bytes*layers;
+    if (!reuse) aspect_scratch = std::make_shared<TransferBuffer>(device,layer_bytes*layers);
+    recorder.retain(aspect_scratch);
+    auto cmd = recorder.commands();
+    auto barrier = [&](VkAccessFlags2 before, VkAccessFlags2 after) {
+        VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        b.srcStageMask = b.dstStageMask = copy;
+        b.srcAccessMask = before;
+        b.dstAccessMask = after;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = aspect_scratch->handle;
+        b.size = VK_WHOLE_SIZE;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.bufferMemoryBarrierCount = 1;
+        dep.pBufferMemoryBarriers = &b;
+        device.cmd_pipeline_barrier2(cmd,&dep);
+    };
+    if (reuse) barrier(VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    std::vector<VkBufferImageCopy> regions(layers);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        auto &region = regions[layer];
+        region.bufferOffset = layer*layer_bytes;
+        region.imageSubresource = {VkImageAspectFlags(from_aspect),0,src_layer+layer,1};
+        region.imageOffset = {offset.x,offset.y,0};
+        region.imageExtent = {size.width,size.height,1};
+    }
+    vkCmdCopyImageToBuffer(cmd,from->handle,src,aspect_scratch->handle,layers,regions.data());
+    barrier(VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+    for (uint32_t layer = 0; layer < layers; ++layer)
+        regions[layer].imageSubresource = {VkImageAspectFlags(to_aspect),0,dst_layer+layer,1};
+    vkCmdCopyBufferToImage(cmd,aspect_scratch->handle,to->handle,dst,layers,regions.data());
+}
+
 bool Resources::copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
                              uint32_t dst_mip, uint32_t dst_layer) {
     if (!from.image || !to.image || from.dim == 2 || to.dim == 2 || is_block_compressed(from.format) ||
@@ -1111,7 +1194,8 @@ bool Resources::resolve_color(const Surface &from, const Surface &to, VkExtent2D
 }
 
 bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
-                           uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order, uint8_t *memory) {
+                           uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order, uint8_t *memory,
+                           const char *reason) {
     auto found = depths.find(from.image);
     if (found == depths.end() || !found->second.image || src_layer >= found->second.image->info.layers || dst_layer >= to.depth ||
         found->second.image->extent.width != from.width || found->second.image->extent.height != from.height)
@@ -1163,8 +1247,86 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         image = std::move(flat);
         src_layer = 0;
     }
+    // A copy into a depth buffer stays on the GPU like its draws. Other destinations are color
+    // buffers the CPU may read, so they keep the eager write below. A partial copy needs a
+    // destination that already holds every other pixel.
+    if (!depth_order && depth_layout && (from.format & 63) == (to.format & 63) && !to.aa && (!same_array || !from.aa) &&
+        (from.image == to.image ? same_array : !overlaps(from,to.image,to.image_size))) {
+        const bool all_aspects = (mode & 4) && (stencil || format == 5 || format == 0x0e);
+        const bool full = all_aspects && !rect[0] && !rect[1] && right == to.width && bottom == to.height;
+        const auto existing = depths.find(to.image);
+        const bool current = existing != depths.end() && existing->second.image && !existing->second.reload &&
+            existing->second.revision && matches(existing->second.layout,to) &&
+            dst_layer < existing->second.image->info.layers && existing->second.owned.contains(destination);
+        if (current || (full && (to.depth == 1 || same_array))) {
+            auto dest = depth(to,dst_layer,{},full);
+            if (same_array) image = found->second.image;
+            const VkImageAspectFlags aspects = ((mode & 4) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+                (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+            constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            recorder.queue_image_access(image,{image->info.aspects,0,1,src_layer,1},src,
+                                        VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+            recorder.image_access(dest.image,dest.range,dst,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkImageCopy copies[2]{};
+            uint32_t count = 0;
+            for (auto aspect : {VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}) {
+                if (!(aspects & aspect)) continue;
+                auto &copy = copies[count++];
+                copy.srcSubresource = {VkImageAspectFlags(aspect),0,src_layer,1};
+                copy.dstSubresource = {VkImageAspectFlags(aspect),0,dst_layer,1};
+                copy.srcOffset = copy.dstOffset = {int32_t(rect[0]),int32_t(rect[1]),0};
+                copy.extent = {right-rect[0],bottom-rect[1],1};
+            }
+            vkCmdCopyImage(recorder.commands(),image->handle,src,dest.image->handle,dst,count,copies);
+            written(to,0,dst_layer,true);
+            return true;
+        }
+    }
+    // A float depth copy into a tiled R32F or R16 color buffer stays on the GPU in that color target,
+    // which stores in the color tile order the CPU path writes. Every pixel of the destination array
+    // that the copy leaves must already be on the target. D16 converts whole layers.
+    const bool float_depth = image->format == VK_FORMAT_D32_SFLOAT_S8_UINT || image->format == VK_FORMAT_D32_SFLOAT;
+    const bool full = !rect[0] && !rect[1] && right == to.width && bottom == to.height;
+    const VkFormat texels = format == 0x0e ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R16_UNORM;
+    if (!depth_order && !depth_layout && (format == 0x0e || (format == 5 && full && !(to.width & 1))) &&
+        (from.format & 63) == format && (mode & 4) && float_depth &&
+        layout.tile_mode >= 2 && !to.aa && !overlaps(from,to.image,to.image_size)) {
+        const auto existing = colors.find(to.image);
+        const bool keeps = !full || to.depth > 1;
+        if (keeps) claim_written({to.image,to.image_size},nullptr);
+        auto ready = [&](uint32_t layer) {
+            if (existing == colors.end()) return false;
+            const auto &t = existing->second;
+            const auto span = target_span(to,0,layer), held = target_span(t.layout,0,layer);
+            return t.image && !t.reload && t.revision && t.image->format == texels &&
+                t.image->info.samples == VK_SAMPLE_COUNT_1_BIT && t.image->info.type != VK_IMAGE_VIEW_TYPE_3D &&
+                t.image->extent.width == to.width && t.image->extent.height == to.height &&
+                layer < t.image->info.layers && t.layout.format == to.format && t.layout.tile_mode == to.tile_mode &&
+                t.layout.pitch == to.pitch && t.layout.swizzle == to.swizzle &&
+                held.addr == span.addr && held.size == span.size &&
+                t.planes.contains({0,layer}) && t.owned.contains(span);
+        };
+        bool kept = true;
+        for (uint32_t layer = 0; keeps && layer < to.depth; ++layer)
+            if (layer != dst_layer || !full) kept &= ready(layer);
+        if (kept) {
+            auto dest = color(to,0,dst_layer,{},full && to.depth == 1);
+            if (format == 5) {
+                recorder.queue_image_access(image,{image->info.aspects,0,1,src_layer,1},VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+                recorder.image_access(dest.image,dest.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                recorder.depth_to_r16(image,src_layer,dest.image,dst_layer,image->extent,{right,bottom});
+            } else {
+                copy_aspect(image,VK_IMAGE_ASPECT_DEPTH_BIT,src_layer,dest.image,VK_IMAGE_ASPECT_COLOR_BIT,dst_layer,1,
+                            {int32_t(rect[0]),int32_t(rect[1])},{right-rect[0],bottom-rect[1]});
+            }
+            written(to,0,dst_layer);
+            return true;
+        }
+    }
     std::vector<uint8_t> depth_values, stencils;
-    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4,"copy_depth");
+    if (mode & 4) depth_values = recorder.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,src_layer,4,reason ? reason : "copy_depth");
     if (stencil) stencils = recorder.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,src_layer,1,"copy_depth_stencil");
     if (!depth_order) {
         // write_level rewrites the slice, including untouched pixels and channels.
@@ -1276,7 +1438,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         const bool reload = std::exchange(target.reload,false);
         for (auto [mip,layer] : planes) {
             if (layer >= s.depth ||
-                !copy_depth(target.layout,layer,packed,layer,12,{0,0,s.width,s.height},true,shadow_base)) {
+                !copy_depth(target.layout,layer,packed,layer,12,{0,0,s.width,s.height},true,shadow_base,reason)) {
                 target.reload = reload;
                 return false;
             }
@@ -1522,13 +1684,13 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
     return imported;
 }
 
-void Resources::reload_target(Target &target, bool depth) {
+void Resources::reload_target(Target &target, bool depth, uint64_t skip) {
     const auto &s = target.layout;
     const auto &image = target.image;
     const uint32_t format = s.format & 63;
     // A raw clear through a depth view can cover a color or depth target.
     // A zero fill (or uniform-word fill for depth) is invariant under tiling.
-    if (!depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) && raw_color_transfer(s) &&
+    if (!skip && !depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) && raw_color_transfer(s) &&
         image->info.mips == 1 && image->info.layers == s.depth && s.image_size) {
         const auto *data = mapped_memory(s.image,s.image_size);
         if (data && !data[0] && !std::memcmp(data,data+1,s.image_size-1)) {
@@ -1543,7 +1705,7 @@ void Resources::reload_target(Target &target, bool depth) {
             return;
         }
     }
-    if (depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) &&
+    if (!skip && depth && (s.dim == 1 || (s.dim == 5 && thin_layer_bytes(s))) &&
         image->info.mips == 1 && image->info.layers == s.depth &&
         s.image_size >= 4 && !(s.image_size & 3u)) {
         const auto *data = mapped_memory(s.image, s.image_size);
@@ -1610,6 +1772,7 @@ void Resources::reload_target(Target &target, bool depth) {
         }
     }
     target.planes.for_each([&](uint32_t mip, uint32_t layer) {
+        if (const uint32_t n = discard_bit(*image,mip,layer); n < 64 && (skip >> n & 1)) return;
         uint32_t width, height;
         auto rows = read_level(s,mip,layer,width,height,depth);
         if (!depth) {
@@ -1649,12 +1812,55 @@ void Resources::reload_target(Target &target, bool depth) {
     target.saved_hash.reset();
 }
 
+// A full clear of one layer of a thin array, or of one level of a single-layer target, replaces that
+// plane, so a pending reload can skip it until the CPU claims more bytes. Returns whether this view
+// needs no reload now: the clear itself or a later view of a replaced plane. The clear's own write
+// claims the CPU changes inside it.
+bool Resources::discard_plane(Target &t, const Surface &s, uint32_t mip, uint32_t layer, bool discard_reload) {
+    const auto &info = t.image->info;
+    const bool levels = info.mips > 1;
+    if (levels ? mip >= info.mips || mip >= 64 || layer || info.layers != 1 || t.layout.dim != 1 ||
+                     t.layout.depth != 1 || !matches(t.layout,s)
+               : mip || layer >= 64 || layer >= t.layout.depth || layer >= info.layers || !thin_layer_bytes(t.layout) ||
+                     (!matches(t.layout,s) && !array_prefix(t.layout,s)))
+        return false;
+    const uint64_t bit = 1ull << discard_bit(*t.image,mip,layer);
+    if (!discard_reload) return t.discarded & bit;
+    t.discarded |= bit;
+    t.saved_hash.reset();
+    bool pending = false;
+    t.planes.for_each([&](uint32_t plane_mip, uint32_t plane_layer) {
+        const uint32_t n = discard_bit(*t.image,plane_mip,plane_layer);
+        pending |= n >= 64 || !(t.discarded >> n & 1);
+    });
+    if (!pending) {
+        t.reload = false;
+        t.discarded = 0;
+        ++sample_cache_epoch;
+        ++target_version_epoch;
+    }
+    return true;
+}
+
 void Resources::reload_reconciled(Target &target, bool depth) {
     if (!target.reload) return;
-    store_target(target,target.layout,depth,false,{},"reload_reconciled");
+    // Store only planes that the reload replaces. A CPU claim during the store resets discarded,
+    // and then the other planes need their stores too.
+    const bool levels = target.image->info.mips > 1;
+    const uint32_t planes = levels ? target.image->info.mips : uint32_t(target.layout.depth);
+    uint64_t skip;
+    do {
+        skip = target.discarded;
+        std::vector<TextureSpan> kept;
+        for (uint32_t n = 0; skip && n < planes; ++n)
+            if (n >= 64 || !(skip >> n & 1))
+                kept.push_back(levels ? target_span(target.layout,n,0) : target_span(target.layout,0,n));
+        if (!skip || !kept.empty()) store_target(target,target.layout,depth,false,kept,"reload_reconciled");
+    } while (target.discarded != skip);
     (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
-    reload_target(target,depth);
+    reload_target(target,depth,skip);
     target.reload = false;
+    target.discarded = 0;
     ++sample_cache_epoch;
     ++target_version_epoch;
 }
@@ -1854,7 +2060,7 @@ void Resources::finish_recording(bool submitted) {
                 for (auto &[address,target] : *targets) {
                     if (!target.image || !overlaps(target.layout,span.addr,span.size)) continue;
                     target.owned.remove(span);
-                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.reload = true;
+                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) target.mark_reload();
             ++target_version_epoch;
                 }
     } else {
@@ -2452,6 +2658,15 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     const bool cube = type == VK_IMAGE_VIEW_TYPE_CUBE && s.depth == 6;
     const bool per_level = !comparison && reinterpret && (cube || (type == VK_IMAGE_VIEW_TYPE_2D && s.depth <= 1)) &&
                            !s.aa && !compressed && mips <= level_targets.size();
+    // A raw color target read as another raw format of the same texel size, which keeps its bytes.
+    const bool raw_view = raw_color_transfer(s) && format == guest_format(s.format);
+    const auto raw_alias = [&](const Target &target) {
+        if (!raw_view || !raw_color_transfer(target.layout) || format_bits(target.layout.format) != format_bits(s.format))
+            return false;
+        const auto drawn_format = guest_format(target.layout.format);
+        return target.image->format == drawn_format || target.image->info.alternate == drawn_format;
+    };
+    uint32_t alias_levels = 0;
     for (uint32_t level = 0; per_level && level < mips; ++level) {
         auto span = level_span(s,level);
         const auto want = level_addressing(s,level);
@@ -2470,11 +2685,15 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         }
         if (owners == 1 && level && !cube && !owner->second) {
             const auto *target = owner->first;
-            if (!target->reload && target->layout.image == s.image && matches(target->layout,s) &&
+            auto as_drawn = s;
+            as_drawn.format = target->layout.format;
+            const bool alias = !matches(target->layout,s) && matches(target->layout,as_drawn) && raw_alias(*target);
+            if (!target->reload && target->layout.image == s.image && (alias || matches(target->layout,s)) &&
                 target->planes.contains({level,0}) && target->owned.contains(span)) {
                 level_targets[level] = target;
                 source_mips[level] = level;
                 gpu_levels |= 1u << level;
+                if (alias) alias_levels |= 1u << level;
                 continue;
             }
         }
@@ -2497,28 +2716,40 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             if (!complete) continue;
         }
         const bool macro = want.tile_mode >= 4 && want.tile_mode != 16;
+        const bool alias = !depth && image.format != format && image.info.alternate != format &&
+            raw_alias(*target) && target->owned.contains(span);
         if (owners > 1 || depth || target->reload || target->layout.image != span.addr ||
             !target->planes.contains({0,0}) || image.info.samples != VK_SAMPLE_COUNT_1_BIT ||
             image.info.type != (cube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) ||
-            (image.format != format && image.info.alternate != format) ||
+            (image.format != format && image.info.alternate != format && !alias) ||
             drawn_addr.tile_mode != want.tile_mode || drawn_addr.bpp != want.bpp || drawn_addr.pitch != want.pitch ||
             (macro && ((target->layout.swizzle ^ s.swizzle) & 0x700)) ||
             image.extent.width < std::max(1u,uint32_t(s.width) >> level) ||
             image.extent.height < std::max(1u,uint32_t(s.height) >> level)) continue;
         level_targets[level] = target;
         gpu_levels |= 1u << level;
+        if (alias) alias_levels |= 1u << level;
     }
-    const bool by_level = per_level && !(view_levels & ~gpu_levels);
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
-    // A tiled D16 target sampled as ordinary R16 needs the guest's color microtile order.
+    // CPU writes the aliased bytes have not claimed yet keep the guest path.
+    for (uint32_t level = 0; (changed || cached.invalidated) && level < mips; ++level)
+        if ((alias_levels >> level & 1) && !claim_written(level_span(s,level),nullptr).empty())
+            gpu_levels &= ~(1u << level);
+    const bool by_level = per_level && !(view_levels & ~gpu_levels);
+    // A tiled D16, D32F, D24 or D24F target sampled as a raw color format of the same texel size reads
+    // its texels in the guest's color microtile order, packed like the CPU's depth store.
     const auto packed_depth = [&]() -> const Target * {
-        if (!reinterpret || comparison || s.format != 5 || producers.size() != 1 ||
+        if (!reinterpret || comparison || producers.size() != 1 ||
             !producers.front().second || producers.front() != *latest || s.mip_levels != 1 ||
-            s.mipmap_size || s.width % 8 || s.height % 8 || s.tile_mode < 2 || s.tile_mode > 6) return nullptr;
+            s.mipmap_size || s.width % 8 || s.height % 8 || s.tile_mode < 2 || s.tile_mode > 6 ||
+            !raw_color_transfer(s) || format != guest_format(s.format)) return nullptr;
         const auto &target = *producers.front().first;
         const auto &from = target.layout;
+        const uint32_t depth_format = from.format & 63;
         const auto stride = thin_layer_bytes(s);
-        if (!stride || target.reload || from.image != s.image || from.format != 5 || from.tile_mode != s.tile_mode ||
+        if (!stride || target.reload || from.image != s.image ||
+            (depth_format != 5 && depth_format != 0x0e && depth_format != 0x11 && depth_format != 0x12) ||
+            format_bits(from.format) != format_bits(s.format) || from.tile_mode != s.tile_mode ||
             from.pitch != s.pitch || ((from.swizzle ^ s.swizzle) & 0x700) || from.depth < s.depth ||
             from.width < s.width || from.height < s.height || !target.image ||
             target.image->format != VK_FORMAT_D32_SFLOAT_S8_UINT ||
@@ -2530,7 +2761,35 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if ((changed || cached.invalidated) && !claim_written(spans[0],nullptr).empty()) return nullptr;
         return &target;
     }();
-    if (reinterpret && !by_level && !packed_depth && (changed || !cached.guest)) {
+    // A color target whose guest bytes are its raw texels, sampled with the same tiling as another
+    // raw format of the same texel size, or as R32F or D16 with comparison, copies its texels on the GPU.
+    const auto texel_alias = [&]() -> const Target * {
+        if (!reinterpret || by_level || packed_depth || producers.size() != 1 || producers.front().second ||
+            producers.front() != *latest || s.aa || s.mip_levels != 1 || s.mipmap_size || compressed ||
+            (type != VK_IMAGE_VIEW_TYPE_2D && type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) || !raw_color_transfer(s) ||
+            (comparison ? ((s.format & 63) != 0x0e && (s.format & 63) != 5) || (s.use & 4) : format != guest_format(s.format)))
+            return nullptr;
+        const auto &target = *producers.front().first;
+        const auto &from = target.layout;
+        const auto stride = thin_layer_bytes(s);
+        if (!stride || target.reload || !target.image || from.image != s.image || from.tile_mode != s.tile_mode ||
+            from.pitch != s.pitch || ((from.swizzle ^ s.swizzle) & 0x700) || from.width < s.width ||
+            from.height < s.height || format_bits(from.format) != format_bits(s.format) || !raw_color_transfer(from) ||
+            (s.depth > 1 && thin_layer_bytes(from) != stride) ||
+            level_addressing(from,0).tile_mode != level_addressing(s,0).tile_mode ||
+            level_addressing(from,0).pitch != level_addressing(s,0).pitch ||
+            target.image->info.samples != VK_SAMPLE_COUNT_1_BIT || target.image->info.type == VK_IMAGE_VIEW_TYPE_3D ||
+            target.image->info.layers < s.depth || target.image->extent.width < s.width ||
+            target.image->extent.height < s.height ||
+            (target.image->format != guest_format(from.format) && target.image->info.alternate != guest_format(from.format)) ||
+            (comparison && target.image->format != ((s.format & 63) == 5 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT)) ||
+            !target.owned.contains(spans[0])) return nullptr;
+        for (uint32_t layer = 0; layer < s.depth; ++layer)
+            if (!target.planes.contains({0,layer})) return nullptr;
+        if ((changed || cached.invalidated) && !claim_written(spans[0],nullptr).empty()) return nullptr;
+        return &target;
+    }();
+    if (reinterpret && !by_level && !packed_depth && !texel_alias && (changed || !cached.guest)) {
         // Store only the producers' bytes this texture reads.
         std::ranges::sort(producers,{},order);
         for (auto [target,depth] : producers)
@@ -2538,7 +2797,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 throw std::invalid_argument("unsupported render target reinterpretation");
     }
     bool guest_dirty = false;
-    if (packed_depth) {
+    if (packed_depth || texel_alias) {
         changed |= bool(cached.guest);
         cached.guest.reset();
     } else if (gpu_pixels) {
@@ -2589,7 +2848,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 info.extent = {extent.width, extent.height, 1};
             }
         }
-        const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !packed_depth && !decode_bc && !by_level &&
+        const bool allow_host_copy = !comparison && !bc_alias && !color_pixels && !packed_depth && !texel_alias &&
+            !decode_bc && !by_level &&
             info.samples == VK_SAMPLE_COUNT_1_BIT && info.type != VK_IMAGE_VIEW_TYPE_3D &&
             info.block_view == VK_FORMAT_UNDEFINED &&
             device.host_transfer_supported(info.format) &&
@@ -2618,7 +2878,16 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             recorder.image_access(image,{color_aspect,0,1,0,info.layers},VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
             for (uint32_t layer = 0; layer < info.layers; ++layer)
-                recorder.resample_depth(from,image,0,layer,from->extent,image->extent);
+                recorder.depth_as_color(from,packed_depth->layout.format & 63,image,layer,from->extent,image->extent);
+        } else if (texel_alias) {
+            if (!reuse_image && before_texture_overwrite) before_texture_overwrite();
+            const auto &from = texel_alias->image;
+            const VkExtent2D size{info.extent.width,info.extent.height};
+            if (comparison) {
+                copy_aspect(from,VK_IMAGE_ASPECT_COLOR_BIT,0,image,VK_IMAGE_ASPECT_DEPTH_BIT,0,info.layers,{},size);
+            } else {
+                copy_texels(from,0,image,0,info.layers,size);
+            }
         } else if (bc_alias) {
             copy_bc_blocks(device, recorder, rt->second.image, image, s.format, decode_bc ? &bc : nullptr);
         } else if (queued) {
@@ -2649,9 +2918,13 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     if (reuse_image && (cached.levels & (1u << mip)) &&
                         cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
-                    for (uint32_t layer = 0; layer < info.layers; ++layer)
-                        if (!copy_color(level_targets[mip]->image,image,source_mips[mip],layer,mip,layer,{width,height}))
-                            throw std::invalid_argument("render target mip copy");
+                    if (alias_levels >> mip & 1) {
+                        copy_texels(level_targets[mip]->image,source_mips[mip],image,mip,info.layers,{width,height});
+                    } else {
+                        for (uint32_t layer = 0; layer < info.layers; ++layer)
+                            if (!copy_color(level_targets[mip]->image,image,source_mips[mip],layer,mip,layer,{width,height}))
+                                throw std::invalid_argument("render target mip copy");
+                    }
                     cached.level_revisions[mip] = level_targets[mip]->revision;
                     cached.guest_levels &= ~(1u << mip);
                     continue;
@@ -3340,7 +3613,7 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
         // Draws recorded before this write must reach the images before a reload or store uses them.
         if (!covered && consume && !std::exchange(consumed,true)) consume();
         if (!covered && target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) {
-            target->reload = true;
+            target->mark_reload();
             ++target_version_epoch;
             continue;
         }

@@ -104,6 +104,8 @@ private:
     struct ImmutablePage;
     struct DepthResampler;
     std::shared_ptr<DepthResampler> depth_resampler;
+    void run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t src_layer,
+                             uint32_t dst_layer, VkExtent2D src, VkExtent2D dst, uint32_t mode);
     std::shared_ptr<ImmutablePage> immutable_page;
     Device &device;
     HostMemoryImporter importer{device};
@@ -160,7 +162,7 @@ public:
     void copy(const ImagePtr &from, const ImagePtr &to);
     void resolve_color(const ImagePtr &from, const ImagePtr &to, VkExtent2D size, uint32_t layers = 1);
     void blit(const ImagePtr &from, const ImagePtr &to, VkRect2D dest, VkFilter filter = VK_FILTER_LINEAR);
-    std::vector<uint8_t> readback(const ImagePtr &image);
+    std::vector<uint8_t> readback(const ImagePtr &image, const char *reason = "readback");
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                                         uint32_t texel_bytes, const char *reason = nullptr);
     VkSemaphore acquire_semaphore();
@@ -188,6 +190,14 @@ public:
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
+                        VkExtent2D src, VkExtent2D dst);
+    // Float depth to R16 texels at the same coordinates, rounded like the CPU depth copy. The
+    // destination width must be even.
+    void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
+                      VkExtent2D src, VkExtent2D dst);
+    // The texels that a color view of a tiled depth layer's guest bytes reads, packed like the CPU's
+    // depth store of guest format 5, 0x0e, 0x11 or 0x12. The destination extent must be a multiple of 8.
+    void depth_as_color(const ImagePtr &from, uint32_t format, const ImagePtr &to, uint32_t layer,
                         VkExtent2D src, VkExtent2D dst);
     void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
                             VkRenderingAttachmentInfo *full_color = nullptr);
