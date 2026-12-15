@@ -29,6 +29,8 @@ static bool complete_after_snapshot{};
 static bool complete_on_wait{};
 static bool service_in_wait{};
 static unsigned occlusion_resets{};
+static std::atomic<bool> frame_ahead{};
+bool latte::speculative_retirement() { return frame_ahead; }
 uint64_t latte::submit_work(bool) { return ++submitted_work; }
 uint64_t latte::completed_work() {
     const auto snapshot = ::completed_work.load();
@@ -323,6 +325,54 @@ int main() {
     assert(call(host_TCLWaitTimestamp, {1, 0, uint32_t(stamp >> 32), uint32_t(stamp), UINT32_MAX, UINT32_MAX}) == 0);
     service_in_wait = false;
     assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0 && ld64(0x58) == stamp);
+    if (latte::render_enabled()) {
+        auto submit_nop = [] {
+            st32(0x100, 0xC0001000);
+            st32(0x104, 0);
+            assert(call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}) == 0);
+            tick();
+            return ld64(0x48);
+        };
+        auto retired = [] {
+            assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0);
+            return ld64(0x58);
+        };
+        // Accurate mode retires only after the GPU completes the submission.
+        uint64_t next = submit_nop();
+        assert(retired() < next);
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, uint32_t(next), 0, 5}) == 22);
+        completed_work = submitted_work.load();
+        assert(retired() == next);
+        // Frame-ahead mode retires a pure GPU submission before the GPU completes it.
+        frame_ahead = true;
+        next = submit_nop();
+        assert(completed_work < submitted_work && retired() == next);
+        // A submission with a pending EOP writeback still waits for the GPU.
+        completed_work = submitted_work.load();
+        st32(0x210, 0);
+        for (uint32_t i = 0; i < 6; ++i)
+            st32(0x100 + 4 * i, std::array{0xC0044700u, 0x528u, 0x212u, 0x20000000u, 0xAABBCCDDu, 0u}[i]);
+        assert(call(host_TCLSubmitToRing, {0x100, 6, 0x40, 0x48}) == 0);
+        tick();
+        next = ld64(0x48);
+        assert(retired() < next && ld32(0x210) == 0);
+        // The write lands before the rest of the submission; the retirement still waits for it.
+        completed_work = submitted_work - 1;
+        assert(retired() < next && ld32(0x210) == 0xAABBCCDD);
+        completed_work = submitted_work.load();
+        assert(retired() == next);
+        // Past the in-flight bound, retirement throttles until the GPU catches up.
+        for (unsigned i = 0; i < 2; ++i) {
+            next = submit_nop();
+            assert(retired() == next);
+        }
+        next = submit_nop();
+        assert(retired() < next);
+        ++completed_work;
+        assert(retired() == next);
+        frame_ahead = false;
+        completed_work = submitted_work.load();
+    }
     auto avm_call = [&](const char *name, std::initializer_list<uint32_t> args = {}) {
         return call(functions().at(name), args);
     };
@@ -421,6 +471,21 @@ int main() {
         assert(ld32(0x210) == i);
     }
     if (latte::render_enabled()) {
+        // The CP worker publishes frame-ahead retirements without waiting for the GPU.
+        frame_ahead = true;
+        st32(0x100, 0xC0001000);
+        st32(0x104, 0);
+        assert(call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}) == 0);
+        const uint64_t ahead = ld64(0x48);
+        const auto ahead_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            assert(std::chrono::steady_clock::now() < ahead_deadline);
+            assert(call(host_TCLReadTimestamp, {1, 0x58}) == 0);
+            std::this_thread::yield();
+        } while (ld64(0x58) < ahead);
+        assert(completed_work < submitted_work);
+        frame_ahead = false;
+        completed_work = submitted_work.load();
         auto before = submitted_work.load();
         assert(call(host_TCLWriteRegister, {0xC128 / 4, 0x40000000}) == 0);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);

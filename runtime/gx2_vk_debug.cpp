@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 namespace gx2::vk {
 namespace {
@@ -25,6 +26,27 @@ const std::optional<bool> &forced_wireframe() {
 
 const std::optional<bool> &forced_fast_cube_maps() {
     static const auto forced = forced_flag("RECOMP_LATTE_FAST_CUBE_MAPS");
+    return forced;
+}
+
+const std::optional<bool> &forced_tight_snapshots() {
+    static const auto forced = forced_flag("RECOMP_LATTE_TIGHT_SNAPSHOTS");
+    return forced;
+}
+
+const std::optional<bool> &forced_frame_ahead() {
+    static const auto forced = forced_flag("RECOMP_LATTE_FRAME_AHEAD");
+    return forced;
+}
+
+const std::optional<RendererMode> &forced_renderer_mode() {
+    static const auto forced = [] {
+        const char *text = std::getenv("RECOMP_LATTE_RENDERER_MODE");
+        const auto mode = parse_renderer_mode(text);
+        if (text && *text && !mode)
+            std::fprintf(stderr, "RECOMP_LATTE_RENDERER_MODE=%s ignored: use accurate or performance\n", text);
+        return mode;
+    }();
     return forced;
 }
 
@@ -49,6 +71,11 @@ std::atomic<bool> &current_fast_cube_maps() {
     return on;
 }
 
+std::atomic<RendererMode> &current_renderer_mode() {
+    static std::atomic<RendererMode> mode = forced_renderer_mode().value_or(RendererMode::Accurate);
+    return mode;
+}
+
 struct Mask {
     std::atomic<bool> on{};
     std::atomic<uint32_t> first{}, last{};
@@ -69,6 +96,14 @@ std::optional<bool> parse_flag(const char *text) {
     if (!text || !text[0] || text[1]) return {};
     if (text[0] == '1') return true;
     if (text[0] == '0') return false;
+    return {};
+}
+
+std::optional<RendererMode> parse_renderer_mode(const char *text) {
+    if (!text) return {};
+    const std::string_view mode = text;
+    if (mode == "accurate" || mode == "0") return RendererMode::Accurate;
+    if (mode == "performance" || mode == "1") return RendererMode::Performance;
     return {};
 }
 
@@ -96,12 +131,28 @@ void set_wireframe(double on) {
     current_wireframe().store(on == 1, std::memory_order_relaxed);
 }
 
-bool fast_cube_maps() { return current_fast_cube_maps().load(std::memory_order_relaxed); }
+bool fast_cube_maps() {
+    if (const auto &forced = forced_fast_cube_maps()) return *forced;
+    return current_fast_cube_maps().load(std::memory_order_relaxed) || performance_mode();
+}
 
 void set_fast_cube_maps(double on) {
     if (forced_fast_cube_maps()) return;
     current_fast_cube_maps().store(on == 1, std::memory_order_relaxed);
 }
+
+RendererMode renderer_mode() { return current_renderer_mode().load(std::memory_order_relaxed); }
+
+void set_renderer_mode(RendererMode mode) {
+    if (forced_renderer_mode()) return;
+    current_renderer_mode().store(mode, std::memory_order_relaxed);
+}
+
+bool performance_mode() { return renderer_mode() == RendererMode::Performance; }
+
+bool tight_feedback_snapshots() { return forced_tight_snapshots().value_or(performance_mode()); }
+
+bool speculative_retirement() { return forced_frame_ahead().value_or(performance_mode()); }
 
 bool draw_masked(uint32_t index) {
     if (const auto &range = forced_range()) return index >= range->first && index <= range->second;

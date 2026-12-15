@@ -134,12 +134,22 @@ int main() {
            !prefs.integer("performanceOverlay"));
     prefs.set("resolutionScale", 8);
     assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
-    static double anisotropy = 0, fast_cube_maps = 0;
+    static double anisotropy = 0, fast_cube_maps = 0, renderer_mode = -1;
     host.setting = [](void *user, const char *name, double value) {
         if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
         else if (!std::strcmp(name, "graphics.anisotropy")) anisotropy = value;
         else if (!std::strcmp(name, "graphics.fastCubeMaps")) fast_cube_maps = value;
+        else if (!std::strcmp(name, "graphics.rendererMode")) renderer_mode = value;
     };
+    // Accurate is the default; Performance applies live in both directions without needing a restart.
+    assert(prefs.integer("rendererMode") == 0);
+    prefs.set("rendererMode", 1);
+    assert(renderer_mode == 1 && prefs.integer("rendererMode") == 1 && !prefs.restartNeeded());
+    prefs.set("rendererMode", 0);
+    assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
+    prefs.set("rendererMode", 1);
+    prefs.reset("graphics");
+    assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
     assert(prefs.integer("anisotropy") == 1);
     prefs.set("anisotropy", 32);
     assert(anisotropy == 16 && prefs.integer("anisotropy") == 16);

@@ -18,6 +18,9 @@ constexpr unsigned kInvalid = 3, kNotReady = 5, kFull = 6, kTimeout = 22;
 constexpr size_t kRingWords = 65536;
 // TCL's fallback on the emulated BSP and reset PLL.
 constexpr uint32_t kRevision = 0x47, kClockHz = 27000000;
+// Frame-ahead mode retires pure GPU submissions at most this many submissions ahead of the GPU
+// (keeping ~1 frame in flight without letting latency or staging memory grow unboundedly).
+constexpr uint64_t kMaxSpeculativeSubmissions = 2;
 bool const trace = getenv("RECOMP_LATTE_LOG") != nullptr;
 uint64_t gpu_clock() {
     uint64_t t = os_ticks();
@@ -45,6 +48,8 @@ struct Driver {
     struct Retirement {
         uint64_t stamp, work;
         std::vector<uint32_t> interrupts;
+        // CP memory writes were pending when this queued, so the guest may read their results from RAM.
+        bool has_writebacks;
     };
     struct PendingSubmit {
         std::vector<uint8_t> bytes;
@@ -63,6 +68,7 @@ struct Driver {
 
     std::mutex retire_lock;
     std::condition_variable interrupt_cv;
+    std::condition_variable retire_cv;
     uint64_t retired{};
     uint64_t reset_gen{};
     std::atomic<uint64_t> retired_atomic{0};
@@ -137,16 +143,27 @@ struct Driver {
         bool need_done = pending_wb;
         if (pending_ret && !need_done) {
             std::lock_guard guard(retire_lock);
-            if (!retirements.empty() && retirements.front().work) need_done = true;
+            for (const auto &entry : retirements) {
+                if (entry.work) {
+                    need_done = true;
+                    break;
+                }
+            }
         }
         const uint64_t done = need_done ? latte::completed_work() : 0;
         if (pending_wb) cp.publish_completed_writes(done);
         std::vector<uint32_t> wb_irqs;
         while (uint32_t source = cp.take_writeback_interrupt()) wb_irqs.push_back(source);
+        const bool speculate = render && latte::speculative_retirement() && !cp.has_pending_writes();
+        auto ready = [&](const Retirement &next) {
+            if (next.work <= done) return true;
+            return speculate && !next.has_writebacks && next.work - done <= kMaxSpeculativeSubmissions;
+        };
         std::lock_guard guard(retire_lock);
         if (!wb_irqs.empty())
             ready_interrupts.insert(ready_interrupts.end(), wb_irqs.begin(), wb_irqs.end());
-        while (!retirements.empty() && retirements.front().work <= done) {
+        const size_t queued = retirements.size();
+        while (!retirements.empty() && ready(retirements.front())) {
             const auto &next = retirements.front();
             retired = next.stamp;
             retired_atomic.store(retired, std::memory_order_release);
@@ -156,6 +173,20 @@ struct Driver {
         has_retirements.store(!retirements.empty(), std::memory_order_release);
         has_ready_interrupts.store(!ready_interrupts.empty(), std::memory_order_release);
         if (!ready_interrupts.empty()) interrupt_cv.notify_one();
+        if (retirements.size() != queued) retire_cv.notify_all();
+    }
+
+    // Blocks the calling guest thread for at most slice, or until goal retires or the ring resets.
+    bool wait_retired(uint64_t goal, std::chrono::microseconds slice) {
+        const bool had = sched_unlock_raw();
+        bool reached;
+        {
+            std::unique_lock lock(retire_lock);
+            const uint64_t gen = reset_gen;
+            reached = retire_cv.wait_for(lock, slice, [&] { return retired >= goal || reset_gen != gen; });
+        }
+        if (had) sched_relock_raw(true);
+        return reached;
     }
 };
 ProcessLocal<Driver> driver;
@@ -264,6 +295,7 @@ void cp_worker(Process *process) {
         bool busy = false;
         bool waiting = false;
         bool has_retirement = false;
+        bool writebacks = false;
         uint64_t retired_after = 0;
         uint64_t gen_before = 0;
         std::vector<uint32_t> interrupts;
@@ -313,11 +345,15 @@ void cp_worker(Process *process) {
             if (has_retirement) {
                 if (!need_swap) {
                     const uint64_t work = render ? latte::submit_work() : 0;
-                    std::lock_guard rg(d.retire_lock);
-                    d.retirements.push_back({retired_after, work, std::move(interrupts)});
-                    d.has_retirements.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard rg(d.retire_lock);
+                        d.retirements.push_back({retired_after, work, std::move(interrupts), cp.has_pending_writes()});
+                        d.has_retirements.store(true, std::memory_order_release);
+                    }
                     has_retirement = false;
+                    if (latte::speculative_retirement()) d.collect();
                 } else {
+                    writebacks = cp.has_pending_writes();
                     std::lock_guard rg(d.retire_lock);
                     gen_before = d.reset_gen;
                 }
@@ -329,7 +365,7 @@ void cp_worker(Process *process) {
                 const uint64_t work = render ? latte::submit_work() : 0;
                 std::lock_guard rg(d.retire_lock);
                 if (d.reset_gen == gen_before) {
-                    d.retirements.push_back({retired_after, work, std::move(interrupts)});
+                    d.retirements.push_back({retired_after, work, std::move(interrupts), writebacks});
                     d.has_retirements.store(true, std::memory_order_release);
                 }
             }
@@ -408,7 +444,7 @@ void service(PPCContext *c) {
         if (cp.retired != before || !interrupts.empty()) {
             const uint64_t work = render ? latte::submit_work() : 0;
             std::lock_guard rg(driver->retire_lock);
-            driver->retirements.push_back({cp.retired, work, std::move(interrupts)});
+            driver->retirements.push_back({cp.retired, work, std::move(interrupts), cp.has_pending_writes()});
             driver->has_retirements.store(true, std::memory_order_release);
         }
         driver->end_recording();
@@ -447,6 +483,7 @@ TCL(TCLSubmitToRing) {
             d.wake();
             std::lock_guard guard(d.retire_lock);
             d.interrupt_cv.notify_one();
+            d.retire_cv.notify_all();
         });
         if (driver->host_worker) {
             latte::set_cp_lock(lock_cp, unlock_cp);
@@ -495,6 +532,10 @@ TCL(TCLWaitTimestamp) {
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
         const uint64_t now = driver->wait_ticks();
         if (now >= deadline) RETURN(kTimeout);
+        // Frame-ahead retirements arrive at host speed; catch them before yielding the guest core.
+        if (driver->host_worker && !frame_clock && render && latte::speculative_retirement() &&
+            driver->wait_retired(goal, std::chrono::microseconds(50)))
+            continue;
         const uint64_t step = driver->host_worker ? kTicksPerSecond / 10000 : kTicksPerSecond / 2000;
         hle_wait_until(c, os_ticks() + (frame_clock ? 1 : std::min<uint64_t>(deadline - now, step)));
         if (!driver->host_worker) driver->collect();
@@ -579,6 +620,7 @@ TCL(TCLReset) {
         driver->has_ready_interrupts.store(false, std::memory_order_release);
         ++driver->reset_gen;
     }
+    driver->retire_cv.notify_all();
     RETURN(0);
 }
 TCL(TCLSetTimeout) { RETURN(0); }

@@ -11,6 +11,16 @@ Column {
 
     SettingGroup { text: "Rendering"; topPadding: Theme.s2 }
     SettingRow {
+        title: "Renderer mode"
+        detail: "Accurate matches the console and is the default. Performance enables tighter feedback copies, fast cube maps and frame-ahead sync."
+        Segmented {
+            label: "Renderer mode"
+            model: ["Accurate", "Performance"]
+            currentIndex: values.rendererMode
+            onActivated: index => Preferences.set("rendererMode", index)
+        }
+    }
+    SettingRow {
         title: "Internal resolution"
         detail: "Higher values look sharper and need a faster GPU"
         Segmented {

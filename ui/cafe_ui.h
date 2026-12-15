@@ -53,6 +53,8 @@ struct CafeUiHost {
     //   "antialiasing": 0 off, 1 FXAA. "sharpening": 0 off, up to 1, AMD CAS after scaling.
     //   "brightness" and "contrast" 0.5 to 1.5, "saturation" 0 to 2: 1 leaves each picture as it is.
     //     RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN and RECOMP_OUTPUT_COLOR override them.
+    //   "graphics.rendererMode": 0 Accurate (the default), 1 Performance, which turns on faster paths that may
+    //     differ from the console. RECOMP_LATTE_RENDERER_MODE overrides it.
     //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
     //   "graphics.anisotropy": 1 (off), 2, 4, 8 or 16, the anisotropic filtering of mipmapped textures.
     //   "graphics.wireframe": 1 draws triangles as lines. "graphics.maskDraws": 1 draws the frame's draws from

@@ -32,7 +32,7 @@ VkPrimitiveTopology topology_class(VkPrimitiveTopology topology);
 VkColorBlendEquationEXT make_blend_equation(const std::array<uint32_t, 6> &blend);
 VkLogicOp make_logic_op(uint32_t logic);
 PipelineState canonicalize_pipeline_state(const Device &device, PipelineState state);
-// RECOMP_LATTE_FAST_MATH=1: directly emitted shaders multiply with IEEE rules, read once per process.
+// Directly emitted shaders multiply with IEEE rules: RECOMP_LATTE_FAST_MATH=1. Read once per process.
 bool fast_shader_math();
 class Module {
     VkDevice device;
