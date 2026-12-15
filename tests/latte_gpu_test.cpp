@@ -1057,6 +1057,17 @@ void cube_address_fold() {
     resources.end_batch();
 }
 
+void translate_vertex_x(gx2::ShaderRegisters &regs, const uint32_t *vertex) {
+    regs.vs_constants = vertex;
+    regs.vs_size = 32;
+    // Translate R1.x by VS C0.x before the position export.
+    gpu_word(vs+8,3); gpu_word(vs+12,8u<<26);
+    gpu_word(vs+16,60 | (1<<13) | (1<<15));
+    gpu_word(vs+20,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(vs+24,(1u<<31) | 1 | (256<<13));
+    gpu_word(vs+28,(1<<4) | (1<<21));
+}
+
 void raster_registers() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -1066,16 +1077,9 @@ void raster_registers() {
     gx2::ShaderRegisters regs{};
     auto state = triangle_state(regs);
     uint32_t vertex[4]{}, pixel[256*4]{};
-    regs.vs_constants = vertex;
+    translate_vertex_x(regs,vertex);
     regs.ps_constants = pixel;
-    regs.vs_size = 32;
     regs.ps_size = 40;
-    // Translate R1.x by VS C0.x before the position export.
-    gpu_word(vs+8,3); gpu_word(vs+12,8u<<26);
-    gpu_word(vs+16,60 | (1<<13) | (1<<15));
-    gpu_word(vs+20,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
-    gpu_word(vs+24,(1u<<31) | 1 | (256<<13));
-    gpu_word(vs+28,(1<<4) | (1<<21));
     // Mix a static read of the last vector with a relative read of C[AR.x+2].
     gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (2<<18));
     gpu_word(ps+8,0);
@@ -1153,6 +1157,13 @@ void signed_viewport(latte::Processor &cp) {
 
 void fragment_texture_slots() {
     using namespace gx2::vk;
+    assert(!prefer_push_descriptors(VK_DRIVER_ID_MESA_RADV,{}));
+    assert(!prefer_push_descriptors(VK_DRIVER_ID_MESA_TURNIP,{}));
+    assert(prefer_push_descriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,{}));
+    assert(prefer_push_descriptors(VK_DRIVER_ID_NVIDIA_PROPRIETARY,{}));
+    assert(prefer_push_descriptors(VK_DRIVER_ID_MESA_RADV,"1"));
+    assert(!prefer_push_descriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,"0"));
+    assert(!prefer_push_descriptors(VK_DRIVER_ID_MESA_TURNIP,"invalid"));
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     limits.maxDescriptorSetUpdateAfterBindSampledImages = limits.maxPerStageDescriptorUpdateAfterBindSampledImages = 72;
     limits.maxDescriptorSetUpdateAfterBindSamplers = limits.maxPerStageDescriptorUpdateAfterBindSamplers = 72;
@@ -1163,6 +1174,10 @@ void fragment_texture_slots() {
     assert(!fits_push_textures(limits,{64,64}));
     auto &device = display::open_vulkan().device;
     if (hidden_by_environment(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) assert(!device.cmd_push_descriptor_set);
+    if (const char *mode = std::getenv("RECOMP_VK_PUSH_DESCRIPTORS"); mode && std::string_view(mode) == "0")
+        assert(!device.cmd_push_descriptor_set);
+    const char *registers = std::getenv("RECOMP_VK_PUSH_REGISTERS");
+    assert(device.push_registers == (!registers || std::string_view(registers) != "0"));
     static PFN_vkCmdPushDescriptorSetKHR push;
     static unsigned pushed;
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
@@ -1194,6 +1209,8 @@ void fragment_texture_slots() {
     // Only the last image and sampler together pass SAMPLE_C. Start with the
     // table fallback so neither passing slot is zero in the packed draws.
     const auto &out = state.color_buffers[0].surface;
+    uint32_t vertex[4]{};
+    translate_vertex_x(regs,vertex);
     uint32_t pixel[4]{std::bit_cast<uint32_t>(0.25f)};
     regs.ps_constants = pixel;
     for (unsigned count = 9; count; --count) {
@@ -1216,6 +1233,20 @@ void fragment_texture_slots() {
             gpu_word(op+4,i | (0x688u<<9) | (0xfu<<28));
             gpu_word(op+8,(0x924u<<20) | (unit<<15));
             gpu_word(op+12,0);
+        }
+        if (count == 8) {
+            // Minor-axis filtering uses records. Reuse this program with packed slots below.
+            state.pixel_samplers[8][0] |= 1u<<31;
+            vertex[0] = std::bit_cast<uint32_t>(4.f);
+            ++regs.vs_alu_gen;
+            rec.clear(resources.color(out).image,{0,0,1,1});
+            raster.draw(state,4,3,0,0,0,1);
+            raster.flush();
+            expect_rgba(rec.readback(resources.drawn_color(out)),{0,0,255,255});
+            state.pixel_samplers[8][0] &= ~(1u<<31);
+            vertex[0] = 0;
+            ++regs.vs_alu_gen;
+            pushed = 0;
         }
         rec.clear(resources.color(out).image,{1,0,0,1});
         raster.draw(state,4,3,0,0,0,1);

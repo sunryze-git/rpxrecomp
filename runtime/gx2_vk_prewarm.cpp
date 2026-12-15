@@ -109,11 +109,13 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
         id += hex[byte >> 4];
         id += hex[byte & 15];
     }
+    id += "-" + std::to_string(device.properties.vendorID) + "-" + std::to_string(device.properties.deviceID);
     id += "-" GX2_EMITTER_ID;
     id += device.fast_pipeline_link ? "-gpl" : "-mono";
     if (device.eds3_mask()) id += "-d" + std::to_string(device.eds3_mask());
     if (device.shader_demote) id += "-dm";
     if (device.cmd_push_descriptor_set) id += "-pd";
+    id += device.push_registers ? "-rp" : "-rs";
     if (fast_shader_math()) id += "-fm";
     if (exact_multiply_add()) id += "-em";
     id += "-" + std::to_string(title);

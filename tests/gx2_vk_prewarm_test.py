@@ -10,6 +10,16 @@ runtime = pathlib.Path(__file__).resolve().parents[1] / "runtime"
 sources = sorted([*runtime.glob("gx2_shader*.cpp"), *runtime.glob("gx2_shader*.h")])
 source_hashes = "".join(hashlib.sha256(source.read_bytes()).hexdigest() + "\n" for source in sources)
 emitter_id = hashlib.sha256(source_hashes.encode()).hexdigest()
+
+
+def run(mode, env):
+    result = subprocess.run([binary, mode], env=env, text=True, stderr=subprocess.PIPE)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+        result.check_returncode()
+    return result.stderr
+
+
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
@@ -18,30 +28,37 @@ for emitter in (None, "shaderc", "direct"):
         if emitter:
             env["RECOMP_SHADER_EMITTER"] = emitter
 
-        def run(mode):
-            result = subprocess.run([binary, mode], env=env, text=True, stderr=subprocess.PIPE)
-            if result.returncode:
-                print(result.stderr, file=sys.stderr)
-                result.check_returncode()
-            return result.stderr
-
-        cold = run("prewarm-seed")
+        cold = run("prewarm-seed", env)
         assert f"Latte {emitter or 'direct'} VS " in cold, cold
         recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
         assert emitter_id in recipe.name, recipe.name
         vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
         assert vkcache.stat().st_size > 0, vkcache
         original = recipe.read_bytes()
-        run("prewarm-hit")
+        run("prewarm-hit", env)
         assert recipe.read_bytes() == original
         assert vkcache.stat().st_size > 0, vkcache
         recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
-        cold = run("prewarm-seed")
+        cold = run("prewarm-seed", env)
         assert f"Latte {emitter or 'direct'} VS " in cold, cold
         assert recipe.read_bytes() == original
         recipe.write_bytes(original[:-1])
-        run("prewarm-seed")
+        run("prewarm-seed", env)
         assert recipe.read_bytes() == original
+
+# Register addresses and the fragment descriptor layout independently select the recipe archive.
+archives = {}
+for descriptors in ("0", "1"):
+    for registers in ("0", "1"):
+        with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+            env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
+                       RECOMP_VK_PUSH_DESCRIPTORS=descriptors, RECOMP_VK_PUSH_REGISTERS=registers)
+            log = run("prewarm-seed", env)
+            pushed = "push_descriptors=1" in log
+            assert not pushed or descriptors == "1", log
+            recipe, = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
+            assert archives.setdefault(recipe.name, (pushed, registers)) == (pushed, registers)
+            run("prewarm-hit", env)
 
 # The wireframe view never reaches the archive, and a cached normal pipeline never stands in for it.
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:

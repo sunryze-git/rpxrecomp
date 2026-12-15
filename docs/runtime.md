@@ -150,6 +150,9 @@ and leave a partial gzip stream.
 | `RECOMP_OUTPUT_HDR` | `off`, `on`, or paper white in nits (80 to 480) with an optional highlight boost (0 to 1), such as `203` or `250,0.5`: HDR output for the `CAFE_UI=sdl` window ([HDR output](graphics.md#hdr-output)) |
 | `RECOMP_HOST_WORKERS` | Host threads (0 to 16) that help the drawing thread detile large texture levels, convert depth copies and hash large ranges of guest memory. The default is a quarter of the logical CPUs, from 1 to 4. `0` does all of it on the drawing thread. The output is the same either way |
 | `RECOMP_VK_VALIDATION` | Set to `1` to enable Vulkan validation and synchronization validation. |
+| `RECOMP_VK_GPU_DETILE` | `1` forces compute GPU detiling wherever supported, `0` forces the CPU reference path and disables GPU-to-GPU texel conversions; unset selects GPU detiling for full slices on discrete GPUs and CPU detiling on shared-memory devices and partial row reloads ([graphics](graphics.md)) |
+| `RECOMP_VK_PUSH_DESCRIPTORS` | `0` forces packed bindless texture slots in push constants, `1` requests Vulkan push descriptors when supported; unset defaults to packed slots on RADV and Turnip and push descriptors on other drivers ([graphics](graphics.md)) |
+| `RECOMP_VK_PUSH_REGISTERS` | `0` reads direct shader register addresses from stage data, `1` (the default) uses push constants whenever packed texture slots leave those fields free ([graphics](graphics.md)) |
 | `RECOMP_VK_HIDE` | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
 | `RECOMP_TAP` | `x,y,frame`: hold the stylus at that GamePad pixel for a few frames from that frame. Separate several with `;` |
 | `RECOMP_PRESS` | `buttons,frame`: hold the GamePad buttons (hexadecimal `VPAD` mask, `8000` is A) for a few frames from that frame. Separate several with `;` |

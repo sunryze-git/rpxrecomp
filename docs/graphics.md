@@ -11,6 +11,15 @@ windows.
 Shader stages with a source snapshot emit SPIR-V directly by default. Set `RECOMP_SHADER_EMITTER=shaderc`
 to compile GLSL with shaderc for comparison. Stages without a snapshot use shaderc in either mode.
 
+For eligible fragment shaders with up to eight textures, the direct emitter packs bindless slot
+indices into push constants on RADV and Turnip. Other drivers use push descriptors when available.
+Set `RECOMP_VK_PUSH_DESCRIPTORS=0` to use packed slots or `1` to request push descriptors. The
+extension and descriptor limits still have to support them.
+
+Direct shaders normally read register addresses from push constants, even without push descriptors.
+Packed slots occupy those addresses, so both stages then read them from stage data instead.
+Set `RECOMP_VK_PUSH_REGISTERS=0` to force stage data or `1` for the default behavior.
+
 Guest texture uploads use GPU detiling for supported full slices on discrete GPUs with separate
 memory. The CPU detiles partial rows and handles uploads on shared-memory devices. The renderer checks changed
 pages per mip and keeps unaffected slices resident. The BC decoder needs a whole slice when

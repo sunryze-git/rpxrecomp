@@ -21,6 +21,12 @@ Capacity descriptor_capacity(const VkPhysicalDeviceVulkan12Properties &l) {
     return c;
 }
 
+bool prefer_push_descriptors(VkDriverId driver, std::string_view mode) {
+    if (mode == "0") return false;
+    if (mode == "1") return true;
+    return driver != VK_DRIVER_ID_MESA_RADV && driver != VK_DRIVER_ID_MESA_TURNIP;
+}
+
 bool fits_push_textures(const VkPhysicalDeviceVulkan12Properties &l, Capacity capacity) {
     // The graphics layout counts both sets against the update-after-bind limits.
     constexpr auto count = abi::kPushTextureCount;

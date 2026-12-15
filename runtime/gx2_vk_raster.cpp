@@ -311,6 +311,7 @@ struct PipelineSlot {
     Future future;
     bool from_archive{};
     abi::TextureBinding texture_binding{};
+    bool push_registers{};
     abi::InlineBlocks vs_inline{}, ps_inline{};
     PipelinePtr ready;
     bool settled{};
@@ -322,7 +323,8 @@ template<typename Stage> struct StageVariant {
 };
 struct PipelineSet {
     std::vector<abi::FetchLayout> fetch_formats;
-    std::array<StageVariant<TranslatedVs>,2> compiled_vs;
+    // A fragment shader can switch between packed slots and records as its sampler state changes.
+    std::array<std::array<StageVariant<TranslatedVs>,2>,2> compiled_vs;
     std::map<PipelineState, PipelineSlot> pipelines;
     uint64_t pipeline_epoch{};
     PipelineState last_state{};
@@ -1783,8 +1785,6 @@ struct Raster::Impl {
             opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
             const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
             opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
-            if (direct && stage.reflection.caps.alu_vector_count)
-                opt.register_binding = device.cmd_push_descriptor_set ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
             layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
             opt.inline_blocks = layout.mask != 0;
             return opt;
@@ -1802,7 +1802,14 @@ struct Raster::Impl {
         if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
-        auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
+        // Packed image indices occupy both register addresses in the draw push constants.
+        slot.push_registers = device.push_registers && slot.texture_binding != abi::TextureBinding::PackedSlots;
+        const auto registers = slot.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
+        if (vs_opt.emitter == abi::SpirvEmitter::Direct && program.vs.reflection.caps.alu_vector_count)
+            vs_opt.register_binding = registers;
+        if (ps_opt.emitter == abi::SpirvEmitter::Direct && program.ps.reflection.caps.alu_vector_count)
+            ps_opt.register_binding = registers;
+        auto &vs = set.compiled_vs[vs_opt.omit_soft_border][vs_opt.register_binding == abi::RegisterBinding::Push];
         auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
@@ -4181,8 +4188,7 @@ struct Raster::Impl {
                 ps_textures = {};
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
-        // Without push descriptors these two fields may hold packed texture slots.
-        if (device.cmd_push_descriptor_set) {
+        if (slot.push_registers) {
             push.job_records = vs.alu_constants;
             push.compute_stage = ps.alu_constants;
         }
