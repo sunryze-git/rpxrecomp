@@ -13,6 +13,16 @@ namespace gx2 {
 namespace detail {
 bool shader_needs_dispatch(std::span<const uint8_t> code);
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+// TEX opcodes that sample with the SET_GRADIENTS_H/V values.
+constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
+// TEX opcodes whose instruction LOD bias was measured on hardware: SAMPLE, SAMPLE_L, SAMPLE_LB and
+// their compare forms.
+constexpr bool tex_measured_bias(uint32_t op) { return op == 0x10 || op == 0x11 || op == 0x12 || (op >= 0x18 && op <= 0x1A); }
+// Instruction LOD bias in word 1 bits 21-27, signed with 4 fraction bits. It adds to the LOD or bias operand.
+constexpr float tex_lod_bias(uint32_t op, uint32_t w1) {
+    const int bits = int((w1 >> 21) & 0x7Fu);
+    return tex_measured_bias(op) ? float(bits >= 64 ? bits - 128 : bits) / 16.0f : 0.0f;
+}
 }
 
 enum class RingStage { None, Export, Geometry, Copy };
@@ -81,6 +91,9 @@ struct VsTranslateInput {
     bool zero_to_one = false;
     RingStage ring_stage = RingStage::None;
     uint32_t copy_stride = 0;
+    // As abi::StageCompileOptions, which must match for the direct emitter.
+    uint32_t clip_distances = 0;
+    bool fragment_clip = false;
 };
 
 struct PsTranslateInput {
@@ -97,6 +110,8 @@ struct PsTranslateInput {
     bool sample_shading = false;
     uint32_t dual_source_slots = 0;
     bool dispatched = false;
+    // Clip distances interpolated from the vertex stage (abi::StageCompileOptions::fragment_clip).
+    uint32_t clip_distances = 0;
 };
 
 // Immutable snapshot of stage translation inputs used by deferred direct SPIR-V emission.
@@ -247,6 +262,20 @@ StreamCapturePlan plan_stream_capture(uint32_t shader_stream_mask, uint64_t vert
                                       uint32_t host_only_mask = 0);
 abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass &src_class = {},
                                           uint32_t dst_vk_format = 0);
+// Texel conversion kernels for vk::TexelPipe, dispatched with ConversionJobRecord.
+enum class TexelKernel : uint32_t {
+    // Tiled packed 8 or 16-bit color elements of src_format to linear RGBA8 words, as
+    // latte::expand_packed widens them.
+    UnpackPacked,
+    // Tiled depth elements of src_format (5, 0x0e, 0x11, 0x12 or 0x1c) to linear words of
+    // TexelDepthOut dst_format and, with kConvFlagWriteStencil, the stencil bytes after them.
+    UnpackDepth,
+    // Linear depth words (src_format 0 float, 1 D24 unorm) and stencil bytes after them to linear
+    // guest elements of dst_format, as the CPU depth copy packs them.
+    PackDepth,
+};
+enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2 };
+abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 
 // Versioned module key, hash, job record packers, and GPL stage key/recipe builders (implemented in gx2_shader_vk.cpp).

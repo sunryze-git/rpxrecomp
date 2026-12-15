@@ -1,6 +1,7 @@
 #pragma once
 #include "gx2_vk_bc.h"
 #include "gx2_texture_tracker.h"
+#include "gx2_vk_texel.h"
 #include <bit>
 #include <optional>
 #include <set>
@@ -10,6 +11,11 @@ namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
 abi::ViewClass texture_class(const Texture &texture);
 abi::NumericClass numeric_class(VkFormat format);
+// RECOMP_VK_GPU_DETILE=0 keeps guest texel loads on the CPU reference path.
+bool gpu_detile();
+// The readbacks GPU-only work may make: stream-out results the guest reads at once, and the CPU tiling
+// path when gpu_detile() is off.
+std::span<const ReadbackReason> gpu_readbacks();
 std::array<TextureSpan,2> surface_spans(const Surface &surface);
 bool overlaps(TextureSpan a, TextureSpan b);
 struct TextureView {
@@ -77,7 +83,7 @@ class Resources {
     std::array<std::array<int8_t,5>,10> native_bc_cache{};
     std::unordered_map<uint64_t,bool> block_view_cache;
     std::map<std::pair<VkFormat,VkImageUsageFlags>,VkSampleCountFlags> sample_counts;
-    VkFormat cached_depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat cached_depth_format = VK_FORMAT_UNDEFINED, cached_d24_format = VK_FORMAT_UNDEFINED;
     struct GuestWatch;
     struct TargetWatch {
         struct Page { uint64_t hash{}, epoch{}; };
@@ -187,8 +193,10 @@ class Resources {
         std::shared_ptr<TargetWatch> guest;
         PlaneSet planes;
         std::optional<uint64_t> saved_hash;
-        // The CPU claimed some of this target's bytes. Store what it still owns, then load guest memory.
-        bool reload{};
+        // Planes the CPU claimed bytes of: levels of a mipmapped target, else layers, with bit 63 also
+        // standing for later planes. A reload stores what they still own, then loads guest memory.
+        uint64_t reload{};
+        bool reloads(uint32_t plane) const { return reload >> std::min(plane,63u) & 1; }
         // Bytes this target drew last and has not stored. A store writes only these and releases them.
         Intervals owned;
         // Last GPU draw/clear revision (unlike revision, not bumped by guest-memory reloads).
@@ -236,9 +244,18 @@ class Resources {
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
         bool invalidated{};
+        // Depth tile order of a shadow texture's guest upload.
+        bool depth_order{};
         VkFormat view_format = VK_FORMAT_UNDEFINED;
         std::array<uint64_t,16> level_revisions{};
         std::unique_ptr<GuestWatch> guest;
+        // The target and conversion a GPU transcode loaded the image from.
+        struct TranscodeKey {
+            const void *source{};
+            uint64_t revision{}, layers{};
+            uint32_t conversion{}, aspect{};
+            bool operator==(const TranscodeKey &) const = default;
+        } transcode;
         std::array<ViewMemo, 2> view_memos{};
         uint8_t view_memo_pos{};
         uint32_t cached_fmt_raw{};
@@ -286,7 +303,9 @@ class Resources {
         Intervals scanned, cpu;
     } submission_writes;
     const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);
-    void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume);
+    void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume,
+                            bool replaced);
+    void store_replaced(Target &, TextureSpan cleared, bool depth);
     void claim(Target &, TextureSpan);
     std::vector<TextureSpan> claim_written(TextureSpan, const Target *skip = nullptr);
     std::shared_ptr<TargetWatch> watch_target(const Surface &);
@@ -396,19 +415,40 @@ private:
     uint32_t custom_border_samplers{};
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
-    struct DetileKernel;
-    std::shared_ptr<DetileKernel> detile_kernel;
-    bool detile(const Surface &, const ImagePtr &);
+    std::unique_ptr<TexelPipe> texels;
+    // Loads one guest slice of a level into an image plane through the GPU texel pipe. False when
+    // RECOMP_VK_GPU_DETILE=0 or the pipe does not cover the layout, leaving the load to the CPU.
+    bool gpu_upload(const Surface &, uint32_t mip, uint32_t slice, const ImagePtr &, VkImageAspectFlagBits,
+                    uint32_t dst_mip, uint32_t layer, bool depth_order, bool stencil = false);
+    // Reloads a color or depth target's planes on the GPU: the guest's bytes where the target owns
+    // none, its own texels elsewhere, so no store and readback precede the reload. False leaves it to
+    // the store.
+    bool merge_reconciled(Target &, bool depth);
+    // Loads a depth target's drawn layers into to, a new image for layout s at the same coverage, on
+    // the GPU through the guest bytes they store. False, with nothing recorded, when not covered.
+    bool transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, const std::function<void()> &consume);
+    void reloaded(Target &, uint64_t planes);
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
                     uint32_t dst_mip, uint32_t dst_layer, VkExtent2D size);
+    // The raw texels of the first layers of single-sample color images with the same texel size.
+    void copy_texels(const ImagePtr &from, uint32_t src_mip, const ImagePtr &to, uint32_t dst_mip,
+                     uint32_t layers, VkExtent2D size);
+    std::shared_ptr<TransferBuffer> aspect_scratch;
+    // Copies 32-bit, or R16 and D16, texels between a depth and a color aspect through a scratch buffer.
+    void copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_aspect, uint32_t src_layer,
+                     const ImagePtr &to, VkImageAspectFlagBits to_aspect, uint32_t dst_layer,
+                     uint32_t layers, VkOffset2D offset, VkExtent2D size);
     // An export writes the owned bytes the guest asked for. Other stores first give up pages the CPU wrote
     // since the last check, as heap reuse can skip the invalidate. Limits restrict the store to the owned
     // bytes inside them.
     bool store_target(Target &, const Surface &, bool depth, bool exported,
                       std::span<const TextureSpan> limits = {}, const char *reason = "store_target");
-    void reload_target(Target &, bool depth);
+    // Planes holds the Target::reload bits of the planes to load. The others keep their pixels.
+    void reload_target(Target &, bool depth, uint64_t planes = ~0ull);
+    void mark_reload(Target &, TextureSpan claimed);
     void reload_reconciled(Target &, bool depth);
+    bool discard_plane(Target &, const Surface &, uint32_t mip, uint32_t layer, bool discard_reload);
     uint64_t frame = 1, revision = 0;
     BorrowedView view_borrowed(const ImagePtr &image, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
@@ -450,7 +490,7 @@ public:
     // Memory, when given, holds the destination in place of guest memory.
     bool copy_depth(const Surface &, uint32_t src_layer, const Surface &, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order = false,
-                    uint8_t *memory = nullptr);
+                    uint8_t *memory = nullptr, const char *reason = "copy_depth");
     void store_surface(const Surface &);
     struct MultisampleBacking {
         Surface layout;
@@ -497,7 +537,9 @@ public:
     }
     abi::ViewClass classify(const Texture &) const;
     VkSampleCountFlags supported_samples(VkFormat, VkImageUsageFlags attachment);
-    VkFormat depth_format();
+    // The host format of a depth target of guest format: D16 for 0x05, D24S8 for 0x11 where the device
+    // samples and copies it, and D32F_S8 otherwise.
+    VkFormat depth_format(uint32_t guest_format);
     bool supports_depth_comparison(VkFormat format);
     struct SamplerResolution {
         SamplerKey key{};

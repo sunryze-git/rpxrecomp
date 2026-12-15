@@ -9,7 +9,7 @@ struct Stream {
     uint32_t location = 0, buffer = 0, offset = 0;
     uint32_t components = 0, bits = 0, divisor = 0;
     bool floating = false, is_signed = false, integer = false, scaled = false;
-    // 10-10-10-2 packed in one word, lowest field first.
+    // 0x19 and 0x1B pack 10-10-10-2 in one word, the 2-bit field last (0x19) or first (0x1B).
     uint32_t data_format = 0;
     bool packed = false;
     bool fetch_endian = false;

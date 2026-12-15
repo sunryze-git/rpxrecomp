@@ -70,7 +70,16 @@ struct Geometry {
 // same shader translator and pipeline cache as the GX2 command path.
 struct ShaderRegisters {
     uint32_t fs_size = 0, vs_size = 0, ps_size = 0;
-    bool rectangle = false, window_xy = false, clip_disabled = false, zero_to_one = false;
+    bool rectangle = false, window_xy = false, zero_to_one = false;
+    // PA_CL_VTE_CNTL without all four XY enables: window = scale * xy + offset, per axis, with
+    // window[0..1] the X/Y scales and window[2..3] the X/Y offsets (1 and 0 for a disabled bit).
+    bool window_map = false;
+    float window[4]{};
+    // Bit 0: the near Z plane is not clipped, bit 1: the far plane (CLIP_DISABLE sets both).
+    uint8_t depth_unclipped = 0;
+    // Enabled PA_CL_UCP planes, packed in plane order, in guest clip space.
+    uint8_t clip_planes = 0;
+    float ucp[6][4]{};
     bool provoking_last = false;
     bool points = false;
     uint32_t point_size = 0;
@@ -96,6 +105,8 @@ struct State {
     ColorBuffer color_buffers[8] = {};
     DepthBuffer depth_buffer = {};
     bool color_set[8] = {}, depth_set = false;
+    // x, y, width, height, near, far. NDC (-1, 1) lands on (x, y) and (1, -1) on (x + width, y + height):
+    // a negative width mirrors X, and a negative height flips Y to the guest's positive Y scale.
     float viewport[6] = {0, 0, 1280, 720, 0, 1};
     uint32_t scissor[4] = {0, 0, 8192, 8192};
 
@@ -115,7 +126,9 @@ struct State {
     bool front_face_cw = false, cull_front = false, cull_back = false;
     bool polygon_offset_front = false, polygon_offset_back = false;
     float polygon_offset[5] = {};
+    // PA_SU_POLY_OFFSET_DB_FMT_CNTL: negated depth bits, and whether the buffer is float.
     int polygon_offset_exponent = 0;
+    bool polygon_offset_float = false;
     bool alpha_test = false;
     uint32_t alpha_func = 7;
     float alpha_ref = 0;

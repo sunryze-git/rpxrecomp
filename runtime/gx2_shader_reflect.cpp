@@ -482,7 +482,8 @@ bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
             !check_member(st, 6, offsetof(StageData, step_rates), true, diag) ||
             !check_member(st, 7, offsetof(StageData, step_rates) + 4, true, diag) ||
             !check_member(st, 8, offsetof(StageData, alpha), true, diag) ||
-            !check_member(st, 9, offsetof(StageData, viewport), true, diag))
+            !check_member(st, 9, offsetof(StageData, viewport), true, diag) ||
+            !check_member(st, 10, offsetof(StageData, clip_planes), true, diag))
             return false;
     }
 

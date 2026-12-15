@@ -1,4 +1,5 @@
 // gx2_vk_plan.h: crops move ahead of draws they do not depend on, and the draws around them merge.
+// Dead attachment stores and inline resolves follow from what runs after each scope.
 #include "gx2_vk_plan.h"
 #include <cstdio>
 
@@ -10,10 +11,15 @@ static int failures;
 
 static int images[8];
 static const void *const target = &images[0], *const source = &images[1], *const copy = &images[2],
-                         *const other = &images[3], *const texture = &images[4];
+                         *const other = &images[3], *const texture = &images[4], *const depth = &images[5],
+                         *const msaa = &images[6], *const resolved = &images[7];
 static const void *const writes_target[] = {target}, *const writes_source[] = {source},
                          *const writes_copy[] = {copy}, *const reads_copy[] = {copy},
-                         *const reads_texture[] = {texture};
+                         *const reads_texture[] = {texture}, *const writes_depth[] = {target, depth},
+                         *const reads_depth[] = {depth}, *const writes_msaa[] = {msaa, depth},
+                         *const reads_resolved[] = {resolved};
+using Op = PlanCrop::Kind;
+static const auto inline_all = [](uint16_t, size_t) { return true; };
 
 static bool step(const Plan &plan, size_t i, Kind kind, size_t first, size_t count) {
     return i < plan.steps.size() && plan.steps[i].kind == kind && plan.steps[i].first == first &&
@@ -96,6 +102,88 @@ int main() {
         const PlanCrop late[] = {{4, copy, source}};
         plan_submission(draws, late, plan);
         CHECK(plan.steps.size() == 4 && step(plan, 3, Kind::Crops, 0, 1));
+    }
+
+    // Draw, clear depth, draw: the first scope's depth is never read again, the last one's is.
+    {
+        const PlanDraw draws[] = {{0, writes_depth, {}}, {0, writes_depth, {}}};
+        const PlanCrop ops[] = {{1, nullptr, depth, Op::Clear}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.steps.size() == 3);
+        CHECK(step(plan, 0, Kind::Draws, 0, 1) && step(plan, 1, Kind::Crops, 0, 1) && step(plan, 2, Kind::Draws, 1, 1));
+        CHECK(plan_discards(plan, draws, ops, 0, depth));
+        CHECK(!plan_discards(plan, draws, ops, 0, target));
+        CHECK(!plan_discards(plan, draws, ops, 2, depth));
+    }
+    // A copy of the depth before the clear needs the stored depth.
+    {
+        const PlanDraw draws[] = {{0, writes_depth, {}}, {0, writes_depth, {}}};
+        const PlanCrop ops[] = {{1, depth, copy}, {1, nullptr, depth, Op::Clear}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 1 && plan.boundary[1] == 1);
+        CHECK(plan.crop_order[0] == 0 && plan.crop_order[1] == 1);
+        CHECK(!plan_discards(plan, draws, ops, 0, depth));
+        // Queued after the clear, the same copy reads the cleared depth instead.
+        const PlanCrop later[] = {{1, nullptr, depth, Op::Clear}, {1, depth, copy}};
+        plan_submission(draws, later, plan);
+        CHECK(plan.crop_order[0] == 0 && plan.crop_order[1] == 1);
+        CHECK(plan_discards(plan, draws, later, 0, depth));
+    }
+    // A scope sampling the depth between the first scope and the clear needs it stored.
+    {
+        const PlanDraw draws[] = {{0, writes_depth, {}}, {1, writes_copy, reads_depth}, {0, writes_depth, {}}};
+        const PlanCrop ops[] = {{2, nullptr, depth, Op::Clear}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 2);
+        CHECK(plan.steps.size() == 4);
+        CHECK(step(plan, 1, Kind::Draws, 1, 1));
+        CHECK(!plan_discards(plan, draws, ops, 0, depth));
+        // The same scopes without the sample can drop the store.
+        const PlanDraw unread[] = {{0, writes_depth, {}}, {1, writes_copy, {}}, {0, writes_depth, {}}};
+        plan_submission(unread, ops, plan);
+        CHECK(plan.boundary[0] == 1);
+        CHECK(plan_discards(plan, unread, ops, 0, depth));
+    }
+    // A clear of an image no draw touches moves to the front and leaves the scope whole.
+    {
+        const PlanDraw draws[] = {{0, writes_target, {}}, {0, writes_target, {}}};
+        const PlanCrop ops[] = {{1, nullptr, other, Op::Clear}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.steps.size() == 2 && step(plan, 0, Kind::Crops, 0, 1) && step(plan, 1, Kind::Draws, 0, 2));
+    }
+    // A multisampled scope resolved, cleared and drawn again: the resolve runs inside the scope.
+    {
+        const PlanDraw draws[] = {{0, writes_msaa, {}}, {0, writes_msaa, {}}};
+        const PlanCrop ops[] = {{1, msaa, resolved, Op::Resolve}, {1, nullptr, msaa, Op::Clear},
+                                {1, nullptr, depth, Op::Clear}};
+        plan_submission(draws, ops, plan, inline_all);
+        CHECK(plan.steps.size() == 3);
+        CHECK(plan.inlined[0] && !plan.inlined[1] && !plan.inlined[2]);
+        CHECK(plan_discards(plan, draws, ops, 0, msaa));
+        CHECK(plan_discards(plan, draws, ops, 0, depth));
+        // A resolve the attachments cannot take reads the stored samples.
+        plan_submission(draws, ops, plan);
+        CHECK(!plan.inlined[0]);
+        CHECK(!plan_discards(plan, draws, ops, 0, msaa));
+        CHECK(plan_discards(plan, draws, ops, 0, depth));
+    }
+    // A scope sampling the resolve destination, or a crop before the resolve touching it, keeps it apart.
+    {
+        const PlanDraw draws[] = {{0, writes_msaa, reads_resolved}, {0, writes_msaa, {}}};
+        const PlanCrop ops[] = {{1, msaa, resolved, Op::Resolve}};
+        plan_submission(draws, ops, plan, inline_all);
+        CHECK(plan.boundary[0] == 1 && !plan.inlined[0]);
+        const PlanDraw plain[] = {{0, writes_msaa, {}}, {0, writes_msaa, {}}};
+        const PlanCrop copied[] = {{1, msaa, other}, {1, msaa, resolved, Op::Resolve}};
+        plan_submission(plain, copied, plan, inline_all);
+        CHECK(plan.boundary[1] == 1 && !plan.inlined[1]);
+        // A resolve whose source the scope does not draw stays a separate resolve.
+        const PlanDraw unrelated[] = {{0, writes_target, {}}, {0, writes_msaa, {}}};
+        const PlanCrop resolve[] = {{2, msaa, resolved, Op::Resolve}};
+        plan_submission(unrelated, resolve, plan, inline_all);
+        CHECK(plan.steps.size() == 2 && plan.inlined[0]);
+        plan_submission(unrelated, resolve, plan, [](uint16_t, size_t) { return false; });
+        CHECK(!plan.inlined[0]);
     }
 
     if (failures) return 1;

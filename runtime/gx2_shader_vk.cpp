@@ -205,6 +205,79 @@ std::string conversion_job_header() {
            "bool has_bda(uvec2 addr) { return (addr.x | addr.y) != 0u; }\n";
 }
 
+// Guest element addressing shared by the texel kernels, as gx2_surface.cpp's read_level lays
+// elements out. micro_tile_coord inverts micro_tile_index for 8 and 16-bit elements.
+std::string tiling_glsl() {
+    return "uint micro_tile_index(uint x, uint y, uint bpp, bool depth_order) {\n"
+           "    uint x0 = x & 1u, x1 = (x >> 1u) & 1u, x2 = (x >> 2u) & 1u;\n"
+           "    uint y0 = y & 1u, y1 = (y >> 1u) & 1u, y2 = (y >> 2u) & 1u;\n"
+           "    if (depth_order) return x0 | (y0 << 1u) | (x1 << 2u) | (y1 << 3u) | (x2 << 4u) | (y2 << 5u);\n"
+           "    if (bpp == 8u) return x0 | (x1 << 1u) | (x2 << 2u) | (y1 << 3u) | (y0 << 4u) | (y2 << 5u);\n"
+           "    if (bpp == 16u) return x0 | (x1 << 1u) | (x2 << 2u) | (y0 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
+           "    if (bpp == 64u) return x0 | (y0 << 1u) | (x1 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
+           "    if (bpp == 128u) return y0 | (x0 << 1u) | (x1 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
+           "    return x0 | (x1 << 1u) | (y0 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
+           "}\n"
+           "uvec2 micro_tile_coord(uint e, uint bpp, bool depth_order) {\n"
+           "    if (depth_order) return uvec2((e & 1u) | ((e >> 1u) & 2u) | ((e >> 2u) & 4u),\n"
+           "                                  ((e >> 1u) & 1u) | ((e >> 2u) & 2u) | ((e >> 3u) & 4u));\n"
+           "    if (bpp == 8u) return uvec2(e & 7u, ((e >> 4u) & 1u) | ((e >> 2u) & 2u) | ((e >> 3u) & 4u));\n"
+           "    return uvec2(e & 7u, e >> 3u);\n"
+           "}\n"
+           "uint tiled_byte_offset(uint x, uint y, uint slice, uint pitch, uint slice_bytes, uint bpp, uint tile_mode, uint swizzle, bool depth_order) {\n"
+           "    uint bpe = bpp >> 3u;\n"
+           "    if (tile_mode <= 1u || tile_mode == 16u) return slice * slice_bytes + (y * pitch + x) * bpe;\n"
+           "    uint elem = micro_tile_index(x, y, bpp, depth_order);\n"
+           "    uint within = elem * bpe;\n"
+           "    uint micro_bytes = 64u * bpe;\n"
+           "    if (tile_mode == 2u || tile_mode == 3u) {\n"
+           "        uint tx = x >> 3u, ty = y >> 3u, tiles_x = pitch >> 3u;\n"
+           "        return slice * slice_bytes + (ty * tiles_x + tx) * micro_bytes + within;\n"
+           "    }\n"
+           "    uint pipe = ((y >> 3u) ^ (x >> 3u)) & 1u;\n"
+           "    uint bank = (((y >> 5u) ^ (x >> 3u)) & 1u) | ((((y >> 4u) ^ (x >> 4u)) & 1u) << 1u);\n"
+           "    uint p_swz = (swizzle >> 8u) & 1u, b_swz = (swizzle >> 9u) & 3u;\n"
+           "    uint bp = ((pipe + 2u * bank) ^ (p_swz + 2u * b_swz + slice * 2u)) & 7u;\n"
+           "    uint macro_w = (tile_mode == 5u) ? 16u : (tile_mode == 6u) ? 8u : 32u;\n"
+           "    uint macro_h = (tile_mode == 5u) ? 32u : (tile_mode == 6u) ? 64u : 16u;\n"
+           "    uint mx = x / macro_w, my = y / macro_h, macros_x = pitch / macro_w;\n"
+           "    uint tile_bytes = macro_w * macro_h * bpe;\n"
+           "    uint tile_offset = (my * macros_x + mx) * tile_bytes;\n"
+           "    uint total = within + ((tile_offset + slice * slice_bytes) >> 3u);\n"
+           "    return (total & 0xFFu) | (bp << 8u) | ((total & ~0xFFu) << 3u);\n"
+           "}\n";
+}
+
+// Depth conversions rounded and divided exactly like the CPU reference. unorm is gx2_vk_scale.cpp's
+// lround(double(z) * (range - 1)); ratio is the float quotient a / b of the CPU's z / 16777215.f.
+const char *depth_rounding_glsl() {
+    return "uint unorm(float z, float range) {\n"
+           "    z = clamp(z, 0.0, 1.0);\n"
+           "    precise float scaled = z * range;\n"
+           "    uint v = uint(scaled);\n"
+           "    precise float f = fract(scaled);\n"
+           "    if (f - 0.5 >= z) return v + 1u;\n"
+           "    if (z - 0.5 > f) return v - 1u;\n"
+           "    return v;\n"
+           "}\n"
+           "float ratio(uint a, uint b) {\n"
+           "    if (a == 0u) return 0.0;\n"
+           "    if (a >= b) return 1.0;\n"
+           "    uint r = a, e = 0u;\n"
+           "    while (r < b) { r <<= 1u; ++e; }\n"
+           "    uint q = 0u;\n"
+           "    for (uint i = 0u; i < 25u; ++i) {\n"
+           "        q <<= 1u;\n"
+           "        if (r >= b) { r -= b; q |= 1u; }\n"
+           "        r <<= 1u;\n"
+           "    }\n"
+           "    uint mant = q >> 1u;\n"
+           "    if ((q & 1u) != 0u && (r != 0u || (mant & 1u) != 0u)) ++mant;\n"
+           "    if (mant == 0x1000000u) { mant = 0x800000u; --e; }\n"
+           "    return uintBitsToFloat(((127u - e) << 23u) | (mant & 0x7FFFFFu));\n"
+           "}\n";
+}
+
 uint32_t sanitize_stream_mask(uint32_t mask, const std::array<uint32_t, 4> &stride) {
     uint32_t effective = mask & 0xFu;
     for (uint32_t i = 0; i < 4; ++i) {
@@ -526,45 +599,15 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
         const bool to_linear = (id == abi::KernelId::DetileToLinear);
         recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
         recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
-        glsl += "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
-                "uint micro_tile_index(uint x, uint y, uint bpp, bool depth_order) {\n"
-                "    uint x0 = x & 1u, x1 = (x >> 1u) & 1u, x2 = (x >> 2u) & 1u;\n"
-                "    uint y0 = y & 1u, y1 = (y >> 1u) & 1u, y2 = (y >> 2u) & 1u;\n"
-                "    if (depth_order) return x0 | (y0 << 1u) | (x1 << 2u) | (y1 << 3u) | (x2 << 4u) | (y2 << 5u);\n"
-                "    if (bpp == 8u) return x0 | (x1 << 1u) | (x2 << 2u) | (y1 << 3u) | (y0 << 4u) | (y2 << 5u);\n"
-                "    if (bpp == 16u) return x0 | (x1 << 1u) | (x2 << 2u) | (y0 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
-                "    if (bpp == 64u) return x0 | (y0 << 1u) | (x1 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
-                "    if (bpp == 128u) return y0 | (x0 << 1u) | (x1 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
-                "    return x0 | (x1 << 1u) | (y0 << 2u) | (x2 << 3u) | (y1 << 4u) | (y2 << 5u);\n"
-                "}\n"
-                "uint tiled_byte_offset(uint x, uint y, uint slice, uint pitch, uint slice_bytes, uint bpp, uint tile_mode, uint swizzle, bool depth_order) {\n"
-                "    uint bpe = bpp >> 3u;\n"
-                "    if (tile_mode <= 1u || tile_mode == 16u) return slice * slice_bytes + (y * pitch + x) * bpe;\n"
-                "    uint elem = micro_tile_index(x, y, bpp, depth_order);\n"
-                "    uint within = elem * bpe;\n"
-                "    uint micro_bytes = 64u * bpe;\n"
-                "    if (tile_mode == 2u || tile_mode == 3u) {\n"
-                "        uint tx = x >> 3u, ty = y >> 3u, tiles_x = pitch >> 3u;\n"
-                "        return slice * slice_bytes + (ty * tiles_x + tx) * micro_bytes + within;\n"
-                "    }\n"
-                "    uint pipe = ((y >> 3u) ^ (x >> 3u)) & 1u;\n"
-                "    uint bank = (((y >> 5u) ^ (x >> 3u)) & 1u) | ((((y >> 4u) ^ (x >> 4u)) & 1u) << 1u);\n"
-                "    uint p_swz = (swizzle >> 8u) & 1u, b_swz = (swizzle >> 9u) & 3u;\n"
-                "    uint bp = ((pipe + 2u * bank) ^ (p_swz + 2u * b_swz + slice * 2u)) & 7u;\n"
-                "    uint macro_w = (tile_mode == 5u) ? 16u : (tile_mode == 6u) ? 8u : 32u;\n"
-                "    uint macro_h = (tile_mode == 5u) ? 32u : (tile_mode == 6u) ? 64u : 16u;\n"
-                "    uint mx = x / macro_w, my = y / macro_h, macros_x = pitch / macro_w;\n"
-                "    uint tile_bytes = macro_w * macro_h * bpe;\n"
-                "    uint tile_offset = (my * macros_x + mx) * tile_bytes;\n"
-                "    uint total = within + ((tile_offset + slice * slice_bytes) >> 3u);\n"
-                "    return (total & 0xFFu) | (bp << 8u) | ((total & ~0xFFu) << 3u);\n"
+        glsl += "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n";
+        glsl += tiling_glsl();
+        glsl += "uint load_small(WordInSpan buf, uint byte, uint bpe) {\n"
+                "    return (buf.words[byte >> 2u] >> ((byte & 3u) * 8u)) & (bpe == 1u ? 0xFFu : 0xFFFFu);\n"
                 "}\n"
                 "void main() {\n"
                 "    if (!has_bda(push.job_records)) return;\n"
                 "    ConversionJobBuf job = ConversionJobBuf(push.job_records);\n"
                 "    if (!has_bda(job.src_bda) || !has_bda(job.dst_bda)) return;\n"
-                "    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;\n"
-                "    if (x >= job.width || y >= job.height) return;\n"
                 "    uint bpp = job.flags & 0xFFu;\n"
                 "    if (bpp == 0u) bpp = 32u;\n"
                 "    if (bpp != 8u && bpp != 16u && bpp != 32u && bpp != 64u && bpp != 128u) return;\n"
@@ -577,50 +620,76 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
               "    uint tiled_pitch = max(job.dst_pitch, job.width);\n";
         glsl += "    uint padded_h = (job.padded_height != 0u) ? job.padded_height : job.height;\n"
                 "    uint slice_bytes = (job.tiled_slice_stride != 0u) ? job.tiled_slice_stride : (tiled_pitch * padded_h * bpe);\n"
-                "    uint linear_byte = (y * linear_pitch + x) * bpe;\n"
-                "    uint tiled_byte = tiled_byte_offset(x, y, job.depth_or_slice, tiled_pitch, slice_bytes, bpp, job.tile_mode, job.swizzle, depth_order);\n";
-        glsl += to_linear
-            ? "    uint src_byte = tiled_byte;\n    uint dst_byte = linear_byte;\n"
-            : "    uint src_byte = linear_byte;\n    uint dst_byte = tiled_byte;\n";
-        glsl += "    if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) return;\n"
-                "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < bpe) return;\n"
+                "    uint slice = job.depth_or_slice;\n"
                 "    WordInSpan src_buf = WordInSpan(job.src_bda);\n"
                 "    WordRWSpan dst_buf = WordRWSpan(job.dst_bda);\n"
-                "    if (bpp == 8u) {\n"
-                "        uint val = (src_buf.words[src_byte >> 2u] >> ((src_byte & 3u) * 8u)) & 0xFFu;\n"
-                "        uint shift = (dst_byte & 3u) * 8u;\n"
-                "        uint w = dst_byte >> 2u;\n"
-                "        atomicAnd(dst_buf.words[w], ~(0xFFu << shift));\n"
-                "        atomicOr(dst_buf.words[w], val << shift);\n"
-                "    } else if (bpp == 16u) {\n"
-                "        uint s_lane = src_byte & 3u;\n"
-                "        uint val = 0u;\n"
-                "        if (s_lane <= 2u) {\n"
-                "            val = (src_buf.words[src_byte >> 2u] >> (s_lane * 8u)) & 0xFFFFu;\n"
-                "        } else {\n"
-                "            uint b0 = (src_buf.words[src_byte >> 2u] >> 24u) & 0xFFu;\n"
-                "            uint b1 = src_buf.words[(src_byte >> 2u) + 1u] & 0xFFu;\n"
-                "            val = b0 | (b1 << 8u);\n"
+                "    if (bpp >= 32u) {\n"
+                "        uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;\n"
+                "        if (x >= job.width || y >= job.height) return;\n"
+                "        uint linear_byte = (y * linear_pitch + x) * bpe;\n"
+                "        uint tiled_byte = tiled_byte_offset(x, y, slice, tiled_pitch, slice_bytes, bpp, job.tile_mode, job.swizzle, depth_order);\n";
+        glsl += to_linear
+            ? "        uint src_byte = tiled_byte, dst_byte = linear_byte;\n"
+            : "        uint src_byte = linear_byte, dst_byte = tiled_byte;\n";
+        glsl += "        if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) return;\n"
+                "        if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < bpe) return;\n"
+                "        uint src_word = src_byte >> 2u, dst_word = dst_byte >> 2u;\n"
+                "        for (uint i = 0u; i < (bpp >> 5u); ++i) dst_buf.words[dst_word + i] = src_buf.words[src_word + i];\n"
+                "        return;\n"
+                "    }\n";
+        // Each 8 or 16-bit invocation owns one destination word and fills it from its 4 or 2
+        // source elements, keeping the bytes it has no element for, so no two invocations share a word.
+        glsl += "    uint slot = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 8u) + gl_GlobalInvocationID.x;\n"
+                "    uint per_word = 4u / bpe;\n"
+                "    uint elem_mask = bpe == 1u ? 0xFFu : 0xFFFFu;\n"
+                "    uint dst_word = 0u, value = 0u, written = 0u;\n";
+        if (to_linear) {
+            glsl += "    {\n";
+        } else {
+            glsl += "    if (job.tile_mode > 1u && job.tile_mode != 16u) {\n"
+                    "        uint tiles_x = (job.width + 7u) >> 3u, tiles_y = (job.height + 7u) >> 3u;\n"
+                    "        uint words_per_tile = 16u * bpe;\n"
+                    "        uint tile = slot / words_per_tile;\n"
+                    "        if (tile >= tiles_x * tiles_y) return;\n"
+                    "        uint first = (slot % words_per_tile) * per_word;\n"
+                    "        uint tx = (tile % tiles_x) << 3u, ty = (tile / tiles_x) << 3u;\n"
+                    "        for (uint i = 0u; i < per_word; ++i) {\n"
+                    "            uvec2 at = uvec2(tx, ty) + micro_tile_coord(first + i, bpp, depth_order);\n"
+                    "            uint dst_byte = tiled_byte_offset(at.x, at.y, slice, tiled_pitch, slice_bytes, bpp, job.tile_mode, job.swizzle, depth_order);\n"
+                    "            dst_word = dst_byte >> 2u;\n"
+                    "            if (at.x >= job.width || at.y >= job.height) continue;\n"
+                    "            uint src_byte = (at.y * linear_pitch + at.x) * bpe;\n"
+                    "            if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) continue;\n"
+                    "            uint shift = (dst_byte & 3u) * 8u;\n"
+                    "            value |= load_small(src_buf, src_byte, bpe) << shift;\n"
+                    "            written |= elem_mask << shift;\n"
+                    "        }\n"
+                    "    } else {\n";
+        }
+        glsl += to_linear
+            ? "        uint pitch = linear_pitch, base = 0u;\n"
+            : "        uint pitch = tiled_pitch, base = slice * slice_bytes;\n";
+        glsl += "        uint words = ((base & 3u) + pitch * job.height * bpe + 3u) >> 2u;\n"
+                "        if (slot >= words) return;\n"
+                "        dst_word = (base >> 2u) + slot;\n"
+                "        for (uint i = 0u; i < per_word; ++i) {\n"
+                "            uint dst_byte = dst_word * 4u + i * bpe;\n"
+                "            if (dst_byte < base) continue;\n"
+                "            uint elem = (dst_byte - base) / bpe;\n"
+                "            uint x = elem % pitch, y = elem / pitch;\n"
+                "            if (x >= job.width || y >= job.height) continue;\n";
+        glsl += to_linear
+            ? "            uint src_byte = tiled_byte_offset(x, y, slice, tiled_pitch, slice_bytes, bpp, job.tile_mode, job.swizzle, depth_order);\n"
+            : "            uint src_byte = (y * linear_pitch + x) * bpe;\n";
+        glsl += "            if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) continue;\n"
+                "            uint shift = (dst_byte & 3u) * 8u;\n"
+                "            value |= load_small(src_buf, src_byte, bpe) << shift;\n"
+                "            written |= elem_mask << shift;\n"
                 "        }\n"
-                "        uint d_lane = dst_byte & 3u;\n"
-                "        if (d_lane <= 2u) {\n"
-                "            uint shift = d_lane * 8u;\n"
-                "            uint w = dst_byte >> 2u;\n"
-                "            atomicAnd(dst_buf.words[w], ~(0xFFFFu << shift));\n"
-                "            atomicOr(dst_buf.words[w], val << shift);\n"
-                "        } else {\n"
-                "            uint w = dst_byte >> 2u;\n"
-                "            atomicAnd(dst_buf.words[w], 0x00FFFFFFu);\n"
-                "            atomicOr(dst_buf.words[w], (val & 0xFFu) << 24u);\n"
-                "            atomicAnd(dst_buf.words[w + 1u], 0xFFFFFF00u);\n"
-                "            atomicOr(dst_buf.words[w + 1u], (val >> 8u) & 0xFFu);\n"
-                "        }\n"
-                "    } else {\n"
-                "        uint words_per_elem = bpp >> 5u;\n"
-                "        uint src_word = src_byte >> 2u;\n"
-                "        uint dst_word = dst_byte >> 2u;\n"
-                "        for (uint i = 0u; i < words_per_elem; ++i) dst_buf.words[dst_word + i] = src_buf.words[src_word + i];\n"
                 "    }\n"
+                "    if (written == 0u || dst_word * 4u >= job.dst_byte_size) return;\n"
+                "    if (written != 0xFFFFFFFFu) value |= dst_buf.words[dst_word] & ~written;\n"
+                "    dst_buf.words[dst_word] = value;\n"
                 "}\n";
     } else if (id == abi::KernelId::BcDecode) {
         recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
@@ -708,10 +777,11 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
         const abi::ViewClass &vc = recipe.set1_bindings[0].view_class;
         recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
         std::string fetch = conv_texel_fetch_expr(vc, "int((job.flags >> 16u) & 0xFFu)");
-        char buf[1536];
+        char buf[2560];
         std::snprintf(buf, sizeof(buf),
             "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
             "layout(set = %u, binding = %u) uniform %s uConvSrc;\n"
+            "%s"
             "uint pack_depth24_float(float z) {\n"
             "    if (!(z > 0.0)) return 0u;\n"
             "    if (z >= 1.0) return 0xF00000u;\n"
@@ -732,7 +802,7 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
             "    uint dst_byte = idx * elem_bytes;\n"
             "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < elem_bytes) return;\n"
             "    WordRWSpan dst_buf = WordRWSpan(job.dst_bda);\n",
-            abi::kConversionSet, abi::kConversionSourceBinding, conv_src_type(vc));
+            abi::kConversionSet, abi::kConversionSourceBinding, conv_src_type(vc), depth_rounding_glsl());
         glsl += buf;
         if (vc.aspect == abi::ViewAspect::Stencil) {
             glsl += "    if ((job.flags & 0xC00u) != 0u && (job.flags & 0x800u) == 0u) return;\n"
@@ -779,7 +849,7 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
                     "            }\n"
                     "        } else {\n"
                     "            float zc = clamp(raw_z, 0.0, 1.0);\n"
-                    "            uint d24 = (fmt == 0x12u) ? pack_depth24_float(zc) : uint(clamp(zc * 16777215.0 + 0.5, 0.0, 16777215.0));\n"
+                    "            uint d24 = (fmt == 0x12u) ? pack_depth24_float(zc) : unorm(zc, 16777216.0);\n"
                     "            uint cur = (!write_depth || !write_stencil) ? dst_buf.words[idx] : 0u;\n"
                     "            uint out_d = write_depth ? d24 : (cur & 0x00FFFFFFu);\n"
                     "            uint out_s = write_stencil ? (s8 << 24u) : (cur & 0xFF000000u);\n"
@@ -791,6 +861,188 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
     }
 
     recipe.spirv = compile_glsl_to_spv(glsl, shaderc_compute_shader, "GX2_CONV_CS", recipe.error);
+    return recipe;
+}
+
+abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
+    abi::KernelRecipe recipe;
+    const auto id = kernel == TexelKernel::PackDepth ? abi::KernelId::TileFromLinear : abi::KernelId::DetileToLinear;
+    StorageFmtInfo unused{};
+    if (!init_conversion_recipe(recipe, id, {}, 0, unused)) return recipe;
+    recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
+    recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
+    std::string glsl = conversion_job_header();
+    glsl += "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n";
+    glsl += tiling_glsl();
+    glsl += depth_rounding_glsl();
+    glsl += "uint load_small(WordInSpan buf, uint byte, uint bpe) {\n"
+            "    return (buf.words[byte >> 2u] >> ((byte & 3u) * 8u)) & (bpe == 1u ? 0xFFu : 0xFFFFu);\n"
+            "}\n"
+            "uint slice_stride(ConversionJobBuf job, uint pitch, uint bpe) {\n"
+            "    uint padded_h = (job.padded_height != 0u) ? job.padded_height : job.height;\n"
+            "    return (job.tiled_slice_stride != 0u) ? job.tiled_slice_stride : pitch * padded_h * bpe;\n"
+            "}\n";
+    switch (kernel) {
+    case TexelKernel::UnpackPacked:
+        // One RGBA8 word per pixel, expanded like latte::expand_packed.
+        glsl += "uvec4 packed_widths(uint f) {\n"
+                "    if (f == 2u) return uvec4(4u, 4u, 0u, 0u);\n"
+                "    if (f == 3u) return uvec4(2u, 3u, 3u, 0u);\n"
+                "    if (f == 8u) return uvec4(5u, 6u, 5u, 0u);\n"
+                "    if (f == 9u) return uvec4(5u, 5u, 6u, 0u);\n"
+                "    if (f == 10u) return uvec4(5u, 5u, 5u, 1u);\n"
+                "    if (f == 11u) return uvec4(4u, 4u, 4u, 4u);\n"
+                "    if (f == 12u) return uvec4(1u, 5u, 5u, 5u);\n"
+                "    return uvec4(0u);\n"
+                "}\n"
+                "void main() {\n"
+                "    if (!has_bda(push.job_records)) return;\n"
+                "    ConversionJobBuf job = ConversionJobBuf(push.job_records);\n"
+                "    if (!has_bda(job.src_bda) || !has_bda(job.dst_bda)) return;\n"
+                "    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;\n"
+                "    if (x >= job.width || y >= job.height) return;\n"
+                "    uint fmt = job.src_format & 0x3Fu;\n"
+                "    uvec4 widths = packed_widths(fmt);\n"
+                "    uint bpp = widths.x + widths.y + widths.z + widths.w;\n"
+                "    if (bpp != 8u && bpp != 16u) return;\n"
+                "    uint bpe = bpp >> 3u;\n"
+                "    uint pitch = max(job.src_pitch, job.width);\n"
+                "    uint src_byte = tiled_byte_offset(x, y, job.depth_or_slice, pitch, slice_stride(job, pitch, bpe), bpp,\n"
+                "                                      job.tile_mode, job.swizzle, (job.flags & 0x100u) != 0u);\n"
+                "    if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) return;\n"
+                "    uint dst_byte = (y * max(job.dst_pitch, job.width) + x) * 4u;\n"
+                "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < 4u) return;\n"
+                "    uint v = load_small(WordInSpan(job.src_bda), src_byte, bpe);\n"
+                "    uint rgba = 0u;\n"
+                "    for (uint k = 0u; k < 4u; ++k) {\n"
+                "        uint mask = (1u << widths[k]) - 1u;\n"
+                "        uint c = mask != 0u ? ((v & mask) * 255u + mask / 2u) / mask : (k == 3u ? 255u : 0u);\n"
+                "        v >>= widths[k];\n"
+                "        rgba |= c << (8u * k);\n"
+                "    }\n"
+                "    WordRWSpan(job.dst_bda).words[dst_byte >> 2u] = rgba;\n"
+                "}\n";
+        break;
+    case TexelKernel::UnpackDepth:
+        // Four pixels per invocation, so the stencil plane gets whole words.
+        glsl += "float unpack_depth24_float(uint w) {\n"
+                "    uint e = (w >> 20u) & 15u, f = w & 0xFFFFFu;\n"
+                "    if (e == 0u) return float(f) * uintBitsToFloat(93u << 23u);\n"
+                "    return uintBitsToFloat(((e + 112u) << 23u) | (f << 3u));\n"
+                "}\n"
+                "void main() {\n"
+                "    if (!has_bda(push.job_records)) return;\n"
+                "    ConversionJobBuf job = ConversionJobBuf(push.job_records);\n"
+                "    if (!has_bda(job.src_bda) || !has_bda(job.dst_bda)) return;\n"
+                "    uint x0 = gl_GlobalInvocationID.x * 4u, y = gl_GlobalInvocationID.y;\n"
+                "    if (x0 >= job.width || y >= job.height) return;\n"
+                "    uint fmt = job.src_format & 0x3Fu;\n"
+                "    uint bpp = fmt == 5u ? 16u : fmt == 0x1Cu ? 64u : 32u;\n"
+                "    uint bpe = bpp >> 3u;\n"
+                "    uint mode = job.dst_format;\n"
+                "    uint out_words = mode == 0u ? 2u : 1u;\n"
+                "    bool stencil = (job.flags & 0x800u) != 0u && (fmt == 0x11u || fmt == 0x12u || fmt == 0x1Cu);\n"
+                "    uint pitch = max(job.src_pitch, job.width);\n"
+                "    uint slice_bytes = slice_stride(job, pitch, bpe);\n"
+                "    uint dst_pitch = max(job.dst_pitch, job.width);\n"
+                "    uint stencil_word_base = dst_pitch * job.height * out_words;\n"
+                "    WordInSpan src_buf = WordInSpan(job.src_bda);\n"
+                "    WordRWSpan dst_buf = WordRWSpan(job.dst_bda);\n"
+                "    uint stencils = 0u;\n"
+                "    for (uint i = 0u; i < 4u; ++i) {\n"
+                "        uint x = x0 + i;\n"
+                "        if (x >= job.width) break;\n"
+                "        uint src_byte = tiled_byte_offset(x, y, job.depth_or_slice, pitch, slice_bytes, bpp, job.tile_mode,\n"
+                "                                          job.swizzle, (job.flags & 0x100u) != 0u);\n"
+                "        if (src_byte > job.src_byte_size || job.src_byte_size - src_byte < bpe) continue;\n"
+                "        float z;\n"
+                "        uint s = 0u;\n"
+                "        if (fmt == 5u) {\n"
+                "            z = ratio(load_small(src_buf, src_byte, 2u), 65535u);\n"
+                "        } else {\n"
+                "            uint w = src_buf.words[src_byte >> 2u];\n"
+                "            if (fmt == 0x11u || fmt == 0x12u) {\n"
+                "                z = fmt == 0x12u ? unpack_depth24_float(w & 0xFFFFFFu) : ratio(w & 0xFFFFFFu, 0xFFFFFFu);\n"
+                "                s = w >> 24u;\n"
+                "            } else {\n"
+                "                z = uintBitsToFloat(w);\n"
+                "                if (fmt == 0x1Cu) s = src_buf.words[(src_byte >> 2u) + 1u] & 0xFFu;\n"
+                "            }\n"
+                "        }\n"
+                "        uint idx = y * dst_pitch + x;\n"
+                "        if (mode == 0u) {\n"
+                "            dst_buf.words[idx * 2u] = floatBitsToUint(z);\n"
+                "            dst_buf.words[idx * 2u + 1u] = floatBitsToUint(ratio(s, 255u));\n"
+                "        } else {\n"
+                "            dst_buf.words[idx] = mode == 2u ? unorm(z, 16777216.0) : floatBitsToUint(z);\n"
+                "        }\n"
+                "        stencils |= s << (8u * i);\n"
+                "    }\n"
+                "    if (stencil) dst_buf.words[stencil_word_base + ((y * dst_pitch + x0) >> 2u)] = stencils;\n"
+                "}\n";
+        break;
+    case TexelKernel::PackDepth:
+        // Four pixels per invocation, so 16-bit elements fill whole words. Channels that are not
+        // written keep the destination's bytes, like the CPU depth copy's read-modify-write.
+        glsl += "uint pack_depth24_float(float z) {\n"
+                "    if (!(z > 0.0)) return 0u;\n"
+                "    if (z >= 1.0) return 0xF00000u;\n"
+                "    if (z < uintBitsToFloat(113u << 23u)) return uint(z * uintBitsToFloat(161u << 23u));\n"
+                "    return (floatBitsToUint(z) - (112u << 23u)) >> 3u;\n"
+                "}\n"
+                "void main() {\n"
+                "    if (!has_bda(push.job_records)) return;\n"
+                "    ConversionJobBuf job = ConversionJobBuf(push.job_records);\n"
+                "    if (!has_bda(job.src_bda) || !has_bda(job.dst_bda)) return;\n"
+                "    uint x0 = gl_GlobalInvocationID.x * 4u, y = gl_GlobalInvocationID.y;\n"
+                "    if (x0 >= job.width || y >= job.height) return;\n"
+                "    uint fmt = job.dst_format & 0x3Fu;\n"
+                "    bool write_depth = (job.flags & 0x400u) != 0u;\n"
+                "    bool write_stencil = (job.flags & 0x800u) != 0u && (fmt == 0x11u || fmt == 0x12u || fmt == 0x1Cu);\n"
+                "    bool unorm_in = job.src_format == 1u;\n"
+                "    uint src_pitch = max(job.src_pitch, job.width);\n"
+                "    uint dst_pitch = max(job.dst_pitch, job.width);\n"
+                "    WordInSpan src_buf = WordInSpan(job.src_bda);\n"
+                "    WordRWSpan dst_buf = WordRWSpan(job.dst_bda);\n"
+                "    uint stencil_byte_base = src_pitch * job.height * 4u;\n"
+                "    uint d16 = 0u, d16_mask = 0u;\n"
+                "    for (uint i = 0u; i < 4u; ++i) {\n"
+                "        uint x = x0 + i;\n"
+                "        if (x >= job.width) break;\n"
+                "        uint at = y * src_pitch + x;\n"
+                "        uint value = src_buf.words[at];\n"
+                "        float z = unorm_in ? ratio(value & 0xFFFFFFu, 0xFFFFFFu) : uintBitsToFloat(value);\n"
+                "        uint s = write_stencil ? load_small(src_buf, stencil_byte_base + at, 1u) : 0u;\n"
+                "        uint idx = y * dst_pitch + x;\n"
+                "        if (fmt == 5u) {\n"
+                "            uint shift = (idx & 1u) * 16u;\n"
+                "            d16 |= unorm(z, 65536.0) << shift;\n"
+                "            d16_mask |= 0xFFFFu << shift;\n"
+                "            if ((idx & 1u) == 1u || i == 3u || x + 1u == job.width) {\n"
+                "                if (write_depth) {\n"
+                "                    uint w = idx >> 1u;\n"
+                "                    dst_buf.words[w] = d16 | (d16_mask == 0xFFFFFFFFu ? 0u : dst_buf.words[w] & ~d16_mask);\n"
+                "                }\n"
+                "                d16 = d16_mask = 0u;\n"
+                "            }\n"
+                "        } else if (fmt == 0x1Cu) {\n"
+                "            if (write_depth) dst_buf.words[idx * 2u] = floatBitsToUint(z);\n"
+                "            if (write_stencil) {\n"
+                "                uint w = idx * 2u + 1u;\n"
+                "                dst_buf.words[w] = (dst_buf.words[w] & 0xFFFFFF00u) | s;\n"
+                "            }\n"
+                "        } else {\n"
+                "            uint d = fmt == 0x12u ? pack_depth24_float(z) : fmt == 0x11u ? unorm(z, 16777216.0) : floatBitsToUint(z);\n"
+                "            uint keep = (write_depth ? 0u : (fmt == 0x0Eu ? 0xFFFFFFFFu : 0x00FFFFFFu)) |\n"
+                "                        (write_stencil || fmt == 0x0Eu ? 0u : 0xFF000000u);\n"
+                "            uint put = (write_depth ? d : 0u) | (write_stencil ? s << 24u : 0u);\n"
+                "            dst_buf.words[idx] = put | (keep != 0u ? dst_buf.words[idx] & keep : 0u);\n"
+                "        }\n"
+                "    }\n"
+                "}\n";
+        break;
+    }
+    recipe.spirv = compile_glsl_to_spv(glsl, shaderc_compute_shader, "GX2_TEXEL_CS", recipe.error);
     return recipe;
 }
 
@@ -916,6 +1168,28 @@ abi::ConversionJobRecord pack_conversion_job(abi::KernelId id, uint32_t width, u
     return rec;
 }
 
+namespace {
+
+// 8 and 16-bit elements dispatch one invocation per destination word, flattened over
+// gl_NumWorkGroups.x * 8 columns. The destination buffer must be padded to whole words.
+std::array<uint32_t, 3> small_element_groups(bool to_linear, const abi::ConversionJobRecord &job) {
+    const uint32_t bpe = (job.flags & abi::kConvFlagBppMask) / 8u;
+    const uint64_t pitch = std::max(job.dst_pitch, job.width);
+    uint64_t words;
+    if (!to_linear && job.tile_mode > 1u && job.tile_mode != 16u) {
+        words = uint64_t((job.width + 7u) / 8u) * ((job.height + 7u) / 8u) * 16u * bpe;
+    } else {
+        const uint64_t slice_bytes = job.tiled_slice_stride ? job.tiled_slice_stride : pitch * job.padded_height * bpe;
+        const uint64_t base = to_linear ? 0u : job.depth_or_slice * slice_bytes;
+        words = ((base & 3u) + pitch * job.height * bpe + 3u) / 4u;
+    }
+    const uint64_t groups = std::max<uint64_t>(1u, (words + 63u) / 64u);
+    const uint64_t columns = std::min<uint64_t>(groups, 4096u);
+    return {uint32_t(columns), uint32_t((groups + columns - 1u) / columns), 1u};
+}
+
+} // namespace
+
 ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, uint32_t height,
                                             uint32_t depth_or_slice, uint32_t src_format, uint32_t dst_format,
                                             uint32_t flags, uint32_t src_pitch, uint32_t dst_pitch,
@@ -934,6 +1208,8 @@ ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, ui
     out.recipe.group_count = {(width + 7u) / 8u, (height + 7u) / 8u, 1u};
 
     if (id == abi::KernelId::DetileToLinear || id == abi::KernelId::TileFromLinear) {
+        if (const uint32_t bpp = flags & abi::kConvFlagBppMask; bpp == 8u || bpp == 16u)
+            out.recipe.group_count = small_element_groups(id == abi::KernelId::DetileToLinear, out.job);
         out.recipe.buffer_ranges.push_back({0u, 0ull, uint64_t(src_byte_size), false});
         out.recipe.buffer_ranges.push_back({1u, 0ull, uint64_t(dst_byte_size), true});
     } else if (id == abi::KernelId::BcDecode) {

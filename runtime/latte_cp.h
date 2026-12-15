@@ -26,6 +26,8 @@ enum class Result { Idle, Busy, Waiting, Fault };
 
 struct ColorTarget {
     uint32_t address, pitch, height, format, array_mode, number_type, component_swap, write_mask;
+    // CB_COLORn_INFO BLEND_BYPASS: the target takes the shader color unblended.
+    bool blend_bypass;
 };
 struct Draw {
     uint32_t opcode = 0, primitive = 0, count = 0, instances = 0, index_type = 0, address = 0;
@@ -37,6 +39,10 @@ struct Draw {
 // WAIT_REG_MEM it blocks on starts a new one. GPU writes to guest memory are ordered by it.
 uint64_t current_submission();
 void set_current_submission(uint64_t);
+
+// OcclusionSample::work for a sample in commands that are not submitted yet. The command
+// processor replaces it with the work of its next submission.
+inline constexpr uint64_t kNextSubmission = UINT64_MAX;
 
 struct OcclusionSample {
     uint64_t work = 0;
@@ -159,6 +165,11 @@ private:
     void writeback(const Writeback &);
     void push_interrupt(uint32_t source);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
+    // Writebacks waiting for kNextSubmission. Only the command processor's thread queues or assigns them.
+    bool unsubmitted_writes = false;
+    void assign_unsubmitted(uint64_t work);
+    void submit_unsubmitted();
+    void wait_for_gpu();
     // Parse-time open occlusion query begin addresses; resolved begin/sample maps are guarded by wb_lock.
     std::set<uint32_t> open_queries;
     std::map<uint32_t, uint64_t> queries, query_samples;
@@ -184,6 +195,7 @@ private:
     uint64_t cp_id = 0;
     uint64_t started = 0;
     bool waited = false;
+    Result run(unsigned budget);
     Result packet(Cursor &cursor);
     Result fail(const char *reason);
 };

@@ -114,6 +114,29 @@ const char kChannels[] = "xyzw";
 // shaders compute int(x) + (int(y) << 1) with the shift read back from PV and the conversion from PS.
 bool is_scalar_only(uint32_t op) { return op >= 0x61 && op <= 0x79 && (op < 0x70 || op > 0x72); }
 
+using detail::tex_gradients;
+
+bool tex_supported(uint32_t op) {
+    return op == 0x03 || op == 0x04 || op == 0x06 || (op >= 0x0F && op <= 0x1F);
+}
+
+// Compare ops keep the reference in src.w. Those with an LOD or bias take it from src.z, which only 2D leaves free.
+bool tex_compare_level(uint32_t op) { return op == 0x19 || op == 0x1A || op == 0x1D || op == 0x1E; }
+
+const char *tex_view_error(uint32_t op, const abi::ViewClass &vc, bool vertex) {
+    if (op == 0x03 && vc.is_cube()) return "texel fetch from a cube texture";
+    if (op == 0x0F && (vc.dim == abi::ViewDim::D3 || vc.msaa)) return "texture gather on 3D or multisample texture";
+    if (tex_gradients(op) && (vc.is_cube() || vc.msaa)) return "gradients for cube or multisample texture";
+    if (op >= 0x18 && op <= 0x1F) {
+        // GLSL compares cube arrays only with an implicit LOD.
+        const bool cube_array_ok = op == 0x18 && !vertex;
+        if (vc.dim == abi::ViewDim::D3 || (tex_compare_level(op) && vc.dim != abi::ViewDim::D2) ||
+            (vc.dim == abi::ViewDim::CubeArray && !cube_array_ok))
+            return "shadow sampler dimension or stage";
+    }
+    return nullptr;
+}
+
 struct Translator {
     const uint8_t *code = nullptr;
     uint32_t size = 0;
@@ -467,7 +490,7 @@ struct Translator {
                 slot.write = true;
                 switch (op) {
                 case 0x10: value = format("(mul_dx9(%s, %s) + %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x14: value = format("(%s * %s + %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x14: value = format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x11: value = format("((mul_dx9(%s, %s) + %s) * 2.0)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x12: value = format("((mul_dx9(%s, %s) + %s) * 4.0)", a.c_str(), b.c_str(), c.c_str()); break;
                 case 0x13: value = format("((mul_dx9(%s, %s) + %s) * 0.5)", a.c_str(), b.c_str(), c.c_str()); break;
@@ -642,8 +665,9 @@ struct Translator {
                 case 0x6B: value = from_int("int(" + a + ")"); break;
                 case 0x6C: value = "float(" + ia + ")"; break;
                 case 0x6D: value = "float(" + ua + ")"; break;
-                case 0x6E: value = format("sin(%s)", A); break;
-                case 0x6F: value = format("cos(%s)", A); break;
+                // SIN and COS take revolutions, reduced to [-pi, pi) where Vulkan bounds their error.
+                case 0x6E: value = format("sin((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
+                case 0x6F: value = format("cos((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
                 case 0x70: value = from_int(ia + " >> (" + ib + " & 31)"); break;
                 case 0x71: value = from_uint("(" + ub + " > 31u ? 0u : " + ua + " >> (" + ub + " & 31u))"); break;
                 case 0x72: value = from_int("(" + ub + " > 31u ? 0 : " + ia + " << (" + ib + " & 31))"); break;
@@ -806,7 +830,7 @@ struct Translator {
             touch(src);
             touch(dst);
             bool load = op == 0x03, query = op == 0x04;
-            if ((w1 >> 21) & 0x7F) approximate("TEX instruction LOD bias");
+            if (((w1 >> 21) & 0x7F) && !detail::tex_measured_bias(op)) approximate("TEX instruction LOD bias");
             if ((w0 & (1 << 23)) || (w1 & (1 << 7))) approximate("TEX relative register");
             bool compare = op >= 0x18 && op <= 0x1F;
             if (!vulkan_abi && !gradient && !query) {
@@ -852,20 +876,8 @@ struct Translator {
                         fail("filtered multisample depth/stencil");
                         continue;
                     }
-                    if (op == 0x03 && vc.is_cube()) {
-                        fail("texel fetch from a cube texture");
-                        continue;
-                    }
-                    if (op == 0x0F && (vc.dim == abi::ViewDim::D3 || vc.msaa)) {
-                        fail("texture gather on 3D or multisample texture");
-                        continue;
-                    }
-                    if (op == 0x14 && (vc.is_cube() || vc.msaa)) {
-                        fail("gradients for cube or multisample texture");
-                        continue;
-                    }
-                    if ((op == 0x18 || op == 0x1B) && ((vc.dim != abi::ViewDim::D2 && vc.dim != abi::ViewDim::D2Array) || vc.msaa || (op == 0x18 && vertex))) {
-                        fail("shadow sampler dimension or stage");
+                    if (const char *error = tex_view_error(op, vc, vertex)) {
+                        fail(error);
                         continue;
                     }
                     if (register_draw && !query && (w2 & 0x7FFF)) {
@@ -874,21 +886,12 @@ struct Translator {
                             return bits >= 16 ? bits - 32 : bits;
                         };
                         int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                        if (vc.is_cube() || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
+                        if (vc.is_cube() || (load && ((x | y | z) & 1))) approximate("fractional or cube TEX offset");
                     }
                     const auto idx = record_vk_texture(unit, sampler_unit, vc, compare);
                     vk_textures[idx].native_texels |= native_texels;
-                    switch (op) {
-                    case 0x03: case 0x04: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13:
-                    case 0x18: case 0x1B:
-                        break;
-                    case 0x14:
-                        if (!((w1 >> 28) & 1)) approximate("unnormalized user gradients");
-                        break;
-                    default:
-                        fail(format("texture instruction %02X", op));
-                        break;
-                    }
+                    if (!tex_supported(op)) fail(format("texture instruction %02X", op));
+                    else if (tex_gradients(op) && !((w1 >> 28) & 1)) approximate("unnormalized user gradients");
                     continue;
                 }
             }
@@ -938,30 +941,21 @@ struct Translator {
                     fail("filtered multisample depth/stencil");
                     continue;
                 }
-                if (op == 0x03 && vc.is_cube()) {
-                    fail("texel fetch from a cube texture");
-                    continue;
-                }
-                if (op == 0x0F && (vc.dim == abi::ViewDim::D3 || vc.msaa)) {
-                    fail("texture gather on 3D or multisample texture");
-                    continue;
-                }
-                if (op == 0x14 && (vc.is_cube() || vc.msaa)) {
-                    fail("gradients for cube or multisample texture");
-                    continue;
-                }
-                if ((op == 0x18 || op == 0x1B) && ((vc.dim != abi::ViewDim::D2 && vc.dim != abi::ViewDim::D2Array) || vc.msaa || (op == 0x18 && vertex))) {
-                    fail("shadow sampler dimension or stage");
+                if (const char *error = tex_view_error(op, vc, vertex)) {
+                    fail(error);
                     continue;
                 }
                 std::string offset;
+                // Offsets are in half texels. Odd ones cannot be a constant offset and shift the coordinates instead.
+                int half_x = 0, half_y = 0, half_z = 0;
                 if (register_draw && !query && (w2 & 0x7FFF)) {
                     auto texel_offset = [&](unsigned shift) {
                         int bits = (w2 >> shift) & 31;
                         return bits >= 16 ? bits - 32 : bits;
                     };
                     int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                    if (vc.is_cube() || ((x | y | z) & 1)) approximate("fractional or cube TEX offset");
+                    if (vc.is_cube() || (load && ((x | y | z) & 1))) approximate("fractional or cube TEX offset");
+                    else if ((x | y | z) & 1) half_x = x, half_y = y, half_z = z;
                     else offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x/2, y/2, z/2)
                                                              : format("ivec2(%d,%d)", x/2, y/2);
                 }
@@ -986,9 +980,14 @@ struct Translator {
                 if (vc.dim == abi::ViewDim::CubeArray)
                     coord_expr = format("vec4(cube_direction(c.xyz), cubeIndex%u)", unit);
                 std::string args = combined + ", " + coord_expr;
-                auto lod = [&](const char *level) {
-                    return std::string("textureLod") + suffix + "(" + args + ", " + level + offset_arg + ")";
+                const float lod_bias = detail::tex_lod_bias(op, w1);
+                auto biased = [&](const std::string &level) {
+                    return lod_bias != 0.0f ? "(" + level + format(" + %.4f)", lod_bias) : level;
                 };
+                auto lod = [&](const std::string &level) {
+                    return std::string("textureLod") + suffix + "(" + args + ", " + biased(level) + offset_arg + ")";
+                };
+                const std::string bias_arg = lod_bias != 0.0f ? format(", %.4f", lod_bias) : "";
                 std::string fetch;
                 bool int_result = vc.numeric != abi::NumericClass::Float;
                 switch (op) {
@@ -1009,32 +1008,63 @@ struct Translator {
                 case 0x04: break;
                 case 0x0F: break;
                 case 0x10:
-                    fetch = vertex ? lod("0.0") : std::string("texture") + suffix + "(" + args + offset_arg + ")";
+                    fetch = vertex ? lod("0.0") : std::string("texture") + suffix + "(" + args + offset_arg + bias_arg + ")";
                     break;
-                case 0x11: fetch = lod("c.w"); break;
+                case 0x06: {
+                    // GET_LOD returns the computed LOD in x and the clamped one in y.
+                    const std::string lod_coord = vc.dim == abi::ViewDim::D2Array ? "c.xy"
+                                                : vc.dim == abi::ViewDim::CubeArray ? "cube_direction(c.xyz)" : coord_expr;
+                    fetch = vertex ? "vec4(0.0)" : "vec4(textureQueryLod(" + combined + ", " + lod_coord + ").yx, 0.0, 0.0)";
+                    int_result = false;
+                    break;
+                }
+                case 0x11: case 0x15: fetch = lod("c.w"); break;
                 case 0x12:
-                    fetch = vertex ? lod("c.w") : std::string("texture") + suffix + "(" + args + offset_arg + ", c.w)";
+                    fetch = vertex ? lod("c.w") : std::string("texture") + suffix + "(" + args + offset_arg + ", " + biased("c.w") + ")";
                     break;
-                case 0x13: fetch = lod("0.0"); break;
-                case 0x14: {
+                case 0x13: case 0x17: fetch = lod("0.0"); break;
+                case 0x14: case 0x16: {
                     std::string axes = vc.dim == abi::ViewDim::D3 ? "xyz" : "xy";
-                    fetch = "textureGrad" + std::string(suffix) + "(" + args + ", gradH." + axes + ", gradV." + axes + offset_arg + ")";
+                    // A bias on user gradients scales them, which moves the LOD by the same amount.
+                    std::string scale = op == 0x16 ? " * exp2(c.w)" : "";
+                    fetch = "textureGrad" + std::string(suffix) + "(" + args + ", gradH." + axes + scale + ", gradV." + axes +
+                            scale + offset_arg + ")";
                     if (!((w1 >> 28) & 1)) approximate("unnormalized user gradients");
                     break;
                 }
-                case 0x18: case 0x1B:
-                    args = combined + (vc.dim == abi::ViewDim::D2Array ? ", c" : ", vec3(c.xy, c.w)");
-                    if (op == 0x18) fetch = "texture" + std::string(suffix) + "(" + args + offset_arg + ")";
-                    else if (vc.dim == abi::ViewDim::D2Array)
-                        fetch = "textureGrad" + std::string(suffix) + "(" + args + ", vec2(0), vec2(0)" + offset_arg + ")";
-                    else fetch = lod("0.0");
+                case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F: {
+                    const std::string dref = "c.w";
+                    args = combined + (vc.dim == abi::ViewDim::D2Array ? ", vec4(c.xyz, " + dref + ")"
+                                     : vc.dim == abi::ViewDim::Cube ? ", vec4(cube_direction(c.xyz), " + dref + ")"
+                                     : vc.dim == abi::ViewDim::CubeArray ? ", " + coord_expr + ", " + dref
+                                     : ", vec3(c.xy, " + dref + ")");
+                    const char *zero = vc.dim == abi::ViewDim::Cube ? "vec3(0)" : "vec2(0)";
+                    const bool level = op == 0x19 || op == 0x1D || (op == 0x1A && vertex);
+                    // GLSL has no bias argument for array shadow samplers.
+                    const bool bias_overload = vc.dim == abi::ViewDim::D2 || vc.dim == abi::ViewDim::Cube;
+                    if (op == 0x18 && !vertex && lod_bias != 0.0f && !bias_overload) approximate("TEX instruction LOD bias");
+                    if ((op == 0x18 || op == 0x1A) && !vertex)
+                        fetch = "texture" + std::string(suffix) + "(" + args + offset_arg +
+                                (op == 0x1A ? ", " + biased("c.z") + ")" : (bias_overload ? bias_arg : "") + ")");
+                    else if (op == 0x1C || op == 0x1E) {
+                        std::string scale = op == 0x1E ? " * exp2(c.z)" : "";
+                        fetch = "textureGrad" + std::string(suffix) + "(" + args + ", gradH.xy" + scale + ", gradV.xy" + scale +
+                                offset_arg + ")";
+                        if (!((w1 >> 28) & 1)) approximate("unnormalized user gradients");
+                    } else if (vc.dim == abi::ViewDim::D2) fetch = lod(level ? "c.z" : "0.0");
+                    // GLSL has no explicit-LOD compare for arrays and cubes; zero gradients select level 0.
+                    else {
+                        if (lod_bias != 0.0f) approximate("TEX instruction LOD bias");
+                        fetch = "textureGrad" + std::string(suffix) + "(" + args + ", " + zero + ", " + zero + offset_arg + ")";
+                    }
                     fetch = "vec4(" + fetch + ")";
                     break;
+                }
                 default:
                     fail(format("texture instruction %02X", op));
                     continue;
                 }
-                bool implicit = register_draw && !vertex && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+                bool implicit = register_draw && !vertex && (op == 0x06 || op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
                 line(implicit ? "{" : "if (act) {");
                 line(format("    TextureRecord tr = read_tex_record(%uu);", rec_idx));
                 if (query) {
@@ -1050,7 +1080,17 @@ struct Translator {
                     line("    vec4 t = intBitsToFloat(info);");
                 } else {
                     line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
-                    if (!load && !((w1 >> 28) & 1) && !vc.is_cube()) {
+                    if (compare) line(format("    if ((tr.map.z & %uu) != 0u) c.w = clamp(c.w, 0.0, 1.0);", abi::kTexMapClampDref));
+                    const bool unnormalized = !load && !((w1 >> 28) & 1) && !vc.is_cube();
+                    if (half_x | half_y | half_z) {
+                        std::string shift = format("vec2(%.1f, %.1f)", half_x * 0.5, half_y * 0.5);
+                        if (unnormalized) line("    c.xy += " + shift + ";");
+                        else line(format("    c.xy += %s / vec2(textureSize(%s, 0).xy);", shift.c_str(), img_slot_expr.c_str()));
+                        // Unnormalized reads scale only x and y, so z stays normalized.
+                        if (half_z)
+                            line(format("    c.z += %.1f / float(textureSize(%s, 0).z);", half_z * 0.5, img_slot_expr.c_str()));
+                    }
+                    if (unnormalized) {
                         if (vc.msaa) line(format("    c.xy /= vec2(textureSize(%s).xy);", img_slot_expr.c_str()));
                         else line(format("    c.xy /= vec2(textureSize(%s, 0).xy);", img_slot_expr.c_str()));
                     }
@@ -1070,15 +1110,20 @@ struct Translator {
                         line(vc.numeric == abi::NumericClass::SInt ? "    vec4 t = intBitsToFloat(traw);" : "    vec4 t = uintBitsToFloat(traw);");
                     } else {
                         line("    vec4 t = " + fetch + ";");
-                        if (register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare) {
+                        // The compare result takes the place of red in the component map; the other channels read 0.
+                        if (compare)
+                            line("    { uvec4 s = tr.map & 7u; t = mix(mix(vec4(0.0), vec4(1.0), equal(s, uvec4(5u))), t, equal(s, uvec4(0u))); }");
+                        if (register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare && op != 0x06) {
                             line("    if (kSpecSoftBorder != 0u) { uint wrap = tr.map.x >> 8; if (wrap != 0u) {");
                             std::string level = "0.0";
-                            if (op == 0x11 || (op == 0x12 && vertex)) level = "c.w";
+                            if (op == 0x11 || op == 0x15 || (op == 0x12 && vertex)) level = "c.w";
                             if ((op == 0x10 || op == 0x12) && !vertex)
                                 level = "textureQueryLod(" + combined + ", c.xy).y" + (op == 0x12 ? " + c.w" : "");
-                            if (op == 0x14)
+                            level = biased(level);
+                            if (op == 0x14 || op == 0x16)
                                 level = "log2(max(length(gradH.xy * vec2(textureSize(" + img_slot_expr + ", 0))), "
-                                        "length(gradV.xy * vec2(textureSize(" + img_slot_expr + ", 0)))))";
+                                        "length(gradV.xy * vec2(textureSize(" + img_slot_expr + ", 0)))))" +
+                                        (op == 0x16 ? " + c.w" : "");
                             line("        uint limits = tr.map.y >> 8; float lo = float(limits & 1023u) / 64.0;");
                             line("        float level = clamp(" + level + ", lo, max(lo, float(limits >> 10) / 64.0));");
                             line(format("        level = min(level, float(textureQueryLevels(%s) - 1));", img_slot_expr.c_str()));
@@ -1175,7 +1220,7 @@ struct Translator {
                 break;
             case 0x18: case 0x1B:
                 if (dim != kSampler2D || (op == 0x18 && vertex)) { fail("shadow sampler dimension or stage"); continue; }
-                args = format("%s%u, vec3(c.xy, c.w)", prefix, unit);
+                args = format("%s%u, vec3(c.xy, clamp(c.w, 0.0, 1.0))", prefix, unit);
                 fetch = op == 0x18 ? "texture" + std::string(suffix) + "(" + args + offset_arg + ")" : lod("0.0");
                 fetch = "vec4(" + fetch + ")";
                 break;
@@ -1646,6 +1691,8 @@ struct Translator {
 constexpr const char *kAluHelpers =
     "float mul_dx9(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
     "float dot_dx9(vec4 a, vec4 b) { return mul_dx9(a.x, b.x) + mul_dx9(a.y, b.y) + mul_dx9(a.z, b.z) + mul_dx9(a.w, b.w); }\n"
+    // Unfused, so pipelines sharing a vertex shader compute the same depth.
+    "float muladd_ieee(float a, float b, float c) { precise float r = a * b + c; return r; }\n"
     "float recip_clamped(float x) { float r = 1.0 / x; return isinf(r) ? (r > 0.0 ? 3.4028235e38 : -3.4028235e38) : r; }\n"
     "float rsq_clamped(float x) {\n"
     "    if (x == 0.0) return floatBitsToInt(x) < 0 ? -3.4028235e38 : 3.4028235e38;\n"
@@ -2025,6 +2072,9 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
          "    uint step_rate1;\n"
          "    vec4 alpha;\n"
          "    vec4 viewport;\n"
+         "    uvec2 clip_planes;\n"
+         "    uint reserved0;\n"
+         "    uint reserved1;\n"
          "};\n";
     static constexpr struct {
         const char *glsl_type;
@@ -2243,10 +2293,18 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
              "    if (is_packed) {\n"
              "        uint packed = 0u;\n"
              "        for (uint i = 0u; i < 4u; ++i) packed |= read_guest_byte(buf, byte_off + (i ^ xor_mask)) << (8u * i);\n"
-             "        vals[0] = convert_fetch_lane(packed & 0x3FFu, 10u, num_format, is_signed);\n"
-             "        vals[1] = convert_fetch_lane((packed >> 10u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "        vals[2] = convert_fetch_lane((packed >> 20u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "        vals[3] = convert_fetch_lane(packed >> 30u, 2u, num_format, is_signed);\n"
+             "        // 0x1B keeps x in the low 2 bits. The 2-bit lane always reads unsigned.\n"
+             "        if (data_format == 0x1Bu) {\n"
+             "            vals[0] = convert_fetch_lane(packed & 3u, 2u, num_format, false);\n"
+             "            vals[1] = convert_fetch_lane((packed >> 2u) & 0x3FFu, 10u, num_format, is_signed);\n"
+             "            vals[2] = convert_fetch_lane((packed >> 12u) & 0x3FFu, 10u, num_format, is_signed);\n"
+             "            vals[3] = convert_fetch_lane(packed >> 22u, 10u, num_format, is_signed);\n"
+             "        } else {\n"
+             "            vals[0] = convert_fetch_lane(packed & 0x3FFu, 10u, num_format, is_signed);\n"
+             "            vals[1] = convert_fetch_lane((packed >> 10u) & 0x3FFu, 10u, num_format, is_signed);\n"
+             "            vals[2] = convert_fetch_lane((packed >> 20u) & 0x3FFu, 10u, num_format, is_signed);\n"
+             "            vals[3] = convert_fetch_lane(packed >> 30u, 2u, num_format, false);\n"
+             "        }\n"
              "    } else if (bits == 32u) {\n"
              "        for (uint k = 0u; k < components; ++k) {\n"
              "            uint raw = 0u;\n"
@@ -2406,8 +2464,11 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     fill_stage_caps(vs, out.reflection.caps);
     out.reflection.caps.uses_vertex_id = true;
     out.reflection.caps.uses_instance_id = input.vertex_id;
-    out.reflection.caps.declared_varying_components = next_loc * 4;
-    out.reflection.caps.built_in_components = 8; // gl_Position + gl_PointSize
+    const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
+    const uint32_t clip_varyings = input.fragment_clip ? (clips + 3) / 4 : 0;
+    out.reflection.caps.declared_varying_components = (next_loc + clip_varyings) * 4;
+    out.reflection.caps.built_in_components = 8 + (input.fragment_clip ? 0 : clips); // gl_Position + gl_PointSize
+    out.reflection.caps.uses_clip_distance = clips && !input.fragment_clip;
 
     if (emit_glsl) {
     std::string body = replace_all(vs.body, "Bools", "read_bools()");
@@ -2416,7 +2477,12 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
         text += format("vec4 param%u = vec4(0.0);\nlayout(location = %u) out vec4 varying%u;\n",
                        v.param, v.location, v.location);
     }
-    text += "vec4 exported_position = vec4(0.0);\n"
+    for (uint32_t i = 0; i < clip_varyings; ++i)
+        text += format("layout(location = %u) out vec4 clip_varying%u;\n", next_loc + i, i);
+    if (clips && !input.fragment_clip)
+        text += format("out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[%u]; };\n", clips);
+    text += "invariant gl_Position;\n"
+            "vec4 exported_position = vec4(0.0);\n"
             "int current_vertex_index = 0;\n"
             "void fetch_attributes() {\n";
     if (attribute_count > 0) {
@@ -2468,6 +2534,18 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     for (const auto &v : out.reflection.varyings)
         text += format("    varying%u = param%u;\n", v.location, v.param);
+    if (clips) {
+        // Clip distances come from the guest clip-space position, before the viewport and Z remap.
+        text += "    vec4 clip_distance[2] = vec4[2](vec4(1.0), vec4(1.0));\n"
+                "    if (has_bda(push.vertex_stage) && has_bda(StageDataBuf(push.vertex_stage).clip_planes)) {\n"
+                "        Vec4Span planes = Vec4Span(StageDataBuf(push.vertex_stage).clip_planes);\n";
+        text += format("        for (int i = 0; i < %u; ++i)\n"
+                       "            clip_distance[i >> 2][i & 3] = dot(exported_position, uintBitsToFloat(planes.vecs[i]));\n"
+                       "    }\n", clips);
+        for (uint32_t i = 0; i < clip_varyings; ++i) text += format("    clip_varying%u = clip_distance[%u];\n", i, i);
+        for (uint32_t i = 0; i < clips && !input.fragment_clip; ++i)
+            text += format("    gl_ClipDistance[%u] = clip_distance[%u][%u];\n", i, i / 4, i % 4);
+    }
     text += "    vec4 vp = vec4(1.0, 1.0, 0.0, 0.0);\n"
             "    vec4 al = vec4(7.0, 0.0, 0.0, 0.0);\n"
             "    if (has_bda(push.vertex_stage)) {\n"
@@ -2590,12 +2668,15 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     out.reflection.textures = std::move(ps.vk_textures);
     fill_stage_caps(ps, out.reflection.caps);
     out.reflection.caps.uses_frag_coord = uses_frag_coord;
-    out.reflection.caps.declared_varying_components = static_cast<uint32_t>(declared_locs.size()) * 4u;
+    const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
+    const uint32_t clip_varyings = (clips + 3) / 4;
+    const auto clip_location = static_cast<uint32_t>(input.vs_varyings.size());
+    out.reflection.caps.declared_varying_components = static_cast<uint32_t>(declared_locs.size() + clip_varyings) * 4u;
     out.reflection.caps.built_in_components = uses_frag_coord ? 4u : 0u;
 
     bool has_frag_depth = ps.writes_frag_depth;
     out.reflection.caps.uses_frag_depth = has_frag_depth;
-    out.reflection.caps.uses_discard = ps.defers_kill || ps.has_discard || (ps.use.colors & 1u);
+    out.reflection.caps.uses_discard = ps.defers_kill || ps.has_discard || (ps.use.colors & 1u) || clips;
     out.reflection.caps.uses_alpha_test = (ps.use.colors & 1u) != 0u;
 
     for (uint32_t slot = 0; slot < abi::kMaxColorOutputs; ++slot) {
@@ -2623,6 +2704,8 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
                 "    float row = max(lane, abs(dFdxFine(lane)));\n"
                 "    return max(row, abs(dFdyFine(row))) != 0.0;\n}\n";
     text += input_decls;
+    for (uint32_t i = 0; i < clip_varyings; ++i)
+        text += format("layout(location = %u) in vec4 clip_varying%u;\n", clip_location + i, i);
 
     for (const auto &o : out.reflection.outputs) {
         const char *glsl_type = o.numeric == abi::NumericClass::SInt ? "ivec4"
@@ -2640,6 +2723,8 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     if (has_frag_depth) text += "    gl_FragDepth = gl_FragCoord.z;\n";
     text += body;
     if (ps.defers_kill) text += "    if (killed) discard;\n";
+    for (uint32_t i = 0; i < clip_varyings; ++i)
+        text += format("    if (any(lessThan(clip_varying%u, vec4(0.0)))) discard;\n", i);
     if (ps.use.colors & 1u) {
         text += "    if (kSpecAlphaTest != 0u) {\n"
                 "        vec4 al = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).alpha : vec4(7.0, 0.0, 0.0, 0.0);\n"

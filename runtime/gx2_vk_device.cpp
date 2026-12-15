@@ -118,6 +118,7 @@ bool core13(uint32_t api) { return api >= VK_API_VERSION_1_3; }
 
 struct Candidate {
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
     VkPhysicalDevice physical{};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     VkPhysicalDeviceVulkan12Properties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -189,6 +190,7 @@ struct Candidate {
         maint5.pNext = &feedback_layout;
         feedback_layout.pNext = &feedback_dyn;
         feedback_dyn.pNext = &bias;
+        bias.pNext = &clip_enable;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         hide_features();
         uint32_t n = 0;
@@ -237,6 +239,8 @@ struct Candidate {
             {"shaderDemoteToHelperInvocation", &demote.shaderDemoteToHelperInvocation},
             {"extendedDynamicState", &eds1.extendedDynamicState},
             {"extendedDynamicState2", &eds2.extendedDynamicState2},
+            {"depthClipEnable", &clip_enable.depthClipEnable},
+            {"depthBiasControl", &bias.depthBiasControl},
         };
         for (auto [name, value] : named)
             if (hidden_by_environment(name)) *value = VK_FALSE;
@@ -351,6 +355,35 @@ struct Device::Surface {
 };
 
 VkSurfaceKHR Device::surface() const { return surface_owner ? surface_owner->value : VK_NULL_HANDLE; }
+
+Device::Capabilities Device::capabilities() const {
+    const Candidate selected(physical, surface());
+    const auto depth_attachment = [&](VkFormat format) {
+        return (optimal_features(format) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    };
+    return {
+        .api = selected.api,
+        .max_color_attachments = selected.props.properties.limits.maxColorAttachments,
+        .buffer_device_address = selected.f12.bufferDeviceAddress != VK_FALSE,
+        .dynamic_rendering = selected.promoted(selected.dynamic_rendering.dynamicRendering,
+                                               VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME),
+        .synchronization2 = selected.promoted(selected.sync2.synchronization2, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME),
+        .extended_dynamic_state = core13(selected.api) ||
+            selected.promoted(selected.eds1.extendedDynamicState, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME),
+        .extended_dynamic_state2 = core13(selected.api) ||
+            selected.promoted(selected.eds2.extendedDynamicState2, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME),
+        .descriptor_indexing = selected.f12.descriptorIndexing != VK_FALSE,
+        .depth_bias_control = selected.bias.depthBiasControl && selected.bias.floatRepresentation &&
+            extension(selected.extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME),
+        .depth_clip_enable = selected.clip_enable.depthClipEnable &&
+            extension(selected.extensions, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME),
+        .shader_clip_distance = selected.features.features.shaderClipDistance != VK_FALSE,
+        .d16_unorm = depth_attachment(VK_FORMAT_D16_UNORM),
+        .d24_unorm_s8_uint = depth_attachment(VK_FORMAT_D24_UNORM_S8_UINT),
+    };
+}
+
+std::string Device::missing() const { return Candidate(physical, surface()).missing(surface()); }
 
 void Device::replace_surface() {
     if (!surface_owner) throw std::logic_error("cannot replace an offscreen surface");
@@ -549,6 +582,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dyn{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
     if (!core13(api_version)) {
         for (auto *name : {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
                            VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME})
@@ -615,6 +649,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             depth_clip_ctl.pNext = sync2.pNext;
             sync2.pNext = &depth_clip_ctl;
             depth_clip_control = true;
+        }
+        if (enabled.depthClamp && selected.clip_enable.depthClipEnable &&
+            extension(selected.extensions, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+            clip_enable.depthClipEnable = VK_TRUE;
+            clip_enable.pNext = sync2.pNext;
+            sync2.pNext = &clip_enable;
+            depth_clip_enable = true;
         }
         if (selected.gpl.graphicsPipelineLibrary && selected.gpl_props.graphicsPipelineLibraryFastLinking &&
             extension(selected.extensions,VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
@@ -862,9 +904,9 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     bindings = std::make_unique<Bindings>(*this, capacity);
     std::fprintf(stderr, "Vulkan bindless capacity %u images, %u samplers; present retirement %s\n",
                  bindings->capacity.images, bindings->capacity.samplers, present_fences ? maintenance_ext : "core");
-    std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) demote=%u host_copy=%u 4444=%u "
+    std::fprintf(stderr, "Vulkan active extensions: depth_clip_ctl=%u(dyn=%u) depth_clip_enable=%u demote=%u host_copy=%u 4444=%u "
                  "mirror_clamp=%u maint5=%u feedback_loop=%u custom_border=%u\n",
-                 depth_clip_control, eds3_depth_clip_neg1_to_1, shader_demote, host_image_copy,
+                 depth_clip_control, eds3_depth_clip_neg1_to_1, depth_clip_enable, shader_demote, host_image_copy,
                  format_a4b4g4r4, sampler_mirror_clamp, maintenance5, attachment_feedback_loop_dynamic,
                  custom_border_color);
 }

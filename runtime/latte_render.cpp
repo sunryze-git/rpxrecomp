@@ -148,7 +148,9 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
         if ((w5 & 15) > 3 || (!surfaces->targets.contains(image) &&
             !(format == 0x0E && surfaces->multisample_depth.contains(image)))) return false;
     }
-    if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (w4 >> 28) || (first_slice && dim != 7)) return false;
+    const uint32_t base_level = w4 >> 28;
+    if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (multisample && base_level) ||
+        (first_slice && dim != 5 && dim != 7)) return false;
     const uint32_t count = ((w1 >> 13) & 0x1FFF) + 1;
     uint32_t depth = dim == 3 ? 6 * count : (dim == 2 || dim == 5 || dim == 7) ? count : 1;
     if (last_slice < first_slice || last_slice >= depth) return false;
@@ -197,6 +199,11 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
         t.surface.mipmaps = effective_address(mip, t.surface.mipmap_size);
         if (!t.surface.mipmaps) return false;
         t.view_num_mips = t.surface.mip_levels;
+    }
+    if (base_level) {
+        // A base level past the last one samples the last level.
+        t.view_first_mip = std::min<uint32_t>(base_level, t.surface.mip_levels - 1);
+        t.view_num_mips = t.surface.mip_levels - t.view_first_mip;
     }
     uint32_t swizzle = 0;
     for (unsigned c = 0; c < 4; ++c) swizzle = (swizzle << 8) | ((w4 >> (16 + 3*c)) & 7);
@@ -374,7 +381,7 @@ void render_draw(Processor &cp) {
                 uint32_t format = t.format | (srgb ? 0x400 : t.number_type == 7 ? 0x800 :
                                               t.number_type == 4 ? 0x100 : 0);
                 if (format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
-                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 &&
+                    format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 && format != 0x810 &&
                     format != 0x11F && format != 0x122 && format != 1 && format != 7) {
                     cp.dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
@@ -579,11 +586,28 @@ void render_draw(Processor &cp) {
     shaders.point_size = cp.reg(0x28A00);
     shaders.points = d.primitive == 1 && shaders.point_size != 0x00080008;
     uint32_t vte = cp.reg(0x28818);
+    // A disabled VPORT_*_SCALE_ENA scales by 1 and a disabled VPORT_*_OFFSET_ENA adds 0.
+    const auto vport = [&](uint32_t bit, uint32_t reg, float unset) { return vte & bit ? reg_float(reg) : unset; };
     shaders.window_xy = !(vte & 15) && (vte & 0x100);
-    shaders.clip_disabled = cp.reg(0x28810) & (1u << 16);
-    shaders.zero_to_one = cp.reg(0x28810) & (1u << 19);
-    if ((vte & 0x30) == 0x30) {
-        float scale = reg_float(0x2844C), offset = reg_float(0x28450);
+    shaders.window_map = (vte & 15) != 15;
+    if (shaders.window_map) {
+        shaders.window[0] = vport(1, 0x2843C, 1); shaders.window[1] = vport(4, 0x28444, 1);
+        shaders.window[2] = vport(2, 0x28440, 0); shaders.window[3] = vport(8, 0x28448, 0);
+    }
+    const uint32_t clip = cp.reg(0x28810);
+    const bool clip_off = clip & (1u << 16);
+    shaders.depth_unclipped = clip_off ? 3 : (clip >> 26) & 3;
+    shaders.zero_to_one = clip & (1u << 19);
+    shaders.clip_planes = 0;
+    // A plane whose CLIP_DIST_ENA_i or CULL_DIST_ENA_i is set takes the shader's distance instead.
+    const uint32_t vs_out = cp.reg(0x2881C);
+    for (unsigned i = 0; i < 6 && !clip_off; ++i) {
+        if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
+        for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
+        ++shaders.clip_planes;
+    }
+    if (vte & 0x30) {
+        const float scale = vport(0x10, 0x2844C, 1), offset = vport(0x20, 0x28450, 0);
         s.viewport[4] = shaders.zero_to_one ? offset : offset - scale;
         s.viewport[5] = offset + scale;
     } else {
@@ -612,14 +636,17 @@ void render_draw(Processor &cp) {
     shaders.regs_gen = cp.dirty.shader_regs_gen;
     shaders.vs_alu_gen = cp.dirty.alu_gen[0];
     shaders.ps_alu_gen = cp.dirty.alu_gen[1];
-    float xs = std::abs(reg_float(0x2843C)), ys = std::abs(reg_float(0x28444));
-    if (shaders.window_xy) {
+    if (shaders.window_map) {
         s.viewport[0] = 0; s.viewport[1] = 0;
         s.viewport[2] = target_width; s.viewport[3] = target_height;
     } else {
-        if (stream.rasterize && (!(xs > 0 && ys > 0) || !std::isfinite(xs + ys))) return unsupported("viewport", vte);
-        s.viewport[0] = reg_float(0x28440) - xs; s.viewport[1] = reg_float(0x28448) - ys;
-        s.viewport[2] = 2 * xs; s.viewport[3] = 2 * ys;
+        const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
+        if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
+            return unsupported("viewport", vte);
+        // PIX_CENTER 0 samples pixel i at window coordinate i, where Vulkan samples i + 0.5.
+        const float center = (cp.reg(0x28C08) & 1) ? 0.f : 0.5f;
+        s.viewport[0] = reg_float(0x28440) - xs + center; s.viewport[1] = reg_float(0x28448) + ys + center;
+        s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
     }
     uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
     s.scissor[0] = tl & 0x3FFF;
@@ -678,8 +705,10 @@ void render_draw(Processor &cp) {
     s.logic_op = (ctl >> 16) & 255;
     if (s.logic_op != 0xCC && target_mask) unsupported("color logic operation", s.logic_op);
     s.blend_enable_mask = 0;
-    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1)
-        s.blend_enable_mask |= 1u << export_index(std::countr_zero(bits));
+    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1) {
+        const unsigned slot = std::countr_zero(bits);
+        if (!cp.color_target(slot).blend_bypass) s.blend_enable_mask |= 1u << export_index(slot);
+    }
     for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
     uint32_t alpha = cp.reg(0x28410);
     s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
@@ -690,7 +719,8 @@ void render_draw(Processor &cp) {
     s.polygon_offset_back = cull & (1u << 12);
     if (s.polygon_offset_front || s.polygon_offset_back) {
         const uint32_t fmt = cp.reg(0x28DF8);
-        s.polygon_offset_exponent = (fmt & 0x100) ? 0 : int8_t(fmt);
+        s.polygon_offset_float = fmt & 0x100;
+        s.polygon_offset_exponent = int8_t(fmt);
         // PA_SU stores the slope factors in sixteenths.
         s.polygon_offset[0] = reg_float(0x28E00) / 16.f;
         s.polygon_offset[1] = reg_float(0x28E04);

@@ -26,6 +26,6 @@ void save_foreground_scan(Recorder &recorder, const ImagePtr &source, const Surf
     if (surface.width != source->extent.width || surface.height != source->extent.height)
         throw std::invalid_argument("foreground target extent differs from guest image");
     // readback submits and waits before write_level publishes bytes that the next process can sample.
-    write_level(surface, 0, 0, recorder.readback(source));
+    write_level(surface, 0, 0, recorder.readback(source, ReadbackReason::ForegroundScan));
 }
 }
