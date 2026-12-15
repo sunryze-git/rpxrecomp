@@ -263,14 +263,14 @@ void test_certificate() {
     };
     for (const char *name : {"XS00000001", "CP00000002", "SP00000003"}) {
         change_signer(name);
-        unsetenv("RECOMP_ALLOW_FAKESIGNED");
+        unsetenv("RECOMP_ALLOW_UNSIGNED");
         CHECK(verify(handle, "another message", 0x100) == 0);
         CHECK(verify(handle, "another message", 0x100, 2) == -2011);
         CHECK(verify(handle, message, 0x80) == -2014);
-        setenv("RECOMP_ALLOW_FAKESIGNED", "0", 1);
+        setenv("RECOMP_ALLOW_UNSIGNED", "0", 1);
         CHECK(verify(handle, message, 0x100) == 0);
         CHECK(verify(handle, "another message", 0x100) == -2011);
-        setenv("RECOMP_ALLOW_FAKESIGNED", "1", 1);
+        setenv("RECOMP_ALLOW_UNSIGNED", "1", 1);
         CHECK(verify(handle, "another message", 0x100) == 0);
     }
     change_signer("MS00000004");
