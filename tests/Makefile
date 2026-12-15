@@ -173,8 +173,15 @@ $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-ob
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
-VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
+VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_uma.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
 SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
+check-vulkan: check-vulkan-uma
+.PHONY: check-vulkan-uma
+check-vulkan-uma: $(BUILD)/gx2_vk_uma_test
+	RECOMP_VK_VALIDATION=1 $<
+$(BUILD)/gx2_vk_uma_test: gx2_vk_uma_test.cpp $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_SOURCES) $(SHADER_SOURCES))
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
 $(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_SOURCES) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES)
 	mkdir -p $(BUILD)
@@ -476,6 +483,8 @@ check-draw-lookups: $(BUILD)/gx2_vk_raster_test
 .PHONY: check-vulkan-resources
 check-vulkan: check-vulkan-resources
 check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
+	RECOMP_VK_VALIDATION=1 $< hardware-profile
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_EXT_external_memory_host $< hardware-profile-hidden
 	RECOMP_VK_VALIDATION=1 $< depth-clear-faults
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline
 	RECOMP_VK_VALIDATION=1 $< depth-clear-baseline-overlap

@@ -97,6 +97,18 @@ class Device {
     std::unique_ptr<Bindings> bindings;
     void load_promoted_commands();
 public:
+    struct HardwareProfile {
+        enum class MemoryModel : uint8_t { Discrete, UmaCoherent, UmaExternalHost };
+        MemoryModel memory_model = MemoryModel::Discrete;
+        bool is_uma = false;
+        bool has_external_memory_host = false;
+        VkDeviceSize min_imported_host_pointer_alignment = 0;
+
+        static bool classify_uma(VkPhysicalDeviceType device_type,
+                                 const VkPhysicalDeviceMemoryProperties &memory) noexcept;
+    };
+    HardwareProfile hardware{};
+
     Device(SDL_Window *window, Options options, Diagnostics &diagnostics);
     ~Device();
     Device(const Device &) = delete;
@@ -185,6 +197,7 @@ public:
     PFN_vkTransitionImageLayoutEXT cmd_transition_image_layout{};
     PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT cmd_set_attachment_feedback_loop_enable{};
     PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set{};
+    PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties{};
     PFN_vkCmdBeginRendering cmd_begin_rendering{};
     PFN_vkCmdEndRendering cmd_end_rendering{};
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2{};

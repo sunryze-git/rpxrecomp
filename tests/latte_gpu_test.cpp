@@ -5887,7 +5887,59 @@ uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     return ea && uint64_t(ea) + size <= sizeof low_ram ? ram + ea : nullptr;
 }
 
+static void check_hardware_profile(bool hidden) {
+    using namespace gx2::vk;
+    using Model = Device::HardwareProfile::MemoryModel;
+    // Synthetic UMA classifier checks: iGPU, CPU, non-ReBAR dGPU, ReBAR dGPU, and single-heap UMA.
+    {
+        VkPhysicalDeviceMemoryProperties two_heap{};
+        two_heap.memoryHeapCount = 2;
+        two_heap.memoryHeaps[0] = {16ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        two_heap.memoryHeaps[1] = {32ull << 30, 0};
+        two_heap.memoryTypeCount = 2;
+        two_heap.memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0};
+        two_heap.memoryTypes[1] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1};
+        assert(!Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, two_heap));
+        two_heap.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        assert(!Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, two_heap));
+        assert(Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, two_heap));
+        assert(Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_CPU, two_heap));
+        VkPhysicalDeviceMemoryProperties one_heap{};
+        one_heap.memoryHeapCount = 1;
+        one_heap.memoryHeaps[0] = {16ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        assert(Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_OTHER, one_heap));
+    }
+    Diagnostics diagnostics{};
+    Device device(nullptr, {}, diagnostics);
+    const auto &profile = device.hardware;
+    assert(profile.has_external_memory_host == (device.get_memory_host_pointer_properties != nullptr));
+    const auto extensions = enumerate<VkExtensionProperties>([&](auto count, auto values) {
+        return vkEnumerateDeviceExtensionProperties(device.gpu(), nullptr, count, values);
+    }, "enumerate hardware profile extensions");
+    bool advertised = false;
+    for (const auto &extension : extensions)
+        if (!strcmp(extension.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) advertised = true;
+    assert(profile.has_external_memory_host ==
+           (advertised && !hidden_by_environment(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)));
+    if (profile.has_external_memory_host) assert(profile.min_imported_host_pointer_alignment > 0);
+    if (hidden) {
+        assert(!profile.has_external_memory_host);
+        assert(profile.min_imported_host_pointer_alignment == 0);
+        assert(profile.memory_model != Model::UmaExternalHost);
+    }
+    if (!profile.is_uma) assert(profile.memory_model == Model::Discrete);
+    else if (profile.has_external_memory_host && profile.min_imported_host_pointer_alignment > 0)
+        assert(profile.memory_model == Model::UmaExternalHost);
+    else assert(profile.memory_model == Model::UmaCoherent);
+    assert(diagnostics.clean());
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "hardware-profile") || !strcmp(argv[1], "hardware-profile-hidden"))) {
+        setenv("RECOMP_LATTE_CACHE_DIR", "", 0);
+        check_hardware_profile(!strcmp(argv[1], "hardware-profile-hidden"));
+        return 0;
+    }
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
                              !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
