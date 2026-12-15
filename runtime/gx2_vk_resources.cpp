@@ -345,12 +345,24 @@ void copy_planes(Recorder &r, const ImagePtr &from, const ImagePtr &to) {
 }
 }
 
-bool gpu_detile() {
-    static const bool enabled = [] {
+static std::optional<bool> detile_override() {
+    static const auto value = []() -> std::optional<bool> {
         const char *mode = std::getenv("RECOMP_VK_GPU_DETILE");
-        return !mode || std::string_view(mode) == "1";
+        if (mode && std::string_view(mode) == "0") return false;
+        if (mode && std::string_view(mode) == "1") return true;
+        return {};
     }();
-    return enabled;
+    return value;
+}
+
+bool gpu_detile() {
+    return detile_override().value_or(true);
+}
+
+bool gpu_guest_upload(const Device &device, bool partial) {
+    // The compute pipe stages a whole slice, even for a single changed row.
+    return detile_override().value_or(!partial && !device.hardware.is_uma &&
+                                      device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
 }
 
 std::span<const ReadbackReason> gpu_readbacks() {
@@ -2486,13 +2498,6 @@ void Resources::next_frame() {
     std::erase_if(recent_watches,[this](const auto &entry) { return frame-entry.second.frame > 1; });
 }
 
-TextureSpan Resources::TargetWatch::Plane::page(size_t index) const {
-    const uint64_t aligned = (guest.addr & ~(kBlockBytes-1u)) + uint64_t(index)*kBlockBytes;
-    const auto begin = std::max(aligned,uint64_t(guest.addr));
-    const auto end = std::min(aligned+kBlockBytes,uint64_t(guest.addr)+guest.size);
-    return {uint32_t(begin),uint32_t(end-begin)};
-}
-
 Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uint64_t &hashed_bytes) : tracker(tracker) {
     planes[0].guest = {s.image,s.image_size};
     planes[1].guest = {s.mipmaps,s.mipmap_size};
@@ -2619,17 +2624,118 @@ void Resources::GuestWatch::disarm() {
     tracker.untrack(mips);
     tracked = false;
 }
-uint64_t Resources::GuestWatch::contents() const {
-    const auto h = hash_image(base.addr,base.size);
-    return mips.size ? h ^ (hash_image(mips.addr,mips.size) * 0x9E3779B97F4A7C15ull) : h;
-}
-Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint64_t frame)
-    : GuestWatch(tracker,{s.image,s.image_size},{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},frame) {}
-Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, TextureSpan mips,
-                                  uint64_t frame)
-    : tracker(tracker), base(base), mips(mips), stable_since(frame), tracked(arm()) {
-    hash = contents();
+Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, uint64_t frame)
+    : tracker(tracker), base(base), mips{}, stable_since(frame), tracked(arm()) {
+    hash = hash_image(base.addr,base.size);
     if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
+}
+
+// Keep the parallelism of hash_bytes for bulk uploads. Workers have no guest process.
+template <typename Hash>
+static void hash_pages(size_t count, Hash hash) {
+    const auto *memory = MEM(0);
+    auto run = [&](size_t first, size_t end) {
+        for (size_t i = first; i < end; ++i) hash(i,memory);
+    };
+    if (count * kBlockBytes < (2u << 20)) run(0,count);
+    else host_workers::shared().parallel_for(count,(512u << 10) / kBlockBytes,run);
+}
+
+Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint32_t count, uint64_t frame)
+    : levels(count), tracker(tracker), base{s.image,s.image_size}, mips{s.mipmaps,s.mipmaps ? uint32_t(s.mipmap_size) : 0u},
+      stable_since(frame), tracked(arm()) {
+    for (uint32_t mip = 0; mip < count; ++mip) {
+        auto &level = levels[mip];
+        level.span = level_span(s,mip);
+        if (!level.span.size) continue;
+        const auto [addr,size] = level.span;
+        level.hashes.resize((addr % kBlockBytes + uint64_t(size) + kBlockBytes - 1) / kBlockBytes);
+        hash_pages(level.hashes.size(),[&](size_t i, const uint8_t *memory) {
+            const auto page = level.span.page(i);
+            level.hashes[i] = hash_bytes(memory+page.addr,page.size);
+        });
+    }
+}
+
+static void include_span(TextureSpan &span, TextureSpan part) {
+    if (!part.size) return;
+    if (!span.size) {
+        span = part;
+        return;
+    }
+    const auto end = std::max(uint64_t(span.addr)+span.size,uint64_t(part.addr)+part.size);
+    span.addr = std::min(span.addr,part.addr);
+    span.size = uint32_t(end-span.addr);
+}
+
+void Resources::GuestWatch::invalidate(TextureSpan range) {
+    for (auto &level : levels)
+        include_span(level.pending, range.size ? intersect(level.span, range) : level.span);
+}
+
+LevelRows Resources::GuestWatch::Level::rows(const Surface &s, uint32_t mip, uint32_t slice) const {
+    LevelRows band{UINT32_MAX,0};
+    for (const auto part : dirty) {
+        const auto rows = level_rows(s,mip,slice,part.addr-span.addr,part.size);
+        if (rows.first == rows.end) continue;
+        band.first = std::min(band.first,rows.first);
+        band.end = std::max(band.end,rows.end);
+    }
+    return band;
+}
+
+uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
+    const auto previous = seen;
+    bool scanned = tracked;
+    if (tracked) {
+        tracker.written(base,&seen[0],&scanned);
+        if (scanned && mips.size) tracker.written(mips,&seen[1],&scanned);
+        if (!scanned) check_all = true;
+    }
+    uint32_t changed = 0;
+    std::vector<uint32_t> pages;
+    for (uint32_t mip = 0; mip < levels.size(); ++mip) {
+        auto &level = levels[mip];
+        level.dirty.clear();
+        const auto pending = std::exchange(level.pending,{});
+        const auto range = scanned || check_all ? level.span : pending;
+        if (!range.size) continue;
+        const auto base_page = level.span.addr / kBlockBytes;
+        const auto last = (uint64_t(range.addr)+range.size-1) / kBlockBytes + 1;
+        pages.clear();
+        for (size_t p = range.addr / kBlockBytes; p < last; ++p) {
+            if (scanned) {
+                p = tracker.next_written_page(p,last,previous[mip != 0]);
+                if (p == last) break;
+            }
+            pages.push_back(uint32_t(p-base_page));
+        }
+        hash_pages(pages.size(),[&](size_t i, const uint8_t *memory) {
+            const auto page = level.span.page(pages[i]);
+            const auto current = hash_bytes(memory+page.addr,page.size);
+            if (std::exchange(level.hashes[pages[i]],current) == current) pages[i] = UINT32_MAX;
+        });
+        for (auto index : pages) {
+            if (index == UINT32_MAX) continue;
+            const auto page = level.span.page(index);
+            if (!level.dirty.empty() && level.dirty.back().addr + level.dirty.back().size == page.addr)
+                level.dirty.back().size += page.size;
+            else
+                level.dirty.push_back(page);
+            changed |= 1u << mip;
+        }
+    }
+    if (changed) stable_since = frame;
+    const auto &dirty = levels.front().dirty;
+    if (tracked && dirty.size() == 1 && dirty.front().size == base.size) {
+        if (++written_checks >= kWrittenChecksBeforeHashing) disarm();
+    } else if (tracked) {
+        written_checks = 0;
+    } else if (written_checks >= kWrittenChecksBeforeHashing && frame - stable_since >= kStableFramesBeforeTracking) {
+        tracked = arm();
+        if (tracked) written_checks = 0;
+    }
+    return changed;
 }
 
 Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
@@ -2656,7 +2762,7 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
         // Small shared vertex ranges are cheaper to hash than to register and
         // scan a whole page. Larger ranges use the same tracker as textures.
         if (key.size < 4*kBlockBytes) cached.hash = hash_image(key.address,key.size);
-        else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},TextureSpan{},frame);
+        else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},frame);
     }
     if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return cached;
     if (!inserted && cached.changed(key,frame)) {
@@ -2708,7 +2814,7 @@ bool Resources::GuestWatch::changed(uint64_t frame) {
             edges = {base.edge_hash(),mips.edge_hash()};
         }
     }
-    auto current = contents();
+    auto current = hash_image(base.addr,base.size);
     if (current == hash) return false;
     hash = current;
     if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
@@ -3195,7 +3301,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 log_line("Vulkan samples guest memory for a render target it cannot export as format %#x",
                          uint32_t(s.format & 63));
     }
-    bool guest_dirty = false;
+    const bool refresh_guest = !changed || by_level;
+    uint32_t guest_dirty = 0;
     if (transcode) {
         changed |= bool(cached.guest);
         cached.guest.reset();
@@ -3203,12 +3310,15 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         changed |= cached.revision != rt->second.revision || bool(cached.guest);
         cached.guest.reset();
     } else if (!cached.guest) {
-        cached.guest = std::make_unique<GuestWatch>(writes,s,frame);
+        cached.guest = std::make_unique<GuestWatch>(writes,s,mips,frame);
         changed = true;
-        guest_dirty = true;
-    } else if (cached.invalidated || (cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16))) {
-        guest_dirty = cached.guest->changed(frame);
-        changed |= guest_dirty;
+        cached.guest_levels = 0;
+    } else {
+        const bool check_all = cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16);
+        if (cached.invalidated || check_all) {
+            guest_dirty = cached.guest->changed_levels(frame,check_all);
+            changed |= guest_dirty != 0;
+        }
     }
     if (changed) {
         // Other views can still point to the primary image and its old mip contents.
@@ -3257,11 +3367,12 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (info.alternate == VK_FORMAT_UNDEFINED || device.host_transfer_supported(info.alternate));
         if (allow_host_copy) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
         const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
+        const auto resident = reuse_image && refresh_guest ? cached.levels & cached.guest_levels : 0u;
         ImagePtr image;
         if (reuse_image) {
             if (!queued && before_texture_overwrite) before_texture_overwrite();
             image = cached.image;
-            if (guest_dirty) cached.guest_levels = 0;
+            cached.guest_levels &= ~guest_dirty;
         } else {
             cached.image.reset();
             cached.view_memos = {};
@@ -3286,11 +3397,12 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             copy_pixels(crop ? crop : rt->second.image,image);
         } else {
             // The GPU texel pipe loads the levels it covers. Host copies stay for the rest.
-            const auto gpu_level = gpu_detile() && !decode_bc && !compressed
+            const auto gpu_level = gpu_guest_upload(device) && !decode_bc && !compressed
                 ? TexelLevel::of(s,0,depth_order) : std::nullopt;
             const bool gpu_texels = gpu_level && TexelPipe::conversion(*gpu_level,image->format,aspect);
-            const bool use_host_copy = !reuse_image && !gpu_texels && !decode_bc && !by_level && allow_host_copy;
-            if (use_host_copy) {
+            const bool use_host_copy = allow_host_copy && !gpu_texels &&
+                (!reuse_image || image->host_copy_ready(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+            if (use_host_copy && !reuse_image) {
                 VkHostImageLayoutTransitionInfoEXT trans{VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT};
                 trans.image = image->handle;
                 trans.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3316,20 +3428,32 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     cached.guest_levels &= ~(1u << mip);
                     continue;
                 }
-                if (by_level && reuse_image && (cached.levels & (1u << mip)) && (cached.guest_levels & (1u << mip)))
-                    continue;
+                const bool update = resident & (1u << mip);
+                if (update && !(guest_dirty & (1u << mip))) continue;
                 uint32_t slices = info.type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, info.extent.depth >> mip) : info.layers;
                 VkImageSubresourceRange sub{aspect, mip, 1, 0, info.layers};
-                if (!use_host_copy) {
+                const bool separate_layers = update && info.layers > 1;
+                if (!use_host_copy && !separate_layers) {
                     recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 }
                 for (uint32_t slice = 0; slice < slices; ++slice) {
-                    if (gpu_texels && !use_host_copy &&
+                    LevelRows band;
+                    const uint32_t block = compressed ? 4 : 1;
+                    if (update) {
+                        band = cached.guest->levels[mip].rows(s,mip,slice);
+                        if (band.first >= band.end || band.first * block >= height) continue;
+                        if (decode_bc) band = {};
+                    }
+                    if (!use_host_copy && separate_layers)
+                        recorder.image_access(image,{aspect,mip,1,slice,1},VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    const bool partial = band.first || band.end < (height + block - 1) / block;
+                    if (gpu_texels && gpu_guest_upload(device,partial) &&
                         gpu_upload(s,mip,slice,image,VkImageAspectFlagBits(aspect),mip,slice,depth_order))
                         continue;
                     uint32_t cols, rows;
-                    auto data = read_level(s, mip, slice, cols, rows, depth_order);
+                    auto data = read_level(s, mip, slice, cols, rows, depth_order, band);
                     if (decode_bc) {
                         auto blocks = recorder.upload_data(std::as_bytes(std::span(data)),4);
                         bc.decode(s.format,blocks.address,cols,data.size(),image,mip,slice);
@@ -3378,18 +3502,22 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                         }
                         data = std::move(floats);
                     }
+                    const VkImageSubresourceLayers plane{aspect,mip,info.type == VK_IMAGE_VIEW_TYPE_3D ? 0u : slice,1};
+                    const VkOffset3D offset{0,int32_t(band.first * block),info.type == VK_IMAGE_VIEW_TYPE_3D ? int32_t(slice) : 0};
+                    const VkExtent3D extent{width,std::min(height - band.first * block,rows * block),1};
                     if (use_host_copy) {
                         VkMemoryToImageCopyEXT region{VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT};
                         region.pHostPointer = data.data();
-                        region.imageSubresource = {color_aspect, mip, info.type == VK_IMAGE_VIEW_TYPE_3D ? 0u : slice, 1};
-                        if (info.type == VK_IMAGE_VIEW_TYPE_3D) region.imageOffset.z = int32_t(slice);
-                        region.imageExtent = {width, height, 1};
+                        region.imageSubresource = plane;
+                        region.imageOffset = offset;
+                        region.imageExtent = extent;
                         VkCopyMemoryToImageInfoEXT copy_info{VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT};
                         copy_info.dstImage = image->handle;
                         copy_info.dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                         copy_info.regionCount = 1;
                         copy_info.pRegions = &region;
                         check(device.cmd_copy_memory_to_image(device.logical(), &copy_info), "host copy texture");
+                        if (reuse_image) ++image->writes[size_t(slice)*info.mips+mip];
                         continue;
                     }
                     // All supported texel blocks divide 16. The driver's preferred
@@ -3397,9 +3525,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     auto upload = recorder.upload_copy_data(std::as_bytes(std::span(data)));
                     VkBufferImageCopy copy{};
                     copy.bufferOffset = upload.offset;
-                    copy.imageSubresource = {aspect, mip, info.type == VK_IMAGE_VIEW_TYPE_3D ? 0 : slice, 1};
-                    if (info.type == VK_IMAGE_VIEW_TYPE_3D) copy.imageOffset.z = slice;
-                    copy.imageExtent = {width, height, 1};
+                    copy.imageSubresource = plane;
+                    copy.imageOffset = offset;
+                    copy.imageExtent = extent;
                     vkCmdCopyBufferToImage(recorder.commands(), upload.buffer, image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                 }
                 if (mip < 16) {
@@ -3407,7 +3535,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     cached.level_revisions[mip] = 0;
                 }
             }
-            if (use_host_copy) {
+            if (use_host_copy && !reuse_image) {
                 image->set_host_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -3451,7 +3579,7 @@ TextureView Resources::sample(const Texture &tex, bool comparison) {
 
 bool Resources::gpu_upload(const Surface &s, uint32_t mip, uint32_t slice, const ImagePtr &image,
                            VkImageAspectFlagBits aspect, uint32_t dst_mip, uint32_t layer, bool depth_order, bool stencil) {
-    if (!gpu_detile()) return false;
+    if (!gpu_guest_upload(device)) return false;
     const auto level = TexelLevel::of(s,mip,depth_order);
     if (!level) return false;
     const auto conversion = TexelPipe::conversion(*level,image->format,aspect);
@@ -3871,19 +3999,20 @@ void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &key
 void Resources::invalidate(uint32_t address, uint32_t bytes) {
     bump_batch();
     ++sample_cache_epoch;
+    auto mark = [&](Cached &cached) {
+        cached.invalidated = true;
+        if (cached.guest) cached.guest->invalidate({address,bytes});
+    };
+    auto invalidate_bucket = [&](TextureBucket &bucket) {
+        mark(bucket.primary);
+        for (auto &extra : bucket.extra) mark(extra);
+    };
     if (!bytes) {
-        for (auto &[key,bucket] : textures) {
-            bucket.primary.invalidated = true;
-            for (auto &extra : bucket.extra) extra.invalidated = true;
-        }
+        for (auto &[key,bucket] : textures) invalidate_bucket(bucket);
         return;
     }
     texture_index.find({address,bytes},changed_textures);
-    for (auto key : changed_textures) {
-        auto &bucket = textures.at(key);
-        bucket.primary.invalidated = true;
-        for (auto &extra : bucket.extra) extra.invalidated = true;
-    }
+    for (auto key : changed_textures) invalidate_bucket(textures.at(key));
 }
 
 bool Resources::scan_target_writes(TextureSpan range, uint32_t keep_color, uint32_t keep_depth) {

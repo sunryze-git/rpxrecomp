@@ -54,13 +54,17 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< fetch-formats
 	RECOMP_VK_VALIDATION=1 $< long-draw-batch
 	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
-	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_PUSH_REGISTERS=0 $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 $< initial-color-clear
 	RECOMP_VK_VALIDATION=1 $< tbdr-render-passes
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< tbdr-render-passes
 	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
 	RECOMP_VK_VALIDATION=1 $< cube-address-fold
 	RECOMP_VK_VALIDATION=1 $< raster-registers
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_REGISTERS=0 $< raster-registers
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< raster-registers
 	RECOMP_VK_VALIDATION=1 $< signed-viewport
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< clip-control
@@ -135,6 +139,9 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
+	RECOMP_VK_VALIDATION=1 $< dirty-texture-levels
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< dirty-texture-levels
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< dirty-texture-levels
 	RECOMP_VK_VALIDATION=1 $< device-capabilities
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< device-capabilities
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=shaderClipDistance $< device-capabilities

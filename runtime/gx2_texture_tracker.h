@@ -175,7 +175,7 @@ inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) 
 
 }
 
-// A quick hash of guest memory: whole textures are hashed again after each texture invalidation.
+// A quick hash of guest memory.
 // Hash values never leave the process.
 inline uint64_t hash_bytes(const uint8_t *data, uint32_t size, uint64_t seed = 0) {
     return size < 64 ? hash_impl::hash_small(data,size,seed) : hash_impl::hash_stripes(data,size,seed);
@@ -187,6 +187,13 @@ inline uint64_t hash_image(uint32_t addr, uint32_t size) {
 
 struct TextureSpan {
     uint32_t addr, size;
+
+    TextureSpan page(size_t index) const {
+        const uint64_t aligned = (addr & ~(kBlockBytes-1u)) + uint64_t(index)*kBlockBytes;
+        const auto begin = std::max(aligned,uint64_t(addr));
+        const auto end = std::min(aligned+kBlockBytes,uint64_t(addr)+size);
+        return {uint32_t(begin),uint32_t(end-begin)};
+    }
 
     // Large allocations can share their first and last pages with a busy neighbor.
     TextureSpan interior() const {

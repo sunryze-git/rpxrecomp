@@ -22,8 +22,9 @@ std::array<uint32_t, 4> lane_border(uint32_t format, uint32_t view_swizzle, uint
 // Whether a view of `view_format` holds every border lane_border gives for the guest format exactly. Packed
 // formats stored as RGBA8 do not: a driver may round their border to 8 bits.
 bool border_exact(uint32_t format, VkFormat view_format);
-// RECOMP_VK_GPU_DETILE=0 keeps guest texel loads on the CPU reference path.
+// Avoid readbacks even when guest memory uploads are cheaper on the CPU.
 bool gpu_detile();
+bool gpu_guest_upload(const Device &device, bool partial = false);
 // The readbacks GPU-only work may make: stream-out results the guest reads at once, and the CPU tiling
 // path when gpu_detile() is off.
 std::span<const ReadbackReason> gpu_readbacks();
@@ -103,7 +104,7 @@ class Resources {
             std::vector<Page> pages;
             uint64_t checked_epoch{};
             bool tracked{};
-            TextureSpan page(size_t index) const;
+            TextureSpan page(size_t index) const { return guest.page(index); }
         };
         WriteTracker &tracker;
         std::array<Plane,2> planes;
@@ -229,6 +230,13 @@ class Resources {
     // Drawn is the revision of the color target the new image replaces.
     uint32_t depth_clear_color(const Surface &, uint64_t drawn);
     struct GuestWatch {
+        struct Level {
+            TextureSpan span{}, pending{};
+            std::vector<uint64_t> hashes;
+            std::vector<TextureSpan> dirty;
+            LevelRows rows(const Surface &, uint32_t mip, uint32_t slice) const;
+        };
+        std::vector<Level> levels;
         WriteTracker &tracker;
         TextureSpan base, mips;
         uint64_t hash{}, stable_since{};
@@ -236,16 +244,17 @@ class Resources {
         std::array<uint64_t,2> seen{};
         unsigned written_checks{};
         bool tracked{};
-        GuestWatch(WriteTracker &, const Surface &, uint64_t frame);
-        GuestWatch(WriteTracker &, TextureSpan base, TextureSpan mips, uint64_t frame);
+        GuestWatch(WriteTracker &, const Surface &, uint32_t count, uint64_t frame);
+        GuestWatch(WriteTracker &, TextureSpan base, uint64_t frame);
         ~GuestWatch();
         GuestWatch(const GuestWatch &) = delete;
         GuestWatch &operator=(const GuestWatch &) = delete;
         bool changed(uint64_t frame);
+        void invalidate(TextureSpan range);
+        uint32_t changed_levels(uint64_t frame, bool check_all);
     private:
         bool arm();
         void disarm();
-        uint64_t contents() const;
     };
     struct Cached {
         Surface layout{};
@@ -430,8 +439,7 @@ private:
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
     std::unique_ptr<TexelPipe> texels;
-    // Loads one guest slice of a level into an image plane through the GPU texel pipe. False when
-    // RECOMP_VK_GPU_DETILE=0 or the pipe does not cover the layout, leaving the load to the CPU.
+    // Returns false when the device policy or the slice layout calls for a CPU upload.
     bool gpu_upload(const Surface &, uint32_t mip, uint32_t slice, const ImagePtr &, VkImageAspectFlagBits,
                     uint32_t dst_mip, uint32_t layer, bool depth_order, bool stencil = false);
     // Reloads a color or depth target's planes on the GPU: the guest's bytes where the target owns

@@ -577,6 +577,7 @@ struct ViewClass {
     bool msaa = false;
     bool cube_linear_gather = false;
     bool signed_rgb10 = false;
+    bool unorm_shadow_rrrr = false;
 
     constexpr bool snorm_rgb10() const { return signed_rgb10 && numeric == NumericClass::Float; }
     constexpr bool decode_snorm_rgb10(unsigned op) const {
@@ -605,7 +606,8 @@ struct ViewClass {
 
     constexpr uint32_t pack() const {
         return uint32_t(dim) | (uint32_t(numeric) << 3) | (uint32_t(aspect) << 5) |
-               (uint32_t(msaa) << 7) | (uint32_t(cube_linear_gather) << 8) | (uint32_t(signed_rgb10) << 9);
+               (uint32_t(msaa) << 7) | (uint32_t(cube_linear_gather) << 8) | (uint32_t(signed_rgb10) << 9) |
+               (uint32_t(unorm_shadow_rrrr) << 10);
     }
 };
 

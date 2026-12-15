@@ -243,6 +243,10 @@ struct Recorder::Slot {
     struct Use { Image::State state; bool changed = false; };
     struct SlotImage {
         ImagePtr image;
+        explicit SlotImage(const ImagePtr &owner) : image(owner) { ++image->active_slots; }
+        ~SlotImage() { --image->active_slots; }
+        SlotImage(const SlotImage &) = delete;
+        SlotImage &operator=(const SlotImage &) = delete;
         Use single{};
         std::vector<Use> states;
         std::vector<uint8_t> loaded;
@@ -521,9 +525,7 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
                           VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index,
                           VkRenderingAttachmentInfo *full_attachment) {
     Slot &slot = begin();
-    auto [img_it, img_new] = slot.images.try_emplace(image.get());
-    auto &entry = img_it->second;
-    if (img_new) entry.image = image;
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
     const size_t total = size_t(image->info.mips) * image->info.layers;
     const size_t idx = size_t(layer_index) * image->info.mips + mip;
     Slot::Use *use_ptr;
@@ -1019,8 +1021,7 @@ void Recorder::acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_
     state.stage = wait_stage;
     state.access = 0;
     state.avail_stage = 0;
-    auto &entry = slot.images[image.get()];
-    entry.image = image;
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
     entry.single = Slot::Use{state};
     entry.single_loaded = true;
 } catch (const Error &) {

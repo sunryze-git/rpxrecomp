@@ -198,6 +198,7 @@ public:
     bool depth_clip_enable = false;
     bool eds3_depth_clip_neg1_to_1 = false;
     bool linear_small_targets = false;
+    bool push_registers = true;
     bool host_image_copy = false;
     bool host_copy_dst_shader_read = false;
     bool format_a4b4g4r4 = false;

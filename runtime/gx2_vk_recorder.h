@@ -3,7 +3,9 @@
 #include "gx2_vk_bindings.h"
 #include "gx2_vk_uma.h"
 #include "gx2_frame_stats.h"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -91,6 +93,8 @@ class Image {
         VkPipelineStageFlags2 avail_stage{};
     };
     std::vector<State> committed;
+    // Descriptor caches also own images. Only command slots imply pending device access.
+    std::atomic<unsigned> active_slots{};
     std::mutex lock;
     struct ViewKey {
         VkFormat format;
@@ -122,6 +126,11 @@ public:
     Image(Device &device, const ImageInfo &info);
     VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
                         VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u);
+    bool host_copy_ready(VkImageLayout layout) {
+        if (active_slots.load()) return false;
+        std::lock_guard guard(lock);
+        return std::ranges::all_of(committed,[&](const State &state) { return state.layout == layout; });
+    }
     void set_host_layout(VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
         std::lock_guard guard(lock);
         for (auto &st : committed) st = {layout, stage, access, VK_PIPELINE_STAGE_2_NONE};

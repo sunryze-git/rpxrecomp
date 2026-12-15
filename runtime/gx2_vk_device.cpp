@@ -540,8 +540,12 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         extension(selected.extensions, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME));
     extensions.clear();
     const auto capacity = descriptor_capacity(selected.limits);
+    const char *descriptors = std::getenv("RECOMP_VK_PUSH_DESCRIPTORS");
+    const char *registers = std::getenv("RECOMP_VK_PUSH_REGISTERS");
+    push_registers = !registers || std::string_view(registers) != "0";
     const bool push_textures = !options.disable_optional && extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
-                               fits_push_textures(selected.limits, capacity);
+                               fits_push_textures(selected.limits, capacity) &&
+                               prefer_push_descriptors(selected.limits.driverID, descriptors ? descriptors : "");
     if (push_textures) extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (window || options.host_swapchain) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (present_fences) extensions.push_back(maintenance_ext);

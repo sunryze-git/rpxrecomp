@@ -2729,6 +2729,35 @@ std::vector<uint32_t> dot4_alu(uint32_t op) {
     return dot;
 }
 
+void test_static_alu_registers() {
+    auto code = alu_clause_vs({
+        alu_w0(256, 0, 258, 0, false), alu_op2_w1(0x01, 3, 0),
+        alu_w0(256, 1, 258, 1, true), alu_op2_w1(0x01, 3, 1),
+        alu_w0(256, 2, 258, 0, true) | (1u << 22), alu_op2_w1(0x01, 3, 2),
+        alu_w0(256, 3, 258, 0, true), alu_op3_w1(0x10, 249, 3, 3),
+    }, 4);
+    uint32_t regs[52]{};
+    gx2::VsTranslateInput in{code.data(), uint32_t(code.size()), regs, 52};
+    in.register_draw = true;
+    auto vs = gx2::translate_vs_glsl(in);
+    assert(vs.error.empty() && vs.reflection.caps.alu_vector_count == 256);
+    for (const char *read : {"read_alu_reg(0)", "read_alu_reg(2)", "read_alu_reg(2 + AR.x)", "multiplier_mask(alu_reg_2)"}) {
+        const auto first = vs.glsl.find(read);
+        assert(first != std::string::npos && vs.glsl.find(read, first + 1) == std::string::npos);
+    }
+    assert(vs.glsl.find("alu_reg_0.y") != std::string::npos);
+    assert(vs.glsl.find("alu_reg_2.x") != std::string::npos);
+    assert(vs.glsl.find("read_alu_reg(2 + AR.x).x)") != std::string::npos);
+    assert(vs.glsl.find("alu_mask_2.x") != vs.glsl.rfind("alu_mask_2.x"));
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        gx2::compile_stage(vs, options);
+        assert(vs.error.empty());
+        run_spirv_val(vs.spirv, "static_alu_registers");
+    }
+}
+
 // ADD reading a MUL result and MULADD_IEEE round the product, so its FMul and the FAdd that reads it are
 // NoContraction. The native MULADD and DOT4 may contract, so theirs are not.
 void test_alu_contraction() {
@@ -2992,6 +3021,34 @@ void test_shadow_lod_and_query_ops() {
         {0x06, 4}, {0x06, 5}, {0x06, 6}, {0x15, 4}, {0x16, 4}, {0x17, 4},
     };
     const Op vertex_ops[] = {{0x18, 0}, {0x18, 1}, {0x18, 2}, {0x1A, 0}, {0x1C, 1}, {0x06, 4}};
+    const Op shadow[] = {{0x1B, 0}};
+    auto code = program(shadow, false);
+    gx2::PsTranslateInput in{};
+    in.code = code.data(); in.size = uint32_t(code.size());
+    in.regs = regs; in.reg_count = 41; in.texture_classes = vc; in.register_draw = true;
+    auto general = gx2::translate_ps_glsl(in);
+    vc[0].unorm_shadow_rrrr = true;
+    auto native = gx2::translate_ps_glsl(in);
+    vc[0].unorm_shadow_rrrr = false;
+    assert(general.error.empty() && native.error.empty());
+    assert(general.glsl.find("compare_level_vk(") != std::string::npos);
+    assert(native.glsl.find("compare_level_vk(") == std::string::npos);
+    assert(native.glsl.find("c.w = clamp(c.w, 0.0, 1.0)") != std::string::npos);
+    assert(native.glsl.find("uvec4 s = tr.map") == std::string::npos);
+    for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
+        gx2::abi::StageCompileOptions options{};
+        options.emitter = emitter;
+        if (emitter == gx2::abi::SpirvEmitter::Direct) {
+            options.omit_soft_border = true;
+            options.texture_binding = gx2::abi::TextureBinding::PackedSlots;
+        }
+        assert(gx2::make_stage_module_digest(general, options) != gx2::make_stage_module_digest(native, options));
+        gx2::compile_stage(general, options);
+        gx2::compile_stage(native, options);
+        assert(general.error.empty() && native.error.empty());
+        assert(native.spirv.size() < general.spirv.size());
+        run_spirv_val(native.spirv, "native_shadow");
+    }
     for (auto emitter : {gx2::abi::SpirvEmitter::Direct, gx2::abi::SpirvEmitter::Shaderc}) {
         const bool direct = emitter == gx2::abi::SpirvEmitter::Direct;
         auto [ps_error, ps_spirv] = translate(pixel_ops, false, emitter);
@@ -3269,12 +3326,12 @@ void test_gather4_modes() {
 
 void test_view_class_keys() {
     using namespace gx2::abi;
-    std::array<bool, 1024> seen{};
+    std::array<bool, 2048> seen{};
     for (auto dim : {ViewDim::D2, ViewDim::D2Array, ViewDim::Cube, ViewDim::D3, ViewDim::CubeArray})
         for (auto numeric : {NumericClass::Float, NumericClass::SInt, NumericClass::UInt})
             for (auto aspect : {ViewAspect::Color, ViewAspect::Depth, ViewAspect::Stencil})
-                for (unsigned flags = 0; flags < 8; ++flags) {
-                    ViewClass view{dim, numeric, aspect, bool(flags & 1), bool(flags & 2), bool(flags & 4)};
+                for (unsigned flags = 0; flags < 16; ++flags) {
+                    ViewClass view{dim, numeric, aspect, bool(flags & 1), bool(flags & 2), bool(flags & 4), bool(flags & 8)};
                     if (!view.is_valid()) continue;
                     const auto key = view.pack();
                     assert(key < seen.size() && !seen[key]);
@@ -4037,7 +4094,8 @@ void test_stream_capture_and_geometry_execution() {
     // missing attribute (0,0,0,1).
     auto run_alu_kernel = [&](int emitter, const std::vector<uint32_t> &alu, uint32_t slots, uint32_t first_reg,
                               uint32_t reg_count, const char *label, const ProgramBuilder *program = nullptr,
-                              const gx2::abi::ViewClass *texture_classes = nullptr) {
+                              const gx2::abi::ViewClass *texture_classes = nullptr,
+                              std::span<const uint32_t> constants = {}) {
         ProgramBuilder pb;
         if (program) pb = *program;
         else {
@@ -4096,16 +4154,23 @@ void test_stream_capture_and_geometry_execution() {
         pc.fetch_record_count = 1u;
         pc.base_vertex = -1;
         pc.job_records = gx2::abi::make_bda(buf_bda + kJobOff);
+        gx2::abi::StageData stage{};
+        if (!constants.empty()) {
+            stage.alu_constants = gx2::abi::make_bda(buf_bda + 8704);
+            stage.alu_vector_count = constants.size() / 4;
+            std::memcpy(buf_bytes + 8704, constants.data(), constants.size_bytes());
+        }
         if (texture_classes) {
             gx2::abi::TextureRecord records[2]{};
             for (auto &record : records) {
                 record.sampler_slot = 0;
                 for (uint32_t c = 0; c < 4; ++c) record.map[c] = c;
             }
-            gx2::abi::StageData stage{};
             stage.textures = gx2::abi::make_bda(buf_bda + 8448);
-            std::memcpy(buf_bytes + 8192, &stage, sizeof(stage));
             std::memcpy(buf_bytes + 8448, records, sizeof(records));
+        }
+        if (texture_classes || !constants.empty()) {
+            std::memcpy(buf_bytes + 8192, &stage, sizeof(stage));
             pc.compute_stage = gx2::abi::make_bda(buf_bda + 8192);
         }
         dispatch_compute(pipe, pc, disp.recipe.group_count[0]);
@@ -4113,6 +4178,26 @@ void test_stream_capture_and_geometry_execution() {
         const uint32_t *captured = reinterpret_cast<const uint32_t *>(buf_bytes + kCapOff);
         return std::vector<uint32_t>(captured, captured + reg_count * 4u);
     };
+
+    // Reuse the same multiplier lanes for MUL and MULADD. A zero exponent on either side wins over NaN and infinity.
+    for (int emitter : {0, 1}) {
+        const uint32_t constants[] = {0x7f800000u, 0xffc00001u, 0x80000000u, 0x007fffffu,
+                                      0x80000001u, 0u, 0x7f800000u, 0x7fc00001u,
+                                      0x40000000u, 0x40400000u, 0x40800000u, 0x40a00000u};
+        std::vector<uint32_t> alu;
+        for (uint32_t c = 0; c < 4; ++c)
+            alu.insert(alu.end(), {alu_w0(257, c, 256, c, c == 3), alu_op2_w1(0x01, 3, c)});
+        for (uint32_t c = 0; c < 4; ++c)
+            alu.insert(alu.end(), {alu_w0(257, c, 256, c, c == 3), alu_op3_w1(0x10, 249, 4, c)});
+        for (uint32_t c = 0; c < 4; ++c)
+            alu.insert(alu.end(), {alu_w0(249, 0, 258, c, c == 3), alu_op3_w1(0x10, 249, 5, c)});
+        const auto out = run_alu_kernel(emitter, alu, 12, 3, 3, "dx9_constants", nullptr, nullptr, constants);
+        for (uint32_t c = 0; c < 4; ++c) {
+            assert(out[c] == 0);
+            assert(out[4+c] == 0x3f800000u);
+            assert(std::bit_cast<float>(out[8+c]) == float(c + 3));
+        }
+    }
 
     // 1b. DX9 multiply semantics: MUL, MULADD and DOT4 give 0 * x = 0 (also for x = inf), their IEEE
     //     variants keep NaN, and the *_CLAMPED transcendentals saturate. R2 is the missing attribute (0,0,0,1).
@@ -6593,6 +6678,7 @@ int main(int argc, char **argv) {
     test_array_shadow_and_cube_index();
     test_mova_without_register_draw();
     test_vertex_depth_invariance();
+    test_static_alu_registers();
     test_alu_contraction();
     test_exact_muladd_option();
     test_sin_cos_reduction();

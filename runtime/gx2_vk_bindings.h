@@ -11,6 +11,7 @@ class Recorder;
 struct Capacity { uint32_t images, samplers; };
 Capacity descriptor_capacity(const VkPhysicalDeviceVulkan12Properties &limits);
 bool fits_push_textures(const VkPhysicalDeviceVulkan12Properties &limits, Capacity capacity);
+bool prefer_push_descriptors(VkDriverId driver, std::string_view mode);
 
 // Slot references own the image view/sampler and its backing. Recorders keep
 // these references in their frame slots until the last GPU use completes.

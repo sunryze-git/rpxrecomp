@@ -311,6 +311,7 @@ struct PipelineSlot {
     Future future;
     bool from_archive{};
     abi::TextureBinding texture_binding{};
+    bool push_registers{};
     abi::InlineBlocks vs_inline{}, ps_inline{};
     PipelinePtr ready;
     bool settled{};
@@ -322,7 +323,8 @@ template<typename Stage> struct StageVariant {
 };
 struct PipelineSet {
     std::vector<abi::FetchLayout> fetch_formats;
-    std::array<StageVariant<TranslatedVs>,2> compiled_vs;
+    // A fragment shader can switch between packed slots and records as its sampler state changes.
+    std::array<std::array<StageVariant<TranslatedVs>,2>,2> compiled_vs;
     std::map<PipelineState, PipelineSlot> pipelines;
     uint64_t pipeline_epoch{};
     PipelineState last_state{};
@@ -505,6 +507,7 @@ template<class T> void append(std::string &key, const T &value) {
 }
 struct BytecodeMasks {
     uint16_t tex_mask{};
+    uint16_t shadow_mask{};
     uint8_t color_mask{};
     uint32_t param_mask{};
 };
@@ -557,6 +560,7 @@ BytecodeMasks scan_bytecode_masks(std::string_view code, bool is_vertex, bool re
                         if (is_vertex && unit >= 160 && unit < 176) unit -= 160;
                         if (register_draw && (top == 7 || top == 8 || top == 11 || top == 12)) continue;
                         if (unit < 16) m.tex_mask |= uint16_t(1u << unit);
+                        if (!is_vertex && unit < 16 && top >= 0x18) m.shadow_mask |= uint16_t(1u << unit);
                     }
                 }
             }
@@ -652,6 +656,12 @@ struct ShaderBytes {
         return blob;
     }
 };
+bool unorm_shadow_rrrr(const Texture &t) {
+    const uint32_t format = t.surface.format;
+    return (format == 5 || format == 0x11) && t.surface.dim == 1 && !t.surface.aa &&
+           component_swizzle(format, t.component_map) == 0;
+}
+
 StageInput stage_input(const State &s, Resources &resources, ShaderBytes &bytes, bool vertex) {
     const auto *regs = s.shader_regs;
     const uint32_t shader = vertex ? s.vertex_shader : s.pixel_shader, size_offset = vertex ? 0xd0 : 0xa4;
@@ -1783,8 +1793,6 @@ struct Raster::Impl {
             opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
             const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
             opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
-            if (direct && stage.reflection.caps.alu_vector_count)
-                opt.register_binding = device.cmd_push_descriptor_set ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
             layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
             opt.inline_blocks = layout.mask != 0;
             return opt;
@@ -1802,7 +1810,14 @@ struct Raster::Impl {
         if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
-        auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
+        // Packed image indices occupy both register addresses in the draw push constants.
+        slot.push_registers = device.push_registers && slot.texture_binding != abi::TextureBinding::PackedSlots;
+        const auto registers = slot.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
+        if (vs_opt.emitter == abi::SpirvEmitter::Direct && program.vs.reflection.caps.alu_vector_count)
+            vs_opt.register_binding = registers;
+        if (ps_opt.emitter == abi::SpirvEmitter::Direct && program.ps.reflection.caps.alu_vector_count)
+            ps_opt.register_binding = registers;
+        auto &vs = set.compiled_vs[vs_opt.omit_soft_border][vs_opt.register_binding == abi::RegisterBinding::Push];
         auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
@@ -1866,7 +1881,7 @@ struct Raster::Impl {
 
     static uint32_t pack_tex_sig(const Texture &t) {
         const bool cube_array = t.surface.dim == 3 && t.surface.depth > 6;
-        return (uint32_t(t.surface.format) << 8) | (uint32_t(cube_array) << 7) |
+        return (uint32_t(unorm_shadow_rrrr(t)) << 31) | (uint32_t(t.surface.format) << 8) | (uint32_t(cube_array) << 7) |
                (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
     }
 
@@ -1974,6 +1989,7 @@ struct Raster::Impl {
             auto vs_code = shader_bytes.get(vs_addr, vs_size, batch);
             auto ps_code = shader_bytes.get(ps_addr, ps_size, batch);
             const auto vs_masks = vs_code->usage(true, regs != nullptr);
+            const auto ps_masks = ps_code->usage(false, regs != nullptr);
             std::array<uint32_t,52> vs_reg_buf{};
             std::array<uint32_t,52> ps_reg_buf{};
             if (regs) {
@@ -2006,7 +2022,9 @@ struct Raster::Impl {
                 if (!ok) continue;
                 for (uint32_t pm = last.value->ps_tex_mask; pm; pm &= pm - 1) {
                     const unsigned i = std::countr_zero(pm);
-                    const auto vc = s.pixel_texture_set[i] ? resources.classify(s.pixel_textures[i]) : abi::ViewClass{};
+                    auto vc = s.pixel_texture_set[i] ? resources.classify(s.pixel_textures[i]) : abi::ViewClass{};
+                    if ((ps_masks.shadow_mask & (1u << i)) && s.pixel_texture_set[i])
+                        vc.unorm_shadow_rrrr = unorm_shadow_rrrr(s.pixel_textures[i]);
                     if (last.ps.views[i] != vc) { ok = false; break; }
                 }
                 if (!ok) continue;
@@ -2024,6 +2042,8 @@ struct Raster::Impl {
         for (unsigned i = 0; i < 16; ++i) {
             if (!(vs_masks.tex_mask & (1u << i))) vs.views[i] = {};
             if (!(ps_masks.tex_mask & (1u << i))) ps.views[i] = {};
+            if ((ps_masks.shadow_mask & (1u << i)) && s.pixel_texture_set[i])
+                ps.views[i].unorm_shadow_rrrr = unorm_shadow_rrrr(s.pixel_textures[i]);
         }
         std::array<abi::NumericClass, 8> numeric{};
         const uint8_t color_mask = uint8_t(ps_masks.color_mask | (dual ? 1u : 0u));
@@ -4171,18 +4191,17 @@ struct Raster::Impl {
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
-            // Compare reads, gathers, odd offsets and RESINFO still take their modes, LOD limits and 1D flag from
-            // the records.
+            // General comparisons still need the component map and the depth reference mode.
             const auto &uses = prog.ps.reflection.textures;
             if (std::none_of(uses.begin(),uses.end(),[](const auto &use) {
-                    return use.comparison || use.gather || use.half_offset || use.size_query || use.lod_query ||
+                    return (use.comparison && !use.view_class.unorm_shadow_rrrr) ||
+                           use.gather || use.half_offset || use.size_query || use.lod_query ||
                            use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
                            use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); }))
                 ps_textures = {};
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
-        // Without push descriptors these two fields may hold packed texture slots.
-        if (device.cmd_push_descriptor_set) {
+        if (slot.push_registers) {
             push.job_records = vs.alu_constants;
             push.compute_stage = ps.alu_constants;
         }
