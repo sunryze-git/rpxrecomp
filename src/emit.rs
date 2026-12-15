@@ -320,6 +320,25 @@ impl Emitter<'_> {
         }
     }
 
+    fn reservation_poll(&self, function: &Function, target: u32, addr: u32) -> bool {
+        let Some(bytes @ (8 | 12 | 16)) = addr.checked_sub(target) else {
+            return false;
+        };
+        // Entering the loop in the middle could bypass the load or comparison.
+        let mut words = [0; 5];
+        let code = &mut words[..=bytes as usize / 4];
+        for (pc, word) in (target..=addr).step_by(4).zip(code.iter_mut()) {
+            if pc != target && (pc == function.entry || function.labels.contains(&pc)) {
+                return false;
+            }
+            let Some(insn) = self.program.word(pc) else {
+                return false;
+            };
+            *word = insn;
+        }
+        ppc::polls_reserved_word(code)
+    }
+
     fn jump(&mut self, function: &Function, addr: u32, target: u32) -> String {
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
             let poll = if self.options.interrupt_tests {
@@ -335,7 +354,13 @@ impl Emitter<'_> {
             String::new()
         };
         if function.labels.contains(&target) {
-            format!("{barrier}goto L_{target:08X};")
+            let wait =
+                if self.options.interrupt_tests && self.reservation_poll(function, target, addr) {
+                    "ppc_spin_wait(); "
+                } else {
+                    ""
+                };
+            format!("{barrier}{wait}goto L_{target:08X};")
         } else if self.program.entries.contains(&target) {
             format!("{barrier}{SAVE} TAIL fn_{target:08X}(c);")
         } else {
@@ -1153,6 +1178,114 @@ mod tests {
         let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
         assert!(out.find("ppc_attention(c)").unwrap() < out.find("TAIL imp_0(c)").unwrap());
         assert!(!emit_all(&rpx).contains("ppc_attention"));
+    }
+
+    #[test]
+    fn a_busy_reservation_poll_can_wait_and_still_take_interrupts() {
+        // lwarx r3,0,r4, cmpwi r3,0, bne back, stwcx. r5,0,r4, bne back, blr
+        let rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x7C60_2028,
+                0x2C03_0000,
+                0x4082_FFF8,
+                0x7CA0_212D,
+                0x4082_FFF0,
+                0x4E80_0020,
+            ],
+        );
+        let out = emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true);
+        assert_eq!(out.matches("ppc_spin_wait(").count(), 1, "{out}");
+        assert!(!emit_all(&rpx).contains("ppc_spin_wait("));
+        crate::tests::run_c(&format!(
+            r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+static uint32_t mem[16];
+#define PPC_MEM_BASE ((uintptr_t)mem)
+#define sched_yield wait_for_release
+#include "ppc.h"
+uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+static unsigned interrupts, waits;
+void ppc_interrupt(PPCContext *c, uint32_t pc) {{
+    if (pc != 0x1008 || c->r[3] != 7 || c->cr[0] != 4) abort();
+    c->attention = 0;
+    ++interrupts;
+}}
+int wait_for_release(void) {{
+    if (++waits == 2) st32(16, 0);
+    return 0;
+}}
+#ifndef __linux__
+#define ppc_spin_wait() wait_for_release()
+#endif
+{out}
+int main(void) {{
+    PPCContext c = {{ .attention = 1 }};
+    c.r[4] = 16;
+    c.r[5] = 9;
+    st32(16, 7);
+    alarm(2);
+    fn_00001000(&c);
+    return interrupts != 1 || waits != 2 || c.r[3] != 0 || c.cr[0] != 2 || ld32(16) != 9;
+}}
+"#
+        ));
+    }
+
+    #[test]
+    fn only_short_loops_testing_the_reserved_word_for_zero_wait() {
+        let waits = |load, cmp, branch| {
+            // The first two instructions form the address before the reservation load.
+            let rpx = Rpx::from_code(
+                0x1000,
+                0x1000,
+                &[0x3C80_0001, 0x3884_0004, load, cmp, branch, 0x4E80_0020],
+            );
+            emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true).contains("ppc_spin_wait(")
+        };
+        let load = 0x7C60_2028;
+        let cmp = 0x2C03_0000;
+        let branch = 0x4082_FFF0;
+        assert!(waits(load, cmp, branch));
+        assert!(!waits(0x8064_0000, cmp, branch)); // lwz
+        assert!(!waits(load, 0x2C06_0000, branch)); // different register
+        assert!(!waits(load, 0x2C03_0001, branch)); // nonzero immediate
+        assert!(!waits(load, cmp, 0x4182_FFF0)); // beq
+        assert!(!waits(load, cmp, 0x4086_FFF0)); // different condition field
+        assert!(!waits(load, cmp, 0x4002_FFF0)); // also decrements CTR
+        assert!(!waits(load, cmp, 0x4082_FFF1)); // bnel (LK=1)
+        assert!(!waits(load, cmp, 0x4082_FFFC)); // skips the load
+    }
+
+    #[test]
+    fn a_poll_cannot_do_other_work_or_skip_the_reservation() {
+        let waits = |words: &[u32]| {
+            let rpx = Rpx::from_code(0x1000, 0x1000, words);
+            emit_with(&rpx, &BTreeMap::new(), &BTreeSet::new(), true).contains("ppc_spin_wait(")
+        };
+        // stw r6,0(r7) before lwarx is observable on every iteration.
+        assert!(!waits(&[
+            0x90C7_0000,
+            0x7C60_2028,
+            0x2C03_0000,
+            0x4082_FFF4,
+            0x4E80_0020,
+        ]));
+        // A branch into the comparison can bypass the load.
+        assert!(!waits(&[
+            0x4182_0008,
+            0x7C60_2028,
+            0x2C03_0000,
+            0x4082_FFF8,
+            0x4E80_0020,
+        ]));
+        // Loading over either address register can advance to another word.
+        for load in [0x7C60_1828, 0x7C63_2028] {
+            assert!(!waits(&[load, 0x2C03_0000, 0x4082_FFF8, 0x4E80_0020]));
+        }
     }
 
     #[test]
