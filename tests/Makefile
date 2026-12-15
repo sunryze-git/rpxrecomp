@@ -578,13 +578,57 @@ $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate
-check: check-shot-diff check-render-gate
+.PHONY: check-shot-diff check-render-gate check-compare-vtx
+check: check-shot-diff check-render-gate check-compare-vtx
 check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:
 	python3 render_gate_test.py
+	python3 conformance/regression_test.py
+	python3 conformance/functional_test.py
+	python3 conformance/downstream_test.py
+	python3 conformance/depth_use_test.py
+	python3 conformance/texture_use_test.py
+	python3 conformance/functional_report_test.py
+check-compare-vtx:
+	python3 compare_vtx_test.py
 
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h ../runtime/host_workers.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
+
+# Latte conformance (conformance/README.md): runs the generated suites on the host and compares them
+# bit for bit with console results from homebrew/gx2_conformance.rpx. Skips without results.
+# CONFORMANCE_DRIVERS lists NAME or NAME=ICD_JSON entries; empty uses the default Vulkan device.
+CONFORMANCE_RESULTS ?= $(BUILD)/conformance/console
+CONFORMANCE_DRIVERS ?=
+CONFORMANCE_REPORT ?= $(BUILD)/conformance/alu_report.md
+CONFORMANCE_TEX_REPORT ?= $(BUILD)/conformance/tex_report.md
+CONFORMANCE_VTX_REPORT ?= $(BUILD)/conformance/vtx_report.md
+.PHONY: check-conformance
+CONFORMANCE_CONFIGS = $(foreach n,$(or $(foreach d,$(CONFORMANCE_DRIVERS),$(firstword $(subst =, ,$(d)))),default),\
+    $(n)-direct $(n)-shaderc)
+CONFORMANCE_SUITES = $(basename $(notdir $(wildcard $(CONFORMANCE_RESULTS)/*.result)))
+CONFORMANCE_ALU = $(filter-out tex_% vtx_%,$(CONFORMANCE_SUITES))
+CONFORMANCE_TEX = $(filter tex_%,$(CONFORMANCE_SUITES))
+CONFORMANCE_VTX = $(filter vtx_%,$(CONFORMANCE_SUITES))
+check-conformance:
+	@if [ -z "$(CONFORMANCE_SUITES)" ]; then \
+		echo "check-conformance: no console results in $(CONFORMANCE_RESULTS), skipping"; exit 0; fi; \
+	set -e; \
+	$(MAKE) $(BUILD)/gx2_vk_raster_test; \
+	python3 conformance/gen_alu.py $(BUILD)/conformance/suites; \
+	python3 conformance/gen_tex.py $(BUILD)/conformance/suites; \
+	python3 conformance/gen_vtx.py $(BUILD)/conformance/suites; \
+	python3 conformance/run_host.py $(BUILD)/gx2_vk_raster_test $(BUILD)/conformance/suites $(BUILD)/conformance/host \
+		--console $(CONFORMANCE_RESULTS) \
+		$(foreach d,$(CONFORMANCE_DRIVERS),--driver $(d)) $(foreach s,$(CONFORMANCE_SUITES),--suite $(s)); \
+	$(if $(CONFORMANCE_ALU),python3 conformance/compare.py $(BUILD)/conformance/suites $(CONFORMANCE_RESULTS) \
+		$(BUILD)/conformance/host $(CONFORMANCE_REPORT) $(foreach s,$(CONFORMANCE_ALU),--suite $(s)) \
+		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));) \
+	$(if $(CONFORMANCE_TEX),python3 conformance/compare_tex.py $(BUILD)/conformance/suites $(CONFORMANCE_RESULTS) \
+		$(BUILD)/conformance/host $(CONFORMANCE_TEX_REPORT) $(foreach s,$(CONFORMANCE_TEX),--suite $(s)) \
+		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));) \
+	$(if $(CONFORMANCE_VTX),python3 conformance/compare_vtx.py $(BUILD)/conformance/suites $(CONFORMANCE_RESULTS) \
+		$(BUILD)/conformance/host $(CONFORMANCE_VTX_REPORT) $(foreach s,$(CONFORMANCE_VTX),--suite $(s)) \
+		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)

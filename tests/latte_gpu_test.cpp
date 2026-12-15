@@ -10,6 +10,7 @@
 #include "avm.h"
 #include <cassert>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <functional>
@@ -24,6 +25,18 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 void check_pipeline_archive(gx2::vk::Device &);
+namespace {
+using ProfileClock = std::chrono::steady_clock;
+const bool profile_conformance = std::getenv("RECOMP_CONFORMANCE_PROFILE") != nullptr;
+
+ProfileClock::time_point profile_start() {
+    return profile_conformance ? ProfileClock::now() : ProfileClock::time_point{};
+}
+
+long long profile_ns(ProfileClock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - start).count();
+}
+}
 #ifdef GX2_TEST_WRAP_PIPELINE
 #include <condition_variable>
 #include <utility>
@@ -164,7 +177,10 @@ extern "C" shaderc_compilation_result_t __wrap_shaderc_compile_into_spv(shaderc_
         source = "#version 460\n#error raster_fixture_rejected_ps\n";
         size = std::strlen(source);
     }
-    return __real_shaderc_compile_into_spv(compiler,source,size,kind,file,entry,options);
+    const auto start = profile_start();
+    auto result = __real_shaderc_compile_into_spv(compiler,source,size,kind,file,entry,options);
+    if (profile_conformance) printf("GX2BUILD shaderc %lld\n",profile_ns(start));
+    return result;
 }
 extern "C" decltype(vmaCreateBufferWithAlignment) __real_vmaCreateBufferWithAlignment;
 extern "C" VkResult __wrap_vmaCreateBufferWithAlignment(VmaAllocator allocator, const VkBufferCreateInfo *info,
@@ -261,7 +277,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
             assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[] { return !hold_optimization; }));
         }
     }
+    const auto start = profile_start();
     const auto result = __real_vkCreateGraphicsPipelines(device,cache,count,info,alloc,out);
+    if (profile_conformance) printf("GX2BUILD pipeline %lld\n",profile_ns(start));
     if (optimize && result == VK_SUCCESS) {
         optimized_pipeline = out[0];
     }
@@ -299,7 +317,7 @@ std::vector<Process *> procs;
 std::unique_ptr<gx2::Backend> gpu;
 bool shutdown_owner_teardown{};
 std::atomic<unsigned> mapped_calls{};
-bool lookup_window{}, mem1_alias{}, depth_window{};
+bool lookup_window{}, mem1_alias{}, depth_window{}, conformance_window{};
 constexpr uint32_t target = 0x10000, vs = 0x1000, ps = 0x1200, fs = 0x1400, positions = 0x2000;
 alignas(4096) uint8_t low_ram[0x50000];
 uint8_t *ram = low_ram;
@@ -3953,6 +3971,631 @@ void hardware_measurements(latte::Processor &cp) {
     hw::ld_odd_offsets();
     hw::mirror_once_borders();
     hw::mip_half_texel_offsets();
+}
+
+// Runs a suite from tests/conformance through the translator and the raster path and writes the
+// result file the compare tool reads. Suite and result words are little endian GPU memory images.
+namespace conformance {
+constexpr uint32_t program = 0x200000, blank_program = 0x210000, output = 0x800000, inputs = 0x1000000;
+constexpr uint64_t input_end = 0x10000000;
+
+uint32_t crc32(const std::vector<uint8_t> &data) {
+    uint32_t crc = 0xffffffff;
+    for (uint8_t byte : data) {
+        crc ^= byte;
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+    return ~crc;
+}
+
+struct Reader {
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+    const uint8_t *take(size_t bytes) {
+        if (pos + bytes > data.size()) throw std::runtime_error("truncated suite");
+        pos += bytes;
+        return data.data() + pos - bytes;
+    }
+    uint32_t next() { uint32_t v; std::memcpy(&v,take(4),4); return v; }
+};
+
+gx2::Surface surface(uint32_t address, uint32_t width, uint32_t height, uint32_t format, uint32_t tile = 1) {
+    gx2::Surface s{};
+    s.image = address;
+    s.dim = 1;
+    s.mip_levels = s.depth = 1;
+    s.width = width;
+    s.height = height;
+    s.format = format;
+    s.tile_mode = tile;
+    gx2::calc_surface(s);
+    return s;
+}
+
+auto features() {
+    auto &stats = latte::feature_stats();
+    std::lock_guard guard(stats.lock);
+    return stats.features;
+}
+
+void write_ps(gx2::ShaderRegisters &regs, uint32_t address, const uint8_t *words, uint32_t count) {
+    std::memcpy(ram+address,words,count*4);
+    regs.ps_size = count*4;
+}
+
+// Elements per row, rows and slices of one mip level, as tests/conformance/latte.py lays them out.
+std::array<uint32_t,3> level_extent(const gx2::Surface &s, uint32_t level) {
+    const uint32_t dim = s.dim;
+    uint32_t w = std::max<uint32_t>(uint32_t(s.width) >> level, 1);
+    uint32_t h = dim == 0 || dim == 4 ? 1 : std::max<uint32_t>(uint32_t(s.height) >> level, 1);
+    const uint32_t slices = dim == 2 ? std::max<uint32_t>(uint32_t(s.depth) >> level, 1) : uint32_t(s.depth);
+    if (gx2::is_block_compressed(s.format)) w = (w + 3) / 4, h = (h + 3) / 4;
+    return {w, h, slices};
+}
+
+// Version 2 textures: each level, slice and row tightly packed, stored here in the surface's layout.
+std::vector<gx2::Surface> load_textures(Reader &suite, uint32_t count, gx2::vk::Resources &resources) {
+    std::vector<gx2::Surface> out;
+    for (uint32_t i = 0, address = inputs; i < count; ++i) {
+        gx2::Surface s{};
+        s.dim = suite.next();
+        s.format = suite.next();
+        s.width = suite.next();
+        s.height = suite.next();
+        s.depth = suite.next();
+        s.mip_levels = suite.next();
+        s.tile_mode = suite.next();
+        const uint32_t size = suite.next();
+        const uint8_t *data = suite.take((size + 3) & ~3u);
+        s.image = address;
+        gx2::calc_surface(s);
+        if (s.mip_levels > 1) s.mipmaps = address + s.mip_offsets[0];
+        const uint32_t total = s.mip_levels > 1 ? uint32_t(s.mip_offsets[0]) + uint32_t(s.mipmap_size) : uint32_t(s.image_size);
+        if (uint64_t(address) + total > input_end) throw std::runtime_error("suite textures do not fit");
+        const uint32_t bytes = gx2::format_bits(s.format) / 8;
+        size_t pos = 0;
+        for (uint32_t level = 0; level < s.mip_levels; ++level) {
+            const auto [w, h, slices] = level_extent(s, level);
+            const size_t level_slice = size_t(w) * h * bytes;
+            for (uint32_t slice = 0; slice < slices; ++slice, pos += level_slice) {
+                if (pos + level_slice > size) throw std::runtime_error("short texture data");
+                gx2::write_level(s, level, slice, std::vector<uint8_t>(data + pos, data + pos + level_slice));
+            }
+        }
+        if (pos != size) throw std::runtime_error("texture data size");
+        resources.invalidate(address, total);
+        out.push_back(s);
+        address += (total + 0xffff) & ~0xffffu;
+    }
+    return out;
+}
+
+std::vector<uint8_t> read_all(const char *path) {
+    std::vector<uint8_t> data;
+    FILE *file = fopen(path,"rb");
+    if (!file) throw std::runtime_error(std::string("cannot read ") + path);
+    uint8_t buffer[65536];
+    for (size_t n; (n = fread(buffer,1,sizeof buffer,file)) > 0;) data.insert(data.end(),buffer,buffer+n);
+    fclose(file);
+    return data;
+}
+
+// Version 3 runs on the command processor: each case replays the GX2 command words the console
+// recorded for it, with every console address moved to the host copy of its object.
+struct ConsoleCase {
+    uint32_t status;
+    std::vector<uint32_t> fetch, commands, segments, addresses;
+};
+
+std::vector<uint32_t> take_words(Reader &r) {
+    const uint32_t n = r.next();
+    const uint8_t *p = r.take(size_t(n)*4);
+    std::vector<uint32_t> out(n);
+    std::memcpy(out.data(),p,size_t(n)*4);
+    return out;
+}
+
+std::vector<ConsoleCase> read_console(const char *path, uint32_t crc, uint32_t case_count,
+                                      std::vector<uint32_t> &context) {
+    Reader r{read_all(path)};
+    if (std::memcmp(r.take(4),"GX2R",4) || r.next() != 3) throw std::runtime_error("not a version 3 result");
+    if (r.next() != case_count || r.next() != crc) throw std::runtime_error("console result is for another suite");
+    context = take_words(r);
+    if (context.size() != 0x400) throw std::runtime_error("console context size");
+    std::vector<ConsoleCase> cases(case_count);
+    for (auto &c : cases) {
+        c.status = r.next();
+        const uint32_t width = r.next(), height = r.next();
+        r.take(size_t(width)*height*16);
+        const uint32_t bytes = r.next();
+        r.take((size_t(bytes) + 3) & ~size_t(3));
+        c.fetch = take_words(r);
+        c.commands = take_words(r);
+        c.segments = take_words(r);
+        c.addresses = take_words(r);
+    }
+    return cases;
+}
+
+struct Relocation {
+    struct Object { uint32_t console, size, host; };
+    std::vector<Object> objects;
+    std::vector<uint32_t> missed;
+    bool byte(uint32_t &v) const {
+        for (const auto &o : objects)
+            if (o.console && v >= o.console && v - o.console < o.size) {
+                v = o.host + (v - o.console);
+                return true;
+            }
+        return false;
+    }
+    // A byte address whose low bits select a byte swap.
+    void tagged(uint32_t &v, uint32_t tag_mask) {
+        uint32_t a = v & ~tag_mask;
+        if (!v) return;
+        if (byte(a)) v = a | (v & tag_mask);
+        else missed.push_back(v);
+    }
+    void shifted(uint32_t &v, bool shader = false) {
+        if (!v) return;
+        uint32_t a = v << 8;
+        if (v < (1u << 24) && byte(a)) v = a >> 8;
+        else if (shader) v = input_end >> 8;
+        else missed.push_back(v);
+    }
+};
+
+bool address_register(uint32_t reg) {
+    return reg == 0x2800C || (reg >= 0x28040 && reg < 0x28060) || (reg >= 0x280C0 && reg < 0x28100) || reg == 0x28840 ||
+           reg == 0x28858 || reg == 0x2886C || reg == 0x28880 || reg == 0x28894 ||
+           (reg >= 0x28AD8 && reg <= 0x28B08 && (reg - 0x28AD8) % 16 == 0);
+}
+
+// Moves the address fields of the packets GX2 writes. Throws on packet types GX2 does not write.
+void relocate(std::vector<uint32_t> &words, Relocation &rel) {
+    for (size_t i = 0; i < words.size();) {
+        const uint32_t header = words[i], type = header >> 30;
+        if (type == 2) {
+            ++i;
+            continue;
+        }
+        if (header == 0x2010 && i + 1 < words.size() && words[i+1] == 0x8000) {
+            // GX2 waits for idle before switching shader mode or ring buffers.
+            i += 2;
+            continue;
+        }
+        if (type != 3) throw std::runtime_error("unsupported console type 0 or 1 packet");
+        const uint32_t n = ((header >> 16) & 0x3FFF) + 1, op = (header >> 8) & 0xFF;
+        if (i + 1 + n > words.size()) throw std::runtime_error("truncated console packet");
+        uint32_t *b = words.data() + i + 1;
+        switch (op) {
+        case 0x68: // SET_CONFIG_REG: ES and GS ring bases, in units of 256 bytes.
+            for (uint32_t j = 1; j < n; ++j) {
+                const uint32_t reg = 0x8000 + (b[0] & 0xFFFF)*4 + 4*(j-1);
+                if (reg == 0x8C40 || reg == 0x8C48) rel.shifted(b[j]);
+            }
+            break;
+        case 0x69:
+            for (uint32_t j = 1; j < n; ++j) {
+                const uint32_t reg = 0x28000 + (b[0] & 0xFFFF)*4 + 4*(j-1);
+                if (address_register(reg)) rel.shifted(b[j], reg == 0x28840 || reg == 0x28858);
+            }
+            break;
+        case 0x6D: // SET_RESOURCE: vertex buffers hold a byte address, textures two shifted ones.
+            for (uint32_t r = 0; 1 + 7*r + 7 <= n; ++r) {
+                uint32_t *w = b + 1 + 7*r;
+                if (w[6] >> 30 == 3) rel.tagged(w[0],0);
+                else rel.shifted(w[2]), rel.shifted(w[3]);
+            }
+            break;
+        case 0x72: if (n >= 2) rel.shifted(b[1]); break;
+        case 0x34:
+            if (n >= 4) {
+                if (b[0] & 1) rel.tagged(b[1],3);
+                if (((b[0] >> 1) & 3) == 2) rel.tagged(b[3],3);
+            }
+            break;
+        case 0x27: if (n >= 2) rel.tagged(b[1],0); break;
+        case 0x3B: if (n >= 2) rel.tagged(b[1],3); break;
+        case 0x3C: if (n >= 2 && (b[0] & 16)) rel.tagged(b[1],3); break;
+        case 0x3D: rel.tagged(b[0],3); break;
+        case 0x43: if (n >= 3) rel.shifted(b[2]); break;
+        case 0x46: if (n >= 2) rel.tagged(b[1],7); break;
+        case 0x47: if (n >= 2) rel.tagged(b[1],7); break;
+        case 0x32: case 0x3F: throw std::runtime_error("console command words call another list");
+        }
+        i += 1 + n;
+    }
+}
+
+// GX2 binds internal programs for SPECIAL_RESOLVE_BOX. The renderer resolves CB0 to CB1
+// without fetching either program. An ordinary draw must never use a missing program.
+void replay_draw(latte::Processor &cp) {
+    if (cp.last_draw.vertex == input_end || cp.last_draw.pixel == input_end) {
+        if (((cp.reg(0x28808) >> 4) & 7) != 7 || !cp.last_draw.primitive)
+            throw std::invalid_argument("unrelocated shader address");
+        std::printf("GX2 replay: fixed-function box resolve with internal shaders\n");
+    }
+    latte::render_draw(cp);
+}
+
+// Runs one display list's words and waits like GX2DrawDone. Returns the CP error, if any.
+const char *replay(latte::Processor &cp, const uint32_t *words, size_t count) {
+    std::vector<uint8_t> bytes(count*4);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t be = __builtin_bswap32(words[i]);
+        std::memcpy(bytes.data() + 4*i,&be,4);
+    }
+    uint64_t stamp;
+    if (count && !cp.submit(bytes,0x20000000,stamp)) return cp.error ? cp.error : "submission refused";
+    for (unsigned k = 0; k < 10000; ++k) {
+        const auto r = cp.pump(4096);
+        if (r == latte::Result::Fault) return cp.error ? cp.error : "fault";
+        if (r == latte::Result::Idle) break;
+        if (r == latte::Result::Waiting) gx2::renderer().submit_work(true);
+    }
+    if (cp.retired != cp.submitted) return "command processor did not retire the list";
+    frame = uint32_t(cp.retired);
+    gx2::renderer().submit_work(true);
+    cp.publish_completed_writes();
+    return nullptr;
+}
+
+void load_context(latte::Processor &cp, const std::vector<uint32_t> &context) {
+    std::vector<uint32_t> packet{0xC0006900u | (uint32_t(context.size()) << 16), 0};
+    packet.insert(packet.end(),context.begin(),context.end());
+    if (const char *error = replay(cp,packet.data(),packet.size()))
+        throw std::runtime_error(std::string("context load: ") + error);
+}
+
+void run_vtx(latte::Processor &cp, Reader &suite, const char *console_path, const char *result_path,
+             const char *notes_path) {
+    if (!console_path || !*console_path) throw std::runtime_error("version 3 suites need RECOMP_CONFORMANCE_CONSOLE");
+    const uint32_t blob_count = suite.next(), case_count = suite.next();
+    suite.take(32);
+    std::vector<std::pair<const uint8_t *,uint32_t>> blobs;
+    for (uint32_t i = 0; i < blob_count; ++i) {
+        const uint32_t size = suite.next();
+        blobs.emplace_back(suite.take((size_t(size) + 3) & ~size_t(3)),size);
+    }
+    const uint32_t crc = crc32(suite.data);
+    std::vector<uint32_t> context;
+    const auto console = read_console(console_path,crc,case_count,context);
+    auto &backend = gx2::renderer();
+
+    FILE *results = fopen(result_path,"wb");
+    FILE *notes = notes_path && *notes_path ? fopen(notes_path,"w") : nullptr;
+    if (!results) throw std::runtime_error(std::string("cannot write ") + result_path);
+    auto put_words = [&](const std::vector<uint32_t> &w) {
+        const uint32_t n = uint32_t(w.size());
+        fwrite(&n,4,1,results);
+        fwrite(w.data(),4,w.size(),results);
+    };
+    const uint32_t header[] = {0x52325847, 3, case_count, crc};
+    fwrite(header,1,sizeof header,results);
+    load_context(cp,context);
+    put_words(context);
+
+    // Objects go to fresh host pages each case, so no case reads what an earlier one left.
+    uint32_t next = inputs;
+    auto place = [&](uint32_t size) {
+        size = (std::max(size,1u) + 0xFFF) & ~0xFFFu;
+        if (uint64_t(next) + size > input_end) next = inputs;
+        if (uint64_t(next) + size > input_end) throw std::runtime_error("case does not fit the input window");
+        const uint32_t at = next;
+        next += size;
+        return at;
+    };
+    for (uint32_t n = 0; n < case_count; ++n) {
+        const std::string name(reinterpret_cast<const char *>(suite.take(48)));
+        const uint32_t width = suite.next(), height = suite.next(), slot_count = suite.next(), read_count = suite.next();
+        const uint8_t *slots = suite.take(size_t(slot_count)*12), *reads = suite.take(size_t(read_count)*12);
+        suite.take(12);
+        const uint32_t stream_count = suite.next(), fs_count = suite.next();
+        suite.take(size_t(stream_count)*32);
+        const uint8_t *fs_words = suite.take(size_t(fs_count)*4);
+        suite.take(57*4);
+        const uint32_t vs_count = suite.next();
+        const uint8_t *vs_words = suite.take(size_t(vs_count)*4);
+        suite.take(41*4);
+        const uint32_t ps_count = suite.next();
+        const uint8_t *ps_words = suite.take(size_t(ps_count)*4);
+        const uint32_t op_count = suite.next();
+        const uint8_t *ops = suite.take(size_t(op_count)*4);
+        const ConsoleCase &cc = console[n];
+        auto word = [](const uint8_t *p, uint32_t i) { uint32_t v; std::memcpy(&v,p+4*i,4); return v; };
+
+        // Slots, then the fetch, vertex and pixel programs and the target, as the console lists them.
+        Relocation rel;
+        std::vector<uint32_t> sizes;
+        for (uint32_t i = 0; i < slot_count; ++i) sizes.push_back(word(slots,3*i));
+        const bool gx2_fetch = !cc.fetch.empty();
+        sizes.push_back(uint32_t(gx2_fetch ? cc.fetch.size() : fs_count)*4);
+        sizes.push_back(vs_count*4);
+        sizes.push_back(ps_count*4);
+        const bool custom = op_count >= 3 && word(ops,0) == 21;
+        const uint32_t format = custom ? word(ops,1) : 0x122;
+        const uint32_t tile = custom ? word(ops,2) : 1;
+        if (tile != 1 && tile != 2 && tile != 4) throw std::runtime_error("unsupported target tiling");
+        const uint32_t pixel_bytes = gx2::format_bits(format) / 8;
+        if (pixel_bytes != 4 && pixel_bytes != 8 && pixel_bytes != 16)
+            throw std::runtime_error("unsupported conformance color format");
+        auto target = surface(0,width ? width : 8,height ? height : 8,format,tile);
+        sizes.push_back(target.image_size);
+        if (cc.addresses.size() != sizes.size()) throw std::runtime_error("console address count");
+        for (size_t i = 0; i < sizes.size(); ++i) rel.objects.push_back({cc.addresses[i],sizes[i],place(sizes[i])});
+        auto host = [&](size_t i) { return rel.objects[i].host; };
+        for (uint32_t i = 0; i < slot_count; ++i) {
+            const uint32_t size = word(slots,3*i), blob = word(slots,3*i+1), fill = word(slots,3*i+2);
+            for (uint32_t k = 0; k + 4 <= size; k += 4) std::memcpy(ram+host(i)+k,&fill,4);
+            if (blob != 0xFFFFFFFF) {
+                if (blob >= blobs.size() || blobs[blob].second > size) throw std::runtime_error("bad slot blob");
+                std::memcpy(ram+host(i),blobs[blob].first,blobs[blob].second);
+            }
+        }
+        if (gx2_fetch) std::memcpy(ram+host(slot_count),cc.fetch.data(),cc.fetch.size()*4);
+        else std::memcpy(ram+host(slot_count),fs_words,size_t(fs_count)*4);
+        std::memcpy(ram+host(slot_count+1),vs_words,size_t(vs_count)*4);
+        std::memcpy(ram+host(slot_count+2),ps_words,size_t(ps_count)*4);
+        target.image = host(slot_count+3);
+        std::memset(ram+target.image,0xCD,target.image_size);
+        for (const auto &o : rel.objects) backend.invalidate(0x1FF,o.host,o.size);
+
+        auto commands = cc.commands;
+        uint32_t status = cc.status;
+        const auto before = features();
+        try {
+            relocate(commands,rel);
+        } catch (const std::runtime_error &e) {
+            if (!status) status = 3;
+            if (notes) fprintf(notes,"%u\t%s\thost error: %s\n",n,name.c_str(),e.what());
+        }
+        for (uint32_t v : rel.missed)
+            if (notes) fprintf(notes,"%u\t%s\tunrelocated address %08X\n",n,name.c_str(),v);
+        const auto start = profile_start();
+        if (!status) {
+            size_t pos = 0;
+            for (uint32_t count : cc.segments) {
+                if (pos + count > commands.size()) throw std::runtime_error("console segment size");
+                const char *error = nullptr;
+                try {
+                    error = replay(cp,commands.data() + pos,count);
+                } catch (const std::logic_error &e) {
+                    error = e.what();
+                }
+                pos += count;
+                if (error) {
+                    status = 3;
+                    if (notes) fprintf(notes,"%u\t%s\thost error: %s\n",n,name.c_str(),error);
+                    cp.reset();
+                    load_context(cp,context);
+                    break;
+                }
+            }
+        }
+        if (profile_conformance) printf("GX2REPLAY %u %zu %lld\n",n,cc.segments.size(),profile_ns(start));
+        for (const auto &[key,total] : features()) {
+            auto it = before.find(key);
+            if (it != before.end() && it->second == total) continue;
+            // An unsupported attachment skips the draw and leaves the initial fill in RAM.
+            if (custom && !status && key.first == "color format") status = 3;
+            if (notes) fprintf(notes,"%u\t%s\t%s %X\n",n,name.c_str(),key.first.c_str(),key.second);
+        }
+
+        backend.store_surfaces(target.image,target.image_size);
+        const uint32_t head[] = {status, width, height};
+        fwrite(head,1,sizeof head,results);
+        if (width && height) {
+            uint32_t w, h;
+            const auto rows = gx2::read_level(target,0,0,w,h);
+            if (rows.size() != size_t(width)*height*pixel_bytes) throw std::runtime_error("short target readback");
+            if (pixel_bytes == 16) fwrite(rows.data(),1,rows.size(),results);
+            else {
+                std::vector<uint8_t> packed(size_t(width)*height*16);
+                for (size_t i = 0; i < size_t(width)*height; ++i)
+                    std::memcpy(packed.data()+i*16,rows.data()+i*pixel_bytes,pixel_bytes);
+                fwrite(packed.data(),1,packed.size(),results);
+            }
+        }
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < read_count; ++i) total += word(reads,3*i+2);
+        fwrite(&total,4,1,results);
+        for (uint32_t i = 0; i < read_count; ++i) {
+            const uint32_t slot = word(reads,3*i), offset = word(reads,3*i+1), bytes = word(reads,3*i+2);
+            if (slot >= slot_count || offset > sizes[slot] || bytes > sizes[slot] - offset)
+                throw std::runtime_error("bad readback");
+            fwrite(ram+host(slot)+offset,1,bytes,results);
+        }
+        static const uint8_t zeros[4]{};
+        fwrite(zeros,1,-total & 3,results);
+        std::vector<uint32_t> fetch_used(gx2_fetch ? cc.fetch : std::vector<uint32_t>{});
+        put_words(fetch_used);
+        put_words(commands);
+        put_words(cc.segments);
+        std::vector<uint32_t> addresses;
+        for (const auto &o : rel.objects) addresses.push_back(o.host);
+        put_words(addresses);
+        if (tile != 1 || (cp.reg(0x28A40) & 3)) load_context(cp,context);
+    }
+    fclose(results);
+    if (notes) fclose(notes);
+    printf("conformance: %u cases from version 3 suite written to %s\n",case_count,result_path);
+}
+
+void run(latte::Processor &cp, const char *suite_path, const char *result_path, const char *notes_path,
+         const char *console_path) {
+    Reader suite{read_all(suite_path)};
+    conformance_window = true;
+    if (std::memcmp(suite.take(4),"GX2S",4)) throw std::runtime_error("not a suite");
+    const uint32_t version = suite.next();
+    const bool benchmark = std::getenv("RECOMP_CONFORMANCE_TIMINGS") != nullptr;
+    if (version == 3 && benchmark) throw std::runtime_error("timings require an ALU or texture suite");
+    if (version == 3) return run_vtx(cp,suite,console_path,result_path,notes_path);
+    if (version != 1 && version != 2) throw std::runtime_error("unknown suite version");
+    const uint32_t blob_count = suite.next(), case_count = suite.next();
+    suite.take(32);
+
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder rec(device);
+    gx2::vk::Resources resources(device,rec);
+    gx2::vk::Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{}, blank_regs{};
+    if (benchmark) {
+        if (!device.timestamp_bits || !std::getenv("RECOMP_LATTE_FRAME_STATS"))
+            throw std::runtime_error("timings require GPU timestamps and RECOMP_LATTE_FRAME_STATS");
+        rec.enable_timings();
+    }
+    auto state = triangle_state(regs);
+    // Like the console runner's VS: the position in R1 goes to PARAM0 as well as POS0.
+    constexpr uint32_t position_vs = vs + 0x100;
+    gpu_word(position_vs,0); gpu_word(position_vs+4,0x13u << 23);
+    gpu_word(position_vs+8,(2 << 13) | (1 << 15));
+    gpu_word(position_vs+12,(0x27u << 23) | (1 << 3) | (2 << 6) | (3 << 9));
+    gpu_word(position_vs+16,60 | (1 << 13) | (1 << 15));
+    gpu_word(position_vs+20,(0x28u << 23) | (1u << 21) | (1 << 3) | (4 << 6) | (5 << 9));
+    state.vertex_shader = position_vs;
+    regs.vs_size = 24;
+    regs.vs[4] = 0xffffff8a;
+    std::vector<gx2::Surface> blobs;
+    if (version == 2) blobs = load_textures(suite,blob_count,resources);
+    for (uint32_t i = 0, address = inputs; version == 1 && i < blob_count; ++i) {
+        const uint32_t format = suite.next(), width = suite.next(), height = suite.next(), words = suite.next();
+        const uint8_t *data = suite.take(size_t(words)*4);
+        if (words != width*height*4) throw std::runtime_error("unsupported input format");
+        auto s = surface(address,width,height,format);
+        for (uint32_t y = 0; y < height; ++y) std::memcpy(ram+address+y*s.pitch*16,data+y*width*16,width*16);
+        resources.invalidate(address,s.image_size);
+        blobs.push_back(s);
+        address += (s.image_size + 0xffff) & ~0xffffu;
+    }
+
+    // Fills the target with 0xCDCDCDCD like the console runner, so pixels the case leaves alone show.
+    const uint32_t blank[] = {2, (8u << 26) | (4u << 18), 0, hw::export_rgba,
+                              hw::alu_w0(253,0,248,0,false), hw::alu_op2(0x19,0,0), hw::alu_w0(253,0,248,0,false), hw::alu_op2(0x19,0,1),
+                              hw::alu_w0(253,0,248,0,false), hw::alu_op2(0x19,0,2), hw::alu_w0(253,0,248,0,true), hw::alu_op2(0x19,0,3),
+                              0xCDCDCDCDu, 0};
+    std::memcpy(ram+blank_program,blank,sizeof blank);
+    blank_regs.ps_size = sizeof blank;
+    blank_regs.vs_size = regs.vs_size;
+    blank_regs.fs_size = regs.fs_size;
+    blank_regs.vs[16] = regs.vs[16];
+    blank_regs.vs[4] = regs.vs[4];
+    // Border colors per sampler unit, as the console runner sets them with GX2SetPixelSamplerBorderColor.
+    std::array<uint32_t,16*4> borders{};
+    regs.ps_borders = borders.data();
+    // GX2InitSampler(CLAMP, POINT), which the console runner gives every bound unit first.
+    constexpr uint32_t default_sampler[3] = {2 | (2 << 3) | (2 << 6), 0x3ffu << 10, 0x80000000u};
+
+    FILE *results = fopen(result_path,"wb");
+    FILE *notes = notes_path && *notes_path ? fopen(notes_path,"w") : nullptr;
+    if (!results) throw std::runtime_error(std::string("cannot write ") + result_path);
+    const uint32_t header[] = {0x52325847, 1, case_count, crc32(suite.data)};
+    fwrite(header,1,sizeof header,results);
+    for (uint32_t n = 0; n < case_count; ++n) {
+        const std::string name(reinterpret_cast<const char *>(suite.take(48)));
+        const uint32_t width = suite.next(), height = suite.next(), format = suite.next();
+        // Version 1: the input blob of units 0 and 1. Version 2: the binding and sampler counts.
+        const uint32_t used[2] = {suite.next(), suite.next()};
+        uint32_t ps_regs[9];
+        for (auto &r : ps_regs) r = suite.next();
+        const uint8_t *bindings = version == 2 ? suite.take(size_t(used[0])*32) : nullptr;
+        const uint8_t *samplers = version == 2 ? suite.take(size_t(used[1])*32) : nullptr;
+        const uint32_t count = suite.next();
+        const uint8_t *words = suite.take(size_t(count)*4);
+
+        auto &out = state.color_buffers[0].surface;
+        out = surface(output,width,height,format);
+        state.viewport[2] = float(width);
+        state.viewport[3] = float(height);
+        state.pixel_shader = blank_program;
+        state.shader_regs = &blank_regs;
+        std::fill(std::begin(state.pixel_texture_set),std::end(state.pixel_texture_set),false);
+        raster.draw(state,4,3,0,0,0,1);
+
+        write_ps(regs,program,words,count);
+        for (unsigned i = 0; i < 6; ++i) regs.ps[i] = ps_regs[i];
+        for (unsigned i = 0; i < 3; ++i) regs.ps[37+i] = ps_regs[6+i];
+        state.pixel_shader = program;
+        state.shader_regs = &regs;
+        for (unsigned i = 0; version == 1 && i < 2; ++i) {
+            if (used[i] >= blobs.size()) continue;
+            auto &tex = state.pixel_textures[i];
+            tex.surface = blobs[used[i]];
+            tex.view_num_mips = tex.view_num_slices = 1;
+            tex.component_map = 0x00010203;
+            state.pixel_texture_set[i] = true;
+        }
+        for (uint32_t i = 0; version == 2 && i < used[0]; ++i) {
+            uint32_t b[8];
+            std::memcpy(b,bindings+32*i,32);
+            if (b[0] >= 16 || b[1] >= blobs.size()) throw std::runtime_error("bad texture binding");
+            auto &tex = state.pixel_textures[b[0]];
+            tex = {};
+            tex.surface = blobs[b[1]];
+            if (b[2]) tex.surface.format = b[2];
+            const uint32_t mips = tex.surface.mip_levels, dim = tex.surface.dim, depth = tex.surface.depth;
+            tex.view_first_mip = b[3];
+            tex.view_num_mips = b[4] ? b[4] : mips - b[3];
+            tex.view_first_slice = b[5];
+            tex.view_num_slices = b[6] ? b[6] : dim == 2 ? 1 : depth - b[5];
+            tex.component_map = b[7];
+            state.pixel_texture_set[b[0]] = true;
+            std::copy(std::begin(default_sampler),std::end(default_sampler),state.pixel_samplers[b[0]]);
+        }
+        borders.fill(0);
+        for (uint32_t i = 0; version == 2 && i < used[1]; ++i) {
+            uint32_t v[8];
+            std::memcpy(v,samplers+32*i,32);
+            if (v[0] >= 16) throw std::runtime_error("bad sampler unit");
+            std::copy(v+1,v+4,state.pixel_samplers[v[0]]);
+            std::copy(v+4,v+8,borders.begin()+4*v[0]);
+        }
+        const auto before = features();
+        // A renderer error fails only its case: status 3, the target as the blank draw left it.
+        uint32_t case_status = 0;
+        try {
+            if (benchmark) {
+                raster.flush();
+                rec.finish(true);
+                rec.take_activity();
+            }
+            // Separate the first use of this state from repeated batches.
+            for (unsigned pass = 0; pass < (benchmark ? 10u : 1u); ++pass) {
+                const unsigned draws = pass ? 8 : 1;
+                using Clock = std::chrono::steady_clock;
+                const auto start = benchmark ? Clock::now() : Clock::time_point{};
+                for (unsigned i = 0; i < draws; ++i) raster.draw(state,4,3,0,0,0,1);
+                raster.flush();
+                if (!benchmark) break;
+                const auto recorded = Clock::now();
+                rec.finish(true);
+                const auto finished = Clock::now();
+                const auto activity = rec.take_activity();
+                using Ns = std::chrono::duration<double,std::nano>;
+                printf("GX2TIME %u %u %u %.0f %.0f %.0f %llu %llu %.0f %.0f\n",n,pass,draws,
+                       Ns(recorded-start).count(),Ns(finished-start).count(),activity.gpu_ms*1e6,
+                       (unsigned long long)activity.gpu_batches,(unsigned long long)activity.submissions,
+                       double(activity.submit_ns),double(activity.wait_ns));
+            }
+        } catch (const std::logic_error &e) {
+            case_status = 3;
+            if (notes) fprintf(notes,"%u\t%s\thost error: %s\n",n,name.c_str(),e.what());
+        }
+        const auto pixels = rec.readback_plane(resources.drawn_color(out),VK_IMAGE_ASPECT_COLOR_BIT,0,0,16);
+        if (pixels.size() != size_t(width)*height*16) throw std::runtime_error("short readback");
+        for (const auto &[key,total] : features()) {
+            auto it = before.find(key);
+            if (notes && (it == before.end() || it->second != total))
+                fprintf(notes,"%u\t%s\t%s %X\n",n,name.c_str(),key.first.c_str(),key.second);
+        }
+        const uint32_t status[] = {case_status, width, height};
+        fwrite(status,1,sizeof status,results);
+        fwrite(pixels.data(),1,pixels.size(),results);
+    }
+    fclose(results);
+    if (notes) fclose(notes);
+    printf("conformance: %u cases from %s written to %s\n",case_count,suite_path,result_path);
+}
 }
 
 void sample_texel(latte::Processor &cp, uint32_t address, uint32_t output, uint32_t pitch = 32,
@@ -9469,6 +10112,20 @@ void tiled_level_copies() {
 }
 
 void formats_and_indices() {
+    {
+        conformance::Relocation rel;
+        std::vector<uint32_t> words{0xC0016900, 0x216, 0x1234, 0xC0016900, 0x10, 0x5678};
+        conformance::relocate(words, rel);
+        assert(words[2] == conformance::input_end >> 8 && rel.missed == std::vector<uint32_t>{0x5678});
+        latte::Processor cp(mapped_memory, [] { return uint64_t(0); });
+        cp.last_draw.vertex = words[2] << 8;
+        try {
+            conformance::replay_draw(cp);
+            assert(false);
+        } catch (const std::invalid_argument &e) {
+            assert(!strcmp(e.what(), "unrelocated shader address"));
+        }
+    }
     tiled_level_copies();
     auto assemble = [](unsigned mode, bool last, std::vector<uint32_t> in, unsigned expected_mode,
                        const std::vector<uint32_t> &expected) {
@@ -10297,6 +10954,7 @@ void log_line(const char *fmt, ...) {
 uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     ++mapped_calls;
     if (depth_window && ea >= 0x100000 && uint64_t(ea)+size <= 0x3a4000) return ram + ea;
+    if (conformance_window && ea >= 0x100000 && uint64_t(ea)+size <= conformance::input_end) return ram + ea;
     if (lookup_window && ea >= 0x02000000 && uint64_t(ea)+size <= 0x02200000) return ram + ea;
     if (mem1_alias && ea >= 0xF4000000 && uint64_t(ea)+size <= 0xF4100000) return ram + ea;
     if (ram != low_ram && ea >= 0xe0000000 && uint64_t(ea)+size <= 0xe0010000) return ram + ea;
@@ -11109,7 +11767,8 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity"))) {
+                     !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }
@@ -11132,7 +11791,8 @@ int main(int argc, char **argv) {
         gpu_word(fs + 24, 2u << 16);
         unsigned n = 0;
         for (float pos : {-1.f,-1.f, 3.f,-1.f, -1.f,3.f}) st32(positions + 4*n++, std::bit_cast<uint32_t>(pos));
-        latte::Processor cp(mapped_memory, [] { return uint64_t(0); }, latte::render_draw, latte::invalidate_textures,
+        const auto draw_sink = argc == 2 && !strcmp(argv[1],"conformance") ? conformance::replay_draw : latte::render_draw;
+        latte::Processor cp(mapped_memory, [] { return uint64_t(0); }, draw_sink, latte::invalidate_textures,
                             latte::wait_work,latte::sample_occlusion,nullptr,nullptr,latte::invalidate_texture_cache);
         cp.write(0x287A0, 255);
         cp.write(0x2823C, UINT32_MAX);
@@ -11251,6 +11911,12 @@ int main(int argc, char **argv) {
             else if (name == "shadow-lod-ops") shadow_lod_ops();
             else if (name == "hardware-measurements") hardware_measurements(cp);
             else if (name == "exact-muladd") hw::muladd_dot_rounding();
+            else if (name == "conformance") {
+                const char *suite = getenv("RECOMP_CONFORMANCE_SUITE"), *result = getenv("RECOMP_CONFORMANCE_RESULT");
+                assert(suite && result);
+                conformance::run(cp,suite,result,getenv("RECOMP_CONFORMANCE_NOTES"),
+                                 getenv("RECOMP_CONFORMANCE_CONSOLE"));
+            }
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
