@@ -40,6 +40,7 @@ std::atomic<unsigned> fixture_stage_compiles{};
 std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
+std::atomic<unsigned> color_load_clears{};
 std::atomic<float> last_min_depth{-1.f}, last_max_depth{-1.f};
 std::set<VkQueryPool> occlusion_pools;
 unsigned allocated_occlusion_pools{};
@@ -51,6 +52,11 @@ struct PrewarmFailure : std::invalid_argument {
     ~PrewarmFailure() override { prewarm_failure_released = true; }
 };
 thread_local bool fail_staging{};
+struct TilingProbe {
+    bool active{}, missing_srgb{};
+    unsigned linear{}, optimal{};
+};
+thread_local TilingProbe tiling;
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
 thread_local unsigned sampled_depth_layers{};
@@ -69,9 +75,12 @@ void count_barrier(const VkDependencyInfo *info) {
             ++sampled_copies;
     }
 }
-void count_render_scope() {
+void count_render_scope(const VkRenderingInfo *info) {
     if (fail_scope && --fail_scope == 0) throw std::invalid_argument("fixture failure issuing queued scope");
     ++render_scopes;
+    for (unsigned i = 0; i < info->colorAttachmentCount; ++i)
+        if (info->pColorAttachments[i].imageView && info->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            ++color_load_clears;
 }
 // A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
 PFN_vkCmdPipelineBarrier2 barrier2_khr;
@@ -81,7 +90,7 @@ VKAPI_ATTR void VKAPI_CALL counted_barrier2_khr(VkCommandBuffer cmd, const VkDep
     barrier2_khr(cmd,info);
 }
 VKAPI_ATTR void VKAPI_CALL counted_begin_rendering_khr(VkCommandBuffer cmd, const VkRenderingInfo *info) {
-    count_render_scope();
+    count_render_scope(info);
     begin_rendering_khr(cmd,info);
 }
 }
@@ -159,10 +168,34 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice gpu,VkFormat format,VkFormatProperties *properties) {
     ++format_queries;
     __real_vkGetPhysicalDeviceFormatProperties(gpu,format,properties);
+    if (tiling.active)
+        properties->linearTilingFeatures = tiling.missing_srgb && format == VK_FORMAT_R8G8B8A8_SRGB ?
+            0 : properties->optimalTilingFeatures;
+}
+extern "C" decltype(vkGetPhysicalDeviceImageFormatProperties2) __real_vkGetPhysicalDeviceImageFormatProperties2;
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice gpu,
+    const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *properties) {
+    if (tiling.active && info->tiling == VK_IMAGE_TILING_LINEAR) {
+        properties->imageFormatProperties = {{64,64,1},1,1,VK_SAMPLE_COUNT_1_BIT,65536};
+        return VK_SUCCESS;
+    }
+    return __real_vkGetPhysicalDeviceImageFormatProperties2(gpu,info,properties);
+}
+extern "C" decltype(vmaCreateImage) __real_vmaCreateImage;
+extern "C" VkResult __wrap_vmaCreateImage(VmaAllocator allocator, const VkImageCreateInfo *info,
+    const VmaAllocationCreateInfo *allocation, VkImage *image, VmaAllocation *memory, VmaAllocationInfo *mapping) {
+    if (tiling.active) {
+        if (info->tiling == VK_IMAGE_TILING_LINEAR) {
+            ++tiling.linear;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        ++tiling.optimal;
+    }
+    return __real_vmaCreateImage(allocator,info,allocation,image,memory,mapping);
 }
 extern "C" VKAPI_ATTR void VKAPI_CALL __real_vkCmdBeginRendering(VkCommandBuffer,const VkRenderingInfo *);
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRendering(VkCommandBuffer cmd,const VkRenderingInfo *info) {
-    count_render_scope();
+    count_render_scope(info);
     __real_vkCmdBeginRendering(cmd,info);
 }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache,
@@ -494,6 +527,80 @@ void geometry_eviction(bool byte_limit) {
     raster.draw(state,4,3,0,0,0,1);
     raster.flush();
     expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),{0,255,0,255});
+}
+
+void initial_color_clear() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    constexpr uint32_t word = 0xef753213;
+    constexpr std::array<uint8_t,4> clear{0x13,0x32,0x75,0xef}, green{0,255,0,255};
+    enum FirstUse { Draw, Read, Partial, Srgb, Discard, Copy, Scaled };
+    for (auto first : {Draw,Read,Partial,Srgb,Discard,Copy,Scaled}) {
+        // The raw depth clear supplies a nonzero initial color for the new target.
+        auto &surface = state.color_buffers[0].surface;
+        surface = fixture_surface(target + first*0x4000);
+        auto depth = fixture_surface(surface.image,0x0e);
+        resources.depth(depth);
+        resources.written(depth,0,0,true);
+        assert(resources.fill_depth_words(depth,resources.depth_word_span(depth,0),word));
+        resources.depth_words_written(depth,word);
+        const auto view = resources.color(surface);
+        const auto &image = view.image;
+        rec.finish(false);
+        if (first == Discard) {
+            raster.draw(state,4,3,0,0,0,1);
+            raster.flush();
+            rec.abandon_acquire();
+        }
+        if (first == Read || first == Discard) expect_rgba(rec.readback(image),clear);
+        if (first == Copy) {
+            auto copy = std::make_shared<Image>(device,image->extent);
+            rec.copy(image,copy);
+            expect_rgba(rec.readback(copy),clear);
+        }
+        if (first == Scaled) {
+            auto copy = scaled_target(device,rec,image,view.range,2);
+            const auto pixels = rec.readback(copy);
+            assert(pixels.size() == 64*64*4);
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                assert(std::equal(clear.begin(),clear.end(),pixels.begin()+i));
+        }
+        if (first == Srgb) surface.format = 0x41a;
+        state.depth_set = state.depth_test = first == Partial;
+        if (state.depth_set) {
+            auto &small = state.depth_buffer.surface;
+            small = fixture_surface(0x30000,0x0e);
+            small.height = 16;
+            gx2::calc_surface(small);
+            state.depth_func = 7;
+        }
+#ifdef GX2_TEST_WRAP_PIPELINE
+        const auto before = color_load_clears.load();
+#endif
+        state.scissor[2] = 8;
+        for (unsigned i = 0; i < 2; ++i) {
+            state.scissor[0] = 8*i;
+            raster.draw(state,4,3,0,0,0,1);
+            raster.flush();
+        }
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(color_load_clears == before + (first == Draw || first == Scaled));
+#endif
+        const auto pixels = rec.readback(image);
+        assert(pixels.size() == 32*32*4);
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                auto &expected = x < 16 && (first != Partial || y < 16) ? green : clear;
+                assert(std::equal(expected.begin(),expected.end(),pixels.begin() + 4*(y*32+x)));
+            }
+    }
 }
 
 void inline_uniform_blocks() {
@@ -1758,6 +1865,46 @@ void render_to_mip() {
         assert(std::equal(colors[1].begin(),colors[1].end(),smaller.begin()+i));
     const auto tail = recorder.readback_plane(mixed.image,VK_IMAGE_ASPECT_COLOR_BIT,2,0,4);
     assert(std::ranges::all_of(tail,[](uint8_t v) { return v == 0x72; }));
+    // A queued probe must still defer the copies after a cache hit.
+    auto prime = [&] {
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto full = resources.sample(tex);
+            assert(full.image == mixed.image && full.range.baseMipLevel == 0 && full.range.levelCount == 3);
+        }
+        gx2::vk::SampleCopy queued;
+        assert(!resources.sample_fast(tex,false,&queued).owner);
+    };
+    auto check = [&](uint32_t level, const std::array<uint8_t,4> &expected) {
+        const auto fresh = resources.sample(tex);
+        assert(fresh.range.baseMipLevel == 0 && fresh.range.levelCount == 3);
+        const auto mip = recorder.readback_plane(fresh.image,VK_IMAGE_ASPECT_COLOR_BIT,level,0,4);
+        assert(mip.size() == size_t(32 >> level)*(32 >> level)*4);
+        for (size_t i = 0; i < mip.size(); i += 4)
+            assert(std::equal(expected.begin(),expected.end(),mip.begin()+i));
+    };
+    prime();
+    draw(level_target(1),{0,0,1,1});
+    check(1,colors[2]);
+    prime();
+    draw(s,{0,1,0,1});
+    check(0,colors[1]);
+    // Rewrite the same primary image through a view that excludes the base level.
+    auto shifted = tex;
+    shifted.view_first_mip = 1;
+    shifted.view_num_mips = 2;
+    prime();
+    const auto sub = resources.sample(shifted);
+    assert(sub.image == mixed.image && sub.range.baseMipLevel == 1 && sub.range.levelCount == 2);
+    prime();
+    draw(level_target(1),{1,0,0,1});
+    assert(resources.sample(shifted).image == mixed.image);
+    check(1,colors[0]);
+    // The third target gains its first revision after the view was cached.
+    const auto third = level_target(2);
+    (void)resources.color(third);
+    prime();
+    draw(third,{1,0,0,1});
+    check(2,colors[0]);
     recorder.finish(true);
 }
 
@@ -2374,9 +2521,12 @@ void depth_clear_submission_order() {
     constexpr uint32_t address = 0x30000, word = 0x3d3d3d3d, cpu = address+0x100;
     const auto s = fixture_surface(address,0x0e);
     const auto span = gx2::vk::Resources::depth_word_span(s,0);
-    auto clear = [&] {
-        resources.prepare_depth_words(s,span);
-        resources.depth_words_written(s,word,0,resources.fill_depth_words(span,word));
+    const gx2::TextureSpan probe{address+span.size,gx2::kBlockBytes};
+    gx2::WriteTracker tracker;
+    const bool trackable = tracker.track(probe);
+    if (trackable) tracker.untrack(probe);
+    auto clear = [&](uint32_t value) {
+        resources.depth_words_written(s,value,0,resources.fill_depth_words(s,span,value));
     };
     auto expect = [&](bool kept) {
         for (uint32_t a = address; a < address+span.size; ++a)
@@ -2388,19 +2538,44 @@ void depth_clear_submission_order() {
     std::fill_n(MEM(cpu),8,uint8_t(0x77));
     latte::set_current_submission(1);
     resources.submission_draw();
-    clear();
+    resources.take_invalidations();
+    clear(word);
     expect(false);
     resources.written(s,0,0,true);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? span.size : 2*span.size));
     std::fill_n(MEM(cpu),8,uint8_t(0x77));
-    clear();
+    clear(word);
     expect(true);
     resources.written(s,0,0,true);
+    assert(resources.take_invalidations().baseline_bytes == (trackable ? span.size : 2*span.size));
     resources.store_surface(s);
     expect(true);
 
     latte::set_current_submission(2);
-    clear();
+    clear(word);
     expect(false);
+    constexpr uint32_t raw = 0xef753213;
+    clear(raw);
+    resources.take_invalidations();
+    clear(raw);
+    if (trackable) assert(!resources.take_invalidations().baseline_bytes);
+    clear(raw);
+    clear(word);
+    expect(false);
+    clear(word);
+    // The submission scan rearms the modified page. A matching prefix cannot vouch for the rest.
+    MEM(address)[span.size-1] = 0x12;
+    latte::set_current_submission(3);
+    resources.submission_draw();
+    assert(resources.fill_depth_words(s,{address,span.size/2},word));
+    clear(word);
+    expect(false);
+    clear(raw);
+    clear(raw);
+    MEM(address)[span.size-1] = 0x12;
+    latte::set_current_submission(0);
+    clear(raw);
+    for (uint32_t i = 0; i < span.size; i+=4) assert(!std::memcmp(MEM(address+i),&raw,4));
 
     // A draw's claim must not take bytes the CPU wrote while the submission stalled. The announced
     // write on the second page makes the draw claim the span again.
@@ -2418,10 +2593,30 @@ void depth_clear_submission_order() {
     draw(0,0x66);
     std::fill_n(MEM(other),8,uint8_t(0x55));
     resources.guest_changed(other,8,0,0,true);
-    draw(3,0x77);
+    draw(4,0x77);
     resources.store_surface(color);
     assert(MEM(color.image)[0] == 255 && !MEM(color.image)[1] && !MEM(color.image)[2] && MEM(color.image)[3] == 255);
     assert(std::all_of(MEM(object),MEM(object+8),[](uint8_t v) { return v == 0x77; }));
+    latte::set_current_submission(0);
+
+    // At submission start the only watch on the first page is a color mip. A later
+    // depth alias must still preserve CPU writes there, beside the existing depth target.
+    auto mip = fixture_surface(0x46000);
+    mip.mip_levels = 2;
+    gx2::calc_surface(mip);
+    mip.mipmaps = address-gx2::kBlockBytes;
+    resources.color(mip,1);
+    resources.written(mip,1);
+    latte::set_current_submission(5);
+    resources.submission_draw();
+    const uint32_t marker = mip.mipmaps+0x100;
+    std::fill_n(MEM(marker),8,uint8_t(0x54));
+    const auto alias = fixture_surface(mip.mipmaps,0x0e);
+    const auto alias_span = gx2::vk::Resources::depth_word_span(alias,0);
+    resources.depth(alias);
+    resources.depth_words_written(alias,word,0,resources.fill_depth_words(alias,alias_span,word));
+    assert(MEM(marker-1)[0] == 0x3d && MEM(marker+8)[0] == 0x3d);
+    assert(std::all_of(MEM(marker),MEM(marker+8),[](uint8_t v) { return v == 0x54; }));
     latte::set_current_submission(0);
     recorder.finish(true);
 }
@@ -3387,7 +3582,7 @@ void tiled_texture_upload() {
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = (i ^ (i / 503)) & 255;
     std::vector<double> ms;
     const bool gpu = std::string_view(std::getenv("RECOMP_VK_GPU_DETILE") ?
-                                     std::getenv("RECOMP_VK_GPU_DETILE") : "0") == "1";
+                                     std::getenv("RECOMP_VK_GPU_DETILE") : "1") == "1";
     for (unsigned i = 0; i < 9; ++i) {
         expected[i] ^= 0xff;
         gx2::write_level(surface,0,0,expected);
@@ -3453,6 +3648,27 @@ void geometry_uploads() {
     assert(recorder.readback(first)[0] == 0);
     assert(recorder.readback(second)[0] == 173);
 }
+
+#ifdef GX2_TEST_WRAP_PIPELINE
+void small_target_tiling() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    const bool saved = std::exchange(device.linear_small_targets, true);
+    ImageInfo info{{32,32,1}, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    info.alternate = VK_FORMAT_R8G8B8A8_SRGB;
+    auto check = [&](bool missing_srgb, unsigned attempts) {
+        tiling = {true,missing_srgb};
+        Image image(device,info);
+        assert(image.view && tiling.linear == attempts && tiling.optimal == 1);
+        tiling = {};
+    };
+    check(false,1); // Allocation fails after the linear capability query succeeds.
+    check(true,0);
+    info.mips = 2;
+    check(false,0);
+    device.linear_small_targets = saved;
+}
+#endif
 
 // A depth target that fails to allocate must leave no image-less entry for a later sample to find.
 void depth_allocation_failure() {
@@ -4571,6 +4787,91 @@ void osscreen() {
     }
 }
 
+void tracked_page_ranges() {
+#ifdef __linux__
+    constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
+    constexpr gx2::TextureSpan gap{base+page,page}, separate{base+3*page,page};
+    gx2::WriteTracker tracker, other;
+    if (!tracker.track(gap)) {
+        std::puts("tracked-page-ranges: asynchronous write tracking unavailable");
+        return;
+    }
+    assert(other.track(separate));
+    std::vector<std::pair<uint32_t,uint64_t>> ranges;
+    for (uint32_t i : {0,2,4,6}) {
+        uint32_t addr = base+i*page;
+        assert(tracker.track({addr,page}));
+        ranges.emplace_back(addr,addr+page);
+    }
+    auto before = tracker.scan_count();
+    gx2::refresh_tracked_pages(tracker,ranges);
+    assert(tracker.scan_count()-before == 1);
+
+    auto epoch = tracker.current_epoch(), other_epoch = other.current_epoch();
+    MEM(gap.addr)[0] = MEM(separate.addr)[0] = 1;
+    MEM(base)[0] = MEM(base+7*page-1)[0] = 2;
+    gx2::refresh_tracked_pages(tracker,ranges);
+    assert(tracker.page_epoch(base) > epoch && tracker.page_epoch(base+6*page) > epoch);
+    assert(tracker.page_epoch(base+2*page) <= epoch && tracker.page_epoch(gap.addr) <= epoch);
+    assert(tracker.written(gap) == gx2::WriteTracker::Dirty::Image);
+    assert(other.written(separate) == gx2::WriteTracker::Dirty::Image);
+    assert(other.page_epoch(separate.addr) > other_epoch);
+
+    epoch = tracker.current_epoch();
+    gx2::refresh_tracked_pages(tracker,ranges);
+    assert(tracker.current_epoch() == epoch);
+    MEM(base)[0] = 3;
+    gx2::refresh_tracked_pages(tracker,ranges);
+    assert(tracker.page_epoch(base) > epoch);
+
+    using Dirty = gx2::WriteTracker::Dirty;
+    constexpr gx2::TextureSpan image{base+8*page+64,3*page-64}, mips{base+11*page,2*page};
+    std::array<uint64_t,2> seen{};
+    assert(tracker.track(image,&seen[0]));
+    assert(tracker.track(mips,&seen[1]));
+    before = tracker.scan_count();
+    assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Clean);
+    assert(tracker.scan_count() == before+1);
+    MEM(mips.addr)[mips.size-1] = 4;
+    assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Image);
+    assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Clean);
+
+    // Another view may have rearmed a page since this texture last checked it.
+    for (auto span : {image,mips}) {
+        MEM(span.addr)[page] = 5;
+        assert(tracker.written(span) == Dirty::Image);
+        assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Image);
+        assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Clean);
+    }
+    MEM(image.addr)[0] = 6;
+    assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Edges);
+    MEM(image.addr)[page] = 7;
+    assert(gx2::texture_writes(tracker,image,{},seen) == Dirty::Image);
+    assert(gx2::texture_writes(tracker,image,{},seen) == Dirty::Clean);
+
+    std::array<uint64_t,2> split{tracker.current_epoch(),tracker.current_epoch()};
+    MEM(gap.addr)[0] = 8;
+    assert(gx2::texture_writes(tracker,image,gap,split) == Dirty::Image);
+    MEM(image.addr)[page] = 9;
+    assert(gx2::texture_writes(tracker,image,gap,split) == Dirty::Image);
+    assert(gx2::texture_writes(tracker,image,gap,split) == Dirty::Clean);
+
+    // A shared edge of the image can be a full page of the mip chain.
+    constexpr gx2::TextureSpan prefix{base+7*page,2*page};
+    assert(tracker.track(prefix,&seen[1]));
+    seen[0] = tracker.current_epoch();
+    before = tracker.scan_count();
+    assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Clean);
+    assert(tracker.scan_count() == before+1);
+    MEM(image.addr)[0] = 10;
+    assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Image);
+    tracker.untrack(prefix);
+    assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Image);
+    tracker.close();
+    assert(gx2::texture_writes(tracker,image,gap,split) == Dirty::Image);
+#endif
+}
+
 void cpu_scan_after_draw(latte::Processor &cp, bool reuse) {
     submit_triangle(cp,true,0,target,false);
     auto surface = fixture_surface(target);
@@ -5686,6 +5987,9 @@ int main(int argc, char **argv) {
                 depth_clear_words(cp,name == "foreground-depth-words");
             else if (name == "geometry-rewrites") { geometry_uploads(); geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
             else if (name == "geometry-key-hash") geometry_key_hash();
+#ifdef GX2_TEST_WRAP_PIPELINE
+            else if (name == "small-target-tiling") small_target_tiling();
+#endif
             else if (name == "depth-allocation-failure") depth_allocation_failure();
             else if (name == "depth-clear-faults") depth_clear_faults();
             else if (name == "depth-clear-baseline" || name == "depth-clear-baseline-overlap")
@@ -5707,9 +6011,11 @@ int main(int argc, char **argv) {
             else if (name == "fetch-formats") fetch_formats();
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
+            else if (name == "initial-color-clear") initial_color_clear();
             else if (name == "inline-uniform-blocks") inline_uniform_blocks();
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
+            else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
             else if (name == "stream-capture" || name == "geometry-rings" || name == "geometry-high-ring") {

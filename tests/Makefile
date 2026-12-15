@@ -40,6 +40,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< long-draw-batch
 	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 $< initial-color-clear
 	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
 	RECOMP_VK_VALIDATION=1 $< cube-address-fold
 	RECOMP_VK_VALIDATION=1 $< raster-registers
@@ -95,6 +96,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< gpu-surface-copy
 	RECOMP_VK_VALIDATION=1 $< narrow-mip-copy
+	env -u RECOMP_VK_GPU_DETILE RECOMP_VK_VALIDATION=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=1 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_GPU_DETILE=0 $< tiled-texture-upload
 	RECOMP_VK_VALIDATION=1 $< color-resolve
@@ -110,11 +112,13 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< osscreen
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
+	RECOMP_VK_VALIDATION=1 $< tracked-page-ranges
 	RECOMP_VK_VALIDATION=1 $< stream-capture
 	RECOMP_VK_VALIDATION=1 $< stream-statistics
 	RECOMP_VK_VALIDATION=1 $< geometry-rings
 	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
 ifeq ($(shell uname -s),Linux)
+	RECOMP_VK_VALIDATION=1 $< small-target-tiling
 	RECOMP_VK_VALIDATION=1 RECOMP_SHADER_EMITTER=shaderc $< shader-failure
 	RECOMP_VK_VALIDATION=1 $< pipeline-libraries
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< pipeline-libraries
@@ -146,6 +150,7 @@ ifeq ($(shell uname -s),Linux)
 VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE
 VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2,--wrap=vmaCreateImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline

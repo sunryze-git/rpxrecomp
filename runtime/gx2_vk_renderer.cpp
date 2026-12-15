@@ -268,8 +268,7 @@ public:
         auto &c = context();
         c.raster.flush();
         clear_depth_plane(c,s,layer,std::bit_cast<float>(word),0,1);
-        c.resources.prepare_depth_words(s,span);
-        c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(span,word));
+        c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(s,span,word));
     }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {

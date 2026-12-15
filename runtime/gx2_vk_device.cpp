@@ -448,6 +448,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     if (core13(api_version) || extension(selected.extensions, VK_EXT_4444_FORMATS_EXTENSION_NAME))
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
     properties = selected.props.properties;
+    linear_small_targets = !options.disable_optional && selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
+                           properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     family = selected.graphics;
     present_family = selected.present;
     timestamp_bits = options.gpu_timing && !options.disable_optional ? selected.timestamp_bits : 0;

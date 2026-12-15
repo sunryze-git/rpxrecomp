@@ -45,6 +45,25 @@ void gx2::release_process(Process &process) {
     ++releases;
 }
 
+static void check_mapped_ranges(Process &title) {
+    ProcessScope scope(&title);
+    constexpr uint32_t base = 0x10000000, size = 0x05000000;
+    assert(!mapped_memory(base, 1));
+    mem_commit(base - 8192, 4096);
+    mem_commit(base, size);
+    assert(mapped_memory(base - 8192, 4096) == title.mem + base - 8192);
+    assert(!mapped_memory(base - 8192, 8192));
+    assert(mapped_memory(base, size) == title.mem + base);
+    assert(mapped_memory(base + size - 4, 4) == title.mem + base + size - 4);
+    assert(!mapped_memory(base - 1, 2));
+    assert(!mapped_memory(base + size - 4, 5));
+    assert(!mapped_memory(base, UINT32_MAX));
+    mem_commit(base + size, 4096);
+    assert(mapped_memory(base + size - 4, 5) == title.mem + base + size - 4);
+    assert(mapped_memory(UINT32_MAX, 1) == title.mem + UINT32_MAX);
+    assert(!mapped_memory(UINT32_MAX, 2));
+}
+
 int main() {
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
@@ -74,6 +93,7 @@ int main() {
     for (int n = 0; n < 64; ++n) {
         Process *title = create_program(&bundles[n % 2]);
         assert(title && title->instance != previous);
+        if (n < 2) check_mapped_ranges(*title);
         assert(tls_process == &home && processes().size() == 2 && live_locals == 2);
         assert(processes().front() == &home && processes().back() == title && releases == n);
         assert(tables[n % 2][0] == entry && !tables[1 - n % 2] && !sizes[1 - n % 2]);

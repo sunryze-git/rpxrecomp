@@ -165,6 +165,7 @@ public:
     bool shader_demote = false;
     bool depth_clip_control = false;
     bool eds3_depth_clip_neg1_to_1 = false;
+    bool linear_small_targets = false;
     bool host_image_copy = false;
     bool host_copy_dst_shader_read = false;
     bool format_a4b4g4r4 = false;

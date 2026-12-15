@@ -69,6 +69,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
+    // A fresh single-plane color target can defer this clear until its first layout transition.
     std::optional<VkClearValue> initial_clear;
     std::shared_ptr<ScaledCopy> scaled;
     Image(Device &device, VkExtent2D extent, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
@@ -127,7 +128,8 @@ private:
     void discard() noexcept;
     void validate(const ImagePtr &image) const;
     bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
-                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0);
+                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0,
+                    VkRenderingAttachmentInfo *full_color = nullptr);
     void transfer_pair(const ImagePtr &from, const ImagePtr &to);
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
     void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
@@ -179,7 +181,8 @@ public:
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
                         VkExtent2D src, VkExtent2D dst);
-    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
+    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
+                            VkRenderingAttachmentInfo *full_color = nullptr);
     void flush_barriers();
     VkCommandBuffer commands();
     void retain(const std::shared_ptr<void> &resource);

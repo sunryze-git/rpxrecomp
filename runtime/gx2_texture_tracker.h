@@ -7,6 +7,7 @@
 #include <iterator>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
@@ -342,6 +343,40 @@ public:
         return hash_bytes(data,part.size);
     }
 
+    // A read-only query can span gaps without rearming unrelated write watches.
+    bool pages_clean(uint32_t first, uint64_t last, bool require_tracking = false) {
+        page_region region{};
+        pm_scan_arg scan{};
+        scan.size = sizeof scan;
+        if (require_tracking) scan.flags = PM_SCAN_CHECK_WPASYNC;
+        scan.start = uint64_t(guest_base())+first;
+        scan.end = uint64_t(guest_base())+last;
+        scan.vec = (uintptr_t)&region;
+        scan.vec_len = 1;
+        scan.category_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
+        scan.return_mask = PAGE_IS_WRITTEN;
+        ++scans;
+        return ioctl(pagemap,PAGEMAP_SCAN,&scan) == 0 && scan.walk_end == scan.end;
+    }
+
+    bool texture_clean(TextureSpan image, TextureSpan mips, const std::array<uint64_t,2> &seen) {
+        if (pagemap < 0) return false;
+        auto pages = [&](TextureSpan span) {
+            return std::pair{page_number(page_start(span.addr)),page_number(page_end(span.addr,span.size))};
+        };
+        auto clean = [&](size_t first, size_t last) {
+            return pages_clean(uint32_t(first*kBlockBytes),uint64_t(last)*kBlockBytes,true);
+        };
+        // A previous scan by another view may already have rearmed a page.
+        const auto [first,last] = pages(image);
+        if (next_written_page(first,last,seen[0]) != last) return false;
+        if (!mips.size) return clean(first,last);
+        const auto [begin,end] = pages(mips);
+        if (next_written_page(begin,end,seen[1]) != end) return false;
+        if (begin <= last && first <= end) return clean(std::min(first,begin),std::max(last,end));
+        return clean(first,last) && clean(begin,end);
+    }
+
     Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
@@ -547,5 +582,43 @@ public:
     }
 };
 #endif
+
+inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base, TextureSpan mips,
+                                          std::array<uint64_t,2> &seen) {
+#ifdef __linux__
+    if (writes.texture_clean(base,mips,seen)) {
+        seen[0] = writes.current_epoch();
+        if (mips.size) seen[1] = seen[0];
+        return WriteTracker::Dirty::Clean;
+    }
+#endif
+    auto dirty = writes.written(base,&seen[0]);
+    if (mips.size) dirty = std::max(dirty,writes.written(mips,&seen[1]));
+    return dirty;
+}
+
+// Sorted, disjoint page ranges. A dirty or incomplete probe takes the exact path.
+inline void refresh_tracked_pages(WriteTracker &writes, std::span<const std::pair<uint32_t,uint64_t>> ranges) {
+    auto refresh = [&](auto group) {
+        for (auto [first,last] : group) {
+            if (last-first > UINT32_MAX) {
+                writes.written({first,kBlockBytes});
+                first += kBlockBytes;
+            }
+            writes.written({first,uint32_t(last-first)});
+        }
+    };
+#ifdef __linux__
+    constexpr uint32_t max_gap = 512u << 10;
+    while (!ranges.empty()) {
+        size_t n = 1;
+        while (n < ranges.size() && ranges[n].first-ranges[n-1].second <= max_gap) ++n;
+        if (n == 1 || !writes.pages_clean(ranges.front().first,ranges[n-1].second)) refresh(ranges.first(n));
+        ranges = ranges.subspan(n);
+    }
+#else
+    refresh(ranges);
+#endif
+}
 
 }

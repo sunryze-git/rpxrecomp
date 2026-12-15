@@ -2105,8 +2105,10 @@ struct Raster::Impl {
             if (!v.image) continue;
             const auto [image, view] = target(v);
             color.imageView = view;
+            const bool full = v.format == image->format && rendering.renderArea.extent.width == image->extent.width &&
+                rendering.renderArea.extent.height == image->extent.height;
             r.queue_image_access(image, v.range, color.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, full ? &color : nullptr);
         }
         rendering.colorAttachmentCount = att.color_count;
         rendering.pColorAttachments = colors.data();
