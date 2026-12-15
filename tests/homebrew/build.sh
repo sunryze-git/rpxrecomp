@@ -19,3 +19,5 @@ for opt in O2 Os; do
 done
 powerpc-eabi-g++ "${flags[@]}" -Os -fexceptions exception.cpp -lwut -o "$out/exception.elf"
 elf2rpl "$out/exception.elf" "$out/exception.rpx"
+powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra gx2_conformance.c -lwut -o "$out/gx2_conformance.elf"
+elf2rpl "$out/gx2_conformance.elf" "$out/gx2_conformance.rpx"
