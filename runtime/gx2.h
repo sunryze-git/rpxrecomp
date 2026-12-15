@@ -1,6 +1,7 @@
 // GX2 state shared between the command layer and the renderer.
 #pragma once
 #include <optional>
+#include <span>
 #include "display.h"
 #include "gx2_shader.h"
 #include "runtime.h"
@@ -79,12 +80,18 @@ struct ShaderRegisters {
     uint8_t depth_unclipped = 0;
     // Enabled PA_CL_UCP planes, packed in plane order, in guest clip space.
     uint8_t clip_planes = 0;
+    ClipExports clip_exports{};
     float ucp[6][4]{};
     bool provoking_last = false;
     bool points = false;
     uint32_t point_size = 0;
+    float native_point_size = 0;
+    bool vertex_point_size = false;
+    uint32_t point_limits = 0;
     uint32_t sample_log2 = 0;
+    uint32_t sample_mask = ~0u;
     uint32_t base_vertex = 0, start_instance = 0, step_rates[2]{};
+    std::array<uint16_t,16> attrib_formats{};
     StreamOut *stream_out = nullptr;
     const Geometry *geometry = nullptr;
     RingStage ring_stage = RingStage::None;
@@ -132,7 +139,10 @@ struct State {
     bool alpha_test = false;
     uint32_t alpha_func = 7;
     float alpha_ref = 0;
+    // DB_ALPHA_TO_MASK.
+    uint32_t alpha_to_mask = 0;
     float line_width = 1;
+    bool primitive_restart_enable = true;
     uint32_t primitive_restart = 0xFFFFFFFF;
 
     uint32_t fetch_shader = 0, vertex_shader = 0, pixel_shader = 0, geometry_shader = 0;
@@ -200,7 +210,7 @@ struct Backend {
     virtual void prepare_shutdown() {}
     virtual void prepare_startup() {}
     virtual void draw(const State &state, uint32_t mode, uint32_t count, uint32_t index_type, uint32_t indices,
-                      uint32_t offset, uint32_t instances) = 0;
+                      uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate = {}) = 0;
     virtual void clear_color(uint32_t buffer, const float rgba[4]) = 0;
     virtual void clear_depth(uint32_t buffer, float depth, uint32_t stencil, uint32_t mode) = 0;
     virtual void copy_to_scan(uint32_t buffer, uint32_t target) = 0;

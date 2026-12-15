@@ -218,12 +218,12 @@ public:
         context();
     }
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index,
-              uint32_t offset, uint32_t instances) override {
+              uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate) override {
         RenderGuard guard(render_lock);
         const bool masked = draw_masked(draws++);
         const bool measure = stats || g_import_trace || frame_stats.enabled.load(std::memory_order_relaxed);
         const uint64_t start = measure ? SDL_GetTicksNS() : 0;
-        context().raster.draw(s, mode, count, type, index, offset, instances, masked);
+        context().raster.draw(s, mode, count, type, index, offset, instances, masked, immediate);
         if (measure) draw_ns += SDL_GetTicksNS() - start;
     }
     void clear_color(uint32_t buffer, const float rgba[4]) override {

@@ -7,7 +7,7 @@
 
 namespace gx2::vk {
 namespace {
-constexpr uint32_t magic = 0x47585034; // GXP4: GXP3 with per-guest-format depth and stencil attachment formats
+constexpr uint32_t magic = 0x47585036; // GXP6 adds the sample mask
 constexpr size_t max_words = (128u << 20) / sizeof(uint32_t);
 constexpr size_t max_stage_words = (4u << 20) / sizeof(uint32_t);
 
@@ -15,7 +15,7 @@ template<typename S, typename F>
 bool transfer_state(S &state, F &io) {
     io(state.color_count,state.logic,state.depth,state.stencil,state.samples,state.primitive,
        state.remap_z,state.clamp_z,state.provoking_last,state.sample_shading,
-       state.alpha_test,state.vs_soft_border,state.ps_soft_border);
+       state.alpha_test,state.sample_mask,state.alpha_to_coverage,state.vs_soft_border,state.ps_textures);
     for (auto &color : state.colors) {
         io(color.format,color.mask,color.blend_enable);
         for (auto &value : color.blend) io(value);
@@ -83,7 +83,8 @@ bool valid_spirv(const std::vector<uint32_t> &words) {
 
 bool valid_recipe(const WarmPipelineRecipe &recipe) {
     const auto &s = recipe.key.state;
-    if (s.color_count > s.colors.size() || s.logic > 255 || s.primitive > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+    if (s.ps_textures > PsTextureMode::MinorAxis ||
+        s.color_count > s.colors.size() || s.logic > 255 || s.primitive > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
         !std::has_single_bit(uint32_t(s.samples)) || s.samples > VK_SAMPLE_COUNT_8_BIT ||
         (s.stencil != VK_FORMAT_UNDEFINED && (s.stencil != s.depth || s.depth == VK_FORMAT_D16_UNORM))) return false;
     if (s.color_count != recipe.fragment.reflection.attachment_count()) return false;
@@ -114,6 +115,7 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     if (device.shader_demote) id += "-dm";
     if (device.cmd_push_descriptor_set) id += "-pd";
     if (fast_shader_math()) id += "-fm";
+    if (exact_multiply_add()) id += "-em";
     id += "-" + std::to_string(title);
     path = base/"vulkan"/(id+".recipes");
 }

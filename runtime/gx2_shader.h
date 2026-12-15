@@ -2,6 +2,8 @@
 #pragma once
 #include "gx2_shader_abi.h"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -11,16 +13,78 @@
 
 namespace gx2 {
 namespace detail {
+constexpr bool alu_kill(uint32_t op) {
+    return (op >= 0x2C && op <= 0x2F) || op == 0x40 || op == 0x41 || (op >= 0x46 && op <= 0x49);
+}
+constexpr bool predicate_stack(uint32_t op) {
+    return (op >= 0x24 && op <= 0x2B) || (op >= 0x4A && op <= 0x4F);
+}
+// Only consecutive MAX4 slots participate. A scalar instruction may follow the reduction.
+template<class Read>
+unsigned max4_width(unsigned remaining, Read word1) {
+    unsigned width = 1;
+    while (width < std::min(remaining, 4u) && ((word1(width) >> 7) & 0x7ff) == 0x53) ++width;
+    return width;
+}
+// Full groups compare from W back to X. Short groups favor the earlier operand on unordered pairs.
+template<class T, class Compare>
+T max4(const std::array<T,4> &v, unsigned width, Compare pick) {
+    if (width == 4) return pick(v[0], pick(v[1], pick(v[2], v[3], false), false), false);
+    if (width == 3) return pick(pick(v[0], v[1], true), v[2], true);
+    if (width == 2) return pick(v[0], v[1], true);
+    return v[0];
+}
 bool shader_needs_dispatch(std::span<const uint8_t> code);
+// VTX_FETCH uses a shader-computed index and the instruction's format.
+constexpr abi::VertexFetch vertex_fetch(uint32_t w0, uint32_t w1, uint32_t w2) {
+    const auto type = (w0 >> 5) & 3u;
+    const auto fmt = (w1 >> 22) & 63u;
+    const auto num = (w1 >> 28) & 3u;
+    if ((w0 & (31u | (1u << 23))) || (w1 & ((1u << 7) | (1u << 21))) || (w2 >> 20) ||
+        (type != 0 && type != 2) || num == 3 || !abi::kFetchFormatDescs[fmt] || fmt == 0x25 || fmt == 0x26) return {};
+    const auto base = type == 0 ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::None;
+    const auto format = abi::pack_fetch_format(fmt, abi::FetchNumFormat(num), (w1 >> 30) & 1u,
+                                               (w2 >> 16) & 3u, true, abi::IndexMode::Vertex, w1 >> 31, base);
+    return {((w0 >> 8) & 255u) - 160, format, w2 & 65535u, bool(w2 & (1u << 18))};
+}
+// Both queries return mip dimensions. GET_NUMBER_OF_SAMPLES puts the sample count in W.
+constexpr bool tex_size_query(uint32_t op) { return op == 0x04 || op == 0x05; }
+// These pixel TEX operations supply zero before destination selection.
+constexpr bool tex_zero_result(uint32_t op, uint32_t w0, uint32_t w1) {
+    return (op == 0x09 || op == 0x0a || op == 0x0d || op == 0x0e) && !(w0 & (1u << 23)) && !(w1 & (1u << 7));
+}
 void share_branch_pops(std::span<const uint8_t> code, uint32_t join, uint32_t &target, uint32_t &pop);
+// GET_LERP_FACTORS always writes float one. The other zero-result operations use the texture type.
+constexpr bool tex_typed_one(uint32_t op, uint32_t w1) {
+    if (op == 9) return false;
+    for (unsigned k = 0; k < 4; ++k)
+        if (((w1 >> (9 + 3*k)) & 7u) == 5) return true;
+    return false;
+}
 // TEX opcodes that sample with the SET_GRADIENTS_H/V values.
 constexpr bool tex_gradients(uint32_t op) { return op == 0x14 || op == 0x16 || op == 0x1C || op == 0x1E; }
-// TEX opcodes whose instruction LOD bias was measured on hardware: SAMPLE, SAMPLE_L, SAMPLE_LB and
-// their compare forms.
-constexpr bool tex_measured_bias(uint32_t op) { return op == 0x10 || op == 0x11 || op == 0x12 || (op >= 0x18 && op <= 0x1A); }
+constexpr bool explicit_volume_lod(const abi::ViewClass &vc, uint32_t op) {
+    return vc.dim == abi::ViewDim::D3 && vc.numeric == abi::NumericClass::Float && (op == 0x11 || op == 0x15);
+}
+constexpr bool implicit_lod_2d(const abi::ViewClass &vc, uint32_t op) {
+    return vc.dim == abi::ViewDim::D2 && !vc.msaa && (op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+}
+constexpr uint8_t texel_axes(const abi::ViewClass &vc, uint32_t op, uint32_t w1) {
+    return vc.dim == abi::ViewDim::D2 && (op == 0x13 || op == 0x17) ? (~w1 >> 28) & 3u : 0;
+}
+constexpr bool tex_compare_level(uint32_t op) { return op == 0x19 || op == 0x1A || op == 0x1D || op == 0x1E; }
+constexpr float tex_layer_offset(uint32_t w2) {
+    const int bits = (w2 >> 10) & 31;
+    return (bits >= 16 ? bits - 32 : bits) * 0.5f;
+}
+// SAMPLE through SAMPLE_LZ and the measured comparison forms through SAMPLE_C_LB.
+constexpr bool tex_measured_bias(uint32_t op) { return (op >= 0x10 && op <= 0x13) || (op >= 0x18 && op <= 0x1A); }
+constexpr float query_bias(uint32_t w1) { return float((int32_t(w1 << 4) >> 25) * 4); }
 // Instruction LOD bias in word 1 bits 21-27, signed with 4 fraction bits. It adds to the LOD or bias operand.
 constexpr float tex_lod_bias(uint32_t op, uint32_t w1) {
     const int bits = int((w1 >> 21) & 0x7Fu);
+    // Negative SAMPLE_LZ biases stay on the base level, including its coordinate grid.
+    if (op == 0x13 && bits >= 64) return 0.0f;
     return tex_measured_bias(op) ? float(bits >= 64 ? bits - 128 : bits) / 16.0f : 0.0f;
 }
 }
@@ -75,6 +139,19 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
                                     uint32_t unsigned_color_targets = 0);
 
 // Vulkan 1.3 ABI v1 separate stage translation inputs and outputs.
+// POS1..3 pack the enabled miscellaneous and distance vectors in order.
+struct ClipExports {
+    uint8_t mask = 0, vectors = 0, cull = 0;
+    bool used(unsigned bank) const { return (mask | cull) & (15u << (4 * bank)); }
+    uint32_t culls() const { return std::popcount(cull); }
+    uint32_t count() const { return std::popcount(mask); }
+    uint32_t key() const { return mask | (uint32_t(vectors) << 8) | (uint32_t(cull) << 11); }
+    uint32_t slot(uint32_t bank) const { return 61 + std::popcount(vectors & (bank ? 3u : 1u)); }
+    bool handles(uint32_t index) const {
+        return index > 60 && index <= 60u + std::popcount(vectors);
+    }
+};
+
 struct VsTranslateInput {
     const uint8_t *code = nullptr;
     uint32_t size = 0;
@@ -94,6 +171,9 @@ struct VsTranslateInput {
     // As abi::StageCompileOptions, which must match for the direct emitter.
     uint32_t clip_distances = 0;
     bool fragment_clip = false;
+    bool native_points = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
 };
 
 struct PsTranslateInput {
@@ -138,6 +218,9 @@ struct StageSourceSnapshot {
     bool sample_shading = false;
     uint32_t dual_source_slots = 0;
     bool dispatched = false;
+    bool native_points = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
 };
 
 struct TranslatedVs {
@@ -158,6 +241,8 @@ struct TranslatedPs {
     bool has_spirv_hash = false;
     std::string glsl;
     abi::PsReflection reflection{};
+    // Units whose numeric class affects constants without requiring an image binding.
+    uint16_t typed_constant_mask = 0;
     abi::StageCompileOptions compile_options{};
     std::shared_ptr<const StageSourceSnapshot> source_snapshot;
     std::string error;
@@ -170,6 +255,12 @@ struct StreamCaptureKernel {
     abi::StageCompileOptions compile_options{};
     std::shared_ptr<const StageSourceSnapshot> source_snapshot;
     std::vector<uint32_t> attribute_semantics;
+    std::vector<abi::VertexFetch> vertex_fetches;
+    struct StaticExports {
+        uint64_t words = 0;
+        uint64_t export_ends = 0;
+    };
+    std::array<StaticExports,4> exports{};
     std::vector<std::string> unsupported;
     std::string glsl;
 };
@@ -274,7 +365,7 @@ enum class TexelKernel : uint32_t {
     // guest elements of dst_format, as the CPU depth copy packs them.
     PackDepth,
 };
-enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2 };
+enum class TexelDepthOut : uint32_t { DepthStencilFloats = 0, Float = 1, Unorm24 = 2, DepthStencilUint = 3, StencilUint = 4 };
 abi::KernelRecipe build_texel_kernel(TexelKernel kernel);
 FullscreenCopyRecipe build_fullscreen_copy_recipe(abi::NumericClass numeric = abi::NumericClass::Float);
 
@@ -328,7 +419,8 @@ abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &
                                                        uint32_t depth_stencil_bits = 0,
                                                        uint32_t multisample_samples = 0,
                                                        uint32_t spec_alpha_test = 0,
-                                                       uint32_t spec_soft_border = 0);
+                                                       uint32_t spec_soft_border = 0,
+                                                       bool alpha_to_coverage = false);
 FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
                                                         const std::array<uint32_t, 8> &ps_hash,
                                                         uint32_t view_mask = 0, uint32_t dynamic_state_mask = 0,
@@ -341,7 +433,7 @@ abi::FragmentOutputGplKey make_fragment_output_gpl_key(
     std::span<const abi::FragmentOutputAttachmentKey> attachments, uint32_t depth_format = 0,
     uint32_t stencil_format = 0, uint32_t sample_count = 1, bool sample_shading_enable = false,
     float min_sample_shading = 0.0f, bool logic_op_enable = false, uint32_t logic_op = 0,
-    uint32_t dynamic_state_mask = 0);
+    uint32_t dynamic_state_mask = 0, bool alpha_to_coverage = false);
 abi::GplPairCompatibility check_gpl_pair_compatibility(const abi::VsReflection &vs, const abi::PsReflection &ps,
                                                        bool independent_interpolation_decoration,
                                                        uint32_t max_vs_out_components = 0,

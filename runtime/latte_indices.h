@@ -41,6 +41,67 @@ inline std::vector<uint32_t> geometry_vertices(const std::vector<uint32_t> &v, u
     return result;
 }
 
+// Calls run(first, n) for each run of indices between indices equal to `restart`.
+template <class Run>
+void restart_runs(const std::vector<uint32_t> &raw, bool restart_enabled, uint32_t restart, Run &&run) {
+    size_t first = 0;
+    for (size_t i = 0; restart_enabled && i < raw.size(); ++i) {
+        if (raw[i] != restart) continue;
+        run(first, i - first);
+        first = i + 1;
+    }
+    run(first, raw.size() - first);
+}
+
+// A restart index ends the primitive in progress, so each run assembles on its own.
+inline std::vector<uint32_t> restarted_geometry_vertices(const std::vector<uint32_t> &raw, unsigned mode,
+                                                         uint32_t restart, uint32_t offset) {
+    std::vector<uint32_t> result, run;
+    restart_runs(raw, true, restart, [&](size_t first, size_t n) {
+        run.assign(raw.begin() + first, raw.begin() + first + n);
+        for (auto &i : run) i += offset;
+        const auto vertices = geometry_vertices(run, mode);
+        result.insert(result.end(), vertices.begin(), vertices.end());
+    });
+    return result;
+}
+
+// The vertices the console streams out, primitive by primitive, for the modes it assembles. An index
+// equal to `restart` ends the primitive in progress in every mode, and a loop closes on its segment.
+inline unsigned stream_arity(unsigned mode) {
+    switch (mode) {
+    case 1: return 1;
+    case 2: case 3: case 0x12: return 2;
+    case 4: case 5: case 6: case 0x11: case 0x13: case 0x14: return 3;
+    default: return 0;
+    }
+}
+
+inline std::vector<uint32_t> stream_vertices(const std::vector<uint32_t> &raw, unsigned mode, bool restart_enabled,
+                                             uint32_t restart, uint32_t offset) {
+    std::vector<uint32_t> out;
+    auto assemble = [&](size_t first, size_t n) {
+        auto put = [&](std::initializer_list<size_t> at) { for (size_t i : at) out.push_back(raw[first + i] + offset); };
+        switch (mode) {
+        case 1: for (size_t i = 0; i < n; ++i) put({i}); break;
+        case 2: for (size_t i = 0; i + 1 < n; i += 2) put({i, i + 1}); break;
+        case 3: for (size_t i = 0; i + 1 < n; ++i) put({i, i + 1}); break;
+        case 0x12:
+            if (n < 2) break;
+            for (size_t i = 0; i + 1 < n; ++i) put({i, i + 1});
+            put({n - 1, 0});
+            break;
+        case 4: case 0x11: for (size_t i = 0; i + 2 < n; i += 3) put({i, i + 1, i + 2}); break;
+        case 5: for (size_t i = 1; i + 1 < n; ++i) put({0, i, i + 1}); break;
+        case 6: for (size_t i = 0; i + 2 < n; ++i) put({i + (i & 1), i + 1 - (i & 1), i + 2}); break;
+        case 0x13: for (size_t i = 0; i + 3 < n; i += 4) put({i, i + 1, i + 3, i + 1, i + 2, i + 3}); break;
+        case 0x14: for (size_t i = 0; i + 3 < n; i += 2) put({i, i + 1, i + 3, i + 2, i, i + 3}); break;
+        }
+    };
+    restart_runs(raw, restart_enabled, restart, assemble);
+    return out;
+}
+
 // Rotate triangles without changing their winding to put the flat vertex first.
 inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last) {
     size_t count = indices.size();
@@ -83,7 +144,8 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
     if (mode == 5 || mode == 0x15) {
         if (count >= 3) triangles.reserve((count - 2) * 3);
         for (size_t i = 1; i + 1 < count; i++) {
-            if (mode == 5 && last) tri(i + 1, 0, i);
+            if (mode == 5 && !last) tri(i, i + 1, 0);
+            else if (mode == 5) tri(i + 1, 0, i);
             else if (last) tri(count - 1, i - 1, i);
             else tri(0, i, i + 1);
         }
@@ -104,5 +166,32 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
     }
     indices.swap(triangles);
     return 4;
+}
+
+// Assembles each run between restart indices on its own, as a list topology so runs concatenate.
+// host_last tells the host's provoking vertex, which picks the order of strip triangles.
+inline uint32_t assemble_restarted_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last, bool host_last,
+                                           uint32_t restart, uint32_t offset) {
+    std::vector<uint32_t> out, run;
+    uint32_t primitive = mode;
+    restart_runs(indices, true, restart, [&](size_t first, size_t n) {
+        run.assign(indices.begin() + first, indices.begin() + first + n);
+        for (auto &i : run) i += offset;
+        primitive = assemble_indices(run, mode, last);
+        if (primitive == 3) {
+            for (size_t i = 0; i + 1 < run.size(); ++i) out.insert(out.end(), {run[i], run[i + 1]});
+        } else if (primitive == 6) {
+            // Vulkan's strip order for the provoking vertex mode, which keeps every triangle's winding.
+            for (size_t i = 0; i + 2 < run.size(); ++i) {
+                if (host_last) out.insert(out.end(), {run[i + (i & 1)], run[i + 1 - (i & 1)], run[i + 2]});
+                else out.insert(out.end(), {run[i], run[i + 1 + (i & 1)], run[i + 2 - (i & 1)]});
+            }
+        } else {
+            const size_t per = primitive == 4 ? 3 : primitive;
+            out.insert(out.end(), run.begin(), run.begin() + run.size() / per * per);
+        }
+    });
+    indices.swap(out);
+    return primitive == 3 ? 2 : primitive == 6 ? 4 : primitive;
 }
 }

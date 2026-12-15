@@ -218,6 +218,17 @@ int main() {
     prefs.reset("graphics");
     assert(!prefs.integer("fastShaderMath") && !prefs.restartNeeded());
 
+    assert(!prefs.integer("exactMultiplyAdd"));
+    prefs.set("exactMultiplyAdd", true);
+    assert(prefs.restartNeeded());
+    static bool exact = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD")) exact = !std::strcmp(value, "1");
+    });
+    assert(exact);
+    prefs.reset("graphics");
+    assert(!prefs.integer("exactMultiplyAdd") && !prefs.restartNeeded());
+
     assert(prefs.integer("allowUnsigned"));
     prefs.set("allowUnsigned", false);
     assert(prefs.restartNeeded() && !Preferences::saved("allowUnsigned").toBool());
@@ -232,5 +243,6 @@ int main() {
         assert(std::strcmp(name, "RECOMP_ALLOW_UNSIGNED"));
         assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
         assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
+        assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));
     });
 }

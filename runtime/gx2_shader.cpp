@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace gx2 {
@@ -114,14 +115,42 @@ const char kChannels[] = "xyzw";
 // shaders compute int(x) + (int(y) << 1) with the shift read back from PV and the conversion from PS.
 bool is_scalar_only(uint32_t op) { return op >= 0x61 && op <= 0x79 && (op < 0x70 || op > 0x72); }
 
+// OP2 operations with integer results, which the console leaves unchanged by OMOD and CLAMP.
+bool int_result_op(uint32_t op) {
+    return (op >= 0x0C && op <= 0x0F) || op == 0x15 || op == 0x16 || op == 0x18 || (op >= 0x30 && op <= 0x3F) ||
+           op == 0x60 || op == 0x6B || (op >= 0x70 && op <= 0x79);
+}
+
+// Inputs and invalid classes of unary_special in kAluHelpers, per OP2 opcode. invalid: 1 for negative
+// inputs, 2 for infinities.
+struct UnarySpecial { uint32_t at_zero = 0; bool keep_sign = false; uint8_t invalid = 0; };
+std::optional<UnarySpecial> unary_special(uint32_t op) {
+    switch (op) {
+    case 0x10: return UnarySpecial{0, false, 2};                            // FRACT
+    case 0x11: case 0x12: case 0x13: case 0x14: return UnarySpecial{0, true}; // TRUNC, CEIL, RNDNE, FLOOR
+    case 0x61: return UnarySpecial{0x3F800000u};                              // EXP_IEEE
+    case 0x62: return UnarySpecial{0xFF7FFFFFu, false, 1};                  // LOG_CLAMPED
+    case 0x63: return UnarySpecial{0xFF800000u, false, 1};                  // LOG_IEEE
+    case 0x64: return UnarySpecial{0x7F7FFFFFu, true};                        // RECIP_CLAMPED
+    case 0x65: return UnarySpecial{0, true};                                  // RECIP_FF
+    case 0x66: return UnarySpecial{0x7F800000u, true};                        // RECIP_IEEE
+    case 0x67: return UnarySpecial{0x7F7FFFFFu, true, 1};                   // RECIPSQRT_CLAMPED
+    case 0x68: return UnarySpecial{0, true, 1};                             // RECIPSQRT_FF
+    case 0x69: return UnarySpecial{0x7F800000u, true, 1};                   // RECIPSQRT_IEEE
+    case 0x6A: return UnarySpecial{0, true, 1};                             // SQRT_IEEE
+    case 0x6E: return UnarySpecial{0, true, 2};                             // SIN
+    case 0x6F: return UnarySpecial{0x3F800000u, false, 2};                  // COS
+    default: return std::nullopt;
+    }
+}
+
 using detail::tex_gradients;
 
 bool tex_supported(uint32_t op) {
-    return op == 0x03 || op == 0x04 || op == 0x06 || (op >= 0x0F && op <= 0x1F);
+    return op == 0x03 || detail::tex_size_query(op) || op == 0x06 || (op >= 0x0F && op <= 0x1F);
 }
 
-// Compare ops keep the reference in src.w. Those with an LOD or bias take it from src.z, which only 2D leaves free.
-bool tex_compare_level(uint32_t op) { return op == 0x19 || op == 0x1A || op == 0x1D || op == 0x1E; }
+using detail::tex_compare_level;
 
 const char *tex_view_error(uint32_t op, const abi::ViewClass &vc, bool vertex) {
     if (op == 0x03 && vc.is_cube()) return "texel fetch from a cube texture";
@@ -147,15 +176,21 @@ struct Translator {
     bool register_draw = false;
     std::vector<std::string> approximations{};
     bool dispatched = false;
+    bool static_exports = true;
+    std::array<StreamCaptureKernel::StaticExports,4> exports{};
     RingStage ring_stage = RingStage::None;
     bool defers_kill = false;
     bool vulkan_abi = false;
+    bool vertex_point_size = false;
+    ClipExports clip_exports{};
     bool emit_glsl = true;
     bool writes_frag_depth = false;
     bool has_discard = false;
     const abi::ViewClass *vk_texture_classes = nullptr;
     std::vector<abi::TextureUseDesc> vk_textures{};
     uint32_t vk_image_array_mask = 0;
+    uint16_t typed_constant_mask = 0;
+    std::vector<abi::VertexFetch> vertex_fetches;
     uint32_t cube_index_mask = 0;
     bool vk_uses_plain_sampler = false;
     bool vk_uses_shadow_sampler = false;
@@ -217,20 +252,31 @@ struct Translator {
         return vc;
     }
 
-    uint32_t record_vk_texture(uint32_t unit, uint32_t sampler_unit, const abi::ViewClass &vc, bool compare) {
+    uint32_t record_vk_texture(uint32_t unit, uint32_t sampler_unit, const abi::ViewClass &vc, bool compare, uint32_t op, uint32_t w1) {
+        const bool gather = op == 0x0F;
+        const bool volume_lod = detail::explicit_volume_lod(vc, op);
+        const auto axes = detail::texel_axes(vc, op, w1);
         vk_image_array_mask |= 1u << vk_image_array_bit(vc);
         if (vc.dim == abi::ViewDim::CubeArray) cube_index_mask |= 1u << unit;
         if (sampler_unit != abi::kSamplerlessSlot) {
             if (compare) vk_uses_shadow_sampler = true;
             else vk_uses_plain_sampler = true;
         }
-        for (const auto &existing : vk_textures) {
+        const bool implicit = register_draw && !vertex && detail::implicit_lod_2d(vc, op);
+        for (auto &existing : vk_textures) {
             if (existing.texture_unit == unit && existing.sampler_unit == sampler_unit &&
-                existing.view_class == vc && existing.comparison == compare)
+                existing.view_class == vc && existing.comparison == compare && existing.gather == gather &&
+                existing.texel_axes == axes && existing.explicit_volume_lod == volume_lod) {
+                existing.implicit_lod_2d |= implicit;
                 return existing.record_index;
+            }
         }
         uint32_t idx = static_cast<uint32_t>(vk_textures.size());
         vk_textures.push_back({idx, unit, sampler_unit, vc, compare, false});
+        vk_textures.back().gather = gather;
+        vk_textures.back().texel_axes = axes;
+        vk_textures.back().implicit_lod_2d = implicit;
+        vk_textures.back().explicit_volume_lod = volume_lod;
         return idx;
     }
 
@@ -333,7 +379,12 @@ struct Translator {
         case 250: return "intBitsToFloat(1)";
         case 251: return "intBitsToFloat(-1)";
         case 252: return "0.5";
-        case 253: return format("uintBitsToFloat(0x%08Xu)", literals[channel]);
+        case 253: {
+            // glslang folds float constants through doubles, which quiets signaling NaNs.
+            const uint32_t bits = literals[channel];
+            const bool signaling_nan = (bits & 0x7FC00000u) == 0x7F800000u && (bits & 0x003FFFFFu);
+            return format(signaling_nan ? "literal_bits(0x%08Xu)" : "uintBitsToFloat(0x%08Xu)", bits);
+        }
         case 254: return format("PV.%c", chan);
         case 255: return "PS";
         default:
@@ -348,15 +399,16 @@ struct Translator {
         bool write = false, to_scalar = false, relative = false;
         uint32_t index_mode = 0;
         uint32_t pred_sel = 0;
-        bool update_pred = false, update_exec = false, write_ar = false;
+        bool update_pred = false, update_exec = false;
+        enum ArLoad : uint8_t { ArNone, ArFromValue, ArClampedValue } ar = ArNone; // how MOVA* load AR
         std::string after; // statements run once the slot's value is known
     };
 
     static std::string scale_output(std::string value, uint32_t word) {
         switch ((word >> 5) & 3) {
-        case 1: return "(" + value + " * 2.0)";
-        case 2: return "(" + value + " * 4.0)";
-        case 3: return "(" + value + " * 0.5)";
+        case 1: return "omod_up(" + value + ", 2.0)";
+        case 2: return "omod_up(" + value + ", 4.0)";
+        case 3: return "omod_half(" + value + ")";
         default: return value;
         }
     }
@@ -369,6 +421,7 @@ struct Translator {
                 uint32_t w0 = word(first + 2 * n), w1 = word(first + 2 * n + 1);
                 index_mode = (w0 >> 26) & 7;
                 bool three = ((w1 >> 15) & 7) != 0;
+                if (!three && (w1 & 4u)) static_exports = false;
                 source(w0 & 0x1FF, (w0 >> 9) & 1, (w0 >> 10) & 3, literals);
                 source((w0 >> 13) & 0x1FF, (w0 >> 22) & 1, (w0 >> 23) & 3, literals);
                 uint32_t pred_sel = register_draw ? (w0 >> 29) & 3 : 0;
@@ -383,7 +436,8 @@ struct Translator {
                     uint32_t op = (w1 >> 13) & 31;
                     write = true;
                     switch (op) {
-                    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14:
+                    case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+                    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
                     case 0x18: case 0x19: case 0x1A: case 0x1C: case 0x1D: case 0x1E: break;
                     default: fail(format("three-operand opcode %02X", op)); break;
                     }
@@ -416,6 +470,7 @@ struct Translator {
                                 uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                                 index_mode = (v0 >> 26) & 7;
                                 source(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, literals);
+                                if (k != 2) source((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, literals);
                                 bool prel = (v1 >> 28) & 1;
                                 touch((v1 >> 21) & 0x7F, prel);
                                 if (((v1 >> 4) & 1) && prel) index(false);
@@ -424,23 +479,24 @@ struct Translator {
                             n += 3;
                             continue;
                         }
-                    } else if ((op >= 0x2C && op <= 0x2F) || (op >= 0x46 && op <= 0x49)) {
+                    } else if (detail::alu_kill(op)) {
                         if (vertex) fail("kill in a vertex shader");
                         defers_kill = register_draw && !vertex;
                         if (!defers_kill) has_discard = true;
-                    } else {
+                    } else if (!detail::predicate_stack(op)) {
                         switch (op) {
                         case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06:
                         case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
                         case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16:
-                        case 0x18: case 0x19: case 0x1A:
+                        case 0x18: case 0x19: case 0x1A: case 0x1E: case 0x1F:
                         case 0x20: case 0x21: case 0x22: case 0x23:
                         case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37:
                         case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F:
                         case 0x42: case 0x43: case 0x44: case 0x45:
+                        case 0x53:
                         case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67:
                         case 0x68: case 0x69: case 0x6A: case 0x6B: case 0x6C: case 0x6D: case 0x6E: case 0x6F:
-                        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x79:
+                        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: case 0x79:
                             break;
                         default: fail(format("opcode %02X", op)); break;
                         }
@@ -458,11 +514,15 @@ struct Translator {
             uint32_t w0 = word(first + 2 * n), w1 = word(first + 2 * n + 1);
             index_mode = (w0 >> 26) & 7;
             bool three = ((w1 >> 15) & 7) != 0;
+            if (!three && (w1 & 4u)) static_exports = false;
             auto operand = [&](uint32_t select, bool relative, uint32_t channel, bool negate, bool absolute) {
                 std::string text = source(select, relative, channel, literals);
-                if (absolute) text = "abs(" + text + ")";
-                if (negate) text = "(-" + text + ")";
-                return text;
+                if (!absolute && !negate) return text;
+                // NEG and ABS only change the sign bit, which - and abs() may not do for NaN and subnormals.
+                std::string bits = "floatBitsToUint(" + text + ")";
+                if (absolute) bits = "(" + bits + " & 0x7FFFFFFFu)";
+                if (negate) bits = "(" + bits + " ^ 0x80000000u)";
+                return "uintBitsToFloat(" + bits + ")";
             };
             std::string a = operand(w0 & 0x1FF, (w0 >> 9) & 1, (w0 >> 10) & 3, (w0 >> 12) & 1, !three && (w1 & 1));
             std::string b = operand((w0 >> 13) & 0x1FF, (w0 >> 22) & 1, (w0 >> 23) & 3, (w0 >> 25) & 1, !three && (w1 & 2));
@@ -489,17 +549,22 @@ struct Translator {
                 uint32_t op = (w1 >> 13) & 31;
                 slot.write = true;
                 switch (op) {
-                case 0x10: value = format("(mul_dx9(%s, %s) + %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x14: value = format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x11: value = format("((mul_dx9(%s, %s) + %s) * 2.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x12: value = format("((mul_dx9(%s, %s) + %s) * 4.0)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x13: value = format("((mul_dx9(%s, %s) + %s) * 0.5)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x18: value = format("((%s == 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x19: value = format("((%s > 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1A: value = format("((%s >= 0.0) ? %s : %s)", a.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1C: value = format("((%s == 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1D: value = format("((%s > 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
-                case 0x1E: value = format("((%s >= 0) ? %s : %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+                    value = scale_output(format("mul_lit(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
+                    break;
+                case 0x10: value = format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x14: case 0x15: case 0x16: case 0x17:
+                    value = scale_output(format("muladd_ieee(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), (op & 3) << 5);
+                    break;
+                case 0x11: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 1u << 5); break;
+                case 0x12: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 2u << 5); break;
+                case 0x13: value = scale_output(format("muladd_dx9(%s, %s, %s)", a.c_str(), b.c_str(), c.c_str()), 3u << 5); break;
+                case 0x18: value = format("cnd(cnd_zero(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x19: value = format("cnd(cnd_positive(%s), %s, %s)", a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1A: value = format("cnd(cnd_zero(%s) || cnd_positive(%s), %s, %s)", a.c_str(), a.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1C: value = format("cnd(%s == 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1D: value = format("cnd(%s > 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
+                case 0x1E: value = format("cnd(%s >= 0, %s, %s)", ia.c_str(), b.c_str(), c.c_str()); break;
                 default: fail(format("three-operand opcode %02X", op)); value = "0.0";
                 }
                 slot.to_scalar = unit_used[slot.channel];
@@ -508,12 +573,13 @@ struct Translator {
                 bool update_state = (w1 >> 2) & 1;
                 slot.write = (w1 >> 4) & 1;
                 const char *A = a.c_str(), *B = b.c_str();
+                // The PRED_SET* ops write 0.0 to the destination when the predicate holds and 1.0 when it fails.
                 auto predicate = [&](const std::string &test) {
                     if (register_draw) {
                         slot.update_pred = w1 & 8;
                         slot.update_exec = update_state;
                     } else slot.after = "pred = " + test + ";" + (update_state ? " act = pred;" : "");
-                    return boolean(test);
+                    return "((" + test + ") ? 0.0 : 1.0)";
                 };
                 auto kill = [&](const std::string &test) {
                     if (vertex) fail("kill in a vertex shader");
@@ -523,11 +589,13 @@ struct Translator {
                     return std::string("0.0");
                 };
                 switch (op) {
-                case 0x00: value = format("(%s + %s)", A, B); break;
+                case 0x00: value = format("add_ieee(%s, %s)", A, B); break;
                 case 0x01: value = format("mul_dx9(%s, %s)", A, B); break;
-                case 0x02: value = format("(%s * %s)", A, B); break;
-                case 0x03: case 0x05: value = format("max(%s, %s)", A, B); break;
-                case 0x04: case 0x06: value = format("min(%s, %s)", A, B); break;
+                case 0x02: value = format("mul_ieee(%s, %s)", A, B); break;
+                case 0x03: value = format("max_dx9(%s, %s)", A, B); break;
+                case 0x04: value = format("min_dx9(%s, %s)", A, B); break;
+                case 0x05: value = format("max_dx10(%s, %s)", A, B); break;
+                case 0x06: value = format("min_dx10(%s, %s)", A, B); break;
                 case 0x08: value = boolean(format("%s == %s", A, B)); break;
                 case 0x09: value = boolean(format("%s > %s", A, B)); break;
                 case 0x0A: value = boolean(format("%s >= %s", A, B)); break;
@@ -536,27 +604,41 @@ struct Translator {
                 case 0x0D: value = mask(format("%s > %s", A, B)); break;
                 case 0x0E: value = mask(format("%s >= %s", A, B)); break;
                 case 0x0F: value = mask(format("%s != %s", A, B)); break;
-                case 0x10: value = format("fract(%s)", A); break;
+                // Some drivers truncate fract in (-0.5, 0), even for x that round up to 1.0.
+                case 0x10: value = format("fract_exact(%s)", A); break;
                 case 0x11: value = format("trunc(%s)", A); break;
                 case 0x12: value = format("ceil(%s)", A); break;
                 case 0x13: value = format("roundEven(%s)", A); break;
                 case 0x14: value = format("floor(%s)", A); break;
                 case 0x15: case 0x16:
-                    value = format("intBitsToFloat(int(clamp(%s(%s), -256.0, 255.0)))", op == 0x15 ? "roundEven" : "floor", A);
-                    slot.write_ar = register_draw;
-                    if (!register_draw) { slot.after = format("AR.x = int(floor(%s));", A); value = "0.0"; }
+                    value = format("intBitsToFloat(%s(%s))", op == 0x15 ? "mova" : "mova_floor", A);
+                    slot.ar = Slot::ArFromValue;
                     break;
                 case 0x18: case 0x60:
-                    value = from_int("clamp(" + ia + ", -256, 255)");
-                    slot.write_ar = register_draw;
-                    if (!register_draw) { slot.after = "AR.x = " + ia + ";"; value = "0.0"; }
+                    // The destination keeps the source bits.
+                    value = a;
+                    slot.ar = Slot::ArClampedValue;
                     break;
                 case 0x19: value = a; break;
-                case 0x1A: value = "0.0"; break;
+                case 0x1A: value = "0.0"; slot.write = false; break;
+                case 0x1E: value = predicate(ua + " > " + ub); break;
+                case 0x1F: value = predicate(ua + " >= " + ub); break;
                 case 0x20: value = predicate(format("%s == %s", A, B)); break;
                 case 0x21: value = predicate(format("%s > %s", A, B)); break;
                 case 0x22: value = predicate(format("%s >= %s", A, B)); break;
                 case 0x23: value = predicate(format("%s != %s", A, B)); break;
+                case 0x24: value = format("cnd(cnd_zero(%s), 1.0, cnd(%s == 1.0, 0.0, %s))", A, A, A); break;
+                case 0x25: value = format("pred_pop(%s, %s)", A, B); break;
+                case 0x26: value = "uintBitsToFloat(0x7f7fffffu)"; break;
+                case 0x27: value = format("cnd(cnd_zero(%s), 0.0, %s)", A, A); break;
+                case 0x28: case 0x29: case 0x2A: case 0x2B:
+                case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+                    static constexpr const char *ops[] = {"==", ">", ">=", "!=", "<", "<="};
+                    std::string test = op < 0x4A ? format("cnd(cnd_zero(%s), 0.0, %s) %s 0.0", B, B, ops[op-0x28])
+                                                 : format("%s %s 0", ib.c_str(), ops[op-0x4A]);
+                    value = format("pred_push(%s, %s)", A, test.c_str());
+                    break;
+                }
                 case 0x2C: value = kill(format("%s == %s", A, B)); break;
                 case 0x2D: value = kill(format("%s > %s", A, B)); break;
                 case 0x2E: value = kill(format("%s >= %s", A, B)); break;
@@ -577,6 +659,8 @@ struct Translator {
                 case 0x3D: value = mask(ia + " != " + ib); break;
                 case 0x3E: value = mask(ua + " > " + ub); break;
                 case 0x3F: value = mask(ua + " >= " + ub); break;
+                case 0x40: value = kill(ua + " > " + ub); break;
+                case 0x41: value = kill(ua + " >= " + ub); break;
                 case 0x42: value = predicate(ia + " == " + ib); break;
                 case 0x43: value = predicate(ia + " > " + ib); break;
                 case 0x44: value = predicate(ia + " >= " + ib); break;
@@ -585,23 +669,37 @@ struct Translator {
                 case 0x47: value = kill(ia + " > " + ib); break;
                 case 0x48: value = kill(ia + " >= " + ib); break;
                 case 0x49: value = kill(ia + " != " + ib); break;
-                case 0x50: case 0x51: {
+                case 0x50: case 0x51: case 0x53: {
+                    const unsigned width = op == 0x53 ? detail::max4_width(count-n, [&](unsigned k) {
+                        return word(first + 2 * (n + k) + 1);
+                    }) : 4;
                     // A dot product spans four slots, one component pair each.
-                    if (n + 4 > count) {
+                    if (n + width > count) {
                         fail("short dot product");
                         value = "0.0";
                         break;
                     }
                     std::string left, right;
-                    for (uint32_t k = 0; k < 4; k++) {
+                    std::array<std::string,4> inputs;
+                    for (uint32_t k = 0; k < width; k++) {
                         uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                         index_mode = (v0 >> 26) & 7;
-                        left += (k ? ", " : "") + operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        inputs[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        if (op == 0x53) continue;
+                        left += (k ? ", " : "") + inputs[k];
                         right += (k ? ", " : "") + operand((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, (v0 >> 25) & 1, v1 & 2);
                     }
-                    value = std::string(op == 0x50 ? "dot_dx9" : "dot") + "(vec4(" + left + "), vec4(" + right + "))";
-                    // Each lane applies its output modifier to the same reduction.
-                    for (uint32_t k = 0; k < 4; k++) {
+                    if (op == 0x53) {
+                        value = detail::max4(inputs, width, [](const std::string &x, const std::string &y, bool first) {
+                            return std::string(first ? "max_first(" : "max_dx9(") + x + ", " + y + ")";
+                        });
+                    } else value = std::string(op == 0x50 ? "dot_dx9" : "dot_ieee") + "(vec4(" + left + "), vec4(" + right + "))";
+                    // Only a two-slot MAX4 applies the second slot's own modifiers.
+                    uint32_t first_lane = word(first + 2 * n + 1);
+                    value = scale_output(value, first_lane);
+                    if (first_lane >> 31) value = "saturate_output(" + value + ")";
+                    const size_t first_slot = slots.size();
+                    for (uint32_t k = 0; k < width; k++) {
                         uint32_t lane = word(first + 2 * (n + k) + 1);
                         Slot part;
                         part.index_mode = (word(first + 2 * (n + k)) >> 26) & 7;
@@ -611,28 +709,32 @@ struct Translator {
                         touch(part.dst, part.relative);
                         part.channel = (lane >> 29) & 3;
                         part.write = (lane >> 4) & 1;
-                        part.value = scale_output(value, lane);
-                        if (lane >> 31) part.value = "clamp(" + part.value + ", 0.0, 1.0)";
+                        if (width == 2 && k == 1) {
+                            part.value = scale_output("max_dx9(" + inputs[1] + ", " + inputs[0] + ")", lane);
+                            if (lane >> 31) part.value = "saturate_output(" + part.value + ")";
+                        } else part.value = k ? format("t%zu", first_slot) : value;
                         unit_used[part.channel] = true;
                         slots.push_back(part);
                     }
-                    n += 3;
+                    n += width - 1;
                     continue;
                 }
                 case 0x52: {
-                    // Cube map addressing spans four slots whose first operands are (z, z, x, y).
+                    // Slots XY supply the projected coordinates. ZW choose the major axis and face.
                     if (n + 4 > count) {
                         fail("short cube instruction");
                         value = "0.0";
                         break;
                     }
-                    std::string parts[4];
+                    std::string a0[4], a1[4];
                     for (uint32_t k = 0; k < 4; k++) {
                         uint32_t v0 = word(first + 2 * (n + k)), v1 = word(first + 2 * (n + k) + 1);
                         index_mode = (v0 >> 26) & 7;
-                        parts[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        a0[k] = operand(v0 & 0x1FF, (v0 >> 9) & 1, (v0 >> 10) & 3, (v0 >> 12) & 1, v1 & 1);
+                        if (k != 2) a1[k] = operand((v0 >> 13) & 0x1FF, (v0 >> 22) & 1, (v0 >> 23) & 3, (v0 >> 25) & 1, v1 & 2);
                     }
-                    std::string cube = "cube_address(vec3(" + parts[2] + ", " + parts[3] + ", " + parts[0] + "))";
+                    std::string cube = "cube_address(vec3(" + a0[2] + ", " + a0[3] + ", " + a1[3] + "), vec4(" +
+                                       a0[0] + ", " + a1[0] + ", " + a0[1] + ", " + a1[1] + "))";
                     for (uint32_t k = 0; k < 4; k++) {
                         uint32_t v1 = word(first + 2 * (n + k) + 1);
                         Slot part;
@@ -643,7 +745,7 @@ struct Translator {
                         part.value = cube + "." + kChannels[part.channel];
                         if (part.channel != 3) {
                             part.value = scale_output(part.value, v1);
-                            if (v1 >> 31) part.value = "clamp(" + part.value + ", 0.0, 1.0)";
+                            if (v1 >> 31) part.value = "saturate_output(" + part.value + ")";
                         }
                         part.dst = (v1 >> 21) & 0x7F;
                         touch(part.dst, part.relative);
@@ -655,33 +757,45 @@ struct Translator {
                     continue;
                 }
                 case 0x61: value = format("exp2(%s)", A); break;
-                case 0x62: value = format("log_clamped(%s)", A); break;
+                case 0x62: value = format("log2(%s)", A); break;
                 case 0x63: value = format("log2(%s)", A); break;
-                case 0x64: value = format("recip_clamped(%s)", A); break;
-                case 0x65: case 0x66: value = format("(1.0 / %s)", A); break;
-                case 0x67: value = format("rsq_clamped(%s)", A); break;
-                case 0x68: case 0x69: value = format("inversesqrt(%s)", A); break;
+                case 0x64: case 0x65: value = format("(1.0 / %s)", A); break;
+                case 0x66: value = format("(1.0 / %s)", A); break;
+                case 0x67: case 0x68: value = format("inversesqrt(%s)", A); break;
+                case 0x69: value = format("inversesqrt(%s)", A); break;
                 case 0x6A: value = format("sqrt(%s)", A); break;
                 case 0x6B: value = from_int("int(" + a + ")"); break;
-                case 0x6C: value = "float(" + ia + ")"; break;
-                case 0x6D: value = "float(" + ua + ")"; break;
+                case 0x6C: value = "int_to_flt(" + ia + ")"; break;
+                case 0x6D: value = "uint_to_flt(" + ua + ")"; break;
                 // SIN and COS take revolutions, reduced to [-pi, pi) where Vulkan bounds their error.
-                case 0x6E: value = format("sin((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
-                case 0x6F: value = format("cos((fract(%s + 0.5) - 0.5) * 6.2831853)", A); break;
+                case 0x6E: value = format("sin_turns(%s)", A); break;
+                case 0x6F: value = format("cos_turns(%s)", A); break;
+                // The shifts use the low 5 bits of the count.
                 case 0x70: value = from_int(ia + " >> (" + ib + " & 31)"); break;
-                case 0x71: value = from_uint("(" + ub + " > 31u ? 0u : " + ua + " >> (" + ub + " & 31u))"); break;
-                case 0x72: value = from_int("(" + ub + " > 31u ? 0 : " + ia + " << (" + ib + " & 31))"); break;
+                case 0x71: value = from_uint(ua + " >> (" + ub + " & 31u)"); break;
+                case 0x72: value = from_int(ia + " << (" + ib + " & 31)"); break;
                 case 0x73: value = from_int(ia + " * " + ib); break;
                 case 0x74: value = from_int("mul_high(" + ia + ", " + ib + ")"); break;
                 case 0x75: value = from_uint(ua + " * " + ub); break;
                 case 0x76: value = from_uint("mul_high(" + ua + ", " + ub + ")"); break;
+                case 0x77: value = from_int("(" + ua + " <= 1u ? 2147483647 : int(2147483648.0 / float(" + ia + ")))"); break;
+                case 0x78: value = from_uint("(" + ua + " <= 1u ? 0xffffffffu : uint(4294967296.0 / float(" + ua + ")))"); break;
                 case 0x79: value = from_uint("uint(" + a + ")"); break;
                 default: fail(format("opcode %02X", op)); value = "0.0";
                 }
-                value = scale_output(value, w1);
+                if (detail::predicate_stack(op)) {
+                    slot.update_pred = !register_draw || (w1 & 8);
+                    slot.update_exec = update_state;
+                }
+                if (const auto special = unary_special(op))
+                    value = format("unary_special(%s, %s, 0x%08Xu, %s, %uu, %s)", A, value.c_str(), special->at_zero,
+                                   special->keep_sign ? "true" : "false", unsigned(special->invalid),
+                                   special->keep_sign && op != 0x6E ? "true" : "false");
+                if (int_result_op(op)) clamp = false;
+                else value = scale_output(value, w1);
                 slot.to_scalar = is_scalar_only(op) || unit_used[slot.channel];
             }
-            if (clamp) value = "clamp(" + value + ", 0.0, 1.0)";
+            if (clamp) value = "saturate_output(" + value + ")";
             if (!slot.to_scalar) unit_used[slot.channel] = true;
             slot.value = value;
             slots.push_back(slot);
@@ -704,9 +818,14 @@ struct Translator {
             if (slot.to_scalar) line(format("    PS = t%zu;", n));
             else line(format("    PV.%c = t%zu;", kChannels[slot.channel], n));
             if (!slot.after.empty()) line("    " + slot.after);
-            if (slot.write_ar) line(format("    AR.%c = floatBitsToInt(t%zu);", kChannels[slot.channel], n));
-            if (slot.update_pred) line(format("    pred = t%zu != 0.0;", n));
-            if (slot.update_exec) line(format("    act = t%zu != 0.0;", n));
+            // AR comes from the evaluated value, since the slot may have overwritten its source. Without register
+            // draws every relative access reads AR.x.
+            if (slot.ar != Slot::ArNone)
+                line(format(slot.ar == Slot::ArFromValue ? "    AR.%c = floatBitsToInt(t%zu);"
+                                                            : "    AR.%c = clamp(floatBitsToInt(t%zu), -256, 255);",
+                            register_draw ? kChannels[slot.channel] : 'x', n));
+            if (slot.update_pred) line(format("    pred = t%zu == 0.0;", n));
+            if (slot.update_exec) line(format("    act = t%zu == 0.0;", n));
             if (slot.pred_sel) line("    }");
         }
         line("}");
@@ -756,6 +875,37 @@ struct Translator {
         if (mask) line("{ bool saved = act; act = " + cf_condition(hi) + ";");
         tex_clause(lo, count);
         if (mask) line("act = saved; }");
+    }
+
+    void vertex_clause(uint32_t addr, uint32_t count) {
+        if (use_ring_fetch()) return tex_clause(addr, count);
+        if (!vertex || !register_draw || !vulkan_abi || uint64_t(addr) * 8 + uint64_t(count) * 16 > size) {
+            fail("unsupported vertex fetch clause");
+            return;
+        }
+        for (uint32_t n = 0; n < count; ++n) {
+            const auto pos = (addr + n * 2) * 2;
+            const auto w0 = word(pos), w1 = word(pos+1), w2 = word(pos+2);
+            const auto fetch = detail::vertex_fetch(w0, w1, w2);
+            if (fetch.buffer >= 16 || !fetch.format) { fail("vertex fetch descriptor"); continue; }
+            const auto it = std::find(vertex_fetches.begin(), vertex_fetches.end(), fetch);
+            const auto index = uint32_t(it - vertex_fetches.begin());
+            if (it == vertex_fetches.end()) vertex_fetches.push_back(fetch);
+            const auto src = (w0 >> 16) & 127u, dst = w1 & 127u;
+            touch(src); touch(dst);
+            if (!emit_glsl) continue;
+            line(format("if (act && has_bda(push.fetch_records) && kVertexFetchBase + %uu < push.fetch_record_count) {", index));
+            line(format("    FetchRecord rec = FetchRecordSpan(push.fetch_records).recs[kVertexFetchBase + %uu];", index));
+            line(format("    vec4 value = pull_attribute(rec, floatBitsToInt(R[%u].%c), 0u);", src, kChannels[(w0 >> 24) & 3u]));
+            for (unsigned k = 0; k < 4; ++k) {
+                const auto sel = (w1 >> (9 + 3*k)) & 7u;
+                if (sel >= 6) continue;
+                const char *one = ((w1 >> 28) & 3u) == 1 ? "intBitsToFloat(1)" : "1.0";
+                const auto value = sel < 4 ? format("value.%c", kChannels[sel]) : sel == 5 ? one : "0.0";
+                line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
+            }
+            line("}");
+        }
     }
 
     void tex_clause(uint32_t addr, uint32_t count) {
@@ -808,6 +958,7 @@ struct Translator {
                 continue;
             }
             if (vertex && unit >= 160 && unit < 176) unit -= 160;
+            const bool zero = vulkan_abi && register_draw && !vertex && detail::tex_zero_result(op, w0, w1);
             if (op == 0x0E) {
                 if (unit >= 16) { fail(format("texture unit %u out of range", unit)); continue; }
                 uint32_t select = (w2 >> 20) & 7;
@@ -818,6 +969,24 @@ struct Translator {
                     std::string value = select < 4 ? format("R[%u].%c", src, kChannels[select]) : select == 5 ? "1.0" : "0.0";
                     line(format("if (act) cubeIndex%u = %s;", unit, value.c_str()));
                 }
+                if (!zero) continue;
+            }
+            if (zero) {
+                touch(dst);
+                const char *one = "1.0";
+                if (unit < abi::kMaxTextureUnits && detail::tex_typed_one(op, w1)) {
+                    const auto vc = resolve_view_class(unit, false);
+                    typed_constant_mask |= uint16_t(1u << unit);
+                    if (vc.numeric != abi::NumericClass::Float) one = "intBitsToFloat(1)";
+                }
+                if (!emit_glsl) continue;
+                line("if (act) {");
+                for (unsigned k = 0; k < 4; ++k) {
+                    const unsigned sel = (w1 >> (9 + 3*k)) & 7u;
+                    if (sel >= 6) continue;
+                    line(format("    R[%u].%c = %s;",dst,kChannels[k],sel == 5 ? one : "0.0"));
+                }
+                line("}");
                 continue;
             }
             bool get_gradient = op == 7 || op == 8, set_gradient = op == 11 || op == 12;
@@ -829,8 +998,11 @@ struct Translator {
             if (!gradient) use.samplers |= 1u << unit;
             touch(src);
             touch(dst);
-            bool load = op == 0x03, query = op == 0x04;
-            if (((w1 >> 21) & 0x7F) && !detail::tex_measured_bias(op)) approximate("TEX instruction LOD bias");
+            bool load = op == 0x03, query = detail::tex_size_query(op);
+            // GATHER4 ignores the instruction bias for both signs.
+            const bool gradient_lod = op == 0x06 && !vertex && vulkan_abi && resolve_view_class(unit, false).gradient_lod();
+            if (((w1 >> 21) & 0x7F) && op != 0x0F && !gradient_lod && !detail::tex_measured_bias(op))
+                approximate("TEX instruction LOD bias");
             if ((w0 & (1 << 23)) || (w1 & (1 << 7))) approximate("TEX relative register");
             bool compare = op >= 0x18 && op <= 0x1F;
             if (!vulkan_abi && !gradient && !query) {
@@ -853,7 +1025,7 @@ struct Translator {
                     sampler_unit = unit;
                 }
             }
-            const bool native_texels = load || query || op == 0x0F || !(w1 & (1u << 28)) ||
+            const bool native_texels = load || query || op == 0x0F || ((w1 >> 28) & 3u) != 3u ||
                                        (register_draw && (w2 & 0x7fff));
             if (!emit_glsl) {
                 if (gradient) {
@@ -861,7 +1033,7 @@ struct Translator {
                     continue;
                 }
                 if (vulkan_abi) {
-                    abi::ViewClass vc = resolve_view_class(unit, compare);
+                    abi::ViewClass vc = resolve_view_class(unit, compare).instruction_view(op);
                     if (!vc.is_valid()) {
                         fail(format("invalid view class on texture unit %u", unit));
                         continue;
@@ -880,16 +1052,23 @@ struct Translator {
                         fail(error);
                         continue;
                     }
+                    bool half_offset = false;
                     if (register_draw && !query && (w2 & 0x7FFF)) {
                         auto texel_offset = [&](unsigned shift) {
                             int bits = (w2 >> shift) & 31;
                             return bits >= 16 ? bits - 32 : bits;
                         };
                         int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                        if (vc.is_cube() || (load && ((x | y | z) & 1))) approximate("fractional or cube TEX offset");
+                        if (vc.is_cube()) approximate("cube TEX offset");
+                        half_offset = !vc.is_cube() && !load && (((x | y | z) & 1) ||
+                                      (vc.dim == abi::ViewDim::D3 && (op == 0x13 || op == 0x17)));
                     }
-                    const auto idx = record_vk_texture(unit, sampler_unit, vc, compare);
-                    vk_textures[idx].native_texels |= native_texels;
+                    const auto idx = record_vk_texture(unit, sampler_unit, vc, compare, op, w1);
+                    vk_textures[idx].native_texels |= native_texels || (vc.dim == abi::ViewDim::D3 && !(w1 & (1u << 30)));
+                    vk_textures[idx].level_zero_only &= (op == 0x13 || op == 0x17) && detail::tex_lod_bias(op, w1) == 0;
+                    vk_textures[idx].half_offset |= half_offset;
+                    vk_textures[idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
+                    vk_textures[idx].lod_query |= gradient_lod;
                     if (!tex_supported(op)) fail(format("texture instruction %02X", op));
                     else if (tex_gradients(op) && !((w1 >> 28) & 1)) approximate("unnormalized user gradients");
                     continue;
@@ -914,10 +1093,20 @@ struct Translator {
                     line(std::string("if (act) ") + (horizontal ? "gradH" : "gradV") + " = " + coords + ";");
                 else {
                     if (vertex) { fail("gradient query in vertex stage"); continue; }
-                    line("{ vec4 t = " + std::string(horizontal ? "dFdxFine(" : "dFdyFine(") + coords + "); if (act) {");
+                    // The console's coarse derivative is the fine one of the quad's top-left pixel, which
+                    // Vulkan's coarse derivative need not be. Without quad operations, the fine derivative across
+                    // the quad's other axis of the first row's (column's) negated value and 0 elsewhere moves it
+                    // to every pixel exactly.
+                    line("#ifdef RECOMP_QUAD_DERIVATIVES");
+                    line("{ vec4 t = subgroupQuadBroadcast(" + std::string(horizontal ? "dFdxFine(" : "dFdyFine(") + coords + "), 0u); if (act) {");
+                    line("#else");
+                    line(std::string("{ vec4 w = ") + (horizontal ? "dFdxFine(" : "dFdyFine(") + coords + "); bool first = (uint(gl_FragCoord." +
+                         (horizontal ? "y" : "x") + ") & 1u) == 0u;");
+                    line(std::string("  vec4 t = ") + (horizontal ? "dFdyFine" : "dFdxFine") + "(first ? -w : vec4(0.0)); if (act) {");
+                    line("#endif");
                     for (unsigned k = 0; k < 4; ++k) {
                         unsigned sel = (w1 >> (9 + 3*k)) & 7;
-                        if (sel != 7) line(format("R[%u].%c = %s;", dst, kChannels[k],
+                        if (sel < 6) line(format("R[%u].%c = %s;", dst, kChannels[k],
                             sel < 4 ? format("t.%c", kChannels[sel]).c_str() : sel == 5 ? "1.0" : "0.0"));
                     }
                     line("} }");
@@ -925,7 +1114,7 @@ struct Translator {
                 continue;
             }
             if (vulkan_abi) {
-                abi::ViewClass vc = resolve_view_class(unit, compare);
+                abi::ViewClass vc = resolve_view_class(unit, compare).instruction_view(op);
                 if (!vc.is_valid()) {
                     fail(format("invalid view class on texture unit %u", unit));
                     continue;
@@ -946,7 +1135,8 @@ struct Translator {
                     continue;
                 }
                 std::string offset;
-                // Offsets are in half texels. Odd ones cannot be a constant offset and shift the coordinates instead.
+                // Offsets are in half texels. Odd ones cannot be a constant offset and shift the coordinates instead,
+                // except for LD, which reads offset >> 1 texels away.
                 int half_x = 0, half_y = 0, half_z = 0;
                 if (register_draw && !query && (w2 & 0x7FFF)) {
                     auto texel_offset = [&](unsigned shift) {
@@ -954,13 +1144,18 @@ struct Translator {
                         return bits >= 16 ? bits - 32 : bits;
                     };
                     int x = texel_offset(0), y = texel_offset(5), z = vc.dim == abi::ViewDim::D3 ? texel_offset(10) : 0;
-                    if (vc.is_cube() || (load && ((x | y | z) & 1))) approximate("fractional or cube TEX offset");
-                    else if ((x | y | z) & 1) half_x = x, half_y = y, half_z = z;
-                    else offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x/2, y/2, z/2)
-                                                             : format("ivec2(%d,%d)", x/2, y/2);
+                    if (vc.is_cube()) approximate("cube TEX offset");
+                    else if (!load && (((x | y | z) & 1) || (vc.dim == abi::ViewDim::D3 && (op == 0x13 || op == 0x17))))
+                        half_x = x, half_y = y, half_z = z;
+                    else offset = vc.dim == abi::ViewDim::D3 ? format("ivec3(%d,%d,%d)", x >> 1, y >> 1, z >> 1)
+                                                             : format("ivec2(%d,%d)", x >> 1, y >> 1);
                 }
-                uint32_t rec_idx = record_vk_texture(unit, sampler_unit, vc, compare);
-                vk_textures[rec_idx].native_texels |= native_texels;
+                uint32_t rec_idx = record_vk_texture(unit, sampler_unit, vc, compare, op, w1);
+                vk_textures[rec_idx].native_texels |= native_texels || (vc.dim == abi::ViewDim::D3 && !(w1 & (1u << 30)));
+                vk_textures[rec_idx].level_zero_only &= (op == 0x13 || op == 0x17) && detail::tex_lod_bias(op, w1) == 0;
+                vk_textures[rec_idx].half_offset |= (half_x | half_y | half_z) != 0;
+                vk_textures[rec_idx].size_query |= query && !vc.msaa && vc.dim == abi::ViewDim::D2;
+                vk_textures[rec_idx].lod_query |= gradient_lod;
                 const char *arr = vk_image_array_name(vc);
                 std::string img_slot_expr = format("%s[tr.image_slot]", arr);
                 const char *sampler_prefix = vc.numeric == abi::NumericClass::SInt ? "isampler"
@@ -981,11 +1176,12 @@ struct Translator {
                     coord_expr = format("vec4(cube_direction(c.xyz), cubeIndex%u)", unit);
                 std::string args = combined + ", " + coord_expr;
                 const float lod_bias = detail::tex_lod_bias(op, w1);
+                const bool volume_lod = detail::explicit_volume_lod(vc, op);
                 auto biased = [&](const std::string &level) {
                     return lod_bias != 0.0f ? "(" + level + format(" + %.4f)", lod_bias) : level;
                 };
                 auto lod = [&](const std::string &level) {
-                    return std::string("textureLod") + suffix + "(" + args + ", " + biased(level) + offset_arg + ")";
+                    return std::string("textureLod") + suffix + "(" + args + ", " + (volume_lod ? "volumeLod" : biased(level)) + offset_arg + ")";
                 };
                 const std::string bias_arg = lod_bias != 0.0f ? format(", %.4f", lod_bias) : "";
                 std::string fetch;
@@ -1005,16 +1201,16 @@ struct Translator {
                     }
                     break;
                 }
-                case 0x04: break;
+                case 0x04: case 0x05: break;
                 case 0x0F: break;
                 case 0x10:
                     fetch = vertex ? lod("0.0") : std::string("texture") + suffix + "(" + args + offset_arg + bias_arg + ")";
                     break;
                 case 0x06: {
-                    // GET_LOD returns the computed LOD in x and the clamped one in y.
+                    // GET_LOD returns the computed LOD in x and z and the clamped one in y and w.
                     const std::string lod_coord = vc.dim == abi::ViewDim::D2Array ? "c.xy"
                                                 : vc.dim == abi::ViewDim::CubeArray ? "cube_direction(c.xyz)" : coord_expr;
-                    fetch = vertex ? "vec4(0.0)" : "vec4(textureQueryLod(" + combined + ", " + lod_coord + ").yx, 0.0, 0.0)";
+                    fetch = vertex ? "vec4(0.0)" : "vec4(textureQueryLod(" + combined + ", " + lod_coord + ").yxyx)";
                     int_result = false;
                     break;
                 }
@@ -1065,80 +1261,324 @@ struct Translator {
                     continue;
                 }
                 bool implicit = register_draw && !vertex && (op == 0x06 || op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A);
+                const bool minor = implicit && detail::implicit_lod_2d(vc, op);
+                auto minor_or = [&](const std::string &value, const std::string &normal) {
+                    return minor ? "(\n#ifdef RECOMP_MINOR_AXIS\nminorAxis ? " + value + " :\n#endif\n" + normal + ")" : normal;
+                };
                 line(implicit ? "{" : "if (act) {");
                 line(format("    TextureRecord tr = read_tex_record(%uu);", rec_idx));
+                const bool array_layer = vc.dim == abi::ViewDim::D2Array && op >= 0x10 && op <= 0x1F && !vc.msaa;
                 if (query) {
                     const char *depth = (vc.dim == abi::ViewDim::D3 || vc.dim == abi::ViewDim::D2Array || vc.dim == abi::ViewDim::CubeArray) ? "" : ", 0";
                     if (vc.msaa) {
-                        line("    int levels = 1;");
-                        line(format("    ivec4 info = ivec4(textureSize(%s)%s, levels);", img_slot_expr.c_str(), depth));
+                        // The sample query indexes samples, while RESINFO indexes the single mip.
+                        const auto count = op == 0x05 ? "textureSamples(" + img_slot_expr + ")" : "1";
+                        line(format("    ivec4 info = ivec4(textureSize(%s)%s, %s);", img_slot_expr.c_str(), depth, count.c_str()));
+                        line("    if (uint(" + source_component(3, true) + ") >= uint(info.w)) info.xyz = ivec3(0);");
                     } else {
                         line(format("    int levels = textureQueryLevels(%s);", img_slot_expr.c_str()));
-                        line("    int mip = clamp(" + source_component(3, true) + ", 0, levels - 1);");
-                        line(format("    ivec4 info = ivec4(textureSize(%s, mip)%s, levels);", img_slot_expr.c_str(), depth));
+                        line("    int raw_mip = " + source_component(3, true) + ";");
+                        line(format("    ivec4 info = ivec4(textureSize(%s, clamp(raw_mip, 0, levels - 1))%s, levels);",
+                                    img_slot_expr.c_str(), depth));
+                        // A mip outside the view returns a zero size.
+                        line("    if (uint(raw_mip) >= uint(levels)) info.xyz = ivec3(0);");
+                        if (vc.dim == abi::ViewDim::D2)
+                            line(format("    if ((tr.map.z & %uu) != 0u && info.x != 0) info.y = int(tr.map.z >> %uu);",
+                                        abi::kTexMap1D, abi::kTexMap1DSlicesShift));
+                        if (vc.dim == abi::ViewDim::CubeArray) line("    info.z = 0;");
+                        if (op == 0x05) line("    info.w = 1;");
                     }
                     line("    vec4 t = intBitsToFloat(info);");
                 } else {
                     line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
-                    if (compare) line(format("    if ((tr.map.z & %uu) != 0u) c.w = clamp(c.w, 0.0, 1.0);", abi::kTexMapClampDref));
-                    const bool unnormalized = !load && !((w1 >> 28) & 1) && !vc.is_cube();
-                    if (half_x | half_y | half_z) {
-                        std::string shift = format("vec2(%.1f, %.1f)", half_x * 0.5, half_y * 0.5);
-                        if (unnormalized) line("    c.xy += " + shift + ";");
-                        else line(format("    c.xy += %s / vec2(textureSize(%s, 0).xy);", shift.c_str(), img_slot_expr.c_str()));
-                        // Unnormalized reads scale only x and y, so z stays normalized.
-                        if (half_z)
-                            line(format("    c.z += %.1f / float(textureSize(%s, 0).z);", half_z * 0.5, img_slot_expr.c_str()));
+                    // Normalize the operand order so the comparison below always reads its reference from w.
+                    if (tex_compare_level(op)) line("    c.zw = c.wz;");
+                    if (compare) {
+                        line(format("    if ((tr.map.z & %uu) != 0u) c.w = clamp(c.w, 0.0, 1.0);", abi::kTexMapClampDref));
                     }
-                    if (unnormalized) {
-                        if (vc.msaa) line(format("    c.xy /= vec2(textureSize(%s).xy);", img_slot_expr.c_str()));
-                        else line(format("    c.xy /= vec2(textureSize(%s, 0).xy);", img_slot_expr.c_str()));
+                    if (!load && !vc.is_cube()) {
+                        const unsigned axes = vc.dim == abi::ViewDim::D3 ? 3 : 2;
+                        for (unsigned axis = 0; axis < axes; ++axis) {
+                            if (w1 & (1u << (28+axis))) continue;
+                            const char lane = kChannels[axis];
+                            line(format("    c.%c /= float(textureSize(%s%s).%c);", lane, img_slot_expr.c_str(), vc.msaa ? "" : ", 0", lane));
+                        }
+                    }
+                    if (minor) {
+                        line("#ifdef RECOMP_MINOR_AXIS");
+                        line(format("    bool minorAxis = (tr.map.z & %uu) != 0u;", abi::kTexMapMinorAxis));
+                        line("    vec2 size = vec2(textureSize(" + img_slot_expr + ", 0));");
+                        line("    vec2 dx = dFdxFine(c.xy) * size, dy = dFdyFine(c.xy) * size;");
+                        line("    float minorLod = 0.5 * log2(max(min(dot(dx,dx), dot(dy,dy)), 1e-30));");
+                        line("    float minorBiased = minorLod + float(int(tr.map.w) >> 20) / 64.0;");
+                        line("#endif");
+                        auto sample = lod(op == 0x12 ? "minorLod + c.w" : op == 0x1A ? "minorLod + c.z" : "minorLod");
+                        fetch = minor_or(compare ? "vec4(" + sample + ")" : sample, fetch);
+                    }
+                    if ((half_x | half_y | half_z) || volume_lod) {
+                        // Half offsets and point Z need the dimensions of the sampled level.
+                        std::string level;
+                        if (op == 0x11 || op == 0x15 || (op == 0x12 && vertex)) level = "c.w";
+                        else if (op == 0x19 || op == 0x1D || (op == 0x1A && vertex)) level = "c.z";
+                        else if ((op == 0x10 || op == 0x12 || op == 0x18 || op == 0x1A) && !vertex) {
+                            level = "textureQueryLod(" + combined + (vc.dim == abi::ViewDim::D3 ? ", c.xyz).y" : ", c.xy).y");
+                            level = minor_or("minorBiased", level);
+                            if (op == 0x12) level += " + c.w";
+                            if (op == 0x1A) level += " + c.z";
+                        } else if (tex_gradients(op)) {
+                            const std::string axes = vc.dim == abi::ViewDim::D3 ? "xyz" : "xy";
+                            const std::string size = format("vec%zu(textureSize(%s, 0).%s)", axes.size(), img_slot_expr.c_str(), axes.c_str());
+                            level = "log2(max(length(gradH." + axes + " * " + size + "), length(gradV." + axes + " * " + size + ")))";
+                            if (op == 0x16) level += " + c.w";
+                            if (op == 0x1E) level += " + c.z";
+                        }
+                        if (level.empty()) level = "0.0";
+                        // The sampler LOD limits clamp the level before the nearest one is picked.
+                        line(format("    uint lod_lim = tr.map.y >> %uu; float lod_lo = float(lod_lim & 1023u) / 64.0;",
+                                    abi::kTexMapLodLimitsShift));
+                        level = biased(level);
+                        if (volume_lod) {
+                            line(format("    bool pointZ = (tr.map.w & %uu) != 0u;", 4u << abi::kTexMapVolumePointShift));
+                            line("    float volumeLod = " + level + ";");
+                            level = "volumeLod + float(int(tr.map.w) >> 20) / 64.0";
+                        }
+                        line("    float sampleLevel = clamp(" + level + ", lod_lo, max(lod_lo, float((lod_lim >> 10) & 1023u) / 64.0));");
+                        // Latte rounds the LOD to 1/64 before choosing the nearest mip.
+                        line(format("    int lvl = int(clamp(floor(sampleLevel + %s), 0.0, float(textureQueryLevels(%s) - 1)));",
+                                    volume_lod ? "(pointZ ? 0.5 + 1.0/128.0 : 0.5)" : "0.5", img_slot_expr.c_str()));
+                        if (half_x || half_y)
+                            line(format("    c.xy += vec2(%.1f, %.1f) / vec2(textureSize(%s, lvl).xy);",
+                                        half_x * 0.5, half_y * 0.5, img_slot_expr.c_str()));
+                        if (half_z)
+                            line(format("    c.z += %.1f / float(textureSize(%s, lvl).z);", half_z * 0.5, img_slot_expr.c_str()));
+                        if (volume_lod) {
+                            line("    if (pointZ) {");
+                            line("        volumeLod = max(float(lvl), min(sampleLevel, 0.25));");
+                            line(format("        float depth = float(textureSize(%s, lvl).z);", img_slot_expr.c_str()));
+                            line("        float tap = floor(roundEven(c.z * (depth * 64.0)) / 64.0) + 0.5;");
+                            const float dz = offset.empty() ? 0.f : detail::tex_layer_offset(w2);
+                            line(format("        if ((tr.map.w & %uu) != 0u) tap = abs(tap + %.1f) - %.1f;",
+                                        4u << abi::kTexMapVolumeMirrorShift, dz, dz));
+                            line("        c.z = tap / depth;");
+                            line("    }");
+                        }
+                    }
+                    if (array_layer) {
+                        // Latte selects the containing slice on a 1/64 grid. Vulkan rounds to the nearest layer.
+                        line(format("    int layers = textureSize(%s, 0).z;", img_slot_expr.c_str()));
+                        line(format("    uint wrapZ = (tr.map.w >> %uu) & 7u;", abi::kTexMapLayerWrapShift));
+                        if (w1 & (1u << 30)) line("    c.z *= float(layers);");
+                        else line("    if (wrapZ == 0u) wrapZ = 2u;");
+                        if (register_draw && detail::tex_layer_offset(w2))
+                            line(format("    c.z += %.1f;", detail::tex_layer_offset(w2)));
+                        line("    int slice = border_index(int(roundEven(c.z * 64.0)) >> 6, layers, wrapZ);");
+                        line("    c.z = float(slice);");
+                    }
+                    if (((op == 0x13 || op == 0x17) && vc.is_cube()) || (op == 0x0F && vc.cube_linear_gather)) {
+                        line("    c.xy = clamp(c.xy, vec2(1.0), vec2(2.0));");
+                        // Cube coordinates start at one. The face clamp precedes texel normalization.
+                        for (unsigned axis = 0; axis < 2; ++axis) {
+                            if (w1 & (1u << (28+axis))) continue;
+                            const char lane = kChannels[axis];
+                            line(format("    c.%c = 1.0 + (c.%c - 1.0) / float(textureSize(%s, 0).%c);",
+                                        lane, lane, img_slot_expr.c_str(), lane));
+                        }
+                        if (vc.dim == abi::ViewDim::Cube && lod_bias == 0) {
+                            line(format("    vec2 faceGrid = vec2(textureSize(%s, 0)) * 64.0;", img_slot_expr.c_str()));
+                            line("    c.xy = 1.0 + roundEven((c.xy - 1.0) * faceGrid) / faceGrid;");
+                        }
+                    }
+                    if ((op == 0x13 || op == 0x17) && lod_bias == 0 && vc.dim == abi::ViewDim::D3) {
+                        line(format("    vec3 size = vec3(textureSize(%s, 0));", img_slot_expr.c_str()));
+                        line("    vec3 pos = roundEven(c.xyz * (size * 64.0)) / 64.0;");
+                        line(format("    bvec3 point = notEqual(uvec3(tr.map.w >> %uu) & uvec3(1,2,4), uvec3(0));", abi::kTexMapVolumePointShift));
+                        line("    pos = mix(pos, floor(pos) + 0.5, point);");
+                        line(format("    bvec3 mirror = notEqual(uvec3(tr.map.w >> %uu) & uvec3(1,2,4), uvec3(0));", abi::kTexMapVolumeMirrorShift));
+                        line(format("    bvec3 edge = notEqual(uvec3(tr.map.w >> %uu) & uvec3(1,2,4), uvec3(0));", abi::kTexMapVolumeClampShift));
+                        line("    c.xyz = mix(pos, max(abs(pos), vec3(0.5)), mirror) / size;");
+                        line("    c.xyz = mix(c.xyz, clamp(c.xyz, 0.0, 1.0), edge);");
                     }
                 }
-                if (op == 0x0F) {
+                if (op == 0x0F && vc.cube_linear_gather) {
+                    line("    vec4 t = textureLod(" + args + ", 0.0);");
+                } else if (op == 0x0F) {
                     const char *gather_type = vc.numeric == abi::NumericClass::SInt ? "ivec4"
                                             : vc.numeric == abi::NumericClass::UInt ? "uvec4" : "vec4";
-                    line(format("    %s tg = textureGather%s(%s%s, 0);", gather_type, suffix, args.c_str(), offset_arg.c_str()));
+                    auto gather = [&](unsigned k) {
+                        return format("textureGather%s(%s%s, %u)", suffix, args.c_str(), offset_arg.c_str(), k);
+                    };
+                    // The hardware returns (x+1,y), (x,y+1), (x+1,y+1), (x,y); GLSL returns (x,y+1), (x+1,y+1), (x+1,y), (x,y).
+                    line(format("    %s tg; switch ((tr.map.w >> %uu) & 7u) {", gather_type, abi::kTexMapGatherShift));
+                    for (unsigned k = 1; k < 4; ++k) line(format("    case %uu: tg = %s.zxyw; break;", k, gather(k).c_str()));
+                    if (!int_result) {
+                        line(format("    case %uu: tg = vec4(dot(%s, vec4(0.25)), dot(%s, vec4(0.25)), dot(%s, vec4(0.25)), "
+                                    "dot(%s, vec4(0.25))); break;", abi::kTexGatherAverage, gather(0).c_str(),
+                                    gather(1).c_str(), gather(2).c_str(), gather(3).c_str()));
+                    }
+                    // The bilinear filter or the nearest of the taps. The position rounds to 1/64 texel, from an
+                    // unfused product so every driver finds the same one, and the gather reads the taps of the
+                    // rounded position from the middle of their footprint.
+                    if (vc.dim == abi::ViewDim::D2 || vc.dim == abi::ViewDim::D2Array) {
+                        const std::string f = format("vec4 cin = c; vec2 sz = vec2(textureSize(%s, 0).xy); precise vec2 p = c.xy * sz; "
+                                                     "ivec2 q = ivec2(roundEven((p - 0.5) * 64.0)); vec2 f = vec2(q & 63) / 64.0; "
+                                                     "c.xy = (vec2(q >> 6) + 1.0) / sz;", img_slot_expr.c_str());
+                        if (!int_result) {
+                            line(format("    case %uu: { %s mat4 g = transpose(mat4(%s, %s, %s, %s)); c = cin;", abi::kTexGatherLinear,
+                                        f.c_str(), gather(0).c_str(), gather(1).c_str(), gather(2).c_str(), gather(3).c_str()));
+                            line("        precise vec4 top = g[3] * (1.0 - f.x) + g[2] * f.x, bottom = g[0] * (1.0 - f.x) + g[1] * f.x;");
+                            line("        precise vec4 r = top * (1.0 - f.y) + bottom * f.y; tg = r; break; }");
+                        }
+                        line(format("    case %uu: { %s bvec2 h = greaterThanEqual(q & 63, ivec2(32)); int t = h.y ? (h.x ? 1 : 0) : (h.x ? 2 : 3);",
+                                    abi::kTexGatherNearest, f.c_str()));
+                        line(format("        tg = %s(%s[t], %s[t], %s[t], %s[t]); c = cin; break; }", gather_type, gather(0).c_str(),
+                                    gather(1).c_str(), gather(2).c_str(), gather(3).c_str()));
+                    }
+                    line("    default: tg = " + gather(0) + ".zxyw; break;\n    }");
                     if (int_result)
                         line(vc.numeric == abi::NumericClass::SInt ? "    vec4 t = intBitsToFloat(tg);" : "    vec4 t = uintBitsToFloat(tg);");
                     else
                         line("    vec4 t = tg;");
+                    if (!int_result && register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa) {
+                        const std::string tap = offset.empty() ? "ivec2(0)" : offset;
+                        line(format("    if (kSpecSoftBorder != 0u && (tr.map.x >> 8) != 0u) t = border_gather_vk(tr.image_slot, c.xy, %s, "
+                                    "tr.map.x >> 8, tr.border, (tr.map.w >> %uu) & 7u);", tap.c_str(), abi::kTexMapGatherShift));
+                    }
+                } else if (gradient_lod) {
+                    line(format("    vec2 size = vec2(textureSize(%s, 0).xy);", img_slot_expr.c_str()));
+                    if (vc.dim == abi::ViewDim::Cube) {
+                        line("    vec2 uv = clamp(c.xy, vec2(1.0), vec2(2.0));");
+                        line("    vec2 dx = dFdxFine(uv), dy = dFdyFine(uv);");
+                        line("#ifdef RECOMP_QUAD_DERIVATIVES");
+                        line("    vec4 d = abs(subgroupQuadBroadcast(vec4(dx, dy), 0u)) * size.xyxy;");
+                        line("#else");
+                        line("    dx = dFdyFine((uint(gl_FragCoord.y) & 1u) == 0u ? -dx : vec2(0.0));");
+                        line("    dy = dFdxFine((uint(gl_FragCoord.x) & 1u) == 0u ? -dy : vec2(0.0));");
+                        line("    vec4 d = abs(vec4(dx, dy)) * size.xyxy;");
+                        line("#endif");
+                    } else line("    vec4 d = abs(vec4(dFdxFine(c.xy), dFdyFine(c.xy))) * size.xyxy;");
+                    line("    vec4 r = uintBitsToFloat(min((floatBitsToUint(d) + 32768u) & 0xfffe0000u, 0x7f7e0000u));");
+                    line("    vec4 l = mix(floor(log2(max(r, vec4(1.17549435e-38))) * 64.0 + 0.25), vec4(-32768.0), equal(r, vec4(0.0)));");
+                    line("    vec2 major = max(l.xz, l.yw), middle = min(l.xz, l.yw);");
+                    if (vc.dim == abi::ViewDim::D3) {
+                        line(format("    vec2 dz = abs(vec2(dFdxFine(c.z), dFdyFine(c.z))) * float(textureSize(%s, 0).z);", img_slot_expr.c_str()));
+                        line("    vec2 rz = uintBitsToFloat(min((floatBitsToUint(dz) + 32768u) & 0xfffe0000u, 0x7f7e0000u));");
+                        line("    vec2 z = mix(floor(log2(max(rz, vec2(1.17549435e-38))) * 64.0 + 0.25), vec2(-32768.0), equal(rz, vec2(0.0)));");
+                        line("    vec2 minor = min(middle, z); middle = max(middle, min(major, z)); major = max(major, z);");
+                    }
+                    line("    vec2 gap = min(major - middle, vec2(384.0));");
+                    line("    vec2 axes = major + floor(uintBitsToFloat(0x42000000u - uvec2(gap * 131072.0)));");
+                    if (vc.dim == abi::ViewDim::D3)
+                        line("    axes += floor(uintBitsToFloat(0x41800000u - uvec2(min(major - minor, vec2(384.0)) * 131072.0)));");
+                    line(format("    float bias = float(int(tr.map.w) >> 20) + %.1f;", detail::query_bias(w1)));
+                    line("    float level = max(axes.x, axes.y) < -16384.0 ? -512.0 : (max(axes.x, axes.y) + bias) / 64.0;");
+                    line("    float lo = float((tr.map.y >> 8) & 1023u) / 64.0, hi = float((tr.map.y >> 18) & 1023u) / 64.0;");
+                    line(format("    float limited = min(clamp(level, lo, max(lo,hi)), float(textureQueryLevels(%s)-1));", img_slot_expr.c_str()));
+                    line(format("    if (((tr.map.w >> %uu) & 3u) == 1u) limited = floor(limited + 0.5);", abi::kTexMapMipShift));
+                    line("    vec4 t = vec4(level, limited, level, limited);");
+                    if (vc.dim == abi::ViewDim::Cube) {
+                        // Gradients across different faces still need the direction-space query.
+                        line("    float face = floor(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));");
+                        line("    bool seam = any(notEqual(vec2(dFdxFine(face), dFdyFine(face)), vec2(0.0)));");
+                        line("    vec4 projected = " + fetch + ";");
+                        line("    if (seam) t = projected;");
+                    }
                 } else if (!query) {
+                    const bool soft = register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare && op != 0x06;
+                    // The software border's level, clamped to the sampler limits and the view's levels.
+                    auto soft_level = [&](const std::string &lod) {
+                        std::string level = "0.0";
+                        if (op == 0x11 || op == 0x15 || (op == 0x12 && vertex)) level = "c.w";
+                        if ((op == 0x10 || op == 0x12) && !vertex) level = minor_or("minorBiased", lod) + (op == 0x12 ? " + c.w" : "");
+                        level = biased(level);
+                        if (op == 0x14 || op == 0x16)
+                            level = "log2(max(length(gradH.xy * vec2(textureSize(" + img_slot_expr + ", 0))), "
+                                    "length(gradV.xy * vec2(textureSize(" + img_slot_expr + ", 0)))))" +
+                                    (op == 0x16 ? " + c.w" : "");
+                        line("        uint limits = tr.map.y >> 8; float lo = float(limits & 1023u) / 64.0;");
+                        line("        float level = clamp(" + level + ", lo, max(lo, float(limits >> 10) / 64.0));");
+                    };
                     if (int_result) {
                         const char *raw_type = vc.numeric == abi::NumericClass::SInt ? "ivec4" : "uvec4";
                         line(format("    %s traw = %s;", raw_type, fetch.c_str()));
                         line(vc.numeric == abi::NumericClass::SInt ? "    vec4 t = intBitsToFloat(traw);" : "    vec4 t = uintBitsToFloat(traw);");
-                    } else {
-                        line("    vec4 t = " + fetch + ";");
-                        // The compare result takes the place of red in the component map; the other channels read 0.
-                        if (compare)
-                            line("    { uvec4 s = tr.map & 7u; t = mix(mix(vec4(0.0), vec4(1.0), equal(s, uvec4(5u))), t, equal(s, uvec4(0u))); }");
-                        if (register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa && !load && !compare && op != 0x06) {
+                        if (soft) {
+                            // Integer views read the nearest texel of the nearest level.
                             line("    if (kSpecSoftBorder != 0u) { uint wrap = tr.map.x >> 8; if (wrap != 0u) {");
-                            std::string level = "0.0";
-                            if (op == 0x11 || op == 0x15 || (op == 0x12 && vertex)) level = "c.w";
-                            if ((op == 0x10 || op == 0x12) && !vertex)
-                                level = "textureQueryLod(" + combined + ", c.xy).y" + (op == 0x12 ? " + c.w" : "");
-                            level = biased(level);
-                            if (op == 0x14 || op == 0x16)
-                                level = "log2(max(length(gradH.xy * vec2(textureSize(" + img_slot_expr + ", 0))), "
-                                        "length(gradV.xy * vec2(textureSize(" + img_slot_expr + ", 0)))))" +
-                                        (op == 0x16 ? " + c.w" : "");
-                            line("        uint limits = tr.map.y >> 8; float lo = float(limits & 1023u) / 64.0;");
-                            line("        float level = clamp(" + level + ", lo, max(lo, float(limits >> 10) / 64.0));");
+                            soft_level("log2(max(length(dFdx(c.xy) * vec2(textureSize(" + img_slot_expr + ", 0))), "
+                                       "length(dFdy(c.xy) * vec2(textureSize(" + img_slot_expr + ", 0)))))");
                             line(format("        level = min(level, float(textureQueryLevels(%s) - 1));", img_slot_expr.c_str()));
-                            line("        if ((wrap >> 7) == 0u) level = 0.0; else if ((wrap >> 7) == 1u) level = floor(level + 0.5);");
+                            line("        level = ((wrap >> 7) & 3u) == 0u ? 0.0 : floor(level + 0.5);");
+                            line(format("        t = border_point_vk_%s(tr.image_slot, c.xy, %s, wrap, tr.border, int(level)); } }",
+                                        vc.numeric == abi::NumericClass::SInt ? "S" : "U", offset.empty() ? "ivec2(0)" : offset.c_str()));
+                        }
+                    } else if (compare && register_draw && vc.dim == abi::ViewDim::D2 && !vc.msaa) {
+                        // The compare of a color view's texels, where the record asks for it.
+                        line(format("    vec4 t; if ((tr.map.z >> %uu & 15u) != 0u) { uint wrap = tr.map.x >> 8;",
+                                    abi::kTexMapCompareShift));
+                        std::string level = "0.0";
+                        if (op == 0x19 || op == 0x1D || (op == 0x1A && vertex)) level = "c.z";
+                        else if ((op == 0x18 || op == 0x1A) && !vertex)
+                            level = minor_or("minorBiased", "log2(max(length(dFdx(c.xy) * vec2(textureSize(" + img_slot_expr + ", 0))), "
+                                             "length(dFdy(c.xy) * vec2(textureSize(" + img_slot_expr + ", 0)))))") +
+                                    (op == 0x1A ? " + c.z" : "");
+                        level = biased(level);
+                        if (op == 0x1C || op == 0x1E)
+                            level = "log2(max(length(gradH.xy * vec2(textureSize(" + img_slot_expr + ", 0))), "
+                                    "length(gradV.xy * vec2(textureSize(" + img_slot_expr + ", 0)))))" + (op == 0x1E ? " + c.z" : "");
+                        line("        uint limits = tr.map.y >> 8; float lo = float(limits & 1023u) / 64.0;");
+                        line("        float level = clamp(" + level + ", lo, max(lo, float(limits >> 10) / 64.0));");
+                        line("        if (level > 0.0) wrap = (wrap & ~64u) | ((wrap >> 3) & 64u);");
+                        line(format("        level = min(level, float(textureQueryLevels(%s) - 1));", img_slot_expr.c_str()));
+                        line("        if (((wrap >> 7) & 3u) == 0u) level = 0.0; else if (((wrap >> 7) & 3u) == 1u) level = floor(level + 0.5);");
+                        line(format("        uint func = (tr.map.z >> %uu & 15u) - 1u;", abi::kTexMapCompareShift));
+                        const std::string params = "tr.image_slot, c.xy, " + (offset.empty() ? std::string("ivec2(0)") : offset) +
+                                                   ", wrap, tr.border, c.w, func";
+                        line("        float r = compare_level_vk(" + params + ", int(level)), f = fract(level);");
+                        line("        if (f > 0.0) { float r1 = compare_level_vk(" + params + ", int(ceil(level))); "
+                             "precise float m = r * (1.0 - f) + r1 * f; r = m; }");
+                        line("        t = vec4(r);");
+                        line("    } else t = " + fetch + ";");
+                    } else {
+                        const bool defer = soft && (op == 0x13 || op == 0x17);
+                        line(defer ? "    vec4 t;" : "    vec4 t = " + fetch + ";");
+                        if (soft) {
+                            line("    if (kSpecSoftBorder != 0u && (tr.map.x >> 8) != 0u) { uint wrap = tr.map.x >> 8;");
+                            soft_level("textureQueryLod(" + combined + ", c.xy).y");
+                            line("        if (level > 0.0) wrap = (wrap & ~64u) | ((wrap >> 3) & 64u);");
+                            line(format("        level = min(level, float(textureQueryLevels(%s) - 1));", img_slot_expr.c_str()));
+                            line("        if (((wrap >> 7) & 3u) == 0u) level = 0.0; else if (((wrap >> 7) & 3u) == 1u) level = floor(level + 0.5);");
                             std::string tap = offset.empty() ? "ivec2(0)" : offset;
                             std::string params = "tr.image_slot, c.xy, " + tap + ", wrap, tr.border";
                             line("        t = border_level_vk(" + params + ", int(level));");
-                            line("        if (fract(level) > 0.0) t = mix(t, border_level_vk(" + params + ", int(ceil(level))), fract(level)); } }");
+                            line("        if (fract(level) > 0.0) t = mix(t, border_level_vk(" + params + ", int(ceil(level))), fract(level));");
+                            line("    }");
+                            if (defer) line("    else t = " + fetch + ";");
                         }
                     }
                 }
+                if (compare) {
+                    if (array_layer)
+                        line(format("    if (uint(slice) >= uint(layers)) t.x = compare_vk(c.w, tr.border.x, ((tr.map.z >> %uu) & 15u) - 1u);",
+                                    abi::kTexMapCompareShift));
+                    // The filtered comparison replaces red before applying the component map.
+                    line("    { uvec4 s = tr.map & 7u; t = mix(mix(vec4(0.0), vec4(1.0), equal(s, uvec4(5u))), t.xxxx, equal(s, uvec4(0u))); }");
+                }
+                if (vc.decode_snorm_rgb10(op)) {
+                    if (!load) line(format("    if ((tr.map.w & %uu) != 0u) {", abi::kTexMapPoint));
+                    line("    ivec4 code = bitfieldExtract(ivec4(roundEven(t * 1023.0)), 0, 10);");
+                    line("    vec4 decoded = vec4(max(code, ivec4(-511))) / 511.0;");
+                    line("    t = mix(t, decoded, lessThan(tr.map & 7u, uvec4(3u)));");
+                    if (!load) line("    }");
+                }
+                if (array_layer && !compare) line("    if (uint(slice) >= uint(layers)) t = tr.border;");
+                // The two-bit alpha stays unsigned even after a component swizzle.
+                if (vc.signed_rgb10 && !vc.snorm_rgb10() && !query && !compare && op != 0x06)
+                    line("    t = intBitsToFloat(bitfieldExtract(floatBitsToInt(t), 0, 10));");
                 if (implicit) line("    if (act) {");
+                // TEX leaves a lane with DST_SEL 6 unchanged, like 7.
                 for (uint32_t k = 0; k < 4; k++) {
                     uint32_t select = (w1 >> (9 + 3 * k)) & 7;
-                    if (select == 7) continue;
+                    if (select >= 6) continue;
                     std::string value = select < 4 ? format("t.%c", kChannels[select])
                                       : select == 5 ? (query ? "intBitsToFloat(1)" : "1.0") : "0.0";
                     line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
@@ -1148,6 +1588,10 @@ struct Translator {
                 continue;
             }
             uint32_t dim = sampler_dims ? sampler_dims[unit] : kSampler2D;
+            if (op == 0x05 && dim != kSampler2D) {
+                fail("sample count query on unmeasured texture type");
+                continue;
+            }
             if (dim == kSamplerCubeArray) cube_index_mask |= 1u << unit;
             if (dim == kSampler2DArrayMSAA && !load && !query) {
                 fail("filtered multisample array");
@@ -1200,7 +1644,7 @@ struct Translator {
                 fetch = std::string("texelFetch") + suffix + "(" + args +
                         (dim == kSampler2DMSAA ? ", 0" : ", c.w") + offset_arg + ")";
                 break;
-            case 0x04: break; // GET_TEXTURE_RESINFO
+            case 0x04: case 0x05: break;
             case 0x0F: break;
             case 0x10:
                 fetch = vertex ? lod("0.0") : std::string("texture") + suffix + "(" + args + offset_arg + ")";
@@ -1234,10 +1678,12 @@ struct Translator {
             line(implicit ? "{" : "if (act) {");
             if (query) {
                 line(format("    int levels = textureQueryLevels(%s%u);", prefix, unit));
-                line("    int mip = clamp(" + source_component(3, true) + ", 0, levels - 1);");
+                line("    int raw_mip = " + source_component(3, true) + ";");
                 const char *depth = dim == kSampler3D || dim == kSampler2DArray || dim == kSampler2DArrayMSAA || dim == kSamplerCubeArray ? "" : ", 0";
-                line(format("    ivec4 info = ivec4(textureSize(%s%u, mip)%s, levels);", prefix, unit, depth));
+                line(format("    ivec4 info = ivec4(textureSize(%s%u, clamp(raw_mip, 0, levels - 1))%s, levels);", prefix, unit, depth));
+                line("    if (uint(raw_mip) >= uint(levels)) info.xyz = ivec3(0);");
                 if (dim == kSampler2DArrayMSAA) line(format("info.z >>= int(Map[%u].w >> 8);", unit));
+                if (op == 0x05) line("    info.w = 1;");
                 line("    vec4 t = intBitsToFloat(info);");
             } else {
                 line(std::string(load ? "    ivec4 c = " : "    vec4 c = ") + coords + ";");
@@ -1249,7 +1695,7 @@ struct Translator {
             if (op == 0x0F) {
                 line(format("    vec4 t;\n    switch (Map[%u].x & 7u) {", unit));
                 for (uint32_t k = 0; k < 4; k++)
-                    line(format("    case %u: t = textureGather%s(%s%s, %u); break;",
+                    line(format("    case %u: t = textureGather%s(%s%s, %u).zxyw; break;",
                                 k, suffix, args.c_str(), offset_arg.c_str(), k));
                 line("    case 4: t = vec4(0); break;\n    default: t = vec4(1); break;\n    }");
             } else if (!query) {
@@ -1266,8 +1712,9 @@ struct Translator {
                                 "length(gradV.xy * vec2(textureSize(" + sampler + ",0)))))";
                     line(format("        uint limits = Map[%u].y >> 8; float lo = float(limits & 1023u) / 64.0;", unit));
                     line("        float level = clamp(" + level + ", lo, max(lo,float(limits >> 10)/64.0));");
+                    line("        if (level > 0.0) wrap = (wrap & ~64u) | ((wrap >> 3) & 64u);");
                     line("        level = min(level, float(textureQueryLevels(" + sampler + ")-1));");
-                    line("        if ((wrap >> 7) == 0u) level = 0.0; else if ((wrap >> 7) == 1u) level = floor(level + 0.5);");
+                    line("        if (((wrap >> 7) & 3u) == 0u) level = 0.0; else if (((wrap >> 7) & 3u) == 1u) level = floor(level + 0.5);");
                     std::string tap = offset.empty() ? "ivec2(0)" : offset;
                     std::string params = sampler + ", c.xy, " + tap + ", wrap, " + format("Border[%u]", unit);
                     line("        t = border_level(" + params + ", int(level));");
@@ -1278,7 +1725,7 @@ struct Translator {
             if (implicit) line("    if (act) {");
             for (uint32_t k = 0; k < 4; k++) {
                 uint32_t select = (w1 >> (9 + 3 * k)) & 7;
-                if (select == 7) continue;
+                if (select >= 6) continue;
                 std::string value = select < 4 ? format("t.%c", kChannels[select])
                                   : select == 5 ? (query ? "intBitsToFloat(1)" : "1.0") : "0.0";
                 line(format("    R[%u].%c = %s;", dst, kChannels[k], value.c_str()));
@@ -1300,7 +1747,7 @@ struct Translator {
         for (uint32_t n = 0; n < burst; n++) {
             uint32_t index = base + n;
             if (!emit_glsl) {
-                if (vertex && type == 1 && index == 60) {}
+                if (vertex && type == 1 && (index == 60 || (index == 61 && vertex_point_size) || clip_exports.handles(index))) {}
                 else if (vertex && type == 2 && index < 32) use.params |= 1u << index;
                 else if (!vertex && type == 0 && index < 8) use.colors |= 1u << index;
                 else if (!vertex && type == 0 && index == 61) writes_frag_depth = true;
@@ -1315,7 +1762,12 @@ struct Translator {
             }
             value += ")";
             if (vertex && type == 1 && index == 60) line(vulkan_abi ? "exported_position = " + value + ";" : "gl_Position = " + value + ";");
-            else if (vertex && type == 2 && index < 32) {
+            else if (vertex && type == 1 && index == 61 && vertex_point_size) line("point_extent = " + value + ".x;");
+            else if (vertex && type == 1 && clip_exports.handles(index)) {
+                for (unsigned bank = 0; bank < 2; ++bank)
+                    if (clip_exports.used(bank) && index == clip_exports.slot(bank))
+                        line(format("exported_clip%u = %s;", bank, value.c_str()));
+            } else if (vertex && type == 2 && index < 32) {
                 use.params |= 1u << index;
                 line(format("param%u = %s;", index, value.c_str()));
             } else if (!vertex && type == 0 && index < 8) {
@@ -1337,7 +1789,8 @@ struct Translator {
             approximate(op == 0x24 ? "scratch ring unavailable" : "reduction ring unavailable");
             return;
         }
-        if (!register_draw || !vertex || type >= 2 || elem == 3) {
+        // ELEM_SIZE 2 is valid for direct, single-register stream writes.
+        if (!register_draw || !vertex || type >= 2 || (elem == 3 && (op >= 0x24 || type || burst != 1))) {
             fail(format("memory instruction %02X type %u element %u", op, type, elem));
             return;
         }
@@ -1350,6 +1803,15 @@ struct Translator {
             fail("stream export outside vertex or copy stage"); return;
         }
         use.streams |= 1u << slot;
+        if (ring || type || relative || burst != 1 || base > 60 || slot >= exports.size()) {
+            static_exports = false;
+        } else {
+            auto &layout = exports[slot];
+            const unsigned lanes = mask & ((1u << std::min(4u, size * elem)) - 1);
+            if (lanes && base + std::countr_zero(lanes) < unsigned(std::bit_width(layout.words))) static_exports = false;
+            layout.words |= uint64_t(lanes) << base;
+            layout.export_ends |= uint64_t(std::bit_floor(lanes)) << base;
+        }
         touch(reg + burst - 1, relative);
         std::string index = "0u";
         if (type & 1) {
@@ -1458,8 +1920,7 @@ struct Translator {
                 case 0: break;
                 case 1: texture_cf(lo, hi, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1); break;
                 case 2: case 3:
-                    if (use_ring_fetch()) tex_clause(lo, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1);
-                    else fail("vertex fetch clause outside ring stage");
+                    vertex_clause(lo, (((hi >> 10) & 7) | ((hi >> 16) & 8)) + 1);
                     break;
                 case 4: case 6: case 7: {
                     if (!lo || lo > size/8) { fail("loop exit outside shader"); break; }
@@ -1538,7 +1999,7 @@ struct Translator {
             std::find(approximations.begin(), approximations.end(), "unstructured or boolean JUMP") != approximations.end())) {
             body.clear(); error.clear(); use = {}; approximations.clear();
             defers_kill = false; writes_frag_depth = false; has_discard = false;
-            vk_textures.clear(); vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
+            vertex_fetches.clear(); vk_textures.clear(); typed_constant_mask = 0; vk_image_array_mask = 0; vk_uses_plain_sampler = false; vk_uses_shadow_sampler = false;
             cube_index_mask = 0;
             dispatch();
         }
@@ -1569,6 +2030,7 @@ struct Translator {
             if ((w1 >> 29) & 1) {
                 uint32_t op = (w1 >> 26) & 15;
                 bool loop_alu = register_draw && !loops.empty() && (op == 13 || op == 14);
+                if (op != 8) static_exports = false;
                 if (loop_alu && op == 14) loops.back().explicit_break = true;
                 if (loop_alu) line("{ bool was_active = act;");
                 if (op == 9) line("stk[sp++] = act;");
@@ -1594,6 +2056,7 @@ struct Translator {
                 else fail(format("export instruction %02X", op));
             } else {
                 uint32_t count = (((w1 >> 10) & 7) | (register_draw ? (w1 >> 16) & 8 : 0)) + 1, pop = w1 & 7;
+                if (op != 0 && op != 0x13) static_exports = false;
                 if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target)
                     detail::share_branch_pops({code, size}, jumps.back().target, w0, pop);
                 uint32_t cf_const = (w1 >> 3) & 31;
@@ -1604,8 +2067,7 @@ struct Translator {
                 case 0x00: break;
                 case 0x01: texture_cf(w0, w1, count); break;
                 case 0x02: case 0x03:
-                    if (use_ring_fetch()) tex_clause(w0, count);
-                    else fail("vertex fetch clause outside ring stage");
+                    vertex_clause(w0, count);
                     break;
                 case 0x15: case 0x16: case 0x17: emit_vertex(op); break;
                 case 0x04: case 0x06: case 0x07: {
@@ -1685,22 +2147,237 @@ struct Translator {
     }
 };
 
-// R700 MUL, MULADD and DOT4 treat 0 * x as 0 even for inf and NaN (the *_IEEE opcodes do not). The *_CLAMPED
-// transcendentals replace only infinities with +-FLT_MAX, and are defined here for the inputs where GLSL
-// log2 and inversesqrt are not (x <= 0).
 constexpr const char *kAluHelpers =
-    "float mul_dx9(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
-    "float dot_dx9(vec4 a, vec4 b) { return mul_dx9(a.x, b.x) + mul_dx9(a.y, b.y) + mul_dx9(a.z, b.z) + mul_dx9(a.w, b.w); }\n"
-    // Unfused, so pipelines sharing a vertex shader compute the same depth.
-    "float muladd_ieee(float a, float b, float c) { precise float r = a * b + c; return r; }\n"
-    "float recip_clamped(float x) { float r = 1.0 / x; return isinf(r) ? (r > 0.0 ? 3.4028235e38 : -3.4028235e38) : r; }\n"
-    "float rsq_clamped(float x) {\n"
-    "    if (x == 0.0) return floatBitsToInt(x) < 0 ? -3.4028235e38 : 3.4028235e38;\n"
-    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : inversesqrt(x);\n"
+    // MUL, MULADD and DOT4 give +0.0 when either operand is zero or subnormal. The console rounds a MUL or ADD
+    // before a later instruction reads it, so those stay unfused.
+    "bool zero_exponent(float a, float b) {\n"
+    "    return (floatBitsToUint(a) & 0x7F800000u) == 0u || (floatBitsToUint(b) & 0x7F800000u) == 0u;\n"
     "}\n"
-    "float log_clamped(float x) {\n"
-    "    if (x == 0.0) return -3.4028235e38;\n"
-    "    return x < 0.0 ? uintBitsToFloat(0x7FC00000u) : log2(x);\n"
+    // Fast shader math drops the zero rule, as in the direct emitter.
+    "#ifdef RECOMP_FAST_MATH\n"
+    "float product_dx9(float a, float b) { return a * b; }\n"
+    "float mul_dx9(float a, float b) { precise float p = a * b; return p; }\n"
+    "#else\n"
+    "float product_dx9(float a, float b) { return zero_exponent(a, b) ? 0.0 : a * b; }\n"
+    "float mul_dx9(float a, float b) { precise float p = a * b; return zero_exponent(a, b) ? 0.0 : p; }\n"
+    "#endif\n"
+    "float add_ieee(float a, float b) { precise float r = a + b; return r; }\n"
+    "float mul_ieee(float a, float b) { precise float r = a * b; return r; }\n"
+    "float native_dot_dx9(vec4 a, vec4 b) {\n"
+    "    return product_dx9(a.w, b.w) + product_dx9(a.z, b.z) + product_dx9(a.y, b.y) + product_dx9(a.x, b.x);\n"
+    "}\n"
+    // Unfused, so pipelines sharing a vertex shader compute the same depth.
+    "float native_muladd_ieee(float a, float b, float c) { precise float r = a * b + c; return r; }\n"
+    "#ifdef RECOMP_EXACT_MULADD\n"
+    // The console's MULADD and DOT4 datapath (docs/graphics.md, "Multiply-add rounding") on integers. A value
+    // is ivec4(sign, magnitude in units of 2^(exponent - 28), unbiased exponent, bits lost).
+    "ivec4 latte_product(uint a, uint b) {\n"
+    "    uint hi, lo;\n"
+    "    umulExtended(((a & 0x7FFFFFu) | 0x800000u) << 8, ((b & 0x7FFFFFu) | 0x800000u) << 8, hi, lo);\n"
+    "    uint top = hi >> 31, shift = 5u + top;\n"
+    "    bool lost = ((hi & ((1u << shift) - 1u)) | lo) != 0u;\n"
+    "    int e = int(((a >> 23) & 255u) + ((b >> 23) & 255u) + top) - 254;\n"
+    "    return ivec4((a ^ b) >> 31, (hi >> shift) << 3, e, lost ? 1 : 0);\n"
+    "}\n"
+    // The exact sum truncated toward zero to 26 bits below the larger operand's exponent, or the carry's.
+    "ivec4 latte_add(ivec4 x, ivec4 y) {\n"
+    "    bool swap = x.z < y.z;\n"
+    "    ivec4 h = swap ? y : x, l = swap ? x : y;\n"
+    "    int gap = min(h.z - l.z, 31);\n"
+    "    uint l_mag = uint(l.y);\n"
+    "    int aligned = int(l_mag >> gap);\n"
+    "    bool l_lost = (l_mag & ((1u << gap) - 1u)) != 0u;\n"
+    "    int sum = (h.x != 0 ? -h.y : h.y) + (l.x != 0 ? -aligned : aligned);\n"
+    // Bits lost from an operand of the other sign borrow one unit from the sum.
+    "    if (l_lost && sum != 0 && (sum < 0) != (l.x != 0)) sum += sum < 0 ? 1 : -1;\n"
+    "    int magnitude = abs(sum);\n"
+    "    bool carry = magnitude >= (1 << 29);\n"
+    "    int unit = carry ? 15 : 7;\n"
+    "    bool lost = l_lost || (magnitude & unit) != 0;\n"
+    "    magnitude &= ~unit;\n"
+    "    return ivec4(sum < 0 ? 1 : 0, carry ? magnitude >> 1 : magnitude, h.z + (carry ? 1 : 0), lost ? 1 : 0);\n"
+    "}\n"
+    // Round to nearest, ties to even or away from zero, and flush below FLT_MIN after rounding.
+    "float latte_round(ivec4 v, bool away) {\n"
+    "    uint magnitude = uint(v.y);\n"
+    "    int msb = findMSB(magnitude);\n"
+    "    int e = v.z + msb - 28;\n"
+    "    int right = max(msb - 23, 0), left = max(23 - msb, 0);\n"
+    "    uint q = (magnitude >> right) << left;\n"
+    "    uint one_right = 1u << right;\n"
+    "    uint rest = magnitude & (one_right - 1u), half_unit = one_right >> 1;\n"
+    "    if (right > 0 && (rest > half_unit || (rest == half_unit && (away || (q & 1u) != 0u)))) q++;\n"
+    "    if (q == 0x1000000u) { q >>= 1; e++; }\n"
+    "    uint sign = uint(v.x) << 31;\n"
+    "    uint bits = sign | (uint(e + 127) << 23) | (q & 0x7FFFFFu);\n"
+    "    if (e > 127) bits = sign | 0x7F800000u;\n"
+    "    if (e < -126) bits = sign;\n"
+    "    return uintBitsToFloat(magnitude == 0u ? 0u : bits);\n"
+    "}\n"
+    "bool latte_exponent_is(uint x, uint e) { return (x & 0x7F800000u) == e; }\n"
+    // MULADD of a finite nonzero product; native otherwise. The product does not overflow, so an infinite
+    // addend passes through.
+    "float latte_muladd(float fa, float fb, float fc, float native) {\n"
+    "    uint a = floatBitsToUint(fa), b = floatBitsToUint(fb), c = floatBitsToUint(fc);\n"
+    "    if (latte_exponent_is(a, 0x7F800000u) || latte_exponent_is(b, 0x7F800000u) || latte_exponent_is(a, 0u) ||\n"
+    "        latte_exponent_is(b, 0u) || (c & 0x7FFFFFFFu) > 0x7F800000u) return native;\n"
+    "    if ((c & 0x7FFFFFFFu) == 0x7F800000u) return fc;\n"
+    "    ivec4 p = latte_product(a, b);\n"
+    "    ivec4 cv = ivec4(c >> 31, ((c & 0x7FFFFFu) | 0x800000u) << 5, int((c >> 23) & 255u) - 127, 0);\n"
+    "    ivec4 v = latte_exponent_is(c, 0u) ? p : latte_add(p, cv);\n"
+    "    return latte_round(v, (v.w | p.w) != 0);\n"
+    "}\n"
+    // DOT4 of finite operands: products from w to x into an accumulator at the largest exponent so far.
+    // Only bits lost by the last add round ties away from zero. Native when no product is nonzero.
+    "float latte_dot(vec4 fa, vec4 fb, float native) {\n"
+    "    uvec4 a = floatBitsToUint(fa), b = floatBitsToUint(fb);\n"
+    "    ivec4 acc = ivec4(0);\n"
+    "    bool special = false, any_product = false, last = false;\n"
+    "    for (int k = 3; k >= 0; k--) {\n"
+    "        special = special || latte_exponent_is(a[k], 0x7F800000u) || latte_exponent_is(b[k], 0x7F800000u);\n"
+    "        bool zero = latte_exponent_is(a[k], 0u) || latte_exponent_is(b[k], 0u);\n"
+    "        ivec4 p = latte_product(a[k], b[k]);\n"
+    "        ivec4 sum = latte_add(acc, p);\n"
+    "        bool empty = acc.y == 0;\n"
+    "        last = !zero && !empty && sum.w != 0;\n"
+    "        acc = zero ? acc : empty ? p : sum;\n"
+    "        any_product = any_product || !zero;\n"
+    "    }\n"
+    "    return special || !any_product ? native : latte_round(acc, last);\n"
+    "}\n"
+    "float muladd_dx9(float a, float b, float c) { return latte_muladd(a, b, c, product_dx9(a, b) + c); }\n"
+    "float muladd_ieee(float a, float b, float c) { return latte_muladd(a, b, c, native_muladd_ieee(a, b, c)); }\n"
+    "float dot_dx9(vec4 a, vec4 b) { return latte_dot(a, b, native_dot_dx9(a, b)); }\n"
+    "float dot_ieee(vec4 a, vec4 b) { return latte_dot(a, b, dot(a, b)); }\n"
+    "#else\n"
+    "float muladd_dx9(float a, float b, float c) { return product_dx9(a, b) + c; }\n"
+    "float muladd_ieee(float a, float b, float c) { return native_muladd_ieee(a, b, c); }\n"
+    "float dot_dx9(vec4 a, vec4 b) { return native_dot_dx9(a, b); }\n"
+    "float dot_ieee(vec4 a, vec4 b) { return dot(a, b); }\n"
+    "#endif\n"
+    // The output CLAMP bit saturates to [0, 1] on the bits: NaN and negative values, -0.0 included, give
+    // +0.0 and positive subnormals stay.
+    "float saturate_output(float x) {\n"
+    "    int i = floatBitsToInt(x);\n"
+    "    return intBitsToFloat(i > 0x7F800000 ? 0 : clamp(i, 0, 0x3F800000));\n"
+    "}\n"
+    // OMOD gives +0.0 for a zero or subnormal result and keeps NaN bits. Halving flushes anything below
+    // 2 * FLT_MIN to a signed zero, so tininess is detected before rounding.
+    "float omod_up(float x, float scale) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return x;\n"
+    "    return (u & 0x7F800000u) == 0u ? 0.0 : x * scale;\n"
+    "}\n"
+    "float omod_half(float x) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return x;\n"
+    "    if ((u & 0x7F800000u) == 0u) return 0.0;\n"
+    "    return (u & 0x7FFFFFFFu) < 0x01000000u ? uintBitsToFloat(u & 0x80000000u) : x * 0.5;\n"
+    "}\n"
+    // INT_TO_FLT and UINT_TO_FLT round to nearest even, which Vulkan does not require of the conversions.
+    // Both halves convert exactly (at most 24 significant bits), so the rounded add gives the result.
+    "float uint_to_flt(uint u) { return float(u & 0xFFFFFF00u) + float(u & 0xFFu); }\n"
+    "float int_to_flt(int i) { return float(i & -256) + float(i & 255); }\n"
+    // SIN and COS take turns. x - roundEven(x) reduces them exactly to [-0.5, 0.5], and so to [-pi, pi]
+    // where Vulkan bounds the error. On quarter turns the console gives exact 0.0 and +-1.0, SIN +0.0 at
+    // half turns. From 256 turns on it gives SIN +0.0 and COS 1.0.
+    "bool large_turns(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) >= 0x43800000u; }\n"
+    "float sin_turns(float x) {\n"
+    "    float turn = x - roundEven(x), quarters = turn * 4.0;\n"
+    "    float r = abs(turn) == 0.5 ? 0.0 : abs(turn) == 0.25 ? quarters : sin(turn * 6.2831853);\n"
+    // Only [2^-24, 256) turns can have nonzero sine. The unary input rule handles signed zero.
+    "    return (floatBitsToUint(x) & 0x7fffffffu) - 0x33800000u >= 0x10000000u ? 0.0 : r;\n"
+    "}\n"
+    "float cos_turns(float x) {\n"
+    "    float turn = x - roundEven(x), quarters = turn * 4.0;\n"
+    "    float r = quarters == roundEven(quarters) ? 1.0 - abs(quarters) : cos(turn * 6.2831853);\n"
+    "    return large_turns(x) ? 1.0 : r;\n"
+    "}\n"
+    "float fract_exact(float x) {\n"
+    "    uint u = floatBitsToUint(x);\n"
+    "    return u - 0x80000001u < 0x3effffffu ? 1.0 + x : fract(x);\n"
+    "}\n"
+    "float literal_bits(uint bits) { return uintBitsToFloat(bits); }\n"
+    // CND* read a subnormal condition as zero and pass the raw bits of the chosen operand.
+    "float cnd(bool test, float b, float c) { return uintBitsToFloat(test ? floatBitsToUint(b) : floatBitsToUint(c)); }\n"
+    "bool cnd_zero(float x) { return (floatBitsToUint(x) & 0x7F800000u) == 0u; }\n"
+    // Positive normals and +infinity: bits 0x00800000 to 0x7F800000.
+    "bool cnd_positive(float x) { return floatBitsToUint(x) - 0x00800000u <= 0x7F000000u; }\n"
+    // MUL_LIT rejects a nonpositive condition and an unordered or negative-infinite second operand.
+    "float mul_lit(float a, float b, float c) {\n"
+    "    if (!cnd_positive(c) || !(b > uintBitsToFloat(0xff800000u))) return uintBitsToFloat(0xff7fffffu);\n"
+    "    float p = mul_dx9(a, b);\n"
+    "    if (cnd_zero(p)) return 0.0;\n"
+    "    return cnd((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u, a, p);\n"
+    "}\n"
+    // The stack depth is a float even for the signed integer comparisons.
+    "float pred_push(float a, bool test) {\n"
+    "    if (cnd_zero(a)) return test ? 0.0 : 1.0;\n"
+    "    return cnd((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u, a, a + 1.0);\n"
+    "}\n"
+    "float pred_pop(float a, float b) {\n"
+    "    if ((floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u) return a;\n"
+    "    if ((floatBitsToUint(b) & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(floatBitsToUint(b) ^ 0x80000000u);\n"
+    "    float d = (cnd_zero(a) ? 0.0 : a) - (cnd_zero(b) ? 0.0 : b);\n"
+    "    if (isnan(d)) return uintBitsToFloat(0xffc00000u);\n"
+    "    return cnd_positive(d) ? d : 0.0;\n"
+    "}\n"
+    // MOVA rounds as floor(x + 0.5) and MOVA_FLOOR reads subnormals as zero. Results outside [-256, 255],
+    // infinities and NaN give -256.
+    // |x| >= 512, infinities and NaN are tested on the bits, so only finite values reach floor and compares.
+    "bool mova_large(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) >= 0x44000000u; }\n"
+    "int mova_range(float x, float r) { return (!mova_large(x) && r >= -256.0 && r <= 255.0) ? int(r) : -256; }\n"
+    "int mova(float x) {\n"
+    "    float s = mova_large(x) ? 0.0 : x, r = floor(s);\n"
+    "    return mova_range(x, s - r >= 0.5 ? r + 1.0 : r);\n"
+    "}\n"
+    "int mova_floor(float x) {\n"
+    "    return mova_range(x, (floatBitsToUint(x) & 0x7F800000u) == 0u || mova_large(x) ? 0.0 : floor(x));\n"
+    "}\n"
+    // MAX and MIN compare with subnormals read as zero and return the raw bits of an operand. DX9 orders
+    // -0.0 equal to +0.0 and returns src1 for any NaN. DX10 orders -0.0 below +0.0 and returns the operand
+    // that is not NaN, or src0 when both are.
+    "bool minmax_nan(uint u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }\n"
+    "int minmax_key(uint u, bool dx10) {\n"
+    "    int mag = int(u & 0x7FFFFFFFu);\n"
+    "    mag = mag < 0x00800000 ? 0 : mag;\n"
+    "    return int(u) < 0 ? (dx10 ? -1 - mag : -mag) : mag;\n"
+    "}\n"
+    "float max_dx9(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) >= minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float max_first(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_b = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) < minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_b ? ub : ua);\n"
+    "}\n"
+    "float min_dx9(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = !minmax_nan(ua) && !minmax_nan(ub) && minmax_key(ua, false) < minmax_key(ub, false);\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float max_dx10(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = minmax_nan(ub) || (!minmax_nan(ua) && minmax_key(ua, true) >= minmax_key(ub, true));\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    "float min_dx10(float a, float b) {\n"
+    "    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);\n"
+    "    bool pick_a = minmax_nan(ub) || (!minmax_nan(ua) && minmax_key(ua, true) < minmax_key(ub, true));\n"
+    "    return uintBitsToFloat(pick_a ? ua : ub);\n"
+    "}\n"
+    // Unary float ops read a zero or subnormal input as a signed zero and give at_zero for it, with its sign
+    // when keep_sign. They pass NaN inputs unchanged, give 0xFFC00000 for invalid inputs (negative ones when
+    // invalid is 1, infinities when it is 2) and flush subnormal results to a signed zero, with the input's
+    // sign when zero_sign.
+    "float unary_special(float x, float r, uint at_zero, bool keep_sign, uint invalid, bool zero_sign) {\n"
+    "    uint u = floatBitsToUint(x), magnitude = u & 0x7FFFFFFFu, bits = floatBitsToUint(r);\n"
+    "    if ((bits & 0x7F800000u) == 0u) bits = (zero_sign ? u : bits) & 0x80000000u;\n"
+    "    if (magnitude < 0x00800000u) bits = keep_sign ? (u & 0x80000000u) | at_zero : at_zero;\n"
+    "    if ((invalid == 1u && u > 0x807FFFFFu) || (invalid == 2u && magnitude == 0x7F800000u)) bits = 0xFFC00000u;\n"
+    "    return uintBitsToFloat(magnitude > 0x7F800000u ? u : bits);\n"
     "}\n";
 
 std::string cube_index_state(uint32_t mask, bool declare) {
@@ -1731,7 +2408,9 @@ std::string preamble(uint32_t registers, bool dispatched, uint32_t cube_indices)
            "int border_index(int i, int size, uint mode) {\n"
            "    if (mode == 0u) return (i % size + size) % size;\n"
            "    if (mode == 1u) { int p = (i % (2*size) + 2*size) % (2*size); return min(p, 2*size-1-p); }\n"
-           "    return mode == 2u ? clamp(i, 0, size-1) : i;\n"
+           // Modes 3, 5 and 7 mirror once before they clamp.
+           "    if ((mode & 1u) != 0u && i < 0) i = -1 - i;\n"
+           "    return mode == 2u || mode == 3u ? clamp(i, 0, size-1) : i;\n"
            "}\n"
            "vec4 border_tap(sampler2D tex, ivec2 pos, ivec2 size, uint wrap, vec4 border, int mip) {\n"
            "    pos = ivec2(border_index(pos.x,size.x,wrap & 7u), border_index(pos.y,size.y,(wrap >> 3) & 7u));\n"
@@ -1740,25 +2419,31 @@ std::string preamble(uint32_t registers, bool dispatched, uint32_t cube_indices)
            "}\n"
            "vec4 border_level(sampler2D tex, vec2 uv, ivec2 offset, uint wrap, vec4 border, int mip) {\n"
            "    ivec2 size = textureSize(tex,mip); vec2 p = uv * vec2(size) + vec2(offset);\n"
-           "    if ((wrap & 7u) == 4u) p.x = clamp(p.x,0.0,float(size.x));\n"
-           "    if (((wrap >> 3) & 7u) == 4u) p.y = clamp(p.y,0.0,float(size.y));\n"
+           // Half borders (modes 4 and 5) clamp to the outer texel edge, where linear taps take half the border.
+           "    uvec2 mode = uvec2(wrap & 7u, (wrap >> 3) & 7u);\n"
+           "    p = mix(p, abs(p), equal(mode, uvec2(5u)));\n"
+           "    p = mix(p, clamp(p,vec2(0.0),vec2(size)), equal(mode | 1u, uvec2(5u)));\n"
            "    if ((wrap & 64u) == 0u) return border_tap(tex,ivec2(floor(p)),size,wrap,border,mip);\n"
            "    p -= 0.5; ivec2 i = ivec2(floor(p)); vec2 f = fract(p);\n"
            "    vec4 a = mix(border_tap(tex,i,size,wrap,border,mip),border_tap(tex,i+ivec2(1,0),size,wrap,border,mip),f.x);\n"
            "    vec4 b = mix(border_tap(tex,i+ivec2(0,1),size,wrap,border,mip),border_tap(tex,i+ivec2(1),size,wrap,border,mip),f.x);\n"
            "    return mix(a,b,f.y);\n"
            "}\n"
-           // The hardware's cube map form: (t, s, 2 * major axis, face), each scaled by the major axis.
-           "vec4 cube_address(vec3 d) {\n"
+           // The hardware's cube map form: (t, s, 2 * major axis, face), each scaled by the major axis. Ties go to z, then y, then x.
+           "vec4 cube_address(vec3 d, vec4 p) {\n"
+           "    d = mix(d, vec3(0.0), equal(floatBitsToUint(d) & 0x7f800000u, uvec3(0u)));\n"
            "    vec3 a = abs(d);\n"
-           "    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? vec4(-d.y, -d.z, 2.0 * d.x, 0.0) : vec4(-d.y, d.z, 2.0 * d.x, 1.0);\n"
-           "    if (a.y >= a.z) return d.y >= 0.0 ? vec4(d.z, d.x, 2.0 * d.y, 2.0) : vec4(-d.z, d.x, 2.0 * d.y, 3.0);\n"
-           "    return d.z >= 0.0 ? vec4(-d.y, d.x, 2.0 * d.z, 4.0) : vec4(-d.y, -d.x, 2.0 * d.z, 5.0);\n"
+           "    vec4 n = uintBitsToFloat(floatBitsToUint(p) ^ 0x80000000u);\n"
+           "    if (a.z >= a.x && a.z >= a.y) return floatBitsToInt(d.z) >= 0 ? vec4(n.y, p.w, 2.0 * d.z, 4.0) : vec4(n.y, n.w, 2.0 * d.z, 5.0);\n"
+           "    if (a.y >= a.x) return floatBitsToInt(d.y) >= 0 ? vec4(p.x, p.w, 2.0 * d.y, 2.0) : vec4(n.x, p.w, 2.0 * d.y, 3.0);\n"
+           "    return d.x < 0.0 ? vec4(n.y, p.z, 2.0 * d.x, 1.0) : vec4(n.y, n.z, 2.0 * d.x, 0.0);\n"
            "}\n"
            // The reverse, from the (s, t, face) a cube fetch receives, with s and t in 1 to 2.
            "vec3 cube_direction(vec3 c) {\n"
            "    float s = (c.x - 1.5) * 2.0, t = (c.y - 1.5) * 2.0;\n"
-           "    int face = int(c.z + 0.5);\n"
+           // Keep the face's axis strictly longest, since Vulkan picks tied faces as it likes.
+           "    s *= 0.99999994; t *= 0.99999994;\n"
+           "    int face = int(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));\n"
            "    if (face == 0) return vec3(1.0, -t, -s);\n"
            "    if (face == 1) return vec3(-1.0, -t, s);\n"
            "    if (face == 2) return vec3(s, 1.0, t);\n"
@@ -1966,7 +2651,8 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
         inputs += format("    R[%u] = sem%u;\n", n, semantic);
     }
     // The fragment position can be requested in a register of its own.
-    if ((pixel.regs[2] >> 8) & 1) inputs += format("    R[%u] = gl_FragCoord;\n", (pixel.regs[2] >> 10) & 31);
+    if ((pixel.regs[2] >> 8) & 1)
+        inputs += format("    R[%u] = vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w);\n", (pixel.regs[2] >> 10) & 31);
     for (uint32_t n = 0; n < 8; n++) {
         if (!(ps.use.colors & (1u << n))) continue;
         uint32_t location = std::popcount(ps.use.colors & ((1u << n) - 1));
@@ -2003,7 +2689,10 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
                     "#extension GL_EXT_buffer_reference2 : require\n"
                     "#extension GL_EXT_buffer_reference_uvec2 : require\n"
                     "#extension GL_EXT_nonuniform_qualifier : require\n"
-                    "#extension GL_EXT_samplerless_texture_functions : require\n";
+                    "#extension GL_EXT_samplerless_texture_functions : require\n"
+                    "#ifdef RECOMP_QUAD_DERIVATIVES\n"
+                    "#extension GL_KHR_shader_subgroup_quad : require\n"
+                    "#endif\n";
     if (is_vs) {
         s += format("layout(constant_id = %u) const uint kSpecZRemap = 0u;\n", abi::kSpecIdZRemap);
         s += format("layout(constant_id = %u) const uint kSpecZClamp = 0u;\n", abi::kSpecIdZClamp);
@@ -2156,15 +2845,20 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
          "    uint c[6] = uint[](color_bits.r, color_bits.g, color_bits.b, color_bits.a, 0u, one_bits);\n"
          "    return uvec4(c[selectors.r], c[selectors.g], c[selectors.b], c[selectors.a]);\n"
          "}\n"
-         "vec4 cube_address(vec3 d) {\n"
+         "vec4 cube_address(vec3 d, vec4 p) {\n"
+         "    d = mix(d, vec3(0.0), equal(floatBitsToUint(d) & 0x7f800000u, uvec3(0u)));\n"
          "    vec3 a = abs(d);\n"
-         "    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? vec4(-d.y, -d.z, 2.0 * d.x, 0.0) : vec4(-d.y, d.z, 2.0 * d.x, 1.0);\n"
-         "    if (a.y >= a.z) return d.y >= 0.0 ? vec4(d.z, d.x, 2.0 * d.y, 2.0) : vec4(-d.z, d.x, 2.0 * d.y, 3.0);\n"
-         "    return d.z >= 0.0 ? vec4(-d.y, d.x, 2.0 * d.z, 4.0) : vec4(-d.y, -d.x, 2.0 * d.z, 5.0);\n"
+         "    vec4 n = uintBitsToFloat(floatBitsToUint(p) ^ 0x80000000u);\n"
+         "    if (a.z >= a.x && a.z >= a.y) return floatBitsToInt(d.z) >= 0 ? vec4(n.y, p.w, 2.0 * d.z, 4.0) : vec4(n.y, n.w, 2.0 * d.z, 5.0);\n"
+         "    if (a.y >= a.x) return floatBitsToInt(d.y) >= 0 ? vec4(p.x, p.w, 2.0 * d.y, 2.0) : vec4(n.x, p.w, 2.0 * d.y, 3.0);\n"
+         "    return d.x < 0.0 ? vec4(n.y, p.z, 2.0 * d.x, 1.0) : vec4(n.y, n.z, 2.0 * d.x, 0.0);\n"
          "}\n"
          "vec3 cube_direction(vec3 c) {\n"
          "    float s = (c.x - 1.5) * 2.0, t = (c.y - 1.5) * 2.0;\n"
-         "    int face = int(c.z + 0.5);\n"
+         // Break face ties without moving interior points across nearest texel boundaries.
+         "    if (abs(s) == 1.0) s *= 0.99999994;\n"
+         "    if (abs(t) == 1.0) t *= 0.99999994;\n"
+         "    int face = int(clamp(c.z + 1.0 / 128.0, 0.0, 5.0));\n"
          "    if (face == 0) return vec3(1.0, -t, -s);\n"
          "    if (face == 1) return vec3(-1.0, -t, s);\n"
          "    if (face == 2) return vec3(s, 1.0, t);\n"
@@ -2172,157 +2866,220 @@ std::string vk_preamble(const Translator &t, const char *stage_field, bool is_vs
          "    if (face == 4) return vec3(s, -t, 1.0);\n"
          "    return vec3(-s, -t, -1.0);\n"
          "}\n";
-    if (t.vk_image_array_mask & 1u) {
+    if (t.vk_image_array_mask & 63u) {
         s += "int border_index(int i, int size, uint mode) {\n"
              "    if (mode == 0u) return (i % size + size) % size;\n"
              "    if (mode == 1u) { int p = (i % (2 * size) + 2 * size) % (2 * size); return min(p, 2 * size - 1 - p); }\n"
-             "    return mode == 2u ? clamp(i, 0, size - 1) : i;\n"
-             "}\n"
-             "vec4 border_tap_vk(uint img, ivec2 pos, ivec2 size, uint wrap, vec4 border, int mip) {\n"
+             // Modes 3, 5 and 7 mirror once before they clamp.
+             "    if ((mode & 1u) != 0u && i < 0) i = -1 - i;\n"
+             "    return mode == 2u || mode == 3u ? clamp(i, 0, size - 1) : i;\n"
+             "}\n";
+    }
+    if (t.vk_image_array_mask & 7u) {
+        // A point sample in a half border mode reads the edge texel past the edge, after mode 5 mirrors the
+        // texel index once.
+        s += "int half_point(int i, int size, uint mode) {\n"
+             "    if ((mode | 1u) != 5u) return i;\n"
+             "    if (mode == 5u && i < 0) i = -1 - i;\n"
+             "    return clamp(i, 0, size - 1);\n"
+             "}\n";
+        // Integer views take the texel or the border bits of the point sample.
+        for (const auto &[bit, name, bits] : {std::tuple{1u, "S", "intBitsToFloat"}, std::tuple{2u, "U", "uintBitsToFloat"}}) {
+            if (!(t.vk_image_array_mask & (1u << bit))) continue;
+            s += format("vec4 border_point_vk_%s(uint img, vec2 uv, ivec2 offset, uint wrap, vec4 border, int mip) {\n"
+                        "    ivec2 size = textureSize(uTex2D%s[img], mip);\n"
+                        "    precise vec2 q = uv * vec2(size) + vec2(offset);\n"
+                        "    ivec2 i = ivec2(floor(q));\n"
+                        "    i = ivec2(half_point(i.x, size.x, wrap & 7u), half_point(i.y, size.y, (wrap >> 3) & 7u));\n"
+                        "    i = ivec2(border_index(i.x, size.x, wrap & 7u), border_index(i.y, size.y, (wrap >> 3) & 7u));\n"
+                        "    if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, size))) return border;\n"
+                        "    return %s(texelFetch(uTex2D%s[img], i, mip));\n"
+                        "}\n", name, name, bits, name);
+        }
+    }
+    if (t.vk_uses_shadow_sampler) {
+        s += "float compare_vk(float ref, float d, uint func) {\n"
+             "    bool pass = func == 7u || (func == 1u && ref < d) || (func == 2u && ref == d) || (func == 3u && ref <= d) ||\n"
+             "                (func == 4u && ref > d) || (func == 5u && ref != d) || (func == 6u && ref >= d);\n"
+             "    return pass ? 1.0 : 0.0;\n"
+             "}\n";
+    }
+    if (t.vk_image_array_mask & 1u) {
+        s += "vec4 border_tap_vk(uint img, ivec2 pos, ivec2 size, uint wrap, vec4 border, int mip) {\n"
              "    pos = ivec2(border_index(pos.x, size.x, wrap & 7u), border_index(pos.y, size.y, (wrap >> 3) & 7u));\n"
              "    if (any(lessThan(pos, ivec2(0))) || any(greaterThanEqual(pos, size))) return border;\n"
              "    return texelFetch(uTex2DF[img], pos, mip);\n"
              "}\n"
+             // Half borders (modes 4 and 5) clamp to the outer texel edge, where linear taps take half the border.
+             // The texel position rounds uv * size before it adds the offset, unfused.
+             "vec2 border_coord(vec2 uv, ivec2 size, ivec2 offset, uint wrap) {\n"
+             "    precise vec2 p = uv * vec2(size) + vec2(offset);\n"
+             "    uvec2 mode = uvec2(wrap & 7u, (wrap >> 3) & 7u);\n"
+             "    p = mix(p, abs(p), equal(mode, uvec2(5u)));\n"
+             "    return mix(p, clamp(p, vec2(0.0), vec2(size)), equal(mode | 1u, uvec2(5u)));\n"
+             "}\n"
+             // GATHER4 taps in the hardware order, each reading view component comp, or their average.
+             "vec4 border_gather_vk(uint img, vec2 uv, ivec2 offset, uint wrap, vec4 border, uint comp) {\n"
+             "    ivec2 size = textureSize(uTex2DF[img], 0);\n"
+             "    vec2 p = border_coord(uv, size, offset, wrap) - 0.5;\n"
+             // The filters round the position to 1/64 texel and take their taps from it.
+             "    bool filtered = comp == 5u || comp == 6u;\n"
+             "    ivec2 q = ivec2(roundEven(p * 64.0));\n"
+             "    ivec2 i = filtered ? q >> 6 : ivec2(floor(p));\n"
+             "    mat4 taps = mat4(border_tap_vk(img, i + ivec2(1, 0), size, wrap, border, 0), border_tap_vk(img, i + ivec2(0, 1), size, wrap, border, 0),\n"
+             "                     border_tap_vk(img, i + ivec2(1, 1), size, wrap, border, 0), border_tap_vk(img, i, size, wrap, border, 0));\n"
+             "    if (comp == 4u) return vec4(0.25) * taps;\n"
+             "    if (filtered) {\n"
+             "        vec2 f = comp == 6u ? vec2(greaterThanEqual(q & 63, ivec2(32))) : vec2(q & 63) / 64.0;\n"
+             "        precise vec4 top = taps[3] * (1.0 - f.x) + taps[0] * f.x, bottom = taps[1] * (1.0 - f.x) + taps[2] * f.x;\n"
+             "        precise vec4 r = top * (1.0 - f.y) + bottom * f.y;\n"
+             "        return r;\n"
+             "    }\n"
+             "    comp = min(comp, 3u);\n"
+             "    return vec4(taps[0][comp], taps[1][comp], taps[2][comp], taps[3][comp]);\n"
+             "}\n"
              "vec4 border_level_vk(uint img, vec2 uv, ivec2 offset, uint wrap, vec4 border, int mip) {\n"
              "    ivec2 size = textureSize(uTex2DF[img], mip);\n"
-             "    vec2 p = uv * vec2(size) + vec2(offset);\n"
-             "    if ((wrap & 7u) == 4u) p.x = clamp(p.x, 0.0, float(size.x));\n"
-             "    if (((wrap >> 3) & 7u) == 4u) p.y = clamp(p.y, 0.0, float(size.y));\n"
-             "    if ((wrap & 64u) == 0u) return border_tap_vk(img, ivec2(floor(p)), size, wrap, border, mip);\n"
+             "    if ((wrap & 64u) == 0u) {\n"
+             "        precise vec2 q = uv * vec2(size) + vec2(offset);\n"
+             "        ivec2 i = ivec2(floor(q));\n"
+             "        i = ivec2(half_point(i.x, size.x, wrap & 7u), half_point(i.y, size.y, (wrap >> 3) & 7u));\n"
+             "        return border_tap_vk(img, i, size, wrap, border, mip);\n"
+             "    }\n"
+             "    vec2 p = border_coord(uv, size, offset, wrap);\n"
              "    p -= 0.5; ivec2 i = ivec2(floor(p)); vec2 f = fract(p);\n"
              "    vec4 a = mix(border_tap_vk(img, i, size, wrap, border, mip), border_tap_vk(img, i + ivec2(1, 0), size, wrap, border, mip), f.x);\n"
              "    vec4 b = mix(border_tap_vk(img, i + ivec2(0, 1), size, wrap, border, mip), border_tap_vk(img, i + ivec2(1, 1), size, wrap, border, mip), f.x);\n"
              "    return mix(a, b, f.y);\n"
              "}\n";
+        if (t.vk_uses_shadow_sampler) {
+            // The software compare of one level: ref against the point texel or the four linear taps, which weigh
+            // their results at the position rounded to 1/64 texel. func is a VkCompareOp.
+            s += "float compare_level_vk(uint img, vec2 uv, ivec2 offset, uint wrap, vec4 border, float ref, uint func, int mip) {\n"
+                 "    if ((wrap & 64u) == 0u) return compare_vk(ref, border_level_vk(img, uv, offset, wrap, border, mip).x, func);\n"
+                 "    ivec2 size = textureSize(uTex2DF[img], mip);\n"
+                 "    ivec2 q = ivec2(roundEven((border_coord(uv, size, offset, wrap) - 0.5) * 64.0));\n"
+                 "    ivec2 i = q >> 6; vec2 f = vec2(q & 63) / 64.0;\n"
+                 "    float t00 = compare_vk(ref, border_tap_vk(img, i, size, wrap, border, mip).x, func);\n"
+                 "    float t10 = compare_vk(ref, border_tap_vk(img, i + ivec2(1, 0), size, wrap, border, mip).x, func);\n"
+                 "    float t01 = compare_vk(ref, border_tap_vk(img, i + ivec2(0, 1), size, wrap, border, mip).x, func);\n"
+                 "    float t11 = compare_vk(ref, border_tap_vk(img, i + ivec2(1, 1), size, wrap, border, mip).x, func);\n"
+                 "    precise float a = t00 * (1.0 - f.x) + t10 * f.x, b = t01 * (1.0 - f.x) + t11 * f.x;\n"
+                 "    precise float r = a * (1.0 - f.y) + b * f.y;\n"
+                 "    return r;\n"
+                 "}\n";
+        }
     }
-    if ((is_vs || is_compute) && attribute_count > 0) {
-        s += "uint read_guest_byte(WordSpan buf, uint off) {\n"
+    if ((is_vs || is_compute) && (attribute_count || !t.vertex_fetches.empty())) {
+        if (!t.vertex_fetches.empty()) s += format("const uint kVertexFetchBase = %uu;\n", attribute_count);
+        s += "const uint kFetchDescs[64] = uint[](";
+        for (size_t n = 0; n < abi::kFetchFormatDescs.size(); ++n)
+            s += format("%s%uu", n ? ", " : "", abi::kFetchFormatDescs[n]);
+        s += ");\n"
+             "uint read_guest_byte(WordSpan buf, uint off) {\n"
              "    return (buf.words[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;\n"
              "}\n"
-             "uint convert_fetch_lane(uint raw, uint bits, uint num_format, bool is_signed) {\n"
-             "    if (num_format == 1u) {\n"
-             "        if (is_signed && bits < 32u) return uint(int(raw << (32u - bits)) >> (32u - bits));\n"
-             "        return raw;\n"
-             "    }\n"
-             "    if (num_format == 2u) {\n"
-             "        if (is_signed) {\n"
-             "            int sv = bits < 32u ? (int(raw << (32u - bits)) >> (32u - bits)) : int(raw);\n"
-             "            return floatBitsToUint(float(sv));\n"
-             "        }\n"
-             "        return floatBitsToUint(float(raw));\n"
-             "    }\n"
+             "uint swap_guest_word(uint w, uint xor_mask) {\n"
+             "    if ((xor_mask & 1u) != 0u) w = ((w & 0x00FF00FFu) << 8u) | ((w >> 8u) & 0x00FF00FFu);\n"
+             "    if ((xor_mask & 2u) != 0u) w = (w << 16u) | (w >> 16u);\n"
+             "    return w;\n"
+             "}\n"
+             // A float with a 5-bit exponent and mbits of mantissa. Bit mbits + 5 is the sign of a half.
+             "uint decode_small_float(uint raw, uint mbits) {\n"
+             "    uint sign = ((raw >> (mbits + 5u)) & 1u) << 31u;\n"
+             "    uint e = (raw >> mbits) & 31u, m = raw & ((1u << mbits) - 1u);\n"
+             "    if (e == 31u) return m != 0u ? 0xFFC00000u : sign | 0x7F800000u;\n"
+             "    if (e != 0u) return sign | ((e + 112u) << 23u) | (m << (23u - mbits));\n"
+             "    if (m == 0u) return sign;\n"
+             "    uint msb = uint(findMSB(m));\n"
+             "    return sign | ((msb + 113u - mbits) << 23u) | ((m << (23u - msb)) & 0x7FFFFFu);\n"
+             "}\n"
+             // x / (2^m - 1) correctly rounded, in integers: the console's normalized result for m of 1
+             // to 10 and 13 to 16. The reciprocal repeats every m bits, so x times its first w bits holds
+             // the quotient with enough bits to round once.
+             "uint unorm_bits(uint x, uint m) {\n"
+             "    uint w = 32u - 32u % m;\n"
+             "    uint y = x * ((0xFFFFFFFFu >> (32u - w)) / ((1u << m) - 1u));\n"
+             "    if (y == 0u) return 0u;\n"
+             "    uint msb = uint(findMSB(y));\n"
+             "    uint g = (y << (31u - msb)) | 1u;\n"
+             "    return ((126u - w + msb) << 23u) + (((g >> 7u) + 1u) >> 1u);\n"
+             "}\n"
+             "uint convert_fetch_lane(uint raw, uint bits, uint num_format, bool is_signed, bool no_zero) {\n"
+             "    if (bits == 32u) return raw;\n"
+             "    int sv = int(raw << (32u - bits)) >> (32u - bits);\n"
+             "    if (num_format == 1u) return is_signed ? uint(sv) : raw;\n"
+             "    if (num_format == 2u) return floatBitsToUint(is_signed ? float(sv) : float(raw));\n"
              "    if (is_signed) {\n"
-             "        int sv = bits < 32u ? (int(raw << (32u - bits)) >> (32u - bits)) : int(raw);\n"
-             "        float denom = (bits == 32u) ? 2147483647.0 : float((1u << (bits - 1u)) - 1u);\n"
-             "        return floatBitsToUint(max(float(sv) / denom, -1.0));\n"
+             "        if (no_zero) {\n"
+             "            int t = 2 * sv + 1;\n"
+             "            return (t < 0 ? 0x80000000u : 0u) | unorm_bits(uint(abs(t)), bits);\n"
+             "        }\n"
+             "        if (sv == -(1 << (bits - 1u))) return 0xBF800000u;\n"
+             "        return (sv < 0 ? 0x80000000u : 0u) | unorm_bits(uint(abs(sv)), bits - 1u);\n"
              "    }\n"
-             "    float denom = (bits == 32u) ? 4294967295.0 : float((1u << bits) - 1u);\n"
-             "    return floatBitsToUint(float(raw) / denom);\n"
+             "    return unorm_bits(raw, bits);\n"
              "}\n"
              "vec4 pull_attribute(FetchRecord rec, int local_vertex, uint local_instance) {\n"
              "    uint data_format = rec.format & 0x3Fu;\n"
              "    uint num_format = (rec.format >> 6u) & 3u;\n"
              "    bool is_signed = (rec.format & 0x100u) != 0u;\n"
+             "    bool no_zero = (rec.format & 0x4000u) != 0u;\n"
              "    uint endian_mode = (rec.format >> 9u) & 3u;\n"
              "    bool fetch_endian = (rec.format & 0x800u) != 0u;\n"
              "    uint index_mode = (rec.format >> 12u) & 3u;\n"
              "    uint one_bits = (num_format == 1u) ? 0x00000001u : 0x3F800000u;\n"
-             "    vec4 missing_val = uintBitsToFloat(uvec4(0u, 0u, 0u, one_bits));\n"
-             "    if (index_mode == 3u || !has_bda(rec.address)) return missing_val;\n"
-             "    uint elem = 0u;\n"
-             "    if (index_mode == 0u) {\n"
-             "        if (local_vertex < 0) return missing_val;\n"
-             "        uint uv = uint(local_vertex);\n"
-             "        if (push.base_vertex >= 0) {\n"
-             "            uint carry;\n"
-             "            elem = uaddCarry(uv, uint(push.base_vertex), carry);\n"
-             "            if (carry != 0u) return missing_val;\n"
-             "        } else {\n"
-             "            uint neg = (~uint(push.base_vertex)) + 1u;\n"
-             "            if (uv < neg) return missing_val;\n"
-             "            elem = uv - neg;\n"
-             "        }\n"
-             "    } else if (index_mode == 1u) {\n"
-             "        if (rec.divisor == 0u) return missing_val;\n"
-             "        uint carry;\n"
-             "        elem = uaddCarry(push.start_instance, local_instance / rec.divisor, carry);\n"
-             "        if (carry != 0u) return missing_val;\n"
-             "    } else {\n"
-             "        elem = push.start_instance;\n"
-             "    }\n"
-             "    uint prod_hi, prod_lo;\n"
-             "    umulExtended(elem, rec.stride, prod_hi, prod_lo);\n"
-             "    uint c1;\n"
-             "    uint byte_off = uaddCarry(rec.attribute_offset, prod_lo, c1);\n"
-             "    if (prod_hi != 0u || c1 != 0u) return missing_val;\n"
-             "    uint components = 0u, bits = 0u;\n"
-             "    bool is_float = false, is_packed = false;\n"
-             "    switch (data_format) {\n"
-             "    case 0x01u: components = 1u; bits = 8u; break;\n"
-             "    case 0x07u: components = 2u; bits = 8u; break;\n"
-             "    case 0x2Cu: components = 3u; bits = 8u; break;\n"
-             "    case 0x1Au: components = 4u; bits = 8u; break;\n"
-             "    case 0x05u: components = 1u; bits = 16u; break;\n"
-             "    case 0x06u: components = 1u; bits = 16u; is_float = true; break;\n"
-             "    case 0x0Fu: components = 2u; bits = 16u; break;\n"
-             "    case 0x10u: components = 2u; bits = 16u; is_float = true; break;\n"
-             "    case 0x2Du: components = 3u; bits = 16u; break;\n"
-             "    case 0x2Eu: components = 3u; bits = 16u; is_float = true; break;\n"
-             "    case 0x1Fu: components = 4u; bits = 16u; break;\n"
-             "    case 0x20u: components = 4u; bits = 16u; is_float = true; break;\n"
-             "    case 0x0Du: components = 1u; bits = 32u; break;\n"
-             "    case 0x0Eu: components = 1u; bits = 32u; is_float = true; break;\n"
-             "    case 0x1Du: components = 2u; bits = 32u; break;\n"
-             "    case 0x1Eu: components = 2u; bits = 32u; is_float = true; break;\n"
-             "    case 0x2Fu: components = 3u; bits = 32u; break;\n"
-             "    case 0x30u: components = 3u; bits = 32u; is_float = true; break;\n"
-             "    case 0x22u: components = 4u; bits = 32u; break;\n"
-             "    case 0x23u: components = 4u; bits = 32u; is_float = true; break;\n"
-             "    case 0x19u: case 0x1Bu: components = 4u; bits = 32u; is_packed = true; break;\n"
-             "    default: return vec4(0.0, 0.0, 0.0, 1.0);\n"
-             "    }\n"
-             "    uint elem_bytes = is_packed ? 4u : (bits * components) / 8u;\n"
-             "    uint unit = (fetch_endian || bits == 8u) ? (endian_mode == 1u ? 2u : endian_mode >= 2u ? 4u : 1u) : 1u;\n"
-             "    uint req_bytes = (elem_bytes + unit - 1u) & ~(unit - 1u);\n"
-             "    if (byte_off > rec.byte_length || (rec.byte_length - byte_off) < req_bytes) return missing_val;\n"
+             "    if (index_mode == 3u) return uintBitsToFloat(uvec4(0u, 0u, 0u, one_bits));\n"
+             // The index wraps at 32 bits. An instance divided by a zero step rate is 0.
+             "    uint elem = index_mode == 0u ? uint(local_vertex) :\n"
+             "        index_mode == 1u && rec.divisor != 0u ? local_instance / max(rec.divisor, 1u) : 0u;\n"
+             "    uint index_offset = (rec.format >> 15u) & 3u;\n"
+             "    if (index_offset == 0u) index_offset = index_mode == 0u ? 1u : 2u;\n"
+             "    elem += index_offset == 1u ? uint(push.base_vertex) : index_offset == 2u ? push.start_instance : 0u;\n"
+             // The element offset wraps at 32 bits, as on the console.
+             "    uint byte_off = rec.attribute_offset + elem * rec.stride;\n"
+             "    bool bitmap = data_format == 0x25u || data_format == 0x26u;\n"
+             "    uint first_bit = bitmap ? ((byte_off & 31u) ^ (data_format == 0x26u ? 7u : 0u)) : 0u;\n"
+             "    if (bitmap) byte_off = (byte_off >> 5u) << 2u;\n"
+             "    uint desc = kFetchDescs[data_format];\n"
+             "    uint elem_bytes = (desc >> 24u) & 31u;\n"
+             "    if (elem_bytes == 0u) return vec4(0.0, 0.0, 0.0, 1.0);\n"
+             "    uint lanes = ((desc >> 20u) & 3u) + 1u;\n"
+             "    uint kind = (desc >> 22u) & 3u;\n"
+             "    uint natural_swap = (desc >> 29u) & 3u;\n"
+             "    bool mode_swap = fetch_endian || natural_swap == 0u;\n"
+             "    uint xor_mask = mode_swap ? (endian_mode == 2u ? 3u : endian_mode != 0u ? 1u : 0u) : natural_swap;\n"
+             "    uint vals[6] = uint[](0u, 0u, 0u, 0u, 0u, one_bits);\n"
+             // An element that does not end inside the buffer reads zero in every lane.
+             "    if (desc != " + std::to_string(abi::kFetchZeroWords) + "u && byte_off <= rec.byte_length && rec.byte_length - byte_off >= elem_bytes) {\n"
              "    WordSpan buf = WordSpan(rec.address);\n"
-             "    uint xor_mask = (fetch_endian || bits == 8u)\n"
-             "        ? (endian_mode == 1u ? 1u : endian_mode == 2u ? 3u : endian_mode == 3u ? 2u : 0u)\n"
-             "        : (bits == 16u ? 1u : 3u);\n"
-             "    uint vals[6] = uint[](0u, 0u, 0u, one_bits, 0u, one_bits);\n"
-             "    if (is_packed) {\n"
-             "        uint packed = 0u;\n"
-             "        for (uint i = 0u; i < 4u; ++i) packed |= read_guest_byte(buf, byte_off + (i ^ xor_mask)) << (8u * i);\n"
-             "        // 0x1B keeps x in the low 2 bits. The 2-bit lane always reads unsigned.\n"
-             "        if (data_format == 0x1Bu) {\n"
-             "            vals[0] = convert_fetch_lane(packed & 3u, 2u, num_format, false);\n"
-             "            vals[1] = convert_fetch_lane((packed >> 2u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[2] = convert_fetch_lane((packed >> 12u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[3] = convert_fetch_lane(packed >> 22u, 10u, num_format, is_signed);\n"
-             "        } else {\n"
-             "            vals[0] = convert_fetch_lane(packed & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[1] = convert_fetch_lane((packed >> 10u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[2] = convert_fetch_lane((packed >> 20u) & 0x3FFu, 10u, num_format, is_signed);\n"
-             "            vals[3] = convert_fetch_lane(packed >> 30u, 2u, num_format, false);\n"
-             "        }\n"
-             "    } else if (bits == 32u) {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint raw = 0u;\n"
-             "            for (uint i = 0u; i < 4u; ++i) raw |= read_guest_byte(buf, byte_off + ((4u * k + i) ^ xor_mask)) << (8u * i);\n"
-             "            vals[k] = is_float ? raw : convert_fetch_lane(raw, 32u, num_format, is_signed);\n"
-             "        }\n"
-             "    } else if (bits == 16u) {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint b0 = read_guest_byte(buf, byte_off + ((2u * k) ^ xor_mask));\n"
-             "            uint b1 = read_guest_byte(buf, byte_off + ((2u * k + 1u) ^ xor_mask));\n"
-             "            uint raw = b0 | (b1 << 8u);\n"
-             "            vals[k] = is_float ? floatBitsToUint(unpackHalf2x16(raw).x) : convert_fetch_lane(raw, 16u, num_format, is_signed);\n"
-             "        }\n"
+             "    uint words[4] = uint[](0u, 0u, 0u, 0u);\n"
+             // The address rounds down to the element size, or to a word for elements of 4 bytes or more.
+             "    uint align = elem_bytes >= 4u ? 4u : elem_bytes == 2u ? 2u : 1u;\n"
+             "    uint read_off = byte_off & ~(align - 1u);\n"
+             "    if ((read_off & 3u) == 0u && (elem_bytes & 3u) == 0u) {\n"
+             "        for (uint j = 0u; j < elem_bytes >> 2u; ++j) words[j] = swap_guest_word(buf.words[(read_off >> 2u) + j], xor_mask);\n"
              "    } else {\n"
-             "        for (uint k = 0u; k < components; ++k) {\n"
-             "            uint raw = read_guest_byte(buf, byte_off + (k ^ xor_mask));\n"
-             "            vals[k] = convert_fetch_lane(raw, 8u, num_format, is_signed);\n"
+             "        for (uint i = 0u; i < elem_bytes; ++i) {\n"
+             "            uint off = (read_off + i) ^ xor_mask;\n"
+             "            words[i >> 2u] |= read_guest_byte(buf, off) << ((i & 3u) * 8u);\n"
              "        }\n"
+             "    }\n"
+             "    uint shift = first_bit;\n"
+             "    for (uint k = 0u; k < lanes; ++k) {\n"
+             "        uint width = ((desc >> (5u * k)) & 31u) + 1u;\n"
+             "        uint raw = kind == 3u ? 0u : bitfieldExtract(words[shift >> 5u], int(shift & 31u), int(width));\n"
+             "        shift += width;\n"
+             "        // Packed lanes narrower than 6 bits always read unsigned.\n"
+             "        bool wide = width >= 6u;\n"
+             "        if (kind == 1u) vals[k] = decode_small_float(raw, 10u);\n"
+             "        else if (kind == 2u && width == 9u) vals[k] = floatBitsToUint(float(raw) * uintBitsToFloat(((words[0] >> 27u) + 103u) << 23u));\n"
+             "        else if (kind == 2u) vals[k] = decode_small_float(raw, width - 5u);\n"
+             "        else vals[k] = convert_fetch_lane(raw, width, num_format, is_signed && wide, no_zero && wide);\n"
+             "    }\n"
+             // A lane the format does not store repeats stored component k mod n.
+             "    for (uint k = lanes; k < 4u; ++k) vals[k] = vals[k % lanes];\n"
+             "    if ((desc & 0x80000000u) != 0u) vals[3] = one_bits;\n"
              "    }\n"
              "    uint s0 = min(rec.selectors & 7u, 5u);\n"
              "    uint s1 = min((rec.selectors >> 3u) & 7u, 5u);\n"
@@ -2387,6 +3144,9 @@ std::shared_ptr<StageSourceSnapshot> make_vs_snapshot(const VsTranslateInput &in
     snap->vertex_id = input.vertex_id;
     snap->rectangle = input.rectangle;
     snap->points = input.points;
+    snap->native_points = input.native_points;
+    snap->vertex_point_size = input.vertex_point_size;
+    snap->clip_exports = input.clip_exports;
     snap->clip_disabled = input.clip_disabled;
     snap->zero_to_one = input.zero_to_one;
     snap->ring_stage = input.ring_stage;
@@ -2436,6 +3196,12 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     vs.ring_stage = input.ring_stage;
     vs.vulkan_abi = true;
     vs.emit_glsl = emit_glsl;
+    vs.vertex_point_size = input.vertex_point_size;
+    vs.clip_exports = input.clip_exports;
+    if (input.clip_exports.count() > std::min(input.clip_distances, abi::kMaxClipDistances)) {
+        out.error = "vertex shader: inconsistent clip export mask";
+        return out;
+    }
     vs.vk_texture_classes = input.texture_classes;
     vs.run();
     if (vs.use.ring_read) {
@@ -2462,12 +3228,13 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     out.reflection.textures = std::move(vs.vk_textures);
     fill_stage_caps(vs, out.reflection.caps);
+    out.reflection.vertex_fetches = vs.vertex_fetches;
     out.reflection.caps.uses_vertex_id = true;
     out.reflection.caps.uses_instance_id = input.vertex_id;
     const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
     const uint32_t clip_varyings = input.fragment_clip ? (clips + 3) / 4 : 0;
     out.reflection.caps.declared_varying_components = (next_loc + clip_varyings) * 4;
-    out.reflection.caps.built_in_components = 8 + (input.fragment_clip ? 0 : clips); // gl_Position + gl_PointSize
+    out.reflection.caps.built_in_components = 8 + (input.fragment_clip ? 0 : clips) + input.clip_exports.culls(); // gl_Position + gl_PointSize
     out.reflection.caps.uses_clip_distance = clips && !input.fragment_clip;
 
     if (emit_glsl) {
@@ -2479,8 +3246,16 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     for (uint32_t i = 0; i < clip_varyings; ++i)
         text += format("layout(location = %u) out vec4 clip_varying%u;\n", next_loc + i, i);
-    if (clips && !input.fragment_clip)
-        text += format("out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[%u]; };\n", clips);
+    if ((clips && !input.fragment_clip) || input.clip_exports.cull) {
+        text += "out gl_PerVertex { vec4 gl_Position; float gl_PointSize;";
+        if (clips && !input.fragment_clip) text += format(" float gl_ClipDistance[%u];", clips);
+        if (input.clip_exports.cull) text += format(" float gl_CullDistance[%u];", input.clip_exports.culls());
+        text += " };\n";
+    }
+    for (unsigned bank = 0; bank < 2; ++bank)
+        if (input.clip_exports.used(bank))
+            text += format("vec4 exported_clip%u = vec4(1.0);\n", bank);
+    if (input.vertex_point_size) text += "float point_extent = 0.0;\n";
     text += "invariant gl_Position;\n"
             "vec4 exported_position = vec4(0.0);\n"
             "int current_vertex_index = 0;\n"
@@ -2514,7 +3289,21 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     if (input.rectangle)
         text += "    AR = ivec4(0); sp = aL = 0; act = true; pred = false; PV = vec4(0); PS = 0.0; loop_steps = 0u;\n";
     text += body + "}\nvoid main() {\n";
-    if (input.rectangle) {
+    if (input.rectangle && attribute_count) {
+        // Each axis uses the first and third coordinates unless those coincide.
+        // Corner zero keeps the first flat exports and all others keep the third.
+        text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
+                "    run_vertex(base);\n"
+                "    if (corner != 0) {\n"
+                "        vec4 p = exported_position; vec2 a = p.xy / p.w;\n"
+                "        run_vertex(base + 1); vec2 b = exported_position.xy / exported_position.w;\n"
+                "        run_vertex(base + 2); vec2 c = exported_position.xy / exported_position.w;\n"
+                "        vec2 u = b - a, v = c - a; precise float det = u.x * v.y - u.y * v.x;\n"
+                "        vec2 edge = mix(c, b, equal(a, c));\n"
+                "        vec2 xy = mix(a, edge, bvec2(corner != 3, corner != 1));\n"
+                "        exported_position = det == 0.0 ? p : vec4(xy * p.w, p.zw);\n"
+                "    }\n";
+    } else if (input.rectangle) {
         text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
                 "    if (corner != 3) { run_vertex(base + corner); } else {\n"
                 "        run_vertex(base); vec4 pos = exported_position;\n";
@@ -2534,6 +3323,12 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
     }
     for (const auto &v : out.reflection.varyings)
         text += format("    varying%u = param%u;\n", v.location, v.param);
+    if (input.clip_exports.cull) {
+        unsigned dst = 0;
+        for (unsigned lane = 0; lane < 8; ++lane)
+            if (input.clip_exports.cull & (1u << lane))
+                text += format("    gl_CullDistance[%u] = exported_clip%u[%u];\n", dst++, lane / 4, lane % 4);
+    }
     if (clips) {
         // Clip distances come from the guest clip-space position, before the viewport and Z remap.
         text += "    vec4 clip_distance[2] = vec4[2](vec4(1.0), vec4(1.0));\n"
@@ -2541,7 +3336,13 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
                 "        Vec4Span planes = Vec4Span(StageDataBuf(push.vertex_stage).clip_planes);\n";
         text += format("        for (int i = 0; i < %u; ++i)\n"
                        "            clip_distance[i >> 2][i & 3] = dot(exported_position, uintBitsToFloat(planes.vecs[i]));\n"
-                       "    }\n", clips);
+                       "    }\n", clips - input.clip_exports.count());
+        unsigned dst = clips - input.clip_exports.count();
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            if (!(input.clip_exports.mask & (1u << lane))) continue;
+            text += format("    clip_distance[%u][%u] = exported_clip%u[%u];\n", dst / 4, dst % 4, lane / 4, lane % 4);
+            ++dst;
+        }
         for (uint32_t i = 0; i < clip_varyings; ++i) text += format("    clip_varying%u = clip_distance[%u];\n", i, i);
         for (uint32_t i = 0; i < clips && !input.fragment_clip; ++i)
             text += format("    gl_ClipDistance[%u] = clip_distance[%u][%u];\n", i, i / 4, i % 4);
@@ -2554,14 +3355,15 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
             "        al = st.alpha;\n"
             "    }\n"
             "    exported_position.xy = exported_position.xy * vp.xy + exported_position.w * vp.zw;\n";
+    if (input.vertex_point_size) text += "    al.zw *= clamp(point_extent, al.x, al.y);\n";
     if (input.points)
         text += "    vec2 corner[4] = vec2[](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));\n"
                 "    exported_position.xy += corner[gl_VertexIndex & 3] * al.zw * exported_position.w;\n";
     text += "    if (kSpecZRemap != 0u) exported_position.z = (exported_position.z + exported_position.w) * 0.5;\n"
             "    if (kSpecZClamp != 0u && exported_position.w > 0.0) exported_position.z = clamp(exported_position.z, 0.0, exported_position.w);\n"
-            "    gl_Position = exported_position;\n"
-            "    gl_PointSize = 1.0;\n"
-            "}\n";
+            "    gl_Position = exported_position;\n";
+    text += input.native_points ? "    gl_PointSize = al.z;\n" : "    gl_PointSize = 1.0;\n";
+    text += "}\n";
     out.glsl = std::move(text);
     }
     if (out.error.empty()) {
@@ -2661,11 +3463,12 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     bool uses_frag_coord = ((input.regs[2] >> 8) & 1u) != 0u;
     if (uses_frag_coord && emit_glsl) {
         input_assigns += format("    R[%u] = vec4(gl_FragCoord.xy * (has_bda(push.fragment_stage) ? "
-                                "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.zw);\n",
+                                "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.z, 1.0 / gl_FragCoord.w);\n",
                                 (input.regs[2] >> 10) & 31u);
     }
 
     out.reflection.textures = std::move(ps.vk_textures);
+    out.typed_constant_mask = ps.typed_constant_mask;
     fill_stage_caps(ps, out.reflection.caps);
     out.reflection.caps.uses_frag_coord = uses_frag_coord;
     const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
@@ -2728,7 +3531,14 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     if (ps.use.colors & 1u) {
         text += "    if (kSpecAlphaTest != 0u) {\n"
                 "        vec4 al = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).alpha : vec4(7.0, 0.0, 0.0, 0.0);\n"
-                "        if (!alpha_passes(color0.a, al)) discard;\n"
+                "        if ((kSpecAlphaTest & 1u) != 0u && !alpha_passes(color0.a, al)) discard;\n"
+                "    }\n"
+                // DB_ALPHA_TO_MASK keeps a pixel once alpha plus its 2x2 quad offset / 4 reaches 1.
+                "    if ((kSpecAlphaTest & 2u) != 0u) {\n"
+                "        vec2 scale = has_bda(push.fragment_stage) ? StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0);\n"
+                "        uvec2 quad = uvec2(gl_FragCoord.xy * scale) & 1u;\n"
+                "        uint offset = (kSpecAlphaTest >> (8u + 2u * (quad.x | (quad.y << 1u)))) & 3u;\n"
+                "        if (color0.a + float(offset) * 0.25 < 1.0) discard;\n"
                 "    }\n";
     }
     for (const auto &o : out.reflection.outputs) {
@@ -2773,6 +3583,7 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     cs.emit_glsl = emit_glsl;
     cs.vk_texture_classes = input.texture_classes;
     cs.run();
+    if (cs.static_exports && !cs.dispatched && cs.ring_stage == RingStage::None) out.exports = cs.exports;
     if (cs.use.ring_read) {
         if (cs.use.blocks & (1u << 15)) cs.fail("ring fetch and uniform block 15");
         cs.use.blocks |= 1u << 15;
@@ -2791,6 +3602,7 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
     for (uint32_t n = 0; n < attribute_count; ++n)
         out.attribute_semantics.push_back(input.regs[17 + n] & 0xFFu);
     fill_stage_caps(cs, out.caps);
+    out.vertex_fetches = cs.vertex_fetches;
     recipe.uses_bindless_set0 = !cs.vk_textures.empty();
     recipe.active_stream_mask = cs.use.streams;
     recipe.textures = cs.vk_textures;

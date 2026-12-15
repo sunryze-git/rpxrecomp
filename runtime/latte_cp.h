@@ -31,6 +31,9 @@ struct ColorTarget {
 };
 struct Draw {
     uint32_t opcode = 0, primitive = 0, count = 0, instances = 0, index_type = 0, address = 0;
+    // Packet bytes are borrowed only for the duration of the draw callback.
+    std::span<const uint8_t> immediate{};
+    bool indexed() const { return address || opcode == 0x2E; }
     ColorTarget color{};
     uint32_t fetch = 0, vertex = 0, pixel = 0;
 };

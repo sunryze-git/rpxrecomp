@@ -12,6 +12,8 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     recipe.key.fragment[0] = 16;
     recipe.key.state.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
     recipe.key.state.remap_z = true;
+    recipe.key.state.samples = VK_SAMPLE_COUNT_4_BIT;
+    recipe.key.state.sample_mask = ~5u;
     recipe.vertex.spirv = recipe.fragment.spirv = {0x07230203,0x00010500,0,1,0};
     archive.store(std::span(&recipe,1));
     std::vector<WarmPipelineRecipe> overflow(PipelineArchive::limit+1);

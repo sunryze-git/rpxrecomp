@@ -174,13 +174,53 @@ or `RECOMP_LATTE_FAST_MATH=1`, drops the check, so the multiplies follow IEEE ru
 fuse them with the following add. It applies at the next start and is off by default, because a title
 that multiplies an infinity or NaN by 0 then gets NaN where the console gets 0.
 
-- It covers the shaders emitted directly as SPIR-V, the default. Shaders compiled through shaderc
-  (`RECOMP_SHADER_EMITTER=shaderc`) keep the exact rules.
+- It covers the shaders emitted directly as SPIR-V, the default, and those compiled through shaderc
+  (`RECOMP_SHADER_EMITTER=shaderc`).
 - Exact and fast shaders have different stage keys and separate pipeline cache files, so neither
   prewarms the other.
 - On an RX 9070 XT at 4x internal resolution it took 2% to 3% off the GPU time of the Mario Kart 8
   menu and Splatoon's character setup. Their frame rates did not change, because neither was limited
   by the GPU.
+
+## Multiply-add rounding
+
+Latte does not round MULADD and DOT4 like an IEEE fused or unfused multiply-add. By default shaders use
+the driver's multiply-add and dot product with the zero rule of [fast shader math](#fast-shader-math),
+so results can differ from the console in the last bit and the driver may fuse the multiply-add.
+Settings > Graphics > Accuracy > Exact multiply-add, or `RECOMP_LATTE_EXACT_MULADD=1`, rebuilds the
+console's datapath from integer operations instead, so the results no longer depend on how the driver
+rounds or fuses float math. It applies at the next start and is off by default.
+
+- MULADD truncates the exact product toward zero to 26 bits, adds C exactly, then truncates the sum
+  toward zero on a grid 25 bits below the largest exponent of the product, C and the sum. The final
+  round is to nearest, with ties away from zero when either step dropped bits and to even otherwise.
+  Results below the smallest normal flush to a signed zero after rounding. A finite product plus an
+  infinite C gives C.
+- DOT4 truncates each product to 26 bits and adds them in the order w, z, y, x. Each add is exact and
+  then truncated toward zero on a grid 25 bits below the largest exponent seen so far, and the final
+  round follows the MULADD rule for the last add. DOT4 and DOT4_IEEE round the same way.
+- Zero, denormal, infinite and NaN operands, and DOT4s whose products are all zero, keep the native
+  result.
+
+It matches the console bit for bit on every DOT4 of two nonzero products and on nearly all MULADDs. In
+console probes, MULADD near cancellation (C larger than the product, opposite signs, result one
+exponent below the product) can differ between two factorizations of the same product, so the console
+does not round from the exact product there and this model misses about 1 in 8 such inputs. DOT4 with
+three or four nonzero products that cancel misses up to about 1 in 10. NaN payloads are not modeled.
+
+The cost is ALU work: about 170 instructions per MULADD and 460 per DOT4 instead of 2 to 10 and about
+40 in the direct SPIR-V emitter, all branch free. On an RX 9070 XT it took 3 to 4 times the GPU time:
+Splatoon from 3.0 to 9.3 ms, the Mario Kart 8 menu from 0.48 to 1.85 ms and the Menu plaza from 1.7 to
+6.4 ms. That is why it is not the default.
+
+- It covers both shader emitters.
+- Exact and native shaders have different stage keys and separate pipeline cache files, so neither
+  prewarms the other.
+- With exact multiply-add on, Fast shader math only changes the zero and special operand cases that
+  keep the native result.
+
+Every lane of a DOT4 gets the output modifier and clamp of its first slot, as on the console, with or
+without the setting. The other slots' modifiers are ignored.
 
 ## Debug views
 

@@ -84,7 +84,28 @@ inline bool same_mip_mapping(const Surface &a, const Surface &b) {
 bool raw_color_transfer(const Surface &s) {
     const uint32_t base = s.format & 63;
     return !latte::packed_widths(base)[0] && (base < 0x2c || base > 0x2e) &&
-        base != 0x30 && base != 0x11 && base != 0x12 && base != 0x1c && !is_block_compressed(s.format);
+        base != 0x30 && base != 0x1b && base != 0x11 && base != 0x12 && base != 0x13 && base != 0x1c && !is_block_compressed(s.format);
+}
+
+// GX2 stores A2 in bits 0..1, followed by B, G and R. Vulkan A2R10G10B10 stores A2 in bits 30..31.
+void rotate_a2(std::vector<uint8_t> &rows, int shift) {
+    for (size_t k = 0; k < rows.size(); k += 4) {
+        uint32_t word;
+        std::memcpy(&word, rows.data() + k, 4);
+        word = std::rotr(word, shift);
+        std::memcpy(rows.data() + k, &word, 4);
+    }
+}
+
+bool transferable_color(const Surface &s) {
+    return raw_color_transfer(s) || (s.format & 63) == 0x1b;
+}
+
+std::vector<uint8_t> color_rows(const Surface &s, uint32_t mip, uint32_t layer) {
+    uint32_t width, height;
+    auto rows = read_level(s, mip, layer, width, height);
+    if ((s.format & 63) == 0x1b) rotate_a2(rows, 2);
+    return rows;
 }
 
 TextureSpan intersect(TextureSpan plane, TextureSpan range) {
@@ -348,6 +369,8 @@ bool overlaps(TextureSpan a, TextureSpan b) {
 }
 
 VkFormat guest_format(uint32_t format) {
+    if (format == 0x111) return VK_FORMAT_R32G32_UINT;
+    if (format == 0x11C) return VK_FORMAT_R32_UINT;
     const uint32_t base = format & 63;
     const bool sign = format & 0x200, integer = format & 0x100, srgb = format & 0x400;
     const auto rgba = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -364,7 +387,9 @@ VkFormat guest_format(uint32_t format) {
     case 0x10: return VK_FORMAT_R16G16_SFLOAT;
     case 0x11: case 0x12: case 0x1c: case 0x1e: return VK_FORMAT_R32G32_SFLOAT;
     case 0x16: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    case 0x19: case 0x1b: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 0x1b: return integer && !sign ? VK_FORMAT_A2B10G10R10_UINT_PACK32 : VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    case 0x19: return (integer && !sign) || format == 0x319 ? VK_FORMAT_A2B10G10R10_UINT_PACK32 : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 0x1d: return sign ? VK_FORMAT_R32G32_SINT : VK_FORMAT_R32G32_UINT;
     case 0x1a: return integer ? (sign ? VK_FORMAT_R8G8B8A8_SINT : VK_FORMAT_R8G8B8A8_UINT) :
         sign ? VK_FORMAT_R8G8B8A8_SNORM : rgba;
     case 0x1f: case 0x2d: return integer ? (sign ? VK_FORMAT_R16G16B16A16_SINT : VK_FORMAT_R16G16B16A16_UINT) :
@@ -385,17 +410,20 @@ abi::NumericClass numeric_class(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
     case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
-    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return abi::NumericClass::SInt;
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return abi::NumericClass::SInt;
     case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
     case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
-    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32B32A32_UINT: return abi::NumericClass::UInt;
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return abi::NumericClass::UInt;
     default: return abi::NumericClass::Float;
     }
 }
 
 abi::NumericClass numeric_class_from_guest(uint32_t format) {
+    if (format == 0x111 || format == 0x11C) return abi::NumericClass::UInt;
     const uint32_t base = format & 63;
-    if (base == 0xd || base == 0x22) return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+    if (base == 0xd || base == 0x1d || base == 0x22) return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+    if (format == 0x319 || ((base == 0x19 || base == 0x1b) && (format & 0x300) == 0x100)) return abi::NumericClass::UInt;
     if (format & 0x100) {
         switch (base) {
         case 1: case 5: case 7: case 0xf: case 0x1a: case 0x1f: case 0x2d:
@@ -404,6 +432,138 @@ abi::NumericClass numeric_class_from_guest(uint32_t format) {
         }
     }
     return abi::NumericClass::Float;
+}
+
+uint32_t guest_channels(uint32_t format) {
+    // As measured, FLOAT_X8_X24 returns its depth in every lane.
+    if (format == 0x11C || ((format & 63) == 0x1c && (format & 0x800))) return 1;
+    return latte::format_layout(format & 63).channels;
+}
+
+uint32_t component_swizzle(uint32_t format, uint32_t component_map) {
+    // Missing channels repeat in order. The 0x1B upload moves the low two bits into Vulkan's alpha field.
+    static constexpr auto defaults = [] {
+        std::array<uint32_t, 64> maps{};
+        for (unsigned base = 0; base < maps.size(); ++base)
+            for (unsigned i = 0; i < 4; ++i)
+                maps[base] = (maps[base] << 8) | (i % latte::format_layout(base).channels);
+        return maps;
+    }();
+    const uint32_t base = format & 63;
+    uint32_t lanes = defaults[base];
+    if (base == 0x1b) lanes = (format & 0x300) == 0x100 ? 0x03000102 : 0x03020100;
+    if (base == 0x1c && guest_channels(format) == 1) lanes = 0;
+    if (component_map == 0x00010203) return lanes;
+    // Selector 6 maps to integer one or floating-point zero in a native view.
+    const uint32_t six = numeric_class_from_guest(format) == abi::NumericClass::Float ? 4u : 5u;
+    uint32_t out = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t sel = (component_map >> (24 - i * 8)) & 7u;
+        const uint32_t lane = (lanes >> (24 - (sel & 3) * 8)) & 255;
+        out = (out << 8) | (sel < 4 ? lane : sel == 6 ? six : sel == 7 ? 4u : sel);
+    }
+    return out;
+}
+
+namespace {
+// Converts a float border channel the way the console stores it in a normalized or integer channel of `bits`.
+uint32_t quantize_border(float v, uint32_t bits, bool sign, bool integer) {
+    // The console returns 0 for any border of a 32-bit integer channel.
+    if (bits >= 32 || std::isnan(v)) return 0;
+    const float scale = float((1u << (bits - sign)) - 1);
+    const long q = std::lround(std::clamp(v, sign ? -1.f : 0.f, 1.f) * scale);
+    return integer ? uint32_t(int32_t(q)) : std::bit_cast<uint32_t>(float(q) / scale);
+}
+}
+
+std::array<uint32_t, 4> lane_border(uint32_t format, uint32_t view_swizzle, uint32_t type, const uint32_t *custom) {
+    const uint32_t one = numeric_class_from_guest(format) == abi::NumericClass::Float ? std::bit_cast<uint32_t>(1.f) : 1u;
+    const uint32_t rgb = type == 2 ? one : 0u;
+    std::array<uint32_t, 4> color{rgb, rgb, rgb, type ? one : 0u};
+    const uint32_t n = guest_channels(format);
+    const auto base = format & 63;
+    const bool scalar = base == 1 || base == 5 || base == 6 || base == 0xe;
+    const bool pair = base == 7 || base == 0xf || base == 0x10;
+    auto narrow_source = [&](unsigned channel) {
+        // An X constant selects border A for scalar views. For pairs a Z constant selects G instead of A.
+        if (scalar) return (view_swizzle & (4u << 24)) ? 3u : 0u;
+        if (pair) {
+            const unsigned first = (view_swizzle >> 24) & 1u;
+            if (channel == first) return 0u;
+            return (view_swizzle & (4u << 8)) ? 1u : 3u;
+        }
+        return n == 2 && channel == 1 ? 3u : channel;
+    };
+    auto source = [&](unsigned lane) {
+        if (view_swizzle == 0x00010203u) return lane;
+        // The green selector chooses forward or reversed channel order for both lookups.
+        const unsigned sel = (view_swizzle >> (24 - 8*lane)) & 7u;
+        if (sel >= 4) return lane;
+        const bool reverse = view_swizzle & (2u << 16);
+        return reverse ? 3u - ((view_swizzle >> (8*sel)) & 3u) : (view_swizzle >> (24 - 8*sel)) & 3u;
+    };
+    if (base == 0x19) {
+        // Border codes use the selected channel width, including two bits for alpha.
+        for (unsigned c = 0; c < 4; ++c) {
+            const uint32_t sel = (view_swizzle >> (24 - c * 8)) & 255u;
+            if (sel >= 4) continue;
+            const uint32_t width = sel == 3 ? 2 : 10;
+            const uint32_t mask = (1u << width) - 1;
+            const auto src = source(c);
+            const float v = type == 3 && custom ? std::bit_cast<float>(custom[src]) : float(type == 2 || (type && src == 3));
+            const uint32_t code = quantize_border(v, width, format & 0x200, true) & mask;
+            color[c] = (format & 0x100) ? code : std::bit_cast<uint32_t>(float(code) / float(mask));
+        }
+    } else if (type == 3 && custom) {
+        const auto bits = latte::format_layout(format & 63).bits;
+        const bool sign = format & 0x200, integer = format & 0x100, plain = !(format & 0xc00);
+        for (unsigned c = 0; c < 4; ++c) {
+            const uint32_t word = custom[narrow_source(c)];
+            const float v = std::bit_cast<float>(word);
+            if (bits[c] && plain)
+                color[c] = quantize_border(v, bits[c], sign, integer);
+            else if ((format & 63) == 0x16)
+                color[c] = std::bit_cast<uint32_t>(std::clamp(v, 0.f, c == 2 ? 64512.f : 65024.f));
+            else
+                color[c] = word;
+        }
+    } else if (scalar || n == 2) {
+        const auto fixed = color;
+        for (unsigned c = 0; c < n; ++c) color[c] = fixed[narrow_source(c)];
+    }
+    // Route full-width channels after conversion. Packed RGB10 uses the source before conversion.
+    const bool route = base == 0x1a || base == 0x1f || base == 0x20 || base == 0x22 || base == 0x23;
+    std::array<uint32_t, 4> out{};
+    for (unsigned k = 0; k < 4; ++k) {
+        const uint32_t sel = (view_swizzle >> (24 - k * 8)) & 255u;
+        if (sel >= 4) out[k] = sel == 5 ? one : 0u;
+        else if (scalar || pair) out[k] = color[sel % n];
+        else out[k] = color[route ? source(k) : k % n];
+    }
+    return out;
+}
+
+VkFormat Resources::native_packed_format(uint32_t format, VkFormat fallback) const {
+    // Sampled textures are also copied in and out.
+    constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    auto usable = [&](VkFormat f) { return (device.optimal_features(f) & needed) == needed; };
+    VkFormat native = VK_FORMAT_UNDEFINED;
+    if (format == 0x08) native = VK_FORMAT_B5G6R5_UNORM_PACK16;
+    else if (format == 0x0a && device.maintenance5) native = VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;
+    else if (format == 0x0b && device.format_a4b4g4r4) native = VK_FORMAT_A4B4G4R4_UNORM_PACK16;
+    if (native && usable(native)) return native;
+    if (!latte::packed_exact_in_rgba8(format & 63) && usable(VK_FORMAT_R32G32B32A32_SFLOAT))
+        return VK_FORMAT_R32G32B32A32_SFLOAT;
+    return fallback;
+}
+
+bool border_exact(uint32_t format, VkFormat view_format) {
+    if (view_format != VK_FORMAT_R8G8B8A8_UNORM && view_format != VK_FORMAT_R8G8B8A8_SRGB) return true;
+    for (uint32_t bits : latte::format_layout(format & 63).bits)
+        if (bits && bits < 8) return false;
+    return true;
 }
 
 abi::ViewClass texture_class(const Texture &t) {
@@ -417,6 +577,7 @@ abi::ViewClass texture_class(const Texture &t) {
     }
     v.msaa = t.surface.dim == 6 || t.surface.dim == 7;
     v.numeric = numeric_class_from_guest(t.surface.format);
+    v.signed_rgb10 = t.surface.format == 0x319 || t.surface.format == 0x219;
     return v;
 }
 
@@ -452,6 +613,10 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
     }
     const std::function<void()> consume = consume_fn ? std::function<void()>([=] { consume_fn(consume_ctx); }) : std::function<void()>{};
     VkFormat format = guest_format(s.format);
+    if ((format == VK_FORMAT_R8G8B8A8_SNORM || format == VK_FORMAT_R16G16B16A16_UNORM ||
+         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+        !(device.optimal_features(format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+        throw std::invalid_argument("GX2 unsupported normalized color attachment");
     auto info = info_for(s, format, sampled | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, color_aspect);
     auto &t = colors[s.image];
     if (info.type == VK_IMAGE_VIEW_TYPE_3D) {
@@ -508,6 +673,14 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             throw;
         }
         VkClearColorValue initial{};
+        // Uniform integer texels survive tiling unchanged. Load a CPU fill with the first render pass.
+        if (!t.image && !discard_reload && info.type == VK_IMAGE_VIEW_TYPE_2D && info.mips == 1 &&
+            info.samples == VK_SAMPLE_COUNT_1_BIT && format == VK_FORMAT_R32G32B32A32_UINT &&
+            s.image_size >= sizeof(initial.uint32)) {
+            const auto *bytes = mapped_memory(s.image,s.image_size);
+            if (bytes && !std::memcmp(bytes,bytes+sizeof(initial.uint32),s.image_size-sizeof(initial.uint32)))
+                std::memcpy(initial.uint32,bytes,sizeof(initial.uint32));
+        }
         // This backing may contain a raw depth clear written for the color view. A replaced target of
         // another size or format at the same address keeps no pixels, so only a draw after the clear rules it out.
         if ((!t.revision || !compatible) && format == VK_FORMAT_R8G8B8A8_UNORM &&
@@ -555,13 +728,12 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         if (consume) consume();
         t.planes.erase_non_zero_mip();
         if (t.planes.empty()) t.revision = 0;
-        const bool upload = raw_color_transfer(s) && s.mipmap_size && mapped_memory(s.mipmaps,s.mipmap_size);
+        const bool upload = transferable_color(s) && s.mipmap_size && mapped_memory(s.mipmaps,s.mipmap_size);
         for (uint32_t level = 1; level < info.mips; ++level) {
             if (upload) {
                 for (uint32_t slice = 0; slice < info.layers; ++slice) {
                     if (gpu_upload(s,level,slice,t.image,color_aspect,level,slice,false)) continue;
-                    uint32_t width,height;
-                    recorder.upload_plane(t.image,color_aspect,level,slice,read_level(s,level,slice,width,height));
+                    recorder.upload_plane(t.image,color_aspect,level,slice,color_rows(s,level,slice));
                 }
             } else {
                 VkImageSubresourceRange sub{color_aspect,level,1,0,info.layers};
@@ -639,12 +811,12 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
                              VkExtent2D size) {
     VkImageSubresourceRange source_range{color_aspect,0,1,src_layer,1}, dest_range{color_aspect,0,1,dst_layer,1};
     auto &pipeline = copy_pipelines[{to->format,to->info.samples}];
+    PipelineState state;
+    state.samples = to->info.samples;
     if (!pipeline) {
         const auto numeric = numeric_class(to->format);
         auto [it,fresh] = copy_shaders.try_emplace(numeric);
         if (fresh) it->second = build_fullscreen_copy_recipe(numeric);
-        PipelineState state;
-        state.samples = to->info.samples;
         state.color_count = 1;
         state.colors[0].format = to->format;
         state.colors[0].mask = 15;
@@ -674,6 +846,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     device.cmd_begin_rendering(cmd,&info);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->handle);
     DrawState dynamic{};
+    if (state.dynamic_sample_mask(device)) dynamic.mask_samples = state.samples;
     dynamic.viewport = {0,0,float(size.width),float(size.height),0,1};
     dynamic.scissor.extent = size;
     dynamic.color_count = 1;
@@ -1239,12 +1412,11 @@ bool Resources::copy_surface(const Surface &from, uint32_t src_mip, uint32_t src
     if (!source) {
         const uint32_t base = from.format & 63;
         if (from.aa || src_layer >= from.depth || latte::packed_widths(base)[0] ||
-            (base >= 0x2c && base <= 0x2e) || base == 0x30 || base == 0x11 || base == 0x12 || base == 0x1c)
+            (base >= 0x2c && base <= 0x2e) || base == 0x30 || base == 0x11 || base == 0x12 || base == 0x13 || base == 0x1c)
             return false;
         source = std::make_shared<Image>(device,size,source_format);
         if (!gpu_upload(from,src_mip,src_layer,source,color_aspect,0,0,false)) {
-            uint32_t width, height;
-            recorder.upload_plane(source,color_aspect,0,0,read_level(from,src_mip,src_layer,width,height));
+            recorder.upload_plane(source,color_aspect,0,0,color_rows(from,src_mip,src_layer));
         }
         src_mip = src_layer = 0;
     }
@@ -1540,7 +1712,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
         target.reload = reload;
     } else {
         const auto format = guest_format(s.format);
-        if ((source->format != format && source->info.alternate != format) || !raw_color_transfer(s))
+        if ((source->format != format && source->info.alternate != format) || !transferable_color(s))
             return false;
         for (auto [mip,layer] : planes) {
             if (mip >= s.mip_levels || (mip && !s.mipmaps) || layer >= s.depth) continue;
@@ -1551,7 +1723,8 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
                 if (!copy_color(source,plane,mip,layer,0,0,source->extent)) return false;
                 src_layer = 0;
             }
-            const auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
+            auto rows = recorder.readback_plane(plane,color_aspect,mip,src_layer,format_bits(s.format)/8,reason);
+            if (base == 0x1b) rotate_a2(rows, -2);
             MemoryScope scope(shadow_base);
             write_level(s,mip,layer,rows);
         }
@@ -1876,11 +2049,11 @@ void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
                   : gpu_upload(s,mip,layer,image,color_aspect,mip,layer,false))
             return;
         uint32_t width, height;
-        auto rows = read_level(s,mip,layer,width,height,depth);
         if (!depth) {
-            recorder.upload_plane(image,color_aspect,mip,layer,rows);
+            recorder.upload_plane(image,color_aspect,mip,layer,color_rows(s,mip,layer));
             return;
         }
+        auto rows = read_level(s,mip,layer,width,height,depth);
         const size_t texels = size_t(width)*height;
         const auto stride = format_bits(s.format) / 8;
         const bool d16 = image->format == VK_FORMAT_D16_UNORM;
@@ -1970,7 +2143,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
     if (!gpu_detile() || !image || image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
         image->info.type == VK_IMAGE_VIEW_TYPE_3D || image->extent.width != s.width || image->extent.height != s.height ||
         (depth ? !TexelPipe::tiles_depth(image->format,s.format & 63)
-               : (image->format != format && image->info.alternate != format) || !raw_color_transfer(s)))
+               : (image->format != format && image->info.alternate != format) || !transferable_color(s)))
         return false;
     struct Plane { uint32_t mip, layer; TexelLevel level; uint32_t base; const uint8_t *bytes; size_t size; };
     std::vector<Plane> loads;
@@ -1985,7 +2158,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
             const auto conversion = level ? TexelPipe::conversion(*level,image->format,aspect) : std::nullopt;
             covered = level && bytes && mip < image->info.mips && layer < image->info.layers && layer < level->slices &&
                 uint64_t(layer+1)*level->slice_bytes <= span.size && conversion &&
-                (depth ? !mip : *conversion == TexelConversion::Raw);
+                (depth ? !mip : *conversion == TexelConversion::Raw || *conversion == TexelConversion::RotateA2);
             if (covered) loads.push_back({mip,layer,*level,span.addr,bytes,span.size});
         });
     };
@@ -2097,15 +2270,6 @@ void Resources::reload_stream(std::span<const TextureSpan> ranges) {
     reload(depths,true);
 }
 
-namespace {
-inline uint32_t normalize_component_map(uint32_t raw) {
-    uint32_t out = 0;
-    for (unsigned i = 0; i < 4; ++i)
-        out = (out << 8) | std::min(5u, (raw >> (24 - i * 8)) & 255u);
-    return out;
-}
-}
-
 VkImageView Resources::resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                     VkFormat format, VkImageViewType vtype, VkImageSubresourceRange sub,
                                     uint32_t swizzle) {
@@ -2135,7 +2299,7 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
-    const uint32_t swizzle = allow_swizzle ? normalize_component_map(t.component_map) : 0x00010203u;
+    const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle);
     return {&i, h, sub, format};
 }
@@ -2149,7 +2313,7 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
                                 layer, std::clamp(uint32_t(t.view_num_slices), 1u, i->info.layers - layer)};
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
-    const uint32_t swizzle = allow_swizzle ? normalize_component_map(t.component_map) : 0x00010203u;
+    const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
     return {i, i->subview(format, vtype, sub, usage, swizzle), sub, format};
@@ -2157,6 +2321,11 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
 
 abi::ViewClass Resources::classify(const Texture &tex) const {
     auto result = texture_class(tex);
+    if (result.dim == abi::ViewDim::Cube) {
+        result.cube_linear_gather = tex.surface.format == 0x1a ||
+            (tex.surface.format == 0x823 &&
+             (device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
+    }
     if (result.dim == abi::ViewDim::CubeArray && !device.enabled.imageCubeArray) result.dim = abi::ViewDim::Cube;
     const auto depth = (tex.surface.format & 63) == 0x0e && !depths.empty() ? depths.find(tex.surface.image) : depths.end();
     if (depth != depths.end() && depth->second.image) {
@@ -2720,12 +2889,20 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (drawn.size() <= 1 && matches(ds->second.layout, s)) store_sc(&ds->second.layout, bv, &ds->second);
         return bv;
     }
-    VkFormat format = guest_format(s.format);
+    VkFormat format = s.format == 0x13 ? VK_FORMAT_R32G32_SFLOAT : guest_format(s.format);
     const auto aspect = comparison ? VK_IMAGE_ASPECT_DEPTH_BIT : color_aspect;
     if (comparison) {
         switch (s.format & 63) {
         case 5: format = VK_FORMAT_D16_UNORM; break;
-        case 0xe: case 0x11: case 0x12: case 0x1c: format = VK_FORMAT_D32_SFLOAT; break;
+        case 0x11: {
+            constexpr auto d24 = VK_FORMAT_D24_UNORM_S8_UINT;
+            constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            format = (device.optimal_features(d24) & required) == required && supports_depth_comparison(d24)
+                ? d24 : VK_FORMAT_D32_SFLOAT;
+            break;
+        }
+        case 0xe: case 0x12: case 0x1c: format = VK_FORMAT_D32_SFLOAT; break;
         default: throw std::invalid_argument("unsupported GX2 shadow texture format");
         }
         if (s.aa || !supports_depth_comparison(format))
@@ -2762,6 +2939,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         return true;
     };
     const bool color_pixels = color_shape && covers_levels() &&
+        ((s.format & 63) == 0x1b) == ((rt->second.layout.format & 63) == 0x1b) &&
         (format == rt->second.image->format || format == rt->second.image->info.alternate);
     if (color_pixels && type == VK_IMAGE_VIEW_TYPE_2D && !s.aa) {
         if (auto alias = textures.find(s.image); alias != textures.end()) {
@@ -2829,8 +3007,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         decode_bc = !supported;
         if (decode_bc) format = s.format & 0x200 ? VK_FORMAT_R16G16B16A16_SFLOAT :
             s.format & 0x400 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    } else if (!color_pixels && !bc_alias && s.format == 0x0Bu && device.format_a4b4g4r4) {
-        format = VK_FORMAT_A4B4G4R4_UNORM_PACK16;
+    } else if (!color_pixels && !bc_alias) {
+        format = native_packed_format(s.format, format);
     }
     // Keep the producer's encoding through the resolve. The sampled view
     // below selects the descriptor's UNORM or sRGB interpretation.
@@ -2976,15 +3154,18 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         const auto &image = target->image;
         if (!image || target->reload || from.image != s.image || image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
             image->info.type == VK_IMAGE_VIEW_TYPE_3D || !target->owned.contains(spans[0]) ||
-            (!depth && !raw_color_transfer(from))) return std::nullopt;
+            (!depth && !transferable_color(from))) return std::nullopt;
         const auto from_level = TexelLevel::of(from,0,depth);
         const auto to_level = TexelLevel::of(s,0,depth_order);
         if (!from_level || !to_level || to_level->slices < s.depth) return std::nullopt;
         const auto conversion = TexelPipe::conversion(*to_level,storage_format,aspect);
-        if (!conversion ||
-            (depth ? !TexelPipe::tiles_depth(image->format,from_level->format)
-                   : TexelPipe::conversion(*from_level,image->format,color_aspect) != TexelConversion::Raw))
-            return std::nullopt;
+        if (!conversion) return std::nullopt;
+        if (depth) {
+            if (!TexelPipe::tiles_depth(image->format,from_level->format)) return std::nullopt;
+        } else {
+            auto source = TexelPipe::conversion(*from_level,image->format,color_aspect);
+            if (source != TexelConversion::Raw && source != TexelConversion::RotateA2) return std::nullopt;
+        }
         uint64_t layers = 0;
         for (uint32_t layer = 0; layer < std::min({image->info.layers,from_level->slices,64u}); ++layer)
             if (target->planes.contains({0,layer}) && intersect(target_span(from,0,layer),spans[0]).size)
@@ -3033,6 +3214,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         // Other views can still point to the primary image and its old mip contents.
         if (slot == &bucket.primary && cached.image) ++sample_cache_epoch;
         auto info = info_for(s, storage_format, sampled, aspect);
+        // Barriers cover both aspects even though the sampled view and copies use depth alone.
+        if (storage_format == VK_FORMAT_D24_UNORM_S8_UINT) info.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
         info.mips = stored_mips;
         if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
             !(info.extent.width % 4) && !(info.extent.height % 4)) {
@@ -3153,22 +3336,44 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                         continue;
                     }
                     auto base = s.format & 63;
-                    if (latte::packed_widths(base)[0] && storage_format != VK_FORMAT_A4B4G4R4_UNORM_PACK16)
-                        data = latte::expand_packed(data, base);
+                    if (latte::packed_widths(base)[0] && !native_packed(base, storage_format))
+                        data = storage_format == VK_FORMAT_R32G32B32A32_SFLOAT ? latte::expand_packed_float(data, base)
+                                                                               : latte::expand_packed(data, base);
                     if ((base >= 0x2c && base <= 0x2e) || base == 0x30) data = latte::expand_rgb(data, base);
-                    if (base == 0x11 || base == 0x12 || base == 0x1c) {
+                    if (base == 0x1b) rotate_a2(data, 2);
+                    if (!comparison && (s.format == 0x111 || s.format == 0x11C)) {
+                        const bool stencil_only = base == 0x1c;
+                        const size_t stride = stencil_only ? 8 : 4;
+                        std::vector<uint8_t> integers(data.size() / stride * (stencil_only ? 4 : 8));
+                        for (size_t k = 0; k < data.size() / stride; ++k) {
+                            const auto *p = data.data() + k * stride;
+                            if (stencil_only) integers[4*k] = p[4];
+                            else {
+                                std::memcpy(integers.data() + 8*k, p, 3);
+                                integers[8*k + 4] = p[3];
+                            }
+                        }
+                        data = std::move(integers);
+                    } else if ((base == 0x11 && storage_format != VK_FORMAT_D24_UNORM_S8_UINT) ||
+                               base == 0x12 || base == 0x13 || base == 0x1c) {
+                        const bool scaled = !comparison && s.format == 0x811;
                         size_t stride = base == 0x1c ? 8 : 4;
                         const size_t output_stride = comparison ? 4 : 8;
                         std::vector<uint8_t> floats(data.size() / stride * output_stride);
                         for (size_t k = 0; k < data.size() / stride; ++k) {
                             const auto *p = data.data() + k * stride;
                             float rg[2];
-                            if (stride == 8) std::memcpy(rg, p, 4);
-                            else {
+                            if (base == 0x13) {
+                                rg[0] = p[0] / 255.f;
+                                rg[1] = (p[1] | uint32_t(p[2]) << 8 | uint32_t(p[3]) << 16) / 16777215.f;
+                            } else if (stride == 8) {
+                                std::memcpy(rg, p, 4);
+                                rg[1] = p[4] / 255.f;
+                            } else {
                                 uint32_t z = p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16;
-                                rg[0] = base == 0x12 ? latte::unpack_depth24_float(z) : z / 16777215.f;
+                                rg[0] = scaled ? float(z) : base == 0x12 ? latte::unpack_depth24_float(z) : z / 16777215.f;
+                                rg[1] = p[3] / (scaled ? 1.f : 255.f);
                             }
-                            rg[1] = p[stride == 8 ? 4 : 3] / 255.f;
                             std::memcpy(floats.data() + output_stride*k, rg, output_stride);
                         }
                         data = std::move(floats);
@@ -3343,7 +3548,7 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
     auto format = guest_format(texture.surface.format);
     if (format != info.alternate) format = info.format;
     const uint32_t swizzle = (range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)
-        ? 0x00010203u : normalize_component_map(texture.component_map);
+        ? 0x00010203u : component_swizzle(texture.surface.format, texture.component_map);
     const VkImageUsageFlags usage = (format == info.format && range.aspectMask == info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
     return {image,image->subview(format,view_type(texture.surface),range,usage,swizzle),range,format};
@@ -3352,6 +3557,24 @@ Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : d
     check(vkCreateSampler(device.logical(), &info, nullptr, &handle), "create Latte sampler");
 }
 Resources::Sampler::~Sampler() { vkDestroySampler(device.logical(), handle, nullptr); }
+
+namespace {
+// The hardware does not permute the border color with the component map, though its 0 and 1 selectors
+// still replace channels. Finds the border that the view swizzle maps onto `border`, if one exists.
+bool unswizzle_border(uint32_t view_swizzle, std::array<uint32_t, 4> &border) {
+    std::array<uint32_t, 4> out = border;
+    uint32_t taken = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t sel = (view_swizzle >> (24 - i * 8)) & 255u;
+        if (sel >= 4) continue;
+        if ((taken >> sel & 1u) && out[sel] != border[i]) return false;
+        out[sel] = border[i];
+        taken |= 1u << sel;
+    }
+    border = out;
+    return true;
+}
+}
 
 uint32_t Resources::anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare) {
     // Only blended minification with mips to choose from gains from more taps.
@@ -3367,38 +3590,67 @@ Resources::SamplerKey Resources::plain_sampler_key(const uint32_t words[3], bool
 
 Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3], bool linear_allowed, bool compare,
                                                         bool is_int, bool can_soft_border, uint32_t view_swizzle,
-                                                        const uint32_t *border_words) const {
+                                                        const std::array<uint32_t, 4> &border, bool border_exact,
+                                                        VkFormat view_format) const {
     const uint32_t mode = words[0];
     const uint32_t x = mode & 7u, y = (mode >> 3) & 7u, z = (mode >> 6) & 7u;
-    const uint32_t color_mode = (mode >> 22) & 3u;
     const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
     const bool has_border_xy = (x >= border_min || y >= border_min);
     const bool has_border_any = has_border_xy || (z >= border_min);
     const uint32_t anisotropy_bits = anisotropy_flags(mode, linear_allowed, compare);
-    uint32_t border_kind = color_mode; // 0=trans_black, 1=opaque_black, 2=opaque_white, 3=custom
+    const uint32_t one = is_int ? 1u : std::bit_cast<uint32_t>(1.f);
+    auto fixed = [one](uint32_t kind) {
+        const uint32_t rgb = kind == 2u ? one : 0u;
+        return std::array<uint32_t, 4>{rgb, rgb, rgb, kind ? one : 0u};
+    };
+    // Picks the Vulkan border type (0 transparent black, 1 opaque black, 2 opaque white, 3 custom) for bits.
+    uint32_t border_kind = 3u;
     std::array<uint32_t, 4> border_bits{};
-    if (has_border_any && color_mode == 3u) {
-        if (!border_words) {
-            border_kind = 1u;
-        } else {
-            const float b0 = std::bit_cast<float>(border_words[0]), b1 = std::bit_cast<float>(border_words[1]);
-            const float b2 = std::bit_cast<float>(border_words[2]), b3 = std::bit_cast<float>(border_words[3]);
-            // A depth compare reads only the red border channel.
-            if (compare && (b0 == 0.f || b0 == 1.f)) border_kind = b0 == 0.f ? 1u : 2u;
-            else if (b0 == 0.f && b1 == 0.f && b2 == 0.f && b3 == 0.f) border_kind = 0u;
-            else if (b0 == 0.f && b1 == 0.f && b2 == 0.f && b3 == 1.f) border_kind = 1u;
-            else if (b0 == 1.f && b1 == 1.f && b2 == 1.f && b3 == 1.f) border_kind = 2u;
-            else std::copy_n(border_words, 4, border_bits.begin());
+    auto classify = [&](const std::array<uint32_t, 4> &bits) {
+        border_kind = 3u;
+        border_bits = bits;
+        for (uint32_t kind = 0; kind < 3; ++kind) {
+            if (bits == fixed(kind)) {
+                border_kind = kind;
+                border_bits = {};
+            }
+        }
+    };
+    classify(border);
+    // A depth compare reads only the red border channel.
+    if (compare && (border[0] == 0u || border[0] == one)) classify(fixed(border[0] ? 2u : 1u));
+    const bool shader_border = can_soft_border && (shader_border_mode(x) || shader_border_mode(y));
+    // Through a view swizzle other than the identity, Vulkan defines transparent black and opaque white like
+    // texels but leaves opaque black and custom borders undefined unless the device swizzles borders.
+    bool swizzle_ok = view_swizzle == 0x00010203u;
+    if (!swizzle_ok && has_border_any && device.border_color_swizzle_from_image) {
+        std::array<uint32_t, 4> bits = border;
+        swizzle_ok = unswizzle_border(view_swizzle, bits);
+        if (swizzle_ok) classify(bits);
+    } else if (!swizzle_ok) {
+        for (uint32_t kind : {0u, 2u}) {
+            std::array<uint32_t, 4> swizzled{};
+            for (unsigned i = 0; i < 4; ++i) {
+                const uint32_t sel = (view_swizzle >> (24 - i * 8)) & 255u;
+                swizzled[i] = sel < 4 ? fixed(kind)[sel] : sel == 5 ? one : 0u;
+            }
+            if (swizzled != border) continue;
+            swizzle_ok = true;
+            border_kind = kind;
+            border_bits = {};
         }
     }
-    const bool half_border = can_soft_border && (x == 4u || y == 4u);
-    const bool swizzle_ok = (view_swizzle == 0x00010203u) || device.border_color_swizzle_from_image;
     const bool needs_custom = has_border_any && border_kind == 3u;
+    // These packed views require an explicit format even with customBorderColorWithoutFormat.
+    const bool packed_border = view_format == VK_FORMAT_B4G4R4A4_UNORM_PACK16 ||
+        view_format == VK_FORMAT_B5G6R5_UNORM_PACK16 || view_format == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR ||
+        view_format == VK_FORMAT_B5G5R5A1_UNORM_PACK16;
+    const auto border_format = device.custom_border_color_without_format && !packed_border ? VK_FORMAT_UNDEFINED : view_format;
     bool hw_border = false;
-    if (has_border_any && !half_border && swizzle_ok) {
+    if (has_border_any && !shader_border && swizzle_ok && (!needs_custom || border_exact || !can_soft_border)) {
         if (!needs_custom) {
             hw_border = true;
-        } else if (device.custom_border_color && device.custom_border_color_without_format) {
+        } else if (device.custom_border_color && (device.custom_border_color_without_format || view_format)) {
             const uint32_t cap = std::min(device.max_custom_border_samplers, 256u);
             if (custom_border_samplers < cap) {
                 hw_border = true;
@@ -3406,7 +3658,7 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
                 SamplerKey probe{words[0], words[1],
                     uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) | (1u << 3) | (3u << 4) |
                     anisotropy_bits,
-                    border_bits};
+                    border_bits, border_format};
                 hw_border = samplers.contains(probe);
             }
         }
@@ -3419,7 +3671,10 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
     out.key.w1 = words[1];
     out.key.flags = uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) |
                     (uint32_t(hw_border) << 3) | (hw_border ? (border_kind << 4) : 0u) | anisotropy_bits;
-    if (hw_border && border_kind == 3u) out.key.border = border_bits;
+    if (hw_border && border_kind == 3u) {
+        out.key.border = border_bits;
+        out.key.format = border_format;
+    }
     return out;
 }
 
@@ -3449,8 +3704,11 @@ std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey 
         ci.mipmapMode = linear_allowed && mip_filter > 1 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         ci.minLod = (lod & 1023) / 64.f;
         ci.maxLod = mip_filter ? std::max(ci.minLod, ((lod >> 10) & 1023) / 64.f) : ci.minLod;
+        // Preserve minification at positive LOD while nearest mip selection stays on level zero.
+        if (!mip_filter && ci.minLod == 0.f && ci.minFilter != ci.magFilter) ci.maxLod = 0.25f;
         float limit = device.properties.limits.maxSamplerLodBias;
-        ci.mipLodBias = std::clamp((int32_t(lod) >> 20) / 64.f, -limit, limit);
+        const float bias = (int32_t(lod) >> 20) / 64.f;
+        ci.mipLodBias = std::clamp(bias, -limit, limit);
         ci.compareEnable = compare;
         ci.compareOp = VkCompareOp(mode >> 26 & 7);
         if (const uint32_t level = 1u << (key.flags >> 6 & 7); level > 1 && device.enabled.samplerAnisotropy) {
@@ -3468,7 +3726,7 @@ std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey 
             else {
                 ci.borderColor = is_int ? VK_BORDER_COLOR_INT_CUSTOM_EXT : VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
                 for (unsigned i = 0; i < 4; ++i) custom.customBorderColor.uint32[i] = key.border[i];
-                custom.format = VK_FORMAT_UNDEFINED;
+                custom.format = key.format;
                 ci.pNext = &custom;
                 ++custom_border_samplers;
             }

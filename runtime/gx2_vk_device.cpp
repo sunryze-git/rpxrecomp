@@ -126,6 +126,7 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
     VkPhysicalDeviceCustomBorderColorPropertiesEXT border_props{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -135,6 +136,7 @@ struct Candidate {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -170,6 +172,7 @@ struct Candidate {
         props.pNext = vulkan12 ? static_cast<void *>(&limits) : &gpl_props;
         limits.pNext = &gpl_props;
         gpl_props.pNext = &border_props;
+        border_props.pNext = &subgroup;
         vkGetPhysicalDeviceProperties2(gpu, &props);
         features.pNext = vulkan12 ? static_cast<void *>(&f12) : &dynamic_rendering;
         f12.pNext = &dynamic_rendering;
@@ -177,7 +180,8 @@ struct Candidate {
         sync2.pNext = &demote;
         demote.pNext = &eds1;
         eds1.pNext = &provoking;
-        provoking.pNext = &maintenance;
+        provoking.pNext = &lines;
+        lines.pNext = &maintenance;
         maintenance.pNext = &gpl;
         gpl.pNext = &eds;
         eds.pNext = &eds2;
@@ -225,6 +229,7 @@ struct Candidate {
             {"wideLines", &core.wideLines},
             {"samplerAnisotropy", &core.samplerAnisotropy},
             {"shaderClipDistance", &core.shaderClipDistance},
+            {"shaderCullDistance", &core.shaderCullDistance},
             {"sampleRateShading", &core.sampleRateShading},
             {"occlusionQueryPrecise", &core.occlusionQueryPrecise},
             {"shaderStorageImageExtendedFormats", &core.shaderStorageImageExtendedFormats},
@@ -241,6 +246,8 @@ struct Candidate {
             {"extendedDynamicState2", &eds2.extendedDynamicState2},
             {"depthClipEnable", &clip_enable.depthClipEnable},
             {"depthBiasControl", &bias.depthBiasControl},
+            {"bresenhamLines", &lines.bresenhamLines},
+            {"customBorderColorWithoutFormat", &border_features.customBorderColorWithoutFormat},
         };
         for (auto [name, value] : named)
             if (hidden_by_environment(name)) *value = VK_FALSE;
@@ -491,7 +498,17 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         query_format(static_cast<VkFormat>(i), optimal_formats[i], optimal_formats2[i]);
     if (core13(api_version) || extension(selected.extensions, VK_EXT_4444_FORMATS_EXTENSION_NAME))
         query_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16, a4b4g4r4_features, a4b4g4r4_features2);
+    if (extension(selected.extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
+        query_format(VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, a1b5g5r5_features, a1b5g5r5_features2);
+    // RECOMP_VK_HIDE takes the packed formats that hold guest formats natively by name.
+    if (hidden_by_environment("VK_FORMAT_B5G6R5_UNORM_PACK16"))
+        optimal_formats[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0, optimal_formats2[VK_FORMAT_B5G6R5_UNORM_PACK16] = 0;
+    if (hidden_by_environment("VK_FORMAT_A4B4G4R4_UNORM_PACK16")) a4b4g4r4_features = 0, a4b4g4r4_features2 = 0;
+    if (hidden_by_environment("VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR")) a1b5g5r5_features = 0, a1b5g5r5_features2 = 0;
     properties = selected.props.properties;
+    fragment_quad_ops = !hidden_by_environment("fragmentQuadOperations") &&
+        (selected.subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        (selected.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
     linear_small_targets = !options.disable_optional && selected.limits.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA &&
                            properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     family = selected.graphics;
@@ -560,6 +577,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
     enabled.independentBlend = enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lines{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
@@ -609,6 +627,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             bias.pNext = sync2.pNext;
             sync2.pNext = &bias;
         }
+        // Guest D32F textures hold depths outside [0, 1], which compares read unclamped.
+        if (extension(selected.extensions, VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+            depth_range_unrestricted = true;
+        }
         compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
         enabled.textureCompressionBC = available_features.textureCompressionBC;
         enabled.imageCubeArray = available_features.imageCubeArray;
@@ -618,8 +641,10 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         enabled.logicOp = available_features.logicOp;
         enabled.fillModeNonSolid = available_features.fillModeNonSolid;
         enabled.wideLines = available_features.wideLines;
+        enabled.largePoints = available_features.largePoints;
         enabled.samplerAnisotropy = available_features.samplerAnisotropy;
         enabled.shaderClipDistance = available_features.shaderClipDistance;
+        enabled.shaderCullDistance = available_features.shaderCullDistance;
         enabled.sampleRateShading = available_features.sampleRateShading;
         enabled.occlusionQueryPrecise = available_features.occlusionQueryPrecise;
         enabled.shaderStorageImageExtendedFormats = available_features.shaderStorageImageExtendedFormats;
@@ -641,6 +666,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             provoking.pNext = sync2.pNext;
             sync2.pNext = &provoking;
             provoking_last = true;
+        }
+        if (properties.limits.strictLines && selected.lines.bresenhamLines &&
+            extension(selected.extensions, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) {
+            extensions.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+            lines.bresenhamLines = VK_TRUE;
+            lines.pNext = sync2.pNext;
+            sync2.pNext = &lines;
+            bresenham_lines = true;
         }
         if (enabled.depthClamp && selected.depth_clip_ctl.depthClipControl &&
             extension(selected.extensions, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
@@ -671,6 +704,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         }
         const bool allow_eds3 = !std::getenv("RECOMP_VK_DISABLE_EDS3");
         if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            eds3_features.extendedDynamicState3SampleMask = selected.eds.extendedDynamicState3SampleMask;
             if (selected.eds.extendedDynamicState3ColorBlendEnable &&
                 selected.eds.extendedDynamicState3ColorBlendEquation &&
                 selected.eds.extendedDynamicState3ColorWriteMask) {
@@ -699,7 +733,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                 eds3_features.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
                 eds3_depth_clip_neg1_to_1 = true;
             }
-            if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1) {
+            if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1 ||
+                eds3_features.extendedDynamicState3SampleMask) {
                 extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
                 eds3_features.pNext = sync2.pNext;
                 sync2.pNext = &eds3_features;
@@ -810,6 +845,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
         set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
+    if (eds3_features.extendedDynamicState3SampleMask)
+        cmd_set_sample_mask = reinterpret_cast<PFN_vkCmdSetSampleMaskEXT>(vkGetDeviceProcAddr(handle, "vkCmdSetSampleMaskEXT"));
     if (eds3_blend) {
         cmd_set_color_blend_enable = reinterpret_cast<PFN_vkCmdSetColorBlendEnableEXT>(
             vkGetDeviceProcAddr(handle, "vkCmdSetColorBlendEnableEXT"));

@@ -136,7 +136,8 @@ and leave a partial gzip stream.
 | `RECOMP_LATTE_FRAME_STATS` | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation. |
 | `RECOMP_LATTE_SHADER_TIMES` | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module. |
 | `RECOMP_LATTE_SYNC_SHADERS` | Set to `1` to wait for shader and pipeline creation at each draw. The default records pending draws in guest order. |
-| `RECOMP_LATTE_FAST_MATH` | Set to `1` to multiply with IEEE rules in directly emitted shaders, as the Fast shader math setting does ([fast shader math](graphics.md#fast-shader-math)) |
+| `RECOMP_LATTE_FAST_MATH` | Set to `1` to multiply with IEEE rules in shaders, as the Fast shader math setting does ([fast shader math](graphics.md#fast-shader-math)) |
+| `RECOMP_LATTE_EXACT_MULADD` | Set to `1` to round MULADD and DOT4 in shaders like the console instead of with the driver's multiply-add and dot product, as the Exact multiply-add setting does. It costs 3 to 4 times the GPU time ([multiply-add rounding](graphics.md#multiply-add-rounding)) |
 | `RECOMP_LATTE_ANISOTROPY` | Filter mipmapped textures with up to 1, 2, 4, 8 or 16 anisotropic samples, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_WIREFRAME` | `1` draws guest triangles as lines, `0` keeps them filled, overriding the Wireframe debug setting ([debug views](graphics.md#debug-views)) |
 | `RECOMP_LATTE_FAST_CUBE_MAPS` | `1` turns the Fast cube maps hack on, `0` off, overriding the setting ([hacks](graphics.md#hacks)) |

@@ -140,6 +140,7 @@ inline bool same_draw_state(const DrawState &a, const DrawState &b) noexcept {
         a.stencil_test != b.stencil_test || a.depth_bias != b.depth_bias || a.depth_compare != b.depth_compare ||
         a.float_bias != b.float_bias || a.depth_clamp != b.depth_clamp || a.depth_clip_neg1_to_1 != b.depth_clip_neg1_to_1 ||
         a.provoking_last != b.provoking_last || a.feedback_aspects != b.feedback_aspects ||
+        a.mask_samples != b.mask_samples || a.sample_mask != b.sample_mask ||
         a.logic_op_enable != b.logic_op_enable || a.logic_op != b.logic_op ||
         a.scissor.offset.x != b.scissor.offset.x || a.scissor.offset.y != b.scissor.offset.y ||
         a.scissor.extent.width != b.scissor.extent.width || a.scissor.extent.height != b.scissor.extent.height ||
@@ -173,7 +174,8 @@ inline bool same_pipeline_state(const PipelineState &a, const PipelineState &b, 
         a.samples != b.samples || a.primitive != b.primitive || a.logic != b.logic ||
         a.remap_z != b.remap_z || a.clamp_z != b.clamp_z || a.provoking_last != b.provoking_last ||
         a.sample_shading != b.sample_shading || a.alpha_test != b.alpha_test ||
-        a.vs_soft_border != b.vs_soft_border || a.ps_soft_border != b.ps_soft_border || a.wireframe != b.wireframe)
+        a.sample_mask != b.sample_mask || a.alpha_to_coverage != b.alpha_to_coverage ||
+        a.vs_soft_border != b.vs_soft_border || a.ps_textures != b.ps_textures || a.wireframe != b.wireframe)
         return false;
     for (uint32_t i = 0; i < a.color_count; ++i) {
         if (eds3_blend) {
@@ -329,7 +331,7 @@ struct PipelineSet {
 struct Program {
     TranslatedVs vs;
     TranslatedPs ps;
-    std::array<StageVariant<TranslatedPs>,2> compiled_ps;
+    std::array<StageVariant<TranslatedPs>,3> compiled_ps;
     PipelineSet generic;
     std::unique_ptr<PipelineSet> specialized;
     uint8_t clip_distances{};
@@ -454,10 +456,11 @@ bool use_direct_emitter() {
 
 abi::StageCompileOptions compile_options(bool has_snapshot, bool use_demote = false) {
     abi::StageCompileOptions options;
+    options.fast_math = fast_shader_math();
+    options.exact_muladd = exact_multiply_add();
     if (has_snapshot && use_direct_emitter()) {
         options.emitter = abi::SpirvEmitter::Direct;
         options.use_demote = use_demote;
-        options.fast_math = fast_shader_math();
     }
     return options;
 }
@@ -752,36 +755,63 @@ std::span<const uint32_t> scale_aa_filter(const AttachmentSet &att, const abi::P
     return adjusted;
 }
 
+// `restart` is the restart index of an indexed draw that enables it. host_last tells the host's provoking vertex.
 ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
-                    uint32_t address, uint32_t offset, bool last) {
+                    uint32_t address, std::span<const uint8_t> immediate, uint32_t offset, bool last,
+                    std::optional<uint32_t> restart = {},
+                    bool host_last = false) {
     ConvertedIndices result{};
     auto &index = result.data;
     if (regs && regs->rectangle) {
+        const auto corners = last ? std::array{2u,0u,1u,3u,0u,2u} : std::array{0u,1u,2u,0u,2u,3u};
         for (uint32_t n = 0; n + 2 < count; n += 3)
-            for (unsigned corner : {0,1,2,0,2,3}) index.push_back(((n + offset) << 2) | corner);
+            for (unsigned corner : corners) index.push_back(((n + offset) << 2) | corner);
         result.max_vertex = offset + count - 1;
         return result;
     }
     index.resize(count);
-    if (!address) std::iota(index.begin(), index.end(), offset);
+    if (!immediate.empty()) {
+        // PM4 packs the first 16-bit index in the low half of a big-endian word.
+        const uint32_t add = restart ? 0 : offset;
+        for (uint32_t n = 0; n < count;) {
+            uint32_t pair;
+            std::memcpy(&pair, immediate.data(), 4);
+            immediate = immediate.subspan(4);
+            pair = __builtin_bswap32(pair);
+            if (type & 1) index[n++] = pair + add;
+            else {
+                index[n++] = (pair & 0xFFFF) + add;
+                if (n < count) index[n++] = (pair >> 16) + add;
+            }
+        }
+    } else if (!address) std::iota(index.begin(), index.end(), offset);
     else {
+        // The console compares the restart index before adding the offset.
         const auto wide = type & 1;
+        const uint32_t add = restart ? 0 : offset;
         for (auto &i : index) {
             if (wide) i = (type == 9 ? ld32(address) : __builtin_bswap32(ld32(address)));
             else i = (type == 4 ? ld16(address) : __builtin_bswap16(ld16(address)));
-            i += offset;
+            i += add;
             address += wide ? 4 : 2;
         }
+    }
+    uint32_t primitive = 0;
+    if (restart && std::ranges::find(index, *restart) != index.end()) {
+        primitive = latte::assemble_restarted_indices(index, mode, last, host_last, *restart, offset);
+        if (index.empty()) return result;
+    } else if (restart) {
+        for (auto &i : index) i += offset;
     }
     result.max_vertex = *std::max_element(index.begin(), index.end());
     if (regs && regs->points) {
         std::vector<uint32_t> quads;
-        quads.reserve(size_t(count) * 6);
+        quads.reserve(index.size() * 6);
         for (auto i : index) for (unsigned c : {0,1,2,0,2,3}) quads.push_back((i << 2) | c);
         index.swap(quads);
         return result;
     }
-    switch (latte::assemble_indices(index, mode, last)) {
+    switch (primitive ? primitive : latte::assemble_indices(index, mode, last)) {
     case 1: result.primitive = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
     case 2: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
     case 3: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
@@ -799,6 +829,7 @@ struct FetchInputs {
         uint32_t bytes{};
         uint8_t buffer{};
         abi::IndexMode mode{};
+        abi::FetchIndexOffset index_offset{};
     };
     struct Layout {
         std::shared_ptr<ShaderBlob> code;
@@ -808,28 +839,36 @@ struct FetchInputs {
         std::array<int8_t, 256> by_semantic;
         std::array<uint8_t, 2> used_bufs{};
         uint8_t used_buf_count{};
-        bool any_instanced{};
+        bool any_instanced{}, resource_formats{};
+        std::array<uint16_t,16> formats{};
+        bool matches(const ShaderRegisters &regs) const {
+            return !resource_formats || formats == regs.attrib_formats;
+        }
         Layout() { by_semantic.fill(-1); }
         void rebuild_index() {
             by_semantic.fill(-1);
             prepared.resize(streams.size());
             uint16_t buf_mask = 0;
-            any_instanced = false;
+            any_instanced = resource_formats = false;
             for (size_t i = 0; i < streams.size(); ++i) {
                 const auto &stream = streams[i];
+                resource_formats |= stream.resource_format;
                 const auto mode = !stream.divisor ? abi::IndexMode::Vertex :
                     stream.divisor == UINT32_MAX ? abi::IndexMode::InstanceStart : abi::IndexMode::InstanceDivided;
-                if (mode != abi::IndexMode::Vertex) any_instanced = true;
+                const auto index_offset = stream.index_offset != abi::FetchIndexOffset::Natural ? stream.index_offset :
+                    mode == abi::IndexMode::Vertex ? abi::FetchIndexOffset::BaseVertex : abi::FetchIndexOffset::StartInstance;
+                if (mode != abi::IndexMode::Vertex || index_offset == abi::FetchIndexOffset::StartInstance) any_instanced = true;
                 prepared[i] = {
                     abi::pack_fetch_format(stream.data_format, stream.integer ? abi::FetchNumFormat::Integer :
                         stream.scaled ? abi::FetchNumFormat::Scaled : abi::FetchNumFormat::Normalized, stream.is_signed,
-                        stream.byte_swap, stream.fetch_endian, mode),
+                        stream.byte_swap, stream.fetch_endian, mode, stream.srf_no_zero, stream.index_offset),
                     abi::pack_fetch_selectors(stream.select[0], stream.select[1], stream.select[2], stream.select[3]),
                     stream.offset,
                     mode == abi::IndexMode::InstanceDivided ? stream.divisor : 0u,
                     stream.bytes(),
                     uint8_t(stream.buffer),
-                    mode
+                    mode,
+                    index_offset
                 };
                 if (i < 127 && stream.buffer < 16 && stream.location < 256 && by_semantic[stream.location] < 0) {
                     by_semantic[stream.location] = int8_t(i);
@@ -874,7 +913,8 @@ struct FetchInputs {
             return &hle;
         }
         const std::array rates{regs->step_rates[0],regs->step_rates[1]};
-        if (batch && last_layout && last_addr == s.fetch_shader && last_batch == batch && last_rates == rates)
+        if (batch && last_layout && last_addr == s.fetch_shader && last_batch == batch && last_rates == rates &&
+            last_layout->matches(*regs))
             return last_layout;
         if (layouts.size() >= 2048 && !layouts.contains(s.fetch_shader)) {
             layouts.clear();
@@ -883,10 +923,11 @@ struct FetchInputs {
         }
         auto &layout = layouts[s.fetch_shader];
         const auto code = bytes.get(s.fetch_shader,regs->fs_size,batch);
-        if (layout.code != code || layout.rates != rates) {
+        if (layout.code != code || layout.rates != rates || !layout.matches(*regs)) {
             layout.streams = read_streams(s,unsupported);
             layout.rebuild_index();
             layout.rates = rates;
+            if (layout.resource_formats) layout.formats = regs->attrib_formats;
             // Log unsupported fetches each time as the uncached decoder does.
             layout.code = unsupported ? nullptr : code;
             ++fast_prog_epoch;
@@ -910,12 +951,24 @@ struct FetchRecCacheEntry {
     std::array<abi::FetchRecord, 16> recs{};
 };
 
+// A wide fetch checks its first aligned group, then reads the complete element.
+// For instance a 16-byte position with stride 12 only checks its first word.
+uint32_t fetch_tail(const abi::FetchRecord &rec, uint32_t bytes) {
+    if (bytes != 8 && bytes != 16) return 0;
+    const auto alignment = std::countr_zero(rec.stride | rec.attribute_offset | bytes);
+    return bytes - std::max(4u, 1u << alignment);
+}
+
 void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const FetchInputs::Layout *layout,
                    const State &s, const abi::VsReflection &reflection, uint32_t max_vertex,
                    abi::PushConstants &push, uint32_t instances,
                    std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch) {
     const size_t sem_count = reflection.attribute_semantics.size();
-    if (!sem_count) return;
+    const auto &direct = reflection.vertex_fetches;
+    const size_t count = sem_count + direct.size();
+    if (!count) return;
+    // The fast layout cache only tracks buffers referenced by the fetch shader.
+    if (!direct.empty()) dedup_epoch = 0;
     const uint64_t batch = resources.current_batch();
     FetchInputs::FastFetchEntry *fast_slot = nullptr;
     uint32_t fa0 = 0, fs0 = 0, fst0 = 0, fa1 = 0, fs1 = 0, fst1 = 0;
@@ -949,13 +1002,13 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     }
     const uint64_t before_cb = r.graphics_state_epoch();
     auto &records = inputs.records;
-    records.assign(sem_count,{});
+    records.assign(count,{});
     // Interleaved attributes share one immutable upload per guest buffer and draw.
     std::array<std::span<const uint8_t>,16> spans{};
     std::array<abi::DeviceAddressWords,16> addresses{};
     uint16_t used_buffers = 0;
     auto &buffers = inputs.buffers;
-    buffers.resize(sem_count);
+    buffers.resize(count);
     for (size_t n = 0; n < sem_count; ++n) {
         auto &rec = records[n];
         rec.format = uint32_t(abi::IndexMode::Missing) << abi::kFetchIndexModeShift;
@@ -978,26 +1031,31 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         const auto &binding = s.attrib_buffers[ps.buffer];
         rec.format = ps.packed_format;
         rec.selectors = ps.packed_selectors;
+        // Fetch addresses round down from the guest address, so the upload starts at its word.
+        const uint32_t misalign = binding.addr & 3;
         rec.stride = binding.stride;
-        rec.attribute_offset = ps.offset;
+        const auto fmt = ps.packed_format & abi::kFetchDataFormatMask;
+        const bool bitmap = fmt == 0x25 || fmt == 0x26;
+        rec.attribute_offset = ps.offset + (bitmap ? 8*misalign : misalign);
         rec.divisor = ps.divisor;
-        int64_t last = ps.mode == abi::IndexMode::Vertex ? int64_t(max_vertex) + push.base_vertex :
-            int64_t(push.start_instance) + (ps.mode == abi::IndexMode::InstanceStart ? 0 : (instances - 1) / ps.divisor);
-        if (!binding.addr || last < 0 || last > UINT32_MAX) continue;
-        uint64_t end = uint64_t(last) * rec.stride + rec.attribute_offset + ps.bytes;
-        // An element that starts inside the buffer is fetched whole. MK8's particle quads read
-        // four floats at a 12-byte stride, so their last vertex ends past the buffer.
-        uint64_t limit = binding.size;
-        if (end > limit && limit > rec.attribute_offset) {
-            const uint64_t last_inside = rec.stride ? (limit - 1 - rec.attribute_offset) / rec.stride : 0;
-            limit = std::max(limit, last_inside * rec.stride + rec.attribute_offset + ps.bytes);
-        }
-        uint32_t length = std::min(limit, end);
-        if (length > binding.size && !mapped_memory(binding.addr, length)) length = binding.size;
+        if (!binding.addr) continue;
+        const int64_t first = ps.index_offset == abi::FetchIndexOffset::BaseVertex ? int64_t(push.base_vertex) :
+            ps.index_offset == abi::FetchIndexOffset::StartInstance ? int64_t(push.start_instance) : 0;
+        const int64_t last = first + (ps.mode == abi::IndexMode::Vertex ? int64_t(max_vertex) :
+                                      ps.mode == abi::IndexMode::InstanceDivided ? (instances - 1) / ps.divisor : 0);
+        const uint64_t size = uint64_t(binding.size) + misalign;
+        if (size > UINT32_MAX) continue;
+        const uint64_t limit = std::min<uint64_t>(UINT32_MAX, size + fetch_tail(rec, ps.bytes));
+        // Index and byte offset wrap at 32 bits in the shader, so a wrapped range can read anywhere.
+        const uint64_t last_offset = uint64_t(last) * rec.stride + rec.attribute_offset;
+        const uint64_t end = first < 0 || last > UINT32_MAX || last_offset > UINT32_MAX ? limit :
+            (bitmap ? (last_offset >> 5) * 4 : last_offset) + ps.bytes;
+        uint32_t length = std::min(limit, end > UINT32_MAX ? limit : end);
+        if (length > size && !mapped_memory(binding.addr - misalign, length)) length = size;
         if (!length) continue;
         auto &span = spans[ps.buffer];
         if (length > span.size()) {
-            auto *mem = mapped_memory(binding.addr, length);
+            auto *mem = mapped_memory(binding.addr - misalign, length);
             if (!mem) continue;
             span = {mem,length};
             used_buffers |= uint16_t(1u << ps.buffer);
@@ -1005,14 +1063,47 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         rec.byte_length = length;
         buffers[n] = ps.buffer;
     }
+    // ALU indices can reach any element of the declared buffer, independently of the draw range.
+    for (size_t n = 0; n < direct.size(); ++n) {
+        const auto &fetch = direct[n];
+        const auto i = fetch.buffer;
+        if (i >= std::size(s.attrib_buffers)) throw std::invalid_argument("vertex fetch buffer");
+        const auto &binding = s.attrib_buffers[i];
+        auto &rec = records[sem_count + n];
+        rec.format = fetch.format;
+        rec.selectors = 0x688;
+        rec.stride = fetch.no_stride ? 0u : binding.stride;
+        const auto misalign = binding.addr & 3u;
+        rec.attribute_offset = misalign + fetch.offset;
+        if (!binding.addr || !binding.size || binding.size > UINT32_MAX - misalign) continue;
+        uint32_t length = binding.size + misalign;
+        const auto bytes = abi::fetch_format_desc(fetch.format).bytes;
+        const auto extra = fetch_tail(rec, bytes);
+        if (extra && length <= UINT32_MAX - extra && mapped_memory(binding.addr - misalign, length + extra))
+            length += extra;
+        if (!rec.stride) length = std::min(length, rec.attribute_offset + bytes);
+        auto *mem = mapped_memory(binding.addr - misalign, length);
+        if (!mem) continue;
+        if (length > spans[i].size()) spans[i] = {mem,length};
+        used_buffers |= uint16_t(1u << i);
+        rec.byte_length = length;
+        buffers[sem_count + n] = i;
+    }
     for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) {
         const unsigned i = std::countr_zero(bm);
-        GeometryKey key{s.attrib_buffers[i].addr,uint32_t(spans[i].size())};
+        // Endian swaps address bytes within the last word after the logical bounds check.
+        const auto base = s.attrib_buffers[i].addr & ~3u;
+        const auto length = uint32_t(spans[i].size());
+        if ((length & 3u) && length <= UINT32_MAX - 3) {
+            const auto padded = (length + 3u) & ~3u;
+            if (auto *mem = mapped_memory(base, padded)) spans[i] = {mem,padded};
+        }
+        GeometryKey key{base,uint32_t(spans[i].size())};
         addresses[i] = abi::make_bda(resources.geometry_data(key,std::as_bytes(spans[i])).address);
     }
-    for (size_t i = 0; i < sem_count; ++i)
+    for (size_t i = 0; i < count; ++i)
         if (records[i].byte_length) records[i].address = addresses[buffers[i]];
-    push.fetch_record_count = uint32_t(sem_count);
+    push.fetch_record_count = uint32_t(count);
     auto store_fast = [&] {
         if (fast_slot && r.graphics_state_epoch() == before_cb) {
             *fast_slot = {dedup_epoch, batch, inputs.fast_prog_epoch, layout, &reflection, max_vertex,
@@ -1128,7 +1219,14 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, 
             vs.viewport[0] = 2*map[0]/width; vs.viewport[1] = -2*map[1]/height;
             vs.viewport[2] = 2*map[2]/width - 1; vs.viewport[3] = 1 - 2*map[3]/height;
         }
-        if (regs->points) {
+        if (regs->native_point_size) {
+            vs.alpha[2] = regs->native_point_size;
+        } else if (regs->vertex_point_size) {
+            vs.alpha[0] = (regs->point_limits & 65535) / 8.f;
+            vs.alpha[1] = std::max(vs.alpha[0], (regs->point_limits >> 16) / 8.f);
+            vs.alpha[2] = 1.f / width;
+            vs.alpha[3] = 1.f / height;
+        } else if (regs->points) {
             vs.alpha[2] = (regs->point_size >> 16) / (8.f * width);
             vs.alpha[3] = (regs->point_size & 65535) / (8.f * height);
         }
@@ -1206,12 +1304,13 @@ struct Raster::Impl {
     struct Selected {
         StageInput vs,ps;
         std::array<abi::NumericClass,8> numeric{};
-        uint32_t flags{};
+        uint64_t flags{};
         Program *value{};
     };
     std::unordered_map<uint64_t,std::vector<Selected>> selected;
     struct FastProg {
-        uint32_t vs_addr{}, ps_addr{}, vs_size{}, ps_size{}, flags{};
+        uint32_t vs_addr{}, ps_addr{}, vs_size{}, ps_size{};
+        uint64_t flags{};
         uint64_t regs_gen{}, batch{};
         uint8_t color_set_mask{};
         std::array<uint32_t, 8> color_formats{};
@@ -1663,8 +1762,7 @@ struct Raster::Impl {
                 formats[n].format = uint32_t(abi::IndexMode::Missing) << abi::kFetchIndexModeShift;
             } else {
                 const auto &attr = layout->prepared[i];
-                const auto stride = state.attrib_buffers[attr.buffer].stride;
-                formats[n] = {attr.packed_format, attr.packed_selectors, ((attr.offset | stride) & 3) == 0};
+                formats[n] = {attr.packed_format, attr.packed_selectors};
             }
             if (fixed && fixed->fetch_formats[n] != formats[n]) return program.generic;
         }
@@ -1682,6 +1780,7 @@ struct Raster::Impl {
         const auto options = [this](const auto &stage, bool border, abi::InlineBlocks &layout) {
             using S = std::decay_t<decltype(stage)>;
             auto opt = compile_options(bool(stage.source_snapshot), std::is_same_v<S,TranslatedPs> && device.shader_demote);
+            opt.quad_derivatives = std::is_same_v<S,TranslatedPs> && device.fragment_quad_ops;
             const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
             opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
             if (direct && stage.reflection.caps.alu_vector_count)
@@ -1694,7 +1793,8 @@ struct Raster::Impl {
         vs_opt.fetch_formats = set.fetch_formats;
         vs_opt.clip_distances = program.clip_distances;
         vs_opt.fragment_clip = program.fragment_clip;
-        auto ps_opt = options(program.ps, state.ps_soft_border, slot.ps_inline);
+        auto ps_opt = options(program.ps, state.ps_textures != PsTextureMode::Normal, slot.ps_inline);
+        ps_opt.minor_axis = state.ps_textures == PsTextureMode::MinorAxis;
         if (program.fragment_clip) {
             ps_opt.clip_distances = program.clip_distances;
             ps_opt.fragment_clip = true;
@@ -1703,7 +1803,7 @@ struct Raster::Impl {
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
         auto &vs = set.compiled_vs[vs_opt.omit_soft_border];
-        auto &ps = program.compiled_ps[ps_opt.omit_soft_border];
+        auto &ps = program.compiled_ps[ps_opt.minor_axis ? 2 : ps_opt.omit_soft_border];
         if (!vs.digest) vs.digest = make_stage_module_digest(program.vs, vs_opt);
         if (!ps.digest) ps.digest = make_stage_module_digest(program.ps, ps_opt);
         std::optional<WarmPipelineKey> key;
@@ -1777,10 +1877,16 @@ struct Raster::Impl {
         auto regs = s.shader_regs;
         const uint32_t copy_stride = regs && regs->ring_stage == RingStage::Copy ? regs->geometry->vertex_stride : 0;
         const RingStage ring_stage = copy_stride ? RingStage::Copy : RingStage::None;
-        const uint32_t clips = clip_planes(regs);
+        const auto exports = regs ? regs->clip_exports : ClipExports{};
+        const uint32_t clips = clip_planes(regs) + exports.count();
+        if (clips + exports.culls() > abi::kMaxClipDistances)
+            throw std::invalid_argument("too many GX2 clip and cull distances");
+        if (exports.cull && !device.enabled.shaderCullDistance)
+            throw std::invalid_argument("unsupported GX2 vertex cull distances");
         const bool fragment_clip = clips && !device.enabled.shaderClipDistance;
-        const uint32_t flags = dual | (uint32_t(regs != nullptr)<<1) | (uint32_t(regs && regs->rectangle)<<2) |
-            (uint32_t(regs && regs->points)<<3) | (clips<<4) | (uint32_t(fragment_clip)<<7) | (copy_stride << 8);
+        const uint64_t flags = (uint64_t(exports.key()) << 32) | dual | (uint32_t(regs != nullptr)<<1) | (uint32_t(regs && regs->rectangle)<<2) |
+            (uint32_t(regs && regs->points)<<3) | (clips<<4) | (uint32_t(fragment_clip)<<25) | (copy_stride << 8) |
+            (uint32_t(regs && regs->native_point_size)<<23) | (uint32_t(regs && regs->vertex_point_size)<<24);
         const uint32_t vs_addr = regs ? s.vertex_shader : ld32(s.vertex_shader + 0xd4);
         const uint32_t ps_addr = regs ? s.pixel_shader : ld32(s.pixel_shader + 0xa8);
         const uint32_t vs_size = regs ? regs->vs_size : ld32(s.vertex_shader + 0xd0);
@@ -1955,8 +2061,11 @@ struct Raster::Impl {
         v.vertex_id = v.register_draw = regs != nullptr;
         v.rectangle = regs && regs->rectangle;
         v.points = regs && regs->points;
+        v.native_points = regs && regs->native_point_size;
+        v.vertex_point_size = regs && regs->vertex_point_size;
         if (copy_stride) { v.ring_stage = RingStage::Copy; v.copy_stride = copy_stride; }
         v.clip_distances = clips;
+        v.clip_exports = exports;
         v.fragment_clip = fragment_clip;
         if (fresh) {
             ++counts.programs;
@@ -1975,6 +2084,7 @@ struct Raster::Impl {
             if (out.vs.error.empty() && out.ps.error.empty()) {
                 for (const auto &u : out.vs.reflection.textures)
                     if (u.texture_unit < 16) out.vs_tex_mask |= uint16_t(1u << u.texture_unit);
+                out.ps_tex_mask |= out.ps.typed_constant_mask;
                 for (const auto &u : out.ps.reflection.textures)
                     if (u.texture_unit < 16) out.ps_tex_mask |= uint16_t(1u << u.texture_unit);
                 for (const auto &o : out.ps.reflection.outputs)
@@ -2573,6 +2683,13 @@ struct Raster::Impl {
         }
         return false;
     }
+    // Without VK_EXT_depth_range_unrestricted a D32F image clamps the guest's float depths to [0, 1], so the
+    // shader compares the texels of the color view itself.
+    bool software_compare(const Texture &texture, const abi::TextureUseDesc &use) const {
+        const uint32_t base = uint32_t(texture.surface.format) & 63u;
+        return use.comparison && !device.depth_range_unrestricted && (base == 0x0eu || base == 0x1cu) &&
+               texture.surface.dim.raw == kDim1Raw && use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
+    }
     BorrowedView sample_texture(const Texture &texture, const abi::TextureUseDesc &use) {
         const float scale = use.native_texels ? 1 : render_scale();
         if (samples_pending(texture.surface)) {
@@ -2594,6 +2711,43 @@ struct Raster::Impl {
         }
         return resources.sample_fast(texture, use.comparison, scale != 1);
     }
+    static std::array<uint32_t, 3> sampler_words(const uint32_t *words, bool one_dimensional, uint8_t texel_axes) {
+        uint32_t mode = words[0];
+        // In texel units, repeat clamps and mirrored repeat reflects only once.
+        if ((texel_axes & 1) && (mode & 7) < 2) mode |= 2;
+        if ((texel_axes & 2) && ((mode >> 3) & 7) < 2) mode |= 2u << 3;
+        // A 1D image occupies a single row of a Vulkan 2D view. Y cannot select the border.
+        if (one_dimensional) mode = (mode & ~(7u << 3)) | (2u << 3);
+        return {mode, words[1], words[2]};
+    }
+    // The border bits each lane of a texture use reads.
+    static std::array<uint32_t, 4> sampler_border(const State &s, bool vertex, const abi::TextureUseDesc &use, bool bound,
+                                                  uint32_t view_swizzle) {
+        const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
+        const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
+        const uint32_t numeric = use.view_class.numeric == abi::NumericClass::SInt ? 0x300u
+                               : use.view_class.numeric == abi::NumericClass::UInt ? 0x100u : 0u;
+        const uint32_t format = bound ? uint32_t((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit].surface.format)
+                                      : 0x1au | numeric;
+        return lane_border(format, view_swizzle, words[0] >> 22 & 3, borders ? borders + use.sampler_unit * 4 : nullptr);
+    }
+    static const Texture &sampling_view(const Texture &texture, const abi::TextureUseDesc &use, std::optional<Texture> &view) {
+        // RGBA8 comparisons interpret the complete stored word as float depth.
+        if (use.comparison && texture.surface.format == 0x1a && texture.surface.dim == 1 && !use.view_class.msaa) {
+            view = texture;
+            view->surface.format = 0x80e;
+            return *view;
+        }
+        // A scalar gather reads the stored channel even when ordinary selectors are constants.
+        if (!use.gather || texture.component_map.raw == kDefaultMapRaw) return texture;
+        switch (uint32_t(texture.surface.format) & 63u) {
+        case 1: case 5: case 6: case 0xd: case 0xe:
+            view = texture;
+            view->component_map.raw = kDefaultMapRaw;
+            return *view;
+        default: return texture;
+        }
+    }
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
                          std::vector<Packet::TextureUse> &tex_out,
@@ -2605,11 +2759,22 @@ struct Raster::Impl {
         bool any_soft_border = false;
         for (const auto &use : uses) {
             const auto unit = use.texture_unit;
-            const auto &texture = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
+            std::optional<Texture> view;
+            const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
+            const auto &texture = sampling_view(source, use, view);
             const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[unit];
             BorrowedView bview{};
             TextureView owned_snap{};
-            if (!bound) bview = resources.dummy_fast(use.view_class);
+            const uint32_t base_format = uint32_t(texture.surface.format) & 63u;
+            const bool soft_compare = bound && s.shader_regs && software_compare(texture, use);
+            if (soft_compare) {
+                // The shader routes the compare result through the component map, so the view keeps an identity one.
+                auto plain = use;
+                plain.comparison = false;
+                auto identity = texture;
+                identity.component_map.raw = kDefaultMapRaw;
+                bview = sample_texture(identity, plain);
+            } else if (!bound) bview = resources.dummy_fast(use.view_class);
             else if (!use.view_class.msaa && (texture.surface.dim.raw == kDim6Raw || texture.surface.dim.raw == kDim7Raw)) {
                 auto filtered = texture;
                 filtered.surface.dim = texture.surface.dim.raw == kDim6Raw ? 1 : 5;
@@ -2620,7 +2785,7 @@ struct Raster::Impl {
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
-            if (use.comparison && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
+            if (use.comparison && !soft_compare && (v_range.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
                                    !resources.supports_depth_comparison(v_fmt)))
                 throw std::invalid_argument("unsupported GX2 shadow texture comparison");
             const ImagePtr *v_owner = bview.owner;
@@ -2664,6 +2829,10 @@ struct Raster::Impl {
                     v_fmt = owned_snap.format;
                     v_owner = &owned_snap.image;
                 }
+            }
+            if (bound && use.view_class.dim == abi::ViewDim::D2Array && texture.surface.dim == 3) {
+                const auto swizzle = component_swizzle(texture.surface.format, texture.component_map);
+                v_handle = v_img->subview(v_fmt,VK_IMAGE_VIEW_TYPE_2D_ARRAY,v_range,VK_IMAGE_USAGE_SAMPLED_BIT,swizzle);
             }
             auto &rec = records[use.record_index];
             rec = {};
@@ -2712,39 +2881,115 @@ struct Raster::Impl {
             // Compare views keep an identity swizzle; the shader routes the result through rec.map instead.
             uint32_t view_swizzle = 0x00010203u;
             rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
-            if (bound && texture.component_map.raw != kDefaultMapRaw) {
-                const uint32_t map = uint32_t(texture.component_map);
-                uint32_t swizzle = 0;
-                for (unsigned i = 0; i < 4; ++i) {
-                    const uint32_t sel = std::min(5u, (map >> (24 - i * 8)) & 255u);
-                    rec.map[i] = sel;
-                    swizzle = (swizzle << 8) | sel;
-                }
+            if (bound) {
+                const uint32_t swizzle = component_swizzle(source.surface.format, texture.component_map);
+                for (unsigned i = 0; i < 4; ++i) rec.map[i] = (swizzle >> (24 - i * 8)) & 255u;
                 if (!use.comparison) view_swizzle = swizzle;
             }
-            // Guest float depth (measured: 0x0E, 0x12) compares an unclamped reference; UNORM depth clamps it to [0, 1].
+            // Only UNORM depth clamps the comparison reference.
             // The slots do not determine this map, so the records are cached by content as with soft borders.
             if (use.comparison) {
-                const uint32_t base = uint32_t(texture.surface.format) & 63u;
-                if (base != 0x0eu && base != 0x12u) rec.map[2] |= abi::kTexMapClampDref;
+                if (base_format != 0x0eu && base_format != 0x12u && base_format != 0x1cu) rec.map[2] |= abi::kTexMapClampDref;
                 any_soft_border = true;
             }
+            if (use.size_query && bound && (texture.surface.dim == 0 || texture.surface.dim == 4)) {
+                rec.map[2] |= abi::kTexMap1D;
+                if (texture.surface.dim == 4)
+                    rec.map[2] |= uint32_t(texture.view_num_slices) << abi::kTexMap1DSlicesShift;
+                any_soft_border = true;
+            }
+            // On multichannel color views GATHER4 returns a bilinear sample at level 0 regardless of
+            // the sampler filter, or the nearest texel for integer formats.
+            if (use.gather && bound && !use.view_class.cube_linear_gather) {
+                const uint32_t base = uint32_t(texture.surface.format) & 63u;
+                const bool plane = use.view_class.dim == abi::ViewDim::D2 || use.view_class.dim == abi::ViewDim::D2Array;
+                const bool depth = base == 0x11u || base == 0x12u || base == 0x1cu;
+                uint32_t mode = 0;
+                if (plane && !depth && guest_channels(texture.surface.format) > 1) {
+                    mode = use.view_class.numeric == abi::NumericClass::Float ? abi::kTexGatherLinear : abi::kTexGatherNearest;
+                } else if (use.view_class.numeric == abi::NumericClass::Float &&
+                           (base == 0x19u || base == 0x1au || base == 0x1bu || base == 0x1fu || base == 0x20u || base == 0x23u)) {
+                    mode = abi::kTexGatherAverage;
+                }
+                rec.map[3] |= mode << abi::kTexMapGatherShift;
+                any_soft_border = true;
+            }
+            if (use.view_class.snorm_rgb10()) any_soft_border = true;
             if (use.samplerless()) continue;
-            const auto *words = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
+            auto sampler = sampler_words((vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit],
+                                         bound && texture.surface.dim == 0, use.texel_axes);
+            // RGBA cube gathers filter at level zero independently of the guest sampler.
+            if (use.gather && use.view_class.cube_linear_gather) {
+                sampler[0] = (sampler[0] & 0x1ffu) | (1u << 9) | (1u << 12);
+                sampler[1] = 0;
+            }
+            const auto *words = sampler.data();
+            // Without mip filtering only the minimum level is visible to GX2 queries.
+            const uint32_t lod_limits = (words[0] >> 17 & 3) ? (words[1] & 0xfffff) : (words[1] & 1023) * 1025;
+            const bool minor = use.implicit_lod_2d && bound && (words[0] & (1u << 31));
+            if (minor) {
+                rec.map[2] |= abi::kTexMapMinorAxis;
+                any_soft_border = true;
+            }
+            if (use.lod_query || minor)
+                rec.map[3] |= (words[1] & 0xfff00000u) | (((words[0] >> 17) & 3u) << abi::kTexMapMipShift);
+            if (use.half_offset || use.lod_query || use.explicit_volume_lod) {
+                rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
+                any_soft_border = true;
+            }
             const bool linear = (device.optimal_features(v_fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
             const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
+            if (use.explicit_volume_lod) {
+                const int limit = int(device.properties.limits.maxSamplerLodBias * 64.f);
+                const int bias = std::clamp(int32_t(words[1]) >> 20, -limit, limit);
+                rec.map[3] |= uint32_t(bias) << 20;
+                if (linear && ((words[0] >> 17) & 3u) <= 1 && ((words[0] >> 15) & 3u) == 1) {
+                    // The shader resolves the biased and clamped level once for both Z and the native fetch.
+                    sampler[0] |= 1u << 17;
+                    sampler[1] = 1023u << 10;
+                    rec.map[3] |= 4u << abi::kTexMapVolumePointShift;
+                    const unsigned mode = (words[0] >> 6) & 7u;
+                    if (mode == 5 || mode == 7) rec.map[3] |= 4u << abi::kTexMapVolumeMirrorShift;
+                    if (mode == 4 || mode == 5) sampler[0] = (sampler[0] & ~(7u << 6)) | (2u << 6);
+                }
+            }
+            if (use.view_class.dim == abi::ViewDim::D3 && use.level_zero_only && linear && !is_int &&
+                !(words[1] & 1023u) && !(words[0] & ((6u << 9) | (6u << 12)))) {
+                const bool xy = words[0] & (1u << 9);
+                const auto filter = (words[0] >> 15) & 3u;
+                const bool z = filter == 0 ? xy : filter == 2;
+                if (xy || z) sampler[0] |= (1u << 9) | (1u << 12);
+                const unsigned point = (xy ? 0u : 3u) | (z ? 0u : 4u);
+                rec.map[3] |= point << abi::kTexMapVolumePointShift;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const unsigned shift = 3 * axis, mode = (sampler[0] >> shift) & 7u;
+                    if (mode == 5 || mode == 7) rec.map[3] |= 1u << (abi::kTexMapVolumeMirrorShift + axis);
+                    if (mode != 4 && mode != 5) continue;
+                    // A half border reads the edge texel for point filtering and half the border for linear.
+                    if (point & (1u << axis)) sampler[0] = (sampler[0] & ~(7u << shift)) | (2u << shift);
+                    else rec.map[3] |= 1u << (abi::kTexMapVolumeClampShift + axis);
+                }
+                any_soft_border = true;
+            }
             const uint32_t w0 = words[0];
+            if (use.view_class.dim == abi::ViewDim::D2Array && !use.view_class.msaa) {
+                rec.map[3] |= ((w0 >> 6) & 7u) << abi::kTexMapLayerWrapShift;
+                const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
+                std::memcpy(rec.border, border.data(), sizeof rec.border);
+                any_soft_border = true;
+            }
+            if (use.view_class.snorm_rgb10() && !(w0 & ((1u << 9) | (1u << 12) | (2u << 17))))
+                rec.map[3] |= abi::kTexMapPoint;
             const uint32_t max_fast_wrap = device.sampler_mirror_clamp ? 3u : 2u;
             Resources::SamplerResolution resolved{};
             if ((w0 & 7u) <= max_fast_wrap && ((w0 >> 3) & 7u) <= max_fast_wrap && ((w0 >> 6) & 7u) <= max_fast_wrap) {
                 resolved.key = Resources::plain_sampler_key(words, linear, use.comparison, is_int);
             } else {
-                const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim.raw == kDim1Raw &&
-                    use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa && !is_int;
-                const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
-                const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                resolved = resources.resolve_sampler(words, linear, use.comparison, is_int,
-                                                     can_soft_border, view_swizzle, border_words);
+                const bool can_soft_border = s.shader_regs && bound && !use.comparison && texture.surface.dim <= 1 &&
+                    use.view_class.dim == abi::ViewDim::D2 && !use.view_class.msaa;
+                resolved = resources.resolve_sampler(words, linear, use.comparison, is_int, can_soft_border, view_swizzle,
+                                                     sampler_border(s, vertex, use, bound, view_swizzle),
+                                                     !bound || border_exact(texture.surface.format, v_fmt), v_fmt);
             }
             const Bindings::Slot *samp_slot_ptr = nullptr;
             const bool has_custom_border = (resolved.key.flags & 0x38u) == 0x38u;
@@ -2798,24 +3043,16 @@ struct Raster::Impl {
             }
             rec.sampler_slot = samp_slot_ptr->index;
             tex_out.back().sampler = samp_slot_ptr;
-            if (resolved.soft_border) {
+            if (soft_compare || (use.comparison && use.view_class.dim == abi::ViewDim::D2Array))
+                rec.map[2] |= ((words[0] >> 26 & 7u) + 1u) << abi::kTexMapCompareShift;
+            if (resolved.soft_border || soft_compare) {
                 any_soft_border = true;
-                const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7, color = mode >> 22 & 3;
-                rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7)) << 8;
-                rec.map[1] |= (words[1] & 0xfffff) << 8;
-                const auto *borders = s.shader_regs ? (vertex ? s.shader_regs->vs_borders : s.shader_regs->ps_borders) : nullptr;
-                const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                float raw_border[4];
-                if (color == 3 && border_words) std::memcpy(raw_border, border_words, 16);
-                else {
-                    raw_border[0] = raw_border[1] = raw_border[2] = color == 2 ? 1.f : 0.f;
-                    raw_border[3] = color != 0 ? 1.f : 0.f;
-                }
-                // Software border fallback fetches from the already-swizzled VkImageView, so pre-swizzle border here.
-                for (unsigned i = 0; i < 4; ++i) {
-                    const uint32_t sel = (view_swizzle >> (24 - i * 8)) & 7u;
-                    rec.border[i] = sel < 4u ? raw_border[sel] : sel == 5u ? 1.f : 0.f;
-                }
+                const auto mode = words[0], x = mode & 7, y = mode >> 3 & 7;
+                // Bit 6 holds the magnification filter and bit 9 the minification one, which the shader swaps in above LOD 0.
+                rec.map[0] |= (x | (y<<3) | ((mode>>9 & 1)<<6) | ((mode>>17 & 3)<<7) | ((mode>>12 & 1)<<9)) << 8;
+                if (!use.half_offset) rec.map[1] |= lod_limits << abi::kTexMapLodLimitsShift;
+                const auto border = sampler_border(s, vertex, use, bound, view_swizzle);
+                std::memcpy(rec.border, border.data(), sizeof rec.border);
             }
         }
         return any_soft_border;
@@ -3181,6 +3418,19 @@ struct Raster::Impl {
         stream.primitives_needed += plan.primitives_needed;
         if (!plan.vertex_count) return;
         const uint32_t input_words = regs.ring_stage == RingStage::Geometry ? 8 : 4;
+        // A short stride advances the guest cursor without clipping a later export.
+        // Keep the GPU writes disjoint and publish the selected words in export order.
+        auto capture_stride = plan.stride;
+        if (!produced && !host_only) {
+            for (unsigned i = 0; i < 4; ++i) {
+                const auto &layout = kernel.exports[i];
+                const uint32_t stride = plan.stride[i], width = std::bit_width(layout.words);
+                if (!stride || width <= stride) continue;
+                if (plan.vertex_count > (2u << 20) / std::max<uint64_t>(input_words,stride_sum + width - stride)) continue;
+                capture_stride[i] = width;
+                stride_sum += width - stride;
+            }
+        }
         const size_t batch_capacity = (2u << 20) / std::max<uint64_t>(input_words,stride_sum);
         const size_t max_batch = batch_capacity / per * per;
         if (!max_batch) throw std::invalid_argument("stream capture stride exceeds batch");
@@ -3209,7 +3459,7 @@ struct Raster::Impl {
             }
             StreamCaptureTarget target{};
             target.active_mask = plan.active_mask;
-            target.stride = plan.stride;
+            target.stride = capture_stride;
             std::array<TextureSpan,4> ranges{};
             std::array<uint8_t *,4> dest{};
             uint32_t total = 0;
@@ -3225,10 +3475,11 @@ struct Raster::Impl {
                     continue;
                 }
                 const uint64_t address = uint64_t(stream.buffers[i].addr)+4ull*stream.written[i];
-                if (!stream.buffers[i].addr || address+4ull*words > (1ull << 32) ||
-                    !(dest[i] = mapped_memory(address,4*words)))
+                const uint32_t span = std::min(sizes[i]/4 - stream.written[i], (n-1)*plan.stride[i] + target.stride[i]);
+                if (!stream.buffers[i].addr || address+4ull*span > (1ull << 32) ||
+                    !(dest[i] = mapped_memory(address,4*span)))
                     throw std::invalid_argument("unmapped stream capture output");
-                ranges[i] = {uint32_t(address),4*words};
+                ranges[i] = {uint32_t(address),4*span};
                 target.guest_address[i] = stream.buffers[i].addr;
             }
             flush();
@@ -3236,7 +3487,8 @@ struct Raster::Impl {
             auto &contents = capture_contents_scratch;
             contents.assign(size_t(total)*4, 0);
             for (unsigned i = 0; i < 4; ++i)
-                if (dest[i]) std::memcpy(contents.data()+4*target.start[i],dest[i],ranges[i].size);
+                if (dest[i] && target.stride[i] == plan.stride[i])
+                    std::memcpy(contents.data()+4*target.start[i],dest[i],ranges[i].size);
             AttachmentSet empty_att{};
             auto &capture_textures = capture_textures_scratch;
             auto &refs = capture_refs_scratch;
@@ -3260,6 +3512,7 @@ struct Raster::Impl {
             push.start_instance = regs.start_instance;
             abi::VsReflection fetch;
             fetch.attribute_semantics = kernel.attribute_semantics;
+            fetch.vertex_fetches = kernel.vertex_fetches;
             const auto *layout = fetch.attribute_semantics.empty() ? nullptr :
                 fetch_inputs.decode(s,shader_bytes,resources.current_batch());
             fetch_records(r,resources,fetch_inputs,layout,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
@@ -3281,7 +3534,8 @@ struct Raster::Impl {
                 const auto i = output.stream_index;
                 if (i >= ranges.size() || output.guest_address != ranges[i].addr ||
                     output.capture_offset_bytes > contents.size() || output.size_bytes > contents.size()-output.capture_offset_bytes ||
-                    (dest[i] && output.size_bytes != ranges[i].size))
+                    output.size_bytes != 4ull*n*target.stride[i] ||
+                    (dest[i] && target.stride[i] == plan.stride[i] && output.size_bytes != ranges[i].size))
                     throw std::invalid_argument("stream capture publication range");
             }
             push.job_records = upload(r,std::span(&dispatch.job,1));
@@ -3298,8 +3552,29 @@ struct Raster::Impl {
                 auto *data = dest[i];
                 if (host_only & (1u << i))
                     data = reinterpret_cast<uint8_t *>(stream.emit_flags->data()+output.cursor_offset_words);
-                std::memcpy(data,result.data()+output.capture_offset_bytes,output.size_bytes);
-                stream.written[i] += output.cursor_delta_words;
+                const auto *source = result.data()+output.capture_offset_bytes;
+                if (target.stride[i] == plan.stride[i]) {
+                    std::memcpy(data,source,output.size_bytes);
+                } else {
+                    // Within a single export GX2 can pick either overlapping vertex.
+                    // Publish high offsets first so the later vertex wins each tie.
+                    auto words = kernel.exports[i].words;
+                    for (auto ends = kernel.exports[i].export_ends; ends; ends &= ends-1) {
+                        const uint64_t end = ends & -ends;
+                        auto lanes = words & (end | (end-1));
+                        words ^= lanes;
+                        while (lanes) {
+                            const uint32_t offset = std::bit_width(lanes)-1;
+                            lanes ^= uint64_t(1) << offset;
+                            for (uint32_t v = 0; v < n; ++v) {
+                                const uint32_t dst = v*plan.stride[i]+offset;
+                                if (dst >= ranges[i].size/4) break;
+                                std::memcpy(data+4*dst,source+4*(v*target.stride[i]+offset),4);
+                            }
+                        }
+                    }
+                }
+                stream.written[i] += n*plan.stride[i];
             }
             resources.reload_stream(ranges);
             stream.primitives_written += n/per;
@@ -3379,6 +3654,18 @@ struct Raster::Impl {
         std::memcpy(stage.vertex_samplers,s.vertex_samplers,sizeof(s.vertex_samplers));
         stage.vertex_blocks[15] = output;
         regs.ring_stage = RingStage::Copy;
+        if (g.primitive == 0 && regs.point_size != 0x00080008) {
+            const auto &limits = device.properties.limits;
+            const uint32_t width = regs.point_size >> 16, height = regs.point_size & 0xFFFF;
+            const float size = width / 8.f;
+            // Keep ordinary indices for native points. Expanded points use four corner vertices.
+            if (device.enabled.largePoints && width == height && width && !(width & 7) &&
+                size >= limits.pointSizeRange[0] && size <= limits.pointSizeRange[1] &&
+                limits.pointSizeGranularity <= 1 && render_scale() == 1)
+                regs.native_point_size = size;
+            else
+                regs.points = true;
+        }
         regs.ring_tail = {};
         regs.stream_out = s.shader_regs->stream_out;
         constexpr unsigned output_modes[]{1,3,6};
@@ -3394,14 +3681,17 @@ struct Raster::Impl {
     }
 
     void draw_geometry(const State &s, uint32_t mode, uint32_t count, uint32_t type,
-                       uint32_t address, uint32_t offset, uint32_t instances) {
+                       uint32_t address, uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate) {
         const auto &g = *s.shader_regs->geometry;
         const uint32_t per = latte::geometry_arity(mode), in_item = g.input.stride*4, out_item = g.output.stride*4;
         if (!per || !in_item || !out_item || !g.vertex_stride || g.output.stride%g.vertex_stride || g.primitive > 2)
             throw std::invalid_argument("geometry primitive or ring strides");
         const unsigned in_slots = g.input.size/in_item, out_slots = g.output.size/out_item;
         if (in_slots < per || !out_slots) throw std::invalid_argument("geometry ring capacity");
-        auto vertices = latte::geometry_vertices(indices_for(nullptr,1,count,type,address,offset,false).data,mode);
+        auto vertices = (address || !immediate.empty()) && s.primitive_restart_enable ?
+            latte::restarted_geometry_vertices(indices_for(nullptr,1,count,type,address,immediate,0,false).data,mode,
+                                               s.primitive_restart,offset) :
+            latte::geometry_vertices(indices_for(nullptr,1,count,type,address,immediate,offset,false).data,mode);
         unsigned in_slot = 0, out_slot = 0;
         for (unsigned instance = 0; instance < instances; ++instance) {
             for (size_t first = 0; first < vertices.size();) {
@@ -3514,20 +3804,28 @@ struct Raster::Impl {
         return resources.resolve_color(from, to, size);
     }
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address,
-              uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {}) {
+              uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {},
+              std::span<const uint8_t> immediate = {}) {
         if (!count || !instances || !s.vertex_shader) return;
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
             if (address && (count > UINT32_MAX / 4 || !mapped_memory(address,count*((type & 1) ? 4 : 2))))
                 throw std::invalid_argument("GX2 compute index range");
             if (regs->geometry && regs->ring_stage == RingStage::None)
-                return draw_geometry(s,mode,count,type,address,offset,instances);
+                return draw_geometry(s,mode,count,type,address,offset,instances,immediate);
             if (regs->stream_out) {
-                const uint32_t per = mode == 1 ? 1 : mode <= 3 ? 2 : 3;
-                auto vertices = mode <= 6 ? latte::geometry_vertices(indices_for(nullptr,1,count,type,address,offset,false).data,mode)
-                                          : indices_for(regs,mode,count,type,address,offset,false).data;
-                capture_vertices(s,vertices,per,instances,0,ring);
-                if (!regs->stream_out->rasterize) return;
+                const bool restart = (address || !immediate.empty()) && s.primitive_restart_enable;
+                const uint32_t arity = latte::stream_arity(mode);
+                auto vertices = arity ? latte::stream_vertices(indices_for(nullptr,1,count,type,address,immediate,0,false).data,mode,
+                                                               restart,s.primitive_restart,offset)
+                                      : indices_for(regs,mode,count,type,address,immediate,offset,false,
+                                                    restart ? std::optional(s.primitive_restart) : std::nullopt).data;
+                // The console writes rect list vertices without advancing the filled sizes.
+                auto &stream = *regs->stream_out;
+                const auto written = std::to_array(stream.written);
+                capture_vertices(s,vertices,arity ? arity : 3,instances,0,ring);
+                if (mode == 0x11) std::ranges::copy(written,stream.written);
+                if (!stream.rasterize) return;
             }
         }
         if (!s.pixel_shader) return;
@@ -3537,16 +3835,31 @@ struct Raster::Impl {
             throw std::invalid_argument(prog.vs.error + prog.ps.error);
         PipelineState state;
         const bool last = regs && regs->provoking_last;
-        state.provoking_last = last && device.provoking_last;
+        // Fans and quads choose their provoking vertex while expanding to triangles.
+        state.provoking_last = last && device.provoking_last && mode != 5 && mode != 0x13 && mode != 0x14;
+        const bool rotate_last = last && !state.provoking_last && (!regs->rectangle || regs->vs[16]);
         if (count > UINT32_MAX / 24) throw std::invalid_argument("GX2 index count");
         const bool rectangle = regs && regs->rectangle, points = regs && regs->points;
         const bool guest_indices = address && !rectangle;
+        const bool restart = (guest_indices || !immediate.empty()) && s.primitive_restart_enable;
         GeometryKey index_key{guest_indices ? address : 0,guest_indices ? count * ((type & 1) ? 4u : 2u) : 0,
                               count,mode,type,offset,uint32_t(rectangle) | (uint32_t(points)<<1) |
-                              (uint32_t(last && !device.provoking_last)<<2)};
-        const auto index = resources.index_data(index_key,[&] {
-            return indices_for(regs,mode,count,type,address,offset,last && !device.provoking_last);
-        });
+                              (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
+                              (uint32_t(state.provoking_last)<<4),
+                              restart ? s.primitive_restart : 0};
+        auto assemble = [&] {
+            return indices_for(regs,mode,count,type,address,immediate,offset,rotate_last,
+                               restart ? std::optional(s.primitive_restart) : std::nullopt,state.provoking_last);
+        };
+        IndexBinding index;
+        if (immediate.empty()) index = resources.index_data(index_key,assemble);
+        else {
+            // Packet contents have no guest address to key or invalidate a cached binding.
+            auto indices = assemble();
+            if (indices.data.empty()) return;
+            index = {r.immutable_data(std::as_bytes(std::span(indices.data))), indices.primitive,
+                     uint32_t(indices.data.size()), indices.max_vertex};
+        }
         if (!index.count) return;
         state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
@@ -3554,7 +3867,8 @@ struct Raster::Impl {
         state.logic = s.logic_op;
         state.wireframe = wireframe();
         state.sample_shading = prog.ps.reflection.caps.uses_sample_shading;
-        state.alpha_test = prog.ps.reflection.caps.uses_alpha_test && s.alpha_test && (s.alpha_func & 7u) != 7u;
+        const bool writes_color0 = prog.ps.reflection.caps.uses_alpha_test;
+        if (writes_color0 && s.alpha_test && (s.alpha_func & 7u) != 7u) state.alpha_test = abi::kAlphaTestEnable;
         const bool hw_border_headroom = resources.has_custom_border_headroom();
         const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
         auto stage_needs_soft_border = [&](bool vertex, const std::vector<abi::TextureUseDesc> &uses) {
@@ -3563,36 +3877,41 @@ struct Raster::Impl {
             const auto *borders = vertex ? regs->vs_borders : regs->ps_borders;
             for (const auto &use : uses) {
                 if (use.samplerless()) continue;
-                const auto *words = samplers[use.sampler_unit];
+                const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[use.texture_unit];
+                std::optional<Texture> view;
+                const auto &tex = sampling_view((vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit], use, view);
+                if (bound && software_compare(tex, use)) return true;
+                const auto sampler = sampler_words(samplers[use.sampler_unit], bound && tex.surface.dim == 0, use.texel_axes);
+                const auto *words = sampler.data();
                 const uint32_t w0 = words[0];
                 const uint32_t x = w0 & 7u, y = (w0 >> 3) & 7u;
-                if (hw_border_headroom) {
-                    if (x != 4u && y != 4u) continue;
-                } else {
-                    if (x < border_min && y < border_min) continue;
-                }
-                if (use.comparison || use.view_class.dim != abi::ViewDim::D2 ||
-                    use.view_class.msaa || use.view_class.numeric != abi::NumericClass::Float) continue;
-                const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[use.texture_unit];
+                if (x < border_min && y < border_min) continue;
+                if (use.comparison || use.view_class.dim != abi::ViewDim::D2 || use.view_class.msaa) continue;
+                const bool is_int = use.view_class.numeric != abi::NumericClass::Float;
                 if (!bound) continue;
-                const auto &tex = (vertex ? s.vertex_textures : s.pixel_textures)[use.texture_unit];
-                if (tex.surface.dim.raw != kDim1Raw) continue;
-                if (hw_border_headroom) return true;
-                uint32_t view_swizzle = 0x00010203u;
-                if (tex.component_map.raw != kDefaultMapRaw) {
-                    const uint32_t raw = uint32_t(tex.component_map);
-                    view_swizzle = 0;
-                    for (unsigned i = 0; i < 4; ++i)
-                        view_swizzle = (view_swizzle << 8) | std::min(5u, (raw >> (24 - i * 8)) & 255u);
-                }
+                if (tex.surface.dim > 1) continue;
+                if (hw_border_headroom && (Resources::shader_border_mode(x) || Resources::shader_border_mode(y))) return true;
+                // Packed formats may have a native view; assume the RGBA8 one here.
+                const bool exact = border_exact(tex.surface.format, VK_FORMAT_R8G8B8A8_UNORM);
+                // A component map can leave no hardware border that matches.
+                if (hw_border_headroom && tex.component_map.raw == kDefaultMapRaw && exact) continue;
+                const uint32_t view_swizzle = component_swizzle(tex.surface.format, tex.component_map);
                 const uint32_t *border_words = borders ? (borders + use.sampler_unit * 4) : nullptr;
-                if (resources.resolve_sampler(words, true, false, false, true, view_swizzle, border_words).soft_border)
+                const auto border = lane_border(tex.surface.format, view_swizzle, w0 >> 22 & 3, border_words);
+                if (resources.resolve_sampler(words, !is_int, false, is_int, true, view_swizzle, border, exact).soft_border)
                     return true;
             }
             return false;
         };
         state.vs_soft_border = stage_needs_soft_border(true, prog.vs.reflection.textures);
-        state.ps_soft_border = stage_needs_soft_border(false, prog.ps.reflection.textures);
+        const auto &ps_uses = prog.ps.reflection.textures;
+        if (std::ranges::any_of(ps_uses, [&](const auto &use) {
+                return use.implicit_lod_2d && s.pixel_texture_set[use.texture_unit] &&
+                       (s.pixel_samplers[use.sampler_unit][0] & (1u << 31));
+            }))
+            state.ps_textures = PsTextureMode::MinorAxis;
+        else if (stage_needs_soft_border(false, ps_uses))
+            state.ps_textures = PsTextureMode::SoftBorder;
         AttachmentSet att{};
         DrawState dyn{};
         state.color_count = att.color_count = dyn.color_count = prog.ps.reflection.attachment_count();
@@ -3679,6 +3998,8 @@ struct Raster::Impl {
         }
         // The logic op only acts on written color; without one the key must not ask for it.
         if (!any_color_write) state.logic = 0xcc;
+        if (state.logic != 0xcc && (state.logic >> 4) != (state.logic & 15u))
+            throw std::invalid_argument("unsupported GX2 logic operation");
         if (state.logic != 0xcc && !device.enabled.logicOp)
             throw std::invalid_argument("unsupported GX2 logic operation or sample shading");
         dyn.logic_op_enable = state.logic != 0xcc;
@@ -3714,6 +4035,22 @@ struct Raster::Impl {
             limit_extent(att.extent,att.depth);
         }
         if (att.extent.width == UINT32_MAX) return;
+        // PA_SC_AA_MASK has one byte per pixel in a 2x2 group. Vulkan has one mask per draw.
+        if (regs && (state.samples == VK_SAMPLE_COUNT_2_BIT || state.samples == VK_SAMPLE_COUNT_4_BIT)) {
+            const uint32_t active = (1u << state.samples) - 1;
+            const uint32_t mask = regs->sample_mask & active;
+            if ((regs->sample_mask & (active * 0x01010101u)) == mask * 0x01010101u)
+                state.sample_mask = mask | ~active;
+        }
+        // DB_ALPHA_TO_MASK dithers by its offsets at one sample. With more, Vulkan's coverage
+        // pattern stands in for the guest's.
+        if (writes_color0 && (s.alpha_to_mask & 1)) {
+            if (state.samples == VK_SAMPLE_COUNT_1_BIT)
+                state.alpha_test |= abi::kAlphaToMaskDiscard | (s.alpha_to_mask & abi::kAlphaToMaskOffsets);
+            else
+                state.alpha_to_coverage = std::ranges::any_of(prog.ps.reflection.outputs,
+                    [](const auto &o) { return o.location == 0 && o.index == 0 && o.numeric == abi::NumericClass::Float; });
+        }
         abi::StageData vs{}, ps{};
         ps.viewport[0] = ps.viewport[1] = 1;
         ps.alpha[0] = s.alpha_test ? s.alpha_func : 7;
@@ -3721,6 +4058,11 @@ struct Raster::Impl {
         if (!draw_state(device,s,att.extent,state.depth,dyn,vs)) return;
         if (!state.stencil) dyn.stencil_test = false;
         dyn.primitive = index.primitive;
+        if (state.dynamic_sample_mask(device)) {
+            dyn.mask_samples = state.samples;
+            dyn.sample_mask = state.sample_mask;
+            state.sample_mask = ~0u;
+        }
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
             fetch_inputs.decode(s,shader_bytes,resources.current_batch());
         auto &set = pipelines_for(prog, layout, s);
@@ -3829,9 +4171,14 @@ struct Raster::Impl {
         std::span<const abi::TextureRecord> ps_textures = ps_tex_records;
         if (slot.texture_binding != abi::TextureBinding::Records) {
             if (slot.texture_binding == abi::TextureBinding::PackedSlots) push_textures(push,ps_textures);
-            // Compare reads still take their component map and reference clamp from the records.
+            // Compare reads, gathers, odd offsets and RESINFO still take their modes, LOD limits and 1D flag from
+            // the records.
             const auto &uses = prog.ps.reflection.textures;
-            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) { return use.comparison; })) ps_textures = {};
+            if (std::none_of(uses.begin(),uses.end(),[](const auto &use) {
+                    return use.comparison || use.gather || use.half_offset || use.size_query || use.lod_query ||
+                           use.view_class.snorm_rgb10() || use.view_class.dim == abi::ViewDim::D2Array ||
+                           use.explicit_volume_lod || (use.level_zero_only && use.view_class.dim == abi::ViewDim::D3); }))
+                ps_textures = {};
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
         // Without push descriptors these two fields may hold packed texture slots.
@@ -3966,10 +4313,15 @@ std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
 void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances,
-                  bool mask_colors) {
+                  bool mask_colors, std::span<const uint8_t> immediate) {
     NoReadbackScope gpu_only(gpu_readbacks());
     impl->mask_colors = mask_colors;
-    try { impl->draw(s,mode,count,type,address,offset,instances); }
+    // The console reads indices from the address rounded down to 2 bytes.
+    try {
+        if (!immediate.empty() && (address || immediate.size() != ((uint64_t(count) * ((type & 1) ? 4 : 2) + 3) & ~3ull)))
+            throw std::invalid_argument("GX2 immediate index range");
+        impl->draw(s,mode,count,type,address & ~1u,offset,instances,{},immediate);
+    }
     catch (const std::invalid_argument &e) {
         if (latte::count_feature(e.what()) == 1) log_line("Vulkan unsupported draw: %s",e.what());
     }
