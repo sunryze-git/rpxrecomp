@@ -8727,6 +8727,67 @@ void unsupported_shader(latte::Processor &cp) {
     draw(cp, false);
 }
 
+void front_face_input(latte::Processor &cp) {
+    // Verify SPI_PS_IN_CONTROL_1 (0x286D0) populates gl_FrontFacing in the
+    // configured GPR channel without clobbering sibling channels, for both
+    // float sign mode (FRONT_FACE_ALL_BITS=0) and integer mode (=1).
+    auto cf = [](unsigned pc, uint32_t lo, uint32_t hi) {
+        gpu_word(ps + 8 * pc, lo);
+        gpu_word(ps + 8 * pc + 4, hi);
+    };
+    // 1. Float mode: FRONT_FACE_ENA=1, CHAN=3 (.w), ALL_BITS=0, ADDR=1.
+    // SPI_PS_INPUT_CNTL_1 (0x28648) uses unmapped semantic 0x7F with default (1,1,1,0)
+    // so R[1].z stays 1.0 while R[1].w receives +1.0 (front) or -1.0 (back).
+    // ALU clause at qword 2 (2 slots, 2 groups):
+    //   slot 0: SETGT R2.x, R1.w, 0.0   (1.0 if front, 0.0 if back)
+    //   slot 1: SETGT R2.y, 0.0, R1.w   (1.0 if back, 0.0 if front)
+    //   slot 2: MOV   R2.z, R1.z        (1.0 if sibling channel preserved)
+    // Export R2.xyz1 to color 0.
+    cf(0, 2, (8u << 26) | (2u << 18)); // ALU addr=2, count=3 slots
+    cf(1, 2u << 15, (0x28u << 23) | (1u << 21) | 0u | (1u << 3) | (2u << 6) | (5u << 9));
+    cf(2, (1u << 0) | (3u << 10) | (248u << 13), (0x09u << 7) | (1u << 4) | (2u << 21) | (0u << 29));
+    cf(3, (248u << 0) | (1u << 13) | (3u << 23), (0x09u << 7) | (1u << 4) | (2u << 21) | (1u << 29));
+    cf(4, (1u << 31) | (1u << 0) | (2u << 10), (0x19u << 7) | (1u << 4) | (2u << 21) | (2u << 29));
+
+    const uint32_t ff_float = (1u << 8) | (3u << 9) | (0u << 11) | (1u << 12);
+    // Input 0..1 enabled, R1 unmapped default mode 2 -> (1, 1, 1, 0).
+    // With the fixture's (+16, +16) viewport scale, the CCW NDC triangle is CW
+    // in screen space: back-facing for FACE=CCW (0) and front-facing for FACE=CW (1<<2).
+    submit(cp, {0x286CC / 4, 2u, 0x28648 / 4, 0x7Fu | (2u << 8), 0x286D0 / 4, ff_float,
+                0x28814 / 4, 0u, 0x28844 / 4, 5u, 0xC0012D00, 3u, 2u});
+    auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 255 && pixels[3] == 255);
+
+    // Flip PA_SU_SC_MODE_CNTL FACE to CW: same triangle is now front-facing.
+    submit(cp, {0x28814 / 4, 1u << 2, 0xC0012D00, 3u, 2u});
+    pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 255 && pixels[3] == 255);
+
+    // 2. Integer mode: FRONT_FACE_ENA=1, CHAN=1 (.y), ALL_BITS=1, ADDR=1.
+    //   slot 0: CNDE_INT R2.x, R1.y, 0.0 (248), 1.0 (249) -> 1.0 if front (1u), 0.0 if back (0u)
+    //   slot 1: CNDE_INT R2.y, R1.y, 1.0 (249), 0.0 (248) -> 0.0 if front (1u), 1.0 if back (0u)
+    //   slot 2: MOV      R2.z, R1.x                       -> 1.0 if sibling channel preserved
+    cf(0, 2, (8u << 26) | (2u << 18));
+    cf(1, 2u << 15, (0x28u << 23) | (1u << 21) | 0u | (1u << 3) | (2u << 6) | (5u << 9));
+    cf(2, (1u << 0) | (1u << 10) | (248u << 13), (249u << 0) | (0x1Cu << 13) | (2u << 21) | (0u << 29));
+    cf(3, (1u << 0) | (1u << 10) | (249u << 13), (248u << 0) | (0x1Cu << 13) | (2u << 21) | (1u << 29));
+    cf(4, (1u << 31) | (1u << 0) | (0u << 10), (0x19u << 7) | (1u << 4) | (2u << 21) | (2u << 29));
+
+    const uint32_t ff_int = (1u << 8) | (1u << 9) | (1u << 11) | (1u << 12);
+    submit(cp, {0x286D0 / 4, ff_int, 0x28814 / 4, 0u, 0x28844 / 4, 5u, 0xC0012D00, 3u, 2u});
+    pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 255 && pixels[3] == 255);
+
+    submit(cp, {0x28814 / 4, 1u << 2, 0xC0012D00, 3u, 2u});
+    pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 255 && pixels[3] == 255);
+
+    // Restore clean PS/cull state.
+    gpu_word(ps, 0);
+    submit(cp, {0x286CC / 4, 0u, 0x286D0 / 4, 0u, 0x28814 / 4, 0u});
+    draw(cp, false);
+}
+
 void whole_quad_gradient(latte::Processor &cp) {
     auto cf = [](unsigned pc, uint32_t lo, uint32_t hi) {
         gpu_word(ps+8*pc,lo); gpu_word(ps+8*pc+4,hi);
@@ -12062,6 +12123,7 @@ int main(int argc, char **argv) {
         geometry_rings(cp);
         // Quads and derivatives are in host pixels, so only native size gives the guest's.
         if (gx2::vk::render_scale() == 1) whole_quad_gradient(cp);
+        front_face_input(cp);
         jump(cp);
         high_multiply(cp);
         shader_loop(cp);

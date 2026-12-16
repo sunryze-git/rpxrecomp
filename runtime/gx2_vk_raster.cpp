@@ -586,6 +586,7 @@ void canonicalize_vs_regs(std::array<uint32_t, 52> &regs, RingStage ring_stage, 
 void canonicalize_ps_regs(std::array<uint32_t, 52> &regs) {
     std::array<uint32_t, 52> out{};
     out[2] = regs[2] & ((1u << 8) | (31u << 10));
+    out[3] = ((regs[3] >> 8) & 1u) ? (regs[3] & 0x1FF00u) : 0u;
     const uint32_t input_count = std::min<uint32_t>(regs[4], abi::kMaxAttributes);
     out[4] = input_count;
     for (uint32_t n = 0; n < input_count; ++n) out[5 + n] = regs[5 + n] & 0x3FFFFu;

@@ -1365,8 +1365,10 @@ std::array<uint32_t, 8> make_stage_module_digest(const TranslatedPs &stage, cons
     out.push_back(caps.block_mask);
     out.push_back((caps.uses_alu_constants ? 1u : 0u) | (caps.uses_flow_constants ? 2u : 0u) |
                   (caps.uses_frag_coord ? 4u : 0u) | (caps.uses_frag_depth ? 8u : 0u) |
-                  (caps.uses_discard ? 16u : 0u) | (caps.uses_sample_shading ? 32u : 0u));
+                  (caps.uses_discard ? 16u : 0u) | (caps.uses_sample_shading ? 32u : 0u) |
+                  (caps.uses_front_face ? 64u : 0u));
     if (caps.uses_frag_coord) out.push_back((snap.regs[2] >> 10u) & 31u);
+    if (caps.uses_front_face) out.push_back(snap.regs[3] & 0x1FF00u);
     const uint32_t input_count = std::min<uint32_t>(snap.regs[4], abi::kMaxAttributes);
     out.push_back(input_count);
     for (uint32_t n = 0; n < input_count; ++n) {

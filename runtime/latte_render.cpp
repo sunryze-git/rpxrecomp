@@ -712,6 +712,7 @@ void render_draw(Processor &cp) {
     if (cp.dirty.ps_regs) {
         for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
         shaders.ps[2] = cp.reg(0x286CC);
+        shaders.ps[3] = cp.reg(0x286D0);
         shaders.ps[4] = shaders.ps[2] & 63;
         cp.dirty.ps_regs = false;
     }
