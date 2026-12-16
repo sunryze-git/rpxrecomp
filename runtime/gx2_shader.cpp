@@ -2571,7 +2571,11 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     vs.use.working_registers = std::max(vs.use.working_registers, attribute_count + 1);
     bool geometry = vertex.ring_stage == RingStage::Geometry;
     if (geometry) vs.use.working_registers = std::max(vs.use.working_registers, 2u);
-    ps.use.working_registers = std::max({ps.use.working_registers, input_count, ((pixel.regs[2] >> 10) & 31) + 1});
+    const bool ps_front_face = ((pixel.regs[3] >> 8) & 1u) != 0u;
+    const uint32_t ps_ff_addr = (pixel.regs[3] >> 12) & 31u;
+    ps.use.working_registers = std::max({ps.use.working_registers, input_count,
+                                         ((pixel.regs[2] >> 10) & 31) + 1,
+                                         ps_front_face ? (ps_ff_addr + 1u) : 0u});
     out.vertex_use = vs.use;
     out.pixel_use = ps.use;
     std::string text = preamble(vs.use.working_registers, vs.dispatched, vs.cube_index_mask) + uniforms(vs.use, 'V');
@@ -2692,6 +2696,14 @@ TranslatedProgram translate_program(const ShaderSource &vertex, const ShaderSour
     // The fragment position can be requested in a register of its own.
     if ((pixel.regs[2] >> 8) & 1)
         inputs += format("    R[%u] = vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w);\n", (pixel.regs[2] >> 10) & 31);
+    if (ps_front_face) {
+        static constexpr char kChan[4] = {'x', 'y', 'z', 'w'};
+        const uint32_t ff_chan = (pixel.regs[3] >> 9) & 3u;
+        const bool ff_all_bits = ((pixel.regs[3] >> 11) & 1u) != 0u;
+        inputs += format("    R[%u].%c = %s;\n", ps_ff_addr, kChan[ff_chan],
+                         ff_all_bits ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)"
+                                     : "(gl_FrontFacing ? 1.0 : -1.0)");
+    }
     for (uint32_t n = 0; n < 8; n++) {
         if (!(ps.use.colors & (1u << n))) continue;
         uint32_t location = std::popcount(ps.use.colors & ((1u << n) - 1));
@@ -3433,7 +3445,13 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
     for (const auto &feature : ps.approximations) out.unsupported.push_back("PS " + feature);
 
     uint32_t input_count = std::min<uint32_t>(input.regs[4], abi::kMaxAttributes);
-    ps.use.working_registers = std::max({ps.use.working_registers, input_count, ((input.regs[2] >> 10) & 31u) + 1u});
+    const bool uses_front_face = ((input.regs[3] >> 8) & 1u) != 0u;
+    const uint32_t ff_chan = (input.regs[3] >> 9) & 3u;
+    const bool ff_all_bits = ((input.regs[3] >> 11) & 1u) != 0u;
+    const uint32_t ff_addr = (input.regs[3] >> 12) & 31u;
+    ps.use.working_registers = std::max({ps.use.working_registers, input_count,
+                                         ((input.regs[2] >> 10) & 31u) + 1u,
+                                         uses_front_face ? (ff_addr + 1u) : 0u});
 
     std::string input_decls, input_assigns;
     struct DeclaredLoc {
@@ -3505,16 +3523,23 @@ TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool emit_glsl) {
                                 "StageDataBuf(push.fragment_stage).viewport.xy : vec2(1.0)), gl_FragCoord.z, 1.0 / gl_FragCoord.w);\n",
                                 (input.regs[2] >> 10) & 31u);
     }
+    if (uses_front_face && emit_glsl) {
+        static constexpr char kChan[4] = {'x', 'y', 'z', 'w'};
+        input_assigns += format("    R[%u].%c = %s;\n", ff_addr, kChan[ff_chan],
+                                ff_all_bits ? "uintBitsToFloat(gl_FrontFacing ? 1u : 0u)"
+                                            : "(gl_FrontFacing ? 1.0 : -1.0)");
+    }
 
     out.reflection.textures = std::move(ps.vk_textures);
     out.typed_constant_mask = ps.typed_constant_mask;
     fill_stage_caps(ps, out.reflection.caps);
     out.reflection.caps.uses_frag_coord = uses_frag_coord;
+    out.reflection.caps.uses_front_face = uses_front_face;
     const uint32_t clips = std::min(input.clip_distances, abi::kMaxClipDistances);
     const uint32_t clip_varyings = (clips + 3) / 4;
     const auto clip_location = static_cast<uint32_t>(input.vs_varyings.size());
     out.reflection.caps.declared_varying_components = static_cast<uint32_t>(declared_locs.size() + clip_varyings) * 4u;
-    out.reflection.caps.built_in_components = uses_frag_coord ? 4u : 0u;
+    out.reflection.caps.built_in_components = (uses_frag_coord ? 4u : 0u) + (uses_front_face ? 1u : 0u);
 
     bool has_frag_depth = ps.writes_frag_depth;
     out.reflection.caps.uses_frag_depth = has_frag_depth;

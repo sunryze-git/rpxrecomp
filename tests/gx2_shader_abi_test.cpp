@@ -6655,6 +6655,104 @@ void test_direct_cube_address_folding() {
     std::puts("gx2_shader_abi_test: direct cube address folding passed");
 }
 
+void test_ps_front_face_input() {
+    // Verify SPI_PS_IN_CONTROL_1 (0x286D0) FRONT_FACE_* handling in reflection,
+    // module cache keys, GLSL/shaderc output, and direct SPIR-V emission.
+    const auto vs = build_sample_vs();
+    assert(vs.error.empty());
+
+    // PS: R[0].x = (R[8].w > 0.0) ? 1.0 : 0.0; export R[0] to color 0.
+    // Using R[8] with input_count=1 verifies working_registers expands to >= 9.
+    auto make_ps = [&](uint32_t spi_ps_in_control_1, uint32_t src_gpr, uint32_t src_chan, bool integer_check,
+                       bool emit_glsl) {
+        ProgramBuilder prog;
+        std::vector<uint32_t> alu;
+        if (integer_check) {
+            // CNDE_INT R0.x, R[src_gpr].src_chan, 0.0 (248), 1.0 (249)
+            alu = {
+                alu_w0(src_gpr, src_chan, 248, 0, true),
+                alu_op3_w1(0x1C, 249, 0, 0),
+            };
+        } else {
+            // SETGT R0.x, R[src_gpr].src_chan, 0.0 (248)
+            alu = {
+                alu_w0(src_gpr, src_chan, 248, 0, true),
+                alu_op2_w1(0x09, 0, 0),
+            };
+        }
+        const uint32_t qaddr = 2;
+        prog.add_cf(qaddr, cf_alu(1));
+        prog.add_cf(cf_export_lo(0, 0, 0), cf_export_hi(true, 0, 4, 4, 5));
+        assert(prog.append_qwords(alu) == qaddr);
+        auto code = prog.bytes();
+
+        uint32_t regs[41] = {};
+        regs[2] = 1u;                 // 1 input, no gl_FragCoord
+        regs[3] = spi_ps_in_control_1;
+        regs[4] = 1u;
+        regs[5] = 0u | (1u << 8);     // semantic 0
+
+        gx2::PsTranslateInput in{};
+        in.code = code.data();
+        in.size = static_cast<uint32_t>(code.size());
+        in.regs = regs;
+        in.reg_count = 41;
+        in.vs_varyings = vs.reflection.varyings;
+        in.register_draw = true;
+        return gx2::translate_ps_glsl(in, emit_glsl);
+    };
+
+    const uint32_t ff_float_r8_w = (1u << 8) | (3u << 9) | (0u << 11) | (8u << 12);
+    const uint32_t ff_int_r2_y   = (1u << 8) | (1u << 9) | (1u << 11) | (2u << 12);
+    const uint32_t ff_float_r8_z = (1u << 8) | (2u << 9) | (0u << 11) | (8u << 12);
+
+    auto ps_off = make_ps(0u, 8u, 3u, false, true);
+    auto ps_float_glsl = make_ps(ff_float_r8_w, 8u, 3u, false, true);
+    auto ps_float_direct = make_ps(ff_float_r8_w, 8u, 3u, false, false);
+    auto ps_int_glsl = make_ps(ff_int_r2_y, 2u, 1u, true, true);
+    auto ps_int_direct = make_ps(ff_int_r2_y, 2u, 1u, true, false);
+    auto ps_chan_direct = make_ps(ff_float_r8_z, 8u, 2u, false, false);
+
+    assert(!ps_off.reflection.caps.uses_front_face);
+    assert(ps_off.reflection.caps.built_in_components == 0u);
+
+    assert(ps_float_glsl.reflection.caps.uses_front_face);
+    assert(ps_float_glsl.reflection.caps.built_in_components == 1u);
+    assert(ps_float_glsl.reflection.caps.working_registers >= 9u);
+    assert(ps_float_glsl.glsl.find("R[8].w = (gl_FrontFacing ? 1.0 : -1.0);") != std::string::npos);
+
+    assert(ps_int_glsl.reflection.caps.uses_front_face);
+    assert(ps_int_glsl.reflection.caps.built_in_components == 1u);
+    assert(ps_int_glsl.glsl.find("R[2].y = uintBitsToFloat(gl_FrontFacing ? 1u : 0u);") != std::string::npos);
+
+    gx2::abi::StageCompileOptions shaderc_opts{};
+    shaderc_opts.emitter = gx2::abi::SpirvEmitter::Shaderc;
+    gx2::abi::StageCompileOptions direct_opts{};
+    direct_opts.emitter = gx2::abi::SpirvEmitter::Direct;
+
+    const auto d_off = gx2::make_stage_module_digest(ps_off, direct_opts);
+    const auto d_float = gx2::make_stage_module_digest(ps_float_direct, direct_opts);
+    const auto d_int = gx2::make_stage_module_digest(ps_int_direct, direct_opts);
+    const auto d_chan = gx2::make_stage_module_digest(ps_chan_direct, direct_opts);
+    assert(d_off != d_float && d_float != d_int && d_float != d_chan);
+
+    for (auto *st : {&ps_float_glsl, &ps_int_glsl}) {
+        gx2::compile_stage(*st, shaderc_opts);
+        assert(st->error.empty() && !st->spirv.empty());
+        run_spirv_val(st->spirv, "ps_front_face_shaderc");
+        std::string diag;
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(st->spirv), diag, nullptr, &st->reflection));
+    }
+    for (auto *st : {&ps_float_direct, &ps_int_direct}) {
+        gx2::compile_stage(*st, direct_opts);
+        assert(st->error.empty() && !st->spirv.empty());
+        run_spirv_val(st->spirv, "ps_front_face_direct");
+        std::string diag;
+        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(st->spirv), diag, nullptr, &st->reflection));
+    }
+    std::puts("gx2_shader_abi_test: SPI_PS_IN_CONTROL_1 front-face input checks passed");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6706,6 +6804,7 @@ int main(int argc, char **argv) {
     test_export_burst_past_last_register_is_rejected();
     test_direct_spv_lean_and_no_glsl_fast_path();
     test_direct_cube_address_folding();
+    test_ps_front_face_input();
     test_negative_mismatched_offset(fixtures_dir);
 
     if (fs::exists(fixtures_dir / "sample_vs.spv") && fs::exists(fixtures_dir / "sample_ps.spv")) {

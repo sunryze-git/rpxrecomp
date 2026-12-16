@@ -486,7 +486,7 @@ struct DirectSpvTranslator {
     uint32_t v_exported_pos = 0, v_cur_vert_idx = 0, v_killed = 0, v_emitted = 0;
     uint32_t v_gl_VertexIndex = 0, v_gl_InstanceIndex = 0, v_gl_PerVertex = 0;
     std::array<uint32_t, 2> v_clip_varying{};
-    uint32_t v_gl_FragCoord = 0, v_gl_FragDepth = 0, v_gl_HelperInvocation = 0, v_gl_GlobalInvocationID = 0;
+    uint32_t v_gl_FragCoord = 0, v_gl_FrontFacing = 0, v_gl_FragDepth = 0, v_gl_HelperInvocation = 0, v_gl_GlobalInvocationID = 0;
     uint32_t c_spec_z_remap = 0, c_spec_z_clamp = 0, c_spec_alpha_test = 0, c_spec_soft_border = 0;
     std::array<uint32_t, 32> v_param{};
     std::array<uint32_t, 32> v_varying{};
@@ -765,6 +765,7 @@ struct DirectSpvTranslator {
             uint32_t input_count = std::min<uint32_t>(snap.regs[4], abi::kMaxAttributes);
             for (uint32_t n = 0; n < input_count; ++n) mark_r(n);
             if (ps_ref->caps.uses_frag_coord) mark_r((snap.regs[2] >> 10) & 31u);
+            if (ps_ref->caps.uses_front_face) mark_r((snap.regs[3] >> 12) & 31u);
         }
         if (snap.rectangle) uses_pred_or_exec = true;
         if (uses_ring_read) static_block_mask |= (1u << 15u);
@@ -1344,6 +1345,10 @@ struct DirectSpvTranslator {
                 (uses_coarse_gradient && !quad_derivatives)) {
                 v_gl_FragCoord = m.global_var(spv::StorageClass::Input, vec4, "gl_FragCoord");
                 m.decorate(v_gl_FragCoord, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::FragCoord));
+            }
+            if (ps_ref->caps.uses_front_face) {
+                v_gl_FrontFacing = m.global_var(spv::StorageClass::Input, m.t_bool(), "gl_FrontFacing");
+                m.decorate(v_gl_FrontFacing, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::FrontFacing));
             }
             if (uses_frag_depth) {
                 v_gl_FragDepth = m.global_var(spv::StorageClass::Output, m.t_f32(), "gl_FragDepth");
@@ -6485,6 +6490,17 @@ struct DirectSpvTranslator {
                 const auto w = main_fn.res(m.t_f32(), spv::Op::OpFDiv, m.c_f32(1.f), inv_w);
                 const auto scaled = main_fn.res(m.t_v4f(), spv::Op::OpFMul, fc, scale);
                 main_fn.store(reg_vec_ptr(main_fn, dst_r), main_fn.res(m.t_v4f(), spv::Op::OpCompositeInsert, w, scaled, 3u));
+            }
+            if (ps_ref->caps.uses_front_face) {
+                const uint32_t ff_chan = (snap.regs[3] >> 9) & 3u;
+                const bool ff_all_bits = ((snap.regs[3] >> 11) & 1u) != 0u;
+                const uint32_t ff_addr = (snap.regs[3] >> 12) & 31u;
+                const uint32_t ff = main_fn.load(m.t_bool(), v_gl_FrontFacing);
+                const uint32_t val = ff_all_bits
+                    ? main_fn.res(m.t_f32(), spv::Op::OpBitcast,
+                                  main_fn.res(m.t_u32(), spv::Op::OpSelect, ff, m.c_u32(1u), m.c_u32(0u)))
+                    : main_fn.res(m.t_f32(), spv::Op::OpSelect, ff, m.c_f32(1.0f), m.c_f32(-1.0f));
+                main_fn.store(reg_ch_ptr(main_fn, ff_addr, ff_chan), val);
             }
             if (uses_frag_depth) {
                 uint32_t fcz = main_fn.load(m.t_f32(), main_fn.ac(m.t_ptr(spv::StorageClass::Input, m.t_f32()), v_gl_FragCoord, m.c_u32(2u)));

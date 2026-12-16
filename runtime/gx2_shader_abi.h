@@ -674,6 +674,7 @@ struct StageCapabilities {
     bool uses_vertex_id = false;
     bool uses_instance_id = false;
     bool uses_frag_coord = false;
+    bool uses_front_face = false;
     bool uses_frag_depth = false;
     bool uses_discard = false;
     bool uses_sample_shading = false;
@@ -960,7 +961,8 @@ inline void append_caps(std::vector<uint32_t> &out, const StageCapabilities &c) 
                      (c.uses_dual_source_blend ? 1u << 9 : 0u) |
                      (c.uses_non_uniform_indexing ? 1u << 10 : 0u) |
                      (c.uses_clip_distance ? 1u << 11 : 0u) |
-                     (c.uses_alpha_test ? 1u << 12 : 0u);
+                     (c.uses_alpha_test ? 1u << 12 : 0u) |
+                     (c.uses_front_face ? 1u << 13 : 0u);
     append_u32(out, flags);
 }
 
