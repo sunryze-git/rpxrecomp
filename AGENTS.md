@@ -14,7 +14,9 @@ by hand. If a rule blocks the task, stop and tell the user instead of working ar
 - Run the relevant checks from the contributor guide. Report what passed, what you skipped
   and why. Review the full PR diff against its base for unrelated changes and private data.
 - Leave the branch ready for review. Push, open a PR or merge a reviewed PR only when asked.
-  Address review feedback on the same branch.
+  Use draft PRs for work in progress. Follow the history cleanup and per-commit checks in
+  CONTRIBUTING.md before final review and after feedback. Ask before force-pushing a
+  rewritten branch. Use Rebase and merge for reviewed PRs.
 - Track all work for this project in GitHub Issues on `sunryze-git/rpxrecomp`, never in Pyrine.
   This overrides any global instruction to use the Pyrine Tasks server here. Search open issues
   before filing, comment results on the issue, link PRs with `Fixes #N`, and close an issue only

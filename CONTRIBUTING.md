@@ -130,9 +130,35 @@ git diff upstream/main...HEAD
 git push -u origin HEAD
 ```
 
-Open a PR against the project's `main`. Link the issue if there is one, explain the behavior
-change and include test commands and results. For a UI change, describe the interaction and
-expected result so a reviewer can repeat it. Push follow-up commits to the same branch.
+Open a draft PR against the project's `main` while work is in progress. Link the issue if
+there is one, explain the behavior change and include test commands and results. For a UI
+change, describe the interaction and expected result so a reviewer can repeat it. Push
+follow-up commits to the same branch.
+
+## Preparing for final review
+
+Drafts can include experiments, checkpoints and review fixes. For a correction to an
+earlier commit, stage the change and run `git commit --fixup=<sha>` with that commit's ID.
+
+Before requesting final review, clean up the branch. Coordinate with anyone sharing it
+first. Use `origin` instead of `upstream` for a direct clone.
+
+```sh
+git fetch upstream
+git rebase -i --autosquash upstream/main
+git log --oneline upstream/main..HEAD
+git diff --check upstream/main...HEAD
+git diff upstream/main...HEAD
+```
+
+In the editor, fold corrections into the change they belong to and remove superseded
+work. Keep separate changes you could test or revert independently. Build and test each
+remaining commit, then rerun the relevant checks on the final branch. Record the results
+in the PR. If you rewrote a published branch, push with `git push --force-with-lease origin HEAD`.
+If the lease fails, inspect the remote changes before trying again.
+
+Mark the PR ready only after cleanup. If review leads to more changes, repeat cleanup
+and verification before requesting another final review.
 
 ## Reviewing and merging
 
@@ -140,7 +166,8 @@ Review the full diff, reproduce the reported behavior where possible and check t
 the change. Call out blocking issues separately from optional suggestions. Keep design decisions
 and the reason for any skipped checks in the PR.
 
-Maintainers merge through GitHub when CI passes and blocking feedback is resolved. Check the
+Check the individual commits for leftover fixups and unrelated changes. Maintainers use
+**Rebase and merge** when CI passes and blocking feedback is resolved. Check the
 latest revision after follow-up commits. For changes outside CI coverage, look for the relevant
 manual or hardware test results before merging. If a regression needs a revert, send it through
 a focused PR that links the original change.
