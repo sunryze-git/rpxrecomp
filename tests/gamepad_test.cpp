@@ -42,13 +42,16 @@ void test_buttons() {
     CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER})).buttons == (kL | kR));
     CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_START})).buttons == kPlus);
     CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_BACK})).buttons == kMinus);
-    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK})).buttons == (kStickL | kStickR));
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_STICK})).buttons == kStickL);
+    CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_RIGHT_STICK})).buttons == kStickR);
     CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_MISC1})).buttons == kHome);
     // Back and Start together are HOME alone.
     CHECK(translate(pressed({SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_SOUTH})).buttons == (kHome | kA));
-    // Guide opens the menu and is no GamePad button.
+    // Guide, or both stick clicks together, opens the menu and is no GamePad button.
     const PadState guide = translate(pressed({SDL_GAMEPAD_BUTTON_GUIDE}));
     CHECK(guide.guide && guide.buttons == 0);
+    const PadState sticks = translate(pressed({SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_SOUTH}));
+    CHECK(sticks.guide && sticks.buttons == kA);
 
     RawPad triggers = pressed({});
     triggers.axes[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = 20000;

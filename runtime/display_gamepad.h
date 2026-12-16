@@ -115,12 +115,15 @@ inline PadState translate(const RawPad &raw, const Tuning &tuning = {}) {
     if (raw.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] >= tuning.trigger) buttons |= kZR;
     // Few controllers have a HOME button to spare: Back and Start together are HOME.
     if (held(SDL_GAMEPAD_BUTTON_BACK) && held(SDL_GAMEPAD_BUTTON_START)) buttons = (buttons & ~(kPlus | kMinus)) | kHome;
+    // Platforms such as SteamOS reserve Guide for their own overlay: both stick clicks together also open the menu.
+    const bool stick_chord = held(SDL_GAMEPAD_BUTTON_LEFT_STICK) && held(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+    if (stick_chord) buttons &= ~(kStickL | kStickR);
     stick(raw.axes[SDL_GAMEPAD_AXIS_LEFTX], raw.axes[SDL_GAMEPAD_AXIS_LEFTY], state.left_x, state.left_y,
           tuning.deadzone);
     stick(raw.axes[SDL_GAMEPAD_AXIS_RIGHTX], raw.axes[SDL_GAMEPAD_AXIS_RIGHTY], state.right_x, state.right_y,
           tuning.deadzone);
     state.buttons = buttons | directions(state);
-    state.guide = held(SDL_GAMEPAD_BUTTON_GUIDE);
+    state.guide = held(SDL_GAMEPAD_BUTTON_GUIDE) || stick_chord;
     return state;
 }
 
