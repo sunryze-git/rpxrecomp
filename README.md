@@ -96,7 +96,7 @@ To run a single title or drive the recompiler by hand, see [Building and running
 
 ## Testing
 
-GitHub Actions runs `make test-core` on pull requests and pushes to `main`. For the full suite, run
+GitHub Actions runs `make test-core` on pull requests. For the full suite, run
 
 ```sh
 make test
