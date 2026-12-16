@@ -165,6 +165,52 @@ static void test_update_content(const fs::path &base) {
     CHECK(read(*nand, other, "/vol/content/Layout/Common.arc").status == NandStatus::Ok);
 }
 
+static void test_add_on_mount(const fs::path &base) {
+    fs::path root = make_tree(base / "add-on");
+    touch(root / "mlc/usr/title/0005000c/10145000/content/0010/Pack.bin", "dlc");
+    touch(root / "mlc/usr/title/0005000c/10145000/content/0011/Other.bin", "unowned");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    NandView game;
+    game.title_id = 0x0005000010145000ull;
+    NandView iosu;
+    iosu.iosu = true;
+    // Before MCP mounts it, /vol/aoc<title ID> falls back to content, read-only.
+    NandPath pack = read(*nand, game, "/vol/AOC0005000C10145000/0010/pack.bin");
+    CHECK(pack.status == NandStatus::Ok);
+    CHECK(pack.host == (root / "mlc/usr/title/0005000c/10145000/content/0010/Pack.bin").string());
+    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+    CHECK(read(*nand, game, "/vol/aoc0005000c10145001/0010/pack.bin").status == NandStatus::NotFound);
+    CHECK(read(*nand, game, "/vol/aoc0005000c1014500/0010/pack.bin").status == NandStatus::NotFound);
+
+    // MCP links only owned indices into the ephemeral link directory and mounts it at /vol/aoc<ID>.
+    CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010") == NandStatus::Ok);
+    CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010") == NandStatus::Ok);
+    CHECK(nand->make_add_on_link("/vol/storage_mlc01/usr/title/0005000c/10145000/link/9999") == NandStatus::NotFound);
+    NandPath unowned_link = nand->resolve(iosu, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0011", NandIntent::Write);
+    CHECK(unowned_link.status == NandStatus::Ok);
+    CHECK(!nand->remove(unowned_link.host) && errno == ENOENT);
+    CHECK(nand->resolve(game, "/vol/storage_mlc01/usr/title/0005000c/10145000/link/0010", NandIntent::Write).status == NandStatus::PermissionDenied);
+
+    nand->set_add_on_mount("/vol/aoc0005000c10145000", "/vol/storage_mlc01/usr/title/0005000c/10145000/link");
+    NandPath mounted = read(*nand, game, "/vol/aoc0005000c10145000/0010/pack.bin");
+    CHECK(mounted.status == NandStatus::Ok);
+    std::ifstream file(mounted.host);
+    CHECK(std::string((std::istreambuf_iterator<char>(file)), {}) == "dlc");
+    CHECK(nand->read_only(mounted.host));
+    CHECK(nand->resolve(game, "/vol/aoc0005000c10145000/0010/pack.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+    struct stat info;
+    NandPath unowned = read(*nand, game, "/vol/aoc0005000c10145000/0011/other.bin");
+    CHECK(unowned.status == NandStatus::Ok && stat(unowned.host.c_str(), &info) != 0);
+    // Ephemeral links never write into mlc/usr/title.
+    CHECK(!fs::exists(root / "mlc/usr/title/0005000c/10145000/link"));
+
+    // Unmounting clears the /vol/aoc<ID> mount until opened again.
+    nand->unmount_add_on("/vol/aoc0005000c10145000");
+    CHECK(read(*nand, game, "/vol/aoc0005000c10145000/0010/pack.bin").status == NandStatus::NotFound);
+}
+
 static void test_device_id(const fs::path &base) {
     fs::path root = make_tree(base / "tickets");
     std::string error;
@@ -503,6 +549,7 @@ int main() {
     test_open(base);
     test_device_id(base);
     test_update_content(base);
+    test_add_on_mount(base);
     test_mounts(base);
     test_dot_dot(base);
     test_read_only(base);

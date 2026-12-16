@@ -39,6 +39,21 @@ bool is_save_user(std::string_view name) {
     return true;
 }
 
+bool is_hex8(std::string_view text) {
+    if (text.size() != 8) return false;
+    for (char digit : text)
+        if (!isxdigit((unsigned char)digit)) return false;
+    return true;
+}
+
+// Normalizes "/vol/aoc0005000c<low>" (with optional trailing slash) to lowercase "aoc0005000c<low>".
+std::string parse_add_on_mount(std::string_view volume) {
+    while (!volume.empty() && volume.back() == '/') volume.remove_suffix(1);
+    if (volume.size() != 24 || !same_name(volume.substr(0, 16), "/vol/aoc0005000c")) return {};
+    if (!is_hex8(volume.substr(16))) return {};
+    return lower(volume.substr(5));
+}
+
 struct PartList {
     static constexpr size_t kInline = 24;
     size_t count = 0;
@@ -97,6 +112,18 @@ std::string parent(const std::string &path) { return path.substr(0, path.find_la
 
 // Writes the entries of a path's directory to storage.
 void sync_parent(const std::string &path) { platform::sync_directory(parent(path)); }
+
+// Matches /vol/storage_mlc01/usr/title/0005000c/<low>/link[/...].
+bool match_add_on_link(const PartList &parts, std::string &low, size_t &first) {
+    if (parts.count < 7) return false;
+    if (!same_name(parts[0], "vol") || !same_name(parts[1], "storage_mlc01") || !same_name(parts[2], "usr") ||
+        !same_name(parts[3], "title") || !same_name(parts[4], "0005000c") || !is_hex8(parts[5]) ||
+        !same_name(parts[6], "link"))
+        return false;
+    low = lower(parts[5]);
+    first = 7;
+    return true;
+}
 
 // The directories the console creates on its RAM volume when it starts.
 constexpr const char *kRamDirectories[] = {"cache", "es", "config", "proc", "proc/cache", "proc/fpd", "proc/prefs", "proc/usb"};
@@ -269,6 +296,72 @@ std::string Nand::content_directory(uint64_t title_id) const {
     return found;
 }
 
+// /vol/aoc<title ID> is the add-on directory MCP mounted for AOC_OpenTitle (normally the title's
+// ephemeral link directory with only entitled packs), or its content directory if never mounted.
+std::string Nand::add_on_directory(std::string_view mount) const {
+    if (mount.size() != 19 || !same_name(mount.substr(0, 11), "aoc0005000c")) return {};
+    if (!is_hex8(mount.substr(11))) return {};
+    std::string key = lower(mount);
+    {
+        std::lock_guard lock(content_lock_);
+        if (auto found = add_on_mounts_.find(key); found != add_on_mounts_.end())
+            return !found->second.empty() && is_directory(found->second) ? found->second : std::string();
+    }
+    std::string directory = root_ + "/mlc/usr/title/0005000c/" + key.substr(11) + "/content";
+    return is_directory(directory) ? directory : std::string();
+}
+
+void Nand::set_add_on_mount(const std::string &volume, const std::string &source) {
+    if (root_.empty()) return;
+    std::string key = parse_add_on_mount(volume);
+    if (key.empty()) return;
+    NandPath target = resolve({0, "/", true}, source, NandIntent::Read);
+    if (target.status != NandStatus::Ok) return;
+    if (in_aoc_link_root(target.host)) make_dirs(target.host);
+    std::lock_guard lock(content_lock_);
+    add_on_mounts_[std::move(key)] = std::move(target.host);
+}
+
+void Nand::unmount_add_on(const std::string &volume) {
+    if (root_.empty()) return;
+    std::string key = parse_add_on_mount(volume);
+    if (key.empty()) return;
+    std::lock_guard lock(content_lock_);
+    add_on_mounts_[std::move(key)].clear();
+}
+
+NandStatus Nand::make_add_on_link(const std::string &guest) {
+    if (root_.empty()) return NandStatus::NotFound;
+    PartList parts;
+    if (!split_path_views(guest, parts)) return NandStatus::InvalidPath;
+    std::string low;
+    size_t first = 0;
+    if (!match_add_on_link(parts, low, first) || first >= parts.count) return NandStatus::NotFound;
+
+    std::string target = root_ + "/mlc/usr/title/0005000c/" + low + "/content";
+    std::string link = aoc_link_root() + "/" + low;
+    for (size_t i = first; i < parts.count; i++) {
+        std::string found = find_name(target, parts[i]);
+        target.push_back('/');
+        target.append(found);
+        link.push_back('/');
+        link.append(parts[i]);
+    }
+    struct stat info;
+    if (stat(target.c_str(), &info) != 0) return NandStatus::NotFound;
+    if (!make_dirs(parent(link))) return NandStatus::PermissionDenied;
+
+    namespace stdfs = std::filesystem;
+    std::error_code ignore;
+    stdfs::remove(link, ignore);
+    std::error_code error;
+    stdfs::path abs = stdfs::absolute(target, error);
+    if (!error) stdfs::create_symlink(abs, link, error);
+    if (error) return NandStatus::PermissionDenied;
+    changed(link);
+    return NandStatus::Ok;
+}
+
 std::string Nand::update_content_directory(uint64_t title_id) const {
     if ((title_id >> 32) != 0x00050000) return {};
     std::lock_guard lock(content_lock_);
@@ -288,6 +381,14 @@ std::string Nand::merge_root() const { return root_ + "/ram/content-merge"; }
 bool Nand::in_merge_root(const std::string &host) const {
     if (root_.empty()) return false;
     const std::string root = merge_root();
+    return host.compare(0, root.size(), root) == 0 && (host.size() == root.size() || host[root.size()] == '/');
+}
+
+std::string Nand::aoc_link_root() const { return root_ + "/ram/aoc-link"; }
+
+bool Nand::in_aoc_link_root(const std::string &host) const {
+    if (root_.empty()) return false;
+    const std::string root = aoc_link_root();
     return host.compare(0, root.size(), root) == 0 && (host.size() == root.size() || host[root.size()] == '/');
 }
 
@@ -342,12 +443,19 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
 
     std::string host;
     size_t first = 2;
+    bool aoc_link = false;
+    std::string aoc_low;
     if (root_.empty()) {
         host = vol_;
         first = 1;
+    } else if (match_add_on_link(parts, aoc_low, first)) {
+        host = aoc_link_root() + "/" + aoc_low;
+        aoc_link = true;
     } else if (same_name(mount, "content")) {
         host = content_directory(view.title_id);
         if (host.empty()) host = update_content_directory(view.title_id);
+    } else if (std::string add_on = add_on_directory(mount); !add_on.empty()) {
+        host = std::move(add_on);
     } else if (same_name(mount, "storage_mlc01")) {
         host = root_ + "/mlc";
     } else if (same_name(mount, "storage_slc01")) {
@@ -413,7 +521,7 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
             }
         }
     }
-    if (intent == NandIntent::Write && read_only(host)) return {NandStatus::PermissionDenied, {}};
+    if (intent == NandIntent::Write && !(view.iosu && aoc_link) && read_only(host)) return {NandStatus::PermissionDenied, {}};
     return {NandStatus::Ok, std::move(host)};
 }
 
@@ -445,7 +553,7 @@ bool read_only_relative(bool vol, std::string_view rel, std::string_view child =
 
 // Checked on the host path, since several mounts reach the SLC.
 bool Nand::read_only(const std::string &host) const {
-    if (in_merge_root(host)) return true;
+    if (in_merge_root(host) || in_aoc_link_root(host)) return true;
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
@@ -453,7 +561,7 @@ bool Nand::read_only(const std::string &host) const {
 }
 
 bool Nand::read_only(const std::string &dir, std::string_view child) const {
-    if (in_merge_root(dir)) return true;
+    if (in_merge_root(dir) || in_aoc_link_root(dir)) return true;
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;

@@ -1385,6 +1385,41 @@ mod tests {
     }
 
     #[test]
+    fn install_adds_add_on_content_that_has_no_program() {
+        let scratch = Scratch::new("install-add-on");
+        let nand = init_in(&scratch, true);
+        let id = "0005000c10176900";
+        scratch.write(
+            "dlc/code/app.xml",
+            &format!("<app><title_id type=\"hexBinary\">{id}</title_id></app>"),
+        );
+        scratch.write("dlc/code/title.tmd", "tmd");
+        scratch.write("dlc/content/0010/pack.bin", "pack");
+        scratch.write("dlc/content/0401/extra.bin", "extra");
+        install_game(&scratch.path("dlc"), &nand).unwrap();
+        let title = "mlc/usr/title/0005000c/10176900";
+        assert_eq!(
+            scratch.read(&format!("nand/{title}/content/0010/pack.bin")),
+            "pack"
+        );
+        let ticket = fs::read(nand.join("slc/rights/ticket/apps/0002/00000006.tik")).unwrap();
+        assert_eq!(ticket.len(), 0x2A4 + 0x14 + 0x14 + 2 * 0x84);
+        assert_eq!(&ticket[0x2A4 + 0x0C..0x2A4 + 0x0E], &1u16.to_be_bytes());
+        assert_eq!(
+            &ticket[0x2A4 + 0x14 + 0x04..0x2A4 + 0x14 + 0x08],
+            &2u32.to_be_bytes()
+        );
+        assert_eq!(&ticket[0x2A4 + 0x28..0x2A4 + 0x2C], &0u32.to_be_bytes());
+        assert_eq!(
+            &ticket[0x2A4 + 0x28 + 0x84..0x2A4 + 0x28 + 0x88],
+            &0x400u32.to_be_bytes()
+        );
+        let list = fs::read(nand.join("slc/rights/sys/title.list")).unwrap();
+        assert_eq!(list, 0x0005_000c_1017_6900u64.to_be_bytes());
+        verify(&nand).unwrap();
+    }
+
+    #[test]
     fn install_keeps_a_ticket_the_nand_has_and_a_second_copy_alone() {
         let scratch = Scratch::new("install-twice");
         let nand = init_in(&scratch, true);

@@ -48,8 +48,9 @@ public:
     ~Nand();
 
     // Maps a guest path (absolute, or relative to the view's directory) to a host path.
-    // Mounts: /vol/content (the view's title with its installed update's files over it, read-only), /vol/storage_mlc01, /vol/storage_slc01
-    // and /vol/save/{common,<persistent id>} (the view's save directory); for an IOSU view also
+    // Mounts: /vol/content (the view's title with its installed update's files over it, read-only),
+    // /vol/aoc<title ID> (an installed add-on title's content, read-only), /vol/storage_mlc01,
+    // /vol/storage_slc01 and /vol/save/{common,<persistent id>} (the view's save directory); for an IOSU view also
     // /vol/system and /vol/system_slc (both slc), /vol/system_ram (ram), /vol/compat_slc (slccmpt)
     // and the proc directories /vol/sys/{proc,proc_slc,proc_ram}. Writes are
     // denied under /vol/content and wherever read_only holds. Names ignore case.
@@ -63,6 +64,11 @@ public:
     // The directory, a guest path, that ACP mounts at /vol/save for a title. Without one it is the
     // title's usr/save/<high>/<low>/user on the MLC.
     void set_save_directory(uint64_t title_id, const std::string &guest);
+    // Records or clears an add-on content mount (/vol/aoc<title ID>) created by MCP.
+    void set_add_on_mount(const std::string &volume, const std::string &source);
+    void unmount_add_on(const std::string &volume);
+    // Links an entry in an add-on's ephemeral link directory to its matching content entry.
+    NandStatus make_add_on_link(const std::string &guest);
 
     // The host directory of the SLC volume; empty for the fallback layout, which has none.
     std::string slc_directory() const { return root_.empty() ? std::string() : root_ + "/slc"; }
@@ -89,12 +95,16 @@ private:
 
     Nand() = default;
     std::string content_directory(uint64_t title_id) const;
+    // The content of the add-on title that a mount named aoc<title ID> stands for.
+    std::string add_on_directory(std::string_view mount) const;
     // The content of the game's installed update, which replaces the same files of the game's.
     std::string update_content_directory(uint64_t title_id) const;
     // A directory listing the entries of both directories, the second's winning, made of links.
     std::string merged_directory(const std::string &base, const std::string &update);
     std::string merge_root() const;
     bool in_merge_root(const std::string &host) const;
+    std::string aoc_link_root() const;
+    bool in_aoc_link_root(const std::string &host) const;
     std::vector<std::string> save_directory(uint64_t title_id);
     std::string system_directory(const std::string_view *parts, size_t count, size_t &first) const;
     std::string find_name(const std::string &directory, std::string_view name);
@@ -108,6 +118,7 @@ private:
     mutable std::mutex content_lock_;
     mutable std::unordered_map<uint64_t, std::string> content_directories_;
     mutable std::unordered_map<uint64_t, std::string> update_directories_;
+    mutable std::unordered_map<std::string, std::string> add_on_mounts_;
     std::mutex merge_lock_;
     std::unordered_map<std::string, std::string> merged_;
     std::mutex save_lock_;

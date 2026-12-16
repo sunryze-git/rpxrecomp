@@ -50,12 +50,14 @@ enum Command : uint32_t {
     kFlushVolume = 0x1B,
     kMakeQuota = 0x1D,
     kFlushQuota = 0x1E,
+    kRollbackQuota = 0x1F,
     kChangeMode = 0x20,
     kRegisterProcess = 0x65,
     kMountWithProcess = 0x67,
     kUnmountWithProcess = 0x68,
     kChangeOwner = 0x70,
     kSetClientPriority = 0x73,
+    kMakeLink = 0x75,
 };
 
 // FSError values (wut's coreinit/filesystem.h).
@@ -371,13 +373,28 @@ int32_t mount(Client &client, uint32_t request) {
 }
 
 // MountWithProcess: the source and the volume as for Mount, then the process's title. The NAND tree
-// gives each process the volumes of its title, except the save directory, which ACP chooses: the
-// Internet Browser's (000500301001210A) is usr/save/00050030/10012100.
+// gives each process the volumes of its title, except the save directory, which ACP chooses (e.g.
+// the Internet Browser's 000500301001210A is usr/save/00050030/10012100), and add-on mounts
+// (/vol/aoc<title ID>), which MCP binds to the add-on's link directory after checking rights.
 int32_t mount_with_process(uint32_t request) {
     std::string source = guest_path(request + 4), volume = guest_path(request + 4 + kPathSize);
     uint64_t title = (uint64_t)ld32(request + kMountProcessTitle) << 32 | ld32(request + kMountProcessTitle + 4);
     if (volume == "/vol/save" || volume == "/vol/save/") nand().set_save_directory(title, source);
+    else nand().set_add_on_mount(volume, source);
     return kOk;
+}
+
+// A title keeps the save directory ACP last mounted for it; add-on mounts close with AOC_CloseTitle.
+int32_t unmount_with_process(uint32_t request) {
+    nand().unmount_add_on(guest_path(request + 4));
+    return kOk;
+}
+
+// MCP creates entries under an add-on title's link directory for each content index its ticket owns.
+int32_t make_link(uint32_t request) {
+    if (!current_process().iosu) return kPermissionError;
+    NandStatus status = nand().make_add_on_link(mounted_path(guest_path(request + 4)));
+    return status == NandStatus::Ok ? kOk : error_for(status);
 }
 
 // The NAND keeps no permissions or owners, so neither the mode nor the owner is stored.
@@ -396,8 +413,7 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     case kChangeOwner: return change_mode(client, request);
     case kMount: return mount(client, request);
     case kMountWithProcess: return mount_with_process(request);
-    // A title keeps the save directory ACP last mounted for it.
-    case kUnmountWithProcess: return kOk;
+    case kUnmountWithProcess: return unmount_with_process(request);
     case kUnmount: g_device_mounts.erase(guest_path(request + 4)); return kOk;
     case kGetAttach: return get_attach(client, response);
     case kChangeDir: return change_dir(client, request);
@@ -429,10 +445,13 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     case kFlushQuota:
         for (auto &[handle, file] : client.files) file.sync();
         return kOk;
+    // Host directories have no transactional quotas to roll back; MCP calls this in AOC_CloseTitle.
+    case kRollbackQuota: return kOk;
     // Each write reaches the host's files as it is made.
     case kFlushVolume: return kOk;
     // Host file access has no priorities.
     case kSetClientPriority: return kOk;
+    case kMakeLink: return make_link(request);
     // MCP registers each process it launches, {title ID, PID, group ID} at +4 (FS's fsa_core_process.c
     // logs them as PID/TID/GID). Requests carry their client's title already, and the NAND keeps no
     // owners, so nothing is kept.

@@ -39,17 +39,23 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
   - `nand.json` records the layout version, the dump and a sha256 of every file seeded.
 
   Files are copied with shared data where the file system allows.
-- `install` adds a decrypted game or update dump (`code`, `content` and `meta`, with `code/app.xml`,
-  an RPX and `code/title.tmd`) to `mlc/usr/title`. A title that is already installed is left as it is.
+- `install` adds a decrypted game, update or DLC dump (`code`, `content` and `meta`, with
+  `code/app.xml`, `code/title.tmd` and, except for DLC, an RPX) to `mlc/usr/title`. A title that is
+  already installed is left as it is.
   Dumps carry no ticket, so it writes one for MCP in `slc/rights/ticket/apps`, at the file ES derives
   from the SHA-1 of the title ID, and adds the title to `slc/rights/sys/title.list`. A ticket the
   NAND has, such as the console's own, is kept. The new one has no signature, title key or console
-  ID, which the host accepts while Allow unsigned titles is on. `install` records the title's
+  ID, which the host accepts while Allow unsigned titles is on; for DLC it includes a v1
+  content-index rights section covering the dump's installed packs. `install` records the title's
   files in `nand.json`, and the bundle is built from the installed copy, as in
   [Building and running](usage.md#title-directories). An installed update (`0005000e`) applies to
   the game with the same low ID: the build takes the update's `code` files over the game's, and
   `/vol/content` shows the update's files over the game's, with directories merged, names matched
-  ignoring case.
+  ignoring case. DLC (`0005000c`) is installed as its own title. A title that imports `nn_aoc` gets
+  the recompiled library, which asks MCP; MCP checks the ticket's content-index rights, links the
+  owned packs under an ephemeral directory on the RAM volume and mounts it at `/vol/aoc<title ID>`,
+  read-only. MCP lists and opens DLC only for a game whose `meta.xml` names the add-on's unique ID
+  (`add_on_unique_id0` and on) and whose `cos.xml` permissions include the AOC capability (`0x80`).
 - `migrate` copies saves out of the `vol` directories of the bundles in a directory. It reads
   `storage_mlc01/usr` only and never writes into a bundle. A file the NAND lacks, or still holds
   as seeded, is taken from the bundle with the newest copy. Other differing copies are kept under

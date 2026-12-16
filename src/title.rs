@@ -59,9 +59,10 @@ const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
 /// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
 /// host (runtime/ios.h) or to recompiled IOSU processes (runtime/iosu.h). Each is recompiled with a
 /// title when one of its modules imports it or names it, as `<name>` or `<name>.rpl`.
-const ON_DEMAND_LIBRARIES: [&str; 18] = [
+const ON_DEMAND_LIBRARIES: [&str; 19] = [
     "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
     "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
+    "nn_aoc",
 ];
 /// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
 const REAL_COREINIT_LIBRARIES: [&str; 10] = [
@@ -121,11 +122,7 @@ impl Title {
                     .unwrap_or_else(|| code.join(name))
             }
         };
-        let app = fs::read_to_string(code.join("app.xml")).unwrap_or_default();
-        let id = xml_text(&app, "title_id")
-            .and_then(|text| u64::from_str_radix(text, 16).ok())
-            .or_else(|| id_from_path(dir))
-            .ok_or_else(|| format!("{}: no app.xml and no title ID in the path", dir.display()))?;
+        let id = id_of(dir)?;
         // The OS title's libraries are the system libraries, which the runtime implements.
         let mut libraries = with_extension("rpl");
         if libraries
@@ -143,6 +140,15 @@ impl Title {
             update_content: update.map(|update| update.join("content")),
         })
     }
+}
+
+/// The title ID from `code/app.xml`, or else from the directory's path.
+pub fn id_of(dir: &Path) -> Result<u64, String> {
+    let app = fs::read_to_string(dir.join("code/app.xml")).unwrap_or_default();
+    xml_text(&app, "title_id")
+        .and_then(|text| u64::from_str_radix(text, 16).ok())
+        .or_else(|| id_from_path(dir))
+        .ok_or_else(|| format!("{}: no app.xml and no title ID in the path", dir.display()))
 }
 
 /// The installed update of the game in `dir`, `0005000e/<low>` beside the game's `00050000/<low>`.
