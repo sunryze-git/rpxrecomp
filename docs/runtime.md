@@ -236,7 +236,8 @@ straight into `g_input`), to the menu while the window is active and the menu ha
 while no window is active. For the menu the host calls `cafe_ui_key`, which delivers a `Qt::Key` event
 to the window like a keyboard key: the D-pad and the left stick are the arrow keys (they repeat while
 held), A is Return, B is Back, L and R are Page Up and Page Down (previous and next tab), and the
-Guide button is Escape, which opens and closes the menu over a running title. Back steps from the
+Guide button (or both stick clicks together, where the platform reserves Guide) is Escape, which
+opens and closes the menu over a running title. Back steps from the
 page's controls to the tab bar and from there closes the menu. A button held when the guest gets the
 controller back, such as the B that closed the menu, stays unpressed until released. In SDL mode the
 main loop handles the same events and drives the guest only while the SDL window has the
