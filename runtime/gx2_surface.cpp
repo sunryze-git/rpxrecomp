@@ -87,7 +87,7 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     if (level > 0) {
         width = next_pow2(width);
         height = next_pow2(height);
-        if (!cube) depth = next_pow2(depth);
+        depth = next_pow2(depth);
     }
 
     uint32_t mode = level_tile_mode(base_mode, bpp, level, width, height, depth);
@@ -97,7 +97,7 @@ LevelInfo level_info(const Surface &surface, uint32_t base_mode, uint32_t level)
     info.bpp = bpp;
     info.pitch = align_up(width, align.pitch);
     info.height = align_up(height, align.height);
-    info.depth = align_up(cube && depth == 6 ? 8 : depth, thickness(mode));
+    info.depth = align_up(depth, thickness(mode));
     info.size = (uint32_t)(((uint64_t)info.pitch * info.height * info.depth * bpp + 7) / 8);
     info.base_align = align.base;
     info.pitch_align = align.pitch;

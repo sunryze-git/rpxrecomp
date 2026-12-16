@@ -2,6 +2,7 @@
 // workers. Prints a digest of every level read; check-surface compares the digests with and without
 // workers. Writing a level and reading it back must give the same bytes.
 #include "gx2.h"
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -73,6 +74,51 @@ void check_dirty_rows() {
     }
 }
 
+void check_cube_mips() {
+    // Cubemaps and cube arrays use their exact slice count on mip 0 and round
+    // depth up to the next power of two for mip levels > 0 (6 -> 8, 12 -> 16).
+    struct CubeCase {
+        uint32_t format, tile_mode, size, depth, mips, expected_mip0_size;
+    };
+    const CubeCase cases[] = {
+        {0x33u, 4u, 256u, 12u, 6u, 0xC0000u}, // 256x256x12 BC3_UNORM cube array
+        {0x1fu, 4u, 64u, 6u, 4u, 0x30000u},   // 64x64x6 RGBA16F cubemap
+    };
+    std::mt19937_64 rng(29);
+    uint32_t address = 0x30000000u;
+    for (const auto &c : cases) {
+        auto s = make_surface({c.format, c.tile_mode, c.size, c.size, c.depth, 3u, c.mips, false}, address);
+        const auto l0 = gx2::surface_level_info(s, 0);
+        assert(l0.depth == c.depth);
+        assert(l0.size == c.expected_mip0_size);
+        const uint32_t pow2_depth = 1u << (32u - std::countl_zero(c.depth - 1u));
+        for (uint32_t mip = 1; mip < c.mips; ++mip) {
+            const auto li = gx2::surface_level_info(s, mip);
+            assert(li.depth == pow2_depth);
+        }
+        std::vector<std::vector<uint8_t>> expected(size_t(c.mips) * c.depth);
+        for (uint32_t mip = 0; mip < c.mips; ++mip) {
+            for (uint32_t slice = 0; slice < c.depth; ++slice) {
+                uint32_t w = 0, h = 0;
+                auto buf = gx2::read_level(s, mip, slice, w, h, false);
+                assert(!buf.empty());
+                for (size_t i = 0; i < buf.size(); ++i)
+                    buf[i] = uint8_t((mip * 37u + slice * 13u + i + (rng() & 0xFFu)) & 0xFFu);
+                gx2::write_level(s, mip, slice, buf, false);
+                expected[size_t(mip) * c.depth + slice] = std::move(buf);
+            }
+        }
+        for (uint32_t mip = 0; mip < c.mips; ++mip) {
+            for (uint32_t slice = 0; slice < c.depth; ++slice) {
+                uint32_t w = 0, h = 0;
+                assert(gx2::read_level(s, mip, slice, w, h, false) == expected[size_t(mip) * c.depth + slice]);
+            }
+        }
+        const uint32_t total = ((s.mipmaps + uint32_t(s.mipmap_size)) - address + 0xFFFFu) & ~0xFFFFu;
+        address += total;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -80,6 +126,7 @@ int main() {
     if (map == MAP_FAILED) return 1;
     ppc_mem = static_cast<uint8_t *>(map);
     check_dirty_rows();
+    check_cube_mips();
     std::mt19937_64 rng(11);
     const Case cases[] = {
         {0x1a, 1, 1280, 720, 1, 1, 1, false},  {0x1a, 2, 1280, 720, 1, 1, 1, false},
