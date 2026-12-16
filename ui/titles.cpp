@@ -53,6 +53,36 @@ const CafeUiHost *host;
 
 QString text_of(QXmlStreamReader &xml) { return xml.readElementText().simplified(); }
 
+unsigned read_app_version(const QString &appXml) {
+    QFile file(appXml);
+    if (!file.open(QIODevice::ReadOnly)) return 0;
+    QXmlStreamReader xml(&file);
+    while (!xml.atEnd()) {
+        xml.readNext();
+        if (xml.isStartElement() && xml.name() == u"title_version") {
+            bool ok = false;
+            unsigned version = text_of(xml).toUInt(&ok, 16);
+            return ok ? version : 0;
+        }
+    }
+    return 0;
+}
+
+QString title_detail(uint64_t id, const QString &code, bool standalone) {
+    QStringList parts;
+    if (!code.isEmpty()) parts << code;
+    if (!standalone && (id >> 32) == 0x00050000) {
+        const QString low = QStringLiteral("%1").arg(uint32_t(id), 8, 16, QLatin1Char('0'));
+        const QString usr = NandStore::location() + "/mlc/usr/title/";
+        if (QFileInfo(usr + "0005000e/" + low + "/code").isDir()) {
+            unsigned version = read_app_version(usr + "0005000e/" + low + "/code/app.xml");
+            parts << (version ? QStringLiteral("Update v%1").arg(version) : QStringLiteral("Update"));
+        }
+        if (QFileInfo(usr + "0005000c/" + low + "/content").isDir()) parts << QStringLiteral("DLC");
+    }
+    return parts.join(QStringLiteral(" · "));
+}
+
 } // namespace
 
 std::vector<TitleLibrary::Entry> &TitleLibrary::entries() {
@@ -61,7 +91,7 @@ std::vector<TitleLibrary::Entry> &TitleLibrary::entries() {
 }
 
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
-    Entry entry{id, {}, {}, meta};
+    Entry entry{id, {}, {}, {}, meta};
     QFile file(meta + "/meta.xml");
     if (!meta.isEmpty() && file.open(QIODevice::ReadOnly)) {
         QXmlStreamReader xml(&file);
@@ -92,6 +122,7 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
         Entry entry = read(titles[i].id, QString::fromUtf8(titles[i].meta));
         entry.standalone = titles[i].name && *titles[i].name;
+        entry.detail = title_detail(entry.id, entry.code, entry.standalone);
         if (entry.name.isEmpty()) entry.name = QString::fromUtf8(titles[i].name);
         if (entry.name.isEmpty()) entry.name = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
         list.push_back(std::move(entry));
@@ -140,13 +171,14 @@ QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     case IdRole: return id;
     case IconRole: return entry.meta.isEmpty() ? QString() : QStringLiteral("image://title/") + id;
     case StandaloneRole: return entry.standalone;
+    case DetailRole: return entry.detail;
     }
     return {};
 }
 
 QHash<int, QByteArray> TitleLibrary::roleNames() const {
     return {{NameRole, "name"}, {CodeRole, "code"}, {IdRole, "titleId"}, {IconRole, "icon"},
-            {StandaloneRole, "standalone"}};
+            {StandaloneRole, "standalone"}, {DetailRole, "detail"}};
 }
 
 QImage TitleIcons::requestImage(const QString &id, QSize *size, const QSize &) {

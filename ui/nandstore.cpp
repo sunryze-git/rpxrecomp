@@ -327,11 +327,18 @@ void NandStore::importTitle(const QString &location) {
         {}, "Adding to the NAND");
 }
 
-// Only games have a program to recompile; an update's files are installed alone.
-void NandStore::buildInstalled(const QString &id, const QString &name) {
-    if (!id.startsWith("00050000"))
+// Only games have a program to recompile. An update changes its game's program, so the game is
+// built again; an update with no game installed waits for it.
+void NandStore::buildInstalled(const QString &installedId, const QString &name) {
+    const bool update = installedId.startsWith("0005000e");
+    const QString id = update ? "00050000" + installedId.mid(8) : installedId;
+    if (!id.startsWith("00050000")) {
+        if (onTitlesBuilt) onTitlesBuilt();
         return finish("Added " + name + " to the NAND. It has no program to build.", true);
+    }
     const QString directory = titleDirectory(id);
+    if (update && directory.isEmpty())
+        return finish("Added the update for " + name + " to the NAND. It applies when the game is added.", true);
     if (directory.isEmpty()) return finish("Could not find " + name + " in the NAND, see Logs", false);
     reasonPrefix.clear();
     const QString bundle = output_directory() + "/bundles/" + id;

@@ -38,6 +38,7 @@ Item {
     readonly property var currentTitle: ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
+        detail: titles.data(titles.index(current, 0), TitleLibrary.DetailRole) ?? "",
         standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
     })
@@ -230,7 +231,7 @@ Item {
             }
             Text {
                 text: NandStore.busy ? "Waiting for the NAND operation to finish"
-                      : page.running && !page.canResume ? "Stop the running title to start this one" : page.currentTitle.code
+                      : page.running && !page.canResume ? "Stop the running title to start this one" : page.currentTitle.detail
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }

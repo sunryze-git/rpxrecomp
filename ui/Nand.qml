@@ -84,7 +84,7 @@ ScrollPage {
         readonly property bool restart: NandStore.lastJob === "import" && NandStore.succeeded && NandStore.staleBuild && !NandStore.busy
         title: "Add a game"
         detail: page.detail("import", NandStore.importBlocked
-                || "Choose a decrypted game dump (code, content and meta), or drop its folder on the window")
+                || "Choose a decrypted game, update or DLC dump (code, content and meta), or drop its folder on the window")
         Row {
             spacing: Theme.s2
             CafeButton {
