@@ -1,29 +1,34 @@
 # Working on rpxrecomp
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md). Changes reach `main` through pull requests.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md). If a rule blocks the task, stop and tell the user
+instead of working around it.
 
-Every repository rule is mandatory for agents, with no shortcuts for speed or because a tool
-allows it: CONTRIBUTING.md, the issue forms in `.github/ISSUE_TEMPLATE`, the pull request
-template, the label and triage rules, the content rules and the release configuration. `gh issue
-create` and the PR tools skip the forms, so fill in the matching template's sections and labels
-by hand. If a rule blocks the task, stop and tell the user instead of working around it.
+## General
 
-- Check the current branch and working tree first. Continue on the task's branch or start a
-  focused branch from the upstream repository's `main`. Never commit directly to `main`.
-- Preserve other work. Stage only your changes and keep each commit focused on one problem.
-- Run the relevant checks from the contributor guide. Report what passed, what you skipped
-  and why. Review the full PR diff against its base for unrelated changes and private data.
-- Leave the branch ready for review. Push, open a PR or merge a reviewed PR only when asked.
-  Use draft PRs for work in progress. Follow the history cleanup and per-commit checks in
-  CONTRIBUTING.md before final review and after feedback. Ask before force-pushing a
-  rewritten branch. For an authorized maintainer merge, follow CONTRIBUTING.md to
-  fast-forward the reviewed PR head. Never bypass review or push unrelated commits.
-- Track all work for this project in GitHub Issues on `sunryze-git/rpxrecomp`, never in Pyrine.
-  This overrides any global instruction to use the Pyrine Tasks server here. Search open issues
-  before filing, comment results on the issue, link PRs with `Fixes #N`, and close an issue only
-  after its fix merges. Keep local paths, console data and private logs out of issues.
-  Use the matching issue form (bug, compatibility, performance, feature, documentation) and state
-  what was verified and what was not.
-  The old Pyrine project `rpxrecomp` is archived and read-only for agents.
-- Assume no local console files are available. Use synthetic test inputs and keep dumps,
-  generated bundles and private logs out of commits and public reports.
+- Check the current branch and working tree first. Never commit directly to `main`.
+- Preserve unrelated work and stage only your changes.
+- Push, open a PR or merge only when asked. Ask before force-pushing a rewritten branch.
+- When filing issues or opening PRs with CLI tools that bypass `.github/` templates, fill in the
+  matching sections and labels by hand.
+- Assume no local console files are available; use synthetic inputs for tests.
+
+## Branches and pull requests
+
+Use `upstream` on a fork or `origin` on a direct clone.
+
+- **Start a branch:** `git fetch <remote> && git switch -c <branch> <remote>/main --no-track`.
+  Keep one problem per PR (logical commits for dependent work; separate PRs for independent work).
+- **Open a PR:** Review `git log --oneline <remote>/main..HEAD`,
+  `git diff --check <remote>/main...HEAD` and `git diff <remote>/main...HEAD` before pushing.
+  Use a draft PR against `main` while work is in progress.
+- **Clean up before final review (and after feedback):** Record fixes to earlier commits with
+  `git commit --fixup=<sha>`, then run `git fetch <remote> && git rebase -i --autosquash <remote>/main`.
+  Build and test each remaining commit, rerun checks on the final branch and record results in the
+  PR. Push rewritten branches with `git push --force-with-lease origin HEAD` (after asking), then
+  mark the PR ready.
+- **Maintainer merge:** Keep the PR open for review and CI, and finish rebasing/signing before
+  final review. To preserve commit IDs and signatures on an authorized merge, fast-forward the
+  exact reviewed head from a direct clone without touching the local checkout: verify
+  `refs/pull/${pr}/head` matches `$head` and descends from `origin/main`, then
+  `git push origin "${head}:refs/heads/main"` (never force-push `main`). Otherwise use GitHub's
+  **Rebase and merge**.
