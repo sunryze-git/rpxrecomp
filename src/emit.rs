@@ -1412,15 +1412,20 @@ int main(void) {{
 
     #[test]
     fn a_guard_on_the_less_than_bit_excludes_the_branch_after_the_table() {
-        // 0x1000: cmplwi r3, 4; bge 0x1024; mtctr r3; bctr
-        // 0x1010: b 0x1024 (five times); 0x1024: blr
+        // 0x1000: cmplwi r3, 4; bge 0x1034; lis r0, 0x1020@ha; slwi r3, r3, 2;
+        // addic r0, r0, 0x1020@l; add r0, r3, r0; mtctr r0; bctr
+        // 0x1020: b 0x1034 (five times); 0x1034: blr
         let mut rpx = Rpx::from_code(
             0x1000,
             0x1000,
             &[
                 0x2803_0004,
-                0x4080_0020,
-                0x7C69_03A6,
+                0x4080_0030,
+                0x3C00_0000,
+                0x5463_103A,
+                0x3000_1020,
+                0x7C03_0214,
+                0x7C09_03A6,
                 ppc::BCTR,
                 0x4800_0014,
                 0x4800_0010,
@@ -1430,10 +1435,10 @@ int main(void) {{
                 0x4E80_0020,
             ],
         );
-        rpx.code_pointers.push(0x1010);
+        rpx.code_pointers.push(0x1020);
         let out = emit_all(&rpx);
-        assert!(out.contains("case 0x101c:"), "{out}");
-        assert!(!out.contains("case 0x1020:"), "{out}");
+        assert!(out.contains("case 0x102c:"), "{out}");
+        assert!(!out.contains("case 0x1030:"), "{out}");
     }
 
     #[test]

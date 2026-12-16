@@ -100,7 +100,10 @@ impl<'a> Program<'a> {
         for site in sites {
             let table = site + 4;
             let mut cases = Vec::new();
-            if table_bases.contains(&table) && !functions.contains(&table) {
+            if table_bases.contains(&table)
+                && !functions.contains(&table)
+                && self.computes_table(site, table)
+            {
                 let limit = self.switch_bound(site).unwrap_or(u32::MAX);
                 while (cases.len() as u32) < limit {
                     let addr = table + 4 * cases.len() as u32;
@@ -132,6 +135,122 @@ impl<'a> Program<'a> {
             }
         }
         inline_tables
+    }
+
+    /// GHS moves an inline table's address, plus the scaled index, to CTR before its `bctr`. A
+    /// virtual tail call loads its target instead, and the branch thunk after it is referenced
+    /// from elsewhere.
+    fn computes_table(&self, site: u32, table: u32) -> bool {
+        self.fall_through(site, 16)
+            .find(|&(_, word)| word & 0xFC1F_FFFF == 0x7C09_03A6)
+            .is_some_and(|(at, mtctr)| self.holds(at, mtctr >> 21 & 31, table, 8))
+    }
+
+    /// Whether `reg` at `addr` is `value` plus an index, from the additions, `lis`, `ori`, `mr` and
+    /// stack spills before it. The index is the other operand of an `add`, or the base of an
+    /// `addis` that completes `value`.
+    fn holds(&self, addr: u32, reg: u32, value: u32, depth: u32) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        for (at, word) in self.fall_through(addr, 256) {
+            let (op, d, a, b, imm) = (
+                word >> 26,
+                word >> 21 & 31,
+                word >> 16 & 31,
+                word >> 11 & 31,
+                word & 0xFFFF,
+            );
+            match op {
+                12..=14 if d == reg => {
+                    let rest = value.wrapping_sub(imm as i16 as u32);
+                    // addi with rA 0 adds to zero; addic adds to r0. An index folded into
+                    // addi/addic can also complete the remaining low half after addis.
+                    return rest == 0 || !(op == 14 && a == 0) && self.holds(at, a, rest, depth);
+                }
+                // addis on the scaled index can complete the address.
+                15 if d == reg => {
+                    let rest = value.wrapping_sub(imm << 16);
+                    return rest == 0 || a != 0 && self.holds(at, a, rest, depth);
+                }
+                24 if a == reg && imm == 0 && d == reg => {}
+                24 if a == reg => {
+                    return imm & !value == 0 && self.holds(at, d, value & !imm, depth);
+                }
+                31 if word & 0xFC00_03FE == 0x7C00_0214 && d == reg => {
+                    return self.holds(at, a, value, depth) || self.holds(at, b, value, depth);
+                }
+                31 if word & 0x7FE == 444 << 1 && a == reg && d == b => {
+                    return self.holds(at, d, value, depth);
+                }
+                32 if d == reg && a == 1 => {
+                    return self
+                        .spilled_register(at, imm)
+                        .is_some_and(|(store, src)| self.holds(store, src, value, depth));
+                }
+                _ if ppc::gpr_writes(word) & 1 << reg != 0 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The `stw rS, offset(r1)` that last wrote the 4-byte stack slot at `offset`, stopping if
+    /// `r1` changes or another store can overwrite that slot.
+    fn spilled_register(&self, addr: u32, offset: u32) -> Option<(u32, u32)> {
+        let slot = offset as i16 as i32;
+        for (store, word) in self.fall_through(addr, 256) {
+            let (op, d, a) = (word >> 26, word >> 21 & 31, word >> 16 & 31);
+            if op == 36 && a == 1 && word & 0xFFFF == offset {
+                return Some((store, d));
+            }
+            if ppc::gpr_writes(word) & 1 << 1 != 0 {
+                return None;
+            }
+            let clobbers = match op {
+                36..=39 | 44 | 45 | 47 | 52..=55 | 60 | 61 if a == 1 => {
+                    let (start, width) = match op {
+                        38 | 39 => ((word & 0xFFFF) as i16 as i32, 1),
+                        44 | 45 => ((word & 0xFFFF) as i16 as i32, 2),
+                        36 | 37 | 52 | 53 => ((word & 0xFFFF) as i16 as i32, 4),
+                        54 | 55 => ((word & 0xFFFF) as i16 as i32, 8),
+                        47 => ((word & 0xFFFF) as i16 as i32, 4 * (32 - d as i32)),
+                        60 | 61 => ((((word & 0xFFF) << 20) as i32) >> 20, 8),
+                        _ => unreachable!(),
+                    };
+                    start < slot + 4 && start + width > slot
+                }
+                // Indexed, string, or cache stores can alias any stack slot.
+                31 => matches!(
+                    word >> 1 & 0x3FF,
+                    150 | 151 | 183 | 215 | 247 | 407 | 439 | 661 | 662 | 663 | 695 | 725 | 727
+                        | 759 | 918 | 983 | 1014
+                ),
+                4 => matches!(word >> 1 & 63, 7 | 39),
+                _ => false,
+            };
+            if clobbers {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The instructions that run before `addr` when it is reached in address order, nearest
+    /// first. Conditional branches and returns fall through, so code before a switch's guard is
+    /// included.
+    fn fall_through(&self, addr: u32, limit: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (1..=limit)
+            .map_while(move |back| {
+                let at = addr.checked_sub(4 * back)?;
+                Some((at, self.word(at)?))
+            })
+            .take_while(|&(at, word)| {
+                matches!(
+                    ppc::flow(word, at),
+                    Flow::Next | Flow::CondJump(_) | Flow::CondReturn
+                )
+            })
     }
 
     /// elf2rpl preserves the extent of a table even when the bound is implicit.
@@ -294,11 +413,11 @@ impl<'a> Program<'a> {
                 entries.insert(target);
             }
         }
+        entries.extend(&self.rpx.data_pointers);
         entries.extend(
             self.rpx
-                .data_pointers
+                .code_pointers
                 .iter()
-                .chain(&self.rpx.code_pointers)
                 .filter(|target| !inline_tables.contains(target)),
         );
         entries.retain(|&addr| self.word(addr).is_some());
@@ -425,6 +544,350 @@ mod tests {
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert!(program.switches.is_empty());
         assert!(program.entries.contains(&0x1008));
+    }
+
+    /// Both GHS dispatch forms: `lis; slwi; addic; add` and `slwi; addis` on the index; `addi`.
+    #[test]
+    fn ghs_dispatches_jump_into_the_table_after_the_bctr() {
+        let ret = 0x4E80_0020;
+        let lis_addic_add = [
+            0x2803_0002, // cmplwi r3, 2
+            0x4181_0028, // bgt 0x102C
+            0x3C00_0000, // lis r0, 0x1020@ha
+            0x5463_103A, // slwi r3, r3, 2
+            0x3000_1020, // addic r0, r0, 0x1020@l
+            0x7C03_0214, // add r0, r3, r0
+            0x7C09_03A6, // mtctr r0
+            ppc::BCTR,
+            0x4800_000C,
+            0x4800_0008,
+            0x4800_0004,
+            ret,
+        ];
+        let addis_addi = [
+            0x2803_0002, // cmplwi r3, 2
+            0x4181_0024, // bgt 0x1028
+            0x5463_103A, // slwi r3, r3, 2
+            0x3D83_0000, // addis r12, r3, 0x101C@ha
+            0x398C_101C, // addi r12, r12, 0x101C@l
+            0x7D89_03A6, // mtctr r12
+            ppc::BCTR,
+            0x4800_000C,
+            0x4800_0008,
+            0x4800_0004,
+            ret,
+        ];
+        for (words, site) in [(&lis_addic_add[..], 0x101C), (&addis_addi[..], 0x1018)] {
+            let table = site + 4;
+            let mut rpx = Rpx::from_code(0x1000, 0x1000, words);
+            rpx.code_pointers.push(table);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            assert_eq!(program.switches[&site], [table, table + 4, table + 8]);
+            assert!(!program.entries.contains(&table));
+        }
+    }
+
+    fn d_form(op: u32, d: u32, a: u32, imm: u32) -> u32 {
+        op << 26 | d << 21 | a << 16 | imm & 0xFFFF
+    }
+
+    /// The high half `addi` needs to add `low(table)` to.
+    fn ha(table: u32) -> u32 {
+        (table + 0x8000) >> 16
+    }
+
+    fn low(table: u32) -> u32 {
+        table & 0xFFFF
+    }
+
+    const BGT: u32 = 0x4181_0000;
+    const CMPLWI_R3_2: u32 = 0x2803_0002;
+    const SLWI_R3_R3_2: u32 = 0x5463_103A;
+    const SLWI_R0_R3_2: u32 = 0x5460_103A;
+    const ADD_R0_R3_R0: u32 = 0x7C03_0214;
+    const ADD_R12_R12_R0: u32 = 0x7D8C_0214;
+    const MTCTR_R0: u32 = 0x7C09_03A6;
+    const MTCTR_R12: u32 = 0x7D89_03A6;
+
+    /// The words before a `bctr`, made for `table`, followed by the `bctr`, three cases and a
+    /// `blr` that BGT branches to. Returns the code and the address it starts at.
+    fn switch_code(table: u32, words: fn(u32) -> Vec<u32>) -> (u32, Vec<u32>) {
+        let mut code = words(table);
+        let base = table - 4 * (code.len() as u32 + 1);
+        for (n, word) in code.iter_mut().enumerate() {
+            if *word == BGT {
+                *word |= table + 12 - (base + 4 * n as u32);
+            }
+        }
+        code.extend([
+            ppc::BCTR,
+            0x4800_000C,
+            0x4800_0008,
+            0x4800_0004,
+            0x4E80_0020,
+        ]);
+        (base, code)
+    }
+
+    /// Dispatch forms whose table address has a nonzero high half, with the high half anywhere
+    /// on the path to the `bctr`.
+    #[test]
+    fn dispatches_that_build_the_table_address_are_switches() {
+        let forms: [(&str, u32, fn(u32) -> Vec<u32>); 12] = [
+            ("lis; addi of a negative low half", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 12, low(t));
+                let lis = d_form(15, 12, 0, ha(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("lis; addic", 0x0200_8020, |t| {
+                let addic = d_form(12, 0, 0, low(t));
+                let lis = d_form(15, 0, 0, ha(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    SLWI_R3_R3_2,
+                    addic,
+                    ADD_R0_R3_R0,
+                    MTCTR_R0,
+                ]
+            }),
+            ("lis; addic.", 0x0200_8020, |t| {
+                let addic = d_form(13, 0, 0, low(t));
+                let lis = d_form(15, 0, 0, ha(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    SLWI_R3_R3_2,
+                    addic,
+                    ADD_R0_R3_R0,
+                    MTCTR_R0,
+                ]
+            }),
+            ("lis; ori of the unadjusted halves", 0x0200_8020, |t| {
+                let ori = d_form(24, 0, 0, low(t));
+                let lis = d_form(15, 0, 0, t >> 16);
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    SLWI_R3_R3_2,
+                    ori,
+                    ADD_R0_R3_R0,
+                    MTCTR_R0,
+                ]
+            }),
+            ("lis before the guard", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 12, low(t));
+                let lis = d_form(15, 12, 0, ha(t));
+                vec![
+                    lis,
+                    CMPLWI_R3_2,
+                    BGT,
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("lis before a conditional return guard", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 12, low(t));
+                let lis = d_form(15, 12, 0, ha(t));
+                vec![
+                    lis,
+                    CMPLWI_R3_2,
+                    0x4D81_0020, // bgtlr
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("low half before addis", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 3, low(t));
+                let addis = d_form(15, 12, 12, ha(t));
+                vec![CMPLWI_R3_2, BGT, SLWI_R3_R3_2, addi, addis, MTCTR_R12]
+            }),
+            ("unrelated lswi between halves", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 12, low(t));
+                let lis = d_form(15, 12, 0, ha(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    0x7CA6_24AA, // lswi r5, r6, 4
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("spilled across a non-overlapping stack store", 0x0200_8020, |t| {
+                let addi = d_form(14, 12, 12, low(t));
+                let lis = d_form(15, 12, 0, ha(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    lis,
+                    addi,
+                    0x9181_0008, // stw r12, 8(r1)
+                    0x9081_000C, // stw r4, 12(r1)
+                    SLWI_R0_R3_2,
+                    0x8181_0008, // lwz r12, 8(r1)
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("lis far before the bctr", 0x0200_8020, |t| {
+                let mut code = vec![d_form(15, 12, 0, ha(t))];
+                code.extend((0..20).map(|n| d_form(14, 4, 0, n)));
+                let addi = d_form(14, 12, 12, low(t));
+                code.extend([
+                    CMPLWI_R3_2,
+                    BGT,
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]);
+                code
+            }),
+            ("lis of a table with a zero low half", 0x0201_0000, |t| {
+                let lis = d_form(15, 0, 0, t >> 16);
+                vec![CMPLWI_R3_2, BGT, lis, SLWI_R3_R3_2, ADD_R0_R3_R0, MTCTR_R0]
+            }),
+            ("addis on the index", 0x0201_0000, |t| {
+                let addis = d_form(15, 12, 3, t >> 16);
+                vec![CMPLWI_R3_2, BGT, SLWI_R3_R3_2, addis, MTCTR_R12]
+            }),
+        ];
+        for (name, table, words) in forms {
+            let (base, code) = switch_code(table, words);
+            let mut rpx = Rpx::from_code(base, base, &code);
+            rpx.code_pointers.push(table);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            let cases = program.switches.get(&(table - 4));
+            assert_eq!(cases, Some(&vec![table, table + 4, table + 8]), "{name}");
+            assert!(!program.entries.contains(&table), "{name}");
+        }
+    }
+
+    /// A virtual tail call whose target is loaded, after code that builds the address of the
+    /// branch thunk following it in another register or in the target register before the load.
+    #[test]
+    fn tail_calls_after_the_thunk_address_are_not_switches() {
+        let forms: [(&str, fn(u32) -> Vec<u32>); 4] = [
+            ("argument register", |t| {
+                let lis = d_form(15, 4, 0, ha(t));
+                let addi = d_form(14, 4, 4, low(t));
+                // lwz r12, 4(r3); lwz r0, 12(r12)
+                vec![lis, addi, 0x8183_0004, 0x800C_000C, MTCTR_R0]
+            }),
+            ("overwritten target register", |t| {
+                let lis = d_form(15, 0, 0, ha(t));
+                let addic = d_form(12, 0, 0, low(t));
+                vec![lis, addic, 0x8183_0004, 0x800C_000C, MTCTR_R0]
+            }),
+            ("stale stack spill across r1 change", |t| {
+                let lis = d_form(15, 0, 0, ha(t));
+                let addi = d_form(14, 0, 0, low(t));
+                // stw r0, 8(r1); addi r1, r1, 16; lwz r0, 8(r1)
+                vec![lis, addi, 0x9001_0008, 0x3821_0010, 0x8001_0008, MTCTR_R0]
+            }),
+            ("stale stack spill across overlapping store", |t| {
+                let lis = d_form(15, 0, 0, ha(t));
+                let addi = d_form(14, 0, 0, low(t));
+                // stw r0, 8(r1); stb r4, 10(r1); lwz r0, 8(r1)
+                vec![lis, addi, 0x9001_0008, 0x9881_000A, 0x8001_0008, MTCTR_R0]
+            }),
+        ];
+        for (name, words) in forms {
+            let table = 0x0200_8020;
+            let (base, code) = switch_code(table, words);
+            let mut rpx = Rpx::from_code(base, base, &code);
+            rpx.code_pointers.push(table);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            assert!(program.switches.is_empty(), "{name}");
+            assert!(program.entries.contains(&table), "{name}");
+        }
+    }
+
+    /// A data reference to an inline table still makes it callable.
+    #[test]
+    fn inline_tables_referenced_from_data_stay_entries() {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x2803_0001, // cmplwi r3, 1
+                0x4181_0020, // bgt 0x1024
+                0x3C00_0000, // lis r0, 0x1020@ha
+                0x5463_103A, // slwi r3, r3, 2
+                0x3000_1020, // addic r0, r0, 0x1020@l
+                0x7C03_0214, // add r0, r3, r0
+                0x7C09_03A6, // mtctr r0
+                ppc::BCTR,
+                0x4800_0008,
+                0x4800_0004,
+                0x4E80_0020,
+            ],
+        );
+        rpx.code_pointers.push(0x1020);
+        rpx.data_pointers.push(0x1020);
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert_eq!(program.switches[&0x101C], [0x1020, 0x1024]);
+        assert!(program.entries.contains(&0x1020));
+    }
+
+    /// Branch thunks after a virtual tail call, whose addresses another function materializes,
+    /// are functions even without symbols.
+    #[test]
+    fn code_referenced_thunks_after_tail_calls_are_functions() {
+        let single = [
+            0x3C60_0000, // lis r3, 0x101C@ha
+            0x3863_101C, // addi r3, r3, 0x101C@l
+            0x4E80_0020, // blr
+            0x8583_0010, // lwzu r12, 16(r3)
+            0x800C_000C, // lwz r0, 12(r12)
+            0x7C09_03A6, // mtctr r0
+            ppc::BCTR,
+            0x4BFF_FFF0, // b 0x100C
+        ];
+        let double = [
+            0x3C60_0000, // lis r3, 0x1028@ha
+            0x3863_1028, // addi r3, r3, 0x1028@l
+            0x3C80_0000, // lis r4, 0x102C@ha
+            0x3884_102C, // addi r4, r4, 0x102C@l
+            0x4E80_0020, // blr
+            0x8183_0004, // lwz r12, 4(r3)
+            0x800C_000C, // lwz r0, 12(r12)
+            0x7C09_03A6, // mtctr r0
+            0x3880_0003, // li r4, 3
+            ppc::BCTR,
+            0x4BFF_FFEC, // b 0x1014
+            0x4BFF_FFE8, // b 0x1014
+        ];
+        for (words, thunks) in [
+            (&single[..], &[0x101C][..]),
+            (&double[..], &[0x1028, 0x102C]),
+        ] {
+            let mut rpx = Rpx::from_code(0x1000, 0x1000, words);
+            rpx.code_pointers.extend(thunks);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            assert!(program.switches.is_empty());
+            for thunk in thunks {
+                assert!(program.entries.contains(thunk), "{thunk:X}");
+            }
+        }
     }
 
     /// Two functions branch to 0x1010, whose code branches on to 0x101C: only 0x1010 becomes a
