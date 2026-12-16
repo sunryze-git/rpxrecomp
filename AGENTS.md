@@ -9,14 +9,15 @@ create` and the PR tools skip the forms, so fill in the matching template's sect
 by hand. If a rule blocks the task, stop and tell the user instead of working around it.
 
 - Check the current branch and working tree first. Continue on the task's branch or start a
-  focused branch from the upstream repository's `main`. Never commit or merge directly to `main`.
+  focused branch from the upstream repository's `main`. Never commit directly to `main`.
 - Preserve other work. Stage only your changes and keep each commit focused on one problem.
 - Run the relevant checks from the contributor guide. Report what passed, what you skipped
   and why. Review the full PR diff against its base for unrelated changes and private data.
 - Leave the branch ready for review. Push, open a PR or merge a reviewed PR only when asked.
   Use draft PRs for work in progress. Follow the history cleanup and per-commit checks in
   CONTRIBUTING.md before final review and after feedback. Ask before force-pushing a
-  rewritten branch. Use Rebase and merge for reviewed PRs.
+  rewritten branch. For an authorized maintainer merge, follow CONTRIBUTING.md to
+  fast-forward the reviewed PR head. Never bypass review or push unrelated commits.
 - Track all work for this project in GitHub Issues on `sunryze-git/rpxrecomp`, never in Pyrine.
   This overrides any global instruction to use the Pyrine Tasks server here. Search open issues
   before filing, comment results on the issue, link PRs with `Fixes #N`, and close an issue only

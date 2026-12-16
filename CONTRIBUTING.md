@@ -116,7 +116,8 @@ cache state on both revisions and report the measurements.
 
 ## Sending a pull request
 
-Keep each PR focused on one problem and split independent changes into separate commits.
+Keep each PR focused on one problem. Prefer a single PR with logical commits for
+dependent work. Open separate PRs against `main` for changes that can land independently.
 Match the surrounding code and use rustfmt for changed Rust code. Leave unrelated formatting
 alone. Keep comments short and limited to constraints the code cannot show.
 
@@ -166,8 +167,30 @@ Review the full diff, reproduce the reported behavior where possible and check t
 the change. Call out blocking issues separately from optional suggestions. Keep design decisions
 and the reason for any skipped checks in the PR.
 
-Check the individual commits for leftover fixups and unrelated changes. Maintainers use
-**Rebase and merge** when CI passes and blocking feedback is resolved. Check the
-latest revision after follow-up commits. For changes outside CI coverage, look for the relevant
-manual or hardware test results before merging. If a regression needs a revert, send it through
-a focused PR that links the original change.
+Check the individual commits for leftover fixups and unrelated changes. Before merging,
+confirm the PR is ready, all blocking feedback and review threads are resolved, and the
+latest revision passed required CI. Check manual or hardware results outside CI coverage.
+If a regression needs a revert, send it through a focused PR that links the original change.
+
+### Maintainer fast-forward
+
+Keep the PR open for review and CI. To preserve commit IDs and signatures, the maintainer
+with the PR rule exception can push the exact reviewed head to `main`. Finish any rebasing
+and signing before final review. Rewriting a commit invalidates its original signature.
+
+From a direct clone, set `pr` to the PR number and `head` to the full reviewed commit ID.
+Confirm the PR still targets `main` and the required check passed on that ID.
+
+```sh
+git fetch origin refs/heads/main:refs/remotes/origin/main &&
+git fetch origin "refs/pull/${pr}/head" &&
+test "$(git rev-parse FETCH_HEAD)" = "$head" &&
+git merge-base --is-ancestor origin/main "$head" &&
+git push origin "$head:refs/heads/main"
+```
+
+This leaves the local checkout alone. If any step fails, stop and check the PR and
+`main`. If the branches diverged, ask the author to rebase, sign again where applicable,
+and repeat verification and review. Never force-push `main`. Confirm GitHub marked the
+PR merged. GitHub's **Rebase and merge** remains available when preserving commit IDs
+and signatures is unnecessary.
