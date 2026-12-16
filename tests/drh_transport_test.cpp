@@ -1,5 +1,6 @@
 // Exercise the DRC transport and media front end against a fake GamePad on loopback.
 #include "barista.h"
+#include "drh/monitor_tsf_clock.h"
 #include "drh_media.h"
 #include "drh_transport.h"
 #include <arpa/inet.h>
@@ -514,19 +515,64 @@ void test_media() {
     assert(formats > 10 && pcm > 50 && tone_seen && rumble_seen);
     assert(media.link().status().ready);
 
-    // A request from the GamePad forces a keyframe well before the periodic one.
+    // No periodic IDR fires unrequested; a resync request from the GamePad forces one, and an
+    // immediate duplicate during the holdoff window is coalesced.
     auto next_frame_is_idr = [&] {
         for (const auto end = Clock::now() + 2s; Clock::now() < end;)
             if (auto packet = receive(rig.pad_video.fd, 5ms); packet && ((*packet)[2] & 0x40)) return (*packet)[8] == 0x80;
         assert(false && "no video");
         return false;
     };
-    for (int i = 0; i < 100 && !next_frame_is_idr(); ++i) {}
-    for (int i = 0; i < 3; ++i) assert(!next_frame_is_idr());
+    for (int i = 0; i < 10; ++i) assert(!next_frame_is_idr());
     rig.send(0, {1, 0, 0, 0});
     bool keyframe = false;
     for (int i = 0; i < 20 && !keyframe; ++i) keyframe = next_frame_is_idr();
     assert(keyframe);
+    // Repeated resyncs right after the IDR are absorbed by the holdoff window.
+    rig.send(0, {1, 0, 0, 0});
+    for (int i = 0; i < 8; ++i) assert(!next_frame_is_idr());
+    // Once past the holdoff window, a new resync triggers another IDR.
+    rig.send(0, {1, 0, 0, 0});
+    keyframe = false;
+    for (int i = 0; i < 20 && !keyframe; ++i) keyframe = next_frame_is_idr();
+    assert(keyframe);
+}
+
+void test_monitor_tsf_clock() {
+    barista::drh::MonitorTsfClock clock;
+    assert(!clock.Initialized() && !clock.Timestamp(1000).has_value());
+
+    // Normal 64-bit TSF progression.
+    const uint64_t base = 0x1'0000'0000ULL + 100'000ULL;
+    assert(clock.Update(base, 1'000'000));
+    assert(clock.Timestamp(1'050'000) == uint32_t(base + 50'000));
+    assert(clock.Update(base + 100'010, 1'100'000));
+
+    // A single +4 s forward outlier and a single -4 s backward outlier are both ignored.
+    assert(!clock.Update(base + 4'200'000, 1'200'000));
+    assert(clock.Timestamp(1'200'000) == uint32_t(base + 200'010));
+    assert(!clock.Update(base - 3'700'000, 1'250'000));
+    assert(clock.Update(base + 300'020, 1'300'000));
+
+    // Three consecutive consistent samples on a new TSF base re-lock (e.g. after an AP reset),
+    // even with duplicate A-MPDU TSF or same-microsecond samples interleaved.
+    const uint64_t reset_base = 0x2'0000'0000ULL;
+    assert(!clock.Update(reset_base, 1'400'000));
+    assert(!clock.Update(reset_base, 1'400'050));             // Duplicate TSF in same A-MPDU.
+    assert(!clock.Update(reset_base + 100'000, 1'500'000));
+    assert(!clock.Update(reset_base + 100'000, 1'500'000));   // Duplicate timestamp.
+    assert(clock.Update(reset_base + 200'000, 1'600'000));
+    assert(clock.Timestamp(1'610'000) == uint32_t(reset_base + 210'000));
+    assert(clock.Timestamp(-100) == uint32_t(reset_base + 200'000));
+    // Even after a long quiet interval, a +4 s jump is still rejected.
+    assert(!clock.Update(reset_base + 500'200'000 + 4'000'000, 501'600'000));
+
+    // 32-bit TSF rollover continues smoothly while rejecting a +4 s jump across wrap.
+    barista::drh::MonitorTsfClock clock32;
+    assert(clock32.Update(0xffff0000u, 1'000'000));
+    assert(clock32.Update(0x00010000u, 1'131'072));
+    assert(!clock32.Update(0x00010000u + 4'100'000u, 1'231'072));
+    assert(clock32.Update(0x00010000u + 200'000u, 1'331'072));
 }
 } // namespace
 
@@ -536,5 +582,6 @@ int main() {
     test_timeout_and_cancel();
     test_link_loss();
     test_media();
+    test_monitor_tsf_clock();
     puts("drh_transport_test: ok");
 }

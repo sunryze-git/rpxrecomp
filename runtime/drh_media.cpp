@@ -31,8 +31,9 @@ constexpr size_t kAudioSamplesPerPacket = 416 * 2;
 constexpr size_t kMaxQueuedSamples = 48000 * 2 / 10, kPrefillSamples = 3 * kAudioSamplesPerPacket;
 constexpr auto kAudioPacketPeriod = std::chrono::nanoseconds(416 * 1000000000ULL / 48000);
 constexpr auto kVideoFramePeriod = 16683us;
-// Without an IDR for this many frames the next one is forced, as the reference chain is never long.
-constexpr uint64_t kIdrInterval = 60;
+// The GamePad repeats its resync request until it has decoded the IDR, so requests arrive for a few
+// frames after one. Hold off forcing another IDR during that window so keyframes do not chain.
+constexpr uint64_t kResyncHoldoffFrames = 6;
 constexpr size_t kInputWithMotion = 152;
 
 std::vector<uint8_t> BuildAudioPacket(std::span<const uint8_t> pcm, uint16_t sequence, uint32_t timestamp,
@@ -192,6 +193,8 @@ void Media::stream(std::stop_token stop) {
 }
 
 void Media::video_loop(std::atomic_bool &halt) {
+    if (!SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH))
+        log_line("GamePad: video encode thread keeps normal priority (%s)", SDL_GetError());
     const auto options = bd::x264::OptionsFromEnvironment();
     auto encoder = bd::x264::CreateEncoder(options);
     if (!encoder || !encoder->IsValid()) {
@@ -221,10 +224,13 @@ void Media::video_loop(std::atomic_bool &halt) {
     bool recovering = true;
     uint64_t recovery_generation = 0;
     uint64_t interval_frames = 0, interval_us = 0, interval_max_us = 0, interval_over = 0;
+    uint64_t interval_idrs = 0, interval_idr_bytes = 0, interval_resyncs = 0, interval_coalesced = 0;
     auto next_status = Clock::now() + 5s;
 
     bd::SerialVideoSender sender;
     bd::FormatSlotScheduler formats(halt, [&](std::optional<uint32_t> legacy) -> std::optional<uint32_t> {
+        static thread_local bool raised = false;
+        if (!std::exchange(raised, true)) raise_priority("video format");
         const uint32_t stamp = legacy ? *legacy : bd::FormatVideoTimestamp(transport.timestamp_us());
         std::string error;
         bool would_block = false;
@@ -252,9 +258,13 @@ void Media::video_loop(std::atomic_bool &halt) {
         {
             std::lock_guard lock(recovery_mutex);
             const bool resync_requested = transport.take_video_resync();
-            const bool coalesced = resync_requested && recovering;
-            force_idr = request_keyframe.exchange(false) || frame_number - last_idr_frame >= kIdrInterval ||
-                        (resync_requested && !coalesced) || force_idr;
+            const bool coalesced =
+                resync_requested && (recovering || frame_number - last_idr_frame <= kResyncHoldoffFrames);
+            interval_resyncs += resync_requested;
+            interval_coalesced += coalesced;
+            // Like the Wii U console, only emit IDRs at session start, after backpressure drops, or
+            // when the GamePad requests one; periodic IDRs triggered unnecessary resync replies.
+            force_idr = request_keyframe.exchange(false) || (resync_requested && !coalesced) || force_idr;
             if (force_idr) {
                 recovering = true;
                 ++recovery_generation;
@@ -282,6 +292,8 @@ void Media::video_loop(std::atomic_bool &halt) {
         auto chunks = std::move(encoded->chunks);
         if (idr) {
             last_idr_frame = frame_number;
+            ++interval_idrs;
+            for (const auto &chunk : chunks) interval_idr_bytes += chunk.bytes.size();
             if (!force_idr) {
                 std::lock_guard lock(recovery_mutex);
                 recovering = true;
@@ -376,11 +388,17 @@ void Media::video_loop(std::atomic_bool &halt) {
         force_idr = force_idr && !idr;
         ++frame_number;
         if (Clock::now() >= next_status) {
-            log_line("GamePad: video %llu frames, encode avg %lluus max %lluus, %llu over budget",
+            log_line("GamePad: video %llu frames, encode avg %lluus max %lluus, %llu over budget, %llu IDR avg %llu "
+                     "bytes, %llu resyncs (%llu during recovery)",
                      static_cast<unsigned long long>(interval_frames),
                      static_cast<unsigned long long>(interval_us / std::max<uint64_t>(1, interval_frames)),
-                     static_cast<unsigned long long>(interval_max_us), static_cast<unsigned long long>(interval_over));
+                     static_cast<unsigned long long>(interval_max_us), static_cast<unsigned long long>(interval_over),
+                     static_cast<unsigned long long>(interval_idrs),
+                     static_cast<unsigned long long>(interval_idr_bytes / std::max<uint64_t>(1, interval_idrs)),
+                     static_cast<unsigned long long>(interval_resyncs),
+                     static_cast<unsigned long long>(interval_coalesced));
             interval_frames = interval_us = interval_max_us = interval_over = 0;
+            interval_idrs = interval_idr_bytes = interval_resyncs = interval_coalesced = 0;
             next_status += 5s;
         }
     }

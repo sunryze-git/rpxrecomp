@@ -10,9 +10,10 @@ Upstream path in `core/drh/` (`core/api/` for `gamepad_motion.h`) and what chang
 | Here | Upstream | Change |
 | --- | --- | --- |
 | `encoder/encoder.h`, `encoder/format_slot_scheduler.h`, `encoder/serial_video_sender.h`, `encoder/video_packet_schedule.h` | same | Provenance line only |
-| `encoder/x264/*` (MiniH264 based H.264 encoder, `MINIH264_*` carry its license and upstream notes) | same | The quality preset below; chunks end where every bin of their rows decodes; Intra4x4 mode prediction next to inter macroblocks under constrained intra (only reached by the quality preset) |
+| `encoder/x264/*` (MiniH264 based H.264 encoder, `MINIH264_*` carry its license and upstream notes) | same | The quality preset below; hardware-safe MV range clamp; chunks end where every bin of their rows decodes; Intra4x4 mode prediction next to inter macroblocks under constrained intra |
 | `encoder/x264/rate_control.h` | none | Cafe's rate control for the quality preset |
-| `monitor_tsf_clock.h`, `monitor_tsf_sample.h` | same | Provenance line only |
+| `monitor_tsf_clock.h` | same | Residual-based outlier rejection with three-sample re-lock |
+| `monitor_tsf_sample.h` | same | Provenance line only |
 | `motion_calibration.h` | same | Include path |
 | `gamepad_motion.h` | `api/gamepad_motion.h` | Provenance line only |
 
@@ -36,14 +37,17 @@ deblocking on, constrained intra prediction, no 8x8 transform). libdrc and Vanil
 constants. Barista's hardware trials ended at the default preset: zero motion, no P-skip, no planar
 prediction, QP 32 (`DRCD_GAMEPAD_QP` 28 or 30 signals a lower one through `mb_qp_delta`).
 
-`RECOMP_DRH_ENCODER=quality` selects the quality preset. It is not yet tested on a GamePad.
+The quality preset is the default (`RECOMP_DRH_ENCODER=native` falls back to Barista's zero-motion
+preset above):
 
-- Quarter-pel 16x16 motion search, and Intra4x4 in P frames. Motion vectors keep every visible
-  predicted pixel inside the visible 854x480 reference, so the pad never extends picture edges or
-  reads the padding columns. P-skip and planar prediction stay off.
+- Quarter-pel 16x16 motion search, and Intra4x4 in P frames. Motion vectors stay within
+  `[-64, +63] x [-48, +48]` pixels (inside the `[-70, +64.75] x [-55, +50.75]` pixel range observed
+  from a real Wii U console) and keep every visible predicted pixel inside the 854x480 reference, so
+  the pad never extends picture edges or reads the padding columns. P-skip and planar prediction stay
+  off.
 - Frame-level rate control towards `RECOMP_DRH_KBPS` (default 8000, about 16.7 KB a frame) with
-  QP 24 to 46. A frame that outruns its budget raises the quantizer for its remaining rows. Every
-  change is an `mb_qp_delta` from the implicit QP 32.
+  QP 14 to 46 (real console captures use QP 1 to 51). A frame that outruns its budget raises the
+  quantizer for its remaining rows. Every change is an `mb_qp_delta` from the implicit QP 32.
 - `RECOMP_DRH_MOTION=integer` or `zero` narrows the motion search, to isolate a hardware fault.
 
 `make -C tests bench-drh-encoder` encodes synthetic sequences with each preset, decodes them with
