@@ -186,7 +186,7 @@ git fetch origin refs/heads/main:refs/remotes/origin/main &&
 git fetch origin "refs/pull/${pr}/head" &&
 test "$(git rev-parse FETCH_HEAD)" = "$head" &&
 git merge-base --is-ancestor origin/main "$head" &&
-git push origin "$head:refs/heads/main"
+git push origin "${head}:refs/heads/main"
 ```
 
 This leaves the local checkout alone. If any step fails, stop and check the PR and
