@@ -79,12 +79,20 @@ pub struct Title {
     /// The title's own libraries, from its `code` directory.
     pub libraries: Vec<PathBuf>,
     pub content: PathBuf,
+    /// The installed update's `content`, which replaces the same files of `content`.
+    pub update_content: Option<PathBuf>,
 }
 
 impl Title {
     pub fn open(dir: &Path) -> Result<Title, String> {
         let code = dir.join("code");
-        let files = list(&code).map_err(|e| format!("{}: {e}", code.display()))?;
+        let mut files = list(&code).map_err(|e| format!("{}: {e}", code.display()))?;
+        let update = update_of(dir);
+        if let Some(update) = &update {
+            let changed = list(&update.join("code"))
+                .map_err(|e| format!("{}: {e}", update.join("code").display()))?;
+            overlay_files(&mut files, changed);
+        }
         let with_extension = |extension: &str| -> Vec<PathBuf> {
             files
                 .iter()
@@ -99,10 +107,18 @@ impl Title {
         let program = match programs.as_slice() {
             [program] => program.clone(),
             _ => {
-                let cos = fs::read_to_string(code.join("cos.xml")).unwrap_or_default();
+                let cos = files
+                    .iter()
+                    .find(|path| file_name_is(path, "cos.xml"))
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .unwrap_or_default();
                 let name = xml_text(&cos, "argstr")
                     .ok_or_else(|| format!("{}: expected one .rpx or a cos.xml", code.display()))?;
-                code.join(name)
+                files
+                    .iter()
+                    .find(|path| file_name_is(path, name))
+                    .cloned()
+                    .unwrap_or_else(|| code.join(name))
             }
         };
         let app = fs::read_to_string(code.join("app.xml")).unwrap_or_default();
@@ -124,8 +140,39 @@ impl Title {
             program,
             libraries,
             content: dir.join("content"),
+            update_content: update.map(|update| update.join("content")),
         })
     }
+}
+
+/// The installed update of the game in `dir`, `0005000e/<low>` beside the game's `00050000/<low>`.
+fn update_of(dir: &Path) -> Option<PathBuf> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let low = dir.file_name()?;
+    let titles = dir.parent()?;
+    if !titles.file_name()?.eq_ignore_ascii_case("00050000") {
+        return None;
+    }
+    let update = titles.parent()?.join("0005000e").join(low);
+    update.join("code").is_dir().then_some(update)
+}
+
+fn file_name_is(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+/// Replaces the files of `base` that `update` has under the same name and adds the others.
+fn overlay_files(base: &mut Vec<PathBuf>, update: Vec<PathBuf>) {
+    for path in update {
+        let name = path.file_name().unwrap_or_default();
+        base.retain(|old| {
+            old.file_name()
+                .is_none_or(|n| !n.eq_ignore_ascii_case(name))
+        });
+        base.push(path);
+    }
+    base.sort();
 }
 
 /// The storage root (the directory holding `sys/title`) a title directory sits in.
@@ -269,6 +316,9 @@ pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result
     if title.content.is_dir() {
         copy_tree(&title.content, &staging.path.join("content"))?;
     }
+    if let Some(update) = title.update_content.as_ref().filter(|path| path.is_dir()) {
+        overlay_tree(update, &staging.path.join("content"))?;
+    }
     if let Some(storage) = storage {
         let copies = [
             (SYSTEM_DATA, "storage_mlc01/sys/title/0005001b"),
@@ -305,6 +355,35 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         if path.is_dir() {
             copy_tree(&path, &target)?;
         } else {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `from` over `to`, replacing a file or merging a directory that has the same name in any
+/// letter case.
+fn overlay_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    let existing = list(to)?;
+    for path in list(from)? {
+        let name = path.file_name().unwrap_or_default();
+        let target = existing
+            .iter()
+            .find(|old| file_name_is(old, &name.to_string_lossy()))
+            .cloned()
+            .unwrap_or_else(|| to.join(name));
+        if path.is_dir() {
+            if target.is_file() {
+                fs::remove_file(&target)?;
+            }
+            overlay_tree(&path, &target)?;
+        } else {
+            if target.is_dir() {
+                fs::remove_dir_all(&target)?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
             fs::copy(&path, &target)?;
         }
     }
@@ -392,6 +471,43 @@ mod tests {
         assert_eq!(xml_text(xml, "argstr"), None);
     }
 
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_installed_update_replaces_code_and_overlays_content() {
+        let scratch = std::env::temp_dir().join(format!("rpxrecomp-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let game = scratch.join("usr/title/00050000/10176900");
+        let update = scratch.join("usr/title/0005000e/10176900");
+        write(&game.join("code/game.rpx"), "old");
+        write(&game.join("code/Lib.rpl"), "old");
+        write(&game.join("content/a.bin"), "old");
+        write(&game.join("content/Dir/b.bin"), "old");
+        write(&game.join("content/keep.bin"), "old");
+        write(&update.join("code/GAME.RPX"), "new");
+        write(&update.join("content/A.BIN"), "new");
+        write(&update.join("content/dir/b.bin"), "new");
+        write(&update.join("content/dir/c.bin"), "new");
+
+        let title = Title::open(&game).unwrap();
+        assert_eq!(fs::read_to_string(&title.program).unwrap(), "new");
+        assert_eq!(title.libraries.len(), 1);
+        assert_eq!(title.id, 0x0005000010176900);
+
+        let vol = scratch.join("vol");
+        make_vol(&title, None, &vol).unwrap();
+        let read = |name: &str| fs::read_to_string(vol.join("content").join(name)).unwrap();
+        assert_eq!(read("a.bin"), "new");
+        assert_eq!(read("Dir/b.bin"), "new");
+        assert_eq!(read("Dir/c.bin"), "new");
+        assert_eq!(read("keep.bin"), "old");
+        assert_eq!(list(&vol.join("content")).unwrap().len(), 3);
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[test]
     fn vol_has_the_account_directory() {
         let scratch = std::env::temp_dir().join(format!("rpxrecomp-title-{}", std::process::id()));
@@ -402,6 +518,7 @@ mod tests {
             program: scratch.join("code/app.rpx"),
             libraries: Vec::new(),
             content: scratch.join("content"),
+            update_content: None,
         };
         let vol = scratch.join("vol");
         fs::create_dir_all(scratch.join("vol.partial")).unwrap();

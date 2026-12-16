@@ -48,7 +48,7 @@ public:
     ~Nand();
 
     // Maps a guest path (absolute, or relative to the view's directory) to a host path.
-    // Mounts: /vol/content (the view's title, read-only), /vol/storage_mlc01, /vol/storage_slc01
+    // Mounts: /vol/content (the view's title with its installed update's files over it, read-only), /vol/storage_mlc01, /vol/storage_slc01
     // and /vol/save/{common,<persistent id>} (the view's save directory); for an IOSU view also
     // /vol/system and /vol/system_slc (both slc), /vol/system_ram (ram), /vol/compat_slc (slccmpt)
     // and the proc directories /vol/sys/{proc,proc_slc,proc_ram}. Writes are
@@ -89,6 +89,12 @@ private:
 
     Nand() = default;
     std::string content_directory(uint64_t title_id) const;
+    // The content of the game's installed update, which replaces the same files of the game's.
+    std::string update_content_directory(uint64_t title_id) const;
+    // A directory listing the entries of both directories, the second's winning, made of links.
+    std::string merged_directory(const std::string &base, const std::string &update);
+    std::string merge_root() const;
+    bool in_merge_root(const std::string &host) const;
     std::vector<std::string> save_directory(uint64_t title_id);
     std::string system_directory(const std::string_view *parts, size_t count, size_t &first) const;
     std::string find_name(const std::string &directory, std::string_view name);
@@ -101,6 +107,9 @@ private:
     std::unordered_map<std::string, DirectoryCache> cache_;
     mutable std::mutex content_lock_;
     mutable std::unordered_map<uint64_t, std::string> content_directories_;
+    mutable std::unordered_map<uint64_t, std::string> update_directories_;
+    std::mutex merge_lock_;
+    std::unordered_map<std::string, std::string> merged_;
     std::mutex save_lock_;
     std::unordered_map<uint64_t, std::vector<std::string>> save_directories_;
 };

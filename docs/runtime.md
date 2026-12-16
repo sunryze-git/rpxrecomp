@@ -46,7 +46,10 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
   NAND has, such as the console's own, is kept. The new one has no signature, title key or console
   ID, which the host accepts while Allow unsigned titles is on. `install` records the title's
   files in `nand.json`, and the bundle is built from the installed copy, as in
-  [Building and running](usage.md#title-directories).
+  [Building and running](usage.md#title-directories). An installed update (`0005000e`) applies to
+  the game with the same low ID: the build takes the update's `code` files over the game's, and
+  `/vol/content` shows the update's files over the game's, with directories merged, names matched
+  ignoring case.
 - `migrate` copies saves out of the `vol` directories of the bundles in a directory. It reads
   `storage_mlc01/usr` only and never writes into a bundle. A file the NAND lacks, or still holds
   as seeded, is taken from the bundle with the newest copy. Other differing copies are kept under

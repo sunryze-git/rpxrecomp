@@ -269,6 +269,55 @@ std::string Nand::content_directory(uint64_t title_id) const {
     return found;
 }
 
+std::string Nand::update_content_directory(uint64_t title_id) const {
+    if ((title_id >> 32) != 0x00050000) return {};
+    std::lock_guard lock(content_lock_);
+    auto [entry, created] = update_directories_.try_emplace(title_id);
+    if (created) {
+        char leaf[64];
+        snprintf(leaf, sizeof leaf, "%08x/content", (uint32_t)title_id);
+        std::string directory = root_ + "/mlc/usr/title/0005000e/" + leaf;
+        if (is_directory(directory)) entry->second = std::move(directory);
+    }
+    return entry->second;
+}
+
+// Under the RAM volume, which Nand::open empties, so nothing outlives a run.
+std::string Nand::merge_root() const { return root_ + "/ram/content-merge"; }
+
+bool Nand::in_merge_root(const std::string &host) const {
+    if (root_.empty()) return false;
+    const std::string root = merge_root();
+    return host.compare(0, root.size(), root) == 0 && (host.size() == root.size() || host[root.size()] == '/');
+}
+
+std::string Nand::merged_directory(const std::string &base, const std::string &update) {
+    namespace stdfs = std::filesystem;
+    std::lock_guard lock(merge_lock_);
+    auto [entry, created] = merged_.try_emplace(base + '\n' + update);
+    if (!created) return entry->second;
+    std::error_code error;
+    stdfs::path directory = stdfs::path(merge_root()) / std::to_string(merged_.size());
+    stdfs::create_directories(directory, error);
+    if (error) return entry->second = update;
+    std::unordered_map<std::string, stdfs::path> names;
+    for (const std::string *source : {&base, &update}) {
+        stdfs::directory_iterator it(*source, error);
+        if (error) return entry->second = update;
+        for (const auto &item : it) {
+            stdfs::path target = stdfs::absolute(item.path(), error);
+            if (error) return entry->second = update;
+            names[lower(item.path().filename().string())] = std::move(target);
+        }
+    }
+    for (const auto &[name, target] : names) {
+        stdfs::create_symlink(target, directory / target.filename(), error);
+        if (error) return entry->second = update;
+    }
+    entry->second = directory.string();
+    return entry->second;
+}
+
 NandPath Nand::resolve(const NandView &view, const std::string &guest, NandIntent intent) {
     PartList parts;
     if (guest.empty() || guest[0] != '/') {
@@ -298,6 +347,7 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         first = 1;
     } else if (same_name(mount, "content")) {
         host = content_directory(view.title_id);
+        if (host.empty()) host = update_content_directory(view.title_id);
     } else if (same_name(mount, "storage_mlc01")) {
         host = root_ + "/mlc";
     } else if (same_name(mount, "storage_slc01")) {
@@ -307,7 +357,9 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
     }
     if (host.empty()) return {NandStatus::NotFound, {}};
 
-    if (first < parts.count) {
+    // Follows the parts below `host`, matching names ignoring case.
+    auto descend = [&](std::string host) {
+        if (first >= parts.count) return host;
         // Fast path: stat the full path directly; if it exists, every component matched exact case.
         size_t extra = 0;
         for (size_t i = first; i < parts.count; i++) extra += 1 + parts[i].size();
@@ -346,6 +398,20 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
                 host = std::move(next);
             }
         }
+        return host;
+    };
+    host = descend(std::move(host));
+    if (same_name(mount, "content") && !root_.empty()) {
+        if (std::string update = update_content_directory(view.title_id); !update.empty() && update != host) {
+            std::string over = descend(std::move(update));
+            if (over != host) {
+                struct stat over_info, base_info;
+                if (stat(over.c_str(), &over_info) == 0) {
+                    const bool both = S_ISDIR(over_info.st_mode) && stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
+                    host = both ? merged_directory(host, over) : std::move(over);
+                }
+            }
+        }
     }
     if (intent == NandIntent::Write && read_only(host)) return {NandStatus::PermissionDenied, {}};
     return {NandStatus::Ok, std::move(host)};
@@ -379,6 +445,7 @@ bool read_only_relative(bool vol, std::string_view rel, std::string_view child =
 
 // Checked on the host path, since several mounts reach the SLC.
 bool Nand::read_only(const std::string &host) const {
+    if (in_merge_root(host)) return true;
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
@@ -386,6 +453,7 @@ bool Nand::read_only(const std::string &host) const {
 }
 
 bool Nand::read_only(const std::string &dir, std::string_view child) const {
+    if (in_merge_root(dir)) return true;
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;

@@ -6,6 +6,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <strings.h>
 #include <sys/stat.h>
 #include <thread>
@@ -114,6 +116,53 @@ static void test_open(const fs::path &base) {
     CHECK(error.find("nand upgrade") != std::string::npos);
     touch(root / "nand.json", "{\n  \"layout\": 2\n}\n");
     CHECK(Nand::open(root.string(), error));
+}
+
+static void test_update_content(const fs::path &base) {
+    fs::path root = make_tree(base / "update");
+    touch(root / "mlc/usr/title/00050000/10145000/content/Dir/b.bin", "game");
+    touch(root / "mlc/usr/title/00050000/10145000/content/Dir/keep.bin", "game");
+    touch(root / "mlc/usr/title/0005000e/10145000/content/data.BIN", "update");
+    touch(root / "mlc/usr/title/0005000e/10145000/content/dir/B.bin", "update");
+    touch(root / "mlc/usr/title/0005000e/10145000/content/dir/new.bin", "update");
+    touch(root / "mlc/usr/title/0005000e/10145000/content/only.bin", "update");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand);
+    NandView game;
+    game.title_id = 0x0005000010145000ull;
+    auto text = [&](const char *path) {
+        NandPath found = read(*nand, game, path);
+        std::ifstream file(found.host);
+        std::string content((std::istreambuf_iterator<char>(file)), {});
+        return found.status == NandStatus::Ok ? content : std::string("<missing>");
+    };
+    CHECK(text("/vol/content/data.bin") == "update");
+    CHECK(text("/vol/content/only.bin") == "update");
+    CHECK(text("/vol/content/Dir/b.bin") == "update");
+    CHECK(text("/vol/content/Dir/keep.bin") == "game");
+    CHECK(text("/vol/content/Dir/new.bin") == "update");
+
+    // A listing has the files of both, once.
+    std::set<std::string> names;
+    for (const char *directory : {"/vol/content", "/vol/content/Dir"}) {
+        NandPath listed = read(*nand, game, directory);
+        CHECK(listed.status == NandStatus::Ok);
+        for (const auto &item : fs::directory_iterator(listed.host)) names.insert(item.path().filename().string());
+    }
+    CHECK((names == std::set<std::string>{"data.BIN", "dir", "only.bin", "B.bin", "keep.bin", "new.bin"}));
+    NandPath listed = read(*nand, game, "/vol/content");
+    size_t count = 0;
+    for (const auto &item : fs::directory_iterator(listed.host)) (void)item, count++;
+    CHECK(count == 3);
+    CHECK(nand->read_only(listed.host));
+    CHECK(nand->read_only(listed.host, "dir"));
+    CHECK(nand->resolve(game, "/vol/content/data.bin", NandIntent::Write).status == NandStatus::PermissionDenied);
+
+    // A title without an update is unchanged.
+    NandView other;
+    other.title_id = 0x0005001010040100ull;
+    CHECK(read(*nand, other, "/vol/content/Layout/Common.arc").status == NandStatus::Ok);
 }
 
 static void test_device_id(const fs::path &base) {
@@ -453,6 +502,7 @@ int main() {
     fs::path base = pattern;
     test_open(base);
     test_device_id(base);
+    test_update_content(base);
     test_mounts(base);
     test_dot_dot(base);
     test_read_only(base);
