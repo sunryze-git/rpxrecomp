@@ -11416,13 +11416,23 @@ int H264E_init(h264e_enc_t *enc, const H264E_create_param_t *opt)
 
 static void drh_set_mv_limits(h264e_enc_t *enc)
 {
-    // Limits apply to the macroblock origin. The last column's visible pixels end at the
-    // visible width, so it may reference up to its own position.
-    int right = MAX(enc->param.drh_visible_width - 16, enc->mb.x*16);
-    enc->frame.mv_limit.tl = point(0, 0);
-    enc->frame.mv_limit.br = point(right*4, (enc->frame.h - 16)*4);
-    enc->frame.mv_qpel_limit.tl = point(4*4, 4*4);
-    enc->frame.mv_qpel_limit.br = mv_add(enc->frame.mv_limit.br, point(-4*4, -4*4));
+    // Limits apply to the macroblock origin. Keep every visible predicted pixel, interpolation taps
+    // included, inside drh_visible_width, and keep every motion vector within the range observed
+    // from a real Wii U console ([-70, +64.75] x [-55, +50.75] px). Without a horizontal relative
+    // bound minih264e's predictors can chain across the whole frame and drift on the GamePad decoder.
+    const int x = enc->mb.x*16, y = enc->mb.y*16;
+    const int pic_right = MAX(enc->param.drh_visible_width - 16, x);
+    const int pic_bottom = enc->frame.h - 16;
+    const int min_x = MAX(0, x - 64);
+    const int max_x = MIN(pic_right, x + 63);
+    const int min_y = MAX(0, y - 48);
+    const int max_y = MIN(pic_bottom, y + 48);
+    enc->frame.mv_limit.tl = point(min_x*4, min_y*4);
+    enc->frame.mv_limit.br = point(max_x*4, max_y*4);
+    // Fractional search steps up to +-3 qpel from an integer MV and reads [-2, +3] filter taps,
+    // so stay 4 px inside the picture borders and 1 px inside the relative MV bounds.
+    enc->frame.mv_qpel_limit.tl = point(MAX(4, min_x + 1)*4, MAX(4, min_y + 1)*4);
+    enc->frame.mv_qpel_limit.br = point(MIN(pic_right - 4, max_x - 1)*4, MIN(pic_bottom - 4, max_y - 1)*4);
 }
 
 static void encode_slice(h264e_enc_t *enc, int frame_type, int long_term_idx_use, int long_term_idx_update, int pps_id, int enc_type)

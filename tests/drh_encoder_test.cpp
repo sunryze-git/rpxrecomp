@@ -4,6 +4,8 @@
 #include "drh/encoder/x264/native_encoder.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
+#include <libavutil/motion_vector.h>
 }
 #include <algorithm>
 #include <chrono>
@@ -21,7 +23,7 @@ namespace bd = barista::drh;
 namespace {
 using Bytes = std::vector<uint8_t>;
 constexpr int kW = bd::DrcVideoWidth, kH = bd::DrcVideoHeight, kVisible = 854;
-constexpr int kIdrInterval = 60; // As drh_media's proactive IDR.
+constexpr int kIdrInterval = 60; // Periodic IDR for the synthetic test; drh_media only sends IDRs on demand.
 
 [[noreturn]] void fail(const std::string &what) {
     std::fprintf(stderr, "FAIL: %s\n", what.c_str());
@@ -196,7 +198,11 @@ struct Decoder {
         context->apply_cropping = 0; // Compare the padding columns with the encoder's reference too.
         if (strict) context->err_recognition = AV_EF_EXPLODE | AV_EF_BITSTREAM | AV_EF_BUFFER | AV_EF_CAREFUL;
         else context->error_concealment = 0, context->flags |= AV_CODEC_FLAG_OUTPUT_CORRUPT;
-        if (avcodec_open2(context, nullptr, nullptr) < 0) fail("cannot open the H.264 decoder");
+        AVDictionary *opts = nullptr;
+        av_dict_set(&opts, "flags2", "+export_mvs", 0);
+        const int opened = avcodec_open2(context, nullptr, &opts);
+        av_dict_free(&opts);
+        if (opened < 0) fail("cannot open the H.264 decoder");
     }
     ~Decoder() {
         av_frame_free(&frame);
@@ -336,6 +342,17 @@ Result run(const Source &source, const bd::x264::EncoderOptions &options, int fr
         const Bytes stream = annexb(payload, frame->idr, frame_num);
         const auto decoded = decoder.decode(stream);
         if (!decoded) fail(at + ": decoder error");
+        if (const auto *sd = av_frame_get_side_data(decoder.frame, AV_FRAME_DATA_MOTION_VECTORS)) {
+            const auto *mvs = reinterpret_cast<const AVMotionVector *>(sd->data);
+            const size_t count = sd->size / sizeof(*mvs);
+            for (size_t i = 0; i < count; ++i) {
+                const int scale = mvs[i].motion_scale ? mvs[i].motion_scale : 1;
+                const int dx_q = mvs[i].motion_x * 4 / scale, dy_q = mvs[i].motion_y * 4 / scale;
+                if (dx_q < -64 * 4 || dx_q > 63 * 4 || dy_q < -48 * 4 || dy_q > 48 * 4)
+                    fail(at + ": motion vector (" + std::to_string(dx_q) + "," + std::to_string(dy_q) +
+                         ") qpel exceeds GamePad range");
+            }
+        }
         if (const Bytes expected = reference(encoder); *decoded != expected) {
             const size_t i = std::mismatch(decoded->begin(), decoded->end(), expected.begin()).first - decoded->begin();
             const int p = i < size_t(kW * kH) ? 0 : i < size_t(kW * kH * 5 / 4) ? 1 : 2, w = p ? kW / 2 : kW;
@@ -369,7 +386,7 @@ int main(int argc, char **argv) {
     using bd::x264::Motion;
     // q-match targets the native encoder's average rate on the same sequence.
     const std::pair<const char *, bd::x264::EncoderOptions> encoders[] = {
-        {"native", {}},
+        {"native", {.quality = false}},
         {"quality", {.quality = true}},
         {"q-match", {.quality = true}},
         {"q-int", {.quality = true, .motion = Motion::Integer}},

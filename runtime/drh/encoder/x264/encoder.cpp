@@ -32,7 +32,7 @@ EncoderOptions OptionsFromEnvironment()
         .fastSearch = fastSearch && std::strcmp(fastSearch, "1") == 0,
         .disablePlanarPrediction = DefaultEnabled("DRCD_DISABLE_PLANAR_PREDICTION"),
         .gamepadQp = qp && !std::strcmp(qp, "28") ? 28 : qp && !std::strcmp(qp, "30") ? 30 : 32,
-        .quality = Is(std::getenv("RECOMP_DRH_ENCODER"), "quality"),
+        .quality = !Is(std::getenv("RECOMP_DRH_ENCODER"), "native"),
     };
     const char* motion = std::getenv("RECOMP_DRH_MOTION");
     if (Is(motion, "zero")) options.motion = Motion::Zero;

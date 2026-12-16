@@ -14,9 +14,9 @@ struct EncoderOptions
     bool fastSearch = false;
     bool disablePlanarPrediction = true;
     int gamepadQp = 32;
-    // The quality preset: motion search and rate control. Otherwise the encoder codes zero motion
-    // at the fixed gamepadQp.
-    bool quality = false;
+    // The quality preset (default): bounded motion search and rate control. Set false
+    // (RECOMP_DRH_ENCODER=native) to fall back to Barista's zero-motion fixed-QP preset.
+    bool quality = true;
     Motion motion = Motion::Subpel;
     int kbps = 8000;
 };

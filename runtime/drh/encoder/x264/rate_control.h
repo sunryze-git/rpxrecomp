@@ -16,25 +16,26 @@ namespace barista::drh::x264
 class RateControl
 {
 public:
-    // A secondary report has the pad decoding QP 24 streams but not QP 22 (DTRHnet, citing wozt's
-    // libdrc fork), so nothing goes below 24.
-    static constexpr int MinQp = 24, MaxQp = 46;
+    // Real Wii U console captures use QP 1..51 (mostly 12..24 on UI/Menu). Stopping at 14 lets clean
+    // scenes use the available link budget cleanly while staying well inside the [-26, 25] delta
+    // range from the implicit slice QP 32.
+    static constexpr int MinQp = 14, MaxQp = 46;
 
-    explicit RateControl(int kbps) : m_target(kbps * 1000.0 / 8 / 59.94) {}
+    explicit RateControl(int kbps) : m_target(std::max(kbps, 1) * 1000.0 / 8 / 59.94) {}
 
     void BeginFrame(bool idr)
     {
         m_idr = idr;
         // IDRs may exceed the average; the debt they leave is repaid slowly by later frames.
         m_budget = idr ? m_target * IdrBudget : std::max(m_target / 4, m_target - m_debt / 24);
-        int qp = 30;
+        int qp = 24;
         // Before the first P frame, guess a third of the IDR's size at the same quantizer.
         if (const double complexity = m_complexity[idr] ? m_complexity[idr] : m_complexity[1] / 3)
             qp = int(std::lround(32 + 6 * std::log2(complexity / m_budget)));
-        // Small steps between P frames: a quantizer that alternates is more visible than the
-        // rate error, and the row guard bounds a sudden rise in size.
+        // Step down slowly so quality settles smoothly without oscillating, but allow a slightly
+        // faster upward step if scene complexity jumps after a quiet low-QP frame.
         if (!idr && m_complexity[0])
-            qp = std::clamp(qp, m_lastQp[0] - 2, m_lastQp[0] + 2);
+            qp = std::clamp(qp, m_lastQp[0] - 2, m_lastQp[0] + 4);
         if (idr && m_complexity[0])
             qp = std::max(qp, m_lastQp[0] - 3);
         m_qp = std::clamp(qp, MinQp, MaxQp - 6);
@@ -45,9 +46,14 @@ public:
     int MacroblockQp(unsigned index, size_t bytes)
     {
         constexpr unsigned rowMbs = DrcVideoMacroblocksPerRow, rows = DrcVideoHeight / 16;
-        if (index && index % rowMbs == 0 && m_raise < 12 &&
-            bytes > m_budget * (1.5 * (index / rowMbs) / rows + 0.1))
-            m_raise += 2;
+        if (index && index % rowMbs == 0 && m_raise < 24)
+        {
+            const double progress = double(index / rowMbs) / rows;
+            if (bytes > m_budget * (1.5 * progress + 0.3))
+                m_raise = std::min(m_raise + 4, 24);
+            else if (bytes > m_budget * (1.5 * progress + 0.1))
+                m_raise = std::min(m_raise + 2, 24);
+        }
         const int qp = std::min(m_qp + m_raise, MaxQp);
         m_qpSum += qp;
         return qp;

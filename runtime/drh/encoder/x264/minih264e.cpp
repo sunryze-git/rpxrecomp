@@ -29,7 +29,7 @@ static int barista_minih264_macroblock_qp(H264E_persist_tag* enc)
 {
     using namespace barista::drh::x264;
     const auto* slice = static_cast<CabacSlice*>(enc->run_param.drh_cabac_context);
-    // MinQp..MaxQp keeps every mb_qp_delta within its [-26, 25] range.
+    // MinQp (14) from slice QP 32 and monotonic per-row raises (<= 24) keep mb_qp_delta in [-26, 25].
     return static_cast<RateControl*>(enc->run_param.drh_qp_context)->MacroblockQp(
         enc->mb.num, slice->BytePosition());
 }
@@ -84,5 +84,8 @@ static void barista_minih264_macroblock(H264E_persist_tag* enc, int cbpl, int cb
                     mb.chromaAc[plane * 4 + cell][i - 1] = blocks[cell].qv[scan[i]];
         }
     }
-    static_cast<CabacSlice*>(enc->run_param.drh_cabac_context)->Encode(mb, enc->rc.qp - enc->rc.prev_qp);
+    int qpDelta = enc->rc.qp - enc->rc.prev_qp;
+    if (qpDelta > 25) qpDelta -= 52;
+    else if (qpDelta < -26) qpDelta += 52;
+    static_cast<CabacSlice*>(enc->run_param.drh_cabac_context)->Encode(mb, qpDelta);
 }
