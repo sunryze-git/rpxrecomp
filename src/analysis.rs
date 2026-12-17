@@ -102,9 +102,9 @@ impl<'a> Program<'a> {
             let mut cases = Vec::new();
             if table_bases.contains(&table)
                 && !functions.contains(&table)
-                && self.computes_table(site, table)
+                && let Some(index) = self.computes_table(site, table)
             {
-                let limit = self.switch_bound(site).unwrap_or(u32::MAX);
+                let limit = self.switch_bound(site, index).unwrap_or(u32::MAX);
                 while (cases.len() as u32) < limit {
                     let addr = table + 4 * cases.len() as u32;
                     match self.word(addr).map(|w| ppc::flow(w, addr)) {
@@ -115,12 +115,12 @@ impl<'a> Program<'a> {
             }
             if !cases.is_empty() {
                 inline_tables.insert(table);
-            } else if let Some((base, indexed)) = self.offset_table_base(site) {
+            } else if let Some((base, index)) = self.offset_table_base(site) {
                 if let Some(targets) = tables.get(&base) {
                     matched.insert(base);
                     cases = targets.clone();
-                } else if indexed {
-                    cases = self.offset_table_cases(site, base).unwrap_or_default();
+                } else if let Some(reg) = index {
+                    cases = self.offset_table_cases(site, base, reg).unwrap_or_default();
                 }
             }
             if !cases.is_empty() {
@@ -139,20 +139,18 @@ impl<'a> Program<'a> {
 
     /// GHS moves an inline table's address, plus the scaled index, to CTR before its `bctr`. A
     /// virtual tail call loads its target instead, and the branch thunk after it is referenced
-    /// from elsewhere.
-    fn computes_table(&self, site: u32, table: u32) -> bool {
+    /// from elsewhere. Returns the address and register of the scaled index when found.
+    fn computes_table(&self, site: u32, table: u32) -> Option<Option<(u32, u32)>> {
         self.fall_through(site, 16)
             .find(|&(_, word)| word & 0xFC1F_FFFF == 0x7C09_03A6)
-            .is_some_and(|(at, mtctr)| self.holds(at, mtctr >> 21 & 31, table, 8))
+            .and_then(|(at, mtctr)| self.holds(at, mtctr >> 21 & 31, table, 8))
     }
 
     /// Whether `reg` at `addr` is `value` plus an index, from the additions, `lis`, `ori`, `mr` and
-    /// stack spills before it. The index is the other operand of an `add`, or the base of an
-    /// `addis` that completes `value`.
-    fn holds(&self, addr: u32, reg: u32, value: u32, depth: u32) -> bool {
-        let Some(depth) = depth.checked_sub(1) else {
-            return false;
-        };
+    /// stack spills before it. Returns `Some(index)` where `index` is the `(addr, reg)` of the
+    /// scaled index operand when present.
+    fn holds(&self, addr: u32, reg: u32, value: u32, depth: u32) -> Option<Option<(u32, u32)>> {
+        let depth = depth.checked_sub(1)?;
         for (at, word) in self.fall_through(addr, 256) {
             let (op, d, a, b, imm) = (
                 word >> 26,
@@ -166,19 +164,39 @@ impl<'a> Program<'a> {
                     let rest = value.wrapping_sub(imm as i16 as u32);
                     // addi with rA 0 adds to zero; addic adds to r0. An index folded into
                     // addi/addic can also complete the remaining low half after addis.
-                    return rest == 0 || !(op == 14 && a == 0) && self.holds(at, a, rest, depth);
+                    return if rest == 0 {
+                        Some((!(op == 14 && a == 0)).then_some((at, a)))
+                    } else if !(op == 14 && a == 0) {
+                        self.holds(at, a, rest, depth)
+                    } else {
+                        None
+                    };
                 }
                 // addis on the scaled index can complete the address.
                 15 if d == reg => {
                     let rest = value.wrapping_sub(imm << 16);
-                    return rest == 0 || a != 0 && self.holds(at, a, rest, depth);
+                    return if rest == 0 {
+                        Some((a != 0).then_some((at, a)))
+                    } else if a != 0 {
+                        self.holds(at, a, rest, depth)
+                    } else {
+                        None
+                    };
                 }
                 24 if a == reg && imm == 0 && d == reg => {}
                 24 if a == reg => {
-                    return imm & !value == 0 && self.holds(at, d, value & !imm, depth);
+                    return (imm & !value == 0)
+                        .then(|| self.holds(at, d, value & !imm, depth))
+                        .flatten();
                 }
                 31 if word & 0xFC00_03FE == 0x7C00_0214 && d == reg => {
-                    return self.holds(at, a, value, depth) || self.holds(at, b, value, depth);
+                    return if self.holds(at, a, value, depth).is_some() {
+                        Some(Some((at, b)))
+                    } else if self.holds(at, b, value, depth).is_some() {
+                        Some(Some((at, a)))
+                    } else {
+                        None
+                    };
                 }
                 31 if word & 0x7FE == 444 << 1 && a == reg && d == b => {
                     return self.holds(at, d, value, depth);
@@ -186,13 +204,13 @@ impl<'a> Program<'a> {
                 32 if d == reg && a == 1 => {
                     return self
                         .spilled_register(at, imm)
-                        .is_some_and(|(store, src)| self.holds(store, src, value, depth));
+                        .and_then(|(store, src)| self.holds(store, src, value, depth));
                 }
-                _ if ppc::gpr_writes(word) & 1 << reg != 0 => return false,
+                _ if ppc::gpr_writes(word) & 1 << reg != 0 => return None,
                 _ => {}
             }
         }
-        false
+        None
     }
 
     /// The `stw rS, offset(r1)` that last wrote the 4-byte stack slot at `offset`, stopping if
@@ -287,7 +305,7 @@ impl<'a> Program<'a> {
 
     /// `lwzx rX, rBase, rI; add rT, rX, rBase; mtctr rT; bctr`, or lwz
     /// through an already indexed pointer.
-    fn offset_table_base(&self, site: u32) -> Option<(u32, bool)> {
+    fn offset_table_base(&self, site: u32) -> Option<(u32, Option<u32>)> {
         let mtctr = self.word(site.checked_sub(4)?)?;
         let add = self.word(site.checked_sub(8)?)?;
         let load = self.word(site.checked_sub(12)?)?;
@@ -301,19 +319,29 @@ impl<'a> Program<'a> {
         if loaded != left && loaded != right || loaded == base {
             return None;
         }
-        let indexed = load & 0xFC00_07FF == 0x7C00_002E
-            && (base == load >> 16 & 31 || base == load >> 11 & 31);
-        if !indexed
+        let index = if load & 0xFC00_07FF == 0x7C00_002E {
+            let (la, lb) = (load >> 16 & 31, load >> 11 & 31);
+            if base == la {
+                Some(lb)
+            } else if base == lb && la != 0 {
+                Some(la)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if index.is_none()
             && !(load >> 26 == 32 && load & 0xFFFF == 0 && !self.rpx.relative_words.is_empty())
         {
             return None;
         }
-        Some((self.register_value(site - 12, base)?, indexed))
+        Some((self.register_value(site - 12, base)?, index))
     }
 
     /// Without relocations, require a guard and destinations close to the dispatch.
-    fn offset_table_cases(&self, site: u32, table: u32) -> Option<Vec<u32>> {
-        let count = self.switch_bound(site)?;
+    fn offset_table_cases(&self, site: u32, table: u32, index: u32) -> Option<Vec<u32>> {
+        let count = self.switch_bound(site, Some((site - 12, index)))?;
         let cases: Option<BTreeSet<u32>> = (0..count)
             .map(|n| {
                 let case = table.wrapping_add(self.data_word(table.wrapping_add(4 * n))?);
@@ -377,8 +405,9 @@ impl<'a> Program<'a> {
     /// The case count from the `cmplwi rX, N` guarding a switch. A guard is followed by a branch or
     /// return on the compare's own field that leaves the cases when the compare is above them:
     /// `bge` (less-than clear) leaves N cases, `bgt` (greater-than set) N + 1. Any other condition,
-    /// a counter or an unconditional branch is not a guard.
-    fn switch_bound(&self, site: u32) -> Option<u32> {
+    /// a counter or an unconditional branch is not a guard. When `index` is given, the compared
+    /// register must feed that switch index.
+    fn switch_bound(&self, site: u32, index: Option<(u32, u32)>) -> Option<u32> {
         (1..=16).find_map(|back| {
             let addr = site.checked_sub(4 * back)?;
             let word = self.word(addr)?;
@@ -386,6 +415,11 @@ impl<'a> Program<'a> {
             let branch = next >> 26 == 16 || next >> 26 == 19 && next >> 1 & 0x3FF == 16;
             let compare = word >> 26 == 10 && word & 0x0020_0000 == 0;
             if !compare || !branch || (next >> 18) & 7 != (word >> 23) & 7 {
+                return None;
+            }
+            if let Some((index_at, index_reg)) = index
+                && !self.guards_index(index_at, index_reg, addr, word >> 16 & 31)
+            {
                 return None;
             }
             // BO bit 0x10 ignores the condition and 0x04 clear decrements the counter.
@@ -397,6 +431,66 @@ impl<'a> Program<'a> {
                 _ => None,
             }
         })
+    }
+
+    /// Whether `cmp_reg` at `guard` feeds the switch index `reg` used at `index_at`.
+    fn guards_index(&self, index_at: u32, reg: u32, guard: u32, cmp_reg: u32) -> bool {
+        self.guards_index_depth(index_at, reg, guard, cmp_reg, 4)
+    }
+
+    fn guards_index_depth(
+        &self,
+        index_at: u32,
+        mut reg: u32,
+        guard: u32,
+        mut cmp_reg: u32,
+        depth: u8,
+    ) -> bool {
+        let mut passed_guard = guard > index_at;
+        let mut clobbered = 0u32;
+        for (at, word) in self.fall_through(guard.max(index_at), 32) {
+            if at >= index_at {
+                clobbered |= ppc::gpr_writes(word);
+                if at == index_at && reg == cmp_reg {
+                    return clobbered & (1 << cmp_reg) == 0;
+                }
+                continue;
+            }
+            if at == guard {
+                if reg == cmp_reg {
+                    return true;
+                }
+                passed_guard = true;
+                continue;
+            }
+            let writes = ppc::gpr_writes(word);
+            // Follow stack spill reloads (`lwz reg, d(r1)`) back to the stored register.
+            if depth > 0 && word >> 26 == 32 && word >> 21 & 31 == reg && word >> 16 & 31 == 1 {
+                if let Some((store_at, src)) = self.spilled_register(at, word & 0xFFFF) {
+                    return self.guards_index_depth(store_at, src, guard, cmp_reg, depth - 1);
+                }
+                return false;
+            }
+            if let Some(src) = index_source(word, reg) {
+                reg = src;
+                if passed_guard && reg == cmp_reg {
+                    return true;
+                }
+            } else if writes & (1 << reg) != 0 {
+                return false;
+            }
+            if passed_guard {
+                if let Some(src) = copy_source(word, cmp_reg) {
+                    cmp_reg = src;
+                    if reg == cmp_reg {
+                        return true;
+                    }
+                } else if writes & (1 << cmp_reg) != 0 {
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     fn seed_entries(&mut self, host_entries: &BTreeSet<u32>, inline_tables: &BTreeSet<u32>) {
@@ -514,6 +608,53 @@ impl<'a> Program<'a> {
     }
 }
 
+/// The register `word` copies into `reg` without changing its value (`mr`, zero-immediate `addi`/`ori`).
+fn copy_source(word: u32, reg: u32) -> Option<u32> {
+    let (op, d, a, b, imm) = (
+        word >> 26,
+        word >> 21 & 31,
+        word >> 16 & 31,
+        word >> 11 & 31,
+        word & 0xFFFF,
+    );
+    match op {
+        14 if d == reg && a != 0 && imm == 0 => Some(a),
+        24 if a == reg && imm == 0 => Some(d),
+        31 if a == reg && word & 0x7FE == 444 << 1 && d == b => Some(d),
+        _ => None,
+    }
+}
+
+/// The register `word` derives `reg` from when scaling, masking or copying a switch index.
+fn index_source(word: u32, reg: u32) -> Option<u32> {
+    let (op, d, a, b, imm) = (
+        word >> 26,
+        word >> 21 & 31,
+        word >> 16 & 31,
+        word >> 11 & 31,
+        word & 0xFFFF,
+    );
+    match op {
+        // rlwinm (slwi, clrlwi), andi.
+        21 | 28 if a == reg => Some(d),
+        // ori rA, rS, 0 (mr)
+        24 if a == reg && imm == 0 => Some(d),
+        // mulli rD, rA, imm
+        7 if d == reg => Some(a),
+        // addic/addic./addi/addis with zero immediate (copy)
+        12..=15 if d == reg && imm == 0 && !(matches!(op, 14 | 15) && a == 0) => Some(a),
+        // mr (or rA, rS, rS), extsb, extsh
+        31 if a == reg
+            && (word & 0x7FE == 444 << 1 && d == b || matches!(word >> 1 & 0x3FF, 922 | 954)) =>
+        {
+            Some(d)
+        }
+        // add rD, rA, rA (doubling)
+        31 if word & 0xFC00_03FE == 0x7C00_0214 && d == reg && a == b => Some(a),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,7 +670,7 @@ mod tests {
             switches: HashMap::new(),
             functions: Vec::new(),
         };
-        program.switch_bound(0x1000 + 4 * words.len() as u32)
+        program.switch_bound(0x1000 + 4 * words.len() as u32, None)
     }
 
     #[test]
@@ -977,5 +1118,170 @@ mod tests {
         // cmplwi r3, 2; bgt; cmplwi r4, 1; bltlr; cmplwi r4, 10; blelr
         assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_0001, 0x4D80_0020]), Some(3));
         assert_eq!(bound(&[0x2803_0002, 0x4181_0010, 0x2804_000A, 0x4C81_0020]), Some(3));
+    }
+
+    #[test]
+    fn bounds_check_on_another_register_does_not_truncate_inline_switch() {
+        const CMPLWI_R4_0: u32 = 0x2804_0000;
+        let forms: [(&str, u32, fn(u32) -> Vec<u32>); 8] = [
+            ("lis; slwi; addic; add", 0x0200_8020, |t| {
+                let lis = d_form(15, 0, 0, ha(t));
+                let addic = d_form(12, 0, 0, low(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    CMPLWI_R4_0,
+                    BGT,
+                    lis,
+                    SLWI_R3_R3_2,
+                    addic,
+                    ADD_R0_R3_R0,
+                    MTCTR_R0,
+                ]
+            }),
+            ("slwi into r0; add", 0x0200_8020, |t| {
+                let lis = d_form(15, 12, 0, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    CMPLWI_R4_0,
+                    BGT,
+                    lis,
+                    SLWI_R0_R3_2,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("addis; addi with zero high half", 0x1028, |t| {
+                let addis = d_form(15, 12, 3, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    CMPLWI_R4_0,
+                    BGT,
+                    SLWI_R3_R3_2,
+                    addis,
+                    addi,
+                    MTCTR_R12,
+                ]
+            }),
+            ("hoisted slwi before guard", 0x0200_8020, |t| {
+                let lis = d_form(15, 12, 0, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    SLWI_R0_R3_2,
+                    CMPLWI_R3_2,
+                    BGT,
+                    CMPLWI_R4_0,
+                    BGT,
+                    lis,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("spilled index reload keeps guard", 0x0200_8020, |t| {
+                let lis = d_form(15, 12, 0, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    CMPLWI_R3_2,
+                    BGT,
+                    0x9061_0008, // stw r3, 8(r1)
+                    0x8121_0008, // lwz r9, 8(r1)
+                    0x5520_103A, // slwi r0, r9, 2
+                    lis,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("copy into compared register keeps guard", 0x0200_8020, |t| {
+                let lis = d_form(15, 12, 0, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    0x7C64_1B78, // mr r4, r3
+                    0x2804_0002, // cmplwi r4, 2
+                    BGT,
+                    SLWI_R0_R3_2,
+                    lis,
+                    addi,
+                    ADD_R12_R12_R0,
+                    MTCTR_R12,
+                ]
+            }),
+            ("copy into compared register with hoisted in-place scale", 0x0200_8020, |t| {
+                let lis = d_form(15, 12, 0, ha(t));
+                let addi = d_form(14, 12, 12, low(t));
+                vec![
+                    0x7C64_1B78, // mr r4, r3
+                    SLWI_R3_R3_2,
+                    0x2804_0002, // cmplwi r4, 2
+                    BGT,
+                    lis,
+                    addi,
+                    0x7D8C_1A14, // add r12, r12, r3
+                    MTCTR_R12,
+                ]
+            }),
+            ("overwritten index ignores earlier guard", 0x0200_8020, |t| {
+                let lis = d_form(15, 0, 0, ha(t));
+                let addic = d_form(12, 0, 0, low(t));
+                vec![
+                    0x2803_0000, // cmplwi r3, 0
+                    BGT,
+                    0x8065_0000, // lwz r3, 0(r5)
+                    lis,
+                    SLWI_R3_R3_2,
+                    addic,
+                    ADD_R0_R3_R0,
+                    MTCTR_R0,
+                ]
+            }),
+        ];
+        for (name, table, words) in forms {
+            let (base, mut code) = switch_code(table, words);
+            // Put a fourth branch after the three cases for the guarded forms so falling back to
+            // an unbounded scan would over-collect it.
+            if name != "overwritten index ignores earlier guard" {
+                let blr = code.pop().unwrap();
+                code.push(0x4800_0004);
+                code.push(blr);
+            }
+            let mut rpx = Rpx::from_code(base, base, &code);
+            rpx.code_pointers.push(table);
+            let program = Program::analyze(&rpx, &BTreeSet::new());
+            let cases = program.switches.get(&(table - 4));
+            assert_eq!(cases, Some(&vec![table, table + 4, table + 8]), "{name}");
+        }
+    }
+
+    #[test]
+    fn bounds_check_on_another_register_does_not_truncate_offset_table() {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x2803_0002, // 0x1000: cmplwi r3, 2
+                0x4181_0024, // 0x1004: bgt 0x1028
+                0x2804_0000, // 0x1008: cmplwi r4, 0
+                0x4181_001C, // 0x100C: bgt 0x1028
+                0x5469_103A, // 0x1010: slwi r9, r3, 2
+                0x3D40_1000, // 0x1014: lis r10, 0x1000
+                0x7D2A_482E, // 0x1018: lwzx r9, r10, r9
+                0x7D29_5214, // 0x101C: add r9, r9, r10
+                0x7D29_03A6, // 0x1020: mtctr r9
+                ppc::BCTR,   // 0x1024: bctr
+                0x4E80_0020, // 0x1028: blr
+                0x4E80_0020, // 0x102C: blr
+                0x4E80_0020, // 0x1030: blr
+            ],
+        );
+        let base = 0x1000_0000;
+        rpx.add_data(base, &[0xF000_1028, 0xF000_102C, 0xF000_1030]);
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert_eq!(program.switches[&0x1024], [0x1028, 0x102C, 0x1030]);
     }
 }
