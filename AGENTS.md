@@ -17,6 +17,9 @@ instead of working around it.
 Use `upstream` on a fork or `origin` on a direct clone.
 
 - **Start a branch:** `git fetch <remote> && git switch -c <branch> <remote>/main --no-track`.
+  If `git worktree list` shows more than one entry, other sessions may share this checkout:
+  leave its branch alone and work in your own worktree instead, with
+  `git fetch <remote> && git worktree add -b <branch> ../rpxrecomp-<topic> <remote>/main --no-track`.
   Keep one scope per PR: related fixes or features toward one goal (for example, several
   PowerPC analysis fixes) go in one PR as logical commits. Unrelated work gets its own PR.
 - **Plans and backlog:** Keep an active scope's plan in `docs/plans/<scope>.md` on its branch.
