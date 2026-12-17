@@ -772,8 +772,9 @@ private:
                 Command command = commands_.front();
                 commands_.pop_front();
                 if (command.kind == Command::PairStop) {
+                    // Best effort: the pairing hostapd is stopped next whatever it answers.
                     std::string reply;
-                    control("WPS_CANCEL", reply);
+                    control("WPS_CANCEL", reply, 1, 200ms);
                     return "pair-stopped";
                 }
                 event("pair-failed busy");
@@ -802,15 +803,15 @@ private:
     }
 
     // One request on hostapd's control socket. The reply is never logged: it can carry the PIN.
-    bool control(const std::string &command, std::string &reply) {
+    bool control(const std::string &command, std::string &reply, int attempts = 8, std::chrono::milliseconds wait = 1s) {
         const std::string server = control_dir_ + "/" + opt_.interface;
         sockaddr_un local{}, remote{};
         local.sun_family = remote.sun_family = AF_UNIX;
         memcpy(local.sun_path, client_path_.c_str(), client_path_.size());
         memcpy(remote.sun_path, server.c_str(), server.size());
-        // Up to a second for the reply, cut short by a pair-stop or the end of the session.
+        // Up to `wait` for the reply, cut short by a pair-stop or the end of the session.
         auto answered = [&](int fd) {
-            for (auto end = Clock::now() + 1s; Clock::now() < end;) {
+            for (auto end = Clock::now() + wait; Clock::now() < end;) {
                 pollfd fds[3] = {{fd, POLLIN, 0}, {signals_, POLLIN, 0}, {link_, POLLIN, 0}};
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now()).count();
                 if (poll(fds, 3, std::max<int>(1, left)) <= 0) continue;
@@ -820,7 +821,7 @@ private:
             }
             return false;
         };
-        for (int attempt = 0; attempt < 8; ++attempt) {
+        for (int attempt = 0; attempt < attempts; ++attempt) {
             if (attempt && !pause(100ms)) return fail("cancelled");
             if (pair_stop_pending()) return fail("stopped");
             unlink(client_path_.c_str());
