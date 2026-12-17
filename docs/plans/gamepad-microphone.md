@@ -101,7 +101,7 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
 
 ## Chunks
 
-- [ ] 1. Transport and link: the astrm mic decode and queue, `set_microphone` and `take_microphone`
+- [x] 1. Transport and link: the astrm mic decode and queue, `set_microphone` and `take_microphone`
   (`runtime/drh_transport.*`, `runtime/drh_link.h`, `runtime/drh_backend.*`,
   `tests/drh_transport_test.cpp`). Load `test-driven-development`. Verify with
   `check-drh-transport check-drh-backend check-barista`.
@@ -131,12 +131,17 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
 - Plan approved 2026-12-17, with the hardware probe moved after chunk 2. The open questions got no answer, so the
   recommendations stand: gain ids 1-4 keep the stub's stored values and move to Later, and an open microphone
   without a pad delivers silence.
+- Chunk 1 `f6a05de`: astrm mic decode (format 6, mono, LE) into a 4000-sample queue, `Link::set_microphone` and
+  `take_microphone` (replacing `set_microphone_enabled`), Backend pass-through. `check-drh-transport check-drh-backend
+  check-barista check-input` and `make host` passed. Possible merge touch with #108: the reworded comment above
+  `set_camera_enabled` in `drh_transport.h`.
 
 ## Friction
 
 - The guard blocked `cp` with a shell variable in the path; a literal path worked.
 - The research subagent was blocked twice by `sed -i` and had to regenerate `nsysccr.s`, which the
   brief said was present. Compressed RPL sections defeat a plain `grep` for names.
+- The chunk 1 worker's first commit was blocked by the style hook because its grep pattern held a literal em dash.
 
 ## Later
 
