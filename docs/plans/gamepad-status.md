@@ -19,7 +19,7 @@ console reports them, and the GamePad commands that change nothing for good are 
 | 0xA1 battery | `(raw[0x49] >> 4) & 7` (point 9 X extra bits); byte 5 and the charging bit are unused |
 | 0xA2 micStatus | `(raw[0x4F] >> 4) & 0xF` |
 | 0xA3 slideVolumeEx | `raw[14]` scaled to 0..255 between EEPROM bytes 0x11A/0x11B (CRC16 LE at 0x11C, backup at 0x19A..0x19C, defaults 0x10/0xEF) |
-| 0x50 error | 0; a disconnected pad gives 0xFF and `*err = -2`, return 0 |
+| 0x50 error | 0 on success; the console gives 0xFF and `*err = -2` for a disconnected pad |
 
 vpadbase getters: headphone `(raw[4]>>5)&1`, IRC `raw[0x51]&3`, mic as above, message LED `(raw[0x4B]>>7)&1`,
 LCD `((raw[0x31]>>6)&1 | ((raw[0x37]>>6)&1)<<1) << 1 | (raw[0x4B]>>6)&1`, sensor bar `(raw[0x53]>>7)&1`,
@@ -29,20 +29,21 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 
 ## Done criteria
 
-1. `VPADRead` fills every field in the table above from the latest report of a physical pad, and reports
-   error 0xFF / -2 when the pad is configured but not connected. Proof: `make -C tests check-input` with
-   synthetic reports covering each field.
+1. `VPADRead` fills every field in the table above from the latest report of a physical pad. Without a
+   fresh report, input keeps flowing (keyboard and controller fallback) with the no-pad status defaults.
+   Proof: `make -C tests check-input` with synthetic reports covering each field.
 2. Without a physical pad (Barista, virtual pad) `VPADRead` reports battery 6 (full) and leaves the other
    new fields 0. Proof: `check-input`.
 3. The vpadbase getters listed above and `VPADGetLcdMode` return the console's values from the report.
    `VPADBASEGetHeadphoneStatus` is no longer a stub. Proof: `check-input`.
 4. Forwarded to the pad, with payload sizes from the nsysccr wrappers: SysSetMicrophoneMode,
    PerSetLcdCabc, PerSetVolumeOverride, PerGetVirtualSurroundParam, SysDrcDisplayMessage,
-   SysGetDrcCameraRegisterTable, SysGetDrcAppLaunchParameter, the TV remote and IR commands (5/0x11 to
-   5/0x13, 5/0x16 to 5/0x18). Proof: `make -C tests check-drh-backend` checks each route and size.
+   SysGetDrcCameraRegisterTable, SysGetDrcAppLaunchParameter and PerTvRemoteControl (5/0x16).
+   Proof: `make -C tests check-drh-backend` checks each route and size.
 5. Still refused: 0/x updates, reset and activation, service 1, 2/4..2/16, service 3 to the pad,
    manufacturing commands, shutdown 4/0x1a, 5/12, 5/13, 5/0x19 (brightness table), 5/0x1b (touch
-   calibration), 5/0x1e (clear TVii settings), and any unlisted command. Proof: `check-drh-backend`.
+   calibration), 5/0x1e (clear TVii settings), IR and TV remote setup (5/0x11 to 5/0x13, 5/0x17, 5/0x18:
+   arbitrary payloads, persistence unknown), and any unlisted command. Proof: `check-drh-backend`.
 6. VPADSetSensorBar, VPADSetAudioVolumeOverride, VPADSetTVMenuInvalid and VPADEnable/DisablePowerButton
    reach the pad through the same routes. Proof: `check-input` or `check-drh-backend`.
 7. `make -C tests check-drh-transport check-barista` and `make host` pass; `git diff --check` is clean.
@@ -63,13 +64,16 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 
 - Plan approved.
 - Chunk 1 `b1e405c`: report decode in `drh::Backend`, VPADRead fields, vpadbase getters, `VPADGetLcdMode`,
-  cached UIC EEPROM in the transport. The console stores the magnetometer as `x`, `-z`, `-y` (vpad
-  0x02005B74), not as the table above says. Barista keeps no raw report, so it takes the no-pad defaults.
+  cached UIC EEPROM in the transport. The magnetometer order `x`, `-z`, `-y` is from vpad 0x02005B74. Barista keeps no raw report, so it takes the no-pad defaults.
   `check-input check-drh-backend check-drh-transport check-barista` and `make host` passed.
 - Chunk 2 `b65d84b`, `81fa218`: 13 commands forwarded with nsysccr sizes (517 kSplit like NFC, 528 reply
   sized by the caller), VPAD sensor bar, volume override, TV menu and power button setters. Same checks
   passed. The wire service/method pairs come from the table, not the disassembly (nsysccr sends only the
   ioctl number).
+- Review (gpt-6.3-astra): IR accepted arbitrary payloads, TV remote setup persistence unproven, power
+  button seen only when queried and unlocked, the -2 disconnect path blocked fallback input.
+  Fixes `36bf62b` (refuse 517, 518, 519, 523, 524) and `0f841b8` (no -2 path, power button edge at every
+  report under a mutex, `pad_status()` removed). Same checks passed.
 - Open: console power-button long press, `VPADInit` not clearing the power-button flag, the vpadbase
   `*Setting` getters not recording sent settings.
 
@@ -82,3 +86,5 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 ## Later
 
 - Microphone and camera streams from the pad (separate scope).
+- Forward IR and TV remote setup once their operations and persistence are checked on a pad.
+- The console's disconnected error (0xFF, -2) without breaking keyboard and controller fallback.
