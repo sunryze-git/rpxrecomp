@@ -61,7 +61,9 @@ Helper (`tools/drh-radio`), one owner of the adapter as now:
   (made 0700 if missing); the existing file and an existing backup are opened without following links and must
   be root-owned regular files only root can write, else the save fails. Write a 0600 temporary file, fsync,
   rename over `credentials.conf`, fsync the directory. Copy the existing file once to
-  `credentials.conf.cafe-backup` first. A failed directory fsync reports `pair-failed`: the new file is in
+  `credentials.conf.cafe-backup` first: written to a temporary file, fsynced, then `link`ed into place, so it is
+  never partial and never replaced. An existing backup must hold a pairing, else the save stops and the saved
+  file stays the one good copy. A failed directory fsync reports `pair-failed`: the new file is in
   place but may not survive a power loss, and pairing again is harmless because the same AP MAC keeps its PSK. The same AP MAC keeps its SSID and PSK;
   unknown keys (`gamepad_name_*`) are kept, `gamepad_mac` is updated.
 - hostapd lines that contain the PSK or the PIN are withheld, as the PSK is now.
@@ -83,7 +85,10 @@ Cafe:
   picker (wireless interfaces from `/sys/class/net`) stores `drh.interface`; `RECOMP_DRH_INTERFACE` still wins.
 - One process holds the radio. The library's window lets its GamePad go (`gamepad.release` 1) before it starts a
   title's process and takes it back after the title ends, with the settings resent first. The title's
-  `drh::Radio::start` waits up to 20 s for a helper of another process to finish undoing its changes. `remote`
+  `drh::Radio::start` waits up to 20 s for a helper of this or another process to finish undoing its changes;
+  the GamePad's stop token cuts the wait short and keeps a helper (and its prompt) from starting, so destroying
+  a GamePad on the Qt thread never waits on it. Guest pairing results carry the token of the request that
+  started them; a stale result or one from Cafe's UI (token 0) does not end a newer guest request. `remote`
   forwards `gamepad_adapter` and `gamepad_pair` to the title and the title pushes its GamePad status and pairing
   (`Gamepad` message, checked every 250 ms, sent when changed), so Qt and System Settings drive one pairing flow.
   The resend order sends the adapter before `barista`, so the title's radio starts on the chosen adapter.
@@ -147,9 +152,16 @@ Cafe:
   Unverified: the helper's `pair-stop` during startup and the directory fsync failure (need root and an adapter),
   the hand-over with a real helper and polkit (each title launch asks again unless polkit keeps the
   authorization), and the panel changes on screen.
+- Second review fixes: bounded wait for the fake helper's mark; a cancellable helper wait with a check right
+  before the spawn; the backup published with `link` and checked to hold a pairing; pairing results tied to the
+  guest request's token; an interruptible hostapd control wait; a title's refusal cleared when its radio's
+  pairing changes; the helper's ownership refusal (`owners.h`) tested with programs named like Barista and the
+  helper. Same checks, `remote_test`, `preferences_test`, `make host` and 10 of 10 `check-drh-radio` runs passed.
+  Unverified: the interruptible control wait and the cancellation with a real pkexec.
 
 ## Friction
 
+- Second review: the reported mark check failure (3 of 5) did not reproduce here in 12 runs; fixed from the code.
 - Review fixes: `preferences_test` did not link with GCC 16 here (copy relocation against Qt's protected
   symbols) until `-fPIC`; the new `remote_test` needs it too.
 
