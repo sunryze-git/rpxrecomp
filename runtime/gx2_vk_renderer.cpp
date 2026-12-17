@@ -342,6 +342,20 @@ public:
         return c.recorder.finish(wait);
     }
     uint64_t completed_work() override { return graphics.device.completed(); }
+    uint64_t submitted_work() override { return graphics.device.last_submitted(); }
+    void request_stream_publish() override {
+        RenderGuard guard(render_lock);
+        if (existing_context()) context().resources.request_stream_publish();
+    }
+    bool has_pending_stream_publishes() override {
+        RenderGuard guard(render_lock);
+        auto *c = existing_context();
+        return c && c->resources.has_pending_stream_publishes();
+    }
+    void publish_completed_stream_outputs(uint64_t done) override {
+        RenderGuard guard(render_lock);
+        if (auto *c = existing_context()) c->resources.publish_completed_stream_outputs(done);
+    }
     std::optional<uint64_t> sample_occlusion(bool begin) override {
         RenderGuard guard(render_lock);
         return context().raster.sample_occlusion(begin);
@@ -421,7 +435,7 @@ public:
     }
     void invalidate_texture_cache() override {
         RenderGuard guard(render_lock);
-        if (auto *c = existing_context()) c->resources.invalidate(0,0);
+        if (auto *c = existing_context()) c->resources.invalidate_textures_only();
     }
     void begin_batch(bool pages_synced) override {
         RenderGuard guard(render_lock);

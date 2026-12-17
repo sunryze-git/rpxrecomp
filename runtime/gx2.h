@@ -245,6 +245,10 @@ struct Backend {
     virtual void store_surfaces(uint32_t, uint32_t) {}
     virtual uint64_t submit_work(bool) { return 0; }
     virtual uint64_t completed_work() { return 0; }
+    virtual uint64_t submitted_work() { return 0; }
+    virtual void request_stream_publish() {}
+    virtual bool has_pending_stream_publishes() { return false; }
+    virtual void publish_completed_stream_outputs(uint64_t) {}
     virtual void reset_occlusion() {}
     virtual std::optional<uint64_t> sample_occlusion(bool) { return {}; }
     virtual std::optional<OcclusionSample> queue_occlusion(bool) { return {}; }

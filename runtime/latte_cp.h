@@ -81,6 +81,12 @@ struct OcclusionSample {
     uint64_t (*resolve)(const std::shared_ptr<void> &) = nullptr;
 };
 
+struct StreamCallbacks {
+    void (*request)(){};
+    void (*publish)(uint64_t done){};
+    void (*saved)(uint32_t address, uint32_t size){};
+};
+
 class Processor {
 public:
     using DrawSink = void (*)(Processor &);
@@ -94,7 +100,7 @@ public:
     Processor(Map map, Clock clock, DrawSink draw_sink = nullptr, TextureInvalidate invalidate = nullptr);
     Processor(Map, Clock, DrawSink, TextureInvalidate, WaitWork, SampleOcclusion,
               SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr,
-              QueueOcclusion = nullptr);
+              QueueOcclusion = nullptr, StreamCallbacks = {});
     ~Processor();
     void set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> tracker);
     uint64_t display_list_hits() const { return list_hits; }
@@ -106,7 +112,7 @@ public:
     void recycle_submissions(std::vector<std::vector<uint8_t>> &pool);
     Result pump(unsigned budget);
     // A worker can combine several bursts and assign all deferred writes at its submission boundary.
-    Result run(unsigned budget);
+    Result run(unsigned budget, bool sync_pages = true);
     void assign_unsubmitted(uint64_t work);
     void submit_unsubmitted();
     uint32_t read(uint32_t offset) const;
@@ -160,6 +166,19 @@ public:
     void publish_completed_writes();
     void publish_completed_writes(uint64_t done);
     bool has_pending_writes() const { return pending_writes.load(std::memory_order_acquire); }
+    bool has_unsubmitted_writes() const { return unsubmitted_writes; }
+    struct StreamSaveRange {
+        uint32_t first{UINT32_MAX}, last{};
+        void add(uint32_t word) {
+            if (word < first) first = word;
+            if (word+3 > last) last = word+3;
+        }
+        bool overlaps(uint32_t address, uint32_t size) const {
+            return size && address <= last && uint64_t(address)+size > first;
+        }
+    };
+    StreamSaveRange stream_save_range() const { return stream_saves.load(std::memory_order_acquire); }
+    void resolve_stream_save(uint32_t address, uint32_t size);
     ColorTarget color_target(unsigned slot) const;
 
     uint64_t submitted = 0, retired = 0, draws = 0, syncs = 0, events = 0;
@@ -189,6 +208,9 @@ private:
     std::atomic<bool> list_writes{};
     bool lists_synced{};
     uint64_t synced_batch{};
+    void advance_batch(bool preserve_sync = true);
+    void note_guest_write(uint32_t address, uint32_t size);
+    void sync_surface(uint32_t control, uint32_t units, uint32_t base);
     void sync_display_lists();
     bool overlaps_shadow(const Cursor &) const;
     void lookup_display_list(Cursor &);
@@ -207,6 +229,7 @@ private:
     CompletedWork completed_work{};
     TextureCacheInvalidate invalidate_texture_cache{};
     QueueOcclusion queue_occlusion{};
+    StreamCallbacks stream_callbacks;
     struct Writeback {
         uint64_t work, data;
         uint32_t address, size, mode;
@@ -214,12 +237,21 @@ private:
         bool occlusion = false, occ_begin = false;
         std::shared_ptr<void> occ_state;
         uint64_t (*occ_resolve)(const std::shared_ptr<void> &) = nullptr;
+        bool stream_save{};
         // Bytes written to memory. An occlusion job's size covers only the first backend's
         // counter, so pending-write checks keep treating its begin and end as separate.
         uint32_t span() const { return occlusion ? kOcclusionSpan : size; }
+        bool overlaps(uint32_t addr, uint32_t bytes) const {
+            for (unsigned i = 0; i < (occlusion ? kRenderBackends : 1); ++i) {
+                const uint64_t first = uint64_t(address)+16*i;
+                if (size && first < uint64_t(addr)+bytes && addr < first+size) return true;
+            }
+            return false;
+        }
     };
     mutable std::mutex wb_lock;
     std::atomic<bool> pending_writes{false};
+    std::atomic<StreamSaveRange> stream_saves{};
     std::atomic<bool> pending_interrupts{false};
     std::atomic<bool> pending_wb_interrupts{false};
     Queue<Writeback> writebacks;
@@ -233,6 +265,7 @@ private:
     void writeback(const Writeback &);
     void push_interrupt(uint32_t source);
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
+    bool forward_writeback_u32(uint32_t address, uint32_t mode, uint32_t &value);
     // Writebacks waiting for kNextSubmission. Only the command processor's thread queues or assigns them.
     bool unsubmitted_writes = false;
     void wait_for_gpu();

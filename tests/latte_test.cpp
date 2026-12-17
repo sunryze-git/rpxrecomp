@@ -309,6 +309,29 @@ void volatile_lists(ListFixture &f) {
     assert(!cp.display_list_compiles() && !f.watched(0xC000));
 }
 
+void list_sync_boundaries(ListFixture &f) {
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const auto n = put(0x12000,{0xC0012D00,3,2});
+    for (int i = 0; i < 2; ++i) {
+        submit(cp,{0xC0023200,0x12000,0,n});
+        assert(cp.run(20) == Result::Idle);
+    }
+    assert(f.watched(0x12000));
+    submit(cp,{0xC0034300,0x08800000,0xFFFFFF,0,0, 0xC0034300,0x08800000,1,0x170,0,
+               0xC0033D00,0x17002,0x40000,7,0, 0xC0053C00,0,0,0,0,0,1,
+               0xC0023200,0x12000,0,n});
+    assert(cp.run(1) == Result::Busy && cp.static_pages_synced());
+    auto scans = f.writes.scan_count();
+    while (cp.run(1,false) == Result::Busy) assert(cp.static_pages_synced());
+    assert(!cp.error && cp.static_pages_synced() && f.writes.scan_count() == scans);
+    assert(cp.display_list_hits() == 1 && cp.last_draw.count == 3);
+    put(0x12004,{8});
+    submit(cp,{0xC0034300,0x08800000,1,0x120,0, 0xC0023200,0x12000,0,n});
+    assert(cp.run(20,false) == Result::Idle && cp.last_draw.count == 8);
+    assert(f.writes.scan_count() == scans+1 && cp.display_list_invalidations() == 1);
+}
+
 void display_list_cache() {
     ListFixture f;
     f.writes.publish({4095,2});
@@ -320,6 +343,7 @@ void display_list_cache() {
         suspended_lists(f);
         assert(f.pages.tracked_static_ranges().empty());
         published_lists(f);
+        list_sync_boundaries(f);
         list_bypasses(f);
         volatile_lists(f);
     }
@@ -523,6 +547,57 @@ void stream_offsets() {
     assert(cp.submit({ram, n * 4}, 0, stamp) && cp.pump(10) == Result::Fault);
     assert(load(0x910) == 0x01020304 && cp.read(0x28AFC) == 19);
 }
+void stream_forwarding() {
+    static uint64_t submissions, completed;
+    static unsigned requests;
+    latte::Processor cp(map,clock_value,nullptr,nullptr,[] { assert(false); },nullptr,
+        [](bool) { return ++submissions; },[] { return completed; },nullptr,
+        [](bool) -> std::optional<latte::OcclusionSample> { return latte::OcclusionSample{latte::kNextSubmission,7}; },
+        {[] { ++requests; }});
+    const uint32_t expected[3][3] = {{0x11223344,0x22114433,0x44332211},
+                                     {0x22114433,0x11223344,0x33441122},
+                                     {0x44332211,0x33441122,0x11223344}};
+    for (unsigned dst = 0; dst < 3; ++dst) {
+        for (unsigned src = 0; src < 3; ++src) {
+            cp.write(0x8960,0x11223344);
+            put(0x900,{0xDEADBEEF});
+            submit(cp,{0xC0033D00,0x902,0x40000,0xBAD,0,
+                       0xC0043400,7,0x900|dst,0,0,0, 0xC0043400,4,0,0,0x900|src,0,
+                       0xC0043B00,1,0x900|src,0,0x28B2C/4,0});
+            assert(cp.run(20) == Result::Idle && !submissions && cp.has_pending_writes());
+            assert(cp.read(0x28ADC) == expected[dst][src] && cp.read(0x28B2C) == expected[dst][src]);
+            assert(load(0x900) == 0xDEADBEEF);
+            cp.assign_unsubmitted(++completed);
+            cp.publish_completed_writes(completed);
+            assert(load(0x900) == expected[dst][2]);
+        }
+    }
+    assert(requests == 9);
+    // A newer overlapping 64-bit write, clock or query must block forwarding an older word.
+    for (auto control : {0u,0x50000u}) {
+        completed = submissions;
+        submit(cp,{0xC0033D00,0x906,0x40000,0xBAD,0, 0xC0033D00,0x902,control,7,42,
+                   0xC0043B00,1,control ? 0x902u : 0x906u,0,0x28B2C/4,0});
+        assert(cp.run(20) == Result::Waiting);
+        completed = submissions;
+        assert(cp.run(20) == Result::Idle && cp.read(0x28B2C) == (control ? 0x55667788u : 42u));
+    }
+    submit(cp,{0xC0024600,0x115,0x942,0, 0xC0043400,4,0,0,0x952,0});
+    assert(cp.run(20) == Result::Waiting);
+    completed = submissions;
+    assert(cp.run(20) == Result::Idle && !cp.read(0x28ADC));
+
+    latte::Processor shadow(map,clock_value,nullptr,nullptr,[] { completed = submissions; },nullptr,
+                            [](bool) { return ++submissions; },[] { return completed; });
+    shadow.write(0x8960,19);
+    submit(shadow,{0xC0012800,0x80000010,0x80000010, 0xC0036400,0x400,0,0,1,
+                   0xC0043400,7,0x402,0,0,0, 0xC0016C00,0,0xBEEF,
+                   0xC0043B00,1,0x402,0,0x28B2C/4,0});
+    assert(shadow.pump(20) == Result::Idle);
+    shadow.publish_completed_writes(submissions);
+    assert(shadow.read(0x28B2C) == 0xBEEF && load(0x400) == 0xBEEF);
+}
+
 void ring_wrap() {
     latte::Processor cp(map, clock_value);
     std::vector<uint8_t> padding(65530 * 4);
@@ -773,6 +848,7 @@ int main() {
     context_shadow();
     idle_load();
     stream_offsets();
+    stream_forwarding();
     ring_wrap();
     invalid({0xC0033D00, 2}); // truncated
     invalid({0xC0002A00, 4, 0xC0022E00, 3, 1, 0x10000}); // missing final halfword

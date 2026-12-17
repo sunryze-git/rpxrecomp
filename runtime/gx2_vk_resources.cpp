@@ -2265,6 +2265,7 @@ void Resources::set_stream_range(StreamOutBuffer &buf, TextureSpan span) {
     }
     buf.written = span;
     buf.gpu_dirty = span.size != 0;
+    if (!buf.gpu_dirty) buf.publish_requested = false;
     if (buf.gpu_dirty) {
         page_table.add_flag_range(span.addr,span.size,PageKind::StreamOut);
         ++stream_out.dirty;
@@ -2287,6 +2288,22 @@ TextureSpan Resources::stream_write_span(const Binding &binding, TextureSpan out
     return output;
 }
 
+const Resources::Intervals &Resources::live_stream_ranges(const StreamOutBuffer &buf) {
+    auto &keep = stream_out.keep;
+    keep = buf.dirty_ranges;
+    auto include = [&](const Intervals &parts) {
+        for (auto [first,last] : parts.ranges)
+            keep.add(intersect(buf.span(),{first,uint32_t(last-first)}));
+    };
+    include(buf.dynamic_ranges);
+    for (const auto &copy : stream_out.pending_copies()) {
+        if (!overlaps(copy.written,buf.span())) continue;
+        include(copy.dirty_ranges);
+        include(copy.dynamic_ranges);
+    }
+    return keep;
+}
+
 bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
     auto *buf = stream_buffer(span);
     if (buf) {
@@ -2298,9 +2315,7 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
                 const auto *guest = mapped_memory(buf->guest_base,buf->size);
                 if (!guest) throw std::invalid_argument("unmapped stream buffer");
                 // Preserve live exports when only a neighboring page or a stride gap changed.
-                auto &keep = stream_out.keep;
-                keep = buf->dirty_ranges;
-                for (auto [first,last] : buf->dynamic_ranges.ranges) keep.add({first,uint32_t(last-first)});
+                const auto &keep = live_stream_ranges(*buf);
                 uint64_t cursor = buf->guest_base;
                 auto seed = [&](uint64_t end) {
                     if (cursor >= end) return;
@@ -2358,15 +2373,22 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
         if (!overlaps(span,old->span())) continue;
         stream_out.preserve(base,*old);
         if (old->gpu_dirty) {
+            next.publish_requested |= old->publish_requested;
             if (!copied) stream_barrier();
             copied = true;
             recorder.retain(old->storage);
             const auto range = old->written;
-            VkBufferCopy region{range.addr-base,range.addr-span.addr,range.size};
-            vkCmdCopyBuffer(recorder.commands(),old->storage->handle,next.storage->handle,1,&region);
+            auto copy_old = [&](uint32_t first, uint64_t bytes) {
+                VkBufferCopy region{first-base,first-span.addr,bytes};
+                vkCmdCopyBuffer(recorder.commands(),old->storage->handle,next.storage->handle,1,&region);
+            };
+            if (old->seeded && page_table.range_max_dirty_epoch(base,old->size) <= old->synced_epoch)
+                copy_old(range.addr,range.size);
+            else
+                for (auto [first,last] : live_stream_ranges(*old).ranges) copy_old(first,last-first);
             if (!old->dynamic_ranges.ranges.empty()) {
-                region.srcOffset += old->size;
-                region.dstOffset += span.size;
+                VkBufferCopy region{VkDeviceSize(old->size)+range.addr-base,
+                                    VkDeviceSize(span.size)+range.addr-span.addr,range.size};
                 vkCmdCopyBuffer(recorder.commands(),old->storage->handle,next.storage->handle,1,&region);
             }
             for (auto part : old->dirty_ranges.parts()) next.dirty_ranges.add(part);
@@ -2455,7 +2477,98 @@ void Resources::stream_written(TextureSpan span, uint32_t stride, uint64_t words
     ++stream_out.epoch;
 }
 
+void Resources::request_stream_publish() {
+    for (auto &[base,buf] : stream_out.buffers) {
+        if (!buf->gpu_dirty || buf->empty() || buf->publish_requested) continue;
+        // A pressure submit may already have closed the producer's command buffer.
+        if (!recorder.is_recording()) recorder.commands();
+        stream_out.preserve(base,*buf);
+        buf->publish_requested = true;
+    }
+}
+
+void Resources::queue_stream_copies() {
+    if (!stream_out.dirty) return;
+    for (auto &[base,buf] : stream_out.buffers) {
+        if (!buf->publish_requested || !buf->gpu_dirty || buf->empty()) continue;
+        if (!stream_out.recording) stream_barrier();
+        const size_t index = stream_out.pending+stream_out.recording;
+        if (index == stream_out.copies.size()) stream_out.copies.emplace_back();
+        auto &copy = stream_out.copies[index];
+        static_cast<StreamWrites &>(copy) = *buf;
+        copy.guest_base = base;
+        copy.has_markers = !copy.dynamic_ranges.ranges.empty();
+        const auto span = copy.written;
+        const VkDeviceSize offset = span.addr-base;
+        const Recorder::BufferRead reads[]{{buf->storage->handle,offset,span.size},
+                                           {buf->storage->handle,offset+buf->size,span.size}};
+        recorder.retain(buf->storage);
+        recorder.copy_buffers_async(std::span(reads).first(copy.has_markers ? 2 : 1),copy.staging);
+        ++stream_out.recording;
+    }
+}
+
+bool Resources::stream_copy_pending(TextureSpan span) {
+    return std::ranges::any_of(stream_out.pending_copies(),[&](const auto &copy) {
+        return !copy.empty() && overlaps(span,copy.written);
+    });
+}
+
+void Resources::publish_stream_bytes(StreamWrites &output, const uint8_t *bytes) {
+    const auto span = output.written;
+    const auto *markers = bytes+span.size;
+    for (auto [start,end] : output.dynamic_ranges.ranges) {
+        for (uint64_t p = start; p < end;) {
+            const uint64_t next = std::min(end,(p+4)&~uint64_t{3});
+            if (markers[(p-span.addr)&~uint64_t{3}])
+                output.dirty_ranges.add({uint32_t(p),uint32_t(next-p)});
+            p = next;
+        }
+    }
+    if (auto *guest = mapped_memory(span.addr,span.size)) {
+        for (auto [first,last] : output.dirty_ranges.ranges) {
+            const auto offset = first-span.addr;
+            std::memcpy(guest+offset,bytes+offset,last-first);
+        }
+        writes.publish(span);
+        invalidate_textures(span.addr,span.size);
+        if (latte::current_submission()) record_baseline(span);
+    }
+    output.clear();
+}
+
+void Resources::publish_completed_stream_outputs(uint64_t completed) {
+    auto copies = stream_out.pending_copies();
+    size_t done = 0;
+    for (auto &copy : copies) {
+        if (copy.submission > completed) break;
+        ++done;
+        if (copy.empty()) continue;
+        auto *buf = stream_buffer(copy.written);
+        const bool current = buf && buf->seeded &&
+            page_table.range_max_dirty_epoch(buf->guest_base,buf->size) <= buf->synced_epoch;
+        const size_t bytes = copy.written.size * (copy.has_markers ? 2ull : 1ull);
+        publish_stream_bytes(copy,recorder.completed_copy(*copy.staging,bytes));
+        if (current) buf->synced_epoch = writes.current_epoch();
+        if (buf && !buf->seeded && buf->empty() && !stream_copy_pending(buf->span())) set_stream_range(*buf,{});
+    }
+    if (done) {
+        std::rotate(copies.begin(),copies.begin()+done,copies.end());
+        stream_out.pending -= done;
+    }
+}
+
 bool Resources::materialize_stream_outputs(std::span<const TextureSpan> ranges) {
+    auto needed = [&](TextureSpan span) {
+        return ranges.empty() || std::ranges::any_of(ranges,[&](TextureSpan s) { return overlaps(s,span); });
+    };
+    uint64_t wait = 0;
+    for (const auto &copy : stream_out.pending_copies())
+        if (!copy.empty() && needed(copy.written)) wait = copy.submission;
+    if (wait) {
+        recorder.wait_for(wait);
+        publish_completed_stream_outputs(wait);
+    }
     if (!stream_out.dirty) return false;
     if (!ranges.empty() && std::ranges::none_of(ranges,[&](TextureSpan s) {
         return page_table.range_has_flag(s.addr,s.size,PageKind::StreamOut);
@@ -2463,9 +2576,8 @@ bool Resources::materialize_stream_outputs(std::span<const TextureSpan> ranges) 
     std::vector<StreamOutBuffer *> buffers;
     std::vector<Recorder::BufferRead> reads;
     for (auto &[base,buf] : stream_out.buffers) {
-        if (!buf->gpu_dirty || (!ranges.empty() && std::ranges::none_of(ranges,[&](TextureSpan s) {
-            return overlaps(s,buf->written);
-        }))) continue;
+        if (!buf->gpu_dirty || buf->empty() || !needed(buf->written)) continue;
+        buf->publish_requested = false;
         buffers.push_back(buf);
         reads.push_back({buf->storage->handle,buf->written.addr-base,buf->written.size});
         if (!buf->dynamic_ranges.ranges.empty())
@@ -2474,46 +2586,26 @@ bool Resources::materialize_stream_outputs(std::span<const TextureSpan> ranges) 
     if (reads.empty()) return false;
     auto bytes = recorder.readback_buffers(reads,ReadbackReason::StreamOut);
     for (auto *buf : buffers) {
-        const auto span = buf->written;
-        if (!buf->dynamic_ranges.ranges.empty()) {
-            const auto *markers = bytes.data()+span.size;
-            for (auto [start,end] : buf->dynamic_ranges.ranges) {
-                for (uint64_t p = start; p < end;) {
-                    const uint64_t next = std::min(end,(p+4)&~uint64_t{3});
-                    if (markers[(p-span.addr)&~uint64_t{3}])
-                        buf->dirty_ranges.add({uint32_t(p),uint32_t(next-p)});
-                    p = next;
-                }
-            }
-        }
-        if (auto *guest = mapped_memory(span.addr,span.size)) {
-            for (auto [first,last] : buf->dirty_ranges.ranges) {
-                const auto offset = first-span.addr;
-                std::memcpy(guest+offset,bytes.data()+offset,last-first);
-            }
-            writes.publish(span);
-            invalidate_textures(span.addr,span.size);
-            if (latte::current_submission()) record_baseline(span);
-        }
-        bytes = bytes.subspan(span.size * (buf->dynamic_ranges.ranges.empty() ? 1ull : 2ull));
-        buf->dirty_ranges.ranges.clear();
-        buf->dynamic_ranges.ranges.clear();
-        set_stream_range(*buf,{});
+        const size_t size = buf->written.size * (buf->dynamic_ranges.ranges.empty() ? 1ull : 2ull);
+        publish_stream_bytes(*buf,bytes.data());
+        bytes = bytes.subspan(size);
+        if (!stream_copy_pending(buf->span())) set_stream_range(*buf,{});
     }
     return true;
 }
 
 void Resources::stream_cpu_write(TextureSpan span, const std::function<void()> &consume) {
+    for (auto &copy : stream_out.pending_copies())
+        if (overlaps(copy.written,span)) copy.remove(span);
     if (stream_out.buffers.empty()) return;
     bool partial = false;
     for (auto &[base,buf] : stream_out.buffers) {
         if (!overlaps(buf->span(),span)) continue;
         buf->seeded = false;
         if (buf->gpu_dirty && overlaps(buf->written,span)) {
-            buf->dirty_ranges.remove(span);
-            buf->dynamic_ranges.remove(span);
-            if (buf->dirty_ranges.ranges.empty() && buf->dynamic_ranges.ranges.empty()) set_stream_range(*buf,{});
-            else partial = true;
+            buf->remove(span);
+            if (!buf->empty()) partial = true;
+            else if (!stream_copy_pending(buf->span())) set_stream_range(*buf,{});
         }
     }
     // CPU claims survive command-buffer rollback.
@@ -2521,11 +2613,11 @@ void Resources::stream_cpu_write(TextureSpan span, const std::function<void()> &
         auto &old = stream_out.backups[index];
         if (!overlaps(old.span(),span)) continue;
         old.seeded = false;
-        old.dirty_ranges.remove(span);
-        old.dynamic_ranges.remove(span);
-        if (old.dirty_ranges.ranges.empty() && old.dynamic_ranges.ranges.empty()) {
+        old.remove(span);
+        if (old.empty() && !stream_copy_pending(old.span())) {
             old.written = {};
             old.gpu_dirty = false;
+            old.publish_requested = false;
         }
     }
     if (partial) {
@@ -2558,7 +2650,7 @@ void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
 
 void Resources::reload_stream(std::span<const TextureSpan> ranges) {
     for (auto span : ranges) if (span.size) stream_cpu_write(span,{});
-    bump_batch();
+    bump_batch(false);
     if (latte::current_submission())
         for (auto span : ranges) record_baseline(span);
     for (auto span : ranges) if (span.size) invalidate(span.addr,span.size);
@@ -2707,10 +2799,27 @@ TextureView Resources::dummy(abi::ViewClass type) {
 Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem,&page_table) {
     for (auto &row : native_bc_cache) row.fill(-1);
     recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
-    recorder.on_before_wait([this] { return materialize_stream_outputs(); });
+    recorder.on_before_submit([this] { queue_stream_copies(); });
+    recorder.on_before_wait([this] {
+        if (stream_out.dirty && std::ranges::any_of(stream_out.buffers,[](const auto &entry) {
+            return entry.second->publish_requested;
+        })) recorder.finish(false);
+        return materialize_stream_outputs();
+    });
 }
 
 void Resources::finish_recording(bool submitted) {
+    if (submitted) {
+        // Other recorders share the timeline. Commit only the queue's actual signal value.
+        for (size_t i = 0; i < stream_out.recording; ++i) {
+            auto &copy = stream_out.copies[stream_out.pending++];
+            copy.submission = recorder.submitted_work();
+            auto &buf = stream_out.buffers.at(copy.guest_base);
+            buf.clear();
+            buf.publish_requested = false;
+        }
+    }
+    stream_out.recording = 0;
     if (stream_out.used) {
         for (auto [base,index] : stream_out.previous) {
             auto &old = stream_out.backups[index];
@@ -2771,7 +2880,10 @@ void Resources::finish_recording(bool submitted) {
 
 void Resources::detach_watches() {
     recorder.on_before_wait({});
+    recorder.on_before_submit({});
+    stream_out.pending = stream_out.recording = 0;
     if (display_lists) {
+        display_lists->detached.store(true,std::memory_order_release);
         display_lists.reset();
         page_table.clear_display_lists();
     }
@@ -3124,6 +3236,11 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
         }
     } else if (key.size && (!batch_epoch || entry->checked_batch != batch_epoch)) {
         bool synced = static_pages_synced;
+        if (batch_epoch && entry->tracked && !static_pages_attempted) {
+            static_pages_synced = writes.sync_tracked_static_pages();
+            static_pages_attempted = true;
+            synced = static_pages_synced;
+        }
         if (!batch_epoch && entry->tracked) writes.written(span,nullptr,&synced);
         if (!entry->tracked || !synced || page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
             entry->validated_epoch = writes.current_epoch();
@@ -4388,8 +4505,14 @@ void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &key
     }
 }
 
-void Resources::invalidate(uint32_t address, uint32_t bytes) {
-    bump_batch();
+void Resources::invalidate(uint32_t address, uint32_t bytes, bool published) {
+    bool rescan = !bytes;
+    if (bytes && !published && page_table.range_has_flag(address,bytes,PageKind::StaticGeom)) {
+        bool ok = false;
+        if (writes.is_available()) writes.written({address,bytes},nullptr,&ok);
+        rescan = !ok;
+    }
+    bump_batch(rescan);
     invalidate_textures(address,bytes);
 }
 
@@ -4452,7 +4575,7 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
         writes.publish({address,bytes});
         stream_cpu_write({address,bytes},consume);
     }
-    invalidate(address,bytes);
+    invalidate(address,bytes,published && bytes);
     const TextureSpan range{address,bytes};
     if (bytes) {
         color_index.find(range,changed_colors);
@@ -4678,10 +4801,11 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
 
 void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     writes.publish({address,bytes});
-    bump_batch();
+    bump_batch(false);
     clear_target_mru();
     page_table.reset_dynamic(address,bytes);
     const TextureSpan bucket{address,bytes};
+    for (auto &copy : stream_out.pending_copies()) copy.remove(bucket);
     stream_out.buffers.erase_if([&](uint32_t base, StreamOutBuffer &buf) {
         auto it = stream_out.previous.find(base);
         auto *old = it == stream_out.previous.end() ? nullptr : &stream_out.backups[it->second];

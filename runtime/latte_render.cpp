@@ -227,7 +227,13 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
     return true;
 }
 
-void resolve_box(const Processor &cp) {
+void resolve_surface_saves(Processor &cp, const gx2::Surface &surface) {
+    const auto saves = cp.stream_save_range();
+    if (saves.overlaps(surface.image,surface.image_size)) cp.resolve_stream_save(surface.image,surface.image_size);
+    if (saves.overlaps(surface.mipmaps,surface.mipmap_size)) cp.resolve_stream_save(surface.mipmaps,surface.mipmap_size);
+}
+
+void resolve_box(Processor &cp) {
     // SPECIAL_RESOLVE_BOX reads CB0 and writes CB1 even with only target mask 0 set.
     auto src = cp.color_target(0), dst = cp.color_target(1);
     auto found = surfaces->targets.find(src.address);
@@ -247,6 +253,8 @@ void resolve_box(const Processor &cp) {
         (br & 0x3FFF) < w || ((br >> 16) & 0x3FFF) < h ||
         corner(0, 0) || corner(0, 1) || corner(1, 1) || corner(2, 0) != w || corner(3, 0) || corner(3, 1) != h)
         return unsupported("box resolve rectangle", dst.format);
+    resolve_surface_saves(cp,source);
+    resolve_surface_saves(cp,dest);
     if (!gx2::renderer().resolve_color(source, dest, uint32_t(w), uint32_t(h)))
         return unsupported("box resolve source", src.format);
     surfaces->targets[dst.address] = dest;
@@ -318,6 +326,8 @@ void render_draw(Processor &cp) {
                      color.format, dst_slice ? 5 : 1, dst_slice + 1)) return unsupported("depth copy layout", color.format);
         uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
         std::array<uint32_t,4> rect{tl & 0x3FFF, (tl >> 16) & 0x3FFF, br & 0x3FFF, (br >> 16) & 0x3FFF};
+        resolve_surface_saves(cp,src);
+        resolve_surface_saves(cp,dst);
         if (!gx2::renderer().copy_depth(src, src_slice, dst, dst_slice, db_render & 12, rect))
             unsupported("unavailable depth copy source", db_format);
         return;
@@ -678,6 +688,16 @@ void render_draw(Processor &cp) {
     if (old_fetch != s.fetch_shader || old_size != shaders.fs_size) dirty.vs_regs = true;
     if (!s.vertex_shader || (!s.pixel_shader && (d.pixel || (!enabled && !gs_mode) || stream.rasterize)) || (d.fetch && !s.fetch_shader))
         return unsupported("shader range", d.primitive);
+    const auto saves = cp.stream_save_range();
+    auto resolve_save = [&](uint32_t address, uint32_t bytes) {
+        if (saves.overlaps(address,bytes)) cp.resolve_stream_save(address,bytes);
+    };
+    if (saves.last) {
+        resolve_save(s.fetch_shader,shaders.fs_size);
+        resolve_save(s.vertex_shader,shaders.vs_size);
+        resolve_save(s.pixel_shader,shaders.ps_size);
+        if (indices) resolve_save(indices,index_width*d.count);
+    }
     if (dirty.raster) {
         s.draw_state_gen = s.program_gen = gen;
         dirty.clip = dirty.viewport = true;
@@ -921,6 +941,7 @@ void render_draw(Processor &cp) {
                          uint32_t(depth.image), word, flags, cp.reg(0x282D0), cp.reg(0x282D4));
                 sf.logged_depth_clear = true;
             }
+            resolve_surface_saves(cp,depth);
             gx2::renderer().clear_depth_words(depth, word, s.depth_buffer.view_first_slice);
             return;
         }
@@ -1086,6 +1107,32 @@ void render_draw(Processor &cp) {
     shaders.ps_loops = cp.loop_constants(false);
     shaders.vs_borders = cp.border_colors(true);
     shaders.ps_borders = cp.border_colors(false);
+    if (saves.last) {
+        auto buffers = [&](const auto &bindings) {
+            for (const auto &b : bindings) resolve_save(b.addr,b.size);
+        };
+        auto textures = [&](const auto &textures, const auto &set) {
+            for (size_t i = 0; i < std::size(textures); ++i)
+                if (set[i]) resolve_surface_saves(cp,textures[i].surface);
+        };
+        for (unsigned i = 0; i < 8; ++i)
+            if (s.color_set[i]) resolve_surface_saves(cp,s.color_buffers[i].surface);
+        if (s.depth_set) resolve_surface_saves(cp,s.depth_buffer.surface);
+        buffers(s.attrib_buffers);
+        buffers(s.vertex_blocks);
+        buffers(s.pixel_blocks);
+        textures(s.vertex_textures,s.vertex_texture_set);
+        textures(s.pixel_textures,s.pixel_texture_set);
+        if (enabled) buffers(stream.buffers);
+        if (gs) {
+            resolve_save(gs->es,gs->es_size);
+            resolve_save(gs->gs,gs->gs_size);
+            resolve_save(gs->input.addr,gs->input.size);
+            resolve_save(gs->output.addr,gs->output.size);
+            buffers(gs->blocks);
+            textures(gs->textures,gs->texture_set);
+        }
+    }
     uint32_t index_type = (d.index_type & 1) | (((d.index_type >> 2) & 3) << 2);
     gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, sf.index_offset, d.instances, d.immediate);
     if (enabled || gs_mode) {
@@ -1120,7 +1167,7 @@ void present_osscreen(uint32_t page) {
     if (active) gx2::renderer().swap();
 }
 
-bool present_scans() {
+bool present_scans(Processor &cp) {
     bool changed = false;
     avm::ScanBuffer scans[2];
     if (!avm::scan_buffers(scans)) return false;
@@ -1146,6 +1193,7 @@ bool present_scans() {
             }
             continue;
         }
+        resolve_surface_saves(cp,s);
         gx2::renderer().scan_surface(s, static_cast<display::Output>(i), scan.width, scan.height);
         surfaces->flips[i] = scan.flips;
         changed = true;
@@ -1155,8 +1203,8 @@ bool present_scans() {
 
 void swap_frame() { gx2::renderer().swap(); }
 
-void present() {
-    if (present_scans()) swap_frame();
+void present(Processor &cp) {
+    if (present_scans(cp)) swap_frame();
 }
 
 void invalidate_textures(uint32_t address, uint32_t size) {
@@ -1172,6 +1220,21 @@ void invalidate_texture_cache() {
 
 uint64_t submit_work(bool wait) { return surfaces->rendered ? gx2::renderer().submit_work(wait) : 0; }
 uint64_t completed_work() { return gx2::renderer().completed_work(); }
+uint64_t submitted_work() { return gx2::renderer().submitted_work(); }
+void request_stream_publish() {
+    if (surfaces->rendered) gx2::renderer().request_stream_publish();
+}
+bool has_pending_stream_publishes() {
+    return surfaces->rendered && gx2::renderer().has_pending_stream_publishes();
+}
+void publish_completed_stream_outputs(uint64_t done) {
+    if (surfaces->rendered) gx2::renderer().publish_completed_stream_outputs(done);
+}
+StreamCallbacks stream_callbacks() {
+    return {request_stream_publish,publish_completed_stream_outputs,[](uint32_t address, uint32_t size) {
+        if (surfaces->rendered) gx2::renderer().invalidate(gx2::kInvalidateCpu,address,size);
+    }};
+}
 void wait_work() { submit_work(true); }
 bool speculative_retirement() { return gx2::vk::speculative_retirement(); }
 std::optional<uint64_t> sample_occlusion(bool begin) {

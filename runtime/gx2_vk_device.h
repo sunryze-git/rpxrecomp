@@ -73,7 +73,7 @@ bool hidden_by_environment(std::string_view name);
 class Device {
     Device() = default;
     std::mutex queue_lock;
-    uint64_t submitted = 0;
+    std::atomic<uint64_t> submitted{0};
     VkDebugUtilsMessengerEXT messenger{};
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger{};
     VkSemaphore timeline{};
@@ -255,6 +255,7 @@ public:
     VkResult present(const VkPresentInfoKHR &info);
     void wait(uint64_t value) const;
     uint64_t completed() const;
+    uint64_t last_submitted() const { return submitted.load(std::memory_order_acquire); }
     VkResult idle() noexcept;
 };
 

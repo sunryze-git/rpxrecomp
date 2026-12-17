@@ -55,15 +55,16 @@ public:
     static void check(ReadbackReason);
 };
 
+struct ReadbackBuffer;
+
 // A readback recorded and submitted without a wait. Its bytes are ready once that submission retires.
 class PendingReadback {
-    struct Buffer;
     Device &device;
-    std::shared_ptr<Buffer> buffer;
+    std::shared_ptr<ReadbackBuffer> buffer;
     uint64_t submission;
     size_t bytes;
     friend class Recorder;
-    PendingReadback(Device &, std::shared_ptr<Buffer>, uint64_t submission, size_t bytes);
+    PendingReadback(Device &, std::shared_ptr<ReadbackBuffer>, uint64_t submission, size_t bytes);
 public:
     ~PendingReadback();
     PendingReadback(const PendingReadback &) = delete;
@@ -201,6 +202,7 @@ private:
     std::function<bool()> has_draws;
     std::function<void()> discard_draws;
     std::function<void(bool)> finish_resources;
+    std::function<void()> before_submit;
     std::function<bool()> before_wait;
     Slot &prepare();
     Slot &begin();
@@ -230,6 +232,8 @@ public:
     // holds exclusive access to the process during the drain and pool change.
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
+    uint64_t submitted_work() const { return last_submission; }
+    void wait_for(uint64_t value) { wait_for(value,activity.wait_ns); }
     bool is_recording() const { return recording; }
     // Like descriptors, streamed slices expire when their command slot is submitted or discarded.
     uint64_t upload_epoch() const { return recording ? desc_epoch : 0; }
@@ -276,6 +280,8 @@ public:
                       std::span<const uint8_t>, std::shared_ptr<const void> host_owner = {});
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes, ReadbackReason reason);
     struct BufferRead { VkBuffer buffer; VkDeviceSize offset, size; };
+    void copy_buffers_async(std::span<const BufferRead>, std::shared_ptr<ReadbackBuffer> &);
+    const uint8_t *completed_copy(const ReadbackBuffer &, size_t bytes);
     // The returned mapping lasts until the next command slot is prepared.
     std::span<const uint8_t> readback_buffers(std::span<const BufferRead>, ReadbackReason);
     void host_visible(VkBuffer, VkDeviceSize offset, VkDeviceSize bytes);
@@ -340,6 +346,7 @@ public:
         discard_draws = std::move(discard);
     }
     void on_resource_completion(std::function<void(bool)> finish) { finish_resources = std::move(finish); }
+    void on_before_submit(std::function<void()> hook) { before_submit = std::move(hook); }
     void on_before_wait(std::function<bool()> sync) { before_wait = std::move(sync); }
     uint64_t submit(VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
                     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);

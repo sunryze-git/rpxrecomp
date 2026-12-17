@@ -1041,7 +1041,7 @@ uint64_t Device::submit(VkCommandBuffer commands, VkSemaphore acquired, VkSemaph
     semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     std::array signals{semaphore, semaphore};
     signals[0].semaphore = timeline;
-    signals[0].value = submitted + 1;
+    signals[0].value = submitted.load(std::memory_order_relaxed) + 1;
     signals[1].semaphore = finished;
     semaphore.semaphore = acquired;
     semaphore.value = wait_value;
@@ -1054,7 +1054,7 @@ uint64_t Device::submit(VkCommandBuffer commands, VkSemaphore acquired, VkSemaph
     submit.signalSemaphoreInfoCount = finished ? 2 : 1;
     submit.pSignalSemaphoreInfos = signals.data();
     check(queue_submit2(graphics, 1, &submit, {}), "submit commands");
-    return ++submitted;
+    return submitted.fetch_add(1, std::memory_order_release) + 1;
 }
 
 VkResult Device::present(const VkPresentInfoKHR &info) {
