@@ -1,5 +1,6 @@
 // vpad and padscore: the GamePad, fed by the window. No other controllers are connected. Only the
 // process that holds the foreground gets samples.
+#include "drh_backend.h"
 #include "iosu.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -123,6 +124,13 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
+    // A physical GamePad that is not sending reports is disconnected (vpad.rpl error 0xFF, -2).
+    const auto report = drh::Backend::get().pad_report();
+    if (report && !report->live) {
+        st8(status + 0x50, 0xFF);
+        if (error) st32(error, uint32_t(-2));
+        RETURN(0);
+    }
     const auto [pad, motion, stylus] = g_input.controller.read();
     uint32_t buttons = g_input.buttons | pad.buttons;
     uint32_t &previous = *g_previous_buttons;
@@ -139,6 +147,19 @@ HLE(VPADRead) {
     stf32(status + 0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
     stf32(status + 0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
     write_motion(status, motion);
+    // vpad.rpl 0x02005B74 copies the magnetometer as x, -z, -y. Without a pad the battery is full.
+    if (report) {
+        st32(status + 0x90, report->headphones);
+        stf32(status + 0x94, float(report->magnet[0]));
+        stf32(status + 0x98, float(-report->magnet[2]));
+        stf32(status + 0x9C, float(-report->magnet[1]));
+        st8(status + 0xA0, report->slide_volume);
+        st8(status + 0xA1, report->battery);
+        st8(status + 0xA2, report->mic);
+        st8(status + 0xA3, report->slide_volume_ex);
+    } else {
+        st8(status + 0xA1, 6);
+    }
     previous = buttons;
     // The same sample goes into the raw and both filtered touch entries.
     TouchData touch{};

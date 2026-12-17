@@ -7,6 +7,7 @@
 // wire service and method numbers of /dev/ccr_cdc on WiiUBrew. Commands that update firmware, write the
 // GamePad's EEPROM, reboot or shut it down, change its Wi-Fi keys, or that are not in the table never
 // leave the host.
+#include "drh/motion_calibration.h"
 #include "drh_backend.h"
 #include "runtime.h"
 #include <algorithm>
@@ -336,6 +337,53 @@ Backend::PadStatus Backend::pad_status() const {
     if (!use.link) return {true, std::nullopt, 0, 0};
     LinkStatus status = use.link->status();
     return {status.associated && status.ready, status.battery, status.power_status, status.volume};
+}
+
+// The slide volume limits: the EEPROM record at 0x11A, else its backup at 0x19A, else the defaults.
+static std::pair<uint8_t, uint8_t> slide_volume_limits(std::span<const uint8_t> eeprom) {
+    if (eeprom.size() == 0x300) {
+        for (size_t at : {0x11A, 0x19A}) {
+            auto record = eeprom.subspan(at, 4);
+            if (barista::drh::calibration_detail::HasValidCrc(record)) return {record[0], record[1]};
+        }
+    }
+    return {0x10, 0xEF};
+}
+
+Backend::PadReport Backend::decode_report(std::span<const uint8_t> report, std::span<const uint8_t> eeprom) {
+    PadReport out;
+    if (report.size() < 128) return out;
+    const uint8_t *p = report.data();
+    out.live = true;
+    out.headphones = (p[4] >> 5) & 1;
+    out.power_button = p[4] & 2;
+    out.slide_volume = p[14];
+    out.battery = (p[0x49] >> 4) & 7;
+    out.mic = (p[0x4F] >> 4) & 0xF;
+    out.irc = p[0x51] & 3;
+    out.message_led = p[0x4B] >> 7;
+    out.lcd = uint8_t((((p[0x31] >> 6) & 1) | (((p[0x37] >> 6) & 1) << 1)) << 1 | ((p[0x4B] >> 6) & 1));
+    out.sensor_bar = p[0x53] >> 7;
+    out.troll_invalid = (p[0x53] >> 6) & 1;
+    out.video_streaming = (p[0x53] >> 2) & 0xF;
+    out.volume_override = p[0x54] & 1;
+    auto [low, high] = slide_volume_limits(eeprom);
+    int v = p[14];
+    out.slide_volume_ex = v <= low ? 0 : v >= high ? 255 : (v - low) * 255 / (high - low);
+    for (int i = 0; i < 3; i++) {
+        int32_t sample = p[30 + 2 * i] | (p[31 + 2 * i] << 8) | (p[76 + i] << 16);
+        out.magnet[i] = (sample ^ 0x800000) - 0x800000;
+    }
+    return out;
+}
+
+std::optional<Backend::PadReport> Backend::pad_report() const {
+    Use use(*this);
+    if (!use.link) return std::nullopt;
+    std::chrono::milliseconds age{};
+    auto report = use.link->input(&age);
+    if (!report || age > std::chrono::seconds(1)) return PadReport{};
+    return decode_report(*report, use.link->eeprom());
 }
 
 // Input report byte 80: the NFC status in its low nibble, the TV menu button at 0x10 (console.md 4.4).

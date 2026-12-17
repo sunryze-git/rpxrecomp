@@ -50,6 +50,7 @@ public:
     void command(std::vector<uint8_t> packet, std::chrono::milliseconds timeout,
                  std::function<void(CdcReply)> done) override;
     std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *age = nullptr) const override;
+    std::vector<uint8_t> eeprom() const override;
 
     // The access point reports the station joining or leaving. Leaving resets the protocol state.
     void set_associated(bool associated);

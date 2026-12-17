@@ -68,6 +68,8 @@ public:
                          std::function<void(CdcReply)> done) = 0;
     // The latest 128-byte input report, and how long ago it arrived.
     virtual std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *age = nullptr) const = 0;
+    // The GamePad's 768-byte UIC EEPROM as the link read it, or empty before it has.
+    virtual std::vector<uint8_t> eeprom() const { return {}; }
 };
 
 } // namespace drh

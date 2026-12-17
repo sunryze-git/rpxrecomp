@@ -87,6 +87,20 @@ public:
     };
     PadStatus pad_status() const;
 
+    // What vpad and vpadbase decode from a 128-byte input report (vpad.rpl 0x02002A88, vpadbase.rpl 0x0200371C).
+    struct PadReport {
+        bool live = false;  // a report under a second old; otherwise every field is 0
+        uint8_t headphones = 0, mic = 0, battery = 0, slide_volume = 0, slide_volume_ex = 0, irc = 0;
+        uint8_t message_led = 0, lcd = 0, sensor_bar = 0, troll_invalid = 0, video_streaming = 0;
+        uint8_t volume_override = 0;
+        bool power_button = false;
+        int32_t magnet[3] = {};  // signed 24-bit samples, from bytes 30, 32 and 34 (each with 76, 77, 78)
+    };
+    // `eeprom` is the UIC EEPROM, or empty. A report under 128 bytes decodes as not live.
+    static PadReport decode_report(std::span<const uint8_t> report, std::span<const uint8_t> eeprom);
+    // The physical GamePad's latest report; nullopt for the virtual one.
+    std::optional<PadReport> pad_report() const;
+
     // Settings shared with the HLE.
     uint32_t pairing_state() const { return kPairingFinished; }
     uint32_t lcd_power() const { return lcd_power_; }

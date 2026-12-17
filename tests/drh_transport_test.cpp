@@ -269,6 +269,7 @@ void test_commands() {
     // The transport read the UIC configuration and answered the UVC/UAC keepalive on its own.
     assert(pad.saw([](const Query &q) { return is_internal(q, 5, 6); }));
     assert(pad.saw([](const Query &q) { return q.query_type == 1; }));
+    until([&] { return transport.eeprom().size() == 0x300; });
     auto seen = pad.seen();
 
     // Four steps: query, ack, reply, reply ack. The transport assigns the txid and matches on it.

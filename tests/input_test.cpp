@@ -15,6 +15,8 @@ void log_line(const char *, ...) {}
 void sched_enter() {}
 void sched_leave() {}
 uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { abort(); }
+uint64_t g_os_time = 0;
+uint64_t os_time() { return g_os_time; }
 UcDb &ucdb() {
     static UcDb db("");
     return db;
@@ -40,6 +42,157 @@ uint32_t call(ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) {
     std::copy(args.begin(), args.end(), &cpu.r[3]);
     fn(&cpu);
     return cpu.r[3];
+}
+
+// A GamePad that holds one input report and one EEPROM.
+class PadLink : public drh::Link {
+public:
+    std::optional<std::vector<uint8_t>> report;
+    std::chrono::milliseconds age{0};
+    std::vector<uint8_t> memory;
+    drh::LinkStatus status() const override { return {true, true, true, uint8_t(3), 1, 5}; }
+    void command(std::vector<uint8_t>, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
+        done({drh::kCdcTimeout, {}});
+    }
+    std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *a) const override {
+        if (a) *a = age;
+        return report;
+    }
+    std::vector<uint8_t> eeprom() const override { return memory; }
+};
+
+static void put_eeprom_record(std::vector<uint8_t> &eeprom, size_t at, uint8_t lo, uint8_t hi, bool valid = true) {
+    uint16_t crc = 0xffff;
+    for (uint8_t byte : {lo, hi}) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
+    }
+    eeprom[at] = lo;
+    eeprom[at + 1] = hi;
+    eeprom[at + 2] = uint8_t(crc) ^ !valid;
+    eeprom[at + 3] = crc >> 8;
+}
+
+static void test_pad_status() {
+    Process process;
+    tls_process = &process;
+    uint8_t memory[1024]{};
+    process.mem = ppc_mem = memory;
+    constexpr uint32_t out = 512, tick = 0x300, pressed = 0x304;
+    auto read = [&](int32_t *error = nullptr) {
+        st32(0x2F0, 0x12345678);
+        uint32_t n = call(impl_VPADRead, {0, out, 1, 0x2F0});
+        if (error) *error = int32_t(ld32(0x2F0));
+        return n;
+    };
+
+    // The virtual GamePad: a full battery, nothing else.
+    assert(read() == 1 && memory[out + 0xA1] == 6);
+    for (uint32_t o : {0x90u, 0x94u, 0x98u, 0x9Cu}) assert(!ld32(out + o));
+    assert(!memory[out + 0xA0] && !memory[out + 0xA2] && !memory[out + 0xA3] && !memory[out + 0x50]);
+    assert(call(impl_VPADBASEGetHeadphoneStatus, {0}) == 0 && call(impl_VPADBASEGetMicStatus, {0}) == 0);
+    assert(call(impl_VPADBASEGetLCDStatus, {0}) == 1);
+    st32(0x310, 0xAAAAAAAA);
+    assert(call(impl_VPADGetLcdMode, {0, 0x310}) == 0 && ld32(0x310) == 1);
+
+    PadLink pad;
+    pad.memory.assign(0x300, 0);
+    put_eeprom_record(pad.memory, 0x11A, 0x20, 0xC0);
+    drh::Backend::get().set_link(&pad);
+    // A pad that sent no report is disconnected.
+    int32_t error = 0;
+    assert(read(&error) == 0 && error == -2 && memory[out + 0x50] == 0xFF);
+    pad.report = std::vector<uint8_t>(128, 0);
+    pad.age = std::chrono::seconds(2);
+    assert(read(&error) == 0 && error == -2 && memory[out + 0x50] == 0xFF);
+    assert(call(impl_VPADBASEGetHeadphoneStatus, {0}) == 0);
+
+    auto &r = *pad.report;
+    pad.age = std::chrono::milliseconds(10);
+    r[4] = 0x20;
+    r[14] = 0x80;
+    r[0x49] = 0x30 | 0x0F;
+    r[0x4F] = 0x50 | 0x0A;
+    r[30] = 0x10, r[31] = 0x02, r[76] = 0;
+    r[32] = 0xFF, r[33] = 0xFF, r[77] = 0xFF;
+    r[34] = 0x05, r[35] = 0, r[78] = 0;
+    assert(read(&error) == 1 && error == 0 && memory[out + 0x50] == 0);
+    assert(ld32(out + 0x90) == 1);
+    assert(ldf32(out + 0x94) == 528 && ldf32(out + 0x98) == -5 && ldf32(out + 0x9C) == 1);
+    assert(memory[out + 0xA0] == 0x80 && memory[out + 0xA1] == 3 && memory[out + 0xA2] == 5);
+    assert(memory[out + 0xA3] == (0x80 - 0x20) * 255 / (0xC0 - 0x20));
+    r[76] = 0x80;
+    read();
+    assert(ldf32(out + 0x94) == float(0x800210 - 0x1000000));
+    // Slide volume at and beyond the EEPROM limits.
+    r[14] = 0x20;
+    read();
+    assert(memory[out + 0xA3] == 0);
+    r[14] = 0xC0;
+    read();
+    assert(memory[out + 0xA3] == 255);
+    // A bad record falls back to the backup copy, then to the defaults.
+    r[14] = 0x80;
+    put_eeprom_record(pad.memory, 0x11A, 0x20, 0xC0, false);
+    put_eeprom_record(pad.memory, 0x19A, 0x40, 0xC0);
+    read();
+    assert(memory[out + 0xA3] == (0x80 - 0x40) * 255 / (0xC0 - 0x40));
+    put_eeprom_record(pad.memory, 0x19A, 0x40, 0xC0, false);
+    read();
+    assert(memory[out + 0xA3] == (0x80 - 0x10) * 255 / (0xEF - 0x10));
+    pad.memory.clear();
+    read();
+    assert(memory[out + 0xA3] == (0x80 - 0x10) * 255 / (0xEF - 0x10));
+
+    // The getters.
+    r[4] = 0x20;
+    r[0x51] = 0xFE;
+    r[0x4F] = 0x30;
+    r[0x4B] = 0x80;
+    r[0x31] = 0, r[0x37] = 0;
+    r[0x53] = 0x80 | (9 << 2);
+    r[0x54] = 0xFE | 1;
+    assert(call(impl_VPADBASEGetHeadphoneStatus, {0}) == 1 && call(impl_VPADBASEGetIRCStatus, {0}) == 2);
+    assert(call(impl_VPADBASEGetMicStatus, {0}) == 3 && call(impl_VPADBASEGetMessageLEDStatus, {0}) == 1);
+    assert(call(impl_VPADBASEGetSensorBarStatus, {0}) == 1 && call(impl_VPADBASEGetTrollInvalidStatus, {0}) == 0);
+    assert(call(impl_VPADBASEGetVideoStreamingStatus, {0}) == 9 && call(impl_VPADBASEGetVolumeOverrideStatus, {0}) == 1);
+    r[0x53] = 0x40;
+    r[0x54] = 0;
+    assert(call(impl_VPADBASEGetSensorBarStatus, {0}) == 0 && call(impl_VPADBASEGetTrollInvalidStatus, {0}) == 1);
+    assert(call(impl_VPADBASEGetVideoStreamingStatus, {0}) == 0 && call(impl_VPADBASEGetVolumeOverrideStatus, {0}) == 0);
+    // LCD: bit 1 from byte 0x31, bit 2 from byte 0x37, bit 0 from byte 0x4B bit 6.
+    auto lcd = [&](uint8_t a, uint8_t b, uint8_t c) {
+        r[0x31] = a, r[0x37] = b, r[0x4B] = c;
+        return call(impl_VPADBASEGetLCDStatus, {0});
+    };
+    assert(lcd(0x40, 0, 0) == 2 && lcd(0, 0x40, 0) == 4 && lcd(0x40, 0x40, 0x40) == 7 && lcd(0, 0, 0x40) == 1);
+    auto mode = [&](uint8_t a, uint8_t b, uint8_t c) {
+        lcd(a, b, c);
+        st32(0x310, 0xAAAAAAAA);
+        uint32_t result = call(impl_VPADGetLcdMode, {0, 0x310});
+        assert(result == 0 || result == UINT32_MAX);
+        return result ? UINT32_MAX : ld32(0x310);
+    };
+    assert(mode(0x40, 0, 0) == 0 && mode(0, 0x40, 0) == 1 && mode(0, 0, 0x40) == 0xFF && mode(0x40, 0x40, 0) == UINT32_MAX);
+    // The power button: the tick of the press, and whether it is held.
+    r[4] = 0;
+    g_os_time = 1000;
+    st32(tick, 7);
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 0);
+    r[4] = 2;
+    g_os_time = 2000;
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 1 && ld32(tick) == 2000);
+    g_os_time = 2500;
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 1 && ld32(tick) == 2000);
+    r[4] = 0;
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 0);
+
+    drh::Backend::get().set_link(nullptr);
+    assert(read() == 1 && memory[out + 0xA1] == 6);
 }
 
 int main() {
@@ -220,4 +373,5 @@ int main() {
     assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-104));
     call(impl_CCRSysWlSetWorkarea, {0});
     assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));
+    test_pad_status();
 }

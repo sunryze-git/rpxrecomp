@@ -72,13 +72,56 @@ HLE_UNLOCKED(VPADStopMotor) {
     if (ARG(0) == 0) g_input.rumble.stop();
 }
 
-HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(0); }
+// The vpadbase status getters decode the physical GamePad's latest input report (vpadbase.rpl
+// 0x02001D48 to 0x02001F68). A GamePad that is not sending reports gives 0; the virtual one has nothing to report.
+static uint32_t report_field(uint8_t drh::Backend::PadReport::*field) {
+    auto report = drh_backend().pad_report();
+    return report ? (*report).*field : 0;
+}
+HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(report_field(&drh::Backend::PadReport::headphones)); }
+HLE_UNLOCKED(VPADBASEGetMicStatus) { RETURN(report_field(&drh::Backend::PadReport::mic)); }
+HLE_UNLOCKED(VPADBASEGetMessageLEDStatus) { RETURN(report_field(&drh::Backend::PadReport::message_led)); }
+HLE_UNLOCKED(VPADBASEGetIRCStatus) { RETURN(report_field(&drh::Backend::PadReport::irc)); }
+HLE_UNLOCKED(VPADBASEGetSensorBarStatus) { RETURN(report_field(&drh::Backend::PadReport::sensor_bar)); }
+HLE_UNLOCKED(VPADBASEGetTrollInvalidStatus) { RETURN(report_field(&drh::Backend::PadReport::troll_invalid)); }
+HLE_UNLOCKED(VPADBASEGetVideoStreamingStatus) { RETURN(report_field(&drh::Backend::PadReport::video_streaming)); }
+HLE_UNLOCKED(VPADBASEGetVolumeOverrideStatus) { RETURN(report_field(&drh::Backend::PadReport::volume_override)); }
+// The tick of the last press seen and whether the button is down. vpad polls the report; a press shorter
+// than the program's own polling goes unseen.
+HLE_UNLOCKED(VPADBASEGetPowerButtonPressStatus) {
+    static std::atomic<uint32_t> press_tick{0};
+    static std::atomic<bool> held{false};
+    auto report = drh_backend().pad_report();
+    bool down = report && report->power_button;
+    if (down && !held.exchange(true)) press_tick = uint32_t(os_time());
+    else if (!down) held = false;
+    if (ARG(1)) st32(ARG(1), press_tick);
+    if (ARG(2)) st32(ARG(2), down);
+}
 HLE_UNLOCKED(VPADSetLcdMode) {
     if (ARG(0)) RETURN(-1);
     drh_backend().set_lcd_power(uint8_t(ARG(1)));
     RETURN(0);
 }
-HLE_UNLOCKED(VPADBASEGetLCDStatus) { RETURN(drh_backend().lcd_power()); }
+HLE_UNLOCKED(VPADBASEGetLCDStatus) {
+    auto report = drh_backend().pad_report();
+    RETURN(report ? report->lcd : drh_backend().lcd_power());
+}
+// vpad.rpl 0x02005AFC: bit 0 gives 0xFF, bits 1 and 2 give 0 or 1. The virtual GamePad has the mode the program set.
+HLE_UNLOCKED(VPADGetLcdMode) {
+    auto report = drh_backend().pad_report();
+    if (!report) {
+        if (ARG(1)) st32(ARG(1), drh_backend().lcd_power());
+        RETURN(0);
+    }
+    uint32_t mode;
+    if (report->lcd & 1) mode = 0xFF;
+    else if ((report->lcd & 6) == 2) mode = 0;
+    else if ((report->lcd & 6) == 4) mode = 1;
+    else RETURN(-1);
+    if (ARG(1)) st32(ARG(1), mode);
+    RETURN(0);
+}
 HLE_UNLOCKED(VPADBASEIsInit) { RETURN(1); }
 HLE_UNLOCKED(VPADBASEGetTVMenuStatus) { RETURN(drh_backend().tv_menu()); }
 HLE_UNLOCKED(VPADGetTVMenuStatus) { impl_VPADBASEGetTVMenuStatus(c); }

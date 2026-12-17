@@ -213,6 +213,7 @@ struct Transport::Impl {
     std::vector<uint8_t> report;
     Clock::time_point report_at{};
     MotionCalibration calibration;
+    std::vector<uint8_t> eeprom;
 
     mutable std::mutex clock_mutex;
     barista::drh::MonitorTsfClock monitor_clock;
@@ -355,6 +356,7 @@ struct Transport::Impl {
             std::lock_guard guard(data_mutex);
             report.clear();
             calibration = {};
+            eeprom.clear();
         }
         refresh_uic = true;
         brightness_done = 0;
@@ -567,6 +569,7 @@ struct Transport::Impl {
             {
                 std::lock_guard guard(data_mutex);
                 calibration = calibration_data;
+                eeprom.assign(response.begin() + 16, response.end());
             }
             if (!std::exchange(uic_seen, true)) log_line("GamePad: UIC configuration synchronized");
         } else if (kind == Kind::Lcd) {
@@ -748,6 +751,11 @@ uint32_t Transport::timestamp_us() const {
 barista::drh::MotionCalibration Transport::motion_calibration() const {
     std::lock_guard guard(impl_->data_mutex);
     return impl_->calibration;
+}
+
+std::vector<uint8_t> Transport::eeprom() const {
+    std::lock_guard guard(impl_->data_mutex);
+    return impl_->eeprom;
 }
 
 TransportStats Transport::stats() const {
