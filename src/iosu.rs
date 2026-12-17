@@ -443,6 +443,10 @@ impl<'a> Program<'a> {
                     break;
                 }
                 if prev.popped >> r & 1 != 0 || prev.text == saved_lr {
+                    // A linked call resumes at the next instruction, so it is not a return.
+                    if f.linked.contains(&addr) {
+                        break;
+                    }
                     let branch = f.lines.get_mut(&addr).unwrap();
                     branch.flow = match branch.flow {
                         Flow::Indirect { .. } => Flow::Return,
@@ -945,6 +949,78 @@ int main(void) {
     c.r[0] = 2000000;
     a_00001010(&c);
     return c.r[0] != 0;
+}
+"#,
+        );
+        crate::tests::run_c(&out);
+    }
+
+    // push {lr}; <define r3>; mov lr, pc; bx r3; add r0, r0, #1; pop {pc}. callee: mov r0, #41; bx lr.
+    fn linked_bx(define: &[u32]) -> Image {
+        let mut code = vec![0xE92D_4000];
+        code.extend(define);
+        code.extend([
+            0xE1A0_E00F,
+            0xE12F_FF13,
+            0xE280_0001,
+            0xE8BD_8000,
+            0x1000 + 4 * (define.len() as u32 + 6),
+            0xE3A0_0029,
+            0xE12F_FF1E,
+        ]);
+        image(&code, &[])
+    }
+
+    #[test]
+    fn a_linked_bx_stays_a_call_when_its_register_was_popped_or_copied_from_lr() {
+        // ldr r3, =callee; push {r3}; pop {r3}, then mov r3, lr.
+        for define in [
+            &[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008][..],
+            &[0xE1A0_300E],
+        ] {
+            let img = linked_bx(define);
+            let program = Program::analyze(&img, &BTreeSet::from([10]));
+            let f = &program.functions[0];
+            let bx = 0x1000 + 4 * (define.len() as u32 + 2);
+            assert!(
+                matches!(f.lines[&bx].flow, Flow::Indirect { .. }),
+                "{define:08X?}"
+            );
+            assert!(f.linked.contains(&bx), "{define:08X?}");
+        }
+    }
+
+    #[test]
+    fn a_linked_bx_to_a_popped_literal_calls_and_resumes() {
+        let img = linked_bx(&[0xE59F_3014, 0xE92D_0008, 0xE8BD_0008]);
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert!(program.entries.contains(&0x1024));
+        let mut emitter = Emitter {
+            program: &program,
+            bad_branches: 0,
+        };
+        let mut out = String::from("#include \"arm.h\"\n#include <sys/mman.h>\n");
+        for &entry in &program.entries {
+            let name = function_name(entry);
+            writeln!(
+                out,
+                "void {name}(ARMContext *); void {name}_body(ARMContext *, uint32_t);"
+            )
+            .unwrap();
+        }
+        for f in &program.functions {
+            emitter.function(f, &mut out);
+        }
+        out.push_str(
+            r#"
+void arm_call(ARMContext *c, uint32_t target) { if (target != 0x1024u) __builtin_trap(); a_00001024(c); }
+int main(void) {
+    if (mmap((void *)IOS_MEM_BASE, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return 9;
+    ARMContext c = {0};
+    c.r[13] = 0x8000;
+    c.r[14] = 0x3000;
+    a_00001000(&c);
+    return c.r[0] != 42 || c.r[15] != 0x3000 || c.r[13] != 0x8000;
 }
 "#,
         );
