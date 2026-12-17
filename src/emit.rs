@@ -879,7 +879,9 @@ fn tables<'a>(
     text.push_str("};\n");
     text.push_str(
         "#ifdef RECOMP_X86_LEVEL\nRECOMP_EXPORT const unsigned recomp_x86_level = \
-         RECOMP_X86_LEVEL;\n#endif\n",
+         RECOMP_X86_LEVEL;\n#endif\n\
+         #ifdef RECOMP_ARM64_LEVEL\nRECOMP_EXPORT const unsigned recomp_arm64_level = \
+         RECOMP_ARM64_LEVEL;\n#endif\n",
     );
     image.push_str(IMAGE_EPILOGUE);
     (text, image, blobs)
@@ -1041,6 +1043,24 @@ mod tests {
             emitter.function(function, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn tables_export_the_compiled_cpu_level() {
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
+        let modules = [Module {
+            name: "main".into(),
+            program: Program::analyze(&rpx, &BTreeSet::new()),
+            import_base: 0,
+            overrides: Overrides::default(),
+        }];
+        let (text, _, _) = tables(&modules, 0);
+        for arch in ["x86", "arm64"] {
+            let level = format!("RECOMP_{}_LEVEL", arch.to_uppercase());
+            assert!(text.contains(&format!(
+                "#ifdef {level}\nRECOMP_EXPORT const unsigned recomp_{arch}_level = {level};\n#endif"
+            )));
+        }
     }
 
     #[test]

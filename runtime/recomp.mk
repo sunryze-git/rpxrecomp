@@ -4,14 +4,19 @@
 CC ?= cc
 OPT ?= -O1
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
-WINDOWS := $(findstring mingw,$(shell $(CC) -dumpmachine))
+TARGET_MACHINE := $(shell $(CC) -dumpmachine)
+WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
 
 # The highest x86-64 level this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and
 # x86-64-v2 inlines nearbyint; libm gives the same results where they are not inlined. Set MARCH to
 # build for another machine; the host refuses a program built for a level its CPU lacks.
 LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
 ifeq ($(origin MARCH),undefined)
-ifneq ($(findstring x86_64,$(shell $(CC) -dumpmachine)),x86_64)
+ifeq ($(findstring aarch64,$(TARGET_MACHINE))$(WINDOWS),aarch64)
+LSE_PROBE := $(shell p=$$(mktemp) && printf '#include <sys/auxv.h>\nint main(void){return !(getauxval(AT_HWCAP) & (1ul << 8));}\n' | \
+	$(CC) -x c -o $$p - 2>/dev/null && $$p 2>/dev/null && echo y; rm -f $$p)
+MARCH := -march=armv8-a$(if $(LSE_PROBE),+lse)
+else ifneq ($(findstring x86_64,$(TARGET_MACHINE)),x86_64)
 # Other architectures build for the compiler's default target.
 MARCH :=
 else ifdef WINDOWS
