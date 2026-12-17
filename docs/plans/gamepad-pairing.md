@@ -96,7 +96,7 @@ Cafe:
 
 ## Chunks
 
-- [ ] 1. Helper pairing: `tools/drh-radio/logic.h`, `main.cpp`, `tests/drh_radio_test.cpp`. Skills:
+- [x] 1. Helper pairing: `tools/drh-radio/logic.h`, `main.cpp`, `tests/drh_radio_test.cpp`. Skills:
   `test-driven-development`. Verify with `check-drh-radio` and the dry run.
 - [ ] 2. Cafe radio and guest APIs: `runtime/drh_radio.*`, `drh_gamepad.*`, `drh_backend.*`, `hle_drc.cpp`,
   tests. Verify with `check-drh-radio check-drh-backend check-input`.
@@ -110,9 +110,16 @@ Cafe:
   `/var/lib/drcd/credentials.conf` after the one-time backup, with no extra confirmation: the same AP MAC keeps its
   SSID and PSK, so a pad paired before still connects. The panel says when a pairing already exists. The live
   pairing test still needs the user's OK at the time, one thread on the pad.
+- Chunk 1 `1f555a4`, `7f1a122`: helper pairing logic and mode, checked against Barista's pairing.cpp and
+  backend_linux.cpp. `ap`/`unpaired` come right before `sockets`; the runtime AP restart after pairing sends no
+  `ap-enabled`; `pair-stop` when idle is ignored (Cafe answers -7); `--channel` overrides the saved channel and is
+  saved. check-drh-radio, check-input, check-drh-backend, check-drh-transport, check-barista, `make host` passed.
+  Unverified: real hostapd control replies, interface state across the swap, the save in /var/lib/drcd.
 
 ## Friction
 
+- Chunk 1: the guard blocked a command containing an in-place `sed`, taking a Python edit in the same command with it.
+- Chunk 1: the scratchpad path is too long for a unix socket, so a manual dry run was not possible.
 - A research worker's `cp` with a shell variable in the path was blocked by the guard; it used literal paths.
 - The old RPL disassembler stopped at data in `.text`; the worker wrote a skip-data version in its scratchpad.
 - `memahaxx/drc-hostap` is gone (404).
