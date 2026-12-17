@@ -123,9 +123,18 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
   size_t lineno = 0;
   while (std::getline(f, line)) {
     ++lineno;
-    auto hash = line.find('#');
-    if (hash != std::string::npos)
-      line.erase(hash);
+    char quote = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+      if (quote) {
+        if (line[i] == quote)
+          quote = 0;
+      } else if (line[i] == '"' || line[i] == '\'') {
+        quote = line[i];
+      } else if (line[i] == '#') {
+        line.erase(i);
+        break;
+      }
+    }
     line = trim(line);
     if (line.empty())
       continue;
@@ -243,8 +252,11 @@ std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
     }
     Mod m;
     std::string error;
-    if (!parse_manifest(mf.string(), d.string(), m, error))
+    if (!parse_manifest(mf.string(), d.string(), m, error)) {
+      std::fprintf(stderr, "mods: skipping %s: %s\n", mf.string().c_str(),
+                   error.c_str());
       continue;
+    }
     if (!m.enabled ||
         (title_id && std::find(m.title_ids.begin(), m.title_ids.end(),
                                title_id) == m.title_ids.end()))

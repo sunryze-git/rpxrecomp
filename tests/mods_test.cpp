@@ -142,7 +142,7 @@ int main(int, char **argv) {
   fs::remove_all(root, ec);
   const auto moddir = root / "alpha";
   write(moddir / "mod.toml", R"([mod]
-name = "Alpha"
+name = "Alpha #1" # inline comment
 title_ids = ["0x0005000012345678", "0005000012345679"]
 enabled = true
 priority = -2
@@ -163,7 +163,7 @@ plugin = "bin/plugin.dll"
   if (!parsed)
     std::fprintf(stderr, "parse error: %s\n", error.c_str());
   CHECK(parsed);
-  CHECK(m.name == "Alpha" && m.id == "alpha" && m.priority == -2 &&
+  CHECK(m.name == "Alpha #1" && m.id == "alpha" && m.priority == -2 &&
         m.refresh_hz == 60);
   CHECK(m.title_ids.size() == 2 &&
         m.plugin_path == (moddir / "bin/plugin.dll").string());
