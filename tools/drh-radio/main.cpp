@@ -8,13 +8,13 @@
 // (adapter preparation, hostapd startup, WPS pairing, DHCP, media QoS, cleanup), core/drh/pairing.cpp and
 // core/drh/runtime_transport.cpp (socket options, TSF monitor socket).
 #include "logic.h"
+#include "owners.h"
 #include "store.h"
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <deque>
-#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -106,26 +106,6 @@ bool trusted_executable(const std::string &path) {
             return false;
     }
     return access(path.c_str(), X_OK) == 0;
-}
-
-bool process_named(std::initializer_list<std::string_view> names, bool others_only) {
-    DIR *proc = opendir("/proc");
-    if (!proc) return false;
-    bool found = false;
-    while (dirent *entry = readdir(proc)) {
-        pid_t pid = atoi(entry->d_name);
-        if (pid <= 0 || (others_only && pid == getpid())) continue;
-        std::error_code ec;
-        auto exe = std::filesystem::read_symlink("/proc/" + std::string(entry->d_name) + "/exe", ec);
-        std::string name = ec ? "" : exe.filename().string();
-        if (ec) {
-            std::ifstream comm("/proc/" + std::string(entry->d_name) + "/comm");
-            std::getline(comm, name);
-        }
-        if (std::ranges::find(names, std::string_view(name)) != names.end()) found = true;
-    }
-    closedir(proc);
-    return found;
 }
 
 class Radio {
@@ -250,10 +230,7 @@ private:
 
     bool check_free() {
         std::string out;
-        for (auto path : {"/sys/class/net/drcdtsf", "/tmp/drcd.sock"})
-            if (access(path, F_OK) == 0) return fail("Barista already owns the radio");
-        if (process_named({"barista-engine", "barista-hostapd"}, false)) return fail("Barista already owns the radio");
-        if (process_named({"cafe-drh-radio"}, true)) return fail("another radio helper is running");
+        if (auto owner = radio_owner({"/sys/class/net/drcdtsf", "/tmp/drcd.sock"})) return fail(*owner);
         if (access(("/sys/class/net/" + std::string(kMonitorName)).c_str(), F_OK) == 0)
             return fail("the monitor interface name is already in use");
         if (!iw({"dev", opt_.interface, "info"}, out)) return fail("cannot inspect " + opt_.interface);

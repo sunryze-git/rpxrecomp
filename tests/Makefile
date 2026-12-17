@@ -273,7 +273,7 @@ $(BUILD)/cafe-drh-radio: $(DRH_RADIO_HELPER_SOURCES)
 	mkdir -p $(BUILD)
 	$(CXX) -O2 -std=c++20 -Wall -o $@ ../tools/drh-radio/main.cpp
 
-$(BUILD)/drh_radio_test: drh_radio_test.cpp ../runtime/drh_radio.cpp ../runtime/drh_radio.h ../runtime/drh_link.h ../tools/drh-radio/logic.h ../tools/drh-radio/store.h
+$(BUILD)/drh_radio_test: drh_radio_test.cpp ../runtime/drh_radio.cpp ../runtime/drh_radio.h ../runtime/drh_link.h ../tools/drh-radio/logic.h ../tools/drh-radio/store.h ../tools/drh-radio/owners.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ drh_radio_test.cpp ../runtime/drh_radio.cpp -lpthread
 endif

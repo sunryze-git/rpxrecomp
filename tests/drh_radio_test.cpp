@@ -2,6 +2,7 @@
 // fake helper, which is this program run with the helper's arguments, and the pure parts of the real helper
 // (tools/drh-radio/logic.h). `drh_radio_test <cafe-drh-radio>` also runs the helper's --dry-run.
 #include "../tools/drh-radio/logic.h"
+#include "../tools/drh-radio/owners.h"
 #include "../tools/drh-radio/store.h"
 #include "drh_radio.h"
 #include <arpa/inet.h>
@@ -726,6 +727,44 @@ void test_work_files() {
     CHECK(std::ranges::find(files, "/run/cafe-drh-radio-abc/control/wlan0") != files.end());
 }
 
+// A program named like `name`, as /proc shows it, that runs until killed.
+pid_t run_named(const std::string &name) {
+    const std::string copy = scratch_dir + "/" + name;
+    std::filesystem::copy_file("/bin/sleep", copy, std::filesystem::copy_options::overwrite_existing);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(copy.c_str(), copy.c_str(), "30", (char *)nullptr);
+        _exit(127);
+    }
+    return pid;
+}
+
+std::optional<std::string> owner_soon(std::initializer_list<const char *> paths) {
+    for (int i = 0; i < 300; ++i) {
+        if (auto owner = drh_radio::radio_owner(paths)) return owner;
+        usleep(10000);
+    }
+    return std::nullopt;
+}
+
+// The helper refuses the radio while Barista or another helper holds it.
+void test_owners() {
+    using namespace drh_radio;
+    CHECK(!radio_owner({}));
+    const std::string socket = scratch_dir + "/drcd.sock";
+    std::ofstream(socket) << "";
+    CHECK(radio_owner({socket.c_str()}) == "Barista already owns the radio");
+    std::filesystem::remove(socket);
+    for (const char *name : {"cafe-drh-radio", "barista-hostapd", "barista-engine"}) {
+        pid_t pid = run_named(name);
+        auto owner = owner_soon({});
+        CHECK(owner == (std::string_view(name) == "cafe-drh-radio" ? "another radio helper is running" : "Barista already owns the radio"));
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+    }
+    CHECK(!radio_owner({}));
+}
+
 void test_commands() {
     using namespace drh_radio;
     CHECK(parse_command("pair 600").kind == Command::Pair && parse_command("pair 600").seconds == 600);
@@ -882,6 +921,7 @@ int main(int argc, char **argv) {
     test_load_pairing();
     test_store_pairing();
     test_work_files();
+    test_owners();
     test_commands();
     test_hostapd();
     test_dhcp();
