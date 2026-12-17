@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <thread>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
@@ -287,6 +288,316 @@ static void test_pad_status() {
     assert(call(impl_VPADSetAudioVolumeOverride, {0, 1, 0x40}) == 0);
 }
 
+// A GamePad whose microphone mode byte and 16 kHz sample queue the test controls.
+class MicLink : public drh::Link {
+public:
+    uint8_t mode = 0;
+    std::vector<uint8_t> written;
+    std::vector<bool> enables;
+    std::vector<int16_t> queued;
+    drh::LinkStatus status() const override { return {true, true, true, uint8_t(3), 1, 5}; }
+    void command(std::vector<uint8_t> request, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
+        std::vector<uint8_t> reply = {0x7e, 1, request[2], request[3], 0, uint8_t(1 | (request[5] >> 5) << 2), request[6], request[7], 0, 0, 0, 0};
+        assert(request[6] == 4);
+        if (request[7] == 0x0a) {
+            assert(request.size() == 13);
+            mode = request[12];
+            written.push_back(mode);
+        } else {
+            assert(request[7] == 0x0b);
+            reply[11] = 1;
+            reply.push_back(mode);
+        }
+        done({0, reply});
+    }
+    std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *) const override { return std::nullopt; }
+    void set_microphone(bool enabled) override { enables.push_back(enabled); }
+    size_t take_microphone(std::vector<int16_t> &samples) override {
+        size_t count = queued.size();
+        samples.insert(samples.end(), queued.begin(), queued.end());
+        queued.clear();
+        return count;
+    }
+};
+
+// The sample path of mic.rpl, written out again for the tests (see runtime/hle_drc.cpp).
+struct RefFilter {
+    static constexpr double c10[2] = {0.4278805157189185, 0.97258169117906068};
+    static constexpr double c18[2] = {-0.76014052375429608, -0.37792520816349068};
+    double state[2][2]{};
+    double gain = (0.33306500200884442 * 0.1013358792461075) * 1.0;
+    void set_gain(double software) { gain = (0.33306500200884442 * 0.1013358792461075) * software; }
+    static int16_t to_s16(double y) {
+        int32_t t = y != y ? INT32_MIN : y >= 2147483647.0 ? INT32_MAX : y <= -2147483648.0 ? INT32_MIN : int32_t(y);
+        return int16_t(t >> 16);
+    }
+    std::vector<int16_t> feed(const std::vector<int16_t> &in) {
+        std::vector<int16_t> out;
+        for (int16_t s : in) {
+            double x = double(int32_t(s) * 65536) * gain;
+            for (int hold = 0; hold < 2; ++hold) {
+                double y = x;
+                for (int i = 0; i < 2; ++i) {
+                    double w = std::fma(c18[i], state[i][1], std::fma(c10[i], state[i][0], y));
+                    y = std::fma(1.0, state[i][1], std::fma(2.0, state[i][0], w));
+                    state[i][1] = state[i][0];
+                    state[i][0] = w;
+                }
+                out.push_back(to_s16(y));
+            }
+        }
+        return out;
+    }
+};
+
+static int32_t icall(ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) { return int32_t(call(fn, args)); }
+
+static void test_microphone() {
+    static uint8_t memory[0x4000];
+    memset(memory, 0, sizeof memory);
+    Process process;
+    tls_process = &process;
+    process.mem = ppc_mem = memory;
+    drh::Backend::get().set_link(nullptr);
+    constexpr uint32_t work = 0x100, err = 0x110, status = 0x120, state_out = 0x140, ring = 0x1000;
+    constexpr uint32_t count = 1544, size = count * 2;  // the smallest ring, 0xc10 bytes
+    constexpr int32_t kBadHandle = -2, kNotInit = -7;
+    auto init = [&](uint32_t instance = 0, uint32_t samples = 1544, uint32_t buffer = 0x1000) {
+        st32(work, samples);
+        st32(work + 4, buffer);
+        st32(err, 0x5555);
+        return icall(impl_MICInit, {instance, 0, work, err});
+    };
+    struct Status { int32_t rc, state, available, position; };
+    auto get_status = [&] {
+        memset(memory + status, 0xEE, 12);
+        int32_t rc = icall(impl_MICGetStatus, {0, status});
+        return Status{rc, int32_t(ld32(status)), int32_t(ld32(status + 4)), int32_t(ld32(status + 8))};
+    };
+    auto ring_samples = [&](uint32_t from, uint32_t n) {  // big-endian s16 at sample position `from`, wrapping
+        std::vector<int16_t> v;
+        for (uint32_t i = 0; i < n; ++i) v.push_back(int16_t(ld16(ring + ((from + i) * 2) % size)));
+        return v;
+    };
+
+    // Every function but MICInit refuses a bad handle, then an uninitialized one.
+    for (int32_t handle : {0, 1, 2, -1}) {
+        int32_t expect = handle == 0 ? kNotInit : kBadHandle;
+        assert(icall(impl_MICUninit, {uint32_t(handle)}) == expect);
+        assert(icall(impl_MICOpen, {uint32_t(handle)}) == expect);
+        assert(icall(impl_MICClose, {uint32_t(handle)}) == expect);
+        assert(icall(impl_MICGetStatus, {uint32_t(handle), status}) == expect);
+        assert(icall(impl_MICSetDataConsumed, {uint32_t(handle), 1}) == expect);
+        assert(icall(impl_MICGetState, {uint32_t(handle), 0, state_out}) == expect);
+        assert(icall(impl_MICSetState, {uint32_t(handle), 9, 0}) == expect);
+    }
+
+    // MICInit: err is checked first and, when absent, nothing is written.
+    st32(work, count);
+    st32(work + 4, ring);
+    assert(icall(impl_MICInit, {0, 0, work, 0}) == -1);
+    assert(icall(impl_MICGetStatus, {0, status}) == kNotInit);
+    assert(init(2) == -1 && int32_t(ld32(err)) == -2);
+    assert(init(UINT32_MAX) == -1 && int32_t(ld32(err)) == -2);
+    st32(err, 0x5555);
+    assert(icall(impl_MICInit, {0, 0, 0, err}) == -1 && int32_t(ld32(err)) == -2);
+    assert(init(1) == -1 && int32_t(ld32(err)) == -8);
+    assert(init(0, count - 1) == -1 && int32_t(ld32(err)) == -85);
+    assert(icall(impl_MICGetStatus, {0, status}) == kNotInit);
+    assert(init() == 0 && ld32(err) == 0);
+    assert(init() == -1 && int32_t(ld32(err)) == -5);
+    assert(icall(impl_MICGetStatus, {1, status}) == kBadHandle);
+    assert(icall(impl_MICGetStatus, {0, 0}) == kBadHandle);
+
+    // Open and close.
+    assert(icall(impl_MICClose, {0}) == 0);
+    assert(icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICOpen, {0}) == -5);
+    assert(icall(impl_MICClose, {0}) == 0 && icall(impl_MICClose, {0}) == 0);
+    assert(icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICUninit, {0}) == 0);  // closes
+    assert(icall(impl_MICUninit, {0}) == kNotInit);
+    assert(init() == 0);
+
+    // The state word: bit 0 always, bit 1 while open, bit 2 for the attached instance.
+    Status s = get_status();
+    assert(s.rc == 0 && s.state == 5 && s.available == 0 && s.position == 0);
+    assert(icall(impl_MICOpen, {0}) == 0);
+    assert(get_status().state == 7);
+    assert(icall(impl_MICClose, {0}) == 0);
+    assert(get_status().state == 5);
+
+    // States.
+    assert(icall(impl_MICGetState, {0, 0, state_out}) == 0 && ld32(state_out) == 32000);
+    for (uint32_t id : {5u, 6u, 9u, 10u, 11u, UINT32_MAX}) {
+        st32(state_out, 0x77);
+        assert(icall(impl_MICGetState, {0, id, state_out}) == -1 && ld32(state_out) == 0x77);
+    }
+    for (uint32_t id : {0u, 2u, 3u, 4u, 5u, 6u, 10u, UINT32_MAX}) assert(icall(impl_MICSetState, {0, id, 1}) == -1);
+    assert(icall(impl_MICGetState, {0, 1, state_out}) == 0 && ld32(state_out) == 0);
+    assert(icall(impl_MICSetState, {0, 1, 42}) == 0);
+    assert(icall(impl_MICGetState, {0, 1, state_out}) == 0 && ld32(state_out) == 42);
+    // Without a pad ids 7 and 8 are bits of a local mode byte.
+    assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 0);
+    assert(icall(impl_MICSetState, {0, 7, 5}) == 0);
+    assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 1);
+    assert(icall(impl_MICGetState, {0, 8, state_out}) == 0 && ld32(state_out) == 0);
+    assert(icall(impl_MICSetState, {0, 8, 1}) == 0 && icall(impl_MICSetState, {0, 7, 0}) == 0);
+    assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 0);
+    assert(icall(impl_MICGetState, {0, 8, state_out}) == 0 && ld32(state_out) == 1);
+    assert(icall(impl_MICSetState, {0, 8, 0}) == 0);
+
+    // The sample path against the values computed from the disassembly. Gain 1.0 at init.
+    MicLink pad;
+    drh::Backend::get().set_link(&pad);
+    assert(icall(impl_MICOpen, {0}) == 0 && pad.enables == std::vector<bool>{true});
+    pad.queued = {32767, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    s = get_status();
+    assert(s.available == 32 && s.position == 0);
+    const std::vector<int16_t> impulse = {1105, 7078, 19253, 28018, 20903, 2148, -9767, -6232, 2382, 3605, -1464,
+        -3716, -366, 2908, 1714, -1382, -1875, 232, 1500, 448, -957, -751, 407, 747, 11, -563, -250, 320, 326, -105, -293, -47};
+    assert(ring_samples(0, 32) == impulse);
+    assert(memory[ring] == 0x04 && memory[ring + 1] == 0x51);  // 1105, big endian
+    assert(icall(impl_MICSetDataConsumed, {0, 32}) == 0);
+    s = get_status();
+    assert(s.available == 0 && s.position == 32);
+    // The filter state carries over: a step after the impulse's tail is not the step vector, so restart.
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    pad.queued.assign(16, 1000);
+    s = get_status();
+    const std::vector<int16_t> step = {33, 216, 621, 1071, 1259, 1136, 961, 946, 1033, 1056, 989, 943, 978, 1031, 1030, 989,
+        973, 996, 1019, 1010, 989, 987, 1002, 1010, 1002, 993, 995, 1003, 1005, 999, 996, 998};
+    assert(s.available == 32 && ring_samples(0, 32) == step);
+    assert(RefFilter().feed(std::vector<int16_t>(16, 1000)) == step);
+    assert(RefFilter().feed({32767, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) == impulse);
+
+    // Ring arithmetic: 4 bytes stay free, the oldest data is dropped, indices wrap.
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    memset(memory + ring, 0xEE, size);
+    RefFilter model;
+    std::vector<int16_t> all;
+    auto push = [&](std::vector<int16_t> in) {
+        std::vector<int16_t> out = model.feed(in);
+        all.insert(all.end(), out.begin(), out.end());
+        pad.queued = in;
+    };
+    auto input = [](size_t n, int seed) {
+        std::vector<int16_t> v;
+        for (size_t i = 0; i < n; ++i) v.push_back(int16_t(((i + seed) * 2654435761u >> 16) & 0xFFFF));
+        return v;
+    };
+    push(input(100, 1));
+    s = get_status();
+    assert(s.available == 200 && s.position == 0);
+    assert(ring_samples(0, 200) == std::vector<int16_t>(all.begin(), all.end()));
+    assert(icall(impl_MICSetDataConsumed, {0, 50}) == 0);
+    s = get_status();
+    assert(s.available == 150 && s.position == 50);
+    // Over-consume: -81, but the read index still advances, past the write index (mic.rpl's arithmetic then
+    // reads (wr - rd) mod size as nearly a full ring).
+    assert(icall(impl_MICSetDataConsumed, {0, 151}) == -81);
+    s = get_status();
+    assert(s.available == 1543 && s.position == 201);
+    assert(icall(impl_MICSetDataConsumed, {0, 0}) == 0);
+    // Overflow: 3200 more bytes into a 3088-byte ring. wr = (400 + 3200) % 3088 = 512 and rd = wr + 4.
+    push(input(800, 7));
+    s = get_status();
+    assert(s.rc == 0 && s.available == 1542 && s.position == 258);
+    assert(ring_samples(258, 1542) == std::vector<int16_t>(all.end() - 1542, all.end()));
+    assert(icall(impl_MICSetDataConsumed, {0, 1542}) == 0);
+    s = get_status();
+    assert(s.available == 0 && s.position == 256);  // wr = 512
+    // Consuming more than is there wraps the read index around the ring.
+    assert(icall(impl_MICSetDataConsumed, {0, 1300}) == -81);
+    s = get_status();
+    assert(s.position == 12 && s.available == 244);
+    // The fill also happens in MICSetDataConsumed, before the count is checked.
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    pad.queued = input(10, 3);
+    assert(icall(impl_MICSetDataConsumed, {0, 20}) == 0);
+    s = get_status();
+    assert(s.available == 0 && s.position == 20);
+    // MICSetDataConsumed works on a closed microphone; a closed one fills nothing.
+    assert(icall(impl_MICClose, {0}) == 0);
+    pad.queued = input(10, 3);
+    s = get_status();
+    assert(s.available == 0 && s.position == 20 && s.state == 5);
+    assert(icall(impl_MICSetDataConsumed, {0, 1}) == -81);
+    s = get_status();
+    assert(s.position == 21);
+    pad.queued.clear();
+
+    // Software gain: id 9 is 10^(value / 256 / 10), applied at once, and survives close and open.
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICSetState, {0, 9, 2560}) == 0);
+    RefFilter loud;
+    loud.set_gain(std::pow(10.0, 2560 / 256.0 / 10.0));
+    std::vector<int16_t> quiet_in(16, 100);
+    pad.queued = quiet_in;
+    s = get_status();
+    assert(ring_samples(0, 32) == loud.feed(quiet_in) && ring_samples(0, 32) != RefFilter().feed(quiet_in));
+    assert(icall(impl_MICSetDataConsumed, {0, 32}) == 0);
+    assert(icall(impl_MICClose, {0}) == 0 && icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICSetState, {0, 9, uint32_t(-2560)}) == 0);
+    loud.set_gain(std::pow(10.0, -2560 / 256.0 / 10.0));
+    pad.queued = quiet_in;
+    s = get_status();
+    assert(ring_samples(32, 32) == loud.feed(quiet_in));
+    assert(icall(impl_MICClose, {0}) == 0);
+
+    // Ids 7 and 8 read, change and write the pad's mode byte; close clears what this library set.
+    pad.mode = 0x02;
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    pad.written.clear();
+    assert(icall(impl_MICSetState, {0, 7, 1}) == 0 && pad.mode == 0x06);
+    assert(icall(impl_MICSetState, {0, 8, 1}) == 0 && pad.mode == 0x0E);
+    pad.mode |= 0x01;
+    assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 1);
+    assert(icall(impl_MICGetState, {0, 8, state_out}) == 0 && ld32(state_out) == 1);
+    assert(icall(impl_MICSetState, {0, 7, 0}) == 0 && pad.mode == 0x0B);
+    assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 0);
+    assert(icall(impl_MICSetState, {0, 7, 1}) == 0 && pad.mode == 0x0F);
+    assert(icall(impl_MICClose, {0}) == 0 && pad.mode == 0x03);
+    assert(pad.enables.back() == false);
+    pad.written.clear();
+    assert(icall(impl_MICOpen, {0}) == 0 && icall(impl_MICClose, {0}) == 0 && pad.written.empty());  // nothing left to clear
+    // A bit another party set is not ours to clear.
+    pad.mode = 0x0C;
+    assert(icall(impl_MICOpen, {0}) == 0 && icall(impl_MICClose, {0}) == 0 && pad.mode == 0x0C);
+    drh::Backend::get().set_link(nullptr);
+
+    // Without a pad an open microphone delivers silence at 32 kHz of guest time, exactly.
+    constexpr uint64_t twenty_ms = kTicksPerSecond / 50;
+    static_assert(kTicksPerSecond % 50 == 0);
+    memset(memory + ring, 0xEE, size);
+    g_os_time = 1000000;
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    s = get_status();
+    assert(s.available == 0);
+    g_os_time += twenty_ms / 2 - 1;  // just under 10 ms: 159 pad samples, so 318 outputs
+    s = get_status();
+    assert(s.available == 318 && s.position == 0);
+    g_os_time += twenty_ms - (twenty_ms / 2 - 1);  // the remainder carries: 640 in all
+    s = get_status();
+    assert(s.available == 640);
+    assert(ring_samples(0, 640) == std::vector<int16_t>(640, 0));
+    assert(ld16(ring + 640 * 2) == 0xEEEE);
+    // Time that passes while closed is not delivered.
+    assert(icall(impl_MICClose, {0}) == 0);
+    g_os_time += kTicksPerSecond;
+    assert(icall(impl_MICOpen, {0}) == 0);
+    s = get_status();
+    assert(s.available == 640);
+    g_os_time += twenty_ms;
+    s = get_status();
+    assert(s.available == 640 + 640);
+    // Time of a whole second overflows the ring and keeps it consistent.
+    g_os_time += kTicksPerSecond;
+    s = get_status();
+    assert(s.available == 1542);
+    assert(icall(impl_MICUninit, {0}) == 0);
+}
+
 int main() {
     Process process;
     tls_process = &process;
@@ -466,4 +777,5 @@ int main() {
     call(impl_CCRSysWlSetWorkarea, {0});
     assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));
     test_pad_status();
+    test_microphone();
 }

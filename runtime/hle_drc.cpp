@@ -1,10 +1,12 @@
 // GamePad hardware services: vpad extras, vpadbase, nn_ccr and nsysccr (pairing and settings), mic.
 // The simulated console has one GamePad on channel 0, already paired and with no TV remote set up.
-// Its microphone produces silence: it never reports captured data.
+// The microphone follows mic.rpl: the physical pad's audio, or silence without one, in a guest ring.
 #include "drh_backend.h"
 #include "runtime.h"
 #include "ucdb.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -14,11 +16,27 @@ namespace {
 // Values as wut's vpad/input.h and mic/mic.h number them.
 constexpr uint32_t kGyroZeroDriftStandard = 1;
 constexpr int32_t kNoRemoteInfo = -3;
-constexpr int32_t kMicErrorNotOpened = -1, kMicErrorInvalidHandle = -2;
-constexpr int32_t kMicErrorInitFailed = -5, kMicErrorInvalidInstance = -8;
-// Bit 2 is not in wut. The program reads samples only when bits 1 and 2 are both set, and
-// restarts the microphone otherwise (fn_022AD5DC), so an open microphone reports both.
-constexpr uint32_t kMicStateOpen = 1 << 1, kMicStateSampling = 1 << 2;
+// MICError values as mic.rpl returns them.
+constexpr int32_t kMicError = -1, kMicErrorInvalidHandle = -2, kMicErrorAlreadyDone = -5;
+constexpr int32_t kMicErrorNotInitialized = -7, kMicErrorNotAttached = -8;
+constexpr int32_t kMicErrorOverConsume = -81, kMicErrorRingTooSmall = -85;
+// MICStatus.state: bit 0 is set whenever the ring query succeeds, bit 1 while open, bit 2 while the DRC
+// is attached (wut names none of them).
+constexpr uint32_t kMicStateQueried = 1 << 0, kMicStateOpen = 1 << 1, kMicStateAttached = 1 << 2;
+// MICGetState and MICSetState ids (mic.rpl's own numbering).
+constexpr uint32_t kMicStateRate = 0, kMicStateGain = 1, kMicStateEchoCancel = 7, kMicStateAutoSelect = 8;
+constexpr uint32_t kMicStateSoftwareGain = 9;
+constexpr uint32_t kMicOutputRate = 32000, kMicInputRate = 16000;
+constexpr uint32_t kMicMinRingBytes = 0xc10, kMicFreeBytes = 4;
+// Bits of the pad's microphone mode byte (CDC SysSetMicrophoneMode and SysGetMicrophoneMode).
+constexpr uint8_t kMicModeEchoCancel = 0x04, kMicModeAutoSelect = 0x08;
+constexpr uint32_t kCmdSetMicrophoneMode = 410, kCmdGetMicrophoneMode = 411;
+
+// What mic.rpl's MICInit designs for order 4, 1 dB of ripple and a cutoff of 0.22 of the output rate: two
+// biquads, each with numerator (1, 2, 1) scaled by its gain g and the poles' a1 and a2.
+constexpr double kMicSectionGain[2] = {0.33306500200884442, 0.1013358792461075};
+constexpr double kMicSectionA1[2] = {-0.4278805157189185, -0.97258169117906068};
+constexpr double kMicSectionA2[2] = {0.76014052375429608, 0.37792520816349068};
 
 // The audio mode and language use the nn_ccr numbering the program converts to and from; their
 // meaning is not documented. The audio mode and the message LED mode are items of DRCCfg; the
@@ -37,14 +55,115 @@ DrcSettings g_drc;
 // The LCD, NFC and pairing state is the virtual DRH's (drh_backend.h), shared with /dev/ccr_cdc.
 drh::Backend &drh_backend() { return drh::Backend::get(); }
 
-// The handle of a microphone is its instance number.
+// The handle of a microphone is its instance number. Instance 1 is a valid DRC slot with nothing attached.
+// The filter state and the software gain last from MICInit to MICUninit, not from open to close.
 struct Microphone {
     bool initialized = false, open = false;
+    uint32_t ring = 0, ring_bytes = 0, read = 0, write = 0;  // guest address, size and byte indices
     std::map<int32_t, uint32_t> states;
+    uint8_t mode = 0;  // the pad's mode byte as last read or written
+    bool set_echo_cancel = false, set_auto_select = false;
+    double section_state[2][2] = {};
+    double gain = kMicSectionGain[0] * kMicSectionGain[1];  // the sections' gains and the software gain
+    uint64_t last_time = 0, fraction = 0;  // guest time of the last fill, and its remainder in ticks * rate
 };
 ProcessLocal<Microphone> g_mic;
 
-Microphone *mic_from_handle(int32_t handle) { return handle == 0 && g_mic->initialized ? &*g_mic : nullptr; }
+// Every function but MICInit: the handle, or the error.
+Microphone *mic_from_handle(int32_t handle, int32_t &error) {
+    if (handle != 0) {
+        error = kMicErrorInvalidHandle;
+        return nullptr;
+    }
+    if (!g_mic->initialized) {
+        error = kMicErrorNotInitialized;
+        return nullptr;
+    }
+    return &*g_mic;
+}
+#define MIC_FROM_HANDLE(mic)                          \
+    int32_t mic_error = 0;                            \
+    Microphone *mic = mic_from_handle(int32_t(ARG(0)), mic_error); \
+    if (!mic) RETURN(mic_error)
+
+// One 16 kHz sample becomes two 32 kHz ones: the sample is held and run through both biquads (direct
+// form II, each multiply-add fused as the console's code does) and the result is the top half of the
+// int32 it converts to.
+void mic_process(Microphone &mic, int16_t sample, int16_t out[2]) {
+    double x = double(int32_t(sample) * 65536) * mic.gain;
+    for (int hold = 0; hold < 2; ++hold) {
+        double y = x;
+        for (int i = 0; i < 2; ++i) {
+            double &s0 = mic.section_state[i][0], &s1 = mic.section_state[i][1];
+            double w = std::fma(-kMicSectionA2[i], s1, std::fma(-kMicSectionA1[i], s0, y));
+            y = std::fma(1.0, s1, std::fma(2.0, s0, w));
+            s1 = s0;
+            s0 = w;
+        }
+        int32_t t = y != y ? INT32_MIN : y >= 2147483647.0 ? INT32_MAX : y <= -2147483648.0 ? INT32_MIN : int32_t(y);
+        out[hold] = int16_t(t >> 16);
+    }
+}
+
+uint32_t mic_available_bytes(const Microphone &mic) { return (mic.write + mic.ring_bytes - mic.read) % mic.ring_bytes; }
+
+// Four bytes always stay free: a write that would leave fewer drops the oldest data.
+void mic_write(Microphone &mic, int16_t sample) {
+    uint32_t free_bytes = mic.ring_bytes - mic_available_bytes(mic);
+    if (free_bytes < 2 + kMicFreeBytes) mic.read = (mic.read + (2 + kMicFreeBytes - free_bytes)) % mic.ring_bytes;
+    st16(mic.ring + mic.write, uint16_t(sample));
+    mic.write = (mic.write + 2) % mic.ring_bytes;
+}
+
+// The ring is filled when the program looks at it (no host thread writes guest memory). The pad's queue is
+// taken whole; without a pad the guest time since the last fill becomes zero samples at the input rate.
+void mic_fill(Microphone &mic) {
+    if (!mic.open) return;
+    std::vector<int16_t> input;
+    uint64_t now = os_time();
+    if (drh_backend().has_link()) {
+        drh_backend().take_microphone(input);
+        mic.fraction = 0;
+    } else {
+        uint64_t elapsed = std::min<uint64_t>(now > mic.last_time ? now - mic.last_time : 0, kTicksPerSecond);
+        mic.fraction += elapsed * kMicInputRate;
+        input.assign(mic.fraction / kTicksPerSecond, 0);
+        mic.fraction %= kTicksPerSecond;
+    }
+    mic.last_time = now;
+    for (int16_t sample : input) {
+        int16_t out[2];
+        mic_process(mic, sample, out);
+        mic_write(mic, out[0]);
+        mic_write(mic, out[1]);
+    }
+}
+
+// The pad's mode byte. A pad that does not answer leaves the last known value.
+uint8_t mic_read_mode(Microphone &mic) {
+    if (!drh_backend().has_link()) return mic.mode;
+    drh::Answer answer = drh_backend().perform_wait(kCmdGetMicrophoneMode, drh::Dest::Drc0, {});
+    if (answer.result == 0 && answer.payload().size() == 1) mic.mode = answer.payload()[0];
+    return mic.mode;
+}
+void mic_write_mode(Microphone &mic, uint8_t mode) {
+    mic.mode = mode;
+    if (drh_backend().has_link()) drh_backend().perform_wait(kCmdSetMicrophoneMode, drh::Dest::Drc0, {mode});
+}
+void mic_set_mode_bit(Microphone &mic, uint8_t bit, bool on) {
+    uint8_t mode = mic_read_mode(mic);
+    mic_write_mode(mic, on ? mode | bit : mode & ~bit);
+}
+
+// Closing hands back the mode bits this library turned on.
+void mic_close(Microphone &mic) {
+    if (!mic.open) return;
+    if (mic.set_echo_cancel) mic_set_mode_bit(mic, kMicModeEchoCancel, false);
+    if (mic.set_auto_select) mic_set_mode_bit(mic, kMicModeAutoSelect, false);
+    mic.set_echo_cancel = mic.set_auto_select = false;
+    drh_backend().set_microphone(false);
+    mic.open = false;
+}
 
 } // namespace
 
@@ -389,61 +508,87 @@ HLE_UNLOCKED(CCRSysTestTVControl) { RETURN(0); }
 HLE_UNLOCKED(CCRCDCPerTvRemoteTestCodesetSet) { RETURN(0); }
 HLE_UNLOCKED(CCREnablePowerButton) { RETURN(0); }
 
-// The mic functions return a MICError. MICInit returns the handle, or the error.
+// The mic functions return a MICError. MICInit returns the handle, or -1 with the error in *err.
 HLE(MICInit) {
     uint32_t instance = ARG(0), workmem = ARG(2), error = ARG(3);
+    if (!error) RETURN(-1);
     int32_t result = 0;
-    if (instance != 0) result = kMicErrorInvalidInstance;
-    else if (!workmem) result = kMicErrorInitFailed;
-    if (error) st32(error, (uint32_t)(result < 0 ? result : 0));
-    if (result < 0) RETURN(result);
+    uint32_t samples = workmem ? ld32(workmem) : 0;
+    if (instance >= 2 || !workmem) result = kMicErrorInvalidHandle;
+    else if (instance == 1) result = kMicErrorNotAttached;
+    else if (g_mic->initialized) result = kMicErrorAlreadyDone;
+    else if (samples > UINT32_MAX / 2 || samples * 2 < kMicMinRingBytes) result = kMicErrorRingTooSmall;
+    st32(error, uint32_t(result));
+    if (result) RETURN(-1);
+    *g_mic = Microphone{};
     g_mic->initialized = true;
+    g_mic->ring = ld32(workmem + 4);
+    g_mic->ring_bytes = samples * 2;
     RETURN(0);
 }
 HLE(MICUninit) {
-    if (!mic_from_handle((int32_t)ARG(0))) RETURN(kMicErrorInvalidHandle);
-    *g_mic = Microphone{};
+    MIC_FROM_HANDLE(mic);
+    mic_close(*mic);
+    *mic = Microphone{};
     RETURN(0);
 }
 HLE(MICOpen) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
+    MIC_FROM_HANDLE(mic);
+    if (mic->open) RETURN(kMicErrorAlreadyDone);
     mic->open = true;
+    mic->last_time = os_time();
+    mic->fraction = 0;
+    drh_backend().set_microphone(true);
     RETURN(0);
 }
 HLE(MICClose) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
-    if (!mic->open) RETURN(kMicErrorNotOpened);
-    mic->open = false;
+    MIC_FROM_HANDLE(mic);
+    mic_close(*mic);
     RETURN(0);
 }
+// Ids 1 to 4 (gain, read from the pad over UAC on the console) keep the value last set; their form on the
+// radio is not known.
 HLE(MICGetState) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
-    if (ARG(2)) st32(ARG(2), mic->states[(int32_t)ARG(1)]);
+    MIC_FROM_HANDLE(mic);
+    uint32_t id = ARG(1), value;
+    if (id == kMicStateRate) value = kMicOutputRate;
+    else if (id >= kMicStateGain && id <= 4) value = mic->states[int32_t(id)];
+    else if (id == kMicStateEchoCancel) value = (mic_read_mode(*mic) & kMicModeEchoCancel) != 0;
+    else if (id == kMicStateAutoSelect) value = (mic_read_mode(*mic) & kMicModeAutoSelect) != 0;
+    else RETURN(kMicError);
+    if (ARG(2)) st32(ARG(2), value);
     RETURN(0);
 }
 HLE(MICSetState) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
-    mic->states[(int32_t)ARG(1)] = ARG(2);
+    MIC_FROM_HANDLE(mic);
+    uint32_t id = ARG(1), value = ARG(2);
+    if (id == kMicStateGain) mic->states[int32_t(id)] = value;
+    else if (id == kMicStateEchoCancel || id == kMicStateAutoSelect) {
+        bool echo = id == kMicStateEchoCancel;
+        mic_set_mode_bit(*mic, echo ? kMicModeEchoCancel : kMicModeAutoSelect, value != 0);
+        (echo ? mic->set_echo_cancel : mic->set_auto_select) = value != 0;
+    } else if (id == kMicStateSoftwareGain) {
+        // The 1/10 is the console's own (a decibel scale would use 1/20 for amplitude).
+        mic->gain = (kMicSectionGain[0] * kMicSectionGain[1]) * std::pow(10.0, double(int32_t(value)) / 256.0 / 10.0);
+    } else RETURN(kMicError);
     RETURN(0);
 }
-// MICStatus: state, availableData, bufferPos. No samples are ever available.
+// MICStatus: state, availableData and bufferPos, both in samples.
 HLE(MICGetStatus) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
-    if (ARG(1)) {
-        st32(ARG(1), mic->open ? kMicStateOpen | kMicStateSampling : 0);
-        st32(ARG(1) + 4, 0);
-        st32(ARG(1) + 8, 0);
-    }
+    MIC_FROM_HANDLE(mic);
+    if (!ARG(1)) RETURN(kMicErrorInvalidHandle);
+    mic_fill(*mic);
+    st32(ARG(1), kMicStateQueried | (mic->open ? kMicStateOpen : 0) | kMicStateAttached);
+    st32(ARG(1) + 4, mic_available_bytes(*mic) / 2);
+    st32(ARG(1) + 8, mic->read / 2);
     RETURN(0);
 }
+// Consuming more than is there still moves the read index.
 HLE(MICSetDataConsumed) {
-    Microphone *mic = mic_from_handle((int32_t)ARG(0));
-    if (!mic) RETURN(kMicErrorInvalidHandle);
-    if (!mic->open) RETURN(kMicErrorNotOpened);
-    RETURN(0);
+    MIC_FROM_HANDLE(mic);
+    mic_fill(*mic);
+    uint32_t samples = ARG(1);
+    bool over = samples > mic_available_bytes(*mic) / 2;
+    mic->read = uint32_t((mic->read + 2 * uint64_t(samples)) % mic->ring_bytes);
+    RETURN(over ? kMicErrorOverConsume : 0);
 }
