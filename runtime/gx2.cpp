@@ -16,7 +16,8 @@ using namespace gx2;
 
 namespace {
 
-constexpr uint64_t kVblankPeriod = kTicksPerSecond / 60;
+uint64_t vblank_period() { return guest_clock::ticks_per_frame(); }
+
 // A process's swap timing, GPU registers and context states.
 struct Gx2 {
     uint64_t swap_count = 0, flip_count = 0, last_flip = 0;
@@ -52,7 +53,8 @@ void call_on_mutex(PPCContext *c, const char *function, uint32_t mutex) {
 }
 
 uint64_t vblank_at_or_before(uint64_t ticks) {
-    return ticks - ticks % kVblankPeriod;
+    const uint64_t period = vblank_period();
+    return ticks - ticks % period;
 }
 
 // Diagnostics, read once: RECOMP_GX2_LOG prints every command, RECOMP_GX2_LISTS the display lists.
@@ -137,7 +139,7 @@ HLE(GX2DrawDone) {
     RETURN(1);
 }
 HLE(GX2WaitForVsync) {
-    const uint64_t next_vblank = vblank_at_or_before(os_ticks()) + kVblankPeriod;
+    const uint64_t next_vblank = vblank_at_or_before(os_ticks()) + vblank_period();
     while (hle_wait_until(c, next_vblank)) {}
 }
 HLE(GX2WaitForFlip) {
@@ -598,8 +600,9 @@ HLE(GX2SwapScanBuffers) {
     while (!mutex && gx2.flip_count != gx2.swap_count) sched_wait();
     gx2.swap_count++;
     const uint64_t previous_vblank = vblank_at_or_before(gx2.last_flip);
+    const uint64_t period = vblank_period();
     while (gx2.last_flip && gx2.swap_interval &&
-           hle_wait_until(c, previous_vblank + kVblankPeriod * gx2.swap_interval)) {}
+           hle_wait_until(c, previous_vblank + period * gx2.swap_interval)) {}
     backend().swap();
     gx2.last_flip = os_ticks();
     gx2.flip_count++;

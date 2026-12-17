@@ -96,6 +96,40 @@ int main() {
     assert(!guest_clock::maybe_advance_idle(long_alarm));
     assert(guest_clock::ticks() == frozen);
 
+    // Configurable refresh rate: defaults to 60 Hz, supports 120/144 Hz, rejects invalid values.
+    assert(guest_clock::refresh_hz() == 60);
+    assert(guest_clock::ticks_per_frame() == guest_clock::kTicksPerFrame);
+    assert(guest_clock::vsync_period_ns() == 1'000'000'000ull / 60);
+
+    st.configure_refresh_hz("120");
+    assert(guest_clock::refresh_hz() == 120);
+    assert(guest_clock::refresh_hz_from_env());
+    assert(guest_clock::ticks_per_frame() == guest_clock::kTicksPerSecond / 120);
+    assert(guest_clock::vsync_period_ns() == 1'000'000'000ull / 120);
+    assert(guest_clock::frame_target_ticks(120) == guest_clock::kTicksPerSecond);
+
+    st.configure("1");
+    guest_clock::on_frame(1);
+    assert(guest_clock::ticks() == guest_clock::kTicksPerSecond / 120);
+    assert(guest_clock::vsync_sleep_ns() ==
+           guest_clock::ticks_per_frame() * 1'000'000'000ull / guest_clock::kTicksPerSecond);
+
+    guest_clock::set_refresh_hz(144);
+    assert(guest_clock::refresh_hz() == 144);
+    assert(guest_clock::frame_target_ticks(144) == guest_clock::kTicksPerSecond);
+
+    // Clamping and invalid inputs.
+    guest_clock::set_refresh_hz(0);
+    assert(guest_clock::refresh_hz() == 60);
+    guest_clock::set_refresh_hz(5000);
+    assert(guest_clock::refresh_hz() == guest_clock::kMaxRefreshHz);
+    st.configure_refresh_hz("not-a-number");
+    assert(guest_clock::refresh_hz() == 60);
+    assert(!guest_clock::refresh_hz_from_env());
+    st.configure_refresh_hz("-30");
+    assert(guest_clock::refresh_hz() == 60);
+    assert(!guest_clock::refresh_hz_from_env());
+
     puts("clock_test: ok");
     return 0;
 }

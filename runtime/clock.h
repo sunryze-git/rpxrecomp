@@ -14,14 +14,19 @@ namespace guest_clock {
 
 inline constexpr int64_t kEpochOffset = 946684800;        // 2000-01-01 00:00:00 UTC
 inline constexpr int64_t kDefaultFixedEpoch = 1767268800; // 2026-01-01 12:00:00 UTC
+inline constexpr uint32_t kDefaultRefreshHz = 60;
+inline constexpr uint32_t kMinRefreshHz = 1;
+inline constexpr uint32_t kMaxRefreshHz = 1000;
 inline constexpr uint64_t kTicksPerSecond = 248625000 / 4;
-inline constexpr uint64_t kTicksPerFrame = kTicksPerSecond / 60;
+inline constexpr uint64_t kTicksPerFrame = kTicksPerSecond / kDefaultRefreshHz;
 inline constexpr uint64_t kCatchupStepTicks = kTicksPerFrame / 4;
 inline constexpr uint64_t kIdleQuiescenceNs = 20'000'000ull;
 
 struct State {
     bool enabled = false;
+    bool refresh_hz_env_override = false;
     int64_t start_epoch = kDefaultFixedEpoch;
+    std::atomic<uint32_t> refresh_hz{kDefaultRefreshHz};
     std::atomic<uint64_t> ticks{0};
     std::atomic<uint32_t> frame{0};
     std::atomic<uint32_t> paused{0};
@@ -33,6 +38,19 @@ struct State {
     State() {
         clock_gettime(CLOCK_MONOTONIC, &boot_mono);
         configure(getenv("RECOMP_FRAME_CLOCK"));
+        configure_refresh_hz(getenv("RECOMP_REFRESH_HZ"));
+    }
+
+    void configure_refresh_hz(const char *env) {
+        refresh_hz_env_override = false;
+        refresh_hz.store(kDefaultRefreshHz, std::memory_order_release);
+        if (!env || !*env) return;
+        char *end = nullptr;
+        long long val = strtoll(env, &end, 10);
+        if (end == env || *end != '\0' || val <= 0) return;
+        uint32_t clamped = val > (long long)kMaxRefreshHz ? kMaxRefreshHz : (uint32_t)val;
+        refresh_hz.store(clamped, std::memory_order_release);
+        refresh_hz_env_override = true;
     }
 
     void configure(const char *env) {
@@ -76,13 +94,25 @@ inline uint64_t host_ticks() {
 inline bool enabled() { return state().enabled; }
 inline int64_t fixed_epoch() { return state().start_epoch; }
 
+inline uint32_t refresh_hz() { return state().refresh_hz.load(std::memory_order_acquire); }
+inline bool refresh_hz_from_env() { return state().refresh_hz_env_override; }
+
+inline void set_refresh_hz(uint32_t hz) {
+    uint32_t clamped = hz == 0 ? kDefaultRefreshHz : std::min(hz, kMaxRefreshHz);
+    state().refresh_hz.store(clamped, std::memory_order_release);
+}
+
+inline uint64_t ticks_per_frame() { return kTicksPerSecond / refresh_hz(); }
+inline uint64_t catchup_step_ticks() { return std::max<uint64_t>(1, ticks_per_frame() / 4); }
+inline uint64_t vsync_period_ns() { return 1'000'000'000ull / refresh_hz(); }
+
 inline uint64_t ticks() {
     if (!enabled()) return host_ticks();
     return state().ticks.load(std::memory_order_acquire);
 }
 
 inline uint64_t frame_target_ticks(uint32_t frame) {
-    return (uint64_t)frame * kTicksPerSecond / 60;
+    return (uint64_t)frame * kTicksPerSecond / refresh_hz();
 }
 
 inline uint64_t advance_to(uint64_t target) {
@@ -106,7 +136,7 @@ inline void on_frame(uint32_t frame) {
     // While boot idle ticks are still ahead, step by 1/4 frame so vsync keeps progressing while
     // closing the gap by 3/4 of a frame on every swap.
     if (target > cur) advance_to(target);
-    else advance_to(cur + kCatchupStepTicks);
+    else advance_to(cur + catchup_step_ticks());
 }
 
 // Guest sleep duration for avm::vsync_thread in frame-clock mode: matches on_frame()'s step.
@@ -115,7 +145,8 @@ inline uint64_t vsync_sleep_ns() {
     uint32_t frame = s.frame.load(std::memory_order_acquire);
     uint64_t cur = s.ticks.load(std::memory_order_acquire);
     uint64_t next_target = frame_target_ticks(frame + 1);
-    uint64_t step = next_target > cur ? std::min(next_target - cur, kTicksPerFrame) : kCatchupStepTicks;
+    uint64_t step =
+        next_target > cur ? std::min(next_target - cur, ticks_per_frame()) : catchup_step_ticks();
     return step * 1000000000ull / kTicksPerSecond;
 }
 
@@ -146,7 +177,8 @@ inline uint64_t timer_wait_ticks(uint64_t deadline, uint64_t now) {
     if (deadline <= now) return 0;
     uint64_t delta = deadline - now;
     if (delta <= 1) return kTicksPerSecond / 2000; // 0.5 ms poll for TCLWaitTimestamp
-    return delta < kTicksPerFrame ? delta : kTicksPerFrame;
+    const uint64_t frame_ticks = ticks_per_frame();
+    return delta < frame_ticks ? delta : frame_ticks;
 }
 
 // Advances the virtual clock during quiescence (boot, foreground switch, or multi-vsync frame)
@@ -169,10 +201,11 @@ inline bool maybe_advance_idle(uint64_t deadline) {
                                                  std::memory_order_acquire)) {}
     if (!prev_ns || now_ns <= prev_ns) return false;
     uint64_t elapsed_ns = now_ns - prev_ns;
-    uint64_t max_step = elapsed_ns >= 1'000'000'000ull / 60
-                            ? kTicksPerFrame
+    const uint64_t frame_ticks = ticks_per_frame();
+    uint64_t max_step = elapsed_ns >= vsync_period_ns()
+                            ? frame_ticks
                             : elapsed_ns * kTicksPerSecond / 1'000'000'000ull;
-    if (max_step > kTicksPerFrame) max_step = kTicksPerFrame;
+    if (max_step > frame_ticks) max_step = frame_ticks;
     if (max_step == 0) return false;
     uint64_t step = std::min(deadline - cur, max_step);
     advance_to(cur + step);

@@ -28,7 +28,6 @@ struct TvSettings {
 TvSettings g_tv;
 
 constexpr int kTv = 0, kDrc = 1;
-constexpr auto kVsyncPeriod = std::chrono::microseconds(16667);
 
 struct ScanOutput {
     ScanBuffer buffer;
@@ -120,7 +119,8 @@ void vsync_thread(PPCContext *c) {
             system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
         } else {
             auto now = std::chrono::steady_clock::now();
-            next = std::max(next + kVsyncPeriod, now);
+            auto period = std::chrono::nanoseconds(guest_clock::vsync_period_ns());
+            next = std::max(next + period, now);
             system_thread_sleep(c, next - now);
         }
         if (current_process().exiting || guest_is_paused()) {
@@ -404,7 +404,7 @@ HLE_UNLOCKED(AVMIsDRCFirstFlippDone) {
 }
 HLE_UNLOCKED(AVMGetDRCVertCount) {
     std::lock_guard lock(g_scan_lock);
-    constexpr uint64_t period = kTicksPerSecond / 60;
+    const uint64_t period = guest_clock::ticks_per_frame();
     RETURN(((os_ticks() - g_vblank_time) % period) * 480 / period);
 }
 HLE_UNLOCKED(AVMGetDRCCurrentEye) {
