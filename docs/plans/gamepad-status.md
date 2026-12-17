@@ -74,6 +74,7 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
   button seen only when queried and unlocked, the -2 disconnect path blocked fallback input.
   Fixes `36bf62b` (refuse 517, 518, 519, 523, 524) and `0f841b8` (no -2 path, power button edge at every
   report under a mutex, `pad_status()` removed). Same checks passed.
+- Re-review (gpt-6-luna) of the fixes: no blocking findings; criteria 1-7 pass, 8 waits on the pad.
 - Open: console power-button long press, `VPADInit` not clearing the power-button flag, the vpadbase
   `*Setting` getters not recording sent settings.
 
