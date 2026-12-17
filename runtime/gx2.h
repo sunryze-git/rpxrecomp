@@ -107,6 +107,8 @@ struct ShaderRegisters {
 };
 
 struct State {
+    // Zero leaves standalone and HLE draws uncached. Texture stages are VS, PS.
+    uint64_t targets_gen{}, program_gen{}, draw_state_gen{}, textures_gen[2]{}, samplers_gen[2]{}, vbs_gen{};
     const ShaderRegisters *shader_regs = nullptr;
     // Buffers, textures and samplers are copied when they are set: programs pass temporaries.
     ColorBuffer color_buffers[8] = {};

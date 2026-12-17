@@ -134,6 +134,15 @@ class Renderer final : public Backend {
     uint64_t last_flip{};
     uint64_t last_pause_gen = guest_pause_generation();
 
+    Context *existing_context() {
+        auto *process = &current_process();
+        if (last_process == process && last_context) return last_context;
+        auto it = processes.find(process);
+        if (it == processes.end()) return nullptr;
+        last_process = process;
+        last_context = it->second.get();
+        return last_context;
+    }
     Context &context() {
         auto &p = current_process();
         // invalidate() and drain() can move the recorder to another thread, so check its owner.
@@ -307,7 +316,7 @@ public:
     }
     void store_surfaces(uint32_t address, uint32_t bytes) override {
         RenderGuard guard(render_lock);
-        if (!processes.contains(&current_process())) return;
+        if (!existing_context()) return;
         auto &c = context();
         c.raster.flush();
         c.recorder.finish(true);
@@ -316,7 +325,7 @@ public:
     }
     uint64_t submit_work(bool wait) override {
         RenderGuard guard(render_lock);
-        if (!processes.contains(&current_process())) return 0;
+        if (!existing_context()) return 0;
         auto &c = context();
         c.raster.flush();
         if (!wait && c.recorder.is_recording()) c.scans.prepare_scans();
@@ -392,9 +401,9 @@ public:
     void invalidate(uint32_t mode, uint32_t address, uint32_t size) override {
         RenderGuard guard(render_lock);
         if (!(mode & (kInvalidateTexture | kInvalidateCpu))) return;
-        auto it = processes.find(&current_process());
-        if (it == processes.end()) return;
-        auto &c = *it->second;
+        auto *found = existing_context();
+        if (!found) return;
+        auto &c = *found;
         c.resources.guest_changed(address,size,0,0,(mode & kInvalidateCpu) && size && size != UINT32_MAX,[&] {
             c.recorder.enter_guest_thread([&] { c.raster.flush(); });
             c.raster.flush();
@@ -402,28 +411,23 @@ public:
     }
     void invalidate_texture_cache() override {
         RenderGuard guard(render_lock);
-        auto it = processes.find(&current_process());
-        if (it != processes.end()) it->second->resources.invalidate(0,0);
+        if (auto *c = existing_context()) c->resources.invalidate(0,0);
     }
     void begin_batch() override {
         RenderGuard guard(render_lock);
-        if (auto it = processes.find(&current_process()); it != processes.end())
-            it->second->resources.begin_batch();
+        if (auto *c = existing_context()) c->resources.begin_batch();
     }
     void end_batch() override {
         RenderGuard guard(render_lock);
-        if (auto it = processes.find(&current_process()); it != processes.end())
-            it->second->resources.end_batch();
+        if (auto *c = existing_context()) c->resources.end_batch();
     }
     void bump_batch() override {
         RenderGuard guard(render_lock);
-        if (auto it = processes.find(&current_process()); it != processes.end())
-            it->second->resources.bump_batch();
+        if (auto *c = existing_context()) c->resources.bump_batch();
     }
     void submission_draw() override {
         RenderGuard guard(render_lock);
-        if (auto it = processes.find(&current_process()); it != processes.end())
-            it->second->resources.submission_draw();
+        if (auto *c = existing_context()) c->resources.submission_draw();
     }
     std::vector<uint8_t> read_image(const display::Image &image) override {
         RenderGuard guard(render_lock);

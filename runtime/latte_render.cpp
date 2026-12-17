@@ -5,6 +5,7 @@
 #include "avm.h"
 #include "gx2.h"
 #include "gx2_fetch.h"
+#include "gx2_flat_map.h"
 #include "gx2_vk_debug.h"
 #include "kernel.h"
 #include <algorithm>
@@ -12,7 +13,7 @@
 #include <cmath>
 #include <optional>
 #include <set>
-#include <unordered_set>
+#include <utility>
 
 namespace latte {
 namespace {
@@ -23,8 +24,8 @@ struct Surfaces {
         gx2::Texture texture{};
     };
     Descriptor tex_cache[256];
-    std::unordered_map<uint32_t, gx2::Surface> targets;
-    std::unordered_set<uint32_t> multisample_depth;
+    gx2::FlatMap<uint32_t, gx2::Surface> targets;
+    gx2::FlatSet<uint32_t> multisample_depth;
     std::set<std::pair<std::string, uint32_t>> unsupported;
     uint64_t flips[2]{};
     uint64_t examined_flips[2]{};
@@ -37,6 +38,14 @@ struct Surfaces {
     gx2::ShaderRegisters draw_shaders{};
     std::vector<gx2::Stream> direct_streams;
     gx2::Geometry gs_storage{};
+    gx2::StreamOut stream{};
+    uint64_t generation = 0, fetch_batch = 0, border_gen[2]{};
+    std::vector<uint8_t> fetch_bytes;
+    uint32_t last_primitive = 0, index_offset = 0;
+    uint8_t active_slots = 0;
+    bool cb_blend_bypass[8]{};
+    uint32_t cb_address[8]{};
+    bool gs_mode = false, stream_enabled = false;
     struct ProgMemo { uint32_t address = 0, qwords = 0, result = 0; };
     ProgMemo last_prog[3]{};
     uint32_t cached_target_mask = 0;
@@ -249,7 +258,7 @@ void prepare_renderer() { gx2::renderer().prepare_startup(); }
 void render_draw(Processor &cp) {
     Surfaces &sf = *surfaces;
     sf.rendered = true;
-    if (sf.last_batch_id != cp.batch_id()) {
+    if (sf.last_batch_id != cp.batch_id() || sf.last_cp_id != cp.instance_id()) {
         sf.last_batch_id = cp.batch_id();
         gx2::renderer().begin_batch();
     }
@@ -273,19 +282,15 @@ void render_draw(Processor &cp) {
         sf.direct_fetch = false;
         sf.active_attrib_mask = 0;
         std::memset(sf.state_tex_valid, 0, sizeof(sf.state_tex_valid));
-        cp.dirty.attrib = 0xFFFFu;
-        cp.dirty.tex[0] = cp.dirty.tex[1] = cp.dirty.tex[2] = 0xFFFFu;
-        cp.dirty.sampler[0] = cp.dirty.sampler[1] = cp.dirty.sampler[2] = 0xFFFFu;
-        cp.dirty.ubo[0] = cp.dirty.ubo[1] = cp.dirty.ubo[2] = 0xFFFFFFFFu;
-        cp.dirty.cb = 0xFFu;
-        cp.dirty.blend = 0xFFu;
-        cp.dirty.db = true;
-        cp.dirty.vs_regs = true;
-        cp.dirty.ps_regs = true;
+        cp.mark_all_dirty();
     }
     const Draw &d = cp.last_draw;
-    s.shader_regs = nullptr;
-    s.vertex_shader = 0; s.pixel_shader = 0; s.fetch_shader = 0; s.geometry_shader = 0;
+    auto &dirty = cp.dirty;
+    const uint64_t gen = ++sf.generation;
+    if (d.primitive != sf.last_primitive) {
+        dirty.raster = true;
+        sf.last_primitive = d.primitive;
+    }
     uint32_t ctl = cp.reg(0x28808), target_width = 0, target_height = 0;
     auto reg_float = [&](uint32_t addr) { return std::bit_cast<float>(cp.reg(addr)); };
     uint32_t aa = cp.reg(0x28C04) & 3, special = (ctl >> 4) & 7;
@@ -317,44 +322,65 @@ void render_draw(Processor &cp) {
         return;
     }
     if (special == 2 || special == 3 || special == 5) unsupported("color special operation", special);
-    const uint32_t shader_targets = cp.reg(0x287A0) & 0xFFu;
-    uint32_t shader_nibble_mask = 0;
-    if (shader_targets == 0xFFu) shader_nibble_mask = 0xFFFFFFFFu;
-    else if (shader_targets == 1u) shader_nibble_mask = 0xFu;
-    else {
-        for (uint32_t st = shader_targets; st; st &= st - 1)
-            shader_nibble_mask |= 15u << (4u * std::countr_zero(st));
+    uint32_t target_mask = sf.cached_target_mask, exports = sf.cached_exports;
+    uint8_t active_slots = sf.active_slots;
+    if (dirty.blend_common) {
+        const uint32_t shader_targets = cp.reg(0x287A0) & 0xFFu;
+        uint32_t shader_nibble_mask = 0;
+        if (shader_targets == 0xFFu) shader_nibble_mask = 0xFFFFFFFFu;
+        else if (shader_targets == 1u) shader_nibble_mask = 0xFu;
+        else {
+            for (uint32_t st = shader_targets; st; st &= st - 1)
+                shader_nibble_mask |= 15u << (4u * std::countr_zero(st));
+        }
+        // Pixel exports count nonempty CB_SHADER_MASK nibbles. Disabling writes
+        // with CB_TARGET_MASK leaves the other exports in their original order.
+        const uint32_t shader_mask = cp.reg(0x2823C);
+        exports = (shader_mask | (shader_mask >> 1) | (shader_mask >> 2) | (shader_mask >> 3)) & 0x11111111u;
+        target_mask = cp.reg(0x28238) & shader_mask & shader_nibble_mask;
+        active_slots = 0;
+        if (special != 1 && target_mask) {
+            if (target_mask == 0xFu) active_slots = 1u;
+            else if (target_mask == 0xFFFu) active_slots = 7u;
+            else {
+                for (unsigned i = 0; i < 8; ++i)
+                    if ((target_mask >> (4*i)) & 15u) active_slots |= uint8_t(1u << i);
+            }
+        }
     }
-    // Pixel exports count nonempty CB_SHADER_MASK nibbles. Disabling writes
-    // with CB_TARGET_MASK leaves the other exports in their original order.
-    const uint32_t shader_mask = cp.reg(0x2823C);
-    const uint32_t exports = (shader_mask | (shader_mask >> 1) | (shader_mask >> 2) | (shader_mask >> 3)) & 0x11111111u;
     auto export_index = [&](unsigned slot) { return std::popcount(exports & ((1u << (4*slot)) - 1)); };
-    const uint32_t target_mask = cp.reg(0x28238) & shader_mask & shader_nibble_mask;
     const bool aa_changed = aa != sf.cached_aa;
     const bool degamma = (ctl & 8u) != 0;
     const bool degamma_changed = degamma != sf.cached_degamma;
-    const bool cb_active = special != 1 && target_mask != 0;
-    uint8_t active_slots = 0;
-    if (cb_active) {
-        if (target_mask == 0xFu) active_slots = 1u;
-        else if (target_mask == 0xFFFu) active_slots = 7u;
-        else {
-            for (unsigned i = 0; i < 8; ++i)
-                if ((target_mask >> (4*i)) & 15u) active_slots |= uint8_t(1u << i);
-        }
-    }
+    const bool cb_active = active_slots != 0;
     const bool reroute = exports != sf.cached_exports;
-    if ((cp.dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || degamma_changed || reroute) {
+    if ((dirty.cb & active_slots) || target_mask != sf.cached_target_mask || cb_active != sf.cached_cb_active || aa_changed || degamma_changed || reroute) {
+        s.targets_gen = s.draw_state_gen = s.program_gen = gen;
+        dirty.blend_common = dirty.viewport = true;
         if (!cb_active) {
             std::memset(s.color_set, 0, sizeof(s.color_set));
             for (auto &m : s.channel_masks) m = 15;
             sf.cached_cb_width = sf.cached_cb_height = 0;
-            sf.cached_target_mask = 0;
             sf.cached_cb_active = false;
         } else {
             const bool multi_rt = (active_slots & (active_slots - 1)) != 0;
             const uint32_t mask_diff = target_mask ^ sf.cached_target_mask;
+            uint8_t changed = dirty.cb & active_slots;
+            if (reroute || aa_changed || degamma_changed || active_slots != sf.active_slots) changed = active_slots;
+            // Aliased views share a layer count. Refresh peers at both the old and new address.
+            if (multi_rt && changed != active_slots) {
+                for (unsigned bits = changed; bits; bits &= bits - 1) {
+                    const unsigned i = std::countr_zero(bits);
+                    const auto address = cp.reg(0x28040 + 4*i);
+                    for (unsigned peers = active_slots & ~changed; peers; peers &= peers - 1) {
+                        const unsigned j = std::countr_zero(peers);
+                        if (sf.cb_address[j] == sf.cb_address[i] || sf.cb_address[j] == address)
+                            changed |= 1u << j;
+                    }
+                }
+            }
+            // A rejected layout must retry all affected aliases, including earlier slots.
+            dirty.cb |= changed;
             uint8_t keep_cb_dirty = 0;
             uint32_t cb_w = 0, cb_h = 0;
             if (reroute) std::fill_n(s.color_set,8,false);
@@ -367,14 +393,14 @@ void render_draw(Processor &cp) {
                     s.channel_masks[output] = 15;
                     continue;
                 }
-                const bool slot_dirty = multi_rt || aa_changed || degamma_changed || !sf.cached_cb_active ||
-                                        ((cp.dirty.cb >> i) & 1u) || !s.color_set[output];
-                if (!slot_dirty) {
+                if (!(changed & (1u << i)) && s.color_set[output]) {
                     if ((mask_diff >> (4*i)) & 15u) s.channel_masks[output] = write_mask;
                     cb_w = s.color_buffers[output].surface.pitch;
                     cb_h = s.color_buffers[output].surface.height;
                     continue;
                 }
+                sf.cb_address[i] = cp.reg(0x28040 + 4*i);
+                sf.cb_blend_bypass[i] = cp.reg(0x280A0 + 4*i) & (1u << 22);
                 ColorTarget t = cp.color_target(i);
                 t.write_mask = write_mask;
                 if (!t.address || !t.format) {
@@ -393,7 +419,7 @@ void render_draw(Processor &cp) {
                 if (!a2_low && format != 0x1A && format != 0x41A && format != 0x19 && format != 0x816 && format != 0x823 &&
                     format != 0x806 && format != 0x80E && format != 0x81E && format != 0x81F && format != 0x820 && format != 0x810 &&
                     format != 0x21A && format != 0x1F && format != 0x11F && format != 0x122 && format != 1 && format != 7) {
-                    cp.dirty.cb |= uint8_t(1u << i);
+                    dirty.cb |= uint8_t(1u << i);
                     return unsupported("color format", format);
                 }
                 auto &color = s.color_buffers[output];
@@ -407,7 +433,7 @@ void render_draw(Processor &cp) {
                         if (j == i || !(target_mask & (15u << (j*4))) || cp.reg(0x28040 + 4*j) != t.address >> 8) continue;
                         if (cp.reg(0x28060 + 4*j) != cp.reg(0x28060 + 4*i) ||
                             cp.reg(0x280A0 + 4*j) != cp.reg(0x280A0 + 4*i)) {
-                            cp.dirty.cb |= uint8_t(1u << i);
+                            dirty.cb |= uint8_t(1u << i);
                             return unsupported("incompatible MRT alias", format);
                         }
                         layers = std::max(layers, ((cp.reg(0x28080 + 4*j) >> 13) & 0x7FF) + 1);
@@ -415,7 +441,7 @@ void render_draw(Processor &cp) {
                 }
                 if (first != last || !surface(color.surface, t.address, t.pitch, t.height, t.pitch, t.array_mode,
                                               format, layers > 1 ? 5 : 1, layers)) {
-                    cp.dirty.cb |= uint8_t(1u << i);
+                    dirty.cb |= uint8_t(1u << i);
                     return unsupported("color layout", cp.reg(0x280A0 + 4*i));
                 }
                 if (((cp.reg(0x280A0 + 4*i) >> 18) & 3) == 2) color.surface.aa = aa;
@@ -431,20 +457,22 @@ void render_draw(Processor &cp) {
                 uint32_t blend = cp.reg(0x28780 + 4*i);
                 s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
                              (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
-                cp.dirty.blend &= uint8_t(~(1u << i));
+                dirty.blend &= uint8_t(~(1u << i));
             }
             // Keep dirty any disabled slots that were modified so they re-decode when later enabled.
-            cp.dirty.cb = uint8_t((cp.dirty.cb & ~active_slots) | keep_cb_dirty);
+            dirty.cb = uint8_t((dirty.cb & ~active_slots) | keep_cb_dirty);
             sf.cached_cb_width = cb_w;
             sf.cached_cb_height = cb_h;
-            sf.cached_target_mask = target_mask;
             sf.cached_cb_active = true;
-            sf.cached_degamma = degamma;
         }
+        sf.cached_degamma = degamma;
+        sf.cached_target_mask = target_mask;
+        sf.active_slots = active_slots;
         sf.cached_exports = exports;
     }
-    if (cb_active && (cp.dirty.blend & active_slots)) {
-        uint8_t bm = uint8_t(cp.dirty.blend & active_slots);
+    if (cb_active && (dirty.blend & active_slots)) {
+        s.draw_state_gen = s.program_gen = gen;
+        uint8_t bm = uint8_t(dirty.blend & active_slots);
         for (; bm; bm &= uint8_t(bm - 1)) {
             const unsigned i = std::countr_zero(bm);
             const auto output = export_index(i);
@@ -453,13 +481,16 @@ void render_draw(Processor &cp) {
             s.blend[output] = {blend & 31, (blend >> 8) & 31, (blend >> 5) & 7, (blend >> 16) & 31,
                          (blend >> 24) & 31, (blend >> 21) & 7, bool(blend & (1u << 29))};
         }
-        cp.dirty.blend &= uint8_t(~active_slots);
+        dirty.blend &= uint8_t(~active_slots);
     }
     target_width = sf.cached_cb_width;
     target_height = sf.cached_cb_height;
 
     uint32_t db = cp.reg(0x28800), info = cp.reg(0x28010);
-    if (cp.dirty.db || sf.depth_overridden || aa_changed) {
+    const bool depth_enabled = (db & 3) && (info & 7);
+    if (dirty.db || aa_changed || depth_enabled != s.depth_set) {
+        s.targets_gen = s.draw_state_gen = gen;
+        dirty.depth_state = dirty.viewport = true;
         if ((db & 3) && (info & 7)) {
             uint32_t size = cp.reg(0x28000), pitch = ((size & 1023) + 1) * 8;
             uint32_t height = (((size >> 10) & 0xFFFFF) + 1) * 64 / pitch;
@@ -469,13 +500,26 @@ void render_draw(Processor &cp) {
             s.depth_buffer = {};
             if (((view >> 13) & 2047) != slice || !surface(s.depth_buffer.surface, raw_db_addr, pitch,
                                         height, pitch, (info >> 15) & 15, formats[info & 7], slice ? 5 : 1, slice + 1)) {
-                cp.dirty.db = true;
+                dirty.db = true;
                 return unsupported("depth layout", info);
             }
             s.depth_buffer.view_first_slice = slice;
             s.depth_set = true;
             s.depth_buffer.surface.aa = aa;
             if (aa) sf.multisample_depth.insert(raw_db_addr);
+            sf.cached_db_width = pitch;
+            sf.cached_db_height = height;
+            dirty.db = (raw_db_addr < 0x02000000u &&
+                           s.depth_buffer.surface.image == (raw_db_addr ^ uint32_t(s.depth_buffer.surface.swizzle)));
+        } else {
+            s.depth_set = false;
+            sf.cached_db_width = sf.cached_db_height = 0;
+            dirty.db = false;
+        }
+    }
+    if (dirty.depth_state || sf.depth_overridden) {
+        s.draw_state_gen = gen;
+        if (s.depth_set) {
             s.depth_test = db & 2;
             s.depth_write = db & 4;
             s.depth_func = (db >> 4) & 7;
@@ -489,35 +533,37 @@ void render_draw(Processor &cp) {
                 ops[2] = (bits >> 9) & 7; ops[3] = (bits >> 3) & 7;
                 masks[0] = (mask >> 8) & 255; masks[1] = (mask >> 16) & 255; masks[2] = mask & 255;
             }
-            sf.cached_db_width = pitch;
-            sf.cached_db_height = height;
-            cp.dirty.db = (raw_db_addr < 0x02000000u &&
-                           s.depth_buffer.surface.image == (raw_db_addr ^ uint32_t(s.depth_buffer.surface.swizzle)));
         } else {
-            s.depth_set = false;
             s.depth_test = false;
             s.depth_write = false;
             s.depth_func = 1;
             s.stencil_test = false;
             s.back_stencil = false;
-            sf.cached_db_width = sf.cached_db_height = 0;
-            cp.dirty.db = false;
         }
-        sf.depth_overridden = false;
+        if (sf.depth_overridden) {
+            s.targets_gen = gen;
+            dirty.viewport = true;
+        }
+        dirty.depth_state = sf.depth_overridden = false;
     }
     sf.cached_aa = aa;
     if (!target_width && s.depth_set) { target_width = sf.cached_db_width; target_height = sf.cached_db_height; }
-    gx2::StreamOut stream;
-    gx2::Geometry *gs = nullptr;
-    bool gs_mode = cp.reg(0x28A40) & 3;
-    if (gs_mode) {
-        sf.gs_storage = {};
-        gs = &sf.gs_storage;
+    if (dirty.gs_rings || dirty.gs_prog) {
+        const bool mode = cp.reg(0x28A40) & 3;
+        if (sf.gs_mode != mode) dirty.raster = dirty.clip = true;
+        sf.gs_mode = mode;
+    }
+    const bool gs_mode = sf.gs_mode;
+    auto *gs = gs_mode ? &sf.gs_storage : nullptr;
+    if (gs && (dirty.gs_prog || dirty.gs_rings)) {
+        s.program_gen = gen;
         auto &geometry = *gs;
+        bool retry = false;
         auto ring = [&](unsigned base, unsigned stride, gx2::Binding &b) {
             uint64_t addr = uint64_t(cp.reg(base)) << 8, size = uint64_t(cp.reg(base+4)) << 8;
             if (!size || addr+size > (1ull << 32) || size > UINT32_MAX) return false;
             b = {effective_address_sf(sf, addr, size),uint32_t(size),cp.reg(stride) & 0x7FFF};
+            retry |= b.addr == addr && addr < 0x02000000u;
             return b.addr && b.stride;
         };
         if ((cp.reg(0x28880) | cp.reg(0x2886C)) >> 24) return unsupported("geometry program address", 0);
@@ -530,15 +576,28 @@ void render_draw(Processor &cp) {
             !ring(0x8C40,0x288A8,geometry.input) || !ring(0x8C48,0x288AC,geometry.output) ||
             geometry.output.stride < geometry.vertex_stride || (cp.reg(0x28A40) & 4))
             return unsupported("geometry stage or ring configuration",cp.reg(0x28A40));
+        dirty.gs_prog = (geometry.es < 0x02000000u || geometry.gs < 0x02000000u);
+        dirty.gs_rings = retry;
+    } else if (!gs) {
+        dirty.gs_rings = dirty.gs_prog = false;
     }
     // Primitive assembly updates filled sizes even when no stream buffer accepts writes.
-    const bool enabled = cp.reg(0x28AB0) & 1;
+    auto &stream = sf.stream;
+    if (dirty.stream_out) {
+        sf.stream_enabled = cp.reg(0x28AB0) & 1;
+        stream = {};
+    }
+    const bool enabled = sf.stream_enabled;
+    if (enabled || gs_mode) {
+        stream.primitives_needed = stream.primitives_written = 0;
+        std::fill_n(stream.written, 4, 0);
+    }
     stream.rasterize = target_width && !(cp.reg(0x28810) & (1u << 22));
     if (!target_width && !enabled && !gs_mode) {
         if (!(db & 3) && !(db_render & (1u << 15))) {
             bool color_enabled = false;
             for (unsigned i = 0; i < 8; ++i) {
-                if ((target_mask & (15u << (4*i))) && cp.color_target(i).format) color_enabled = true;
+                if ((target_mask & (15u << (4*i))) && (cp.reg(0x280A0 + 4*i) & 0xFC)) color_enabled = true;
             }
             if (!color_enabled) return;
         }
@@ -548,7 +607,8 @@ void render_draw(Processor &cp) {
         return unsupported("no attachment", cp.reg(0x280A0));
     }
     if (!stream.rasterize && !enabled && !gs_mode) return;
-    if (enabled) {
+    if (dirty.stream_out && enabled) {
+        bool retry = false;
         const uint32_t buffers = cp.reg(0x28B20) & 15;
         for (unsigned i = 0; i < 4; i++) {
             if (!(buffers & (1u << i))) continue;
@@ -563,8 +623,10 @@ void render_draw(Processor &cp) {
             b.size = (size - offset) * 4;
             b.addr = effective_address_sf(sf, base + uint64_t(offset) * 4, b.size);
             if (!b.addr) return unsupported("stream buffer mapping", i);
+            retry |= b.addr < 0x02000000u;
         }
-    }
+        dirty.stream_out = retry;
+    } else if (!enabled) dirty.stream_out = false;
     bool adjacency = gs_mode && d.primitive >= 10 && d.primitive <= 13;
     if (!adjacency && (d.primitive < 1 || (d.primitive > 6 && (d.primitive < 0x11 || d.primitive > 0x15))))
         return unsupported("primitive", d.primitive);
@@ -584,81 +646,158 @@ void render_draw(Processor &cp) {
     gx2::ShaderRegisters &shaders = sf.draw_shaders;
     shaders.stream_out = enabled || gs_mode ? &stream : nullptr;
     shaders.geometry = gs;
-    shaders.ring_stage = gx2::RingStage::None;
-    shaders.primitive_vertices = 0;
-    shaders.primitive_base = 0;
-    shaders.ring_tail = {};
     shaders.sample_log2 = aa;
-    shaders.sample_mask = cp.reg(0x28C48);
-    shaders.base_vertex = cp.reg(0x3CFF0);
-    shaders.start_instance = cp.reg(0x3CFF4);
-    shaders.step_rates[0] = cp.reg(0x28AA0);
-    shaders.step_rates[1] = cp.reg(0x28AA4);
-    s.primitive_restart_enable = cp.reg(0x28A94) & 1;
-    s.primitive_restart = cp.reg(0x2840C);
-    s.vertex_shader = program_sf(sf, 0, d.vertex, cp.reg(0x2885C), shaders.vs_size);
-    s.pixel_shader = program_sf(sf, 1, d.pixel, cp.reg(0x28844), shaders.ps_size);
-    s.fetch_shader = program_sf(sf, 2, d.fetch, cp.reg(0x28898), shaders.fs_size);
+    if (dirty.draw_params) {
+        sf.index_offset = cp.reg(0x28408);
+        shaders.ps_bools = cp.reg(0x3E380);
+        shaders.vs_bools = cp.reg(0x3E384);
+        dirty.draw_params = false;
+        shaders.base_vertex = cp.reg(0x3CFF0);
+        shaders.start_instance = cp.reg(0x3CFF4);
+        shaders.step_rates[0] = cp.reg(0x28AA0);
+        shaders.step_rates[1] = cp.reg(0x28AA4);
+        s.primitive_restart_enable = cp.reg(0x28A94) & 1;
+        s.primitive_restart = cp.reg(0x2840C);
+    }
+    const auto old_fetch = s.fetch_shader;
+    const auto old_size = shaders.fs_size;
+    auto update_program = [&](bool &changed, unsigned slot, uint32_t address, uint32_t size_reg,
+                              uint32_t &shader, uint32_t &size) {
+        if (!changed && (!address || shader >= 0x02000000u)) return;
+        const auto old_shader = shader;
+        size = 0;
+        shader = program_sf(sf, slot, address, cp.reg(size_reg), size);
+        if (changed || old_shader != shader) s.program_gen = gen;
+        changed = false;
+    };
+    update_program(dirty.vs_prog, 0, d.vertex, 0x2885C, s.vertex_shader, shaders.vs_size);
+    update_program(dirty.ps_prog, 1, d.pixel, 0x28844, s.pixel_shader, shaders.ps_size);
+    if (dirty.fs_prog) dirty.vs_regs = true;
+    update_program(dirty.fs_prog, 2, d.fetch, 0x28898, s.fetch_shader, shaders.fs_size);
+    if (old_fetch != s.fetch_shader || old_size != shaders.fs_size) dirty.vs_regs = true;
     if (!s.vertex_shader || (!s.pixel_shader && (d.pixel || (!enabled && !gs_mode) || stream.rasterize)) || (d.fetch && !s.fetch_shader))
         return unsupported("shader range", d.primitive);
-    shaders.rectangle = d.primitive == 0x11;
-    shaders.point_size = cp.reg(0x28A00);
-    const uint32_t vs_out = cp.reg(0x2881C);
-    shaders.vertex_point_size = d.primitive == 1 && !gs && (vs_out & (1u << 16));
-    shaders.points = d.primitive == 1 && (shaders.vertex_point_size || shaders.point_size != 0x00080008);
-    // Without the miscellaneous vector the point has no extent.
-    shaders.point_limits = shaders.vertex_point_size && (vs_out & (1u << 21)) ? cp.reg(0x28A04) : 0;
-    uint32_t vte = cp.reg(0x28818);
-    // A disabled VPORT_*_SCALE_ENA scales by 1 and a disabled VPORT_*_OFFSET_ENA adds 0.
-    const auto vport = [&](uint32_t bit, uint32_t reg, float unset) { return vte & bit ? reg_float(reg) : unset; };
-    shaders.window_xy = !(vte & 15) && (vte & 0x100);
-    shaders.window_map = (vte & 15) != 15;
-    if (shaders.window_map) {
-        shaders.window[0] = vport(1, 0x2843C, 1); shaders.window[1] = vport(4, 0x28444, 1);
-        shaders.window[2] = vport(2, 0x28440, 0); shaders.window[3] = vport(8, 0x28448, 0);
+    if (dirty.raster) {
+        s.draw_state_gen = s.program_gen = gen;
+        dirty.clip = dirty.viewport = true;
+        shaders.sample_mask = cp.reg(0x28C48);
+        shaders.rectangle = d.primitive == 0x11;
+        shaders.point_size = cp.reg(0x28A00);
+        const uint32_t vs_out = cp.reg(0x2881C);
+        shaders.vertex_point_size = d.primitive == 1 && !gs && (vs_out & (1u << 16));
+        shaders.points = d.primitive == 1 && (shaders.vertex_point_size || shaders.point_size != 0x00080008);
+        // Without the miscellaneous vector the point has no extent.
+        shaders.point_limits = shaders.vertex_point_size && (vs_out & (1u << 21)) ? cp.reg(0x28A04) : 0;
+        uint32_t cull = cp.reg(0x28814);
+        shaders.provoking_last = (cull >> 19) & 1;
+        s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
+        s.polygon_offset_front = cull & (1u << 11);
+        s.polygon_offset_back = cull & (1u << 12);
+        if (s.polygon_offset_front || s.polygon_offset_back) {
+            const uint32_t fmt = cp.reg(0x28DF8);
+            s.polygon_offset_float = fmt & 0x100;
+            s.polygon_offset_exponent = int8_t(fmt);
+            // PA_SU stores the slope factors in sixteenths.
+            s.polygon_offset[0] = reg_float(0x28E00) / 16.f;
+            s.polygon_offset[1] = reg_float(0x28E04);
+            s.polygon_offset[2] = reg_float(0x28E08) / 16.f;
+            s.polygon_offset[3] = reg_float(0x28E0C);
+            s.polygon_offset[4] = reg_float(0x28DFC);
+        }
+        if (d.primitive == 1) s.cull_front = s.cull_back = false;
+        dirty.raster = false;
     }
-    const uint32_t clip = cp.reg(0x28810);
-    const bool clip_off = clip & (1u << 16);
-    shaders.depth_unclipped = clip_off ? 3 : (clip >> 26) & 3;
-    shaders.zero_to_one = clip & (1u << 19);
-    shaders.clip_planes = 0;
-    shaders.clip_exports = {};
-    if (!gs && (vs_out & (3u << 22)) && !(vs_out & (15u << 17))) {
-        const unsigned vectors = (vs_out >> 21) & 7;
-        const unsigned available = ((vectors & 2) ? 15 : 0) | ((vectors & 4) ? 240 : 0);
-        shaders.clip_exports.vectors = vectors;
-        const unsigned active = clip_off ? 0 : available & ~(clip & 63u);
-        shaders.clip_exports.mask = vs_out & active;
-        shaders.clip_exports.cull = (vs_out >> 8) & active & ~vs_out;
+    if (dirty.clip || dirty.ucp_mask) {
+        const uint32_t vs_out = cp.reg(0x2881C);
+        s.draw_state_gen = gen;
+        if (dirty.clip) {
+            s.program_gen = gen;
+            dirty.viewport = true;
+        }
+        const uint32_t clip = cp.reg(0x28810);
+        const bool clip_off = clip & (1u << 16);
+        shaders.depth_unclipped = clip_off ? 3 : (clip >> 26) & 3;
+        shaders.zero_to_one = clip & (1u << 19);
+        shaders.clip_planes = 0;
+        shaders.clip_exports = {};
+        if (!gs && (vs_out & (3u << 22)) && !(vs_out & (15u << 17))) {
+            const unsigned vectors = (vs_out >> 21) & 7;
+            const unsigned available = ((vectors & 2) ? 15 : 0) | ((vectors & 4) ? 240 : 0);
+            shaders.clip_exports.vectors = vectors;
+            const unsigned active = clip_off ? 0 : available & ~(clip & 63u);
+            shaders.clip_exports.mask = vs_out & active;
+            shaders.clip_exports.cull = (vs_out >> 8) & active & ~vs_out;
+        }
+        // A plane whose CLIP_DIST_ENA_i or CULL_DIST_ENA_i is set takes the shader's distance instead.
+        for (unsigned i = 0; i < 6 && !clip_off; ++i) {
+            if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
+            if (dirty.clip || (dirty.ucp_mask & (1u << i)))
+                for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
+            ++shaders.clip_planes;
+        }
+        dirty.clip = false;
+        dirty.ucp_mask = 0;
     }
-    // A plane whose CLIP_DIST_ENA_i or CULL_DIST_ENA_i is set takes the shader's distance instead.
-    for (unsigned i = 0; i < 6 && !clip_off; ++i) {
-        if (!(clip & (1u << i)) || (vs_out & ((1u << i) | (1u << (i + 8))))) continue;
-        for (unsigned c = 0; c < 4; ++c) shaders.ucp[shaders.clip_planes][c] = reg_float(0x28E20 + 16*i + 4*c);
-        ++shaders.clip_planes;
+    if (dirty.viewport) {
+        s.draw_state_gen = gen;
+        uint32_t vte = cp.reg(0x28818);
+        // A disabled VPORT_*_SCALE_ENA scales by 1 and a disabled VPORT_*_OFFSET_ENA adds 0.
+        const auto vport = [&](uint32_t bit, uint32_t reg, float unset) { return vte & bit ? reg_float(reg) : unset; };
+        shaders.window_xy = !(vte & 15) && (vte & 0x100);
+        shaders.window_map = (vte & 15) != 15;
+        if (shaders.window_map) {
+            shaders.window[0] = vport(1, 0x2843C, 1); shaders.window[1] = vport(4, 0x28444, 1);
+            shaders.window[2] = vport(2, 0x28440, 0); shaders.window[3] = vport(8, 0x28448, 0);
+        }
+        if (vte & 0x30) {
+            const float scale = vport(0x10, 0x2844C, 1), offset = vport(0x20, 0x28450, 0);
+            s.viewport[4] = shaders.zero_to_one ? offset : offset - scale;
+            s.viewport[5] = offset + scale;
+        } else {
+            s.viewport[4] = 0;
+            s.viewport[5] = 1;
+        }
+        if (shaders.window_map) {
+            s.viewport[0] = 0; s.viewport[1] = 0;
+            s.viewport[2] = target_width; s.viewport[3] = target_height;
+        } else {
+            const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
+            if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
+                return unsupported("viewport", vte);
+            // PIX_CENTER 0 samples pixel i at window coordinate i, where Vulkan samples i + 0.5.
+            const float center = (cp.reg(0x28C08) & 1) ? 0.f : 0.5f;
+            s.viewport[0] = reg_float(0x28440) - xs + center; s.viewport[1] = reg_float(0x28448) + ys + center;
+            s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
+        }
+        dirty.viewport = false;
     }
-    if (vte & 0x30) {
-        const float scale = vport(0x10, 0x2844C, 1), offset = vport(0x20, 0x28450, 0);
-        s.viewport[4] = shaders.zero_to_one ? offset : offset - scale;
-        s.viewport[5] = offset + scale;
-    } else {
-        s.viewport[4] = 0;
-        s.viewport[5] = 1;
+    if (dirty.scissor) {
+        s.draw_state_gen = gen;
+        uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
+        s.scissor[0] = tl & 0x3FFF;
+        s.scissor[1] = (tl >> 16) & 0x3FFF;
+        s.scissor[2] = std::max(br & 0x3FFF, s.scissor[0]) - s.scissor[0];
+        s.scissor[3] = std::max((br >> 16) & 0x3FFF, s.scissor[1]) - s.scissor[1];
+        dirty.scissor = false;
     }
     s.shader_regs = &shaders;
     const bool has_fetch = d.fetch != 0;
+    if (!s.vbs_gen || has_fetch != sf.last_has_fetch) s.vbs_gen = gen;
+    bool formats_changed = false;
     // Direct fetch decoding can use the format fields of the bound attribute buffer.
     if (!has_fetch) {
         for (uint16_t m = sf.active_attrib_mask; m; m &= uint16_t(m - 1))
             s.attrib_buffers[std::countr_zero(m)] = {};
         sf.active_attrib_mask = 0;
     } else {
-        uint16_t amask = uint16_t(cp.dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
+        uint16_t amask = uint16_t(dirty.attrib | (!sf.last_has_fetch ? 0xFFFFu : 0u));
         uint16_t keep_attrib = 0;
+        if (amask) s.vbs_gen = gen;
         for (; amask; amask &= uint16_t(amask - 1)) {
             const unsigned i = std::countr_zero(amask);
             const uint32_t at = 0x38000u + 28u * (320u + i);
             const auto word2 = cp.reg(at + 8);
+            formats_changed |= shaders.attrib_formats[i] != word2 >> 20;
             shaders.attrib_formats[i] = word2 >> 20;
             if (cp.reg(at + 24) >> 30 == 3) {
                 auto &b = s.attrib_buffers[i];
@@ -666,16 +805,24 @@ void render_draw(Processor &cp) {
                 b = {raw_addr, cp.reg(at + 4) + 1, (word2 >> 8) & 0x7FF};
                 b.addr = b.size ? effective_address_sf(sf, raw_addr, b.size) : 0;
                 sf.active_attrib_mask |= uint16_t(1u << i);
-                if (raw_addr && raw_addr < 0x02000000u && b.addr == raw_addr)
+                if (b.size && (!b.addr || (raw_addr < 0x02000000u && b.addr == raw_addr)))
                     keep_attrib |= uint16_t(1u << i);
             } else {
                 s.attrib_buffers[i] = {};
                 sf.active_attrib_mask &= uint16_t(~(1u << i));
             }
         }
-        cp.dirty.attrib = keep_attrib;
+        dirty.attrib = keep_attrib;
     }
-    if (cp.dirty.vs_regs || sf.direct_fetch || has_fetch != sf.last_has_fetch) {
+    // A cache sync can replace fetch bytecode without changing the program registers.
+    bool decode = dirty.vs_regs || has_fetch != sf.last_has_fetch || (sf.direct_fetch && formats_changed);
+    if (!decode && sf.direct_fetch && sf.fetch_batch != sf.last_batch_id) {
+        sf.fetch_batch = sf.last_batch_id;
+        decode = sf.fetch_bytes.size() != shaders.fs_size ||
+                 std::memcmp(sf.fetch_bytes.data(), MEM(s.fetch_shader), shaders.fs_size) != 0;
+    }
+    if (decode) {
+        s.program_gen = s.vbs_gen = gen;
         for (unsigned i = 0; i < 8; i++) shaders.vs[4 + i] = cp.reg(0x28614 + 4*i);
         uint32_t prev_cnt = shaders.vs[16];
         shaders.vs[16] = 0;
@@ -687,6 +834,9 @@ void render_draw(Processor &cp) {
         // case the fetch program, which can change independently, sets the count.
         const bool direct = has_fetch && !shaders.vs[16];
         if (direct) {
+            sf.fetch_batch = sf.last_batch_id;
+            const auto *bytes = MEM(s.fetch_shader);
+            sf.fetch_bytes.assign(bytes, bytes + shaders.fs_size);
             auto &streams = sf.direct_streams;
             streams.clear();
             bool unsupported_fetch = false;
@@ -704,17 +854,18 @@ void render_draw(Processor &cp) {
                 for (unsigned i = 0; i < shaders.vs[16]; ++i) shaders.vs[17 + i] = i + 1;
             }
         }
-        if (shaders.vs[16] != prev_cnt || direct != sf.direct_fetch) ++cp.dirty.shader_regs_gen;
+        if (shaders.vs[16] != prev_cnt || direct != sf.direct_fetch) ++dirty.shader_regs_gen;
         sf.direct_fetch = direct;
-        cp.dirty.vs_regs = false;
+        dirty.vs_regs = false;
     }
     sf.last_has_fetch = has_fetch;
-    if (cp.dirty.ps_regs) {
+    if (dirty.ps_regs) {
+        s.program_gen = gen;
         for (unsigned i = 0; i < 32; i++) shaders.ps[5 + i] = cp.reg(0x28644 + 4*i);
         shaders.ps[2] = cp.reg(0x286CC);
         shaders.ps[3] = cp.reg(0x286D0);
         shaders.ps[4] = shaders.ps[2] & 63;
-        cp.dirty.ps_regs = false;
+        dirty.ps_regs = false;
     }
     if (shaders.rectangle && has_fetch && (stream.rasterize || !enabled)) {
         // The fetched rectangle path reconstructs coverage and flat parameters only.
@@ -724,29 +875,13 @@ void render_draw(Processor &cp) {
         for (unsigned i = 0; i < shaders.ps[4]; ++i)
             if (!(shaders.ps[5+i] & (1u << 10))) return unsupported("interpolated RECTLIST", d.primitive);
     }
-    shaders.regs_gen = cp.dirty.shader_regs_gen;
-    shaders.vs_alu_gen = cp.dirty.alu_gen[0];
-    shaders.ps_alu_gen = cp.dirty.alu_gen[1];
-    if (shaders.window_map) {
-        s.viewport[0] = 0; s.viewport[1] = 0;
-        s.viewport[2] = target_width; s.viewport[3] = target_height;
-    } else {
-        const float xs = reg_float(0x2843C), ys = reg_float(0x28444);
-        if (stream.rasterize && (!(std::abs(xs) > 0 && std::abs(ys) > 0) || !std::isfinite(xs + ys)))
-            return unsupported("viewport", vte);
-        // PIX_CENTER 0 samples pixel i at window coordinate i, where Vulkan samples i + 0.5.
-        const float center = (cp.reg(0x28C08) & 1) ? 0.f : 0.5f;
-        s.viewport[0] = reg_float(0x28440) - xs + center; s.viewport[1] = reg_float(0x28448) + ys + center;
-        s.viewport[2] = 2 * xs; s.viewport[3] = -2 * ys;
-    }
-    uint32_t tl = cp.reg(0x28240), br = cp.reg(0x28244);
-    s.scissor[0] = tl & 0x3FFF;
-    s.scissor[1] = (tl >> 16) & 0x3FFF;
-    s.scissor[2] = std::max(br & 0x3FFF, s.scissor[0]) - s.scissor[0];
-    s.scissor[3] = std::max((br >> 16) & 0x3FFF, s.scissor[1]) - s.scissor[1];
+    shaders.regs_gen = dirty.shader_regs_gen;
+    shaders.vs_alu_gen = dirty.alu_gen[0];
+    shaders.ps_alu_gen = dirty.alu_gen[1];
     if ((db_render & 3) && shaders.rectangle && shaders.window_xy && special == 1 && !target_mask && s.depth_set) {
         // Keep the draw's coverage. The DRC blit clears 854 pixels in a target with pitch 864.
         sf.depth_overridden = true;
+        s.draw_state_gen = s.targets_gen = gen;
         s.depth_test = s.depth_write = db_render & 1;
         s.depth_func = 7;
         if (s.depth_write) s.viewport[4] = s.viewport[5] = reg_float(0x2802C);
@@ -791,35 +926,28 @@ void render_draw(Processor &cp) {
         if (!(std::isfinite(clamped_z) && clamped_z >= 0.f && clamped_z <= 1.f))
             return unsupported(full ? "scissored depth clear" : "partial depth clear", info);
         // Sub-rectangle or scissored normal-range depth clear: rasterize the rectangle on the GPU.
+        dirty.viewport = true;
+        s.draw_state_gen = gen;
         s.viewport[4] = s.viewport[5] = clamped_z;
     }
-    s.logic_op = (ctl >> 16) & 255;
-    s.blend_enable_mask = 0;
-    for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1) {
-        const unsigned slot = std::countr_zero(bits);
-        if (!cp.color_target(slot).blend_bypass) s.blend_enable_mask |= 1u << export_index(slot);
+    if (dirty.blend_common) {
+        s.program_gen = s.draw_state_gen = gen;
+        s.logic_op = (ctl >> 16) & 255;
+        s.blend_enable_mask = 0;
+        for (uint32_t bits = (ctl >> 8) & active_slots; bits; bits &= bits - 1) {
+            const unsigned slot = std::countr_zero(bits);
+            if (!sf.cb_blend_bypass[slot]) s.blend_enable_mask |= 1u << export_index(slot);
+        }
+        for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
+        dirty.blend_common = false;
     }
-    for (unsigned i = 0; i < 4; i++) s.blend_constant[i] = reg_float(0x28414 + 4*i);
-    uint32_t alpha = cp.reg(0x28410);
-    s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
-    s.alpha_to_mask = cp.reg(0x28D44);
-    uint32_t cull = cp.reg(0x28814);
-    shaders.provoking_last = (cull >> 19) & 1;
-    s.cull_front = cull & 1; s.cull_back = cull & 2; s.front_face_cw = cull & 4;
-    s.polygon_offset_front = cull & (1u << 11);
-    s.polygon_offset_back = cull & (1u << 12);
-    if (s.polygon_offset_front || s.polygon_offset_back) {
-        const uint32_t fmt = cp.reg(0x28DF8);
-        s.polygon_offset_float = fmt & 0x100;
-        s.polygon_offset_exponent = int8_t(fmt);
-        // PA_SU stores the slope factors in sixteenths.
-        s.polygon_offset[0] = reg_float(0x28E00) / 16.f;
-        s.polygon_offset[1] = reg_float(0x28E04);
-        s.polygon_offset[2] = reg_float(0x28E08) / 16.f;
-        s.polygon_offset[3] = reg_float(0x28E0C);
-        s.polygon_offset[4] = reg_float(0x28DFC);
+    if (dirty.alpha) {
+        s.draw_state_gen = gen;
+        uint32_t alpha = cp.reg(0x28410);
+        s.alpha_test = alpha & 8; s.alpha_func = alpha & 7; s.alpha_ref = reg_float(0x28438);
+        s.alpha_to_mask = cp.reg(0x28D44);
+        dirty.alpha = false;
     }
-    if (d.primitive == 1) s.cull_front = s.cull_back = false;
 
     constexpr unsigned first_tex_res[] = {0, 160, 336};
     constexpr unsigned first_ubo_res[] = {128, 288, 464};
@@ -839,12 +967,7 @@ void render_draw(Processor &cp) {
             set = true;
             return false;
         }
-        uint32_t tex_hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
-                            (words[2] * 0xC2B2AE35u) ^ (words[4] * 0x27D4EB2Fu) ^ words[3];
-        tex_hash ^= tex_hash >> 16;
-        tex_hash *= 0x85EBCA6Bu;
-        tex_hash ^= tex_hash >> 13;
-        auto &cached = sf.tex_cache[tex_hash & 255u];
+        auto &cached = sf.tex_cache[texture_cache_slot(words)];
         bool keep_dirty = false;
         if (same_7_words(cached.words.data(), words)) {
             if (!cached.texture.surface.mipmap_size.raw && !t.surface.mipmap_size.raw) {
@@ -892,28 +1015,35 @@ void render_draw(Processor &cp) {
         return keep_dirty;
     };
 
-    for (unsigned stage = 0; stage < 2u; ++stage) {
-        if (uint16_t sm = cp.dirty.sampler[stage]) {
-            auto *samplers = stage ? s.vertex_samplers : s.pixel_samplers;
+    for (unsigned stage = 0; stage < (gs ? 3u : 2u); ++stage) {
+        // CP banks are PS, VS, GS. Renderer generations are indexed by VS, PS.
+        const unsigned st = stage ^ 1;
+        if (stage < 2 && (dirty.sampler[stage] || sf.border_gen[st] != dirty.border_gen[st])) {
+            s.samplers_gen[st] = gen;
+            sf.border_gen[st] = dirty.border_gen[st];
+        }
+        if (uint16_t sm = dirty.sampler[stage]) {
+            auto *samplers = stage == 2 ? gs->samplers : stage ? s.vertex_samplers : s.pixel_samplers;
             for (; sm; sm &= uint16_t(sm - 1)) {
                 const unsigned i = std::countr_zero(sm);
                 std::copy_n(cp.sampler(i + stage * 18u), 3, samplers[i]);
             }
-            cp.dirty.sampler[stage] = 0;
+            dirty.sampler[stage] = 0;
         }
-        if (uint16_t tm = cp.dirty.tex[stage]) {
-            auto *texs = stage ? s.vertex_textures : s.pixel_textures;
-            auto *sets = stage ? s.vertex_texture_set : s.pixel_texture_set;
+        if (uint16_t tm = dirty.tex[stage]) {
+            if (stage < 2) s.textures_gen[st] = s.program_gen = gen;
+            auto *texs = stage == 2 ? gs->textures : stage ? s.vertex_textures : s.pixel_textures;
+            auto *sets = stage == 2 ? gs->texture_set : stage ? s.vertex_texture_set : s.pixel_texture_set;
             uint16_t keep_tex = 0;
             for (; tm; tm &= uint16_t(tm - 1)) {
                 const unsigned i = std::countr_zero(tm);
                 if (update_tex_slot(stage, i, texs[i], sets[i]))
                     keep_tex |= uint16_t(1u << i);
             }
-            cp.dirty.tex[stage] = keep_tex;
+            dirty.tex[stage] = keep_tex;
         }
-        if (uint32_t um = cp.dirty.ubo[stage]) {
-            auto *blocks = stage ? s.vertex_blocks : s.pixel_blocks;
+        if (uint32_t um = dirty.ubo[stage]) {
+            auto *blocks = stage == 2 ? gs->blocks : stage ? s.vertex_blocks : s.pixel_blocks;
             uint32_t keep_ubo = 0;
             for (uint32_t km = um & 0xFFFFu; km; km &= km - 1) {
                 const unsigned i = std::countr_zero(km);
@@ -924,7 +1054,7 @@ void render_draw(Processor &cp) {
                     const uint32_t raw_addr = cp.reg(kcache_bases[stage] + 4*i) << 8;
                     const uint32_t eff = effective_address_sf(sf, raw_addr, size);
                     blocks[i] = {eff, size, 0};
-                    if (raw_addr < 0x02000000u && eff == raw_addr) keep_ubo |= (1u << i);
+                    if (!eff || (raw_addr < 0x02000000u && eff == raw_addr)) keep_ubo |= (1u << i);
                 }
             }
             for (uint32_t rm = um >> 16; rm; rm &= rm - 1) {
@@ -940,47 +1070,23 @@ void render_draw(Processor &cp) {
                     const uint32_t raw_addr = words[0];
                     const uint32_t eff = effective_address_sf(sf, raw_addr, size);
                     resource = {eff, size, 16};
-                    if (raw_addr < 0x02000000u && eff == raw_addr) keep_ubo |= (1u << (16 + i));
+                    if (!eff || (raw_addr < 0x02000000u && eff == raw_addr)) keep_ubo |= (1u << (16 + i));
                 } else {
                     resource = {};
                     resource.stride = words[2] ? words[2] : UINT32_MAX;
                 }
             }
-            cp.dirty.ubo[stage] = keep_ubo;
-        }
-    }
-    if (gs) {
-        for (unsigned i = 0; i < 16; ++i) {
-            std::copy_n(cp.sampler(i + 36u), 3, gs->samplers[i]);
-            update_tex_slot(2, i, gs->textures[i], gs->texture_set[i]);
-            uint32_t size = (cp.reg(kcache_sizes[2] + 4*i) & 0x1FF) << 8;
-            gs->blocks[i] = size ? gx2::Binding{effective_address(cp.reg(kcache_bases[2] + 4*i) << 8, size), size, 0}
-                                 : gx2::Binding{};
-            const uint32_t *words = cp.resource(first_ubo_res[2] + i);
-            auto &resource = gs->blocks[16 + i];
-            if (words[6] >> 30 != 3) {
-                resource = {};
-            } else {
-                uint32_t rsize = words[1] + 1;
-                if (words[2] == 0x06201000 && words[3] == 1 && rsize)
-                    resource = {effective_address(words[0], rsize), rsize, 16};
-                else {
-                    resource = {};
-                    resource.stride = words[2] ? words[2] : UINT32_MAX;
-                }
-            }
+            dirty.ubo[stage] = keep_ubo;
         }
     }
     shaders.vs_constants = cp.alu_constants(true);
     shaders.ps_constants = cp.alu_constants(false);
     shaders.vs_loops = cp.loop_constants(true);
     shaders.ps_loops = cp.loop_constants(false);
-    shaders.ps_bools = cp.reg(0x3E380);
-    shaders.vs_bools = cp.reg(0x3E384);
     shaders.vs_borders = cp.border_colors(true);
     shaders.ps_borders = cp.border_colors(false);
     uint32_t index_type = (d.index_type & 1) | (((d.index_type >> 2) & 3) << 2);
-    gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, cp.reg(0x28408), d.instances, d.immediate);
+    gx2::renderer().draw(s, d.primitive, d.count, index_type, indices, sf.index_offset, d.instances, d.immediate);
     if (enabled || gs_mode) {
         cp.stream_needed += stream.primitives_needed;
         cp.stream_written += stream.primitives_written;
@@ -1116,15 +1222,18 @@ void acquire_bucket() {
     uint32_t start = kernel::kBucketBase + kernel::kBucketFreeAreaSize;
     gx2::renderer().discard_surfaces(kernel::kBucketBase, kernel::kBucketFreeAreaSize);
     auto imported = gx2::renderer().acquire_surfaces(start,kernel::kBucketSize - kernel::kBucketFreeAreaSize);
-    std::erase_if(surfaces->targets, [=](const auto &entry) {
+    surfaces->targets.erase_if([=](const auto &entry) {
         return entry.first >= kernel::kBucketBase && entry.first < kernel::kBucketBase + kernel::kBucketSize;
     });
-    std::erase_if(surfaces->multisample_depth,[=](uint32_t address) {
-        return address >= kernel::kBucketBase && address < kernel::kBucketBase + kernel::kBucketSize;
-    });
+    auto &depth = surfaces->multisample_depth;
+    for (auto it = depth.begin(); it != depth.end(); ) {
+        if (*it >= kernel::kBucketBase && *it < kernel::kBucketBase + kernel::kBucketSize)
+            it = depth.erase(it);
+        else ++it;
+    }
     for (const auto &s : imported) {
         if (s.use & 4) surfaces->multisample_depth.insert(s.image);
-        else surfaces->targets.insert_or_assign(s.image,s);
+        else surfaces->targets[s.image] = s;
     }
     surfaces->rendered |= !imported.empty();
 }

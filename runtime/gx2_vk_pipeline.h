@@ -112,11 +112,12 @@ struct DrawState {
     bool depth_clamp{};
     bool depth_clip_neg1_to_1{};
     bool provoking_last{};
-    bool logic_op_enable{};
+    bool logic_op_enable{}, alpha_to_coverage{};
     VkLogicOp logic_op = VK_LOGIC_OP_COPY;
     VkImageAspectFlags feedback_aspects{};
     VkSampleCountFlagBits mask_samples{};
     VkSampleMask sample_mask = ~0u;
+    bool uses_blend_constants() const;
     void record(const Device &device, VkCommandBuffer cmd, const DrawState *previous = nullptr) const;
 };
 }

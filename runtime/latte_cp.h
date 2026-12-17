@@ -81,6 +81,7 @@ public:
     uint64_t instance_id() const { return cp_id; }
     uint32_t queued_word_count() const { return queued_words; }
     void reset();
+    void mark_all_dirty();
 
     struct DirtyState {
         uint16_t attrib = 0xFFFFu;
@@ -92,6 +93,11 @@ public:
         bool db = true;
         bool vs_regs = true;
         bool ps_regs = true;
+        bool vs_prog = true, ps_prog = true, fs_prog = true, gs_prog = true;
+        bool viewport = true, scissor = true, clip = true, raster = true;
+        uint8_t ucp_mask = 0x3F;
+        bool depth_state = true, blend_common = true, alpha = true;
+        bool stream_out = true, draw_params = true, gs_rings = true;
         uint64_t shader_regs_gen = 1;
         uint64_t alu_gen[2] = {1, 1};
         uint64_t border_gen[2] = {1, 1};
@@ -166,7 +172,7 @@ private:
     std::deque<Writeback> writebacks;
     std::deque<uint32_t> wb_interrupts;
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
-    void mark_dirty_range(uint32_t start_reg, uint32_t n);
+    void mark_dirty(uint32_t offset);
     void writeback_memory(const Writeback &);
     static void store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode);
     void writeback(const Writeback &);

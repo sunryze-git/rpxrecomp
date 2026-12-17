@@ -11,6 +11,14 @@ inline bool render_enabled() {
     const char *value = std::getenv("RECOMP_LATTE_RENDER");
     return !value || value[0] != '0' || value[1] != '\0';
 }
+inline uint8_t texture_cache_slot(const uint32_t *words) {
+    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
+                    (words[2] * 0xC2B2AE35u) ^ words[3] ^ (words[4] * 0x27D4EB2Fu) ^
+                    (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
+    hash ^= hash >> 16;
+    hash *= 0x85EBCA6Bu;
+    return uint8_t(hash ^ (hash >> 13));
+}
 void render_draw(Processor &cp);
 void prepare_renderer();
 void invalidate_textures(uint32_t address, uint32_t size);

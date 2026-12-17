@@ -3231,9 +3231,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
         (!sc.rt_target || !sc.rt_target->reload) &&
         (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
-        return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots};
+        return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots, !sc.mip_epoch};
     }
-    auto store_sc = [&](const Surface *layout_ptr, const BorrowedView &bv, Target *rt_ptr) {
+    auto store_sc = [&](const Surface *layout_ptr, BorrowedView &bv, Target *rt_ptr) {
+        bv.reusable = true;
         std::array<uint32_t, 16> hdr{};
         std::memcpy(hdr.data(), &s, sizeof(hdr));
         sc = {sample_cache_epoch, hdr, tex.view_first_mip.raw, tex.view_num_mips.raw,
@@ -3909,6 +3910,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                drawn.size() <= sc.mip_sources.size()) {
         // A draw can make any overlapping target the newest writer, even if it owns no levels now.
         store_sc(&cached.layout, bv, nullptr);
+        bv.reusable = false;
         sc.mip_epoch = target_version_epoch;
         for (size_t i = 0; i < drawn.size(); ++i)
             sc.mip_sources[i] = {drawn[i].first,drawn[i].first->revision};
