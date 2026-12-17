@@ -2,17 +2,20 @@
 // fake helper, which is this program run with the helper's arguments, and the pure parts of the real helper
 // (tools/drh-radio/logic.h). `drh_radio_test <cafe-drh-radio>` also runs the helper's --dry-run.
 #include "../tools/drh-radio/logic.h"
+#include "../tools/drh-radio/store.h"
 #include "drh_radio.h"
 #include <arpa/inet.h>
 #include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -484,6 +487,75 @@ void test_save_pairing() {
     CHECK(text == "ap_mac=aa:bb:cc:dd:ee:ff\nssid=WiiUaabbccddeeff\npsk=" + std::string(64, 'c') + "\nchannel=36\ngamepad_mac=34:00:00:00:00:01\n");
     CHECK(!parse_pairing(text, read) && read.ap_mac == pad);
     CHECK(serialize_pairing("", fresh, {}).find("gamepad_mac") == std::string::npos);
+
+    // Lines without a value or without '=' never throw. Bare pairing keys and empty MACs are dropped.
+    text = serialize_pairing("gamepad_mac\ngamepad_mac=\n=\nap_mac\n" + previous, loaded, {});
+    CHECK(text.starts_with("=\ngamepad_name_aa:bb:cc:dd:ee:ff=Pad\nnote\nap_mac=02:11:22:33:44:55\n"));
+    CHECK(text.ends_with("\nchannel=149\ngamepad_mac=aa:bb:cc:dd:ee:ff\n"));
+    CHECK(parse_pairing("gamepad_mac\nap_mac\n=\n", read));
+}
+
+void write_text(const std::string &path, const std::string &text, mode_t mode = 0600) {
+    std::filesystem::remove(path);
+    std::ofstream(path) << text;
+    chmod(path.c_str(), mode);
+}
+
+std::string read_text(const std::string &path) {
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// The saved pairing on disk, with this user standing in for root.
+void test_load_pairing() {
+    using namespace drh_radio;
+    const uid_t me = getuid();
+    const std::string dir = scratch_dir + "/drcd", path = dir + "/credentials.conf";
+    const std::string good = "ap_mac=02:11:22:33:44:55\nssid=WiiU021122334455\npsk=" + std::string(64, 'a') + "\nchannel=149\n";
+    Pairing pairing;
+    bool missing = false;
+    // Neither the directory nor the file: a candidate may be made.
+    CHECK(!load_pairing(path, me, pairing, missing) && missing);
+    std::filesystem::create_directory(dir);
+    chmod(dir.c_str(), 0700);
+    CHECK(!load_pairing(path, me, pairing, missing) && missing);
+
+    write_text(path, good);
+    CHECK(!load_pairing(path, me, pairing, missing) && !missing && pairing.channel == 149);
+    // A file that exists but is unusable fails and is never taken for a missing one.
+    for (const std::string &bad : {std::string(), std::string("ssid=WiiU021122334455\n"), "ap_mac=nonsense\n" + good.substr(25),
+                                   good + "channel=x\n"}) {
+        write_text(path, bad);
+        missing = true;
+        CHECK(load_pairing(path, me, pairing, missing) && !missing);
+    }
+    write_text(path, good, 0666);
+    CHECK(load_pairing(path, me, pairing, missing) && !missing);
+    write_text(path, good);
+    CHECK(load_pairing(path, me + 1, pairing, missing) && !missing);
+    std::filesystem::remove(path);
+    std::filesystem::create_symlink(dir + "/elsewhere", path);
+    write_text(dir + "/elsewhere", good);
+    CHECK(load_pairing(path, me, pairing, missing) && !missing);
+    std::filesystem::remove(path);
+    CHECK(mkfifo(path.c_str(), 0600) == 0);
+    CHECK(load_pairing(path, me, pairing, missing) && !missing);
+    std::filesystem::remove(path);
+    write_text(path, good);
+    // The directory must be one only the owner can change.
+    chmod(dir.c_str(), 0770);
+    CHECK(load_pairing(path, me, pairing, missing) && !missing);
+    chmod(dir.c_str(), 0700);
+    const std::string linked = scratch_dir + "/drcd-link";
+    std::filesystem::create_directory_symlink(dir, linked);
+    CHECK(load_pairing(linked + "/credentials.conf", me, pairing, missing) && !missing);
+    std::filesystem::remove(linked);
+
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    std::string text;
+    CHECK(!read_all(fd, text));
+    close(fd);
+    std::filesystem::remove_all(dir);
 }
 
 void test_work_files() {
@@ -649,6 +721,7 @@ int main(int argc, char **argv) {
     test_pairing();
     test_pairing_mode();
     test_save_pairing();
+    test_load_pairing();
     test_work_files();
     test_commands();
     test_hostapd();

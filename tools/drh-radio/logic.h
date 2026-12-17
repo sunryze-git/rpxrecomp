@@ -115,8 +115,6 @@ struct Pairing {
     int channel = 0;
 };
 
-constexpr std::string_view kNoPairing = "no saved pairing";
-
 inline std::optional<std::string> parse_pairing(std::string_view text, Pairing &out) {
     std::string mac, ssid, psk;
     int channel = 0;
@@ -138,7 +136,7 @@ inline std::optional<std::string> parse_pairing(std::string_view text, Pairing &
         }
     }
     auto parsed = parse_mac(mac);
-    if (!parsed) return std::string(kNoPairing);
+    if (!parsed) return "saved pairing has no valid ap_mac";
     if (ssid != runtime_ssid(*parsed) || psk.size() != 64 || !std::ranges::all_of(psk, [](unsigned char c) { return std::isxdigit(c); }) || channel <= 0)
         return "saved pairing is incomplete";
     out = {*parsed, std::move(ssid), std::move(psk), channel};
@@ -172,9 +170,10 @@ inline std::string serialize_pairing(std::string_view previous, const Pairing &p
         if (end == std::string_view::npos) end = previous.size();
         std::string_view line = previous.substr(pos, end - pos);
         pos = end + 1;
-        std::string_view key = line.substr(0, line.find('='));
+        const size_t eq = line.find('=');
+        std::string_view key = line.substr(0, eq);
         if (key == "gamepad_mac") {
-            if (auto mac = parse_mac(lower(line.substr(key.size() + 1)))) add(*mac);
+            if (auto mac = parse_mac(lower(line.substr(eq == line.npos ? line.size() : eq + 1)))) add(*mac);
         } else if (!line.empty() && key != "ap_mac" && key != "ssid" && key != "psk" && key != "channel") {
             out.append(line);
             out += '\n';

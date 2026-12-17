@@ -8,6 +8,7 @@
 // (adapter preparation, hostapd startup, WPS pairing, DHCP, media QoS, cleanup), core/drh/pairing.cpp and
 // core/drh/runtime_transport.cpp (socket options, TSF monitor socket).
 #include "logic.h"
+#include "store.h"
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -271,18 +272,11 @@ private:
         return true;
     }
 
-    // A missing pairing gives a candidate; a saved file that is wrong in any other way is left alone.
+    // Only a missing pairing gives a candidate; a saved file that cannot be used is left alone.
     bool load_pairing() {
-        int fd = open(std::string(kCredentialsPath).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0 && errno == ENOENT) return make_candidate();
-        struct stat info;
-        if (fd < 0 || fstat(fd, &info) != 0 || info.st_uid != 0 || (info.st_mode & 022)) {
-            if (fd >= 0) close(fd);
-            return fail("the saved pairing is not a root-owned file that only root can write");
-        }
-        std::string text = read_all(fd);
-        close(fd);
-        if (auto problem = parse_pairing(text, pairing_)) return *problem == kNoPairing ? make_candidate() : fail(*problem);
+        bool missing = false;
+        if (auto problem = drh_radio::load_pairing(std::string(kCredentialsPath), 0, pairing_, missing)) return fail(*problem);
+        if (missing) return make_candidate();
         channel_ = opt_.channel ? opt_.channel : pairing_.channel;
         return true;
     }
@@ -300,24 +294,6 @@ private:
         pairing_ = {mac, runtime_ssid(mac), hex_text(key, sizeof key), channel_};
         unpaired_ = true;
         note("no saved pairing; a new one is used until a GamePad pairs");
-        return true;
-    }
-
-    static std::string read_all(int fd) {
-        std::string text;
-        char buffer[1024];
-        for (ssize_t n; (n = read(fd, buffer, sizeof buffer)) > 0 || (n < 0 && errno == EINTR);)
-            if (n > 0) text.append(buffer, n);
-        return text;
-    }
-
-    static bool write_all(int fd, std::string_view data) {
-        for (size_t done = 0; done < data.size();) {
-            ssize_t n = write(fd, data.data() + done, data.size() - done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return false;
-            done += n;
-        }
         return true;
     }
 
@@ -869,8 +845,9 @@ private:
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0 && errno != ENOENT) return fail("cannot read " + path);
         if (fd >= 0) {
-            previous = read_all(fd);
+            const bool read = read_all(fd, previous);
             close(fd);
+            if (!read) return fail("cannot read " + path);
             int copy = open(backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (copy < 0 && errno != EEXIST) return fail("cannot create " + backup);
             if (copy >= 0) {
