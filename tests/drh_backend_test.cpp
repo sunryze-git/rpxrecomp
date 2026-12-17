@@ -476,7 +476,7 @@ void test_virtual() {
     // The HLE's settings are the same without a link.
     CHECK(backend.lcd_power() == 1 && backend.lcd_mode() == 1 && backend.cabc_mode() == 0);
     CHECK(backend.nfc_status() == 0 && !backend.tv_menu() && backend.pairing_state() == 0);
-    CHECK(backend.associated() && backend.pad_status().connected);
+    CHECK(backend.associated());
     backend.set_lcd_mode(4);
     CHECK(backend.lcd_mode() == 4);
     backend.reset_lcd_settings();
@@ -532,9 +532,9 @@ void test_linked_state() {
     CHECK(list[0] == 0 && list[1] == 0 && !backend.associated());
     l.link.state.associated = true;
     l.link.state.ready = false;
-    CHECK(!backend.associated() && !backend.pad_status().connected);
+    CHECK(!backend.associated());
     l.link.state.ready = true;
-    CHECK(backend.associated() && backend.pad_status().battery == 3 && backend.pad_status().volume == 5);
+    CHECK(backend.associated());
     // The message LED goes to the GamePad when there is one.
     l.link.responder = [](const Bytes &p) { return std::optional(reply_to(p, {})); };
     Object led(2, Bytes(102, 1));

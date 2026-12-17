@@ -1,5 +1,7 @@
 #include "runtime.h"
+#include <atomic>
 #include <cassert>
+#include <thread>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
 #include "../runtime/input.cpp"
@@ -103,13 +105,21 @@ static void test_pad_status() {
     pad.memory.assign(0x300, 0);
     put_eeprom_record(pad.memory, 0x11A, 0x20, 0xC0);
     drh::Backend::get().set_link(&pad);
-    // A pad that sent no report is disconnected.
+    // A pad that sent no report, or none under a second old, changes nothing: input flows and the status
+    // fields take the no-pad defaults.
     int32_t error = 0;
-    assert(read(&error) == 0 && error == -2 && memory[out + 0x50] == 0xFF);
+    g_input.buttons = 0x4;
+    auto no_pad_defaults = [&] {
+        assert(read(&error) == 1 && error == 0 && ld32(out) == 0x4 && memory[out + 0xA1] == 6);
+        for (uint32_t o : {0x90u, 0x94u, 0x98u, 0x9Cu}) assert(!ld32(out + o));
+        assert(!memory[out + 0xA0] && !memory[out + 0xA2] && !memory[out + 0xA3] && !memory[out + 0x50]);
+    };
+    no_pad_defaults();
     pad.report = std::vector<uint8_t>(128, 0);
     pad.age = std::chrono::seconds(2);
-    assert(read(&error) == 0 && error == -2 && memory[out + 0x50] == 0xFF);
+    no_pad_defaults();
     assert(call(impl_VPADBASEGetHeadphoneStatus, {0}) == 0);
+    g_input.buttons = 0;
 
     auto &r = *pad.report;
     pad.age = std::chrono::milliseconds(10);
@@ -194,6 +204,46 @@ static void test_pad_status() {
     r[4] = 0;
     call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
     assert(ld32(pressed) == 0);
+
+    // A press that VPADRead saw is still there when vpadbase asks later, and a stale report clears it.
+    call(impl_VPADEnablePowerButton, {0});
+    r[4] = 0;
+    read();
+    r[4] = 2;
+    g_os_time = 2800;
+    read();
+    r[4] = 0;
+    g_os_time = 2900;
+    read();
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 0 && ld32(tick) == 2800);
+    r[4] = 2;
+    g_os_time = 2950;
+    read();
+    pad.age = std::chrono::seconds(2);
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 0 && ld32(tick) == 0);
+    pad.age = std::chrono::milliseconds(10);
+    r[4] = 0;
+
+    // The tick and the held flag change together.
+    {
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            for (uint32_t i = 1; i < 200000; i++) {
+                observe_power_button(true, true, i);
+                observe_power_button(false, false, 0);
+            }
+            stop = true;
+        });
+        while (!stop) {
+            auto [t, held] = power_button_state();
+            assert(!held || t != 0);
+        }
+        writer.join();
+    }
+    r[4] = 0;
+    read();
 
     // VPADDisablePowerButton stops vpadbase from following the button; the press it last saw stays.
     r[4] = 2;

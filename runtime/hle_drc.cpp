@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <mutex>
 
 namespace {
 
@@ -75,7 +76,7 @@ HLE_UNLOCKED(VPADStopMotor) {
 // The vpadbase status getters decode the physical GamePad's latest input report (vpadbase.rpl
 // 0x02001D48 to 0x02001F68). A GamePad that is not sending reports gives 0; the virtual one has nothing to report.
 static uint32_t report_field(uint8_t drh::Backend::PadReport::*field) {
-    auto report = drh_backend().pad_report();
+    auto report = drh::read_pad_report();
     return report ? (*report).*field : 0;
 }
 HLE_UNLOCKED(VPADBASEGetHeadphoneStatus) { RETURN(report_field(&drh::Backend::PadReport::headphones)); }
@@ -86,24 +87,49 @@ HLE_UNLOCKED(VPADBASEGetSensorBarStatus) { RETURN(report_field(&drh::Backend::Pa
 HLE_UNLOCKED(VPADBASEGetTrollInvalidStatus) { RETURN(report_field(&drh::Backend::PadReport::troll_invalid)); }
 HLE_UNLOCKED(VPADBASEGetVideoStreamingStatus) { RETURN(report_field(&drh::Backend::PadReport::video_streaming)); }
 HLE_UNLOCKED(VPADBASEGetVolumeOverrideStatus) { RETURN(report_field(&drh::Backend::PadReport::volume_override)); }
-// The tick of the last press seen and whether the button is down. vpad polls the report; a press shorter
-// than the program's own polling goes unseen. VPADDisablePowerButton sets the flag vpadbase checks
-// before it follows the button (vpadbase.rpl 0x02001354, set at 0x02002108), so the last press stays.
-static std::atomic<bool> g_power_button_disabled{false};
-HLE_UNLOCKED(VPADBASEGetPowerButtonPressStatus) {
-    static std::atomic<uint32_t> press_tick{0};
-    static std::atomic<bool> held{false};
-    if (!g_power_button_disabled) {
-        auto report = drh_backend().pad_report();
-        bool down = report && report->power_button;
-        if (down && !held.exchange(true)) press_tick = uint32_t(os_time());
-        else if (!down) held = false;
+// The tick of the last press seen and whether the button is down, seen at every fresh report the HLE
+// reads (VPADRead and the vpadbase getters); a press shorter than the program's own polling goes unseen.
+// VPADDisablePowerButton sets the flag vpadbase checks before it follows the button (vpadbase.rpl
+// 0x02001354, set at 0x02002108): the state freezes, so the last press stays. A pad without a fresh
+// report is gone, and so is the press.
+static std::mutex g_power_button_mutex;
+static uint32_t g_power_button_tick = 0;
+static bool g_power_button_held = false, g_power_button_disabled = false;
+static void observe_power_button(bool fresh, bool down, uint32_t tick) {
+    std::lock_guard lock(g_power_button_mutex);
+    if (g_power_button_disabled) return;
+    if (!fresh) {
+        g_power_button_tick = 0;
+        g_power_button_held = false;
+        return;
     }
-    if (ARG(1)) st32(ARG(1), press_tick);
+    if (down && !g_power_button_held) g_power_button_tick = tick;
+    g_power_button_held = down;
+}
+static std::pair<uint32_t, bool> power_button_state() {
+    std::lock_guard lock(g_power_button_mutex);
+    return {g_power_button_tick, g_power_button_held};
+}
+std::optional<drh::Backend::PadReport> drh::read_pad_report() {
+    auto report = drh::Backend::get().pad_report();
+    bool fresh = report && report->live;
+    observe_power_button(fresh, fresh && report->power_button, uint32_t(os_time()));
+    return report;
+}
+HLE_UNLOCKED(VPADBASEGetPowerButtonPressStatus) {
+    drh::read_pad_report();
+    auto [tick, held] = power_button_state();
+    if (ARG(1)) st32(ARG(1), tick);
     if (ARG(2)) st32(ARG(2), held);
 }
-HLE_UNLOCKED(VPADDisablePowerButton) { g_power_button_disabled = true; }
-HLE_UNLOCKED(VPADEnablePowerButton) { g_power_button_disabled = false; }
+HLE_UNLOCKED(VPADDisablePowerButton) {
+    std::lock_guard lock(g_power_button_mutex);
+    g_power_button_disabled = true;
+}
+HLE_UNLOCKED(VPADEnablePowerButton) {
+    std::lock_guard lock(g_power_button_mutex);
+    g_power_button_disabled = false;
+}
 
 // The setters send one command to the GamePad (vpad.rpl 0x02005F14, 0x02001F70, 0x02006A38): the typed
 // commands 501, 529 and 522. The virtual GamePad accepts them. vpad's own record of the setting (vpadbase's
@@ -128,12 +154,12 @@ HLE_UNLOCKED(VPADSetLcdMode) {
     RETURN(0);
 }
 HLE_UNLOCKED(VPADBASEGetLCDStatus) {
-    auto report = drh_backend().pad_report();
+    auto report = drh::read_pad_report();
     RETURN(report ? report->lcd : drh_backend().lcd_power());
 }
 // vpad.rpl 0x02005AFC: bit 0 gives 0xFF, bits 1 and 2 give 0 or 1. The virtual GamePad has the mode the program set.
 HLE_UNLOCKED(VPADGetLcdMode) {
-    auto report = drh_backend().pad_report();
+    auto report = drh::read_pad_report();
     if (!report) {
         if (ARG(1)) st32(ARG(1), drh_backend().lcd_power());
         RETURN(0);

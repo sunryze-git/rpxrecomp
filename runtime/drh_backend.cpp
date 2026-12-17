@@ -336,13 +336,6 @@ bool Backend::associated() const {
     return status.associated && status.ready;
 }
 
-Backend::PadStatus Backend::pad_status() const {
-    Use use(*this);
-    if (!use.link) return {true, std::nullopt, 0, 0};
-    LinkStatus status = use.link->status();
-    return {status.associated && status.ready, status.battery, status.power_status, status.volume};
-}
-
 // The slide volume limits: the EEPROM record at 0x11A, else its backup at 0x19A, else the defaults.
 static std::pair<uint8_t, uint8_t> slide_volume_limits(std::span<const uint8_t> eeprom) {
     if (eeprom.size() == 0x300) {

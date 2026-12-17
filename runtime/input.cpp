@@ -124,13 +124,7 @@ HLE(VPADRead) {
     if (error) st32(error, 0);
     if (!ARG(2)) RETURN(0);
     memset(MEM(status), 0, kStatusSize);
-    // A physical GamePad that is not sending reports is disconnected (vpad.rpl error 0xFF, -2).
-    const auto report = drh::Backend::get().pad_report();
-    if (report && !report->live) {
-        st8(status + 0x50, 0xFF);
-        if (error) st32(error, uint32_t(-2));
-        RETURN(0);
-    }
+    const auto report = drh::read_pad_report();
     const auto [pad, motion, stylus] = g_input.controller.read();
     uint32_t buttons = g_input.buttons | pad.buttons;
     uint32_t &previous = *g_previous_buttons;
@@ -147,8 +141,8 @@ HLE(VPADRead) {
     stf32(status + 0x14, std::clamp(pad.right_x - origin.rx, -1.f, 1.f));
     stf32(status + 0x18, std::clamp(pad.right_y - origin.ry, -1.f, 1.f));
     write_motion(status, motion);
-    // vpad.rpl 0x02005B74 copies the magnetometer as x, -z, -y. Without a pad the battery is full.
-    if (report) {
+    // vpad.rpl 0x02005B74 copies the magnetometer as x, -z, -y. Without a fresh report the battery is full.
+    if (report && report->live) {
         st32(status + 0x90, report->headphones);
         stf32(status + 0x94, float(report->magnet[0]));
         stf32(status + 0x98, float(-report->magnet[2]));

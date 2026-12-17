@@ -80,13 +80,6 @@ public:
     // The input report's NFC status nibble and TV menu button; 0 without a GamePad link.
     uint32_t nfc_status() const;
     bool tv_menu() const;
-    struct PadStatus {
-        bool connected = false;
-        std::optional<uint8_t> battery;
-        uint8_t power_status = 0, volume = 0;
-    };
-    PadStatus pad_status() const;
-
     // What vpad and vpadbase decode from a 128-byte input report (vpad.rpl 0x02002A88, vpadbase.rpl 0x0200371C).
     struct PadReport {
         bool live = false;  // a report under a second old; otherwise every field is 0
@@ -138,5 +131,9 @@ private:
     // The values of IOS-PAD's local controls (ioctls 901 to 903), which the virtual DRH only records.
     std::atomic<uint32_t> drh_check_{1}, power_button_{1}, compat_mode_{0};
 };
+
+// Backend::pad_report() for the HLE's vpad and vpadbase, which also notes the power button's edge in every
+// fresh report (hle_drc.cpp).
+std::optional<Backend::PadReport> read_pad_report();
 
 } // namespace drh
