@@ -671,9 +671,8 @@ impl Emitter<'_> {
                 ),
                 Flow::IndirectCall => linked(self.invoke(addr, "ppc_lookup(ctr)")),
             };
-            let unconditional = ppc::branch_condition(insn).is_none();
-            let reloads = unconditional
-                && matches!(flow, Flow::Call(_) | Flow::IndirectCall)
+            let reloads = matches!(flow, Flow::Call(_) | Flow::IndirectCall)
+                && ppc::branch_condition(insn).is_none()
                 && text.contains(LOAD);
             let mut exit = None;
             if falls_through {
