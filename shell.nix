@@ -3,6 +3,7 @@
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     cargo rustc pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
+    ccache sccache
     (python3.withPackages (ps: [ ps.pillow ]))
   ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ weston xwayland openbox xauth xprop ];
@@ -15,4 +16,36 @@ pkgs.mkShell {
   VK_ADD_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
   CAFE_QML_DIR = "${pkgs.qt6.qtdeclarative}/lib/qt-6/qml";
   RECOMP_IN_SHELL = "1";
+
+  shellHook = ''
+    if [ "''${RECOMP_NO_CACHE:-0}" != "1" ]; then
+      _cache_root="''${XDG_CACHE_HOME:-''${HOME:+$HOME/.cache}}"
+      if [ -n "$_cache_root" ]; then
+        if command -v sccache >/dev/null 2>&1 && [ -z "''${RUSTC_WRAPPER:-}" ]; then
+          export RUSTC_WRAPPER="sccache"
+          export SCCACHE_DIR="''${SCCACHE_DIR:-$_cache_root/sccache}"
+        fi
+        if command -v ccache >/dev/null 2>&1; then
+          export CCACHE_DIR="''${CCACHE_DIR:-$_cache_root/ccache}"
+          export CCACHE_COMPILERCHECK="''${CCACHE_COMPILERCHECK:-content}"
+          export CCACHE_SLOPPINESS="''${CCACHE_SLOPPINESS:-time_macros}"
+          _ccache_bin="$_cache_root/rpxrecomp-ccache-bin"
+          _ccache_exe="$(command -v ccache)"
+          mkdir -p "$_ccache_bin"
+          for _tool in cc c++ gcc g++; do
+            if [ "$(readlink "$_ccache_bin/$_tool" 2>/dev/null)" != "$_ccache_exe" ]; then
+              ln -s "$_ccache_exe" "$_ccache_bin/.$_tool.$$" \
+                && mv -f "$_ccache_bin/.$_tool.$$" "$_ccache_bin/$_tool"
+            fi
+          done
+          case "$PATH" in
+            "$_ccache_bin:"*) ;;
+            *) export PATH="$_ccache_bin:$PATH" ;;
+          esac
+          unset _ccache_bin _ccache_exe _tool
+        fi
+      fi
+      unset _cache_root
+    fi
+  '';
 }

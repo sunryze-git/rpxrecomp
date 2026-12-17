@@ -295,7 +295,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nand", type=Path, default=default_nand())
     parser.add_argument("--timeout", type=int, default=None, help="override per-title timeout in seconds")
     parser.add_argument("--no-shell", action="store_true", help="do not wrap cafe with scripts/shell.sh")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail instead of exiting 0 when prerequisites are missing or --baseline/--record is omitted",
+    )
     args = parser.parse_args(argv)
+
+    if args.strict and not (args.baseline or args.record):
+        print("RENDER GATE: FAIL (strict: --baseline or --record required)")
+        return 2
 
     names = [name.strip() for name in args.titles.split(",") if name.strip()]
     if not names:
@@ -310,6 +319,9 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = check_prerequisites(args.host, args.bundles, args.iosu, args.root, args.nand, selected)
     if missing:
+        if args.strict:
+            print("RENDER GATE: FAIL (strict: missing " + ", ".join(missing) + ")")
+            return 1
         print("RENDER GATE: SKIP (missing " + ", ".join(missing) + ")")
         return 0
 
