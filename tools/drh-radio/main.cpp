@@ -839,35 +839,9 @@ private:
 
     // The first save keeps the old file as a backup. The new file replaces it atomically.
     bool save_pairing() {
-        const std::string path(kCredentialsPath), directory = path.substr(0, path.rfind('/')), backup = path + ".cafe-backup";
-        if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return fail("cannot create " + directory);
-        std::string previous;
-        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0 && errno != ENOENT) return fail("cannot read " + path);
-        if (fd >= 0) {
-            const bool read = read_all(fd, previous);
-            close(fd);
-            if (!read) return fail("cannot read " + path);
-            int copy = open(backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (copy < 0 && errno != EEXIST) return fail("cannot create " + backup);
-            if (copy >= 0) {
-                bool ok = write_all(copy, previous) && fsync(copy) == 0;
-                close(copy);
-                if (!ok) return unlink(backup.c_str()), fail("cannot write " + backup);
-            }
-        }
         Pairing saved = pairing_;
         saved.channel = channel_;
-        std::string temporary = path + ".XXXXXX";
-        fd = mkostemp(temporary.data(), O_CLOEXEC);
-        if (fd < 0) return fail("cannot create a file in " + directory);
-        bool ok = fchmod(fd, 0600) == 0 && write_all(fd, serialize_pairing(previous, saved, gamepads_)) && fsync(fd) == 0;
-        ok = close(fd) == 0 && ok && rename(temporary.c_str(), path.c_str()) == 0;
-        if (!ok) return unlink(temporary.c_str()), fail("cannot write " + path);
-        if (int dir = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
-            fsync(dir);
-            close(dir);
-        }
+        if (auto problem = store_pairing(std::string(kCredentialsPath), 0, saved, gamepads_)) return fail(*problem);
         unpaired_ = false;
         return true;
     }

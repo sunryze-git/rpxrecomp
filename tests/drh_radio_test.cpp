@@ -558,6 +558,81 @@ void test_load_pairing() {
     std::filesystem::remove_all(dir);
 }
 
+void test_store_pairing() {
+    using namespace drh_radio;
+    const uid_t me = getuid();
+    const std::string dir = scratch_dir + "/drcd", path = dir + "/credentials.conf", backup = path + ".cafe-backup";
+    const Mac ap{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, pad{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    const Pairing pairing{ap, runtime_ssid(ap), std::string(64, 'a'), 36};
+    auto mode = [](const std::string &p) {
+        struct stat info{};
+        lstat(p.c_str(), &info);
+        return info.st_mode & 07777;
+    };
+    // No directory yet: it is made private, and there is nothing to back up.
+    CHECK(!store_pairing(path, me, pairing, {pad}));
+    CHECK(mode(dir) == 0700 && mode(path) == 0600 && !std::filesystem::exists(backup));
+    Pairing read;
+    bool missing = true;
+    CHECK(!load_pairing(path, me, read, missing) && !missing && read.psk == pairing.psk);
+    const std::string first = read_text(path) + "gamepad_name_aa:bb:cc:dd:ee:ff=Pad\n";
+    write_text(path, first);
+    // The first save over a file keeps it as the backup, once.
+    CHECK(!store_pairing(path, me, pairing, {}));
+    CHECK(read_text(backup) == first && mode(backup) == 0600);
+    CHECK(read_text(path).find("gamepad_name_aa:bb:cc:dd:ee:ff=Pad\n") != std::string::npos);
+    const std::string second = read_text(path);
+    CHECK(!store_pairing(path, me, {ap, runtime_ssid(ap), std::string(64, 'b'), 36}, {}));
+    CHECK(read_text(backup) == first && read_text(path) != second);
+    write_text(path, second);
+
+    // Anything else in the way fails without touching the saved file.
+    auto refused = [&](const char *what) {
+        const std::string before = read_text(path);
+        if (!store_pairing(path, me, pairing, {pad})) {
+            fprintf(stderr, "FAIL: saved over %s\n", what);
+            ++failures;
+        }
+        CHECK(read_text(path) == before);
+    };
+    std::filesystem::remove(backup);
+    std::filesystem::create_symlink(dir + "/elsewhere", backup);
+    refused("a linked backup");
+    CHECK(!std::filesystem::exists(dir + "/elsewhere"));
+    std::filesystem::remove(backup);
+    std::filesystem::create_directory(backup);
+    refused("a backup that is a directory");
+    std::filesystem::remove(backup);
+    write_text(backup, first, 0666);
+    refused("a backup others can write");
+    write_text(backup, first);
+
+    write_text(path, second, 0666);
+    refused("a file others can write");
+    write_text(path, "ssid=WiiU021122334455\n");
+    refused("a file with no ap_mac");
+    write_text(path, second);
+    CHECK(store_pairing(path, me + 1, pairing, {}));
+    CHECK(read_text(path) == second);
+    std::filesystem::remove(path);
+    std::filesystem::create_symlink(dir + "/elsewhere", path);
+    write_text(dir + "/elsewhere", second);
+    refused("a linked file");
+    CHECK(std::filesystem::is_symlink(path) && read_text(dir + "/elsewhere") == second);
+    std::filesystem::remove(path);
+    write_text(path, second);
+    chmod(dir.c_str(), 0750 | 020);
+    refused("a directory its group can write");
+    chmod(dir.c_str(), 0700);
+    const std::string linked = scratch_dir + "/drcd-link";
+    std::filesystem::create_directory_symlink(dir, linked);
+    CHECK(store_pairing(linked + "/credentials.conf", me, pairing, {}));
+    std::filesystem::remove(linked);
+    // No temporary file is left behind.
+    CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 3);  // file, backup, elsewhere
+    std::filesystem::remove_all(dir);
+}
+
 void test_work_files() {
     using namespace drh_radio;
     // Nothing to clean up before the private directory exists, so never a path under /.
@@ -722,6 +797,7 @@ int main(int argc, char **argv) {
     test_pairing_mode();
     test_save_pairing();
     test_load_pairing();
+    test_store_pairing();
     test_work_files();
     test_commands();
     test_hostapd();

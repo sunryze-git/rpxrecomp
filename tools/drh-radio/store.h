@@ -3,10 +3,13 @@
 #pragma once
 #include "logic.h"
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace drh_radio {
 
@@ -87,6 +90,64 @@ inline std::optional<std::string> load_pairing(const std::string &path, uid_t ow
     std::string text;
     if (auto problem = read_saved(path, owner, text, missing)) return missing ? std::nullopt : problem;
     return parse_pairing(text, out);
+}
+
+// Copies the saved file to `backup` the first time; an existing backup is kept if it is the owner's.
+inline std::optional<std::string> keep_backup(const std::string &backup, uid_t owner, std::string_view text) {
+    int fd = open(backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0 && errno != EEXIST) return error_text("cannot create " + backup);
+    if (fd < 0) {
+        bool missing = false;
+        std::string error;
+        int existing = open_owned(backup, owner, missing, error);
+        if (existing < 0) return error;
+        close(existing);
+        return std::nullopt;
+    }
+    const bool ok = write_all(fd, text) && fsync(fd) == 0;
+    if (close(fd) != 0 || !ok) {
+        std::string error = error_text("cannot write " + backup);
+        unlink(backup.c_str());
+        return error;
+    }
+    return std::nullopt;
+}
+
+// Saves the pairing and the GamePads paired with it in place of the saved file, keeping its other keys.
+// The directory is made private if it is missing. A saved file that cannot be used is never replaced.
+// Fails when the result might not survive a power loss, even after the rename.
+inline std::optional<std::string> store_pairing(const std::string &path, uid_t owner, const Pairing &pairing,
+                                                const std::vector<Mac> &gamepads) {
+    const std::string dir = parent_directory(path);
+    bool missing = false;
+    if (auto problem = check_directory(dir, owner, missing)) {
+        if (!missing) return problem;
+        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return error_text("cannot create " + dir);
+        if (auto again = check_directory(dir, owner, missing)) return again;
+    }
+    std::string previous;
+    if (auto problem = read_saved(path, owner, previous, missing); problem && !missing) return problem;
+    if (!missing) {
+        Pairing old;
+        if (auto problem = parse_pairing(previous, old)) return path + ": " + *problem;
+        if (auto problem = keep_backup(path + ".cafe-backup", owner, previous)) return problem;
+    }
+    std::string temporary = path + ".XXXXXX";
+    int fd = mkostemp(temporary.data(), O_CLOEXEC);
+    if (fd < 0) return error_text("cannot create a file in " + dir);
+    bool ok = fchmod(fd, 0600) == 0 && write_all(fd, serialize_pairing(previous, pairing, gamepads)) && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok && rename(temporary.c_str(), path.c_str()) == 0;
+    if (!ok) {
+        std::string error = error_text("cannot write " + path);
+        unlink(temporary.c_str());
+        return error;
+    }
+    int directory = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ok = directory >= 0 && fsync(directory) == 0;
+    std::string error = ok ? std::string() : error_text("wrote " + path + " but cannot sync " + dir);
+    if (directory >= 0) close(directory);
+    if (!ok) return error;
+    return std::nullopt;
 }
 
 }  // namespace drh_radio
