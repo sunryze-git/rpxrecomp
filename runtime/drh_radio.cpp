@@ -242,6 +242,7 @@ bool Radio::pair(int seconds) {
         const bool ready = status_.state == RadioState::Ready || status_.state == RadioState::Associated || status_.state == RadioState::Disconnected;
         if (!ready || !thread_.joinable() || pairing_.state == PairingState::Starting || pairing_.state == PairingState::Active) return false;
         pairing_ = {PairingState::Starting, {}, std::chrono::steady_clock::now() + std::chrono::seconds(seconds), {}};
+        pairing_seconds_ = seconds;
         status = pairing_;
     }
     log_line("GamePad: pairing for %d s", seconds);
@@ -303,7 +304,15 @@ void Radio::apply(const RadioEvent &event, std::vector<int> &fds) {
         unpaired_ = true;
         break;
     }
-    case RadioEvent::Pairing: set_pairing(PairingState::Active, {}, event.text); break;
+    case RadioEvent::Pairing: {
+        // The helper's window starts once the code is armed.
+        {
+            std::lock_guard lock(mutex_);
+            pairing_.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(pairing_seconds_);
+        }
+        set_pairing(PairingState::Active, {}, event.text);
+        break;
+    }
     case RadioEvent::Paired: {
         {
             std::lock_guard lock(mutex_);
@@ -361,9 +370,15 @@ void Radio::worker(std::stop_token stop) {
                 out.swap(outbound_);
             }
             for (size_t done = 0; done < out.size();) {
-                ssize_t n = write(connection, out.data() + done, out.size() - done);
+                ssize_t n = ::send(connection, out.data() + done, out.size() - done, MSG_NOSIGNAL);
                 if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
+                if (n <= 0) {
+                    // The commands are all pairing commands.
+                    const PairingState pairing_state = pairing().state;
+                    if (pairing_state == PairingState::Starting || pairing_state == PairingState::Active)
+                        set_pairing(PairingState::Failed, std::string("cannot reach the radio helper: ") + strerror(n < 0 ? errno : EPIPE));
+                    break;
+                }
                 done += n;
             }
         }

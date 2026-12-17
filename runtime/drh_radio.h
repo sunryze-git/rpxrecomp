@@ -112,6 +112,7 @@ private:
     RadioStatus status_;
     Sockets sockets_;
     PairingStatus pairing_;
+    int pairing_seconds_ = 0;
     PairingCallback on_pairing_;
     std::optional<std::array<uint8_t, 6>> ap_mac_;
     bool unpaired_ = false;

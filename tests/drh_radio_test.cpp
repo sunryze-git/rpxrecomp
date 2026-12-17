@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -102,8 +103,16 @@ int fake_helper(int argc, char **argv) {
         say("station-connected\n");
         say("station-disconnected\n");
     }
+    // A helper that stops reading: Cafe's commands fail. It stays until Cafe closes.
+    if (mode == "deaf") {
+        shutdown(link, SHUT_RD);
+        pollfd hangup{link, 0, 0};
+        poll(&hangup, 1, 10000);
+        std::ofstream(getenv("FAKE_MARK")) << "closed\n";
+        return 0;
+    }
     // Pairing commands, answered as the helper does: pair-ok pairs, pair-timeout runs out, pair-stop waits for
-    // pair-stop, pair-busy refuses. Only "pair 90" is accepted.
+    // pair-stop, pair-busy refuses, pair-late takes a while to arm. Only "pair 90" is accepted.
     std::string pending;
     char scratch[64];
     for (ssize_t n; (n = read(link, scratch, sizeof scratch)) > 0;) {
@@ -114,6 +123,7 @@ int fake_helper(int argc, char **argv) {
                 if (mode == "pair-busy") say("pair-failed busy\n");
                 else if (line != "pair 90") say("pair-failed bad seconds\n");
                 else {
+                    if (mode == "pair-late") usleep(1500000);
                     say("pairing 0123\n");
                     if (mode == "pair-ok") say("paired\n");
                     else if (mode == "pair-timeout") say("pair-timeout\n");
@@ -316,6 +326,20 @@ void test_radio_pairing() {
         CHECK(radio.pairing().code.empty());
         CHECK(radio.pair(90));
         CHECK(wait_pairing(radio, PairingState::Active));
+    });
+
+    // The helper says when the code is armed; the time left counts from then, not from the request.
+    run_mode("pair-late", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::Active));
+        CHECK(radio.pairing().deadline > std::chrono::steady_clock::now() + std::chrono::milliseconds(89500));
+    });
+
+    // A command the helper cannot take fails the pairing, and does not kill Cafe with SIGPIPE.
+    run_mode("deaf", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::Failed));
+        CHECK(!radio.pairing().message.empty());
     });
 
     run_mode("pair-timeout", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
