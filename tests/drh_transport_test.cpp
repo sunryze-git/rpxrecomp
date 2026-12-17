@@ -528,6 +528,22 @@ void test_microphone_cap() {
     assert(samples.front() == 1 && samples.back() == 4);
 }
 
+// A datagram larger than the receive buffer is invalid even when its first 4096 bytes look right.
+void test_microphone_truncated() {
+    Rig rig;
+    Pad pad(rig);
+    drh::Transport transport(rig.sockets(), rig.peer());
+    pad.stream_input(input_report());
+    until([&] { return transport.session_ready(); });
+    transport.set_microphone(true);
+    Bytes packet = audio_packet(std::vector<int16_t>(2044, 1));  // 8 + 4088 bytes
+    packet.push_back(0);
+    assert(packet.size() == 4097);
+    rig.send(2, packet);
+    std::this_thread::sleep_for(100ms);
+    assert(take_all(transport).empty());
+}
+
 // Splits what the video port received into frames at each frame-begin packet.
 struct Frame {
     std::vector<Bytes> packets;
@@ -689,6 +705,7 @@ int main() {
     test_link_loss();
     test_microphone();
     test_microphone_cap();
+    test_microphone_truncated();
     test_media();
     test_monitor_tsf_clock();
     puts("drh_transport_test: ok");

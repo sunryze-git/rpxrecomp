@@ -602,8 +602,9 @@ struct Transport::Impl {
         std::array<uint8_t, 4096> buffer;
         sockaddr_in source{};
         socklen_t source_size = sizeof source;
-        const ssize_t count = recvfrom(fd, buffer.data(), buffer.size(), 0, reinterpret_cast<sockaddr *>(&source), &source_size);
+        const ssize_t count = recvfrom(fd, buffer.data(), buffer.size(), MSG_TRUNC, reinterpret_cast<sockaddr *>(&source), &source_size);
         if (count <= 0) return false;
+        if (size_t(count) > buffer.size()) return true;  // MSG_TRUNC reports the datagram's real size: a cut one is invalid
         if (source.sin_addr.s_addr != peer.sin_addr.s_addr || left) return true;
         const std::span<const uint8_t> payload(buffer.data(), size_t(count));
         switch (channel) {
