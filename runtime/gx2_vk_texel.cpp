@@ -136,16 +136,18 @@ std::optional<TexelConversion> TexelPipe::conversion(const TexelLevel &level, Vk
 
 void TexelPipe::retire() {
     const uint64_t done = device.completed();
-    while (!live.empty()) {
-        const auto receipt = live.front().receipt;
+    size_t first = 0;
+    while (first < live.size()) {
+        const auto &receipt = live[first].receipt;
         // One recording's allocations are adjacent. A receipt still at zero that only they hold
         // belongs to a discarded recording.
-        size_t shared = 0;
-        while (shared < live.size() && live[shared].receipt == receipt) ++shared;
-        const bool finished = *receipt ? *receipt <= done : receipt.use_count() == long(shared) + 1;
+        size_t end = first+1;
+        while (end < live.size() && live[end].receipt == receipt) ++end;
+        const bool finished = *receipt ? *receipt <= done : receipt.use_count() == long(end-first);
         if (!finished) break;
-        live.erase(live.begin(), live.begin() + shared);
+        first = end;
     }
+    if (first) live.erase(live.begin(),live.begin()+first);
     if (live.empty()) head = 0;
 }
 
@@ -469,9 +471,11 @@ bool TexelPipe::merge(const ImagePtr &image, uint32_t mip, uint32_t layer, const
     Recorder::BufferSlice at_base{tiled.slice.buffer, tiled.slice.offset, tiled.slice.address - lo};
     tile_any(image, mip, layer, level, slice, at_base, hi);
     if (patched) {
-        std::vector<uint8_t> bytes;
+        auto &bytes = patch_bytes;
+        bytes.clear();
         bytes.reserve(patched);
-        std::vector<VkBufferCopy> copies;
+        auto &copies = patch_copies;
+        copies.clear();
         for (const auto &patch : patches) {
             if (patch.bytes.empty()) continue;
             copies.push_back({bytes.size(), tiled.slice.offset + (patch.offset - lo), patch.bytes.size()});

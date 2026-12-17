@@ -19,12 +19,13 @@ inline unsigned geometry_arity(unsigned mode) {
 }
 
 // Expand VGT input into complete primitives before dividing the draw between rings.
-inline std::vector<uint32_t> geometry_vertices(const std::vector<uint32_t> &v, unsigned mode) {
+inline void append_geometry_vertices(const std::vector<uint32_t> &v, unsigned mode, std::vector<uint32_t> &result) {
     unsigned per = geometry_arity(mode);
-    if (!per || v.size() < per) return {};
-    if (mode == 1 || mode == 2 || mode == 4 || mode == 10 || mode == 12)
-        return {v.begin(), v.begin() + v.size() / per * per};
-    std::vector<uint32_t> result;
+    if (!per || v.size() < per) return;
+    if (mode == 1 || mode == 2 || mode == 4 || mode == 10 || mode == 12) {
+        result.insert(result.end(),v.begin(),v.begin()+v.size()/per*per);
+        return;
+    }
     size_t step = mode == 13 ? 2 : 1;
     result.reserve(((v.size() - per) / step + 1) * per);
     for (size_t i = 0; i + per <= v.size(); i += step) {
@@ -38,6 +39,11 @@ inline std::vector<uint32_t> geometry_vertices(const std::vector<uint32_t> &v, u
             else result.insert(result.end(), {v[i],v[previous],v[i+2],v[next],v[i+4],v[i+3]});
         }
     }
+}
+
+inline std::vector<uint32_t> geometry_vertices(const std::vector<uint32_t> &v, unsigned mode) {
+    std::vector<uint32_t> result;
+    append_geometry_vertices(v,mode,result);
     return result;
 }
 
@@ -54,15 +60,20 @@ void restart_runs(const std::vector<uint32_t> &raw, bool restart_enabled, uint32
 }
 
 // A restart index ends the primitive in progress, so each run assembles on its own.
-inline std::vector<uint32_t> restarted_geometry_vertices(const std::vector<uint32_t> &raw, unsigned mode,
-                                                         uint32_t restart, uint32_t offset) {
-    std::vector<uint32_t> result, run;
+inline void restarted_geometry_vertices(const std::vector<uint32_t> &raw, unsigned mode, uint32_t restart,
+                                        uint32_t offset, std::vector<uint32_t> &result, std::vector<uint32_t> &run) {
+    result.clear();
     restart_runs(raw, true, restart, [&](size_t first, size_t n) {
         run.assign(raw.begin() + first, raw.begin() + first + n);
         for (auto &i : run) i += offset;
-        const auto vertices = geometry_vertices(run, mode);
-        result.insert(result.end(), vertices.begin(), vertices.end());
+        append_geometry_vertices(run,mode,result);
     });
+}
+
+inline std::vector<uint32_t> restarted_geometry_vertices(const std::vector<uint32_t> &raw, unsigned mode,
+                                                         uint32_t restart, uint32_t offset) {
+    std::vector<uint32_t> result, run;
+    restarted_geometry_vertices(raw,mode,restart,offset,result,run);
     return result;
 }
 
@@ -77,9 +88,9 @@ inline unsigned stream_arity(unsigned mode) {
     }
 }
 
-inline std::vector<uint32_t> stream_vertices(const std::vector<uint32_t> &raw, unsigned mode, bool restart_enabled,
-                                             uint32_t restart, uint32_t offset) {
-    std::vector<uint32_t> out;
+inline void stream_vertices(const std::vector<uint32_t> &raw, unsigned mode, bool restart_enabled,
+                            uint32_t restart, uint32_t offset, std::vector<uint32_t> &out) {
+    out.clear();
     auto assemble = [&](size_t first, size_t n) {
         auto put = [&](std::initializer_list<size_t> at) { for (size_t i : at) out.push_back(raw[first + i] + offset); };
         switch (mode) {
@@ -99,11 +110,21 @@ inline std::vector<uint32_t> stream_vertices(const std::vector<uint32_t> &raw, u
         }
     };
     restart_runs(raw, restart_enabled, restart, assemble);
+}
+
+inline std::vector<uint32_t> stream_vertices(const std::vector<uint32_t> &raw, unsigned mode, bool restart_enabled,
+                                             uint32_t restart, uint32_t offset) {
+    std::vector<uint32_t> out;
+    stream_vertices(raw,mode,restart_enabled,restart,offset,out);
     return out;
 }
 
+struct IndexScratch {
+    std::vector<uint32_t> converted, run, restarted;
+};
+
 // Rotate triangles without changing their winding to put the flat vertex first.
-inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last) {
+inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last, IndexScratch &scratch) {
     size_t count = indices.size();
     if (mode == 0x12 && !last) {
         if (count > 1) indices.push_back(indices.front());
@@ -114,7 +135,8 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
         return 2;
     }
     if ((mode == 3 || mode == 0x12) && last) {
-        std::vector<uint32_t> lines;
+        auto &lines = scratch.converted;
+        lines.clear();
         if (count > 1) lines.reserve((count - 1 + (mode == 0x12 ? 1 : 0)) * 2);
         for (size_t i = 1; i < count; i++) {
             lines.push_back(indices[i]);
@@ -135,7 +157,8 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
         return 4;
     }
     if (mode != 5 && mode != 0x13 && mode != 0x14 && mode != 0x15 && !(mode == 6 && last)) return mode;
-    std::vector<uint32_t> triangles;
+    auto &triangles = scratch.converted;
+    triangles.clear();
     auto tri = [&](size_t a, size_t b, size_t c) {
         triangles.push_back(indices[a]);
         triangles.push_back(indices[b]);
@@ -168,16 +191,23 @@ inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, 
     return 4;
 }
 
+inline uint32_t assemble_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last) {
+    IndexScratch scratch;
+    return assemble_indices(indices,mode,last,scratch);
+}
+
 // Assembles each run between restart indices on its own, as a list topology so runs concatenate.
 // host_last tells the host's provoking vertex, which picks the order of strip triangles.
 inline uint32_t assemble_restarted_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last, bool host_last,
-                                           uint32_t restart, uint32_t offset) {
-    std::vector<uint32_t> out, run;
+                                           uint32_t restart, uint32_t offset, IndexScratch &scratch) {
+    auto &out = scratch.restarted;
+    auto &run = scratch.run;
+    out.clear();
     uint32_t primitive = mode;
     restart_runs(indices, true, restart, [&](size_t first, size_t n) {
         run.assign(indices.begin() + first, indices.begin() + first + n);
         for (auto &i : run) i += offset;
-        primitive = assemble_indices(run, mode, last);
+        primitive = assemble_indices(run,mode,last,scratch);
         if (primitive == 3) {
             for (size_t i = 0; i + 1 < run.size(); ++i) out.insert(out.end(), {run[i], run[i + 1]});
         } else if (primitive == 6) {
@@ -193,5 +223,11 @@ inline uint32_t assemble_restarted_indices(std::vector<uint32_t> &indices, uint3
     });
     indices.swap(out);
     return primitive == 3 ? 2 : primitive == 6 ? 4 : primitive;
+}
+
+inline uint32_t assemble_restarted_indices(std::vector<uint32_t> &indices, uint32_t mode, bool last, bool host_last,
+                                           uint32_t restart, uint32_t offset) {
+    IndexScratch scratch;
+    return assemble_restarted_indices(indices,mode,last,host_last,restart,offset,scratch);
 }
 }

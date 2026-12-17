@@ -186,6 +186,7 @@ private:
     friend class Bindings;
     struct SlotUse { uint32_t binding, index; };
     std::vector<SlotUse> used_slots;
+    std::vector<std::shared_ptr<uint64_t>> receipts;
     std::array<std::vector<uint64_t>, 2> slot_draw;
     uint64_t draw_serial{1};
     bool collecting_slots{};
@@ -202,6 +203,7 @@ private:
     std::function<bool()> before_wait;
     Slot &prepare();
     Slot &begin();
+    std::shared_ptr<void> *retain_slot(const void *ptr);
     void discard() noexcept;
     void validate(const ImagePtr &image) const;
     bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
@@ -290,7 +292,10 @@ public:
                             VkRenderingAttachmentInfo *full_attachment = nullptr);
     void flush_barriers();
     VkCommandBuffer commands();
-    void retain(const std::shared_ptr<void> &resource);
+    template <class T>
+    void retain(const std::shared_ptr<T> &resource) {
+        if (auto *owner = retain_slot(resource.get())) *owner = resource;
+    }
     void bind_graphics(std::span<const Bindings::Ref> descriptors);
     void bind_graphics_bindless() { bind_graphics({}); }
     // Pressure can submit earlier draws while the current draw is still resolving textures.

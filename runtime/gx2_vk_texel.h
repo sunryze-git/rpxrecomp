@@ -4,7 +4,6 @@
 #include "gx2_shader.h"
 #include "gx2_vk_recorder.h"
 #include <array>
-#include <deque>
 #include <optional>
 #include <span>
 #include <utility>
@@ -102,7 +101,9 @@ private:
     VkDeviceAddress ring_address{};
     VkDeviceSize head{};
     struct Live { VkDeviceSize offset, size; std::shared_ptr<const uint64_t> receipt; };
-    std::deque<Live> live;
+    std::vector<Live> live;
+    std::vector<uint8_t> patch_bytes;
+    std::vector<VkBufferCopy> patch_copies;
     std::array<std::shared_ptr<Kernel>, 5> kernels;
     Stats stats;
 

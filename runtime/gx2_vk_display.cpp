@@ -347,6 +347,7 @@ Display::Producer::Producer(Display &display, Recorder &recorder, Process &proce
     std::lock_guard guard(display.scan_lock);
     display.closed_producers.erase(instance);
     display.fronts.try_emplace(instance);
+    for (auto &scan : scans) scan.recent.reserve(3);
 }
 
 Display::Producer::~Producer() {
@@ -426,7 +427,7 @@ void Display::Producer::copy_scan(display::Output output, const ImagePtr &from, 
     if (extent.width && !from->scaled) {
         auto it = std::ranges::find_if(scan.recent, [&](auto &s) { return s.image.lock() == from; });
         if (it == scan.recent.end()) {
-            if (scan.recent.size() == 3) scan.recent.pop_front();
+            if (scan.recent.size() == 3) scan.recent.erase(scan.recent.begin());
             scan.recent.push_back({from, extent, from->writes[0], {}});
         } else {
             auto prepared = std::move(it->prepared);

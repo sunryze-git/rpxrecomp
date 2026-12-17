@@ -624,7 +624,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             }
         }
     }
-    const std::function<void()> consume = consume_fn ? std::function<void()>([=] { consume_fn(consume_ctx); }) : std::function<void()>{};
+    const Consume consume{consume_fn,consume_ctx};
     VkFormat format = guest_format(s.format);
     if ((format == VK_FORMAT_R8G8B8A8_SNORM || format == VK_FORMAT_R16G16B16A16_UNORM ||
          format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
@@ -918,7 +918,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
         }
     }
-    const std::function<void()> consume = consume_fn ? std::function<void()>([=] { consume_fn(consume_ctx); }) : std::function<void()>{};
+    const Consume consume{consume_fn,consume_ctx};
     auto &t = depths[s.image];
     const VkFormat host_format = depth_format(s.format);
     bool compatible = t.image && t.layout.width == s.width && t.layout.height == s.height &&
@@ -1009,8 +1009,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     return {&t.image, resolve_view(t.image, t.view_memos, t.view_memo_pos, format, VK_IMAGE_VIEW_TYPE_2D, sub, 0x00010203u), sub, format, &t};
 }
 
-bool Resources::transcode_depth(const Target &from, const Surface &s, const ImagePtr &to,
-                                const std::function<void()> &consume) {
+bool Resources::transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, Consume consume) {
     const auto &image = from.image;
     if (!gpu_detile() || !from.revision || from.reload || image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
         to->info.samples != VK_SAMPLE_COUNT_1_BIT || !same_coverage(from.layout,s)) return false;
@@ -1140,7 +1139,7 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
     writes.written(span,nullptr,&scanned);
     if (!scanned) return w.cpu;
     if (scanned_range) *scanned_range = true;
-    std::vector<uint32_t> keys;
+    auto &keys = disown_keys;
     auto disown = [&](TextureSpan part, SurfaceIndex &index, auto &targets, bool depth) {
         index.find(part,keys);
         for (auto key : keys) {
@@ -1187,7 +1186,7 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
 // Before replacing a compatible target's watch or coverage index, claim pending CPU writes on its
 // old spans and release any owned bytes that fall outside the new surface coverage. A target that the
 // caller replaces needs no reload after the claims.
-void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, const std::function<void()> &consume,
+void Resources::reconcile_coverage(Target &t, const Surface &s, bool depth, Consume consume,
                                    bool replaced) {
     if (!t.image || !t.revision || same_coverage(t.layout,s)) return;
     if (t.guest && !t.owned.ranges.empty()) {
@@ -2288,7 +2287,7 @@ Resources::StreamOutBuffer *Resources::stream_buffer(TextureSpan span) {
 bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
     auto *buf = stream_buffer(span);
     if (buf) {
-        stream_out.previous.try_emplace(buf->guest_base,*buf);
+        stream_out.preserve(buf->guest_base,*buf);
         const auto epoch = page_table.range_max_dirty_epoch(buf->guest_base,buf->size);
         if (!markers || buf->storage->size > buf->size) {
             bool changed = false;
@@ -2296,8 +2295,9 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
                 const auto *guest = mapped_memory(buf->guest_base,buf->size);
                 if (!guest) throw std::invalid_argument("unmapped stream buffer");
                 // Preserve live exports when only a neighboring page or a stride gap changed.
-                auto keep = buf->dirty_ranges;
-                for (auto part : buf->dynamic_ranges.parts()) keep.add(part);
+                auto &keep = stream_out.keep;
+                keep = buf->dirty_ranges;
+                for (auto [first,last] : buf->dynamic_ranges.ranges) keep.add({first,uint32_t(last-first)});
                 uint64_t cursor = buf->guest_base;
                 auto seed = [&](uint64_t end) {
                     if (cursor >= end) return;
@@ -2336,7 +2336,7 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
     const auto *guest = mapped_memory(span.addr,span.size);
     if (!guest) throw std::invalid_argument("unmapped stream buffer");
     auto &entry = stream_out.buffers[span.addr];
-    stream_out.previous.try_emplace(span.addr,entry);
+    stream_out.preserve(span.addr,entry);
     StreamOutBuffer next;
     next.guest_base = span.addr;
     next.size = span.size;
@@ -2353,7 +2353,7 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
     bool copied = false;
     for (auto &[base,old] : stream_out.buffers) {
         if (!overlaps(span,old->span())) continue;
-        stream_out.previous.try_emplace(base,*old);
+        stream_out.preserve(base,*old);
         if (old->gpu_dirty) {
             if (!copied) stream_barrier();
             copied = true;
@@ -2400,11 +2400,12 @@ void Resources::prepare_stream_buffers(std::span<const Binding> bindings, std::s
     if (changed) stream_barrier();
 }
 
-Recorder::ImmutableSlice Resources::stream_output(TextureSpan span) {
+Recorder::BufferSlice Resources::stream_output(TextureSpan span, std::shared_ptr<void> *owner) {
     auto &buf = *stream_buffer(span);
     recorder.retain(buf.storage);
+    if (owner) *owner = buf.storage;
     const auto offset = span.addr-buf.guest_base;
-    return {{buf.storage->handle,offset,buf.address+offset},buf.storage};
+    return {buf.storage->handle,offset,buf.address+offset};
 }
 
 Recorder::BufferSlice Resources::stream_scratch(uint32_t bytes) {
@@ -2512,14 +2513,15 @@ void Resources::stream_cpu_write(TextureSpan span, const std::function<void()> &
         }
     }
     // CPU claims survive command-buffer rollback.
-    for (auto &[base,old] : stream_out.previous) {
-        if (!overlaps(old->span(),span)) continue;
-        old->seeded = false;
-        old->dirty_ranges.remove(span);
-        old->dynamic_ranges.remove(span);
-        if (old->dirty_ranges.ranges.empty() && old->dynamic_ranges.ranges.empty()) {
-            old->written = {};
-            old->gpu_dirty = false;
+    for (auto [base,index] : stream_out.previous) {
+        auto &old = stream_out.backups[index];
+        if (!overlaps(old.span(),span)) continue;
+        old.seeded = false;
+        old.dirty_ranges.remove(span);
+        old.dynamic_ranges.remove(span);
+        if (old.dirty_ranges.ranges.empty() && old.dynamic_ranges.ranges.empty()) {
+            old.written = {};
+            old.gpu_dirty = false;
         }
     }
     if (partial) {
@@ -2705,15 +2707,18 @@ Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(de
 }
 
 void Resources::finish_recording(bool submitted) {
-    if (!stream_out.previous.empty()) {
-        if (!submitted) {
-            for (auto &[base,old] : stream_out.previous) {
+    if (stream_out.used) {
+        for (auto [base,index] : stream_out.previous) {
+            auto &old = stream_out.backups[index];
+            if (!submitted) {
                 auto &current = stream_out.buffers.at(base);
-                set_stream_range(current,old->written);
-                current = std::move(*old);
+                set_stream_range(current,old.written);
+                current = std::move(old);
             }
-            ++stream_out.epoch;
+            old.storage.reset();
         }
+        if (!submitted) ++stream_out.epoch;
+        stream_out.used = 0;
         stream_out.previous.clear();
         stream_out.buffers.erase_if([](uint32_t, const StreamOutBuffer &buf) { return !buf.storage; });
     }
@@ -3000,7 +3005,6 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
         if (!scanned) check_all = true;
     }
     uint32_t changed = 0;
-    std::vector<uint32_t> pages;
     for (uint32_t mip = 0; mip < levels.size(); ++mip) {
         auto &level = levels[mip];
         level.dirty.clear();
@@ -3156,7 +3160,7 @@ bool Resources::resolve_stream_geometry(TextureSpan span) {
 
 Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
     const TextureSpan span{key.address,key.size};
-    if (stream_out.dirty && resolve_stream_geometry(span)) return stream_output(span).slice;
+    if (stream_out.dirty && resolve_stream_geometry(span)) return stream_output(span);
     auto &entry = find_geometry(key);
     if (!entry.binding.slice.buffer) upload_geometry(entry,encoded);
     if (entry.binding.owner) recorder.retain(entry.binding.owner);
@@ -3798,22 +3802,30 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                         gpu_upload(s,mip,slice,image,VkImageAspectFlagBits(aspect),mip,slice,depth_order))
                         continue;
                     uint32_t cols, rows;
-                    auto data = read_level(s, mip, slice, cols, rows, depth_order, band);
+                    auto &data = texture_rows;
+                    read_level_into(data,s,mip,slice,cols,rows,depth_order,band);
                     if (decode_bc) {
                         auto blocks = recorder.upload_data(std::as_bytes(std::span(data)),4);
                         bc.decode(s.format,blocks.address,cols,data.size(),image,mip,slice);
                         continue;
                     }
                     auto base = s.format & 63;
-                    if (latte::packed_widths(base)[0] && !native_packed(base, storage_format))
-                        data = storage_format == VK_FORMAT_R32G32B32A32_SFLOAT ? latte::expand_packed_float(data, base)
-                                                                               : latte::expand_packed(data, base);
-                    if ((base >= 0x2c && base <= 0x2e) || base == 0x30) data = latte::expand_rgb(data, base);
+                    if (latte::packed_widths(base)[0] && !native_packed(base, storage_format)) {
+                        if (storage_format == VK_FORMAT_R32G32B32A32_SFLOAT)
+                            latte::expand_packed_float(data,base,converted_rows);
+                        else latte::expand_packed(data,base,converted_rows);
+                        data.swap(converted_rows);
+                    }
+                    if ((base >= 0x2c && base <= 0x2e) || base == 0x30) {
+                        latte::expand_rgb(data,base,converted_rows);
+                        data.swap(converted_rows);
+                    }
                     if (base == 0x1b) rotate_a2(data, 2);
                     if (!comparison && (s.format == 0x111 || s.format == 0x11C)) {
                         const bool stencil_only = base == 0x1c;
                         const size_t stride = stencil_only ? 8 : 4;
-                        std::vector<uint8_t> integers(data.size() / stride * (stencil_only ? 4 : 8));
+                        auto &integers = converted_rows;
+                        integers.assign(data.size()/stride * (stencil_only ? 4 : 8),0);
                         for (size_t k = 0; k < data.size() / stride; ++k) {
                             const auto *p = data.data() + k * stride;
                             if (stencil_only) integers[4*k] = p[4];
@@ -3822,13 +3834,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                 integers[8*k + 4] = p[3];
                             }
                         }
-                        data = std::move(integers);
+                        data.swap(integers);
                     } else if ((base == 0x11 && storage_format != VK_FORMAT_D24_UNORM_S8_UINT) ||
                                base == 0x12 || base == 0x13 || base == 0x1c) {
                         const bool scaled = !comparison && s.format == 0x811;
                         size_t stride = base == 0x1c ? 8 : 4;
                         const size_t output_stride = comparison ? 4 : 8;
-                        std::vector<uint8_t> floats(data.size() / stride * output_stride);
+                        auto &floats = converted_rows;
+                        floats.resize(data.size()/stride * output_stride);
                         for (size_t k = 0; k < data.size() / stride; ++k) {
                             const auto *p = data.data() + k * stride;
                             float rg[2];
@@ -3845,7 +3858,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                             }
                             std::memcpy(floats.data() + output_stride*k, rg, output_stride);
                         }
-                        data = std::move(floats);
+                        data.swap(floats);
                     }
                     const VkImageSubresourceLayers plane{aspect,mip,info.type == VK_IMAGE_VIEW_TYPE_3D ? 0u : slice,1};
                     const VkOffset3D offset{0,int32_t(band.first * block),info.type == VK_IMAGE_VIEW_TYPE_3D ? int32_t(slice) : 0};
@@ -3974,7 +3987,8 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
     const bool tight = region && reuse && info.mips == 1 && info.layers == 1 && info.extent.depth == 1 &&
                        tight_feedback_snapshots();
     // Both aspects of a depth/stencil image, so a later view of the other aspect finds it current.
-    std::vector<VkImageCopy> copies;
+    auto &copies = snapshot_copies;
+    copies.clear();
     for (uint32_t mip=range.baseMipLevel; mip<range.baseMipLevel+range.levelCount; ++mip)
         for (uint32_t layer=range.baseArrayLayer; layer<range.baseArrayLayer+range.layerCount; ++layer) {
             if (!stale(mip,layer)) continue;
@@ -4445,7 +4459,8 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     }
     const bool scanned = scan_target_writes(range,keep_color,keep_depth);
     // The CPU claims a published range outright and the written pages of any other range.
-    std::vector<TextureSpan> claims;
+    auto &claims = changed_claims;
+    claims.clear();
     auto find_claims = [&](auto &targets, const auto &keys, uint32_t keep) {
         for (const auto base : keys) {
             if (base == keep) continue;
@@ -4488,8 +4503,8 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
         return !span.size || (parts.size() == 1 && parts[0].addr <= span.addr &&
                               uint64_t(parts[0].addr)+parts[0].size >= uint64_t(span.addr)+span.size);
     };
-    struct Changed { uint32_t base; Target *target; bool depth; };
-    std::vector<Changed> changed;
+    auto &changed = changed_targets;
+    changed.clear();
     auto collect = [&](auto &targets, const auto &keys, uint32_t keep, bool depth) {
         for (const auto base : keys) {
             auto &target = targets.at(base);
@@ -4547,7 +4562,7 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
         const uint64_t last = (uint64_t(address)+bytes+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
         const TextureSpan pages{uint32_t(first),uint32_t(last-first)};
         Intervals shared;
-        std::vector<uint32_t> keys;
+        auto &keys = shared_keys;
         auto share = [&](const SurfaceIndex &index, const auto &targets, uint32_t keep) {
             index.find(pages,keys);
             for (auto key : keys) {
@@ -4653,9 +4668,11 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     page_table.reset_dynamic(address,bytes);
     const TextureSpan bucket{address,bytes};
     stream_out.buffers.erase_if([&](uint32_t base, StreamOutBuffer &buf) {
-        const auto *old = stream_out.previous.get(base);
+        auto it = stream_out.previous.find(base);
+        auto *old = it == stream_out.previous.end() ? nullptr : &stream_out.backups[it->second];
         if (!overlaps(buf.span(),bucket) && !(old && overlaps(old->span(),bucket))) return false;
         set_stream_range(buf,{});
+        if (old) old->storage.reset();
         stream_out.previous.erase(base);
         ++stream_out.epoch;
         return true;

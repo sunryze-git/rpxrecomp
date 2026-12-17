@@ -1,4 +1,5 @@
 #include "gx2_vk_recorder.h"
+#include "gx2_frame_arena.h"
 #include "gx2_vk_scale.h"
 #include "gx2_frame_stats.h"
 #include <cassert>
@@ -18,7 +19,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 
 namespace gx2::vk {
@@ -272,25 +272,28 @@ struct Recorder::Slot {
     struct SlotImage {
         ImagePtr image;
         explicit SlotImage(const ImagePtr &owner) : image(owner) { ++image->active_slots; }
-        ~SlotImage() { --image->active_slots; }
+        ~SlotImage() { if (image) --image->active_slots; }
+        SlotImage(SlotImage &&) noexcept = default;
         SlotImage(const SlotImage &) = delete;
         SlotImage &operator=(const SlotImage &) = delete;
         Use single{};
-        std::vector<Use> states;
-        std::vector<uint8_t> loaded;
+        std::span<Use> states;
+        std::span<uint8_t> loaded;
         bool single_loaded{};
         bool dirty{};
     };
-    std::unordered_map<Image *, SlotImage> images;
+    FrameArena arena;
+    FlatMap<Image *,SlotImage> images;
     struct ScaleBackup {
         ImagePtr native;
         std::shared_ptr<ScaledCopy> copy;
-        std::vector<uint64_t> writes;
+        std::span<uint64_t> writes, synced;
+        std::span<uint8_t> newer;
+        bool pending{};
     };
     std::vector<ScaleBackup> scaled;
     std::vector<std::shared_ptr<void>> resources;
-    const void *last_retained[4]{};
-    uint32_t last_retained_pos{};
+    FlatSet<const void *> retained;
     std::vector<VkImageMemoryBarrier2> pending_barriers;
     std::vector<std::pair<ImagePtr, VkClearValue>> deferred_clears;
     bool graphics_bindless_bound{};
@@ -299,7 +302,20 @@ struct Recorder::Slot {
     Bindings::Batches descriptors;
     std::vector<std::unique_ptr<Chunk>> uploads, downloads;
     size_t upload_cursor{};
-    explicit Slot(Device &device) : device(device) {}
+    explicit Slot(Device &device) : device(device) {
+        images.reserve(32);
+        resources.reserve(32);
+        retained.reserve(32);
+        pending_barriers.reserve(16);
+        deferred_clears.reserve(8);
+        scaled.reserve(8);
+    }
+    void release_resources() {
+        resources.clear();
+        retained.clear();
+        images.clear();
+        arena.reset();
+    }
     void init(bool want_timings) {
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex = device.family;
@@ -396,10 +412,7 @@ void Recorder::reclaim_completed(uint64_t completed) {
         auto &slot = *frames[i];
         if (slot.submitted && slot.submitted <= completed) {
             harvest_timing(slot);
-            slot.resources.clear();
-            slot.images.clear();
-            std::ranges::fill(slot.last_retained, nullptr);
-            slot.last_retained_pos = 0;
+            slot.release_resources();
         }
     }
 }
@@ -477,11 +490,22 @@ void Recorder::enter_guest_thread(const std::function<void()> &finish) {
 }
 
 void Recorder::preserve_scaled(const ImagePtr &image) {
-    auto &saved = prepare().scaled;
+    auto &slot = prepare();
+    auto &saved = slot.scaled;
     if (std::ranges::find(saved,image,&Slot::ScaleBackup::native) != saved.end()) return;
     // The images themselves stay unchanged until submission. Only their bookkeeping needs rollback.
-    auto copy = image->scaled ? std::make_shared<ScaledCopy>(*image->scaled) : nullptr;
-    saved.push_back({image,std::move(copy),image->writes});
+    auto backup = [&]<class T>(const std::vector<T> &values) {
+        auto data = slot.arena.span<T>(values.size());
+        std::ranges::copy(values,data.begin());
+        return data;
+    };
+    Slot::ScaleBackup state{image,image->scaled,backup(image->writes)};
+    if (state.copy) {
+        state.synced = backup(state.copy->synced);
+        state.newer = backup(state.copy->newer);
+        state.pending = state.copy->pending;
+    }
+    saved.push_back(std::move(state));
 }
 
 void Recorder::discard() noexcept {
@@ -489,14 +513,22 @@ void Recorder::discard() noexcept {
     if (prepared) {
         recording = prepared = false;
         for (auto &saved : frames[index]->scaled) {
+            if (saved.copy) {
+                std::ranges::copy(saved.synced,saved.copy->synced.begin());
+                std::ranges::copy(saved.newer,saved.copy->newer.begin());
+                saved.copy->pending = saved.pending;
+            }
             saved.native->scaled = std::move(saved.copy);
-            saved.native->writes = std::move(saved.writes);
+            std::ranges::copy(saved.writes,saved.native->writes.begin());
         }
         frames[index]->scaled.clear();
+        // TexelPipe recognizes discarded work when only its ring ranges own a zero receipt.
+        if (frames[index]->receipt) std::erase(receipts,frames[index]->receipt);
         frames[index]->receipt.reset();
         frames[index]->descriptors.clear();
         frames[index]->pending_barriers.clear();
         frames[index]->deferred_clears.clear();
+        frames[index]->release_resources();
         ++gfx_state_epoch;
         if (discard_draws) discard_draws();
         if (finish_resources) finish_resources(false);
@@ -505,6 +537,16 @@ void Recorder::discard() noexcept {
 
 Recorder::Slot &Recorder::prepare() {
     if (owner != std::this_thread::get_id()) throw std::logic_error("Vulkan recorder used on another thread");
+    // Reuse completed upload storage before growing into another slot of the recording ring.
+    if (!prepared && last_submission && !frames[index]->submitted) {
+        const auto completed = device.completed();
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (frames[i]->submitted && frames[i]->submitted <= completed && !frames[i]->uploads.empty()) {
+                index = i;
+                break;
+            }
+        }
+    }
     Slot &slot = *frames[index];
     if (!prepared) {
         wait_for(slot.submitted,activity.wait_ns);
@@ -512,10 +554,7 @@ Recorder::Slot &Recorder::prepare() {
         harvest_timing(slot);
         check(vkResetCommandPool(device.logical(), slot.pool, 0), "reset command pool");
         slot.submitted = 0;
-        slot.images.clear();
-        slot.resources.clear();
-        std::ranges::fill(slot.last_retained, nullptr);
-        slot.last_retained_pos = 0;
+        slot.release_resources();
         slot.pending_barriers.clear();
         slot.deferred_clears.clear();
         slot.graphics_bindless_bound = false;
@@ -572,8 +611,8 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
         use_ptr = &entry.single;
     } else {
         if (entry.states.empty()) {
-            entry.states.resize(total);
-            entry.loaded.resize(total);
+            entry.states = slot.arena.span<Slot::Use>(total);
+            entry.loaded = slot.arena.span<uint8_t>(total);
         }
         if (!entry.loaded[idx]) {
             std::lock_guard guard(image->lock);
@@ -1110,7 +1149,12 @@ void Recorder::scan_source(const ImagePtr &image) try {
 
 std::shared_ptr<const uint64_t> Recorder::submission_receipt() try {
     auto &slot = begin();
-    if (!slot.receipt) slot.receipt = std::make_shared<uint64_t>(0);
+    if (!slot.receipt) {
+        auto it = std::ranges::find_if(receipts,[](const auto &p) { return p.use_count() == 1; });
+        if (it == receipts.end()) slot.receipt = receipts.emplace_back(std::make_shared<uint64_t>());
+        else slot.receipt = *it;
+        *slot.receipt = 0;
+    }
     return slot.receipt;
 } catch (const Error &) {
     discard();
@@ -1183,15 +1227,11 @@ VkCommandBuffer Recorder::commands() try {
     throw;
 }
 
-void Recorder::retain(const std::shared_ptr<void> &resource) {
-    if (!resource) throw std::invalid_argument("missing GPU resource");
+std::shared_ptr<void> *Recorder::retain_slot(const void *ptr) {
+    if (!ptr) throw std::invalid_argument("missing GPU resource");
     auto &slot = begin();
-    const void *ptr = resource.get();
-    if (ptr == slot.last_retained[0] || ptr == slot.last_retained[1] ||
-        ptr == slot.last_retained[2] || ptr == slot.last_retained[3]) return;
-    slot.last_retained[slot.last_retained_pos & 3u] = ptr;
-    ++slot.last_retained_pos;
-    slot.resources.push_back(resource);
+    if (!slot.retained.insert(ptr).second) return nullptr;
+    return &slot.resources.emplace_back();
 }
 
 namespace {

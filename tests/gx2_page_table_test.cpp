@@ -1,4 +1,5 @@
 #include "gx2_flat_map.h"
+#include "gx2_frame_arena.h"
 #include "gx2_page_table.h"
 #include <cassert>
 #include <cstdlib>
@@ -21,6 +22,40 @@ using namespace gx2;
 struct Collision {
     size_t operator()(int) const { return 127; }
 };
+
+void frame_storage() {
+    struct alignas(128) Wide { uint32_t value; };
+    FrameArena arena(64);
+    auto *first = arena.alloc<uint32_t>();
+    *first = 123;
+    auto wide = arena.span<Wide>(23);
+    assert(!(uintptr_t(wide.data()) % alignof(Wide)) && wide.back().value == 0);
+    wide.back().value = 42;
+    assert(*first == 123 && !arena.alloc<int>(0));
+    auto before = allocations;
+    for (int i = 0; i < 100; ++i) {
+        arena.reset();
+        auto *word = arena.alloc<uint32_t>();
+        auto next = arena.span<Wide>(23);
+        assert(word == first && !*word && next.data() == wide.data() && !next.back().value);
+        next.back().value = 42;
+    }
+    SmallVector<std::pair<uint32_t,uint64_t>,8> ranges;
+    for (unsigned i = 0; i < 8; ++i) ranges.emplace_back(i,i+1);
+    auto copy = ranges;
+    copy.erase(copy.begin()+2,copy.begin()+5);
+    copy.insert(copy.begin()+2,{3,4});
+    assert(copy.size() == 6 && copy[2].first == 3 && copy[3].first == 5 && ranges[2].first == 2);
+    assert(allocations == before);
+    ranges.insert(ranges.begin()+4,{42,43});
+    assert(ranges.size() == 9 && ranges[4].first == 42 && ranges.back().first == 7);
+    before = allocations;
+    ranges.clear();
+    for (unsigned i = 0; i < 10; ++i) ranges.emplace_back(i,i+1);
+    assert(allocations == before && ranges.size() == 10 && ranges.back().first == 9);
+    ranges.erase(ranges.begin(),ranges.end());
+    assert(ranges.empty());
+}
 
 void flat_tables() {
     FlatMap<int,std::unique_ptr<int>,Collision> map;
@@ -162,6 +197,7 @@ void guest_pages() {
 }
 
 int main() {
+    frame_storage();
     flat_tables();
     slab_reuse();
     assert(!Object::live);

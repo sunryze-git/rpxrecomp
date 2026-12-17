@@ -6,7 +6,19 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <new>
 #include <thread>
+
+// Count both the guest submitter and the host CP worker during the threaded ring test.
+static std::atomic<bool> track_allocations{};
+static std::atomic<unsigned> allocations{};
+void *operator new(size_t bytes) {
+    if (track_allocations.load(std::memory_order_relaxed)) ++allocations;
+    if (auto *p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void *p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 static std::atomic<bool> hold_draw{}, entered_draw{};
 void latte::render_draw(Processor &) {
@@ -454,6 +466,11 @@ int main() {
     threaded = true;
     st32(0x40, 0x20000000);
     for (uint32_t i = 1; i <= 32; ++i) {
+        if (i == 6) {
+            // The fixture has no interrupt handler thread to drain an unbounded stream of IRQs.
+            st32(0x40,0x20200000);
+            track_allocations = true;
+        }
         st32(0x100, 0xC0044700);
         st32(0x104, 0x528);
         st32(0x108, 0x212);
@@ -470,6 +487,9 @@ int main() {
         } while (ld64(0x58) < i);
         assert(ld32(0x210) == i);
     }
+    track_allocations = false;
+    assert(!allocations);
+    st32(0x40,0x20000000);
     if (latte::render_enabled()) {
         // The CP worker publishes frame-ahead retirements without waiting for the GPU.
         frame_ahead = true;

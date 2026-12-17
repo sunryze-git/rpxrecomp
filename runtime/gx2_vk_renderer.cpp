@@ -22,7 +22,8 @@ struct Context {
     Raster raster;
     Display::Producer scans;
     void (*publish_work)(){};
-    std::array<ImagePtr, 2> resolved_pool;
+    std::array<ImagePtr, 2> resolved_pool, upload_pool;
+    std::vector<uint8_t> scan_rows;
     Context(display::Graphics graphics, Process &process)
         : recorder(graphics.device), resources(graphics.device, recorder, process.mem),
           raster(graphics.device,recorder,resources,process.bundle ? process.bundle->title_id : 0),
@@ -287,7 +288,12 @@ public:
         if (cpu) c.resources.guest_changed(s.image,s.image_size,0,0,true);
         else c.resources.materialize_stream_outputs(surface_spans(s));
         auto source = cpu ? ImagePtr{} : c.resources.drawn_color(s);
-        if (!source) source = upload_scan(graphics.device, c.recorder, s, {width, height});
+        const size_t out_idx = output == display::kDrc ? 1 : 0;
+        if (!source) {
+            auto &upload = c.upload_pool[out_idx];
+            upload_scan(graphics.device,c.recorder,s,{width,height},upload,c.scan_rows);
+            source = upload;
+        }
         if (width > source->extent.width || height > source->extent.height)
             throw std::invalid_argument("scan exceeds its backing image");
         const VkExtent2D native{width, height};
@@ -297,10 +303,10 @@ public:
             height = extent.height;
             source = std::move(scaled);
         }
-        const size_t out_idx = output == display::kDrc ? 1 : 0;
         if (source->info.samples != VK_SAMPLE_COUNT_1_BIT) {
             auto &pooled = c.resolved_pool[out_idx];
-            if (!pooled || pooled.use_count() > 1 || pooled->extent.width != width ||
+            // Each resolve is copied to a private scan snapshot before the next resolve on this queue.
+            if (!pooled || pooled->extent.width != width ||
                 pooled->extent.height != height || pooled->format != source->format)
                 pooled = std::make_shared<Image>(graphics.device,VkExtent2D{width,height},source->format);
             c.recorder.resolve_color(source,pooled,{width,height});

@@ -69,11 +69,11 @@ inline std::array<unsigned, 4> packed_widths(unsigned format) {
     return layout.packed ? layout.bits : std::array<unsigned, 4>{};
 }
 
-inline std::vector<uint8_t> expand_packed(const std::vector<uint8_t> &data, unsigned format) {
+inline void expand_packed(const std::vector<uint8_t> &data, unsigned format, std::vector<uint8_t> &out) {
     auto widths = packed_widths(format);
     unsigned bytes = (widths[0] + widths[1] + widths[2] + widths[3]) / 8;
-    if (!bytes) return {};
-    std::vector<uint8_t> out(data.size() / bytes * 4);
+    if (!bytes) return out.clear();
+    out.resize(data.size()/bytes*4);
     for (size_t i = 0; i < out.size() / 4; i++) {
         unsigned word = data[i * bytes];
         if (bytes == 2) word |= unsigned(data[i * bytes + 1]) << 8;
@@ -83,6 +83,11 @@ inline std::vector<uint8_t> expand_packed(const std::vector<uint8_t> &data, unsi
             word >>= widths[k];
         }
     }
+}
+
+inline std::vector<uint8_t> expand_packed(const std::vector<uint8_t> &data, unsigned format) {
+    std::vector<uint8_t> out;
+    expand_packed(data,format,out);
     return out;
 }
 
@@ -94,11 +99,11 @@ inline bool packed_exact_in_rgba8(unsigned format) {
 }
 
 // Packed texels as RGBA32F of c / (2^bits - 1), with 0 for missing color channels and 1 for missing alpha.
-inline std::vector<uint8_t> expand_packed_float(const std::vector<uint8_t> &data, unsigned format) {
+inline void expand_packed_float(const std::vector<uint8_t> &data, unsigned format, std::vector<uint8_t> &out) {
     auto widths = packed_widths(format);
     unsigned bytes = (widths[0] + widths[1] + widths[2] + widths[3]) / 8;
-    if (!bytes) return {};
-    std::vector<uint8_t> out(data.size() / bytes * 16);
+    if (!bytes) return out.clear();
+    out.resize(data.size()/bytes*16);
     for (size_t i = 0; i < out.size() / 16; i++) {
         unsigned word = data[i * bytes];
         if (bytes == 2) word |= unsigned(data[i * bytes + 1]) << 8;
@@ -109,18 +114,28 @@ inline std::vector<uint8_t> expand_packed_float(const std::vector<uint8_t> &data
             word >>= widths[k];
         }
     }
+}
+
+inline std::vector<uint8_t> expand_packed_float(const std::vector<uint8_t> &data, unsigned format) {
+    std::vector<uint8_t> out;
+    expand_packed_float(data,format,out);
     return out;
 }
 
-inline std::vector<uint8_t> expand_rgb(const std::vector<uint8_t> &data, unsigned format) {
+inline void expand_rgb(const std::vector<uint8_t> &data, unsigned format, std::vector<uint8_t> &out) {
     unsigned bytes = format == 0x2C ? 1 : format == 0x30 ? 4 : 2;
     uint32_t alpha = format == 0x30 ? 0x3F800000 : format == 0x2E ? 0x3C00 : 0xFFFF;
-    std::vector<uint8_t> out(data.size() / (3 * bytes) * 4 * bytes);
+    out.resize(data.size()/(3*bytes)*4*bytes);
     for (size_t i = 0; i < out.size() / (4 * bytes); i++) {
         auto *to = out.data() + i * 4 * bytes;
         memcpy(to, data.data() + i * 3 * bytes, 3 * bytes);
         for (unsigned j = 0; j < bytes; j++) to[3*bytes+j] = alpha >> (8*j);
     }
+}
+
+inline std::vector<uint8_t> expand_rgb(const std::vector<uint8_t> &data, unsigned format) {
+    std::vector<uint8_t> out;
+    expand_rgb(data,format,out);
     return out;
 }
 }

@@ -1,0 +1,2 @@
+/* Keep the test hooks local to the executable. The driver and validation layers use their own allocators. */
+{ local: _Zn*; _Zd*; };

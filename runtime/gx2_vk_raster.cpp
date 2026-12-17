@@ -16,7 +16,6 @@
 #include <cassert>
 #include <numeric>
 #include <set>
-#include <unordered_map>
 #include <utility>
 
 namespace gx2::vk {
@@ -667,8 +666,8 @@ struct ShaderBytes {
         uint64_t batch{};
         std::shared_ptr<ShaderBlob> code;
     };
-    std::unordered_map<uint32_t,BoundEntry> bound;
-    std::unordered_map<std::string_view,std::shared_ptr<ShaderBlob>> contents;
+    FlatMap<uint32_t,BoundEntry> bound;
+    FlatMap<std::string_view,std::shared_ptr<ShaderBlob>> contents;
     size_t content_bytes{};
     std::shared_ptr<ShaderBlob> intern(std::string_view guest) {
         if (auto found = contents.find(guest); found != contents.end()) return found->second;
@@ -679,10 +678,10 @@ struct ShaderBytes {
         auto blob = std::make_shared<ShaderBlob>();
         blob->bytes.assign(guest);
         content_bytes += guest.size();
-        contents.emplace(std::string_view(blob->bytes), blob);
+        contents.try_emplace(std::string_view(blob->bytes),blob);
         return blob;
     }
-    std::shared_ptr<ShaderBlob> get(uint32_t address, uint32_t size, uint64_t batch = 0) {
+    const std::shared_ptr<ShaderBlob> &get(uint32_t address, uint32_t size, uint64_t batch = 0) {
         if (auto at = bound.find(address); at != bound.end()) {
             if (batch && at->second.batch == batch && at->second.size == size && at->second.code)
                 return at->second.code;
@@ -693,17 +692,14 @@ struct ShaderBytes {
                 at->second.batch = batch;
                 return at->second.code;
             }
-            auto blob = intern(guest);
-            at->second = {size, batch, blob};
-            return blob;
+            at->second = {size,batch,intern(guest)};
+            return at->second.code;
         }
         auto *bytes = mapped_memory(address,size);
         if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
         std::string_view guest(reinterpret_cast<const char *>(bytes),size);
         if (bound.size() >= 8192) bound.clear();
-        auto blob = intern(guest);
-        bound.emplace(address, BoundEntry{size, batch, blob});
-        return blob;
+        return bound.try_emplace(address,BoundEntry{size,batch,intern(guest)}).first->second.code;
     }
 };
 bool unorm_shadow_rrrr(const Texture &t) {
@@ -816,12 +812,15 @@ std::span<const uint32_t> scale_aa_filter(const AttachmentSet &att, const abi::P
 }
 
 // `restart` is the restart index of an indexed draw that enables it. host_last tells the host's provoking vertex.
-ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
+const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratch &scratch,
+                    const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
                     uint32_t address, std::span<const uint8_t> immediate, uint32_t offset, bool last,
                     std::optional<uint32_t> restart = {},
                     bool host_last = false) {
-    ConvertedIndices result{};
+    result.primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    result.max_vertex = 0;
     auto &index = result.data;
+    index.clear();
     if (regs && regs->rectangle) {
         const auto corners = last ? std::array{2u,0u,1u,3u,0u,2u} : std::array{0u,1u,2u,0u,2u,3u};
         for (uint32_t n = 0; n + 2 < count; n += 3)
@@ -858,20 +857,21 @@ ConvertedIndices indices_for(const ShaderRegisters *regs, uint32_t mode, uint32_
     }
     uint32_t primitive = 0;
     if (restart && std::ranges::find(index, *restart) != index.end()) {
-        primitive = latte::assemble_restarted_indices(index, mode, last, host_last, *restart, offset);
+        primitive = latte::assemble_restarted_indices(index,mode,last,host_last,*restart,offset,scratch);
         if (index.empty()) return result;
     } else if (restart) {
         for (auto &i : index) i += offset;
     }
     result.max_vertex = *std::max_element(index.begin(), index.end());
     if (regs && regs->points) {
-        std::vector<uint32_t> quads;
+        auto &quads = scratch.converted;
+        quads.clear();
         quads.reserve(index.size() * 6);
         for (auto i : index) for (unsigned c : {0,1,2,0,2,3}) quads.push_back((i << 2) | c);
         index.swap(quads);
         return result;
     }
-    switch (primitive ? primitive : latte::assemble_indices(index, mode, last)) {
+    switch (primitive ? primitive : latte::assemble_indices(index,mode,last,scratch)) {
     case 1: result.primitive = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
     case 2: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
     case 3: result.primitive = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
@@ -945,7 +945,7 @@ struct FetchInputs {
     struct FastFetchEntry {
         uint64_t dedup_epoch{}, batch{}, prog_epoch{};
         const Layout *layout{};
-        const abi::VsReflection *refl{};
+        const void *refl{};
         uint32_t max_vertex{};
         int32_t base_vertex{};
         uint32_t addr0{}, size0{}, stride0{};
@@ -953,7 +953,7 @@ struct FetchInputs {
         abi::DeviceAddressWords bda{};
         uint32_t count{};
     };
-    std::unordered_map<uint32_t,Layout> layouts;
+    SlabMap<uint32_t,Layout> layouts;
     Layout hle;
     uint32_t last_addr{};
     uint64_t last_batch{};
@@ -977,13 +977,13 @@ struct FetchInputs {
             last_layout->code && last_layout->code->bytes.size() == regs->fs_size &&
             last_layout->matches(*regs))
             return last_layout;
-        if (layouts.size() >= 2048 && !layouts.contains(s.fetch_shader)) {
+        if (layouts.size() >= 2048 && !layouts.get(s.fetch_shader)) {
             layouts.clear();
             last_layout = nullptr;
             ++fast_prog_epoch;
         }
         auto &layout = layouts[s.fetch_shader];
-        const auto code = bytes.get(s.fetch_shader,regs->fs_size,batch);
+        const auto &code = bytes.get(s.fetch_shader,regs->fs_size,batch);
         if (layout.code != code || layout.rates != rates || !layout.matches(*regs)) {
             layout.streams = read_streams(s,unsupported);
             layout.rebuild_index();
@@ -1021,7 +1021,7 @@ uint32_t fetch_tail(const abi::FetchRecord &rec, uint32_t bytes) {
 }
 
 void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const FetchInputs::Layout *layout,
-                   const State &s, const abi::VsReflection &reflection, uint32_t max_vertex,
+                   const State &s, const auto &reflection, uint32_t max_vertex,
                    abi::PushConstants &push, uint32_t instances,
                    std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch) {
     const size_t sem_count = reflection.attribute_semantics.size();
@@ -1366,6 +1366,10 @@ struct Raster::Impl {
     std::vector<uint8_t> capture_contents_scratch;
     std::vector<Packet::TextureUse> capture_textures_scratch;
     std::vector<ImagePtr> capture_images_scratch;
+    StreamCaptureDispatch capture_dispatch;
+    ConvertedIndices converted;
+    latte::IndexScratch index_scratch;
+    std::vector<uint32_t> capture_indices, gs_indices;
     uint64_t capture_epoch{};
     ShaderBytes shader_bytes;
     FetchInputs fetch_inputs;
@@ -1375,7 +1379,13 @@ struct Raster::Impl {
         uint64_t flags{};
         Program *value{};
     };
-    std::unordered_map<uint64_t,std::vector<Selected>> selected;
+    struct SelectedBucket {
+        Selected items[8];
+        uint8_t count{};
+        std::span<Selected> entries() { return {items,count}; }
+    };
+    FlatMap<uint64_t,SelectedBucket> selected;
+    std::string program_key, capture_key;
     struct FastProg {
         uint32_t vs_addr{}, ps_addr{}, vs_size{}, ps_size{};
         uint64_t flags{};
@@ -1408,11 +1418,9 @@ struct Raster::Impl {
     std::vector<PipelinePtr> batch_pipelines;
     std::vector<std::shared_ptr<void>> batch_owners;
     std::vector<Future> batch_futures;
-    struct SeenImg { Image *ptr{}; uint64_t epoch{}; uint32_t idx{}; };
-    struct SeenPtr { const void *ptr{}; uint64_t epoch{}; };
-    std::array<SeenImg, 64> batch_img_seen{};
-    std::array<SeenPtr, 32> batch_pipe_seen{};
-    std::array<SeenPtr, 64> batch_owner_seen{};
+    FrameArena arena;
+    FlatMap<Image *,uint32_t> batch_img_seen;
+    FlatSet<const void *> batch_pipe_seen, batch_owner_seen;
     using PushWords = std::array<uint32_t,abi::kGraphicsPushConstantsSize / 4>;
     PushWords last_push{};
     bool last_push_valid{};
@@ -1661,6 +1669,13 @@ struct Raster::Impl {
         batch_pipelines.clear();
         batch_owners.clear();
         batch_futures.clear();
+        reset_retention();
+        arena.reset();
+    }
+    void reset_retention() {
+        batch_img_seen.clear();
+        batch_pipe_seen.clear();
+        batch_owner_seen.clear();
         ++batch_retain_epoch;
     }
     void sync_cb_caches(uint64_t cb_epoch, uint64_t batch) {
@@ -1681,31 +1696,15 @@ struct Raster::Impl {
         }
     }
     uint32_t retain_batch_image(const ImagePtr &img) {
-        Image *raw = img.get();
-        const size_t h = (uintptr_t(raw) >> 4) * 0x9E3779B97F4A7C15ull >> 58;
-        auto &e = batch_img_seen[h];
-        if (e.epoch == batch_retain_epoch && e.ptr == raw) return e.idx;
-        const uint32_t idx = uint32_t(batch_images.size());
-        batch_images.push_back(img);
-        e = {raw, batch_retain_epoch, idx};
-        return idx;
+        auto [it,added] = batch_img_seen.try_emplace(img.get(),uint32_t(batch_images.size()));
+        if (added) batch_images.push_back(img);
+        return it->second;
     }
     void retain_batch_pipeline(const PipelinePtr &pipe) {
-        const void *raw = pipe.get();
-        const size_t h = (uintptr_t(raw) >> 4) * 0x9E3779B97F4A7C15ull >> 59;
-        auto &e = batch_pipe_seen[h];
-        if (e.epoch == batch_retain_epoch && e.ptr == raw) return;
-        batch_pipelines.push_back(pipe);
-        e = {raw, batch_retain_epoch};
+        if (batch_pipe_seen.insert(pipe.get()).second) batch_pipelines.push_back(pipe);
     }
     void retain_batch_owner(const std::shared_ptr<void> &owner) {
-        if (!owner) return;
-        const void *raw = owner.get();
-        const size_t h = (uintptr_t(raw) >> 4) * 0x9E3779B97F4A7C15ull >> 58;
-        auto &e = batch_owner_seen[h];
-        if (e.epoch == batch_retain_epoch && e.ptr == raw) return;
-        batch_owners.push_back(owner);
-        e = {raw, batch_retain_epoch};
+        if (owner && batch_owner_seen.insert(owner.get()).second) batch_owners.push_back(owner);
     }
     Impl(Device &dev, Recorder &rec, Resources &res, uint64_t title)
         : device(dev), r(rec), resources(res), pipeline_factory(dev), archive(dev,title),
@@ -1715,6 +1714,9 @@ struct Raster::Impl {
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
         batch_draw_states.reserve(32);
+        batch_img_seen.reserve(64);
+        batch_pipe_seen.reserve(32);
+        batch_owner_seen.reserve(64);
         occlusion_counter = std::make_shared<OcclusionCounter>();
         r.on_descriptor_pressure([this] { flush_queued_draws(); }, [this] { return !pending.empty(); },
                                  [this] { clear_batch_state(); });
@@ -2074,8 +2076,12 @@ struct Raster::Impl {
         };
         const auto address_key = (uint64_t(vs_addr)<<32) | ps_addr;
         if (auto it = selected.find(address_key); it != selected.end()) {
-            auto vs_code = shader_bytes.get(vs_addr, vs_size, batch);
-            auto ps_code = shader_bytes.get(ps_addr, ps_size, batch);
+            const auto &vertex = shader_bytes.get(vs_addr,vs_size,batch);
+            // Inserting a new binding can move the table. The same address can also be rebound.
+            std::shared_ptr<ShaderBlob> saved;
+            if (vs_addr == ps_addr || !shader_bytes.bound.contains(ps_addr)) saved = vertex;
+            const auto &ps_code = shader_bytes.get(ps_addr,ps_size,batch);
+            const auto &vs_code = saved ? saved : vertex;
             const auto vs_masks = vs_code->usage(true, regs != nullptr);
             const auto ps_masks = ps_code->usage(false, regs != nullptr);
             std::array<uint32_t,52> vs_reg_buf{};
@@ -2089,7 +2095,7 @@ struct Raster::Impl {
             }
             canonicalize_vs_regs(vs_reg_buf, ring_stage, vs_masks.param_mask);
             canonicalize_ps_regs(ps_reg_buf);
-            for (const auto &last : it->second) {
+            for (const auto &last : it->second.entries()) {
                 if (last.flags != flags) continue;
                 if (last.vs.code != vs_code && last.vs.code->bytes != vs_code->bytes) continue;
                 if (last.ps.code != ps_code && last.ps.code->bytes != ps_code->bytes) continue;
@@ -2138,7 +2144,8 @@ struct Raster::Impl {
         for (unsigned i = 0; i < 8; ++i)
             if ((color_mask & (1u << i)) && s.color_set[i])
                 numeric[i] = numeric_class(guest_format(s.color_buffers[i].surface.format));
-        std::string key;
+        auto &key = program_key;
+        key.clear();
         key.reserve(640);
         for (auto *input : {&vs,&ps}) {
             append(key,input->code->bytes.size());
@@ -2157,9 +2164,11 @@ struct Raster::Impl {
             fast_programs = {};
             ++fetch_inputs.fast_prog_epoch;
             for (auto sit = selected.begin(); sit != selected.end(); ) {
-                auto &vec = sit->second;
-                std::erase_if(vec,[&](const Selected &entry) { return entry.value == victim_ptr; });
-                if (vec.empty()) sit = selected.erase(sit);
+                auto &bucket = sit->second;
+                auto tail = std::ranges::remove(bucket.entries(),victim_ptr,&Selected::value);
+                bucket.count -= tail.size();
+                for (auto &entry : tail) entry = {};
+                if (!bucket.count) sit = selected.erase(sit);
                 else ++sit;
             }
             programs.erase(victim);
@@ -2206,13 +2215,16 @@ struct Raster::Impl {
         }
         if (selected.size() >= 8192) selected.clear();
         auto &bucket = selected[address_key];
-        if (bucket.size() >= 8) bucket.erase(bucket.begin());
-        bucket.push_back(Selected{std::move(vs),std::move(ps),numeric,flags,&out});
+        if (bucket.count == std::size(bucket.items)) {
+            std::move(bucket.items+1,std::end(bucket.items),bucket.items);
+            --bucket.count;
+        }
+        bucket.items[bucket.count++] = {std::move(vs),std::move(ps),numeric,flags,&out};
         store_fast_prog(&out);
         return out;
     }
 
-    std::shared_ptr<CaptureProgram> capture_program(const State &s) {
+    const std::shared_ptr<CaptureProgram> &capture_program(const State &s) {
         const auto &regs = *s.shader_regs;
         const uint32_t copy_stride = regs.ring_stage == RingStage::Copy ? regs.geometry->vertex_stride : 0;
         const uint64_t batch = resources.current_batch();
@@ -2270,7 +2282,8 @@ struct Raster::Impl {
         input.vertex_id = input.register_draw = true;
         input.ring_stage = regs.ring_stage;
         if (input.ring_stage == RingStage::Copy) input.copy_stride = copy_stride;
-        std::string key;
+        auto &key = capture_key;
+        key.clear();
         append(key,abi::kShaderAbiVersion);
         append(key,stage.code->bytes.size());
         key.append(stage.code->bytes);
@@ -2579,15 +2592,7 @@ struct Raster::Impl {
         if (pending.empty()) return;
         const auto &last = pending.back();
         const size_t first = last.tex_first + last.tex_count;
-        if (first == pending_textures.size()) return flush();
-        std::vector<Packet::TextureUse> uses(pending_textures.begin() + first, pending_textures.end());
-        std::vector<ImagePtr> images;
-        for (const auto &use : uses) images.push_back(batch_images[use.view.batch_idx]);
-        flush();
-        for (size_t i = 0; i < uses.size(); ++i) {
-            uses[i].view.batch_idx = retain_batch_image(images[i]);
-            pending_textures.push_back(uses[i]);
-        }
+        flush(first);
     }
     // Crops are ordered only against the images draws write and sample, including scaled copies.
     void plan_batch(std::span<const Packet> group, std::span<const Crop> crops,
@@ -2698,7 +2703,7 @@ struct Raster::Impl {
         }
         copy_queued();
     }
-    void flush() {
+    void flush(size_t carry_first = SIZE_MAX) {
         previous.source = nullptr;
         if (pending.empty()) return;
         const auto start = profile ? SDL_GetTicksNS() : 0;
@@ -2715,7 +2720,7 @@ struct Raster::Impl {
         pending_writes_lo = UINT64_MAX;
         pending_writes_hi = 0;
         last_dynamic_idx = UINT16_MAX;
-        ++batch_retain_epoch;
+        reset_retention();
         for (const auto &pipe : pipelines) r.retain(pipe);
         for (const auto &owner : owners) r.retain(owner);
         r.bind_graphics_bindless();
@@ -2754,8 +2759,27 @@ struct Raster::Impl {
         crops.clear(); pending_crops.swap(crops);
         attachments.clear(); batch_attachments.swap(attachments);
         draw_states.clear(); batch_draw_states.swap(draw_states);
-        textures.clear(); pending_textures.swap(textures);
-        images.clear(); batch_images.swap(images);
+        if (carry_first < textures.size()) {
+            // Compact in place. A texture can occur more than once in the unfinished packet.
+            textures.erase(textures.begin(),textures.begin()+carry_first);
+            auto remap = arena.span<uint32_t>(images.size());
+            for (const auto &use : textures) remap[use.view.batch_idx] = 1;
+            uint32_t kept = 0;
+            for (size_t i = 0; i < images.size(); ++i) {
+                if (!remap[i]) continue;
+                if (kept != i) images[kept] = std::move(images[i]);
+                batch_img_seen.try_emplace(images[kept].get(),kept);
+                remap[i] = kept++;
+            }
+            images.resize(kept);
+            for (auto &use : textures) use.view.batch_idx = remap[use.view.batch_idx];
+        } else {
+            textures.clear();
+            images.clear();
+        }
+        pending_textures.swap(textures);
+        batch_images.swap(images);
+        arena.reset();
         pipelines.clear(); batch_pipelines.swap(pipelines);
         owners.clear(); batch_owners.swap(owners);
         futures.clear(); batch_futures.swap(futures);
@@ -3520,7 +3544,7 @@ struct Raster::Impl {
         if (vertices.empty() || !instances) return;
         const auto &regs = *s.shader_regs;
         auto &stream = *regs.stream_out;
-        auto program = capture_program(s);
+        const auto &program = capture_program(s);
         const auto &kernel = program->kernel;
         const auto mask = kernel.recipe.active_stream_mask;
         if (!mask) return;
@@ -3637,12 +3661,9 @@ struct Raster::Impl {
             abi::StageData cap_stage{};
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
-            abi::VsReflection fetch;
-            fetch.attribute_semantics = kernel.attribute_semantics;
-            fetch.vertex_fetches = kernel.vertex_fetches;
-            const auto *layout = fetch.attribute_semantics.empty() ? nullptr :
+            const auto *layout = kernel.attribute_semantics.empty() ? nullptr :
                 fetch_inputs.decode(s,shader_bytes,resources.current_batch());
-            fetch_records(r,resources,fetch_inputs,layout,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
+            fetch_records(r,resources,fetch_inputs,layout,s,kernel,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
             if (ring.owner) r.retain(ring.owner);
             push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
@@ -3658,9 +3679,9 @@ struct Raster::Impl {
             bool markers = false;
             for (unsigned i = 0; i < 4; ++i) markers |= ranges[i].size && !kernel.exports[i].words;
             uint32_t marker_offset = 0;
-            std::array<Recorder::ImmutableSlice,4> outputs{};
+            std::array<Recorder::BufferSlice,4> outputs{};
             auto copy_stream = [&](unsigned i, bool publish) {
-                const auto &dst = outputs[i].slice;
+                const auto &dst = outputs[i];
                 VkBufferCopy copies[2]{{dst.offset,4ull*target.start[i],ranges[i].size}};
                 if (markers) {
                     copies[1] = copies[0];
@@ -3683,15 +3704,15 @@ struct Raster::Impl {
                 }
                 for (unsigned i = 0; i < 4; ++i) {
                     if (!ranges[i].size) continue;
-                    outputs[i] = resources.stream_output(ranges[i]);
+                    outputs[i] = resources.stream_output(ranges[i],complete && !i ? &produced->owner : nullptr);
                     if (scratch) copy_stream(i,false);
                     else {
-                        capture = outputs[i].slice;
+                        capture = outputs[i];
                         if (markers) marker_offset = resources.stream_marker_offset(ranges[i]);
                     }
                 }
                 if (scratch) resources.stream_barrier();
-                if (complete) *produced = outputs[0];
+                if (complete) produced->slice = outputs[0];
             } else if (complete) {
                 *produced = r.immutable_data(std::as_bytes(std::span(contents)),16);
                 r.retain(produced->owner);
@@ -3699,7 +3720,8 @@ struct Raster::Impl {
             } else {
                 capture = r.upload_data(std::as_bytes(std::span(contents)),16);
             }
-            auto dispatch = pack_stream_capture_dispatch(mask,n,input_words,in.address,capture.address,target);
+            auto &dispatch = capture_dispatch;
+            pack_stream_capture_dispatch(dispatch,mask,n,input_words,in.address,capture.address,target);
             dispatch.job.reserved[0] = marker_offset/4;
             if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
             for (const auto &output : dispatch.recipe.publication_ranges) {
@@ -3874,10 +3896,12 @@ struct Raster::Impl {
             throw std::invalid_argument("geometry primitive or ring strides");
         const unsigned in_slots = g.input.size/in_item, out_slots = g.output.size/out_item;
         if (in_slots < per || !out_slots) throw std::invalid_argument("geometry ring capacity");
-        auto vertices = (address || !immediate.empty()) && s.primitive_restart_enable ?
-            latte::restarted_geometry_vertices(indices_for(nullptr,1,count,type,address,immediate,0,false).data,mode,
-                                               s.primitive_restart,offset) :
-            latte::geometry_vertices(indices_for(nullptr,1,count,type,address,immediate,offset,false).data,mode);
+        const bool restart = (address || !immediate.empty()) && s.primitive_restart_enable;
+        const auto &raw = indices_for(converted,index_scratch,nullptr,1,count,type,address,immediate,restart ? 0 : offset,false);
+        auto &vertices = gs_indices;
+        vertices.clear();
+        if (restart) latte::restarted_geometry_vertices(raw.data,mode,s.primitive_restart,offset,vertices,index_scratch.run);
+        else latte::append_geometry_vertices(raw.data,mode,vertices);
         unsigned in_slot = 0, out_slot = 0;
         for (unsigned instance = 0; instance < instances; ++instance) {
             for (size_t first = 0; first < vertices.size();) {
@@ -4091,14 +4115,17 @@ struct Raster::Impl {
             if (regs->stream_out) {
                 const bool restart = (address || !immediate.empty()) && s.primitive_restart_enable;
                 const uint32_t arity = latte::stream_arity(mode);
-                auto vertices = arity ? latte::stream_vertices(indices_for(nullptr,1,count,type,address,immediate,0,false).data,mode,
-                                                               restart,s.primitive_restart,offset)
-                                      : indices_for(regs,mode,count,type,address,immediate,offset,false,
-                                                    restart ? std::optional(s.primitive_restart) : std::nullopt).data;
+                if (arity) {
+                    const auto &raw = indices_for(converted,index_scratch,nullptr,1,count,type,address,immediate,0,false);
+                    latte::stream_vertices(raw.data,mode,restart,s.primitive_restart,offset,capture_indices);
+                } else {
+                    indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,false,
+                                restart ? std::optional(s.primitive_restart) : std::nullopt);
+                }
                 // The console writes rect list vertices without advancing the filled sizes.
                 auto &stream = *regs->stream_out;
                 const auto written = std::to_array(stream.written);
-                capture_vertices(s,vertices,arity ? arity : 3,instances,0,ring);
+                capture_vertices(s,arity ? capture_indices : converted.data,arity ? arity : 3,instances,0,ring);
                 if (mode == 0x11) std::ranges::copy(written,stream.written);
                 if (!stream.rasterize) return;
             }
@@ -4133,19 +4160,29 @@ struct Raster::Impl {
                               (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
                               (uint32_t(provoking_last)<<4),
                               restart ? s.primitive_restart : 0};
-        auto assemble = [&] {
-            return indices_for(regs,mode,count,type,address,immediate,offset,rotate_last,
+        auto assemble = [&]() -> const ConvertedIndices & {
+            return indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,rotate_last,
                                restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last);
         };
-        auto bind_indices = [&]() -> IndexBinding {
-            if (immediate.empty()) return resources.index_data(index_key,assemble);
+        struct DrawIndices {
+            Recorder::BufferSlice slice;
+            VkPrimitiveTopology primitive;
+            uint32_t count, max_vertex;
+        };
+        auto bind_indices = [&]() -> DrawIndices {
+            if (immediate.empty()) {
+                const auto &binding = resources.index_data(index_key,assemble);
+                retain_batch_owner(binding.owner);
+                return {binding.slice,binding.primitive,binding.count,binding.max_vertex};
+            }
             // Packet contents have no guest address to key or invalidate a cached binding.
-            auto indices = assemble();
+            const auto &indices = assemble();
             if (indices.data.empty()) return {};
-            return {r.upload_data(std::as_bytes(std::span(indices.data)),4),{},indices.primitive,
+            return {r.upload_data(std::as_bytes(std::span(indices.data)),4),indices.primitive,
                     uint32_t(indices.data.size()),indices.max_vertex};
         };
         auto index = bind_indices();
+        const auto index_batch = batch_retain_epoch;
         const auto index_epoch = r.upload_epoch();
         if (!index.count) return;
         const float scale = render_scale();
@@ -4392,7 +4429,7 @@ struct Raster::Impl {
             fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,
                           fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch());
         }
-        if (!index.owner && index_epoch != r.upload_epoch()) index = bind_indices();
+        if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) index = bind_indices();
         const bool same_feedback = att.depth_feedback == (depth_feedback_aspects != 0);
         att.depth_feedback = depth_feedback_aspects != 0;
         if (!reuse_targets || !same_feedback)
@@ -4465,7 +4502,6 @@ struct Raster::Impl {
             graphics_push.vs_alu_constants = vs.alu_constants;
             graphics_push.ps_alu_constants = ps.alu_constants;
         }
-        retain_batch_owner(index.owner);
         VkPipeline ready_pipe = VK_NULL_HANDLE;
         uint32_t deferred_idx = UINT32_MAX;
         if (slot.settled && slot.ready) {
