@@ -4,6 +4,7 @@ use crate::analysis::{Function, Program};
 use crate::output::Output;
 use crate::overrides::Overrides;
 use crate::ppc::{self, Flow, Insn, LOAD, SAVE};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
@@ -699,13 +700,16 @@ impl Emitter<'_> {
 }
 
 /// Replaces the SAVE and LOAD markers in an instruction's text.
-fn fill(text: &str, save: &str, load: &str) -> String {
+fn fill<'a>(text: &'a str, save: &str, load: &str) -> Cow<'a, str> {
+    if !text.contains(SAVE) && !text.contains(LOAD) {
+        return Cow::Borrowed(text);
+    }
     let save = if save.is_empty() {
         String::new()
     } else {
         format!("{save} ")
     };
-    text.replace(&format!("{SAVE} "), &save).replace(LOAD, load)
+    Cow::Owned(text.replace(&format!("{SAVE} "), &save).replace(LOAD, load))
 }
 
 fn c_string(text: &str) -> String {
