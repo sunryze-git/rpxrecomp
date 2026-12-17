@@ -98,7 +98,7 @@ Cafe:
 
 - [x] 1. Helper pairing: `tools/drh-radio/logic.h`, `main.cpp`, `tests/drh_radio_test.cpp`. Skills:
   `test-driven-development`. Verify with `check-drh-radio` and the dry run.
-- [ ] 2. Cafe radio and guest APIs: `runtime/drh_radio.*`, `drh_gamepad.*`, `drh_backend.*`, `hle_drc.cpp`,
+- [x] 2. Cafe radio and guest APIs: `runtime/drh_radio.*`, `drh_gamepad.*`, `drh_backend.*`, `hle_drc.cpp`,
   tests. Verify with `check-drh-radio check-drh-backend check-input`.
 - [ ] 3. Qt pairing panel and adapter picker: `ui/cafe_ui.h`, `ui/ControlsSettings.qml`, a new pairing component,
   `ui/preferences.*`, `runtime/gx2_vk_host.cpp`. Skills: `frontend-design`. Verify with `make host` and screenshots.
@@ -115,9 +115,14 @@ Cafe:
   `ap-enabled`; `pair-stop` when idle is ignored (Cafe answers -7); `--channel` overrides the saved channel and is
   saved. check-drh-radio, check-input, check-drh-backend, check-drh-transport, check-barista, `make host` passed.
   Unverified: real hostapd control replies, interface state across the swap, the save in /var/lib/drcd.
+- Chunk 2 `615833b`, `f6d3ffe`, `e41a004`, `9a5a06a`: `drh::Radio` pairing events and commands, cmd 201 with the
+  AP MAC, the console's pairing state in `drh::Backend` behind a `PairingControl` that `drh::Gamepad` registers,
+  the four guest calls, `Gamepad::pair/stop_pairing/pairing/paired` for the UI. HLE tests in `input_test.cpp`. Same
+  checks and `make host` passed. `drh::Gamepad` itself has no test (needs a real Media).
 
 ## Friction
 
+- Chunk 2: the guard blocked an in-place `sed` again with a Python edit in the same command; a test order bug (`RECOMP_DRH_HELPER=/bin/false` left by `test_radio`) cost a 120 s timeout.
 - Chunk 1: the guard blocked a command containing an in-place `sed`, taking a Python edit in the same command with it.
 - Chunk 1: the scratchpad path is too long for a unix socket, so a manual dry run was not possible.
 - A research worker's `cp` with a shell variable in the path was blocked by the guard; it used literal paths.
