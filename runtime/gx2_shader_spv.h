@@ -1095,15 +1095,18 @@ struct DirectSpvTranslator {
         uint32_t u32 = m.t_u32(), i32 = m.t_i32(), uvec2 = m.t_v2u(), vec4 = m.t_v4f(), uvec4 = m.t_v4u();
 
         // PushConstants block (checked by verify_spirv_abi via OpName "Push").
-        t_push = m.t_struct({uvec2, uvec2, uvec2, uvec2, uvec2, u32, i32, u32, u32, u32, u32});
+        const bool expanded = register_binding == abi::RegisterBinding::Push;
+        t_push = expanded ? m.t_struct({uvec2, uvec2, uvec2, uvec2, uvec2, u32, i32, u32, u32, uvec2, uvec2, uvec2})
+                          : m.t_struct({uvec2, uvec2, uvec2, uvec2, uvec2, u32, i32, u32, u32, u32, u32});
         m.name(t_push, "Push");
         m.decorate(t_push, spv::Decoration::Block);
-        static constexpr const char *kPushNames[11] = {
+        const char *kPushNames[] = {
             "vertex_stage", "fragment_stage", "compute_stage", "fetch_records", "job_records",
-            "fetch_record_count", "base_vertex", "start_instance", "reserved0", "reserved1", "reserved2"
+            "fetch_record_count", "base_vertex", "start_instance", "reserved0", expanded ? "reserved" : "reserved1",
+            expanded ? "vs_alu_constants" : "reserved2", "ps_alu_constants"
         };
-        static constexpr uint32_t kPushOff[11] = {0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60};
-        for (uint32_t i = 0; i < 11; ++i) {
+        const uint32_t kPushOff[] = {0, 8, 16, 24, 32, 40, 44, 48, 52, 56, expanded ? 64u : 60u, 72};
+        for (uint32_t i = 0; i < (expanded ? 12u : 11u); ++i) {
             m.member_name(t_push, i, kPushNames[i]);
             m.member_decorate(t_push, i, spv::Decoration::Offset, kPushOff[i]);
         }
@@ -1559,7 +1562,9 @@ struct DirectSpvTranslator {
             const uint32_t image = fn.res(u32, spv::Op::OpBitFieldUExtract, word, m.c_u32(16*(i%2)), m.c_u32(16));
             uint32_t sampler = m.c_u32(abi::kSamplerlessSlot);
             if (!textures[i].samplerless()) {
-                const uint32_t slots = fn.load(u32, fn.ac(ptr, v_push, m.c_i32(8+i/3)));
+                const uint32_t slots = register_binding == abi::RegisterBinding::Push && i >= 3
+                    ? fn.res(u32, spv::Op::OpCompositeExtract, load_push_uvec2(fn, 9), i/3-1)
+                    : fn.load(u32, fn.ac(ptr, v_push, m.c_i32(8+i/3)));
                 sampler = fn.res(u32, spv::Op::OpBitFieldUExtract, slots,
                                  m.c_u32(abi::kPushSamplerBits*(i%3)), m.c_u32(abi::kPushSamplerBits));
             }
@@ -1928,7 +1933,7 @@ struct DirectSpvTranslator {
             if (const_addr >= std::min(caps.alu_vector_count, 256u)) return m.c_v4f_zero();
             uint32_t addr;
             if (register_binding == abi::RegisterBinding::Push) {
-                addr = load_push_uvec2(fn, is_vs ? 4 : 2);
+                addr = load_push_uvec2(fn, is_vs ? 10 : 11);
             } else {
                 const uint32_t data = fn.res(ptr_psb_stage_data, spv::Op::OpBitcast, load_push_uvec2(fn, push_stage_member));
                 const uint32_t ptr = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, m.t_v2u());

@@ -539,10 +539,14 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
         extension(selected.extensions, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME));
     extensions.clear();
-    const auto capacity = descriptor_capacity(selected.limits);
+    auto capacity = descriptor_capacity(selected.limits);
+    if (hidden_by_environment("largeBindlessHeap")) capacity = {abi::kMinBindlessSlots,abi::kMinBindlessSlots};
     const char *descriptors = std::getenv("RECOMP_VK_PUSH_DESCRIPTORS");
     const char *registers = std::getenv("RECOMP_VK_PUSH_REGISTERS");
-    push_registers = !registers || std::string_view(registers) != "0";
+    const bool expanded = properties.limits.maxPushConstantsSize >= abi::kGraphicsPushConstantsSize &&
+                          !hidden_by_environment("graphicsPushConstants");
+    graphics_push_constants_size = expanded ? abi::kGraphicsPushConstantsSize : abi::kPushConstantsSize;
+    push_registers = expanded && (!registers || std::string_view(registers) != "0");
     const bool push_textures = !options.disable_optional && extension(selected.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
                                fits_push_textures(selected.limits, capacity) &&
                                prefer_push_descriptors(selected.limits.driverID, descriptors ? descriptors : "");
@@ -1008,6 +1012,8 @@ void Device::save_pipeline_cache() {
 
 Device::~Device() {
     if (handle) idle();
+    // A legacy reference can own an image that also returns persistent view slots.
+    if (bindings) bindings->collect(UINT64_MAX);
     bindings.reset();
     try { save_pipeline_cache(); } catch (...) {}
     if (pipelines_cache) vkDestroyPipelineCache(handle, pipelines_cache, nullptr);

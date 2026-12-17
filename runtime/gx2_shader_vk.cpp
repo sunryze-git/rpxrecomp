@@ -420,7 +420,7 @@ void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options)
             return;
         }
         stage.spirv = detail::emit_stage_spirv_direct(*stage.source_snapshot, &stage.reflection, nullptr, nullptr,
-                                                      stage.error, options);
+                                                      stage.error, stage.compile_options);
     } else {
         if (stage.glsl.empty()) {
             stage.error = "empty VS GLSL";

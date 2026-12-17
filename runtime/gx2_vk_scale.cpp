@@ -160,6 +160,7 @@ void Recorder::run_depth_resampler(const ImagePtr &from, const ImagePtr &to, uin
         uint32_t mode;
     } push{base, base + input[1].bufferOffset, base + output[0].bufferOffset, base + output[1].bufferOffset, src, dst, mode};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depth_resampler->pipeline);
+    ++compute_epoch;
     vkCmdPushConstants(cmd, device.descriptors().compute, Bindings::stages, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (dst.width + 31) / 32, (dst.height + 7) / 8, 1);
     barrier(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);

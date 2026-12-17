@@ -464,8 +464,13 @@ bool verify_spirv_abi(const ReflectedSpirvModule &mod, std::string &diag,
             !check_member(push, 6, offsetof(PushConstants, base_vertex), false, diag) ||
             !check_member(push, 7, offsetof(PushConstants, start_instance), false, diag) ||
             !check_member(push, 8, offsetof(PushConstants, copy_image_slot), false, diag) ||
-            !check_member(push, 9, offsetof(PushConstants, reserved), false, diag) ||
-            !check_member(push, 10, offsetof(PushConstants, reserved) + 4, false, diag))
+            !check_member(push, 9, offsetof(PushConstants, reserved), false, diag))
+            return false;
+        if (push->members.size() == 12) {
+            if (!check_member(push, 10, offsetof(GraphicsPushConstants, vs_alu_constants), false, diag) ||
+                !check_member(push, 11, offsetof(GraphicsPushConstants, ps_alu_constants), false, diag))
+                return false;
+        } else if (!check_member(push, 10, offsetof(PushConstants, reserved) + 4, false, diag))
             return false;
     } else {
         diag = "missing Push constant block";

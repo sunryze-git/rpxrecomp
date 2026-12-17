@@ -285,6 +285,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
     }
     return result;
 }
+static thread_local VkDescriptorSet watched_set;
+static thread_local VkPipelineLayout watched_layout;
+static thread_local unsigned bindless_writes[2], graphics_pushes, push_offset, push_size;
+extern "C" decltype(vkUpdateDescriptorSets) __real_vkUpdateDescriptorSets;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice device, uint32_t count,
+    const VkWriteDescriptorSet *writes, uint32_t copies, const VkCopyDescriptorSet *copy) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (writes[i].dstSet == watched_set) bindless_writes[writes[i].dstBinding] += writes[i].descriptorCount;
+    __real_vkUpdateDescriptorSets(device,count,writes,copies,copy);
+}
+extern "C" decltype(vkCmdPushConstants) __real_vkCmdPushConstants;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
+    VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void *data) {
+    if (layout == watched_layout) {
+        ++graphics_pushes;
+        push_offset = offset;
+        push_size = size;
+    }
+    __real_vkCmdPushConstants(cmd,layout,stages,offset,size,data);
+}
 extern "C" decltype(vkCmdBindPipeline) __real_vkCmdBindPipeline;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBindPipeline(VkCommandBuffer cmd,VkPipelineBindPoint point,VkPipeline pipeline) {
     if (pipeline == optimized_pipeline) ++optimized_binds;
@@ -1195,9 +1215,11 @@ void fragment_texture_slots() {
     if (const char *mode = std::getenv("RECOMP_VK_PUSH_DESCRIPTORS"); mode && std::string_view(mode) == "0")
         assert(!device.cmd_push_descriptor_set);
     const char *registers = std::getenv("RECOMP_VK_PUSH_REGISTERS");
-    assert(device.push_registers == (!registers || std::string_view(registers) != "0"));
+    const bool expanded = !hidden_by_environment("graphicsPushConstants");
+    assert(device.graphics_push_constants_size == (expanded ? 80 : 64));
+    assert(device.push_registers == (expanded && (!registers || std::string_view(registers) != "0")));
     static PFN_vkCmdPushDescriptorSetKHR push;
-    static unsigned pushed;
+    static unsigned pushed, push_calls;
     const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
     const bool direct = !emitter || std::string_view(emitter) != "shaderc";
     push = device.cmd_push_descriptor_set;
@@ -1208,6 +1230,7 @@ void fragment_texture_slots() {
             assert(point == VK_PIPELINE_BIND_POINT_GRAPHICS && set == 1 && count == 2);
             assert(writes[0].descriptorCount == writes[1].descriptorCount);
             pushed = writes[0].descriptorCount;
+            ++push_calls;
             push(cmd,point,layout,set,count,writes);
         };
     Recorder rec(device);
@@ -1237,7 +1260,7 @@ void fragment_texture_slots() {
         regs.ps_size = 32+16*count;
         gpu_word(ps,4);
         gpu_word(ps+4,(1u<<23) | ((last&7)<<10) | ((last&8)<<16));
-        // Replace green with C0.x. Register addresses and packed texture indices share push fields.
+        // Replace green with C0.x while reading all packed texture indices.
         gpu_word(ps+8,3); gpu_word(ps+12,8u<<26);
         gpu_word(ps+16,last<<15);
         gpu_word(ps+20,(0x28u<<23) | (1u<<21) | 0x688);
@@ -1272,6 +1295,72 @@ void fragment_texture_slots() {
         expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
         // Without unrestricted depth the shader compares the D32F texels itself, which the pushed layout omits.
         assert(pushed == (push && direct && count <= 8 && device.depth_range_unrestricted ? count : 0));
+        if (count == 8) {
+#ifdef GX2_TEST_WRAP_PIPELINE
+            watched_set = device.descriptors().set;
+            watched_layout = device.descriptors().graphics;
+            bindless_writes[0] = bindless_writes[1] = graphics_pushes = 0;
+#endif
+            push_calls = 0;
+            for (unsigned frame = 0; frame < 5; ++frame) {
+                device.descriptors().collect(device.completed());
+                for (unsigned draw = 0; draw < 4; ++draw) raster.draw(state,4,3,0,0,0,1);
+                raster.flush();
+                expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
+            }
+            assert(push_calls == (pushed ? 5u : 0u));
+#ifdef GX2_TEST_WRAP_PIPELINE
+            assert(!bindless_writes[0] && !bindless_writes[1] && graphics_pushes == 5);
+            assert(!push_offset && push_size == device.graphics_push_constants_size);
+            raster.draw(state,4,3,0,0,0,1);
+            ++regs.start_instance;
+            raster.draw(state,4,3,0,0,0,1);
+            raster.flush();
+            assert(graphics_pushes == 7 && push_offset == offsetof(gx2::abi::PushConstants,start_instance) && push_size == 4);
+            regs.start_instance = 0;
+            expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
+            watched_layout = {};
+#endif
+            if (pushed) {
+                // Neither this image nor this sampler has a Set 0 slot.
+                const auto saved = state.pixel_textures[8].surface;
+                auto &surface = state.pixel_textures[8].surface;
+                surface = fixture_surface(0x30000,0xe);
+                for (uint32_t off = 0; off < surface.image_size; off += 4) gpu_word(surface.image+off,0x3f000000u);
+                state.pixel_samplers[8][1] = 127u << 10;
+                raster.draw(state,4,3,0,0,0,1);
+                raster.flush();
+                expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
+#ifdef GX2_TEST_WRAP_PIPELINE
+                assert(!bindless_writes[0] && !bindless_writes[1]);
+#endif
+                surface = saved;
+                state.pixel_samplers[8][1] = 0;
+            }
+            if (hidden_by_environment("largeBindlessHeap")) {
+                assert(device.descriptors().capacity.images == 64 && device.descriptors().capacity.samplers == 64);
+                const auto saved = state.pixel_textures[8].surface;
+                for (unsigned i = 0; i < 140; ++i) {
+                    auto &surface = state.pixel_textures[8].surface;
+                    surface = fixture_surface(0xe3500000 + i*0x1000,0xe);
+                    for (uint32_t off = 0; off < surface.image_size; off += 4)
+                        gpu_word(surface.image+off,0x3f000000u);
+                    state.pixel_samplers[8][1] = (i+1)<<10;
+                    raster.draw(state,4,3,0,0,0,1);
+                }
+                raster.flush();
+                expect_rgba(rec.readback(resources.drawn_color(out)),{255,64,255,255});
+#ifdef GX2_TEST_WRAP_PIPELINE
+                if (pushed) assert(!bindless_writes[0] && !bindless_writes[1]);
+                else assert(bindless_writes[0] >= 140 && bindless_writes[1] >= 140);
+#endif
+                state.pixel_textures[8].surface = saved;
+                state.pixel_samplers[8][1] = 0;
+            }
+#ifdef GX2_TEST_WRAP_PIPELINE
+            watched_set = {};
+#endif
+        }
         if (count == 5) {
             // Export the samplerless LD from the same table as SAMPLE_C.
             gpu_word(ps+16,0);
@@ -12174,7 +12263,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
                      !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
-                     !strcmp(argv[1],"conformance"))) {
+                     !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
     }

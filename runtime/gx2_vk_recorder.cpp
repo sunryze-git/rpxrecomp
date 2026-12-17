@@ -197,20 +197,35 @@ Image::Image(Device &device, const ImageInfo &desc)
         result = vmaCreateImage(device.vma(), &ci, &alloc, &handle, &memory, nullptr);
     }
     check(result, "allocate guest image");
-    view = subview(format, info.type, {info.aspects, 0, info.mips, 0, info.layers});
+    view = subview(format, info.type, {info.aspects, 0, info.mips, 0, info.layers}, 0, 0x00010203u, &primary_slots);
+}
+
+Bindings::Handle &Image::ViewSlots::for_layout(VkImageLayout layout) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return read;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: return depth;
+    case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT: return feedback;
+    case VK_IMAGE_LAYOUT_GENERAL: return general;
+    default: throw std::invalid_argument("unsupported sampled image layout");
+    }
 }
 
 VkImageView Image::subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
-                           VkImageUsageFlags usage, uint32_t swizzle) {
+                           VkImageUsageFlags usage, uint32_t swizzle, ViewSlots **slots) {
     if (view && swizzle == 0x00010203u && (!usage || usage == info.usage) && fmt == format && type == info.type &&
         range.aspectMask == info.aspects && !range.baseMipLevel && range.levelCount == info.mips &&
-        !range.baseArrayLayer && range.layerCount == info.layers)
+        !range.baseArrayLayer && range.layerCount == info.layers) {
+        if (slots) *slots = primary_slots;
         return view;
+    }
     std::lock_guard guard(lock);
     const ViewKey key{fmt, type, range.aspectMask, range.baseMipLevel, range.levelCount, range.baseArrayLayer,
                       range.layerCount, usage, swizzle};
-    for (const auto &[k, v] : views)
-        if (k == key) return v;
+    for (auto &v : views)
+        if (v.key == key) {
+            if (slots) *slots = &v.slots;
+            return v.handle;
+        }
     VkImageView result{};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = handle;
@@ -230,12 +245,17 @@ VkImageView Image::subview(VkFormat fmt, VkImageViewType type, VkImageSubresourc
         vi.pNext = &restricted;
     }
     check(vkCreateImageView(device.logical(), &vi, nullptr, &result), "create guest image view");
-    views.emplace_back(key, result);
+    auto &v = views.emplace_back(key, result);
+    if (slots) *slots = &v.slots;
     return result;
 }
 
 Image::~Image() {
-    for (const auto &[key, v] : views) vkDestroyImageView(device.logical(), v, nullptr);
+    for (auto &v : views) {
+        for (auto *slot : {&v.slots.read, &v.slots.depth, &v.slots.feedback, &v.slots.general})
+            if (slot->index() != Bindings::kInvalidSlot) device.descriptors().release_image_slot(*slot);
+        vkDestroyImageView(device.logical(), v.handle, nullptr);
+    }
     if (memory) vmaDestroyImage(device.vma(), handle, memory);
 }
 
@@ -328,6 +348,9 @@ Recorder::Recorder(Device &device)
     : device(device), owner(std::this_thread::get_id()),
       desc_image_epoch(device.descriptors().capacity.images),
       desc_sampler_epoch(device.descriptors().capacity.samplers) {
+    slot_draw[0].resize(desc_image_epoch.size());
+    slot_draw[1].resize(desc_sampler_epoch.size());
+    used_slots.reserve(desc_image_epoch.size() + desc_sampler_epoch.size());
     for (auto &frame : frames) {
         frame = std::make_unique<Slot>(device);
         frame->init(collect_timings);
@@ -343,6 +366,7 @@ void Recorder::enable_timings() {
 }
 
 Recorder::~Recorder() {
+    device.descriptors().finish_slots(*this,0);
     uint64_t last = 0;
     for (auto &slot : frames) last = std::max(last, slot->submitted);
     for (auto &[thread, state] : parked)
@@ -461,6 +485,7 @@ void Recorder::preserve_scaled(const ImagePtr &image) {
 }
 
 void Recorder::discard() noexcept {
+    device.descriptors().finish_slots(*this,0);
     if (prepared) {
         recording = prepared = false;
         for (auto &saved : frames[index]->scaled) {
@@ -1328,6 +1353,7 @@ VkCommandBuffer Recorder::bind(VkPipelineBindPoint point, VkPipelineLayout layou
 }
 
 VkCommandBuffer Recorder::bind_compute(std::span<const Bindings::Ref> resources) {
+    ++compute_epoch;
     return bind(VK_PIPELINE_BIND_POINT_COMPUTE, device.descriptors().compute, resources);
 }
 
@@ -1335,10 +1361,15 @@ void Recorder::bind_graphics(std::span<const Bindings::Ref> resources) {
     bind(VK_PIPELINE_BIND_POINT_GRAPHICS, device.descriptors().graphics, resources);
 }
 
+void Recorder::track_slot(uint32_t binding, uint32_t index) {
+    slot_draw[binding][index] = draw_serial;
+    used_slots.push_back({binding,index});
+}
+
 void Recorder::flush_descriptors() {
     if (owner != std::this_thread::get_id()) throw std::logic_error("descriptor pressure on another thread's recorder");
     if (drain_draws) drain_draws();
-    if (recording && !frames[index]->descriptors.empty()) submit();
+    if (recording && (!frames[index]->descriptors.empty() || !used_slots.empty())) submit();
 }
 
 uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t wait_value, VkPipelineStageFlags2 wait_stage) try {
@@ -1373,6 +1404,7 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
     slot.submitted = device.submit(slot.commands, acquired, finished, wait_value, wait_stage);
     slot.scaled.clear();
     last_submission = slot.submitted;
+    device.descriptors().finish_slots(*this,slot.submitted);
     device.descriptors().submitted(slot.descriptors, slot.submitted);
     for (const auto &[raw, entry] : slot.images) {
         if (!entry.dirty) continue;

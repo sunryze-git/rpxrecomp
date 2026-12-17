@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -85,6 +86,12 @@ struct TransferBuffer {
 };
 
 class Image {
+public:
+    struct ViewSlots {
+        Bindings::Handle read, depth, feedback, general;
+        Bindings::Handle &for_layout(VkImageLayout layout);
+    };
+private:
     Device &device;
     VmaAllocation memory{};
     struct State {
@@ -106,7 +113,9 @@ class Image {
         uint32_t swizzle;
         bool operator==(const ViewKey &) const = default;
     };
-    std::vector<std::pair<ViewKey, VkImageView>> views;
+    struct View { ViewKey key; VkImageView handle; ViewSlots slots{}; };
+    // View memos keep pointers to the slots as other subviews are added.
+    std::deque<View> views;
     friend class Recorder;
 public:
     VkImage handle{};
@@ -126,7 +135,8 @@ public:
     Image(Device &device, VkExtent2D extent, VkFormat format, VkImage borrowed);
     Image(Device &device, const ImageInfo &info);
     VkImageView subview(VkFormat fmt, VkImageViewType type, VkImageSubresourceRange range,
-                        VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u);
+                        VkImageUsageFlags usage = 0, uint32_t swizzle = 0x00010203u, ViewSlots **slots = nullptr);
+    ViewSlots *primary_slots{};
     bool host_copy_ready(VkImageLayout layout) {
         if (active_slots.load()) return false;
         std::lock_guard guard(lock);
@@ -170,8 +180,16 @@ private:
     size_t index = 0;
     uint64_t last_submission{};
     uint64_t gfx_state_epoch{1};
+    uint64_t compute_epoch{};
     std::vector<uint64_t> desc_image_epoch, desc_sampler_epoch;
     uint64_t desc_epoch{};
+    friend class Bindings;
+    struct SlotUse { uint32_t binding, index; };
+    std::vector<SlotUse> used_slots;
+    std::array<std::vector<uint64_t>, 2> slot_draw;
+    uint64_t draw_serial{1};
+    bool collecting_slots{};
+    void track_slot(uint32_t binding, uint32_t index);
     const bool profile = frame_profiling_requested();
     bool collect_timings = false;
     Activity activity;
@@ -274,9 +292,34 @@ public:
     VkCommandBuffer commands();
     void retain(const std::shared_ptr<void> &resource);
     void bind_graphics(std::span<const Bindings::Ref> descriptors);
+    void bind_graphics_bindless() { bind_graphics({}); }
+    // Pressure can submit earlier draws while the current draw is still resolving textures.
+    struct TextureScope {
+        Recorder &rec;
+        explicit TextureScope(Recorder &r) : rec(r) { ++rec.draw_serial; rec.collecting_slots = true; }
+        void finish() { rec.collecting_slots = false; }
+        ~TextureScope() { finish(); }
+    };
+    uint32_t use_slot(uint32_t binding, Bindings::Handle &handle) {
+        auto state = handle.state.load(std::memory_order_relaxed);
+        for (;;) {
+            const auto index = uint32_t(state);
+            if (index == Bindings::kInvalidSlot) return index;
+            auto &last = slot_draw[binding][index];
+            if (last) {
+                last = draw_serial;
+                return index;
+            }
+            if (handle.state.compare_exchange_weak(state,state + Bindings::Handle::pin,std::memory_order_acquire)) {
+                track_slot(binding,index);
+                return index;
+            }
+        }
+    }
     void storage_output(const ImagePtr &image);
     VkCommandBuffer bind_compute(std::span<const Bindings::Ref> resources);
     uint64_t graphics_state_epoch() const { return gfx_state_epoch; }
+    uint64_t compute_push_epoch() const { return compute_epoch; }
     void notify_graphics_state_dirty() { ++gfx_state_epoch; }
     bool is_owner_thread() const { return owner == std::this_thread::get_id(); }
     void flush_descriptors();
