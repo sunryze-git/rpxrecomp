@@ -72,6 +72,32 @@ def git_root(cwd: str) -> str:
     return os.path.abspath(cwd)
 
 
+def git_common_dir(path: str) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    return os.path.realpath(res.stdout.strip())
+
+
+HOOK_REPO = git_common_dir(os.path.dirname(os.path.abspath(__file__)))
+
+
+def in_hook_repo(path: str) -> bool:
+    """Git checks apply only to this repository and its worktrees."""
+    if HOOK_REPO is None:
+        return True
+    return git_common_dir(path) == HOOK_REPO
+
+
+def resolve_dir(d: str, base: str) -> str:
+    d = os.path.expanduser(d)
+    return d if os.path.isabs(d) else os.path.join(base, d)
+
+
 def is_console_private_path(raw_path: str, base_dir: str, repo_root: str) -> str | None:
     if not raw_path:
         return None
@@ -139,12 +165,10 @@ def parse_git_invocation(seg: list[str], default_cwd: str) -> tuple[str, list[st
     while i < len(seg) and seg[i].startswith("-"):
         opt = seg[i]
         if opt == "-C" and i + 1 < len(seg):
-            d = seg[i + 1]
-            target_cwd = d if os.path.isabs(d) else os.path.join(target_cwd, d)
+            target_cwd = resolve_dir(seg[i + 1], target_cwd)
             i += 2
         elif opt.startswith("-C") and len(opt) > 2:
-            d = opt[2:]
-            target_cwd = d if os.path.isabs(d) else os.path.join(target_cwd, d)
+            target_cwd = resolve_dir(opt[2:], target_cwd)
             i += 1
         elif opt in ("-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(seg):
             i += 2
@@ -277,10 +301,19 @@ def main() -> None:
     if tool_name in ("run_command", "Bash"):
         cmd = args.get("CommandLine") or args.get("command") or ""
         for seg in split_shell_segments(cmd):
+            # Follow `cd` so `cd other-repo && git commit` is judged in other-repo.
+            # A target that can't be resolved statically keeps the current directory.
+            if seg[0] == "cd":
+                arg = seg[1] if len(seg) > 1 else "~"
+                if not arg.startswith(("$", "-")):
+                    cwd = resolve_dir(arg, cwd)
+                continue
             parsed = parse_git_invocation(seg, cwd)
             if not parsed:
                 continue
             subcmd, subargs, target_cwd = parsed
+            if not in_hook_repo(target_cwd):
+                continue
             if subcmd == "add":
                 root = git_root(target_cwd)
                 for tok in subargs:
