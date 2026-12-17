@@ -262,7 +262,7 @@ void test_refused() {
     // credentials, WPS, shutdown and unknown commands.
     for (uint32_t cmd : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 10u, 11u, 12u, 100u, 102u, 103u, 110u, 204u, 205u, 206u,
                          209u, 210u, 401u, 403u, 412u, 413u, 417u, 418u, 421u, 425u, 427u, 429u, 431u, 503u, 512u,
-                         513u, 525u, 527u, 530u, 999u})
+                         513u, 517u, 518u, 519u, 523u, 524u, 525u, 527u, 530u, 999u})
         CHECK(refused(cmd, 2));
     // The same for the DRH, whose own answers are only its own.
     for (uint32_t cmd : {1u, 2u, 100u, 103u, 110u, 204u, 431u, 512u}) CHECK(refused(cmd, 1));
@@ -291,8 +291,7 @@ void test_forwarded() {
     };
     for (Forwarded f : {Forwarded{410, 4, 0x0a, 1, 0}, {514, 5, 0x0e, 5, 0}, {529, 5, 0x1d, 0x20, 0},
                         {419, 4, 0x14, 4, 0}, {423, 4, 0x18, 2, 2}, {428, 4, 0x1f, 0x20, 0x100},
-                        {518, 5, 0x12, 0x108, 0}, {519, 5, 0x13, 2, 0}, {522, 5, 0x16, 1, 0},
-                        {523, 5, 0x17, 7, 0}, {524, 5, 0x18, 10, 0}}) {
+                        {522, 5, 0x16, 1, 0}}) {
         size_t before = l.link.count();
         Bytes reply;
         CHECK(typed_result(f.cmd, 2, Bytes(f.in, 0x5a), &reply, f.out) == 0);
@@ -326,18 +325,6 @@ void test_forwarded() {
     now.apply();
     CHECK(now.result == 0 && reply == Bytes(12, 0x44));
     CHECK(l.link.sent.back().size() == 12 + 0x20 && l.link.sent.back()[6] == 5 && l.link.sent.back()[7] == 0x1c);
-
-    // The IR control, like the NFC, takes the object and a request vector and returns a reply vector.
-    l.link.responder = [](const Bytes &p) { return std::optional(reply_to(p, Bytes(4, 0x55))); };
-    Object ir_object(2);
-    Bytes request(16, 0x22), ir_reply(4, 0);
-    drh::Span ir_in[2] = {ir_object.span(), {request.data(), 0x10008000, 16}};
-    drh::Span ir_out[1] = {{ir_reply.data(), 0x10009000, 4}};
-    CHECK(drh::Backend::get().ioctlv(517, ir_in, ir_out, now, nullptr));
-    now.apply();
-    CHECK(now.result == 0 && ir_reply == Bytes(4, 0x55));
-    CHECK(l.link.sent.back().size() == 12 + 16 && l.link.sent.back()[6] == 5 && l.link.sent.back()[7] == 0x11);
-    CHECK(drh::Backend::get().ioctlv(517, ir_in, {}, now, nullptr) && now.result == drh::kWrongCount);
 }
 
 // The raw command: header (frag flag, frag low, destination, flags, type, service, method, timeout, retries).

@@ -25,7 +25,7 @@ constexpr uint16_t kAny = 0xFFFF;
 // cmd = service * 100 + method for the typed commands, but the wire method is the command's own: the
 // last two columns are what goes on the wire. `in` and `out` are the payload bytes of the request and of the
 // reply. kRead marks a command that only reads, so a lost reply may be asked again. kSplit marks the NFC
-// and IR form of two input vectors, the object and the request, and a separate output vector.
+// form of two input vectors, the object and the request, and a separate output vector.
 struct Entry {
     uint16_t cmd;
     uint8_t service, method;
@@ -41,11 +41,13 @@ namespace {
 // 0/0, 0/10, 4/4, 5/6 (UIC EEPROM read, captured), 5/0x14 (brightness, Barista), 4/8 and 4/9 (camera,
 // Barista) and 5/0x10 (NFC, Barista). The other forwarded reads and settings follow nsysccr's sizes,
 // including the microphone mode, the display message, the camera register table, the app launch
-// parameter, the LCD CABC and volume override, the virtual surround parameter and the TV remote and IR
-// commands (5/0x11 to 5/0x13, 5/0x16 to 5/0x18). Refused: the 0/x updates and reset, service 1 (network
-// credentials and WLAN settings), 2/4 to 2/16 (association, WPS, credentials), service 3 (statistics),
-// the service 4 state and manufacturing commands, shutdown (4/0x1a), 5/12, 5/13, 5/0x19 and 5/0x1b to
-// 5/0x1e (UIC writes), rumble (5/3, owned by the host's input path) and anything not listed.
+// parameter, the LCD CABC and volume override, the virtual surround parameter and the TV menu setting
+// (5/0x16, sent routinely by VPADSetTVMenuInvalid). Refused: the 0/x updates and reset, service 1
+// (network credentials and WLAN settings), 2/4 to 2/16 (association, WPS, credentials), service 3
+// (statistics), the service 4 state and manufacturing commands, shutdown (4/0x1a), 5/12, 5/13, 5/0x19 and
+// 5/0x1b to 5/0x1e (UIC writes), rumble (5/3, owned by the host's input path), the IR control and the TV
+// remote signal, button and test commands (5/0x11 to 5/0x13, 5/0x17, 5/0x18, which accept arbitrary
+// payloads or may persist on the pad) and anything not listed.
 constexpr Entry kTable[] = {
     {0, 0, 0x00, Local, Fwd, 0, 8, kRead, "SoftwareGetVersion"},
     {1, 0, 0x01, No, No, 0, 0, 0, "SoftwareReset"},
@@ -142,14 +144,14 @@ constexpr Entry kTable[] = {
     {514, 5, 0x0e, No, Fwd, 5, 0, 0, "PerSetLcdCabc"},
     {515, 5, 0x0f, No, Fwd, 0, 5, kRead, "PerGetLcdCabc"},
     {516, 5, 0x10, No, Fwd, kAny, kAny, kSplit, "PerNfcControl"},
-    {517, 5, 0x11, No, Fwd, kAny, kAny, kSplit, "PerIrdaControl"},
-    {518, 5, 0x12, No, Fwd, 0x108, 0, 0, "PerSetTvRemoteSignal"},
-    {519, 5, 0x13, No, Fwd, 2, 0, 0, "PerSetTvRemoteButton"},
+    {517, 5, 0x11, No, No, 0, 0, 0, "PerIrdaControl"},
+    {518, 5, 0x12, No, No, 0, 0, 0, "PerSetTvRemoteSignal"},
+    {519, 5, 0x13, No, No, 0, 0, 0, "PerSetTvRemoteButton"},
     {520, 5, 0x15, No, Fwd, 0, 1, kRead, "PerLcdBrightnessIdGet"},
     {521, 5, 0x14, No, Fwd, 1, 0, 0, "PerLcdBrightnessIdSet"},
     {522, 5, 0x16, No, Fwd, 1, 0, 0, "PerTvRemoteControl"},
-    {523, 5, 0x17, No, Fwd, 7, 0, 0, "PerTvRemoteTestCodeSend"},
-    {524, 5, 0x18, No, Fwd, 10, 0, 0, "PerTvRemoteTestCodesetSet"},
+    {523, 5, 0x17, No, No, 0, 0, 0, "PerTvRemoteTestCodeSend"},
+    {524, 5, 0x18, No, No, 0, 0, 0, "PerTvRemoteTestCodesetSet"},
     {525, 5, 0x19, No, No, 0, 0, 0, "PerSetLcdBrightnessTable"},
     {526, 5, 0x1a, No, Fwd, 0, 13, kRead, "PerGetLcdBrightnessTable"},
     {527, 5, 0x1b, No, No, 0, 0, 0, "PerSetTpCalibConfig"},
