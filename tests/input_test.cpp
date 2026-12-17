@@ -287,6 +287,46 @@ static void test_pad_status() {
     assert(call(impl_VPADSetAudioVolumeOverride, {0, 1, 0x40}) == 0);
 }
 
+class FakePairing : public drh::PairingControl {
+public:
+    bool ready = true;
+    int seconds = 0, stopped = 0;
+    bool start(int s) override {
+        seconds = s;
+        return ready;
+    }
+    void stop() override { ++stopped; }
+};
+
+// The guest's pairing calls: CCRSysGetPincode(&code), StartPairing(slot, seconds), GetPairingState, StopPairing.
+void test_pairing() {
+    drh::Backend &backend = drh::Backend::get();
+    const uint32_t out = 0x3c0;
+    // Without Cafe's radio pairing ends at once and the pincode is the virtual DRH's.
+    assert(call(impl_CCRSysGetPincode, {out}) == 0 && ld32(out) == 1);
+    assert(call(impl_CCRSysStartPairing, {0, 600}) == 0 && call(impl_CCRSysGetPairingState) == 0);
+    assert(call(impl_CCRSysStopPairing) == uint32_t(-7));
+
+    FakePairing radio;
+    backend.set_pairing(&radio);
+    backend.set_ap_mac(std::array<uint8_t, 6>{0x02, 0x11, 0x22, 0x33, 0x44, 0xe4});
+    assert(call(impl_CCRSysGetPincode, {out}) == 0 && ld32(out) == 3210);
+    radio.ready = false;
+    assert(call(impl_CCRSysStartPairing, {0, 600}) == uint32_t(-6) && call(impl_CCRSysGetPairingState) == 0);
+    radio.ready = true;
+    assert(call(impl_CCRSysStartPairing, {0, 600}) == 0 && radio.seconds == 600 && call(impl_CCRSysGetPairingState) == 1);
+    backend.pairing_ended(true);
+    assert(call(impl_CCRSysGetPairingState) == 0);
+    assert(call(impl_CCRSysStartPairing, {0, 5000}) == 0 && radio.seconds == 3600 && call(impl_CCRSysGetPairingState) == 1);
+    backend.pairing_ended(false);
+    assert(call(impl_CCRSysGetPairingState) == 2);
+    assert(call(impl_CCRSysStartPairing, {0, 600}) == 0 && call(impl_CCRSysGetPairingState) == 1);
+    assert(call(impl_CCRSysStopPairing) == 0 && radio.stopped == 1 && call(impl_CCRSysGetPairingState) == 0);
+    assert(call(impl_CCRSysStopPairing) == uint32_t(-7));
+    backend.set_pairing(nullptr);
+    backend.set_ap_mac(std::nullopt);
+}
+
 int main() {
     Process process;
     tls_process = &process;
@@ -466,4 +506,5 @@ int main() {
     call(impl_CCRSysWlSetWorkarea, {0});
     assert(call(impl_CCRSysWlUpdateCondition, {0x80}) == uint32_t(-100));
     test_pad_status();
+    test_pairing();
 }

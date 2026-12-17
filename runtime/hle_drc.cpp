@@ -1,5 +1,6 @@
 // GamePad hardware services: vpad extras, vpadbase, nn_ccr and nsysccr (pairing and settings), mic.
-// The simulated console has one GamePad on channel 0, already paired and with no TV remote set up.
+// The simulated console has one GamePad on channel 0, with no TV remote set up. It is paired already unless
+// Cafe's radio pairs it.
 // Its microphone produces silence: it never reports captured data.
 #include "drh_backend.h"
 #include "runtime.h"
@@ -354,13 +355,14 @@ HLE(CCRSysSetMessageLEDMode) {
     RETURN(0);
 }
 
-// The GamePad is already paired, so pairing is never in progress.
-HLE_UNLOCKED(CCRSysStartPairing) { RETURN(0); }
-HLE_UNLOCKED(CCRSysStopPairing) { RETURN(0); }
+// Pairing (slot, timeout in seconds) is Cafe's GamePad radio's; without it the GamePad counts as paired and
+// pairing ends at once. The state is the console's: 0 idle or done, 1 in progress, 2 timed out.
+HLE_UNLOCKED(CCRSysStartPairing) { RETURN(drh_backend().start_pairing((int)ARG(1))); }
+HLE_UNLOCKED(CCRSysStopPairing) { RETURN(drh_backend().stop_pairing()); }
 HLE_UNLOCKED(CCRSysInvalidatePairing) { RETURN(-1); }
 HLE_UNLOCKED(CCRSysGetPairingState) { RETURN(drh_backend().pairing_state()); }
 HLE_UNLOCKED(CCRSysGetPincode) {
-    if (ARG(0)) st32(ARG(0), 0);
+    if (ARG(0)) st32(ARG(0), drh_backend().pincode());
     RETURN(0);
 }
 // CCRSysUpdateState: state and progress. No firmware update runs.
