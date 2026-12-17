@@ -32,7 +32,7 @@ VkFormat alternate(VkFormat format) {
 }
 // What a cached geometry key adds to the cache's byte budget.
 size_t geometry_upload_bytes(const GeometryKey &key, const IndexBinding &binding) {
-    return binding.upload.owner ? (key.count ? size_t(binding.count) * 4 : size_t(key.size)) : 0;
+    return binding.owner ? (key.count ? size_t(binding.count) * 4 : size_t(key.size)) : 0;
 }
 ImageInfo info_for(const Surface &s, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspects) {
     ImageInfo info{{s.width, s.height, 1}, format, usage, aspects};
@@ -596,8 +596,8 @@ abi::ViewClass texture_class(const Texture &t) {
 uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
     auto clear = depth_clears.find(s.image);
     if (clear == depth_clears.end() || s.image_size > clear->second.size || drawn > clear->second.revision) return 0;
-    auto depth = depths.find(s.image);
-    if (depth != depths.end() && depth->second.revision > clear->second.revision) return 0;
+    auto *depth = depths.get(s.image);
+    if (depth && depth->revision > clear->second.revision) return 0;
     if (clear->second.guest->changed_in_range({s.image,s.image_size},invalidation_counts.target_bytes)) {
         depth_clears.erase(clear);
         return 0;
@@ -1040,11 +1040,11 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     if (depth) {
         auto &mru = depth_mru[(s.image.raw * 0x9E3779B1u) >> 30];
         if (mru.target && mru.addr_raw == s.image.raw) target_ptr = mru.target;
-        else if (auto it = depths.find(s.image); it != depths.end()) { target_ptr = &it->second; mru = {s.image.raw, target_ptr}; }
+        else if ((target_ptr = depths.get(s.image))) mru = {s.image.raw,target_ptr};
     } else {
         auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
         if (mru.target && mru.addr_raw == s.image.raw) target_ptr = mru.target;
-        else if (auto it = colors.find(s.image); it != colors.end()) { target_ptr = &it->second; mru = {s.image.raw, target_ptr}; }
+        else if ((target_ptr = colors.get(s.image))) mru = {s.image.raw,target_ptr};
     }
     if (!target_ptr) return;
     auto &target = *target_ptr;
@@ -1305,10 +1305,10 @@ std::vector<TextureSpan> Resources::claim_written(TextureSpan span, const Target
 }
 
 ImagePtr Resources::drawn_color(const Surface &s) {
-    auto it = colors.find(s.image);
-    if (it == colors.end() || !it->second.revision) return nullptr;
-    if (!it->second.reload) return it->second.image;
-    store_target(it->second,it->second.layout,false,false,{},"drawn_color_reload");
+    auto *it = colors.get(s.image);
+    if (!it || !it->revision) return nullptr;
+    if (!it->reload) return it->image;
+    store_target(*it,it->layout,false,false,{},"drawn_color_reload");
     return nullptr;
 }
 
@@ -1455,9 +1455,9 @@ bool Resources::resolve_color(const Surface &from, const Surface &to, VkExtent2D
 bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                            uint32_t mode, const std::array<uint32_t,4> &rect, bool depth_order, uint8_t *memory,
                            const char *reason) {
-    auto found = depths.find(from.image);
-    if (found == depths.end() || !found->second.image || src_layer >= found->second.image->info.layers || dst_layer >= to.depth ||
-        found->second.image->extent.width != from.width || found->second.image->extent.height != from.height)
+    auto *found = depths.get(from.image);
+    if (!found || !found->image || src_layer >= found->image->info.layers || dst_layer >= to.depth ||
+        found->image->extent.width != from.width || found->image->extent.height != from.height)
         return false;
     uint32_t format = to.format;
     if (format != 5 && format != 0x11 && format != 0x12 && format != 0x0e && format != 0x1c) return false;
@@ -1476,9 +1476,9 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
     if (!depth_order && (!destination.size || !mapped_memory(destination.addr,destination.size) ||
         layer_bytes > to.image_size || layer_bytes*(dst_layer+1) > to.image_size)) return false;
     // Other layers' reloads wait for their own use. A copy within the array also writes dst_layer.
-    if (found->second.reloads(src_layer) || (same_array && found->second.reloads(dst_layer)))
-        reload_reconciled(found->second,true);
-    auto image = found->second.image;
+    if (found->reloads(src_layer) || (same_array && found->reloads(dst_layer)))
+        reload_reconciled(*found,true);
+    auto image = found->image;
     if (image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
         auto desc = image->info;
         desc.type = VK_IMAGE_VIEW_TYPE_2D;
@@ -1516,13 +1516,13 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         (from.image == to.image ? same_array : !overlaps(from,to.image,to.image_size))) {
         const bool all_aspects = (mode & 4) && (stencil || format == 5 || format == 0x0e);
         const bool full = all_aspects && !rect[0] && !rect[1] && right == to.width && bottom == to.height;
-        const auto existing = depths.find(to.image);
-        const bool current = existing != depths.end() && existing->second.image && !existing->second.reload &&
-            existing->second.revision && matches(existing->second.layout,to) &&
-            dst_layer < existing->second.image->info.layers && existing->second.owned.contains(destination);
+        const auto *existing = depths.get(to.image);
+        const bool current = existing && existing->image && !existing->reload &&
+            existing->revision && matches(existing->layout,to) &&
+            dst_layer < existing->image->info.layers && existing->owned.contains(destination);
         if ((current || (full && (to.depth == 1 || same_array))) && image->format == depth_format(to.format)) {
             auto dest = depth(to,dst_layer,{},full);
-            if (same_array) image = found->second.image;
+            if (same_array) image = found->image;
             const VkImageAspectFlags aspects = ((mode & 4) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
                 (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1556,12 +1556,12 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         (format == 5 && (d16 || (float_depth && full && !(to.width & 1))))) &&
         (from.format & 63) == format && (mode & 4) &&
         layout.tile_mode >= 2 && !to.aa && !overlaps(from,to.image,to.image_size)) {
-        const auto existing = colors.find(to.image);
+        const auto *existing = colors.get(to.image);
         const bool keeps = !full || to.depth > 1;
         if (keeps) claim_written({to.image,to.image_size},nullptr);
         auto ready = [&](uint32_t layer) {
-            if (existing == colors.end()) return false;
-            const auto &t = existing->second;
+            if (!existing) return false;
+            const auto &t = *existing;
             const auto span = target_span(to,0,layer), held = target_span(t.layout,0,layer);
             return t.image && t.revision && t.image->format == texels &&
                 t.image->info.samples == VK_SAMPLE_COUNT_1_BIT && t.image->info.type != VK_IMAGE_VIEW_TYPE_3D &&
@@ -1619,8 +1619,8 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
             return true;
         };
         if (!preserve(color_index,colors,false) || !preserve(depth_index,depths,true)) return false;
-        if (same_array && dst_layer < found->second.image->info.layers)
-            found->second.planes.insert({0,dst_layer});
+        if (same_array && dst_layer < found->image->info.layers)
+            found->planes.insert({0,dst_layer});
     }
     std::optional<MemoryScope> scope;
     if (memory) scope.emplace(memory);
@@ -1897,10 +1897,10 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
 
 void Resources::store_surface(const Surface &s) {
     auto &targets = (s.use & 4) ? depths : colors;
-    auto it = targets.find(s.image);
-    if (it == targets.end()) return;
+    auto *entry = targets.get(s.image);
+    if (!entry) return;
     // A target the CPU claimed bytes of stores the rest in its own layout, as the claim's guest bytes use it.
-    auto &target = it->second;
+    auto &target = *entry;
     if (store_target(target,target.reload ? target.layout : s,s.use & 4,true,{},"store_surface")) {
         target.saved_hash = guest_contents(target.layout);
         ++target_version_epoch;
@@ -1914,9 +1914,9 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
     std::vector<std::pair<Target *,bool>> saved;
     auto collect = [&](auto &targets, bool depth) {
         for (auto &[key,target] : targets)
-            if (target.revision && contains(key,target.layout.image_size) &&
-                (!target.layout.mipmap_size || contains(target.layout.mipmaps,target.layout.mipmap_size)))
-                saved.emplace_back(&target,depth);
+            if (target->revision && contains(key,target->layout.image_size) &&
+                (!target->layout.mipmap_size || contains(target->layout.mipmaps,target->layout.mipmap_size)))
+                saved.emplace_back(target,depth);
     };
     collect(colors,false);
     collect(depths,true);
@@ -1930,9 +1930,11 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
             target->layout,std::move(target->image),target->planes.to_set(),*target->saved_hash,depth,{}
         };
         if (depth) {
-            if (auto raw = depth_clears.extract(backing.layout.image); !raw.empty() &&
-                raw.mapped().revision == target->revision && raw.mapped().size >= backing.layout.image_size)
-                backing.raw_depth_word = raw.mapped().word;
+            if (auto raw = depth_clears.find(backing.layout.image); raw != depth_clears.end()) {
+                if (raw->second.revision == target->revision && raw->second.size >= backing.layout.image_size)
+                    backing.raw_depth_word = raw->second.word;
+                depth_clears.erase(raw);
+            }
         }
         (depth ? depth_index : color_index).erase(backing.layout);
         (depth ? depths : colors).erase(backing.layout.image);
@@ -1956,7 +1958,7 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
         target = {s,std::move(backing.image),++revision,std::move(watch),PlaneSet::from_set(backing.planes),backing.saved_hash};
         target.drawn = target.revision;
         if (backing.raw_depth_word && target.guest)
-            depth_clears.insert_or_assign(s.image,DepthClear{s.image_size,*backing.raw_depth_word,target.revision,target.guest});
+            depth_clears[s.image] = {s.image_size,*backing.raw_depth_word,target.revision,target.guest};
         s.use = (s.use & ~4u) | (backing.depth ? 4u : 0u);
         imported.push_back(s);
     }
@@ -2241,13 +2243,15 @@ void Resources::reload_reconciled(Target &target, bool depth) {
 void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
     std::vector<std::pair<Target *,bool>> aliased;
     auto collect = [&](auto &targets, bool depth) {
+        const auto kind = depth ? PageKind::DepthTarget : PageKind::ColorTarget;
+        if (std::ranges::none_of(ranges,[&](auto span) { return page_table.range_has_flag(span.addr,span.size,kind); })) return;
         for (auto &[key,target] : targets) {
-            if (!target.revision || !std::ranges::any_of(ranges,[&](auto span) {
-                return overlaps(target.layout,span.addr,span.size);
+            if (!target->revision || !std::ranges::any_of(ranges,[&](auto span) {
+                return overlaps(target->layout,span.addr,span.size);
             })) continue;
-            if (target.image->info.samples != VK_SAMPLE_COUNT_1_BIT || target.layout.tile_mode == 3 ||
-                target.layout.tile_mode == 7) throw std::invalid_argument("stream alias sample count or tile mode");
-            aliased.emplace_back(&target,depth);
+            if (target->image->info.samples != VK_SAMPLE_COUNT_1_BIT || target->layout.tile_mode == 3 ||
+                target->layout.tile_mode == 7) throw std::invalid_argument("stream alias sample count or tile mode");
+            aliased.emplace_back(target,depth);
         }
     };
     collect(colors,false);
@@ -2263,11 +2267,13 @@ void Resources::reload_stream(std::span<const TextureSpan> ranges) {
         for (auto span : ranges) record_baseline(span);
     for (auto span : ranges) if (span.size) invalidate(span.addr,span.size);
     auto reload = [&](auto &targets, bool depth) {
+        const auto kind = depth ? PageKind::DepthTarget : PageKind::ColorTarget;
+        if (std::ranges::none_of(ranges,[&](auto span) { return page_table.range_has_flag(span.addr,span.size,kind); })) return;
         std::vector<Target *> aliased;
         for (auto &[key,target] : targets)
-            if (target.revision && std::ranges::any_of(ranges,[&](auto span) {
-                return overlaps(target.layout,span.addr,span.size);
-            })) aliased.push_back(&target);
+            if (target->revision && std::ranges::any_of(ranges,[&](auto span) {
+                return overlaps(target->layout,span.addr,span.size);
+            })) aliased.push_back(target);
         std::ranges::sort(aliased,{},[](const Target *target) { return uint32_t(target->layout.image); });
         for (auto *target : aliased) {
             (depth ? previous_depths : previous_colors).try_emplace(target->layout.image,*target);
@@ -2339,16 +2345,16 @@ abi::ViewClass Resources::classify(const Texture &tex) const {
              (device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
     }
     if (result.dim == abi::ViewDim::CubeArray && !device.enabled.imageCubeArray) result.dim = abi::ViewDim::Cube;
-    const auto depth = (tex.surface.format & 63) == 0x0e && !depths.empty() ? depths.find(tex.surface.image) : depths.end();
-    if (depth != depths.end() && depth->second.image) {
-        const auto color = colors.find(tex.surface.image);
-        if (color == colors.end() || !color->second.revision || color->second.image->format != VK_FORMAT_R32_SFLOAT)
+    const auto *depth = (tex.surface.format & 63) == 0x0e ? depths.get(tex.surface.image) : nullptr;
+    if (depth && depth->image) {
+        const auto *color = colors.get(tex.surface.image);
+        if (!color || !color->revision || color->image->format != VK_FORMAT_R32_SFLOAT)
             result.aspect = abi::ViewAspect::Depth;
     }
     if (!result.msaa) return result;
     const auto &sources = result.aspect == abi::ViewAspect::Depth ? depths : colors;
-    auto it = sources.find(tex.surface.image);
-    if (it != sources.end() && it->second.image && it->second.image->info.samples == VK_SAMPLE_COUNT_1_BIT)
+    auto *it = sources.get(tex.surface.image);
+    if (it && it->image && it->image->info.samples == VK_SAMPLE_COUNT_1_BIT)
         result.msaa = false;
     return result;
 }
@@ -2398,7 +2404,7 @@ TextureView Resources::dummy(abi::ViewClass type) {
     return dummy_views.emplace(type.pack(), TextureView{image,image->view,range,info.format}).first->second;
 }
 
-Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem) {
+Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem,&page_table) {
     for (auto &row : native_bc_cache) row.fill(-1);
     recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
 }
@@ -2408,16 +2414,16 @@ void Resources::finish_recording(bool submitted) {
         // A retried scaled resolve can reuse the discarded write count.
         snapshots = {};
         textures.clear();
-        texture_index = {};
+        texture_index.clear();
         dummy_views.clear();
         bump_target_coverage();
         clear_target_mru();
         auto restore = [](auto &targets, auto &previous, auto &index) {
             for (auto &[addr,old] : previous) {
-                auto current = targets.find(addr);
-                index.replace(current->second,old.layout,old.guest);
-                if (old.image) current->second = std::move(old);
-                else targets.erase(current);
+                auto &current = targets.at(addr);
+                index.replace(current,old->layout,old->guest);
+                if (old->image) current = std::move(*old);
+                else targets.erase(addr);
             }
         };
         restore(colors,previous_colors,color_index);
@@ -2425,17 +2431,17 @@ void Resources::finish_recording(bool submitted) {
         for (auto span : cpu_claims)
             for (auto *targets : {&colors,&depths})
                 for (auto &[address,target] : *targets) {
-                    if (!target.image || !overlaps(target.layout,span.addr,span.size)) continue;
-                    target.owned.remove(span);
-                    if (target.image->info.samples == VK_SAMPLE_COUNT_1_BIT) mark_reload(target,span);
-            ++target_version_epoch;
+                    if (!target->image || !overlaps(target->layout,span.addr,span.size)) continue;
+                    target->owned.remove(span);
+                    if (target->image->info.samples == VK_SAMPLE_COUNT_1_BIT) mark_reload(*target,span);
+                    ++target_version_epoch;
                 }
     } else {
         auto retire_clear = [&](const auto &previous, const auto &targets) {
             for (const auto &[address,old] : previous) {
                 auto clear = depth_clears.find(address);
-                auto target = targets.find(address);
-                if (clear != depth_clears.end() && target != targets.end() && target->second.drawn > clear->second.revision)
+                auto *target = targets.get(address);
+                if (clear != depth_clears.end() && target && target->drawn > clear->second.revision)
                     depth_clears.erase(clear);
             }
         };
@@ -2457,15 +2463,13 @@ Resources::~Resources() {
     recorder.on_resource_completion({});
     detach_watches();
     for (auto &[address,bucket] : textures) {
-        if (bucket.primary.guest) bucket.primary.guest->tracked = false;
-        for (auto &extra : bucket.extra)
+        if (bucket->primary.guest) bucket->primary.guest->tracked = false;
+        for (auto &extra : bucket->extra)
             if (extra.guest) extra.guest->tracked = false;
     }
-    for (auto &[key,cached] : geometry)
-        if (cached.guest) cached.guest->tracked = false;
     for (auto *targets : {&colors,&depths,&previous_colors,&previous_depths})
         for (auto &[address,target] : *targets)
-            if (target.guest) target.guest->detach();
+            if (target->guest) target->guest->detach();
     for (auto &[address,clear] : depth_clears)
         if (clear.guest) clear.guest->detach();
     for (auto &[address,recent] : recent_watches) recent.watch->detach();
@@ -2495,7 +2499,7 @@ std::shared_ptr<Resources::TargetWatch> Resources::watch_target(const Surface &s
 void Resources::next_frame() {
     ++frame;
     ++sample_cache_epoch;
-    std::erase_if(recent_watches,[this](const auto &entry) { return frame-entry.second.frame > 1; });
+    recent_watches.erase_if([this](const auto &entry) { return frame-entry.second.frame > 1; });
 }
 
 Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uint64_t &hashed_bytes) : tracker(tracker) {
@@ -2624,11 +2628,6 @@ void Resources::GuestWatch::disarm() {
     tracker.untrack(mips);
     tracked = false;
 }
-Resources::GuestWatch::GuestWatch(WriteTracker &tracker, TextureSpan base, uint64_t frame)
-    : tracker(tracker), base(base), mips{}, stable_since(frame), tracked(arm()) {
-    hash = hash_image(base.addr,base.size);
-    if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
-}
 
 // Keep the parallelism of hash_bytes for bulk uploads. Workers have no guest process.
 template <typename Hash>
@@ -2738,89 +2737,113 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
     return changed;
 }
 
+void Resources::release_geometry(const GeometryKey &key, Geometry &entry) {
+    auto &slot = geom_cache[GeometryHash{}(key) & 4095u];
+    if (slot.ptr == &entry) slot.ptr = nullptr;
+    if (entry.tracked) {
+        page_table.remove_flag_range(key.address,key.size,PageKind::StaticGeom);
+        writes.untrack({key.address,key.size});
+    } else if (key.size) {
+        --untracked_geometry;
+    }
+    geometry_bytes -= geometry_upload_bytes(key,entry.binding);
+}
+
+void Resources::promote_geometry(const GeometryKey &key, Geometry &entry) {
+    release_geometry(key,entry);
+    geometry.erase(key);
+    // Only look for other fetch lengths and index conversions if the page still has a watch.
+    if (!untracked_geometry && !page_table.range_has_flag(key.address,key.size,PageKind::StaticGeom)) return;
+    const uint32_t first = key.address/kBlockBytes;
+    const uint32_t last = (uint64_t(key.address)+key.size-1)/kBlockBytes;
+    geometry.erase_if([&](const GeometryKey &other, Geometry &data) {
+        if (!other.size || other.address/kBlockBytes > last ||
+            (uint64_t(other.address)+other.size-1)/kBlockBytes < first) return false;
+        release_geometry(other,data);
+        return true;
+    });
+}
+
+Resources::Geometry &Resources::stream_geometry(const GeometryKey &key, size_t h) {
+    auto &slot = streamed_geometry[h % streamed_geometry.size()];
+    auto &entry = slot.data;
+    if (!batch_epoch || entry.checked_batch != batch_epoch || slot.key != key ||
+        entry.validated_epoch != recorder.upload_epoch()) {
+        slot.key = key;
+        entry = {};
+        entry.streamed = true;
+        entry.checked_batch = batch_epoch;
+    }
+    return entry;
+}
+
 Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
     auto &slot = geom_cache[h & 4095u];
-    if (slot.ptr && slot.key == key) {
-        auto &cached = *slot.ptr;
-        if (cached.changed(key,frame)) {
-            const size_t dropped = geometry_upload_bytes(key, cached.binding);
-            geometry_bytes -= std::min(geometry_bytes, dropped);
-            cached.binding = {};
+    auto *entry = slot.ptr && slot.key == key ? slot.ptr : nullptr;
+    if (!entry) {
+        if (key.size && page_table.range_has_flag(key.address,key.size,PageKind::Dynamic))
+            return stream_geometry(key,h);
+        entry = geometry.get(key);
+    }
+    const TextureSpan span{key.address,key.size};
+    auto hash = [&] {
+        geometry_hashed_bytes += key.size;
+        return hash_image(key.address,key.size);
+    };
+    if (!entry) {
+        if (geometry.size() >= 16384 || geometry_bytes >= (64u << 20)) {
+            for (auto &[k,data] : geometry) release_geometry(k,*data);
+            geometry.clear();
         }
-        if (batch_epoch) cached.checked_batch = batch_epoch;
-        return cached;
+        entry = &geometry[key];
+        if (key.size) {
+            entry->tracked = writes.track(span,&entry->validated_epoch);
+            if (entry->tracked) page_table.add_flag_range(key.address,key.size,PageKind::StaticGeom);
+            else ++untracked_geometry;
+            entry->hash = hash();
+        }
+    } else if (key.size && (!batch_epoch || entry->checked_batch != batch_epoch)) {
+        bool synced = static_pages_synced;
+        if (!batch_epoch && entry->tracked) writes.written(span,nullptr,&synced);
+        if (!entry->tracked || !synced || page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
+            entry->validated_epoch = writes.current_epoch();
+            const uint64_t current = hash();
+            if (std::exchange(entry->hash,current) != current) {
+                const auto epoch = batch_epoch ? batch_epoch : next_batch_epoch++;
+                if (page_table.note_write(key.address,key.size,epoch)) {
+                    promote_geometry(key,*entry);
+                    return stream_geometry(key,h);
+                }
+                geometry_bytes -= geometry_upload_bytes(key,entry->binding);
+                entry->binding = {};
+            }
+        }
     }
-    if (geometry.size() >= 16384 || geometry_bytes >= (64u << 20)) {
-        geometry.clear();
-        geom_cache = {};
-        geometry_bytes = 0;
+    entry->checked_batch = batch_epoch;
+    slot = {key,entry};
+    return *entry;
+}
+
+void Resources::upload_geometry(Geometry &entry, std::span<const std::byte> bytes) {
+    if (entry.streamed) {
+        entry.binding.slice = recorder.upload_data(bytes,4);
+        entry.validated_epoch = recorder.upload_epoch();
+    } else {
+        auto upload = recorder.immutable_data(bytes);
+        entry.binding.slice = upload.slice;
+        entry.binding.owner = std::move(upload.owner);
+        geometry_bytes += bytes.size();
     }
-    auto [it,inserted] = geometry.try_emplace(key);
-    auto &cached = it->second;
-    slot = {key, &cached};
-    if (inserted && key.size) {
-        // Small shared vertex ranges are cheaper to hash than to register and
-        // scan a whole page. Larger ranges use the same tracker as textures.
-        if (key.size < 4*kBlockBytes) cached.hash = hash_image(key.address,key.size);
-        else cached.guest = std::make_unique<GuestWatch>(writes,TextureSpan{key.address,key.size},frame);
-    }
-    if (!inserted && batch_epoch && cached.checked_batch == batch_epoch) return cached;
-    if (!inserted && cached.changed(key,frame)) {
-        const size_t dropped = geometry_upload_bytes(key,cached.binding);
-        geometry_bytes -= std::min(geometry_bytes,dropped);
-        cached.binding = {};
-    }
-    // The watch hashed the range just now, whether the key is new, changed or unchanged.
-    if (batch_epoch) cached.checked_batch = batch_epoch;
-    return cached;
 }
 
 Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
-    if (encoded.size() > (64u << 20)) return recorder.upload_data(encoded,4);
-    auto &upload = find_geometry(key).binding.upload;
-    if (!upload.owner) {
-        upload = recorder.immutable_data(encoded);
-        geometry_bytes += encoded.size();
-    }
-    recorder.retain(upload.owner);
-    return upload.slice;
-}
-
-void Resources::commit_index_data(IndexBinding &binding, const ConvertedIndices &indices) {
-    auto bytes = std::as_bytes(std::span(indices.data));
-    binding = {recorder.immutable_data(bytes),indices.primitive,uint32_t(indices.data.size()),indices.max_vertex};
-    geometry_bytes += bytes.size();
+    auto &entry = find_geometry(key);
+    if (!entry.binding.slice.buffer) upload_geometry(entry,encoded);
+    if (entry.binding.owner) recorder.retain(entry.binding.owner);
+    return entry.binding.slice;
 }
 
 Resources::GuestWatch::~GuestWatch() { disarm(); }
-bool Resources::GuestWatch::changed(uint64_t frame) {
-    if (tracked) {
-        auto dirty = texture_writes(tracker,base,mips,seen);
-        if (dirty == WriteTracker::Dirty::Image) {
-            if (++written_checks >= kWrittenChecksBeforeHashing) {
-                disarm();
-                stable_since = frame;
-            }
-        } else {
-            written_checks = 0;
-            if (dirty == WriteTracker::Dirty::Clean ||
-                edges == std::array{base.edge_hash(),mips.edge_hash()}) return false;
-        }
-    } else if (written_checks >= kWrittenChecksBeforeHashing && frame - stable_since >= kStableFramesBeforeTracking) {
-        stable_since = frame;
-        tracked = arm();
-        if (tracked) {
-            written_checks = 0;
-            edges = {base.edge_hash(),mips.edge_hash()};
-        }
-    }
-    auto current = hash_image(base.addr,base.size);
-    if (current == hash) return false;
-    hash = current;
-    if (tracked) edges = {base.edge_hash(),mips.edge_hash()};
-    stable_since = frame;
-    return true;
-}
 
 namespace {
 bool same_image_info(const ImageInfo &a, const ImageInfo &b) {
@@ -2897,7 +2920,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
               layout_ptr, bv.owner, rt_ptr, bv.view, bv.range, bv.format};
     };
     if (!comparison) {
-        if (auto bucket_it = textures.find(s.image); bucket_it != textures.end()) {
+        if (auto *bucket_it = textures.get(s.image)) {
             auto try_fast = [&](Cached &entry) -> bool {
                 if (entry.no_overlap_epoch != target_coverage_epoch || !entry.image || entry.invalidated ||
                     entry.layout.format != s.format || !matches(entry.layout, s))
@@ -2911,13 +2934,13 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 entry.frame = frame;
                 return true;
             };
-            if (try_fast(bucket_it->second.primary)) {
-                auto bv = view_borrowed(bucket_it->second.primary.image, bucket_it->second.primary.view_memos,
-                                        bucket_it->second.primary.view_memo_pos, tex, bucket_it->second.primary.view_format, color_aspect);
-                store_sc(&bucket_it->second.primary.layout, bv, nullptr);
+            if (try_fast(bucket_it->primary)) {
+                auto bv = view_borrowed(bucket_it->primary.image, bucket_it->primary.view_memos,
+                                        bucket_it->primary.view_memo_pos, tex, bucket_it->primary.view_format, color_aspect);
+                store_sc(&bucket_it->primary.layout, bv, nullptr);
                 return bv;
             }
-            for (auto &extra : bucket_it->second.extra)
+            for (auto &extra : bucket_it->extra)
                 if (try_fast(extra))
                     return view_borrowed(extra.image, extra.view_memos, extra.view_memo_pos, tex, extra.view_format, color_aspect);
         }
@@ -2952,10 +2975,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if ((spans[0].size && entry.first->owned.overlaps(spans[0])) ||
             (spans[1].size && entry.first->owned.overlaps(spans[1])))
             producers.push_back(entry);
-    auto ds = depths.empty() ? depths.end() : depths.find(s.image);
+    auto *ds = depths.get(s.image);
     // The descriptor reads only levels and layers the depth target drew, in a shape its image can view.
     const auto depth_view = [&] {
-        const auto &target = ds->second;
+        const auto &target = *ds;
         const auto &info = target.image->info;
         const auto type = view_type(s);
         const auto flat = [](VkImageViewType t) { return t == VK_IMAGE_VIEW_TYPE_2D || t == VK_IMAGE_VIEW_TYPE_2D_ARRAY; };
@@ -2973,10 +2996,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 if (!target.planes.contains({mip, layer})) return false;
         return true;
     };
-    if (!offset_alias && ds != depths.end() && ds->second.image &&
+    if (!offset_alias && ds && ds->image &&
         (comparison || classify(tex).aspect == abi::ViewAspect::Depth) && depth_view()) {
-        if (queued && ds->second.reload) return {};
-        const auto &image = ds->second.image;
+        if (queued && ds->reload) return {};
+        const auto &image = ds->image;
         if (comparison) {
             // Shadow maps stay native: a scaled copy settles back with nearest texels that miss the
             // depth an offset compare reads. A pending draw may still create or write the copy.
@@ -2988,11 +3011,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 image->scaled.reset();
             }
         }
-        reload_reconciled(ds->second,true);
-        auto bv = view_borrowed(ds->second.image, ds->second.view_memos, ds->second.view_memo_pos,
-                                tex, ds->second.image->format, VK_IMAGE_ASPECT_DEPTH_BIT, !comparison);
-        bv.target_token = &ds->second;
-        if (drawn.size() <= 1 && matches(ds->second.layout, s)) store_sc(&ds->second.layout, bv, &ds->second);
+        reload_reconciled(*ds,true);
+        auto bv = view_borrowed(ds->image, ds->view_memos, ds->view_memo_pos,
+                                tex, ds->image->format, VK_IMAGE_ASPECT_DEPTH_BIT, !comparison);
+        bv.target_token = ds;
+        if (drawn.size() <= 1 && matches(ds->layout, s)) store_sc(&ds->layout, bv, ds);
         return bv;
     }
     VkFormat format = s.format == 0x13 ? VK_FORMAT_R32G32_SFLOAT : guest_format(s.format);
@@ -3014,28 +3037,28 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (s.aa || !supports_depth_comparison(format))
             throw std::invalid_argument("unsupported GX2 shadow texture comparison");
     }
-    auto rt = colors.empty() ? colors.end() : colors.find(s.image);
-    const bool rendered = !offset_alias && rt != colors.end() && rt->second.revision && !rt->second.reload;
+    auto *rt = colors.get(s.image);
+    const bool rendered = !offset_alias && rt && rt->revision && !rt->reload;
     const auto type = view_type(s);
     const bool array_slice_2d = rendered && type == VK_IMAGE_VIEW_TYPE_2D &&
-        rt->second.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
-        rt->second.image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) &&
-        s.width == rt->second.layout.width && s.height == rt->second.layout.height &&
-        uint32_t(tex.view_first_slice) < rt->second.image->info.layers &&
-        uint32_t(tex.view_first_mip) + std::max(1u, uint32_t(tex.view_num_mips)) <= rt->second.image->info.mips &&
-        rt->second.planes.contains({0, uint32_t(tex.view_first_slice)}) &&
-        rt->second.owned.contains(target_span(rt->second.layout, 0, uint32_t(tex.view_first_slice))) &&
+        rt->image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+        rt->image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa), 3u)) &&
+        s.width == rt->layout.width && s.height == rt->layout.height &&
+        uint32_t(tex.view_first_slice) < rt->image->info.layers &&
+        uint32_t(tex.view_first_mip) + std::max(1u, uint32_t(tex.view_num_mips)) <= rt->image->info.mips &&
+        rt->planes.contains({0, uint32_t(tex.view_first_slice)}) &&
+        rt->owned.contains(target_span(rt->layout, 0, uint32_t(tex.view_first_slice))) &&
         (tex.view_first_slice == 0 ||
-         level_addressing(s, 0).tile_mode == level_addressing(rt->second.layout, 0).tile_mode);
-    const bool color_shape = rendered && (type == rt->second.image->info.type || array_slice_2d ||
+         level_addressing(s, 0).tile_mode == level_addressing(rt->layout, 0).tile_mode);
+    const bool color_shape = rendered && (type == rt->image->info.type || array_slice_2d ||
         ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_3D) &&
-         rt->second.image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
-         rt->second.image->info.layers == (type == VK_IMAGE_VIEW_TYPE_CUBE ? 6u : uint32_t(s.depth))));
+         rt->image->info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+         rt->image->info.layers == (type == VK_IMAGE_VIEW_TYPE_CUBE ? 6u : uint32_t(s.depth))));
     // Without a mip allocation the descriptor can only expose the producer's backing.
     const auto requested_end = s.mipmaps && s.mipmap_size
         ? std::min<uint64_t>(s.mip_levels,uint64_t(tex.view_first_mip) + std::max(1u,uint32_t(tex.view_num_mips))) : 1;
     const auto covers_levels = [&] {
-        const auto &target = rt->second;
+        const auto &target = *rt;
         if (requested_end > target.image->info.mips) return false;
         if (!s.mipmaps || !s.mipmap_size) return true;
         for (uint32_t level = tex.view_first_mip; level < requested_end; ++level) {
@@ -3045,48 +3068,48 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         return true;
     };
     const bool color_pixels = color_shape && covers_levels() &&
-        ((s.format & 63) == 0x1b) == ((rt->second.layout.format & 63) == 0x1b) &&
-        (format == rt->second.image->format || format == rt->second.image->info.alternate);
+        ((s.format & 63) == 0x1b) == ((rt->layout.format & 63) == 0x1b) &&
+        (format == rt->image->format || format == rt->image->info.alternate);
     if (color_pixels && type == VK_IMAGE_VIEW_TYPE_2D && !s.aa) {
-        if (auto alias = textures.find(s.image); alias != textures.end()) {
+        if (auto *alias = textures.get(s.image)) {
             auto check_alias = [&](const Cached &entry) -> bool {
-                return entry.revision == rt->second.revision && entry.image &&
+                return entry.revision == rt->revision && entry.image &&
                     entry.image->info.block_view == format &&
                     entry.image->extent.width == 4u*s.width && entry.image->extent.height == 4u*s.height;
             };
-            if (check_alias(alias->second.primary))
-                return view_borrowed(alias->second.primary.image, alias->second.primary.view_memos,
-                                     alias->second.primary.view_memo_pos, tex, format, color_aspect, !comparison);
-            for (auto &extra : alias->second.extra)
+            if (check_alias(alias->primary))
+                return view_borrowed(alias->primary.image, alias->primary.view_memos,
+                                     alias->primary.view_memo_pos, tex, format, color_aspect, !comparison);
+            for (auto &extra : alias->extra)
                 if (check_alias(extra))
                     return view_borrowed(extra.image, extra.view_memos, extra.view_memo_pos, tex, format, color_aspect, !comparison);
         }
     }
-    if (color_pixels && (type == rt->second.image->info.type || array_slice_2d) &&
-        rt->second.image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa),3u)) &&
-        s.width == rt->second.layout.width && s.height == rt->second.layout.height &&
-        (s.depth <= rt->second.image->info.layers || type == VK_IMAGE_VIEW_TYPE_3D)) {
-        auto bv = view_borrowed(rt->second.image, rt->second.view_memos, rt->second.view_memo_pos,
+    if (color_pixels && (type == rt->image->info.type || array_slice_2d) &&
+        rt->image->info.samples == VkSampleCountFlagBits(1u << std::min(uint32_t(s.aa),3u)) &&
+        s.width == rt->layout.width && s.height == rt->layout.height &&
+        (s.depth <= rt->image->info.layers || type == VK_IMAGE_VIEW_TYPE_3D)) {
+        auto bv = view_borrowed(rt->image, rt->view_memos, rt->view_memo_pos,
                                 tex, format, color_aspect, !comparison);
-        bv.target_token = &rt->second;
-        if (drawn.size() <= 1 && matches(rt->second.layout, s)) store_sc(&rt->second.layout, bv, &rt->second);
+        bv.target_token = rt;
+        if (drawn.size() <= 1 && matches(rt->layout, s)) store_sc(&rt->layout, bv, rt);
         return bv;
     }
     float scale = 1;
     ImagePtr crop;
     if (queued || scaled_crop) {
         const bool simple = color_pixels && !comparison && type == VK_IMAGE_VIEW_TYPE_2D && !s.aa &&
-            rt->second.image->info.samples == VK_SAMPLE_COUNT_1_BIT && rt->second.image->info.mips == 1 &&
-            rt->second.image->info.layers == 1 && !is_block_compressed(s.format);
+            rt->image->info.samples == VK_SAMPLE_COUNT_1_BIT && rt->image->info.mips == 1 &&
+            rt->image->info.layers == 1 && !is_block_compressed(s.format);
         if (scaled_crop && simple) {
-            const auto &source = rt->second.image;
+            const auto &source = rt->image;
             crop = scaled_source(source, {color_aspect,0,1,0,1});
             if (crop) scale = source->scaled->scale;
             else if (queued) return {}; // The pending draw can create the first scaled copy.
         }
         if (queued) {
             if (!simple) return {};
-            queued->from = crop ? crop : rt->second.image;
+            queued->from = crop ? crop : rt->image;
         }
     }
     const bool compressed = is_block_compressed(s.format);
@@ -3118,10 +3141,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     }
     // Keep the producer's encoding through the resolve. The sampled view
     // below selects the descriptor's UNORM or sRGB interpretation.
-    const auto storage_format = color_pixels ? rt->second.image->format : format;
+    const auto storage_format = color_pixels ? rt->image->format : format;
     const auto mips = info_for(s,storage_format,sampled,aspect).mips;
     // A level-zero copy and a later sample of a full mip chain can share the guest descriptor.
-    const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->second.image->info.mips) : mips;
+    const auto stored_mips = bc_alias ? 1u : color_pixels ? std::min(mips,rt->image->info.mips) : mips;
     // The guest surface usage determines the tile order even for shadow samplers.
     const bool depth_order = comparison && (s.use & 4);
     auto &bucket = textures[s.image];
@@ -3307,7 +3330,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         changed |= bool(cached.guest);
         cached.guest.reset();
     } else if (gpu_pixels) {
-        changed |= cached.revision != rt->second.revision || bool(cached.guest);
+        changed |= cached.revision != rt->revision || bool(cached.guest);
         cached.guest.reset();
     } else if (!cached.guest) {
         cached.guest = std::make_unique<GuestWatch>(writes,s,mips,frame);
@@ -3329,7 +3352,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         info.mips = stored_mips;
         if (bc_alias && !decode_bc && device.compatible_views && info.type == VK_IMAGE_VIEW_TYPE_2D &&
             !(info.extent.width % 4) && !(info.extent.height % 4)) {
-            const auto block = rt->second.image->format;
+            const auto block = rt->image->format;
             const uint64_t bv_key = (uint64_t(uint32_t(info.format)) << 32) | uint32_t(block);
             auto [bv_it, bv_inserted] = block_view_cache.try_emplace(bv_key, false);
             if (bv_inserted && (device.optimal_features(block) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
@@ -3351,7 +3374,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         if (color_pixels) {
             // CP targets can have fewer levels and a smaller logical extent
             // than the sampled descriptor. Expose only the copied pixels.
-            const auto &source = *rt->second.image;
+            const auto &source = *rt->image;
             info.extent.width = std::min(info.extent.width,source.extent.width);
             info.extent.height = std::min(info.extent.height,source.extent.height);
             if (scale != 1) {
@@ -3390,11 +3413,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                    VkImageAspectFlagBits(aspect),info.layers,t.guest))
                 throw std::logic_error("texel pipe rejected a covered transcode");
         } else if (bc_alias) {
-            copy_bc_blocks(device, recorder, rt->second.image, image, s.format, decode_bc ? &bc : nullptr);
+            copy_bc_blocks(device, recorder, rt->image, image, s.format, decode_bc ? &bc : nullptr);
         } else if (queued) {
             queued->to = image;
         } else if (color_pixels) {
-            copy_pixels(crop ? crop : rt->second.image,image);
+            copy_pixels(crop ? crop : rt->image,image);
         } else {
             // The GPU texel pipe loads the levels it covers. Host copies stay for the rest.
             const auto gpu_level = gpu_guest_upload(device) && !decode_bc && !compressed
@@ -3550,11 +3573,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         }
         cached.layout = s;
         cached.depth_order = depth_order;
-        cached.revision = gpu_pixels ? rt->second.revision : alias_revision;
+        cached.revision = gpu_pixels ? rt->revision : alias_revision;
         cached.levels = by_level ? gpu_levels : ~0u;
     }
     cached.view_format = format;
-    cached.no_overlap_epoch = (!comparison && drawn.empty() && ds == depths.end() && rt == colors.end() &&
+    cached.no_overlap_epoch = (!comparison && drawn.empty() && !ds && !rt &&
                                !gpu_pixels && !reinterpret) ? target_coverage_epoch : 0;
     cached.frame = frame;
     cached.invalidated = false;
@@ -3932,9 +3955,16 @@ std::vector<TextureSpan> Resources::Intervals::parts(TextureSpan within) const {
     return out;
 }
 
+void Resources::SurfaceIndex::clear() {
+    for (const auto &entry : entries) pages.remove_flag_range(entry.start,entry.end-entry.start,kind);
+    entries.clear();
+    prefix_max_end.clear();
+}
+
 void Resources::SurfaceIndex::insert(const Surface &s, const TargetWatch *watch) {
     auto add = [&](uint32_t start, uint32_t size, unsigned plane) {
         if (!size) return;
+        pages.add_flag_range(start,size,kind);
         const uint64_t end = uint64_t(start) + size;
         auto it = std::ranges::lower_bound(entries, start, {}, &Entry::start);
         const size_t idx = size_t(it - entries.begin());
@@ -3958,6 +3988,7 @@ void Resources::SurfaceIndex::erase(const Surface &s) {
         auto it = std::ranges::lower_bound(entries, start, {}, &Entry::start);
         for (; it != entries.end() && it->start == start; ++it) {
             if (it->key == s.image && it->end == end) {
+                pages.remove_flag_range(start,size,kind);
                 const size_t idx = size_t(it - entries.begin());
                 entries.erase(it);
                 prefix_max_end.erase(prefix_max_end.begin() + ptrdiff_t(idx));
@@ -3984,7 +4015,7 @@ void Resources::SurfaceIndex::replace(const Target &old, const Surface &next,
 
 void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &keys) const {
     keys.clear();
-    if (entries.empty()) return;
+    if (entries.empty() || !pages.range_has_flag(range.addr,range.size,kind)) return;
     const uint64_t addr = range.addr;
     const uint64_t end = addr + range.size;
     auto pit = std::ranges::upper_bound(prefix_max_end, addr);
@@ -4008,7 +4039,7 @@ void Resources::invalidate(uint32_t address, uint32_t bytes) {
         for (auto &extra : bucket.extra) mark(extra);
     };
     if (!bytes) {
-        for (auto &[key,bucket] : textures) invalidate_bucket(bucket);
+        for (auto &[key,bucket] : textures) invalidate_bucket(*bucket);
         return;
     }
     texture_index.find({address,bytes},changed_textures);
@@ -4162,11 +4193,11 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
     }
     bool kept_scanned = false;
     for (auto [targets,keep] : {std::pair{&colors,keep_color},std::pair{&depths,keep_depth}})
-        if (auto it = targets->find(keep); it != targets->end()) {
-            for (auto span : surface_spans(it->second.layout))
+        if (auto *target = targets->get(keep)) {
+            for (auto span : surface_spans(target->layout))
                 if (const auto within = intersect(span,range); within.size)
-                    for (auto part : it->second.owned.parts(within)) record_baseline(part);
-            if (it->second.guest) it->second.guest->refresh(range,baseline.get(),&kept_scanned);
+                    for (auto part : target->owned.parts(within)) record_baseline(part);
+            if (target->guest) target->guest->refresh(range,baseline.get(),&kept_scanned);
         }
     // Other targets compare the rest of a shared page against the baseline, so bytes the kept target does not
     // own, written onto pages they still own, must be current in it.
@@ -4210,8 +4241,8 @@ bool Resources::fill_depth_words(const Surface &s, TextureSpan span, uint32_t wo
     submission_draw();
     bool scanned = false;
     const auto &cpu = cpu_writes_after_gpu(span,&scanned);
-    const auto it = depths.find(s.image);
-    auto *watch = it == depths.end() ? nullptr : it->second.guest.get();
+    const auto *it = depths.get(s.image);
+    auto *watch = !it ? nullptr : it->guest.get();
     const auto *plane = watch ? &watch->planes[0] : nullptr;
     const bool tracked = plane && plane->tracked && plane->guest.addr <= span.addr &&
         uint64_t(span.addr)+span.size <= uint64_t(plane->guest.addr)+plane->guest.size;
@@ -4268,7 +4299,7 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
     const bool scanned = guest_changed(span.addr,span.size,0,s.image,true);
     cpu_claims.push_back(span);
     if (target.guest && !layer && complete)
-        depth_clears.insert_or_assign(s.image,DepthClear{span.size,word,target.revision,target.guest});
+        depth_clears[s.image] = {span.size,word,target.revision,target.guest};
     else if (!layer)
         depth_clears.erase(s.image);
     if (latte::current_submission()) record_baseline(span,scanned);
@@ -4278,17 +4309,18 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
 void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     bump_batch();
     clear_target_mru();
-    auto in_bucket = [&](const auto &kv) { return overlaps(kv.second.layout,address,bytes); };
-    std::erase_if(depth_clears,[&](const auto &entry) {
+    page_table.reset_dynamic(address,bytes);
+    auto in_bucket = [&](uint32_t, const Target &target) { return overlaps(target.layout,address,bytes); };
+    depth_clears.erase_if([&](const auto &entry) {
         return overlaps(entry.first,entry.second.size,address,bytes);
     });
-    std::erase_if(recent_watches,[&](const auto &entry) {
+    recent_watches.erase_if([&](const auto &entry) {
         return std::ranges::any_of(entry.second.watch->planes,[&](const auto &plane) {
             return overlaps(plane.guest.addr,plane.guest.size,address,bytes);
         });
     });
     for (auto it = textures.begin(); it != textures.end(); ) {
-        auto &bucket = it->second;
+        auto &bucket = *it->second;
         std::erase_if(bucket.extra,[&](const Cached &c) {
             if (!overlaps(c.layout,address,bytes)) return false;
             texture_index.erase(c.layout);
@@ -4307,14 +4339,10 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
             ++it;
         }
     }
-    auto superseded = [&](const auto &entry) {
-        const auto &target = entry.second;
-        return in_bucket(entry) && (!target.saved_hash || target.saved_hash != guest_contents(target.layout));
-    };
     auto discard = [&](auto &targets, SurfaceIndex &index) {
-        const size_t erased = std::erase_if(targets,[&](const auto &entry) {
-            if (!superseded(entry)) return false;
-            index.erase(entry.second.layout);
+        const size_t erased = targets.erase_if([&](uint32_t key, const Target &target) {
+            if (!in_bucket(key,target) || (target.saved_hash && target.saved_hash == guest_contents(target.layout))) return false;
+            index.erase(target.layout);
             return true;
         });
         if (erased) {
@@ -4322,19 +4350,16 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
             clear_target_mru();
         }
         for (auto &[key,target] : targets)
-            if (overlaps(target.layout,address,bytes) && target.guest) target.guest->refresh();
+            if (overlaps(target->layout,address,bytes) && target->guest) target->guest->refresh();
     };
     discard(colors,color_index);
     discard(depths,depth_index);
-    std::erase_if(previous_colors, in_bucket);
-    std::erase_if(previous_depths, in_bucket);
-    const size_t geom_erased = std::erase_if(geometry, [&](const auto &entry) {
-        const auto &key = entry.first;
+    previous_colors.erase_if(in_bucket);
+    previous_depths.erase_if(in_bucket);
+    geometry.erase_if([&](const GeometryKey &key, Geometry &entry) {
         if (!overlaps(key.address,key.size,address,bytes)) return false;
-        const size_t n = geometry_upload_bytes(key,entry.second.binding);
-        geometry_bytes -= std::min(geometry_bytes, n);
+        release_geometry(key,entry);
         return true;
     });
-    if (geom_erased) geom_cache = {};
 }
 }

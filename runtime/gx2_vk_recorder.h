@@ -210,6 +210,8 @@ public:
     void enter_guest_thread(const std::function<void()> &finish);
     uint64_t finish(bool wait);
     bool is_recording() const { return recording; }
+    // Like descriptors, streamed slices expire when their command slot is submitted or discarded.
+    uint64_t upload_epoch() const { return recording ? desc_epoch : 0; }
     Activity take_activity();
     void clear(const ImagePtr &image, const std::array<float, 4> &rgba);
     void upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint32_t pitch_pixels);

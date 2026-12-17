@@ -562,13 +562,19 @@ check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< depth-clear-submission-order
 	RECOMP_VK_VALIDATION=1 $< depth-copy-shared-page
 	RECOMP_VK_VALIDATION=1 $< geometry-rewrites
+	RECOMP_VK_VALIDATION=1 $< geometry-tracking
 	RECOMP_VK_VALIDATION=1 $< geometry-key-hash
 	RECOMP_VK_VALIDATION=1 $< depth-allocation-failure
 
 .PHONY: check-hash
 check: check-hash
-check-hash: $(BUILD)/hash_test
+check-hash: $(BUILD)/hash_test $(BUILD)/gx2_page_table_test
 	$(BUILD)/hash_test
+	$(BUILD)/gx2_page_table_test
+
+$(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_page_table.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $<
 
 .PHONY: check-surface
 check: check-surface
@@ -618,7 +624,7 @@ check-clean-stale:
 check-harness-scorecard:
 	python3 harness_scorecard_test.py
 
-$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h ../runtime/host_workers.h
+$(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/gx2_page_table.h ../runtime/runtime.h ../runtime/host_workers.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ hash_test.cpp -lpthread
 

@@ -52,7 +52,8 @@ struct Chunk {
             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO;
-        const bool cached = read || (batch_writes && device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        const bool cached = read || (batch_writes && device.hardware.is_uma);
+        if (batch_writes && device.hardware.is_uma) alloc.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         alloc.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
                       (cached ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
         VmaAllocationInfo mapping{};

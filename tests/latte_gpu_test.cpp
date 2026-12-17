@@ -8627,7 +8627,141 @@ void geometry_rewrites() {
     ram[still+still_length-1] ^= 1;
     resources.bump_batch();
     assert(resources.geometry_data(still_key,still_bytes).address != cached.address);
+    assert(recorder.take_activity().upload_bytes == 2*(still_length+rewritten_length));
     recorder.finish(true);
+}
+
+void geometry_tracking() {
+    using namespace gx2::vk;
+    using gx2::PageKind;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    auto &pages = resources.guest_page_table();
+    constexpr GeometryKey small{0x20000,128}, large{0x22000,16384};
+    constexpr GeometryKey small_indices{0x21000,64,16}, large_indices{0x26000,16384,4096};
+    gx2::WriteTracker probe;
+    const bool trackable = probe.track({small.address,small.size});
+    if (trackable) probe.untrack({small.address,small.size});
+    auto vertex = [&](GeometryKey key) {
+        return resources.geometry_data(key,std::as_bytes(std::span(ram+key.address,key.size)));
+    };
+    unsigned assembled = 0;
+    auto indices = [&](GeometryKey key) {
+        return resources.index_data(key,[&] {
+            ++assembled;
+            ConvertedIndices result;
+            result.data.resize(key.count);
+            std::memcpy(result.data.data(),ram+key.address,key.size);
+            return result;
+        });
+    };
+    resources.begin_batch();
+    const auto v0 = vertex(small), v1 = vertex(large);
+    const auto i0 = indices(small_indices), i1 = indices(large_indices);
+    assert(i0.owner && i1.owner && assembled == 2);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == small.size+large.size+small_indices.size+large_indices.size);
+    const bool tracked = pages.range_has_flag(small.address,1,PageKind::StaticGeom);
+    assert(tracked == trackable);
+    for (auto k : {small,large,small_indices,large_indices})
+        assert(pages.range_has_flag(k.address,k.size,PageKind::StaticGeom) == tracked);
+    for (int pass = 0; pass < 4; ++pass) {
+        resources.next_frame();
+        const auto before = resources.geometry_stats();
+        resources.begin_batch();
+        const auto swept = resources.geometry_stats();
+        if (tracked) assert(swept.scans == before.scans+1);
+        assert(vertex(small).address == v0.address && vertex(large).address == v1.address);
+        assert(indices(small_indices).slice.address == i0.slice.address && indices(large_indices).slice.address == i1.slice.address);
+        const auto after = resources.geometry_stats();
+        if (tracked) assert(after.hashed_bytes == before.hashed_bytes && after.scans == swept.scans);
+        assert(assembled == 2 && after.entries == 4);
+        recorder.finish(true);
+        assert(!recorder.take_activity().upload_bytes);
+    }
+    const auto before = resources.geometry_stats();
+    ram[small.address+small.size] ^= 1;
+    resources.bump_batch();
+    assert(vertex(small).address == v0.address && vertex(large).address == v1.address);
+    if (tracked) assert(resources.geometry_stats().hashed_bytes == before.hashed_bytes+small.size);
+    assert(!recorder.take_activity().upload_bytes);
+
+    // Keep the vertex extent fixed. The selected corner alternates, and every third triangle is degenerate.
+    Raster raster(device,recorder,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    constexpr GeometryKey moving{0x30000,32}, order{0x31000,12,3,4,1};
+    state.primitive_restart_enable = false;
+    state.attrib_buffers[0] = {moving.address,moving.size,8};
+    auto &surface = state.color_buffers[0].surface;
+    auto image = resources.color(surface).image;
+    assert(pages.range_has_flag(surface.image,surface.image_size,PageKind::ColorTarget));
+    uint64_t streamed_hashes = 0;
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        const bool visible = pass%3 != 2;
+        std::memcpy(ram+moving.address,ram+positions+8,8);
+        std::memcpy(ram+moving.address+8,ram+positions+8,8);
+        std::memcpy(ram+moving.address+16,ram+positions+8,16);
+        if (visible) std::memcpy(ram+moving.address+8*(pass%2),ram+positions,8);
+        const uint32_t corners[]{pass%2,2,3};
+        std::memcpy(ram+order.address,corners,sizeof corners);
+        resources.next_frame();
+        resources.begin_batch();
+        recorder.clear(image,{1,0,0,1});
+        resources.written(surface);
+        if (!pass) vertex({moving.address,16}); // A second key holds a watch on the same page.
+        raster.draw(state,4,3,1,order.address,0,1);
+        raster.flush();
+        if (pass >= 2) {
+            const auto stats = resources.geometry_stats();
+            assert(stats.entries == before.entries && stats.bytes == before.bytes);
+            assert(pages.is_dynamic(moving.address) && pages.is_dynamic(order.address));
+            assert(!pages.range_has_flag(moving.address,0x2000,PageKind::StaticGeom));
+            if (pass == 2) streamed_hashes = stats.hashed_bytes;
+            assert(stats.hashed_bytes == streamed_hashes);
+            const auto v = vertex(moving);
+            const auto i = indices(order);
+            assert(!i.owner && i.slice.buffer && indices(order).slice.address == i.slice.address);
+            assert(vertex(moving).address == v.address && assembled == 2);
+        }
+        expect_rgba(recorder.readback(image),visible ? std::array<uint8_t,4>{0,255,0,255}
+                                                   : std::array<uint8_t,4>{255,0,0,255});
+    }
+    // A resource batch may outlive the command slot that held a streamed slice.
+    recorder.take_activity();
+    vertex(moving);
+    assert(!indices(order).owner && assembled == 3);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == moving.size+order.size);
+    if (tracked) {
+        assert(probe.track({moving.address,0x2000}));
+        probe.untrack({moving.address,0x2000});
+    }
+    const std::array<uint8_t,12> immediate{0,0,0,1,0,0,0,2,0,0,0,3};
+    recorder.clear(image,{1,0,0,1});
+    resources.written(surface);
+    raster.draw(state,4,3,1,0,0,1,false,immediate);
+    raster.flush();
+    assert(!recorder.take_activity().upload_bytes);
+    expect_rgba(recorder.readback(image),{0,255,0,255});
+    resources.bucket_acquired(moving.address,0x2000);
+    assert(!pages.is_dynamic(moving.address) && !pages.is_dynamic(order.address));
+    auto depth = fixture_surface(0x33000,0x0e);
+    resources.depth(depth);
+    gx2::Texture texture{};
+    texture.surface = fixture_surface(0x36000);
+    texture.view_num_mips = texture.view_num_slices = 1;
+    resources.sample(texture);
+    recorder.finish(true);
+    assert(pages.range_has_flag(depth.image,1,PageKind::DepthTarget));
+    assert(pages.range_has_flag(texture.surface.image,1,PageKind::Texture));
+    resources.bucket_acquired(0x33000,0x4000);
+    assert(!pages.range_has_flag(depth.image,1,PageKind::DepthTarget));
+    assert(!pages.range_has_flag(texture.surface.image,1,PageKind::Texture));
+    std::printf("geometry-tracking: %s, streaming verified\n",tracked ? "clean epoch hits" : "hash fallback");
 }
 
 void sparse_color_exports(latte::Processor &cp) {
@@ -9844,7 +9978,8 @@ void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
     constexpr gx2::TextureSpan gap{base+page,page}, separate{base+3*page,page};
-    gx2::WriteTracker tracker, other;
+    gx2::GuestPageTable pages;
+    gx2::WriteTracker tracker(nullptr,&pages), other;
     if (!tracker.track(gap)) {
         std::puts("tracked-page-ranges: asynchronous write tracking unavailable");
         return;
@@ -9920,6 +10055,16 @@ void tracked_page_ranges() {
     assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Image);
     tracker.untrack(prefix);
     assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Image);
+    // A batch sweep rearms a shared page on behalf of every watch.
+    pages.add_flag_range(image.addr,image.size,gx2::PageKind::StaticGeom);
+    tracker.baseline_pages()[image.addr/page] = 1;
+    MEM(image.addr)[0] ^= 1;
+    assert(tracker.sync_tracked_static_pages());
+    assert(!tracker.baseline_pages()[image.addr/page]);
+    assert(pages.page_dirty_epoch(image.addr) == tracker.page_epoch(image.addr));
+    assert(pages.page_dirty_epoch(image.addr) > seen[0]);
+    assert(gx2::texture_writes(tracker,image,{},seen) == Dirty::Edges);
+    assert(gx2::texture_writes(tracker,image,{},seen) == Dirty::Clean);
     tracker.close();
     assert(gx2::texture_writes(tracker,image,gap,split) == Dirty::Image);
 #endif
@@ -11927,6 +12072,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
             else if (name == "geometry-rewrites") { geometry_uploads(); geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
+            else if (name == "geometry-tracking") geometry_tracking();
             else if (name == "geometry-key-hash") geometry_key_hash();
 #ifdef GX2_TEST_WRAP_PIPELINE
             else if (name == "small-target-tiling") small_target_tiling();
