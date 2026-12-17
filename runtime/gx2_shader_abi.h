@@ -26,7 +26,7 @@ inline constexpr uint32_t kConversionSourceBinding = 0;
 inline constexpr uint32_t kConversionDestBinding = 1;
 
 // Bindless capacity targets and minimum required device limits.
-inline constexpr uint32_t kTargetBindlessImages = 4096;
+inline constexpr uint32_t kTargetBindlessImages = 16384;
 inline constexpr uint32_t kTargetBindlessSamplers = 1024;
 inline constexpr uint32_t kMinBindlessSlots = 64;
 
@@ -53,6 +53,7 @@ static_assert(kTargetBindlessSamplers <= (1u << kPushSamplerBits));
 
 // Fixed record byte strides and stage limits.
 inline constexpr uint32_t kPushConstantsSize = 64;
+inline constexpr uint32_t kGraphicsPushConstantsSize = 80;
 inline constexpr uint32_t kStageDataStride = 96;
 inline constexpr uint32_t kBlockRefStride = 16;
 inline constexpr uint32_t kTextureRecordStride = 48;
@@ -322,6 +323,12 @@ struct alignas(8) PushConstants {
     uint32_t reserved[2]{};
 };
 
+struct GraphicsPushConstants {
+    PushConstants base{};
+    DeviceAddressWords vs_alu_constants{};
+    DeviceAddressWords ps_alu_constants{};
+};
+
 struct alignas(16) StageData {
     DeviceAddressWords alu_constants{};
     DeviceAddressWords blocks{};
@@ -495,6 +502,11 @@ static_assert(offsetof(PushConstants, start_instance) == 48);
 static_assert(offsetof(PushConstants, copy_image_slot) == 52);
 static_assert(offsetof(PushConstants, reserved) == 56);
 static_assert(sizeof(PushConstants::reserved) == 8);
+static_assert(std::is_standard_layout_v<GraphicsPushConstants> && std::is_trivially_copyable_v<GraphicsPushConstants>);
+static_assert(sizeof(GraphicsPushConstants) == kGraphicsPushConstantsSize);
+static_assert(offsetof(GraphicsPushConstants, base) == 0);
+static_assert(offsetof(GraphicsPushConstants, vs_alu_constants) == 64);
+static_assert(offsetof(GraphicsPushConstants, ps_alu_constants) == 72);
 
 static_assert(std::is_standard_layout_v<StageData> && std::is_trivially_copyable_v<StageData>);
 static_assert(sizeof(StageData) == kStageDataStride && alignof(StageData) == 16);

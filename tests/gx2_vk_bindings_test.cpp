@@ -347,8 +347,17 @@ void check_bindless(Device &device, Recorder &recorder) {
     };
     auto old = make_slots({1, 0, 0, 1});
     auto blue = make_slots({0, 0, 1, 1});
+    auto &heap = device.descriptors();
+    const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto raw = heap.acquire_image_slot(source->view,layout,recorder);
     probe.record(recorder, 0, old, blue);
     auto held = recorder.submit(probe.gate, {}, 1);
+    heap.mark_image_slot_used(raw,held);
+    heap.release_image_slot(raw);
+    heap.collect(device.completed());
+    const auto next = heap.acquire_image_slot(source->view,layout,recorder);
+    if (next == raw) throw std::runtime_error("persistent image slot retired before its timeline");
+    heap.release_image_slot(next);
     auto old_image = old[0]->index, old_sampler = old[1]->index;
     old = {};
     auto newer = make_slots({0, 1, 0, 1});

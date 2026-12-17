@@ -835,10 +835,13 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
         state.colors[0].mask = 15;
         pipeline = PipelineFactory(device).build(state,it->second.vs,it->second.ps).pipeline;
     }
-    auto src = from->subview(from->format,VK_IMAGE_VIEW_TYPE_2D,source_range);
+    Image::ViewSlots *slots;
+    auto src = from->subview(from->format,VK_IMAGE_VIEW_TYPE_2D,source_range,0,0x00010203u,&slots);
     const auto layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    auto source = device.descriptors().image(src,layout,from,recorder);
-    recorder.bind_graphics(std::span(&source,1));
+    auto source = recorder.use_slot(abi::kBindlessImageBinding,slots->read);
+    if (source == Bindings::kInvalidSlot)
+        source = device.descriptors().acquire_image_slot(src,layout,recorder,&slots->read);
+    recorder.bind_graphics_bindless();
     recorder.retain(pipeline);
     recorder.queue_image_access(from,source_range,layout,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     recorder.image_access(to,dest_range,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -853,7 +856,7 @@ void Resources::expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t 
     info.layerCount = info.colorAttachmentCount = 1;
     info.pColorAttachments = &color;
     abi::PushConstants push{};
-    push.copy_image_slot = source->index;
+    push.copy_image_slot = source;
     // Descriptor acquisition may submit the old command buffer under pressure.
     auto cmd = recorder.commands();
     device.cmd_begin_rendering(cmd,&info);
@@ -2577,20 +2580,22 @@ void Resources::reload_stream(std::span<const TextureSpan> ranges) {
 
 VkImageView Resources::resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos,
                                     VkFormat format, VkImageViewType vtype, VkImageSubresourceRange sub,
-                                    uint32_t swizzle) {
-    if (memos[0].matches(format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
-                         sub.baseArrayLayer, sub.layerCount, swizzle))
-        return memos[0].handle;
-    if (memos[1].matches(format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
-                         sub.baseArrayLayer, sub.layerCount, swizzle))
-        return memos[1].handle;
+                                    uint32_t swizzle, Image::ViewSlots **slots) {
+    for (auto &memo : memos) {
+        if (!memo.matches(format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
+                          sub.baseArrayLayer, sub.layerCount, swizzle)) continue;
+        if (slots) *slots = memo.slots;
+        return memo.handle;
+    }
     // Identity views of a color target can be rebound for drawing in either UNORM or sRGB.
     const bool attachment = (i->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && format == i->info.alternate;
     const VkImageUsageFlags usage = ((format == i->format || attachment) && sub.aspectMask == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
-    const VkImageView h = i->subview(format, vtype, sub, usage, swizzle);
+    Image::ViewSlots *cached;
+    const VkImageView h = i->subview(format, vtype, sub, usage, swizzle, &cached);
+    if (slots) *slots = cached;
     memos[pos++ & 1u] = {format, vtype, sub.aspectMask, sub.baseMipLevel, sub.levelCount,
-                         sub.baseArrayLayer, sub.layerCount, swizzle, h};
+                         sub.baseArrayLayer, sub.layerCount, swizzle, h, cached};
     return h;
 }
 
@@ -2605,8 +2610,9 @@ BorrowedView Resources::view_borrowed(const ImagePtr &i, std::array<ViewMemo, 2>
     if (vtype == VK_IMAGE_VIEW_TYPE_2D) sub.layerCount = 1;
     if (vtype == VK_IMAGE_VIEW_TYPE_CUBE) sub.layerCount = 6;
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
-    const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle);
-    return {&i, h, sub, format};
+    Image::ViewSlots *slots;
+    const VkImageView h = resolve_view(i, memos, pos, format, vtype, sub, swizzle, &slots);
+    return {&i, h, sub, format, nullptr, slots};
 }
 
 TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format, VkImageAspectFlags aspect,
@@ -2621,7 +2627,8 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
     const uint32_t swizzle = allow_swizzle ? component_swizzle(t.surface.format, t.component_map) : 0x00010203u;
     const VkImageUsageFlags usage = (format == i->format && aspect == i->info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
-    return {i, i->subview(format, vtype, sub, usage, swizzle), sub, format};
+    Image::ViewSlots *slots;
+    return {i, i->subview(format, vtype, sub, usage, swizzle, &slots), sub, format, slots};
 }
 
 abi::ViewClass Resources::classify(const Texture &tex) const {
@@ -2649,10 +2656,10 @@ abi::ViewClass Resources::classify(const Texture &tex) const {
 BorrowedView Resources::dummy_fast(abi::ViewClass type) {
     const uint32_t packed = type.pack();
     if (auto it = dummy_views.find(packed); it != dummy_views.end())
-        return {&it->second.image, it->second.view, it->second.range, it->second.format};
+        return {&it->second.image, it->second.view, it->second.range, it->second.format, nullptr, it->second.image->primary_slots};
     (void)dummy(type);
     const auto &v = dummy_views.at(packed);
-    return {&v.image, v.view, v.range, v.format};
+    return {&v.image, v.view, v.range, v.format, nullptr, v.image->primary_slots};
 }
 
 TextureView Resources::dummy(abi::ViewClass type) {
@@ -2688,7 +2695,7 @@ TextureView Resources::dummy(abi::ViewClass type) {
         VkClearDepthStencilValue zero{};
         vkCmdClearDepthStencilImage(recorder.commands(),image->handle,layout,&zero,1,&range);
     }
-    return dummy_views.emplace(type.pack(), TextureView{image,image->view,range,info.format}).first->second;
+    return dummy_views.emplace(type.pack(), TextureView{image,image->view,range,info.format,image->primary_slots}).first->second;
 }
 
 Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem,&page_table) {
@@ -3224,14 +3231,14 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
         (!sc.rt_target || !sc.rt_target->reload) &&
         (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
-        return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target};
+        return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots};
     }
     auto store_sc = [&](const Surface *layout_ptr, const BorrowedView &bv, Target *rt_ptr) {
         std::array<uint32_t, 16> hdr{};
         std::memcpy(hdr.data(), &s, sizeof(hdr));
         sc = {sample_cache_epoch, hdr, tex.view_first_mip.raw, tex.view_num_mips.raw,
               tex.view_first_slice.raw, tex.view_num_slices.raw, tex.component_map.raw, comparison,
-              layout_ptr, bv.owner, rt_ptr, bv.view, bv.range, bv.format};
+              layout_ptr, bv.owner, rt_ptr, bv.view, bv.range, bv.format, bv.slots};
     };
     if (!comparison) {
         if (auto *bucket_it = textures.get(s.image)) {
@@ -3911,7 +3918,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
 
 TextureView Resources::sample(const Texture &tex, bool comparison) {
     auto bv = sample_fast(tex, comparison);
-    return {*bv.owner, bv.view, bv.range, bv.format};
+    return {*bv.owner, bv.view, bv.range, bv.format, bv.slots};
 }
 
 bool Resources::gpu_upload(const Surface &s, uint32_t mip, uint32_t slice, const ImagePtr &image,
@@ -4016,12 +4023,16 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
         ? 0x00010203u : component_swizzle(texture.surface.format, texture.component_map);
     const VkImageUsageFlags usage = (format == info.format && range.aspectMask == info.aspects && swizzle == 0x00010203u)
         ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT;
-    return {image,image->subview(format,view_type(texture.surface),range,usage,swizzle),range,format};
+    Image::ViewSlots *slots;
+    return {image,image->subview(format,view_type(texture.surface),range,usage,swizzle,&slots),range,format,slots};
 }
 Resources::Sampler::Sampler(Device &device, const VkSamplerCreateInfo &info) : device(device) {
     check(vkCreateSampler(device.logical(), &info, nullptr, &handle), "create Latte sampler");
 }
-Resources::Sampler::~Sampler() { vkDestroySampler(device.logical(), handle, nullptr); }
+Resources::Sampler::~Sampler() {
+    device.descriptors().release_sampler_slot(bindless_slot);
+    vkDestroySampler(device.logical(), handle, nullptr);
+}
 
 namespace {
 // The hardware does not permute the border color with the component map, though its 0 and 1 selectors
@@ -4124,7 +4135,7 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
                     uint32_t(linear_allowed) | (uint32_t(compare) << 1) | (uint32_t(is_int) << 2) | (1u << 3) | (3u << 4) |
                     anisotropy_bits,
                     border_bits, border_format};
-                hw_border = samplers.contains(probe);
+                hw_border = samplers->contains(probe);
             }
         }
     }
@@ -4143,9 +4154,8 @@ Resources::SamplerResolution Resources::resolve_sampler(const uint32_t words[3],
     return out;
 }
 
-std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey &key) {
-    if (last_sampler && key == last_sampler_key) return {last_sampler->handle, last_sampler};
-    auto &s = samplers[key];
+const std::shared_ptr<Resources::Sampler> &Resources::sampler_owner(const SamplerKey &key) {
+    auto &s = (*samplers)[key];
     if (!s) {
         const uint32_t mode = key.w0, lod = key.w1, mip_filter = mode >> 17 & 3;
         const bool linear_allowed = (key.flags & 1u) != 0;
@@ -4198,8 +4208,18 @@ std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey 
         }
         s = std::make_shared<Sampler>(device, ci);
     }
-    last_sampler_key = key;
-    last_sampler = s;
+    return s;
+}
+
+void Resources::retain_samplers() {
+    // Resources can die before the recorder drains. This covers pushed samplers too.
+    if (sampler_epoch == recorder.upload_epoch()) return;
+    recorder.retain(samplers);
+    sampler_epoch = recorder.upload_epoch();
+}
+
+std::pair<VkSampler, std::shared_ptr<void>> Resources::sampler(const SamplerKey &key) {
+    const auto &s = sampler_owner(key);
     return {s->handle, s};
 }
 

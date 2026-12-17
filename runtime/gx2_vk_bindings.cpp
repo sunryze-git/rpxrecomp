@@ -85,9 +85,11 @@ Bindings::Bindings(Device &dev, Capacity target) : Bindings(dev) {
     ai.pSetLayouts = &bindless;
     check(vkAllocateDescriptorSets(dev.logical(), &ai, &set), "allocate bindless set");
     for (size_t i = 0; i < entries.size(); ++i) {
+        persistent[i].resize(entries[i].descriptorCount);
         unused[i].reserve(entries[i].descriptorCount);
         for (uint32_t n = entries[i].descriptorCount; n; --n) unused[i].push_back(n - 1);
     }
+    retired.reserve(capacity.images + capacity.samplers);
     entries[0] = {abi::kConversionSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     entries[1] = {abi::kConversionDestBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     li.flags = 0;
@@ -102,13 +104,14 @@ Bindings::Bindings(Device &dev, Capacity target) : Bindings(dev) {
         check(vkCreateDescriptorSetLayout(dev.logical(), &li, nullptr, &fragment), "create fragment texture layout");
     }
     std::array layouts{bindless, fragment};
-    VkPushConstantRange push{stages, 0, sizeof(abi::PushConstants)};
+    VkPushConstantRange push{stages, 0, dev.graphics_push_constants_size};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = fragment ? 2 : 1;
     pli.pSetLayouts = layouts.data();
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &push;
     check(vkCreatePipelineLayout(dev.logical(), &pli, nullptr, &graphics), "create graphics pipeline layout");
+    push.size = abi::kPushConstantsSize;
     layouts[1] = conversion;
     pli.setLayoutCount = 2;
     check(vkCreatePipelineLayout(dev.logical(), &pli, nullptr, &compute), "create compute pipeline layout");
@@ -148,13 +151,131 @@ void Bindings::submitted(Batches &batch, uint64_t timeline) {
 }
 
 void Bindings::collect(uint64_t completed) {
-    Batches retired;
+    Batches completed_batches;
     std::lock_guard guard(lock);
     for (auto i = pending.begin(); i != pending.end();) {
         auto batch = i++;
-        if (batch->timeline <= completed) retired.splice(retired.end(), pending, batch);
+        if (batch->timeline <= completed) completed_batches.splice(completed_batches.end(), pending, batch);
     }
-    // The guard releases before retired destroys its slot references.
+    std::erase_if(retired, [&](const Retired &slot) {
+        if (slot.timeline > completed) return false;
+        unused[slot.binding].push_back(slot.index);
+        return true;
+    });
+    // The guard releases before completed_batches destroys its slot references.
+}
+
+void Bindings::make_room(uint32_t binding, Recorder &recorder) {
+    bool flushed = false;
+    for (;;) {
+        const auto completed = device.completed();
+        collect(completed);
+        uint64_t oldest = UINT64_MAX;
+        {
+            std::lock_guard guard(lock);
+            if (!unused[binding].empty()) return;
+            auto &slots = persistent[binding];
+            for (size_t n = 0; n < slots.size(); ++n) {
+                const uint32_t index = cursor[binding];
+                cursor[binding] = (index + 1) % slots.size();
+                auto &slot = slots[index];
+                if (!slot.handle) continue;
+                if (slot.timeline > completed) {
+                    oldest = std::min(oldest,slot.timeline);
+                    continue;
+                }
+                // A racing recorder either pins this exact index or sees the invalidation.
+                uint64_t expected = index;
+                if (!slot.handle->state.compare_exchange_strong(expected,kInvalidSlot)) continue;
+                slot = {};
+                unused[binding].push_back(index);
+                return;
+            }
+            for (const auto &slot : retired)
+                if (slot.binding == binding) oldest = std::min(oldest,slot.timeline);
+            for (const auto &batch : pending) oldest = std::min(oldest,batch.timeline);
+        }
+        if (oldest != UINT64_MAX) device.wait(oldest);
+        else if (!flushed) {
+            recorder.flush_descriptors();
+            flushed = true;
+        } else throw std::runtime_error("all bindless slots held outside submitted work");
+    }
+}
+
+uint32_t Bindings::acquire(uint32_t binding, VkDescriptorImageInfo info, Recorder &recorder, Handle *handle) {
+    std::unique_lock guard(lock);
+    auto &free = unused[binding];
+    for (;;) {
+        if (handle) {
+            auto index = recorder.use_slot(binding,*handle);
+            if (index != kInvalidSlot) return index;
+        }
+        if (!free.empty()) break;
+        guard.unlock();
+        make_room(binding,recorder);
+        guard.lock();
+    }
+    const auto index = free.back();
+    free.pop_back();
+    update(binding,index,info);
+    if (handle) {
+        persistent[binding][index].handle = handle;
+        recorder.track_slot(binding,index);
+        handle->state.store(Handle::pin + index);
+    }
+    return index;
+}
+
+uint32_t Bindings::acquire_image_slot(VkImageView view, VkImageLayout layout, Recorder &recorder, Handle *handle) {
+    if (!view) throw std::invalid_argument("missing bindless image view");
+    return acquire(abi::kBindlessImageBinding,{{},view,layout},recorder,handle);
+}
+
+uint32_t Bindings::acquire_sampler_slot(VkSampler sampler, Recorder &recorder, Handle *handle) {
+    if (!sampler) throw std::invalid_argument("missing bindless sampler");
+    return acquire(abi::kBindlessSamplerBinding,{sampler,{},VK_IMAGE_LAYOUT_UNDEFINED},recorder,handle);
+}
+
+void Bindings::mark_image_slot_used(uint32_t index, uint64_t timeline) {
+    std::lock_guard guard(lock);
+    auto &slot = persistent[abi::kBindlessImageBinding][index];
+    slot.timeline = std::max(slot.timeline,timeline);
+}
+
+void Bindings::retire(uint32_t binding, uint32_t index) {
+    auto &slot = persistent[binding][index];
+    if (slot.timeline) retired.push_back({binding,index,slot.timeline});
+    else unused[binding].push_back(index);
+    slot = {};
+}
+
+void Bindings::release(uint32_t binding, uint32_t index, Handle *handle) {
+    if (index == kInvalidSlot) return;
+    std::lock_guard guard(lock);
+    auto &slot = persistent[binding][index];
+    if (handle && slot.handle != handle) return; // Evicted while waiting for the lock.
+    if (slot.handle) {
+        slot.detached_pins = uint32_t(slot.handle->state.exchange(kInvalidSlot) >> 32);
+        slot.handle = nullptr;
+    }
+    if (!slot.detached_pins) retire(binding,index);
+}
+
+void Bindings::finish_slots(Recorder &recorder, uint64_t timeline) {
+    auto &uses = recorder.used_slots;
+    if (uses.empty()) return;
+    std::lock_guard guard(lock);
+    std::erase_if(uses,[&](const Recorder::SlotUse &use) {
+        auto &last = recorder.slot_draw[use.binding][use.index];
+        auto &slot = persistent[use.binding][use.index];
+        slot.timeline = std::max(slot.timeline,timeline);
+        if (timeline && recorder.collecting_slots && last == recorder.draw_serial) return false;
+        last = 0;
+        if (slot.handle) slot.handle->state.fetch_sub(Handle::pin,std::memory_order_relaxed);
+        else if (!--slot.detached_pins) retire(use.binding,use.index);
+        return true;
+    });
 }
 
 Bindings::Ref Bindings::write(uint32_t binding, VkDescriptorImageInfo info, std::shared_ptr<void> owner, Recorder &recorder) {
@@ -162,24 +283,13 @@ Bindings::Ref Bindings::write(uint32_t binding, VkDescriptorImageInfo info, std:
     Key key{info.imageView, info.imageLayout, info.sampler};
     std::unique_lock guard(lock);
     auto &free = unused[binding];
-    bool flushed = false;
     for (;;) {
         auto cached = cache.find(key);
         if (cached != cache.end())
             if (auto slot = cached->second.lock()) return slot;
         if (!free.empty()) break;
-        uint64_t oldest = UINT64_MAX;
-        for (const auto &batch : pending) oldest = std::min(oldest, batch.timeline);
         guard.unlock();
-        if (oldest != UINT64_MAX) {
-            device.wait(oldest);
-            collect(device.completed());
-        } else if (!flushed) {
-            recorder.flush_descriptors();
-            flushed = true;
-        } else {
-            throw std::runtime_error("all bindless slots held outside submitted work");
-        }
+        make_room(binding,recorder);
         guard.lock();
     }
     uint32_t index = free.back();
@@ -191,6 +301,11 @@ Bindings::Ref Bindings::write(uint32_t binding, VkDescriptorImageInfo info, std:
     auto token = std::make_shared<Token>(*this, binding, key, index, std::move(owner));
     cached = token;
     free.pop_back();
+    update(binding,index,info);
+    return token;
+}
+
+void Bindings::update(uint32_t binding, uint32_t index, const VkDescriptorImageInfo &info) {
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = set;
     write.dstBinding = binding;
@@ -199,7 +314,6 @@ Bindings::Ref Bindings::write(uint32_t binding, VkDescriptorImageInfo info, std:
     write.descriptorCount = 1;
     write.pImageInfo = &info;
     vkUpdateDescriptorSets(device.logical(), 1, &write, 0, nullptr);
-    return token;
 }
 
 Bindings::Ref Bindings::image(VkImageView view, VkImageLayout layout, std::shared_ptr<void> owner, Recorder &recorder) {

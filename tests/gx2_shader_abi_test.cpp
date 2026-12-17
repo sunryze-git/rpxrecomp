@@ -189,7 +189,7 @@ gx2::TranslatedVs build_sample_vs(bool compile = true) {
 // Build a sample PS paired with build_sample_vs():
 // R0 <- semantic 0 (perspective), R1 <- semantic 5 (flat), R2 <- semantic 42 (unmatched default (1,1,1,0)),
 // samples tex unit 0 with sampler 0 into R3, exports CB0 (Float) and CB2 (UInt) and FragDepth.
-gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool compile = true) {
+gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool compile = true, bool use_register = false) {
     ProgramBuilder pb;
     // CF PC 0: TEX (1 instruction)
     pb.add_cf(0, 0);
@@ -209,7 +209,7 @@ gx2::TranslatedPs build_sample_ps(const gx2::abi::VsReflection &vs_ref, bool com
     pb.words[1] = cf_tex(1, false);
 
     std::vector<uint32_t> alu = {
-        alu_w0(3, 0, 1, 0, false), alu_op2_w1(0x01, 4, 0),
+        alu_w0(3, 0, use_register ? 256 : 1, 0, false), alu_op2_w1(0x01, 4, 0),
         alu_w0(3, 1, 1, 1, false), alu_op2_w1(0x01, 4, 1),
         alu_w0(3, 2, 1, 2, false), alu_op2_w1(0x01, 4, 2),
         alu_w0(3, 3, 1, 3, true),  alu_op2_w1(0x01, 4, 3),
@@ -307,6 +307,18 @@ void test_sample_vs_and_ps() {
     gx2::compile_stage(sampled, direct);
     assert(sampled.error.empty() && sampled.spirv != table_words);
     run_spirv_val(sampled.spirv, "push_texture_slots_ps");
+    auto combined = build_sample_ps(vs.reflection, false, true);
+    assert(combined.reflection.caps.alu_vector_count == 1);
+    auto combined_options = direct;
+    combined_options.register_binding = gx2::abi::RegisterBinding::Push;
+    gx2::compile_stage(combined, combined_options);
+    assert(combined.error.empty());
+    run_spirv_val(combined.spirv, "packed_slots_push_registers_ps");
+    const auto combined_mod = gx2::abi::reflect_spirv_module(combined.spirv);
+    assert(gx2::abi::verify_spirv_abi(combined_mod, diag, nullptr, &combined.reflection, nullptr));
+    assert(std::ranges::any_of(combined_mod.structs, [](const auto &s) {
+        return s.name == "Push" && s.members.size() == 12 && s.members[10].offset == 64 && s.members[11].offset == 72;
+    }));
     const auto packed_words = sampled.spirv;
     direct.texture_binding = gx2::abi::TextureBinding::PushDescriptors;
     const auto fixed_key = gx2::make_stage_module_digest(sampled, direct);

@@ -724,12 +724,12 @@ inline bool same_attachment_set(const AttachmentSet &a, const AttachmentSet &b) 
 
 struct Packet {
     VkPipeline ready{};
-    abi::PushConstants push{};
+    abi::GraphicsPushConstants push{};
     Recorder::BufferSlice indices{};
     struct TextureUse {
         RawView view;
-        const Bindings::Slot *image{};
-        const Bindings::Slot *sampler{};
+        uint32_t image_slot;
+        VkSampler sampler{};
         VkPipelineStageFlags2 stages{};
         VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     };
@@ -1315,7 +1315,6 @@ struct Raster::Impl {
     std::vector<uint32_t> capture_inputs_scratch, gs_markers_scratch, gs_prim_ids_scratch;
     std::vector<uint8_t> capture_contents_scratch;
     std::vector<Packet::TextureUse> capture_textures_scratch;
-    std::vector<Bindings::Ref> capture_refs_scratch;
     std::vector<ImagePtr> capture_images_scratch;
     uint64_t capture_epoch{};
     ShaderBytes shader_bytes;
@@ -1359,13 +1358,17 @@ struct Raster::Impl {
     std::vector<PipelinePtr> batch_pipelines;
     std::vector<std::shared_ptr<void>> batch_owners;
     std::vector<Future> batch_futures;
-    std::vector<Bindings::Ref> batch_slots;
     struct SeenImg { Image *ptr{}; uint64_t epoch{}; uint32_t idx{}; };
     struct SeenPtr { const void *ptr{}; uint64_t epoch{}; };
     std::array<SeenImg, 64> batch_img_seen{};
     std::array<SeenPtr, 32> batch_pipe_seen{};
     std::array<SeenPtr, 64> batch_owner_seen{};
-    std::vector<uint64_t> batch_img_slot_epoch, batch_samp_slot_epoch;
+    using PushWords = std::array<uint32_t,abi::kGraphicsPushConstantsSize / 4>;
+    PushWords last_push{};
+    bool last_push_valid{};
+    uint64_t last_compute_epoch{};
+    std::array<VkDescriptorImageInfo,abi::kPushTextureCount> last_descriptors{};
+    uint32_t last_descriptor_count{};
     uint64_t last_cb_epoch{};
     VkPipeline last_pipeline{};
     VkBuffer last_ib{};
@@ -1408,12 +1411,9 @@ struct Raster::Impl {
     };
     std::array<std::array<std::array<StageDataCacheEntry, 2>, 256>, 2> stage_data_cache{};
     std::array<FetchRecCacheEntry, 128> fetch_rec_cache{};
-    // 2-entry raw-pointer fast sampler slot memo (zero atomic refcount traffic).
     struct FastSampMemo {
-        uint32_t w0{UINT32_MAX}, w1{UINT32_MAX}, flags{UINT32_MAX};
-        uint32_t cache_idx{UINT32_MAX};
-        const Bindings::Slot *slot{};
-        uint64_t batch_epoch{};
+        uint32_t w0{}, w1{}, flags{};
+        Resources::Sampler *sampler{};
     };
     std::array<FastSampMemo, 2> fast_samp_memo{};
     uint8_t fast_samp_rr{};
@@ -1552,21 +1552,6 @@ struct Raster::Impl {
     std::vector<uint64_t> image_scope;
     std::vector<VkPipelineStageFlags2> image_stages;
     std::vector<uint32_t> issue_tex_indices;
-    struct ImgSlotEntry {
-        VkImageView view{};
-        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        Bindings::Ref ref;
-        uint64_t batch_epoch{};
-        uint32_t batch_img_idx{};
-    };
-    struct SampSlotEntry {
-        Resources::SamplerKey key{};
-        Bindings::Ref ref;
-        uint64_t batch_epoch{};
-    };
-    std::vector<ImgSlotEntry> img_slot_cache;
-    std::vector<SampSlotEntry> samp_slot_cache;
-    uint32_t img_slot_mask{}, samp_slot_mask{};
     uint64_t scope{};
     Counts counts{};
     const bool profile = frame_profiling_requested();
@@ -1581,16 +1566,6 @@ struct Raster::Impl {
         return !att.depth.image || scales(device, *att.depth.image, scale);
     }
 
-    void clear_slot_caches() {
-        for (auto &e : img_slot_cache) {
-            e.view = VK_NULL_HANDLE;
-            e.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            e.ref.reset();
-            e.batch_epoch = 0;
-        }
-        for (auto &e : samp_slot_cache) { e.key = {}; e.ref.reset(); e.batch_epoch = 0; }
-        fast_samp_memo = {};
-    }
     void clear_batch_state() {
         pending.clear();
         pending_crops.clear();
@@ -1604,7 +1579,6 @@ struct Raster::Impl {
         batch_pipelines.clear();
         batch_owners.clear();
         batch_futures.clear();
-        batch_slots.clear();
         ++batch_retain_epoch;
     }
     void sync_cb_caches(uint64_t cb_epoch, uint64_t batch) {
@@ -1614,7 +1588,6 @@ struct Raster::Impl {
             staged_batch = batch;
             ++ubo_cache_epoch;
             ++stage_dedup_epoch;
-            clear_slot_caches();
             last_alu_count = {0, 0};
             last_alu_bda = {0, 0};
             last_alu_gen = {0, 0};
@@ -1650,40 +1623,17 @@ struct Raster::Impl {
         batch_owners.push_back(owner);
         e = {raw, batch_retain_epoch};
     }
-    void register_batch_slot(const Bindings::Ref &ref, bool is_image) {
-        auto &epochs = is_image ? batch_img_slot_epoch : batch_samp_slot_epoch;
-        if (epochs[ref->index] != batch_retain_epoch) {
-            epochs[ref->index] = batch_retain_epoch;
-            batch_slots.push_back(ref);
-        }
-    }
-
     Impl(Device &dev, Recorder &rec, Resources &res, uint64_t title)
         : device(dev), r(rec), resources(res), pipeline_factory(dev), archive(dev,title),
-        batch_img_slot_epoch(dev.descriptors().capacity.images),
-        batch_samp_slot_epoch(dev.descriptors().capacity.samplers),
         image_scope(dev.descriptors().capacity.images),
         image_stages(dev.descriptors().capacity.images) {
-        uint32_t icap = std::min<uint32_t>(256u, std::max<uint32_t>(16u, dev.descriptors().capacity.images / 2u));
-        icap = std::bit_floor(icap);
-        img_slot_cache.resize(icap);
-        img_slot_mask = icap - 1u;
-        uint32_t scap = std::min<uint32_t>(64u, std::max<uint32_t>(8u, dev.descriptors().capacity.samplers / 2u));
-        scap = std::bit_floor(scap);
-        samp_slot_cache.resize(scap);
-        samp_slot_mask = scap - 1u;
         pending.reserve(1024);
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
         batch_draw_states.reserve(32);
         occlusion_counter = std::make_shared<OcclusionCounter>();
-        r.on_descriptor_pressure([this] {
-            flush_queued_draws();
-            clear_slot_caches();
-        },[this] { return !pending.empty(); },[this] {
-            clear_batch_state();
-            clear_slot_caches();
-        });
+        r.on_descriptor_pressure([this] { flush_queued_draws(); }, [this] { return !pending.empty(); },
+                                 [this] { clear_batch_state(); });
         resources.on_texture_overwrite([this] { flush_queued_draws(); });
         if (archive.file.enabled()) {
             auto loaded = archive.file.load();
@@ -1865,8 +1815,7 @@ struct Raster::Impl {
         if (ps_opt.omit_soft_border && program.ps.reflection.textures.size() <= abi::kPushTextureCount)
             ps_opt.texture_binding = device.cmd_push_descriptor_set ? abi::TextureBinding::PushDescriptors : abi::TextureBinding::PackedSlots;
         slot.texture_binding = ps_opt.texture_binding;
-        // Packed image indices occupy both register addresses in the draw push constants.
-        slot.push_registers = device.push_registers && slot.texture_binding != abi::TextureBinding::PackedSlots;
+        slot.push_registers = device.push_registers;
         const auto registers = slot.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
         if (vs_opt.emitter == abi::SpirvEmitter::Direct && program.vs.reflection.caps.alu_vector_count)
             vs_opt.register_binding = registers;
@@ -2264,13 +2213,25 @@ struct Raster::Impl {
         store_fast_cap(&entry);
         return entry.program;
     }
+    void push_constants(VkCommandBuffer cmd, const abi::GraphicsPushConstants &push) {
+        const auto words = std::bit_cast<PushWords>(push);
+        uint32_t first = 0, end = device.graphics_push_constants_size / 4;
+        if (last_push_valid) {
+            while (first < end && words[first] == last_push[first]) ++first;
+            if (first == end) return;
+            while (words[end - 1] == last_push[end - 1]) --end;
+        }
+        vkCmdPushConstants(cmd,device.descriptors().graphics,Bindings::stages,first*4,(end-first)*4,words.data()+first);
+        last_push = words;
+        last_push_valid = true;
+    }
     void push_descriptors(VkCommandBuffer cmd, std::span<const Packet::TextureUse> textures) {
         std::array<VkDescriptorImageInfo,abi::kPushTextureCount> info;
         VkSampler sampler{};
         const auto count = uint32_t(textures.size());
         for (uint32_t i = 0; i < count; ++i) {
             const auto &t = textures[i];
-            info[i] = {t.sampler ? t.sampler->sampler() : VK_NULL_HANDLE, t.view.view, t.layout};
+            info[i] = {t.sampler, t.view.view, t.layout};
             if (t.sampler) sampler = info[i].sampler;
         }
         // A fetch without a sampler can share a table with sampled images.
@@ -2278,6 +2239,12 @@ struct Raster::Impl {
         if (sampler)
             for (uint32_t i = 0; i < count; ++i)
                 if (!info[i].sampler) info[i].sampler = sampler;
+        if (count == last_descriptor_count && std::equal(info.begin(), info.begin()+count, last_descriptors.begin(),
+                [](const auto &a, const auto &b) {
+                    return a.sampler == b.sampler && a.imageView == b.imageView && a.imageLayout == b.imageLayout;
+                })) return;
+        std::copy_n(info.begin(),count,last_descriptors.begin());
+        last_descriptor_count = count;
         const VkWriteDescriptorSet writes[] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, abi::kBindlessImageBinding,
              0, count, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.data()},
@@ -2314,6 +2281,7 @@ struct Raster::Impl {
             }
         }
         bool active = false;
+        std::array<const Packet::TextureUse *,abi::kPushTextureCount> pushed{};
         issue_tex_indices.clear();
         for (auto &draw : group) {
             if (draw.deferred_idx != UINT32_MAX) {
@@ -2331,7 +2299,16 @@ struct Raster::Impl {
             // Each descriptor slot identifies a particular image view and layout.
             for (uint32_t ti = draw.tex_first, te = draw.tex_first + draw.tex_count; ti < te; ++ti) {
                 const auto &t = all_textures[ti];
-                const auto img_idx = t.image->index;
+                const auto img_idx = t.image_slot;
+                if (img_idx == Bindings::kInvalidSlot) {
+                    // Set 1 only has fragment reads. Coalesce repeated views by push array element.
+                    auto &prev = pushed[te - 1 - ti];
+                    if (!prev || prev->view.view != t.view.view || prev->layout != t.layout) {
+                        issue_tex_indices.push_back(ti);
+                        prev = &t;
+                    }
+                    continue;
+                }
                 if (std::exchange(image_scope[img_idx],scope) != scope) {
                     image_stages[img_idx] = t.stages;
                     issue_tex_indices.push_back(ti);
@@ -2347,12 +2324,13 @@ struct Raster::Impl {
         VkPipelineStageFlags2 depth_feedback_stages = 0;
         for (uint32_t ti : issue_tex_indices) {
             const auto &t = all_textures[ti];
+            const auto stages = t.image_slot == Bindings::kInvalidSlot ? t.stages : image_stages[t.image_slot];
             if (t.layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
-                depth_feedback_stages |= image_stages[t.image->index];
+                depth_feedback_stages |= stages;
                 continue;
             }
             r.queue_image_access(images[t.view.batch_idx], t.view.range, t.layout,
-                image_stages[t.image->index], VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                stages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rendering.renderArea.extent = att.scale != 1 ? scale_extent(att.extent, att.scale) : att.extent;
@@ -2425,11 +2403,18 @@ struct Raster::Impl {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         if (last_cb_epoch != cb_epoch) {
             last_cb_epoch = cb_epoch;
+            last_push_valid = false;
+            last_descriptor_count = 0;
             last_pipeline = VK_NULL_HANDLE;
             last_ib = VK_NULL_HANDLE;
             last_ib_off = 0;
             has_last_dynamic = false;
             last_dynamic_idx = UINT16_MAX;
+        }
+        // Compute commands also push with Bindings::stages and can overwrite the graphics prefix.
+        if (last_compute_epoch != r.compute_push_epoch()) {
+            last_compute_epoch = r.compute_push_epoch();
+            last_push_valid = false;
         }
         auto &ring = occlusion_counter->ring;
         uint32_t q = 0;
@@ -2460,7 +2445,7 @@ struct Raster::Impl {
                 auto textures = all_textures.subspan(draw.tex_first,draw.tex_count);
                 push_descriptors(cmd,textures.last(draw.pushed_textures));
             }
-            vkCmdPushConstants(cmd, device.descriptors().graphics, Bindings::stages, 0, sizeof(draw.push), &draw.push);
+            push_constants(cmd,draw.push);
             if (draw.back_dynamic_idx != UINT16_MAX) {
                 // Keep primitive order for blending and stencil. Only one of the two passes survives culling.
                 const bool strip = draw_states[draw.dynamic_idx].primitive == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
@@ -2512,19 +2497,12 @@ struct Raster::Impl {
         if (first == pending_textures.size()) return flush();
         std::vector<Packet::TextureUse> uses(pending_textures.begin() + first, pending_textures.end());
         std::vector<ImagePtr> images;
-        std::vector<Bindings::Ref> slots;
-        for (const auto &use : uses) {
-            images.push_back(batch_images[use.view.batch_idx]);
-            for (const auto &slot : batch_slots)
-                if (slot.get() == use.image || slot.get() == use.sampler) slots.push_back(slot);
-        }
+        for (const auto &use : uses) images.push_back(batch_images[use.view.batch_idx]);
         flush();
         for (size_t i = 0; i < uses.size(); ++i) {
             uses[i].view.batch_idx = retain_batch_image(images[i]);
             pending_textures.push_back(uses[i]);
         }
-        for (const auto &slot : slots)
-            register_batch_slot(slot, slot->binding_kind() == abi::kBindlessImageBinding);
     }
     // Crops are ordered only against the images draws write and sample, including scaled copies.
     void plan_batch(std::span<const Packet> group, std::span<const Crop> crops,
@@ -2645,7 +2623,6 @@ struct Raster::Impl {
         auto pipelines = std::move(batch_pipelines);
         auto owners = std::move(batch_owners);
         auto futures = std::move(batch_futures);
-        auto slots = std::move(batch_slots);
         pending_writes.clear();
         pending_writes_lo = UINT64_MAX;
         pending_writes_hi = 0;
@@ -2653,7 +2630,8 @@ struct Raster::Impl {
         ++batch_retain_epoch;
         for (const auto &pipe : pipelines) r.retain(pipe);
         for (const auto &owner : owners) r.retain(owner);
-        r.bind_graphics(slots);
+        r.bind_graphics_bindless();
+        if (!textures.empty()) resources.retain_samplers();
         plan_batch(group, crops, attachments, textures, images);
         auto steps = std::move(plan);
         find_dead_stores(steps, crops, attachments, images);
@@ -2693,7 +2671,6 @@ struct Raster::Impl {
         pipelines.clear(); batch_pipelines.swap(pipelines);
         owners.clear(); batch_owners.swap(owners);
         futures.clear(); batch_futures.swap(futures);
-        slots.clear(); batch_slots.swap(slots);
         ++counts.flushes;
         if (start) counts.flush_ns += SDL_GetTicksNS()-start;
     }
@@ -2858,7 +2835,7 @@ struct Raster::Impl {
     bool texture_records(const State &s, bool vertex, const std::vector<abi::TextureUseDesc> &uses,
                          const AttachmentSet &att, std::vector<abi::TextureRecord> &records,
                          std::vector<Packet::TextureUse> &tex_out,
-                         std::vector<Bindings::Ref> *extra_refs = nullptr,
+                         bool push_descriptors = false,
                          std::vector<ImagePtr> *extra_images = nullptr,
                          bool depth_writes = false, VkImageAspectFlags *depth_feedback_aspects = nullptr) {
         if (uses.empty()) { records.clear(); return false; }
@@ -2889,6 +2866,7 @@ struct Raster::Impl {
                 bview = sample_texture(filtered, use);
             } else bview = sample_texture(texture, use);
             Image *v_img = bview.image();
+            auto *slots = bview.slots;
             VkImageView v_handle = bview.view;
             VkImageSubresourceRange v_range = bview.range;
             VkFormat v_fmt = bview.format;
@@ -2931,6 +2909,7 @@ struct Raster::Impl {
                 }
                 if (owned_snap.image) {
                     v_img = owned_snap.image.get();
+                    slots = owned_snap.slots;
                     v_handle = owned_snap.view;
                     v_range = owned_snap.range;
                     v_fmt = owned_snap.format;
@@ -2939,52 +2918,24 @@ struct Raster::Impl {
             }
             if (bound && use.view_class.dim == abi::ViewDim::D2Array && texture.surface.dim == 3) {
                 const auto swizzle = component_swizzle(texture.surface.format, texture.component_map);
-                v_handle = v_img->subview(v_fmt,VK_IMAGE_VIEW_TYPE_2D_ARRAY,v_range,VK_IMAGE_USAGE_SAMPLED_BIT,swizzle);
+                v_handle = v_img->subview(v_fmt,VK_IMAGE_VIEW_TYPE_2D_ARRAY,v_range,VK_IMAGE_USAGE_SAMPLED_BIT,swizzle,&slots);
             }
             auto &rec = records[use.record_index];
             rec = {};
-            const size_t ih = ((uintptr_t(v_handle) >> 3) ^ uint32_t(tex_layout)) * 0x9E3779B97F4A7C15ull >> 50;
-            auto &ic = img_slot_cache[ih & img_slot_mask];
-            const Bindings::Slot *img_slot_ptr = nullptr;
-            uint32_t img_batch_idx = UINT32_MAX;
-            if (ic.view == v_handle && ic.layout == tex_layout && ic.ref) {
-                img_slot_ptr = ic.ref.get();
-                if (extra_refs || extra_images) {
-                    img_batch_idx = extra_images ? (extra_images->push_back(*v_owner), uint32_t(extra_images->size() - 1))
-                                                 : retain_batch_image(*v_owner);
-                    if (extra_refs) extra_refs->push_back(ic.ref);
-                    else register_batch_slot(ic.ref, true);
-                } else if (ic.batch_epoch == batch_retain_epoch) {
-                    img_batch_idx = ic.batch_img_idx;
-                } else {
-                    img_batch_idx = retain_batch_image(*v_owner);
-                    register_batch_slot(ic.ref, true);
-                    ic.batch_epoch = batch_retain_epoch;
-                    ic.batch_img_idx = img_batch_idx;
-                }
-            } else {
-                ImagePtr owner_copy = *v_owner;
-                auto ref = device.descriptors().image(v_handle, tex_layout, owner_copy, r);
-                img_batch_idx = extra_images
-                    ? (extra_images->push_back(owner_copy), uint32_t(extra_images->size() - 1))
-                    : retain_batch_image(owner_copy);
-                img_slot_ptr = ref.get();
-                ic.view = v_handle;
-                ic.layout = tex_layout;
-                ic.ref = ref;
-                if (extra_refs) {
-                    ic.batch_epoch = 0;
-                    extra_refs->push_back(std::move(ref));
-                } else {
-                    register_batch_slot(ref, true);
-                    ic.batch_epoch = batch_retain_epoch;
-                    ic.batch_img_idx = img_batch_idx;
-                }
-            }
+            const uint32_t img_batch_idx = extra_images
+                ? (extra_images->push_back(*v_owner), uint32_t(extra_images->size() - 1))
+                : retain_batch_image(*v_owner);
             const RawView raw_view{v_img, v_handle, v_range, v_fmt, img_batch_idx};
-            rec.image_slot = img_slot_ptr->index;
-            tex_out.emplace_back(raw_view, img_slot_ptr, nullptr,
+            tex_out.emplace_back(raw_view, Bindings::kInvalidSlot, VkSampler{},
                 vertex ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, tex_layout);
+            rec.image_slot = use.record_index;
+            if (!push_descriptors) {
+                auto &handle = slots->for_layout(tex_layout);
+                rec.image_slot = r.use_slot(abi::kBindlessImageBinding,handle);
+                if (rec.image_slot == Bindings::kInvalidSlot)
+                    rec.image_slot = device.descriptors().acquire_image_slot(v_handle,tex_layout,r,&handle);
+                tex_out.back().image_slot = rec.image_slot;
+            }
             // Compare views keep an identity swizzle; the shader routes the result through rec.map instead.
             uint32_t view_swizzle = 0x00010203u;
             rec.map[0] = 0; rec.map[1] = 1; rec.map[2] = 2; rec.map[3] = 3;
@@ -3098,58 +3049,29 @@ struct Raster::Impl {
                                                      sampler_border(s, vertex, use, bound, view_swizzle),
                                                      !bound || border_exact(texture.surface.format, v_fmt), v_fmt);
             }
-            const Bindings::Slot *samp_slot_ptr = nullptr;
-            const bool has_custom_border = (resolved.key.flags & 0x38u) == 0x38u;
-            if (!has_custom_border && !extra_refs) {
-                for (auto &fm : fast_samp_memo) {
-                    if (fm.slot && fm.w0 == resolved.key.w0 && fm.w1 == resolved.key.w1 && fm.flags == resolved.key.flags) {
-                        samp_slot_ptr = fm.slot;
-                        if (fm.batch_epoch != batch_retain_epoch) {
-                            register_batch_slot(samp_slot_cache[fm.cache_idx].ref, false);
-                            fm.batch_epoch = batch_retain_epoch;
-                        }
+            Resources::Sampler *cached = nullptr;
+            const bool custom = (resolved.key.flags & 0x38u) == 0x38u;
+            if (!custom) {
+                for (const auto &memo : fast_samp_memo) {
+                    if (memo.sampler && memo.w0 == resolved.key.w0 && memo.w1 == resolved.key.w1 &&
+                        memo.flags == resolved.key.flags) {
+                        cached = memo.sampler;
                         break;
                     }
                 }
             }
-            if (!samp_slot_ptr) {
-                const size_t sh = Resources::SamplerKeyHash{}(resolved.key);
-                const uint32_t sc_idx = uint32_t(sh & samp_slot_mask);
-                auto &sc = samp_slot_cache[sc_idx];
-                if (sc.ref && sc.key == resolved.key) {
-                    samp_slot_ptr = sc.ref.get();
-                    if (extra_refs) extra_refs->push_back(sc.ref);
-                    else if (sc.batch_epoch != batch_retain_epoch) {
-                        register_batch_slot(sc.ref, false);
-                        sc.batch_epoch = batch_retain_epoch;
-                    }
-                    if (!has_custom_border && !extra_refs) {
-                        fast_samp_memo[fast_samp_rr++ & 1u] = {resolved.key.w0, resolved.key.w1, resolved.key.flags,
-                                                               sc_idx, samp_slot_ptr, batch_retain_epoch};
-                    }
-                } else {
-                    for (auto &fm : fast_samp_memo)
-                        if (fm.cache_idx == sc_idx) fm = {};
-                    auto [sampler, owner] = resources.sampler(resolved.key);
-                    auto sampler_ref = device.descriptors().sampler(sampler, std::move(owner), r);
-                    samp_slot_ptr = sampler_ref.get();
-                    sc.key = resolved.key;
-                    sc.ref = std::move(sampler_ref);
-                    if (extra_refs) {
-                        sc.batch_epoch = 0;
-                        extra_refs->push_back(sc.ref);
-                    } else {
-                        register_batch_slot(sc.ref, false);
-                        sc.batch_epoch = batch_retain_epoch;
-                        if (!has_custom_border) {
-                            fast_samp_memo[fast_samp_rr++ & 1u] = {resolved.key.w0, resolved.key.w1, resolved.key.flags,
-                                                                   sc_idx, samp_slot_ptr, batch_retain_epoch};
-                        }
-                    }
-                }
+            if (!cached) {
+                cached = &resources.sampler_fast(resolved.key);
+                if (!custom) fast_samp_memo[fast_samp_rr++ & 1u] =
+                    {resolved.key.w0, resolved.key.w1, resolved.key.flags, cached};
             }
-            rec.sampler_slot = samp_slot_ptr->index;
-            tex_out.back().sampler = samp_slot_ptr;
+            tex_out.back().sampler = cached->handle;
+            if (push_descriptors) rec.sampler_slot = use.record_index;
+            else {
+                rec.sampler_slot = r.use_slot(abi::kBindlessSamplerBinding,cached->bindless_slot);
+                if (rec.sampler_slot == Bindings::kInvalidSlot)
+                    rec.sampler_slot = device.descriptors().acquire_sampler_slot(cached->handle,r,&cached->bindless_slot);
+            }
             if (soft_compare || (use.comparison && use.view_class.dim == abi::ViewDim::D2Array))
                 rec.map[2] |= ((words[0] >> 26 & 7u) + 1u) << abi::kTexMapCompareShift;
             if (resolved.soft_border || soft_compare) {
@@ -3608,14 +3530,13 @@ struct Raster::Impl {
             }
             AttachmentSet empty_att{};
             auto &capture_textures = capture_textures_scratch;
-            auto &refs = capture_refs_scratch;
+            Recorder::TextureScope texture_scope(r);
             auto &capture_images = capture_images_scratch;
             capture_textures.clear();
-            refs.clear();
             capture_images.clear();
             (void)r.commands();
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
-            const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,&refs,&capture_images);
+            const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,false,&capture_images);
             for (const auto &texture : capture_textures) {
                 r.queue_image_access(capture_images[texture.view.batch_idx],texture.view.range,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -3700,12 +3621,13 @@ struct Raster::Impl {
             }
             push.job_records = upload(r,std::span(&dispatch.job,1));
             r.retain(program);
-            auto cmd = r.bind_compute(refs);
+            auto cmd = r.bind_compute({});
+            if (!capture_textures.empty()) resources.retain_samplers();
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline);
             vkCmdPushConstants(cmd,device.descriptors().compute,Bindings::stages,0,sizeof(push),&push);
             vkCmdDispatch(cmd,dispatch.recipe.group_count[0],dispatch.recipe.group_count[1],dispatch.recipe.group_count[2]);
+            texture_scope.finish();
             capture_images.clear();
-            refs.clear();
             if (resident) {
                 resources.stream_barrier();
                 for (const auto &output : dispatch.recipe.publication_ranges) {
@@ -4290,13 +4212,15 @@ struct Raster::Impl {
         const bool depth_writes = att.depth.image && ((dyn.depth_test && dyn.depth_write) ||
             (dyn.stencil_test && (stencil_writes(dyn.front) || stencil_writes(dyn.back))));
         const uint64_t draw_batch_epoch = batch_retain_epoch;
-        uint32_t tex_first = uint32_t(pending_textures.size());
         VkImageAspectFlags depth_feedback_aspects = 0;
+        Recorder::TextureScope texture_scope(r);
         const bool vs_soft = texture_records(s,true,prog.vs.reflection.textures,att,vs_tex_records,pending_textures,
-                                             nullptr,nullptr,depth_writes,&depth_feedback_aspects);
+                                             false,nullptr,depth_writes,&depth_feedback_aspects);
         const bool ps_soft = texture_records(s,false,prog.ps.reflection.textures,att,ps_tex_records,pending_textures,
-                                             nullptr,nullptr,depth_writes,&depth_feedback_aspects);
-        abi::PushConstants push{};
+                                             slot.texture_binding == abi::TextureBinding::PushDescriptors,
+                                             nullptr,depth_writes,&depth_feedback_aspects);
+        abi::GraphicsPushConstants graphics_push{};
+        auto &push = graphics_push.base;
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
         // Sampling or a partial StreamOut fetch may submit the previous command slot.
@@ -4313,8 +4237,9 @@ struct Raster::Impl {
             scale_draw_state(device, dyn, att.scale, att.extent);
             ps.viewport[0] = ps.viewport[1] = 1 / att.scale;
         }
-        if (batch_retain_epoch != draw_batch_epoch) tex_first = 0;
-        const uint32_t tex_count = uint32_t(pending_textures.size()) - tex_first;
+        // A pressure flush can carry this draw alongside textures left by a rejected draw.
+        const uint32_t tex_count = uint32_t(vs_tex_records.size() + ps_tex_records.size());
+        const uint32_t tex_first = uint32_t(pending_textures.size()) - tex_count;
         uint16_t att_idx;
         if (!batch_attachments.empty() && batch_retain_epoch == draw_batch_epoch &&
             same_attachment_set(batch_attachments.back(), att)) {
@@ -4366,8 +4291,8 @@ struct Raster::Impl {
         }
         push.fragment_stage = stage(s,false,prog.ps.reflection.caps,ps,ps_textures,ps_soft,0,slot.ps_inline,adjusted);
         if (slot.push_registers) {
-            push.job_records = vs.alu_constants;
-            push.compute_stage = ps.alu_constants;
+            graphics_push.vs_alu_constants = vs.alu_constants;
+            graphics_push.ps_alu_constants = ps.alu_constants;
         }
         retain_batch_owner(index.owner);
         VkPipeline ready_pipe = VK_NULL_HANDLE;
@@ -4442,7 +4367,7 @@ struct Raster::Impl {
         }
         auto &pkt = pending.emplace_back();
         pkt.ready = ready_pipe;
-        pkt.push = push;
+        pkt.push = graphics_push;
         pkt.indices = index.slice;
         pkt.deferred_idx = deferred_idx;
         pkt.tex_first = tex_first;
@@ -4453,6 +4378,7 @@ struct Raster::Impl {
         pkt.attachment_idx = att_idx;
         pkt.dynamic_idx = dyn_idx;
         pkt.back_dynamic_idx = back_dyn_idx;
+        texture_scope.finish();
         // Start GPU work while the command processor is still recording the rest of
         // a long submission. Don't force a wait on a pipeline that's still compiling.
         constexpr unsigned draws_per_submission = 512;

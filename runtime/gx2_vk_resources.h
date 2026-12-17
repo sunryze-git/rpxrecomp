@@ -36,6 +36,7 @@ struct TextureView {
     VkImageView view{};
     VkImageSubresourceRange range{};
     VkFormat format{};
+    Image::ViewSlots *slots{};
 
     bool supports_linear_filtering(const Device &device) const {
         return device.optimal_features(format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -47,6 +48,7 @@ struct BorrowedView {
     VkImageSubresourceRange range{};
     VkFormat format{};
     void *target_token{};
+    Image::ViewSlots *slots{};
 
     Image *image() const { return owner ? owner->get() : nullptr; }
     bool supports_linear_filtering(const Device &device) const {
@@ -194,6 +196,7 @@ class Resources {
         VkImageAspectFlags aspect = 0;
         uint32_t mip = 0, mips = 0, layer = 0, layers = 0, swizzle = 0;
         VkImageView handle = VK_NULL_HANDLE;
+        Image::ViewSlots *slots{};
         bool matches(VkFormat f, VkImageViewType t, VkImageAspectFlags a, uint32_t m, uint32_t mc,
                      uint32_t l, uint32_t lc, uint32_t s) const {
             return handle != VK_NULL_HANDLE && format == f && type == t && aspect == a &&
@@ -308,12 +311,15 @@ class Resources {
         Cached primary;
         std::vector<Cached> extra;
     };
+public:
     struct Sampler {
         Device &device;
         VkSampler handle{};
+        Bindings::Handle bindless_slot;
         Sampler(Device &device, const VkSamplerCreateInfo &info);
         ~Sampler();
     };
+private:
     struct SurfaceIndex {
         struct Entry { uint32_t start, key; uint64_t end; bool tracked; };
         GuestPageTable &pages;
@@ -379,6 +385,7 @@ class Resources {
         VkImageView view{};
         VkImageSubresourceRange range{};
         VkFormat vk_format{};
+        Image::ViewSlots *slots{};
         struct MipSource { const Target *target{}; uint64_t revision{}; };
         std::array<MipSource,2> mip_sources{};
         uint64_t mip_epoch{};
@@ -458,10 +465,11 @@ public:
         }
     };
 private:
-    FlatMap<SamplerKey,std::shared_ptr<Sampler>,SamplerKeyHash> samplers;
+    using SamplerMap = FlatMap<SamplerKey,std::shared_ptr<Sampler>,SamplerKeyHash>;
+    std::shared_ptr<SamplerMap> samplers = std::make_shared<SamplerMap>();
+    uint64_t sampler_epoch{};
+    const std::shared_ptr<Sampler> &sampler_owner(const SamplerKey &key);
     static uint32_t anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare);
-    SamplerKey last_sampler_key{UINT32_MAX, UINT32_MAX, UINT32_MAX, {}};
-    std::shared_ptr<Sampler> last_sampler;
     uint32_t custom_border_samplers{};
     std::map<abi::NumericClass,FullscreenCopyRecipe> copy_shaders;
     std::map<std::pair<VkFormat,VkSampleCountFlagBits>,std::shared_ptr<Pipeline>> copy_pipelines;
@@ -503,7 +511,8 @@ private:
                                const Texture &texture, VkFormat format, VkImageAspectFlags aspect,
                                bool allow_swizzle = true);
     VkImageView resolve_view(const ImagePtr &i, std::array<ViewMemo, 2> &memos, uint8_t &pos, VkFormat format,
-                             VkImageViewType vtype, VkImageSubresourceRange sub, uint32_t swizzle);
+                             VkImageViewType vtype, VkImageSubresourceRange sub, uint32_t swizzle,
+                             Image::ViewSlots **slots = nullptr);
 public:
     struct InvalidationCounts { uint64_t calls{}, target_bytes{}, requested_bytes{}, elapsed_ns{}, scans{}, watch_bytes{}, baseline_bytes{}; };
 private:
@@ -637,6 +646,8 @@ public:
                                       VkFormat view_format = VK_FORMAT_UNDEFINED) const;
     // The key of a sampler whose wraps need no border.
     static SamplerKey plain_sampler_key(const uint32_t words[3], bool linear_allowed, bool compare, bool is_int);
+    Sampler &sampler_fast(const SamplerKey &key) { return *sampler_owner(key); }
+    void retain_samplers();
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const SamplerKey &key);
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const uint32_t words[3], bool linear_allowed, bool compare);
     void next_frame();
