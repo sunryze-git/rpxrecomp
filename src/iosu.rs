@@ -153,6 +153,27 @@ fn thumb_bit(key: u32) -> u32 {
     key & 1
 }
 
+fn arm_clobbers_flags(w: u32) -> bool {
+    let extra_ldst = (w >> 25) & 7 == 0 && w & 0x90 == 0x90 && w & 0x60 != 0;
+    let dp_sets = !extra_ldst && (w >> 26) & 3 == 0 && (w >> 20) & 1 != 0;
+    let call = w & 0x0F00_0000 == 0x0B00_0000
+        || w & 0x0FFF_FFF0 == 0x012F_FF30
+        || w >> 25 == 0b1111_101;
+    dp_sets || call
+}
+
+fn thumb_preserves_flags(h: u32) -> bool {
+    matches!(
+        h,
+        0x4600..=0x46FF
+            | 0x4800..=0xAFFF
+            | 0xB000..=0xB0FF
+            | 0xB400..=0xB5FF
+            | 0xBC00..=0xBDFF
+            | 0xD000..=0xDDFF
+    )
+}
+
 pub fn function_name(key: u32) -> String {
     if key & 1 != 0 { format!("t_{:08X}", key & !1) } else { format!("a_{key:08X}") }
 }
@@ -273,8 +294,13 @@ impl<'a> Program<'a> {
             return None;
         }
         let count = (1..=4).find_map(|back| {
-            let w = self.image.code_word(addr.checked_sub(4 * back)?)?;
-            (w & 0x0FFF_F000 == 0x0350_0000 | index << 16).then(|| (w & 0xFF).rotate_right((w >> 8 & 0xF) * 2) + 1)
+            let at = addr.checked_sub(4 * back)?;
+            let w = self.image.code_word(at)?;
+            if w & 0x0FFF_F000 != 0x0350_0000 | index << 16 {
+                return None;
+            }
+            let imm = (w & 0xFF).rotate_right((w >> 8 & 0xF) * 2);
+            self.arm_switch_guard(at, addr, imm)
         })?;
         let table = addr + 8;
         (0..count)
@@ -286,6 +312,35 @@ impl<'a> Program<'a> {
                 }
             })
             .collect()
+    }
+
+    /// Case count from an ARM `cmp` at `cmp_addr` if a bounds branch (`bhi`/`bhs`) or predicated
+    /// switch dispatch (`addls`/`addlo`/`ldrls`/`ldrlo`) consumes its flags before they are clobbered.
+    fn arm_switch_guard(&self, cmp_addr: u32, dispatch: u32, imm: u32) -> Option<u32> {
+        let mut cur = cmp_addr + 4;
+        while cur <= dispatch {
+            let w = self.image.code_word(cur)?;
+            let cond = w >> 28;
+            if cur == dispatch {
+                return match cond {
+                    9 => Some(imm + 1),
+                    3 => (imm > 0).then_some(imm),
+                    _ => None,
+                };
+            }
+            if w & 0x0F00_0000 == 0x0A00_0000 {
+                match cond {
+                    8 => return Some(imm + 1),
+                    2 => return (imm > 0).then_some(imm),
+                    _ => {}
+                }
+            }
+            if arm_clobbers_flags(w) {
+                return None;
+            }
+            cur += 4;
+        }
+        None
     }
 
     /// Traces the function at `entry`, adding the code it calls or jumps to outside itself to
@@ -311,9 +366,37 @@ impl<'a> Program<'a> {
         })?;
         let scaled = if base == a { b } else { a };
         let index = earlier.iter().find_map(|&h| (h & 0xFFC0 == 0x0080 && h & 7 == scaled).then_some(h >> 3 & 7))?;
-        let count = earlier.iter().find_map(|&h| (h & 0xF800 == 0x2800 && h >> 8 & 7 == index).then_some((h & 0xFF) + 1))?;
+        let count = (2..=12).find_map(|back| {
+            let at = addr.checked_sub(2 * back)?;
+            let h = self.image.half(at)?;
+            if h & 0xF800 != 0x2800 || h >> 8 & 7 != index {
+                return None;
+            }
+            self.thumb_switch_guard(at, addr, h & 0xFF)
+        })?;
         let table = table?;
         (0..count).map(|n| self.word(table + 4 * n).map(|case| case | 1)).collect()
+    }
+
+    /// Case count from a Thumb `cmp` at `cmp_addr` if a bounds branch (`bhi`/`bls`/`bhs`/`blo`)
+    /// consumes its flags before any intervening instruction clobbers them.
+    fn thumb_switch_guard(&self, cmp_addr: u32, dispatch: u32, imm: u32) -> Option<u32> {
+        let mut cur = cmp_addr + 2;
+        while cur < dispatch {
+            let h = self.image.half(cur)?;
+            if h & 0xF000 == 0xD000 {
+                match (h >> 8) & 0xF {
+                    8 | 9 => return Some(imm + 1),
+                    2 | 3 => return (imm > 0).then_some(imm),
+                    _ => {}
+                }
+            }
+            if !thumb_preserves_flags(h) {
+                return None;
+            }
+            cur += 2;
+        }
+        None
     }
 
     /// A word of any segment of the image.
@@ -808,6 +891,131 @@ mod tests {
         emitter.function(f, &mut out);
         assert!(out.contains("switch (t & ~3u) { case 0x100cu: goto L_0000100C; case 0x1010u: goto L_00001010; default:"), "{out}");
         assert_eq!(emitter.bad_branches, 0);
+    }
+
+    #[test]
+    fn an_unrelated_zero_compare_does_not_bound_a_switch() {
+        // cmp r0, #2; bhi default; cmp r0, #0; moveq r1, #9; add pc, pc, r0, lsl #2; four branches
+        let img = image(
+            &[
+                0xE350_0002,
+                0x8A00_0003,
+                0xE350_0000,
+                0x03A0_1009,
+                0xE08F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x1010), Some(vec![0x1018, 0x101C, 0x1020]));
+
+        // Unrelated movhi after cmp r0, #0 is not a branch or dispatch, so it must not bound the switch.
+        let img = image(
+            &[
+                0xE350_0002,
+                0x8A00_0003,
+                0xE350_0000,
+                0x83A0_1009,
+                0xE08F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x1010), Some(vec![0x1018, 0x101C, 0x1020]));
+
+        // Intervening flag-preserving nop between cmp and bhi.
+        let img = image(
+            &[
+                0xE350_0002,
+                0xE1A0_0000,
+                0x8A00_0003,
+                0xE08F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x100C), Some(vec![0x1014, 0x1018, 0x101C]));
+
+        // Exclusive ARM bounds: cmp r0, #3; bhs default (3 cases) and cmp r0, #3; addlo pc, pc, r0, lsl #2.
+        let img = image(
+            &[
+                0xE350_0003,
+                0x2A00_0003,
+                0xE08F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x1008), Some(vec![0x1010, 0x1014, 0x1018]));
+
+        let img = image(
+            &[
+                0xE350_0003,
+                0x308F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x1004), Some(vec![0x100C, 0x1010, 0x1014]));
+
+        // Thumb: cmp r0, #2; bhi; cmp r0, #0; beq; lsl r1, r0, #2; ldr r2, =table; ldr r3, [r1, r2]; mov pc, r3
+        let img = image(
+            &[],
+            &[
+                0x2802, 0xD805, 0x2800, 0xD000, 0x0081, 0x4A01, 0x588B, 0x469F, 0x0000, 0x1014,
+                0x0000, 0x1020, 0x0000, 0x1022, 0x0000, 0x1024,
+            ],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.thumb_switch(0x100E), Some(vec![0x1021, 0x1023, 0x1025]));
+
+        // Intervening flag-preserving nop and ldrh between cmp and bhi.
+        let img = image(
+            &[
+                0xE350_0002,
+                0xE1D1_20B0, // ldrh r2, [r1]
+                0x8A00_0003,
+                0xE08F_F100,
+                0xEA00_0003,
+                0xEA00_0000,
+                0xEA00_0000,
+                0xEA00_0000,
+            ],
+            &[],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.arm_switch(0x100C), Some(vec![0x1014, 0x1018, 0x101C]));
+
+        // Thumb exclusive bound with intervening flag-preserving add r4, sp, #0: cmp r0, #3; add r4, sp, #0; bhs default
+        let img = image(
+            &[],
+            &[
+                0x2803, 0xAC00, 0xD204, 0x0081, 0x4A01, 0x588B, 0x469F, 0x0000, 0x0000, 0x1014,
+                0x0000, 0x1020, 0x0000, 0x1022, 0x0000, 0x1024,
+            ],
+        );
+        let program = Program::analyze(&img, &BTreeSet::from([10]));
+        assert_eq!(program.thumb_switch(0x100C), Some(vec![0x1021, 0x1023, 0x1025]));
     }
 
     #[test]
