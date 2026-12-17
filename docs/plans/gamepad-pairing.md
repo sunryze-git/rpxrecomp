@@ -158,9 +158,18 @@ Cafe:
   pairing changes; the helper's ownership refusal (`owners.h`) tested with programs named like Barista and the
   helper. Same checks, `remote_test`, `preferences_test`, `make host` and 10 of 10 `check-drh-radio` runs passed.
   Unverified: the interruptible control wait and the cancellation with a real pkexec.
+- Third review fixes: the radio test's named children are forked under a guard that kills and reaps them only
+  after a successful fork; the ownership check reads a fake /proc in the test; `WPS_CANCEL` on pair-stop is one
+  200 ms try. Criterion 7: real 1280x720 screenshots (Square, Soft, Round) and 1024x600 (Soft) of the waiting
+  panel on a 1600x900 virtual KWin output, with no clipping, overlap or misalignment; at 1024x600 Cancel sits
+  just below the fold of the scrolling page. Contrast not measured. Same checks, 5 of 5 `check-drh-radio` runs
+  and `make host` passed.
 
 ## Friction
 
+- Third review: a 1280x720 virtual output gives a 1272x686 window (decorations); a 1600x900 output fits
+  1280x720. `pkill -f` and a `pgrep -f` loop on the KWin command line matched and killed the worker's own shell
+  again; `pgrep -x` is safe.
 - Second review: the reported mark check failure (3 of 5) did not reproduce here in 12 runs; fixed from the code.
 - Review fixes: `preferences_test` did not link with GCC 16 here (copy relocation against Qt's protected
   symbols) until `-fPIC`; the new `remote_test` needs it too.
