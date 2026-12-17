@@ -198,7 +198,7 @@ static inline __attribute__((noinline, cold)) double f32_load_denormal_(uint32_t
 #endif
 static inline double f32_load_(uint32_t b) {
 #if defined(__aarch64__)
-    if (__builtin_expect(!(b & 0x7F800000u) && (b & 0x7FFFFFu), 0)) return f32_load_denormal_(b);
+    if (__builtin_expect((b & 0x7FFFFFFFu) - 1u < 0x007FFFFFu, 0)) return f32_load_denormal_(b);
 #endif
     float f;
     memcpy(&f, &b, 4);
@@ -340,16 +340,17 @@ static inline void dcbz_(uint32_t ea) { memset(MEM(ea & ~31u), 0, 32); }
 // Restore both modes on a context switch. NI flushes underflowing results to signed zero.
 // Leave denormal inputs alone so loads and widening conversions keep their bits.
 static inline void ppc_apply_rounding(uint32_t fpscr) {
+#if defined(__x86_64__)
     static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
     fesetround(modes[fpscr & 3]);
-#if defined(__x86_64__)
     _MM_SET_FLUSH_ZERO_MODE((fpscr & FPSCR_NI) ? _MM_FLUSH_ZERO_ON : _MM_FLUSH_ZERO_OFF);
 #elif defined(__aarch64__)
-    // FPCR.FZ (bit 24). Unlike x86 FTZ it also flushes denormal inputs.
+    // FPCR.RMode (23:22) and FZ (24). Unlike x86 FTZ, FZ also flushes denormal inputs.
+    static const uint64_t rmode[4] = {0ull << 22, 3ull << 22, 1ull << 22, 2ull << 22};
     uint64_t fpcr;
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    fpcr = (fpscr & FPSCR_NI) ? fpcr | (1ull << 24) : fpcr & ~(1ull << 24);
-    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    uint64_t next = (fpcr & ~(7ull << 22)) | rmode[fpscr & 3] | ((fpscr & FPSCR_NI) ? 1ull << 24 : 0);
+    if (next != fpcr) __asm__ volatile("msr fpcr, %0" : : "r"(next) : "memory");
 #else
 #error "ppc_apply_rounding needs a flush-to-zero path for this architecture"
 #endif
