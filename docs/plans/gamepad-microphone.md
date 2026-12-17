@@ -140,8 +140,17 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   and vectors are in the planner's scratchpad (`re/mic_filter_ref.py`).
 - Chunk 2 `66e0dc3`: MIC* errors, status bits, ring, the filter as constants, states 0/1/7/8/9, fill on demand,
   silence from guest time without a pad. Ids 7/8 use `perform_wait` (411/410) under the HLE lock, so an
-  unanswered pad can stall the caller up to about 3.5 s, with a cached byte as fallback. The 4 checks and
+  unanswered pad can stall the caller (3.5 s per command, see the review), with a cached byte as fallback. The 4 checks and
   `make host` passed.
+- Review (gpt-6.3-astra) of `9496316`: request changes. The blocking findings were: attachment ignored the
+  link's association and lost a late link's enable; a destroyed process left the mic on; mode bit ownership
+  and failed CDC exchanges were wrong; CDC waits held the runtime lock (up to 7 s per set, 14 s on close);
+  the 1 s silence clamp lost time; truncated UDP datagrams were decoded; closed gain ids returned success.
+  Over-consume past `wr` was questioned and kept, because it is verified at mic.rpl 0x24e0 and 0x14f8.
+- Fixes `a4050ac` (MSG_TRUNC drop on every channel) and `2d8b78b` (`Backend::link_epoch` for late and replaced
+  links, attachment from association, a Microphone destructor, mode ownership and -3 on failed CDC, the lock
+  released around CDC waits with revalidation, exact silence accounting with bounded writes, closed gain ids
+  -3/-6, 64-bit ring math). The 4 checks, `make host` and `git diff --check` passed.
 
 ## Friction
 
@@ -149,8 +158,12 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
 - The research subagent was blocked twice by `sed -i` and had to regenerate `nsysccr.s`, which the
   brief said was present. Compressed RPL sections defeat a plain `grep` for names.
 - The chunk 1 worker's first commit was blocked by the style hook because its grep pattern held a literal em dash.
+- The fix worker was blocked once by `sed -i` and used the Edit tool.
 
 ## Later
+
+- Several processes share one pad mic switch and sample queue; only one foreground title is expected to use it.
+- Before any title opens the mic, the UVC/UAC request follows the pad's own mic flag (pre-existing behavior).
 
 - Gain ids 1-4 (UAC feature unit over the radio), once a real-console capture shows the wire form.
 
