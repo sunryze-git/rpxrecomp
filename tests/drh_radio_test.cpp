@@ -727,42 +727,38 @@ void test_work_files() {
     CHECK(std::ranges::find(files, "/run/cafe-drh-radio-abc/control/wlan0") != files.end());
 }
 
-// A program named like `name`, as /proc shows it, that runs until killed.
-pid_t run_named(const std::string &name) {
-    const std::string copy = scratch_dir + "/" + name;
-    std::filesystem::copy_file("/bin/sleep", copy, std::filesystem::copy_options::overwrite_existing);
-    pid_t pid = fork();
-    if (pid == 0) {
-        execl(copy.c_str(), copy.c_str(), "30", (char *)nullptr);
-        _exit(127);
-    }
-    return pid;
-}
-
-std::optional<std::string> owner_soon(std::initializer_list<const char *> paths) {
-    for (int i = 0; i < 300; ++i) {
-        if (auto owner = drh_radio::radio_owner(paths)) return owner;
-        usleep(10000);
-    }
-    return std::nullopt;
-}
-
-// The helper refuses the radio while Barista or another helper holds it.
+// The helper refuses the radio while Barista or another helper holds it. A fake /proc names the processes:
+// by their executable, or by comm when the executable cannot be read (another user's process).
 void test_owners() {
     using namespace drh_radio;
-    CHECK(!radio_owner({}));
+    const std::string proc = scratch_dir + "/proc";
+    auto process = [&](int pid, const std::string &exe, const std::string &comm) {
+        const std::string dir = proc + "/" + std::to_string(pid);
+        std::filesystem::create_directories(dir);
+        if (!exe.empty()) std::filesystem::create_symlink(exe, dir + "/exe");
+        std::ofstream(dir + "/comm") << comm << "\n";
+    };
+    process(1, "/usr/lib/systemd/systemd", "systemd");
+    process(2, "", "kthreadd");
+    // This process is never its own rival.
+    process(getpid(), "/usr/libexec/cafe-drh-radio", "cafe-drh-radio");
+    std::filesystem::create_directories(proc + "/self");
+    CHECK(!radio_owner({}, proc));
     const std::string socket = scratch_dir + "/drcd.sock";
     std::ofstream(socket) << "";
-    CHECK(radio_owner({socket.c_str()}) == "Barista already owns the radio");
+    CHECK(radio_owner({socket.c_str()}, proc) == "Barista already owns the radio");
     std::filesystem::remove(socket);
-    for (const char *name : {"cafe-drh-radio", "barista-hostapd", "barista-engine"}) {
-        pid_t pid = run_named(name);
-        auto owner = owner_soon({});
-        CHECK(owner == (std::string_view(name) == "cafe-drh-radio" ? "another radio helper is running" : "Barista already owns the radio"));
-        kill(pid, SIGKILL);
-        waitpid(pid, nullptr, 0);
+
+    process(40, "", "cafe-drh-radio");
+    CHECK(radio_owner({}, proc) == "another radio helper is running");
+    std::filesystem::remove_all(proc + "/40");
+    for (const char *name : {"barista-hostapd", "barista-engine"}) {
+        process(41, std::string("/usr/libexec/barista/") + name, "x");
+        CHECK(radio_owner({}, proc) == "Barista already owns the radio");
+        std::filesystem::remove_all(proc + "/41");
     }
-    CHECK(!radio_owner({}));
+    CHECK(!radio_owner({}, proc));
+    std::filesystem::remove_all(proc);
 }
 
 void test_commands() {
