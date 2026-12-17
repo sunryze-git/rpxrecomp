@@ -134,7 +134,8 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 // setjmp is emitted as
 // `if (!_setjmp(ppc_jb_A)) { ppc_guest_setjmp(c, &ppc_jb_A, __builtin_frame_address(0)); call; }`,
 // and each return from a function that loads r1 from memory as
-// `ppc_guest_return(c, lr, r1); return;`, with the LR and r1 the function was entered with.
+// `ppc_guest_return(c, lr, r1); return;`, with the LR and r1 the function was entered with. Its
+// tail transfers become calls followed by the same check.
 // Returning anywhere else is a longjmp: ppc_guest_longjmp resumes the host frame of the setjmp
 // that saved this LR and r1, as that setjmp's second return.
 __attribute__((visibility("hidden"))) void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame);

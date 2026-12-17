@@ -434,7 +434,9 @@ impl Emitter<'_> {
     /// Other registers are read and written in the context, which costs less where each use
     /// runs once. A function with a save point or a guest setjmp call keeps its jump buffers in its
     /// frame, and its tail calls become plain calls, since a function that calls setjmp cannot
-    /// make one. A function that may longjmp keeps the LR and r1 it was entered with.
+    /// make one. A function that may longjmp keeps the LR and r1 it was entered with, and its tail
+    /// transfers become calls that check them on return: the function it transfers to, such as
+    /// a final blr that is an entry of its own, starts from the restored LR and r1.
     fn function(&mut self, function: &Function, out: &mut String) {
         if let Some(host) = self.host_functions.get(&function.entry) {
             writeln!(
@@ -446,6 +448,12 @@ impl Emitter<'_> {
             return;
         }
         let mut lines = self.body(function);
+        if self.jumps.longjmps.contains(&function.entry) {
+            for line in &mut lines {
+                line.text = checked_tails(&line.text);
+                line.exit = line.exit.as_deref().map(checked_tails);
+            }
+        }
         let saves = lines.iter().any(|line| line.text.contains("_setjmp("));
         if saves {
             for line in &mut lines {
@@ -696,6 +704,22 @@ impl Emitter<'_> {
         }
         lines
     }
+}
+
+/// Turns each `TAIL callee(c);` into a call followed by a longjmp function's return check.
+fn checked_tails(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("TAIL ") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + "TAIL ".len()..];
+        let end = rest.find("(c);").unwrap() + "(c);".len();
+        out.push_str(&rest[..end]);
+        out.push_str(" ppc_guest_return(c, ppc_entry_lr, ppc_entry_r1); return;");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Replaces the SAVE and LOAD markers in an instruction's text.
@@ -1581,8 +1605,29 @@ int main(void) {{
 
     #[test]
     fn guest_longjmp_resumes_after_its_setjmp() {
-        let rpx = setjmp_program();
-        let program = Program::analyze(&rpx, &BTreeSet::new());
+        run_setjmp_program(&setjmp_program());
+    }
+
+    /// The longjmp's final blr is a function of its own, as when another call targets it, or the
+    /// end of a chain of tail transfers.
+    #[test]
+    fn guest_longjmp_resumes_through_tail_transfers() {
+        for (entries, next) in [(&[0x1090][..], 0x1090), (&[0x108C, 0x1090], 0x108C)] {
+            let mut rpx = setjmp_program();
+            rpx.functions.extend(entries);
+            let out = emit_all(&rpx);
+            let longjmp = &out[out.find("void fn_00001080").unwrap()..];
+            assert!(longjmp.contains(&format!(
+                "fn_{next:08X}(c); ppc_guest_return(c, ppc_entry_lr, ppc_entry_r1); return;"
+            )));
+            run_setjmp_program(&rpx);
+        }
+    }
+
+    /// Runs the program of `setjmp_program` twice, so the second setjmp replaces the first one's
+    /// record.
+    fn run_setjmp_program(rpx: &Rpx) {
+        let program = Program::analyze(rpx, &BTreeSet::new());
         let mut source = String::from(
             "#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n\
              #define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\n\
@@ -1591,8 +1636,7 @@ int main(void) {{
         for function in &program.functions {
             writeln!(source, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
         }
-        source.push_str(&emit_all(&rpx));
-        // Twice, so the second setjmp replaces the first one's record.
+        source.push_str(&emit_all(rpx));
         source.push_str(
             "int main(void) {\n  PPCContext ctx = {0}, *c = &ctx;\n  for (int n = 0; n < 2; n++) {\n\
              c->r[1] = 0x800; c->lr = 0xABC0;\n  fn_00001000(c);\n\

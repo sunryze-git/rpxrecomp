@@ -72,15 +72,18 @@ would land in its own C caller. The translator handles this pattern without know
   call to one becomes `if (!_setjmp(buf)) { ppc_guest_setjmp(c, &buf, frame); setjmp(c); }`, with a
   host `jmp_buf` per call site in the calling function's frame.
 - A longjmp is a function that loads r1 from memory through a register other than r1. It records
-  LR and r1 on entry, and each of its returns checks them. When either differs, `ppc_guest_longjmp`
-  looks for the newest call site recorded with that r1 and LR whose C frame is above its own on the
-  host stack, and `_longjmp`s to it. Execution continues after the setjmp call with the registers
-  the guest restored.
+  LR and r1 on entry, and each of its returns checks them. Its tail transfers, fall-through
+  included, become plain calls that check them when the callee returns, since the callee starts
+  from the restored values. When either differs, `ppc_guest_longjmp` looks for the newest call
+  site recorded with that r1 and LR whose C frame is above its own on the host stack, and
+  `_longjmp`s to it. Execution continues after the setjmp call with the registers the guest
+  restored.
 - Records are per host thread and per bundle (`PPC_BUNDLE_STATE` in `recomp_tables.c`). Recording
   a call site drops the records of deeper C frames, which have returned. If nothing matches, the
   runtime prints a warning once and the function returns to its C caller.
 
-A jump across runtime C++ frames skips their destructors. Indirect calls to a setjmp, and coroutine
+A loop of tail transfers through such a function grows the host stack on each pass. A jump across
+runtime C++ frames skips their destructors. Indirect calls to a setjmp, and coroutine
 switches to a context saved on another host stack, are not handled.
 
 ## devkitPPC programs
