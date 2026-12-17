@@ -771,6 +771,7 @@ int main(int argc, char **argv) {
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (memory == MAP_FAILED) {
         perror("mmap");
+        std::filesystem::remove_all(vol);
         return 2;
     }
     Process process;

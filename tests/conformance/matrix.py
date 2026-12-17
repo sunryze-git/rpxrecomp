@@ -5,6 +5,7 @@ BASE/<driver>/<driver>-{direct,shaderc}/*.result. Keep matrix-data beside matrix
 
 import argparse
 import base64
+import contextlib
 import gzip
 import json
 import sqlite3
@@ -169,18 +170,25 @@ def main():
     (base / "matrix-data").mkdir(exist_ok=True)
     index, hangs = [], []
     with tempfile.NamedTemporaryFile(dir=base, suffix=".sqlite", delete=False) as temp:
-        db = sqlite3.connect(temp.name)
-    with db:
-        setup(db)
-        for path in paths:
-            if path.stem.endswith("_hang"):
-                hangs.append(path.stem)
-                continue
-            print(path.stem, flush=True)
-            add_suite(db, base, path, index)
-        db.execute("CREATE INDEX by_case ON samples(case_id)")
-    db.close()
-    Path(temp.name).replace(base / "matrix.sqlite")
+        temp_path = Path(temp.name)
+    db = sqlite3.connect(temp_path)
+    try:
+        with db:
+            setup(db)
+            for path in paths:
+                if path.stem.endswith("_hang"):
+                    hangs.append(path.stem)
+                    continue
+                print(path.stem, flush=True)
+                add_suite(db, base, path, index)
+            db.execute("CREATE INDEX by_case ON samples(case_id)")
+        db.close()
+        temp_path.replace(base / "matrix.sqlite")
+    except BaseException:
+        with contextlib.suppress(Exception):
+            db.close()
+        temp_path.unlink(missing_ok=True)
+        raise
     (base / "summary.md").write_text(summary(index, hangs))
     (base / "matrix.html").write_text(HTML.replace("INDEX_JSON", json.dumps(index).replace("<", "\\u003c")))
 
