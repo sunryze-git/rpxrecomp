@@ -606,6 +606,7 @@ uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
 }
 
 BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
+    if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &mru = color_mru[(s.image.raw * 0x9E3779B1u) >> 29];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
@@ -903,6 +904,7 @@ bool Resources::supports_depth_comparison(VkFormat format) {
 }
 
 BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx, bool discard_reload) {
+    if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &mru = depth_mru[(s.image.raw * 0x9E3779B1u) >> 30];
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
@@ -1404,6 +1406,10 @@ void Resources::copy_aspect(const ImagePtr &from, VkImageAspectFlagBits from_asp
 
 bool Resources::copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,
                              uint32_t dst_mip, uint32_t dst_layer) {
+    if (stream_out.dirty) {
+        const auto a = surface_spans(from), b = surface_spans(to);
+        materialize_stream_outputs(std::array{a[0],a[1],b[0],b[1]});
+    }
     if (!from.image || !to.image || from.dim == 2 || to.dim == 2 || is_block_compressed(from.format) ||
         is_block_compressed(to.format) || src_mip >= from.mip_levels || dst_mip >= to.mip_levels ||
         src_mip >= 14 || dst_mip >= 14 || (src_mip && !from.mipmaps) || (dst_mip && !to.mipmaps))
@@ -1896,6 +1902,7 @@ bool Resources::store_target(Target &target, const Surface &s, bool depth, bool 
 }
 
 void Resources::store_surface(const Surface &s) {
+    if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     auto &targets = (s.use & 4) ? depths : colors;
     auto *entry = targets.get(s.image);
     if (!entry) return;
@@ -2240,7 +2247,286 @@ void Resources::reload_reconciled(Target &target, bool depth) {
     ++target_version_epoch;
 }
 
+void Resources::stream_barrier() {
+    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    // Reuse also orders earlier vertex reads before the next write to the same buffer.
+    barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    device.cmd_pipeline_barrier2(recorder.commands(),&dep);
+}
+
+void Resources::set_stream_range(StreamOutBuffer &buf, TextureSpan span) {
+    if (buf.gpu_dirty) {
+        page_table.remove_flag_range(buf.written.addr,buf.written.size,PageKind::StreamOut);
+        --stream_out.dirty;
+    }
+    buf.written = span;
+    buf.gpu_dirty = span.size != 0;
+    if (buf.gpu_dirty) {
+        page_table.add_flag_range(span.addr,span.size,PageKind::StreamOut);
+        ++stream_out.dirty;
+    }
+}
+
+Resources::StreamOutBuffer *Resources::stream_buffer(TextureSpan span) {
+    if (auto *buf = stream_out.buffers.get(span.addr); buf && buf->size >= span.size) return buf;
+    // The CP can bind the remaining suffix of the same buffer on append.
+    for (auto &[base,buf] : stream_out.buffers)
+        if (base <= span.addr && uint64_t(span.addr)+span.size <= uint64_t(base)+buf->size) return buf;
+    return nullptr;
+}
+
+bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
+    auto *buf = stream_buffer(span);
+    if (buf) {
+        stream_out.previous.try_emplace(buf->guest_base,*buf);
+        const auto epoch = page_table.range_max_dirty_epoch(buf->guest_base,buf->size);
+        if (!markers || buf->storage->size > buf->size) {
+            bool changed = false;
+            if (!buf->seeded || epoch > buf->synced_epoch) {
+                const auto *guest = mapped_memory(buf->guest_base,buf->size);
+                if (!guest) throw std::invalid_argument("unmapped stream buffer");
+                // Preserve live exports when only a neighboring page or a stride gap changed.
+                auto keep = buf->dirty_ranges;
+                for (auto part : buf->dynamic_ranges.parts()) keep.add(part);
+                uint64_t cursor = buf->guest_base;
+                auto seed = [&](uint64_t end) {
+                    if (cursor >= end) return;
+                    const auto offset = cursor-buf->guest_base;
+                    const auto upload = recorder.upload_data(std::as_bytes(std::span(guest+offset,end-cursor)),4);
+                    VkBufferCopy copy{upload.offset,offset,end-cursor};
+                    vkCmdCopyBuffer(recorder.commands(),upload.buffer,buf->storage->handle,1,&copy);
+                };
+                for (auto [first,last] : keep.ranges) {
+                    seed(first);
+                    cursor = last;
+                }
+                seed(uint64_t(buf->guest_base)+buf->size);
+                buf->seeded = true;
+                buf->synced_epoch = epoch;
+                changed = true;
+            }
+            if (markers && buf->dynamic_ranges.ranges.empty()) {
+                vkCmdFillBuffer(recorder.commands(),buf->storage->handle,buf->size,buf->size,0);
+                changed = true;
+            }
+            if (changed) recorder.retain(buf->storage);
+            return changed;
+        }
+        span = buf->span();
+    }
+    // A larger or rebased binding can subsume previously independent buffers.
+    uint64_t end = uint64_t(span.addr)+span.size;
+    for (auto &[base,other] : stream_out.buffers) {
+        if (!overlaps(span,other->span())) continue;
+        markers |= !other->dynamic_ranges.ranges.empty();
+        span.addr = std::min(span.addr,base);
+        end = std::max(end,uint64_t(base)+other->size);
+        span.size = uint32_t(end-span.addr);
+    }
+    const auto *guest = mapped_memory(span.addr,span.size);
+    if (!guest) throw std::invalid_argument("unmapped stream buffer");
+    auto &entry = stream_out.buffers[span.addr];
+    stream_out.previous.try_emplace(span.addr,entry);
+    StreamOutBuffer next;
+    next.guest_base = span.addr;
+    next.size = span.size;
+    next.seeded = true;
+    next.synced_epoch = page_table.range_max_dirty_epoch(span.addr,span.size);
+    const VkDeviceSize capacity = span.size * (markers ? 2ull : 1ull);
+    next.storage = std::make_shared<TransferBuffer>(device,capacity,VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    next.address = next.storage->address();
+    recorder.retain(next.storage);
+    const auto seed = recorder.upload_data(std::as_bytes(std::span(guest,span.size)),4);
+    VkBufferCopy copy{seed.offset,0,span.size};
+    vkCmdCopyBuffer(recorder.commands(),seed.buffer,next.storage->handle,1,&copy);
+    if (markers) vkCmdFillBuffer(recorder.commands(),next.storage->handle,span.size,span.size,0);
+    bool copied = false;
+    for (auto &[base,old] : stream_out.buffers) {
+        if (!overlaps(span,old->span())) continue;
+        stream_out.previous.try_emplace(base,*old);
+        if (old->gpu_dirty) {
+            if (!copied) stream_barrier();
+            copied = true;
+            recorder.retain(old->storage);
+            const auto range = old->written;
+            VkBufferCopy region{range.addr-base,range.addr-span.addr,range.size};
+            vkCmdCopyBuffer(recorder.commands(),old->storage->handle,next.storage->handle,1,&region);
+            if (!old->dynamic_ranges.ranges.empty()) {
+                region.srcOffset += old->size;
+                region.dstOffset += span.size;
+                vkCmdCopyBuffer(recorder.commands(),old->storage->handle,next.storage->handle,1,&region);
+            }
+            for (auto part : old->dirty_ranges.parts()) next.dirty_ranges.add(part);
+            for (auto part : old->dynamic_ranges.parts()) next.dynamic_ranges.add(part);
+            const auto first = next.written.size ? std::min(next.written.addr,range.addr) : range.addr;
+            const auto last = std::max(uint64_t(next.written.addr)+next.written.size,uint64_t(range.addr)+range.size);
+            next.written = {first,uint32_t(last-first)};
+            set_stream_range(*old,{});
+        }
+        *old = {};
+    }
+    entry = std::move(next);
+    if (entry.written.size) set_stream_range(entry,entry.written);
+    return true;
+}
+
+void Resources::prepare_stream_buffers(std::span<const Binding> bindings, std::span<const TextureSpan> ranges, bool markers) {
+    stream_barrier();
+    bool changed = false;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (!ranges[i].size) continue;
+        const TextureSpan binding{bindings[i].addr,bindings[i].size & ~3u};
+        if (changed && markers) {
+            stream_barrier();
+        } else if (changed) {
+            for (size_t j = 0; j < i; ++j)
+                if (ranges[j].size && overlaps(binding,{bindings[j].addr,bindings[j].size})) {
+                    stream_barrier();
+                    break;
+                }
+        }
+        changed |= prepare_stream_buffer(binding,markers);
+    }
+    if (changed) stream_barrier();
+}
+
+Recorder::ImmutableSlice Resources::stream_output(TextureSpan span) {
+    auto &buf = *stream_buffer(span);
+    recorder.retain(buf.storage);
+    const auto offset = span.addr-buf.guest_base;
+    return {{buf.storage->handle,offset,buf.address+offset},buf.storage};
+}
+
+Recorder::BufferSlice Resources::stream_scratch(uint32_t bytes) {
+    auto &scratch = stream_out.scratch;
+    if (!scratch || scratch->size < bytes) scratch = std::make_shared<TransferBuffer>(device,bytes);
+    recorder.retain(scratch);
+    return {scratch->handle,0,scratch->address()};
+}
+
+void Resources::invalidate_geometry(TextureSpan span) {
+    if (untracked_geometry || page_table.range_has_flag(span.addr,span.size,PageKind::StaticGeom))
+        geometry.erase_if([&](const GeometryKey &key, Geometry &entry) {
+            if (!overlaps({key.address,key.size},span)) return false;
+            release_geometry(key,entry);
+            return true;
+        });
+    for (auto &slot : streamed_geometry)
+        if (overlaps({slot.key.address,slot.key.size},span)) slot = {};
+}
+
+void Resources::stream_written(TextureSpan span, uint32_t stride, uint64_t words) {
+    auto &buf = *stream_buffer(span);
+    const uint64_t end = uint64_t(span.addr)+span.size;
+    const auto start = buf.gpu_dirty ? std::min(span.addr,buf.written.addr) : span.addr;
+    const auto limit = std::max(end,uint64_t(buf.written.addr)+buf.written.size);
+    set_stream_range(buf,{start,uint32_t(limit-start)});
+    auto &dirty = buf.dirty_ranges;
+    if (!words) {
+        // Indirect and conditional exports mark their actual stores in the second half of the buffer.
+        buf.dynamic_ranges.add(span);
+    } else if (std::countr_one(words) >= int(stride)) {
+        dirty.add(span);
+    } else {
+        for (uint64_t row = span.addr; row < end; row += 4ull*stride) {
+            for (uint64_t mask = stride < 64 ? words & ((uint64_t{1} << stride)-1) : words; mask; ) {
+                const auto lane = std::countr_zero(mask);
+                const auto count = std::countr_one(mask >> lane);
+                dirty.add({uint32_t(row+4*lane),uint32_t(4*count)});
+                mask &= mask + (uint64_t{1} << lane);
+            }
+        }
+    }
+    invalidate_geometry(span);
+    ++stream_out.epoch;
+}
+
+bool Resources::materialize_stream_outputs(std::span<const TextureSpan> ranges) {
+    if (!stream_out.dirty) return false;
+    if (!ranges.empty() && std::ranges::none_of(ranges,[&](TextureSpan s) {
+        return page_table.range_has_flag(s.addr,s.size,PageKind::StreamOut);
+    })) return false;
+    std::vector<StreamOutBuffer *> buffers;
+    std::vector<Recorder::BufferRead> reads;
+    for (auto &[base,buf] : stream_out.buffers) {
+        if (!buf->gpu_dirty || (!ranges.empty() && std::ranges::none_of(ranges,[&](TextureSpan s) {
+            return overlaps(s,buf->written);
+        }))) continue;
+        buffers.push_back(buf);
+        reads.push_back({buf->storage->handle,buf->written.addr-base,buf->written.size});
+        if (!buf->dynamic_ranges.ranges.empty())
+            reads.push_back({buf->storage->handle,VkDeviceSize(buf->size)+buf->written.addr-base,buf->written.size});
+    }
+    if (reads.empty()) return false;
+    auto bytes = recorder.readback_buffers(reads,ReadbackReason::StreamOut);
+    for (auto *buf : buffers) {
+        const auto span = buf->written;
+        if (!buf->dynamic_ranges.ranges.empty()) {
+            const auto *markers = bytes.data()+span.size;
+            for (auto [start,end] : buf->dynamic_ranges.ranges) {
+                for (uint64_t p = start; p < end;) {
+                    const uint64_t next = std::min(end,(p+4)&~uint64_t{3});
+                    if (markers[(p-span.addr)&~uint64_t{3}])
+                        buf->dirty_ranges.add({uint32_t(p),uint32_t(next-p)});
+                    p = next;
+                }
+            }
+        }
+        if (auto *guest = mapped_memory(span.addr,span.size)) {
+            for (auto [first,last] : buf->dirty_ranges.ranges) {
+                const auto offset = first-span.addr;
+                std::memcpy(guest+offset,bytes.data()+offset,last-first);
+            }
+            invalidate_textures(span.addr,span.size);
+            if (latte::current_submission()) record_baseline(span);
+        }
+        bytes = bytes.subspan(span.size * (buf->dynamic_ranges.ranges.empty() ? 1ull : 2ull));
+        buf->dirty_ranges.ranges.clear();
+        buf->dynamic_ranges.ranges.clear();
+        set_stream_range(*buf,{});
+    }
+    return true;
+}
+
+void Resources::stream_cpu_write(TextureSpan span, const std::function<void()> &consume) {
+    if (stream_out.buffers.empty()) return;
+    bool partial = false;
+    for (auto &[base,buf] : stream_out.buffers) {
+        if (!overlaps(buf->span(),span)) continue;
+        buf->seeded = false;
+        if (buf->gpu_dirty && overlaps(buf->written,span)) {
+            buf->dirty_ranges.remove(span);
+            buf->dynamic_ranges.remove(span);
+            if (buf->dirty_ranges.ranges.empty() && buf->dynamic_ranges.ranges.empty()) set_stream_range(*buf,{});
+            else partial = true;
+        }
+    }
+    // CPU claims survive command-buffer rollback.
+    for (auto &[base,old] : stream_out.previous) {
+        if (!overlaps(old->span(),span)) continue;
+        old->seeded = false;
+        old->dirty_ranges.remove(span);
+        old->dynamic_ranges.remove(span);
+        if (old->dirty_ranges.ranges.empty() && old->dynamic_ranges.ranges.empty()) {
+            old->written = {};
+            old->gpu_dirty = false;
+        }
+    }
+    if (partial) {
+        if (consume) consume();
+        materialize_stream_outputs(std::span(&span,1));
+    }
+}
+
 void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
+    if (stream_out.dirty) materialize_stream_outputs(ranges);
     std::vector<std::pair<Target *,bool>> aliased;
     auto collect = [&](auto &targets, bool depth) {
         const auto kind = depth ? PageKind::DepthTarget : PageKind::ColorTarget;
@@ -2262,6 +2548,7 @@ void Resources::materialize_stream(std::span<const TextureSpan> ranges) {
 }
 
 void Resources::reload_stream(std::span<const TextureSpan> ranges) {
+    for (auto span : ranges) if (span.size) stream_cpu_write(span,{});
     bump_batch();
     if (latte::current_submission())
         for (auto span : ranges) record_baseline(span);
@@ -2407,9 +2694,22 @@ TextureView Resources::dummy(abi::ViewClass type) {
 Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem,&page_table) {
     for (auto &row : native_bc_cache) row.fill(-1);
     recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
+    recorder.on_before_wait([this] { return materialize_stream_outputs(); });
 }
 
 void Resources::finish_recording(bool submitted) {
+    if (!stream_out.previous.empty()) {
+        if (!submitted) {
+            for (auto &[base,old] : stream_out.previous) {
+                auto &current = stream_out.buffers.at(base);
+                set_stream_range(current,old->written);
+                current = std::move(*old);
+            }
+            ++stream_out.epoch;
+        }
+        stream_out.previous.clear();
+        stream_out.buffers.erase_if([](uint32_t, const StreamOutBuffer &buf) { return !buf.storage; });
+    }
     if (!submitted) {
         // A retried scaled resolve can reuse the discarded write count.
         snapshots = {};
@@ -2454,6 +2754,7 @@ void Resources::finish_recording(bool submitted) {
 }
 
 void Resources::detach_watches() {
+    recorder.on_before_wait({});
     // Closing this process's userfaultfd releases every registration at once,
     // so watch destructors never touch guest memory after teardown or unmap.
     writes.close();
@@ -2836,7 +3137,19 @@ void Resources::upload_geometry(Geometry &entry, std::span<const std::byte> byte
     }
 }
 
+bool Resources::resolve_stream_geometry(TextureSpan span) {
+    if (span.size && stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut)) {
+        auto *buf = stream_buffer(span);
+        if (buf && buf->gpu_dirty && buf->seeded &&
+            page_table.range_max_dirty_epoch(span.addr,span.size) <= buf->synced_epoch) return true;
+        materialize_stream_outputs(std::span(&span,1));
+    }
+    return false;
+}
+
 Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
+    const TextureSpan span{key.address,key.size};
+    if (stream_out.dirty && resolve_stream_geometry(span)) return stream_output(span).slice;
     auto &entry = find_geometry(key);
     if (!entry.binding.slice.buffer) upload_geometry(entry,encoded);
     if (entry.binding.owner) recorder.retain(entry.binding.owner);
@@ -2883,6 +3196,7 @@ int view_type_slot(VkImageViewType t) {
 
 BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool scaled_crop, SampleCopy *queued) {
     const Surface &s = tex.surface;
+    if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
     if (s.dim == 3 && s.depth > 6 && !device.enabled.imageCubeArray) {
         // Keep the array's mip addresses but expose only its first cube.
         auto first = tex;
@@ -4029,6 +4343,10 @@ void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &key
 
 void Resources::invalidate(uint32_t address, uint32_t bytes) {
     bump_batch();
+    invalidate_textures(address,bytes);
+}
+
+void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
     ++sample_cache_epoch;
     auto mark = [&](Cached &cached) {
         cached.invalidated = true;
@@ -4083,6 +4401,7 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
                               bool published, const std::function<void()> &consume) {
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
     const auto scans = writes.scan_count();
+    if (published && bytes) stream_cpu_write({address,bytes},consume);
     invalidate(address,bytes);
     const TextureSpan range{address,bytes};
     if (bytes) {
@@ -4310,6 +4629,15 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     bump_batch();
     clear_target_mru();
     page_table.reset_dynamic(address,bytes);
+    const TextureSpan bucket{address,bytes};
+    stream_out.buffers.erase_if([&](uint32_t base, StreamOutBuffer &buf) {
+        const auto *old = stream_out.previous.get(base);
+        if (!overlaps(buf.span(),bucket) && !(old && overlaps(old->span(),bucket))) return false;
+        set_stream_range(buf,{});
+        stream_out.previous.erase(base);
+        ++stream_out.epoch;
+        return true;
+    });
     auto in_bucket = [&](uint32_t, const Target &target) { return overlaps(target.layout,address,bytes); };
     depth_clears.erase_if([&](const auto &entry) {
         return overlaps(entry.first,entry.second.size,address,bytes);
@@ -4356,10 +4684,6 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     discard(depths,depth_index);
     previous_colors.erase_if(in_bucket);
     previous_depths.erase_if(in_bucket);
-    geometry.erase_if([&](const GeometryKey &key, Geometry &entry) {
-        if (!overlaps(key.address,key.size,address,bytes)) return false;
-        release_geometry(key,entry);
-        return true;
-    });
+    invalidate_geometry(bucket);
 }
 }

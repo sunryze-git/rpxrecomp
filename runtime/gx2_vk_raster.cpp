@@ -1100,6 +1100,11 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
         rec.byte_length = length;
         buffers[sem_count + n] = i;
     }
+    const bool preflight = resources.has_stream_outputs() && !std::has_single_bit(used_buffers);
+    auto upload_buffer = [&](unsigned i) {
+        GeometryKey key{s.attrib_buffers[i].addr & ~3u,uint32_t(spans[i].size())};
+        addresses[i] = abi::make_bda(resources.geometry_data(key,std::as_bytes(spans[i])).address);
+    };
     for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) {
         const unsigned i = std::countr_zero(bm);
         // Endian swaps address bytes within the last word after the logical bounds check.
@@ -1109,9 +1114,12 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
             const auto padded = (length + 3u) & ~3u;
             if (auto *mem = mapped_memory(base, padded)) spans[i] = {mem,padded};
         }
-        GeometryKey key{base,uint32_t(spans[i].size())};
-        addresses[i] = abi::make_bda(resources.geometry_data(key,std::as_bytes(spans[i])).address);
+        if (preflight) resources.resolve_stream_geometry({base,uint32_t(spans[i].size())});
+        else upload_buffer(i);
     }
+    // Resolve all partial overlaps before retaining or uploading any slot-local slices.
+    if (preflight)
+        for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) upload_buffer(std::countr_zero(bm));
     for (size_t i = 0; i < count; ++i)
         if (records[i].byte_length) records[i].address = addresses[buffers[i]];
     push.fetch_record_count = uint32_t(count);
@@ -1428,34 +1436,79 @@ struct Raster::Impl {
     std::array<VkDeviceAddress,2> last_alu_bda{};
     std::array<uint64_t,2> last_alu_gen{};
     struct OcclusionScope {
-        Device &device;
-        VkQueryPool pool{};
         std::shared_ptr<const uint64_t> receipt;
         // Pixels of the scope's attachments per guest pixel.
         float area = 1;
-        explicit OcclusionScope(Device &device) : device(device) {
+        uint32_t slot{};
+        uint64_t saved{};
+    };
+    struct OcclusionQueryRing {
+        static constexpr uint32_t capacity = 2048;
+        Device &device;
+        VkQueryPool pool{};
+        VkBuffer results{};
+        VmaAllocation allocation{};
+        const uint8_t *mapped{};
+        VkDeviceSize stride{};
+        bool coherent{};
+        uint32_t head{};
+        std::atomic<uint32_t> used{};
+
+        explicit OcclusionQueryRing(Device &device) : device(device) {
+            // An invalidate must not touch another slot that the GPU may still be writing.
+            stride = std::max<VkDeviceSize>(sizeof(uint64_t),device.properties.limits.nonCoherentAtomSize);
+            VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            buffer.size = capacity*stride;
+            buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo alloc{};
+            alloc.usage = VMA_MEMORY_USAGE_AUTO;
+            alloc.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            alloc.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            alloc.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            VmaAllocationInfo mapping{};
+            check(vmaCreateBuffer(device.vma(),&buffer,&alloc,&results,&allocation,&mapping),"allocate occlusion results");
+            mapped = static_cast<const uint8_t *>(mapping.pMappedData);
+            VkMemoryPropertyFlags properties;
+            vmaGetAllocationMemoryProperties(device.vma(),allocation,&properties);
+            coherent = properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (coherent) stride = sizeof(uint64_t);
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             info.queryType = VK_QUERY_TYPE_OCCLUSION;
-            info.queryCount = 1;
-            check(vkCreateQueryPool(device.logical(),&info,nullptr,&pool),"create occlusion query");
+            info.queryCount = capacity;
+            const auto result = vkCreateQueryPool(device.logical(),&info,nullptr,&pool);
+            if (result != VK_SUCCESS) {
+                vmaDestroyBuffer(device.vma(),results,allocation);
+                check(result,"create occlusion query pool");
+            }
         }
-        ~OcclusionScope() { vkDestroyQueryPool(device.logical(),pool,nullptr); }
+        ~OcclusionQueryRing() {
+            vkDestroyQueryPool(device.logical(),pool,nullptr);
+            vmaDestroyBuffer(device.vma(),results,allocation);
+        }
+        void retire(OcclusionScope &scope) {
+            if (scope.slot == UINT32_MAX) return;
+            if (*scope.receipt) {
+                const auto offset = stride*scope.slot;
+                if (!coherent)
+                    check(vmaInvalidateAllocation(device.vma(),allocation,offset,sizeof(uint64_t)),"invalidate occlusion result");
+                std::memcpy(&scope.saved,mapped+offset,sizeof(scope.saved));
+            }
+            scope.slot = UINT32_MAX;
+            --used;
+        }
     };
     struct OcclusionCounter {
-        Device &device;
         std::mutex lock;
-        std::deque<std::vector<std::shared_ptr<OcclusionScope>>> queue;
+        std::shared_ptr<OcclusionQueryRing> ring;
+        std::deque<std::vector<OcclusionScope>> queue;
         uint64_t samples{};
         std::atomic<uint64_t> pending{0};
-        explicit OcclusionCounter(Device &device) : device(device) {}
-        uint64_t read_scopes(const std::vector<std::shared_ptr<OcclusionScope>> &scopes) {
-            for (const auto &query : scopes) {
-                if (!*query->receipt) continue;
-                uint64_t value = 0;
-                check(vkGetQueryPoolResults(device.logical(),query->pool,0,1,sizeof(value),&value,sizeof(value),
-                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),"read occlusion query");
+        uint64_t read_scopes(std::vector<OcclusionScope> &scopes) {
+            for (auto &query : scopes) {
+                ring->retire(query);
+                const auto value = query.saved;
                 // A scaled scope still counts as visible when it covers less than one guest pixel.
-                samples += query->area == 1 || !value ? value : std::max<uint64_t>(1, std::llround(value / query->area));
+                samples += query.area == 1 || !value ? value : std::max<uint64_t>(1, std::llround(value / query.area));
             }
             return samples;
         }
@@ -1471,7 +1524,7 @@ struct Raster::Impl {
             return self.samples;
         }
     };
-    std::vector<std::shared_ptr<OcclusionScope>> occlusion_scopes;
+    std::vector<OcclusionScope> occlusion_scopes;
     std::shared_ptr<OcclusionCounter> occlusion_counter;
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
@@ -1623,7 +1676,7 @@ struct Raster::Impl {
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
         batch_draw_states.reserve(32);
-        occlusion_counter = std::make_shared<OcclusionCounter>(device);
+        occlusion_counter = std::make_shared<OcclusionCounter>();
         r.on_descriptor_pressure([this] {
             flush_queued_draws();
             clear_slot_caches();
@@ -1672,6 +1725,7 @@ struct Raster::Impl {
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
+            occlusion_counter->ring.reset();
             occlusion_counter->pending.store(0, std::memory_order_release);
         }
         resources.on_texture_overwrite({});
@@ -2377,16 +2431,18 @@ struct Raster::Impl {
             has_last_dynamic = false;
             last_dynamic_idx = UINT16_MAX;
         }
-        std::shared_ptr<OcclusionScope> query;
+        auto &ring = occlusion_counter->ring;
+        uint32_t q = 0;
         if (open_queries) {
-            query = std::make_shared<OcclusionScope>(device);
-            query->receipt = r.submission_receipt();
-            query->area = att.scale * att.scale;
-            r.retain(query);
-            vkCmdResetQueryPool(cmd,query->pool,0,1);
+            if (!ring) ring = std::make_shared<OcclusionQueryRing>(device);
+            q = ring->head++ % OcclusionQueryRing::capacity;
+            occlusion_scopes.push_back({r.submission_receipt(),att.scale*att.scale,q});
+            ++ring->used;
+            r.retain(ring);
+            vkCmdResetQueryPool(cmd,ring->pool,q,1);
         }
         device.cmd_begin_rendering(cmd, &rendering);
-        if (query) vkCmdBeginQuery(cmd,query->pool,0,VK_QUERY_CONTROL_PRECISE_BIT);
+        if (open_queries) vkCmdBeginQuery(cmd,ring->pool,q,VK_QUERY_CONTROL_PRECISE_BIT);
         for (const auto &draw : group) {
             if (!draw.ready) continue;
             if (last_pipeline != draw.ready) {
@@ -2433,11 +2489,14 @@ struct Raster::Impl {
             }
             vkCmdDrawIndexed(cmd, draw.count, draw.instances, 0, 0, 0);
         }
-        if (query) {
-            vkCmdEndQuery(cmd,query->pool,0);
-            occlusion_scopes.push_back(std::move(query));
-        }
+        if (open_queries) vkCmdEndQuery(cmd,ring->pool,q);
         device.cmd_end_rendering(cmd);
+        if (open_queries) {
+            const auto offset = q*ring->stride;
+            vkCmdCopyQueryPoolResults(cmd,ring->pool,q,1,ring->results,offset,sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            r.host_visible(ring->results,offset,sizeof(uint64_t));
+        }
         if (att.scale != 1) {
             for (unsigned i = 0; i < att.color_count; ++i)
                 if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
@@ -2689,10 +2748,37 @@ struct Raster::Impl {
         if (occlusion_counter) {
             std::lock_guard guard(occlusion_counter->lock);
             occlusion_counter->queue.clear();
+            occlusion_counter->ring.reset();
             occlusion_counter->samples = 0;
             occlusion_counter->pending.store(0, std::memory_order_release);
         }
-        occlusion_counter = std::make_shared<OcclusionCounter>(device);
+        occlusion_counter = std::make_shared<OcclusionCounter>();
+    }
+    void reserve_occlusion() {
+        const auto &ring = occlusion_counter->ring;
+        if (!ring || ring->used.load()+pending.size() < OcclusionQueryRing::capacity) return;
+        // Each queued draw can require at most one scope. Never split a batch during issue().
+        flush();
+        if (ring->used.load() < OcclusionQueryRing::capacity) return;
+        // Keep sample boundaries intact even if the CP has not consumed the completed events.
+        auto harvest = [&](uint64_t done) {
+            std::lock_guard guard(occlusion_counter->lock);
+            auto retire = [&](auto &scopes) {
+                for (auto &scope : scopes) {
+                    if (scope.slot == UINT32_MAX) continue;
+                    if (done != UINT64_MAX && (!*scope.receipt || *scope.receipt > done)) return false;
+                    ring->retire(scope);
+                }
+                return true;
+            };
+            for (auto &scopes : occlusion_counter->queue) if (!retire(scopes)) return;
+            retire(occlusion_scopes);
+        };
+        harvest(device.completed());
+        if (ring->used.load() == OcclusionQueryRing::capacity) {
+            r.finish(true);
+            harvest(UINT64_MAX);
+        }
     }
     bool samples_pending(const Surface &surface) const {
         if (pending_writes.empty()) return false;
@@ -3504,12 +3590,22 @@ struct Raster::Impl {
                 target.guest_address[i] = stream.buffers[i].addr;
             }
             flush();
-            resources.materialize_stream(ranges);
+            const bool resident = !host_only && target.stride == plan.stride &&
+                std::ranges::none_of(ranges,[&](auto span) { return span.size && resources.stream_target_overlap(span); });
+            if (!resident) resources.materialize_stream(ranges);
+            if (regs.ring_stage == RingStage::Geometry && !ring.owner) {
+                const auto &input = s.vertex_blocks[15];
+                resources.materialize_stream_outputs(std::array{TextureSpan{input.addr,input.size},
+                    TextureSpan{regs.ring_tail.addr,regs.ring_tail.size}});
+            }
             auto &contents = capture_contents_scratch;
-            contents.assign(size_t(total)*4, 0);
-            for (unsigned i = 0; i < 4; ++i)
-                if (dest[i] && target.stride[i] == plan.stride[i])
-                    std::memcpy(contents.data()+4*target.start[i],dest[i],ranges[i].size);
+            const size_t capture_bytes = size_t(total)*4;
+            if (!resident) {
+                contents.assign(capture_bytes,0);
+                for (unsigned i = 0; i < 4; ++i)
+                    if (dest[i] && target.stride[i] == plan.stride[i])
+                        std::memcpy(contents.data()+4*target.start[i],dest[i],ranges[i].size);
+            }
             AttachmentSet empty_att{};
             auto &capture_textures = capture_textures_scratch;
             auto &refs = capture_refs_scratch;
@@ -3527,8 +3623,6 @@ struct Raster::Impl {
             r.flush_barriers();
             abi::PushConstants push{};
             abi::StageData cap_stage{};
-            if (ring.owner) r.retain(ring.owner);
-            push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
             abi::VsReflection fetch;
@@ -3537,24 +3631,69 @@ struct Raster::Impl {
             const auto *layout = fetch.attribute_semantics.empty() ? nullptr :
                 fetch_inputs.decode(s,shader_bytes,resources.current_batch());
             fetch_records(r,resources,fetch_inputs,layout,s,fetch,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
+            if (ring.owner) r.retain(ring.owner);
+            push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
-            const auto bytes = std::as_bytes(std::span(contents));
             Recorder::BufferSlice capture;
             // Only a complete, contiguous stream zero can serve as the next stage's ring.
-            if (produced && n == plan.vertex_count && ranges[0].size && !(ranges[0].size & 15) &&
-                ranges[0].size == stream.buffers[0].size) {
-                *produced = r.immutable_data(bytes,16);
+            const bool complete = produced && n == plan.vertex_count && ranges[0].size && !(ranges[0].size & 15) &&
+                                  ranges[0].size == stream.buffers[0].size;
+            // In-place transforms must finish reading every source vertex before publishing any output.
+            const bool scratch = !std::has_single_bit(plan.active_mask) ||
+                std::ranges::any_of(s.attrib_buffers,[&](const Binding &b) {
+                    return b.size && overlaps({b.addr,b.size},ranges[std::countr_zero(plan.active_mask)]);
+                });
+            bool markers = false;
+            for (unsigned i = 0; i < 4; ++i) markers |= ranges[i].size && !kernel.exports[i].words;
+            uint32_t marker_offset = 0;
+            std::array<Recorder::ImmutableSlice,4> outputs{};
+            auto copy_stream = [&](unsigned i, bool publish) {
+                const auto &dst = outputs[i].slice;
+                VkBufferCopy copies[2]{{dst.offset,4ull*target.start[i],ranges[i].size}};
+                if (markers) {
+                    copies[1] = copies[0];
+                    copies[1].srcOffset += resources.stream_marker_offset(ranges[i]);
+                    copies[1].dstOffset += marker_offset;
+                }
+                if (publish) {
+                    for (unsigned j = 0; j < i; ++j)
+                        if (overlaps(ranges[i],ranges[j])) { resources.stream_barrier(); break; }
+                    for (auto &copy : copies) std::swap(copy.srcOffset,copy.dstOffset);
+                }
+                vkCmdCopyBuffer(r.commands(),publish ? capture.buffer : dst.buffer,publish ? dst.buffer : capture.buffer,
+                                markers ? 2 : 1,copies);
+            };
+            if (resident) {
+                resources.prepare_stream_buffers(stream.buffers,ranges,markers);
+                if (scratch) {
+                    capture = resources.stream_scratch(capture_bytes*(markers ? 2 : 1));
+                    if (markers) marker_offset = capture_bytes;
+                }
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (!ranges[i].size) continue;
+                    outputs[i] = resources.stream_output(ranges[i]);
+                    if (scratch) copy_stream(i,false);
+                    else {
+                        capture = outputs[i].slice;
+                        if (markers) marker_offset = resources.stream_marker_offset(ranges[i]);
+                    }
+                }
+                if (scratch) resources.stream_barrier();
+                if (complete) *produced = outputs[0];
+            } else if (complete) {
+                *produced = r.immutable_data(std::as_bytes(std::span(contents)),16);
                 r.retain(produced->owner);
                 capture = produced->slice;
             } else {
-                capture = r.upload_data(bytes,16);
+                capture = r.upload_data(std::as_bytes(std::span(contents)),16);
             }
-            const auto dispatch = pack_stream_capture_dispatch(mask,n,input_words,in.address,capture.address,target);
+            auto dispatch = pack_stream_capture_dispatch(mask,n,input_words,in.address,capture.address,target);
+            dispatch.job.reserved[0] = marker_offset/4;
             if (!dispatch.recipe.error.empty()) throw std::invalid_argument(dispatch.recipe.error);
             for (const auto &output : dispatch.recipe.publication_ranges) {
                 const auto i = output.stream_index;
                 if (i >= ranges.size() || output.guest_address != ranges[i].addr ||
-                    output.capture_offset_bytes > contents.size() || output.size_bytes > contents.size()-output.capture_offset_bytes ||
+                    output.capture_offset_bytes > capture_bytes || output.size_bytes > capture_bytes-output.capture_offset_bytes ||
                     output.size_bytes != 4ull*n*target.stride[i] ||
                     (dest[i] && target.stride[i] == plan.stride[i] && output.size_bytes != ranges[i].size))
                     throw std::invalid_argument("stream capture publication range");
@@ -3565,9 +3704,22 @@ struct Raster::Impl {
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program->pipeline);
             vkCmdPushConstants(cmd,device.descriptors().compute,Bindings::stages,0,sizeof(push),&push);
             vkCmdDispatch(cmd,dispatch.recipe.group_count[0],dispatch.recipe.group_count[1],dispatch.recipe.group_count[2]);
-            auto result = r.readback_storage(capture,contents.size(),ReadbackReason::StreamOut);
             capture_images.clear();
             refs.clear();
+            if (resident) {
+                resources.stream_barrier();
+                for (const auto &output : dispatch.recipe.publication_ranges) {
+                    const auto i = output.stream_index;
+                    if (scratch) copy_stream(i,true);
+                    resources.stream_written(ranges[i],plan.stride[i],kernel.exports[i].words);
+                    stream.written[i] += n*plan.stride[i];
+                }
+                if (scratch) resources.stream_barrier();
+                stream.primitives_written += n/per;
+                first += n;
+                continue;
+            }
+            auto result = r.readback_storage(capture,contents.size(),ReadbackReason::StreamOut);
             for (const auto &output : dispatch.recipe.publication_ranges) {
                 const auto i = output.stream_index;
                 auto *data = dest[i];
@@ -3828,10 +3980,12 @@ struct Raster::Impl {
               uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {},
               std::span<const uint8_t> immediate = {}) {
         if (!count || !instances || !s.vertex_shader) return;
+        if (open_queries) reserve_occlusion();
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
             if (address && (count > UINT32_MAX / 4 || !mapped_memory(address,count*((type & 1) ? 4 : 2))))
                 throw std::invalid_argument("GX2 compute index range");
+            if (address) resources.materialize_stream_input({address,count*((type & 1) ? 4u : 2u)});
             if (regs->geometry && regs->ring_stage == RingStage::None)
                 return draw_geometry(s,mode,count,type,address,offset,instances,immediate);
             if (regs->stream_out) {
@@ -4142,6 +4296,15 @@ struct Raster::Impl {
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
         const bool ps_soft = texture_records(s,false,prog.ps.reflection.textures,att,ps_tex_records,pending_textures,
                                              nullptr,nullptr,depth_writes,&depth_feedback_aspects);
+        abi::PushConstants push{};
+        push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
+        push.start_instance = regs ? regs->start_instance : 0;
+        // Sampling or a partial StreamOut fetch may submit the previous command slot.
+        (void)r.commands();
+        sync_cb_caches(r.graphics_state_epoch(),resources.current_batch());
+        fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,
+                      fetch_rec_cache,stage_dedup_epoch+resources.stream_out_epoch());
+        if (!index.owner && index_epoch != r.upload_epoch()) index = bind_indices();
         att.depth_feedback = (depth_feedback_aspects != 0);
         dyn.feedback_aspects = depth_feedback_aspects;
         const float scale = render_scale();
@@ -4179,7 +4342,6 @@ struct Raster::Impl {
         if (batch_draw_states.empty() || !same_draw_state(batch_draw_states.back(),dyn))
             batch_draw_states.push_back(dyn);
         const uint16_t dyn_idx = uint16_t(batch_draw_states.size()-1);
-        abi::PushConstants push{};
         if (ring.owner) retain_batch_owner(ring.owner);
         AaConstants aa_constants;
         std::span<const uint32_t> adjusted;
@@ -4207,11 +4369,6 @@ struct Raster::Impl {
             push.job_records = vs.alu_constants;
             push.compute_stage = ps.alu_constants;
         }
-        push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
-        push.start_instance = regs ? regs->start_instance : 0;
-        // Resolving an attachment or sampling an alias can submit the previous slot.
-        if (!index.owner && index_epoch != r.upload_epoch()) index = bind_indices();
-        fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);
         retain_batch_owner(index.owner);
         VkPipeline ready_pipe = VK_NULL_HANDLE;
         uint32_t deferred_idx = UINT32_MAX;
@@ -4298,14 +4455,14 @@ struct Raster::Impl {
         pkt.back_dynamic_idx = back_dyn_idx;
         // Start GPU work while the command processor is still recording the rest of
         // a long submission. Don't force a wait on a pipeline that's still compiling.
-        constexpr unsigned draws_per_submission = 192;
-        if (++recorded_draws == draws_per_submission) {
-            recorded_draws = 0;
+        constexpr unsigned draws_per_submission = 512;
+        if (++recorded_draws >= draws_per_submission) {
             if (std::ranges::all_of(batch_futures,[](const Future &future) {
                     return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
                 })) {
                 flush();
                 r.finish(false);
+                recorded_draws = 0;
             }
         }
     }

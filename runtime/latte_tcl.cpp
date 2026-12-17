@@ -296,7 +296,7 @@ void cp_worker(Process *process) {
         bool waiting = false;
         bool has_retirement = false;
         bool writebacks = false;
-        uint64_t retired_after = 0;
+        uint64_t retired_after = 0, work = 0;
         uint64_t gen_before = 0;
         std::vector<uint32_t> interrupts;
         {
@@ -310,7 +310,7 @@ void cp_worker(Process *process) {
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;
                 d.pumping = true;
-                state = cp.pump(65536);
+                state = cp.run(65536);
                 d.pumping = false;
                 d.cp_queued_words.store(cp.queued_word_count(), std::memory_order_release);
                 if (state == latte::Result::Fault) {
@@ -343,8 +343,10 @@ void cp_worker(Process *process) {
             has_retirement = cp.retired != before || !interrupts.empty();
             retired_after = cp.retired;
             if (has_retirement) {
+                // Include the prepared scans and publish the timeline before swap drops the CP lock.
+                work = render ? latte::submit_work() : 0;
+                cp.assign_unsubmitted(work);
                 if (!need_swap) {
-                    const uint64_t work = render ? latte::submit_work() : 0;
                     {
                         std::lock_guard rg(d.retire_lock);
                         d.retirements.push_back({retired_after, work, std::move(interrupts), cp.has_pending_writes()});
@@ -357,12 +359,11 @@ void cp_worker(Process *process) {
                     std::lock_guard rg(d.retire_lock);
                     gen_before = d.reset_gen;
                 }
-            }
+            } else cp.submit_unsubmitted();
         }
         if (need_swap) {
             latte::swap_frame();
             if (has_retirement) {
-                const uint64_t work = render ? latte::submit_work() : 0;
                 std::lock_guard rg(d.retire_lock);
                 if (d.reset_gen == gen_before) {
                     d.retirements.push_back({retired_after, work, std::move(interrupts), writebacks});

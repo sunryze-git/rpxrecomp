@@ -77,7 +77,8 @@ struct TransferBuffer {
     VkBuffer handle{};
     VmaAllocation allocation{};
     VkDeviceSize size;
-    TransferBuffer(Device &, VkDeviceSize);
+    TransferBuffer(Device &, VkDeviceSize, VkBufferUsageFlags extra_usage = 0);
+    VkDeviceAddress address() const;
     ~TransferBuffer();
     TransferBuffer(const TransferBuffer &) = delete;
     TransferBuffer &operator=(const TransferBuffer &) = delete;
@@ -180,6 +181,7 @@ private:
     std::function<bool()> has_draws;
     std::function<void()> discard_draws;
     std::function<void(bool)> finish_resources;
+    std::function<bool()> before_wait;
     Slot &prepare();
     Slot &begin();
     void discard() noexcept;
@@ -253,6 +255,10 @@ public:
     void upload_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                       std::span<const uint8_t>, std::shared_ptr<const void> host_owner = {});
     std::vector<uint8_t> readback_storage(BufferSlice, size_t bytes, ReadbackReason reason);
+    struct BufferRead { VkBuffer buffer; VkDeviceSize offset, size; };
+    // The returned mapping lasts until the next command slot is prepared.
+    std::span<const uint8_t> readback_buffers(std::span<const BufferRead>, ReadbackReason);
+    void host_visible(VkBuffer, VkDeviceSize offset, VkDeviceSize bytes);
     void image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void preserve_scaled(const ImagePtr &);
     void resample_depth(const ImagePtr &from, const ImagePtr &to, uint32_t mip, uint32_t layer,
@@ -281,6 +287,7 @@ public:
         discard_draws = std::move(discard);
     }
     void on_resource_completion(std::function<void(bool)> finish) { finish_resources = std::move(finish); }
+    void on_before_wait(std::function<bool()> sync) { before_wait = std::move(sync); }
     uint64_t submit(VkSemaphore wait = {}, VkSemaphore finished = {}, uint64_t wait_value = 0,
                     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     void enable_timings();

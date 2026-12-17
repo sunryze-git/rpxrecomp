@@ -3703,7 +3703,9 @@ StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input,
             "    StreamCaptureJobBuf job = StreamCaptureJobBuf(push.job_records);\n"
             "    if ((job.active_mask & (1u << slot)) == 0u) return;\n"
             "    if (!has_bda(job.capture) || gl_GlobalInvocationID.x >= job.vertex_count || offset >= job.stride[slot]) return;\n"
-            "    WordOutSpan(job.capture).words[job.start[slot] + gl_GlobalInvocationID.x * job.stride[slot] + offset] = value;\n"
+            "    uint index = job.start[slot] + gl_GlobalInvocationID.x * job.stride[slot] + offset;\n"
+            "    WordOutSpan(job.capture).words[index] = value;\n"
+            "    if (job.reserved0 != 0u) WordOutSpan(job.capture).words[job.reserved0 + index] = 1u;\n"
             "}\n"
             "void fetch_attributes() {\n";
     if (attribute_count > 0) {

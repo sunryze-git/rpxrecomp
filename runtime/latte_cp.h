@@ -71,6 +71,10 @@ public:
     bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     bool submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     Result pump(unsigned budget);
+    // A worker can combine several bursts and assign all deferred writes at its submission boundary.
+    Result run(unsigned budget);
+    void assign_unsubmitted(uint64_t work);
+    void submit_unsubmitted();
     uint32_t read(uint32_t offset) const;
     uint32_t reg(uint32_t offset) const { return registers[offset / 4]; }
     uint64_t batch_id() const { return batch_epoch.load(std::memory_order_relaxed); }
@@ -170,8 +174,6 @@ private:
     bool wait_for_writeback(uint32_t address, uint32_t bytes);
     // Writebacks waiting for kNextSubmission. Only the command processor's thread queues or assigns them.
     bool unsubmitted_writes = false;
-    void assign_unsubmitted(uint64_t work);
-    void submit_unsubmitted();
     void wait_for_gpu();
     // Parse-time open occlusion query begin addresses; resolved begin/sample maps are guarded by wb_lock.
     std::set<uint32_t> open_queries;
@@ -198,7 +200,6 @@ private:
     uint64_t cp_id = 0;
     uint64_t started = 0;
     bool waited = false;
-    Result run(unsigned budget);
     Result packet(Cursor &cursor);
     Result fail(const char *reason);
 };

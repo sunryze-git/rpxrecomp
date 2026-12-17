@@ -416,6 +416,7 @@ struct alignas(16) StreamCaptureJobRecord {
     uint32_t start[4]{};
     uint32_t stride[4]{};
     uint32_t active_mask = 0;
+    // reserved[0] optionally points, in words from capture, to per-word write markers.
     uint32_t reserved[3]{};
 };
 

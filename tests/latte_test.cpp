@@ -342,6 +342,14 @@ void idle_load() {
     n = put(0,{0xC0044700,0x528,0x312,0x20000000,0xCAFEF00D,0,0xC0036100,0x300,0x80000000,4,1});
     assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
     assert(cp.read(0x28010) == 0xCAFEF00D && waits == 1);
+    const auto before = submitted;
+    n = put(0,{0xC0044700,0x528,0x402,0x20000000,0x1111,0,
+               0xC0033D00,0x406,0x40000,0x2222,0,
+               0xC0044700,0x528,0x40a,0x20000000,0x3333,0});
+    assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
+    assert(submitted == before+1 && load(0x400) == 0x1357);
+    cp.publish_completed_writes(submitted);
+    assert(load(0x400) == 0x1111 && load(0x404) == 0x2222 && load(0x408) == 0x3333);
 }
 void invalid(std::initializer_list<uint32_t> words) {
     latte::Processor cp(map, clock_value);

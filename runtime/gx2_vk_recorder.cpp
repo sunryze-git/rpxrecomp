@@ -99,14 +99,21 @@ struct Recorder::ImmutablePage : Chunk {
     using Chunk::Chunk;
 };
 
-TransferBuffer::TransferBuffer(Device &device, VkDeviceSize bytes) : device(device), size(bytes) {
+TransferBuffer::TransferBuffer(Device &device, VkDeviceSize bytes, VkBufferUsageFlags extra_usage) : device(device), size(bytes) {
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     ci.size = bytes;
     ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra_usage;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (extra_usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     check(vmaCreateBuffer(device.vma(), &ci, &ai, &handle, &allocation, nullptr), "allocate transfer buffer");
+}
+
+VkDeviceAddress TransferBuffer::address() const {
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = handle;
+    return vkGetBufferDeviceAddress(device.logical(),&info);
 }
 
 TransferBuffer::~TransferBuffer() { vmaDestroyBuffer(device.vma(), handle, allocation); }
@@ -385,6 +392,7 @@ Recorder::Activity Recorder::take_activity() {
 }
 
 uint64_t Recorder::finish(bool wait) {
+    if (wait && before_wait && before_wait()) return last_submission;
     if (recording) submit();
     if (wait) wait_for(last_submission,activity.wait_ns);
     return last_submission;
@@ -919,7 +927,8 @@ std::vector<uint8_t> Recorder::readback_plane(const ImagePtr &image, VkImageAspe
     region.imageExtent = {width,height,1};
     vkCmdCopyImageToBuffer(begin().commands, image->handle, src, chunk.buffer, 1, &region);
     make_host_visible(device, begin().commands, chunk.buffer, offset, bytes);
-    wait_for(submit(),activity.readback_wait_ns);
+    if (reason != ReadbackReason::ReadImage || !before_wait || !before_wait())
+        wait_for(submit(),activity.readback_wait_ns);
     activity.readback_bytes += bytes;
     activity.readback_reason_bytes[size_t(reason)] += bytes;
     check(vmaInvalidateAllocation(device.vma(), chunk.memory, offset, bytes), "invalidate readback");
@@ -961,6 +970,34 @@ void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
     region.imageSubresource = {aspect,mip,layer_index,1};
     region.imageExtent = {std::max(1u,image->extent.width >> mip),std::max(1u,image->extent.height >> mip),1};
     vkCmdCopyBufferToImage(commands(),upload.buffer,image->handle,dst,1,&region);
+}
+
+void Recorder::host_visible(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes) {
+    make_host_visible(device,commands(),buffer,offset,bytes);
+}
+
+std::span<const uint8_t> Recorder::readback_buffers(std::span<const BufferRead> reads, ReadbackReason reason) try {
+    NoReadbackScope::check(reason);
+    if (drain_draws) drain_draws();
+    size_t bytes = 0;
+    for (const auto &read : reads) bytes += read.size;
+    auto [chunk,offset] = begin().allocate(bytes,true);
+    auto cmd = commands();
+    auto cursor = offset;
+    for (const auto &read : reads) {
+        VkBufferCopy copy{read.offset,cursor,read.size};
+        vkCmdCopyBuffer(cmd,read.buffer,chunk.buffer,1,&copy);
+        cursor += read.size;
+    }
+    make_host_visible(device,cmd,chunk.buffer,offset,bytes);
+    wait_for(submit(),activity.readback_wait_ns);
+    activity.readback_bytes += bytes;
+    activity.readback_reason_bytes[size_t(reason)] += bytes;
+    check(vmaInvalidateAllocation(device.vma(),chunk.memory,offset,bytes),"invalidate buffer readback");
+    return {chunk.mapped+offset,bytes};
+} catch (const Error &) {
+    discard();
+    throw;
 }
 
 std::vector<uint8_t> Recorder::readback_storage(BufferSlice input, size_t bytes, ReadbackReason reason) try {
