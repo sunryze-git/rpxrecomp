@@ -7,6 +7,7 @@
 #include "drh_radio.h"
 #include <arpa/inet.h>
 #include <array>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +146,31 @@ struct Watch {
     std::vector<drh::RadioState> states;
 };
 
+// A child process named like the helper for `microseconds`, killed and reaped on every way out of its scope.
+class NamedChild {
+public:
+    explicit NamedChild(useconds_t microseconds) : pid_(fork()) {
+        if (pid_ == 0) {
+            prctl(PR_SET_NAME, "cafe-drh-radio");
+            usleep(microseconds);
+            _exit(0);
+        }
+        CHECK(pid_ > 0);
+        if (pid_ > 0) usleep(100000);
+    }
+    ~NamedChild() {
+        if (pid_ <= 0) return;
+        kill(pid_, SIGKILL);
+        while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+    NamedChild(const NamedChild &) = delete;
+    NamedChild &operator=(const NamedChild &) = delete;
+    bool started() const { return pid_ > 0; }
+
+private:
+    pid_t pid_;
+};
+
 bool wait_for(const drh::Radio &radio, drh::RadioState state) {
     for (int i = 0; i < 1000; ++i) {
         if (radio.status().state == state) return true;
@@ -262,29 +288,14 @@ void test_radio() {
 
     // A helper another process stopped (the library's, when a title takes the radio) is still undoing its
     // changes: starting waits for it, since the new helper would refuse to run beside it.
-    {
-        pid_t other = fork();
-        if (other == 0) {
-            prctl(PR_SET_NAME, "cafe-drh-radio");
-            usleep(800000);
-            _exit(0);
-        }
-        usleep(100000);
+    if (NamedChild other(800000); other.started()) {
         const auto begun = std::chrono::steady_clock::now();
         run_mode("ok", getuid(), RadioState::Disconnected, [](drh::Radio &, Watch &) {});
         CHECK(std::chrono::steady_clock::now() - begun > std::chrono::milliseconds(600));
-        waitpid(other, nullptr, 0);
     }
 
     // Stopping the GamePad cuts the wait short, and no helper (no authorization prompt) starts after it.
-    {
-        pid_t other = fork();
-        if (other == 0) {
-            prctl(PR_SET_NAME, "cafe-drh-radio");
-            usleep(5000000);
-            _exit(0);
-        }
-        usleep(100000);
+    if (NamedChild other(5000000); other.started()) {
         setenv("RECOMP_DRH_HELPER", "/bin/true", 1);
         drh::Radio radio;
         drh::RadioOptions options;
@@ -299,8 +310,6 @@ void test_radio() {
         CHECK(std::chrono::steady_clock::now() - begun < std::chrono::milliseconds(1500));
         CHECK(radio.status().state == RadioState::Failed && radio.status().message == "cancelled");
         CHECK(!radio.start(options, cancel.get_token()));
-        kill(other, SIGKILL);
-        waitpid(other, nullptr, 0);
         setenv("RECOMP_DRH_HELPER", std::filesystem::read_symlink("/proc/self/exe").c_str(), 1);
     }
 
