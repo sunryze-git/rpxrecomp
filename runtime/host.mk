@@ -6,9 +6,20 @@ RUNTIME ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 RUNTIME := $(RUNTIME)
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 RUNTIME_PACKAGES := sdl3 vulkan shaderc zlib libssl libcrypto libavcodec libavutil
-WINDOWS := $(findstring mingw,$(shell $(CXX) -dumpmachine))
+TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
+WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
+
+ifeq ($(origin MARCH),undefined)
+MARCH :=
+ifeq ($(findstring aarch64,$(TARGET_MACHINE))$(WINDOWS),aarch64)
+LSE_PROBE := $(shell p=$$(mktemp) && printf '#include <sys/auxv.h>\nint main(void){return !(getauxval(AT_HWCAP) & (1ul << 8));}\n' | \
+	$(CXX) -x c++ -o $$p - 2>/dev/null && $$p 2>/dev/null && echo y; rm -f $$p)
+MARCH := $(if $(LSE_PROBE),-march=armv8-a+lse)
+endif
+endif
 
 CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
+CXXFLAGS += $(MARCH)
 
 RUNTIME_SOURCES := $(filter-out $(RUNTIME)/gx2_shader_reflect.cpp,$(wildcard $(RUNTIME)/*.cpp))
 ifdef WINDOWS

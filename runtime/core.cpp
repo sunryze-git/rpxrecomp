@@ -27,6 +27,12 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_ATOMICS
+#define HWCAP_ATOMICS (1ul << 8)
+#endif
+#endif
 
 __thread uint8_t *ppc_mem;
 __thread Process *tls_process;
@@ -851,6 +857,16 @@ bool cpu_runs_x86_level(unsigned level) {
     default: return false;
     }
 }
+#elif defined(__aarch64__)
+bool cpu_runs_arm64_level(unsigned level) {
+    switch (level) {
+    case 1: return true;
+#ifdef __linux__
+    case 2: return (getauxval(AT_HWCAP) & HWCAP_ATOMICS) != 0;
+#endif
+    default: return false;
+    }
+}
 #endif
 
 // Loads a recompiled program, or returns null with the reason in `error`. It stays loaded until the
@@ -876,6 +892,14 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
         snprintf(text, sizeof text,
                  "%s was compiled for x86-64-v%u, which this CPU lacks. Rebuild it on this machine, or with "
                  "MARCH=-march=x86-64 to run anywhere", path.c_str(), *level);
+        return error = text, nullptr;
+    }
+#elif defined(__aarch64__)
+    if (auto level = (const unsigned *)platform::library_symbol(handle, "recomp_arm64_level");
+        level && !cpu_runs_arm64_level(*level)) {
+        snprintf(text, sizeof text,
+                 "%s was compiled for ARM64 level %u%s, which this host does not support. "
+                 "Rebuild it with MARCH=-march=armv8-a", path.c_str(), *level, *level == 2 ? " (armv8-a+lse)" : "");
         return error = text, nullptr;
     }
 #endif

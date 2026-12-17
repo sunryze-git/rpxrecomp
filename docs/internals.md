@@ -163,6 +163,10 @@ Linux is the primary host. Windows x86-64 builds with MinGW-w64, and under Wine 
 and boots the Wii U Menu to its plaza (see [Windows](usage.md#windows)). It has not been tested on
 Windows itself.
 
+Bundles export `recomp_x86_level` or `recomp_arm64_level` so the host can check the CPU before
+running generated code. ARM64 level 1 targets Armv8-A. Level 2 also requires LSE atomics, which
+both the build probe and the loader check through Linux's `AT_HWCAP`.
+
 On aarch64 Linux, the `NI` bit of FPSCR sets `FPCR.FZ` where x86 sets flush-to-zero. `FZ` also
 flushes denormal inputs, so `f32_load_` in `runtime/ppc.h` widens a denormal single by integer
 arithmetic. Other operations on denormal doubles may differ from x86 and are not audited.
@@ -203,7 +207,8 @@ Other differences on Windows:
 - `setjmp` takes a null frame (`runtime/ppc.h`), so `longjmp` does not unwind through SEH, like
   `_longjmp` on Linux.
 - Bundles and IOSU images are COFF: `src/emit.rs` writes the section images to `.rdata` without
-  `.hidden`, and only `recomp_bundle`, `recomp_x86_level` and `iosu_bundle` are exported.
+  `.hidden`, and only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`)
+  and `iosu_bundle` are exported.
 - `-march` defaults to `x86-64`, since the level probe cannot run a Windows program on the build host.
 - Texture invalidation asks the write watch of guest memory (`MEM_WRITE_WATCH`) which pages were
   written. Without `userfaultfd` or the write watch, every texture range counts as written each time

@@ -175,8 +175,10 @@ FMA), `x86-64-v2` or the baseline. Every level gives the same results. To build 
 machine, set `MARCH`, for example `MARCH=-march=x86-64 make system` for any x86-64 CPU. The host
 refuses to load a program built for a level its CPU lacks.
 
-On arm64 Linux, such as the Steam Frame, `MARCH` has no default and the generated code uses the
-compiler's default target.
+On arm64 Linux, including the Steam Frame, the host and bundles use `-march=armv8-a+lse` when
+the build CPU supports Large System Extensions (LSE). Otherwise bundles use `-march=armv8-a`
+and the host uses the compiler default. For machines without LSE, build both from scratch with
+`MARCH=-march=armv8-a`. Set `MARCH=` to use compiler defaults for both.
 
 ### Title directories
 
