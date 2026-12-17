@@ -230,7 +230,18 @@ void Processor::reset() {
 
 bool Processor::submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
     if (bytes.size() >= kRingWords * 4u) return false;
-    return submit_owned({bytes.begin(), bytes.end()}, flags, timestamp);
+    std::vector<uint8_t> buffer;
+    if (!recycled.empty()) {
+        buffer = std::move(recycled.back());
+        recycled.pop_back();
+    }
+    buffer.assign(bytes.begin(),bytes.end());
+    return submit_owned(std::move(buffer),flags,timestamp);
+}
+
+void Processor::recycle_submissions(std::vector<std::vector<uint8_t>> &pool) {
+    for (auto &buffer : recycled) pool.push_back(std::move(buffer));
+    recycled.clear();
 }
 
 bool Processor::submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
@@ -475,6 +486,8 @@ void Processor::publish_completed_writes(uint64_t done) {
     std::vector<Writeback> ready;
     {
         std::lock_guard guard(wb_lock);
+        // Invalidation can reenter the publisher. Borrow the scratch storage only for this call.
+        ready.swap(ready_writes);
         while (!writebacks.empty() && writebacks.front().work != kNextSubmission && writebacks.front().work <= done) {
             Writeback job = std::move(writebacks.front());
             writebacks.pop_front();
@@ -508,6 +521,9 @@ void Processor::publish_completed_writes(uint64_t done) {
                 if (job.size && map(job.address, job.span())) invalidate(job.address, job.span());
         }
     }
+    ready.clear();
+    std::lock_guard guard(wb_lock);
+    if (ready.capacity() > ready_writes.capacity()) ready_writes.swap(ready);
 }
 
 void Processor::assign_unsubmitted(uint64_t work) {
@@ -971,8 +987,8 @@ Result Processor::run(unsigned budget) {
         ~SubmissionScope() { set_current_submission(0); }
     } scope;
     while (!queue.empty() && budget) {
-        const Submission &submission = queue.front();
         if (stack.empty()) {
+            const auto &submission = queue.front();
             stack.push_back({submission.bytes.data(), 0, (uint32_t)submission.bytes.size() / 4, 0});
             ++started;
         }
@@ -1068,11 +1084,13 @@ Result Processor::run(unsigned budget) {
         --budget;
         stack.pop_back();
         if (stack.empty()) {
+            auto &submission = queue.front();
             if (submission.stamp) retired = submission.stamp;
             if (submission.interrupt) push_interrupt(181);
             uint32_t words = submission.bytes.size() / 4 + (submission.stamp ? 6 : 0);
             queued_words -= words;
             read_index = (read_index + words) % kRingWords;
+            recycled.push_back(std::move(submission.bytes));
             queue.pop_front();
             ++batch_epoch;
         }

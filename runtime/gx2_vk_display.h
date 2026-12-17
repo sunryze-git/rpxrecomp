@@ -37,7 +37,7 @@ public:
         };
         struct Scan {
             std::vector<ImagePtr> pool;
-            std::deque<Source> recent;
+            std::vector<Source> recent;
             Snapshot pending;
             VkExtent2D native{};
         };

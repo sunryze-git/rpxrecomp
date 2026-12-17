@@ -204,6 +204,8 @@ VULKAN_RENDERER_SOURCES = $(wildcard ../runtime/gx2_vk_*.cpp) ../runtime/gx2_sur
 VK_RASTER_OBJECTS = $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(VULKAN_RENDERER_SOURCES))
 VK_RASTER_CFLAGS = $(shell pkg-config --cflags sdl3 vulkan shaderc)
 ifeq ($(shell uname -s),Linux)
+ZERO_ALLOC_FLAGS = -DGX2_WRAP_MALLOC -Wl,--wrap=malloc,--wrap=free,--version-script=gx2_zero_alloc.map -rdynamic
+ZERO_ALLOC_FLAGS += -Wl,--wrap=vkCmdDrawIndexed,--wrap=vkCmdDispatch,--wrap=vkUpdateDescriptorSets
 VK_PIPELINE_TEST_CPPFLAGS = -DGX2_TEST_WRAP_PIPELINE
 VK_PIPELINE_TEST_LDFLAGS = -Wl,--wrap=vkCreateGraphicsPipelines,--wrap=vkCmdBeginRendering,--wrap=vkCmdSetViewport,--wrap=vkGetPhysicalDeviceFormatProperties
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=shaderc_compile_into_spv,--wrap=vmaCreateBufferWithAlignment
@@ -231,6 +233,13 @@ $(BUILD)/vk-objects/latte_cache_test.o: latte_cache_test.cpp Makefile
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/gx2_vk_raster_test: $(BUILD)/vk-objects/latte_gpu_test.o $(BUILD)/vk-objects/latte_cache_test.o $(VK_RASTER_OBJECTS)
 	$(CXX) $(VK_PIPELINE_TEST_LDFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
+check-vulkan: check-vulkan-zero-alloc
+.PHONY: check-vulkan-zero-alloc gx2_zero_alloc_test
+check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $<
+gx2_zero_alloc_test: $(BUILD)/gx2_zero_alloc_test
+$(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RASTER_OBJECTS)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) $(ZERO_ALLOC_FLAGS) -o $@ $< $(VK_RASTER_OBJECTS) $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
 VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_uma.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
@@ -586,7 +595,7 @@ check-hash: $(BUILD)/hash_test $(BUILD)/gx2_page_table_test
 	$(BUILD)/hash_test
 	$(BUILD)/gx2_page_table_test
 
-$(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_page_table.h
+$(BUILD)/gx2_page_table_test: gx2_page_table_test.cpp ../runtime/gx2_flat_map.h ../runtime/gx2_frame_arena.h ../runtime/gx2_page_table.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $<
 

@@ -12,12 +12,20 @@ void validate_rgba(const Surface &s, VkExtent2D extent) {
 }
 
 ImagePtr upload_scan(Device &device, Recorder &recorder, const Surface &surface, VkExtent2D visible) {
+    ImagePtr image;
+    std::vector<uint8_t> rows;
+    upload_scan(device,recorder,surface,visible,image,rows);
+    return image;
+}
+
+void upload_scan(Device &device, Recorder &recorder, const Surface &surface, VkExtent2D visible,
+                 ImagePtr &image, std::vector<uint8_t> &rows) {
     validate_rgba(surface, visible);
     uint32_t width, height;
-    auto rows = read_level(surface, 0, 0, width, height);
-    auto image = std::make_shared<Image>(device, visible);
+    read_level_into(rows,surface,0,0,width,height);
+    if (!image || image->extent.width != visible.width || image->extent.height != visible.height)
+        image = std::make_shared<Image>(device,visible);
     recorder.upload(image, rows, width);
-    return image;
 }
 
 void save_foreground_scan(Recorder &recorder, const ImagePtr &source, const Surface &surface) {

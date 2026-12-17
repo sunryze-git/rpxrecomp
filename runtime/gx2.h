@@ -193,6 +193,8 @@ struct LevelRows {
 LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uint32_t offset, uint32_t size);
 std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height,
                                 bool depth_order, LevelRows rows = {});
+void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t level, uint32_t slice,
+                     uint32_t &width, uint32_t &height, bool depth_order = false, LevelRows rows = {});
 // The reverse: stores rows of elements into the surface's tiled layout.
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data);
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data, bool depth_order);

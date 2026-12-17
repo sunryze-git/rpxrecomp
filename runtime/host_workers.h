@@ -9,10 +9,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <exception>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -23,7 +21,8 @@ class Pool {
     struct Job {
         const std::function<void(size_t, size_t)> &body;
         const size_t count, grain, chunks;
-        std::atomic<size_t> next{}, done{};
+        std::atomic<size_t> next{};
+        size_t workers{};
         std::mutex lock;
         std::condition_variable finished;
         std::exception_ptr error;
@@ -42,16 +41,12 @@ class Pool {
                 std::lock_guard guard(lock);
                 if (!error) error = std::current_exception();
             }
-            if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks) {
-                std::lock_guard guard(lock);
-                finished.notify_all();
-            }
             return true;
         }
     };
     std::mutex lock;
     std::condition_variable ready;
-    std::deque<std::shared_ptr<Job>> jobs;
+    std::vector<Job *> jobs;
     std::vector<std::thread> threads;
     bool stopping{};
 
@@ -61,6 +56,7 @@ class Pool {
             ready.wait(guard, [&] { return stopping || !jobs.empty(); });
             if (stopping) return;
             auto job = jobs.front();
+            ++job->workers;
             guard.unlock();
             std::fenv_t own;
             std::fegetenv(&own);
@@ -68,7 +64,8 @@ class Pool {
             while (job->run_one()) {}
             std::fesetenv(&own);
             guard.lock();
-            if (!jobs.empty() && jobs.front() == job) jobs.pop_front();
+            if (!jobs.empty() && jobs.front() == job) jobs.erase(jobs.begin());
+            if (!--job->workers) job->finished.notify_one();
         }
     }
 
@@ -92,27 +89,29 @@ public:
 
     // Calls body(begin, end) over [0, count) in chunks of grain items, then returns once all ran.
     // The first exception a chunk throws is rethrown after the others finish.
-    void parallel_for(size_t count, size_t grain, const std::function<void(size_t, size_t)> &body) {
+    template <class Body>
+    void parallel_for(size_t count, size_t grain, Body &&body) {
         grain = std::max<size_t>(grain, 1);
         if (threads.empty() || count <= grain) {
             if (count) body(0, count);
             return;
         }
-        auto job = std::make_shared<Job>(body, count, grain);
+        // The caller owns the callable and job until the last worker releases it under the pool lock.
+        const std::function<void(size_t,size_t)> invoke = std::ref(body);
+        Job job(invoke,count,grain);
         {
             std::lock_guard guard(lock);
-            jobs.push_back(job);
+            jobs.push_back(&job);
         }
-        if (job->chunks > 2) ready.notify_all();
+        if (job.chunks > 2) ready.notify_all();
         else ready.notify_one();
-        while (job->run_one()) {}
+        while (job.run_one()) {}
         {
-            std::lock_guard guard(lock);
-            if (auto it = std::find(jobs.begin(), jobs.end(), job); it != jobs.end()) jobs.erase(it);
+            std::unique_lock guard(lock);
+            std::erase(jobs,&job);
+            job.finished.wait(guard,[&] { return !job.workers; });
         }
-        std::unique_lock guard(job->lock);
-        job->finished.wait(guard, [&] { return job->done.load(std::memory_order_acquire) == job->chunks; });
-        if (job->error) std::rethrow_exception(job->error);
+        if (job.error) std::rethrow_exception(job.error);
     }
 };
 

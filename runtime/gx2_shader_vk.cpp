@@ -1170,15 +1170,21 @@ abi::StreamCaptureJobRecord pack_stream_capture_job(uint32_t vertex_count, uint3
     return rec;
 }
 
+void pack_stream_capture_dispatch(StreamCaptureDispatch &out, uint32_t shader_stream_mask, uint32_t vertex_count,
+                                  uint32_t input_words_per_vertex, uint64_t inputs_bda, uint64_t capture_bda,
+                                  const StreamCaptureTarget &target) {
+    uint32_t effective_mask = sanitize_stream_mask(shader_stream_mask & target.active_mask, target.stride);
+    out.job = pack_stream_capture_job(vertex_count, input_words_per_vertex, inputs_bda, capture_bda,
+                                      effective_mask, target.start, target.stride);
+    populate_stream_capture_recipe(out.recipe, shader_stream_mask, vertex_count, input_words_per_vertex, &target);
+}
+
 StreamCaptureDispatch pack_stream_capture_dispatch(uint32_t shader_stream_mask, uint32_t vertex_count,
                                                    uint32_t input_words_per_vertex,
                                                    uint64_t inputs_bda, uint64_t capture_bda,
                                                    const StreamCaptureTarget &target) {
     StreamCaptureDispatch out{};
-    uint32_t effective_mask = sanitize_stream_mask(shader_stream_mask & target.active_mask, target.stride);
-    out.job = pack_stream_capture_job(vertex_count, input_words_per_vertex, inputs_bda, capture_bda,
-                                      effective_mask, target.start, target.stride);
-    populate_stream_capture_recipe(out.recipe, shader_stream_mask, vertex_count, input_words_per_vertex, &target);
+    pack_stream_capture_dispatch(out,shader_stream_mask,vertex_count,input_words_per_vertex,inputs_bda,capture_bda,target);
     return out;
 }
 

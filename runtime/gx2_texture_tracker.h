@@ -203,7 +203,9 @@ inline uint64_t hash_stripes(const uint8_t *data, uint32_t size, uint64_t seed) 
     if (size < kParallelBytes || !workers.size()) {
         add_stripes(data,stripes,0,start,lanes);
     } else {
-        std::vector<std::array<uint64_t,8>> sums((stripes + kRunStripes - 1) / kRunStripes);
+        static thread_local std::vector<std::array<uint64_t,8>> scratch;
+        auto &sums = scratch;
+        sums.resize((stripes+kRunStripes-1)/kRunStripes);
         workers.parallel_for(stripes,kRunStripes,[&](size_t first, size_t end) {
             uint64_t run[8]{};
             add_stripes(data+first*64,end-first,first,start,run);

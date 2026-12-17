@@ -47,7 +47,7 @@ struct Driver {
     std::array<Interrupt, 256> handlers{};
     struct Retirement {
         uint64_t stamp, work;
-        std::vector<uint32_t> interrupts;
+        size_t interrupt_count;
         // CP memory writes were pending when this queued, so the guest may read their results from RAM.
         bool has_writebacks;
     };
@@ -58,7 +58,8 @@ struct Driver {
     std::mutex cp_lock;
     std::mutex inbox_lock;
     std::condition_variable work_cv;
-    std::deque<PendingSubmit> inbox;
+    std::vector<PendingSubmit> inbox, batch;
+    std::vector<std::vector<uint8_t>> buffers;
     size_t inbox_words = 0;
     uint64_t next_submitted = 0;
     std::atomic<uint32_t> cp_queued_words{0};
@@ -74,8 +75,9 @@ struct Driver {
     std::atomic<uint64_t> retired_atomic{0};
     std::atomic<bool> has_retirements{false};
     std::atomic<bool> has_ready_interrupts{false};
-    std::deque<Retirement> retirements;
-    std::deque<uint32_t> ready_interrupts;
+    latte::Queue<Retirement> retirements;
+    latte::Queue<uint32_t> pending_interrupts, ready_interrupts;
+    std::vector<uint32_t> writeback_interrupts;
     std::optional<uint64_t> recording_since;
     uint64_t recording_ticks = 0;
 
@@ -118,7 +120,6 @@ struct Driver {
 
     // Moves all queued submissions from inbox into cp under cp_lock.
     bool drain_inbox_locked() {
-        std::deque<PendingSubmit> batch;
         {
             std::lock_guard guard(inbox_lock);
             if (inbox.empty()) return false;
@@ -132,8 +133,16 @@ struct Driver {
             assert(ok);
             (void)ok;
         }
+        batch.clear();
         cp_queued_words.store(cp.queued_word_count(), std::memory_order_release);
         return true;
+    }
+
+    // Called with retire_lock held. Interrupt storage is shared across all queued retirements.
+    void retire_later(uint64_t stamp, uint64_t work, std::span<const uint32_t> interrupts, bool writebacks) {
+        for (auto source : interrupts) pending_interrupts.push_back(source);
+        retirements.push_back({stamp,work,interrupts.size(),writebacks});
+        has_retirements.store(true,std::memory_order_release);
     }
 
     void collect() {
@@ -152,22 +161,24 @@ struct Driver {
         }
         const uint64_t done = need_done ? latte::completed_work() : 0;
         if (pending_wb) cp.publish_completed_writes(done);
-        std::vector<uint32_t> wb_irqs;
-        while (uint32_t source = cp.take_writeback_interrupt()) wb_irqs.push_back(source);
+        writeback_interrupts.clear();
+        while (uint32_t source = cp.take_writeback_interrupt()) writeback_interrupts.push_back(source);
         const bool speculate = render && latte::speculative_retirement() && !cp.has_pending_writes();
         auto ready = [&](const Retirement &next) {
             if (next.work <= done) return true;
             return speculate && !next.has_writebacks && next.work - done <= kMaxSpeculativeSubmissions;
         };
         std::lock_guard guard(retire_lock);
-        if (!wb_irqs.empty())
-            ready_interrupts.insert(ready_interrupts.end(), wb_irqs.begin(), wb_irqs.end());
+        for (auto source : writeback_interrupts) ready_interrupts.push_back(source);
         const size_t queued = retirements.size();
         while (!retirements.empty() && ready(retirements.front())) {
             const auto &next = retirements.front();
             retired = next.stamp;
             retired_atomic.store(retired, std::memory_order_release);
-            ready_interrupts.insert(ready_interrupts.end(), next.interrupts.begin(), next.interrupts.end());
+            for (size_t i = 0; i < next.interrupt_count; ++i) {
+                ready_interrupts.push_back(pending_interrupts.front());
+                pending_interrupts.pop_front();
+            }
             retirements.pop_front();
         }
         has_retirements.store(!retirements.empty(), std::memory_order_release);
@@ -289,6 +300,7 @@ void dispatch_interrupts(PPCContext *c, Driver &d) {
 // emulated PPC cores and without holding the global scheduler lock.
 void cp_worker(Process *process) {
     Driver &d = *driver;
+    std::vector<uint32_t> interrupts;
     for (;;) {
         if (process->exiting.load(std::memory_order_acquire)) break;
         bool need_swap = false;
@@ -298,7 +310,7 @@ void cp_worker(Process *process) {
         bool writebacks = false;
         uint64_t retired_after = 0, work = 0;
         uint64_t gen_before = 0;
-        std::vector<uint32_t> interrupts;
+        interrupts.clear();
         {
             std::lock_guard guard(d.cp_lock);
             if (process->exiting.load(std::memory_order_acquire)) break;
@@ -312,6 +324,10 @@ void cp_worker(Process *process) {
                 d.pumping = true;
                 state = cp.run(65536);
                 d.pumping = false;
+                {
+                    std::lock_guard lock(d.inbox_lock);
+                    cp.recycle_submissions(d.buffers);
+                }
                 d.cp_queued_words.store(cp.queued_word_count(), std::memory_order_release);
                 if (state == latte::Result::Fault) {
                     d.cp_faulted.store(true, std::memory_order_release);
@@ -349,8 +365,7 @@ void cp_worker(Process *process) {
                 if (!need_swap) {
                     {
                         std::lock_guard rg(d.retire_lock);
-                        d.retirements.push_back({retired_after, work, std::move(interrupts), cp.has_pending_writes()});
-                        d.has_retirements.store(true, std::memory_order_release);
+                        d.retire_later(retired_after,work,interrupts,cp.has_pending_writes());
                     }
                     has_retirement = false;
                     if (latte::speculative_retirement()) d.collect();
@@ -366,8 +381,7 @@ void cp_worker(Process *process) {
             if (has_retirement) {
                 std::lock_guard rg(d.retire_lock);
                 if (d.reset_gen == gen_before) {
-                    d.retirements.push_back({retired_after, work, std::move(interrupts), writebacks});
-                    d.has_retirements.store(true, std::memory_order_release);
+                    d.retire_later(retired_after,work,interrupts,writebacks);
                 }
             }
         }
@@ -420,6 +434,7 @@ void ih_service(PPCContext *c) {
 
 // Single-threaded fallback service used by deterministic unit tests (where start_host_worker returns false).
 void service(PPCContext *c) {
+    std::vector<uint32_t> interrupts;
     for (;;) {
         sched_enter();
         auto &cp = driver->cp;
@@ -440,13 +455,12 @@ void service(PPCContext *c) {
             driver->registered_publisher = true;
         }
         driver->collect();
-        std::vector<uint32_t> interrupts;
+        interrupts.clear();
         while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
         if (cp.retired != before || !interrupts.empty()) {
             const uint64_t work = render ? latte::submit_work() : 0;
             std::lock_guard rg(driver->retire_lock);
-            driver->retirements.push_back({cp.retired, work, std::move(interrupts), cp.has_pending_writes()});
-            driver->has_retirements.store(true, std::memory_order_release);
+            driver->retire_later(cp.retired,work,interrupts,cp.has_pending_writes());
         }
         driver->end_recording();
         driver->collect();
@@ -506,7 +520,13 @@ TCL(TCLSubmitToRing) {
                 RETURN(kTimeout);
             if (fence) ++driver->next_submitted;
             stamp = driver->next_submitted;
-            driver->inbox.push_back({{ring, ring + words * 4u}, flags});
+            auto &item = driver->inbox.emplace_back();
+            if (!driver->buffers.empty()) {
+                item.bytes = std::move(driver->buffers.back());
+                driver->buffers.pop_back();
+            }
+            item.bytes.assign(ring,ring+words*4u);
+            item.flags = flags;
             driver->inbox_words += qwords;
         }
         driver->work_cv.notify_one();
@@ -616,6 +636,7 @@ TCL(TCLReset) {
         driver->retired = 0;
         driver->retired_atomic.store(0, std::memory_order_release);
         driver->retirements.clear();
+        driver->pending_interrupts.clear();
         driver->ready_interrupts.clear();
         driver->has_retirements.store(false, std::memory_order_release);
         driver->has_ready_interrupts.store(false, std::memory_order_release);

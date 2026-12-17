@@ -299,6 +299,13 @@ LevelRows level_rows(const Surface &surface, uint32_t level, uint32_t slice, uin
 
 std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t slice, uint32_t &width, uint32_t &height,
                                 bool depth_order, LevelRows rows) {
+    std::vector<uint8_t> out;
+    read_level_into(out,surface,level,slice,width,height,depth_order,rows);
+    return out;
+}
+
+void read_level_into(std::vector<uint8_t> &out, const Surface &surface, uint32_t level, uint32_t slice,
+                     uint32_t &width, uint32_t &height, bool depth_order, LevelRows rows) {
     const LevelInfo info = read_layout(surface, level);
     width = std::max<uint32_t>(surface.width >> level, 1);
     height = std::max<uint32_t>(surface.height >> level, 1);
@@ -309,8 +316,8 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
     const uint32_t end_row = std::min(height, rows.end);
     height = end_row - std::min(rows.first, end_row);
     uint32_t bytes = info.bpp / 8;
-    std::vector<uint8_t> out((size_t)width * height * bytes);
-    if (out.empty()) return out;
+    out.resize((size_t)width * height * bytes);
+    if (out.empty()) return;
     if (info.tile_mode == kLinearGeneral || info.tile_mode == kLinearAligned) {
         const uint32_t base = level == 0 ? (uint32_t)surface.image
                                          : surface.mipmaps + (level == 1 ? 0 : (uint32_t)surface.mip_offsets[level - 1]);
@@ -322,7 +329,7 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
             for (uint32_t y = first; y < end; y++)
                 memcpy(out.data() + (size_t)y * row_bytes, mem + (uint32_t)(base + slice_offset + (uint64_t)y * row_stride), row_bytes);
         });
-        return out;
+        return;
     }
     const uint8_t *mem = MEM(0);
     with_element_bytes(bytes, [&](auto element_bytes) {
@@ -334,7 +341,6 @@ std::vector<uint8_t> read_level(const Surface &surface, uint32_t level, uint32_t
             });
         });
     });
-    return out;
 }
 
 void write_level(const Surface &surface, uint32_t level, uint32_t slice, const std::vector<uint8_t> &data) {

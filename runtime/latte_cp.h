@@ -4,15 +4,40 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace latte {
+
+// Contiguous FIFO for bursts of CP work. Compact only when at least half the storage is free.
+template <class T>
+class Queue {
+    std::vector<T> items;
+    size_t first{};
+public:
+    auto begin() { return items.begin()+first; }
+    auto end() { return items.end(); }
+    size_t size() const { return items.size()-first; }
+    bool empty() const { return first == items.size(); }
+    T &front() { return items[first]; }
+    void clear() { items.clear(); first = 0; }
+    void push_back(T value) {
+        if (first && items.size() == items.capacity() && first >= size()) {
+            items.erase(items.begin(),begin());
+            first = 0;
+        }
+        items.push_back(std::move(value));
+    }
+    void pop_front() {
+        items[first++] = {};
+        if (empty()) clear();
+    }
+};
 
 using Map = uint8_t *(*)(uint32_t address, uint32_t bytes);
 using Clock = uint64_t (*)();
@@ -70,6 +95,7 @@ public:
               QueueOcclusion = nullptr);
     bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     bool submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
+    void recycle_submissions(std::vector<std::vector<uint8_t>> &pool);
     Result pump(unsigned budget);
     // A worker can combine several bursts and assign all deferred writes at its submission boundary.
     Result run(unsigned budget);
@@ -169,8 +195,9 @@ private:
     std::atomic<bool> pending_writes{false};
     std::atomic<bool> pending_interrupts{false};
     std::atomic<bool> pending_wb_interrupts{false};
-    std::deque<Writeback> writebacks;
-    std::deque<uint32_t> wb_interrupts;
+    Queue<Writeback> writebacks;
+    Queue<uint32_t> wb_interrupts;
+    std::vector<Writeback> ready_writes;
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
     void mark_dirty(uint32_t offset);
     void writeback_memory(const Writeback &);
@@ -190,9 +217,10 @@ private:
     } predicate{};
     bool predicated_out();
     std::array<uint32_t, 0x40000 / 4> registers{};
-    std::deque<Submission> queue;
+    Queue<Submission> queue;
+    std::vector<std::vector<uint8_t>> recycled;
     std::vector<Cursor> stack;
-    std::deque<uint32_t> interrupts;
+    Queue<uint32_t> interrupts;
     uint32_t queued_words = 0, read_index = 0, write_index = 0;
     uint32_t index_type = 0, instances = 1;
     uint64_t sampled_clock = 0;

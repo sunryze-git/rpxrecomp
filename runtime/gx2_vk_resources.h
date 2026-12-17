@@ -1,5 +1,6 @@
 #pragma once
 #include "gx2_flat_map.h"
+#include "gx2_frame_arena.h"
 #include "gx2_vk_bc.h"
 #include "gx2_texture_tracker.h"
 #include "gx2_vk_texel.h"
@@ -130,7 +131,7 @@ class Resources {
     };
     // Sorted, disjoint guest byte ranges.
     struct Intervals {
-        std::vector<std::pair<uint32_t,uint64_t>> ranges;
+        SmallVector<std::pair<uint32_t,uint64_t>,8> ranges;
         void add(TextureSpan);
         void remove(TextureSpan);
         bool contains(TextureSpan) const;
@@ -244,10 +245,20 @@ class Resources {
         TextureSpan span() const { return {guest_base,size}; }
     };
     struct StreamOutCache {
-        SlabMap<uint32_t,StreamOutBuffer> buffers, previous;
+        SlabMap<uint32_t,StreamOutBuffer> buffers;
+        FlatMap<uint32_t,size_t> previous;
+        std::vector<StreamOutBuffer> backups;
+        size_t used{};
+        Intervals keep;
         std::shared_ptr<TransferBuffer> scratch;
         uint64_t epoch{};
         size_t dirty{};
+        void preserve(uint32_t base, const StreamOutBuffer &buffer) {
+            if (!previous.try_emplace(base,used).second) return;
+            // Assignment reuses spill storage for strided exports with many disjoint writes.
+            if (backups.size() == used) backups.emplace_back();
+            backups[used++] = buffer;
+        }
     } stream_out;
     void set_stream_range(StreamOutBuffer &, TextureSpan);
     void invalidate_geometry(TextureSpan);
@@ -267,6 +278,7 @@ class Resources {
             LevelRows rows(const Surface &, uint32_t mip, uint32_t slice) const;
         };
         std::vector<Level> levels;
+        std::vector<uint32_t> pages;
         WriteTracker &tracker;
         TextureSpan base, mips;
         uint64_t stable_since{};
@@ -342,6 +354,10 @@ private:
     SurfaceIndex color_index{page_table,PageKind::ColorTarget}, depth_index{page_table,PageKind::DepthTarget};
     SurfaceIndex texture_index{page_table,PageKind::Texture};
     std::vector<uint32_t> changed_colors, changed_depths, changed_textures;
+    struct Changed { uint32_t base; Target *target; bool depth; };
+    std::vector<Changed> changed_targets;
+    std::vector<TextureSpan> changed_claims;
+    std::vector<uint32_t> disown_keys, shared_keys;
     // CPU claims in the current recording. Guest writes survive a discarded command buffer.
     std::vector<TextureSpan> cpu_claims;
     // A 4 GiB scratch guest address space for target stores, mapped once.
@@ -357,7 +373,13 @@ private:
         Intervals scanned, cpu;
     } submission_writes;
     const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);
-    void reconcile_coverage(Target &, const Surface &, bool depth, const std::function<void()> &consume,
+    struct Consume {
+        void (*call)(void *);
+        void *context;
+        explicit operator bool() const { return call; }
+        void operator()() const { call(context); }
+    };
+    void reconcile_coverage(Target &, const Surface &, bool depth, Consume consume,
                             bool replaced);
     void store_replaced(Target &, TextureSpan cleared, bool depth);
     void claim(Target &, TextureSpan);
@@ -369,6 +391,7 @@ private:
     SlabMap<uint32_t,TextureBucket> textures;
     std::vector<std::pair<Target *,bool>> scratch_drawn, scratch_producers;
     std::vector<uint32_t> scratch_keys;
+    std::vector<uint8_t> texture_rows, converted_rows;
     uint64_t target_coverage_epoch = 1;
     uint64_t target_version_epoch = 1;
     uint64_t sample_cache_epoch = 1;
@@ -420,6 +443,7 @@ private:
         uint64_t used{};
     };
     std::array<Snapshot, 4> snapshots{};
+    std::vector<VkImageCopy> snapshot_copies;
     uint64_t snapshot_uses{};
     struct Geometry {
         IndexBinding binding;
@@ -485,7 +509,7 @@ private:
     bool merge_reconciled(Target &, bool depth);
     // Loads a depth target's drawn layers into to, a new image for layout s at the same coverage, on
     // the GPU through the guest bytes they store. False, with nothing recorded, when not covered.
-    bool transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, const std::function<void()> &consume);
+    bool transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, Consume consume);
     void reloaded(Target &, uint64_t planes);
     void expand_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_layer, uint32_t dst_layer, VkExtent2D);
     bool copy_color(const ImagePtr &from, const ImagePtr &to, uint32_t src_mip, uint32_t src_layer,
@@ -575,7 +599,7 @@ public:
     void stream_barrier();
     void prepare_stream_buffers(std::span<const Binding>, std::span<const TextureSpan>, bool markers);
     uint32_t stream_marker_offset(TextureSpan span) { return stream_buffer(span)->size; }
-    Recorder::ImmutableSlice stream_output(TextureSpan);
+    Recorder::BufferSlice stream_output(TextureSpan, std::shared_ptr<void> *owner = nullptr);
     Recorder::BufferSlice stream_scratch(uint32_t bytes);
     void stream_written(TextureSpan, uint32_t stride, uint64_t words);
     bool materialize_stream_outputs(std::span<const TextureSpan> ranges = {});
@@ -596,14 +620,14 @@ public:
     uint64_t current_batch() const { return batch_epoch; }
     Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded);
     template <typename Assemble>
-    IndexBinding index_data(const GeometryKey &key, Assemble &&assemble) {
+    const IndexBinding &index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
         if (key.size) materialize_stream_input({key.address,key.size});
         auto &entry = find_geometry(key);
         auto &binding = entry.binding;
         if (!binding.slice.buffer) {
-            auto indices = assemble();
-            if (indices.data.empty()) return {};
+            auto &&indices = assemble();
+            if (indices.data.empty()) return binding;
             upload_geometry(entry,std::as_bytes(std::span(indices.data)));
             binding.primitive = indices.primitive;
             binding.count = uint32_t(indices.data.size());
