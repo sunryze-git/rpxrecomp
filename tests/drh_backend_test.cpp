@@ -476,6 +476,7 @@ void test_virtual() {
     // The HLE's settings are the same without a link.
     CHECK(backend.lcd_power() == 1 && backend.lcd_mode() == 1 && backend.cabc_mode() == 0);
     CHECK(backend.nfc_status() == 0 && !backend.tv_menu() && backend.pairing_state() == 0);
+    CHECK(backend.start_pairing(600) == 0 && backend.pairing_state() == 0 && backend.stop_pairing() == drh::kNotPairing);
     CHECK(backend.associated());
     backend.set_lcd_mode(4);
     CHECK(backend.lcd_mode() == 4);
@@ -561,8 +562,64 @@ void test_linked_state() {
     CHECK(backend.lcd_power() == 0 && backend.cabc_mode() == 1 && l.link.count() == before);
     backend.set_lcd_power(1);
     backend.set_cabc_mode(0);
-    // Pairing is never in progress.
-    CHECK(backend.pairing_state() == drh::kPairingFinished);
+}
+
+class FakePairing : public drh::PairingControl {
+public:
+    bool ready = true;
+    int started = 0, stopped = 0, seconds = 0;
+    bool start(int s) override {
+        if (!ready) return false;
+        ++started;
+        seconds = s;
+        return true;
+    }
+    void stop() override { ++stopped; }
+};
+
+void test_pairing() {
+    drh::Backend &backend = drh::Backend::get();
+    Bytes reply;
+    // The AP MAC while one is known, else the DRH's own.
+    CHECK(typed_result(201, 1, {}, &reply, 7) == 0 && reply == (Bytes{1, 2, 0, 0, 0, 0, 1}));
+    CHECK(backend.pincode() == 1);
+    backend.set_ap_mac(std::array<uint8_t, 6>{0x02, 0x11, 0x22, 0x33, 0x44, 0xe4});
+    CHECK(typed_result(201, 1, {}, &reply, 7) == 0 && reply == (Bytes{1, 2, 0x11, 0x22, 0x33, 0x44, 0xe4}));
+    // 0xe4 is 11 10 01 00: club, diamond, heart, spade.
+    CHECK(backend.pincode() == 3210);
+    backend.set_ap_mac(std::array<uint8_t, 6>{0, 0, 0, 0, 0, 0xff});
+    CHECK(backend.pincode() == 3333);
+    backend.set_ap_mac(std::nullopt);
+    CHECK(typed_result(201, 1, {}, &reply, 7) == 0 && reply[6] == 1);
+
+    FakePairing radio;
+    backend.set_pairing(&radio);
+    // Not before the radio has its sockets: the guest retries.
+    radio.ready = false;
+    CHECK(backend.start_pairing(600) == drh::kPairingBusy && backend.pairing_state() == 0 && radio.started == 0);
+    radio.ready = true;
+    CHECK(backend.stop_pairing() == drh::kNotPairing && radio.stopped == 0);
+    CHECK(backend.start_pairing(600) == 0 && backend.pairing_state() == 1 && radio.started == 1 && radio.seconds == 600);
+    // Again while pairing: nothing is sent.
+    CHECK(backend.start_pairing(600) == 0 && backend.pairing_state() == 1 && radio.started == 1);
+    backend.pairing_ended(true);
+    CHECK(backend.pairing_state() == 0);
+    // A result with nothing under way changes nothing.
+    backend.pairing_ended(false);
+    CHECK(backend.pairing_state() == 0);
+    // The timeout, a stop from elsewhere and a failure: the console's state 2, which the guest answers by starting again.
+    CHECK(backend.start_pairing(0) == 0 && radio.seconds == 1);
+    backend.pairing_ended(false);
+    CHECK(backend.pairing_state() == 2);
+    CHECK(backend.start_pairing(100000) == 0 && radio.seconds == 3600 && backend.pairing_state() == 1);
+    // The guest's own stop.
+    CHECK(backend.stop_pairing() == 0 && radio.stopped == 1 && backend.pairing_state() == 0);
+    CHECK(backend.stop_pairing() == drh::kNotPairing && radio.stopped == 1);
+    // The radio going away ends the pairing.
+    CHECK(backend.start_pairing(60) == 0);
+    backend.set_pairing(nullptr);
+    CHECK(backend.pairing_state() == 2);
+    CHECK(backend.start_pairing(60) == 0 && backend.pairing_state() == 0);
 }
 
 void test_link_clears() {
@@ -607,6 +664,7 @@ int main() {
     test_nfc();
     test_drh_local();
     test_linked_state();
+    test_pairing();
     test_link_clears();
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);

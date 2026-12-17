@@ -5,10 +5,12 @@
 // behaves as the virtual pad always did.
 #include "drh_link.h"
 #include "ios.h"
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <vector>
@@ -24,7 +26,18 @@ constexpr int32_t kReplyTooLong = int32_t(0xFFEE006E), kBadMagic = int32_t(0xFFE
 constexpr int32_t kBadFlags = int32_t(0xFFEE0076), kBadService = int32_t(0xFFEE0079);
 constexpr int32_t kBadMethod = int32_t(0xFFEE007A), kBadSize = int32_t(0xFFEE007C);
 
-constexpr uint32_t kPairingFinished = 0;
+// CCRSysGetPairingState's values and the results the guest sees from the pairing calls.
+constexpr uint32_t kPairingIdle = 0, kPairingActive = 1, kPairingTimedOut = 2;
+constexpr int32_t kPairingBusy = -6, kNotPairing = -7;
+
+// What starts and stops a pairing for the guest: Cafe's GamePad radio.
+class PairingControl {
+public:
+    virtual ~PairingControl() = default;
+    // False when the radio cannot pair yet; the guest retries.
+    virtual bool start(int seconds) = 0;
+    virtual void stop() = 0;
+};
 
 // The result of one command: the IOS-PAD result and, when it is 0, the reply's 12-byte generic header
 // and payload.
@@ -94,8 +107,20 @@ public:
     // The physical GamePad's latest report; nullopt for the virtual one.
     std::optional<PadReport> pad_report() const;
 
+    // Pairing as the console's CCRSys calls have it (hle_drc.cpp). Without a control, pairing ends at once.
+    // Clearing the control while a pairing runs ends it as timed out. A control must not call back into
+    // set_pairing.
+    void set_pairing(PairingControl *control);
+    // The access point's address, which cmd 201 answers and the pincode comes from; none for the DRH's own.
+    void set_ap_mac(std::optional<std::array<uint8_t, 6>> mac);
+    int32_t start_pairing(int seconds);  // 0, or kPairingBusy
+    int32_t stop_pairing();              // 0, or kNotPairing
+    // The control's result for a pairing under way: a GamePad paired, or it ended any other way.
+    void pairing_ended(bool paired);
+    uint32_t pairing_state() const { return pairing_state_; }
+    uint32_t pincode() const;
+
     // Settings shared with the HLE.
-    uint32_t pairing_state() const { return kPairingFinished; }
     uint32_t lcd_power() const { return lcd_power_; }
     void set_lcd_power(uint32_t value) { lcd_power_ = value; }
     uint32_t cabc_mode() const { return cabc_mode_; }
@@ -127,6 +152,10 @@ private:
     std::set<uint32_t> reported_;
     std::atomic<uint32_t> lcd_power_{1}, lcd_mode_{1}, cabc_mode_{0};
     std::atomic<bool> lcd_mode_synced_{false};
+    std::mutex pairing_mutex_;  // held across the control's calls; the state is atomic for the HLE's polls
+    PairingControl *pairing_ = nullptr;
+    std::atomic<uint32_t> pairing_state_{kPairingIdle};
+    std::optional<std::array<uint8_t, 6>> ap_mac_;  // under mutex_
     std::atomic<uint8_t> drh_state_{kStateCafe};
     // The values of IOS-PAD's local controls (ioctls 901 to 903), which the virtual DRH only records.
     std::atomic<uint32_t> drh_check_{1}, power_button_{1}, compat_mode_{0};

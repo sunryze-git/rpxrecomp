@@ -309,6 +309,49 @@ void Backend::set_link(Link *link) {
     idle_.wait(lock, [&] { return in_use_ == 0; });
 }
 
+void Backend::set_pairing(PairingControl *control) {
+    std::lock_guard lock(pairing_mutex_);
+    pairing_ = control;
+    uint32_t active = kPairingActive;
+    if (!control) pairing_state_.compare_exchange_strong(active, kPairingTimedOut);
+}
+
+void Backend::set_ap_mac(std::optional<std::array<uint8_t, 6>> mac) {
+    std::lock_guard lock(mutex_);
+    ap_mac_ = mac;
+}
+
+int32_t Backend::start_pairing(int seconds) {
+    std::lock_guard lock(pairing_mutex_);
+    if (!pairing_) {
+        pairing_state_ = kPairingIdle;
+        return 0;
+    }
+    if (pairing_state_ == kPairingActive) return 0;
+    if (!pairing_->start(std::clamp(seconds, 1, 3600))) return kPairingBusy;
+    pairing_state_ = kPairingActive;
+    return 0;
+}
+
+int32_t Backend::stop_pairing() {
+    std::lock_guard lock(pairing_mutex_);
+    uint32_t active = kPairingActive;
+    if (!pairing_state_.compare_exchange_strong(active, kPairingIdle)) return kNotPairing;
+    if (pairing_) pairing_->stop();
+    return 0;
+}
+
+void Backend::pairing_ended(bool paired) {
+    uint32_t active = kPairingActive;
+    pairing_state_.compare_exchange_strong(active, paired ? kPairingIdle : kPairingTimedOut);
+}
+
+uint32_t Backend::pincode() const {
+    std::lock_guard lock(mutex_);
+    const uint32_t b = ap_mac_ ? (*ap_mac_)[5] : kMac[5];
+    return ((b >> 6) & 3) * 1000 + ((b >> 4) & 3) * 100 + ((b >> 2) & 3) * 10 + (b & 3);
+}
+
 bool Backend::has_link() const {
     std::lock_guard lock(mutex_);
     return link_ != nullptr;
@@ -435,10 +478,13 @@ Answer Backend::local(const Entry &entry, std::span<const uint8_t> payload) {
         put32(reply, kDrhVersion);
         break;
     case 200: break; // ping
-    case 201: // device byte and address
+    case 201: { // device byte and address: the access point's while there is one
         reply.push_back(uint8_t(Dest::Drh));
-        reply.insert(reply.end(), std::begin(kMac), std::end(kMac));
+        std::lock_guard lock(mutex_);
+        if (ap_mac_) reply.insert(reply.end(), ap_mac_->begin(), ap_mac_->end());
+        else reply.insert(reply.end(), std::begin(kMac), std::end(kMac));
         break;
+    }
     case 202: // the associated list: a count and two entries of 27 bytes, which stay zero
         reply.assign(kAssociatedListSize, 0);
         reply[0] = associated();
