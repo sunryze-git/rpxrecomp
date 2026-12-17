@@ -1,5 +1,7 @@
 #pragma once
+#include "recomp_abi.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,4 +22,25 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
                     std::string &error);
 std::string default_mods_dir(const std::string &nand_root);
 std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id);
+
+bool range_in_sections(const RecompSection *sections, uint32_t count,
+                       uint32_t addr, uint32_t len);
+size_t apply_data_patches(const std::vector<Mod> &mods, const RecompBundle &bundle,
+                          uint8_t *mem, std::vector<std::string> *warnings = nullptr);
+
+class Session {
+public:
+  Session();
+  ~Session();
+  void activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
+                           ppc_func_t **code_table, uint32_t code_base,
+                           uint32_t code_size, std::vector<Mod> mods);
+  void reapply_patches();
+  void on_vblank(uint64_t frame);
+  void shutdown();
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
 } // namespace mods

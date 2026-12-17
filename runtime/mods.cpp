@@ -1,12 +1,19 @@
 #include "mods.h"
+#include "clock.h"
+#include "platform.h"
+#define RECOMP_MOD_HOST
+#include "recomp_mod_abi.h"
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -252,5 +259,246 @@ std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
     return a.priority != b.priority ? a.priority < b.priority : a.id < b.id;
   });
   return out;
+}
+
+bool range_in_sections(const RecompSection *sections, uint32_t count,
+                       uint32_t addr, uint32_t len) {
+  const uint64_t end = uint64_t(addr) + len;
+  if (!sections || !len || end > (1ull << 32))
+    return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto &s = sections[i];
+    if (addr >= s.addr && end <= uint64_t(s.addr) + s.size)
+      return true;
+  }
+  return false;
+}
+
+size_t apply_data_patches(const std::vector<Mod> &mods, const RecompBundle &bundle,
+                          uint8_t *mem, std::vector<std::string> *warnings) {
+  size_t applied = 0;
+  for (const auto &mod : mods) {
+    for (const auto &patch : mod.data_patches) {
+      if (!mem || patch.bytes.size() > UINT32_MAX ||
+          !range_in_sections(bundle.sections, bundle.section_count, patch.addr,
+                             patch.bytes.size())) {
+        char detail[96];
+        std::snprintf(detail, sizeof detail, "invalid patch at 0x%08x (%zu bytes)",
+                      patch.addr, patch.bytes.size());
+        auto message = mod.id + ": " + detail;
+        if (warnings)
+          warnings->push_back(message);
+        else
+          std::fprintf(stderr, "mods: %s\n", message.c_str());
+        continue;
+      }
+      std::memcpy(mem + patch.addr, patch.bytes.data(), patch.bytes.size());
+      ++applied;
+    }
+  }
+  return applied;
+}
+
+namespace {
+// The clock is shared. Removing a title restores the most recent remaining request.
+std::mutex refresh_lock;
+std::vector<std::pair<const Session *, uint32_t>> requests;
+uint32_t original_hz;
+
+void refresh(const Session *session, bool active, uint32_t hz = 0) {
+  std::lock_guard lock(refresh_lock);
+  if (requests.empty()) {
+    if (!active)
+      return;
+    original_hz = guest_clock::refresh_hz_from_env()
+                      ? guest_clock::refresh_hz() : guest_clock::kDefaultRefreshHz;
+  }
+  std::erase_if(requests, [session](auto &r) { return r.first == session; });
+  if (active)
+    requests.emplace_back(session, hz);
+  guest_clock::set_refresh_hz(requests.empty() ? original_hz : requests.back().second);
+}
+} // namespace
+
+struct Session::State {
+  const RecompBundle &bundle;
+  uint8_t *mem;
+  std::vector<Mod> mods;
+  RecompModHost host{};
+  std::vector<decltype(&recomp_mod_shutdown)> shutdowns;
+  std::mutex lock;
+  std::vector<std::pair<RecompModVblankCallback, void *>> callbacks;
+  bool stopped = false;
+  size_t dispatches = 0;
+  bool initializing = false;
+  std::optional<uint32_t> pending_hz;
+  ppc_func_t **table = nullptr;
+  uint32_t base = 0, size = 0;
+
+  void finish_shutdown() {
+    for (auto it = shutdowns.rbegin(); it != shutdowns.rend(); ++it)
+      (*it)();
+  }
+
+  State(const RecompBundle &bundle, uint8_t *mem, std::vector<Mod> mods)
+      : bundle(bundle), mem(mem), mods(std::move(mods)) {}
+
+  uint8_t *checked(uint32_t addr, uint32_t len) {
+    return mem && range_in_sections(bundle.sections, bundle.section_count, addr, len)
+               ? mem + addr : nullptr;
+  }
+};
+
+Session::Session() = default;
+Session::~Session() { shutdown(); }
+
+void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
+                                  ppc_func_t **table, uint32_t base,
+                                  uint32_t size, std::vector<Mod> mods) {
+  shutdown();
+  state = std::make_unique<State>(bundle, mem, std::move(mods));
+  auto &s = *state;
+  s.table = table;
+  s.base = base;
+  s.size = size;
+  s.host = {
+      RECOMP_MOD_ABI_VERSION, sizeof(RecompModHost), bundle.title_id,
+      bundle.mem_base, this,
+      [](void *ctx, uint32_t addr, void *dst, uint32_t len) {
+        auto src = static_cast<Session *>(ctx)->state->checked(addr, len);
+        if (!src || !dst)
+          return false;
+        std::memcpy(dst, src, len);
+        return true;
+      },
+      [](void *ctx, uint32_t addr, const void *src, uint32_t len) {
+        auto dst = static_cast<Session *>(ctx)->state->checked(addr, len);
+        if (!src || !dst)
+          return false;
+        std::memcpy(dst, src, len);
+        return true;
+      },
+      [](void *ctx, PPCContext *c, uint32_t addr) {
+        auto &s = *static_cast<Session *>(ctx)->state;
+        if (!c || !s.table || addr < s.base || (addr & 3) ||
+            (addr - s.base) / 4 >= s.size / 4)
+          return false;
+        auto fn = s.table[(addr - s.base) / 4];
+        if (!fn)
+          return false;
+        fn(c);
+        return true;
+      },
+      [](void *ctx, const char *name) -> uint32_t {
+        auto &b = static_cast<Session *>(ctx)->state->bundle;
+        for (uint32_t i = 0; name && i < b.link_count; ++i)
+          if (!std::strcmp(b.links[i].name, name))
+            return b.links[i].addr;
+        return 0;
+      },
+      [](void *ctx, uint32_t hz) {
+        auto session = static_cast<Session *>(ctx);
+        auto &s = *session->state;
+        std::lock_guard lock(s.lock);
+        if (s.initializing)
+          s.pending_hz = hz;
+        else if (!s.stopped)
+          refresh(session, true, hz);
+      },
+      [](void *ctx, RecompModVblankCallback fn, void *user) {
+        auto &s = *static_cast<Session *>(ctx)->state;
+        std::lock_guard lock(s.lock);
+        if (!fn || s.stopped)
+          return false;
+        s.callbacks.emplace_back(fn, user);
+        return true;
+      },
+      [](void *, const char *message) {
+        if (message)
+          std::fprintf(stderr, "mods: %s\n", message);
+      }};
+
+  if (!guest_clock::refresh_hz_from_env()) {
+    for (auto it = s.mods.rbegin(); it != s.mods.rend(); ++it)
+      if (it->refresh_hz) {
+        refresh(this, true, it->refresh_hz);
+        break;
+      }
+  }
+  reapply_patches();
+  for (auto &mod : s.mods) {
+    if (mod.plugin_path.empty())
+      continue;
+    // As with program bundles, keep the library mapped for the host's lifetime.
+    void *lib = platform::library_open(mod.plugin_path);
+    auto init = lib ? reinterpret_cast<decltype(&recomp_mod_init)>(
+                          platform::library_symbol(lib, "recomp_mod_init")) : nullptr;
+    if (!init) {
+      std::fprintf(stderr, "mods: cannot load %s: %s\n", mod.plugin_path.c_str(),
+                   platform::library_error().c_str());
+      continue;
+    }
+    // Publish a plugin's requests only if it accepts the host ABI.
+    std::unique_lock lock(s.lock);
+    const auto before = s.callbacks.size();
+    s.initializing = true;
+    s.pending_hz.reset();
+    lock.unlock();
+    bool accepted = init(&s.host);
+    lock.lock();
+    s.initializing = false;
+    if (!accepted) {
+      s.callbacks.resize(before);
+      std::fprintf(stderr, "mods: %s rejected initialization\n", mod.plugin_path.c_str());
+      continue;
+    }
+    if (s.pending_hz)
+      refresh(this, true, *s.pending_hz);
+    lock.unlock();
+    if (auto fn = platform::library_symbol(lib, "recomp_mod_shutdown"))
+      s.shutdowns.push_back(reinterpret_cast<decltype(&recomp_mod_shutdown)>(fn));
+  }
+}
+
+void Session::reapply_patches() {
+  apply_data_patches(state->mods, state->bundle, state->mem);
+}
+
+void Session::on_vblank(uint64_t frame) {
+  if (!state)
+    return;
+  decltype(state->callbacks) callbacks;
+  {
+    std::lock_guard lock(state->lock);
+    if (state->callbacks.empty())
+      return;
+    callbacks = state->callbacks;
+    ++state->dispatches;
+  }
+  for (auto [fn, user] : callbacks)
+    fn(frame, user);
+  std::unique_lock lock(state->lock);
+  if (--state->dispatches == 0 && state->stopped) {
+    lock.unlock();
+    state->finish_shutdown();
+  }
+}
+
+void Session::shutdown() {
+  if (!state)
+    return;
+  {
+    std::lock_guard lock(state->lock);
+    if (state->stopped)
+      return;
+    state->stopped = true;
+    state->callbacks.clear();
+    refresh(this, false);
+    // A callback may itself trigger process exit. Let the last dispatch
+    // finish before plugins free their callback data, without blocking exit.
+    if (state->dispatches)
+      return;
+  }
+  state->finish_shutdown();
 }
 } // namespace mods

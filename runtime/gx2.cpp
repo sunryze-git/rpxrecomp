@@ -141,6 +141,7 @@ HLE(GX2DrawDone) {
 HLE(GX2WaitForVsync) {
     const uint64_t next_vblank = vblank_at_or_before(os_ticks()) + vblank_period();
     while (hle_wait_until(c, next_vblank)) {}
+    current_process().notify_vblank();
 }
 HLE(GX2WaitForFlip) {
     if (uint32_t mutex = g_gx2->swap_mutex) {
@@ -608,6 +609,7 @@ HLE(GX2SwapScanBuffers) {
     gx2.flip_count++;
     sched_notify();
     if (mutex) call_on_mutex(c, "OSUnlockMutex", mutex);
+    current_process().notify_vblank();
 }
 HLE(GX2Invalidate) { backend().invalidate(ARG(0), ARG(1), ARG(2)); }
 HLE(GX2Flush) {}

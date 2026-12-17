@@ -1,6 +1,7 @@
 // Shared declarations for the host runtime and its Cafe OS library implementations.
 #pragma once
 #include "clock.h"
+#include "mods.h"
 #include "recomp_abi.h"
 #include "latte_pipe.h"
 #include "pad_input.h"
@@ -139,7 +140,23 @@ struct Process {
     // Guest memory the runtime allocates for itself.
     Arena system_arena;
     // Set when the process ends: its threads stop for good the next time they enter the runtime.
-    std::atomic<bool> exiting{false};
+    // A title can exit long before its address space is reused. Both kernel exit
+    // and host shutdown signal this flag while holding the runtime lock.
+    struct ExitFlag {
+        Process *owner;
+        std::atomic<bool> value{false};
+        void (*on_exit)(Process &) = nullptr;
+        bool load(std::memory_order order = std::memory_order_seq_cst) const { return value.load(order); }
+        operator bool() const { return load(); }
+        void operator=(bool stop) {
+            if (!value.exchange(stop) && stop && on_exit) on_exit(*owner);
+        }
+    } exiting{this};
+    std::shared_ptr<mods::Session> mods;
+    std::atomic<uint64_t> mod_frame{0};
+    void notify_vblank() {
+        if (mods && !exiting) mods->on_vblank(++mod_frame);
+    }
     bool reclaiming = false;
     GatherPipe gather[3];
     void *locals[kMaxLocals] = {};

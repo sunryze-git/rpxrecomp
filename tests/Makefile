@@ -292,9 +292,15 @@ $(BUILD)/nand_test: nand_test.cpp ../runtime/nand.cpp ../runtime/nand.h ../runti
 check-mods: $(BUILD)/mods_test
 	$<
 
-$(BUILD)/mods_test: mods_test.cpp ../runtime/mods.cpp ../runtime/mods.h
+$(BUILD)/test_mod_plugin.so: mods_test.cpp ../runtime/recomp_mod_abi.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp ../runtime/mods.cpp
+	$(CC) -std=gnu11 -Wall -isystem ../runtime -x c -DTEST_MOD_PLUGIN -fPIC -shared -o $@ $<
+
+MOD_SOURCES := ../runtime/mods.cpp ../runtime/platform_posix.cpp
+MOD_HEADERS := ../runtime/mods.h ../runtime/recomp_mod_abi.h ../runtime/recomp_abi.h ../runtime/clock.h ../runtime/platform.h
+$(BUILD)/mods_test: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mod_plugin.so
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl
 
 $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
@@ -351,9 +357,9 @@ $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/ker
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
-$(BUILD)/process_test: process_test.cpp ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp ../runtime/platform_posix.cpp -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp $(MOD_SOURCES) ../runtime/nand.cpp -lpthread -ldl
 
 $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
@@ -413,9 +419,9 @@ $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp
 
-$(BUILD)/latte_tcl_test: latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h
+$(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp
+	$(CXX) $(CXXFLAGS) -o $@ latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
 
 RUNTIME := ../runtime
 

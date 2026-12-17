@@ -142,6 +142,7 @@ void vsync_thread(PPCContext *c) {
             g_vsync->in_vblank = true;
             if (g_drc_scan_mode == 1) g_drc_eye = !g_drc_eye;
         }
+        current_process().notify_vblank();
         for (int output : {kTv, kDrc}) {
             std::array<Callback, 4> callbacks;
             {

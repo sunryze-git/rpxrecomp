@@ -1,8 +1,48 @@
+#ifdef TEST_MOD_PLUGIN
+#include "recomp_mod_abi.h"
+
+static const RecompModHost *api;
+
+static void tick(uint64_t frame, void *user) {
+  uint8_t byte = (uint8_t)frame;
+  api->write_mem(user, 18, &byte, 1);
+  if (frame == 37)
+    api->register_vblank_callback(user, tick, user);
+}
+
+bool recomp_mod_init(const RecompModHost *host) {
+  api = host;
+  void *ctx = host->host_ctx;
+  uint8_t byte = 0;
+  PPCContext c = {0};
+  if (host->title_id == 456) {
+    host->register_vblank_callback(ctx, tick, ctx);
+    host->set_refresh_hz(ctx, 240);
+    return false;
+  }
+  if (host->abi_version != 1 || host->struct_size < sizeof(*host) ||
+      host->title_id != 123 || !host->mem_base ||
+      !host->read_mem(ctx, 16, &byte, 1) || byte != 42 ||
+      ((uint8_t *)(uintptr_t)host->mem_base)[16] != 42 ||
+      host->read_mem(ctx, 15, &byte, 1) || host->write_mem(ctx, 24, &byte, 1) ||
+      host->lookup_link(ctx, "entry") != 256 || host->lookup_link(ctx, "none") ||
+      !host->call_guest(ctx, &c, 256) || c.r[3] != 77 ||
+      host->call_guest(ctx, &c, 257) || host->call_guest(ctx, &c, 260) ||
+      host->call_guest(ctx, &c, 264))
+    return false;
+  host->set_refresh_hz(ctx, 144);
+  return host->write_mem(ctx, 17, &byte, 1) &&
+         host->register_vblank_callback(ctx, tick, ctx);
+}
+
+void recomp_mod_shutdown(void) {
+  uint8_t byte = 99;
+  api->write_mem(api->host_ctx, 19, &byte, 1);
+}
+#else
 #include "mods.h"
+#include "clock.h"
 #include <cstdio>
-#ifdef _WIN32
-#include <cstdlib>
-#endif
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -34,7 +74,69 @@ static void set_mods_dir(const char *value) {
 #endif
 }
 
-int main() {
+static void test_session(const fs::path &plugin) {
+  const RecompSection sections[] = {{"a", 0, 16, 4, 0, nullptr, 0},
+                                    {"b", 0, 20, 4, 0, nullptr, 0}};
+  const RecompSection top{"top", 0, UINT32_MAX, 4, 0, nullptr, 0};
+  CHECK(mods::range_in_sections(&top, 1, UINT32_MAX, 1));
+  CHECK(!mods::range_in_sections(&top, 1, UINT32_MAX, 4));
+  const RecompLink link{"entry", 256};
+  uint8_t mem[24]{};
+  RecompBundle bundle{};
+  bundle.sections = sections;
+  bundle.section_count = 2;
+  bundle.links = &link;
+  bundle.link_count = 1;
+  bundle.mem_base = (uintptr_t)mem;
+  bundle.title_id = 123;
+  mods::Mod low, high;
+  low.data_patches = {{16, {1}}, {19, {2, 3}}, {UINT32_MAX, {1, 2, 3, 4}}, {16, {}}};
+  high.data_patches = {{16, {42}}};
+  std::vector<std::string> warnings;
+  CHECK(mods::apply_data_patches({low, high}, bundle, mem, &warnings) == 2);
+  CHECK(mem[16] == 42 && !mem[19] && !mem[20] && warnings.size() == 3);
+  CHECK(mods::apply_data_patches({high}, bundle, nullptr, &warnings) == 0);
+  CHECK(warnings.size() == 4);
+
+  guest_clock::state().configure_refresh_hz(nullptr);
+  low.data_patches.clear();
+  low.refresh_hz = 90;
+  high.refresh_hz = 120;
+  mods::Session first, second;
+  first.activate_for_bundle(bundle, mem, nullptr, 0, 0, {low, high});
+  CHECK(guest_clock::refresh_hz() == 120);
+  high.plugin_path = plugin.string();
+  ppc_func_t *table[] = {[](PPCContext *c) { c->r[3] = 77; }, nullptr};
+  mem[16] = 0;
+  second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
+  CHECK(mem[17] == 42 && guest_clock::refresh_hz() == 144);
+  second.on_vblank(37);
+  CHECK(mem[18] == 37);
+  second.shutdown();
+  second.on_vblank(38);
+  CHECK(mem[18] == 37 && mem[19] == 99 && guest_clock::refresh_hz() == 120);
+  first.shutdown();
+  CHECK(guest_clock::refresh_hz() == 60);
+  guest_clock::state().configure_refresh_hz("75");
+  first.activate_for_bundle(bundle, mem, nullptr, 0, 0, {low});
+  CHECK(guest_clock::refresh_hz() == 75);
+  second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
+  CHECK(guest_clock::refresh_hz() == 144);
+  second.shutdown();
+  CHECK(guest_clock::refresh_hz() == 75);
+  bundle.title_id = 456;
+  mem[18] = mem[19] = 0;
+  second.activate_for_bundle(bundle, mem, table, 256, 8, {high});
+  second.on_vblank(39);
+  CHECK(guest_clock::refresh_hz() == 75 && !mem[18]);
+  second.shutdown();
+  CHECK(!mem[19]);
+  first.shutdown();
+  CHECK(guest_clock::refresh_hz() == 75);
+}
+
+int main(int, char **argv) {
+  test_session(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   auto root = fs::temp_directory_path() / "rpxrecomp-mods-test";
   std::error_code ec;
   fs::remove_all(root, ec);
@@ -97,3 +199,4 @@ plugin = "bin/plugin.dll"
   std::puts("mods_test: all checks passed");
   return 0;
 }
+#endif

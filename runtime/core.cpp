@@ -265,6 +265,7 @@ void module_load_image(uint32_t module) {
         if (section.data) memcpy(MEM(section.addr), section.data, section.data_size);
     }
     bind_data_imports(bundle, module);
+    if (!module && current_process().mods) current_process().mods->reapply_patches();
 }
 
 void memory_init(uint32_t mem2_base);
@@ -275,7 +276,16 @@ Process::Process(bool iosu) : iosu(iosu) {
     if (!iosu) g_processes.push_back(this);
 }
 
+static void shutdown_mods(Process &process) {
+    if (!process.mods || !process.exiting.on_exit) return;
+    process.exiting.on_exit = nullptr;
+    ProcessScope scope(&process);
+    process.mods->shutdown();
+    nand().clear_content_overlays(process.bundle->title_id);
+}
+
 Process::~Process() {
+    shutdown_mods(*this);
     std::erase(g_processes, this);
     const auto &types = process_local_types();
     for (size_t i = 0; i < types.size(); i++) types[i].destroy(locals[i]);
@@ -925,6 +935,7 @@ Process *create_program(const RecompBundle *bundle) {
         if (!old->exiting || !wait_threads_stopped(*old) || !kernel::wait_contexts_stopped(*old) || old->reclaiming)
             return nullptr;
         old->reclaiming = true;
+        shutdown_mods(*old);
         gx2::release_process(*old);
         if (g_summary) print_import_summary(*old);
         platform::unmap(old->mem, 1ull << 32);
@@ -945,6 +956,24 @@ Process *create_program(const RecompBundle *bundle) {
     if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
     else memory_init(data_start);
     bind_imports(*process);
+    if (bundle->title_id) {
+        auto root = mods::default_mods_dir(nand().root_directory());
+        if (root.empty()) return process;
+        auto enabled = mods::discover_mods(root, bundle->title_id);
+        if (enabled.empty()) return process;
+        std::vector<std::string> overlays;
+        for (const auto &mod : enabled)
+            if (!mod.content_dir.empty()) overlays.push_back(mod.content_dir);
+        if (!overlays.empty()) nand().set_content_overlays(bundle->title_id, std::move(overlays));
+        process->mods = std::make_shared<mods::Session>();
+        process->exiting.on_exit = shutdown_mods;
+        process->mods->activate_for_bundle(*bundle, process->mem, process->code_table, process->code_base,
+                                           process->code_size, std::move(enabled));
+        static const int cleanup = std::atexit([] {
+            for (auto *p : processes()) shutdown_mods(*p);
+        });
+        (void)cleanup;
+    }
     return process;
 }
 

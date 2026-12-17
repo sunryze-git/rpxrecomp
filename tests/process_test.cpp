@@ -4,6 +4,7 @@
 #undef main
 #include <cassert>
 #include <csetjmp>
+#include <fstream>
 #include <sys/mman.h>
 
 namespace {
@@ -87,12 +88,43 @@ int main() {
         bundle.code_base = &bases[i];
         bundle.code_size = &sizes[i];
     }
+    char root[] = "/tmp/recomp-process-XXXXXX";
+    assert(mkdtemp(root));
+    setenv("RECOMP_MODS_DIR", root, 1);
+    setenv("RECOMP_NAND", root, 1);
+    const auto base = std::string(root) + "/mlc/usr/title/00050000/12345678/content";
+    const auto overlay = std::string(root) + "/patch/content";
+    std::filesystem::create_directories(base);
+    std::filesystem::create_directories(overlay);
+    std::ofstream(base + "/item") << "base";
+    std::ofstream(overlay + "/item") << "overlay";
+    guest_clock::state().configure_refresh_hz(nullptr);
+    std::ofstream(std::string(root) + "/patch/mod.toml")
+        << "[mod]\ntitle_ids = 0005000012345678\nrefresh_hz = 120\n[data_patches]\n0x03000000 = u8:42\n";
+    const RecompSection data{"data", 0, 0x03000000, 4, 0, nullptr, 0};
+    bundles[0].title_id = 0x0005000012345678ull;
+    for (auto &bundle : bundles) {
+        bundle.sections = &data;
+        bundle.section_count = 1;
+    }
+    auto item = [&] {
+        return nand().resolve({bundles[0].title_id}, "/vol/content/item", NandIntent::Read).host;
+    };
     Process home;
     ProcessScope scope(&home);
     uint64_t previous = 0;
     for (int n = 0; n < 64; ++n) {
         Process *title = create_program(&bundles[n % 2]);
         assert(title && title->instance != previous);
+        assert(guest_clock::refresh_hz() == (n % 2 ? 60u : 120u));
+        assert(item() == (n % 2 ? base : overlay) + "/item");
+        {
+            ProcessScope guest(title);
+            assert(*MEM(data.addr) == (n % 2 ? 0 : 42));
+            *MEM(data.addr) = 99;
+            module_load_image(0);
+            assert(*MEM(data.addr) == (n % 2 ? 0 : 42));
+        }
         if (n < 2) check_mapped_ranges(*title);
         assert(tls_process == &home && processes().size() == 2 && live_locals == 2);
         assert(processes().front() == &home && processes().back() == title && releases == n);
@@ -101,6 +133,8 @@ int main() {
         if (n % 2) assert(title->imports[0].fn == wrapped_flip);
         previous = title->instance;
         title->exiting = true;
+        assert(guest_clock::refresh_hz() == 60);
+        assert(item() == base + "/item");
         if (!n) {
             interrupt_wait = true;
             if (!_setjmp(cancelled)) {
@@ -115,5 +149,6 @@ int main() {
     assert(munmap(last->mem, 1ull << 32) == 0);
     delete last;
     assert(live_locals == 1 && processes().size() == 1);
+    std::filesystem::remove_all(root);
     puts("process_test: ok");
 }
