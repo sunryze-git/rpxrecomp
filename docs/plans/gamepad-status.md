@@ -75,6 +75,8 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
   Fixes `36bf62b` (refuse 517, 518, 519, 523, 524) and `0f841b8` (no -2 path, power button edge at every
   report under a mutex, `pad_status()` removed). Same checks passed.
 - Re-review (gpt-6-luna) of the fixes: no blocking findings; criteria 1-7 pass, 8 waits on the pad.
+- Draft PR #113 against `feat/native-gamepad`. Criterion 8 (pad test) is handed to the lifecycle scope (#107).
+  Follow-up scopes: #107 lifecycle, #108 camera, #109 microphone, #110 NFC writes, #111 TV remote/IR, #112 pairing.
 - Open: console power-button long press, `VPADInit` not clearing the power-button flag, the vpadbase
   `*Setting` getters not recording sent settings.
 
@@ -82,6 +84,7 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 
 - The web-fetch subagent was blocked once for missing `effort`.
 - `nix-shell --run` fails ("file 'nixpkgs' was not found"); `make` works from the plain shell.
+- `gh issue create -R $R` with the repo in a variable was flagged as a foreign repo; a literal `-R` works.
 - A worker's `grep` for an em dash literal was blocked by the guard; it used `chr(0x2014)` in Python.
 
 ## Later
