@@ -1,0 +1,147 @@
+# GamePad microphone
+
+Branch `feat/gamepad-microphone`, stacked on `feat/gamepad-status` (itself on `native-gamepad`, PR #48). Issue #109.
+The camera (#108) runs in parallel and shares the pad's media input path in `runtime/drh_transport.cpp`.
+
+## Goal
+
+A title that records from the GamePad microphone gets the physical pad's audio in the format, rate and
+ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only while the title has it open.
+
+## Findings
+
+### Pad to console (libdrc `sc-astrm`, Vanilla `lib/gamepad/audio.c`; not yet seen from our pad)
+
+- Microphone audio arrives on the astrm port (pad 50121 to console 50021), on the socket the transport
+  already polls as `Channel::Audio`. The header has 8 bytes, with the same layout as the speaker packets
+  `drh_media.cpp` builds. Byte 0 holds format (3 bits), mono, vibrate, type (0 = audio) and the top two
+  bits of seq. Byte 1 holds the rest of seq. Bytes 2-3 hold the payload size (BE16). Bytes 4-7 hold the
+  timestamp, which the pad sends as 0.
+- Vanilla, which emulates the pad, sends format 6, mono, 512 bytes of 16 kHz signed 16-bit mono every
+  16 ms, and the console accepts it. Sample byte order is little endian (mic.rpl byte-swaps what IOS
+  delivers).
+- The pad streams while byte 4 of the UVC/UAC request (mic enable) is set. Bytes 12-13 of the request
+  already carry 16000. No CDC command turns the microphone on.
+
+### mic.rpl (disassembly; notes and listings in the planner's scratchpad, not in the repo)
+
+- It is driven by IOS `/dev/ccr_uac`. Instances 0 and 1 are the two DRC slots, and the handle is the
+  instance number. `MICInit` needs the DRC attached. `MICOpen` starts the stream. A worker thread keeps
+  two 8 ms descriptors (8 packets of 1 ms, 16 samples each) in flight.
+- The ring is `MICWorkMemory {u32 sampleCount; void *buffer}`, holding big-endian s16 mono, and must be
+  at least 0xc10 bytes. Four bytes always stay free. On overflow the oldest data is dropped.
+  `availableData = (wr - rd) mod size / 2` and `bufferPos = rd / 2`, both counted in samples.
+- The output rate is **32 kHz** (`MICGetState` id 0 returns 32000). Each 16 kHz pad sample is held twice
+  and then filtered by a cascade of two biquads (fourth order, cutoff 0.22 of the rate, function 0x914),
+  then scaled by the software gain (id 9).
+- Errors, which differ from the current stub:
+  - `MICInit` returns -1 and writes `*err`: -2 for a bad instance or no work memory, -8 when the pad is
+    not attached, -5 when already initialized, -85 for a ring that is too small.
+  - `MICOpen` returns -5 when already open.
+  - `MICClose` on a closed handle returns 0.
+  - `MICSetDataConsumed` does not require the microphone to be open, and returns -81 when asked to
+    consume more than is available.
+  - Every function returns -7 before init and -2 for a bad handle.
+- `MICStatus.state` bits: 0x1 when the ring query succeeds (always), 0x2 while open, 0x4 while the DRC is
+  attached. The stub's "sampling" reading of bit 2 is wrong.
+- States:
+  - Id 0 is the rate.
+  - Ids 1-4 are gain current, min, max and step, read through UAC requests to the pad. They need the
+    stream up and return -3 otherwise.
+  - Ids 7 and 8 are echo cancellation and auto mic selection. They are bits 0x04 and 0x08 of the CDC mic
+    mode byte (`SysSetMicrophoneMode` 4/0x0a, already forwarded). `mic.rpl` clears them on close if it
+    set them.
+  - Id 9 is a local software gain: 10^(value/2560), set only.
+  - Every other id returns -1.
+
+## Design
+
+- Keep the `MIC*` HLE in `runtime/hle_drc.cpp` and make it behave as `mic.rpl` does. Do not emulate
+  `/dev/ccr_uac`, because nothing else uses it.
+- Transport (kept small and separate from the camera's video-port work):
+  - The `Channel::Audio` case of `receive_one` validates audio-type astrm packets and appends their
+    samples to a bounded queue (about 250 ms), protected by a mutex.
+  - `Link` gains `set_microphone(bool)` and `take_microphone(std::vector<int16_t> &)`. Both are no-ops
+    in the default implementation, so Barista and the test fakes do not change.
+  - The queue is cleared on enable, on disable and on link loss.
+  - The camera thread touches only the `Channel::Video` case and its own `Link` methods. Its new methods
+    go after ours, so a merge sees adjacent hunks at most.
+- `drh::Backend` passes these through like `input()`.
+- Guest side: `MICOpen` and `MICClose` drive `set_microphone`. The ring is filled on demand: each
+  `MICGetStatus` and `MICSetDataConsumed` drains the host queue, upsamples, filters and writes big-endian
+  samples into the guest ring. No host thread writes guest memory.
+- Without a physical pad (virtual pad, Barista), the open microphone delivers silence at 32 kHz in real
+  time, as a console with a quiet pad does. Today it delivers nothing, and some titles may poll for data
+  forever.
+
+## Done criteria
+
+1. `MICInit`, `MICUninit`, `MICOpen`, `MICClose`, `MICGetStatus`, `MICSetDataConsumed`, `MICGetState`
+   and `MICSetState` return the mic.rpl codes listed above for each condition. Proof: new cases in
+   `make -C tests check-input`.
+2. The ring follows mic.rpl's arithmetic: `availableData` and `bufferPos` in samples, wraparound,
+   four bytes kept free, oldest data dropped on overflow, and -81 on over-consume. Samples are big-endian.
+   Proof: `check-input` with a synthetic link feeding known samples.
+3. 16 kHz input becomes 32 kHz output through the same hold-and-filter as mic.rpl. Coefficients come
+   from the disassembly. A test checks a known input against values computed from the disassembled
+   filter. Proof: `check-input`.
+4. The transport turns 16 kHz astrm audio packets from the pad into samples. It drops other types,
+   formats and malformed sizes, clears the queue on disable and on link loss, and caps the queue.
+   `set_microphone` sets UVC/UAC byte 4. Proof: `make -C tests check-drh-transport`.
+5. Ids 7 and 8 send the CDC mic mode byte (read, modify, write), and close clears the bits mic.rpl set.
+   Id 9 scales the samples. Proof: `check-input` plus `check-drh-backend`.
+6. Without a link, an open microphone produces silence at 32 kHz of guest time. Proof: `check-input`.
+7. `make -C tests check-input check-drh-backend check-drh-transport check-barista` and `make host` pass.
+   `git diff --check` is clean.
+8. **Manual (user):**
+   - On a physical pad, a probe run logs the astrm mic headers (format, size, cadence) and confirms
+     16 kHz little-endian mono before the decoder lands.
+   - A title that uses the microphone (or a homebrew recorder) hears the pad, and the pad's mic stops
+     when the title closes it.
+
+## Chunks
+
+- [ ] 1. Transport and link: the astrm mic decode and queue, `set_microphone` and `take_microphone`
+  (`runtime/drh_transport.*`, `runtime/drh_link.h`, `runtime/drh_backend.*`,
+  `tests/drh_transport_test.cpp`). Load `test-driven-development`. Verify with
+  `check-drh-transport check-drh-backend check-barista`.
+- [ ] 2. MIC HLE: errors, status, ring, the upsampler and filter, states 0/7/8/9, silence without a pad
+  (`runtime/hle_drc.cpp`, `tests/input_test.cpp`). Before writing the filter, extract its coefficients
+  from 0x914. Verify with `check-input check-drh-backend` and `make host`.
+- [ ] 3. **Hardware probe (measurement worker, with the user).** Add temporary logging of the
+  `Channel::Audio` headers and the first bytes of payload, then run Cafe with a title that opens the
+  mic. Keep the patch outside the repo. Answers: format value, payload size, packet rate, byte order and
+  seq behavior. It also answers how the pad reports its default gain.
+- [ ] 4. Review against these criteria, then the manual check with the user.
+
+## Open questions
+
+- **Gain ids 1-4.** Over USB they are UAC feature-unit requests. How the DRH carries them over the
+  radio is not known; it may use the mic volume fields of the UVC/UAC request. A real-console capture
+  of a homebrew calling `MICSetState(1, x)` would settle it. Until then, should ids 1-4 return values
+  that the pad's UVC/UAC reply supports and refuse sets with -3, or be left for a later scope?
+- **Real-console capture.** Its only remaining use is gain ids 1-4. The stream format can be checked with
+  Cafe's own radio in chunk 0.
+- **Silence without a pad.** This is a behavior change for every title on the virtual pad. Is it wanted,
+  or should the virtual pad keep producing no data?
+
+## Progress
+
+- Research done: libdrc/Vanilla astrm, `mic.rpl`, `uac.rpl`, `avm.rpl`, `nsysccr.rpl`.
+- Plan approved 2026-12-17, with the hardware probe moved after chunk 2. The open questions got no answer, so the
+  recommendations stand: gain ids 1-4 keep the stub's stored values and move to Later, and an open microphone
+  without a pad delivers silence.
+
+## Friction
+
+- The guard blocked `cp` with a shell variable in the path; a literal path worked.
+- The research subagent was blocked twice by `sed -i` and had to regenerate `nsysccr.s`, which the
+  brief said was present. Compressed RPL sections defeat a plain `grep` for names.
+
+## Later
+
+- Gain ids 1-4 (UAC feature unit over the radio), once a real-console capture shows the wire form.
+
+- Host microphone as the virtual pad's microphone.
+- Second DRC instance (1).
+- mic.rpl's drift compensation (silence insertion, sample drop and duplication) on packet slips.
