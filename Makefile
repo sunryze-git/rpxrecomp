@@ -38,7 +38,7 @@ run: host
 
 test-core:
 	cargo test --locked
-	$(MAKE) -C tests check-ppc-helpers check-ppc-diff check-recomp-flags check-hash check-shot-diff check-render-gate
+	$(MAKE) -C tests check-ppc-helpers check-ppc-diff check-recomp-flags check-hash check-shot-diff check-render-gate check-clean-stale
 
 test:
 	@$(REPO)/scripts/check.sh
