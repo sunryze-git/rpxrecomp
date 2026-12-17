@@ -34,8 +34,9 @@ constexpr int32_t kPairingBusy = -6, kNotPairing = -7;
 class PairingControl {
 public:
     virtual ~PairingControl() = default;
-    // False when the radio cannot pair yet; the guest retries.
-    virtual bool start(int seconds) = 0;
+    // False when the radio cannot pair yet; the guest retries. The result comes back to pairing_ended with
+    // `token`.
+    virtual bool start(int seconds, uint64_t token) = 0;
     virtual void stop() = 0;
 };
 
@@ -115,8 +116,9 @@ public:
     void set_ap_mac(std::optional<std::array<uint8_t, 6>> mac);
     int32_t start_pairing(int seconds);  // 0, or kPairingBusy
     int32_t stop_pairing();              // 0, or kNotPairing
-    // The control's result for a pairing under way: a GamePad paired, or it ended any other way.
-    void pairing_ended(bool paired);
+    // The control's result for the pairing started with `token`: a GamePad paired, or it ended any other way.
+    // A result for an earlier request, or for one the guest did not make (token 0), is ignored.
+    void pairing_ended(uint64_t token, bool paired);
     uint32_t pairing_state() const { return pairing_state_; }
     uint32_t pincode() const;
 
@@ -154,6 +156,10 @@ private:
     std::atomic<bool> lcd_mode_synced_{false};
     std::mutex pairing_mutex_;  // held across the control's calls; the state is atomic for the HLE's polls
     PairingControl *pairing_ = nullptr;
+    // The state with the request it belongs to change together under result_mutex_, which the control's
+    // calls never hold.
+    std::mutex result_mutex_;
+    uint64_t pairing_token_ = 0, next_token_ = 0;
     std::atomic<uint32_t> pairing_state_{kPairingIdle};
     std::optional<std::array<uint8_t, 6>> ap_mac_;  // under mutex_
     std::atomic<uint8_t> drh_state_{kStateCafe};

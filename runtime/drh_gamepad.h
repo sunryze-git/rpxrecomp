@@ -17,13 +17,13 @@ class Gamepad : public display::PhysicalPad, private PairingControl {
     bool failed = false;
     Radio radio{{}, [](const PairingStatus &status) {
         // The guest's pairing is over whichever way the helper ended it.
-        if (status.state >= PairingState::Succeeded) Backend::get().pairing_ended(status.state == PairingState::Succeeded);
+        if (status.state >= PairingState::Succeeded) Backend::get().pairing_ended(status.token, status.state == PairingState::Succeeded);
     }};
     std::jthread supervisor;
 
     void supervise(std::stop_token stop);
     void detach();
-    bool start(int seconds) override { return radio.pair(seconds); }
+    bool start(int seconds, uint64_t token) override { return radio.pair(seconds, token); }
     void stop() override { radio.stop_pairing(); }
 
 public:

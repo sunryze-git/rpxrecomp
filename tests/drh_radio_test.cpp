@@ -355,10 +355,12 @@ void test_radio_pairing() {
 
     run_mode("pair-ok", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &watch) {
         CHECK(!radio.pair(0) && !radio.pair(3601));
-        CHECK(radio.pair(90));
+        CHECK(radio.pair(90, 7));
         CHECK(radio.pairing().state == PairingState::Starting || radio.pairing().state == PairingState::Active ||
               radio.pairing().state == PairingState::Succeeded);
         CHECK(wait_pairing(radio, PairingState::Succeeded));
+        // The result says whose request it ends.
+        CHECK(radio.pairing().token == 7);
         CHECK(radio.pairing().code.empty());
         CHECK(radio.status().state == RadioState::Disconnected);
         std::lock_guard lock(watch.lock);

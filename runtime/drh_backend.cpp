@@ -312,8 +312,8 @@ void Backend::set_link(Link *link) {
 void Backend::set_pairing(PairingControl *control) {
     std::lock_guard lock(pairing_mutex_);
     pairing_ = control;
-    uint32_t active = kPairingActive;
-    if (!control) pairing_state_.compare_exchange_strong(active, kPairingTimedOut);
+    std::lock_guard result(result_mutex_);
+    if (!control && pairing_state_ == kPairingActive) pairing_state_ = kPairingTimedOut;
 }
 
 void Backend::set_ap_mac(std::optional<std::array<uint8_t, 6>> mac) {
@@ -328,25 +328,35 @@ int32_t Backend::start_pairing(int seconds) {
         return 0;
     }
     // Active before the radio starts, so a result its worker reports before start returns is not lost.
-    const uint32_t before = pairing_state_.exchange(kPairingActive);
-    if (before == kPairingActive) return 0;
-    if (pairing_->start(std::clamp(seconds, 1, 3600))) return 0;
-    uint32_t active = kPairingActive;
-    pairing_state_.compare_exchange_strong(active, before);
+    uint32_t before;
+    uint64_t token;
+    {
+        std::lock_guard result(result_mutex_);
+        before = pairing_state_;
+        if (before == kPairingActive) return 0;
+        token = pairing_token_ = ++next_token_;
+        pairing_state_ = kPairingActive;
+    }
+    if (pairing_->start(std::clamp(seconds, 1, 3600), token)) return 0;
+    std::lock_guard result(result_mutex_);
+    if (pairing_token_ == token && pairing_state_ == kPairingActive) pairing_state_ = before;
     return kPairingBusy;
 }
 
 int32_t Backend::stop_pairing() {
     std::lock_guard lock(pairing_mutex_);
-    uint32_t active = kPairingActive;
-    if (!pairing_state_.compare_exchange_strong(active, kPairingIdle)) return kNotPairing;
+    {
+        std::lock_guard result(result_mutex_);
+        if (pairing_state_ != kPairingActive) return kNotPairing;
+        pairing_state_ = kPairingIdle;
+    }
     if (pairing_) pairing_->stop();
     return 0;
 }
 
-void Backend::pairing_ended(bool paired) {
-    uint32_t active = kPairingActive;
-    pairing_state_.compare_exchange_strong(active, paired ? kPairingIdle : kPairingTimedOut);
+void Backend::pairing_ended(uint64_t token, bool paired) {
+    std::lock_guard result(result_mutex_);
+    if (token && token == pairing_token_ && pairing_state_ == kPairingActive) pairing_state_ = paired ? kPairingIdle : kPairingTimedOut;
 }
 
 uint32_t Backend::pincode() const {

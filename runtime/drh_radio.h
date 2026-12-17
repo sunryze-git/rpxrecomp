@@ -48,6 +48,7 @@ struct PairingStatus {
     std::string code;  // four digits 0 to 3 (spade, heart, diamond, club) while Active
     std::chrono::steady_clock::time_point deadline;
     std::string message;
+    uint64_t token = 0;  // the requester's, from pair(); 0 for Cafe's own UI
 };
 
 struct RadioOptions {
@@ -98,7 +99,7 @@ public:
 
     // Starts pairing a GamePad for `seconds` (1 to 3600). False when the sockets have not arrived, the radio
     // failed, or pairing is under way. Pairing does not change status().
-    bool pair(int seconds);
+    bool pair(int seconds, uint64_t token = 0);
     // Ends a pairing under way; the result is Stopped.
     void stop_pairing();
     PairingStatus pairing() const;

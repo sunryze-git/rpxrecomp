@@ -267,14 +267,14 @@ void Radio::send(std::string line) {
     if (wake_ >= 0) (void)!write(wake_, &one, sizeof one);
 }
 
-bool Radio::pair(int seconds) {
+bool Radio::pair(int seconds, uint64_t token) {
     if (seconds < 1 || seconds > 3600) return false;
     PairingStatus status;
     {
         std::lock_guard lock(mutex_);
         const bool ready = status_.state == RadioState::Ready || status_.state == RadioState::Associated || status_.state == RadioState::Disconnected;
         if (!ready || !thread_.joinable() || pairing_.state == PairingState::Starting || pairing_.state == PairingState::Active) return false;
-        pairing_ = {PairingState::Starting, {}, std::chrono::steady_clock::now() + std::chrono::seconds(seconds), {}};
+        pairing_ = {PairingState::Starting, {}, std::chrono::steady_clock::now() + std::chrono::seconds(seconds), {}, token};
         pairing_seconds_ = seconds;
         status = pairing_;
     }

@@ -570,11 +570,13 @@ public:
     // The radio's worker ends the pairing before start returns.
     std::optional<bool> finish_at_once;
     int started = 0, stopped = 0, seconds = 0;
-    bool start(int s) override {
+    uint64_t token = 0;
+    bool start(int s, uint64_t t) override {
         if (!ready) return false;
         ++started;
         seconds = s;
-        if (finish_at_once) drh::Backend::get().pairing_ended(*finish_at_once);
+        token = t;
+        if (finish_at_once) drh::Backend::get().pairing_ended(t, *finish_at_once);
         return true;
     }
     void stop() override { ++stopped; }
@@ -605,14 +607,14 @@ void test_pairing() {
     CHECK(backend.start_pairing(600) == 0 && backend.pairing_state() == 1 && radio.started == 1 && radio.seconds == 600);
     // Again while pairing: nothing is sent.
     CHECK(backend.start_pairing(600) == 0 && backend.pairing_state() == 1 && radio.started == 1);
-    backend.pairing_ended(true);
+    backend.pairing_ended(radio.token, true);
     CHECK(backend.pairing_state() == 0);
     // A result with nothing under way changes nothing.
-    backend.pairing_ended(false);
+    backend.pairing_ended(radio.token, false);
     CHECK(backend.pairing_state() == 0);
     // The timeout, a stop from elsewhere and a failure: the console's state 2, which the guest answers by starting again.
     CHECK(backend.start_pairing(0) == 0 && radio.seconds == 1);
-    backend.pairing_ended(false);
+    backend.pairing_ended(radio.token, false);
     CHECK(backend.pairing_state() == 2);
     CHECK(backend.start_pairing(100000) == 0 && radio.seconds == 3600 && backend.pairing_state() == 1);
     // The guest's own stop.
@@ -635,6 +637,18 @@ void test_pairing() {
     radio.ready = false;
     CHECK(backend.start_pairing(60) == drh::kPairingBusy && backend.pairing_state() == 2);
     radio.ready = true;
+
+    // A result for an earlier request, or for a pairing the guest did not ask for (token 0), leaves a newer
+    // one under way.
+    CHECK(backend.start_pairing(60) == 0 && backend.pairing_state() == 1);
+    const uint64_t first = radio.token;
+    CHECK(backend.stop_pairing() == 0);
+    CHECK(backend.start_pairing(60) == 0 && radio.token != first && radio.token != 0);
+    backend.pairing_ended(first, true);
+    backend.pairing_ended(0, true);
+    CHECK(backend.pairing_state() == 1);
+    backend.pairing_ended(radio.token, false);
+    CHECK(backend.pairing_state() == 2);
     backend.set_pairing(nullptr);
 }
 

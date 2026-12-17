@@ -291,8 +291,10 @@ class FakePairing : public drh::PairingControl {
 public:
     bool ready = true;
     int seconds = 0, stopped = 0;
-    bool start(int s) override {
+    uint64_t token = 0;
+    bool start(int s, uint64_t t) override {
         seconds = s;
+        token = t;
         return ready;
     }
     void stop() override { ++stopped; }
@@ -315,10 +317,10 @@ void test_pairing() {
     assert(call(impl_CCRSysStartPairing, {0, 600}) == uint32_t(-6) && call(impl_CCRSysGetPairingState) == 0);
     radio.ready = true;
     assert(call(impl_CCRSysStartPairing, {0, 600}) == 0 && radio.seconds == 600 && call(impl_CCRSysGetPairingState) == 1);
-    backend.pairing_ended(true);
+    backend.pairing_ended(radio.token, true);
     assert(call(impl_CCRSysGetPairingState) == 0);
     assert(call(impl_CCRSysStartPairing, {0, 5000}) == 0 && radio.seconds == 3600 && call(impl_CCRSysGetPairingState) == 1);
-    backend.pairing_ended(false);
+    backend.pairing_ended(radio.token, false);
     assert(call(impl_CCRSysGetPairingState) == 2);
     assert(call(impl_CCRSysStartPairing, {0, 600}) == 0 && call(impl_CCRSysGetPairingState) == 1);
     assert(call(impl_CCRSysStopPairing) == 0 && radio.stopped == 1 && call(impl_CCRSysGetPairingState) == 0);
