@@ -552,7 +552,11 @@ impl Emitter<'_> {
             } else {
                 String::new()
             };
-            let save = sync(dirty[n] | written[n], true);
+            let save = if line.text.contains(SAVE) {
+                sync(dirty[n] | written[n], true)
+            } else {
+                String::new()
+            };
             let text = render(&fill(&line.text, &save, &load), locals);
             writeln!(out, "  /* {addr:08X} */ {pc}{text}").unwrap();
             if let Some(exit) = &line.exit {
