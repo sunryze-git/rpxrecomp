@@ -351,6 +351,97 @@ void invalid(std::initializer_list<uint32_t> words) {
     assert(cp.pump(100) == Result::Fault && cp.error && cp.retired == 0 && !cp.take_interrupt());
     assert(!cp.submit({ram, n * 4}, 0, stamp));
 }
+void unsupported_feature_totals() {
+    assert(latte::is_benign_setup_register(0x8C00));   // SQ_CONFIG
+    assert(latte::is_benign_setup_register(0x280C0));  // CB_COLOR0_TILE
+    assert(latte::is_benign_setup_register(0x28850));  // SQ_PGM_RESOURCES_PS
+    assert(latte::is_benign_setup_register(0x28C0C));  // PA_CL_GB_VERT_CLIP_ADJ
+    assert(!latte::is_benign_setup_register(0x8C01));  // unaligned
+    assert(!latte::is_benign_setup_register(0x8B40));  // PA_SC_AA_SAMPLE_LOCS_2S
+    assert(!latte::is_benign_setup_register(0x28204)); // PA_SC_WINDOW_SCISSOR_TL
+    assert(!latte::is_benign_setup_register(0x286D0)); // SPI_PS_IN_CONTROL_1
+    assert(!latte::is_benign_setup_register(0x286D4)); // SPI_INTERP_CONTROL_0
+    assert(!latte::is_benign_setup_register(0x28804)); // CB_BLEND_CONTROL
+    assert(!latte::is_benign_setup_register(0x28854)); // SQ_PGM_EXPORTS_PS
+    assert(!latte::is_benign_setup_register(0x28A08)); // PA_SU_LINE_CNTL
+    assert(!latte::is_benign_setup_register(0x28A10)); // VGT_OUTPUT_PATH_CNTL
+    assert(!latte::is_benign_setup_register(0x28A4C)); // PA_SC_MODE_CNTL
+    assert(!latte::is_benign_setup_register(0x28C30)); // CB_CLRCMP_CONTROL
+
+    // Primitive restart registers are consumed by the draw path, not unused.
+    auto &global = latte::feature_stats();
+    latte::Processor cp(map, clock_value);
+    const uint64_t idx_before = global.registers[0x2840C / 4].load();
+    const uint64_t en_before = global.registers[0x28A94 / 4].load();
+    const uint64_t en_bit0 = global.context_bits[(0x28A94 - 0x28000) / 4][0].load();
+    const uint64_t en_bit1 = global.context_bits[(0x28A94 - 0x28000) / 4][1].load();
+    const uint64_t benign_before = global.registers[0x8C00 / 4].load();
+    assert(cp.write(0x2840C, 0xFFFF) && cp.write(0x28A94, 3) && cp.write(0x8C00, 1));
+    assert(global.registers[0x2840C / 4].load() == idx_before);
+    assert(global.registers[0x28A94 / 4].load() == en_before);
+    assert(global.context_bits[(0x28A94 - 0x28000) / 4][0].load() == en_bit0);
+    assert(global.context_bits[(0x28A94 - 0x28000) / 4][1].load() == en_bit1 + 1);
+    assert(global.registers[0x8C00 / 4].load() == benign_before + 1);
+
+    auto capture = [](const latte::FeatureStats &stats, bool verbose) {
+        FILE *f = std::tmpfile();
+        assert(f);
+        stats.print(f, verbose);
+        std::fflush(f);
+        std::fseek(f, 0, SEEK_END);
+        long len = std::ftell(f);
+        assert(len >= 0);
+        std::fseek(f, 0, SEEK_SET);
+        std::string out(static_cast<size_t>(len), '\0');
+        assert(std::fread(out.data(), 1, out.size(), f) == out.size());
+        std::fclose(f);
+        return out;
+    };
+
+    const std::string global_summary = capture(global, false);
+    assert(global_summary.find("08C00") == std::string::npos);
+    assert(global_summary.find("benign setup registers:") != std::string::npos);
+
+    latte::FeatureStats local;
+    local.features[{"test feature", 0x12}] = 4;
+    local.registers[0x8C00 / 4].store(3);
+    local.registers[0x28850 / 4].store(2);
+    local.registers[0x28C0C / 4].store(2);
+    local.registers[0x286D4 / 4].store(2);
+    local.registers[0x28A08 / 4].store(1);
+    local.context_bits[(0x28814 - 0x28000) / 4][20].store(1);
+
+    const std::string summary = capture(local, false);
+    const size_t pos_feature = summary.find("  test feature 12 4\n");
+    const size_t pos_reg1 = summary.find("  register 286D4 2\n");
+    const size_t pos_reg2 = summary.find("  register 28A08 1\n");
+    const size_t pos_bit = summary.find("  register 28814 bit 20 1\n");
+    const size_t pos_benign = summary.find(
+        "  benign setup registers: 3 registers, 7 writes (set RECOMP_LATTE_STATS_VERBOSE=1 to list)\n");
+    assert(pos_feature != std::string::npos);
+    assert(pos_reg1 != std::string::npos && pos_reg2 != std::string::npos);
+    assert(pos_bit != std::string::npos && pos_benign != std::string::npos);
+    assert(pos_feature < pos_reg1 && pos_reg1 < pos_reg2 && pos_reg2 < pos_bit && pos_bit < pos_benign);
+    assert(summary.find("08C00") == std::string::npos);
+    assert(summary.find("28850") == std::string::npos);
+    assert(summary.find("28C0C") == std::string::npos);
+
+    const std::string verbose = capture(local, true);
+    const size_t v_reg1 = verbose.find("  register 286D4 2\n");
+    const size_t v_benign = verbose.find("  benign setup registers: 3 registers, 7 writes\n");
+    const size_t v_b1 = verbose.find("    register 08C00 3\n");
+    const size_t v_b2 = verbose.find("    register 28850 2\n");
+    const size_t v_b3 = verbose.find("    register 28C0C 2\n");
+    assert(v_reg1 != std::string::npos && v_benign != std::string::npos);
+    assert(v_b1 != std::string::npos && v_b2 != std::string::npos && v_b3 != std::string::npos);
+    assert(v_reg1 < v_benign && v_benign < v_b1 && v_b1 < v_b2 && v_b2 < v_b3);
+
+    latte::FeatureStats unknown_only;
+    unknown_only.registers[0x286D4 / 4].store(1);
+    const std::string clean = capture(unknown_only, false);
+    assert(clean.find("  register 286D4 1\n") != std::string::npos);
+    assert(clean.find("benign setup registers") == std::string::npos);
+}
 }
 
 int main() {
@@ -383,5 +474,6 @@ int main() {
     assert(raster[20] == 1 && raster[19] == 0);
     register_runs();
     shadow_cache();
+    unsupported_feature_totals();
     puts("latte_test: ok");
 }

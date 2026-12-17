@@ -332,6 +332,7 @@ value turns the disk cache off.
 |---|---|
 | `RECOMP_LATTE_FRAME_STATS=1` | Per flip: interval, drawing-thread CPU time, elapsed draw time, GPU timings, waits, transfers and shader counters |
 | `RECOMP_LATTE_STATS=<file>` | Save the counts of unsupported features to a report |
+| `RECOMP_LATTE_STATS_VERBOSE=1` | List individual known-benign hardware setup registers in the unsupported feature report instead of a one-line summary |
 
 The other graphics variables are in the [environment table](runtime.md#environment-variables).
 
