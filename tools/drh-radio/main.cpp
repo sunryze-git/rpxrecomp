@@ -831,16 +831,27 @@ private:
         local.sun_family = remote.sun_family = AF_UNIX;
         memcpy(local.sun_path, client_path_.c_str(), client_path_.size());
         memcpy(remote.sun_path, server.c_str(), server.size());
+        // Up to a second for the reply, cut short by a pair-stop or the end of the session.
+        auto answered = [&](int fd) {
+            for (auto end = Clock::now() + 1s; Clock::now() < end;) {
+                pollfd fds[3] = {{fd, POLLIN, 0}, {signals_, POLLIN, 0}, {link_, POLLIN, 0}};
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now()).count();
+                if (poll(fds, 3, std::max<int>(1, left)) <= 0) continue;
+                if (fds[0].revents) return true;
+                poll_stop(0);
+                if (stop_ || pair_stop_pending()) return false;
+            }
+            return false;
+        };
         for (int attempt = 0; attempt < 8; ++attempt) {
             if (attempt && !pause(100ms)) return fail("cancelled");
             if (pair_stop_pending()) return fail("stopped");
             unlink(client_path_.c_str());
             int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-            pollfd ready{fd, POLLIN, 0};
             char buffer[256];
             ssize_t n = -1;
             if (fd >= 0 && bind(fd, (sockaddr *)&local, sizeof local) == 0 && connect(fd, (sockaddr *)&remote, sizeof remote) == 0 &&
-                send(fd, command.data(), command.size(), 0) == (ssize_t)command.size() && poll(&ready, 1, 1000) > 0)
+                send(fd, command.data(), command.size(), 0) == (ssize_t)command.size() && answered(fd))
                 n = recv(fd, buffer, sizeof buffer, 0);
             if (fd >= 0) close(fd);
             unlink(client_path_.c_str());
@@ -848,6 +859,7 @@ private:
                 reply.assign(buffer, n);
                 return true;
             }
+            if (stop_) return fail("cancelled");
         }
         return fail("no answer from hostapd's control socket");
     }
