@@ -52,11 +52,17 @@ Helper (`tools/drh-radio`), one owner of the adapter as now:
   socket in the helper's `/run` directory), arm `WPS_PIN any <pin> <seconds>`. On `WPS-SUCCESS` save the pairing,
   stop the pairing hostapd and start the runtime AP again. On timeout, stop or failure restart the runtime AP with
   the old pairing. The interface address, DHCP and the sockets Cafe holds stay as they are.
-- No saved pairing: the helper no longer fails. It makes a candidate in memory (the adapter's MAC as AP MAC,
+- `pair-stop` is honored while the pairing hostapd starts or before WPS is armed, not only after.
+- No saved pairing file (ENOENT): the helper no longer fails. It makes a candidate in memory (the adapter's MAC as AP MAC,
   a PSK from `getrandom`, channel 36 or `--channel`), runs the runtime AP with it, reports `unpaired`, and saves
-  it only after a successful pairing.
-- Saving: write a 0600 root-owned temporary file in `/var/lib/drcd`, fsync, rename over `credentials.conf`.
-  Copy the existing file once to `credentials.conf.cafe-backup` first. The same AP MAC keeps its SSID and PSK;
+  it only after a successful pairing. A file that exists but cannot be used fails as before and is never
+  replaced.
+- Saving (`store.h`): `/var/lib/drcd` must be a real directory owned by root and not group or other writable
+  (made 0700 if missing); the existing file and an existing backup are opened without following links and must
+  be root-owned regular files only root can write, else the save fails. Write a 0600 temporary file, fsync,
+  rename over `credentials.conf`, fsync the directory. Copy the existing file once to
+  `credentials.conf.cafe-backup` first. A failed directory fsync reports `pair-failed`: the new file is in
+  place but may not survive a power loss, and pairing again is harmless because the same AP MAC keeps its PSK. The same AP MAC keeps its SSID and PSK;
   unknown keys (`gamepad_name_*`) are kept, `gamepad_mac` is updated.
 - hostapd lines that contain the PSK or the PIN are withheld, as the PSK is now.
 - Pure parts go in `logic.h` with tests: code from the MAC, WPS PIN (and checksum variant), pairing SSID,
@@ -64,7 +70,8 @@ Helper (`tools/drh-radio`), one owner of the adapter as now:
 
 Cafe:
 
-- `drh::Radio`: `pair(seconds)`, `stop_pairing()`, pairing status (state, code, deadline, message), AP MAC.
+- `drh::Radio`: `pair(seconds)`, `stop_pairing()`, pairing status (state, code, deadline, message), AP MAC. The
+  deadline counts from the helper's `pairing <code>`. A command the helper cannot take fails the pairing.
 - `drh::Backend`: cmd 201 answers the AP MAC while the radio has one. `CCRSysStartPairing`, `StopPairing`,
   `GetPairingState`, `GetPincode` follow the console's values above and drive the radio. With Barista or the
   virtual pad, pairing finishes at once as today. `StartPairing` while state 1 returns 0 and leaves the
@@ -74,6 +81,12 @@ Cafe:
   "Cafe radio" selected, a "Pair a GamePad" row opens a pairing panel: press SYNC on the GamePad, the four suit
   symbols (drawn as shapes; Fira Sans has no suit glyphs), the time left, Cancel, then the result. A Wi-Fi adapter
   picker (wireless interfaces from `/sys/class/net`) stores `drh.interface`; `RECOMP_DRH_INTERFACE` still wins.
+- One process holds the radio. The library's window lets its GamePad go (`gamepad.release` 1) before it starts a
+  title's process and takes it back after the title ends, with the settings resent first. The title's
+  `drh::Radio::start` waits up to 20 s for a helper of another process to finish undoing its changes. `remote`
+  forwards `gamepad_adapter` and `gamepad_pair` to the title and the title pushes its GamePad status and pairing
+  (`Gamepad` message, checked every 250 ms, sent when changed), so Qt and System Settings drive one pairing flow.
+  The resend order sends the adapter before `barista`, so the title's radio starts on the chosen adapter.
 
 ## Done criteria
 
@@ -125,8 +138,20 @@ Cafe:
   adapter picker (`RECOMP_DRH_INTERFACE` still wins), the inline pairing panel with Shapes suit symbols, and
   `CAFE_UI_FAKE_PAIRING=<1..6>` for screenshots. Screenshots on the virtual KWin at 1024 wide (the virtual output
   clamps 1280x720 to about 1016 px), three corner styles; contrast not measured. Same checks passed.
+- Review fixes: helper cleanup only under its own `/run` directory; only ENOENT makes a candidate and the
+  credentials parser and serializer are total; the save hardening above (`store.h`, tested as the test's user
+  standing in for root); guest state 1 before the radio starts; `MSG_NOSIGNAL` and a failed pairing on a lost
+  helper; the deadline from `pairing`; `pair-stop` during startup; the process hand-over and remote messages
+  (`remote_test`); the pairing row refreshes while the panel is closed and a stopped pairing's panel can close;
+  `CAFE_UI_FAKE_PAIRING` empty or 0 is off. Same checks, `remote_test`, `preferences_test` and `make host` passed.
+  Unverified: the helper's `pair-stop` during startup and the directory fsync failure (need root and an adapter),
+  the hand-over with a real helper and polkit (each title launch asks again unless polkit keeps the
+  authorization), and the panel changes on screen.
 
 ## Friction
+
+- Review fixes: `preferences_test` did not link with GCC 16 here (copy relocation against Qt's protected
+  symbols) until `-fPIC`; the new `remote_test` needs it too.
 
 - Chunk 3: a QML property named `state` clashed with `Item.state` and the panel failed to load silently (QML warnings never reach Cafe's Logs), about five runs to find; `pkill -f` killed the worker's own shell.
 - Chunk 2: the guard blocked an in-place `sed` again with a Python edit in the same command; a test order bug (`RECOMP_DRH_HELPER=/bin/false` left by `test_radio`) cost a 120 s timeout.
