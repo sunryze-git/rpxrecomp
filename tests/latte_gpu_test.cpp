@@ -401,7 +401,7 @@ void submit(latte::Processor &cp, const std::vector<uint32_t> &commands, bool fl
     assert(cp.submit({ram + 0x3000, commands.size()*4}, 0x20000000, stamp));
     assert(cp.pump(200) == latte::Result::Idle && cp.retired == frame + 1);
     ++frame;
-    if (flip) latte::present();
+    if (flip) latte::present(cp);
 }
 std::vector<uint32_t> triangle_commands(bool green, unsigned edge_samples = 0, uint32_t output = target,
                                         uint32_t width = 32) {
@@ -475,7 +475,7 @@ void one_shot_icon(latte::Processor &cp, bool async) {
     }
     pipeline_ready.notify_all();
 #endif
-    latte::present();
+    latte::present(cp);
     for (bool green : {true, false}) {
         if (!green) {
             scan_address = icon;
@@ -9343,11 +9343,11 @@ void geometry_tracking() {
         const auto before = resources.geometry_stats();
         resources.begin_batch();
         const auto swept = resources.geometry_stats();
-        if (tracked) assert(swept.scans == before.scans+1);
+        assert(swept.scans == before.scans);
         assert(vertex(small).address == v0.address && vertex(large).address == v1.address);
         assert(indices(small_indices).slice.address == i0.slice.address && indices(large_indices).slice.address == i1.slice.address);
         const auto after = resources.geometry_stats();
-        if (tracked) assert(after.hashed_bytes == before.hashed_bytes && after.scans == swept.scans);
+        if (tracked) assert(after.hashed_bytes == before.hashed_bytes && after.scans == swept.scans+1);
         assert(assembled == 2 && after.entries == 4);
         recorder.finish(true);
         assert(!recorder.take_activity().upload_bytes);
@@ -9358,6 +9358,16 @@ void geometry_tracking() {
     assert(vertex(small).address == v0.address && vertex(large).address == v1.address);
     if (tracked) assert(resources.geometry_stats().hashed_bytes == before.hashed_bytes+small.size);
     assert(!recorder.take_activity().upload_bytes);
+    const auto scans = resources.geometry_stats().scans;
+    for (unsigned i = 0; i < 50; ++i) resources.invalidate(0x40000+i*64,64);
+    resources.invalidate_textures_only();
+    assert(vertex(large).address == v1.address && resources.geometry_stats().scans == scans);
+    ram[large.address+7] ^= 1;
+    resources.invalidate(large.address+7,1);
+    assert(vertex(large).address != v1.address);
+    if (tracked) assert(resources.geometry_stats().scans == scans+1);
+    recorder.finish(true);
+    recorder.take_activity();
 
     // Keep the vertex extent fixed. The selected corner alternates, and every third triangle is degenerate.
     Raster raster(device,recorder,resources);
@@ -10114,6 +10124,65 @@ void stream_out_gpu_resident() {
         return resources.guest_page_table().range_has_flag(base,112,gx2::PageKind::StreamOut);
     };
     const uint32_t x = ld32(positions);
+    auto async_copy = [&] {
+        capture_again();
+        resources.request_stream_publish();
+        const auto work = rec.finish(false);
+        assert(resources.has_pending_stream_publishes());
+        return work;
+    };
+    auto check_overwrite = [&] {
+        const auto work = async_copy();
+        ram[output+6] = 0x12;
+        resources.guest_changed(output+6,1,0,0,true);
+        assert(resources.has_pending_stream_publishes() && ld32(output+8) == 0x55555555);
+        device.wait(work);
+        resources.publish_completed_stream_outputs(work);
+        uint8_t expected[4];
+        std::memcpy(expected,&x,4);
+        expected[2] = 0x12;
+        assert(!std::memcmp(ram+output+4,expected,4) && !std::memcmp(ram+output+8,&x,4));
+        assert(ld32(output+12) == 0x55555555 && !resources.has_pending_stream_publishes());
+        rec.finish(true);
+        const auto activity = rec.take_activity();
+        assert(activity.submissions == 1 && !activity.readback_wait_ns && !activity.readback_bytes);
+    };
+#ifdef GX2_TEST_WRAP_PIPELINE
+    capture_again();
+    resources.request_stream_publish();
+    fail_staging = true;
+    try { rec.finish(false); assert(false); }
+    catch (const Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+    assert(!resources.has_pending_stream_publishes() && !dirty(output) && ld32(output+4) == 0x55555555);
+#endif
+    check_overwrite();
+    // Growing a binding must keep a CPU patch even while the original export is in flight.
+    async_copy();
+    ram[output+6] = 0x12;
+    resources.guest_changed(output+6,1,0,0,true);
+    stream.buffers[0].size = 144;
+    stream.written[0] = 13;
+    raster.draw(capture,4,3,0,0,0,1);
+    raster.flush();
+    const auto slice = resources.stream_output({output+4,8});
+    const Recorder::BufferRead read{slice.buffer,slice.offset,8};
+    const auto seeded = rec.readback_buffers(std::span(&read,1),ReadbackReason::Internal);
+    assert(seeded[2] == 0x12 && !std::memcmp(seeded.data()+4,&x,4));
+    rec.finish(true);
+    assert(ram[output+6] == 0x12);
+    const auto initial = async_copy();
+    stream.written[0] = 13;
+    raster.draw(capture,4,3,0,0,0,1);
+    resources.request_stream_publish();
+    const auto appended = rec.finish(false);
+    device.wait(appended);
+    resources.publish_completed_stream_outputs(initial);
+    assert(!std::memcmp(ram+output+4,&x,4) && ld32(output+52) == 0x55555555);
+    resources.materialize_stream_input({output+52,4});
+    assert(!std::memcmp(ram+output+52,&x,4) && !resources.has_pending_stream_publishes());
+    assert(resources.resolve_stream_geometry({output+4,96}));
+    rec.finish(true);
+    assert(!rec.take_activity().readback_bytes);
     // Overwriting the exact bytes of a queued vertex fetch must wait until that draw has run.
     capture_again();
     const auto image = resources.color(draw.color_buffers[0].surface).image;
@@ -10212,6 +10281,7 @@ void stream_out_gpu_resident() {
     capture_regs.vs_size = 24;
     std::memcpy(ram+capture.vertex_shader,ram+0x1900,24);
     gpu_word(capture.vertex_shader+8,(1u<<15) | (1u<<22));
+    check_overwrite();
     capture_again();
     ram[output+12] = 0x61;
     rec.finish(true);
@@ -10227,6 +10297,93 @@ void stream_out_gpu_resident() {
     rec.finish(true);
     assert(!std::memcmp(ram+output+4,&x,4) && ld32(output+52) == 0x55555555);
 #endif
+}
+
+void async_stream_capture() {
+    using namespace gx2::vk;
+    constexpr uint32_t address = 0x8000, saved = 0x4100, capture = 0x1800, replay = 0x1a00;
+    constexpr uint32_t r = 0x38000+320*28;
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },latte::render_draw,latte::invalidate_textures,
+                        latte::wait_work,latte::sample_occlusion,latte::submit_work,latte::completed_work,
+                        latte::invalidate_texture_cache,latte::queue_occlusion,latte::stream_callbacks());
+    cp.write(0x287A0,255);
+    cp.write(0x2823C,UINT32_MAX);
+    CafeUiPerformance activity{};
+    frame_stats.poll(true,activity);
+    submit_triangle(cp,false);
+    const auto before = latte::submit_work(true);
+    std::memcpy(ram+capture,ram+vs,8);
+    gpu_word(capture+8,1u<<15);
+    gpu_word(capture+12,(0x21u<<23) | (3<<12) | 1);
+    std::memcpy(ram+capture+16,ram+vs+8,8);
+    std::memcpy(ram+replay,ram+fs,32);
+    gpu_word(replay+24,0);
+    std::memset(ram+address,0x55,64);
+    st32(saved,0xDEADBEEF);
+    auto commands = triangle_commands(true);
+    commands.resize(commands.size()-3);
+    commands.insert(commands.end(),{
+        0x28858/4,capture>>8, 0x2885C/4,3, 0x28AB0/4,1, 0x28B20/4,2,
+        0x28AE0/4,15, 0x28AE4/4,4, 0x28AE8/4,address>>8, 0xC0043400,0x100,0,0,1,0,
+        0x28238/4,0, 0x28840/4,0, 0x28844/4,0, 0xC0012D00,3,2,
+        0xC0043400,0x107,saved|2,0,0,0, 0x28AB0/4,0, 0x28238/4,15,
+        0x28858/4,vs>>8, 0x2885C/4,2, 0x28840/4,ps>>8, 0x28844/4,1, 0x28894/4,replay>>8,
+        r/4,address+4, (r+4)/4,47, (r+8)/4,16<<8, 0x28B28/4,1, 0x28B30/4,4,
+        0xC0043B00,1,saved|2,0,0x28B2C/4,0, 0xC0012D01,0,66});
+    for (auto &word : commands) word = __builtin_bswap32(word);
+    uint64_t stamp;
+    assert(cp.submit({reinterpret_cast<const uint8_t *>(commands.data()),commands.size()*4},0x20200000,stamp));
+    {
+        NoReadbackScope scope;
+        assert(cp.run(200) == latte::Result::Idle && cp.last_draw.count == 3);
+        assert(ld32(saved) == 0xDEADBEEF && ld32(address+4) == 0x55555555);
+        ++frame;
+        assert(latte::present_scans(cp));
+        const auto work = latte::submit_work(false);
+        assert(work == before+1 && latte::has_pending_stream_publishes());
+        cp.assign_unsubmitted(work);
+        cp.publish_completed_writes(work-1);
+        assert(ld32(saved) == 0xDEADBEEF && ld32(address+4) == 0x55555555);
+        display::open_vulkan().device.wait(work);
+        cp.publish_completed_writes(work);
+        assert(!cp.has_pending_writes() && !latte::has_pending_stream_publishes() && ld32(saved) == 13);
+        latte::swap_frame();
+    }
+    frame_stats.poll(true,activity);
+    assert(activity.frames == 1 && !activity.readback && !activity.downloaded);
+    std::array<uint8_t,64> expected;
+    expected.fill(0x55);
+    for (unsigned n = 0; n < 3; ++n) {
+        const uint32_t xy[]{ld32(positions+8*n),ld32(positions+8*n+4)};
+        std::memcpy(expected.data()+4+n*16,xy,8);
+    }
+    assert(!std::memcmp(ram+address,expected.data(),expected.size()));
+    expect_rgba(gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]),{0,255,0,255});
+
+    // Saving over resident vertex data must affect a later fetch, even before the next explicit submit.
+    cp.write(0x8960,std::bit_cast<uint32_t>(3.f));
+    constexpr uint32_t red = 0x1c00;
+    gpu_word(red,0);
+    gpu_word(red+4,(0x28u<<23) | (1u<<21) | 5 | (4<<3) | (4<<6) | (5<<9));
+    submit(cp,{0xC0043400,7,address+4,0,0,0, 0x28840/4,red>>8, 0xC0012D00,3,2});
+    assert(!cp.has_pending_writes());
+    expect_rgba(gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]),{0,255,0,255});
+
+    // In the opposite order, the later export owns the word.
+    cp.write(0x8960,0xBAADF00D);
+    submit(cp,{0xC0043400,7,address+4,0,0,0, 0x28858/4,capture>>8, 0x2885C/4,3, 0x28894/4,fs>>8,
+               r/4,positions, (r+4)/4,23, (r+8)/4,8<<8, 0x28AB0/4,1, 0xC0043400,0x100,0,0,1,0,
+               0x28238/4,0, 0x28840/4,0, 0x28844/4,0, 0xC0012D00,3,2,
+               0xC0043400,0x107,saved|2,0,0,0},false);
+    latte::wait_work();
+    cp.publish_completed_writes();
+    assert(!std::memcmp(ram+address,expected.data(),expected.size()));
+
+    // Scanout snapshots guest memory after the counter save even without another draw.
+    cp.write(0x8960,0xFF0000FF);
+    submit(cp,{0xC0043400,7,target,0,0,0});
+    const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+    assert(pixels.size() == 32*32*4 && pixels[0] == 255 && !pixels[1] && !pixels[2] && pixels[3] == 255);
 }
 
 void stream_capture(latte::Processor &cp) {
@@ -10943,6 +11100,18 @@ void tracked_page_ranges() {
     MEM(base)[0] = 3;
     gx2::refresh_tracked_pages(tracker,ranges);
     assert(tracker.page_epoch(base) > epoch);
+
+    // A contiguous dirty run crossing a texture-only page must leave that watch armed for its owner.
+    pages.add_flag_range(base,page,gx2::PageKind::StaticGeom);
+    pages.add_flag_range(base+2*page,page,gx2::PageKind::DisplayList);
+    MEM(base)[0] = MEM(gap.addr)[0] = MEM(base+2*page)[0] = 4;
+    epoch = tracker.current_epoch();
+    before = tracker.scan_count();
+    assert(tracker.sync_tracked_static_pages() && tracker.scan_count() == before+3);
+    assert(tracker.page_epoch(base) > epoch && tracker.page_epoch(base+2*page) > epoch);
+    assert(tracker.page_epoch(gap.addr) <= epoch && tracker.written(gap) == gx2::WriteTracker::Dirty::Image);
+    pages.remove_flag_range(base,page,gx2::PageKind::StaticGeom);
+    pages.remove_flag_range(base+2*page,page,gx2::PageKind::DisplayList);
 
     using Dirty = gx2::WriteTracker::Dirty;
     constexpr gx2::TextureSpan image{base+8*page+64,3*page-64}, mips{base+11*page,2*page};
@@ -12968,6 +13137,7 @@ int main(int argc, char **argv) {
             else if (name == "release-exited-process") release_exited_process(cp);
             else if (name == "stream-statistics") stream_statistics(cp);
             else if (name == "stream-out-gpu-resident") stream_out_gpu_resident();
+            else if (name == "async-stream-capture") async_stream_capture();
             else if (name == "bounded-target-hash" || name == "coalesced-target-scan") bounded_target_hash(name == "coalesced-target-scan");
             else if (name == "replaced-target-mips" || name == "remapped-target-mips")
                 replaced_target_mips(name == "remapped-target-mips");

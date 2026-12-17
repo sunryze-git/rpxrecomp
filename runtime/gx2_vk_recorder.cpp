@@ -1002,12 +1002,12 @@ std::vector<uint8_t> Recorder::readback(const ImagePtr &image, const char *label
     return readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4,readback_reason_from(label),label ? label : "readback");
 }
 
-struct PendingReadback::Buffer {
+struct ReadbackBuffer {
     Chunk chunk;
-    Buffer(Device &device, size_t bytes) : chunk(device, bytes, true) {}
+    ReadbackBuffer(Device &device, size_t bytes) : chunk(device, bytes, true) {}
 };
 
-PendingReadback::PendingReadback(Device &device, std::shared_ptr<Buffer> buffer, uint64_t submission, size_t bytes)
+PendingReadback::PendingReadback(Device &device, std::shared_ptr<ReadbackBuffer> buffer, uint64_t submission, size_t bytes)
     : device(device), buffer(std::move(buffer)), submission(submission), bytes(bytes) {}
 
 PendingReadback::~PendingReadback() = default;
@@ -1028,7 +1028,7 @@ std::shared_ptr<PendingReadback> Recorder::readback_async(const ImagePtr &image,
         image->info.type == VK_IMAGE_VIEW_TYPE_3D) throw std::invalid_argument("expected RGBA8 capture");
     if (drain_draws) drain_draws();
     const size_t bytes = size_t(image->extent.width) * image->extent.height * 4;
-    auto buffer = std::make_shared<PendingReadback::Buffer>(device, bytes);
+    auto buffer = std::make_shared<ReadbackBuffer>(device, bytes);
     // The submission keeps the buffer alive even when the caller drops the readback first.
     retain(buffer);
     image_access(image, {image->info.aspects,0,1,0,1}, src, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1132,6 +1132,25 @@ void Recorder::upload_plane(const ImagePtr &image, VkImageAspectFlagBits aspect,
 
 void Recorder::host_visible(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes) {
     make_host_visible(device,commands(),buffer,offset,bytes);
+}
+
+void Recorder::copy_buffers_async(std::span<const BufferRead> reads, std::shared_ptr<ReadbackBuffer> &staging) {
+    size_t bytes = 0;
+    for (const auto &read : reads) bytes += read.size;
+    if (!staging || staging->chunk.size < bytes) staging = std::make_shared<ReadbackBuffer>(device,bytes);
+    retain(staging);
+    VkDeviceSize offset = 0;
+    for (const auto &read : reads) {
+        VkBufferCopy copy{read.offset,offset,read.size};
+        vkCmdCopyBuffer(commands(),read.buffer,staging->chunk.buffer,1,&copy);
+        offset += read.size;
+    }
+    host_visible(staging->chunk.buffer,0,bytes);
+}
+
+const uint8_t *Recorder::completed_copy(const ReadbackBuffer &staging, size_t bytes) {
+    check(vmaInvalidateAllocation(device.vma(),staging.chunk.memory,0,bytes),"invalidate stream copy");
+    return staging.chunk.mapped;
 }
 
 std::span<const uint8_t> Recorder::readback_buffers(std::span<const BufferRead> reads, ReadbackReason reason) try {
@@ -1509,6 +1528,7 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         make_host_visible(device, slot.commands, slot.timing_results->buffer, 0, slot.timing_results->size);
     }
+    if (before_submit) before_submit();
     check(vkEndCommandBuffer(slot.commands), "end commands");
     // All mapped writes to this slot are contiguous in each chunk. Make them
     // visible together before the queue can consume the first BDA or copy.

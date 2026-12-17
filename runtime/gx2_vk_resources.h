@@ -232,23 +232,39 @@ class Resources {
         uint64_t revision;
         std::shared_ptr<TargetWatch> guest;
     };
-    GuestPageTable page_table;
+    std::shared_ptr<GuestPageTable> pages = std::make_shared<GuestPageTable>();
+    GuestPageTable &page_table = *pages;
     WriteTracker writes;
     std::shared_ptr<DisplayListTracker> display_lists;
-    struct StreamOutBuffer {
+    struct StreamWrites {
+        TextureSpan written{};
+        Intervals dirty_ranges, dynamic_ranges;
+        bool empty() const { return dirty_ranges.ranges.empty() && dynamic_ranges.ranges.empty(); }
+        void remove(TextureSpan span) { dirty_ranges.remove(span); dynamic_ranges.remove(span); }
+        void clear() { dirty_ranges.ranges.clear(); dynamic_ranges.ranges.clear(); }
+    };
+    struct StreamOutBuffer : StreamWrites {
         std::shared_ptr<TransferBuffer> storage;
         VkDeviceAddress address{};
         uint32_t guest_base{}, size{};
         uint64_t synced_epoch{};
-        bool seeded{}, gpu_dirty{};
-        TextureSpan written{};
-        Intervals dirty_ranges, dynamic_ranges;
+        bool seeded{}, gpu_dirty{}, publish_requested{};
         TextureSpan span() const { return {guest_base,size}; }
+    };
+    struct PendingStreamCopy : StreamWrites {
+        std::shared_ptr<ReadbackBuffer> staging;
+        uint64_t submission{};
+        uint32_t guest_base{};
+        bool has_markers{};
     };
     struct StreamOutCache {
         SlabMap<uint32_t,StreamOutBuffer> buffers;
         FlatMap<uint32_t,size_t> previous;
         std::vector<StreamOutBuffer> backups;
+        // The active prefix is in submission order. Keep retired staging and range capacity for reuse.
+        std::vector<PendingStreamCopy> copies;
+        size_t pending{}, recording{};
+        auto pending_copies() { return std::span(copies).first(pending); }
         size_t used{};
         Intervals keep;
         std::shared_ptr<TransferBuffer> scratch;
@@ -262,6 +278,10 @@ class Resources {
         }
     } stream_out;
     void set_stream_range(StreamOutBuffer &, TextureSpan);
+    void queue_stream_copies();
+    void publish_stream_bytes(StreamWrites &, const uint8_t *bytes);
+    bool stream_copy_pending(TextureSpan span);
+    const Intervals &live_stream_ranges(const StreamOutBuffer &);
     void invalidate_geometry(TextureSpan);
     void invalidate_textures(uint32_t address, uint32_t bytes);
     void stream_cpu_write(TextureSpan, const std::function<void()> &consume);
@@ -459,6 +479,7 @@ private:
     size_t geometry_bytes{}, untracked_geometry{};
     uint64_t geometry_hashed_bytes{};
     bool static_pages_synced{};
+    bool static_pages_attempted{};
     void release_geometry(const GeometryKey &, Geometry &);
     void promote_geometry(const GeometryKey &, Geometry &);
     Geometry &stream_geometry(const GeometryKey &, size_t h);
@@ -553,7 +574,7 @@ public:
     void detach_watches();
     std::weak_ptr<DisplayListTracker> display_list_tracker(std::recursive_mutex &lock) {
         if (!display_lists && writes.is_available())
-            display_lists = std::make_shared<DisplayListTracker>(page_table,writes,lock);
+            display_lists = std::make_shared<DisplayListTracker>(page_table,writes,lock,pages);
         return display_lists;
     }
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
@@ -609,6 +630,9 @@ public:
     Recorder::BufferSlice stream_output(TextureSpan, std::shared_ptr<void> *owner = nullptr);
     Recorder::BufferSlice stream_scratch(uint32_t bytes);
     void stream_written(TextureSpan, uint32_t stride, uint64_t words);
+    void request_stream_publish();
+    bool has_pending_stream_publishes() const { return stream_out.pending != 0; }
+    void publish_completed_stream_outputs(uint64_t completed);
     bool materialize_stream_outputs(std::span<const TextureSpan> ranges = {});
     void materialize_stream_input(TextureSpan span) {
         if (stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut))
@@ -620,10 +644,16 @@ public:
     GeometryStats geometry_stats() const { return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count()}; }
     void begin_batch(bool pages_synced = false) {
         batch_epoch = next_batch_epoch++;
-        static_pages_synced = pages_synced || writes.sync_tracked_static_pages();
+        static_pages_synced = static_pages_attempted = pages_synced;
     }
-    void end_batch() { batch_epoch = 0; }
-    void bump_batch() { if (batch_epoch) begin_batch(); }
+    void end_batch() {
+        batch_epoch = 0;
+        static_pages_synced = static_pages_attempted = false;
+    }
+    void bump_batch(bool rescan_static = true) {
+        if (batch_epoch) batch_epoch = next_batch_epoch++;
+        if (rescan_static) static_pages_synced = static_pages_attempted = false;
+    }
     uint64_t current_batch() const { return batch_epoch; }
     Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded,
                                         bool *stream_read = nullptr);
@@ -687,7 +717,8 @@ public:
     std::pair<VkSampler, std::shared_ptr<void>> sampler(const uint32_t words[3], bool linear_allowed, bool compare);
     void next_frame();
     InvalidationCounts take_invalidations() { return std::exchange(invalidation_counts,{}); }
-    void invalidate(uint32_t address, uint32_t bytes);
+    void invalidate(uint32_t address, uint32_t bytes, bool published = false);
+    void invalidate_textures_only() { bump_batch(false); invalidate_textures(0,0); }
     // Returns whether a kept target's write watch scanned the entire range.
     bool guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
                        bool published = false, const std::function<void()> &consume = {});

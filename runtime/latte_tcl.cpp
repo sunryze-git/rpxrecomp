@@ -21,6 +21,8 @@ constexpr uint32_t kRevision = 0x47, kClockHz = 27000000;
 // Frame-ahead mode retires pure GPU submissions at most this many submissions ahead of the GPU
 // (keeping ~1 frame in flight without letting latency or staging memory grow unboundedly).
 constexpr uint64_t kMaxSpeculativeSubmissions = 2;
+// Deferred retirements and writebacks are submitted at most this long after they were first deferred.
+constexpr auto kMaxDeferral = std::chrono::microseconds(500);
 bool const trace = getenv("RECOMP_LATTE_LOG") != nullptr;
 uint64_t gpu_clock() {
     uint64_t t = os_ticks();
@@ -43,7 +45,7 @@ struct Driver {
                         render ? latte::invalidate_textures : nullptr, render ? latte::wait_work : nullptr,
                         render ? latte::sample_occlusion : nullptr, render ? latte::submit_work : nullptr,
                         render ? latte::completed_work : nullptr, render ? latte::invalidate_texture_cache : nullptr,
-                        render ? latte::queue_occlusion : nullptr};
+                        render ? latte::queue_occlusion : nullptr, render ? latte::stream_callbacks() : latte::StreamCallbacks{}};
     std::array<Interrupt, 256> handlers{};
     struct Retirement {
         uint64_t stamp, work;
@@ -65,6 +67,9 @@ struct Driver {
     std::atomic<uint32_t> cp_queued_words{0};
     std::atomic<bool> cp_faulted{false};
     std::atomic<bool> flip_pending_atomic{false};
+    std::atomic<bool> flush_requested{false};
+    uint64_t deferred_retired{};
+    std::chrono::steady_clock::time_point deferred_since{};
     bool flip_pending = false;
 
     std::mutex retire_lock;
@@ -109,6 +114,11 @@ struct Driver {
         return (recording_since ? *recording_since : now()) - recording_ticks;
     }
 
+    // Each waiter iteration asks again: the worker may consume a request before the goal is recorded.
+    void request_flush() {
+        if (!flush_requested.exchange(true, std::memory_order_acq_rel)) wake();
+    }
+
     void wake() {
         flip_pending_atomic.store(true, std::memory_order_release);
         {
@@ -147,7 +157,7 @@ struct Driver {
 
     void collect() {
         const bool pending_ret = has_retirements.load(std::memory_order_acquire);
-        const bool pending_wb = cp.has_pending_writes();
+        const bool pending_wb = cp.has_pending_writes() || (render && latte::has_pending_stream_publishes());
         if (!pending_ret && !pending_wb) return;
         bool need_done = pending_wb;
         if (pending_ret && !need_done) {
@@ -316,13 +326,13 @@ void cp_worker(Process *process) {
             if (process->exiting.load(std::memory_order_acquire)) break;
             auto &cp = d.cp;
             const uint64_t before = cp.retired;
-            d.drain_inbox_locked();
+            bool drained = d.drain_inbox_locked();
             d.begin_recording();
             auto state = latte::Result::Idle;
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;
                 d.pumping = true;
-                state = cp.run(65536);
+                state = cp.run(65536,bursts == 0 || drained);
                 d.pumping = false;
                 {
                     std::lock_guard lock(d.inbox_lock);
@@ -336,13 +346,14 @@ void cp_worker(Process *process) {
                 }
                 if (state == latte::Result::Idle) {
                     if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    if (!d.drain_inbox_locked()) break;
+                    drained = d.drain_inbox_locked();
+                    if (!drained) break;
                 } else if (state == latte::Result::Waiting) {
                     waiting = true;
                     break;
                 } else {
                     if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    d.drain_inbox_locked();
+                    drained = d.drain_inbox_locked();
                 }
             }
             busy = state == latte::Result::Busy;
@@ -354,14 +365,34 @@ void cp_worker(Process *process) {
                 d.registered_publisher = true;
             }
             d.flip_pending_atomic.store(false, std::memory_order_release);
-            if (render) need_swap = latte::present_scans();
+            if (render) need_swap = latte::present_scans(cp);
             while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
-            has_retirement = cp.retired != before || !interrupts.empty();
-            retired_after = cp.retired;
-            if (has_retirement) {
+            const bool overdue = d.deferred_since != std::chrono::steady_clock::time_point{} &&
+                                 std::chrono::steady_clock::now() >= d.deferred_since + kMaxDeferral;
+            const bool want_flush = d.flush_requested.exchange(false,std::memory_order_acq_rel) || overdue;
+            const bool can_defer = render && latte::speculative_retirement() && !need_swap &&
+                                   interrupts.empty() && !want_flush;
+            if (cp.retired != before) d.deferred_retired = std::max(d.deferred_retired,cp.retired);
+            if (can_defer) {
+                if (d.deferred_retired && !cp.has_pending_writes()) {
+                    // The deferred work lands in the next submission at the earliest.
+                    const uint64_t done = latte::completed_work(), next = latte::submitted_work() + 1;
+                    std::lock_guard rg(d.retire_lock);
+                    if (d.retirements.empty() && d.retired < d.deferred_retired &&
+                        next - done <= kMaxSpeculativeSubmissions) {
+                        d.retired = d.deferred_retired;
+                        d.retired_atomic.store(d.retired,std::memory_order_release);
+                        d.retire_cv.notify_all();
+                    }
+                }
+            } else if (d.deferred_retired || !interrupts.empty() || need_swap ||
+                       (want_flush && cp.has_unsubmitted_writes())) {
                 // Include the prepared scans and publish the timeline before swap drops the CP lock.
                 work = render ? latte::submit_work() : 0;
                 cp.assign_unsubmitted(work);
+                retired_after = d.deferred_retired ? d.deferred_retired : cp.retired;
+                d.deferred_retired = 0;
+                has_retirement = true;
                 if (!need_swap) {
                     {
                         std::lock_guard rg(d.retire_lock);
@@ -386,10 +417,15 @@ void cp_worker(Process *process) {
             }
         }
         d.end_recording();
+        bool deferred = false;
         {
             std::lock_guard guard(d.cp_lock);
             d.collect();
+            deferred = d.deferred_retired != 0 || d.cp.has_unsubmitted_writes();
         }
+        if (!deferred) d.deferred_since = {};
+        else if (d.deferred_since == std::chrono::steady_clock::time_point{})
+            d.deferred_since = std::chrono::steady_clock::now();
         if (busy) continue;
         std::unique_lock lk(d.inbox_lock);
         if (!d.inbox.empty() || std::exchange(d.flip_pending, false) ||
@@ -399,10 +435,12 @@ void cp_worker(Process *process) {
                              d.cp.has_pending_writes();
         auto ready = [&] {
             // Register reads can move an entire submission into the CP before we wake.
-            return !d.inbox.empty() || d.flip_pending || process->exiting.load() ||
+            return !d.inbox.empty() || d.flip_pending || d.flush_requested.load(std::memory_order_acquire) ||
+                   process->exiting.load() ||
                    (!waiting && d.cp_queued_words.load());
         };
-        if (pending) d.work_cv.wait_for(lk, std::chrono::microseconds(100), ready);
+        if (deferred) d.work_cv.wait_until(lk, d.deferred_since + kMaxDeferral, ready);
+        else if (pending) d.work_cv.wait_for(lk, std::chrono::microseconds(100), ready);
         else d.work_cv.wait(lk, ready);
         d.flip_pending = false;
     }
@@ -449,7 +487,7 @@ void service(PPCContext *c) {
         if (state == latte::Result::Fault)
             fatal("Latte CP %s at %08X, header %08X, retired %llu", cp.error, cp.fault_address,
                   cp.fault_header, (unsigned long long)cp.retired);
-        if (render) latte::present();
+        if (render) latte::present(cp);
         if (render && !driver->registered_publisher && (cp.draws || cp.has_pending_writes())) {
             latte::set_work_publisher([] { driver->cp.publish_completed_writes(); });
             driver->registered_publisher = true;
@@ -554,6 +592,7 @@ TCL(TCLWaitTimestamp) {
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
         const uint64_t now = driver->wait_ticks();
         if (now >= deadline) RETURN(kTimeout);
+        if (driver->host_worker) driver->request_flush();
         // Frame-ahead retirements arrive at host speed; catch them before yielding the guest core.
         if (driver->host_worker && !frame_clock && render && latte::speculative_retirement() &&
             driver->wait_retired(goal, std::chrono::microseconds(50)))
@@ -627,11 +666,14 @@ TCL(TCLReset) {
         driver->cp_faulted.store(false, std::memory_order_release);
     }
     if (render) {
+        driver->cp.submit_unsubmitted();
         latte::wait_work();
         driver->cp.publish_completed_writes();
         latte::reset_occlusion();
     }
     driver->cp.reset();
+    driver->flush_requested.store(false,std::memory_order_release);
+    driver->deferred_retired = 0;
     {
         std::lock_guard rg(driver->retire_lock);
         driver->retired = 0;

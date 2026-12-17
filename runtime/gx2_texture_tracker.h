@@ -594,6 +594,9 @@ struct DisplayListTracker {
     GuestPageTable &pages;
     WriteTracker &writes;
     std::recursive_mutex &lock;
+    // A lookup can hold the binding across renderer teardown.
+    std::shared_ptr<GuestPageTable> owner{};
+    std::atomic<bool> detached{};
 };
 
 inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base, TextureSpan mips,
@@ -644,7 +647,55 @@ inline bool refresh_tracked_pages(WriteTracker &writes, std::span<const GuestPag
 #if defined(__linux__) || defined(_WIN32)
 inline bool WriteTracker::sync_tracked_static_pages() {
     if (!is_available() || !table) return false;
-    return refresh_tracked_pages(*this,table->tracked_static_ranges());
+    const auto ranges = table->tracked_static_ranges();
+#ifdef __linux__
+    constexpr uint64_t max_gap = 2ull << 20;
+    const uint64_t base = uint64_t(guest_base());
+    page_region regions[256];
+    pm_scan_arg scan{};
+    scan.size = sizeof scan;
+    scan.vec = uintptr_t(regions);
+    scan.vec_len = std::size(regions);
+    scan.category_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
+    scan.return_mask = PAGE_IS_WRITTEN;
+    bool ok = true;
+    for (size_t i = 0, j; i < ranges.size(); i = j) {
+        j = i+1;
+        while (j < ranges.size() && ranges[j].first-ranges[j-1].second <= max_gap) ++j;
+        scan.end = base+ranges[j-1].second;
+        size_t run = i;
+        for (uint64_t start = base+ranges[i].first; start < scan.end; start = scan.walk_end) {
+            scan.start = start;
+            ++scans;
+            const long count = ioctl(pagemap,PAGEMAP_SCAN,&scan);
+            if (count < 0 || scan.walk_end <= start) {
+                ok &= refresh_tracked_pages(*this,ranges.subspan(i,j-i));
+                break;
+            }
+            for (long n = 0; n < count; ++n) {
+                const uint64_t first = regions[n].start-base, end = regions[n].end-base;
+                if (!table->range_has_flag(first,end-first,PageKind::StaticGeom) &&
+                    !table->range_has_flag(first,end-first,PageKind::DisplayList)) continue;
+                // A single dirty region can cross texture-only watches in the gaps.
+                while (run < j && ranges[run].second <= first) ++run;
+                for (size_t k = run; k < j && ranges[k].first < end; ++k) {
+                    uint64_t addr = std::max<uint64_t>(first,ranges[k].first);
+                    const uint64_t limit = std::min(end,ranges[k].second);
+                    while (addr < limit) {
+                        const auto size = std::min<uint64_t>(limit-addr,UINT32_MAX & ~4095u);
+                        bool scanned;
+                        written({uint32_t(addr),uint32_t(size)},nullptr,&scanned);
+                        ok &= scanned;
+                        addr += size;
+                    }
+                }
+            }
+        }
+    }
+    return ok;
+#else
+    return refresh_tracked_pages(*this,ranges);
+#endif
 }
 #endif
 

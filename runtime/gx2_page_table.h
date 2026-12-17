@@ -87,7 +87,7 @@ public:
         allocated.clear();
         static_ranges.clear();
         ranges_changed = false;
-        list_epoch.store(0,std::memory_order_relaxed);
+        list_epoch.fetch_add(1,std::memory_order_release);
     }
     bool range_has_flag(uint32_t addr, uint64_t size, Kind kind) const {
         const auto end = end_page(addr,size);
@@ -109,6 +109,7 @@ public:
             std::ranges::fill(block.refs[uint32_t(Kind::DisplayList)],0);
         }
         ranges_changed = true;
+        list_epoch.fetch_add(1,std::memory_order_release);
     }
 
     // Page numbers are half-open, as in PAGEMAP_SCAN.
@@ -127,7 +128,7 @@ public:
                 page = std::max(page,epoch);
             }
         }
-        if (changed_list) list_epoch.store(epoch,std::memory_order_release);
+        if (changed_list) list_epoch.fetch_add(1,std::memory_order_release);
     }
     uint64_t display_list_epoch() const { return list_epoch.load(std::memory_order_acquire); }
     uint64_t page_dirty_epoch(uint32_t addr) const {

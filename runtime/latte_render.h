@@ -6,6 +6,7 @@
 namespace latte {
 class Processor;
 struct OcclusionSample;
+struct StreamCallbacks;
 // Rendering is enabled by default for real GX2 bundles; set RECOMP_LATTE_RENDER=0 to record CP packets only.
 inline bool render_enabled() {
     const char *value = std::getenv("RECOMP_LATTE_RENDER");
@@ -26,6 +27,11 @@ void invalidate_textures(uint32_t address, uint32_t size);
 void invalidate_texture_cache();
 uint64_t submit_work(bool wait = false);
 uint64_t completed_work();
+uint64_t submitted_work();
+void request_stream_publish();
+bool has_pending_stream_publishes();
+void publish_completed_stream_outputs(uint64_t done);
+StreamCallbacks stream_callbacks();
 void wait_work();
 // Lets the CP retire pure GPU submissions a bounded distance ahead of the GPU.
 bool speculative_retirement();
@@ -34,9 +40,9 @@ std::optional<OcclusionSample> queue_occlusion(bool begin);
 void reset_occlusion();
 void set_work_publisher(void (*)());
 void set_cp_lock(void (*lock)(), void (*unlock)());
-bool present_scans();
+bool present_scans(Processor &);
 void swap_frame();
-void present();
+void present(Processor &);
 void present_osscreen(uint32_t page);
 void release_bucket();
 void acquire_bucket();

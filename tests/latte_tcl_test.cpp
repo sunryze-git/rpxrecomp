@@ -31,9 +31,19 @@ void latte::prepare_renderer() { ++renderer_prepares; }
 void latte::bind_display_lists(Processor &) {}
 void latte::invalidate_textures(uint32_t, uint32_t) {}
 void latte::invalidate_texture_cache() {}
-bool latte::present_scans() { return false; }
+bool latte::has_pending_stream_publishes() { return false; }
+latte::StreamCallbacks latte::stream_callbacks() { return {}; }
+static std::atomic<bool> step_worker{};
+static std::atomic<unsigned> worker_step{}, released_step{};
+bool latte::present_scans(Processor &) {
+    if (step_worker) {
+        const auto step = ++worker_step;
+        while (step_worker && released_step < step) std::this_thread::yield();
+    }
+    return false;
+}
 void latte::swap_frame() {}
-void latte::present() {}
+void latte::present(Processor &) {}
 void latte::present_osscreen(uint32_t) {}
 void latte::set_cp_lock(void (*)(), void (*)()) {}
 static std::atomic<uint64_t> submitted_work{};
@@ -44,17 +54,18 @@ static bool service_in_wait{};
 static unsigned occlusion_resets{};
 static std::atomic<bool> frame_ahead{};
 bool latte::speculative_retirement() { return frame_ahead; }
-uint64_t latte::submit_work(bool) { return ++submitted_work; }
+uint64_t latte::submit_work(bool) { return ++::submitted_work; }
+uint64_t latte::submitted_work() { return ::submitted_work.load(); }
 uint64_t latte::completed_work() {
     const auto snapshot = ::completed_work.load();
     if (complete_after_snapshot) {
         complete_after_snapshot = false;
-        ::completed_work = submitted_work.load();
+        ::completed_work = ::submitted_work.load();
     }
     return snapshot;
 }
 void latte::wait_work() {
-    if (complete_on_wait) ::completed_work = submitted_work.load();
+    if (complete_on_wait) ::completed_work = ::submitted_work.load();
 }
 std::optional<uint64_t> latte::sample_occlusion(bool) { return 0; }
 std::optional<latte::OcclusionSample> latte::queue_occlusion(bool) { return latte::OcclusionSample{}; }
@@ -168,6 +179,7 @@ bool hle_wait_until(PPCContext *, uint64_t deadline) {
         ticks += 2 * kTicksPerSecond;
         hold_draw = false;
     } else if (threaded) {
+        step_worker = false;
         completed_work = submitted_work.load();
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
@@ -505,6 +517,71 @@ int main() {
             std::this_thread::yield();
         } while (ld64(0x58) < ahead);
         assert(completed_work < submitted_work);
+        completed_work = submitted_work.load();
+        const auto start = submitted_work.load();
+        // Queue the next burst while the worker is between decoding and its submit decision.
+        step_worker = true;
+        auto burst = [&](unsigned step, bool interrupt, bool writeback) {
+            st32(0x40,interrupt ? 0x20000000 : 0x20200000);
+            st32(0x100,writeback ? 0xC0033D00 : 0xC0001000);
+            st32(0x104,writeback ? 0x222 : 0);
+            st32(0x108,0x40000);
+            st32(0x10C,0x12345678);
+            st32(0x110,0);
+            assert(!call(host_TCLSubmitToRing,{0x100,writeback ? 5u : 2u,0x40,0x48}));
+            assert(ld64(0x48) == ahead+step);
+            released_step = step-1;
+            while (worker_step < step) {
+                assert(std::chrono::steady_clock::now() < ahead_deadline);
+                std::this_thread::yield();
+            }
+            assert(!call(host_TCLReadTimestamp,{1,0x58}));
+            return ld64(0x58);
+        };
+        assert(burst(1,false,false) == ahead);
+        assert(burst(2,false,false) == ahead+1);
+        assert(burst(3,false,true) == ahead+2);
+        assert(burst(4,true,false) == ahead+2 && submitted_work == start);
+        assert(burst(5,false,false) == ahead+2 && submitted_work == start+1);
+        assert(burst(6,false,false) == ahead+2 && ld32(0x220) != 0x12345678);
+        // The guest wait releases the worker in hle_wait_until and requests an immediate flush.
+        assert(!call(host_TCLWaitTimestamp,{1,0,0,uint32_t(ahead+6),0,kTicksPerSecond}));
+        assert(submitted_work == start+2 && ld32(0x220) == 0x12345678);
+        // No swap, interrupt or waiter. Idle retirement must still submit and publish.
+        completed_work = submitted_work.load();
+        st32(0x100,0xC0033D00);
+        st32(0x104,0x222);
+        st32(0x10C,0x87654321);
+        assert(!call(host_TCLSubmitToRing,{0x100,5,0x40,0x48}));
+        while (submitted_work == start+2) {
+            assert(std::chrono::steady_clock::now() < ahead_deadline);
+            std::this_thread::yield();
+        }
+        assert(!call(host_TCLReadTimestamp,{1,0x58}) && ld64(0x58) == ahead+6);
+        completed_work = submitted_work.load();
+        do {
+            assert(std::chrono::steady_clock::now() < ahead_deadline);
+            assert(!call(host_TCLReadTimestamp,{1,0x58}));
+        } while (ld64(0x58) < ahead+7);
+        assert(ld32(0x220) == 0x87654321 && submitted_work == start+3);
+        // Submissions outside the TCL timeline (draw pressure) count against the frame-ahead bound.
+        completed_work = submitted_work.load();
+        submitted_work += 2;
+        st32(0x40,0x20200000);
+        st32(0x100,0xC0001000);
+        st32(0x104,0);
+        assert(!call(host_TCLSubmitToRing,{0x100,2,0x40,0x48}) && ld64(0x48) == ahead+8);
+        while (submitted_work == start+5) {
+            assert(std::chrono::steady_clock::now() < ahead_deadline);
+            std::this_thread::yield();
+        }
+        assert(!call(host_TCLReadTimestamp,{1,0x58}) && ld64(0x58) == ahead+7);
+        completed_work = submitted_work.load();
+        do {
+            assert(std::chrono::steady_clock::now() < ahead_deadline);
+            assert(!call(host_TCLReadTimestamp,{1,0x58}));
+        } while (ld64(0x58) < ahead+8);
+        st32(0x40,0x20000000);
         frame_ahead = false;
         completed_work = submitted_work.load();
         auto before = submitted_work.load();

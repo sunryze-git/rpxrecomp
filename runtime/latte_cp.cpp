@@ -42,7 +42,8 @@ bool compare(uint32_t value, uint32_t ref, uint32_t function) {
 }
 
 // Inline the common SET packet sizes. A display list can overlap its shadow.
-inline void copy_shadow(uint8_t *dst, const uint8_t *src, uint32_t words) {
+inline void copy_shadow(Processor &cp, uint32_t address, uint8_t *dst, const uint8_t *src, uint32_t words) {
+    if (cp.stream_save_range().overlaps(address,words*4)) cp.resolve_stream_save(address,words*4);
     switch (words) {
     case 1: memmove(dst, src, 4); break;
     case 3: memmove(dst, src, 12); break;
@@ -175,10 +176,11 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate,
                      WaitWork wait_work, SampleOcclusion sample_occlusion, SubmitWork submit_work,
                      CompletedWork completed_work, TextureCacheInvalidate invalidate_texture_cache,
-                     QueueOcclusion queue_occlusion)
+                     QueueOcclusion queue_occlusion, StreamCallbacks stream_callbacks)
     : map(map), clock(clock), draw_sink(sink), invalidate(invalidate), wait_work(wait_work),
       sample_occlusion(sample_occlusion), submit_work(submit_work), completed_work(completed_work),
       invalidate_texture_cache(invalidate_texture_cache), queue_occlusion(queue_occlusion),
+      stream_callbacks(stream_callbacks),
       cp_id(next_cp_id.fetch_add(1, std::memory_order_relaxed)) {
     if (feature_stats_enabled()) feature_counters();
     for (unsigned i = 0; i < 32; i++) registers[0x28380/4 + i] = 0xFF;
@@ -200,6 +202,7 @@ void Processor::reset() {
         query_samples.clear();
         unsubmitted_writes = false;
         pending_writes.store(false, std::memory_order_release);
+        stream_saves.store({},std::memory_order_release);
         pending_interrupts.store(false, std::memory_order_release);
         pending_wb_interrupts.store(false, std::memory_order_release);
     }
@@ -416,6 +419,7 @@ struct Processor::CompiledDisplayList {
     };
     gx2::TextureSpan span;
     uint64_t validated_epoch{}, last_use{};
+    uint64_t checked_dl_epoch{UINT64_MAX};
     bool changed{};
     std::vector<Op> ops;
     std::vector<uint32_t> values;
@@ -547,7 +551,8 @@ void Processor::set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> 
         for (auto &cursor : stack) cursor.compiled = nullptr;
         if (auto old = list_tracker.lock()) {
             std::lock_guard guard(old->lock);
-            for (auto &[key,entry] : display_lists->entries) DisplayListCache::untrack(*old,entry->span);
+            if (!old->detached)
+                for (auto &[key,entry] : display_lists->entries) DisplayListCache::untrack(*old,entry->span);
         }
         display_lists.reset();
     }
@@ -572,7 +577,7 @@ void Processor::sync_display_lists() {
     list_writes.store(false,std::memory_order_release);
     if (auto tracker = list_tracker.lock()) {
         std::lock_guard guard(tracker->lock);
-        lists_synced = tracker->writes.is_available() &&
+        lists_synced = !tracker->detached && tracker->writes.is_available() &&
                        (display_lists->entries.empty() || tracker->writes.sync_tracked_static_pages());
         if (lists_synced && !display_lists->entries.empty()) synced_batch = batch_id();
         if (!lists_synced)
@@ -589,14 +594,23 @@ void Processor::lookup_display_list(Cursor &cursor) {
     if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
     if (!lists_synced) return;
     auto tracker = list_tracker.lock();
-    if (!tracker) return;
-    std::lock_guard guard(tracker->lock);
+    if (!tracker || tracker->detached) return;
     auto &pages = tracker->pages;
     auto &cache = *display_lists;
     const auto address = cursor.address, size = cursor.words*4;
     const uint64_t key = (uint64_t(address) << 32) | cursor.words;
     auto &recent = cache.recent[((address ^ cursor.words)*0x9E3779B1u) >> 23];
     auto *entry = cache.entries.get(key);
+    auto hit = [&](uint64_t epoch) {
+        entry->last_use = ++cache.clock;
+        cursor.compiled = entry;
+        cursor.checked_epoch = entry->checked_dl_epoch = epoch;
+        ++list_hits;
+    };
+    const auto checked = pages.display_list_epoch();
+    if (entry && entry->checked_dl_epoch == checked) return hit(checked);
+    std::lock_guard guard(tracker->lock);
+    if (tracker->detached) return;
     auto evict = [&](uint64_t old_key, CompiledDisplayList *old) {
         // A nested call can evict a suspended ancestor. Its word cursor remains valid.
         for (auto &frame : stack) if (frame.compiled == old) frame.compiled = nullptr;
@@ -612,11 +626,7 @@ void Processor::lookup_display_list(Cursor &cursor) {
         const auto epoch = pages.range_max_dirty_epoch(address,size);
         if (entry->validated_epoch >= epoch || !memcmp(entry->source.data(),cursor.data,size)) {
             entry->validated_epoch = epoch;
-            entry->last_use = ++cache.clock;
-            cursor.compiled = entry;
-            cursor.checked_epoch = pages.display_list_epoch();
-            ++list_hits;
-            return;
+            return hit(pages.display_list_epoch());
         }
         ++list_invalidations;
         if (entry->changed) {
@@ -668,7 +678,7 @@ void Processor::lookup_display_list(Cursor &cursor) {
         evict(oldest->first,oldest->second);
     }
     cursor.compiled = entry;
-    cursor.checked_epoch = pages.display_list_epoch();
+    cursor.checked_epoch = entry->checked_dl_epoch = pages.display_list_epoch();
     ++list_compiles;
 }
 
@@ -779,12 +789,50 @@ void Processor::store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode) {
     }
 }
 
+void Processor::advance_batch(bool preserve_sync) {
+    const auto previous = batch_epoch.fetch_add(1,std::memory_order_relaxed);
+    if (preserve_sync && synced_batch == previous) synced_batch = previous+1;
+}
+
+void Processor::note_guest_write(uint32_t address, uint32_t size) {
+    if (!display_lists || !size) return;
+    if (auto tracker = list_tracker.lock()) {
+        std::lock_guard guard(tracker->lock);
+        if (!tracker->detached && (tracker->pages.range_has_flag(address,size,gx2::PageKind::DisplayList) ||
+            tracker->pages.range_has_flag(address,size,gx2::PageKind::StaticGeom)))
+            tracker->writes.publish({address,size});
+    }
+}
+
+void Processor::sync_surface(uint32_t control, uint32_t units, uint32_t base) {
+    const uint64_t size = uint64_t(units) << 8;
+    const bool uniform = !base && size >= 0xFFFFFF00 && (control & 0x1F800000u) == 0x08800000u;
+    const bool bounded = units && base < (1u << 24) && size < 0xFFFFFF00;
+    const auto address = base << 8;
+    if (control & 0x18C00000u) {
+        bool ok = uniform || bounded;
+        if (bounded && display_lists) {
+            if (auto tracker = list_tracker.lock()) {
+                std::lock_guard guard(tracker->lock);
+                if (!tracker->detached && (tracker->pages.range_has_flag(address,size,gx2::PageKind::StaticGeom) ||
+                    tracker->pages.range_has_flag(address,size,gx2::PageKind::DisplayList)))
+                    tracker->writes.written({address,uint32_t(size)},nullptr,&ok);
+            }
+        }
+        advance_batch(ok);
+        if (!ok) list_writes.store(true,std::memory_order_release);
+    }
+    if (invalidate && (control & (1u << 23)) && units && base < (1u << 24)) {
+        if (uniform && invalidate_texture_cache) invalidate_texture_cache();
+        else invalidate(address,std::min<uint64_t>(size,UINT32_MAX));
+    }
+}
+
 void Processor::writeback_memory(const Writeback &write) {
     if (!write.size) return;
     if (auto *memory = map(write.address, write.span())) {
         if (write.occlusion) {
             store_occlusion(memory, write.data, write.mode);
-            list_writes.store(true,std::memory_order_release);
             return;
         }
         uint64_t data = write.clock ? clock() : write.data;
@@ -795,14 +843,14 @@ void Processor::writeback_memory(const Writeback &write) {
             uint32_t words[]{swapped(data, write.mode), swapped(data >> 32, write.mode)};
             memcpy(memory, words, write.size);
         }
-        list_writes.store(true,std::memory_order_release);
     }
 }
 
 void Processor::writeback(const Writeback &write) {
-    batch_epoch.fetch_add(1, std::memory_order_relaxed);
+    advance_batch();
     if (write.size) {
         writeback_memory(write);
+        note_guest_write(write.address,write.span());
         if (invalidate && map(write.address, write.size)) invalidate(write.address, write.size);
     }
     if (write.interrupt) push_interrupt(181);
@@ -813,6 +861,7 @@ void Processor::publish_completed_writes() {
 }
 
 void Processor::publish_completed_writes(uint64_t done) {
+    if (stream_callbacks.publish) stream_callbacks.publish(done);
     if (!pending_writes.load(std::memory_order_acquire)) return;
     std::vector<Writeback> ready;
     {
@@ -843,13 +892,20 @@ void Processor::publish_completed_writes(uint64_t done) {
             }
             ready.push_back(std::move(job));
         }
+        if (std::ranges::any_of(ready,&Writeback::stream_save)) {
+            StreamSaveRange remaining;
+            for (const auto &write : writebacks)
+                if (write.stream_save) remaining.add(write.address);
+            stream_saves.store(remaining,std::memory_order_release);
+        }
         pending_writes.store(!writebacks.empty(), std::memory_order_release);
     }
     if (!ready.empty()) {
-        batch_epoch.fetch_add(1, std::memory_order_relaxed);
-        if (invalidate) {
-            for (const auto &job : ready)
-                if (job.size && map(job.address, job.span())) invalidate(job.address, job.span());
+        advance_batch();
+        for (const auto &job : ready) {
+            note_guest_write(job.address,job.span());
+            auto notify = job.stream_save && stream_callbacks.saved ? stream_callbacks.saved : invalidate;
+            if (notify && job.size && map(job.address,job.span())) notify(job.address,job.span());
         }
     }
     ready.clear();
@@ -877,6 +933,31 @@ void Processor::wait_for_gpu() {
     if (wait_work) wait_work();
 }
 
+void Processor::resolve_stream_save(uint32_t address, uint32_t size) {
+    {
+        std::lock_guard guard(wb_lock);
+        if (std::none_of(writebacks.begin(),writebacks.end(),[&](const Writeback &write) {
+            return write.stream_save && write.overlaps(address,size);
+        })) return;
+    }
+    // Only register loads can forward a saved word. Other users need the guest bytes in order.
+    wait_for_gpu();
+    publish_completed_writes();
+}
+
+bool Processor::forward_writeback_u32(uint32_t address, uint32_t mode, uint32_t &value) {
+    if (!has_pending_writes()) return false;
+    std::lock_guard guard(wb_lock);
+    for (auto it = writebacks.end(); it != writebacks.begin();) {
+        const auto &write = *--it;
+        if (!write.overlaps(address,4)) continue;
+        if (write.address != address || write.size != 4 || write.clock || write.occlusion) return false;
+        value = swapped(swapped(uint32_t(write.data),write.mode),mode);
+        return true;
+    }
+    return false;
+}
+
 bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     if (!pending_writes.load(std::memory_order_acquire)) return false;
     publish_completed_writes();
@@ -884,8 +965,7 @@ bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     {
         std::lock_guard guard(wb_lock);
         auto it = std::find_if(writebacks.begin(), writebacks.end(), [=](const Writeback &write) {
-            return write.size && uint64_t(write.address) < uint64_t(address) + bytes &&
-                   uint64_t(address) < uint64_t(write.address) + write.size;
+            return write.overlaps(address,bytes);
         });
         if (it == writebacks.end()) return false;
         unsubmitted = it->work == kNextSubmission;
@@ -1026,7 +1106,10 @@ Result Processor::packet(Cursor &cursor) {
             mark_all_dirty();
             if (arg(0) >> 31) load_enable = arg(0);
             if (arg(1) >> 31) {
-                if (shadow_enable & ~arg(1) & 0xFF) list_writes = true;
+                for (uint32_t mask = shadow_enable & ~arg(1) & 0xFF; mask; mask &= mask-1) {
+                    const auto i = std::countr_zero(mask);
+                    note_guest_write(shadow_base[i],banks[i].end-banks[i].start);
+                }
                 shadow_enable = arg(1);
             }
             break;
@@ -1061,17 +1144,30 @@ Result Processor::packet(Cursor &cursor) {
             if (source == 2) {
                 const uint8_t *src = map(arg(3) & ~3u, 4);
                 if (!src || arg(4) || (arg(3) & 3) == 3) return fail("stream-out load address");
-                if (wait_for_writeback(arg(3) & ~3u,4)) return Result::Waiting;
-                memcpy(&offset, src, 4);
-                offset = swapped(offset, arg(3) & 3);
+                if (!forward_writeback_u32(arg(3) & ~3u,arg(3) & 3,offset)) {
+                    if (wait_for_writeback(arg(3) & ~3u,4)) return Result::Waiting;
+                    memcpy(&offset,src,4);
+                    offset = swapped(offset,arg(3) & 3);
+                }
             }
             if (dst) {
-                wait_for_gpu();
-                publish_completed_writes();
-                uint32_t value = swapped(filled, arg(1) & 3);
-                memcpy(dst, &value, 4);
-                list_writes = true;
-                if (invalidate) invalidate(arg(1) & ~3u, 4);
+                Writeback job{0,filled,arg(1) & ~3u,4,arg(1) & 3,false,false};
+                if (submit_work && completed_work) {
+                    if (stream_callbacks.request) stream_callbacks.request();
+                    job.work = kNextSubmission;
+                    job.stream_save = true;
+                    unsubmitted_writes = true;
+                    std::lock_guard guard(wb_lock);
+                    writebacks.push_back(job);
+                    auto range = stream_save_range();
+                    range.add(job.address);
+                    stream_saves.store(range,std::memory_order_release);
+                    pending_writes.store(true,std::memory_order_release);
+                } else {
+                    wait_for_gpu();
+                    publish_completed_writes();
+                    writeback(job);
+                }
             }
             if (source != 3) write(0x28ADC + slot * 16, offset);
             break;
@@ -1081,10 +1177,13 @@ Result Processor::packet(Cursor &cursor) {
                 return fail("COPY_DW descriptor");
             const uint8_t *src = map(arg(1) & ~3u, 4);
             if (!src) return fail("COPY_DW source");
-            if (wait_for_writeback(arg(1) & ~3u,4)) return Result::Waiting;
             uint32_t value;
-            memcpy(&value, src, 4);
-            write(arg(3) * 4, swapped(value, arg(1) & 3));
+            if (!forward_writeback_u32(arg(1) & ~3u,arg(1) & 3,value)) {
+                if (wait_for_writeback(arg(1) & ~3u,4)) return Result::Waiting;
+                memcpy(&value,src,4);
+                value = swapped(value,arg(1) & 3);
+            }
+            write(arg(3)*4,value);
             break;
         }
         case 0x3C: {
@@ -1104,8 +1203,8 @@ Result Processor::packet(Cursor &cursor) {
                 waited = true;
                 return Result::Waiting;
             }
-            ++batch_epoch;
-            list_writes.store(true,std::memory_order_release);
+            advance_batch(!(arg(0) & 16));
+            if (arg(0) & 16) list_writes.store(true,std::memory_order_release);
             // CPU writes made before a wait ended precede the rest of the submission. A wait the
             // command processor did not block on may have ended long before it got here.
             if (std::exchange(waited,false)) set_current_submission(cp_id << 40 | ++started);
@@ -1159,21 +1258,7 @@ Result Processor::packet(Cursor &cursor) {
         case 0x42: break; // PFP_SYNC_ME, a single in-order processor
         case 0x43:
             if (count != 4) return fail("SURFACE_SYNC length");
-            // Only invalidate host-side UBO/geometry caches when shader, vertex, texture or stream caches sync.
-            if (arg(0) & 0x18C00000u) {
-                ++batch_epoch;
-                list_writes.store(true,std::memory_order_release);
-            }
-            if (invalidate && (arg(0) & (1u << 23)) && arg(1) && arg(2) < (1u << 24)) {
-                uint64_t size = uint64_t(arg(1)) << 8;
-                // GX2Invalidate(UniformBlock, 0, -1) flushes the shader and texture caches for
-                // uniform data; render targets stay valid unless CPU/CB/DB caches are invalidated.
-                constexpr uint32_t cache_actions = 0x1F800000, tc_sh = 0x08800000;
-                if (invalidate_texture_cache && !arg(2) && size >= 0xFFFFFF00 &&
-                    (arg(0) & cache_actions) == tc_sh)
-                    invalidate_texture_cache();
-                else invalidate(arg(2) << 8, std::min<uint64_t>(size, UINT32_MAX));
-            }
+            sync_surface(arg(0),arg(1),arg(2));
             syncs++;
             break;
         case 0x46:
@@ -1199,7 +1284,7 @@ Result Processor::packet(Cursor &cursor) {
                         }
                     }
                     store_occlusion(dst, sample, mode);
-                    list_writes = true;
+                    note_guest_write(address,kOcclusionSpan);
                     if (invalidate) invalidate(address, kOcclusionSpan);
                 };
                 if (queue_occlusion && completed_work && submit_work) {
@@ -1236,7 +1321,7 @@ Result Processor::packet(Cursor &cursor) {
                     memcpy(dst, &value, 8);
                     dst += 8;
                 }
-                list_writes = true;
+                note_guest_write(address,16);
                 if (invalidate) invalidate(address, 16);
             } else if (count != 1) return fail("unimplemented event write-back");
             if ((arg(0) & 63) == 0x1F) write(0x8490, read(0x8490) | 1);
@@ -1273,7 +1358,8 @@ Result Processor::packet(Cursor &cursor) {
                 }
             }
             mark_all_dirty();
-            if ((shadow_enable & (1u << index)) && shadow_base[index] != base) list_writes = true;
+            if ((shadow_enable & (1u << index)) && shadow_base[index] != base)
+                note_guest_write(shadow_base[index],bank.end-bank.start);
             shadow_base[index] = base;
             const uint32_t shadow_bytes = bank.end - bank.start;
             shadow_host[index] = uint64_t(base) + shadow_bytes <= (1ull << 32) ? map(base, shadow_bytes) : nullptr;
@@ -1305,7 +1391,7 @@ Result Processor::packet(Cursor &cursor) {
                     dst = map(base + offset, (count - 1) * 4);
                     if (!dst) return fail("unmapped register shadow");
                 }
-                copy_shadow(dst, p + 8, count - 1);
+                copy_shadow(*this,base+offset,dst,p+8,count-1);
             }
             const uint32_t start_reg = bank.start + offset;
             const uint32_t n = count - 1;
@@ -1336,7 +1422,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget) {
     // A child can change the shadow, predicate or guest memory before its parent resumes.
     if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
     auto tracker = list_tracker.lock();
-    if (!cursor.compiled || !tracker || predicate.active || feature_stats_enabled() || overlaps_shadow(cursor)) {
+    if (!cursor.compiled || !tracker || tracker->detached || predicate.active || feature_stats_enabled() || overlaps_shadow(cursor)) {
         cursor.compiled = nullptr;
         return Result::Busy;
     }
@@ -1344,7 +1430,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget) {
     const auto epoch = tracker->pages.display_list_epoch();
     if (cursor.checked_epoch != epoch) {
         std::lock_guard guard(tracker->lock);
-        if (tracker->pages.range_max_dirty_epoch(cursor.address,cursor.words*4) > list.validated_epoch) {
+        if (tracker->detached || tracker->pages.range_max_dirty_epoch(cursor.address,cursor.words*4) > list.validated_epoch) {
             cursor.compiled = nullptr;
             return Result::Busy;
         }
@@ -1370,7 +1456,8 @@ Result Processor::replay(Cursor &cursor, unsigned &budget) {
                     cursor.compiled = nullptr;
                     return packet(cursor);
                 }
-                copy_shadow(shadow_host[op.bank]+offset,list.source.data()+cursor.pos*4+8,range.count);
+                copy_shadow(*this,shadow_base[op.bank]+offset,shadow_host[op.bank]+offset,
+                            list.source.data()+cursor.pos*4+8,range.count);
             }
             auto *dst = registers.data()+range.reg/4;
             const auto *src = list.values.data()+range.values;
@@ -1419,11 +1506,12 @@ Result Processor::pump(unsigned budget) {
     return result;
 }
 
-Result Processor::run(unsigned budget) {
+Result Processor::run(unsigned budget, bool sync_pages) {
     if (error) return Result::Fault;
-    ++batch_epoch;
+    advance_batch(!sync_pages);
     publish_completed_writes();
-    if (display_lists && budget && !queue.empty()) sync_display_lists();
+    if (display_lists && budget && !queue.empty() &&
+        (sync_pages || !lists_synced || list_writes.load(std::memory_order_acquire))) sync_display_lists();
     struct SubmissionScope {
         ~SubmissionScope() { set_current_submission(0); }
     } scope;
@@ -1477,7 +1565,9 @@ Result Processor::run(unsigned budget) {
                                     const uint32_t byte_off = reg_off * 4u;
                                     const bool shadowed = (shadow_enable & (1u << bank_idx)) != 0;
                                     if (!shadowed || uint64_t(byte_off) + n * 4u <= shadow_len[bank_idx]) {
-                                        if (shadowed) copy_shadow(shadow_host[bank_idx] + byte_off, p + 8, n);
+                                        if (shadowed)
+                                            copy_shadow(*this,shadow_base[bank_idx]+byte_off,
+                                                        shadow_host[bank_idx]+byte_off,p+8,n);
                                         const uint32_t start_reg = bank.start + byte_off;
                                         if (n == 1) write(start_reg, word(p + 8));
                                         else write_words(start_reg, p + 8, n);
@@ -1539,7 +1629,7 @@ Result Processor::run(unsigned budget) {
             read_index = (read_index + words) % kRingWords;
             recycled.push_back(std::move(submission.bytes));
             queue.pop_front();
-            ++batch_epoch;
+            advance_batch();
         }
     }
     return queue.empty() ? Result::Idle : Result::Busy;

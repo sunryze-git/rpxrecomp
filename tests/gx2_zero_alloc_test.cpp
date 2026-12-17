@@ -309,21 +309,21 @@ std::vector<uint32_t> commands() {
 void exercise() {
     using namespace gx2::vk;
     setup();
-    const auto words = commands();
+    auto words = commands();
     gx2::WriteTracker probe(ram);
     const gx2::TextureSpan lists{setup_list,stream_list+4096-setup_list};
     const bool trackable = probe.track(lists);
     if (trackable) probe.untrack(lists);
     latte::Processor cp(mapped_memory,[] { return uint64_t(0); },latte::render_draw,latte::invalidate_textures,
-                        latte::wait_work,latte::sample_occlusion,latte::submit_work,latte::completed_work,
-                        latte::invalidate_texture_cache);
+                        latte::wait_work,latte::sample_occlusion,latte::submit_work,[] { return uint64_t(0); },
+                        latte::invalidate_texture_cache,latte::queue_occlusion,latte::stream_callbacks());
     latte::prepare_renderer();
     latte::bind_display_lists(cp);
     CafeUiPerformance activity{};
     frame_stats.poll(true,activity);
-    auto draw = [&] {
+    auto draw = [&](bool save = false) {
         ++frame;
-        triangle(vertices,float(frame-1)/16.f-0.5f);
+        triangle(vertices,float((frame-1)%15)/16.f-0.5f);
         const uint16_t tri[] = {0,uint16_t(frame&1 ? 1 : 2),uint16_t(frame&1 ? 2 : 1)};
         std::memcpy(ram+indices,tri,sizeof tri);
         gpu->invalidate(gx2::kInvalidateCpu,vertices,24);
@@ -336,10 +336,22 @@ void exercise() {
         assert(cp.submit({reinterpret_cast<const uint8_t *>(words.data()),words.size()*4},0x20200000,stamp));
         assert(cp.run(10000) == latte::Result::Idle && cp.retired == frame);
         assert(cp.stream_written == 4*frame);
-        assert(ld32(stream) == 0);
-        if (frame&1) latte::submit_work(false);
-        assert(latte::present_scans());
+        if (!save) {
+            assert(ld32(stream) == 0);
+            if (frame&1) latte::submit_work(false);
+        } else assert(cp.has_pending_writes());
+        assert(latte::present_scans(cp));
+        const auto work = save ? latte::submit_work(false) : 0;
+        if (save) cp.assign_unsubmitted(work);
         latte::swap_frame();
+        // Hold two copies in flight, then publish both in timeline order.
+        if (save && !(frame&1)) {
+            display::open_vulkan().device.wait(work);
+            cp.publish_completed_writes(work);
+            assert(ld32(0x26000) == 48 && !cp.has_pending_writes());
+            const auto first = ld32(vertices);
+            assert(!std::memcmp(ram+stream,&first,4));
+        }
     };
     for (int i = 0; i < 5; ++i) draw();
     frame_stats.poll(true,activity);
@@ -395,6 +407,24 @@ void exercise() {
         }
     }
     assert(!activity.downloaded && !g_alloc_count && !g_free_count);
+
+    for (uint32_t word : {0xC0043400u,7u,0x26002u,0u,0u,0u}) words.push_back(__builtin_bswap32(word));
+    for (int i = 0; i < 5; ++i) draw(true);
+    frame_stats.poll(true,activity);
+    g_alloc_count = g_alloc_bytes = g_free_count = 0;
+    {
+        NoReadbackScope scope;
+        g_track_allocs = true;
+        for (int i = 0; i < 10; ++i) draw(true);
+        g_track_allocs = false;
+    }
+    frame_stats.poll(true,activity);
+    assert(activity.frames == 10 && activity.draws == 700 && !activity.downloaded && !activity.readback);
+    assert(!g_alloc_count && !g_free_count);
+#ifdef GX2_WRAP_MALLOC
+    assert(!descriptor_updates);
+#endif
+    std::puts("gx2_zero_alloc_test: 10 async StreamOut frames, two copies in flight, 0 allocations, 0 frees");
 }
 }
 
