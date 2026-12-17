@@ -82,6 +82,8 @@ void Link::reset() {
     title_id = 0;
     statistics = false;
     latest = {};
+    pad = {};
+    pair_serial = 0;
 }
 
 void Link::stop() {
@@ -141,6 +143,20 @@ void Link::performance(bool show, CafeUiPerformance *out) {
     *out = latest;
 }
 
+void Link::adapter(const char *name) {
+    send(Message::Adapter, [&](QDataStream &out) { out << QString::fromUtf8(name); });
+}
+
+// Answers at once from the title's last state; the title's radio may still refuse, which its pairing state
+// then says.
+int Link::pair(int seconds) {
+    if (!connected() || (seconds > 0 && (pad.pairing.state == 1 || pad.pairing.state == 2))) return 0;
+    ++pair_serial;
+    send(Message::Pair, [&](QDataStream &out) { out << pair_serial << qint32(seconds); });
+    if (seconds > 0) pad.pairing = {.state = 1, .paired = pad.pairing.paired};
+    return 1;
+}
+
 void Link::handle(Message type, QDataStream &in) {
     switch (type) {
     case Message::Frame: {
@@ -167,6 +183,15 @@ void Link::handle(Message type, QDataStream &in) {
         break;
     }
     case Message::Performance: in.readRawData(reinterpret_cast<char *>(&latest), sizeof latest); break;
+    case Message::Gamepad: {
+        quint32 serial = 0;
+        CafeUiPairing pairing{};
+        in >> pad.status >> serial;
+        if (in.readRawData(reinterpret_cast<char *>(&pairing), sizeof pairing) != sizeof pairing || serial != pair_serial) return;
+        pairing.code[sizeof pairing.code - 1] = pairing.message[sizeof pairing.message - 1] = 0;
+        pad.pairing = pairing;
+        break;
+    }
     default: break;
     }
 }
@@ -205,6 +230,23 @@ CafeUiHost through(const CafeUiHost &real, Link &link) {
     host.pointer = [](void *user, uint32_t screens, float x, float y, float width, float height, bool pressed) {
         if (window->connected()) window->pointer(screens, x, y, width, height, pressed);
         else base->pointer(user, screens, x, y, width, height, pressed);
+    };
+    host.gamepad_status = [](void *user) {
+        if (window->connected()) return window->gamepad_status();
+        return base->gamepad_status ? base->gamepad_status(user) : 0;
+    };
+    host.gamepad_adapter = [](void *user, const char *name) {
+        if (window->connected()) window->adapter(name);
+        else if (base->gamepad_adapter) base->gamepad_adapter(user, name);
+    };
+    host.gamepad_pair = [](void *user, int seconds) {
+        if (window->connected()) return window->pair(seconds);
+        return base->gamepad_pair ? base->gamepad_pair(user, seconds) : 0;
+    };
+    host.gamepad_pairing = [](void *user, CafeUiPairing *out) {
+        if (window->connected()) window->pairing(out);
+        else if (base->gamepad_pairing) base->gamepad_pairing(user, out);
+        else *out = {};
     };
     return host;
 }
@@ -285,6 +327,20 @@ void Client::handle(Message type, QDataStream &in) {
     }
     case Message::Statistics: in >> statistics; break;
     case Message::Start: host->launch(host->user, title); break;
+    case Message::Adapter: {
+        QString name;
+        in >> name;
+        if (host->gamepad_adapter) host->gamepad_adapter(host->user, name.toUtf8().constData());
+        break;
+    }
+    case Message::Pair: {
+        qint32 seconds = 0;
+        in >> pair_serial >> seconds;
+        const int accepted = host->gamepad_pair ? host->gamepad_pair(host->user, seconds) : 0;
+        pair_refused = seconds > 0 && !accepted;
+        sendGamepad();
+        break;
+    }
     default: break;
     }
 }
@@ -309,6 +365,7 @@ void Client::poll() {
         sent_title = id;
         send(Message::Title, [&](QDataStream &out) { out << quint64(id); });
     }
+    sendGamepad();
     if (statistics) {
         CafeUiPerformance stats;
         host->performance(true, &stats);
@@ -316,6 +373,24 @@ void Client::poll() {
             out.writeRawData(reinterpret_cast<const char *>(&stats), sizeof stats);
         });
     }
+}
+
+// The GamePad's state as the window shows it, when it changed. The pairing code goes only to the window.
+void Client::sendGamepad() {
+    CafeUiPairing pairing{};
+    if (host->gamepad_pairing) host->gamepad_pairing(host->user, &pairing);
+    if (pair_refused && pairing.state != 1 && pairing.state != 2) {
+        pairing = {.state = 6, .paired = pairing.paired};
+        qstrncpy(pairing.message, "the GamePad radio is not ready", sizeof pairing.message);
+    }
+    const qint32 status = host->gamepad_status ? host->gamepad_status(host->user) : 0;
+    QByteArray state;
+    QDataStream out(&state, QIODevice::WriteOnly);
+    out << status << pair_serial;
+    out.writeRawData(reinterpret_cast<const char *>(&pairing), sizeof pairing);
+    if (state == sent_gamepad) return;
+    sent_gamepad = state;
+    send(Message::Gamepad, [&](QDataStream &stream) { stream.writeRawData(state.constData(), int(state.size())); });
 }
 
 } // namespace remote

@@ -16,9 +16,9 @@ namespace remote {
 
 enum class Message : quint8 {
     // Window to title.
-    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start,
+    Setting, Key, Aim, Pointer, Stop, Input, Want, Statistics, Start, Adapter, Pair,
     // Title to window.
-    Frame, Title, Performance,
+    Frame, Title, Performance, Gamepad,
 };
 
 // What cafe_ui_input_target reports in a title's process, where the window says who has the keyboard.
@@ -76,6 +76,11 @@ public:
     quint64 serial(uint32_t screens) const { return pictures[screens & 3].serial; }
     uint64_t title() const { return title_id; }
     void performance(bool show, CafeUiPerformance *out);
+    // The physical GamePad belongs to the title's process while it runs: its radio, its status and pairing.
+    void adapter(const char *name);
+    int pair(int seconds);
+    int gamepad_status() const { return pad.status; }
+    void pairing(CafeUiPairing *out) const { *out = pad.pairing; }
 
     static Link *current() { return window; }
     static void setCurrent(Link *link) { window = link; }
@@ -101,6 +106,12 @@ private:
     uint64_t title_id = 0;
     bool statistics = false, stop_requested = false;
     CafeUiPerformance latest{};
+    // The title's latest GamePad state. Its pairing counts once the title has seen the last pair request.
+    struct {
+        qint32 status = 0;
+        CafeUiPairing pairing{};
+    } pad;
+    quint32 pair_serial = 0;
     static inline Link *window = nullptr;
 };
 
@@ -128,12 +139,17 @@ private:
     };
     void pump();
     void poll();
+    void sendGamepad();
     const CafeUiHost *host;
     uint64_t title = 0;
     std::array<View, 4> views;
     std::atomic<bool> queued{false};
     uint64_t sent_title = 0;
     bool statistics = false;
+    // The last pair request, and whether this process's radio refused it.
+    quint32 pair_serial = 0;
+    bool pair_refused = false;
+    QByteArray sent_gamepad;
     QLocalSocket connection;
 };
 

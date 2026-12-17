@@ -182,7 +182,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
+check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test $(BUILD)/remote_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -202,6 +202,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/i
 	$(BUILD)/logs_test
 	$(BUILD)/clock_test
 	$(BUILD)/ui_logs_test
+	$(BUILD)/remote_test
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/preferences_test
@@ -343,7 +344,7 @@ $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/preferences_test: preferences_test.cpp ../ui/preferences.cpp $(BUILD)/moc_preferences.cpp
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
+	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
 
 $(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
@@ -365,6 +366,13 @@ $(BUILD)/moc_logs.cpp: ../ui/logs.h
 
 $(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Qml)
+
+$(BUILD)/moc_remote.cpp: ../ui/remote.h ../ui/cafe_ui.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Network Qt6Gui) $< -o $@
+
+$(BUILD)/remote_test: remote_test.cpp ../ui/remote.cpp $(BUILD)/moc_remote.cpp
+	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Network vulkan)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)
