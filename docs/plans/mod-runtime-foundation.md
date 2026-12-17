@@ -59,13 +59,15 @@ Add the runtime foundation for per-title mods and configurable refresh rates (#5
 - Chunk 1 landed (`32d1a6e`): configurable refresh rate in `runtime/clock.h`, `runtime/avm.cpp`, `runtime/gx2.cpp`; verified with `clock_test` (`clock_test: ok`).
 - Chunk 2 landed (`b515e40`): mod manifest parser/discovery (`runtime/mods.{h,cpp}`) and multi-layer `/vol/content` VFS overlays (`runtime/nand.{h,cpp}`); verified with `mods_test`, `nand_test`, and `fs_test`.
 - Chunk 3 landed (`dc17c7c`): versioned C plugin ABI (`runtime/recomp_mod_abi.h`), bounds-checked data patches, plugin lifecycle, vblank callbacks, process wiring, and synthetic C plugin + process lifecycle tests. Verified with `clock_test`, `nand_test`, `process_test`, `check-mods`, `check-fs`, `make test-core`, and `make host`.
-- Fresh-context review in progress (`claude-sonnet-5-5`, medium effort).
+- Fresh-context review (`claude-sonnet-5-5`, medium effort) on `aa38f05`: 0 blocking findings, 8 non-blocking notes; criteria 1 to 6 PASS, criterion 7 UNVERIFIED (manual user item).
+- Review fixes landed: released runtime lock around GX2 vblank callbacks (N1), updated `system_thread_sleep` to use dynamic refresh helpers (N2), documented ABI `struct_size` and locking contracts in `runtime/recomp_mod_abi.h` (N3/N4), preserved `#` inside quoted manifest strings and logged skipped malformed manifests (N5). Re-verified with `clock_test`, `nand_test`, `process_test`, `check-mods`, `check-fs`, `make test-core`, `make host`, and `git diff --check`.
 
 ## Friction
 
 - Chunk 2 (`gpt-6-luna`): first parser test run caught a typed integer parsing bug; fixed and re-verified.
 - Chunk 3 (`gpt-6.3-astra`): rejected plugin initially retained its refresh override; fixed and covered by regression test.
 - Chunk 3 (`gpt-6.3-astra`): pre-existing `nandstore_test.cpp:132` failure on `make test` (unrelated to this branch; unchanged UI rebuilds installed games after updates while unchanged test expects no rebuild).
+- Reviewer (`claude-sonnet-5-5`): `$TMPDIR` was unset in the agent shell, causing initial background verification logs to fail silently; reran verification in foreground and passed.
 
 ## Later
 
