@@ -1,0 +1,124 @@
+# GamePad pairing
+
+Branch `feat/gamepad-pairing`, stacked on `feat/gamepad-status` (on `native-gamepad`, draft PR #48). Issue #112.
+
+## Goal
+
+Pair a physical GamePad with Cafe's own radio, without Barista, from Cafe's Qt UI and from System Settings
+inside CafeOS. Both drive one pairing flow in the privileged helper, and the saved pairing is used on the next
+start.
+
+## Findings
+
+Barista (BetaZay/Barista `core/drh/server/backend_linux.cpp`, `pairing.cpp`) and Vanilla agree:
+
+- The code is four symbols, spade 0, heart 1, diamond 2, club 3. The WPS PIN is those four digits followed by
+  `5678`. Barista retries once with the eighth digit replaced by the real WPS checksum if hostapd refuses the PIN.
+- Pairing runs its own hostapd instance on the AP's BSSID: SSID `WiiU<mac11><mac12>_STA1` (32 bytes, carries the
+  code), `wps_state=2`, `eap_server=1`, `config_methods=label push_button`, Nintendo device type and vendor
+  elements, `skip_cred_build=1` with `extra_cred` (a WPS credential TLV holding the runtime SSID, WPA2-PSK/AES,
+  the PSK as 64 hex characters and the AP MAC), and a control socket. `WPS_PIN any <pin> <seconds>` arms it;
+  `WPS-SUCCESS` ends it. Then the runtime AP starts with the same BSSID, SSID and PSK.
+- Pairing again with the same AP MAC keeps the PSK, so a pad paired before still connects.
+- A stock hostapd cannot pair or serve a GamePad (3-byte key rotation, Nintendo WPS IE). Barista's
+  `barista-hostapd`, which the helper already runs, has both and has `extra_cred`, `skip_cred_build` and
+  `WPS_CANCEL`.
+- Barista generates the PSK with `mt19937` and writes `credentials.conf` without a temporary file or backup.
+  Cafe does neither.
+
+The guest side (nn_ccr.rpl, Menu 10040100 and System Settings 10047100 disassembly):
+
+- `CCRSysGetPincode(u32 *)` reads the DRH MAC (cmd 201) and packs the last byte's four 2-bit fields, highest first,
+  into a decimal number (each digit 0..3). It is Barista's code derived from the AP MAC, so the guest and Cafe's UI
+  show the same symbols when the 201 reply carries the AP MAC.
+- `CCRSysStartPairing(slot, timeout_s)` sends WpsStartEx (206, 12 bytes: 1, PIN digits, "5678", BE16 timeout,
+  slot + 2) and sets state 1. `CCRSysGetPairingState` is 0 idle or done, 1 in progress, 2 timed out (at
+  timeout + 0.5 s). Success is a DRC attach more than 2 s after the start. -6 means busy and makes the guest retry.
+  `CCRSysStopPairing` gives 0, or -7 when nothing ran. `CCRSysInvalidatePairing` is only called by the update check.
+- System Settings and the Menu both run the "FirstBoot_03" scene: slot 0, 600 s, poll every frame, no cancel,
+  endless retry on timeout or -6, success screen on state 0.
+- The Menu's SYNC button (IM event 0x80) only calls `WPADStartSyncDevice`: it syncs Wii Remotes, not the
+  GamePad. GamePad pairing inside CafeOS is System Settings > GamePad > Pair (and the Menu's first-boot scene).
+- The guest never writes credentials; that is IOS-PAD's and the DRH's job, here the helper's.
+
+## Design
+
+Helper (`tools/drh-radio`), one owner of the adapter as now:
+
+- Cafe sends command lines over the existing socket: `pair <seconds>` and `pair-stop`. The helper answers
+  `pairing <code>` (four digits 0..3; Cafe shows it, never logs it), then `paired`, `pair-timeout` or
+  `pair-failed <reason>`. At start it sends `ap <mac>` so the virtual DRH answers cmd 201 with the AP MAC.
+- `pair`: stop the runtime hostapd, start the pairing hostapd (private 0600 config, `extra_cred` blob and control
+  socket in the helper's `/run` directory), arm `WPS_PIN any <pin> <seconds>`. On `WPS-SUCCESS` save the pairing,
+  stop the pairing hostapd and start the runtime AP again. On timeout, stop or failure restart the runtime AP with
+  the old pairing. The interface address, DHCP and the sockets Cafe holds stay as they are.
+- No saved pairing: the helper no longer fails. It makes a candidate in memory (the adapter's MAC as AP MAC,
+  a PSK from `getrandom`, channel 36 or `--channel`), runs the runtime AP with it, reports `unpaired`, and saves
+  it only after a successful pairing.
+- Saving: write a 0600 root-owned temporary file in `/var/lib/drcd`, fsync, rename over `credentials.conf`.
+  Copy the existing file once to `credentials.conf.cafe-backup` first. The same AP MAC keeps its SSID and PSK;
+  unknown keys (`gamepad_name_*`) are kept, `gamepad_mac` is updated.
+- hostapd lines that contain the PSK or the PIN are withheld, as the PSK is now.
+- Pure parts go in `logic.h` with tests: code from the MAC, WPS PIN (and checksum variant), pairing SSID,
+  pairing config, credential TLV, credentials serialization, new command/event parsing.
+
+Cafe:
+
+- `drh::Radio`: `pair(seconds)`, `stop_pairing()`, pairing status (state, code, deadline, message), AP MAC.
+- `drh::Backend`: cmd 201 answers the AP MAC while the radio has one. `CCRSysStartPairing`, `StopPairing`,
+  `GetPairingState`, `GetPincode` follow the console's values above and drive the radio. With Barista or the
+  virtual pad, pairing finishes at once as today.
+- UI: `CafeUiHost` gains `gamepad_pair(user, start)` and `gamepad_pairing(user, out)`. In Controls, with
+  "Cafe radio" selected, a "Pair a GamePad" row opens a pairing panel: press SYNC on the GamePad, the four suit
+  symbols (drawn as shapes; Fira Sans has no suit glyphs), the time left, Cancel, then the result. A Wi-Fi adapter
+  picker (wireless interfaces from `/sys/class/net`) stores `drh.interface`; `RECOMP_DRH_INTERFACE` still wins.
+
+## Done criteria
+
+1. The helper's pure pairing logic matches Barista's test vectors (code from MAC, PIN, SSID
+   `WiiUf854f67a5caf854f67a5cae_STA1`, credential TLV layout) and its pairing config has every setting listed in
+   Findings. Proof: `make -C tests check-drh-radio`.
+2. Credentials serialization keeps the SSID, PSK and unknown keys for the same AP MAC, updates `gamepad_mac`, and
+   the parser reads it back. Proof: `check-drh-radio`.
+3. The fake helper in `drh_radio_test` drives `pair`, `pairing`, `paired`, `pair-timeout`, `pair-stop` and `ap`
+   through `drh::Radio`; the code never reaches the log. Proof: `check-drh-radio`.
+4. The guest APIs give the console's values: GetPincode from the AP MAC, StartPairing 0 then state 1, state 0 after
+   `paired`, 2 after the timeout, -6 while the radio is busy, StopPairing 0 or -7; without the radio, pairing ends
+   at once. Proof: a test in `check-drh-backend` or `check-input`.
+5. `--dry-run` prints the pairing plan; the helper still refuses when Barista or another helper owns the radio.
+   Proof: `check-drh-radio`.
+6. `make -C tests check-input check-drh-backend check-drh-transport check-barista check-drh-radio`, `make host`
+   and `git diff --check` pass.
+7. The pairing panel matches the design notes (tokens from `Theme.qml`, contrast, 1024x600 and 1280x720, the three
+   corner styles). Proof: screenshots on the virtual KWin with a fake helper.
+8. **Manual (user):** with the existing pairing backed up and the user's OK, pairing from the Qt panel and from
+   System Settings connects the pad, the pairing survives a restart, and the old pairing file is in the backup.
+
+## Chunks
+
+- [ ] 1. Helper pairing: `tools/drh-radio/logic.h`, `main.cpp`, `tests/drh_radio_test.cpp`. Skills:
+  `test-driven-development`. Verify with `check-drh-radio` and the dry run.
+- [ ] 2. Cafe radio and guest APIs: `runtime/drh_radio.*`, `drh_gamepad.*`, `drh_backend.*`, `hle_drc.cpp`,
+  tests. Verify with `check-drh-radio check-drh-backend check-input`.
+- [ ] 3. Qt pairing panel and adapter picker: `ui/cafe_ui.h`, `ui/ControlsSettings.qml`, a new pairing component,
+  `ui/preferences.*`, `runtime/gx2_vk_host.cpp`. Skills: `frontend-design`. Verify with `make host` and screenshots.
+- [ ] 4. Review against these criteria, then the hardware check with the user.
+
+## Progress
+
+- Plan approved (2026-12-17). Decisions: the adapter picker is in this scope. A successful pairing rewrites
+  `/var/lib/drcd/credentials.conf` after the one-time backup, with no extra confirmation: the same AP MAC keeps its
+  SSID and PSK, so a pad paired before still connects. The panel says when a pairing already exists. The live
+  pairing test still needs the user's OK at the time, one thread on the pad.
+
+## Friction
+
+- A research worker's `cp` with a shell variable in the path was blocked by the guard; it used literal paths.
+- The old RPL disassembler stopped at data in `.text`; the worker wrote a skip-data version in its scratchpad.
+- `memahaxx/drc-hostap` is gone (404).
+
+## Later
+
+- Barista's pairing channel sweep (36 to 165, 20 s each) if the pad does not find the pairing network on one channel.
+- A second GamePad (slot 1).
+- `CCRSysInvalidatePairing` dropping the saved pairing (only the update check calls it).
