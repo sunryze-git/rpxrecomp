@@ -62,6 +62,8 @@ public:
     // commands in flight finish with the link's own answer, so clear it before destroying the link.
     void set_link(Link *link);
     bool has_link() const;
+    // 0 without a link; otherwise a number that changes with every set_link of a link.
+    uint64_t link_epoch() const;
 
     // A /dev/ccr_cdc ioctlv. Returns true with `now` filled when the answer is known at once.
     // Otherwise returns false and `done` runs once, later, on another thread: a forwarded command
@@ -126,6 +128,7 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable idle_;
     Link *link_ = nullptr;
+    uint64_t link_epoch_ = 0;
     mutable int in_use_ = 0;
     std::set<uint32_t> reported_;
     std::atomic<uint32_t> lcd_power_{1}, lcd_mode_{1}, cabc_mode_{0};

@@ -305,6 +305,7 @@ struct Backend::Use {
 void Backend::set_link(Link *link) {
     std::unique_lock lock(mutex_);
     link_ = link;
+    if (link) ++link_epoch_;
     lcd_mode_synced_ = false;
     idle_.wait(lock, [&] { return in_use_ == 0; });
 }
@@ -312,6 +313,11 @@ void Backend::set_link(Link *link) {
 bool Backend::has_link() const {
     std::lock_guard lock(mutex_);
     return link_ != nullptr;
+}
+
+uint64_t Backend::link_epoch() const {
+    std::lock_guard lock(mutex_);
+    return link_ ? link_epoch_ : 0;
 }
 
 void Backend::send(std::vector<uint8_t> request, std::chrono::milliseconds timeout,

@@ -17,6 +17,10 @@ void iosu::press_home_button(const Process &) { abort(); }
 void log_line(const char *, ...) {}
 void sched_enter() {}
 void sched_leave() {}
+// The stubs stand for the runtime lock: the microphone must not hold it while the pad answers.
+bool g_unlocked = false;
+bool sched_unlock_raw() { return g_unlocked = true; }
+void sched_relock_raw(bool) { g_unlocked = false; }
 uint32_t guest_call(PPCContext *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { abort(); }
 uint64_t g_os_time = 0;
 uint64_t os_time() { return g_os_time; }
@@ -295,8 +299,14 @@ public:
     std::vector<uint8_t> written;
     std::vector<bool> enables;
     std::vector<int16_t> queued;
-    drh::LinkStatus status() const override { return {true, true, true, uint8_t(3), 1, 5}; }
+    bool associated = true, fail_read = false, fail_write = false;
+    size_t writes_at_disable = SIZE_MAX;
+    std::function<void()> during_command;  // runs once, as another guest thread would while the pad is asked
+    drh::LinkStatus status() const override { return {associated, true, true, uint8_t(3), 1, 5}; }
     void command(std::vector<uint8_t> request, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
+        assert(g_unlocked);
+        if (during_command) std::exchange(during_command, nullptr)();
+        if (request[7] == 0x0a ? fail_write : fail_read) return done({drh::kCdcTimeout, {}});
         std::vector<uint8_t> reply = {0x7e, 1, request[2], request[3], 0, uint8_t(1 | (request[5] >> 5) << 2), request[6], request[7], 0, 0, 0, 0};
         assert(request[6] == 4);
         if (request[7] == 0x0a) {
@@ -311,7 +321,10 @@ public:
         done({0, reply});
     }
     std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *) const override { return std::nullopt; }
-    void set_microphone(bool enabled) override { enables.push_back(enabled); }
+    void set_microphone(bool enabled) override {
+        enables.push_back(enabled);
+        if (!enabled) writes_at_disable = written.size();
+    }
     size_t take_microphone(std::vector<int16_t> &samples) override {
         size_t count = queued.size();
         samples.insert(samples.end(), queued.begin(), queued.end());
@@ -353,7 +366,7 @@ struct RefFilter {
 static int32_t icall(ppc_func_t *fn, std::initializer_list<uint32_t> args = {}) { return int32_t(call(fn, args)); }
 
 static void test_microphone() {
-    static uint8_t memory[0x4000];
+    static uint8_t memory[0x30000];
     memset(memory, 0, sizeof memory);
     Process process;
     tls_process = &process;
@@ -434,9 +447,15 @@ static void test_microphone() {
         assert(icall(impl_MICGetState, {0, id, state_out}) == -1 && ld32(state_out) == 0x77);
     }
     for (uint32_t id : {0u, 2u, 3u, 4u, 5u, 6u, 10u, UINT32_MAX}) assert(icall(impl_MICSetState, {0, id, 1}) == -1);
+    // The gain states are read from the pad's stream, so they need the microphone open.
+    st32(state_out, 0x77);
+    for (uint32_t id : {1u, 2u, 3u, 4u}) assert(icall(impl_MICGetState, {0, id, state_out}) == -3 && ld32(state_out) == 0x77);
+    assert(icall(impl_MICSetState, {0, 1, 42}) == -6);
+    assert(icall(impl_MICOpen, {0}) == 0);
     assert(icall(impl_MICGetState, {0, 1, state_out}) == 0 && ld32(state_out) == 0);
     assert(icall(impl_MICSetState, {0, 1, 42}) == 0);
     assert(icall(impl_MICGetState, {0, 1, state_out}) == 0 && ld32(state_out) == 42);
+    assert(icall(impl_MICClose, {0}) == 0);
     // Without a pad ids 7 and 8 are bits of a local mode byte.
     assert(icall(impl_MICGetState, {0, 7, state_out}) == 0 && ld32(state_out) == 0);
     assert(icall(impl_MICSetState, {0, 7, 5}) == 0);
@@ -596,6 +615,127 @@ static void test_microphone() {
     s = get_status();
     assert(s.available == 1542);
     assert(icall(impl_MICUninit, {0}) == 0);
+
+    // Guest time is not clamped: two seconds in a big ring are 64000 samples, and ten in a small one fill it with
+    // the positions of a full write.
+    constexpr uint32_t big = 70000;
+    assert(init(0, big) == 0 && icall(impl_MICOpen, {0}) == 0);
+    s = get_status();
+    g_os_time += 2 * kTicksPerSecond;
+    s = get_status();
+    assert(s.available == 64000 && s.position == 0);
+    assert(icall(impl_MICUninit, {0}) == 0 && init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    s = get_status();
+    g_os_time += 10 * kTicksPerSecond;
+    s = get_status();
+    assert(s.available == 1542 && s.position == ((320000 * 2 % size) + 4) % size / 2);
+    // The newest outputs are what the ring holds, and the next fill carries on from the same positions.
+    assert(ring_samples(s.position, 1542) == std::vector<int16_t>(1542, 0));
+    g_os_time += twenty_ms;
+    s = get_status();
+    assert(s.available == 1542 && s.position == ((320640 * 2 % size) + 4) % size / 2);
+    assert(icall(impl_MICUninit, {0}) == 0);
+
+    // The ring arithmetic is 64-bit: a ring of more than 2 GiB does not wrap the unsigned 32-bit sum.
+    Microphone huge;
+    huge.ring_bytes = 0xFFFFFFF0;
+    huge.write = 0xFFFFFFE0;
+    huge.read = 0x10;
+    assert(mic_available_bytes(huge) == 0xFFFFFFD0);
+
+    // The pad's state decides attachment: a pad that is not associated is not attached.
+    MicLink away;
+    away.associated = false;
+    drh::Backend::get().set_link(&away);
+    assert(init() == -1 && int32_t(ld32(err)) == -8);
+    away.associated = true;
+    assert(init() == 0 && get_status().state == 5);
+    away.associated = false;
+    assert(get_status().state == 1);
+    assert(icall(impl_MICUninit, {0}) == 0);
+    drh::Backend::get().set_link(nullptr);
+
+    // The radio installs the link after the microphone is open: silence until then, then the pad is told and its
+    // samples flow. Losing the link goes back to silence from now on, without a burst for the time in between.
+    g_os_time = 50000000;
+    assert(init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    s = get_status();
+    g_os_time += twenty_ms;
+    assert(get_status().available == 640);
+    MicLink late;
+    drh::Backend::get().set_link(&late);
+    late.queued.assign(16, 0);
+    g_os_time += kTicksPerSecond;
+    s = get_status();
+    assert(late.enables == std::vector<bool>{true} && s.available == 640 + 32);
+    drh::Backend::get().set_link(nullptr);
+    g_os_time += kTicksPerSecond;
+    assert(get_status().available == 640 + 32);
+    g_os_time += twenty_ms;
+    assert(get_status().available == 640 + 32 + 640);
+    MicLink swapped;
+    drh::Backend::get().set_link(&swapped);
+    assert(get_status().available == 640 + 32 + 640 && swapped.enables == std::vector<bool>{true});
+    MicLink replaced;
+    drh::Backend::get().set_link(&replaced);
+    s = get_status();
+    assert(replaced.enables == std::vector<bool>{true});
+    assert(icall(impl_MICUninit, {0}) == 0);
+    drh::Backend::get().set_link(nullptr);
+
+    // The microphone state dies with its process, and the pad's stream goes off with it.
+    MicLink dying;
+    drh::Backend::get().set_link(&dying);
+    {
+        Process inner;
+        tls_process = &inner;
+        inner.mem = ppc_mem = memory;
+        assert(init() == 0 && icall(impl_MICOpen, {0}) == 0 && dying.enables == std::vector<bool>{true});
+    }
+    tls_process = &process;
+    ppc_mem = memory;
+    assert(dying.enables == (std::vector<bool>{true, false}));
+    drh::Backend::get().set_link(nullptr);
+
+    // Mode bits: only a bit this library turned on is cleared on close, and ownership follows the pad's byte.
+    MicLink mode;
+    drh::Backend::get().set_link(&mode);
+    mode.mode = 0x06;
+    assert(init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICSetState, {0, 7, 1}) == 0);  // the pad already had it
+    assert(icall(impl_MICClose, {0}) == 0 && mode.mode == 0x06);
+    mode.mode = 0x02;
+    assert(icall(impl_MICOpen, {0}) == 0);
+    assert(icall(impl_MICSetState, {0, 7, 1}) == 0 && mode.mode == 0x06);
+    assert(icall(impl_MICSetState, {0, 7, 0}) == 0 && mode.mode == 0x02);  // handed back, so not ours any more
+    mode.mode = 0x06;
+    assert(icall(impl_MICClose, {0}) == 0 && mode.mode == 0x06);
+    // The stream goes off before the bits are handed back.
+    mode.mode = 0x02;
+    mode.written.clear();
+    assert(icall(impl_MICOpen, {0}) == 0 && icall(impl_MICSetState, {0, 8, 1}) == 0 && mode.written.size() == 1);
+    assert(icall(impl_MICClose, {0}) == 0 && mode.mode == 0x02 && mode.writes_at_disable == 1);
+    // A pad that does not answer the read, or the write, is an error and owns nothing.
+    assert(icall(impl_MICOpen, {0}) == 0);
+    mode.written.clear();
+    mode.fail_read = true;
+    assert(icall(impl_MICSetState, {0, 7, 1}) == -3 && mode.written.empty());
+    mode.fail_read = false;
+    mode.fail_write = true;
+    assert(icall(impl_MICSetState, {0, 7, 1}) == -3);
+    mode.fail_write = false;
+    mode.mode = 0x06;
+    assert(icall(impl_MICClose, {0}) == 0 && mode.mode == 0x06 && mode.written.empty());
+    // Uninit of a microphone that is not open hands bits back too.
+    mode.mode = 0x02;
+    assert(icall(impl_MICSetState, {0, 7, 1}) == 0 && mode.mode == 0x06);
+    assert(icall(impl_MICUninit, {0}) == 0 && mode.mode == 0x02);
+    // Another guest thread may uninitialize the microphone while the pad is asked: nothing is written for it.
+    assert(init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    mode.written.clear();
+    mode.during_command = [&] { assert(icall(impl_MICUninit, {0}) == 0); };
+    assert(icall(impl_MICSetState, {0, 7, 1}) == kNotInit && mode.written.empty());
+    drh::Backend::get().set_link(nullptr);
 }
 
 int main() {

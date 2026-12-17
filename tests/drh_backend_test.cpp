@@ -620,6 +620,19 @@ void test_microphone() {
     CHECK(!l.link.microphone);
 }
 
+void test_link_epoch() {
+    auto &backend = drh::Backend::get();
+    CHECK(backend.link_epoch() == 0);
+    FakeLink one, two;
+    backend.set_link(&one);
+    uint64_t first = backend.link_epoch();
+    CHECK(first != 0 && backend.link_epoch() == first);
+    backend.set_link(&two);
+    CHECK(backend.link_epoch() != 0 && backend.link_epoch() != first);
+    backend.set_link(nullptr);
+    CHECK(backend.link_epoch() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -636,6 +649,7 @@ int main() {
     test_linked_state();
     test_link_clears();
     test_microphone();
+    test_link_epoch();
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);
         return 1;
