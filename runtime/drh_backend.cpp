@@ -383,6 +383,16 @@ std::optional<Backend::PadReport> Backend::pad_report() const {
     return decode_report(*report, use.link->eeprom());
 }
 
+void Backend::set_microphone(bool enabled) const {
+    Use use(*this);
+    if (use.link) use.link->set_microphone(enabled);
+}
+
+size_t Backend::take_microphone(std::vector<int16_t> &samples) const {
+    Use use(*this);
+    return use.link ? use.link->take_microphone(samples) : 0;
+}
+
 // Input report byte 80: the NFC status in its low nibble, the TV menu button at 0x10 (console.md 4.4).
 // A report older than a second says nothing.
 static std::optional<uint8_t> extra_buttons(const Link *link) {

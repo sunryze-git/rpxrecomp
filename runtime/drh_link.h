@@ -70,6 +70,11 @@ public:
     virtual std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *age = nullptr) const = 0;
     // The GamePad's 768-byte UIC EEPROM as the link read it, or empty before it has.
     virtual std::vector<uint8_t> eeprom() const { return {}; }
+    // Turns the GamePad's microphone stream on or off.
+    virtual void set_microphone(bool enabled) {}
+    // Moves the queued 16 kHz mono samples (host-endian int16) onto the end of `samples` and returns
+    // how many.
+    virtual size_t take_microphone(std::vector<int16_t> &samples) { return 0; }
 };
 
 } // namespace drh

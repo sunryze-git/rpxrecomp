@@ -64,6 +64,15 @@ public:
         if (age) *age = report_age;
         return report;
     }
+    bool microphone = false;
+    std::vector<int16_t> microphone_samples;
+    void set_microphone(bool enabled) override { microphone = enabled; }
+    size_t take_microphone(std::vector<int16_t> &samples) override {
+        const size_t count = microphone_samples.size();
+        samples.insert(samples.end(), microphone_samples.begin(), microphone_samples.end());
+        microphone_samples.clear();
+        return count;
+    }
     // The reply for held commands.
     std::function<CdcReply(const Bytes &)> after;
     CdcReply responder_after(const Bytes &packet) { return after(packet); }
@@ -593,6 +602,24 @@ void test_link_clears() {
     CHECK(runs == 1 && result == drh::kCdcCancelled);
 }
 
+void test_microphone() {
+    auto &backend = drh::Backend::get();
+    std::vector<int16_t> samples;
+    // No link: a no-op and nothing to read.
+    backend.set_microphone(true);
+    CHECK(backend.take_microphone(samples) == 0 && samples.empty());
+    Linked l;
+    backend.set_microphone(true);
+    CHECK(l.link.microphone);
+    l.link.microphone_samples = {1, -2, 3};
+    samples = {9};
+    CHECK(backend.take_microphone(samples) == 3);
+    CHECK((samples == std::vector<int16_t>{9, 1, -2, 3}));
+    CHECK(backend.take_microphone(samples) == 0);
+    backend.set_microphone(false);
+    CHECK(!l.link.microphone);
+}
+
 } // namespace
 
 int main() {
@@ -608,6 +635,7 @@ int main() {
     test_drh_local();
     test_linked_state();
     test_link_clears();
+    test_microphone();
     if (g_failures) {
         fprintf(stderr, "%d checks failed\n", g_failures);
         return 1;

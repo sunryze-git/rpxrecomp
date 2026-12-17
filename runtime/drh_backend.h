@@ -93,6 +93,9 @@ public:
     static PadReport decode_report(std::span<const uint8_t> report, std::span<const uint8_t> eeprom);
     // The physical GamePad's latest report; nullopt for the virtual one.
     std::optional<PadReport> pad_report() const;
+    // The physical GamePad's microphone: no-ops and 0 samples without a link.
+    void set_microphone(bool enabled) const;
+    size_t take_microphone(std::vector<int16_t> &samples) const;
 
     // Settings shared with the HLE.
     uint32_t pairing_state() const { return kPairingFinished; }

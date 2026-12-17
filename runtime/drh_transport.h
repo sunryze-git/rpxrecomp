@@ -51,6 +51,10 @@ public:
                  std::function<void(CdcReply)> done) override;
     std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *age = nullptr) const override;
     std::vector<uint8_t> eeprom() const override;
+    // The switch rides on the UVC/UAC request. Packets are queued only while it is on, up to 250 ms;
+    // the oldest samples go first when the queue is full. Switching or losing the link clears it.
+    void set_microphone(bool enabled) override;
+    size_t take_microphone(std::vector<int16_t> &samples) override;
 
     // The access point reports the station joining or leaving. Leaving resets the protocol state.
     void set_associated(bool associated);
@@ -64,11 +68,10 @@ public:
     barista::drh::MotionCalibration motion_calibration() const;
     TransportStats stats() const;
 
-    // LCD level 1 (dimmest) to 5, and the camera and microphone switches of the UVC/UAC request.
-    // Their media arrive on the video and audio ports and are not decoded here.
+    // LCD level 1 (dimmest) to 5, and the camera switch of the UVC/UAC request. Camera video arrives
+    // on the video port and is not decoded here.
     void set_lcd_brightness(uint8_t level);
     void set_camera_enabled(bool enabled);
-    void set_microphone_enabled(bool enabled);
 
 private:
     struct Impl;

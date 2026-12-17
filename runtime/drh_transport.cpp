@@ -215,6 +215,10 @@ struct Transport::Impl {
     MotionCalibration calibration;
     std::vector<uint8_t> eeprom;
 
+    mutable std::mutex audio_mutex; // microphone queue
+    std::deque<int16_t> microphone_queue;
+    bool microphone_on = false;
+
     mutable std::mutex clock_mutex;
     barista::drh::MonitorTsfClock monitor_clock;
     Clock::time_point clock_origin = Clock::now();
@@ -357,6 +361,10 @@ struct Transport::Impl {
             report.clear();
             calibration = {};
             eeprom.clear();
+        }
+        {
+            std::lock_guard guard(audio_mutex);
+            microphone_queue.clear();
         }
         refresh_uic = true;
         brightness_done = 0;
@@ -614,7 +622,8 @@ struct Transport::Impl {
                     log_line("GamePad: video IDR resync requests: %llu", static_cast<unsigned long long>(n));
             }
             break;
-        default: break; // Camera video, microphone audio and the unknown service are not decoded.
+        case Channel::Audio: take_audio(payload); break;
+        default: break; // Camera video and the unknown service are not decoded.
         }
         last_traffic = Clock::now();
         if (!ready.exchange(true)) log_line("GamePad: DRC protocol traffic active");
@@ -623,6 +632,21 @@ struct Transport::Impl {
             update_session();
         }
         return true;
+    }
+
+    // An astrm datagram: an 8-byte header (format in byte 0 bits 7..5, mono at 0x10, type at 0x04, the
+    // payload size at bytes 2-3 big endian) and little-endian 16-bit samples. Only 16 kHz mono PCM
+    // (format 6) microphone audio is kept.
+    void take_audio(std::span<const uint8_t> payload) {
+        constexpr size_t kHeader = 8, kLimit = 4000; // 250 ms
+        if (payload.size() <= kHeader || (payload[0] >> 5) != 6 || !(payload[0] & 0x10) || (payload[0] & 0x04)) return;
+        const size_t size = payload.size() - kHeader;
+        if (size & 1 || size_t(payload[2] << 8 | payload[3]) != size) return;
+        std::lock_guard guard(audio_mutex);
+        if (!microphone_on) return;
+        for (size_t i = kHeader; i < payload.size(); i += 2)
+            microphone_queue.push_back(int16_t(payload[i] | payload[i + 1] << 8));
+        while (microphone_queue.size() > kLimit) microphone_queue.pop_front();
     }
 
     void take_input(std::span<const uint8_t> payload) {
@@ -772,9 +796,21 @@ void Transport::set_camera_enabled(bool enabled) {
     impl_->requested_camera = enabled ? MediaSwitch::On : MediaSwitch::Off;
     impl_->poke();
 }
-void Transport::set_microphone_enabled(bool enabled) {
+void Transport::set_microphone(bool enabled) {
+    {
+        std::lock_guard guard(impl_->audio_mutex);
+        impl_->microphone_on = enabled;
+        impl_->microphone_queue.clear();
+    }
     impl_->requested_microphone = enabled ? MediaSwitch::On : MediaSwitch::Off;
     impl_->poke();
+}
+size_t Transport::take_microphone(std::vector<int16_t> &samples) {
+    std::lock_guard guard(impl_->audio_mutex);
+    const size_t count = impl_->microphone_queue.size();
+    samples.insert(samples.end(), impl_->microphone_queue.begin(), impl_->microphone_queue.end());
+    impl_->microphone_queue.clear();
+    return count;
 }
 
 } // namespace drh

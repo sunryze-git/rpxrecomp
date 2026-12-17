@@ -423,6 +423,111 @@ void test_link_loss() {
     assert(!transport.session_ready() && !transport.status().associated);
 }
 
+// An astrm datagram: format, mono and type in byte 0, the payload size, then the 16-bit samples.
+Bytes audio_packet(const std::vector<int16_t> &samples, uint8_t first = 6 << 5 | 0x10) {
+    Bytes packet{first, 0, uint8_t(samples.size() * 2 >> 8), uint8_t(samples.size() * 2), 0, 0, 0, 0};
+    for (int16_t sample : samples) packet.push_back(uint8_t(sample)), packet.push_back(uint8_t(uint16_t(sample) >> 8));
+    return packet;
+}
+
+std::vector<int16_t> take_all(drh::Transport &transport) {
+    std::vector<int16_t> samples;
+    transport.take_microphone(samples);
+    return samples;
+}
+
+// The microphone byte of the last UVC/UAC keepalive the GamePad saw.
+int requested_microphone(Pad &pad) {
+    int value = -1;
+    for (const auto &q : pad.seen())
+        if (q.query_type == 1 && q.body.size() > 4) value = q.body[4];
+    return value;
+}
+
+void test_microphone() {
+    Rig rig;
+    Pad pad(rig);
+    drh::Transport transport(rig.sockets(), rig.peer());
+    pad.stream_input(input_report());
+    until([&] { return transport.session_ready(); });
+
+    // The switch rides on the UVC/UAC request.
+    transport.set_microphone(true);
+    until([&] { return requested_microphone(pad) == 1; });
+    transport.set_microphone(false);
+    until([&] { return requested_microphone(pad) == 0; });
+
+    // Nothing is kept while the microphone is off.
+    rig.send(2, audio_packet({1, 2, 3}));
+    std::this_thread::sleep_for(100ms);
+    assert(take_all(transport).empty());
+
+    // Valid packets become samples in order, little endian.
+    transport.set_microphone(true);
+    rig.send(2, audio_packet({1, -2, 0x1234}));
+    rig.send(2, audio_packet({-32768, 32767}));
+    std::vector<int16_t> samples;
+    until([&] {
+        transport.take_microphone(samples);
+        return samples.size() >= 5;
+    });
+    assert((samples == std::vector<int16_t>{1, -2, 0x1234, -32768, 32767}));
+    assert(take_all(transport).empty());
+
+    // Other types, formats, stereo and bad sizes are dropped; the next valid packet still arrives.
+    rig.send(2, audio_packet({9, 9}, 6 << 5 | 0x10 | 0x04)); // Type 1.
+    rig.send(2, audio_packet({9, 9}, 6 << 5));               // Not mono.
+    rig.send(2, audio_packet({9, 9}, 5 << 5 | 0x10));        // Another format.
+    rig.send(2, audio_packet({}));                           // No payload.
+    Bytes odd = audio_packet({9, 9});
+    odd.pop_back();
+    odd[3] = 3;
+    rig.send(2, odd); // An odd size.
+    Bytes mismatched = audio_packet({9, 9});
+    mismatched[3] = 2;
+    rig.send(2, mismatched); // The header disagrees with the datagram.
+    rig.send(2, Bytes(5, 0)); // Shorter than the header.
+    rig.send(2, audio_packet({7}));
+    samples.clear();
+    until([&] {
+        transport.take_microphone(samples);
+        return !samples.empty();
+    });
+    std::this_thread::sleep_for(50ms);
+    transport.take_microphone(samples);
+    assert((samples == std::vector<int16_t>{7}));
+
+    // Disabling clears the queue, and so does losing the link.
+    rig.send(2, audio_packet({4, 5}));
+    std::this_thread::sleep_for(100ms);
+    transport.set_microphone(false);
+    assert(take_all(transport).empty());
+    transport.set_microphone(true);
+    rig.send(2, audio_packet({4, 5}));
+    std::this_thread::sleep_for(100ms);
+    transport.set_associated(false);
+    until([&] { return !transport.session_ready(); });
+    assert(take_all(transport).empty());
+}
+
+void test_microphone_cap() {
+    Rig rig;
+    Pad pad(rig);
+    drh::Transport transport(rig.sockets(), rig.peer());
+    pad.stream_input(input_report());
+    until([&] { return transport.session_ready(); });
+    transport.set_microphone(true);
+    // 250 ms is 4000 samples; five packets of 1000 keep the newest four.
+    for (int packet = 0; packet < 5; ++packet) {
+        std::vector<int16_t> samples(1000, int16_t(packet));
+        rig.send(2, audio_packet(samples));
+    }
+    std::this_thread::sleep_for(300ms);
+    const auto samples = take_all(transport);
+    assert(samples.size() == 4000);
+    assert(samples.front() == 1 && samples.back() == 4);
+}
+
 // Splits what the video port received into frames at each frame-begin packet.
 struct Frame {
     std::vector<Bytes> packets;
@@ -582,6 +687,8 @@ int main() {
     test_queue_order();
     test_timeout_and_cancel();
     test_link_loss();
+    test_microphone();
+    test_microphone_cap();
     test_media();
     test_monitor_tsf_clock();
     puts("drh_transport_test: ok");
