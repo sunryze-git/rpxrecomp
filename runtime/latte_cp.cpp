@@ -579,7 +579,7 @@ void Processor::publish_completed_writes(uint64_t done) {
     std::vector<Writeback> ready;
     {
         std::lock_guard guard(wb_lock);
-        while (!writebacks.empty() && writebacks.front().work <= done) {
+        while (!writebacks.empty() && writebacks.front().work != kNextSubmission && writebacks.front().work <= done) {
             Writeback job = std::move(writebacks.front());
             writebacks.pop_front();
             if (job.occlusion) {
@@ -616,9 +616,12 @@ void Processor::publish_completed_writes(uint64_t done) {
 
 void Processor::assign_unsubmitted(uint64_t work) {
     if (!std::exchange(unsubmitted_writes, false)) return;
-    std::lock_guard guard(wb_lock);
-    for (auto &write : writebacks)
-        if (write.work == kNextSubmission) write.work = work;
+    {
+        std::lock_guard guard(wb_lock);
+        for (auto &write : writebacks)
+            if (write.work == kNextSubmission) write.work = work;
+    }
+    if (!work) publish_completed_writes(0);
 }
 
 void Processor::submit_unsubmitted() {
@@ -865,9 +868,14 @@ Result Processor::packet(Cursor &cursor) {
                     word(cursor.data) == 0xC0023200 &&
                     uint32_t(data) == uint64_t(word(cursor.data+4))+4ull*word(cursor.data+12);
                 if (read_pointer && wait_for_writeback(job.address,job.size)) return Result::Waiting;
-                if ((eop || counter || !read_pointer) && submit_work && completed_work) {
-                    job.work = submit_work(false);
-                    assign_unsubmitted(job.work);
+                if (!read_pointer && submit_work && completed_work) {
+                    if (interrupt) {
+                        job.work = submit_work(false);
+                        assign_unsubmitted(job.work);
+                    } else {
+                        job.work = kNextSubmission;
+                        unsubmitted_writes = true;
+                    }
                 }
                 if (job.work) {
                     std::lock_guard guard(wb_lock);
@@ -1068,8 +1076,7 @@ Result Processor::packet(Cursor &cursor) {
     return Result::Busy;
 }
 
-// Occlusion results still in unsubmitted commands go to the GPU before the processor stops, so
-// nothing the guest waits on stays unsubmitted.
+// Standalone callers have no outer submission boundary.
 Result Processor::pump(unsigned budget) {
     const Result result = run(budget);
     if (result != Result::Fault) submit_unsubmitted();

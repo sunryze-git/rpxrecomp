@@ -228,6 +228,28 @@ class Resources {
     };
     GuestPageTable page_table;
     WriteTracker writes;
+    struct StreamOutBuffer {
+        std::shared_ptr<TransferBuffer> storage;
+        VkDeviceAddress address{};
+        uint32_t guest_base{}, size{};
+        uint64_t synced_epoch{};
+        bool seeded{}, gpu_dirty{};
+        TextureSpan written{};
+        Intervals dirty_ranges, dynamic_ranges;
+        TextureSpan span() const { return {guest_base,size}; }
+    };
+    struct StreamOutCache {
+        SlabMap<uint32_t,StreamOutBuffer> buffers, previous;
+        std::shared_ptr<TransferBuffer> scratch;
+        uint64_t epoch{};
+        size_t dirty{};
+    } stream_out;
+    void set_stream_range(StreamOutBuffer &, TextureSpan);
+    void invalidate_geometry(TextureSpan);
+    void invalidate_textures(uint32_t address, uint32_t bytes);
+    void stream_cpu_write(TextureSpan, const std::function<void()> &consume);
+    StreamOutBuffer *stream_buffer(TextureSpan);
+    bool prepare_stream_buffer(TextureSpan, bool markers);
     // Guest writes survive a discarded GPU command buffer.
     FlatMap<uint32_t,DepthClear> depth_clears;
     // Drawn is the revision of the color target the new image replaces.
@@ -531,6 +553,24 @@ public:
     std::vector<Surface> import_surfaces(std::vector<MultisampleBacking>);
     void materialize_stream(std::span<const TextureSpan>);
     void reload_stream(std::span<const TextureSpan>);
+    uint64_t stream_out_epoch() const { return stream_out.epoch; }
+    bool has_stream_outputs() const { return stream_out.dirty != 0; }
+    bool resolve_stream_geometry(TextureSpan);
+    bool stream_target_overlap(TextureSpan span) const {
+        return page_table.range_has_flag(span.addr,span.size,PageKind::ColorTarget) ||
+               page_table.range_has_flag(span.addr,span.size,PageKind::DepthTarget);
+    }
+    void stream_barrier();
+    void prepare_stream_buffers(std::span<const Binding>, std::span<const TextureSpan>, bool markers);
+    uint32_t stream_marker_offset(TextureSpan span) { return stream_buffer(span)->size; }
+    Recorder::ImmutableSlice stream_output(TextureSpan);
+    Recorder::BufferSlice stream_scratch(uint32_t bytes);
+    void stream_written(TextureSpan, uint32_t stride, uint64_t words);
+    bool materialize_stream_outputs(std::span<const TextureSpan> ranges = {});
+    void materialize_stream_input(TextureSpan span) {
+        if (stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut))
+            materialize_stream_outputs(std::span(&span,1));
+    }
     void on_texture_overwrite(std::function<void()> fn) { before_texture_overwrite = std::move(fn); }
     GuestPageTable &guest_page_table() { return page_table; }
     struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans; };
@@ -546,6 +586,7 @@ public:
     template <typename Assemble>
     IndexBinding index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
+        if (key.size) materialize_stream_input({key.address,key.size});
         auto &entry = find_geometry(key);
         auto &binding = entry.binding;
         if (!binding.slice.buffer) {

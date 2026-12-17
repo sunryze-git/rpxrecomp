@@ -7462,6 +7462,7 @@ void batched_occlusion() {
     const uint64_t submissions = latte::completed_work() - before;
     std::printf("%u occlusion queries in %llu submissions\n",queries + 1,(unsigned long long)submissions);
     assert(submissions <= 2);
+    assert(allocated_occlusion_pools == 1 && occlusion_pools.size() == 1);
     cp.publish_completed_writes();
     for (uint32_t i = 0; i <= queries; ++i) expect_occlusion(result(i),i < queries ? (i + 1) * 32 : 0);
 
@@ -7485,6 +7486,26 @@ void batched_occlusion() {
     expect_occlusion(result(1),0);
     expect_occlusion(result(queries),0);
     assert(cp.reg(scratch) >> 31);
+
+    // Hold the CP results past a complete ring wrap. The oldest events still need their own counts.
+    auto &backend = gx2::renderer();
+    auto begin = backend.queue_occlusion(true);
+    assert(begin && !begin->work);
+    std::vector<gx2::OcclusionSample> events;
+    const auto triangle = triangle_commands(true);
+    for (unsigned i = 0; i < 2049; ++i) {
+        if (i) events.push_back(*backend.queue_occlusion(true));
+        run(triangle);
+        events.push_back(*backend.queue_occlusion(false));
+    }
+    latte::wait_work();
+    uint64_t total = begin->samples;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        if (!(i & 1)) total += 32*32;
+        assert(event.resolve && event.resolve(event.state) == total);
+    }
+    assert(allocated_occlusion_pools == 1);
 }
 
 void pipeline_libraries(latte::Processor &cp) {
@@ -9299,6 +9320,183 @@ void draw_mask(latte::Processor &cp) {
     if (!forced) frame(false);
 }
 
+void stream_out_gpu_resident() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto draw = triangle_state(regs);
+    constexpr uint32_t output = 0x8000, other = 0xa000, direct = 0x1600;
+    std::memcpy(ram+direct,ram+fs,32);
+    gpu_word(direct+24,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    draw.fetch_shader = direct;
+    gx2::ShaderRegisters capture_regs{};
+    auto capture = triangle_state(capture_regs);
+    gx2::StreamOut stream{};
+    capture_regs.stream_out = &stream;
+    stream.rasterize = false;
+    VkBuffer persistent{};
+    for (unsigned count : {1u,2u}) {
+        const uint32_t shader = 0x1800 + count*0x100;
+        capture.vertex_shader = shader;
+        capture_regs.vs_size = 8*(count+2);
+        std::memcpy(ram+shader,ram+vs,8);
+        for (unsigned i = 0; i < count; ++i) {
+            gpu_word(shader+8*(i+1),1u<<15);
+            gpu_word(shader+8*(i+1)+4,((0x20u+i)<<23) | (3<<12) | 1);
+        }
+        std::memcpy(ram+shader+8*(count+1),ram+vs+8,8);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto base = i ? other : output;
+            stream.buffers[i] = {base,112,4};
+            stream.written[i] = 1;
+            std::memset(ram+base,0x55,112);
+            resources.guest_changed(base,112,0,0,true);
+        }
+        resources.begin_batch();
+        auto image = resources.color(draw.color_buffers[0].surface).image;
+        const auto appended = fixture_surface(target+0x4000);
+        auto second = resources.color(appended).image;
+        rec.clear(second,{1,0,0,1});
+        draw.attrib_buffers[0] = {output+4,48,16};
+        raster.draw(draw,4,3,0,0,0,1);
+        raster.flush();
+        rec.clear(image,{1,0,0,1});
+        rec.take_activity();
+        {
+            NoReadbackScope no_readback;
+            raster.draw(capture,4,3,0,0,0,1);
+            const auto hashed = resources.geometry_stats().hashed_bytes;
+            const auto slice = resources.geometry_data({output+4,40},std::as_bytes(std::span(ram+output+4,40)));
+            assert(slice.offset == 4 && (!persistent || slice.buffer == persistent));
+            persistent = slice.buffer;
+            raster.draw(draw,4,3,0,0,0,1);
+            assert(resources.geometry_stats().hashed_bytes == hashed);
+            raster.draw(capture,4,3,0,0,0,1);
+            draw.color_buffers[0].surface = appended;
+            draw.attrib_buffers[0] = {stream.buffers[count-1].addr+52,48,16};
+            raster.draw(draw,4,3,0,0,0,1);
+            draw.color_buffers[0].surface = fixture_surface(target);
+            raster.flush();
+            const auto activity = rec.take_activity();
+            std::printf("%u streams: %llu bytes read back in %llu submissions\n",count,
+                        (unsigned long long)activity.readback_bytes,(unsigned long long)activity.submissions);
+            assert(!activity.readback_bytes && !activity.submissions);
+            assert(!activity.readback_reason_bytes[size_t(ReadbackReason::StreamOut)]);
+            assert(ld32(output+4) == 0x55555555);
+        }
+        resources.end_batch();
+        ram[output+12] = 0x37;
+        rec.finish(true);
+        assert(rec.take_activity().submissions == 1);
+        expect_rgba(rec.readback(image),{0,255,0,255});
+        expect_rgba(rec.readback(second),{0,255,0,255});
+        for (unsigned i = 0; i < count; ++i) {
+            const auto base = stream.buffers[i].addr;
+            assert(stream.written[i] == 25);
+            std::array<uint8_t,112> expected;
+            expected.fill(0x55);
+            if (!i) expected[12] = 0x37;
+            for (unsigned v = 0; v < 6; ++v)
+                for (unsigned lane = 0; lane < 2; ++lane) {
+                    const auto word = ld32(positions+8*(v%3)+4*lane);
+                    std::memcpy(expected.data()+4+16*v+4*lane,&word,4);
+                }
+            assert(!std::memcmp(ram+base,expected.data(),expected.size()));
+        }
+    }
+    auto capture_again = [&](bool both = false) {
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto base = i ? other : output;
+            stream.buffers[i] = i && !both ? gx2::Binding{} : gx2::Binding{base,112,4};
+            stream.written[i] = 1;
+            std::memset(ram+base,0x55,112);
+            resources.guest_changed(base,112,0,0,true);
+        }
+        rec.take_activity();
+        raster.draw(capture,4,3,0,0,0,1);
+    };
+    const auto dirty = [&](uint32_t base) {
+        return resources.guest_page_table().range_has_flag(base,112,gx2::PageKind::StreamOut);
+    };
+    const uint32_t x = ld32(positions);
+    capture_again();
+    assert(dirty(output));
+    std::memset(ram+output+4,0x76,40);
+    resources.guest_changed(output+4,40,0,0,true);
+    assert(!dirty(output) && !rec.take_activity().readback_bytes);
+    rec.finish(true);
+    assert(ld32(output+4) == 0x76767676);
+
+    capture_again();
+    ram[output+6] = 0x12;
+    resources.guest_changed(output+6,1,0,0,true);
+    uint8_t patched[4];
+    std::memcpy(patched,&x,4);
+    patched[2] = 0x12;
+    assert(!dirty(output) && !std::memcmp(ram+output+4,patched,4));
+    assert(!std::memcmp(ram+output+8,&x,4) && ld32(output+12) == 0x55555555);
+    assert(rec.take_activity().submissions == 1);
+
+    gx2::Texture tex{};
+    tex.surface = fixture_surface(output);
+    tex.view_num_mips = tex.view_num_slices = 1;
+    resources.sample(tex);
+    capture_again(true);
+    auto sampled = resources.sample(tex);
+    assert(!dirty(output) && dirty(other) && !std::memcmp(ram+output+4,&x,4));
+    assert(ld32(other+4) == 0x55555555);
+    auto texels = rec.readback(sampled.image);
+    assert(!std::memcmp(texels.data()+4,&x,4));
+    resources.index_data({other+4,4,1},[&] {
+        assert(!dirty(other) && !std::memcmp(ram+other+4,&x,4));
+        return ConvertedIndices{{0}};
+    });
+
+    capture_again();
+    resources.geometry_data({output-4,48},std::as_bytes(std::span(ram+output-4,48)));
+    assert(!dirty(output) && !std::memcmp(ram+output+4,&x,4));
+    assert(rec.take_activity().submissions == 1);
+
+    capture_again();
+    resources.bucket_acquired(output,112);
+    rec.finish(true);
+    assert(!dirty(output) && ld32(output+4) == 0x55555555);
+    capture_again();
+    stream.buffers[0].size = 160;
+    raster.draw(capture,4,3,0,0,0,1);
+    stream.buffers[0] = {output+100,60,4};
+    stream.written[0] = 0;
+    raster.draw(capture,4,3,0,0,0,1);
+    assert(!rec.take_activity().submissions);
+    rec.finish(true);
+    for (unsigned offset : {4u,52u,100u}) assert(!std::memcmp(ram+output+offset,&x,4));
+
+    // Relative register selection prevents static export reflection. Only shader-marked words may change.
+    capture.vertex_shader = 0x1b00;
+    capture_regs.vs_size = 24;
+    std::memcpy(ram+capture.vertex_shader,ram+0x1900,24);
+    gpu_word(capture.vertex_shader+8,(1u<<15) | (1u<<22));
+    capture_again();
+    ram[output+12] = 0x61;
+    rec.finish(true);
+    assert(!std::memcmp(ram+output+4,&x,4) && ram[output+12] == 0x61);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    capture_again();
+    rec.finish(false);
+    stream.buffers[0].size = 256;
+    raster.draw(capture,4,3,0,0,0,1);
+    fail_staging = true;
+    try { rec.reserve_stage(2u<<20); assert(false); }
+    catch (const Error &err) { assert(err.result == VK_ERROR_OUT_OF_DEVICE_MEMORY); }
+    rec.finish(true);
+    assert(!std::memcmp(ram+output+4,&x,4) && ld32(output+52) == 0x55555555);
+#endif
+}
+
 void stream_capture(latte::Processor &cp) {
     constexpr uint32_t address = 0x8000, saved = 0x4100;
     // VTX_FETCH can write R1 with every semantic disabled.
@@ -9577,6 +9775,7 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
                0x28AB0/4,1, 0x28B20/4,1, 0x28AD0/4,64, 0x28AD4/4,1, 0x28AD8/4,0xB0,
                0xC0043400,0,0,0,0,0, 0xC0012D00,high ? 6u : 3u,2});
     assert(cp.read(0x28ADC) == (high ? 6u : 3u));
+    auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     for (unsigned i = 0; i < 3; i++) {
         uint32_t xy[2];
         const auto *vertex = ram+input+input_stride*4*i;
@@ -9587,7 +9786,6 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
         assert(z == depth && !memcmp(vertex,ram+output+16*i,8));
         assert(!memcmp(vertex+12,ram+output+16*i+12,4) && !memcmp(ram+0xB000+4*i,xy,4));
     }
-    auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     assert(pixels.size() == 4096);
     for (size_t i = 0; i < pixels.size(); i += 4) assert(!pixels[i] && pixels[i+1] == 255);
     if (high) {
@@ -9616,6 +9814,7 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
     submit(cp,{resource/4,attr, (resource+4)/4,54*8-1, 0x8958/4,12, 0xC0043400,0,0,0,0,0,
                0xC0012D00,54,2});
     assert(cp.read(0x28ADC) == 27);
+    latte::wait_work();
     for (unsigned i = 0; i < 27; ++i) {
         float x;
         memcpy(&x,ram+0xB000+4*i,4);
@@ -9633,6 +9832,7 @@ void geometry_rings(latte::Processor &cp, bool high = false) {
     submit(cp,{0x28A94/4,1, 0x2840C/4,0xFFFF, 0xC0043400,0,0,0,0,0,
                0xC0002A00,0, 0xC0032B00,0x4700,0,uint32_t(std::size(indices)),0});
     assert(cp.read(0x28ADC) == 6);
+    latte::wait_work();
     for (unsigned i = 0; i < 6; ++i) {
         float x;
         memcpy(&x,ram+0xB000+4*i,4);
@@ -12035,6 +12235,7 @@ int main(int argc, char **argv) {
             else if (name == "foreground-free-area-discard") foreground_free_area_discard(cp);
             else if (name == "release-exited-process") release_exited_process(cp);
             else if (name == "stream-statistics") stream_statistics(cp);
+            else if (name == "stream-out-gpu-resident") stream_out_gpu_resident();
             else if (name == "bounded-target-hash" || name == "coalesced-target-scan") bounded_target_hash(name == "coalesced-target-scan");
             else if (name == "replaced-target-mips" || name == "remapped-target-mips")
                 replaced_target_mips(name == "remapped-target-mips");

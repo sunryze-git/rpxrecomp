@@ -276,6 +276,7 @@ public:
         auto &c = context();
         c.raster.flush();
         if (cpu) c.resources.guest_changed(s.image,s.image_size,0,0,true);
+        else c.resources.materialize_stream_outputs(surface_spans(s));
         auto source = cpu ? ImagePtr{} : c.resources.drawn_color(s);
         if (!source) source = upload_scan(graphics.device, c.recorder, s, {width, height});
         if (width > source->extent.width || height > source->extent.height)

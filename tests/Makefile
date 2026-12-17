@@ -164,6 +164,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
 	RECOMP_VK_VALIDATION=1 $< tracked-page-ranges
 	RECOMP_VK_VALIDATION=1 $< stream-capture
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< stream-out-gpu-resident
 	RECOMP_VK_VALIDATION=1 $< stream-statistics
 	RECOMP_VK_VALIDATION=1 $< geometry-rings
 	RECOMP_VK_VALIDATION=1 $< geometry-high-ring
@@ -400,6 +401,10 @@ $(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 
+
+.PHONY: latte_test latte_tcl_test
+latte_test: $(BUILD)/latte_test
+latte_tcl_test: $(BUILD)/latte_tcl_test
 
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../ui/performance.h
 	mkdir -p $(BUILD)

@@ -3188,6 +3188,15 @@ struct DirectSpvTranslator {
             uint32_t widx = fn.res(u32, spv::Op::OpIAdd, fn.res(u32, spv::Op::OpIAdd, start, fn.res(u32, spv::Op::OpIMul, gid, stride)), offset);
             uint32_t cspan = fn.res(ptr_psb_word_out_span, spv::Op::OpBitcast, cap_addr);
             fn.store_psb(fn.ac(m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32), cspan, m.c_i32(0), widx), value, 4);
+            const auto ptr = m.t_ptr(spv::StorageClass::PhysicalStorageBuffer, u32);
+            const auto markers = fn.load_psb(u32, fn.ac(ptr, jptr, m.c_i32(9)), 4);
+            const auto mark = m.fresh(), done = m.fresh();
+            fn.if_cond(fn.res(b_t, spv::Op::OpINotEqual, markers, m.c_u32(0)), done, mark, done);
+            fn.label(mark);
+            const auto index = fn.res(u32, spv::Op::OpIAdd, markers, widx);
+            fn.store_psb(fn.ac(ptr, cspan, m.c_i32(0), index), m.c_u32(1), 4);
+            fn.branch(done);
+            fn.label(done);
             fn.branch(l_d2);
             fn.label(l_d2);
             fn.branch(l_ret);
