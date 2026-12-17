@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
 pub const SHT_NOBITS: u32 = 8;
 const SHT_RPL_EXPORTS: u32 = 0x8000_0001;
@@ -123,6 +124,8 @@ pub struct Rpx {
     pub stack_size: u32,
     /// The Cafe SDK version the program was built with, as in 21211 for 2.12.11.
     pub sdk_version: u32,
+    /// Cemu's checksum of the file, which its graphic packs name in `moduleMatches`.
+    pub patch_checksum: u32,
     pub skipped_relocs: HashMap<u8, usize>,
 }
 
@@ -138,6 +141,54 @@ fn cstr(table: &[u8], offset: usize) -> String {
     let tail = table.get(offset..).unwrap_or(&[]);
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
     String::from_utf8_lossy(&tail[..end]).into_owned()
+}
+
+/// Cemu's `patchCRC` (src/Cafe/OS/RPL/rpl.cpp): a CRC-32 over the section table indices, then each
+/// section's header fields and data. Cemu hashes the integers as little-endian host words, the raw
+/// flags with the compression bit, and a compressed section's inflated size and data.
+fn patch_checksum(
+    file: &[u8],
+    shoff: usize,
+    shentsize: usize,
+    shstrndx: usize,
+    sections: &[Section],
+) -> u32 {
+    let index = |found: Option<usize>| found.map_or(-1, |i| i as i32);
+    let symtab = index(sections.iter().rposition(|s| s.kind == SHT_SYMTAB));
+    let strtab =
+        index((0..sections.len()).find(|&i| sections[i].kind == SHT_STRTAB && i != shstrndx));
+    let mut crc = flate2::Crc::new();
+    crc.update(b"\x7fRPX");
+    for value in [sections.len() as i32, symtab, strtab, shstrndx as i32] {
+        crc.update(&value.to_le_bytes());
+    }
+    for (i, section) in sections.iter().enumerate() {
+        let h = shoff + i * shentsize;
+        let flags = be32(file, h + 8);
+        let (size, data) = if section.kind == SHT_NOBITS {
+            (be32(file, h + 20), &[][..])
+        } else if flags & SHF_RPL_ZLIB != 0 {
+            (section.size, section.data.as_slice())
+        } else {
+            let (offset, size) = (be32(file, h + 16) as usize, be32(file, h + 20));
+            (
+                size,
+                file.get(offset..offset + size as usize).unwrap_or(&[]),
+            )
+        };
+        for word in [
+            be32(file, h),
+            section.kind,
+            flags,
+            be32(file, h + 12),
+            size,
+            be32(file, h + 32),
+        ] {
+            crc.update(&word.to_le_bytes());
+        }
+        crc.update(data);
+    }
+    crc.sum()
 }
 
 #[derive(Default)]
@@ -233,6 +284,7 @@ impl Rpx {
         } else {
             0
         };
+        let patch_checksum = patch_checksum(file, shoff, shentsize, shstrndx, &sections);
 
         Ok(Rpx {
             entry,
@@ -241,6 +293,7 @@ impl Rpx {
             sda2_base,
             stack_size,
             sdk_version,
+            patch_checksum,
             sections,
             imports: Vec::new(),
             import_branches: HashMap::new(),
@@ -551,6 +604,7 @@ impl Rpx {
             sda2_base: 0,
             stack_size: 0,
             sdk_version: 0,
+            patch_checksum: 0,
             sections: vec![Section {
                 name: ".text".into(),
                 kind: SHT_PROGBITS,
@@ -773,6 +827,93 @@ mod tests {
             let error = rpx.relocate(&symbols, &shifts, false).err();
             assert!(error.is_some_and(|e| e.contains("relocation at")), "section kind {kind}");
         }
+    }
+
+    #[test]
+    fn crc_matches_cemu_self_test() {
+        // Cemu's CRCTest in src/util/crypto/crc32.cpp.
+        let mut crc = flate2::Crc::new();
+        crc.update(&(0..89).collect::<Vec<u8>>());
+        assert_eq!(crc.sum(), 0x3FC6_1683);
+    }
+
+    /// A file from section headers as (name offset, type, flags, address, data, alignment). A
+    /// NOBITS section claims 0x40 bytes and stores none.
+    fn elf(headers: &[(u32, u32, u32, u32, &[u8], u32)], shstrndx: u16) -> Vec<u8> {
+        let mut file = vec![0u8; 0x34];
+        file[..6].copy_from_slice(b"\x7fELF\x01\x02");
+        file[0x12..0x14].copy_from_slice(&20u16.to_be_bytes());
+        let mut table = Vec::new();
+        for &(name, kind, flags, addr, data, align) in headers {
+            let (offset, size) = match kind {
+                SHT_NOBITS => (0, 0x40),
+                _ if data.is_empty() => (0, 0),
+                _ => (file.len() as u32, data.len() as u32),
+            };
+            file.extend(data);
+            for word in [name, kind, flags, addr, offset, size, 0, 0, align, 0] {
+                table.extend(word.to_be_bytes());
+            }
+        }
+        let shoff = file.len() as u32;
+        file.extend(table);
+        file[0x20..0x24].copy_from_slice(&shoff.to_be_bytes());
+        file[0x2E..0x30].copy_from_slice(&40u16.to_be_bytes());
+        file[0x30..0x32].copy_from_slice(&(headers.len() as u16).to_be_bytes());
+        file[0x32..0x34].copy_from_slice(&shstrndx.to_be_bytes());
+        file
+    }
+
+    #[test]
+    fn patch_checksum_hashes_cemus_fields_in_order() {
+        use std::io::Write;
+        let text: Vec<u8> = (0..32).collect();
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&text).unwrap();
+        let mut compressed = (text.len() as u32).to_be_bytes().to_vec();
+        compressed.extend(encoder.finish().unwrap());
+        let shstrtab = b"\0.text\0";
+        let strtab = b"\0main\0";
+        let symtab = [0u8; 16];
+        let fileinfo = [0u8; 0x60];
+        let headers: [(u32, u32, u32, u32, &[u8], u32); 7] = [
+            (0, 0, 0, 0, &[], 0),
+            (
+                1,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_EXECINSTR | SHF_RPL_ZLIB,
+                0x0200_0000,
+                &compressed,
+                32,
+            ),
+            (0, SHT_NOBITS, SHF_ALLOC, 0x1000_0000, &[], 64),
+            (0, SHT_SYMTAB, 0, 0, &symtab, 4),
+            (0, SHT_STRTAB, 0, 0, shstrtab, 1),
+            (0, SHT_STRTAB, 0, 0, strtab, 1),
+            (0, SHT_RPL_FILEINFO, 0, 0, &fileinfo, 4),
+        ];
+        let rpx = Rpx::parse(&elf(&headers, 4)).unwrap();
+
+        // The section count, the last symbol table, the first string table that does not hold
+        // section names, and the one that does.
+        let mut expected = b"\x7fRPX".to_vec();
+        for value in [7i32, 3, 5, 4] {
+            expected.extend(value.to_le_bytes());
+        }
+        for &(name, kind, flags, addr, data, align) in &headers {
+            let (size, data) = match kind {
+                SHT_NOBITS => (0x40, &[][..]),
+                _ if flags & SHF_RPL_ZLIB != 0 => (text.len() as u32, &text[..]),
+                _ => (data.len() as u32, data),
+            };
+            for word in [name, kind, flags, addr, size, align] {
+                expected.extend(word.to_le_bytes());
+            }
+            expected.extend(data);
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&expected);
+        assert_eq!(rpx.patch_checksum, crc.sum());
     }
 
     #[test]

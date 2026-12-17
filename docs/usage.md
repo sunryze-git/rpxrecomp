@@ -159,6 +159,9 @@ build/recomp/bundles/set/set
 # A bare RPX works too, and builds unless you pass --no-build
 target/release/rpxrecomp path/to/title.rpx -o build/recomp/title
 build/recomp/title/app
+
+# Print the checksum Cemu's graphic packs name in moduleMatches, for each module
+target/release/rpxrecomp checksum path/to/title.rpx
 ```
 
 ### What a bundle holds

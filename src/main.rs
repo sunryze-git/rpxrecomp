@@ -13,6 +13,7 @@ options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all 
        rpxrecomp nand init | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
                       [--listing <file>]
+       rpxrecomp checksum <module.rpx|.rpl> ...
 Defaults: titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 --nand leaves out vol (use with rpxrecomp nand); --clean removes intermediate C/object files after linking.";
 
@@ -186,6 +187,9 @@ fn run() -> Result<(), String> {
     if args.next_if(|arg| arg == "iosu").is_some() {
         return recompile_iosu(args.collect());
     }
+    if args.next_if(|arg| arg == "checksum").is_some() {
+        return print_checksums(args.collect());
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
@@ -290,6 +294,18 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Prints the checksum Cemu's graphic packs name in `moduleMatches`, for each module.
+fn print_checksums(paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(USAGE.into());
+    }
+    for path in paths {
+        let module = rpx::Rpx::read(Path::new(&path))?;
+        println!("{:#010x} {path}", module.patch_checksum);
+    }
+    Ok(())
 }
 
 /// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.
