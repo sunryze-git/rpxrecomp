@@ -149,6 +149,7 @@ private:
     // The last pair request, and whether this process's radio refused it.
     quint32 pair_serial = 0;
     bool pair_refused = false;
+    CafeUiPairing refused_from{};
     QByteArray sent_gamepad;
     QLocalSocket connection;
 };

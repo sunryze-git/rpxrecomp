@@ -338,6 +338,8 @@ void Client::handle(Message type, QDataStream &in) {
         in >> pair_serial >> seconds;
         const int accepted = host->gamepad_pair ? host->gamepad_pair(host->user, seconds) : 0;
         pair_refused = seconds > 0 && !accepted;
+        refused_from = {};
+        if (pair_refused && host->gamepad_pairing) host->gamepad_pairing(host->user, &refused_from);
         sendGamepad();
         break;
     }
@@ -379,7 +381,13 @@ void Client::poll() {
 void Client::sendGamepad() {
     CafeUiPairing pairing{};
     if (host->gamepad_pairing) host->gamepad_pairing(host->user, &pairing);
-    if (pair_refused && pairing.state != 1 && pairing.state != 2) {
+    // The refusal stands until the radio's pairing changes, as when System Settings starts one.
+    const auto same = [](const CafeUiPairing &a, const CafeUiPairing &b) {
+        return a.state == b.state && a.seconds_left == b.seconds_left && a.paired == b.paired &&
+               !std::strncmp(a.code, b.code, sizeof a.code) && !std::strncmp(a.message, b.message, sizeof a.message);
+    };
+    if (pair_refused && !same(pairing, refused_from)) pair_refused = false;
+    if (pair_refused) {
         pairing = {.state = 6, .paired = pairing.paired};
         qstrncpy(pairing.message, "the GamePad radio is not ready", sizeof pairing.message);
     }

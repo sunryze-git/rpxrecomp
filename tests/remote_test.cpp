@@ -105,6 +105,12 @@ int main(int argc, char **argv) {
     assert(window.gamepad_pair(window.user, 300) == 1);
     assert(until([&] { return pairing_of(window).state == 6; }));
     assert(std::strlen(pairing_of(window).message) > 0);
+    // A pairing System Settings starts afterwards shows as it goes, through to its result.
+    title.pairing.state = 1;
+    assert(until([&] { return pairing_of(window).state == 1; }));
+    title.pairing.state = 3;
+    title.pairing.paired = 1;
+    assert(until([&] { return pairing_of(window).state == 3 && pairing_of(window).paired == 1; }));
     // The radio's own state wins again once a pairing runs.
     title.pair_result = 1;
     assert(window.gamepad_pair(window.user, 300) == 1);
