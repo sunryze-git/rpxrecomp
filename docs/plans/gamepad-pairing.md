@@ -164,9 +164,12 @@ Cafe:
   panel on a 1600x900 virtual KWin output, with no clipping, overlap or misalignment; at 1024x600 Cancel sits
   just below the fold of the scrolling page. Contrast not measured. Same checks, 5 of 5 `check-drh-radio` runs
   and `make host` passed.
+- Final re-review (gpt-6-luna) of `8d5c323..30b9c13`: no findings. Criteria 1-7 pass across the three review
+  rounds (gpt-6.3-astra twice, gpt-6-luna); 8 waits on the hardware test with the user.
 
 ## Friction
 
+- Planner: a stray in-place `sed` in a commit command was blocked by the guard, taking the plan edit with it.
 - Third review: a 1280x720 virtual output gives a 1272x686 window (decorations); a 1600x900 output fits
   1280x720. `pkill -f` and a `pgrep -f` loop on the KWin command line matched and killed the worker's own shell
   again; `pgrep -x` is safe.
