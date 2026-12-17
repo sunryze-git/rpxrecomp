@@ -92,25 +92,36 @@ inline std::optional<std::string> load_pairing(const std::string &path, uid_t ow
     return parse_pairing(text, out);
 }
 
-// Copies the saved file to `backup` the first time; an existing backup is kept if it is the owner's.
+inline std::optional<std::string> sync_directory(const std::string &dir) {
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const bool ok = fd >= 0 && fsync(fd) == 0;
+    std::string error = ok ? std::string() : error_text("cannot sync " + dir);
+    if (fd >= 0) close(fd);
+    if (!ok) return error;
+    return std::nullopt;
+}
+
+// Copies the saved file to `backup` the first time. The copy is written in full, synced and then linked into
+// place, so a backup is never partial and never replaced. An existing backup is relied on only if it is the
+// owner's and holds a pairing; otherwise the save stops, so the saved file stays the one good copy.
 inline std::optional<std::string> keep_backup(const std::string &backup, uid_t owner, std::string_view text) {
-    int fd = open(backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0 && errno != EEXIST) return error_text("cannot create " + backup);
-    if (fd < 0) {
-        bool missing = false;
-        std::string error;
-        int existing = open_owned(backup, owner, missing, error);
-        if (existing < 0) return error;
-        close(existing);
+    bool missing = false;
+    std::string existing;
+    if (auto problem = read_saved(backup, owner, existing, missing); !missing) {
+        if (problem) return problem;
+        Pairing pairing;
+        if (parse_pairing(existing, pairing)) return backup + " does not hold a pairing; move it away to save";
         return std::nullopt;
     }
-    const bool ok = write_all(fd, text) && fsync(fd) == 0;
-    if (close(fd) != 0 || !ok) {
-        std::string error = error_text("cannot write " + backup);
-        unlink(backup.c_str());
-        return error;
-    }
-    return std::nullopt;
+    std::string temporary = backup + ".XXXXXX";
+    int fd = mkostemp(temporary.data(), O_CLOEXEC);
+    if (fd < 0) return error_text("cannot create a file for " + backup);
+    bool ok = fchmod(fd, 0600) == 0 && write_all(fd, text) && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok && link(temporary.c_str(), backup.c_str()) == 0;
+    std::string error = ok ? std::string() : error_text("cannot write " + backup);
+    unlink(temporary.c_str());
+    if (!ok) return error;
+    return sync_directory(parent_directory(backup));
 }
 
 // Saves the pairing and the GamePads paired with it in place of the saved file, keeping its other keys.
@@ -142,11 +153,7 @@ inline std::optional<std::string> store_pairing(const std::string &path, uid_t o
         unlink(temporary.c_str());
         return error;
     }
-    int directory = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    ok = directory >= 0 && fsync(directory) == 0;
-    std::string error = ok ? std::string() : error_text("wrote " + path + " but cannot sync " + dir);
-    if (directory >= 0) close(directory);
-    if (!ok) return error;
+    if (auto problem = sync_directory(dir)) return "wrote " + path + " but " + *problem;
     return std::nullopt;
 }
 

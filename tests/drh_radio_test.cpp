@@ -681,6 +681,11 @@ void test_store_pairing() {
     std::filesystem::remove(backup);
     write_text(backup, first, 0666);
     refused("a backup others can write");
+    // A backup cut short (an older build wrote it in place) is no copy to rely on.
+    write_text(backup, "");
+    refused("an empty backup");
+    write_text(backup, first.substr(0, 30));
+    refused("a partial backup");
     write_text(backup, first);
 
     write_text(path, second, 0666);
