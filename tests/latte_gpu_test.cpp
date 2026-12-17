@@ -58,7 +58,10 @@ std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
 std::atomic<unsigned> color_load_clears{};
 std::atomic<unsigned> depth_load_clears{}, depth_dropped_stores{}, color_dropped_stores{}, inline_resolves{};
-std::atomic<unsigned> transfer_depth_clears{}, transfer_resolves{};
+std::atomic<unsigned> transfer_depth_clears{}, transfer_color_clears{}, transfer_resolves{}, color_discard_loads{};
+std::atomic<unsigned> stencil_load_clears{}, depth_none{}, stencil_none{}, read_only_scopes{}, feedback_scopes{};
+thread_local VkImageAspectFlags last_clear_aspects{};
+thread_local VkImageLayout last_depth_layout{};
 struct DynamicCalls {
     unsigned constants{}, bias{}, reference{}, compare_mask{}, write_mask{}, stencil_op{}, depth_compare{};
     unsigned logic{}, equation{}, coverage{};
@@ -110,12 +113,21 @@ void count_render_scope(const VkRenderingInfo *info) {
         const auto &color = info->pColorAttachments[i];
         if (!color.imageView) continue;
         if (color.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++color_load_clears;
+        if (color.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) ++color_discard_loads;
         if (color.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) ++color_dropped_stores;
         if (color.resolveImageView) ++inline_resolves;
     }
     if (const auto *depth = info->pDepthAttachment; depth && depth->imageView) {
+        last_depth_layout = depth->imageLayout;
         if (depth->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++depth_load_clears;
         if (depth->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) ++depth_dropped_stores;
+        if (depth->storeOp == VK_ATTACHMENT_STORE_OP_NONE) ++depth_none;
+        if (depth->imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ++read_only_scopes;
+        if (depth->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) ++feedback_scopes;
+    }
+    if (const auto *stencil = info->pStencilAttachment; stencil && stencil->imageView) {
+        if (stencil->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ++stencil_load_clears;
+        if (stencil->storeOp == VK_ATTACHMENT_STORE_OP_NONE) ++stencil_none;
     }
 }
 // A Vulkan 1.2 device (RECOMP_VK_HIDE=Vulkan1.3) loads the extension commands instead of the linked ones.
@@ -346,7 +358,14 @@ extern "C" decltype(vkCmdClearDepthStencilImage) __real_vkCmdClearDepthStencilIm
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdClearDepthStencilImage(VkCommandBuffer cmd, VkImage image,
     VkImageLayout layout, const VkClearDepthStencilValue *value, uint32_t count, const VkImageSubresourceRange *ranges) {
     ++transfer_depth_clears;
+    last_clear_aspects = ranges[0].aspectMask;
     __real_vkCmdClearDepthStencilImage(cmd,image,layout,value,count,ranges);
+}
+extern "C" decltype(vkCmdClearColorImage) __real_vkCmdClearColorImage;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdClearColorImage(VkCommandBuffer cmd, VkImage image,
+    VkImageLayout layout, const VkClearColorValue *value, uint32_t count, const VkImageSubresourceRange *ranges) {
+    ++transfer_color_clears;
+    __real_vkCmdClearColorImage(cmd,image,layout,value,count,ranges);
 }
 extern "C" decltype(vkCmdResolveImage) __real_vkCmdResolveImage;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdResolveImage(VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout,
@@ -1034,7 +1053,223 @@ void tbdr_render_passes() {
 #endif
     assert(rec.readback(loaded) == texels);
     expect_rgba(rec.readback(resources.drawn_color(color)),green);
+    // Single-sample stores can be dropped at native size and on the scaled copy.
+#ifdef GX2_TEST_WRAP_PIPELINE
+    before = counts();
+#endif
+    draw(32);
+    raster.clear_color(color,0,0,clear_red);
+    draw(16);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(color_dropped_stores == before.drop_color + 1 && color_load_clears == before.load_color + 1);
+#endif
+    halves(rec.readback(resources.drawn_color(color)),green,red);
     std::printf("tbdr-render-passes: clears load in scopes, dead stores dropped, resolves inline\n");
+}
+
+void tbdr_extended() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    const auto draw = [&] { raster.draw(state,4,3,0,0,0,1); };
+    auto &cb = state.color_buffers[0];
+    constexpr std::array<uint8_t,4> green{0,255,0,255}, red{255,0,0,255};
+    constexpr float clear_red[]{1,0,0,1};
+
+    // No initial value is needed for a discarded plane. The second pass must preserve the first.
+    const auto fresh = resources.color(cb.surface,0,0,{},true).image;
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto discarded = color_discard_loads.load();
+#endif
+    draw();
+    raster.flush();
+    state.scissor[2] = 16;
+    draw();
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(color_discard_loads == discarded + 1);
+#endif
+    expect_rgba(rec.readback(fresh),green);
+    state.scissor[2] = 32;
+    state.depth_set = state.depth_test = true;
+    state.depth_write = false;
+    state.depth_func = VK_COMPARE_OP_ALWAYS;
+    auto &depth = state.depth_buffer.surface;
+    for (auto format : {0x11u,0x1cu}) {
+        depth = fixture_surface(format == 0x11 ? 0x30000 : 0x34000,format);
+        const auto image = resources.depth(depth).image;
+        const auto stencil = [&] { return rec.readback_plane(image,VK_IMAGE_ASPECT_STENCIL_BIT,0,0,1); };
+        const auto check_depth = [&] {
+            const auto plane = rec.readback_plane(image,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,4);
+            for (size_t i = 0; i < plane.size(); i += 4)
+                assert(std::abs(depth_value(image->format,plane.data()+i)-0.25f) < 1e-6f);
+        };
+        raster.clear_depth(depth,0,1,0x5a,3);
+        draw();
+        raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        const auto clears = transfer_depth_clears.load(), z = depth_load_clears.load(), s = stencil_load_clears.load();
+        const auto z_none = depth_none.load(), s_none = stencil_none.load(), ro = read_only_scopes.load();
+#endif
+        raster.clear_depth(depth,0,0.25f,0,1);
+        rec.finish(false);
+        draw();
+        raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(transfer_depth_clears == clears && depth_load_clears == z+1 && stencil_load_clears == s);
+        assert(depth_none == z_none && stencil_none == s_none+1);
+        assert(last_depth_layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL);
+#endif
+        assert(std::ranges::all_of(stencil(), [](uint8_t x) { return x == 0x5a; }));
+        check_depth();
+        draw();
+        raster.clear_depth(depth,0,0,0xa5,2);
+        draw();
+        raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(transfer_depth_clears == clears && depth_load_clears == z+1 && stencil_load_clears == s+1);
+        assert(depth_none == z_none+2 && stencil_none == s_none+2 && read_only_scopes == ro+1);
+        assert(last_depth_layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+#endif
+        check_depth();
+        assert(std::ranges::all_of(stencil(), [](uint8_t x) { return x == 0xa5; }));
+        raster.clear_depth(depth,0,1,0x33,2);
+        rec.finish(false);
+        raster.clear_depth(depth,0,1,0x44,2);
+        rec.abandon_acquire();
+        assert(std::ranges::all_of(stencil(), [](uint8_t x) { return x == 0x33; }));
+#ifdef GX2_TEST_WRAP_PIPELINE
+        assert(transfer_depth_clears == clears+1 && last_clear_aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
+#endif
+        check_depth();
+        // A write in the middle of an otherwise read-only scope must survive the final draw.
+        draw();
+        state.stencil_test = true;
+        state.stencil_front[1] = VK_STENCIL_OP_REPLACE;
+        state.stencil_front_mask[2] = 0x9c;
+        draw();
+        state.stencil_test = false;
+        draw();
+        raster.flush();
+        assert(std::ranges::all_of(stencil(), [](uint8_t x) { return x == 0x9c; }));
+        check_depth();
+    }
+
+    state.depth_set = state.depth_test = false;
+    cb.surface = fixture_surface(0x20000);
+    cb.surface.width = cb.surface.height = 64;
+    cb.surface.depth = cb.surface.mip_levels = 2;
+    cb.surface.dim = 5;
+    cb.surface.mipmaps = 0x29000;
+    gx2::calc_surface(cb.surface);
+    cb.view_mip = cb.view_first_slice = 1;
+    const auto array = resources.color(cb.surface,1,1).image;
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto scopes = render_scopes.load(), loads = color_load_clears.load(), drops = color_dropped_stores.load();
+    const auto transfers = transfer_color_clears.load();
+#endif
+    draw();
+    raster.clear_color(cb.surface,1,0,clear_red);
+    draw();
+    raster.clear_color(cb.surface,1,1,clear_red);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(render_scopes == scopes);
+#endif
+    state.scissor[2] = 16;
+    draw();
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(render_scopes == scopes+2 && color_load_clears == loads+2 && color_dropped_stores == drops+1);
+    assert(transfer_color_clears == transfers);
+#endif
+    expect_rgba(rec.readback_plane(array,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4),red);
+    const auto plane = rec.readback_plane(array,VK_IMAGE_ASPECT_COLOR_BIT,1,1,4);
+    for (size_t i = 0; i < plane.size(); i += 4) {
+        const auto &expected = i/4%32 < 16 ? green : red;
+        assert(std::equal(expected.begin(),expected.end(),plane.begin()+i));
+    }
+
+    cb.view_mip = cb.view_first_slice = 0;
+    for (uint32_t base : {0x1au,0x41au}) {
+        const auto surface = fixture_surface(base == 0x1a ? 0x40000 : 0x44000,base);
+        const auto image = resources.color(surface).image;
+        cb.surface = surface;
+        cb.surface.format = base ^ 0x400;
+        for (float c : {1.f,0.25f}) {
+            const std::array<float,4> rgba{c,0,0,0.5f};
+            auto reference = std::make_shared<Image>(device,image->info);
+            rec.clear(reference,rgba);
+            const auto expected = rec.readback_plane(reference,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+#ifdef GX2_TEST_WRAP_PIPELINE
+            const auto before = color_load_clears.load(), copies = transfer_color_clears.load();
+#endif
+            raster.clear_color(surface,0,0,rgba.data());
+            rec.finish(false);
+            draw();
+            raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+            assert(color_load_clears == before+(c == 1.f) && transfer_color_clears == copies+(c != 1.f));
+#endif
+            const auto pixels = rec.readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                if (i/4%32 >= 16) assert(!std::memcmp(pixels.data()+i,expected.data()+i,4));
+        }
+    }
+    // Alternate plain and comparison draws on the same read-only depth attachment.
+    cb.surface = fixture_surface(target);
+    depth = fixture_surface(0x30000,0x11);
+    state.depth_set = state.depth_test = true;
+    state.pixel_texture_set[0] = true;
+    state.pixel_samplers[0][0] = VK_COMPARE_OP_LESS << 26;
+    auto &tex = state.pixel_textures[0];
+    tex.surface = depth;
+    tex.view_num_mips = tex.view_num_slices = 1;
+    constexpr uint32_t shadow = 0x1a00;
+    gpu_word(shadow,2); gpu_word(shadow+4,1u<<23);
+    gpu_word(shadow+8,0); gpu_word(shadow+12,(0x28u<<23) | (1u<<21) | 0x688);
+    gpu_word(shadow+16,0x18); gpu_word(shadow+20,(0x688u<<9) | (0xfu<<28));
+    gpu_word(shadow+24,0x924u<<20); gpu_word(shadow+28,0);
+    const auto sample = [&] {
+        state.pixel_shader = shadow;
+        regs.ps_size = 32;
+        state.scissor[0] = 16;
+        draw();
+        state.scissor[0] = 0;
+        state.pixel_shader = ps;
+        regs.ps_size = 8;
+    };
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto feedback = feedback_scopes.load(), start = render_scopes.load();
+#endif
+    draw();
+    sample();
+    draw();
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    if (device.attachment_feedback_loop_dynamic)
+        assert(render_scopes == start+1 && feedback_scopes == feedback+1);
+#endif
+    const auto result = rec.readback(fresh);
+    for (size_t i = 0; i < result.size(); ++i) assert(result[i] == (i/4%32 < 16 ? green[i%4] : 255));
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto written = render_scopes.load();
+#endif
+    state.depth_write = true;
+    draw();
+    state.depth_write = false;
+    sample();
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(render_scopes == written+2);
+#endif
+    std::puts("tbdr-extended: aspect and layered loads, read-only stores, discarded loads, feedback and sRGB passed");
 }
 
 void inline_uniform_blocks() {
@@ -9781,6 +10016,14 @@ void stream_out_gpu_resident() {
         rec.take_activity();
         {
             NoReadbackScope no_readback;
+            auto independent = triangle_state(regs);
+            independent.scissor[2] = 16;
+            draw.scissor[0] = draw.scissor[2] = 16;
+#ifdef GX2_TEST_WRAP_PIPELINE
+            std::string order;
+            command_order = &order;
+#endif
+            raster.draw(independent,4,3,0,0,0,1);
             raster.draw(capture,4,3,0,0,0,1);
             const auto hashed = resources.geometry_stats().hashed_bytes;
             const auto slice = resources.geometry_data({output+4,40},std::as_bytes(std::span(ram+output+4,40)));
@@ -9788,6 +10031,13 @@ void stream_out_gpu_resident() {
             persistent = slice.buffer;
             raster.draw(draw,4,3,0,0,0,1);
             assert(resources.geometry_stats().hashed_bytes == hashed);
+            raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+            command_order = nullptr;
+            assert(order == "DR");
+#endif
+            draw.scissor[0] = 0;
+            draw.scissor[2] = 32;
             raster.draw(capture,4,3,0,0,0,1);
             draw.color_buffers[0].surface = appended;
             draw.attrib_buffers[0] = {stream.buffers[count-1].addr+52,48,16};
@@ -9836,6 +10086,45 @@ void stream_out_gpu_resident() {
         return resources.guest_page_table().range_has_flag(base,112,gx2::PageKind::StreamOut);
     };
     const uint32_t x = ld32(positions);
+    // Overwriting the exact bytes of a queued vertex fetch must wait until that draw has run.
+    capture_again();
+    const auto image = resources.color(draw.color_buffers[0].surface).image;
+    rec.clear(image,{1,0,0,1});
+    draw.attrib_buffers[0] = {output+4,48,16};
+#ifdef GX2_TEST_WRAP_PIPELINE
+    std::string order;
+    command_order = &order;
+#endif
+    raster.draw(draw,4,3,0,0,0,1);
+    stream.written[0] = 1;
+    capture.attrib_buffers[0] = {positions+0x100,24,8};
+    raster.draw(capture,4,3,0,0,0,1);
+    capture.attrib_buffers[0] = {positions,24,8};
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    command_order = nullptr;
+    assert(order == "RD");
+#endif
+    expect_rgba(rec.readback(image),{0,255,0,255});
+    rec.finish(true);
+    assert(!ld32(output+4));
+    // An input overlapping the queued render target keeps the dispatch behind its producer.
+    auto producer = triangle_state(regs);
+    capture.attrib_buffers[0] = {target,24,8};
+    stream.written[0] = 1;
+#ifdef GX2_TEST_WRAP_PIPELINE
+    order.clear();
+    command_order = &order;
+#endif
+    raster.draw(producer,4,3,0,0,0,1);
+    raster.draw(capture,4,3,0,0,0,1);
+    raster.flush();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    command_order = nullptr;
+    assert(order == "RD");
+#endif
+    rec.finish(true);
+    capture.attrib_buffers[0] = {positions,24,8};
     capture_again();
     assert(dirty(output));
     std::memset(ram+output+4,0x76,40);
@@ -12732,6 +13021,7 @@ int main(int argc, char **argv) {
             else if (name == "fragment-texture-slots") fragment_texture_slots();
             else if (name == "initial-color-clear") initial_color_clear();
             else if (name == "tbdr-render-passes") tbdr_render_passes();
+            else if (name == "tbdr-extended") tbdr_extended();
             else if (name == "inline-uniform-blocks") inline_uniform_blocks();
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();

@@ -754,17 +754,28 @@ struct AttachmentSet {
     VkExtent2D extent{UINT32_MAX, UINT32_MAX};
     uint32_t color_count{};
     bool depth_feedback{};
+    bool depth_writes{};
     // Draws go to copies of the attachments scaled by this (gx2_vk_scale.h).
     float scale = 1;
 };
 
 inline bool same_attachment_set(const AttachmentSet &a, const AttachmentSet &b) noexcept {
     if (a.color_count != b.color_count || a.depth.view != b.depth.view ||
-        a.depth_feedback != b.depth_feedback || a.scale != b.scale ||
+        (a.depth_feedback && b.depth_writes) || (b.depth_feedback && a.depth_writes) || a.scale != b.scale ||
         a.extent.width != b.extent.width || a.extent.height != b.extent.height) return false;
     for (unsigned slot = 0; slot < a.color_count; ++slot)
         if (a.colors[slot].view != b.colors[slot].view) return false;
     return true;
+}
+
+VkImageAspectFlags depth_stencil_writes(const DrawState &draw) {
+    const auto writes = [](const VkStencilOpState &s) {
+        return s.writeMask && (s.failOp != VK_STENCIL_OP_KEEP || s.passOp != VK_STENCIL_OP_KEEP ||
+                               s.depthFailOp != VK_STENCIL_OP_KEEP);
+    };
+    VkImageAspectFlags aspects = draw.depth_test && draw.depth_write ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
+    if (draw.stencil_test && (writes(draw.front) || writes(draw.back))) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    return aspects;
 }
 
 struct Packet {
@@ -1023,7 +1034,7 @@ uint32_t fetch_tail(const abi::FetchRecord &rec, uint32_t bytes) {
 void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const FetchInputs::Layout *layout,
                    const State &s, const auto &reflection, uint32_t max_vertex,
                    abi::PushConstants &push, uint32_t instances,
-                   std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch) {
+                   std::array<FetchRecCacheEntry, 128> &rec_cache, uint64_t dedup_epoch, auto &&fetch_buffer) {
     const size_t sem_count = reflection.attribute_semantics.size();
     const auto &direct = reflection.vertex_fetches;
     const size_t count = sem_count + direct.size();
@@ -1033,7 +1044,9 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     const uint64_t batch = resources.current_batch();
     FetchInputs::FastFetchEntry *fast_slot = nullptr;
     uint32_t fa0 = 0, fs0 = 0, fst0 = 0, fa1 = 0, fs1 = 0, fst1 = 0;
-    if (dedup_epoch && batch && layout && layout->code && !layout->any_instanced && layout->used_buf_count <= 2) {
+    // A cached address alone cannot tell a new draw batch which StreamOut ranges it reads.
+    if (dedup_epoch && batch && !resources.has_stream_outputs() && layout && layout->code &&
+        !layout->any_instanced && layout->used_buf_count <= 2) {
         if (layout->used_buf_count >= 1) {
             const auto &b0 = s.attrib_buffers[layout->used_bufs[0]];
             fa0 = b0.addr; fs0 = b0.size; fst0 = b0.stride;
@@ -1153,7 +1166,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     const bool preflight = resources.has_stream_outputs() && !std::has_single_bit(used_buffers);
     auto upload_buffer = [&](unsigned i) {
         GeometryKey key{s.attrib_buffers[i].addr & ~3u,uint32_t(spans[i].size())};
-        addresses[i] = abi::make_bda(resources.geometry_data(key,std::as_bytes(spans[i])).address);
+        addresses[i] = abi::make_bda(fetch_buffer(key,std::as_bytes(spans[i])).address);
     };
     for (uint16_t bm = used_buffers; bm; bm &= uint16_t(bm - 1)) {
         const unsigned i = std::countr_zero(bm);
@@ -1301,7 +1314,7 @@ bool draw_state(Device &dev, const State &s, VkExtent2D extent, VkFormat depth, 
         }
     }
     d.depth_test = s.depth_test;
-    d.depth_write = s.depth_write;
+    d.depth_write = s.depth_test && s.depth_write;
     d.depth_compare = VkCompareOp(s.depth_func & 7);
     d.stencil_test = s.stencil_test;
     d.front = stencil_state(s.stencil_front, s.stencil_front_mask);
@@ -1617,6 +1630,7 @@ struct Raster::Impl {
     std::shared_ptr<OcclusionCounter> occlusion_counter;
     unsigned open_queries{};
     std::vector<TextureSpan> pending_writes;
+    SmallVector<TextureSpan, 8> pending_stream_reads;
     // A copy, clear or resolve queued between draws. Clears and resolves cover one image plane.
     struct Crop {
         size_t before_draw;
@@ -1625,15 +1639,16 @@ struct Raster::Impl {
         VkImageSubresourceRange range{};
         VkClearValue value{};
         VkExtent2D size{};
+        float scale = 1;
     };
     std::vector<Crop> pending_crops;
     // flush() scratch: what each draw writes and samples, and the order the planner chose.
     std::vector<PlanDraw> plan_draws;
     std::vector<PlanCrop> plan_crops;
-    std::vector<const void *> plan_images;
+    std::vector<PlanAccess> plan_images;
     size_t plan_att_count{};
     Plan plan;
-    // Per Draws step: color attachments (bits 0-7) and depth (bit 8) whose stores are dead.
+    // Dead stores per step: colors (bits 0-7), depth (8) and stencil (9).
     std::vector<uint16_t> dead_stores;
     std::vector<const Crop *> step_resolves;
     std::vector<Resources::PixelCopy> crop_batch;
@@ -1663,6 +1678,7 @@ struct Raster::Impl {
         batch_draw_states.clear();
         pending_textures.clear();
         pending_writes.clear();
+        pending_stream_reads.clear();
         pending_writes_lo = UINT64_MAX;
         pending_writes_hi = 0;
         batch_images.clear();
@@ -2379,6 +2395,7 @@ struct Raster::Impl {
             }
         }
         bool active = false;
+        VkImageAspectFlags ds_writes = 0;
         std::array<const Packet::TextureUse *,abi::kPushTextureCount> pushed{};
         issue_tex_indices.clear();
         for (auto &draw : group) {
@@ -2394,6 +2411,7 @@ struct Raster::Impl {
             }
             if (!draw.ready) continue;
             active = true;
+            if (att.depth.image) ds_writes |= depth_stencil_writes(draw_states[draw.dynamic_idx]);
             // Each descriptor slot identifies a particular image view and layout.
             for (uint32_t ti = draw.tex_first, te = draw.tex_first + draw.tex_count; ti < te; ++ti) {
                 const auto &t = all_textures[ti];
@@ -2448,8 +2466,6 @@ struct Raster::Impl {
         for (unsigned i = 0; i < att.color_count; ++i) {
             auto &color = colors[i];
             color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             color.storeOp = dead & (1u << i) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
             const auto &v = att.colors[i];
             if (!v.image) continue;
@@ -2464,37 +2480,25 @@ struct Raster::Impl {
                 r.queue_image_access(op->to, plane, color.resolveImageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             }
-            const bool full = v.format == image->format && rendering.renderArea.extent.width == image->extent.width &&
-                rendering.renderArea.extent.height == image->extent.height;
-            r.queue_image_access(image, v.range, color.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, full ? &color : nullptr);
+            r.queue_attachment(image, v.range, rendering.renderArea.extent, v.format, color);
         }
         rendering.colorAttachmentCount = att.color_count;
         rendering.pColorAttachments = colors.data();
-        VkRenderingAttachmentInfo ds{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, stencil = depth;
         if (att.depth.image) {
             const auto [image, view] = target(att.depth);
-            ds.imageView = view;
-            ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            if (att.depth_feedback) {
-                ds.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-                ds.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
-                r.queue_image_access(images[att.depth.batch_idx], att.depth.range, ds.imageLayout,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                        depth_feedback_stages,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            } else {
-                ds.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                ds.storeOp = dead & 0x100 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-                const bool full = att.depth.format == image->format && rendering.renderArea.extent.width == image->extent.width &&
-                    rendering.renderArea.extent.height == image->extent.height;
-                r.queue_image_access(image, att.depth.range, ds.imageLayout,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    full ? &ds : nullptr);
-            }
-            rendering.pDepthAttachment = &ds;
-            if (image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.pStencilAttachment = &ds;
+            const auto store = [&](VkImageAspectFlagBits aspect, uint16_t bit) {
+                if (!(ds_writes & aspect)) return VK_ATTACHMENT_STORE_OP_NONE;
+                return dead & bit ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+            };
+            depth.imageView = stencil.imageView = view;
+            depth.storeOp = store(VK_IMAGE_ASPECT_DEPTH_BIT, 0x100);
+            stencil.storeOp = store(VK_IMAGE_ASPECT_STENCIL_BIT, 0x200);
+            const bool has_stencil = image->info.aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
+            r.queue_attachment(image, att.depth.range, rendering.renderArea.extent, att.depth.format,
+                               depth, has_stencil ? &stencil : nullptr, depth_feedback_stages);
+            rendering.pDepthAttachment = &depth;
+            if (has_stencil) rendering.pStencilAttachment = &stencil;
         }
         r.flush_barriers();
         auto cmd = r.commands();
@@ -2583,7 +2587,9 @@ struct Raster::Impl {
         if (att.scale != 1) {
             for (unsigned i = 0; i < att.color_count; ++i)
                 if (att.colors[i].image) scaled_drawn(images[att.colors[i].batch_idx], att.colors[i].range);
-            if (att.depth.image) scaled_drawn(images[att.depth.batch_idx], att.depth.range);
+            if (att.depth.image && (ds_writes || depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                (rendering.pStencilAttachment && stencil.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)))
+                scaled_drawn(images[att.depth.batch_idx], att.depth.range);
         }
     }
     // Texture uploads and descriptor pressure can flush while a draw is still collecting textures.
@@ -2594,7 +2600,10 @@ struct Raster::Impl {
         const size_t first = last.tex_first + last.tex_count;
         flush(first);
     }
-    // Crops are ordered only against the images draws write and sample, including scaled copies.
+    static PlanAccess access(const Image *image, const VkImageSubresourceRange &range) {
+        return {image, range.aspectMask, range.baseMipLevel, range.baseArrayLayer, range.levelCount, range.layerCount};
+    }
+    // Include both names of a scaled target when ordering reads against writes.
     void plan_batch(std::span<const Packet> group, std::span<const Crop> crops,
                     std::span<const AttachmentSet> attachments, std::span<const Packet::TextureUse> textures,
                     std::span<const ImagePtr> images) {
@@ -2602,7 +2611,6 @@ struct Raster::Impl {
         plan_crops.clear();
         plan_images.clear();
         plan_att_count = 0;
-        for (const auto &crop : crops) plan_crops.push_back({crop.before_draw, crop.from.get(), crop.to.get(), crop.kind});
         if (crops.empty()) {
             for (const auto &draw : group) plan_draws.push_back({draw.attachment_idx, {}, {}});
             return plan_submission(plan_draws, plan_crops, plan);
@@ -2610,21 +2618,34 @@ struct Raster::Impl {
         // Spans point into plan_images, so it must not grow past this.
         size_t texture_reads = 0;
         for (const auto &draw : group) texture_reads += draw.tex_count;
-        plan_images.reserve(attachments.size() * 18 + texture_reads * 3);
+        plan_images.reserve(attachments.size() * 18 + texture_reads * 3 + crops.size());
         const size_t plan_images_cap = plan_images.capacity();
-        const auto add = [this](const ImagePtr &image) {
-            plan_images.push_back(image.get());
-            if (image->scaled) plan_images.push_back(image->scaled->image.get());
+        const auto add = [&](const RawView &view) {
+            const auto &image = images[view.batch_idx];
+            plan_images.push_back(access(image.get(), view.range));
+            if (image->scaled) plan_images.push_back(access(image->scaled->image.get(), view.range));
+            if (view.image != image.get()) plan_images.push_back(access(view.image, view.range));
         };
         const auto since = [this](size_t first) {
-            return std::span<const void *const>(plan_images.data() + first, plan_images.size() - first);
+            return std::span<const PlanAccess>(plan_images).subspan(first);
         };
+        for (const auto &crop : crops) {
+            PlanCrop op{crop.before_draw, crop.from.get(), crop.to.get(), crop.kind};
+            if (crop.kind == PlanCrop::Kind::Clear) {
+                op.to = access(crop.to.get(), crop.range);
+                if (crop.to->scaled) {
+                    plan_images.push_back(access(crop.to->scaled->image.get(), crop.range));
+                    op.writes = since(plan_images.size() - 1);
+                }
+            }
+            plan_crops.push_back(op);
+        }
         // Attachment writes, one run per attachment set; the draws share them.
         for (const auto &att : attachments) {
             const size_t first = plan_images.size();
             for (unsigned i = 0; i < att.color_count; ++i)
-                if (att.colors[i].image) add(images[att.colors[i].batch_idx]);
-            if (att.depth.image) add(images[att.depth.batch_idx]);
+                if (att.colors[i].image) add(att.colors[i]);
+            if (att.depth.image) add(att.depth);
             plan_draws.push_back({0, since(first), {}});
         }
         const size_t att_count = plan_att_count = plan_draws.size();
@@ -2632,8 +2653,7 @@ struct Raster::Impl {
             const size_t first = plan_images.size();
             for (uint32_t t = draw.tex_first; t < draw.tex_first + draw.tex_count; ++t) {
                 const auto &view = textures[t].view;
-                add(images[view.batch_idx]);
-                if (view.image != images[view.batch_idx].get()) plan_images.push_back(view.image);
+                add(view);
             }
             plan_draws.push_back({draw.attachment_idx, plan_draws[draw.attachment_idx].writes, since(first)});
         }
@@ -2659,27 +2679,30 @@ struct Raster::Impl {
             if (att.colors[i].image == op.from.get()) return int(i);
         return -1;
     }
-    // Only a native single-plane attachment can drop its store; the clear the plan found replaces all of it.
-    void find_dead_stores(const Plan &steps, std::span<const Crop> crops, std::span<const AttachmentSet> attachments,
-                          std::span<const ImagePtr> images) {
+    void find_dead_stores(const Plan &steps, std::span<const Crop> crops, std::span<const AttachmentSet> attachments) {
         dead_stores.assign(steps.steps.size(), 0);
         if (std::ranges::none_of(crops, [](const Crop &op) { return op.kind == PlanCrop::Kind::Clear; })) return;
         const auto draws = std::span<const PlanDraw>(plan_draws).subspan(plan_att_count);
-        const auto dead = [&](size_t step, const ImagePtr &image) {
-            const auto &i = image->info;
-            return !image->scaled && i.mips == 1 && i.layers == 1 && plan_discards(steps, draws, plan_crops, step, image.get());
+        const auto dead = [&](size_t step, const RawView &view, VkImageAspectFlagBits aspect) {
+            if (!(view.range.aspectMask & aspect)) return false;
+            auto plane = access(view.image, view.range);
+            plane.aspects = aspect;
+            if (!plan_discards(steps, draws, plan_crops, step, plane)) return false;
+            if (!view.image->scaled) return true;
+            plane.image = view.image->scaled->image.get();
+            return plan_discards(steps, draws, plan_crops, step, plane);
         };
         for (size_t k = 0; k < steps.steps.size(); ++k) {
             const auto &step = steps.steps[k];
             if (step.kind != PlanStep::Kind::Draws) continue;
             const auto &att = attachments[step.attachment_idx];
-            if (att.scale != 1) continue;
             for (unsigned i = 0; i < att.color_count; ++i) {
                 const auto &v = att.colors[i];
-                if (v.image && v.image->info.samples != VK_SAMPLE_COUNT_1_BIT && dead(k, images[v.batch_idx]))
+                if (v.image && dead(k, v, VK_IMAGE_ASPECT_COLOR_BIT))
                     dead_stores[k] |= uint16_t(1u << i);
             }
-            if (att.depth.image && !att.depth_feedback && dead(k, images[att.depth.batch_idx])) dead_stores[k] |= 0x100;
+            if (dead(k, att.depth, VK_IMAGE_ASPECT_DEPTH_BIT)) dead_stores[k] |= 0x100;
+            if (dead(k, att.depth, VK_IMAGE_ASPECT_STENCIL_BIT)) dead_stores[k] |= 0x200;
         }
     }
     void run_crops(const Plan &steps, const PlanStep &step, std::span<const Crop> crops) {
@@ -2698,7 +2721,7 @@ struct Raster::Impl {
                 continue;
             }
             copy_queued();
-            if (op.kind == PlanCrop::Kind::Clear) r.clear_image(op.to, op.range, op.value);
+            if (op.kind == PlanCrop::Kind::Clear) clear_target(op.to, op.range, op.value, op.scale);
             else r.resolve_color(op.from, op.to, op.size);
         }
         copy_queued();
@@ -2717,6 +2740,7 @@ struct Raster::Impl {
         auto owners = std::move(batch_owners);
         auto futures = std::move(batch_futures);
         pending_writes.clear();
+        pending_stream_reads.clear();
         pending_writes_lo = UINT64_MAX;
         pending_writes_hi = 0;
         last_dynamic_idx = UINT16_MAX;
@@ -2727,7 +2751,7 @@ struct Raster::Impl {
         if (!textures.empty()) resources.retain_samplers();
         plan_batch(group, crops, attachments, textures, images);
         auto steps = std::move(plan);
-        find_dead_stores(steps, crops, attachments, images);
+        find_dead_stores(steps, crops, attachments);
         auto dead = std::move(dead_stores);
         auto resolves = std::move(step_resolves);
         for (size_t k = 0; k < steps.steps.size(); ++k) {
@@ -2869,15 +2893,14 @@ struct Raster::Impl {
             harvest(UINT64_MAX);
         }
     }
+    bool reads_pending(TextureSpan read) const {
+        if (!read.size || uint64_t(read.addr) + read.size <= pending_writes_lo || read.addr >= pending_writes_hi)
+            return false;
+        return std::ranges::any_of(pending_writes, [&](auto write) { return overlaps(read, write); });
+    }
     bool samples_pending(const Surface &surface) const {
-        if (pending_writes.empty()) return false;
-        for (auto read : surface_spans(surface)) {
-            if (!read.size || uint64_t(read.addr) + read.size <= pending_writes_lo || read.addr >= pending_writes_hi)
-                continue;
-            for (auto write : pending_writes)
-                if (overlaps(read, write)) return true;
-        }
-        return false;
+        return !pending_writes.empty() &&
+            std::ranges::any_of(surface_spans(surface), [&](auto read) { return reads_pending(read); });
     }
     // Without VK_EXT_depth_range_unrestricted a D32F image clamps the guest's float depths to [0, 1], so the
     // shader compares the texels of the color view itself.
@@ -3626,9 +3649,23 @@ struct Raster::Impl {
                 ranges[i] = {uint32_t(address),4*span};
                 target.guest_address[i] = stream.buffers[i].addr;
             }
-            flush();
             const bool resident = !host_only && target.stride == plan.stride &&
                 std::ranges::none_of(ranges,[&](auto span) { return span.size && resources.stream_target_overlap(span); });
+            const auto overwrites_fetch = [&] {
+                if (pending_stream_reads.empty()) return false;
+                for (size_t i = 0; i < ranges.size(); ++i) {
+                    if (!ranges[i].size) continue;
+                    const auto output = resources.stream_write_span(stream.buffers[i], ranges[i]);
+                    for (auto read : pending_stream_reads)
+                        if (overlaps(output, read)) return true;
+                }
+                return false;
+            };
+            const auto samples_target = [&](const auto &use) {
+                return s.vertex_texture_set[use.texture_unit] && samples_pending(s.vertex_textures[use.texture_unit].surface);
+            };
+            if (!resident || (!pending.empty() && (overwrites_fetch() ||
+                std::ranges::any_of(kernel.recipe.textures, samples_target)))) flush();
             if (!resident) resources.materialize_stream(ranges);
             if (regs.ring_stage == RingStage::Geometry && !ring.owner) {
                 const auto &input = s.vertex_blocks[15];
@@ -3652,18 +3689,22 @@ struct Raster::Impl {
             (void)r.commands();
             sync_cb_caches(r.graphics_state_epoch(), resources.current_batch());
             const bool cap_soft = texture_records(s,true,kernel.recipe.textures,empty_att,vs_tex_records,capture_textures,false,&capture_images);
-            for (const auto &texture : capture_textures) {
-                r.queue_image_access(capture_images[texture.view.batch_idx],texture.view.range,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-            r.flush_barriers();
             abi::PushConstants push{};
             abi::StageData cap_stage{};
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
             const auto *layout = kernel.attribute_semantics.empty() ? nullptr :
                 fetch_inputs.decode(s,shader_bytes,resources.current_batch());
-            fetch_records(r,resources,fetch_inputs,layout,s,kernel,max_vertex,push,first_instance+instances,fetch_rec_cache,0);
+            fetch_records(r,resources,fetch_inputs,layout,s,kernel,max_vertex,push,first_instance+instances,fetch_rec_cache,0,
+                          [&](const GeometryKey &key, auto bytes) {
+                              if (reads_pending({key.address,key.size})) flush();
+                              return resources.geometry_data(key,bytes);
+                          });
+            for (const auto &texture : capture_textures) {
+                r.queue_image_access(capture_images[texture.view.batch_idx],texture.view.range,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            r.flush_barriers();
             if (ring.owner) r.retain(ring.owner);
             push.compute_stage = stage(s,true,kernel.caps,cap_stage,vs_tex_records,cap_soft,ring.slice.address);
             auto in = r.upload_data(std::as_bytes(std::span(inputs)),16);
@@ -3934,34 +3975,28 @@ struct Raster::Impl {
         if (surface.mipmap_size.raw) note_pending_write(TextureSpan{surface.mipmaps, surface.mipmap_size});
     }
     std::function<void()> flush_first() { return [this] { flush(); }; }
-    ImagePtr clear_target(const TextureView &view, bool discard) {
-        const auto scale = render_scale();
-        const auto mip = view.range.baseMipLevel;
-        const VkExtent2D extent{view.image->extent.width >> mip, view.image->extent.height >> mip};
-        if (!scale_size(extent, scale) || !scales(device, *view.image, scale)) return view.image;
-        auto copy = scaled_target(device, r, view.image, view.range, scale, discard);
-        scaled_drawn(view.image, view.range);
-        return copy;
+    void clear_target(const ImagePtr &image, VkImageSubresourceRange range, const VkClearValue &value, float scale) {
+        const auto mip = range.baseMipLevel;
+        const VkExtent2D extent{image->extent.width >> mip, image->extent.height >> mip};
+        if (!scale_size(extent, scale) || !scales(device, *image, scale)) return r.clear_image(image, range, value);
+        auto copy = scaled_target(device, r, image, range, scale, range.aspectMask == image->info.aspects);
+        r.clear_image(copy, range, value);
+        scaled_drawn(image, range);
     }
-    // A full clear of a single-plane native image waits in the batch, after the draws queued before it.
+    // Choose the scaled destination in plan order, after any earlier draws to the native target.
     void clear(const ImagePtr &image, const VkImageSubresourceRange &range, const VkClearValue &value,
                const Surface &surface) {
         previous.source = nullptr;
-        const auto &i = image->info;
-        if (!pending.empty() && !image->scaled && i.mips == 1 && i.layers == 1 && range.aspectMask == i.aspects) {
-            pending_crops.push_back({pending.size(), nullptr, image, PlanCrop::Kind::Clear, range, value});
+        const auto scale = render_scale();
+        if (!pending.empty()) {
+            pending_crops.push_back({pending.size(), nullptr, image, PlanCrop::Kind::Clear, range, value, {}, scale});
             note_pending_write(surface);
             return;
         }
-        flush();
-        r.clear_image(image, range, value);
+        clear_target(image, range, value, scale);
     }
-    // At other render scales the target lookup can record scaled copies, so earlier draws go first.
     void clear_color(const Surface &surface, uint32_t mip, uint32_t layer, const float rgba[4]) {
-        const bool batch = render_scale() == 1;
-        if (!batch) flush();
-        auto target = resources.color(surface, mip, layer, batch ? flush_first() : std::function<void()>{}, true);
-        auto image = clear_target(target, true);
+        auto target = resources.color(surface, mip, layer, flush_first(), true);
         VkClearValue value{};
         for (unsigned n = 0; n < 4; ++n) {
             switch (numeric_class(target.image->format)) {
@@ -3970,25 +4005,22 @@ struct Raster::Impl {
             case abi::NumericClass::SInt: value.color.int32[n] = static_cast<int32_t>(rgba[n]); break;
             }
         }
-        clear(image, target.range, value, surface);
+        clear(target.image, target.range, value, surface);
         resources.written(surface, mip, layer);
     }
     void clear_depth(const Surface &surface, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) {
-        const bool batch = render_scale() == 1;
-        if (!batch) flush();
         auto layout = surface;
         if (!(resources.supported_samples(resources.depth_format(layout.format), VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &
               (1u << std::min(uint32_t(layout.aa), 3u)))) layout.aa = 0;
         const uint32_t base_fmt = layout.format & 63;
         const bool full_clear = (mode & 3) == 3 || ((mode & 1) && (base_fmt == 5 || base_fmt == 0x0E));
-        auto view = resources.depth(layout, layer, batch ? flush_first() : std::function<void()>{}, full_clear);
-        auto image = clear_target(view, (mode & 3) == 3);
+        auto view = resources.depth(layout, layer, flush_first(), full_clear);
         view.range.aspectMask = (((mode & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mode & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) &
-            image->info.aspects;
+            view.image->info.aspects;
         if (!view.range.aspectMask) return;
         VkClearValue value{};
         value.depthStencil = {std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f), stencil};
-        clear(image, view.range, value, surface);
+        clear(view.image, view.range, value, surface);
         resources.written(surface, 0, layer, true);
     }
     // A resolve of a native multisampled target into a same-format plane waits in the batch.
@@ -4283,11 +4315,7 @@ struct Raster::Impl {
             }
             std::copy_n(vs.viewport, 4, prepared.viewport);
             std::copy_n(vs.alpha, 4, prepared.alpha);
-            const auto writes = [](const VkStencilOpState &stencil) {
-                return stencil.writeMask && (stencil.failOp || stencil.passOp || stencil.depthFailOp);
-            };
-            prepared.depth_writes = att.depth.image && ((dyn.depth_test && dyn.depth_write) ||
-                (dyn.stencil_test && (writes(dyn.front) || writes(dyn.back))));
+            prepared.depth_writes = att.depth.image && depth_stencil_writes(dyn);
         } else {
             std::copy_n(prepared.viewport, 4, vs.viewport);
             std::copy_n(prepared.alpha, 4, vs.alpha);
@@ -4427,17 +4455,28 @@ struct Raster::Impl {
             push.fetch_record_count = previous.fetch_count;
         } else {
             fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,
-                          fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch());
+                          fetch_rec_cache,stage_dedup_epoch + resources.stream_out_epoch(),
+                          [&](const GeometryKey &key, auto bytes) {
+                              bool resident;
+                              auto slice = resources.geometry_data(key,bytes,&resident);
+                              const TextureSpan span{key.address,key.size};
+                              if (resident && std::ranges::none_of(pending_stream_reads, [&](auto read) {
+                                  return read.addr == span.addr && read.size == span.size;
+                              })) pending_stream_reads.emplace_back(span);
+                              return slice;
+                          });
         }
         if (index_batch != batch_retain_epoch || index_epoch != r.upload_epoch()) index = bind_indices();
         const bool same_feedback = att.depth_feedback == (depth_feedback_aspects != 0);
         att.depth_feedback = depth_feedback_aspects != 0;
+        att.depth_writes = depth_writes;
         if (!reuse_targets || !same_feedback)
             att.scale = scale != 1 && scales_attachments(att, scale) ? scale : 1;
         if (att.scale != 1) ps.viewport[0] = ps.viewport[1] = 1 / att.scale;
         const uint32_t tex_count = uint32_t(vs_tex_records.size() + ps_tex_records.size());
         const uint32_t tex_first = share_range ? old_first : uint32_t(pending_textures.size()) - tex_count;
-        const bool same_att = reuse_targets && same_feedback && previous.retain == batch_retain_epoch;
+        const bool same_att = reuse_targets && same_feedback && previous.retain == batch_retain_epoch &&
+                              !(depth_writes && batch_attachments.back().depth_feedback);
         uint16_t att_idx;
         if (same_att) {
             att_idx = pending.back().attachment_idx;
@@ -4451,6 +4490,8 @@ struct Raster::Impl {
             att_idx = uint16_t(batch_attachments.size());
             batch_attachments.push_back(att);
         }
+        batch_attachments[att_idx].depth_feedback |= att.depth_feedback;
+        batch_attachments[att_idx].depth_writes |= depth_writes;
         uint16_t dyn_idx, back_dyn_idx = UINT16_MAX;
         if (reuse_draw && same_att && dyn.feedback_aspects == depth_feedback_aspects) {
             dyn_idx = pending.back().dynamic_idx;

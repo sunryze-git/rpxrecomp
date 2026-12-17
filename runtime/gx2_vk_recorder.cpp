@@ -250,6 +250,15 @@ VkImageView Image::subview(VkFormat fmt, VkImageViewType type, VkImageSubresourc
     return result;
 }
 
+void Image::initialize_clear(const VkClearValue &value, size_t discard) {
+    for (size_t i = 0; i < committed.size(); ++i) {
+        if (i == discard) continue;
+        committed[i].clear_aspects = info.aspects;
+        committed[i].clear = value;
+        ++writes[i];
+    }
+}
+
 Image::~Image() {
     for (auto &v : views) {
         for (auto *slot : {&v.slots.read, &v.slots.depth, &v.slots.feedback, &v.slots.general})
@@ -268,7 +277,7 @@ struct Recorder::Slot {
     std::unique_ptr<Chunk> timing_results;
     bool timing_recorded{};
     uint64_t submitted{};
-    struct Use { Image::State state; bool changed = false; };
+    struct Use { Image::State state; bool changed{}, loaded{}; };
     struct SlotImage {
         ImagePtr image;
         explicit SlotImage(const ImagePtr &owner) : image(owner) { ++image->active_slots; }
@@ -278,9 +287,18 @@ struct Recorder::Slot {
         SlotImage &operator=(const SlotImage &) = delete;
         Use single{};
         std::span<Use> states;
-        std::span<uint8_t> loaded;
-        bool single_loaded{};
         bool dirty{};
+        Use &load(FrameArena &arena, size_t idx) {
+            const size_t total = image->committed.size();
+            if (total > 1 && states.empty()) states = arena.span<Use>(total);
+            auto &use = total == 1 ? single : states[idx];
+            if (!use.loaded) {
+                std::lock_guard guard(image->lock);
+                use.state = image->committed[idx];
+                use.loaded = true;
+            }
+            return use;
+        }
     };
     FrameArena arena;
     FlatMap<Image *,SlotImage> images;
@@ -295,7 +313,6 @@ struct Recorder::Slot {
     std::vector<std::shared_ptr<void>> resources;
     FlatSet<const void *> retained;
     std::vector<VkImageMemoryBarrier2> pending_barriers;
-    std::vector<std::pair<ImagePtr, VkClearValue>> deferred_clears;
     bool graphics_bindless_bound{};
     bool compute_bindless_bound{};
     std::shared_ptr<uint64_t> receipt;
@@ -307,7 +324,6 @@ struct Recorder::Slot {
         resources.reserve(32);
         retained.reserve(32);
         pending_barriers.reserve(16);
-        deferred_clears.reserve(8);
         scaled.reserve(8);
     }
     void release_resources() {
@@ -527,7 +543,6 @@ void Recorder::discard() noexcept {
         frames[index]->receipt.reset();
         frames[index]->descriptors.clear();
         frames[index]->pending_barriers.clear();
-        frames[index]->deferred_clears.clear();
         frames[index]->release_resources();
         ++gfx_state_epoch;
         if (discard_draws) discard_draws();
@@ -556,7 +571,6 @@ Recorder::Slot &Recorder::prepare() {
         slot.submitted = 0;
         slot.release_resources();
         slot.pending_barriers.clear();
-        slot.deferred_clears.clear();
         slot.graphics_bindless_bound = false;
         slot.compute_bindless_bound = false;
         slot.descriptors.clear();
@@ -595,43 +609,12 @@ void Recorder::validate(const ImagePtr &image) const {
 }
 
 bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage,
-                          VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index,
-                          VkRenderingAttachmentInfo *full_attachment) {
+                          VkAccessFlags2 access, VkImageMemoryBarrier2 &barrier, uint32_t mip, uint32_t layer_index) {
     Slot &slot = begin();
     auto &entry = slot.images.try_emplace(image.get(),image).first->second;
-    const size_t total = size_t(image->info.mips) * image->info.layers;
     const size_t idx = size_t(layer_index) * image->info.mips + mip;
-    Slot::Use *use_ptr;
-    if (total == 1) {
-        if (!entry.single_loaded) {
-            std::lock_guard guard(image->lock);
-            entry.single.state = image->committed[0];
-            entry.single_loaded = true;
-        }
-        use_ptr = &entry.single;
-    } else {
-        if (entry.states.empty()) {
-            entry.states = slot.arena.span<Slot::Use>(total);
-            entry.loaded = slot.arena.span<uint8_t>(total);
-        }
-        if (!entry.loaded[idx]) {
-            std::lock_guard guard(image->lock);
-            entry.states[idx].state = image->committed[idx];
-            entry.loaded[idx] = 1;
-        }
-        use_ptr = &entry.states[idx];
-    }
-    auto &use = *use_ptr;
-    std::optional<VkClearValue> clear;
-    if (total == 1 && !slot.deferred_clears.empty()) {
-        auto it = std::ranges::find(slot.deferred_clears, image.get(), [](const auto &c) { return c.first.get(); });
-        if (it != slot.deferred_clears.end()) {
-            clear = it->second;
-            slot.deferred_clears.erase(it);
-            // A barrier queued for an earlier use must reach the image before the clear's own.
-            flush_barriers();
-        }
-    }
+    auto &use = entry.load(slot.arena, idx);
+    const auto clear = use.state.clear_aspects;
     // Track read stages/accesses without over-scoping to ALL_COMMANDS / MEMORY_READ.
     // On the first read after a write, make the write available and visible to the exact consumer
     // stage/access, recording avail_stage. A later read by another stage in the same layout emits a
@@ -681,13 +664,8 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image->handle;
     barrier.subresourceRange = {image->info.aspects, mip, 1, layer_index, 1};
-    // The recorded layout also tracks the initial clear across a discarded command buffer.
-    if (!clear && barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && total == 1) clear = image->initial_clear;
-    if (clear && full_attachment) {
-        full_attachment->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        full_attachment->clearValue = *clear;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    } else if (clear) {
+    if (clear) {
+        flush_barriers();
         auto prepare = barrier;
         prepare.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         prepare.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
@@ -696,16 +674,17 @@ bool Recorder::transition(const ImagePtr &image, VkImageLayout layout, VkPipelin
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &prepare;
         device.cmd_pipeline_barrier2(slot.commands, &dep);
-        if (image->info.aspects & VK_IMAGE_ASPECT_COLOR_BIT)
-            vkCmdClearColorImage(slot.commands, image->handle, prepare.newLayout, &clear->color, 1, &prepare.subresourceRange);
+        auto range = prepare.subresourceRange;
+        range.aspectMask = clear;
+        if (clear & VK_IMAGE_ASPECT_COLOR_BIT)
+            vkCmdClearColorImage(slot.commands, image->handle, prepare.newLayout, &use.state.clear.color, 1, &range);
         else
-            vkCmdClearDepthStencilImage(slot.commands, image->handle, prepare.newLayout, &clear->depthStencil, 1,
-                                        &prepare.subresourceRange);
+            vkCmdClearDepthStencilImage(slot.commands, image->handle, prepare.newLayout, &use.state.clear.depthStencil, 1, &range);
         barrier.oldLayout = prepare.newLayout;
         barrier.srcStageMask = prepare.dstStageMask;
         barrier.srcAccessMask = prepare.dstAccessMask;
     }
-    use.state = {layout, stage, access, stage};
+    use.state = {.layout = layout, .stage = stage, .access = access, .avail_stage = stage};
     use.changed = true;
     entry.dirty = true;
     return true;
@@ -744,24 +723,139 @@ void Recorder::clear(const ImagePtr &image, const std::array<float, 4> &rgba) tr
     throw;
 }
 
-void Recorder::record_clear(const ImagePtr &image, VkImageSubresourceRange range, const VkClearValue &value) {
-    image_access(image, range, dst, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
-        vkCmdClearColorImage(commands(), image->handle, dst, &value.color, 1, &range);
-    else
-        vkCmdClearDepthStencilImage(commands(), image->handle, dst, &value.depthStencil, 1, &range);
+static void validate_range(const ImageInfo &i, VkImageSubresourceRange range) {
+    if (!range.aspectMask || (range.aspectMask & ~i.aspects) || !range.levelCount || !range.layerCount ||
+        range.baseMipLevel >= i.mips || range.levelCount > i.mips - range.baseMipLevel ||
+        range.baseArrayLayer >= i.layers || range.layerCount > i.layers - range.baseArrayLayer)
+        throw std::invalid_argument("invalid guest image subresource range");
 }
 
 void Recorder::clear_image(const ImagePtr &image, VkImageSubresourceRange range, const VkClearValue &value) try {
     validate(image);
-    const auto &i = image->info;
-    if (i.mips != 1 || i.layers != 1 || i.type == VK_IMAGE_VIEW_TYPE_3D || range.aspectMask != i.aspects ||
-        image->scaled) return record_clear(image, range, value);
-    auto &clears = begin().deferred_clears;
-    ++image->writes[0];
-    auto it = std::ranges::find(clears, image.get(), [](const auto &c) { return c.first.get(); });
-    if (it != clears.end()) it->second = value;
-    else clears.emplace_back(image, value);
+    validate_range(image->info, range);
+    if (image->scaled) {
+        settle_scaled(*this, image);
+        preserve_scaled(image);
+    }
+    auto &slot = begin();
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
+    for (uint32_t n = 0; n < range.layerCount; ++n) {
+        for (uint32_t m = 0; m < range.levelCount; ++m) {
+            const size_t idx = size_t(range.baseArrayLayer + n) * image->info.mips + range.baseMipLevel + m;
+            auto &use = entry.load(slot.arena, idx);
+            auto &clear = use.state.clear;
+            if (range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) clear.color = value.color;
+            if (range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) clear.depthStencil.depth = value.depthStencil.depth;
+            if (range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) clear.depthStencil.stencil = value.depthStencil.stencil;
+            use.state.clear_aspects |= range.aspectMask;
+            use.changed = entry.dirty = true;
+            ++image->writes[idx];
+        }
+    }
+} catch (const Error &) {
+    discard();
+    throw;
+}
+
+void Recorder::discard_plane(const ImagePtr &image, uint32_t mip, uint32_t layer) try {
+    validate(image);
+    validate_range(image->info, {image->info.aspects, mip, 1, layer, 1});
+    const size_t idx = size_t(layer) * image->info.mips + mip;
+    if (image->scaled) {
+        preserve_scaled(image);
+        image->scaled->newer[idx] = 0;
+    }
+    auto &slot = begin();
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
+    auto &use = entry.load(slot.arena, idx);
+    // Discard contents, but still order the next access after previous users.
+    use.state.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    use.state.clear_aspects = 0;
+    use.changed = entry.dirty = true;
+    ++image->writes[idx];
+} catch (const Error &) {
+    discard();
+    throw;
+}
+
+std::optional<VkClearValue> Recorder::pending_clear(const ImagePtr &image, uint32_t mip, uint32_t layer) try {
+    validate(image);
+    validate_range(image->info, {image->info.aspects, mip, 1, layer, 1});
+    auto &slot = begin();
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
+    const auto &state = entry.load(slot.arena, size_t(layer) * image->info.mips + mip).state;
+    if (state.clear_aspects == image->info.aspects) return state.clear;
+    return {};
+} catch (const Error &) {
+    discard();
+    throw;
+}
+
+void Recorder::queue_attachment(const ImagePtr &image, VkImageSubresourceRange range, VkExtent2D area,
+                                VkFormat format, VkRenderingAttachmentInfo &attachment,
+                                VkRenderingAttachmentInfo *stencil, VkPipelineStageFlags2 feedback) try {
+    validate(image);
+    validate_range(image->info, range);
+    assert(range.levelCount == 1 && range.layerCount == 1 && range.aspectMask == image->info.aspects);
+    if (image->scaled) settle_scaled(*this, image);
+    auto &slot = begin();
+    auto &entry = slot.images.try_emplace(image.get(),image).first->second;
+    const auto mip = range.baseMipLevel;
+    auto &state = entry.load(slot.arena, size_t(range.baseArrayLayer) * image->info.mips + mip).state;
+    const bool color = range.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool full = area.width == std::max(1u, image->extent.width >> mip) &&
+                      area.height == std::max(1u, image->extent.height >> mip);
+    // Transfer clears interpret floats in the base format. Only the RGB endpoints are invariant under sRGB.
+    const auto compatible = [&] {
+        if (format == image->format) return true;
+        if (!color || !((format == VK_FORMAT_R8G8B8A8_SRGB && image->format == VK_FORMAT_R8G8B8A8_UNORM) ||
+                        (format == VK_FORMAT_R8G8B8A8_UNORM && image->format == VK_FORMAT_R8G8B8A8_SRGB)))
+            return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto c = state.clear.color.float32[i];
+            if (c != 0.f && c != 1.f) return false;
+        }
+        return true;
+    };
+    // Feedback shaders must see the clear before the rendering scope starts.
+    const bool absorb = state.clear_aspects && full && !feedback && compatible();
+    const auto load = [&](VkRenderingAttachmentInfo &a, VkImageAspectFlagBits aspect) {
+        if (absorb && (state.clear_aspects & aspect)) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.clearValue = state.clear;
+            if (a.storeOp == VK_ATTACHMENT_STORE_OP_NONE) a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        } else if (state.layout == VK_IMAGE_LAYOUT_UNDEFINED && !(state.clear_aspects & aspect)) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        } else {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+    };
+    load(attachment, color ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (stencil) load(*stencil, VK_IMAGE_ASPECT_STENCIL_BIT);
+    if (absorb) {
+        if (state.clear_aspects == range.aspectMask) state.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        state.clear_aspects = 0;
+    }
+    if (color) {
+        attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        return queue_image_access(image, range, attachment.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+    const auto read_only = [](const VkRenderingAttachmentInfo &a) {
+        return a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && a.storeOp == VK_ATTACHMENT_STORE_OP_NONE;
+    };
+    const bool depth_write = !read_only(attachment), stencil_write = stencil && !read_only(*stencil);
+    const bool writes = depth_write || stencil_write;
+    if (feedback) attachment.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    else if (!writes) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    else if (!depth_write) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    else if (stencil && !stencil_write) attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+    else attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (stencil) stencil->imageLayout = attachment.imageLayout;
+    queue_image_access(image, range, attachment.imageLayout,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | feedback,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | (writes ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0) |
+        (feedback ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
 } catch (const Error &) {
     discard();
     throw;
@@ -1124,8 +1218,7 @@ void Recorder::acquired_image(const ImagePtr &image, VkPipelineStageFlags2 wait_
     state.access = 0;
     state.avail_stage = 0;
     auto &entry = slot.images.try_emplace(image.get(),image).first->second;
-    entry.single = Slot::Use{state};
-    entry.single_loaded = true;
+    entry.single = Slot::Use{state, false, true};
 } catch (const Error &) {
     discard();
     throw;
@@ -1258,21 +1351,17 @@ bool coalesce_barrier(VkImageMemoryBarrier2 &prev, const VkImageMemoryBarrier2 &
 } // namespace
 
 void Recorder::queue_image_access(const ImagePtr &image, VkImageSubresourceRange range, VkImageLayout layout,
-                                  VkPipelineStageFlags2 stages, VkAccessFlags2 access, VkRenderingAttachmentInfo *full_attachment) try {
+                                  VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
     validate(image);
     if (image->scaled) [[unlikely]] settle_scaled(*this, image);
-    const auto &i = image->info;
-    if (!range.aspectMask || (range.aspectMask & ~i.aspects) || !range.levelCount || !range.layerCount ||
-        range.baseMipLevel >= i.mips || range.levelCount > i.mips - range.baseMipLevel ||
-        range.baseArrayLayer >= i.layers || range.layerCount > i.layers - range.baseArrayLayer)
-        throw std::invalid_argument("invalid guest image subresource range");
+    validate_range(image->info, range);
     auto &slot = begin();
     const size_t start_idx = slot.pending_barriers.size();
     for (uint32_t n = 0; n < range.layerCount; ++n) {
         const size_t layer_start = slot.pending_barriers.size();
         for (uint32_t m = 0; m < range.levelCount; ++m) {
             VkImageMemoryBarrier2 barrier;
-            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n, full_attachment))
+            if (!transition(image, layout, stages, access, barrier, range.baseMipLevel + m, range.baseArrayLayer + n))
                 continue;
             if (slot.pending_barriers.size() > layer_start &&
                 coalesce_barrier(slot.pending_barriers.back(), barrier))
@@ -1305,11 +1394,7 @@ void Recorder::image_access(const ImagePtr &image, VkImageSubresourceRange range
                             VkPipelineStageFlags2 stages, VkAccessFlags2 access) try {
     validate(image);
     if (image->scaled) [[unlikely]] settle_scaled(*this, image);
-    const auto &i = image->info;
-    if (!range.aspectMask || (range.aspectMask & ~i.aspects) || !range.levelCount || !range.layerCount ||
-        range.baseMipLevel >= i.mips || range.levelCount > i.mips - range.baseMipLevel ||
-        range.baseArrayLayer >= i.layers || range.layerCount > i.layers - range.baseArrayLayer)
-        throw std::invalid_argument("invalid guest image subresource range");
+    validate_range(image->info, range);
     // Combined depth/stencil images use a shared layout on devices without separate layouts.
     VkImageMemoryBarrier2 local[16];
     uint32_t local_count = 0;
@@ -1418,12 +1503,6 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
         throw std::invalid_argument("invalid submission semaphores");
     auto &slot = begin();
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
-    while (!slot.deferred_clears.empty()) {
-        auto [image, value] = std::move(slot.deferred_clears.back());
-        slot.deferred_clears.pop_back();
-        if (image->scaled && image->scaled->newer[0]) continue;
-        record_clear(image, {image->info.aspects, 0, 1, 0, 1}, value);
-    }
     if (slot.timestamps && slot.timing_recorded) {
         device.cmd_write_timestamp2(slot.commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.timestamps, 1);
         vkCmdCopyQueryPoolResults(slot.commands, slot.timestamps, 0, 2, slot.timing_results->buffer, 0,

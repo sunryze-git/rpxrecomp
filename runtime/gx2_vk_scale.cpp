@@ -354,14 +354,9 @@ const ImagePtr &scaled_target(Device &device, Recorder &r, const ImagePtr &nativ
         for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip) {
             const size_t idx = size_t(layer) * native->info.mips + mip;
             if (copy.newer[idx] || copy.synced[idx] == native->writes[idx]) continue;
-            if (native->writes[idx] == 1 && native->initial_clear) {
+            if (const auto clear = r.pending_clear(native, mip, layer)) {
                 const VkImageSubresourceRange sub{native->info.aspects, mip, 1, layer, 1};
-                constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                r.image_access(copy.image, sub, dst, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                if (sub.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT)
-                    vkCmdClearColorImage(r.commands(), copy.image->handle, dst, &native->initial_clear->color, 1, &sub);
-                else
-                    vkCmdClearDepthStencilImage(r.commands(), copy.image->handle, dst, &native->initial_clear->depthStencil, 1, &sub);
+                r.clear_image(copy.image, sub, *clear);
             } else {
                 blit(r, native, copy, mip, layer, true);
             }
@@ -408,7 +403,10 @@ void settle_scaled(Recorder &r, const ImagePtr &native) {
     for (size_t idx = 0; idx < copy.newer.size(); ++idx) {
         if (!copy.newer[idx]) continue;
         copy.newer[idx] = 0;
-        blit(r, native, copy, uint32_t(idx % native->info.mips), uint32_t(idx / native->info.mips), false);
+        const uint32_t mip = idx % native->info.mips, layer = idx / native->info.mips;
+        // The downsample replaces the whole native plane, including any deferred initialization.
+        r.discard_plane(native, mip, layer);
+        blit(r, native, copy, mip, layer, false);
         copy.synced[idx] = native->writes[idx];
     }
 }

@@ -649,6 +649,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             ++sample_cache_epoch;
             ++target_version_epoch;
         } else if (replaced) {
+            recorder.discard_plane(t.image, mip, layer);
             t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
@@ -701,16 +702,8 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             uint32_t word = depth_clear_color(s,t.drawn);
             for (unsigned c = 0; c < 4; ++c) initial.float32[c] = ((word >> (8*c)) & 255) / 255.f;
         }
-        if (!compatible && !discard_reload && info.mips == 1 && info.layers == 1) {
-            // Keep the logical write visible to snapshots and scaled copies before the first use.
-            (void)recorder.commands();
-            ++image->writes[0];
-        } else {
-            VkImageSubresourceRange all{color_aspect,0,info.mips,0,info.layers};
-            recorder.image_access(image,all,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            vkCmdClearColorImage(recorder.commands(),image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&initial,1,&all);
-        }
-        image->initial_clear = VkClearValue{.color = initial};
+        (void)recorder.commands();
+        image->initialize_clear({.color = initial}, discard_reload ? size_t(layer) * info.mips + mip : SIZE_MAX);
         if (compatible && t.revision) {
             if (consume) consume();
             copy_pixels(t.image,image);
@@ -931,6 +924,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             ++sample_cache_epoch;
             ++target_version_epoch;
         } else if (replaced) {
+            recorder.discard_plane(t.image, 0, layer);
             t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
@@ -960,8 +954,8 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             throw;
         }
         const VkClearValue initial{.depthStencil = {1,0}};
-        recorder.clear_image(next,{aspect,0,1,0,info.layers},initial);
-        next->initial_clear = initial;
+        (void)recorder.commands();
+        next->initialize_clear(initial, discard_reload ? size_t(layer) * info.mips : SIZE_MAX);
         // A new host format at the same coverage keeps the drawn depth through its guest bytes.
         const bool transcoded = !compatible && t.image && t.layout.width == s.width && t.layout.height == s.height &&
             t.layout.aa == s.aa && transcode_depth(t,s,next,consume);
@@ -2139,6 +2133,7 @@ bool Resources::discard_plane(Target &t, const Surface &s, uint32_t mip, uint32_
         return false;
     const uint64_t bit = 1ull << discard_bit(*t.image,mip,layer);
     if (!discard_reload) return !(t.reload & bit);
+    if (t.reload & bit) recorder.discard_plane(t.image, mip, layer);
     t.saved_hash.reset();
     if ((t.reload &= ~bit) == 0) {
         ++sample_cache_epoch;
@@ -2282,6 +2277,14 @@ Resources::StreamOutBuffer *Resources::stream_buffer(TextureSpan span) {
     for (auto &[base,buf] : stream_out.buffers)
         if (base <= span.addr && uint64_t(span.addr)+span.size <= uint64_t(base)+buf->size) return buf;
     return nullptr;
+}
+
+TextureSpan Resources::stream_write_span(const Binding &binding, TextureSpan output) {
+    // Re-seeding a reused buffer can also overwrite queued fetches outside the export range.
+    auto *buf = stream_buffer({binding.addr,binding.size & ~3u});
+    if (buf && (!buf->seeded || page_table.range_max_dirty_epoch(buf->guest_base,buf->size) > buf->synced_epoch))
+        return buf->span();
+    return output;
 }
 
 bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
@@ -3158,9 +3161,12 @@ bool Resources::resolve_stream_geometry(TextureSpan span) {
     return false;
 }
 
-Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded) {
+Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span<const std::byte> encoded,
+                                               bool *stream_read) {
     const TextureSpan span{key.address,key.size};
-    if (stream_out.dirty && resolve_stream_geometry(span)) return stream_output(span);
+    const bool resident = stream_out.dirty && resolve_stream_geometry(span);
+    if (stream_read) *stream_read = resident;
+    if (resident) return stream_output(span);
     auto &entry = find_geometry(key);
     if (!entry.binding.slice.buffer) upload_geometry(entry,encoded);
     if (entry.binding.owner) recorder.retain(entry.binding.owner);
