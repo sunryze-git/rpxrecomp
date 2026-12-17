@@ -29,14 +29,18 @@ Gamepad::~Gamepad() {
 }
 
 void Gamepad::supervise(std::stop_token stop) {
+    Backend::get().set_pairing(this);
     RadioOptions options;
     options.interface = default_interface();
     if (const char *country = getenv("RECOMP_DRH_COUNTRY")) options.country = country;
     if (options.interface.empty()) log_line("GamePad: set RECOMP_DRH_INTERFACE to the Wi-Fi adapter for the GamePad");
     // Starting waits for a previous helper to finish undoing its changes.
     if (options.interface.empty() || !radio.start(options)) {
-        std::lock_guard guard(mutex);
-        failed = true;
+        {
+            std::lock_guard guard(mutex);
+            failed = true;
+        }
+        Backend::get().set_pairing(nullptr);
         return;
     }
     for (; !stop.stop_requested(); std::this_thread::sleep_for(50ms)) {
@@ -53,6 +57,7 @@ void Gamepad::supervise(std::stop_token stop) {
             media = std::make_unique<Media>(Sockets{dup(from.message), dup(from.video), dup(from.audio),
                                                     dup(from.input), dup(from.command), dup(from.unknown),
                                                     dup(from.tsf)});
+            Backend::get().set_ap_mac(radio.ap_mac());
             Backend::get().set_link(&media->link());
         }
         media->station(state == RadioState::Associated);
@@ -72,6 +77,8 @@ void Gamepad::detach() {
         std::lock_guard guard(mutex);
         old = std::move(media);
     }
+    Backend::get().set_pairing(nullptr);
+    Backend::get().set_ap_mac(std::nullopt);
     // Commands in flight end with the transport's cancellation once the backend no longer enters it.
     if (old) Backend::get().set_link(nullptr);
 }
