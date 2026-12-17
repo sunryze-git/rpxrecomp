@@ -15,6 +15,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -250,6 +251,22 @@ void test_radio() {
         CHECK(radio.status().message.find("expected user") != std::string::npos);
         CHECK(radio.sockets().message == -1);
     });
+
+    // A helper another process stopped (the library's, when a title takes the radio) is still undoing its
+    // changes: starting waits for it, since the new helper would refuse to run beside it.
+    {
+        pid_t other = fork();
+        if (other == 0) {
+            prctl(PR_SET_NAME, "cafe-drh-radio");
+            usleep(800000);
+            _exit(0);
+        }
+        usleep(100000);
+        const auto begun = std::chrono::steady_clock::now();
+        run_mode("ok", getuid(), RadioState::Disconnected, [](drh::Radio &, Watch &) {});
+        CHECK(std::chrono::steady_clock::now() - begun > std::chrono::milliseconds(600));
+        waitpid(other, nullptr, 0);
+    }
 
     // A helper that ends without connecting, as when authorization is declined.
     setenv("RECOMP_DRH_HELPER", "/bin/false", 1);

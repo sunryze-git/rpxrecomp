@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/eventfd.h>
@@ -47,6 +48,23 @@ void reap_later(pid_t pid) {
         --g_reaping;
         g_reaped.notify_all();
     }).detach();
+}
+
+// A helper of another process still running, such as the library's after a title's process took the radio.
+// Zombies do not count.
+bool helper_elsewhere() {
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator("/proc", ec)) {
+        const std::string pid = entry.path().filename().string();
+        if (pid.find_first_not_of("0123456789") != std::string::npos) continue;
+        std::ifstream file(entry.path() / "stat");
+        std::string stat;
+        std::getline(file, stat);
+        const size_t open = stat.find('('), close = stat.rfind(')');
+        if (open == std::string::npos || close == std::string::npos || close < open || close + 2 >= stat.size()) continue;
+        if (stat.compare(open + 1, close - open - 1, "cafe-drh-radio") == 0 && stat[close + 2] != 'Z') return true;
+    }
+    return false;
 }
 
 void close_all(std::vector<int> &fds) {
@@ -101,6 +119,8 @@ bool Radio::start(const RadioOptions &options) {
         std::unique_lock lock(g_reap_mutex);
         g_reaped.wait_for(lock, 20s, [] { return g_reaping == 0; });
     }
+    for (auto end = std::chrono::steady_clock::now() + 20s; helper_elsewhere() && std::chrono::steady_clock::now() < end;)
+        std::this_thread::sleep_for(100ms);
     {
         std::lock_guard lock(mutex_);
         status_ = {};
