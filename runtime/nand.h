@@ -67,11 +67,14 @@ public:
     // Records or clears an add-on content mount (/vol/aoc<title ID>) created by MCP.
     void set_add_on_mount(const std::string &volume, const std::string &source);
     void unmount_add_on(const std::string &volume);
+    void set_content_overlays(uint64_t title_id, std::vector<std::string> dirs);
+    void clear_content_overlays(uint64_t title_id);
     // Links an entry in an add-on's ephemeral link directory to its matching content entry.
     NandStatus make_add_on_link(const std::string &guest);
 
     // The host directory of the SLC volume; empty for the fallback layout, which has none.
     std::string slc_directory() const { return root_.empty() ? std::string() : root_ + "/slc"; }
+    std::string root_directory() const { return root_; }
     // Zero if the installed tickets identify no single console.
     uint32_t ticket_device_id() const;
 
@@ -118,6 +121,7 @@ private:
     mutable std::mutex content_lock_;
     mutable std::unordered_map<uint64_t, std::string> content_directories_;
     mutable std::unordered_map<uint64_t, std::string> update_directories_;
+    mutable std::unordered_map<uint64_t, std::vector<std::string>> content_overlays_;
     mutable std::unordered_map<std::string, std::string> add_on_mounts_;
     std::mutex merge_lock_;
     std::unordered_map<std::string, std::string> merged_;

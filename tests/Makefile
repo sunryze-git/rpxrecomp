@@ -7,7 +7,7 @@ BUILD ?= ../build/recomp/tests
 UCDB_REAL_FILES ?= ../build/dumps/console/system
 CXXFLAGS := -O1 -g -std=c++20 -Wall -I../runtime
 
-.PHONY: check check-latte-menu check-vulkan
+.PHONY: check check-latte-menu check-vulkan check-mods
 # A CPU readback inside a GPU-only scope fails the Vulkan checks. strict-readback turns it off itself
 # to cover the warning path. Cases with RECOMP_VK_READBACK_STRICT=0 still reach CPU fallbacks during
 # draws: format reinterpretation in sample_fast, and coverage reconciliation or target replacement in
@@ -252,11 +252,12 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
 check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
-check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
+check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
 	$(BUILD)/nand_test
+	$(BUILD)/mods_test
 	$(BUILD)/ios_test
 	$(BUILD)/iosu_test
 	$(BUILD)/crypto_test
@@ -287,6 +288,13 @@ check-latte-menu:
 $(BUILD)/nand_test: nand_test.cpp ../runtime/nand.cpp ../runtime/nand.h ../runtime/platform.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ nand_test.cpp ../runtime/nand.cpp ../runtime/platform_posix.cpp -lpthread
+
+check-mods: $(BUILD)/mods_test
+	$<
+
+$(BUILD)/mods_test: mods_test.cpp ../runtime/mods.cpp ../runtime/mods.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp ../runtime/mods.cpp
 
 $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../runtime/ios.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

@@ -330,6 +330,16 @@ void Nand::unmount_add_on(const std::string &volume) {
     add_on_mounts_[std::move(key)].clear();
 }
 
+void Nand::set_content_overlays(uint64_t title_id, std::vector<std::string> dirs) {
+    std::lock_guard lock(content_lock_);
+    content_overlays_[title_id] = std::move(dirs);
+}
+
+void Nand::clear_content_overlays(uint64_t title_id) {
+    std::lock_guard lock(content_lock_);
+    content_overlays_.erase(title_id);
+}
+
 NandStatus Nand::make_add_on_link(const std::string &guest) {
     if (root_.empty()) return NandStatus::NotFound;
     PartList parts;
@@ -463,7 +473,8 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
     } else if (view.iosu) {
         host = system_directory(parts.data(), parts.count, first);
     }
-    if (host.empty()) return {NandStatus::NotFound, {}};
+    const bool content_mount = same_name(mount, "content") && !root_.empty();
+    if (host.empty() && !content_mount) return {NandStatus::NotFound, {}};
 
     // Follows the parts below `host`, matching names ignoring case.
     auto descend = [&](std::string host) {
@@ -508,8 +519,8 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         }
         return host;
     };
-    host = descend(std::move(host));
-    if (same_name(mount, "content") && !root_.empty()) {
+    if (!host.empty()) host = descend(std::move(host));
+    if (content_mount) {
         if (std::string update = update_content_directory(view.title_id); !update.empty() && update != host) {
             std::string over = descend(std::move(update));
             if (over != host) {
@@ -520,7 +531,21 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
                 }
             }
         }
+        std::vector<std::string> overlays;
+        {
+            std::lock_guard lock(content_lock_);
+            if (auto found = content_overlays_.find(view.title_id); found != content_overlays_.end()) overlays = found->second;
+        }
+        for (const std::string &directory : overlays) {
+            std::string over = descend(directory);
+            struct stat over_info, base_info;
+            if (stat(over.c_str(), &over_info) != 0) continue;
+            const bool both = !host.empty() && S_ISDIR(over_info.st_mode) &&
+                              stat(host.c_str(), &base_info) == 0 && S_ISDIR(base_info.st_mode);
+            host = both ? merged_directory(host, over) : std::move(over);
+        }
     }
+    if (host.empty()) return {NandStatus::NotFound, {}};
     if (intent == NandIntent::Write && !(view.iosu && aoc_link) && read_only(host)) return {NandStatus::PermissionDenied, {}};
     return {NandStatus::Ok, std::move(host)};
 }
@@ -554,6 +579,11 @@ bool read_only_relative(bool vol, std::string_view rel, std::string_view child =
 // Checked on the host path, since several mounts reach the SLC.
 bool Nand::read_only(const std::string &host) const {
     if (in_merge_root(host) || in_aoc_link_root(host)) return true;
+    {
+        std::lock_guard lock(content_lock_);
+        for (const auto &[title, dirs] : content_overlays_) for (const auto &dir : dirs)
+            if (host.compare(0, dir.size(), dir) == 0 && (host.size() == dir.size() || host[dir.size()] == '/')) return true;
+    }
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (host.compare(0, base.size(), base) != 0 || (host.size() > base.size() && host[base.size()] != '/')) return false;
@@ -562,6 +592,12 @@ bool Nand::read_only(const std::string &host) const {
 
 bool Nand::read_only(const std::string &dir, std::string_view child) const {
     if (in_merge_root(dir) || in_aoc_link_root(dir)) return true;
+    {
+        const std::string host = child.empty() ? dir : dir + "/" + std::string(child);
+        std::lock_guard lock(content_lock_);
+        for (const auto &[title, dirs] : content_overlays_) for (const auto &overlay : dirs)
+            if (host.compare(0, overlay.size(), overlay) == 0 && (host.size() == overlay.size() || host[overlay.size()] == '/')) return true;
+    }
     const bool vol = root_.empty();
     const std::string &base = vol ? vol_ : root_;
     if (dir.compare(0, base.size(), base) != 0 || (dir.size() > base.size() && dir[base.size()] != '/')) return false;

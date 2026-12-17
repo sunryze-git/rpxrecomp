@@ -165,6 +165,37 @@ static void test_update_content(const fs::path &base) {
     CHECK(read(*nand, other, "/vol/content/Layout/Common.arc").status == NandStatus::Ok);
 }
 
+static void test_content_overlays(const fs::path &base) {
+    fs::path root = base / "overlays";
+    const uint64_t title = 0x0005000012345678ULL;
+    touch(root / "mlc/usr/title/00050000/12345678/content/shared/base.txt", "base");
+    touch(root / "mlc/usr/title/00050000/12345678/content/shared/same.txt", "base");
+    touch(root / "mlc/usr/title/00050000/12345678/content/base-only.txt", "base-only");
+    touch(root / "mlc/usr/title/0005000e/12345678/content/shared/same.txt", "update");
+    touch(root / "mlc/usr/title/0005000e/12345678/content/shared/update.txt", "update-base");
+    touch(root / "mlc/usr/title/0005000e/12345678/content/shared/update-only.txt", "update-only");
+    touch(root / "mod-one/shared/same.txt", "one");
+    touch(root / "mod-one/shared/update.txt", "mod-update");
+    touch(root / "mod-one/shared/mod-one.txt", "one-only");
+    touch(root / "mod-two/shared/same.txt", "two");
+    std::string error;
+    auto nand = Nand::open(root.string(), error);
+    CHECK(nand && nand->root_directory() == root.string());
+    if (!nand) return;
+    nand->set_content_overlays(title, {(root / "mod-one").string(), (root / "mod-two").string()});
+    NandView view{title};
+    CHECK(slurp(read(*nand, view, "/vol/content/shared/SAME.txt").host) == "two");
+    CHECK(slurp(read(*nand, view, "/vol/content/shared/update.txt").host) == "mod-update");
+    CHECK(slurp(read(*nand, view, "/vol/content/shared/update-only.txt").host) == "update-only");
+    CHECK(slurp(read(*nand, view, "/vol/content/shared/base.txt").host) == "base");
+    CHECK(nand->resolve(view, "/vol/content/shared/same.txt", NandIntent::Write).status == NandStatus::PermissionDenied);
+    auto listing = read(*nand, view, "/vol/content/shared");
+    CHECK(fs::exists(fs::path(listing.host) / "base.txt"));
+    CHECK(fs::exists(fs::path(listing.host) / "update.txt"));
+    CHECK(fs::exists(fs::path(listing.host) / "mod-one.txt"));
+    nand->clear_content_overlays(title);
+}
+
 static void test_add_on_mount(const fs::path &base) {
     fs::path root = make_tree(base / "add-on");
     touch(root / "mlc/usr/title/0005000c/10145000/content/0010/Pack.bin", "dlc");
@@ -549,6 +580,7 @@ int main() {
     test_open(base);
     test_device_id(base);
     test_update_content(base);
+    test_content_overlays(base);
     test_add_on_mount(base);
     test_mounts(base);
     test_dot_dot(base);
