@@ -491,6 +491,9 @@ void test_helper(const std::string &helper) {
     CHECK(dry_run(helper, "--interface wlp9s0 --country US --dry-run --socket " + path, output) == 0);
     CHECK(output.find("plan: add monitor interface cafetsf") != std::string::npos);
     CHECK(output.find("plan: start /usr/libexec/barista/barista-hostapd") != std::string::npos);
+    CHECK(output.find("without one, a new pairing in memory") != std::string::npos);
+    CHECK(output.find("plan: on 'pair <seconds>'") != std::string::npos);
+    CHECK(output.find("credentials.conf.cafe-backup") != std::string::npos);
     CHECK(dry_run(helper, "--interface 'wl;x' --dry-run --socket " + path, output) == 2);
     CHECK(dry_run(helper, "--interface wlp9s0 --dry-run --socket " + path + "x", output) == 2);
     CHECK(dry_run(helper, "--interface wlp9s0 --dry-run --socket " + scratch_dir, output) == 2);

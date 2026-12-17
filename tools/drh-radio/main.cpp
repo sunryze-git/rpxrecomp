@@ -1,16 +1,18 @@
 // cafe-drh-radio: the privileged half of Cafe's native GamePad link. It sets up the Wi-Fi adapter as the
 // GamePad's access point (hostapd, DHCP, a monitor interface for the hardware TSF), hands Cafe the bound
-// DRC sockets over its unix socket and reports station events until Cafe goes away. Run it as root through
-// pkexec or sudo; Cafe runs the DRC protocol itself.
+// DRC sockets over its unix socket and reports station events until Cafe goes away. On Cafe's request it
+// runs WPS pairing and saves the pairing. Run it as root through pkexec or sudo; Cafe runs the DRC protocol
+// itself.
 //
 // Adapted from Barista (https://github.com/BetaZay/Barista), GPLv2: core/drh/server/backend_linux.cpp
-// (adapter preparation, hostapd startup, DHCP, media QoS, cleanup) and core/drh/runtime_transport.cpp
-// (socket options, TSF monitor socket).
+// (adapter preparation, hostapd startup, WPS pairing, DHCP, media QoS, cleanup), core/drh/pairing.cpp and
+// core/drh/runtime_transport.cpp (socket options, TSF monitor socket).
 #include "logic.h"
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -154,6 +157,11 @@ private:
     Pairing pairing_;
     int channel_ = 0;
     std::string error_, wiphy_, work_dir_, config_path_, line_buffer_, country_requested_, country_before_;
+    // Pairing: the code and both WPS PINs are secrets like the PSK.
+    std::string code_, pin_, checksum_pin_, link_buffer_, pair_config_path_, blob_path_, control_dir_, client_path_;
+    std::deque<Command> commands_;
+    std::vector<Mac> gamepads_;
+    bool unpaired_ = false;
     int link_ = -1, signals_ = -1, control_ = -1, dhcp_ = -1, hostapd_out_ = -1, monitor_ = -1, tsf_ = -1;
     pid_t hostapd_ = -1;
     bool stop_ = false, cleaned_ = false, nm_claimed_ = false, saved_ = false, monitor_made_ = false,
@@ -197,15 +205,20 @@ private:
         return true;
     }
 
-    // Cafe closing the socket or a signal ends the session.
+    // Cafe closing the socket or a signal ends the session. Command lines are queued.
     bool poll_stop(int timeout_ms) {
         pollfd fds[2] = {{signals_, POLLIN, 0}, {link_, POLLIN, 0}};
         if (poll(fds, 2, timeout_ms) > 0) {
             if (fds[0].revents) stop_ = true;
             if (fds[1].revents) {
-                char scratch[64];
-                ssize_t n = read(link_, scratch, sizeof scratch);
+                char buffer[256];
+                ssize_t n = read(link_, buffer, sizeof buffer);
                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) stop_ = true;
+                if (n > 0) link_buffer_.append(buffer, n);
+                for (size_t end; (end = link_buffer_.find('\n')) != std::string::npos; link_buffer_.erase(0, end + 1))
+                    if (Command command = parse_command(std::string_view(link_buffer_).substr(0, end)); command.kind != Command::None)
+                        commands_.push_back(command);
+                if (link_buffer_.size() > 4096) link_buffer_.clear();
             }
         }
         return stop_;
@@ -220,12 +233,17 @@ private:
     bool start() {
         if (!trusted_executable(opt_.hostapd)) return fail("hostapd is not a root-owned executable");
         if (!check_free() || !load_pairing() || !check_adapter()) return false;
+        code_ = pairing_code(pairing_.ap_mac);
+        pin_ = wps_pin(code_);
+        checksum_pin_ = wps_checksum_pin(pin_);
         note("preparing the adapter");
         if (!prepare_interface()) return false;
         make_monitor();
-        if (!write_config() || !start_ap()) return false;
+        if (!write_config() || !start_ap(true)) return false;
         if (!configure_network() || !open_dhcp()) return false;
         configure_qos();
+        event("ap " + mac_text(pairing_.ap_mac));
+        if (unpaired_) event("unpaired");
         return send_sockets();
     }
 
@@ -253,20 +271,62 @@ private:
         return true;
     }
 
+    // A missing pairing gives a candidate; a saved file that is wrong in any other way is left alone.
     bool load_pairing() {
         int fd = open(std::string(kCredentialsPath).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0 && errno == ENOENT) return make_candidate();
         struct stat info;
         if (fd < 0 || fstat(fd, &info) != 0 || info.st_uid != 0 || (info.st_mode & 022)) {
             if (fd >= 0) close(fd);
-            return fail("no usable saved pairing; pair the GamePad with Barista first");
+            return fail("the saved pairing is not a root-owned file that only root can write");
         }
-        std::string text;
-        char buffer[1024];
-        for (ssize_t n; (n = read(fd, buffer, sizeof buffer)) > 0;) text.append(buffer, n);
+        std::string text = read_all(fd);
         close(fd);
-        if (auto problem = parse_pairing(text, pairing_)) return fail(*problem);
+        if (auto problem = parse_pairing(text, pairing_)) return *problem == kNoPairing ? make_candidate() : fail(*problem);
         channel_ = opt_.channel ? opt_.channel : pairing_.channel;
         return true;
+    }
+
+    // Kept in memory and saved only after a GamePad pairs with it.
+    bool make_candidate() {
+        ifreq hwaddr = request(opt_.interface);
+        Mac mac;
+        uint8_t key[32];
+        if (ioctl(control_, SIOCGIFHWADDR, &hwaddr) != 0) return fail("cannot read the MAC address of " + opt_.interface);
+        memcpy(mac.data(), hwaddr.ifr_hwaddr.sa_data, mac.size());
+        if ((mac[0] & 1) || mac == Mac{}) return fail(opt_.interface + " has no usable MAC address");
+        if (getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) return fail("cannot generate a key");
+        channel_ = opt_.channel ? opt_.channel : 36;
+        pairing_ = {mac, runtime_ssid(mac), hex_text(key, sizeof key), channel_};
+        unpaired_ = true;
+        note("no saved pairing; a new one is used until a GamePad pairs");
+        return true;
+    }
+
+    static std::string read_all(int fd) {
+        std::string text;
+        char buffer[1024];
+        for (ssize_t n; (n = read(fd, buffer, sizeof buffer)) > 0 || (n < 0 && errno == EINTR);)
+            if (n > 0) text.append(buffer, n);
+        return text;
+    }
+
+    static bool write_all(int fd, std::string_view data) {
+        for (size_t done = 0; done < data.size();) {
+            ssize_t n = write(fd, data.data() + done, data.size() - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += n;
+        }
+        return true;
+    }
+
+    bool write_private(const std::string &path, std::string_view data) {
+        unlink(path.c_str());
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        bool ok = fd >= 0 && write_all(fd, data);
+        if (fd >= 0) close(fd);
+        return ok;
     }
 
     bool check_adapter() {
@@ -383,22 +443,21 @@ private:
         if (!mkdtemp(dir)) return fail("cannot create a private directory");
         work_dir_ = dir;
         config_path_ = work_dir_ + "/hostapd.conf";
-        int fd = open(config_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        std::string config = hostapd_config(opt_.interface, pairing_, channel_);
-        if (fd < 0 || write(fd, config.data(), config.size()) != (ssize_t)config.size()) {
-            if (fd >= 0) close(fd);
-            return fail("cannot write the hostapd config");
-        }
-        close(fd);
-        return true;
+        pair_config_path_ = work_dir_ + "/pairing.conf";
+        blob_path_ = work_dir_ + "/credential.bin";
+        control_dir_ = work_dir_ + "/control";
+        client_path_ = work_dir_ + "/control-client";
+        return write_private(config_path_, hostapd_config(opt_.interface, pairing_, channel_)) ||
+               fail("cannot write the hostapd config");
     }
 
-    bool start_ap() {
+    // Cafe hears ap-enabled only for the first start; a restart after pairing reports the pairing result.
+    bool start_ap(bool announce) {
         for (int attempt = 1; attempt <= 3; ++attempt) {
-            if (!launch_hostapd()) return false;
+            if (!launch_hostapd(config_path_)) return false;
             if (wait_enabled(20s)) {
                 ap_up_ = true;
-                event("ap-enabled");
+                if (announce) event("ap-enabled");
                 return true;
             }
             note("access point attempt " + std::to_string(attempt) + " failed: " + error_);
@@ -412,7 +471,7 @@ private:
         return false;
     }
 
-    bool launch_hostapd() {
+    bool launch_hostapd(const std::string &config) {
         int pipes[2];
         if (pipe2(pipes, O_CLOEXEC) != 0) return fail("pipe failed");
         fcntl(pipes[0], F_SETFL, O_NONBLOCK);
@@ -429,7 +488,7 @@ private:
             dup2(null, 0);
             dup2(pipes[1], 1);
             dup2(pipes[1], 2);
-            execl(opt_.hostapd.c_str(), opt_.hostapd.c_str(), "-dd", config_path_.c_str(), (char *)nullptr);
+            execl(opt_.hostapd.c_str(), opt_.hostapd.c_str(), "-dd", config.c_str(), (char *)nullptr);
             _exit(127);
         }
         close(pipes[1]);
@@ -466,7 +525,7 @@ private:
             if (result == HostapdStartup::Result::Ready) return ready = true;
             if (result == HostapdStartup::Result::Failed || hostapd_init_failure(line)) {
                 last_error = result == HostapdStartup::Result::Failed ? "hostapd disabled the access point"
-                                                                      : "hostapd failed: " + redact(line, {pairing_.psk});
+                                                                      : "hostapd failed: " + redact(line, {pairing_.psk, pin_, checksum_pin_, code_});
                 return true;
             }
             return false;
@@ -687,6 +746,16 @@ private:
                 event("error " + error_);
                 return;
             }
+            while (!commands_.empty() && !stop_) {
+                Command command = commands_.front();
+                commands_.pop_front();
+                if (command.kind != Command::Pair) continue;
+                if (!pair(command.seconds)) {
+                    if (!stop_) event("error " + error_);
+                    return;
+                }
+            }
+            if (stop_) break;
             pollfd fds[5] = {{signals_, POLLIN, 0}, {link_, POLLIN, 0}, {hostapd_out_, POLLIN, 0}, {dhcp_, POLLIN, 0},
                              {monitor_, POLLIN, 0}};
             poll(fds, 5, -1);
@@ -694,6 +763,136 @@ private:
             if (fds[3].revents) serve_dhcp();
             if (fds[4].revents) relay_tsf();
         }
+    }
+
+    // Barista's pairing: a WPS registrar on the AP's BSSID hands the GamePad the runtime credentials. The
+    // address, DHCP, the monitor and Cafe's sockets stay. False when the access point cannot come back.
+    bool pair(int seconds) {
+        note("pairing started");
+        stop_hostapd();
+        std::string outcome = run_pairing(seconds);
+        stop_hostapd();
+        for (const auto &path : {pair_config_path_, blob_path_, client_path_}) unlink(path.c_str());
+        if (stop_) return false;
+        if (outcome == "paired" && !save_pairing()) outcome = "pair-failed cannot save the pairing: " + error_;
+        if (!start_ap(false)) return false;
+        note(outcome == "paired" ? "paired a GamePad" : "pairing ended: " + outcome);
+        event(outcome);
+        return true;
+    }
+
+    std::string run_pairing(int seconds) {
+        auto blob = credential_blob(pairing_);
+        if (!write_private(blob_path_, {(const char *)blob.data(), blob.size()}) ||
+            !write_private(pair_config_path_, pairing_hostapd_config(opt_.interface, pairing_, channel_, blob_path_, control_dir_)))
+            return "pair-failed cannot write the pairing files";
+        if (!launch_hostapd(pair_config_path_) || !wait_enabled(20s) || !arm_wps(seconds)) return "pair-failed " + error_;
+        event("pairing " + code_);
+        gamepads_.clear();
+        std::string outcome;
+        auto handle = [&](const std::string &line) {
+            auto found = pairing_event(line);
+            if (found.kind == PairingEvent::Enrollee && found.mac) gamepads_.push_back(*found.mac);
+            else if (found.kind == PairingEvent::Success) outcome = "paired";
+            else if (found.kind == PairingEvent::Disabled) outcome = "pair-failed the pairing access point was disabled";
+            return !outcome.empty();
+        };
+        for (auto deadline = Clock::now() + std::chrono::seconds(seconds + 1); !stop_;) {
+            error_.clear();
+            if (read_lines(handle)) return outcome;
+            if (!error_.empty()) return "pair-failed " + error_;
+            while (!commands_.empty()) {
+                Command command = commands_.front();
+                commands_.pop_front();
+                if (command.kind == Command::PairStop) {
+                    std::string reply;
+                    control("WPS_CANCEL", reply);
+                    return "pair-stopped";
+                }
+                event("pair-failed busy");
+            }
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            if (left <= 0) return "pair-timeout";
+            pollfd fds[5] = {{signals_, POLLIN, 0}, {link_, POLLIN, 0}, {hostapd_out_, POLLIN, 0}, {dhcp_, POLLIN, 0},
+                             {monitor_, POLLIN, 0}};
+            poll(fds, 5, int(left));
+            if (fds[0].revents || fds[1].revents) poll_stop(0);
+            if (fds[3].revents) serve_dhcp();
+            if (fds[4].revents) relay_tsf();
+        }
+        return "pair-stopped";
+    }
+
+    // Barista's ArmWpsPinAny: the PIN as the guest builds it, then once with a valid WPS checksum.
+    bool arm_wps(int seconds) {
+        std::string reply;
+        for (const std::string &pin : {pin_, checksum_pin_}) {
+            if (!control("WPS_PIN any " + pin + " " + std::to_string(seconds), reply)) return false;
+            if (reply.find("FAIL") == std::string::npos) return true;
+            if (checksum_pin_ == pin_) break;
+        }
+        return fail("hostapd refused the WPS PIN");
+    }
+
+    // One request on hostapd's control socket. The reply is never logged: it can carry the PIN.
+    bool control(const std::string &command, std::string &reply) {
+        const std::string server = control_dir_ + "/" + opt_.interface;
+        sockaddr_un local{}, remote{};
+        local.sun_family = remote.sun_family = AF_UNIX;
+        memcpy(local.sun_path, client_path_.c_str(), client_path_.size());
+        memcpy(remote.sun_path, server.c_str(), server.size());
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (attempt && !pause(100ms)) return fail("cancelled");
+            unlink(client_path_.c_str());
+            int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            pollfd ready{fd, POLLIN, 0};
+            char buffer[256];
+            ssize_t n = -1;
+            if (fd >= 0 && bind(fd, (sockaddr *)&local, sizeof local) == 0 && connect(fd, (sockaddr *)&remote, sizeof remote) == 0 &&
+                send(fd, command.data(), command.size(), 0) == (ssize_t)command.size() && poll(&ready, 1, 1000) > 0)
+                n = recv(fd, buffer, sizeof buffer, 0);
+            if (fd >= 0) close(fd);
+            unlink(client_path_.c_str());
+            if (n > 0) {
+                reply.assign(buffer, n);
+                return true;
+            }
+        }
+        return fail("no answer from hostapd's control socket");
+    }
+
+    // The first save keeps the old file as a backup. The new file replaces it atomically.
+    bool save_pairing() {
+        const std::string path(kCredentialsPath), directory = path.substr(0, path.rfind('/')), backup = path + ".cafe-backup";
+        if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return fail("cannot create " + directory);
+        std::string previous;
+        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0 && errno != ENOENT) return fail("cannot read " + path);
+        if (fd >= 0) {
+            previous = read_all(fd);
+            close(fd);
+            int copy = open(backup.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (copy < 0 && errno != EEXIST) return fail("cannot create " + backup);
+            if (copy >= 0) {
+                bool ok = write_all(copy, previous) && fsync(copy) == 0;
+                close(copy);
+                if (!ok) return unlink(backup.c_str()), fail("cannot write " + backup);
+            }
+        }
+        Pairing saved = pairing_;
+        saved.channel = channel_;
+        std::string temporary = path + ".XXXXXX";
+        fd = mkostemp(temporary.data(), O_CLOEXEC);
+        if (fd < 0) return fail("cannot create a file in " + directory);
+        bool ok = fchmod(fd, 0600) == 0 && write_all(fd, serialize_pairing(previous, saved, gamepads_)) && fsync(fd) == 0;
+        ok = close(fd) == 0 && ok && rename(temporary.c_str(), path.c_str()) == 0;
+        if (!ok) return unlink(temporary.c_str()), fail("cannot write " + path);
+        if (int dir = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
+            fsync(dir);
+            close(dir);
+        }
+        unpaired_ = false;
+        return true;
     }
 
     // Idempotent. Undoes only what this run did, in Barista's order.
@@ -708,7 +907,9 @@ private:
         stop_hostapd();
         restore_interface();
         restore_country();
-        if (!config_path_.empty()) unlink(config_path_.c_str());
+        for (const auto &path : {config_path_, pair_config_path_, blob_path_, client_path_, control_dir_ + "/" + opt_.interface})
+            if (!path.empty()) unlink(path.c_str());
+        if (!control_dir_.empty()) rmdir(control_dir_.c_str());
         if (!work_dir_.empty()) rmdir(work_dir_.c_str());
     }
 
@@ -747,8 +948,8 @@ int main(int argc, char **argv) {
         }
         printf("plan: run as root for uid %u, connect to %s and check its peer\n", *uid, options.socket.c_str());
         printf("plan: refuse if Barista, another helper or a foreign cafetsf owns the adapter\n");
-        printf("plan: read the saved pairing from %s (read-only)%s\n", std::string(kCredentialsPath).c_str(),
-               options.channel ? "" : ", channel from it");
+        printf("plan: read the saved pairing from %s%s; without one, a new pairing in memory: the adapter's MAC, a random PSK, channel %d\n",
+               std::string(kCredentialsPath).c_str(), options.channel ? "" : ", channel from it", options.channel ? options.channel : 36);
         printf("plan: check %s for AP mode and channel%s%s\n", options.interface.c_str(),
                options.channel ? (" " + std::to_string(options.channel)).c_str() : "",
                options.country.empty() ? "" : (", regulatory country " + options.country + " if the channel is no-IR").c_str());
@@ -757,6 +958,10 @@ int main(int argc, char **argv) {
         printf("plan: start %s on a private 0600 config\n", options.hostapd.c_str());
         printf("plan: address %s/24 mtu %d, DHCP lease %s\n", std::string(kConsoleIp).c_str(), kMtu, std::string(kGamePadIp).c_str());
         printf("plan: bind UDP 50010 50020 50021 50022 50023 50025 and the TSF packet socket, send them to Cafe\n");
+        printf("plan: on 'pair <seconds>' from Cafe: stop the access point, start the pairing hostapd (WPS PIN from the AP MAC)"
+               " with a private 0600 config, credential blob and control socket, then restart the access point\n");
+        printf("plan: after a successful pairing only: copy %s once to %s.cafe-backup, write a 0600 file in its directory,"
+               " fsync and rename it over the old one\n", std::string(kCredentialsPath).c_str(), std::string(kCredentialsPath).c_str());
         printf("plan: forward station events; undo everything when Cafe disconnects or on SIGINT, SIGTERM, SIGHUP\n");
         return 0;
     }
