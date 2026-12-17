@@ -100,7 +100,7 @@ Cafe:
   `test-driven-development`. Verify with `check-drh-radio` and the dry run.
 - [x] 2. Cafe radio and guest APIs: `runtime/drh_radio.*`, `drh_gamepad.*`, `drh_backend.*`, `hle_drc.cpp`,
   tests. Verify with `check-drh-radio check-drh-backend check-input`.
-- [ ] 3. Qt pairing panel and adapter picker: `ui/cafe_ui.h`, `ui/ControlsSettings.qml`, a new pairing component,
+- [x] 3. Qt pairing panel and adapter picker: `ui/cafe_ui.h`, `ui/ControlsSettings.qml`, a new pairing component,
   `ui/preferences.*`, `runtime/gx2_vk_host.cpp`. Skills: `frontend-design`. Verify with `make host` and screenshots.
 - [ ] 4. Review against these criteria, then the hardware check with the user.
 
@@ -119,9 +119,14 @@ Cafe:
   AP MAC, the console's pairing state in `drh::Backend` behind a `PairingControl` that `drh::Gamepad` registers,
   the four guest calls, `Gamepad::pair/stop_pairing/pairing/paired` for the UI. HLE tests in `input_test.cpp`. Same
   checks and `make host` passed. `drh::Gamepad` itself has no test (needs a real Media).
+- Chunk 3 `a0da99a`, `8eaef7f`: `gamepad_adapter`, `gamepad_pair`, `gamepad_pairing` in the UI ABI, the Wi-Fi
+  adapter picker (`RECOMP_DRH_INTERFACE` still wins), the inline pairing panel with Shapes suit symbols, and
+  `CAFE_UI_FAKE_PAIRING=<1..6>` for screenshots. Screenshots on the virtual KWin at 1024 wide (the virtual output
+  clamps 1280x720 to about 1016 px), three corner styles; contrast not measured. Same checks passed.
 
 ## Friction
 
+- Chunk 3: a QML property named `state` clashed with `Item.state` and the panel failed to load silently (QML warnings never reach Cafe's Logs), about five runs to find; `pkill -f` killed the worker's own shell.
 - Chunk 2: the guard blocked an in-place `sed` again with a Python edit in the same command; a test order bug (`RECOMP_DRH_HELPER=/bin/false` left by `test_radio`) cost a 120 s timeout.
 - Chunk 1: the guard blocked a command containing an in-place `sed`, taking a Python edit in the same command with it.
 - Chunk 1: the scratchpad path is too long for a unix socket, so a manual dry run was not possible.
