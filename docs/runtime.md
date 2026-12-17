@@ -40,8 +40,8 @@ look when neither `RECOMP_NAND` nor `RECOMP_VOL` is set. Saves made there are th
 
   Files are copied with shared data where the file system allows.
 - `install` adds a decrypted game, update or DLC dump (`code`, `content` and `meta`, with
-  `code/app.xml`, `code/title.tmd` and, except for DLC, an RPX) to `mlc/usr/title`. A title that is
-  already installed is left as it is.
+  `code/app.xml` and, except for DLC, an RPX) to `mlc/usr/title`. `code/title.tmd` is optional. A
+  title that is already installed is left as it is.
   Dumps carry no ticket, so it writes one for MCP in `slc/rights/ticket/apps`, at the file ES derives
   from the SHA-1 of the title ID, and adds the title to `slc/rights/sys/title.list`. A ticket the
   NAND has, such as the console's own, is kept. The new one has no signature, title key or console

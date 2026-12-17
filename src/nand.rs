@@ -1468,11 +1468,21 @@ mod tests {
         let system = game_dump(&scratch, "0005001010047100");
         let error = install_game(&system, &nand).unwrap_err();
         assert!(error.contains("not a game"), "{error}");
+        assert!(!nand.join("mlc/usr/title/00050010/10047100").exists());
+    }
+
+    #[test]
+    fn install_adds_a_dump_that_has_no_tmd() {
+        let scratch = Scratch::new("install-no-tmd");
+        let nand = init_in(&scratch, true);
         let game = game_dump(&scratch, "0005000010176900");
         fs::remove_file(game.join("code/title.tmd")).unwrap();
-        let error = install_game(&game, &nand).unwrap_err();
-        assert!(error.contains("title.tmd"), "{error}");
-        assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
+        install_game(&game, &nand).unwrap();
+        let title = nand.join("mlc/usr/title/00050000/10176900");
+        assert!(title.join("code/game.rpx").is_file());
+        let ticket = nand.join("slc/rights/ticket/apps/0008/00000002.tik");
+        assert!(ticket.is_file());
+        verify(&nand).unwrap();
     }
 
     #[test]

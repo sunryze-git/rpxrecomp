@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
     write(tool, "#!/bin/sh\n"
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
-                "  [ -d \"$3/code\" ] || { echo \"$3: no code/title.tmd\"; exit 1; }\n"
+                "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "; fi\n");
@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
     NandStore importer;
     assert(importer.importBlocked().isEmpty());
     const QString dump = scratch.path() + "/dump";
-    write(dump + "/code/title.tmd", "tmd");
+    write(dump + "/code/app.xml", "<app/>");
     const QString output = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..");
     QObject::connect(&importer, &NandStore::finished, [&](const QString &text) {
         message = text;
@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
 
     importer.importTitle(scratch.path() + "/missing");
     waiting.exec();
-    assert(!importer.succeeded() && message == "Could not add the title: no code/title.tmd");
+    assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path");
 
     // An update has no program to build.
     qputenv("FAKE_ID", "0005000e12345600");

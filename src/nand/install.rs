@@ -33,10 +33,6 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     } else {
         title::Title::open(source)?.name
     };
-    let tmd = source.join("code/title.tmd");
-    if !tmd.is_file() {
-        return Err(format!("{}: no code/title.tmd", source.display()));
-    }
     let destination = root.join(format!("mlc/usr/title/{high:08x}/{low:08x}"));
     if destination.exists() {
         println!(
