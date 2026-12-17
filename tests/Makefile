@@ -585,8 +585,8 @@ $(BUILD)/surface_test_tsan: $(SURFACE_TEST_DEPS)
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -o $@ surface_test.cpp ../runtime/gx2_surface.cpp -lpthread
 
-.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale
-check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale
+.PHONY: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard
+check: check-shot-diff check-render-gate check-compare-vtx check-clean-stale check-harness-scorecard
 check-shot-diff:
 	python3 shot_diff_test.py
 check-render-gate:
@@ -601,6 +601,8 @@ check-compare-vtx:
 	python3 compare_vtx_test.py
 check-clean-stale:
 	python3 clean_stale_test.py
+check-harness-scorecard:
+	python3 harness_scorecard_test.py
 
 $(BUILD)/hash_test: hash_test.cpp ../runtime/gx2_texture_tracker.h ../runtime/runtime.h ../runtime/host_workers.h
 	mkdir -p $(BUILD)
