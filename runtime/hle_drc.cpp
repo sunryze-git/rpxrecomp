@@ -633,7 +633,13 @@ HLE(MICSetState) {
         bool had = mode & bit;
         mode = on ? mode | bit : mode & ~bit;
         if (linked && !mic_write_pad_mode(mode)) RETURN(kMicErrorUnavailable);
-        MIC_AGAIN(mic);
+        int32_t again_error = 0;
+        mic = mic_from_handle(int32_t(ARG(0)), again_error);
+        if (!mic) {
+            // Released while the write was under way: nothing is left to own a bit it turned on.
+            if (on && !had) mic_clear_mode_bits(bit);
+            RETURN(again_error);
+        }
         mic->mode = mode;
         bool &owned = echo ? mic->set_echo_cancel : mic->set_auto_select;
         owned = on && (owned || !had);

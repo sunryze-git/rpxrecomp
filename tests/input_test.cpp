@@ -302,10 +302,12 @@ public:
     bool associated = true, fail_read = false, fail_write = false;
     size_t writes_at_disable = SIZE_MAX;
     std::function<void()> during_command;  // runs once, as another guest thread would while the pad is asked
+    std::function<void()> during_write;    // the same, only for a mode write, which still lands
     drh::LinkStatus status() const override { return {associated, true, true, uint8_t(3), 1, 5}; }
     void command(std::vector<uint8_t> request, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
         assert(g_unlocked);
         if (during_command) std::exchange(during_command, nullptr)();
+        if (request[7] == 0x0a && during_write) std::exchange(during_write, nullptr)();
         if (request[7] == 0x0a ? fail_write : fail_read) return done({drh::kCdcTimeout, {}});
         std::vector<uint8_t> reply = {0x7e, 1, request[2], request[3], 0, uint8_t(1 | (request[5] >> 5) << 2), request[6], request[7], 0, 0, 0, 0};
         assert(request[6] == 4);
@@ -735,6 +737,11 @@ static void test_microphone() {
     mode.written.clear();
     mode.during_command = [&] { assert(icall(impl_MICUninit, {0}) == 0); };
     assert(icall(impl_MICSetState, {0, 7, 1}) == kNotInit && mode.written.empty());
+    // An uninit while the write is under way: the bit it turned on goes back off.
+    assert(init() == 0 && icall(impl_MICOpen, {0}) == 0);
+    mode.mode = 0x02;
+    mode.during_write = [&] { assert(icall(impl_MICUninit, {0}) == 0); };
+    assert(icall(impl_MICSetState, {0, 7, 1}) == kNotInit && mode.mode == 0x02);
     drh::Backend::get().set_link(nullptr);
 }
 
