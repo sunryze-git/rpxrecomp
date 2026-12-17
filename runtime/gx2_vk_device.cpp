@@ -712,6 +712,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         }
         const bool allow_eds3 = !std::getenv("RECOMP_VK_DISABLE_EDS3");
         if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+            eds3_features.extendedDynamicState3AlphaToCoverageEnable = selected.eds.extendedDynamicState3AlphaToCoverageEnable;
             eds3_features.extendedDynamicState3SampleMask = selected.eds.extendedDynamicState3SampleMask;
             if (selected.eds.extendedDynamicState3ColorBlendEnable &&
                 selected.eds.extendedDynamicState3ColorBlendEquation &&
@@ -742,7 +743,7 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
                 eds3_depth_clip_neg1_to_1 = true;
             }
             if (eds3_blend || eds3_depth_clamp || eds3_provoking_vertex || eds3_logic_op || eds3_depth_clip_neg1_to_1 ||
-                eds3_features.extendedDynamicState3SampleMask) {
+                eds3_features.extendedDynamicState3SampleMask || eds3_features.extendedDynamicState3AlphaToCoverageEnable) {
                 extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
                 eds3_features.pNext = sync2.pNext;
                 sync2.pNext = &eds3_features;
@@ -853,6 +854,11 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
         cmd_push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(handle, "vkCmdPushDescriptorSetKHR"));
     if (hdr_metadata)
         set_hdr_metadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(handle, "vkSetHdrMetadataEXT"));
+    if (eds3_features.extendedDynamicState3AlphaToCoverageEnable) {
+        cmd_set_alpha_to_coverage_enable = reinterpret_cast<PFN_vkCmdSetAlphaToCoverageEnableEXT>(
+            vkGetDeviceProcAddr(handle, "vkCmdSetAlphaToCoverageEnableEXT"));
+        eds3_alpha_to_coverage = cmd_set_alpha_to_coverage_enable != nullptr;
+    }
     if (eds3_features.extendedDynamicState3SampleMask)
         cmd_set_sample_mask = reinterpret_cast<PFN_vkCmdSetSampleMaskEXT>(vkGetDeviceProcAddr(handle, "vkCmdSetSampleMaskEXT"));
     if (eds3_blend) {

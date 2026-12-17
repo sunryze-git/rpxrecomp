@@ -95,15 +95,27 @@ struct FeatureStats {
     }
 };
 
-inline FeatureStats &feature_stats() {
+inline std::atomic<bool> track_registers{std::getenv("RECOMP_LATTE_STATS") != nullptr};
+
+inline bool feature_stats_enabled() {
+    return track_registers.load(std::memory_order_relaxed);
+}
+
+inline FeatureStats &feature_counters() {
     static FeatureStats stats;
-    static const bool registered = [] { std::atexit([] { feature_stats().dump(); }); return true; }();
+    static const bool registered = [] { std::atexit([] { feature_counters().dump(); }); return true; }();
     (void)registered;
     return stats;
 }
 
+// Explicit inspection opts in to register counters even without a stats file.
+inline FeatureStats &feature_stats() {
+    track_registers.store(true, std::memory_order_relaxed);
+    return feature_counters();
+}
+
 inline uint64_t count_feature(const std::string &name, uint32_t value = 0) {
-    auto &stats = feature_stats();
+    auto &stats = feature_counters();
     std::lock_guard guard(stats.lock);
     return ++stats.features[{name, value}];
 }

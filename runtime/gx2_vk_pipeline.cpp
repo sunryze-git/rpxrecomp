@@ -141,6 +141,7 @@ PipelineState canonicalize_pipeline_state(const Device &device, PipelineState st
             c.blend = {};
         }
     }
+    if (device.eds3_alpha_to_coverage) state.alpha_to_coverage = false;
     if (device.eds3_logic_op) state.logic = 0xcc;
     if (device.eds3_depth_clamp) state.clamp_z = false;
     if (device.eds3_depth_clip_neg1_to_1) state.remap_z = false;
@@ -295,6 +296,7 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
         VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     std::vector<VkDynamicState> output_states{VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    if (device.eds3_alpha_to_coverage) output_states.push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
     if (s.dynamic_sample_mask(device)) output_states.push_back(VK_DYNAMIC_STATE_SAMPLE_MASK_EXT);
     if (dynamic_blend) {
         output_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
@@ -451,7 +453,8 @@ PipelineFactory::Build PipelineFactory::build(const PipelineState &s, const Tran
     }
     const uint32_t out_dynamic_mask = 1u | (dynamic_blend ? (7u << 1) : 0u) | (dynamic_logic ? (3u << 4) : 0u) |
                                       (dynamic_feedback_loop ? (1u << 6) : 0u) |
-                                      (s.dynamic_sample_mask(device) ? (1u << 7) : 0u);
+                                      (s.dynamic_sample_mask(device) ? (1u << 7) : 0u) |
+                                      (device.eds3_alpha_to_coverage ? (1u << 8) : 0u);
     auto output_key = make_fragment_output_gpl_key(ps.reflection,s.color_count,output_attachments,s.depth,s.stencil,
         s.samples,s.sample_shading,ms.minSampleShading,dynamic_logic ? false : bool(blend.logicOpEnable),
         dynamic_logic ? 0u : uint32_t(blend.logicOp),out_dynamic_mask,s.alpha_to_coverage);
@@ -484,14 +487,23 @@ Pipeline::Pipeline(Device &device, const VkGraphicsPipelineCreateInfo &ci) : dev
 
 Pipeline::~Pipeline() { vkDestroyPipeline(device.logical(), handle, nullptr); }
 
+bool DrawState::uses_blend_constants() const {
+    auto constant = [](VkBlendFactor f) {
+        return f == VK_BLEND_FACTOR_CONSTANT_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR ||
+               f == VK_BLEND_FACTOR_CONSTANT_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    };
+    for (unsigned i = 0; i < color_count; ++i) {
+        if (!color_blend_enable[i]) continue;
+        const auto &eq = color_blend_equation[i];
+        if (constant(eq.srcColorBlendFactor) || constant(eq.dstColorBlendFactor) ||
+            constant(eq.srcAlphaBlendFactor) || constant(eq.dstAlphaBlendFactor)) return true;
+    }
+    return false;
+}
+
 void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawState *previous) const {
     auto same_f = [](float a, float b) {
         return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
-    };
-    auto same_stencil = [](const VkStencilOpState &a, const VkStencilOpState &b) {
-        return a.failOp == b.failOp && a.passOp == b.passOp && a.depthFailOp == b.depthFailOp &&
-               a.compareOp == b.compareOp && a.compareMask == b.compareMask &&
-               a.writeMask == b.writeMask && a.reference == b.reference;
     };
     if (!previous || !same_f(viewport.x, previous->viewport.x) || !same_f(viewport.y, previous->viewport.y) ||
         !same_f(viewport.width, previous->viewport.width) || !same_f(viewport.height, previous->viewport.height) ||
@@ -506,19 +518,26 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
     if (!previous) device.cmd_set_primitive_restart_enable(cmd, VK_FALSE);
     if (!previous || depth_test != previous->depth_test) device.cmd_set_depth_test_enable(cmd, depth_test);
     if (!previous || depth_write != previous->depth_write) device.cmd_set_depth_write_enable(cmd, depth_write);
-    if (!previous || depth_compare != previous->depth_compare) device.cmd_set_depth_compare_op(cmd, depth_compare);
+    if (!previous || (depth_test && (!previous->depth_test || depth_compare != previous->depth_compare)))
+        device.cmd_set_depth_compare_op(cmd, depth_compare);
     if (!previous || stencil_test != previous->stencil_test) device.cmd_set_stencil_test_enable(cmd, stencil_test);
-    auto face = [&](VkStencilFaceFlags flags, const VkStencilOpState &s) {
-        device.cmd_set_stencil_op(cmd, flags, s.failOp, s.passOp, s.depthFailOp, s.compareOp);
-        vkCmdSetStencilCompareMask(cmd, flags, s.compareMask);
-        vkCmdSetStencilWriteMask(cmd, flags, s.writeMask);
-        vkCmdSetStencilReference(cmd, flags, s.reference);
-    };
-    if (!previous || !same_stencil(front, previous->front)) face(VK_STENCIL_FACE_FRONT_BIT, front);
-    if (!previous || !same_stencil(back, previous->back)) face(VK_STENCIL_FACE_BACK_BIT, back);
+    if (!previous || stencil_test) {
+        const bool full = !previous || !previous->stencil_test;
+        auto face = [&](VkStencilFaceFlags flags, const VkStencilOpState &s, const VkStencilOpState *prev) {
+            if (full || s.failOp != prev->failOp || s.passOp != prev->passOp ||
+                s.depthFailOp != prev->depthFailOp || s.compareOp != prev->compareOp)
+                device.cmd_set_stencil_op(cmd, flags, s.failOp, s.passOp, s.depthFailOp, s.compareOp);
+            if (full || s.compareMask != prev->compareMask) vkCmdSetStencilCompareMask(cmd, flags, s.compareMask);
+            if (full || s.writeMask != prev->writeMask) vkCmdSetStencilWriteMask(cmd, flags, s.writeMask);
+            if (full || s.reference != prev->reference) vkCmdSetStencilReference(cmd, flags, s.reference);
+        };
+        face(VK_STENCIL_FACE_FRONT_BIT, front, previous ? &previous->front : nullptr);
+        face(VK_STENCIL_FACE_BACK_BIT, back, previous ? &previous->back : nullptr);
+    }
     if (!previous || depth_bias != previous->depth_bias) device.cmd_set_depth_bias_enable(cmd, depth_bias);
-    if (!previous || float_bias != previous->float_bias || !same_f(bias_constant, previous->bias_constant) ||
-        !same_f(bias_clamp, previous->bias_clamp) || !same_f(bias_slope, previous->bias_slope)) {
+    if (!previous || (depth_bias && (!previous->depth_bias || float_bias != previous->float_bias ||
+        !same_f(bias_constant, previous->bias_constant) || !same_f(bias_clamp, previous->bias_clamp) ||
+        !same_f(bias_slope, previous->bias_slope)))) {
         if (float_bias) {
             VkDepthBiasRepresentationInfoEXT rep{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
             rep.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
@@ -527,9 +546,11 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
         } else vkCmdSetDepthBias(cmd, bias_constant, bias_clamp, bias_slope);
     }
     if (!previous || !same_f(line_width, previous->line_width)) vkCmdSetLineWidth(cmd, line_width);
-    if (!previous || !same_f(constants[0], previous->constants[0]) || !same_f(constants[1], previous->constants[1]) ||
-        !same_f(constants[2], previous->constants[2]) || !same_f(constants[3], previous->constants[3]))
+    if (!previous || (uses_blend_constants() && (!previous->uses_blend_constants() ||
+        std::memcmp(constants, previous->constants, sizeof(constants)) != 0)))
         vkCmdSetBlendConstants(cmd, constants);
+    if (device.eds3_alpha_to_coverage && (!previous || alpha_to_coverage != previous->alpha_to_coverage))
+        device.cmd_set_alpha_to_coverage_enable(cmd, alpha_to_coverage);
     if (device.eds3_depth_clamp && (!previous || depth_clamp != previous->depth_clamp))
         device.cmd_set_depth_clamp_enable(cmd, depth_clamp ? VK_TRUE : VK_FALSE);
     if (device.eds3_depth_clip_neg1_to_1 && (!previous || depth_clip_neg1_to_1 != previous->depth_clip_neg1_to_1))
@@ -540,7 +561,7 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
     if (device.eds3_logic_op) {
         if (!previous || logic_op_enable != previous->logic_op_enable)
             device.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
-        if (!previous || logic_op != previous->logic_op)
+        if (!previous || (logic_op_enable && (!previous->logic_op_enable || logic_op != previous->logic_op)))
             device.cmd_set_logic_op(cmd, logic_op);
     }
     if (mask_samples && (!previous || mask_samples != previous->mask_samples || sample_mask != previous->sample_mask))
@@ -552,9 +573,13 @@ void DrawState::record(const Device &device, VkCommandBuffer cmd, const DrawStat
         if (count_grew || std::memcmp(color_blend_enable.data(), previous->color_blend_enable.data(),
                                       color_count * sizeof(VkBool32)) != 0)
             device.cmd_set_color_blend_enable(cmd, 0, color_count, color_blend_enable.data());
-        if (count_grew || std::memcmp(color_blend_equation.data(), previous->color_blend_equation.data(),
-                                      color_count * sizeof(VkColorBlendEquationEXT)) != 0)
-            device.cmd_set_color_blend_equation(cmd, 0, color_count, color_blend_equation.data());
+        for (unsigned i = 0; i < color_count; ++i) {
+            if (!color_blend_enable[i]) continue;
+            const auto &eq = color_blend_equation[i];
+            if (!previous || i >= previous->color_count || !previous->color_blend_enable[i] ||
+                std::memcmp(&eq, &previous->color_blend_equation[i], sizeof(eq)) != 0)
+                device.cmd_set_color_blend_equation(cmd, i, 1, &eq);
+        }
         if (count_grew || std::memcmp(color_write_mask.data(), previous->color_write_mask.data(),
                                       color_count * sizeof(VkColorComponentFlags)) != 0)
             device.cmd_set_color_write_mask(cmd, 0, color_count, color_write_mask.data());

@@ -188,6 +188,7 @@ public:
     bool border_color_swizzle_from_image = false;
     uint32_t max_custom_border_samplers = 0;
     bool eds3_blend = false;
+    bool eds3_alpha_to_coverage = false;
     bool eds3_depth_clamp = false;
     bool eds3_provoking_vertex = false;
     bool eds3_logic_op = false;
@@ -215,6 +216,7 @@ public:
     PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable{};
     PFN_vkCmdSetDepthBias2EXT cmd_set_depth_bias2{};
     PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode{};
+    PFN_vkCmdSetAlphaToCoverageEnableEXT cmd_set_alpha_to_coverage_enable{};
     PFN_vkCmdSetLogicOpEnableEXT cmd_set_logic_op_enable{};
     PFN_vkCmdSetLogicOpEXT cmd_set_logic_op{};
     PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_neg1_to_1{};
@@ -242,7 +244,8 @@ public:
         return (eds3_blend ? 1u : 0u) | (eds3_depth_clamp ? 2u : 0u) |
                (eds3_provoking_vertex ? 4u : 0u) | (eds3_logic_op ? 8u : 0u) |
                (eds3_depth_clip_neg1_to_1 ? 16u : 0u) |
-               (attachment_feedback_loop_dynamic ? 32u : 0u) | (cmd_set_sample_mask ? 64u : 0u);
+               (attachment_feedback_loop_dynamic ? 32u : 0u) | (cmd_set_sample_mask ? 64u : 0u) |
+               (eds3_alpha_to_coverage ? 128u : 0u);
     }
     uint32_t timestamp_bits = 0;
     VkPhysicalDeviceProperties properties{};

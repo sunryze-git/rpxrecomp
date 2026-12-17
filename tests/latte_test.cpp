@@ -102,6 +102,58 @@ void register_side_effects() {
     assert(cp.pump(10) == Result::Idle);
     assert(cp.read(0x3C000) == 7 && (cp.dirty.sampler[0] & 1));
 }
+void dirty_registers() {
+    using Dirty = latte::Processor::DirtyState;
+    latte::Processor cp(map, clock_value);
+    auto &d = cp.dirty;
+    const struct { unsigned address; bool Dirty::*flag; } groups[] = {
+        {0x28858,&Dirty::vs_prog}, {0x28844,&Dirty::ps_prog}, {0x28898,&Dirty::fs_prog},
+        {0x288E0,&Dirty::fs_prog}, {0x28880,&Dirty::gs_prog}, {0x28870,&Dirty::gs_prog},
+        {0x28450,&Dirty::viewport}, {0x28C08,&Dirty::viewport}, {0x28244,&Dirty::scissor},
+        {0x28810,&Dirty::clip}, {0x28E0C,&Dirty::raster}, {0x28C48,&Dirty::raster},
+        {0x28434,&Dirty::depth_state}, {0x2802C,&Dirty::depth_state}, {0x28808,&Dirty::blend_common},
+        {0x2823C,&Dirty::blend_common}, {0x28D44,&Dirty::alpha}, {0x28B0C,&Dirty::stream_out},
+        {0x28B50,&Dirty::stream_out}, {0x896C,&Dirty::stream_out}, {0x3CFF4,&Dirty::draw_params},
+        {0x3E384,&Dirty::draw_params}, {0x28A94,&Dirty::draw_params}, {0x8C4C,&Dirty::gs_rings},
+        {0x288C8,&Dirty::gs_rings}, {0x28A40,&Dirty::gs_rings}, {0x28A6C,&Dirty::gs_rings},
+    };
+    for (const auto &[address,flag] : groups) {
+        const auto value = cp.reg(address) ^ 1;
+        d.*flag = false;
+        assert(cp.write(address,value) && d.*flag);
+        d.*flag = false;
+        assert(cp.write(address,value) && !(d.*flag));
+    }
+    auto run = [&](std::initializer_list<uint32_t> words) {
+        uint64_t stamp;
+        auto n = put(0,words);
+        assert(cp.submit({ram,n*4},0,stamp) && cp.pump(100) == Result::Idle);
+    };
+    d.ucp_mask = d.cb = d.tex[2] = d.sampler[2] = d.ubo[2] = 0;
+    run({0x28E7C/4,1, 0xC0017400,(0x28E20-0x28000)/4,1,
+         0xC0036900,0x10,0,7,0, 0xC0026D00,336*7+6,1,0,
+         0xC0026E00,36*3+2,0,1, 0x289FC/4,3, (0x38000+28*464)/4,1});
+    assert(d.ucp_mask == 0x21 && d.cb == 2 && d.tex[2] == 1 && d.sampler[2] == 2 && d.ubo[2] == 0x18000);
+    d.cb = d.tex[2] = d.sampler[2] = 0;
+    run({0xC0036900,0x10,0,7,0, 0xC0026D00,336*7+6,1,0, 0xC0026E00,36*3+2,0,1});
+    assert(!d.cb && !d.tex[2] && !d.sampler[2]);
+    auto all_dirty = [&] {
+        for (const auto &group : groups) assert(d.*group.flag);
+        assert(d.cb == 255 && d.blend == 255 && d.db && d.attrib == 65535 && d.ucp_mask == 63);
+        for (unsigned i = 0; i < 3; ++i)
+            assert(d.tex[i] == 65535 && d.sampler[i] == 65535 && d.ubo[i] == UINT32_MAX);
+        for (const auto &group : groups) d.*group.flag = false;
+        d.cb = d.ucp_mask = d.attrib = d.tex[2] = 0;
+    };
+    run({0xC0012800,0x80000002,0});
+    all_dirty();
+    const auto gen = d.shader_regs_gen;
+    run({0xC0036100,0x800,0,0,1});
+    assert(d.shader_regs_gen > gen);
+    all_dirty();
+    cp.reset();
+    all_dirty();
+}
 void nested_fence() {
     latte::Processor cp(map, clock_value);
     uint32_t size = put(0x200, {
@@ -453,6 +505,8 @@ void unsupported_feature_totals() {
 }
 
 int main() {
+    assert(latte::feature_stats_enabled() == (std::getenv("RECOMP_LATTE_STATS") != nullptr));
+    dirty_registers();
     performance_overlay();
     register_side_effects();
     nested_fence();

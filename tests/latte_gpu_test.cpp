@@ -17,6 +17,7 @@
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
+#include "gx2_vk_pipeline.h"
 #include "gx2_vk_bindings.h"
 #include "gx2_vk_debug.h"
 #include "gx2_vk_scale.h"
@@ -58,6 +59,12 @@ std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
 std::atomic<unsigned> color_load_clears{};
 std::atomic<unsigned> depth_load_clears{}, depth_dropped_stores{}, color_dropped_stores{}, inline_resolves{};
 std::atomic<unsigned> transfer_depth_clears{}, transfer_resolves{};
+struct DynamicCalls {
+    unsigned constants{}, bias{}, reference{}, compare_mask{}, write_mask{}, stencil_op{}, depth_compare{};
+    unsigned logic{}, equation{}, coverage{};
+    bool operator==(const DynamicCalls &) const = default;
+};
+thread_local DynamicCalls dynamic_calls;
 // While set, D per dispatch and R per rendering scope, in recording order.
 thread_local std::string *command_order{};
 std::atomic<float> last_min_depth{-1.f}, last_max_depth{-1.f};
@@ -124,6 +131,31 @@ VKAPI_ATTR void VKAPI_CALL counted_begin_rendering_khr(VkCommandBuffer cmd, cons
 }
 }
 extern "C" decltype(vkCmdPipelineBarrier2) __real_vkCmdPipelineBarrier2;
+extern "C" decltype(vkCmdSetBlendConstants) __real_vkCmdSetBlendConstants;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetBlendConstants(VkCommandBuffer cmd, const float *values) {
+    ++dynamic_calls.constants;
+    __real_vkCmdSetBlendConstants(cmd,values);
+}
+extern "C" decltype(vkCmdSetDepthBias) __real_vkCmdSetDepthBias;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetDepthBias(VkCommandBuffer cmd, float bias, float clamp, float slope) {
+    ++dynamic_calls.bias;
+    __real_vkCmdSetDepthBias(cmd,bias,clamp,slope);
+}
+extern "C" decltype(vkCmdSetStencilReference) __real_vkCmdSetStencilReference;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetStencilReference(VkCommandBuffer cmd, VkStencilFaceFlags face, uint32_t v) {
+    ++dynamic_calls.reference;
+    __real_vkCmdSetStencilReference(cmd,face,v);
+}
+extern "C" decltype(vkCmdSetStencilCompareMask) __real_vkCmdSetStencilCompareMask;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetStencilCompareMask(VkCommandBuffer cmd, VkStencilFaceFlags face, uint32_t v) {
+    ++dynamic_calls.compare_mask;
+    __real_vkCmdSetStencilCompareMask(cmd,face,v);
+}
+extern "C" decltype(vkCmdSetStencilWriteMask) __real_vkCmdSetStencilWriteMask;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdSetStencilWriteMask(VkCommandBuffer cmd, VkStencilFaceFlags face, uint32_t v) {
+    ++dynamic_calls.write_mask;
+    __real_vkCmdSetStencilWriteMask(cmd,face,v);
+}
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info) {
     count_barrier(info);
     __real_vkCmdPipelineBarrier2(cmd,info);
@@ -523,6 +555,101 @@ gx2::State triangle_state(gx2::ShaderRegisters &regs) {
     state.viewport[2] = state.viewport[3] = 32;
     return state;
 }
+
+#ifdef GX2_TEST_WRAP_PIPELINE
+void dynamic_state_calls() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    if (std::getenv("RECOMP_VK_DISABLE_EDS3")) assert(!dev.eds3_alpha_to_coverage && !dev.eds3_blend);
+    PipelineState pipeline{};
+    pipeline.alpha_to_coverage = true;
+    assert(canonicalize_pipeline_state(dev,pipeline).alpha_to_coverage == !dev.eds3_alpha_to_coverage);
+    assert(bool(dev.eds3_mask() & 128) == dev.eds3_alpha_to_coverage);
+    static const auto stencil = dev.cmd_set_stencil_op;
+    static const auto depth = dev.cmd_set_depth_compare_op;
+    static const auto logic = dev.cmd_set_logic_op;
+    static const auto equation = dev.cmd_set_color_blend_equation;
+    static const auto coverage = dev.cmd_set_alpha_to_coverage_enable;
+    dev.cmd_set_stencil_op = +[](VkCommandBuffer cmd, VkStencilFaceFlags face, VkStencilOp fail, VkStencilOp pass,
+                                 VkStencilOp zfail, VkCompareOp compare) {
+        ++dynamic_calls.stencil_op;
+        stencil(cmd,face,fail,pass,zfail,compare);
+    };
+    dev.cmd_set_depth_compare_op = +[](VkCommandBuffer cmd, VkCompareOp op) {
+        ++dynamic_calls.depth_compare;
+        depth(cmd,op);
+    };
+    if (logic) dev.cmd_set_logic_op = +[](VkCommandBuffer cmd, VkLogicOp op) {
+        ++dynamic_calls.logic;
+        logic(cmd,op);
+    };
+    if (equation) dev.cmd_set_color_blend_equation = +[](VkCommandBuffer cmd, uint32_t first, uint32_t n,
+                                                         const VkColorBlendEquationEXT *eq) {
+        assert(first == 1 && n == 1);
+        ++dynamic_calls.equation;
+        equation(cmd,first,n,eq);
+    };
+    if (coverage) dev.cmd_set_alpha_to_coverage_enable = +[](VkCommandBuffer cmd, VkBool32 enable) {
+        ++dynamic_calls.coverage;
+        coverage(cmd,enable);
+    };
+    Recorder rec(dev);
+    const auto cmd = rec.commands();
+    DrawState state{};
+    state.viewport = {0,0,32,32,0,1};
+    state.scissor.extent = {32,32};
+    state.color_count = 2;
+    state.record(dev,cmd);
+    auto previous = state;
+    auto record = [&](DynamicCalls expected) {
+        dynamic_calls = {};
+        state.record(dev,cmd,&previous);
+        assert(dynamic_calls == expected);
+        previous = state;
+    };
+    state.front = state.back = {VK_STENCIL_OP_REPLACE,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_COMPARE_OP_EQUAL,3,7,9};
+    state.depth_compare = VK_COMPARE_OP_LESS;
+    state.bias_constant = 2;
+    state.constants[1] = 1;
+    state.logic_op = VK_LOGIC_OP_XOR;
+    state.color_blend_equation[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    state.color_blend_equation[1].srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    record({});
+    const DynamicCalls full{1,1,2,2,2,2,1,dev.eds3_logic_op,dev.eds3_blend,dev.eds3_alpha_to_coverage};
+    auto enable = [&](bool on) {
+        state.depth_test = state.stencil_test = state.depth_bias = on;
+        state.color_blend_enable[1] = state.logic_op_enable = state.alpha_to_coverage = on;
+    };
+    enable(true);
+    record(full);
+    ++state.front.reference;
+    record({.reference=1});
+    ++state.back.writeMask;
+    record({.write_mask=1});
+    ++state.front.compareMask;
+    record({.compare_mask=1});
+    state.front.passOp = VK_STENCIL_OP_ZERO;
+    record({.stencil_op=1});
+    enable(false);
+    record({.coverage=dev.eds3_alpha_to_coverage});
+    ++state.back.reference;
+    state.constants[0] = 0.25f;
+    state.bias_slope = 1;
+    state.depth_compare = VK_COMPARE_OP_ALWAYS;
+    state.logic_op = VK_LOGIC_OP_AND;
+    state.color_blend_equation[1].srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    record({});
+    enable(true);
+    record(full);
+    record({});
+    dev.cmd_set_stencil_op = stencil;
+    dev.cmd_set_depth_compare_op = depth;
+    dev.cmd_set_logic_op = logic;
+    dev.cmd_set_color_blend_equation = equation;
+    dev.cmd_set_alpha_to_coverage_enable = coverage;
+    rec.finish(true);
+}
+#endif
 
 void fetch_formats() {
     using namespace gx2::vk;
@@ -3010,6 +3137,108 @@ std::vector<uint32_t> tex_at(uint32_t op, float u, float v, uint32_t w2 = 0, uns
         alu_w0(253,0,248,0,false), alu_op2(0x19,1,0), alu_w0(253,1,248,0,true), alu_op2(0x19,1,1), f(u), f(v),
         op | (1u << 16), (0x688u << 9) | (0xfu << 28), w2 | (1u << 23) | (z << 26) | (w << 29), 0,
     };
+}
+
+void dirty_draw() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    state.targets_gen = state.program_gen = state.draw_state_gen = state.vbs_gen = 1;
+    for (unsigned i = 0; i < 2; ++i) state.textures_gen[i] = state.samplers_gen[i] = 1;
+    auto &out = state.color_buffers[0].surface;
+    auto first = resources.color(out).image;
+    const auto other = fixture_surface(target + 0x4000);
+    auto second = resources.color(other).image;
+    rec.clear(second,{0,0,0,1});
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(0x20000);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) {
+        gpu_word(0x20000+i,0xff0000ff);
+        gpu_word(0x24000+i,0xff00ff00);
+    }
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    constexpr unsigned blue = ps+0x100;
+    gpu_word(blue,0);
+    gpu_word(blue+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (5<<6) | (5<<9));
+    resources.begin_batch();
+    auto draw = [&] { raster.draw(state,4,3,0,0,0,1); };
+    auto band = [&](unsigned x) {
+        state.scissor[0] = x;
+        ++state.draw_state_gen;
+        draw();
+        draw();
+    };
+    band(0);
+    band(4);
+    t.surface.image = 0x24000;
+    ++state.textures_gen[1];
+    draw();
+    band(8);
+    state.pixel_samplers[0][0] = 6 | (6 << 3) | (2 << 22);
+    ++state.samplers_gen[1];
+    draw();
+    band(12);
+    state.pixel_shader = blue;
+    ++state.program_gen;
+    draw();
+    band(16);
+    state.attrib_buffers[0].addr = positions+0x100;
+    std::fill_n(ram + positions+0x100,24,0);
+    ++state.vbs_gen;
+    draw();
+    state.pixel_shader = ps;
+    ++state.program_gen;
+    draw();
+    band(20);
+    state.attrib_buffers[0].addr = positions;
+    ++state.vbs_gen;
+    draw();
+    band(24);
+    state.pixel_samplers[0][0] = 0;
+    ++state.samplers_gen[1];
+    draw();
+    draw();
+    band(28);
+    out = other;
+    ++state.targets_gen;
+    draw();
+    draw();
+    raster.flush();
+    resources.end_batch();
+    const auto pixels = rec.readback(first);
+    const auto next = rec.readback(second);
+    constexpr uint32_t expected[] = {0xff0000ff,0xff00ff00,0xffffffff,0xffff0000,
+                                     0xffff0000,0xffffffff,0xff00ff00,0xff00ff00};
+    assert(pixels.size() == 4096 && next.size() == 4096);
+    for (unsigned i = 0; i < 1024; ++i) {
+        uint32_t a, b;
+        std::memcpy(&a,pixels.data() + 4*i,4);
+        std::memcpy(&b,next.data() + 4*i,4);
+        assert(a == expected[(i%32)/4]);
+        assert(b == (i%32 >= 28 ? 0xff00ff00 : 0xff000000));
+    }
+    // The same descriptor now names changed guest bytes. A clear also splits packets
+    // that share a single range of texture uses.
+    resources.begin_batch();
+    band(0);
+    for (unsigned i = 0; i < 32; ++i) draw();
+    const float black[4] = {0,0,0,1};
+    raster.clear_color(out,0,0,black);
+    draw();
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(t.surface.image+i,0xffff0000);
+    resources.invalidate(t.surface.image,t.surface.image_size);
+    draw();
+    draw();
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(second),{0,0,255,255});
 }
 
 // GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
@@ -7314,6 +7543,101 @@ void draw_address_lookups(latte::Processor &cp) {
         submit(cp, {0x38004/4, (format << 26) | 31, 0x38010/4, (0x688u << 16) | 0x100, 0xC0012D00, 3, 2}, false);
     }
     assert(states.draws == 7 + draws);
+    uint64_t program_gen{}, targets_gen{}, draw_gen{}, vb_gen{}, tex_gen{}, sampler_gen{};
+    states.check = [&](const gx2::State &s) {
+        program_gen = s.program_gen;
+        targets_gen = s.targets_gen;
+        draw_gen = s.draw_state_gen;
+        vb_gen = s.vbs_gen;
+        tex_gen = s.textures_gen[1];
+        sampler_gen = s.samplers_gen[1];
+        assert(program_gen && targets_gen && draw_gen && vb_gen && tex_gen && sampler_gen);
+        assert(!s.shader_regs->vs[16]);
+    };
+    submit(cp,{0xC0012D00,3,2},false);
+    states.check = [&](const gx2::State &s) {
+        assert(s.program_gen == program_gen && s.targets_gen == targets_gen && s.draw_state_gen == draw_gen);
+        assert(s.vbs_gen == vb_gen && s.textures_gen[1] == tex_gen && s.samplers_gen[1] == sampler_gen);
+    };
+    submit(cp,{0x28244/4,(32<<16)|32,0xC0012D00,3,2,0xC0012D00,3,2},false);
+    // No program register write. The next batch sees a direct fetch of R1.
+    std::memcpy(ram+window_fs,ram+fs,32);
+    gpu_word(window_fs+20,(0x1Eu<<22) | 1);
+    states.check = [&](const gx2::State &s) {
+        assert(s.program_gen > program_gen && s.shader_regs->vs[16] == 1 && s.shader_regs->vs[17] == 1);
+        program_gen = s.program_gen;
+    };
+    submit(cp,{0xC0012D00,3,2},false);
+    states.check = [&](const gx2::State &s) {
+        assert(s.program_gen == program_gen && s.draw_state_gen > draw_gen && s.targets_gen == targets_gen);
+        assert(s.scissor[0] == 3 && s.scissor[2] == 29 && s.alpha_test && s.alpha_func == 2 && s.alpha_ref == 0.5f);
+        assert(s.stencil_front_mask[2] == 42 && s.shader_regs->vs_bools == 5);
+    };
+    submit(cp,{0x28240/4,3,0x28410/4,10,0x28438/4,hw::f(0.5f),0x28430/4,42,
+               0x3E384/4,5,0xC0012D00,3,2},false);
+    states.check = [&](const gx2::State &s) {
+        assert(s.viewport[2] == 16 && s.cull_back && s.blend_enable_mask == 1 && s.blend_constant[0] == 0.5f);
+        assert(s.shader_regs->clip_planes == 1 && s.shader_regs->ucp[0][2] == 3);
+        assert(s.samplers_gen[1] > sampler_gen && s.pixel_samplers[0][0] == 7);
+    };
+    submit(cp,{0x28818/4,15,0x2843C/4,hw::f(8),0x28814/4,2,0x28808/4,0x00CC0100,
+               0x28414/4,hw::f(0.5f),0x28810/4,32,0x28E78/4,hw::f(3),0x3C000/4,7,0xC0012D00,3,2},false);
+    unsigned slice = 0;
+    states.check = [&](const gx2::State &s) {
+        assert(s.pixel_texture_set[0] && s.pixel_textures[0].view_first_slice == slice);
+        assert(s.pixel_textures[0].view_num_slices == 1 && s.textures_gen[1] > tex_gen);
+        assert(s.shader_regs->ucp[0][2] == 7);
+        tex_gen = s.textures_gen[1];
+    };
+    cp.write(0x38000,(cp.reg(0x38000) & ~7u) | 5);
+    cp.write(0x38004,(0x1Au<<26) | (1u<<13) | 31);
+    cp.write(0x28E78,hw::f(7));
+    for (unsigned i = 0; i < 4; ++i) {
+        slice = i & 1;
+        submit(cp,{0x38014/4,(slice<<4)|(slice<<17),0xC0012D00,3,2},false);
+    }
+    auto descriptor = std::array<uint32_t,7>{};
+    std::copy_n(cp.resource(0),7,descriptor.begin());
+    const auto slot = latte::texture_cache_slot(descriptor.data());
+    for (unsigned change : {1u, (1u << 4) | (1u << 17)}) {
+        descriptor[5] ^= change;
+        assert(latte::texture_cache_slot(descriptor.data()) != slot);
+        descriptor[5] ^= change;
+    }
+    descriptor[6] ^= 1;
+    assert(latte::texture_cache_slot(descriptor.data()) != slot);
+    unsigned levels = 1;
+    states.check = [&](const gx2::State &s) {
+        assert(s.pixel_texture_set[0] && s.pixel_textures[0].view_num_mips == levels);
+    };
+    cp.write(0x3800C,(image+0x10000)>>8);
+    for (unsigned count : {2u,3u,1u}) {
+        levels = count;
+        submit(cp,{0x38014/4,(1u<<4)|(1u<<17)|(count-1),0xC0012D00,3,2},false);
+    }
+    constexpr uint32_t gs_tex = 0x38000 + 28*336;
+    for (unsigned i = 0; i < 7; ++i) cp.write(gs_tex + i*4,cp.reg(0x38000 + i*4));
+    unsigned stride = 4;
+    states.check = [&](const gx2::State &s) {
+        const auto *g = s.shader_regs->geometry;
+        const auto *stream = s.shader_regs->stream_out;
+        assert(g && g->input.stride == stride && g->blocks[0].addr == ubo[0]);
+        assert(g->texture_set[0] && g->textures[0].view_first_slice == 1 && g->samplers[0][0] == stride);
+        assert(stream && stream->buffers[0].addr == attrib[0] + 4*stride && !stream->written[0]);
+        assert(!cp.dirty.tex[2] && !cp.dirty.sampler[2] && !cp.dirty.ubo[2]);
+    };
+    submit(cp,{0x28A40/4,1,0x28880/4,window_vs>>8,0x28884/4,2,0x2886C/4,window_ps>>8,0x28870/4,1,
+               0x288C8/4,4,0x288A8/4,stride,0x288AC/4,4,0x8C40/4,attrib[0]>>8,0x8C44/4,1,
+               0x8C48/4,attrib[1]>>8,0x8C4C/4,1,0x281C0/4,1,0x289C0/4,ubo[0]>>8,(0x3C000+36*12)/4,stride,
+               0x28AB0/4,1,0x28B20/4,1,0x28AD0/4,64,0x28AD8/4,attrib[0]>>8,0x28ADC/4,stride,
+               0xC0012D00,3,2,0xC0012D00,3,2},false);
+    stride = 8;
+    submit(cp,{0x288A8/4,stride,(0x3C000+36*12)/4,stride,0x28ADC/4,stride,0xC0012D00,3,2},false);
+    assert(states.draws == 23 + draws);
+    cp.write(0x28A40,0);
+    cp.write(0x28AB0,0);
+    cp.write(0x38000,1 | (3 << 8) | (31 << 19));
+    cp.write(0x38014,0);
     states.check = check_addresses;
     submit(cp, {0x38004/4, (0x1Au << 26) | 31, 0x38010/4, 0x688u << 16}, false);
     // A low address that resolved to itself follows the MEM1 alias once that is mapped.
@@ -12397,6 +12721,13 @@ int main(int argc, char **argv) {
             else if (name == "draw-mask") draw_mask(cp);
             else if (name == "scaled-depth") { scaled_depth(); native_shadow_maps(); }
             else if (name == "fetch-formats") fetch_formats();
+            else if (name == "dirty-draw") {
+#ifdef GX2_TEST_WRAP_PIPELINE
+                dynamic_state_calls();
+#endif
+                hw::dirty_draw();
+                hw::alpha_to_mask();
+            }
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
             else if (name == "initial-color-clear") initial_color_clear();

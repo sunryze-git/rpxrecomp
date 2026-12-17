@@ -52,6 +52,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_MASK_DRAWS=2 $< draw-mask
 	RECOMP_VK_VALIDATION=1 $< scaled-depth
 	RECOMP_VK_VALIDATION=1 $< fetch-formats
+	RECOMP_VK_VALIDATION=1 $< dirty-draw
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< dirty-draw
 	RECOMP_VK_VALIDATION=1 $< long-draw-batch
 	RECOMP_VK_VALIDATION=1 $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=0 $< fragment-texture-slots
@@ -209,6 +211,8 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetPhysicalDeviceImageFormatProperties2
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCreateQueryPool,--wrap=vkDestroyQueryPool
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkGetQueryPoolResults
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetBlendConstants,--wrap=vkCmdSetDepthBias,--wrap=vkCmdSetStencilReference
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetStencilCompareMask,--wrap=vkCmdSetStencilWriteMask
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkUpdateDescriptorSets,--wrap=vkCmdPushConstants
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdResolveImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr

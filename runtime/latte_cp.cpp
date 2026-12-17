@@ -137,12 +137,12 @@ inline void bump(std::atomic<uint64_t> &counter) {
 
 // Counts a nonzero write to a register or context bit the draw path does not consume.
 inline void count_unused_write(uint32_t idx, uint32_t value) {
-    if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
+    if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_counters().registers[idx]);
     if (idx >= 0x28000 / 4 && idx < 0x29000 / 4) {
         unsigned i = idx - (0x28000 / 4);
         uint32_t bits = value & ~consumed_bits[i];
         if (__builtin_expect(bits != 0, 0)) {
-            auto &row = feature_stats().context_bits[i];
+            auto &row = feature_counters().context_bits[i];
             for (; bits; bits &= bits - 1)
                 bump(row[std::countr_zero(bits)]);
         }
@@ -178,7 +178,7 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
       sample_occlusion(sample_occlusion), submit_work(submit_work), completed_work(completed_work),
       invalidate_texture_cache(invalidate_texture_cache), queue_occlusion(queue_occlusion),
       cp_id(next_cp_id.fetch_add(1, std::memory_order_relaxed)) {
-    if (getenv("RECOMP_LATTE_STATS")) feature_stats();
+    if (feature_stats_enabled()) feature_counters();
     for (unsigned i = 0; i < 32; i++) registers[0x28380/4 + i] = 0xFF;
     registers[0x98F0 / 4] = 0x00044902;
     registers[0x98F4 / 4] = 0x00FC0000;
@@ -199,7 +199,7 @@ void Processor::reset() {
         pending_interrupts.store(false, std::memory_order_release);
         pending_wb_interrupts.store(false, std::memory_order_release);
     }
-    dirty = {};
+    mark_all_dirty();
     submitted = retired = draws = syncs = events = 0;
     stream_needed = stream_written = 0;
     last_draw = {};
@@ -257,240 +257,136 @@ uint32_t Processor::read(uint32_t offset) const {
     return registers[offset / 4];
 }
 
-inline uint32_t range_bits(uint32_t s0, uint32_t s1, uint32_t base, uint32_t count) {
-    if (s1 < base || s0 >= base + count) return 0u;
-    const uint32_t lo = s0 > base ? s0 - base : 0u;
-    const uint32_t hi = std::min(count - 1u, s1 - base);
-    const uint32_t w = hi - lo + 1u;
-    return w >= 32u ? ~0u : (((1u << w) - 1u) << lo);
-}
-
-inline void mark_resource_slots(latte::Processor::DirtyState &dirty, uint32_t s0, uint32_t s1) {
-    if (s0 == s1) {
-        if (s0 < 16u) dirty.tex[0] |= uint16_t(1u << s0);
-        else if (s0 >= 128u && s0 < 144u) dirty.ubo[0] |= (1u << (16u + (s0 - 128u)));
-        else if (s0 >= 160u && s0 < 176u) dirty.tex[1] |= uint16_t(1u << (s0 - 160u));
-        else if (s0 >= 288u && s0 < 304u) dirty.ubo[1] |= (1u << (16u + (s0 - 288u)));
-        else if (s0 >= 320u && s0 < 336u) dirty.attrib |= uint16_t(1u << (s0 - 320u));
-        else if (s0 >= 336u && s0 < 352u) dirty.tex[2] |= uint16_t(1u << (s0 - 336u));
-        else if (s0 >= 464u && s0 < 480u) dirty.ubo[2] |= (1u << (16u + (s0 - 464u)));
-        return;
-    }
-    if (s0 < 16u) dirty.tex[0] |= uint16_t(range_bits(s0, s1, 0u, 16u));
-    if (s1 >= 128u && s0 < 144u) dirty.ubo[0] |= range_bits(s0, s1, 128u, 16u) << 16;
-    if (s1 >= 160u && s0 < 176u) dirty.tex[1] |= uint16_t(range_bits(s0, s1, 160u, 16u));
-    if (s1 >= 288u && s0 < 304u) dirty.ubo[1] |= range_bits(s0, s1, 288u, 16u) << 16;
-    if (s1 >= 320u && s0 < 336u) dirty.attrib |= uint16_t(range_bits(s0, s1, 320u, 16u));
-    if (s1 >= 336u && s0 < 352u) dirty.tex[2] |= uint16_t(range_bits(s0, s1, 336u, 16u));
-    if (s1 >= 464u && s0 < 480u) dirty.ubo[2] |= range_bits(s0, s1, 464u, 16u) << 16;
-}
-
-inline void mark_sampler_slots(latte::Processor::DirtyState &dirty, uint32_t s0, uint32_t s1) {
-    if (s0 == s1) {
-        if (s0 < 16u) dirty.sampler[0] |= uint16_t(1u << s0);
-        else if (s0 >= 18u && s0 < 34u) dirty.sampler[1] |= uint16_t(1u << (s0 - 18u));
-        else if (s0 >= 36u && s0 < 52u) dirty.sampler[2] |= uint16_t(1u << (s0 - 36u));
-        return;
-    }
-    if (s0 < 16u) dirty.sampler[0] |= uint16_t(range_bits(s0, s1, 0u, 16u));
-    if (s1 >= 18u && s0 < 34u) dirty.sampler[1] |= uint16_t(range_bits(s0, s1, 18u, 16u));
-    if (s1 >= 36u && s0 < 52u) dirty.sampler[2] |= uint16_t(range_bits(s0, s1, 36u, 16u));
-}
-
 const bool g_trace_packets = std::getenv("RECOMP_LATTE_PACKETS") != nullptr;
 
-void Processor::mark_dirty_range(uint32_t start_reg, uint32_t n) {
-    if (!n) return;
-    const uint32_t end_reg = start_reg + n * 4u;
-    auto span_mask = [](uint32_t lo, uint32_t hi, uint32_t base, uint32_t count) -> uint32_t {
-        const uint32_t range_end = base + 4u * count;
-        if (hi <= base || lo >= range_end) return 0u;
-        const uint32_t s0 = lo > base ? (lo - base) >> 2 : 0u;
-        const uint32_t s1 = std::min(count - 1u, (std::min(hi, range_end) - 1u - base) >> 2);
-        const uint32_t width = s1 - s0 + 1u;
-        return width >= 32u ? ~0u : (((1u << width) - 1u) << s0);
-    };
-    if (start_reg < 0xAC00u) {
-        if (end_reg > 0xA400u && start_reg < 0xA500u) ++dirty.border_gen[1];
-        if (end_reg > 0xA600u && start_reg < 0xA700u) ++dirty.border_gen[0];
-        return;
+void Processor::mark_all_dirty() {
+    DirtyState next;
+    next.shader_regs_gen = dirty.shader_regs_gen + 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        next.alu_gen[i] = dirty.alu_gen[i] + 1;
+        next.loop_gen[i] = dirty.loop_gen[i] + 1;
+        next.border_gen[i] = dirty.border_gen[i] + 1;
     }
-    if (start_reg < 0x29000u) {
-        if (end_reg <= 0x28000u) return;
-        if (start_reg < 0x280C0u) {
-            if (start_reg < 0x28014u) dirty.db = true;
-            if (end_reg > 0x28040u) {
-                dirty.cb |= uint8_t(span_mask(start_reg, end_reg, 0x28040u, 8u) |
-                                    span_mask(start_reg, end_reg, 0x28060u, 8u) |
-                                    span_mask(start_reg, end_reg, 0x28080u, 8u) |
-                                    span_mask(start_reg, end_reg, 0x280A0u, 8u));
-            }
-        }
-        if (end_reg > 0x28140u && start_reg < 0x28200u) {
-            dirty.ubo[0] |= span_mask(start_reg, end_reg, 0x28140u, 16u);
-            dirty.ubo[1] |= span_mask(start_reg, end_reg, 0x28180u, 16u);
-            dirty.ubo[2] |= span_mask(start_reg, end_reg, 0x281C0u, 16u);
-        }
-        if (end_reg > 0x28380u && start_reg < 0x28400u) {
-            dirty.vs_regs = true;
-            ++dirty.shader_regs_gen;
-        }
-        if (end_reg > 0x28430u && start_reg < 0x28438u) dirty.db = true;
-        if (end_reg > 0x28614u && start_reg < 0x28634u) {
-            dirty.vs_regs = true;
-            ++dirty.shader_regs_gen;
-        }
-        if (end_reg > 0x28644u && start_reg < 0x286D4u) {
-            if (start_reg < 0x286C4u || (start_reg <= 0x286D0u && end_reg > 0x286CCu)) {
-                dirty.ps_regs = true;
-                ++dirty.shader_regs_gen;
-            }
-        }
-        if (end_reg > 0x28780u && start_reg < 0x287A0u)
-            dirty.blend |= uint8_t(span_mask(start_reg, end_reg, 0x28780u, 8u));
-        if (start_reg <= 0x28800u && end_reg > 0x28800u) dirty.db = true;
-        if (end_reg > 0x28940u && start_reg < 0x28A00u) {
-            dirty.ubo[0] |= span_mask(start_reg, end_reg, 0x28940u, 16u);
-            dirty.ubo[1] |= span_mask(start_reg, end_reg, 0x28980u, 16u);
-            dirty.ubo[2] |= span_mask(start_reg, end_reg, 0x289C0u, 16u);
-        }
-        if (start_reg <= 0x28C04u && end_reg > 0x28C04u) {
-            dirty.cb = 0xFFu;
-            dirty.db = true;
+    dirty = next;
+}
+
+void Processor::mark_dirty(uint32_t r) {
+    if (r >= 0x38000 && r < 0x3C000) {
+        const unsigned slot = (r - 0x38000) / 28;
+        const uint16_t bit = 1u << (slot & 15);
+        switch (slot / 16) {
+        case 0: dirty.tex[0] |= bit; break;
+        case 8: dirty.ubo[0] |= uint32_t(bit) << 16; break;
+        case 10: dirty.tex[1] |= bit; break;
+        case 18: dirty.ubo[1] |= uint32_t(bit) << 16; break;
+        case 20: dirty.attrib |= bit; break;
+        case 21: dirty.tex[2] |= bit; break;
+        case 29: dirty.ubo[2] |= uint32_t(bit) << 16; break;
         }
         return;
     }
-    if (start_reg < 0x32000u) {
-        if (end_reg > 0x30000u && start_reg < 0x31000u) ++dirty.alu_gen[1];
-        if (end_reg > 0x31000u && start_reg < 0x32000u) ++dirty.alu_gen[0];
+    if (r >= 0x3C000 && r < 0x3CFF0) {
+        const unsigned slot = (r - 0x3C000) / 12;
+        if (slot < 52 && slot % 18 < 16) dirty.sampler[slot / 18] |= 1u << (slot % 18);
         return;
     }
-    if (start_reg >= 0x38000u && start_reg < 0x3C000u) {
-        const uint32_t s0 = (start_reg - 0x38000u) / 28u;
-        const uint32_t s1 = n == 1u ? s0 : (std::min(end_reg, 0x3C000u) - 1u - 0x38000u) / 28u;
-        mark_resource_slots(dirty, s0, s1);
+    if (r >= 0x30000 && r < 0x32000) {
+        ++dirty.alu_gen[r < 0x31000];
         return;
     }
-    if (start_reg >= 0x3C000u && start_reg < 0x3CFF0u) {
-        const uint32_t s0 = (start_reg - 0x3C000u) / 12u;
-        const uint32_t s1 = n == 1u ? s0 : (std::min(end_reg, 0x3CFF0u) - 1u - 0x3C000u) / 12u;
-        mark_sampler_slots(dirty, s0, s1);
+    if (r >= 0x3E200 && r < 0x3E300) {
+        ++dirty.loop_gen[r < 0x3E280];
         return;
     }
-    if (start_reg >= 0x3E200u && start_reg < 0x3E300u) {
-        if (start_reg < 0x3E280u) ++dirty.loop_gen[1];
-        if (end_reg > 0x3E280u) ++dirty.loop_gen[0];
+    if (r >= 0xA400 && r < 0xA500) ++dirty.border_gen[1];
+    if (r >= 0xA600 && r < 0xA700) ++dirty.border_gen[0];
+    if (r >= 0x28000 && r < 0x28014) dirty.db = true;
+    if (r >= 0x28040 && r < 0x280C0) dirty.cb |= 1u << ((r / 4) & 7);
+    if (r >= 0x28780 && r < 0x287A0) dirty.blend |= 1u << ((r / 4) & 7);
+    if ((r >= 0x28140 && r < 0x28200) || (r >= 0x28940 && r < 0x28A00))
+        dirty.ubo[((r >> 6) & 3) - 1] |= 1u << ((r / 4) & 15);
+    if ((r >= 0x28380 && r < 0x28400) || (r >= 0x28614 && r < 0x28634)) {
+        dirty.vs_regs = true;
+        ++dirty.shader_regs_gen;
+    }
+    if ((r >= 0x28644 && r < 0x286C4) || r == 0x286CC || r == 0x286D0) {
+        dirty.ps_regs = true;
+        ++dirty.shader_regs_gen;
+    }
+    if (r >= 0x28E20 && r < 0x28E80) dirty.ucp_mask |= 1u << ((r - 0x28E20) / 16);
+    if ((r >= 0x8960 && r <= 0x896C) || (r >= 0x28AD0 && r < 0x28B10) ||
+        (r >= 0x28B44 && r <= 0x28B50)) dirty.stream_out = true;
+    if ((r >= 0x8C40 && r <= 0x8C4C) || (r >= 0x288A4 && r <= 0x288BC) ||
+        (r >= 0x28AB4 && r <= 0x28ACC)) dirty.gs_rings = true;
+    switch (r) {
+    case 0x28858: case 0x2885C: dirty.vs_prog = true; break;
+    case 0x28840: case 0x28844: dirty.ps_prog = true; break;
+    case 0x28894: case 0x28898: case 0x288E0: dirty.fs_prog = true; break;
+    case 0x2886C: case 0x28870: case 0x28880: case 0x28884: dirty.gs_prog = true; break;
+    case 0x288C8: case 0x28A40: case 0x28A6C: dirty.gs_rings = true; break;
+    case 0x2843C: case 0x28440: case 0x28444: case 0x28448: case 0x2844C: case 0x28450:
+    case 0x28C08: dirty.viewport = true; break;
+    case 0x28240: case 0x28244: dirty.scissor = true; break;
+    case 0x28810: dirty.clip = true; break;
+    case 0x28814: case 0x28818: case 0x2881C: case 0x28A00: case 0x28A04: case 0x28C48:
+    case 0x28DF8: case 0x28DFC: case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C:
+        dirty.raster = true; break;
+    case 0x28800: case 0x28430: case 0x28434: case 0x28028: case 0x2802C:
+        dirty.depth_state = true; break;
+    case 0x28808: case 0x28414: case 0x28418: case 0x2841C: case 0x28420:
+    case 0x28238: case 0x2823C: case 0x287A0: case 0x28D0C: dirty.blend_common = true; break;
+    case 0x28410: case 0x28438: case 0x28D44: dirty.alpha = true; break;
+    case 0x28AB0: case 0x28B20: dirty.stream_out = true; break;
+    case 0x3CFF0: case 0x3CFF4: case 0x28AA0: case 0x28AA4: case 0x28A94:
+    case 0x2840C: case 0x28408: case 0x3E380: case 0x3E384: dirty.draw_params = true; break;
+    case 0x28C04: dirty.cb = 0xFF; dirty.db = true; break;
     }
 }
 
 bool Processor::write(uint32_t offset, uint32_t value) {
     if (offset >= registers.size() * 4 || offset % 4) return false;
     const uint32_t idx = offset >> 2;
-    const uint32_t prev = registers[idx];
-    registers[idx] = value;
-    if (offset >= 0x38000u && offset < 0x3C000u) {
-        const uint32_t s = (offset - 0x38000u) / 28u;
-        const bool consumed = (s < 16u) || (s >= 128u && s < 144u) || (s >= 160u && s < 176u) ||
-                              (s >= 288u && s < 304u) || (s >= 320u && s < 352u) || (s >= 464u && s < 480u);
-        if (__builtin_expect(!consumed && value != 0, 0)) count_unused_write(idx, value);
-        if (prev != value) mark_resource_slots(dirty, s, s);
-        return true;
-    }
-    if (offset >= 0x3C000u && offset < 0x3CFF0u) {
-        const uint32_t s = (offset - 0x3C000u) / 12u;
-        const bool consumed = (s < 16u) || (s >= 18u && s < 34u) || (s >= 36u && s < 52u);
-        if (__builtin_expect(!consumed && value != 0, 0)) count_unused_write(idx, value);
-        if (prev != value) mark_sampler_slots(dirty, s, s);
-        return true;
-    }
-    if (offset >= 0x28000u && offset < 0x29000u) {
-        if (value) {
-            if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
-            const uint32_t ctx_idx = idx - 0x28000u / 4u;
-            uint32_t bits = value & ~consumed_bits[ctx_idx];
-            if (__builtin_expect(bits != 0, 0)) {
-                auto &row = feature_stats().context_bits[ctx_idx];
-                for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
-            }
-        }
-        if (prev != value) mark_dirty_range(offset, 1);
-        if (__builtin_expect(offset == 0x288E0u, 0)) clear_vertex_semantics(dirty, registers.data(), value);
-        return true;
-    }
-    if (value) count_unused_write(idx, value);
-    if (prev != value) mark_dirty_range(offset, 1);
-    if (__builtin_expect(offset == 0x3F40u && value, 0)) sampled_clock = clock();
-    if (__builtin_expect(offset == 0xC128u && (value & 0x40000000u), 0)) push_interrupt(177);
+    if (std::exchange(registers[idx], value) != value) mark_dirty(offset);
+    if (feature_stats_enabled() && value) [[unlikely]] count_unused_write(idx, value);
+    // These writes have side effects even if the register value did not change.
+    if (offset == 0x288E0) clear_vertex_semantics(dirty, registers.data(), value);
+    if (offset == 0x3F40 && value) sampled_clock = clock();
+    if (offset == 0xC128 && (value & 0x40000000u)) push_interrupt(177);
     return true;
 }
 
-// Stores big-endian words into a register range the caller has checked against its bank,
-// with the effects write() has for the registers a bank can hold.
 void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
-    uint32_t *dst = registers.data() + (start_reg >> 2);
-    const uint32_t end_reg = start_reg + n * 4u;
-    // Fast path for resource and sampler descriptors wholly within consumed slot ranges.
-    if (start_reg >= 0x38000u && end_reg <= 0x3C000u) {
-        const uint32_t s0 = (start_reg - 0x38000u) / 28u;
-        const uint32_t s1 = (end_reg - 1u - 0x38000u) / 28u;
-        const bool consumed = (s1 < 16u) || (s0 >= 128u && s1 < 144u) || (s0 >= 160u && s1 < 176u) ||
-                              (s0 >= 288u && s1 < 304u) || (s0 >= 320u && s1 < 352u) || (s0 >= 464u && s1 < 480u);
-        if (__builtin_expect(consumed, 1)) {
+    auto *dst = registers.data() + start_reg / 4;
+    const bool stats = feature_stats_enabled();
+    // Compare whole descriptors and ALU banks, but only dirty the slots that changed.
+    const bool alu = start_reg >= 0x30000 && start_reg < 0x32000;
+    const bool resource = start_reg >= 0x38000 && start_reg < 0x3C000;
+    const bool sampler = start_reg >= 0x3C000 && start_reg < 0x3CFF0;
+    if (alu || resource || sampler) {
+        const unsigned stride = alu ? 1024 : resource ? 7 : 3;
+        const unsigned base = alu ? 0x30000 : resource ? 0x38000 : 0x3C000;
+        unsigned remaining = stride - (start_reg - base) / 4 % stride;
+        for (unsigned i = 0; i < n; remaining = stride) {
+            const unsigned first = i, end = std::min(n, i + remaining);
             uint32_t diff = 0;
-            for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t v = word(src + j * 4);
-                diff |= dst[j] ^ v;
-                dst[j] = v;
+            for (; i < end; ++i) {
+                const auto value = word(src + 4*i);
+                diff |= std::exchange(dst[i], value) ^ value;
             }
-            if (diff) mark_resource_slots(dirty, s0, s1);
-            return;
+            if (diff) mark_dirty(start_reg + 4*first);
         }
-        mark_resource_slots(dirty, s0, s1);
-    } else if (start_reg >= 0x3C000u && end_reg <= 0x3CFF0u) {
-        const uint32_t s0 = (start_reg - 0x3C000u) / 12u;
-        const uint32_t s1 = (end_reg - 1u - 0x3C000u) / 12u;
-        const bool consumed = (s1 < 16u) || (s0 >= 18u && s1 < 34u) || (s0 >= 36u && s1 < 52u);
-        if (__builtin_expect(consumed, 1)) {
-            uint32_t diff = 0;
-            for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t v = word(src + j * 4);
-                diff |= dst[j] ^ v;
-                dst[j] = v;
-            }
-            if (diff) mark_sampler_slots(dirty, s0, s1);
-            return;
-        }
-        mark_sampler_slots(dirty, s0, s1);
-    } else if (start_reg >= 0x28000u && end_reg <= 0x29000u) {
-        const uint32_t base_idx = start_reg >> 2;
-        const uint32_t ctx_base = base_idx - 0x28000u / 4u;
-        uint32_t diff = 0;
-        for (uint32_t j = 0; j < n; ++j) {
-            const uint32_t value = word(src + j * 4);
-            diff |= dst[j] ^ value;
-            dst[j] = value;
-            if (value) {
-                const uint32_t idx = base_idx + j;
-                if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
-                uint32_t bits = value & ~consumed_bits[ctx_base + j];
-                if (__builtin_expect(bits != 0, 0)) {
-                    auto &row = feature_stats().context_bits[ctx_base + j];
-                    for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
-                }
-            }
-        }
-        if (diff) mark_dirty_range(start_reg, n);
-        if (start_reg <= 0x288E0u && 0x288E0u - start_reg < n * 4u)
-            clear_vertex_semantics(dirty, registers.data(), registers[0x288E0 / 4]);
+        if (stats && !alu)
+            for (unsigned i = 0; i < n; ++i)
+                if (dst[i]) count_unused_write(start_reg / 4 + i, dst[i]);
         return;
-    } else {
-        mark_dirty_range(start_reg, n);
     }
-    for (uint32_t j = 0; j < n; j++) {
-        const uint32_t value = word(src + j * 4);
-        dst[j] = value;
-        if (value) count_unused_write(start_reg / 4 + j, value);
+    for (unsigned i = 0; i < n; ++i) {
+        const auto value = word(src + 4*i);
+        if (std::exchange(dst[i], value) != value) mark_dirty(start_reg + 4*i);
+        if (stats && value) [[unlikely]] count_unused_write(start_reg / 4 + i, value);
     }
+    if (start_reg <= 0x288E0 && 0x288E0 - start_reg < n * 4)
+        clear_vertex_semantics(dirty, registers.data(), registers[0x288E0 / 4]);
 }
 
 ColorTarget Processor::color_target(unsigned slot) const {
@@ -728,6 +624,7 @@ Result Processor::packet(Cursor &cursor) {
         }
         case 0x28:
             if (count != 2) return fail("CONTEXT_CONTROL length");
+            mark_all_dirty();
             if (arg(0) >> 31) load_enable = arg(0);
             if (arg(1) >> 31) shadow_enable = arg(1);
             break;
@@ -1001,6 +898,7 @@ Result Processor::packet(Cursor &cursor) {
                     if (wait_for_writeback(base+offset*4,n*4)) return Result::Waiting;
                 }
             }
+            mark_all_dirty();
             shadow_base[index] = base;
             const uint32_t shadow_bytes = bank.end - bank.start;
             shadow_host[index] = uint64_t(base) + shadow_bytes <= (1ull << 32) ? map(base, shadow_bytes) : nullptr;
@@ -1010,13 +908,7 @@ Result Processor::packet(Cursor &cursor) {
                 if (!n) continue;
                 const uint8_t *memory = i / 2 - 1 < std::size(sources) ? sources[i / 2 - 1] : map(base+offset*4,n*4);
                 const uint32_t start_reg = bank.start + offset * 4;
-                if (index == 2) {
-                    uint32_t *dst_regs = registers.data() + start_reg / 4;
-                    for (uint32_t j = 0; j < n; j++) dst_regs[j] = word(memory + j * 4);
-                    mark_dirty_range(start_reg, n);
-                } else {
-                    write_words(start_reg, memory, n);
-                }
+                write_words(start_reg, memory, n);
             }
             break;
         }
@@ -1042,19 +934,7 @@ Result Processor::packet(Cursor &cursor) {
             }
             const uint32_t start_reg = bank.start + offset;
             const uint32_t n = count - 1;
-            if (bank_idx == 2) {
-                uint32_t *dst_regs = registers.data() + start_reg / 4;
-                const uint8_t *src = p + 8;
-                uint32_t diff = 0;
-                for (uint32_t j = 0; j < n; ++j) {
-                    const uint32_t v = word(src + j * 4);
-                    diff |= dst_regs[j] ^ v;
-                    dst_regs[j] = v;
-                }
-                if (diff) mark_dirty_range(start_reg, n);
-            } else {
-                write_words(start_reg, p + 8, n);
-            }
+            write_words(start_reg, p + 8, n);
             break;
         }
         case 0x72: // STRMOUT_BASE_UPDATE
@@ -1087,7 +967,6 @@ Result Processor::run(unsigned budget) {
     if (error) return Result::Fault;
     ++batch_epoch;
     publish_completed_writes();
-    uint32_t *const regs = registers.data();
     struct SubmissionScope {
         ~SubmissionScope() { set_current_submission(0); }
     } scope;
@@ -1113,45 +992,7 @@ Result Processor::run(unsigned budget) {
                         const uint32_t val = word(base + size_t(pos + 1) * 4);
                         --budget;
                         pos += 2;
-                        const uint32_t prev = regs[idx];
-                        regs[idx] = val;
-                        if (idx >= 0x38000u / 4u && idx < 0x3C000u / 4u) {
-                            const uint32_t s = ((idx << 2) - 0x38000u) / 28u;
-                            const bool consumed = (s < 16u) || (s >= 128u && s < 144u) || (s >= 160u && s < 176u) ||
-                                                  (s >= 288u && s < 304u) || (s >= 320u && s < 352u) || (s >= 464u && s < 480u);
-                            if (__builtin_expect(!consumed && val != 0, 0)) count_unused_write(idx, val);
-                            if (prev != val) mark_resource_slots(dirty, s, s);
-                            continue;
-                        }
-                        if (idx >= 0x30000u / 4u && idx < 0x32000u / 4u) {
-                            if (prev != val) ++dirty.alu_gen[idx < 0x31000u / 4u ? 1 : 0];
-                            continue;
-                        }
-                        if (idx >= 0x3C000u / 4u && idx < 0x3CFF0u / 4u) {
-                            const uint32_t s = ((idx << 2) - 0x3C000u) / 12u;
-                            const bool consumed = (s < 16u) || (s >= 18u && s < 34u) || (s >= 36u && s < 52u);
-                            if (__builtin_expect(!consumed && val != 0, 0)) count_unused_write(idx, val);
-                            if (prev != val) mark_sampler_slots(dirty, s, s);
-                            continue;
-                        }
-                        if (idx >= 0x28000u / 4u && idx < 0x29000u / 4u) {
-                            if (val) {
-                                if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
-                                const uint32_t ctx_idx = idx - 0x28000u / 4u;
-                                uint32_t bits = val & ~consumed_bits[ctx_idx];
-                                if (__builtin_expect(bits != 0, 0)) {
-                                    auto &row = feature_stats().context_bits[ctx_idx];
-                                    for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
-                                }
-                            }
-                            if (prev != val) mark_dirty_range(idx << 2, 1);
-                            if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(dirty, regs, val);
-                            continue;
-                        }
-                        if (val) count_unused_write(idx, val);
-                        if (prev != val) mark_dirty_range(idx << 2, 1);
-                        if (__builtin_expect(idx == 0x3F40u / 4u && val, 0)) sampled_clock = clock();
-                        if (__builtin_expect(idx == 0xC128u / 4u && (val & 0x40000000u), 0)) push_interrupt(177);
+                        write(idx * 4, val);
                         continue;
                     }
                     if ((header >> 30) == 2u) {
@@ -1175,21 +1016,8 @@ Result Processor::run(unsigned budget) {
                                     if (!shadowed || uint64_t(byte_off) + n * 4u <= shadow_len[bank_idx]) {
                                         if (shadowed) copy_shadow(shadow_host[bank_idx] + byte_off, p + 8, n);
                                         const uint32_t start_reg = bank.start + byte_off;
-                                        if (bank_idx == 1u && n == 1u) {
-                                            write(start_reg, word(p + 8));
-                                        } else if (bank_idx == 2u) {
-                                            uint32_t *dst_regs = regs + (start_reg >> 2);
-                                            const uint8_t *src = p + 8;
-                                            uint32_t diff = 0;
-                                            for (uint32_t j = 0; j < n; ++j) {
-                                                const uint32_t v = word(src + j * 4u);
-                                                diff |= dst_regs[j] ^ v;
-                                                dst_regs[j] = v;
-                                            }
-                                            if (diff) mark_dirty_range(start_reg, n);
-                                        } else {
-                                            write_words(start_reg, p + 8, n);
-                                        }
+                                        if (n == 1) write(start_reg, word(p + 8));
+                                        else write_words(start_reg, p + 8, n);
                                         --budget;
                                         pos += count + 1u;
                                         continue;
@@ -1212,18 +1040,7 @@ Result Processor::run(unsigned budget) {
                                 if (off < (banks[1].end - banks[1].start) / 4) {
                                     const uint32_t val = word(base + size_t(pos + 2) * 4);
                                     const uint32_t idx = (banks[1].start >> 2) + off;
-                                    const uint32_t prev = regs[idx];
-                                    regs[idx] = val;
-                                    if (val) {
-                                        if (__builtin_expect(is_unused_draw_reg(idx), 0)) bump(feature_stats().registers[idx]);
-                                        uint32_t bits = val & ~consumed_bits[off];
-                                        if (__builtin_expect(bits != 0, 0)) {
-                                            auto &row = feature_stats().context_bits[off];
-                                            for (; bits; bits &= bits - 1) bump(row[std::countr_zero(bits)]);
-                                        }
-                                    }
-                                    if (prev != val) mark_dirty_range(idx << 2, 1);
-                                    if (__builtin_expect(idx == 0x288E0u / 4u, 0)) clear_vertex_semantics(dirty, regs, val);
+                                    write(idx * 4, val);
                                     --budget;
                                     pos += 3u;
                                     continue;

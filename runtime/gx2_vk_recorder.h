@@ -300,6 +300,10 @@ public:
         void finish() { rec.collecting_slots = false; }
         ~TextureScope() { finish(); }
     };
+    // A pressure submit must keep all slots used by the unfinished draw pinned.
+    void reuse_slot(uint32_t binding, uint32_t index) {
+        slot_draw[binding][index] = draw_serial;
+    }
     uint32_t use_slot(uint32_t binding, Bindings::Handle &handle) {
         auto state = handle.state.load(std::memory_order_relaxed);
         for (;;) {

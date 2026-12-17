@@ -49,6 +49,8 @@ struct BorrowedView {
     VkFormat format{};
     void *target_token{};
     Image::ViewSlots *slots{};
+    // Valid until the sample or target epoch changes. Alias copies need a fresh lookup.
+    bool reusable{};
 
     Image *image() const { return owner ? owner->get() : nullptr; }
     bool supports_linear_filtering(const Device &device) const {
@@ -539,6 +541,7 @@ public:
         }
         written(s, mip, layer, depth);
     }
+    uint64_t sample_version() const noexcept { return sample_cache_epoch; }
     uint64_t target_version() const noexcept { return target_version_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.
     ImagePtr drawn_color(const Surface &surface);
