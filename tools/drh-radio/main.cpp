@@ -492,7 +492,19 @@ private:
         return false;
     }
 
-    bool wait_enabled(std::chrono::seconds timeout) {
+    // A pair-stop queued while the pairing access point starts or before WPS is armed.
+    bool pair_stop_pending() const {
+        return std::ranges::any_of(commands_, [](const Command &command) { return command.kind == Command::PairStop; });
+    }
+
+    bool take_pair_stop() {
+        auto found = std::ranges::find_if(commands_, [](const Command &command) { return command.kind == Command::PairStop; });
+        if (found == commands_.end()) return false;
+        commands_.erase(found);
+        return true;
+    }
+
+    bool wait_enabled(std::chrono::seconds timeout, bool pairing = false) {
         HostapdStartup startup;
         std::string last_error;
         bool ready = false;
@@ -512,6 +524,7 @@ private:
             if (fds[0].revents || fds[1].revents) {
                 poll_stop(0);
                 if (stop_) return error_ = "cancelled", false;
+                if (pairing && pair_stop_pending()) return error_ = "stopped", false;
             }
             error_.clear();
             if (read_lines(handle)) {
@@ -762,7 +775,8 @@ private:
         if (!write_private(blob_path_, {(const char *)blob.data(), blob.size()}) ||
             !write_private(pair_config_path_, pairing_hostapd_config(opt_.interface, pairing_, channel_, blob_path_, control_dir_)))
             return "pair-failed cannot write the pairing files";
-        if (!launch_hostapd(pair_config_path_) || !wait_enabled(20s) || !arm_wps(seconds)) return "pair-failed " + error_;
+        if (!launch_hostapd(pair_config_path_) || !wait_enabled(20s, true) || !arm_wps(seconds))
+            return take_pair_stop() ? "pair-stopped" : "pair-failed " + error_;
         event("pairing " + code_);
         gamepads_.clear();
         std::string outcome;
@@ -819,6 +833,7 @@ private:
         memcpy(remote.sun_path, server.c_str(), server.size());
         for (int attempt = 0; attempt < 8; ++attempt) {
             if (attempt && !pause(100ms)) return fail("cancelled");
+            if (pair_stop_pending()) return fail("stopped");
             unlink(client_path_.c_str());
             int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
             pollfd ready{fd, POLLIN, 0};
