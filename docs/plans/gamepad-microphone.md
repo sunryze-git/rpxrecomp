@@ -105,7 +105,7 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   (`runtime/drh_transport.*`, `runtime/drh_link.h`, `runtime/drh_backend.*`,
   `tests/drh_transport_test.cpp`). Load `test-driven-development`. Verify with
   `check-drh-transport check-drh-backend check-barista`.
-- [ ] 2. MIC HLE: errors, status, ring, the upsampler and filter, states 0/7/8/9, silence without a pad
+- [x] 2. MIC HLE: errors, status, ring, the upsampler and filter, states 0/7/8/9, silence without a pad
   (`runtime/hle_drc.cpp`, `tests/input_test.cpp`). Before writing the filter, extract its coefficients
   from 0x914. Verify with `check-input check-drh-backend` and `make host`.
 - [ ] 3. **Hardware probe (measurement worker, with the user).** Add temporary logging of the
@@ -135,6 +135,13 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   `take_microphone` (replacing `set_microphone_enabled`), Backend pass-through. `check-drh-transport check-drh-backend
   check-barista check-input` and `make host` passed. Possible merge touch with #108: the reworded comment above
   `set_camera_enabled` in `drh_transport.h`.
+- Filter extraction: a 4th-order 1 dB Chebyshev I low-pass in doubles with fused multiply-adds, designed in MICInit
+  (0x0ee4, 0x0c04). Input is held twice and scaled by 65536, and output is fctiwz then >> 16. The reference model
+  and vectors are in the planner's scratchpad (`re/mic_filter_ref.py`).
+- Chunk 2 `66e0dc3`: MIC* errors, status bits, ring, the filter as constants, states 0/1/7/8/9, fill on demand,
+  silence from guest time without a pad. Ids 7/8 use `perform_wait` (411/410) under the HLE lock, so an
+  unanswered pad can stall the caller up to about 3.5 s, with a cached byte as fallback. The 4 checks and
+  `make host` passed.
 
 ## Friction
 
