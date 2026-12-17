@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QQmlEngine>
 #include <QSettings>
+#include <QVariantList>
 #include <QVariantMap>
 
 class Preferences : public QObject {
@@ -54,6 +55,12 @@ public:
     void resend();
     Q_INVOKABLE void restart();
     Q_INVOKABLE int gamepadStatus() const;
+    // The wireless network interfaces, each as {name, driver}.
+    Q_INVOKABLE QVariantList adapters() const;
+    // Starts pairing a GamePad for that many seconds, or stops it with 0. False when the radio is not ready.
+    Q_INVOKABLE bool pair(int seconds);
+    // {state, code, secondsLeft, paired, message}; the states are those of CafeUiPairing.
+    Q_INVOKABLE QVariantMap pairing() const;
 
 signals:
     void changed();

@@ -47,6 +47,61 @@ Column {
         }
     }
     SettingRow {
+        id: adapter
+        visible: physical.visible && physical.mode === 2
+        readonly property var found: physical.mode === 2 ? Preferences.adapters() : []
+        readonly property string chosen: values.adapter
+        // Each adapter by its interface name and driver, after Automatic. A chosen adapter that is gone stays listed.
+        readonly property var names: {
+            const list = ["Automatic"]
+            let known = chosen === ""
+            for (const entry of found) {
+                list.push(entry.driver ? entry.name + " (" + entry.driver + ")" : entry.name)
+                if (entry.name === chosen) known = true
+            }
+            if (!known) list.push(chosen + " (not found)")
+            return list
+        }
+        readonly property int index: {
+            if (chosen === "") return 0
+            const at = found.findIndex(entry => entry.name === chosen)
+            return at >= 0 ? at + 1 : names.length - 1
+        }
+        title: "Wi-Fi adapter"
+        detail: "The adapter Cafe's radio uses for the GamePad. Automatic works when the PC has only one."
+        Picker {
+            label: "Wi-Fi adapter"
+            model: adapter.names
+            currentIndex: adapter.index
+            onActivated: index => Preferences.set("adapter", index === 0 ? "" : index <= adapter.found.length ? adapter.found[index - 1].name : adapter.chosen)
+        }
+    }
+    SettingRow {
+        id: pairRow
+        visible: physical.visible && physical.mode === 2
+        property string refusal
+        title: "Pair a GamePad"
+        detail: refusal ? refusal
+            : pairing.status.paired ? "A GamePad is paired. Pairing again keeps it working."
+            : "No GamePad is paired yet."
+        CafeButton {
+            id: pairButton
+            text: "Pair"
+            visible: !pairing.open
+            Accessible.name: "Pair a GamePad"
+            onClicked: {
+                pairRow.refusal = ""
+                pairing.start()
+            }
+        }
+    }
+    PairingPanel {
+        id: pairing
+        visible: open && physical.visible && physical.mode === 2
+        onRefused: pairRow.refusal = "The radio is not ready. Wait for it to start, then try again."
+        onClosed: pairButton.forceActiveFocus(Qt.BacktabFocusReason)
+    }
+    SettingRow {
         title: "Stick dead zone"
         detail: "Ignore small movements near the center of each stick"
         ValueSlider {

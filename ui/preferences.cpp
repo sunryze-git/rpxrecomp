@@ -1,5 +1,7 @@
 #include "preferences.h"
 #include <QKeySequence>
+#include <QDir>
+#include <QFileInfo>
 #include <algorithm>
 #include <vector>
 
@@ -65,6 +67,7 @@ const std::vector<Entry> &entries() {
             {"invertRightY", "controls", false, 0, 0, "pad.invertRightY"},
             {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
+            {"adapter", "controls", QString()},
             {"barista", "controls", 0, 0, 2, "barista"},
 
             {"theme", "appearance", 0, 0, 3},
@@ -164,6 +167,37 @@ int Preferences::gamepadStatus() const {
     return host && host->gamepad_status ? host->gamepad_status(host->user) : 0;
 }
 
+QVariantList Preferences::adapters() const {
+    QVariantList list;
+    const QDir net("/sys/class/net");
+    for (const QString &name : net.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        if (!QFileInfo::exists(net.filePath(name + "/wireless"))) continue;
+        list.push_back(QVariantMap{{"name", name},
+                                   {"driver", QFileInfo(net.filePath(name + "/device/driver")).symLinkTarget().section('/', -1)}});
+    }
+    return list;
+}
+
+// CAFE_UI_FAKE_PAIRING=<state 1 to 6> stands in for the host, to look at the pairing panel without a GamePad.
+bool Preferences::pair(int seconds) {
+    if (qEnvironmentVariableIsSet("CAFE_UI_FAKE_PAIRING")) return seconds > 0;
+    return host && host->gamepad_pair && host->gamepad_pair(host->user, seconds);
+}
+
+QVariantMap Preferences::pairing() const {
+    CafeUiPairing status{};
+    if (const int fake = qEnvironmentVariableIntValue("CAFE_UI_FAKE_PAIRING")) {
+        status.state = fake;
+        status.paired = fake == 3;
+        if (fake == 2) { qstrcpy(status.code, "0123"); status.seconds_left = 437; }
+        if (fake == 6) qstrcpy(status.message, "hostapd did not start");
+    } else if (host && host->gamepad_pairing) {
+        host->gamepad_pairing(host->user, &status);
+    }
+    return {{"state", status.state}, {"code", QString::fromLatin1(status.code)}, {"secondsLeft", status.seconds_left},
+            {"paired", status.paired != 0}, {"message", QString::fromUtf8(status.message)}};
+}
+
 void Preferences::sendVolume() {
     const bool muted = current["muteAll"].toBool() ||
                        (current["muteWhileMenu"].toBool() && menu_open) ||
@@ -184,6 +218,10 @@ void Preferences::send(const QString &name) {
         // In window, hidden, separate window.
         constexpr double placement[] = {1, 0, 2};
         return host->setting(host->user, "gamepad", placement[std::clamp(current[name].toInt(), 0, 2)]);
+    }
+    if (name == "adapter") {
+        if (host->gamepad_adapter) host->gamepad_adapter(host->user, current[name].toString().toUtf8().constData());
+        return;
     }
     if (const Entry *entry = find(name); entry && entry->host_key)
         host->setting(host->user, entry->host_key, current[name].toDouble());
