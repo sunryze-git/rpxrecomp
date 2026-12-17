@@ -116,8 +116,9 @@ cache state on both revisions and report the measurements.
 
 ## Sending a pull request
 
-Keep each PR focused on one problem. Prefer a single PR with logical commits for
-dependent work. Open separate PRs against `main` for changes that can land independently.
+Keep each PR focused on one scope: a goal that reviewers can judge as a whole, such as
+several related fixes in one subsystem. Split it into logical commits that each build and pass
+tests, so the history stays easy to bisect. Open separate PRs for unrelated changes.
 Match the surrounding code and use rustfmt for changed Rust code. Leave unrelated formatting
 alone. Keep comments short and limited to constraints the code cannot show.
 

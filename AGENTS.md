@@ -17,12 +17,16 @@ instead of working around it.
 Use `upstream` on a fork or `origin` on a direct clone.
 
 - **Start a branch:** `git fetch <remote> && git switch -c <branch> <remote>/main --no-track`.
-  Keep one problem per PR (logical commits for dependent work; separate PRs for independent work).
+  Keep one scope per PR: related fixes or features toward one goal (for example, several
+  PowerPC analysis fixes) go in one PR as logical commits. Unrelated work gets its own PR.
+- **Plans and backlog:** Keep an active scope's plan in `docs/plans/<scope>.md` on its branch.
+  Record open work and findings for later as GitHub issues using the templates.
 - **Open a PR:** Review `git log --oneline <remote>/main..HEAD`,
   `git diff --check <remote>/main...HEAD` and `git diff <remote>/main...HEAD` before pushing.
   Use a draft PR against `main` while work is in progress.
 - **Clean up before final review (and after feedback):** Record fixes to earlier commits with
-  `git commit --fixup=<sha>`, then run `git fetch <remote> && git rebase -i --autosquash <remote>/main`.
+  `git commit --fixup=<sha>`, then run
+  `git fetch <remote> && git rebase --autosquash <remote>/main` (no `-i`, so no editor is needed).
   Build and test each remaining commit, rerun checks on the final branch and record results in the
   PR. Push rewritten branches with `git push --force-with-lease origin HEAD` (after asking), then
   mark the PR ready.
@@ -30,5 +34,5 @@ Use `upstream` on a fork or `origin` on a direct clone.
   final review. To preserve commit IDs and signatures on an authorized merge, fast-forward the
   exact reviewed head from a direct clone without touching the local checkout: verify
   `refs/pull/${pr}/head` matches `$head` and descends from `origin/main`, then
-  `git push origin "${head}:refs/heads/main"` (never force-push `main`). Otherwise use GitHub's
-  **Rebase and merge**.
+  `git push origin "${head}:refs/heads/main"` (never force-push `main`). If that is not possible,
+  stop and ask the user.
