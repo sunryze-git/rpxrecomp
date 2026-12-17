@@ -264,6 +264,11 @@ static inline uint8_t cmps_(uint32_t a, uint32_t b) {
 }
 static inline uint8_t cmpl_(uint32_t a, uint32_t b) { return a < b ? 8 : a > b ? 4 : 2; }
 static inline uint8_t fcmp_(double a, double b) { return a < b ? 8 : a > b ? 4 : a == b ? 2 : 1; }
+static inline uint8_t scalar_fcmp_(PPCContext *c, double a, double b) {
+    uint8_t fpcc = fcmp_(a, b);
+    c->fpscr = (c->fpscr & ~0x0000F000u) | (fpcc << 12);
+    return fpcc;
+}
 static inline uint32_t mfcr_(uint8_t cr0, uint8_t cr1, uint8_t cr2, uint8_t cr3, uint8_t cr4, uint8_t cr5,
                              uint8_t cr6, uint8_t cr7) {
     return (uint32_t)cr0 << 28 | (uint32_t)cr1 << 24 | (uint32_t)cr2 << 20 | (uint32_t)cr3 << 16 |
@@ -376,6 +381,11 @@ static inline void mtfsb1_(PPCContext *c, uint32_t bit) {
     uint32_t v = c->fpscr;
     if (bit & FPSCR_EXCEPTIONS & ~v) v |= 0x80000000u;
     mtfpscr_(c, v | bit);
+}
+
+static inline double fdiv_(PPCContext *c, double a, double b) {
+    if (b == 0.0 && a != 0.0 && isfinite(a)) mtfsb1_(c, 0x04000000u); // ZX
+    return a / b;
 }
 
 static inline double fcti_(double v, int truncate) {

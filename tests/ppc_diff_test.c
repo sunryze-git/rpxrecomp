@@ -928,6 +928,9 @@ static uint32_t ref_step(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8
         uint32_t xo5 = xo & 31u;
         if (xo5 == 18 || xo5 == 20 || xo5 == 21 || xo5 == 22 || xo5 == 25 ||
             (xo5 >= 28 && xo5 <= 31)) {
+            if (xo5 == 18 && c->f[b] == 0.0 && isfinite(c->f[a]) && c->f[a] != 0.0 &&
+                !(c->fpscr & 0x04000000u))
+                ref_set_fpscr(c, c->fpscr | 0x84000000u);
             double res = ref_fp_binop((int)xo5, c->f[a], c->f[b], c->f[cc], c->fpscr, single);
             c->f[d] = res;
             if (single) c->p1[d] = res;
@@ -942,7 +945,10 @@ static uint32_t ref_step(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8
             }
             switch (xo) {
             case 0:
-            case 32: c->cr[crf] = ref_fcmp(c->f[a], c->f[b]); return next_pc;
+            case 32:
+                c->cr[crf] = ref_fcmp(c->f[a], c->f[b]);
+                c->fpscr = (c->fpscr & ~0xF000u) | (c->cr[crf] << 12);
+                return next_pc;
             case 12: // frsp
                 c->f[d] = c->p1[d] = ref_round_single(c->f[b], c->fpscr);
                 if (rc) c->cr[1] = (uint8_t)(c->fpscr >> 28);

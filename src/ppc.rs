@@ -634,7 +634,7 @@ fn float_op(i: Insn) -> Option<String> {
         })
     };
     match i.xo() & 31 {
-        18 => return result(format!("{fa} / {fb}")),
+        18 => return result(format!("fdiv_(c, {fa}, {fb})")),
         20 => return result(format!("{fa} - {fb}")),
         21 => return result(format!("{fa} + {fb}")),
         22 => return result(format!("sqrt({fb})")),
@@ -650,7 +650,7 @@ fn float_op(i: Insn) -> Option<String> {
         return None;
     }
     let text = match i.xo() {
-        0 | 32 => format!("cr{} = fcmp_({fa}, {fb});", i.crf()),
+        0 | 32 => format!("cr{} = scalar_fcmp_(c, {fa}, {fb});", i.crf()),
         12 => single_result(d, &fb),
         14 => format!("f{d} = fctiw_({fb});"),
         15 => format!("f{d} = fctiwz_({fb});"),
@@ -899,6 +899,43 @@ mod tests {
             text = text.replace(&format!("${n}"), &translate(word, 0).unwrap());
         }
         text
+    }
+
+    #[test]
+    fn fcmpu_updates_fpscr_comparison_field() {
+        let body = with_insns(
+            "double f1 = 1.0, f2 = 2.0; uint8_t cr2, cr3;
+            $0 if (cr2 != 8) return 1;
+            $1 if (cr3 != 8) return 2;
+            c->fpscr = 0x0001f003u;
+            f1 = NAN; $0
+            if (cr2 != 1 || c->fpscr != 0x00011003u) return 3;",
+            &[
+                // fcmpu cr2,f1,f2; mcrfs cr3,4
+                x_form(63, 2 << 2, 1, 2, 0),
+                (63 << 26) | (3 << 23) | (4 << 18) | (64 << 1),
+            ],
+        );
+        run_c("fcmpu", &body);
+    }
+
+    #[test]
+    fn fdiv_records_divide_by_zero_before_copying_cr1() {
+        let body = with_insns(
+            "double f1 = 1.0, f2 = 2.0, f3; uint8_t cr1;
+            $0 $1 if (cr1 != 8 || f3 != INFINITY) return 1;
+            if ((c->fpscr & 0x84000000u) != 0x84000000u) return 2;
+            c->fpscr = 0x10; f2 = -0.0; $1
+            if (cr1 != 12 || f3 != -INFINITY) return 3;
+            c->fpscr = 0; f1 = 0.0; $1
+            if (c->fpscr & 0x04000000u) return 4;",
+            &[
+                // fsub f2,f2,f2; fdiv. f3,f1,f2
+                x_form(63, 2, 2, 2, 20),
+                x_form(63, 3, 1, 2, 18) | 1,
+            ],
+        );
+        run_c("fdiv", &body);
     }
 
     #[test]
