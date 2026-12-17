@@ -116,6 +116,44 @@ class RenderGateTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("RENDER GATE: FAIL", proc.stdout)
 
+    def test_strict_fails_when_assets_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "absent"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--strict",
+                    "--host",
+                    str(missing / "cafe"),
+                    "--bundles",
+                    str(missing / "bundles"),
+                    "--iosu",
+                    str(missing / "iosu.so"),
+                    "--root",
+                    str(missing / "root"),
+                    "--nand",
+                    str(missing / "nand"),
+                    "--baseline",
+                    str(missing / "base"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("RENDER GATE: FAIL (strict: missing", proc.stdout)
+
+    def test_strict_requires_baseline_or_record(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--strict"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("RENDER GATE: FAIL (strict: --baseline or --record required)", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
