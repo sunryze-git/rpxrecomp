@@ -531,6 +531,13 @@ impl<'a> Program<'a> {
         entries.extend(host_entries);
         entries.insert(self.rpx.entry);
         entries.extend(&self.rpx.functions);
+        entries.extend(
+            self.rpx
+                .exports
+                .iter()
+                .filter(|e| e.is_func)
+                .map(|e| e.addr),
+        );
         entries.extend(self.rpx.landing_pads.values());
         for (addr, word) in self.code_addresses() {
             if let Flow::Call(target) | Flow::CondCall(target) = ppc::flow(word, addr)
@@ -711,6 +718,7 @@ fn index_source(word: u32, reg: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpx::Export;
 
     /// The bound found for a `bctr` that follows `words`.
     fn bound(words: &[u32]) -> Option<u32> {
@@ -738,6 +746,22 @@ mod tests {
         let program = Program::analyze(&rpx, &BTreeSet::new());
         assert!(program.switches.is_empty());
         assert!(program.entries.contains(&0x1008));
+    }
+
+    #[test]
+    fn function_exports_are_entries() {
+        let ret = 0x4E80_0020;
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &[ret, 0x3860_002A, ret]);
+        for (addr, is_func) in [(0x1004, true), (0x1008, false)] {
+            rpx.exports.push(Export {
+                name: format!("export_{addr:x}"),
+                addr,
+                is_func,
+            });
+        }
+        let program = Program::analyze(&rpx, &BTreeSet::new());
+        assert!(program.entries.contains(&0x1004));
+        assert!(!program.entries.contains(&0x1008));
     }
 
     /// Both GHS dispatch forms: `lis; slwi; addic; add` and `slwi; addis` on the index; `addi`.
