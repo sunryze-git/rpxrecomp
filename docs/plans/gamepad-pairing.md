@@ -67,7 +67,9 @@ Cafe:
 - `drh::Radio`: `pair(seconds)`, `stop_pairing()`, pairing status (state, code, deadline, message), AP MAC.
 - `drh::Backend`: cmd 201 answers the AP MAC while the radio has one. `CCRSysStartPairing`, `StopPairing`,
   `GetPairingState`, `GetPincode` follow the console's values above and drive the radio. With Barista or the
-  virtual pad, pairing finishes at once as today.
+  virtual pad, pairing finishes at once as today. `StartPairing` while state 1 returns 0 and leaves the
+  pairing under way alone (the guest only calls it again after a timeout or -6). State 1 is set before the
+  radio is asked, so a result the radio reports first is kept; a refusal restores the state before.
 - UI: `CafeUiHost` gains `gamepad_pair(user, start)` and `gamepad_pairing(user, out)`. In Controls, with
   "Cafe radio" selected, a "Pair a GamePad" row opens a pairing panel: press SYNC on the GamePad, the four suit
   symbols (drawn as shapes; Fira Sans has no suit glyphs), the time left, Cancel, then the result. A Wi-Fi adapter

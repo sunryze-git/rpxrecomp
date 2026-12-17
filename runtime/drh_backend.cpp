@@ -327,10 +327,13 @@ int32_t Backend::start_pairing(int seconds) {
         pairing_state_ = kPairingIdle;
         return 0;
     }
-    if (pairing_state_ == kPairingActive) return 0;
-    if (!pairing_->start(std::clamp(seconds, 1, 3600))) return kPairingBusy;
-    pairing_state_ = kPairingActive;
-    return 0;
+    // Active before the radio starts, so a result its worker reports before start returns is not lost.
+    const uint32_t before = pairing_state_.exchange(kPairingActive);
+    if (before == kPairingActive) return 0;
+    if (pairing_->start(std::clamp(seconds, 1, 3600))) return 0;
+    uint32_t active = kPairingActive;
+    pairing_state_.compare_exchange_strong(active, before);
+    return kPairingBusy;
 }
 
 int32_t Backend::stop_pairing() {

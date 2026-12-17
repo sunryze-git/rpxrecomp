@@ -567,11 +567,14 @@ void test_linked_state() {
 class FakePairing : public drh::PairingControl {
 public:
     bool ready = true;
+    // The radio's worker ends the pairing before start returns.
+    std::optional<bool> finish_at_once;
     int started = 0, stopped = 0, seconds = 0;
     bool start(int s) override {
         if (!ready) return false;
         ++started;
         seconds = s;
+        if (finish_at_once) drh::Backend::get().pairing_ended(*finish_at_once);
         return true;
     }
     void stop() override { ++stopped; }
@@ -620,6 +623,19 @@ void test_pairing() {
     backend.set_pairing(nullptr);
     CHECK(backend.pairing_state() == 2);
     CHECK(backend.start_pairing(60) == 0 && backend.pairing_state() == 0);
+
+    // A result that arrives while start is still running is kept.
+    backend.set_pairing(&radio);
+    radio.finish_at_once = true;
+    CHECK(backend.start_pairing(60) == 0 && backend.pairing_state() == 0);
+    radio.finish_at_once = false;
+    CHECK(backend.start_pairing(60) == 0 && backend.pairing_state() == 2);
+    // A refusal puts the state back as it was.
+    radio.finish_at_once.reset();
+    radio.ready = false;
+    CHECK(backend.start_pairing(60) == drh::kPairingBusy && backend.pairing_state() == 2);
+    radio.ready = true;
+    backend.set_pairing(nullptr);
 }
 
 void test_link_clears() {
