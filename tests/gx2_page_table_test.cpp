@@ -1,0 +1,169 @@
+#include "gx2_flat_map.h"
+#include "gx2_page_table.h"
+#include <cassert>
+#include <cstdlib>
+#include <new>
+#include <random>
+#include <unordered_map>
+
+static size_t allocations;
+
+void *operator new(size_t size) {
+    ++allocations;
+    if (void *ptr = std::malloc(size ? size : 1)) return ptr;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void *ptr) noexcept { std::free(ptr); }
+[[gnu::noinline]] void operator delete(void *ptr, size_t) noexcept { std::free(ptr); }
+
+namespace {
+using namespace gx2;
+struct Collision {
+    size_t operator()(int) const { return 127; }
+};
+
+void flat_tables() {
+    FlatMap<int,std::unique_ptr<int>,Collision> map;
+    map.reserve(64);
+    for (int i = 0; i < 100; ++i) assert(map.try_emplace(i,std::make_unique<int>(i)).second);
+    for (int i = 0; i < 100; i += 2) assert(map.erase(i));
+    for (int i = 1; i < 100; i += 2) {
+        auto [it,added] = map.try_emplace(i,nullptr);
+        assert(!added && *it->second == i);
+    }
+    for (int i = 0; i < 100; i += 2) map[i] = std::make_unique<int>(i);
+    map.reserve(1024);
+    int sum = 0;
+    for (const auto &[key,value] : std::as_const(map)) {
+        assert(*value == key);
+        sum += key;
+    }
+    assert(sum == 4950);
+    assert(map.erase_if([](const auto &item) { return item.first < 75; }) == 75);
+    map.clear();
+    assert(map.empty() && map.begin() == map.end());
+
+    FlatSet<int,Collision> set;
+    for (int i = 0; i < 300; ++i) {
+        assert(set.insert(i).second && !set.insert(i).second);
+        if (i >= 10) assert(set.erase(i-10) && !set.contains(i-10));
+    }
+    assert(set.size() == 10 && *set.find(299) == 299);
+    for (int i : set) assert(i >= 290 && i < 300);
+    for (auto it = set.begin(); it != set.end(); ) it = set.erase(it);
+    assert(set.empty());
+    set.insert(42);
+    set.clear();
+    assert(set.empty());
+
+    std::mt19937 rng(7);
+    FlatMap<int,int> actual;
+    std::unordered_map<int,int> expected;
+    for (int n = 0; n < 50000; ++n) {
+        const int k = rng()%512;
+        if (rng() & 1) assert(actual.erase(k) == expected.erase(k));
+        else assert(actual.try_emplace(k,n).second == expected.try_emplace(k,n).second);
+        assert(actual.size() == expected.size());
+        auto it = actual.find(k);
+        assert((it != actual.end()) == expected.contains(k));
+        if (it != actual.end()) assert(it->second == expected.at(k));
+    }
+}
+
+struct Object {
+    static inline unsigned live{};
+    int value;
+    explicit Object(int v) : value(v) { ++live; }
+    ~Object() { --live; }
+    Object(const Object &) = delete;
+};
+
+void slab_reuse() {
+    {
+        SlabMap<int,Object> stable;
+        auto *saved = stable.try_emplace(1,7).first;
+        for (int i = 2; i < 4096; ++i) stable.try_emplace(i,i);
+        assert(stable.get(1) == saved && saved->value == 7);
+        stable.erase(1);
+        assert(stable.try_emplace(1,9).first == saved && saved->value == 9);
+        stable.clear();
+        assert(!Object::live);
+    }
+    SlabPool<Object> pool;
+    FlatMap<int,Object *> map;
+    Object *first = pool.create(0);
+    map[0] = first;
+    for (int n = 1; n < 4096; ++n) map[n] = pool.create(n);
+    map.reserve(16384);
+    assert(map.find(0)->second == first && first->value == 0);
+    for (auto &[key,ptr] : map) {
+        assert(ptr->value == key);
+        pool.destroy(ptr);
+    }
+    assert(!Object::live);
+    map.clear();
+    const auto before = allocations;
+    for (int n = 0; n < 4096; ++n) map[n] = pool.create(n);
+    assert(allocations == before && Object::live == 4096);
+}
+
+void guest_pages() {
+    GuestPageTable pages;
+    constexpr uint32_t page = 4096, group = 64*page, block = 1024*page;
+    constexpr uint64_t all = uint64_t{1} << 32;
+    assert(!pages.range_has_flag(0,all,PageKind::Texture));
+    assert(!pages.range_max_dirty_epoch(0,all) && !pages.allocated_blocks());
+    pages.add_flag_range(17,0,PageKind::Texture);
+    assert(!pages.allocated_blocks());
+    for (uint32_t k = 0; k < GuestPageTable::kKindCount; ++k) {
+        const auto kind = PageKind(k);
+        pages.add_flag_range(block-1,2,kind);
+        assert(pages.allocated_blocks() == 2);
+        assert(pages.range_has_flag(block-page,1,kind) && pages.range_has_flag(block+page-1,1,kind));
+        assert(!pages.range_has_flag(0,block-page,kind) && !pages.range_has_flag(block+page,block,kind));
+        assert(!pages.range_has_flag(block-1,0,kind));
+        pages.add_flag_range(block,1,kind);
+        pages.remove_flag_range(block-1,2,kind);
+        assert(!pages.range_has_flag(block-1,1,kind) && pages.range_has_flag(block,1,kind));
+        pages.remove_flag_range(block,1,kind);
+        assert(!pages.range_has_flag(0,all,kind));
+    }
+    pages.add_flag_range(UINT32_MAX,16,PageKind::DisplayList);
+    assert(pages.allocated_blocks() == 3 && pages.range_has_flag(UINT32_MAX,1,PageKind::DisplayList));
+    assert(!pages.range_has_flag(0,page,PageKind::DisplayList));
+    pages.mark_dirty_pages(63,66,7);
+    pages.mark_dirty_pages(65,66,11);
+    pages.mark_dirty_pages(63,66,5);
+    assert(pages.page_dirty_epoch(group-1) == 7 && pages.page_dirty_epoch(group+page) == 11);
+    assert(pages.range_max_dirty_epoch(group-1,2) == 7);
+    assert(pages.range_max_dirty_epoch(group,group) == 11);
+    assert(pages.range_max_dirty_epoch(group+2*page,group) == 0);
+    pages.mark_dirty_pages(1023,1025,13);
+    assert(pages.range_max_dirty_epoch(block-1,2) == 13);
+    pages.mark_dirty_pages((1u<<20)-1,1u<<20,17);
+    assert(pages.range_max_dirty_epoch(UINT32_MAX,1) == 17 && pages.range_max_dirty_epoch(0,all) == 17);
+
+    pages.add_flag_range(block,group,PageKind::StaticGeom);
+    pages.add_flag_range(block-group,group,PageKind::StaticGeom);
+    pages.add_flag_range(UINT32_MAX,1,PageKind::StaticGeom);
+    auto runs = pages.tracked_static_ranges();
+    assert(runs.size() == 2 && runs[0].first == block-group && runs[0].second == block+group);
+    assert(runs[1].second == all);
+    pages.remove_flag_range(block,1,PageKind::StaticGeom);
+    assert(pages.tracked_static_ranges().size() == 3);
+    assert(!pages.note_write(block-2,4,1) && !pages.note_write(block-2,4,1));
+    assert(pages.note_write(block-2,4,2));
+    assert(pages.is_dynamic(block-1) && pages.is_dynamic(block));
+    pages.reset_dynamic(block-2,4);
+    assert(!pages.is_dynamic(block) && !pages.note_write(block-2,4,3));
+    pages.clear();
+    assert(!pages.allocated_blocks() && pages.tracked_static_ranges().empty() && !pages.range_max_dirty_epoch(0,all));
+}
+}
+
+int main() {
+    flat_tables();
+    slab_reuse();
+    assert(!Object::live);
+    guest_pages();
+}

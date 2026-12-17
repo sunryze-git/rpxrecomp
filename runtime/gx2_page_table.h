@@ -1,0 +1,198 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace gx2 {
+
+enum class PageKind { ColorTarget, DepthTarget, Texture, StreamOut, DisplayList, Dynamic, StaticGeom, Count };
+
+class GuestPageTable {
+public:
+    using Kind = PageKind;
+    static constexpr uint32_t kKindCount = uint32_t(Kind::Count);
+    static constexpr uint32_t page_size = 4096, block_pages = 1024, group_pages = 64;
+    static constexpr uint32_t page_count = 1u << 20;
+    using PageRange = std::pair<uint32_t,uint64_t>; // Half-open guest byte range.
+private:
+    struct PageBlock {
+        uint64_t dirty_epoch[block_pages]{};
+        uint64_t group_dirty_epoch[block_pages/group_pages]{};
+        uint64_t flag_bits[kKindCount][block_pages/group_pages]{};
+        uint16_t refs[kKindCount][block_pages]{};
+        uint64_t last_write_frame[block_pages]{};
+        uint8_t write_streak[block_pages]{};
+    };
+    std::array<std::unique_ptr<PageBlock>,page_count/block_pages> blocks;
+    std::vector<uint16_t> allocated;
+    std::vector<PageRange> static_ranges;
+    bool ranges_changed{};
+
+    PageBlock &ensure(uint32_t page) {
+        const uint16_t i = page/block_pages;
+        if (!blocks[i]) {
+            auto block = std::make_unique<PageBlock>();
+            allocated.insert(std::lower_bound(allocated.begin(),allocated.end(),i),i);
+            blocks[i] = std::move(block);
+        }
+        return *blocks[i];
+    }
+
+    static uint32_t end_page(uint32_t addr, uint64_t size) {
+        if (!size) return addr/page_size;
+        const uint64_t end = uint64_t(addr) + std::min(size,(uint64_t{1} << 32)-addr);
+        return uint32_t((end+page_size-1)/page_size);
+    }
+    static uint64_t mask(uint32_t first, uint32_t end) {
+        return (~uint64_t{} << (first%64)) & (~uint64_t{} >> (63-(end-1)%64));
+    }
+    void change_flags(uint32_t addr, uint64_t size, Kind kind, bool add) {
+        const auto k = uint32_t(kind);
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end;) {
+            auto *block = add ? &ensure(p) : blocks[p/block_pages].get();
+            const auto limit = std::min(end,(p/block_pages+1)*block_pages);
+            if (!block) { p = limit; continue; }
+            for (; p < limit; ++p) {
+                const auto i = p%block_pages;
+                auto &refs = block->refs[k][i];
+                auto &bits = block->flag_bits[k][i/group_pages];
+                const uint64_t bit = uint64_t{1} << (i%group_pages);
+                if (add) {
+                    // Saturation must never turn a presence check into a false negative.
+                    if (refs == UINT16_MAX) continue;
+                    if (++refs != 1) continue;
+                    bits |= bit;
+                } else {
+                    if (!refs || refs == UINT16_MAX || --refs) continue;
+                    bits &= ~bit;
+                }
+                if (kind == Kind::StaticGeom) ranges_changed = true;
+            }
+        }
+    }
+
+public:
+    size_t allocated_blocks() const { return allocated.size(); }
+    void clear() {
+        for (auto i : allocated) blocks[i].reset();
+        allocated.clear();
+        static_ranges.clear();
+        ranges_changed = false;
+    }
+    bool range_has_flag(uint32_t addr, uint64_t size, Kind kind) const {
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end;) {
+            const auto &block = blocks[p/block_pages];
+            if (!block) { p = (p/block_pages+1)*block_pages; continue; }
+            const auto limit = std::min(end,(p/group_pages+1)*group_pages);
+            if (block->flag_bits[uint32_t(kind)][p%block_pages/group_pages] & mask(p,limit)) return true;
+            p = limit;
+        }
+        return false;
+    }
+    void add_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,true); }
+    void remove_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,false); }
+
+    // Page numbers are half-open, as in PAGEMAP_SCAN.
+    void mark_dirty_pages(uint32_t first, uint32_t last, uint64_t epoch) {
+        last = std::min(last,page_count);
+        while (first < last) {
+            auto &block = ensure(first);
+            const auto limit = std::min(last,(first/group_pages+1)*group_pages);
+            auto &group = block.group_dirty_epoch[first%block_pages/group_pages];
+            group = std::max(group,epoch);
+            for (; first < limit; ++first) {
+                auto &page = block.dirty_epoch[first%block_pages];
+                page = std::max(page,epoch);
+            }
+        }
+    }
+    uint64_t page_dirty_epoch(uint32_t addr) const {
+        const auto p = addr/page_size;
+        const auto &block = blocks[p/block_pages];
+        return block ? block->dirty_epoch[p%block_pages] : 0;
+    }
+    uint64_t range_max_dirty_epoch(uint32_t addr, uint64_t size) const {
+        uint64_t result = 0;
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end;) {
+            const auto &block = blocks[p/block_pages];
+            if (!block) { p = (p/block_pages+1)*block_pages; continue; }
+            const auto limit = std::min(end,(p/group_pages+1)*group_pages);
+            const auto group = block->group_dirty_epoch[p%block_pages/group_pages];
+            if (group > result) {
+                if (limit-p == group_pages) result = group;
+                else {
+                    const auto *begin = block->dirty_epoch+p%block_pages;
+                    result = std::max(result,*std::max_element(begin,begin+(limit-p)));
+                }
+            }
+            p = limit;
+        }
+        return result;
+    }
+
+    bool is_dynamic(uint32_t addr) const { return range_has_flag(addr,1,Kind::Dynamic); }
+    // Count verified content changes only. Writes to a neighbor on the same page don't qualify.
+    bool note_write(uint32_t addr, uint64_t size, uint64_t frame) {
+        bool dynamic = false;
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end; ++p) {
+            auto &block = ensure(p);
+            const auto i = p%block_pages;
+            auto &last = block.last_write_frame[i];
+            auto &streak = block.write_streak[i];
+            if (!streak || last != frame) {
+                last = frame;
+                if (streak < 2) ++streak;
+            }
+            if (streak == 2) dynamic = true;
+        }
+        if (dynamic)
+            for (uint32_t p = addr/page_size; p < end; ++p)
+                if (!is_dynamic(p*page_size)) add_flag_range(p*page_size,1,Kind::Dynamic);
+        return dynamic;
+    }
+    void reset_dynamic(uint32_t addr, uint64_t size) {
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end; ++p) {
+            if (auto &block = blocks[p/block_pages]) {
+                block->write_streak[p%block_pages] = 0;
+                block->last_write_frame[p%block_pages] = 0;
+                if (is_dynamic(p*page_size)) remove_flag_range(p*page_size,1,Kind::Dynamic);
+            }
+        }
+    }
+
+    // Build runs only when a page gains its first static watch or loses its last one.
+    std::span<const PageRange> tracked_static_ranges() {
+        if (!ranges_changed) return static_ranges;
+        static_ranges.clear();
+        for (auto i : allocated) {
+            const auto &groups = blocks[i]->flag_bits[uint32_t(Kind::StaticGeom)];
+            for (uint32_t g = 0; g < block_pages/group_pages; ++g) {
+                uint64_t bits = groups[g];
+                while (bits) {
+                    const uint32_t first = std::countr_zero(bits);
+                    const uint32_t count = std::countr_one(bits >> first);
+                    const uint32_t addr = (i*block_pages+g*group_pages+first)*page_size;
+                    const uint64_t end = uint64_t(addr)+count*page_size;
+                    if (!static_ranges.empty() && static_ranges.back().second == addr) static_ranges.back().second = end;
+                    else static_ranges.emplace_back(addr,end);
+                    bits &= ~mask(first,first+count);
+                }
+            }
+        }
+        ranges_changed = false;
+        return static_ranges;
+    }
+};
+
+}

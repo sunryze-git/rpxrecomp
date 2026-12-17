@@ -1,4 +1,5 @@
 #pragma once
+#include "gx2_flat_map.h"
 #include "gx2_vk_bc.h"
 #include "gx2_texture_tracker.h"
 #include "gx2_vk_texel.h"
@@ -83,7 +84,8 @@ struct ConvertedIndices {
     uint32_t max_vertex{};
 };
 struct IndexBinding {
-    Recorder::ImmutableSlice upload;
+    Recorder::BufferSlice slice{};
+    std::shared_ptr<void> owner; // Empty for slices in the current command slot.
     VkPrimitiveTopology primitive{};
     uint32_t count{}, max_vertex{};
 };
@@ -224,9 +226,10 @@ class Resources {
         uint64_t revision;
         std::shared_ptr<TargetWatch> guest;
     };
+    GuestPageTable page_table;
     WriteTracker writes;
     // Guest writes survive a discarded GPU command buffer.
-    std::unordered_map<uint32_t,DepthClear> depth_clears;
+    FlatMap<uint32_t,DepthClear> depth_clears;
     // Drawn is the revision of the color target the new image replaces.
     uint32_t depth_clear_color(const Surface &, uint64_t drawn);
     struct GuestWatch {
@@ -239,17 +242,14 @@ class Resources {
         std::vector<Level> levels;
         WriteTracker &tracker;
         TextureSpan base, mips;
-        uint64_t hash{}, stable_since{};
-        std::array<uint64_t,2> edges{};
+        uint64_t stable_since{};
         std::array<uint64_t,2> seen{};
         unsigned written_checks{};
         bool tracked{};
         GuestWatch(WriteTracker &, const Surface &, uint32_t count, uint64_t frame);
-        GuestWatch(WriteTracker &, TextureSpan base, uint64_t frame);
         ~GuestWatch();
         GuestWatch(const GuestWatch &) = delete;
         GuestWatch &operator=(const GuestWatch &) = delete;
-        bool changed(uint64_t frame);
         void invalidate(TextureSpan range);
         uint32_t changed_levels(uint64_t frame, bool check_all);
     private:
@@ -294,19 +294,23 @@ class Resources {
     };
     struct SurfaceIndex {
         struct Entry { uint32_t start, key; uint64_t end; bool tracked; };
+        GuestPageTable &pages;
+        PageKind kind;
         std::vector<Entry> entries;
         std::vector<uint64_t> prefix_max_end;
+        void clear();
         void insert(const Surface &, const TargetWatch *);
         void erase(const Surface &);
         void replace(const Target &, const Surface &, const std::shared_ptr<TargetWatch> &);
         void find(TextureSpan, std::vector<uint32_t> &) const;
     };
-    std::unordered_map<uint32_t, Target> colors, depths;
+    SlabMap<uint32_t,Target> colors, depths;
     // Preserve replaced targets until their initialization commands reach the queue.
-    std::unordered_map<uint32_t, Target> previous_colors, previous_depths;
+    SlabMap<uint32_t,Target> previous_colors, previous_depths;
     struct RecentWatch { std::shared_ptr<TargetWatch> watch; uint64_t frame; };
-    std::unordered_map<uint32_t,RecentWatch> recent_watches;
-    SurfaceIndex color_index, depth_index, texture_index;
+    FlatMap<uint32_t,RecentWatch> recent_watches;
+    SurfaceIndex color_index{page_table,PageKind::ColorTarget}, depth_index{page_table,PageKind::DepthTarget};
+    SurfaceIndex texture_index{page_table,PageKind::Texture};
     std::vector<uint32_t> changed_colors, changed_depths, changed_textures;
     // CPU claims in the current recording. Guest writes survive a discarded command buffer.
     std::vector<TextureSpan> cpu_claims;
@@ -332,7 +336,7 @@ class Resources {
     std::vector<std::pair<uint64_t,uint64_t>> target_scan_ranges;
     bool scan_target_writes(TextureSpan range, uint32_t keep_color, uint32_t keep_depth);
     void finish_recording(bool submitted);
-    std::unordered_map<uint32_t, TextureBucket> textures;
+    SlabMap<uint32_t,TextureBucket> textures;
     std::vector<std::pair<Target *,bool>> scratch_drawn, scratch_producers;
     std::vector<uint32_t> scratch_keys;
     uint64_t target_coverage_epoch = 1;
@@ -387,20 +391,21 @@ class Resources {
     std::array<Snapshot, 4> snapshots{};
     uint64_t snapshot_uses{};
     struct Geometry {
-        std::unique_ptr<GuestWatch> guest;
         IndexBinding binding;
-        uint64_t checked_batch{}, hash{};
-        bool changed(const GeometryKey &key, uint64_t frame) {
-            if (guest) return guest->changed(frame);
-            if (!key.size) return false;
-            auto current = hash_image(key.address,key.size);
-            return std::exchange(hash,current) != current;
-        }
+        uint64_t checked_batch{}, hash{}, validated_epoch{};
+        bool tracked{}, streamed{};
     };
-    std::unordered_map<GeometryKey,Geometry,GeometryHash> geometry;
+    SlabMap<GeometryKey,Geometry,GeometryHash> geometry;
     struct GeometryCacheSlot { GeometryKey key{}; Geometry *ptr{}; };
     std::array<GeometryCacheSlot, 4096> geom_cache{};
-    size_t geometry_bytes{};
+    struct StreamSlot { GeometryKey key{}; Geometry data; };
+    std::array<StreamSlot,64> streamed_geometry{};
+    size_t geometry_bytes{}, untracked_geometry{};
+    uint64_t geometry_hashed_bytes{};
+    bool static_pages_synced{};
+    void release_geometry(const GeometryKey &, Geometry &);
+    void promote_geometry(const GeometryKey &, Geometry &);
+    Geometry &stream_geometry(const GeometryKey &, size_t h);
     Geometry &find_geometry_slow(const GeometryKey &key, size_t h);
     inline Geometry &find_geometry(const GeometryKey &key) {
         const size_t h = GeometryHash{}(key);
@@ -409,7 +414,7 @@ class Resources {
             return *slot.ptr;
         return find_geometry_slow(key, h);
     }
-    void commit_index_data(IndexBinding &binding, const ConvertedIndices &indices);
+    void upload_geometry(Geometry &, std::span<const std::byte>);
     std::map<uint32_t, TextureView> dummy_views;
 public:
     struct SamplerKey {
@@ -431,7 +436,7 @@ public:
         }
     };
 private:
-    std::unordered_map<SamplerKey, std::shared_ptr<Sampler>, SamplerKeyHash> samplers;
+    FlatMap<SamplerKey,std::shared_ptr<Sampler>,SamplerKeyHash> samplers;
     static uint32_t anisotropy_flags(uint32_t mode, bool linear_allowed, bool compare);
     SamplerKey last_sampler_key{UINT32_MAX, UINT32_MAX, UINT32_MAX, {}};
     std::shared_ptr<Sampler> last_sampler;
@@ -527,19 +532,29 @@ public:
     void materialize_stream(std::span<const TextureSpan>);
     void reload_stream(std::span<const TextureSpan>);
     void on_texture_overwrite(std::function<void()> fn) { before_texture_overwrite = std::move(fn); }
-    void begin_batch() { batch_epoch = next_batch_epoch++; }
+    GuestPageTable &guest_page_table() { return page_table; }
+    struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans; };
+    GeometryStats geometry_stats() const { return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count()}; }
+    void begin_batch() {
+        batch_epoch = next_batch_epoch++;
+        static_pages_synced = writes.sync_tracked_static_pages();
+    }
     void end_batch() { batch_epoch = 0; }
-    void bump_batch() { if (batch_epoch) batch_epoch = next_batch_epoch++; }
+    void bump_batch() { if (batch_epoch) begin_batch(); }
     uint64_t current_batch() const { return batch_epoch; }
     Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded);
     template <typename Assemble>
     IndexBinding index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
-        auto &binding = find_geometry(key).binding;
-        if (!binding.upload.owner) {
+        auto &entry = find_geometry(key);
+        auto &binding = entry.binding;
+        if (!binding.slice.buffer) {
             auto indices = assemble();
             if (indices.data.empty()) return {};
-            commit_index_data(binding, indices);
+            upload_geometry(entry,std::as_bytes(std::span(indices.data)));
+            binding.primitive = indices.primitive;
+            binding.count = uint32_t(indices.data.size());
+            binding.max_vertex = indices.max_vertex;
         }
         return binding;
     }

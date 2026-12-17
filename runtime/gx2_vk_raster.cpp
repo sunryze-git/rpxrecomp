@@ -1014,7 +1014,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     const uint64_t before_cb = r.graphics_state_epoch();
     auto &records = inputs.records;
     records.assign(count,{});
-    // Interleaved attributes share one immutable upload per guest buffer and draw.
+    // Interleaved attributes share one upload per guest buffer and draw.
     std::array<std::span<const uint8_t>,16> spans{};
     std::array<abi::DeviceAddressWords,16> addresses{};
     uint16_t used_buffers = 0;
@@ -3872,15 +3872,16 @@ struct Raster::Impl {
             return indices_for(regs,mode,count,type,address,immediate,offset,rotate_last,
                                restart ? std::optional(s.primitive_restart) : std::nullopt,state.provoking_last);
         };
-        IndexBinding index;
-        if (immediate.empty()) index = resources.index_data(index_key,assemble);
-        else {
+        auto bind_indices = [&]() -> IndexBinding {
+            if (immediate.empty()) return resources.index_data(index_key,assemble);
             // Packet contents have no guest address to key or invalidate a cached binding.
             auto indices = assemble();
-            if (indices.data.empty()) return;
-            index = {r.immutable_data(std::as_bytes(std::span(indices.data))), indices.primitive,
-                     uint32_t(indices.data.size()), indices.max_vertex};
-        }
+            if (indices.data.empty()) return {};
+            return {r.upload_data(std::as_bytes(std::span(indices.data)),4),{},indices.primitive,
+                    uint32_t(indices.data.size()),indices.max_vertex};
+        };
+        auto index = bind_indices();
+        const auto index_epoch = r.upload_epoch();
         if (!index.count) return;
         state.primitive = topology_class(index.primitive);
         state.remap_z = regs && !regs->zero_to_one;
@@ -4208,8 +4209,10 @@ struct Raster::Impl {
         }
         push.base_vertex = regs ? std::bit_cast<int32_t>(regs->base_vertex) : 0;
         push.start_instance = regs ? regs->start_instance : 0;
+        // Resolving an attachment or sampling an alias can submit the previous slot.
+        if (!index.owner && index_epoch != r.upload_epoch()) index = bind_indices();
         fetch_records(r,resources,fetch_inputs,layout,s,prog.vs.reflection,index.max_vertex,push,instances,fetch_rec_cache,stage_dedup_epoch);
-        retain_batch_owner(index.upload.owner);
+        retain_batch_owner(index.owner);
         VkPipeline ready_pipe = VK_NULL_HANDLE;
         uint32_t deferred_idx = UINT32_MAX;
         if (slot.settled && slot.ready) {
@@ -4283,7 +4286,7 @@ struct Raster::Impl {
         auto &pkt = pending.emplace_back();
         pkt.ready = ready_pipe;
         pkt.push = push;
-        pkt.indices = index.upload.slice;
+        pkt.indices = index.slice;
         pkt.deferred_idx = deferred_idx;
         pkt.tex_first = tex_first;
         pkt.tex_count = tex_count;
