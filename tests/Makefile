@@ -440,6 +440,9 @@ $(BUILD)/ucdb_test: ucdb_test.cpp ../runtime/ucdb.cpp ../runtime/ucdb.h
 latte_test: $(BUILD)/latte_test
 latte_tcl_test: $(BUILD)/latte_tcl_test
 
+$(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
+    ../runtime/gx2_page_table.h ../runtime/host_workers.h
+
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../ui/performance.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp

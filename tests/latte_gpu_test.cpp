@@ -5536,9 +5536,11 @@ void release_exited_process(latte::Processor &cp) {
         std::vector<uint8_t> memory(ram,ram+sizeof low_ram);
         doomed.mem = memory.data();
         auto *saved_ram = std::exchange(ram,doomed.mem);
+        std::weak_ptr<gx2::DisplayListTracker> tracker;
         {
             ProcessScope scope(&doomed);
             display::set_owner(&doomed);
+            tracker = backend.display_list_tracker();
             submit_triangle(cp,false,0,target,false);
             backend.scan_surface(fixture_surface(target),display::kTv,32,32);
             backend.swap();
@@ -5552,6 +5554,7 @@ void release_exited_process(latte::Processor &cp) {
             backend.swap();
         }
         backend.release_process(doomed);
+        assert(tracker.expired());
         doomed.mem = nullptr;
         if (hand_over_before_release) {
             assert(display::flip(&doomed).images[display::kTv].texture == nullptr);
@@ -9416,7 +9419,9 @@ void geometry_tracking() {
     raster.flush();
     assert(!recorder.take_activity().upload_bytes);
     expect_rgba(recorder.readback(image),{0,255,0,255});
+    const auto moving_epoch = pages.page_dirty_epoch(moving.address);
     resources.bucket_acquired(moving.address,0x2000);
+    assert(pages.page_dirty_epoch(moving.address) > moving_epoch);
     assert(!pages.is_dynamic(moving.address) && !pages.is_dynamic(order.address));
     auto depth = fixture_surface(0x33000,0x0e);
     resources.depth(depth);
@@ -9430,6 +9435,29 @@ void geometry_tracking() {
     resources.bucket_acquired(0x33000,0x4000);
     assert(!pages.range_has_flag(depth.image,1,PageKind::DepthTarget));
     assert(!pages.range_has_flag(texture.surface.image,1,PageKind::Texture));
+    const auto before_publish = pages.page_dirty_epoch(0x40000);
+    resources.guest_changed(0x40000,4,0,0,true);
+    assert(pages.page_dirty_epoch(0x40000) > before_publish);
+    std::recursive_mutex lock;
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); });
+    cp.set_display_list_tracker(resources.display_list_tracker(lock));
+    st32(0x40000,0xC0012D00);
+    st32(0x40004,9);
+    st32(0x40008,2);
+    const uint32_t call[] = {__builtin_bswap32(0xC0023200),__builtin_bswap32(0x40000),0,__builtin_bswap32(3)};
+    auto run = [&] {
+        uint64_t stamp;
+        assert(cp.submit({reinterpret_cast<const uint8_t *>(call),sizeof call},0,stamp));
+        assert(cp.run(10) == latte::Result::Idle);
+    };
+    run();
+    run();
+    assert(pages.range_has_flag(0x40000,4,PageKind::DisplayList) == tracked);
+    resources.detach_watches();
+    assert(!pages.range_has_flag(0x40000,4,PageKind::DisplayList));
+    st32(0x40004,13);
+    run();
+    assert(cp.last_draw.count == 13 && !cp.display_list_hits());
     std::printf("geometry-tracking: %s, streaming verified\n",tracked ? "clean epoch hits" : "hash fallback");
 }
 
@@ -10148,7 +10176,9 @@ void stream_out_gpu_resident() {
     tex.view_num_mips = tex.view_num_slices = 1;
     resources.sample(tex);
     capture_again(true);
+    const auto before_materialize = resources.guest_page_table().page_dirty_epoch(output);
     auto sampled = resources.sample(tex);
+    assert(resources.guest_page_table().page_dirty_epoch(output) > before_materialize);
     assert(!dirty(output) && dirty(other) && !std::memcmp(ram+output+4,&x,4));
     assert(ld32(other+4) == 0x55555555);
     auto texels = rec.readback(sampled.image);

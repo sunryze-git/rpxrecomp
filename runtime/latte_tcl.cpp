@@ -493,6 +493,7 @@ TCL(TCLSubmitToRing) {
     const uint32_t flags = ld32(ARG(2));
     if (!driver->started) {
         driver->started = true;
+        if (render) latte::bind_display_lists(driver->cp);
         driver->host_worker = start_host_worker("Latte CP", cp_worker, [](Process *p) {
             auto &d = driver.of(*p);
             d.wake();

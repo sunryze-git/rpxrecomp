@@ -227,6 +227,10 @@ public:
         RenderGuard guard(render_lock);
         context();
     }
+    std::weak_ptr<DisplayListTracker> display_list_tracker() override {
+        RenderGuard guard(render_lock);
+        return context().resources.display_list_tracker(render_lock);
+    }
     void draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t index,
               uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate) override {
         RenderGuard guard(render_lock);
@@ -419,9 +423,9 @@ public:
         RenderGuard guard(render_lock);
         if (auto *c = existing_context()) c->resources.invalidate(0,0);
     }
-    void begin_batch() override {
+    void begin_batch(bool pages_synced) override {
         RenderGuard guard(render_lock);
-        if (auto *c = existing_context()) c->resources.begin_batch();
+        if (auto *c = existing_context()) c->resources.begin_batch(pages_synced);
     }
     void end_batch() override {
         RenderGuard guard(render_lock);

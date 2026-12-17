@@ -2491,6 +2491,7 @@ bool Resources::materialize_stream_outputs(std::span<const TextureSpan> ranges) 
                 const auto offset = first-span.addr;
                 std::memcpy(guest+offset,bytes.data()+offset,last-first);
             }
+            writes.publish(span);
             invalidate_textures(span.addr,span.size);
             if (latte::current_submission()) record_baseline(span);
         }
@@ -2770,6 +2771,10 @@ void Resources::finish_recording(bool submitted) {
 
 void Resources::detach_watches() {
     recorder.on_before_wait({});
+    if (display_lists) {
+        display_lists.reset();
+        page_table.clear_display_lists();
+    }
     // Closing this process's userfaultfd releases every registration at once,
     // so watch destructors never touch guest memory after teardown or unmap.
     writes.close();
@@ -4443,7 +4448,10 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
                               bool published, const std::function<void()> &consume) {
     const uint64_t start = profile ? SDL_GetTicksNS() : 0;
     const auto scans = writes.scan_count();
-    if (published && bytes) stream_cpu_write({address,bytes},consume);
+    if (published && bytes) {
+        writes.publish({address,bytes});
+        stream_cpu_write({address,bytes},consume);
+    }
     invalidate(address,bytes);
     const TextureSpan range{address,bytes};
     if (bytes) {
@@ -4669,6 +4677,7 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
 }
 
 void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
+    writes.publish({address,bytes});
     bump_batch();
     clear_target_mru();
     page_table.reset_dynamic(address,bytes);

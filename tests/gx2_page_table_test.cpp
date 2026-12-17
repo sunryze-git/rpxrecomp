@@ -186,6 +186,12 @@ void guest_pages() {
     assert(runs[1].second == all);
     pages.remove_flag_range(block,1,PageKind::StaticGeom);
     assert(pages.tracked_static_ranges().size() == 3);
+    pages.add_flag_range(block,page*2,PageKind::DisplayList);
+    assert(pages.tracked_static_ranges().size() == 2);
+    pages.remove_flag_range(block,1,PageKind::DisplayList);
+    assert(pages.tracked_static_ranges().size() == 3);
+    pages.clear_display_lists();
+    assert(pages.tracked_static_ranges().size() == 3 && !pages.range_has_flag(0,all,PageKind::DisplayList));
     assert(!pages.note_write(block-2,4,1) && !pages.note_write(block-2,4,1));
     assert(pages.note_write(block-2,4,2));
     assert(pages.is_dynamic(block-1) && pages.is_dynamic(block));

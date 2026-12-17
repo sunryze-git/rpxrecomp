@@ -21,6 +21,7 @@ inline uint8_t texture_cache_slot(const uint32_t *words) {
 }
 void render_draw(Processor &cp);
 void prepare_renderer();
+void bind_display_lists(Processor &cp);
 void invalidate_textures(uint32_t address, uint32_t size);
 void invalidate_texture_cache();
 uint64_t submit_work(bool wait = false);

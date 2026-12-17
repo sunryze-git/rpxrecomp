@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@ private:
     std::vector<uint16_t> allocated;
     std::vector<PageRange> static_ranges;
     bool ranges_changed{};
+    std::atomic<uint64_t> list_epoch{};
 
     PageBlock &ensure(uint32_t page) {
         const uint16_t i = page/block_pages;
@@ -73,7 +75,7 @@ private:
                     if (!refs || refs == UINT16_MAX || --refs) continue;
                     bits &= ~bit;
                 }
-                if (kind == Kind::StaticGeom) ranges_changed = true;
+                if (kind == Kind::StaticGeom || kind == Kind::DisplayList) ranges_changed = true;
             }
         }
     }
@@ -85,6 +87,7 @@ public:
         allocated.clear();
         static_ranges.clear();
         ranges_changed = false;
+        list_epoch.store(0,std::memory_order_relaxed);
     }
     bool range_has_flag(uint32_t addr, uint64_t size, Kind kind) const {
         const auto end = end_page(addr,size);
@@ -99,13 +102,24 @@ public:
     }
     void add_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,true); }
     void remove_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,false); }
+    void clear_display_lists() {
+        for (auto i : allocated) {
+            auto &block = *blocks[i];
+            std::ranges::fill(block.flag_bits[uint32_t(Kind::DisplayList)],0);
+            std::ranges::fill(block.refs[uint32_t(Kind::DisplayList)],0);
+        }
+        ranges_changed = true;
+    }
 
     // Page numbers are half-open, as in PAGEMAP_SCAN.
     void mark_dirty_pages(uint32_t first, uint32_t last, uint64_t epoch) {
         last = std::min(last,page_count);
+        bool changed_list = false;
         while (first < last) {
             auto &block = ensure(first);
             const auto limit = std::min(last,(first/group_pages+1)*group_pages);
+            const auto flags = block.flag_bits[uint32_t(Kind::DisplayList)][first%block_pages/group_pages];
+            changed_list |= (flags & mask(first,limit)) != 0;
             auto &group = block.group_dirty_epoch[first%block_pages/group_pages];
             group = std::max(group,epoch);
             for (; first < limit; ++first) {
@@ -113,7 +127,9 @@ public:
                 page = std::max(page,epoch);
             }
         }
+        if (changed_list) list_epoch.store(epoch,std::memory_order_release);
     }
+    uint64_t display_list_epoch() const { return list_epoch.load(std::memory_order_acquire); }
     uint64_t page_dirty_epoch(uint32_t addr) const {
         const auto p = addr/page_size;
         const auto &block = blocks[p/block_pages];
@@ -140,6 +156,11 @@ public:
     }
 
     bool is_dynamic(uint32_t addr) const { return range_has_flag(addr,1,Kind::Dynamic); }
+    void mark_dynamic(uint32_t addr, uint64_t size) {
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end; ++p)
+            if (!is_dynamic(p*page_size)) add_flag_range(p*page_size,1,Kind::Dynamic);
+    }
     // Count verified content changes only. Writes to a neighbor on the same page don't qualify.
     bool note_write(uint32_t addr, uint64_t size, uint64_t frame) {
         bool dynamic = false;
@@ -155,9 +176,7 @@ public:
             }
             if (streak == 2) dynamic = true;
         }
-        if (dynamic)
-            for (uint32_t p = addr/page_size; p < end; ++p)
-                if (!is_dynamic(p*page_size)) add_flag_range(p*page_size,1,Kind::Dynamic);
+        if (dynamic) mark_dynamic(addr,size);
         return dynamic;
     }
     void reset_dynamic(uint32_t addr, uint64_t size) {
@@ -176,9 +195,9 @@ public:
         if (!ranges_changed) return static_ranges;
         static_ranges.clear();
         for (auto i : allocated) {
-            const auto &groups = blocks[i]->flag_bits[uint32_t(Kind::StaticGeom)];
+            const auto &groups = blocks[i]->flag_bits;
             for (uint32_t g = 0; g < block_pages/group_pages; ++g) {
-                uint64_t bits = groups[g];
+                uint64_t bits = groups[uint32_t(Kind::StaticGeom)][g] | groups[uint32_t(Kind::DisplayList)][g];
                 while (bits) {
                     const uint32_t first = std::countr_zero(bits);
                     const uint32_t count = std::countr_one(bits >> first);

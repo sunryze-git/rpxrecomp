@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+namespace gx2 { struct DisplayListTracker; }
+
 namespace latte {
 
 // Contiguous FIFO for bursts of CP work. Compact only when at least half the storage is free.
@@ -93,6 +95,12 @@ public:
     Processor(Map, Clock, DrawSink, TextureInvalidate, WaitWork, SampleOcclusion,
               SubmitWork = nullptr, CompletedWork = nullptr, TextureCacheInvalidate = nullptr,
               QueueOcclusion = nullptr);
+    ~Processor();
+    void set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> tracker);
+    uint64_t display_list_hits() const { return list_hits; }
+    uint64_t display_list_compiles() const { return list_compiles; }
+    uint64_t display_list_invalidations() const { return list_invalidations; }
+    bool static_pages_synced() const { return synced_batch == batch_id(); }
     bool submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     bool submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_t &timestamp);
     void recycle_submissions(std::vector<std::vector<uint8_t>> &pool);
@@ -128,6 +136,7 @@ public:
         uint64_t alu_gen[2] = {1, 1};
         uint64_t border_gen[2] = {1, 1};
         uint64_t loop_gen[2] = {1, 1};
+        bool operator==(const DirtyState &) const = default;
     };
     DirtyState dirty{};
     const uint32_t *resource(unsigned slot) const {
@@ -165,10 +174,28 @@ private:
         uint64_t stamp;
         bool interrupt;
     };
+    struct CompiledDisplayList;
+    struct DisplayListCache;
     struct Cursor {
         const uint8_t *data;
         uint32_t address, words, pos;
+        const CompiledDisplayList *compiled{};
+        uint32_t op_pos{};
+        uint64_t checked_epoch{};
     };
+    std::weak_ptr<gx2::DisplayListTracker> list_tracker;
+    std::unique_ptr<DisplayListCache> display_lists;
+    uint64_t list_hits{}, list_compiles{}, list_invalidations{};
+    std::atomic<bool> list_writes{};
+    bool lists_synced{};
+    uint64_t synced_batch{};
+    void sync_display_lists();
+    bool overlaps_shadow(const Cursor &) const;
+    void lookup_display_list(Cursor &);
+    Result replay(Cursor &, unsigned &budget);
+    Result call_ib(Cursor &, uint32_t address, uint32_t words);
+    Result draw(uint32_t opcode, uint32_t count, uint32_t initiator, uint32_t address,
+                std::span<const uint8_t> immediate);
 
     Map map;
     Clock clock;
@@ -200,6 +227,7 @@ private:
     std::vector<Writeback> ready_writes;
     void write_words(uint32_t start_reg, const uint8_t *src, uint32_t n);
     void mark_dirty(uint32_t offset);
+    void write_side_effects(uint32_t offset, uint32_t value);
     void writeback_memory(const Writeback &);
     static void store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode);
     void writeback(const Writeback &);

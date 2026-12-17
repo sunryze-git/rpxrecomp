@@ -254,13 +254,14 @@ void resolve_box(const Processor &cp) {
 }
 
 void prepare_renderer() { gx2::renderer().prepare_startup(); }
+void bind_display_lists(Processor &cp) { cp.set_display_list_tracker(gx2::renderer().display_list_tracker()); }
 
 void render_draw(Processor &cp) {
     Surfaces &sf = *surfaces;
     sf.rendered = true;
     if (sf.last_batch_id != cp.batch_id() || sf.last_cp_id != cp.instance_id()) {
         sf.last_batch_id = cp.batch_id();
-        gx2::renderer().begin_batch();
+        gx2::renderer().begin_batch(cp.static_pages_synced());
     }
     if (sf.last_submission != latte::current_submission()) {
         sf.last_submission = latte::current_submission();

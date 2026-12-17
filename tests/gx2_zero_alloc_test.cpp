@@ -2,6 +2,7 @@
 #include "avm.h"
 #include "gx2.h"
 #include "gx2_frame_stats.h"
+#include "gx2_texture_tracker.h"
 #include "gx2_vk_recorder.h"
 #include "latte_cp.h"
 #include "latte_render.h"
@@ -88,7 +89,7 @@ void release_aligned(void *p) noexcept {
 }
 
 #ifdef GX2_WRAP_MALLOC
-static thread_local unsigned draws, dispatches, image_writes, sampler_writes;
+static thread_local unsigned draws, dispatches, image_writes, sampler_writes, descriptor_updates;
 extern "C" decltype(vkCmdDrawIndexed) __real_vkCmdDrawIndexed;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t count, uint32_t instances,
     uint32_t first, int32_t offset, uint32_t start) {
@@ -103,6 +104,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdDispatch(VkCommandBuffer cmd, 
 extern "C" decltype(vkUpdateDescriptorSets) __real_vkUpdateDescriptorSets;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice device, uint32_t count,
     const VkWriteDescriptorSet *writes, uint32_t copies, const VkCopyDescriptorSet *copy) {
+    ++descriptor_updates;
     for (uint32_t i = 0; i < count; ++i) {
         if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) image_writes += writes[i].descriptorCount;
         if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) sampler_writes += writes[i].descriptorCount;
@@ -149,6 +151,7 @@ constexpr uint32_t textured_vs = 0x1500, textured_ps = 0x1600, blocks = 0x1700;
 constexpr uint32_t vertices = 0x20000, indices = 0x22000, stream = 0x24000;
 constexpr uint32_t large_vb = 0x30000, large_ib = 0x38000, small_vb = 0x40000, small_ib = 0x42000;
 constexpr uint32_t attrib = 0x38000 + 320*28;
+constexpr uint32_t setup_list = 0x60000, scene_list = 0x61000, stream_list = 0x64000;
 
 void word(uint32_t address, uint32_t value) { std::memcpy(ram+address,&value,4); }
 void instruction(uint32_t addr, uint32_t lo, uint32_t hi) {
@@ -222,6 +225,15 @@ void setup() {
 
 std::vector<uint32_t> commands() {
     std::vector<uint32_t> words;
+    auto store = [&](uint32_t address) {
+        for (auto v : words) {
+            st32(address,v);
+            address += 4;
+        }
+        const auto size = uint32_t(words.size());
+        words.clear();
+        return size;
+    };
     auto reg = [&](uint32_t address, uint32_t value) { words.insert(words.end(),{address/4,value}); };
     auto vb = [&](uint32_t addr, uint32_t size, uint32_t stride = 8) {
         reg(attrib,addr); reg(attrib+4,size-1); reg(attrib+8,stride<<8); reg(attrib+24,3u<<30);
@@ -251,6 +263,8 @@ std::vector<uint32_t> commands() {
     reg(uniform+12,1); reg(uniform+24,3u<<30);
     vb(large_vb,16384);
     indexed(large_ib,8192);
+    const auto setup_words = store(setup_list);
+    words.insert(words.end(),{0xC0023200,setup_list,0,setup_words});
     vb(small_vb,24);
     for (unsigned i = 0; i < 64; ++i) {
         if (i == 32) { reg(0x28840,blocks>>8); reg(0x28844,7); }
@@ -278,11 +292,16 @@ std::vector<uint32_t> commands() {
     // Twelve disjoint XY writes exercise the spill path of the inline interval list.
     vb(vertices,96);
     reg(0x28AB0,1); reg(0x28B20,1); reg(0x28AD0,48); reg(0x28AD4,4); reg(0x28AD8,stream>>8);
-    words.insert(words.end(),{0xC0043400,0,0,0,0,0,0xC0012D00,12,2});
+    const auto scene_words = store(scene_list);
+    words.insert(words.end(),{0xC0012D00,12,2});
     reg(0x28AB0,0); reg(0x28238,15); reg(0x28040,drc>>8);
     reg(0x28858,vs>>8); reg(0x2885C,2); reg(0x28840,ps>>8); reg(0x28844,1); reg(0x28894,replay>>8);
     vb(stream,48,16);
     words.insert(words.end(),{0xC0012D00,3,2});
+    const auto stream_words = store(stream_list);
+    // The volatile stream-out update stays on the ring between the two display lists.
+    words = {0xC0023200,scene_list,0,scene_words, 0xC0043400,0,0,0,0,0,
+             0xC0023200,stream_list,0,stream_words};
     for (auto &v : words) v = __builtin_bswap32(v);
     return words;
 }
@@ -291,10 +310,15 @@ void exercise() {
     using namespace gx2::vk;
     setup();
     const auto words = commands();
+    gx2::WriteTracker probe(ram);
+    const gx2::TextureSpan lists{setup_list,stream_list+4096-setup_list};
+    const bool trackable = probe.track(lists);
+    if (trackable) probe.untrack(lists);
     latte::Processor cp(mapped_memory,[] { return uint64_t(0); },latte::render_draw,latte::invalidate_textures,
                         latte::wait_work,latte::sample_occlusion,latte::submit_work,latte::completed_work,
                         latte::invalidate_texture_cache);
     latte::prepare_renderer();
+    latte::bind_display_lists(cp);
     CafeUiPerformance activity{};
     frame_stats.poll(true,activity);
     auto draw = [&] {
@@ -321,8 +345,9 @@ void exercise() {
     frame_stats.poll(true,activity);
 #ifdef GX2_WRAP_MALLOC
     assert(image_writes >= 4 && sampler_writes >= 2);
-    draws = dispatches = image_writes = sampler_writes = 0;
+    draws = dispatches = image_writes = sampler_writes = descriptor_updates = 0;
 #endif
+    const auto hits = cp.display_list_hits();
     g_alloc_count = g_alloc_bytes = g_free_count = 0;
     {
         NoReadbackScope scope;
@@ -331,14 +356,29 @@ void exercise() {
         g_track_allocs = false;
     }
     frame_stats.poll(true,activity);
-    std::printf("gx2_zero_alloc_test: %llu frames, %llu draws, %zu allocations (%zu bytes), %zu frees, %llu readback bytes\n",
+    std::printf("gx2_zero_alloc_test: %llu frames, %llu draws, %zu allocations (%zu bytes), %zu frees, "
+#ifdef GX2_WRAP_MALLOC
+                "%u descriptor updates, "
+#endif
+                "%llu readback bytes\n",
                 (unsigned long long)activity.frames,(unsigned long long)activity.draws,g_alloc_count,g_alloc_bytes,
-                g_free_count,(unsigned long long)activity.downloaded);
+                g_free_count,
+#ifdef GX2_WRAP_MALLOC
+                descriptor_updates,
+#endif
+                (unsigned long long)activity.downloaded);
+    std::printf("gx2_zero_alloc_test: %llu display-list hits, %llu compiles, %llu invalidations\n",
+                (unsigned long long)(cp.display_list_hits()-hits),(unsigned long long)cp.display_list_compiles(),
+                (unsigned long long)cp.display_list_invalidations());
     std::fflush(stdout);
     assert(activity.frames == 10 && activity.draws == 700 && activity.submits >= 10);
 #ifdef GX2_WRAP_MALLOC
-    assert(draws == 690 && dispatches == 10 && !image_writes && !sampler_writes);
+    assert(draws == 690 && dispatches == 10 && !image_writes && !sampler_writes && !descriptor_updates);
 #endif
+    if (trackable) {
+        assert(cp.display_list_hits()-hits == 30 && cp.display_list_compiles() == 3);
+        assert(!cp.display_list_invalidations());
+    } else assert(!cp.display_list_hits() && !cp.display_list_compiles());
     auto front = display::flip(tls_process);
     for (auto &image : front.images) {
         const auto pixels = gpu->read_image(image);
