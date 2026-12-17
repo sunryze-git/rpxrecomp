@@ -13,6 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <csignal>
+#include <stop_token>
+#include <thread>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/prctl.h>
@@ -270,6 +273,34 @@ void test_radio() {
         run_mode("ok", getuid(), RadioState::Disconnected, [](drh::Radio &, Watch &) {});
         CHECK(std::chrono::steady_clock::now() - begun > std::chrono::milliseconds(600));
         waitpid(other, nullptr, 0);
+    }
+
+    // Stopping the GamePad cuts the wait short, and no helper (no authorization prompt) starts after it.
+    {
+        pid_t other = fork();
+        if (other == 0) {
+            prctl(PR_SET_NAME, "cafe-drh-radio");
+            usleep(5000000);
+            _exit(0);
+        }
+        usleep(100000);
+        setenv("RECOMP_DRH_HELPER", "/bin/true", 1);
+        drh::Radio radio;
+        drh::RadioOptions options;
+        options.interface = "wlan9";
+        std::stop_source cancel;
+        std::jthread canceller([&] {
+            usleep(300000);
+            cancel.request_stop();
+        });
+        const auto begun = std::chrono::steady_clock::now();
+        CHECK(!radio.start(options, cancel.get_token()));
+        CHECK(std::chrono::steady_clock::now() - begun < std::chrono::milliseconds(1500));
+        CHECK(radio.status().state == RadioState::Failed && radio.status().message == "cancelled");
+        CHECK(!radio.start(options, cancel.get_token()));
+        kill(other, SIGKILL);
+        waitpid(other, nullptr, 0);
+        setenv("RECOMP_DRH_HELPER", std::filesystem::read_symlink("/proc/self/exe").c_str(), 1);
     }
 
     // A helper that ends without connecting, as when authorization is declined.

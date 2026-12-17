@@ -48,8 +48,8 @@ void Gamepad::supervise(std::stop_token stop) {
     options.interface = default_interface();
     if (const char *country = getenv("RECOMP_DRH_COUNTRY")) options.country = country;
     if (options.interface.empty()) log_line("GamePad: set RECOMP_DRH_INTERFACE to the Wi-Fi adapter for the GamePad");
-    // Starting waits for a previous helper to finish undoing its changes.
-    if (options.interface.empty() || !radio.start(options)) {
+    // Starting waits for a previous helper to finish undoing its changes, unless the GamePad goes first.
+    if (options.interface.empty() || !radio.start(options, stop)) {
         {
             std::lock_guard guard(mutex);
             failed = true;

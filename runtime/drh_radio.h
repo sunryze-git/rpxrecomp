@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -79,7 +80,9 @@ public:
     Radio(const Radio &) = delete;
     Radio &operator=(const Radio &) = delete;
 
-    bool start(const RadioOptions &options);
+    // Waits up to 20 s for a helper still undoing its changes; `cancel` cuts the wait short and keeps the
+    // helper (and its authorization prompt) from starting.
+    bool start(const RadioOptions &options, std::stop_token cancel = {});
     // Closes the connection, which stops the helper and undoes its changes, and waits for it.
     void stop();
 

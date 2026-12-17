@@ -113,14 +113,8 @@ Radio::Radio(Callback on_change, PairingCallback on_pairing)
 
 Radio::~Radio() { stop(); }
 
-bool Radio::start(const RadioOptions &options) {
+bool Radio::start(const RadioOptions &options, std::stop_token cancel) {
     stop();
-    {
-        std::unique_lock lock(g_reap_mutex);
-        g_reaped.wait_for(lock, 20s, [] { return g_reaping == 0; });
-    }
-    for (auto end = std::chrono::steady_clock::now() + 20s; helper_elsewhere() && std::chrono::steady_clock::now() < end;)
-        std::this_thread::sleep_for(100ms);
     {
         std::lock_guard lock(mutex_);
         status_ = {};
@@ -128,6 +122,19 @@ bool Radio::start(const RadioOptions &options) {
         ap_mac_.reset();
         unpaired_ = false;
         outbound_.clear();
+    }
+    // A helper still undoing its changes, this process's or another's, would make the new one refuse.
+    for (auto end = std::chrono::steady_clock::now() + 20s; !cancel.stop_requested() && std::chrono::steady_clock::now() < end;) {
+        {
+            std::unique_lock lock(g_reap_mutex);
+            if (!g_reaped.wait_for(lock, 100ms, [] { return g_reaping == 0; })) continue;
+        }
+        if (!helper_elsewhere()) break;
+        std::this_thread::sleep_for(100ms);
+    }
+    if (cancel.stop_requested()) {
+        set(RadioState::Failed, "cancelled");
+        return false;
     }
     peer_uid_ = options.peer_uid;
     connected_ = false;
@@ -172,6 +179,12 @@ bool Radio::start(const RadioOptions &options) {
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
 
+    // The last moment to give up without an authorization prompt.
+    if (cancel.stop_requested()) {
+        set(RadioState::Failed, "cancelled");
+        stop();
+        return false;
+    }
     set(RadioState::Starting, "starting the GamePad radio");
     if (int error = posix_spawnp(&helper_, argv[0], nullptr, nullptr, argv.data(), environ)) {
         helper_ = -1;
