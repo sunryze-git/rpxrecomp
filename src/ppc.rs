@@ -242,19 +242,58 @@ fn p(n: u32) -> String {
 /// with absolute addresses (`lwz r3,-0x20(0)` is the core's current thread).
 const CORE_AREA: u32 = 0xFFFF_FF00;
 
-fn ea_d(insn: Insn) -> String {
-    match insn.a() {
-        0 if insn.simm() >= CORE_AREA => format!("ppc_core_ea(c, {:#x}u)", insn.simm()),
-        0 => format!("{:#x}u", insn.simm()),
-        a => format!("r{a} + {:#x}u", insn.simm()),
+/// A load or store address. `raw` is the effective address, which an update form writes back. A
+/// constant one is mapped into the per-core area here; one computed from registers is mapped at run
+/// time by ppc_ea, unless `checked` is off.
+struct Ea {
+    raw: String,
+    checked: bool,
+}
+
+impl Ea {
+    /// The address the access uses, given the variable or expression holding the raw address.
+    fn at(&self, raw: &str) -> String {
+        if self.checked {
+            format!("ppc_ea(c, {raw})")
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn addr(&self) -> String {
+        self.at(&self.raw)
     }
 }
 
-fn ea_x(insn: Insn) -> String {
-    match insn.a() {
+/// A D-form address with displacement `disp`. Accesses through r1 skip the per-core check: the
+/// stack never lives in the kernel's per-core page, and they are most loads and stores.
+fn ea_disp(a: u32, disp: u32) -> Ea {
+    match a {
+        0 if disp >= CORE_AREA => Ea {
+            raw: format!("ppc_core_ea(c, {disp:#x}u)"),
+            checked: false,
+        },
+        0 => Ea {
+            raw: format!("{disp:#x}u"),
+            checked: false,
+        },
+        a => Ea {
+            raw: format!("r{a} + {disp:#x}u"),
+            checked: a != 1,
+        },
+    }
+}
+
+fn ea_d(insn: Insn) -> Ea {
+    ea_disp(insn.a(), insn.simm())
+}
+
+fn ea_x(insn: Insn) -> Ea {
+    let raw = match insn.a() {
         0 => r(insn.b()),
         a => format!("r{a} + r{}", insn.b()),
-    }
+    };
+    Ea { raw, checked: true }
 }
 
 fn record(insn: Insn, reg: u32) -> String {
@@ -304,10 +343,14 @@ fn cr_bit(bit: u32) -> String {
 }
 
 /// A memory access at `ea`, optionally writing the address back to register `update`.
-fn access(ea: String, update: Option<u32>, access: impl Fn(&str) -> String) -> String {
+fn access(ea: Ea, update: Option<u32>, access: impl Fn(&str) -> String) -> String {
     match update {
-        None => access(&ea),
-        Some(a) => format!("{{ uint32_t ea = {ea}; {} r{a} = ea; }}", access("ea")),
+        None => access(&ea.addr()),
+        Some(a) => format!(
+            "{{ uint32_t ea = {}; {} r{a} = ea; }}",
+            ea.raw,
+            access(&ea.at("ea"))
+        ),
     }
 }
 
@@ -365,12 +408,10 @@ pub fn translate(word: u32, addr: u32) -> Option<String> {
             let w = (word >> 15) & 1;
             let gqr = (word >> 12) & 7;
             let disp = sext(word & 0xFFF, 12);
-            let ea = match a {
-                0 => format!("{disp:#x}u"),
-                a => format!("r{a} + {disp:#x}u"),
-            };
             let update = (i.op() & 1 != 0).then_some(a);
-            access(ea, update, |ea| quantized(i.op() < 60, d, ea, w, gqr))
+            access(ea_disp(a, disp), update, |ea| {
+                quantized(i.op() < 60, d, ea, w, gqr)
+            })
         }
         59 | 63 => {
             let mut text = float_op(i)?;
@@ -424,7 +465,7 @@ fn integer_memory(i: Insn) -> Option<String> {
     let (d, a) = (i.d(), i.a());
     let op = i.op();
     if op == 46 || op == 47 {
-        let mut text = format!("{{ uint32_t ea = {};", ea_d(i));
+        let mut text = format!("{{ uint32_t ea = {};", ea_d(i).addr());
         for reg in d..32 {
             let offset = 4 * (reg - d);
             if op == 46 {
@@ -517,7 +558,11 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
         _ => {}
     }
     let xo = i.xo();
-    let string_base = if a == 0 { "0" } else { ra.as_str() };
+    let string_base = if a == 0 {
+        "0".to_string()
+    } else {
+        format!("ppc_ea(c, {ra})")
+    };
     let text = match xo {
         0 => format!("cr{} = cmps_({ra}, {rb}) | so;", i.crf()),
         4 => format!(
@@ -529,7 +574,7 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
             record(i, d)
         ),
         19 => format!("{rd} = mfcr_(cr0, cr1, cr2, cr3, cr4, cr5, cr6, cr7);"),
-        20 => format!("{rd} = lwarx_(c, {});", ea_x(i)),
+        20 => format!("{rd} = lwarx_(c, {});", ea_x(i).addr()),
         23 | 55 => access(ea_x(i), update(xo), |ea| format!("{rd} = ld32({ea});")),
         24 => return logic(format!("slw_({rd}, {rb})")),
         26 => return logic(format!("cntlzw_({rd})")),
@@ -553,7 +598,7 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
             }
             text.trim_end().to_string()
         }
-        150 => format!("cr0 = (stwcx_(c, {}, {rd}) ? 2 : 0) | so;", ea_x(i)),
+        150 => format!("cr0 = (stwcx_(c, {}, {rd}) ? 2 : 0) | so;", ea_x(i).addr()),
         151 | 183 => access(ea_x(i), update(xo), |ea| format!("st32({ea}, {rd});")),
         215 | 247 => access(ea_x(i), update(xo), |ea| format!("st8({ea}, {rd});")),
         279 | 311 => access(ea_x(i), update(xo), |ea| format!("{rd} = ld16({ea});")),
@@ -598,23 +643,23 @@ fn extended(i: Insn, addr: u32) -> Option<String> {
             "cr{} = (uint8_t)((so << 3) | (c->ov << 2) | (ca << 1)); so = c->ov = ca = 0;",
             i.crf()
         ),
-        534 => format!("{rd} = __builtin_bswap32(ld32({}));", ea_x(i)),
+        534 => format!("{rd} = __builtin_bswap32(ld32({}));", ea_x(i).addr()),
         535 | 567 => access(ea_x(i), update(xo), |ea| load_single(d, ea)),
         536 => return logic(format!("srw_({rd}, {rb})")),
         597 => runtime_call(&format!("lswi_(c, {d}, {string_base}, {b});")),
         599 | 631 => access(ea_x(i), update(xo), |ea| format!("f{d} = ldf64({ea});")),
-        662 => format!("st32({}, __builtin_bswap32({rd}));", ea_x(i)),
+        662 => format!("st32({}, __builtin_bswap32({rd}));", ea_x(i).addr()),
         663 | 695 => access(ea_x(i), update(xo), |ea| format!("stf32({ea}, f{d});")),
         725 => runtime_call(&format!("stswi_(c, {d}, {string_base}, {b});")),
         727 | 759 => access(ea_x(i), update(xo), |ea| format!("stf64({ea}, f{d});")),
-        790 => format!("{rd} = __builtin_bswap16(ld16({}));", ea_x(i)),
+        790 => format!("{rd} = __builtin_bswap16(ld16({}));", ea_x(i).addr()),
         792 => return logic(format!("sraw_(&ca, {rd}, {rb})")),
         824 => return logic(format!("sraw_(&ca, {rd}, {b})")),
-        918 => format!("st16({}, __builtin_bswap16({rd}));", ea_x(i)),
+        918 => format!("st16({}, __builtin_bswap16({rd}));", ea_x(i).addr()),
         922 => return logic(format!("(uint32_t)(int16_t){rd}")),
         954 => return logic(format!("(uint32_t)(int8_t){rd}")),
-        983 => format!("st32({}, (uint32_t)f64_bits(f{d}));", ea_x(i)),
-        1014 => format!("dcbz_({});", ea_x(i)),
+        983 => format!("st32({}, (uint32_t)f64_bits(f{d}));", ea_x(i).addr()),
+        1014 => format!("dcbz_({});", ea_x(i).addr()),
         _ => return None,
     };
     Some(text)
@@ -782,7 +827,7 @@ fn paired(i: Insn) -> Option<String> {
         560 => bits(a0, b1),
         592 => bits(a1, b0),
         624 => bits(a1, b1),
-        1014 => Some(format!("dcbz_({});", ea_x(i))),
+        1014 => Some(format!("dcbz_({});", ea_x(i).addr())),
         _ => None,
     }
 }
@@ -793,11 +838,16 @@ mod tests {
     use std::{fs, process::Command};
 
     fn run_c(name: &str, body: &str) {
+        run_c_at(name, "(uintptr_t)g_mem", body);
+    }
+
+    /// Runs `body` with guest memory starting at the C expression `mem_base`.
+    fn run_c_at(name: &str, mem_base: &str, body: &str) {
         let dir = std::env::temp_dir().join(format!("rpxrecomp-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("test.c");
         let binary = dir.join("test");
-        fs::write(&source, format!("#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ((uintptr_t)g_mem)\n#define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\nint main(void) {{ PPCContext ctx = {{0}}, *c = &ctx;\n{body}\n}}\n")).unwrap();
+        fs::write(&source, format!("#include <stdint.h>\nstatic uint8_t g_mem[0x1000];\n#define PPC_MEM_BASE ({mem_base})\n#define PPC_BUNDLE_STATE 1\n#include \"ppc.h\"\nint main(void) {{ PPCContext ctx = {{0}}, *c = &ctx;\n{body}\n}}\n")).unwrap();
         let compile = Command::new("cc")
             .args([
                 "-std=gnu2x",
@@ -1212,6 +1262,82 @@ mod tests {
             translate(0x8060_FE00, 0).as_deref(),
             Some("r3 = ld32(0xfffffe00u);")
         );
+        // Addresses computed from registers are checked at run time, in both D and X forms.
+        let cases = [
+            // lwz r6,0(r4)
+            (0x80C4_0000, "r6 = ld32(ppc_ea(c, r4 + 0x0u));"),
+            // stw r3,0(r4)
+            (0x9064_0000, "st32(ppc_ea(c, r4 + 0x0u), r3);"),
+            // lhz r6,2(r4)
+            (0xA0C4_0002, "r6 = ld16(ppc_ea(c, r4 + 0x2u));"),
+            // lfd f1,8(r4)
+            (0xC824_0008, "f1 = ldf64(ppc_ea(c, r4 + 0x8u));"),
+            // lwzx r7,0,r4
+            (0x7CE0_202E, "r7 = ld32(ppc_ea(c, r4));"),
+            // stbx r3,r5,r4
+            (0x7C65_21AE, "st8(ppc_ea(c, r5 + r4), r3);"),
+            // lwbrx r7,0,r4
+            (0x7CE0_242C, "r7 = __builtin_bswap32(ld32(ppc_ea(c, r4)));"),
+            // dcbz 0,r4
+            (0x7C00_27EC, "dcbz_(ppc_ea(c, r4));"),
+            // lwzu r6,-4(r4): the update writes back the effective address, not the mapped one.
+            (
+                0x84C4_FFFC,
+                "{ uint32_t ea = r4 + 0xfffffffcu; r6 = ld32(ppc_ea(c, ea)); r4 = ea; }",
+            ),
+            // stwux r3,r4,r5
+            (
+                0x7C64_296E,
+                "{ uint32_t ea = r4 + r5; st32(ppc_ea(c, ea), r3); r4 = ea; }",
+            ),
+            // lmw r30,0(r4)
+            (
+                0xBBC4_0000,
+                "{ uint32_t ea = ppc_ea(c, r4 + 0x0u); r30 = ld32(ea + 0x0u); r31 = ld32(ea + 0x4u); }",
+            ),
+            // lwz r3,8(r1): the stack is never in the per-core area.
+            (0x8061_0008, "r3 = ld32(r1 + 0x8u);"),
+        ];
+        for (word, text) in cases {
+            assert_eq!(translate(word, 0).as_deref(), Some(text), "{word:#010x}");
+        }
+        let text = |word| translate(word, 0).unwrap();
+        // lswi r5,r6,4 and stswi r5,r6,4
+        assert!(text(0x7CA6_24AA).contains("lswi_(c, 5, ppc_ea(c, r6), 4);"));
+        assert!(text(0x7CA6_25AA).contains("stswi_(c, 5, ppc_ea(c, r6), 4);"));
+        // psq_l f1,-0x1c(0),0,0 and psq_l f1,0(r4),0,0
+        assert!(text(0xE020_0FE4).contains("ppc_core_ea(c, 0xffffffe4u)"));
+        assert!(text(0xE024_0000).contains("ppc_ea(c, r4 + 0x0u)"));
+    }
+
+    #[test]
+    fn per_core_area_is_shared_by_absolute_and_register_forms() {
+        let insn = |word| translate(word, 0).unwrap();
+        // The top guest page is g_mem.
+        let body = format!(
+            "uint32_t r3, r4, r5, r6, r7, r8;
+            for (uint32_t core = 0; core < 3; core++) {{
+                c->core = core;
+                r3 = core + 1; r4 = 0xffffffe4u; r8 = 0xffffffe8u;
+                {} {} {} {} {}
+                if (r5 != r3 || r6 != r3 || r7 != r3 || r8 != r4) return 1;
+                r3 = core + 0x10;
+                {} {}
+                if (r5 != r3) return 2;
+            }}
+            // Core 1's interrupt-enable word.
+            uint32_t v;
+            memcpy(&v, g_mem + 0xde4, 4);
+            return __builtin_bswap32(v) == 0x11 ? 0 : 3;",
+            insn(0x9060_FFE4), // stw r3,-0x1c(0)
+            insn(0x80A0_FFE4), // lwz r5,-0x1c(0)
+            insn(0x80C4_0000), // lwz r6,0(r4)
+            insn(0x7CE0_202E), // lwzx r7,0,r4
+            insn(0x8508_FFFC), // lwzu r8,-4(r8)
+            insn(0x7C60_212E), // stwx r3,0,r4
+            insn(0x80A0_FFE4), // lwz r5,-0x1c(0)
+        );
+        run_c_at("per_core", "(uintptr_t)g_mem - 0xFFFFF000u", &body);
     }
 
     #[test]

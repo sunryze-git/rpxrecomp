@@ -71,6 +71,10 @@ typedef void ppc_func_t(PPCContext *c);
 static inline uint32_t ppc_core_ea(const PPCContext *c, uint32_t ea) {
     return PPC_CORE_AREA + (c->core & 3) * 0x100u + (ea & 0xFFu);
 }
+// An address computed from registers reaches the same words.
+static inline uint32_t ppc_ea(const PPCContext *c, uint32_t ea) {
+    return __builtin_expect(ea >= 0xFFFFFF00u, 0) ? ppc_core_ea(c, ea) : ea;
+}
 
 // Where generated code expects its process's 4 GiB guest address space.
 #define PPC_DEFAULT_MEM_BASE 0x100000000ull
