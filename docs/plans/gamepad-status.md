@@ -14,7 +14,7 @@ console reports them, and the GamePad commands that change nothing for good are 
 | VPADStatus | Source |
 |---|---|
 | 0x90 usingHeadphones (u32) | `(raw[4] >> 5) & 1` |
-| 0x94/0x98/0x9C mag (f32) | magnetometer, `x`, `-y`, `-z` as 24-bit values (raw 30..35 with 76..78) |
+| 0x94/0x98/0x9C mag (f32) | 24-bit samples s0 (raw 30,31,76), s1 (32,33,77), s2 (34,35,78) stored as `s0`, `-s2`, `-s1` |
 | 0xA0 slideVolume | `raw[14]` |
 | 0xA1 battery | `(raw[0x49] >> 4) & 7` (point 9 X extra bits); byte 5 and the charging bit are unused |
 | 0xA2 micStatus | `(raw[0x4F] >> 4) & 0xF` |
@@ -51,10 +51,10 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 
 ## Chunks
 
-- [ ] 1. Status decoding: expose the latest raw report from `drh::Backend`, decode it in `VPADRead` and the
+- [x] 1. Status decoding: expose the latest raw report from `drh::Backend`, decode it in `VPADRead` and the
   vpadbase getters (`runtime/input.cpp`, `runtime/hle_drc.cpp`, `runtime/drh_backend.*`, `tests/input_test.cpp`).
   Verify with `check-input check-drh-backend check-drh-transport`.
-- [ ] 2. Command routes: forward the reversible commands in `kTable` and wire the VPAD setters
+- [x] 2. Command routes: forward the reversible commands in `kTable` and wire the VPAD setters
   (`runtime/drh_backend.cpp`, `runtime/hle_drc.cpp`, `tests/drh_backend_test.cpp`). Verify with
   `check-drh-backend check-input`.
 - [ ] 3. Review against these criteria, then the hardware check with the user.
@@ -62,10 +62,22 @@ power button press (tick and flag of a press of `raw[4] & 2`). `VPADGetLcdMode`:
 ## Progress
 
 - Plan approved.
+- Chunk 1 `b1e405c`: report decode in `drh::Backend`, VPADRead fields, vpadbase getters, `VPADGetLcdMode`,
+  cached UIC EEPROM in the transport. The console stores the magnetometer as `x`, `-z`, `-y` (vpad
+  0x02005B74), not as the table above says. Barista keeps no raw report, so it takes the no-pad defaults.
+  `check-input check-drh-backend check-drh-transport check-barista` and `make host` passed.
+- Chunk 2 `b65d84b`, `81fa218`: 13 commands forwarded with nsysccr sizes (517 kSplit like NFC, 528 reply
+  sized by the caller), VPAD sensor bar, volume override, TV menu and power button setters. Same checks
+  passed. The wire service/method pairs come from the table, not the disassembly (nsysccr sends only the
+  ioctl number).
+- Open: console power-button long press, `VPADInit` not clearing the power-button flag, the vpadbase
+  `*Setting` getters not recording sent settings.
 
 ## Friction
 
 - The web-fetch subagent was blocked once for missing `effort`.
+- `nix-shell --run` fails ("file 'nixpkgs' was not found"); `make` works from the plain shell.
+- A worker's `grep` for an em dash literal was blocked by the guard; it used `chr(0x2014)` in Python.
 
 ## Later
 
