@@ -37,7 +37,11 @@ Column {
             running: physical.visible
             triggeredOnStart: true
             repeat: true
-            onTriggered: physical.connection = Preferences.gamepadStatus()
+            onTriggered: {
+                physical.connection = Preferences.gamepadStatus()
+                // The pairing can change from System Settings or another process while the panel is closed.
+                if (!pairing.open) pairing.status = Preferences.pairing()
+            }
         }
         Segmented {
             label: "Physical Wii U GamePad"

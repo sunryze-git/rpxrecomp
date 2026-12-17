@@ -72,6 +72,8 @@ Item {
             wrapMode: Text.Wrap
             text: panel.phase === 3 ? "Paired. The GamePad connects in a moment."
                 : panel.phase === 4 ? "Pairing timed out."
+                : panel.phase === 5 ? "Pairing cancelled."
+                : panel.phase === 0 ? "The pairing stopped."
                 : panel.phase === 6 ? "Pairing failed" + (panel.status.message ? ": " + panel.status.message : ".")
                 : panel.waiting ? "Press the SYNC button on the GamePad, then tap these symbols on its screen"
                 : "Preparing the radio..."
@@ -127,7 +129,7 @@ Item {
             }
             CafeButton {
                 id: dismiss
-                visible: panel.done
+                visible: panel.done || panel.phase === 0
                 text: panel.phase === 3 ? "Done" : "Close"
                 onClicked: panel.close()
             }
