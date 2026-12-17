@@ -167,6 +167,11 @@ pub fn mflr(word: u32) -> Option<u32> {
     (word & 0xFC1F_FFFF == 0x7C08_02A6).then_some(Insn(word).d())
 }
 
+/// The register `mtlr rS` copies into LR.
+pub fn mtlr(word: u32) -> Option<u32> {
+    (word & 0xFC1F_FFFF == 0x7C08_03A6).then_some(Insn(word).d())
+}
+
 /// The register `stw rS, d(r3)` stores into the buffer r3 points to.
 pub fn stores_to_r3(word: u32) -> Option<u32> {
     let insn = Insn(word);

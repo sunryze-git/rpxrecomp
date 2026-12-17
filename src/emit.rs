@@ -624,6 +624,17 @@ impl Emitter<'_> {
                     guard(text)
                 }
                 Flow::Call(target) | Flow::CondCall(target) => linked(self.call(addr, target)),
+                // mtlr of a function's address before a blr goes to that function, not back.
+                Flow::Return | Flow::CondReturn
+                    if let Some(target) = self.program.lr_entry(function, addr) =>
+                {
+                    falls_through = matches!(flow, Flow::CondReturn);
+                    let text = self.jump(function, addr, target);
+                    if text.contains("goto L_") {
+                        successors.push(target);
+                    }
+                    guard(text)
+                }
                 Flow::Return => {
                     falls_through = false;
                     // GCC's __builtin_eh_return adjusts the restored stack by r10.
@@ -1581,6 +1592,85 @@ int main(void) {{
              if (c->r[3] != 7 || c->r[1] != 0x800 || c->lr != 0xABC0) return 1;\n  }\n  return 0;\n}\n",
         );
         crate::tests::run_c(&source);
+    }
+
+    /// 0x1000 (entry): mflr r30; bl 0x1010; mtlr r30; blr
+    /// 0x1010: mflr r4; li r3,5; lis r12,0; `load`; mtlr r12; blr
+    /// 0x1028: mtlr r4; li r3,42; blr, a function a relocation points to
+    fn lr_branch_program(load: u32) -> Rpx {
+        let mut rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x7FC8_02A6,
+                0x4800_000D,
+                0x7FC8_03A6,
+                0x4E80_0020,
+                0x7C88_02A6,
+                0x3860_0005,
+                0x3D80_0000,
+                load,
+                0x7D88_03A6,
+                0x4E80_0020,
+                0x7C88_03A6,
+                0x3860_002A,
+                0x4E80_0020,
+            ],
+        );
+        rpx.code_pointers.push(0x1028);
+        rpx
+    }
+
+    #[test]
+    fn a_blr_to_a_constant_function_address_runs_that_function() {
+        // addi r12,r12,0x1028 and ori r12,r12,0x1028
+        for load in [0x398C_1028, 0x618C_1028] {
+            let out = emit_all(&lr_branch_program(load));
+            let inner =
+                &out[out.find("void fn_00001010").unwrap()..out.find("void fn_00001028").unwrap()];
+            assert!(
+                inner.contains("/* 00001024 */ TAIL fn_00001028(c);"),
+                "{inner}"
+            );
+            crate::tests::run_c(&format!(
+                "#define PPC_MEM_BASE 0ull\n#include \"ppc.h\"\nvoid fn_00001010(PPCContext *);\n\
+                 void fn_00001028(PPCContext *);\n{out}\
+                 int main(void) {{\n  PPCContext c = {{ .lr = 0xABC0 }};\n  fn_00001000(&c);\n\
+                 return c.r[3] != 42 || c.lr != 0xABC0;\n}}\n"
+            ));
+        }
+        // 0x1024: beqlr
+        let mut rpx = lr_branch_program(0x398C_1028);
+        rpx.sections[0].data[0x24..0x28].copy_from_slice(&0x4D82_0020u32.to_be_bytes());
+        let out = emit_all(&rpx);
+        assert!(out.contains("/* 00001024 */ if ((c->cr[0] & 2)) { TAIL fn_00001028(c); }"));
+    }
+
+    #[test]
+    fn a_blr_returns_unless_lr_is_a_constant_function_address() {
+        let returns = |rpx: &Rpx| {
+            let out = emit_all(rpx);
+            let inner =
+                &out[out.find("void fn_00001010").unwrap()..out.find("void fn_00001028").unwrap()];
+            inner.contains("/* 00001024 */ return;")
+        };
+        // add r12,r12,r3: not a constant.
+        assert!(returns(&lr_branch_program(0x7D8C_1A14)));
+        // addi r12,r12,0x1030: inside the target function, not an entry.
+        assert!(returns(&lr_branch_program(0x398C_1030)));
+        let patched = |at: usize, words: &[u32]| {
+            let mut rpx = lr_branch_program(0x398C_1028);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            rpx.sections[0].data[at..at + bytes.len()].copy_from_slice(&bytes);
+            rpx
+        };
+        // 0x1014: beq 0x1020, so the mtlr can be reached with another r12.
+        assert!(returns(&patched(0x14, &[0x4182_000C])));
+        // 0x1014: lis r12,0; addi r12,r12,0x1028; mtlr r12; bl 0x1028; blr. The call sets LR.
+        assert!(returns(&patched(
+            0x14,
+            &[0x3D80_0000, 0x398C_1028, 0x7D88_03A6, 0x4800_0009]
+        )));
     }
 
     #[test]

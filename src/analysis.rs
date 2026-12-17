@@ -390,6 +390,39 @@ impl<'a> Program<'a> {
         None
     }
 
+    /// The function a `blr` at `addr` in `function` branches to when LR holds the constant entry
+    /// of one: `mtlr` of a `lis`, `addi`, `addis` or `ori` result in the code that always runs
+    /// right before it.
+    pub fn lr_entry(&self, function: &Function, addr: u32) -> Option<u32> {
+        let mut code = self.straight_line(function, addr);
+        let reg = code.find_map(|(_, word)| ppc::mtlr(word))?;
+        let target = constant(&mut code, reg)?;
+        self.entries.contains(&target).then_some(target)
+    }
+
+    /// The instructions before `addr` that reach it only by falling through, nearest first. It
+    /// ends at a label, the entry or a call.
+    fn straight_line<'b>(
+        &'b self,
+        function: &'b Function,
+        addr: u32,
+    ) -> impl Iterator<Item = (u32, u32)> + 'b {
+        let mut at = addr;
+        std::iter::from_fn(move || {
+            if at == function.entry || function.labels.contains(&at) {
+                return None;
+            }
+            at = at.checked_sub(4).filter(|at| function.body.contains(at))?;
+            let word = self.word(at)?;
+            let falls_through = matches!(
+                ppc::flow(word, at),
+                Flow::Next | Flow::CondJump(_) | Flow::CondReturn | Flow::CondIndirectJump
+            );
+            falls_through.then_some((at, word))
+        })
+        .fuse()
+    }
+
     fn stored_value(&self, addr: u32, offset: u32) -> Option<u32> {
         let mut at = addr;
         for _ in 0..4096 {
@@ -605,6 +638,26 @@ impl<'a> Program<'a> {
             Flow::IndirectJump => self.switches.get(&addr).cloned().unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+}
+
+/// The value `reg` holds after `code`, nearest instruction first, when the last write to it is a
+/// `li`, `lis`, `addi`, `addis` or `ori` of another constant.
+fn constant(code: &mut impl Iterator<Item = (u32, u32)>, reg: u32) -> Option<u32> {
+    let (_, word) = code.find(|&(_, word)| ppc::gpr_writes(word) & 1 << reg != 0)?;
+    let (op, d, a, imm) = (word >> 26, word >> 21 & 31, word >> 16 & 31, word & 0xFFFF);
+    match op {
+        14 | 15 if d == reg => {
+            let imm = if op == 14 {
+                imm as i16 as u32
+            } else {
+                imm << 16
+            };
+            let source = if a == 0 { 0 } else { constant(code, a)? };
+            Some(source.wrapping_add(imm))
+        }
+        24 if a == reg => Some(constant(code, d)? | imm),
+        _ => None,
     }
 }
 
