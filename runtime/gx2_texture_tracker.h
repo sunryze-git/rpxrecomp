@@ -11,6 +11,8 @@
 #include <vector>
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+#include <arm_neon.h>
 #endif
 #ifdef __linux__
 #include <fcntl.h>
@@ -29,7 +31,7 @@ constexpr uint32_t kStableFramesBeforeTracking = 32;
 
 namespace hash_impl {
 
-// Eight 64-bit lanes per 64-byte stripe. The AVX2 kernel keeps lanes 0-3 and 4-7 in two registers.
+// Eight 64-bit lanes per 64-byte stripe, held in two AVX2 or four NEON registers.
 constexpr uint64_t kLaneKeys[8] = {0x27D4EB2F165667C5ull, 0x165667B19E3779F9ull, 0xC2B2AE3D27D4EB4Full, 0x9E3779B97F4A7C15ull,
                                    0x94D049BB133111EBull, 0xC4CEB9FE1A85EC53ull, 0xFF51AFD7ED558CCDull, 0x85EBCA77C2B2AE63ull};
 constexpr uint64_t kStripeStep = 0x9E3779B97F4A7C15ull;
@@ -72,7 +74,7 @@ inline void seed_lanes(uint64_t seed, uint64_t (&lanes)[8]) {
     lanes[0] ^= seed;
 }
 
-// The scalar form of the AVX2 kernel: both add the same values. Each lane takes a position-dependent
+// The scalar, AVX2 and NEON kernels add the same values. Each lane takes a position-dependent
 // key, so reordered stripes hash differently, and adds the product of the halves of its word and the
 // neighbor lane's word. Stripe first's keys are start plus first steps. A stripe adds to the lanes
 // without reading them, so sums over separate runs of stripes add up to one pass over all of them.
@@ -137,14 +139,54 @@ inline uint64_t hash_stripes_avx2(const uint8_t *data, uint32_t size, uint64_t s
     const uint32_t n = size & ~63u;
     return fold_stripes(lanes,data+n,size-n,size);
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+inline void add_stripes_neon(const uint8_t *data, size_t count, uint64_t first, const uint64_t (&start)[8],
+                             uint64_t (&lanes)[8]) {
+    const uint64x2_t offset = vdupq_n_u64(first * kStripeStep), step = vdupq_n_u64(kStripeStep);
+    uint64x2_t k0 = vaddq_u64(vld1q_u64(start),offset), k1 = vaddq_u64(vld1q_u64(start+2),offset);
+    uint64x2_t k2 = vaddq_u64(vld1q_u64(start+4),offset), k3 = vaddq_u64(vld1q_u64(start+6),offset);
+    uint64x2_t s0 = vld1q_u64(lanes), s1 = vld1q_u64(lanes+2);
+    uint64x2_t s2 = vld1q_u64(lanes+4), s3 = vld1q_u64(lanes+6);
+    auto step_pair = [&](const uint8_t *p, uint64x2_t &ka, uint64x2_t &kb, uint64x2_t &sa, uint64x2_t &sb) {
+        const uint64x2_t a = vreinterpretq_u64_u8(vld1q_u8(p));
+        const uint64x2_t b = vreinterpretq_u64_u8(vld1q_u8(p+16));
+        const uint32x4_t x = vreinterpretq_u32_u64(veorq_u64(a,ka));
+        const uint32x4_t y = vreinterpretq_u32_u64(veorq_u64(b,kb));
+        ka = vaddq_u64(ka,step);
+        kb = vaddq_u64(kb,step);
+        // Unzip four keyed words into matching low and high halves.
+        const uint32x4_t lo = vuzp1q_u32(x,y), hi = vuzp2q_u32(x,y);
+        sa = vaddq_u64(vmlal_u32(sa,vget_low_u32(lo),vget_low_u32(hi)),vextq_u64(a,a,1));
+        sb = vaddq_u64(vmlal_high_u32(sb,lo,hi),vextq_u64(b,b,1));
+    };
+    for (size_t n = 0; n < count * 64; n += 64) {
+        step_pair(data+n,k0,k1,s0,s1);
+        step_pair(data+n+32,k2,k3,s2,s3);
+    }
+    vst1q_u64(lanes,s0);
+    vst1q_u64(lanes+2,s1);
+    vst1q_u64(lanes+4,s2);
+    vst1q_u64(lanes+6,s3);
+}
+
+inline uint64_t hash_stripes_neon(const uint8_t *data, uint32_t size, uint64_t seed) {
+    uint64_t start[8], lanes[8];
+    seed_lanes(seed,start);
+    std::copy(std::begin(start),std::end(start),lanes);
+    add_stripes_neon(data,size/64,0,start,lanes);
+    const uint32_t n = size & ~63u;
+    return fold_stripes(lanes,data+n,size-n,size);
+}
 #endif
 
-// Runs the AVX2 kernel when the CPU has it.
+// Use AVX2 or NEON when available.
 inline void add_stripes(const uint8_t *data, size_t count, uint64_t first, const uint64_t (&start)[8],
                         uint64_t (&lanes)[8]) {
 #if defined(__x86_64__) && defined(__GNUC__)
     static const bool avx2 = has_avx2();
     if (avx2) return add_stripes_avx2(data,count,first,start,lanes);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+    return add_stripes_neon(data,count,first,start,lanes);
 #endif
     add_stripes_scalar(data,count,first,start,lanes);
 }
