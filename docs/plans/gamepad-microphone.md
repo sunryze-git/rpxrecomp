@@ -152,6 +152,11 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   released around CDC waits with revalidation, exact silence accounting with bounded writes, closed gain ids
   -3/-6, 64-bit ring math). The 4 checks, `make host` and `git diff --check` passed.
 
+- Re-review (gpt-6-luna) of `74859e2`: items 1, 2 and 4-9 fixed, item 3 kept by design. One new blocking finding: an
+  uninit during the mode write left the bit it turned on set on the pad. Fixed in `5ce41c9`: the bit is handed back when
+  the microphone is gone after the write. The 4 checks, `make host` and `git diff --check` passed.
+- Next: the hardware probe (chunk 3) with the user, then the manual criterion 8.
+
 ## Friction
 
 - The guard blocked `cp` with a shell variable in the path; a literal path worked.
