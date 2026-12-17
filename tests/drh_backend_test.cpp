@@ -261,8 +261,8 @@ void test_refused() {
     // Firmware update and activation, reset, EEPROM and UIC writes, shutdown, Wi-Fi settings and
     // credentials, WPS, shutdown and unknown commands.
     for (uint32_t cmd : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 10u, 11u, 12u, 100u, 102u, 103u, 110u, 204u, 205u, 206u,
-                         209u, 210u, 401u, 403u, 421u, 425u, 427u, 429u, 431u, 503u, 512u, 513u, 514u, 517u, 527u,
-                         529u, 530u, 999u})
+                         209u, 210u, 401u, 403u, 412u, 413u, 417u, 418u, 421u, 425u, 427u, 429u, 431u, 503u, 512u,
+                         513u, 525u, 527u, 530u, 999u})
         CHECK(refused(cmd, 2));
     // The same for the DRH, whose own answers are only its own.
     for (uint32_t cmd : {1u, 2u, 100u, 103u, 110u, 204u, 431u, 512u}) CHECK(refused(cmd, 1));
@@ -274,6 +274,70 @@ void test_refused() {
     CHECK(typed_result(506, 0, {}, nullptr, 772) == ios::kInvalid);
     CHECK(typed_result(506, 4, {}, nullptr, 772) == ios::kInvalid);
     CHECK(l.link.count() == 0);
+}
+
+// The reversible commands nsysccr's wrappers send with these payload sizes (service, method, in, out).
+struct Forwarded {
+    uint32_t cmd;
+    uint8_t service, method;
+    size_t in, out;
+};
+
+void test_forwarded() {
+    Linked l;
+    l.link.responder = [](const Bytes &p) {
+        size_t size = p[6] == 4 && p[7] == 0x18 ? 2 : p[6] == 4 && p[7] == 0x1f ? 0x100 : 0;
+        return std::optional(reply_to(p, Bytes(size, 0x33)));
+    };
+    for (Forwarded f : {Forwarded{410, 4, 0x0a, 1, 0}, {514, 5, 0x0e, 5, 0}, {529, 5, 0x1d, 0x20, 0},
+                        {419, 4, 0x14, 4, 0}, {423, 4, 0x18, 2, 2}, {428, 4, 0x1f, 0x20, 0x100},
+                        {518, 5, 0x12, 0x108, 0}, {519, 5, 0x13, 2, 0}, {522, 5, 0x16, 1, 0},
+                        {523, 5, 0x17, 7, 0}, {524, 5, 0x18, 10, 0}}) {
+        size_t before = l.link.count();
+        Bytes reply;
+        CHECK(typed_result(f.cmd, 2, Bytes(f.in, 0x5a), &reply, f.out) == 0);
+        CHECK(l.link.count() == before + 1);
+        const Bytes &sent = l.link.sent.back();
+        CHECK(sent.size() == 12 + f.in && sent[5] == 0x40 && sent[6] == f.service && sent[7] == f.method);
+        CHECK(sent[10] == f.in >> 8 && sent[11] == (f.in & 0xff));
+        if (f.out) CHECK(reply == Bytes(f.out, 0x33));
+        // An object too short for the payload is IOS-PAD's size error and sends nothing.
+        Object short_object(2);
+        short_object.memory.resize(0x18 + f.in - 1);
+        drh::Span short_in[1] = {short_object.span()};
+        drh::Span short_out[1] = {short_object.span()};
+        drh::Completion now;
+        CHECK(drh::Backend::get().ioctlv(f.cmd, short_in, std::span<const drh::Span>(short_out, f.out ? 1 : 0), now,
+                                         nullptr) &&
+              now.result == drh::kWrongSize);
+        CHECK(l.link.count() == before + 1);
+        // Not for the DRH.
+        CHECK(typed_result(f.cmd, 1, Bytes(f.in), nullptr, f.out) == ios::kInvalid);
+    }
+
+    // The virtual surround parameter: a 0x20-byte request in the object and a separate, caller-sized reply.
+    l.link.responder = [](const Bytes &p) { return std::optional(reply_to(p, Bytes(12, 0x44))); };
+    Object object(2, Bytes(0x20, 0x11));
+    Bytes reply(12, 0);
+    drh::Span in[1] = {object.span()};
+    drh::Span out[1] = {{reply.data(), 0x10007000, 12}};
+    drh::Completion now;
+    CHECK(drh::Backend::get().ioctlv(528, in, out, now, nullptr));
+    now.apply();
+    CHECK(now.result == 0 && reply == Bytes(12, 0x44));
+    CHECK(l.link.sent.back().size() == 12 + 0x20 && l.link.sent.back()[6] == 5 && l.link.sent.back()[7] == 0x1c);
+
+    // The IR control, like the NFC, takes the object and a request vector and returns a reply vector.
+    l.link.responder = [](const Bytes &p) { return std::optional(reply_to(p, Bytes(4, 0x55))); };
+    Object ir_object(2);
+    Bytes request(16, 0x22), ir_reply(4, 0);
+    drh::Span ir_in[2] = {ir_object.span(), {request.data(), 0x10008000, 16}};
+    drh::Span ir_out[1] = {{ir_reply.data(), 0x10009000, 4}};
+    CHECK(drh::Backend::get().ioctlv(517, ir_in, ir_out, now, nullptr));
+    now.apply();
+    CHECK(now.result == 0 && ir_reply == Bytes(4, 0x55));
+    CHECK(l.link.sent.back().size() == 12 + 16 && l.link.sent.back()[6] == 5 && l.link.sent.back()[7] == 0x11);
+    CHECK(drh::Backend::get().ioctlv(517, ir_in, {}, now, nullptr) && now.result == drh::kWrongCount);
 }
 
 // The raw command: header (frag flag, frag low, destination, flags, type, service, method, timeout, retries).
@@ -551,6 +615,7 @@ int main() {
     test_retries();
     test_async();
     test_refused();
+    test_forwarded();
     test_raw();
     test_nfc();
     test_drh_local();

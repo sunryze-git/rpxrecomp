@@ -39,11 +39,13 @@ namespace {
 
 // DRC-bound commands in this table that are forwarded were checked against the GamePad's behavior:
 // 0/0, 0/10, 4/4, 5/6 (UIC EEPROM read, captured), 5/0x14 (brightness, Barista), 4/8 and 4/9 (camera,
-// Barista) and 5/0x10 (NFC, Barista). The other forwarded reads and settings follow nsysccr's sizes.
-// Refused: the 0/x updates and reset, service 1 (network credentials and WLAN settings), 2/4 to 2/16
-// (association, WPS, credentials), service 3 (statistics), the service 4 state and manufacturing commands,
-// shutdown (4/0x1a) and 5/12, 5/13, 5/0x1b to 5/0x1e (UIC writes), rumble (5/3, owned by the host's input
-// path), the TV remote and IR commands (5/0x11 to 5/0x18) and anything not listed.
+// Barista) and 5/0x10 (NFC, Barista). The other forwarded reads and settings follow nsysccr's sizes,
+// including the microphone mode, the display message, the camera register table, the app launch
+// parameter, the LCD CABC and volume override, the virtual surround parameter and the TV remote and IR
+// commands (5/0x11 to 5/0x13, 5/0x16 to 5/0x18). Refused: the 0/x updates and reset, service 1 (network
+// credentials and WLAN settings), 2/4 to 2/16 (association, WPS, credentials), service 3 (statistics),
+// the service 4 state and manufacturing commands, shutdown (4/0x1a), 5/12, 5/13, 5/0x19 and 5/0x1b to
+// 5/0x1e (UIC writes), rumble (5/3, owned by the host's input path) and anything not listed.
 constexpr Entry kTable[] = {
     {0, 0, 0x00, Local, Fwd, 0, 8, kRead, "SoftwareGetVersion"},
     {1, 0, 0x01, No, No, 0, 0, 0, "SoftwareReset"},
@@ -103,7 +105,7 @@ constexpr Entry kTable[] = {
     {407, 4, 0x07, No, Fwd, 0, 2, kRead, "SysGetAVMode"},
     {408, 4, 0x08, No, Fwd, 4, 0, 0, "SysSetCameraDisplayMode"},
     {409, 4, 0x09, No, Fwd, 0, 4, kRead, "SysGetCameraDisplayMode"},
-    {410, 4, 0x0a, No, No, 0, 0, 0, "SysSetMicrophoneMode"},
+    {410, 4, 0x0a, No, Fwd, 1, 0, 0, "SysSetMicrophoneMode"},
     {411, 4, 0x0b, No, Fwd, 0, 1, kRead, "SysGetMicrophoneMode"},
     {412, 4, 0x0c, No, No, 0, 0, 0, "SysGetManufacturingTestResult"},
     {413, 4, 0x0d, No, No, 0, 0, 0, "SysGetServiceErrorLog"},
@@ -112,15 +114,15 @@ constexpr Entry kTable[] = {
     {416, 4, 0x11, No, No, 0, 0, 0, "SysSetVideoEncodingHint"},
     {417, 4, 0x12, No, No, 0, 0, 0, "SysManufacturingWowlWrite"},
     {418, 4, 0x13, No, No, 0, 0, 0, "SysGetManufacturingWlanSettings"},
-    {419, 4, 0x14, No, No, 0, 0, 0, "SysDrcDisplayMessage"},
+    {419, 4, 0x14, No, Fwd, 4, 0, 0, "SysDrcDisplayMessage"},
     {421, 4, 0x16, No, No, 0, 0, 0, "SysDeletsDrhSettings"},
     {422, 4, 0x17, No, No, 0, 0, 0, "SysSetDrcCameraRegisterTable"},
-    {423, 4, 0x18, No, No, 0, 0, 0, "SysGetDrcCameraRegisterTable"},
+    {423, 4, 0x18, No, Fwd, 2, 2, kRead, "SysGetDrcCameraRegisterTable"},
     {424, 4, 0x19, No, No, 0, 0, 0, "SysGetWlanInformation"},
     {425, 4, 0x1b, No, No, 0, 0, 0, "SysSetManufacturingTestMode"},
     {426, 4, 0x1c, No, Fwd, 0, 4, kRead, "SysGetDrcBootParameter"},
     {427, 4, 0x1e, No, No, 0, 0, 0, "SysDisplayCaffeineNotification"},
-    {428, 4, 0x1f, No, No, 0, 0, 0, "SysGetDrcAppLaunchParameter"},
+    {428, 4, 0x1f, No, Fwd, 0x20, 0x100, kRead, "SysGetDrcAppLaunchParameter"},
     {429, 4, 0x20, No, No, 0, 0, 0, "SysSetWiimodeSettings"},
     {430, 4, 0x21, No, No, 0, 0, 0, "SysSetCaffeineNotificationInfo"},
     {431, 4, 0x1a, No, No, 0, 0, 0, "SysConsoleShutdownInd"},
@@ -137,22 +139,22 @@ constexpr Entry kTable[] = {
     {511, 5, 0x0b, No, Fwd, 0, 1, kRead, "PerGetAudioMute"},
     {512, 5, 0x0c, No, No, 0, 0, 0, "PerSetUicConfig"},
     {513, 5, 0x0d, No, No, 0, 0, 0, "PerClearUicConfig"},
-    {514, 5, 0x0e, No, No, 0, 0, 0, "PerSetLcdCabc"},
+    {514, 5, 0x0e, No, Fwd, 5, 0, 0, "PerSetLcdCabc"},
     {515, 5, 0x0f, No, Fwd, 0, 5, kRead, "PerGetLcdCabc"},
     {516, 5, 0x10, No, Fwd, kAny, kAny, kSplit, "PerNfcControl"},
-    {517, 5, 0x11, No, No, 0, 0, 0, "PerIrdaControl"},
-    {518, 5, 0x12, No, No, 0, 0, 0, "PerSetTvRemoteSignal"},
-    {519, 5, 0x13, No, No, 0, 0, 0, "PerSetTvRemoteButton"},
+    {517, 5, 0x11, No, Fwd, kAny, kAny, kSplit, "PerIrdaControl"},
+    {518, 5, 0x12, No, Fwd, 0x108, 0, 0, "PerSetTvRemoteSignal"},
+    {519, 5, 0x13, No, Fwd, 2, 0, 0, "PerSetTvRemoteButton"},
     {520, 5, 0x15, No, Fwd, 0, 1, kRead, "PerLcdBrightnessIdGet"},
     {521, 5, 0x14, No, Fwd, 1, 0, 0, "PerLcdBrightnessIdSet"},
-    {522, 5, 0x16, No, No, 0, 0, 0, "PerTvRemoteControl"},
-    {523, 5, 0x17, No, No, 0, 0, 0, "PerTvRemoteTestCodeSend"},
-    {524, 5, 0x18, No, No, 0, 0, 0, "PerTvRemoteTestCodesetSet"},
+    {522, 5, 0x16, No, Fwd, 1, 0, 0, "PerTvRemoteControl"},
+    {523, 5, 0x17, No, Fwd, 7, 0, 0, "PerTvRemoteTestCodeSend"},
+    {524, 5, 0x18, No, Fwd, 10, 0, 0, "PerTvRemoteTestCodesetSet"},
     {525, 5, 0x19, No, No, 0, 0, 0, "PerSetLcdBrightnessTable"},
     {526, 5, 0x1a, No, Fwd, 0, 13, kRead, "PerGetLcdBrightnessTable"},
     {527, 5, 0x1b, No, No, 0, 0, 0, "PerSetTpCalibConfig"},
-    {528, 5, 0x1c, No, No, 0, 0, 0, "PerGetVirtualSurroundParam"},
-    {529, 5, 0x1d, No, No, 0, 0, 0, "PerSetVolumeOverride"},
+    {528, 5, 0x1c, No, Fwd, 0x20, kAny, kRead, "PerGetVirtualSurroundParam"},
+    {529, 5, 0x1d, No, Fwd, 0x20, 0, 0, "PerSetVolumeOverride"},
     {530, 5, 0x1e, No, No, 0, 0, 0, "PerClearCaffeineSettings"},
 };
 
