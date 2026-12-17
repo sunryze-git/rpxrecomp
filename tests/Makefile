@@ -496,26 +496,33 @@ $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp
 		-o $@-$(level) ppc_helpers_test.c -lm && ) true
 
 # Keep the original libm baseline even when the compiler defaults to hardware FMA.
-FLAGS_OLD := -O1 -march=x86-64 -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
-FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
-# Programs built for a CPU below x86-64-v3 must give the same bits.
+PPC_TEST_ARCH := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+ifeq ($(PPC_TEST_ARCH),x86_64)
 OLDER_LEVELS := x86-64 x86-64-v2
-FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) --eval='flags:; @echo $$(CFLAGS)' flags)
+else ifeq ($(PPC_TEST_ARCH),aarch64)
+OLDER_LEVELS := armv8-a
+FLAGS_BASELINE_CPP := -DPPC_ARM64_BASELINE
+else
+OLDER_LEVELS :=
+endif
+FLAGS_OLD := -O1 $(addprefix -march=,$(firstword $(OLDER_LEVELS))) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
+FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
+FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) --eval='flags:; @echo $$(CFLAGS)' flags)
 
 .PHONY: check-recomp-flags
 check: check-recomp-flags
-# Always rebuilt, so a stale binary cannot skip the PLT gate. The gate only applies to x86-64-v3 flags.
+# Always rebuilt, so a stale binary cannot skip the PLT gate.
 check-recomp-flags:
 	mkdir -p $(BUILD)
-	$(CC) $(FLAGS_OLD) -o $(BUILD)/recomp_flags_old recomp_flags_test.c -lm
+	$(CC) $(FLAGS_OLD) $(FLAGS_BASELINE_CPP) -o $(BUILD)/recomp_flags_old recomp_flags_test.c -lm
 	flags="$(FLAGS_NEW)"; \
 	test -n "$$flags" || { echo "check-recomp-flags: recomp.mk gave no flags (its error is above)"; exit 1; }; \
 	$(CC) $$flags -o $(BUILD)/recomp_flags_new recomp_flags_test.c -lm || exit 1; \
-	case "$$flags" in \
-	*x86-64-v3*) \
+	case "$(PPC_TEST_ARCH):$$flags" in \
+	x86_64:*x86-64-v3*|aarch64:*) \
 		objdump -d $(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.dis || exit 1; \
 		! grep -E '<(fma|nearbyint|sqrt)@plt>' $(BUILD)/recomp_flags_new.dis || exit 1;; \
-	*) echo "check-recomp-flags: flags are not x86-64-v3, PLT gate skipped";; \
+	*) echo "check-recomp-flags: PLT gate skipped for $(PPC_TEST_ARCH) with $$flags";; \
 	esac
 	$(BUILD)/recomp_flags_old >$(BUILD)/recomp_flags_old.out
 	$(BUILD)/recomp_flags_new >$(BUILD)/recomp_flags_new.out

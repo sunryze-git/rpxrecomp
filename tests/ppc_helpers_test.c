@@ -362,6 +362,23 @@ static void check_underflow(uint32_t fpscr) {
     if (f64_bits(result) != f64_bits(expected)) FAIL("FPSCR %x: tiny product %a, expected %a", fpscr, result, expected);
 }
 
+static void check_f32_load_mode(uint32_t fpscr) {
+    static const struct { uint32_t single; uint64_t wide; } cases[] = {
+        {0x00000000u, 0x0000000000000000ull}, {0x00000001u, 0x36A0000000000000ull},
+        {0x007FFFFFu, 0x380FFFFFC0000000ull}, {0x00800000u, 0x3810000000000000ull},
+        {0x7F800000u, 0x7FF0000000000000ull}, {0x7F800001u, 0x7FF0000020000000ull},
+        {0x7FC00001u, 0x7FF8000020000000ull},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        for (uint32_t sign = 0; sign < 2; sign++) {
+            uint32_t b = cases[i].single | (sign << 31);
+            uint64_t want = cases[i].wide | ((uint64_t)sign << 63);
+            uint64_t got = f64_bits(f32_load_((uint32_t)opaque(b)));
+            if (got != want) FAIL("FPSCR %x: f32_load_(%08x) got %016llx, expected %016llx",
+                                  fpscr, b, (unsigned long long)got, (unsigned long long)want);
+        }
+}
+
 static void test_rounding(void) {
     for (uint32_t from = 0; from < 8; from++)
         for (uint32_t to = 0; to < 8; to++) {
@@ -374,6 +391,7 @@ static void test_rounding(void) {
             if (fegetround() != rounding_modes[to & 3] || (c.fpscr & 7) != to)
                 FAIL("mtfpscr_ from %u to %u left mode %x, fpscr %08x", from, to, fegetround(), c.fpscr);
             check_underflow(to);
+            check_f32_load_mode(to);
         }
     ppc_apply_rounding(0);
 }
