@@ -332,8 +332,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     };
     runtime.setReadChannel(QProcess::StandardError);
     QObject::connect(&runtime, &QProcess::readyReadStandardError, &view, read_errors);
+    // One process holds the GamePad's radio: the library lets it go before a title starts and takes it back
+    // with the settings changed meanwhile once the title is gone.
     const auto restore = [&](const QString &error) {
         link.close();
+        preferences->resend();
+        host->setting(host->user, "gamepad.release", 0);
         GuestView::frameReady();
         session->returned(error);
     };
@@ -357,6 +361,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
     QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
         QSettings("cafe", "cafe").sync();
+        host->setting(host->user, "gamepad.release", 1);
         const QString socket = link.open();
         if (socket.isEmpty()) return restore(QStringLiteral("Cannot listen for the runtime."));
         failure.clear();

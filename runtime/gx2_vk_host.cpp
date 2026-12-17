@@ -88,7 +88,8 @@ struct Session {
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
     std::unique_ptr<PhysicalPad> gamepad;
-    int gamepad_mode = 0;
+    int gamepad_mode = 0, gamepad_wanted = 0;
+    bool gamepad_released = false;
     std::string adapter;
     ImagePtr last_drc, scaled_drc;
     std::shared_ptr<Recorder::Download> download;
@@ -110,10 +111,12 @@ struct Session {
         connect_gamepad(mode);
 #endif
     }
-    // 0 none, 1 through the Barista service, 2 on Cafe's own radio.
+    // 0 none, 1 through the Barista service, 2 on Cafe's own radio. None while released.
     void connect_gamepad(int mode) {
 #ifdef __linux__
         if (const char *value = getenv("RECOMP_BARISTA")) mode = std::clamp(atoi(value), 0, 2);
+        gamepad_wanted = mode;
+        if (gamepad_released) mode = 0;
         if (mode == gamepad_mode) return;
         gamepad.reset();
         reset_capture();
@@ -121,6 +124,11 @@ struct Session {
         if (mode == 1) gamepad = std::make_unique<barista::Client>(barista::socket_path());
         if (mode == 2) gamepad = std::make_unique<drh::Gamepad>();
 #endif
+    }
+    // A title's process owns the physical GamePad while it runs; only one process may hold the radio.
+    void release_gamepad(bool released) {
+        gamepad_released = released;
+        connect_gamepad(gamepad_wanted);
     }
     void reset_capture() {
         last_drc.reset();
@@ -285,6 +293,7 @@ void apply_setting(Session &session, std::string_view name, double value) {
     else if (name == "graphics.fastCubeMaps") gx2::vk::set_fast_cube_maps(value);
     else if (name == "stylus") g_stylus = value == 1;
     else if (name == "barista") session.connect_gamepad(int(value));
+    else if (name == "gamepad.release") session.release_gamepad(value == 1);
     else if (name.starts_with("bind.")) {
         // A key held while it changes meaning would never be released.
         if (g_keys.set(name.substr(5), int(value)) == KeyBindings::Result::Changed) g_input.buttons = 0;

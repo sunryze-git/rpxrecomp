@@ -2,6 +2,8 @@
 #include <QTemporaryDir>
 #include <cassert>
 #include <cstring>
+#include <string>
+#include <vector>
 
 int main() {
     QTemporaryDir config;
@@ -223,4 +225,16 @@ int main() {
         assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
         assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
     });
+
+    // A title's process starts its radio when "barista" arrives, so the chosen adapter must come first.
+    static std::vector<std::string> sent;
+    host.setting = [](void *, const char *name, double value) {
+        if (!std::strcmp(name, "barista")) sent.push_back("barista " + std::to_string(int(value)));
+    };
+    host.gamepad_adapter = [](void *, const char *name) { sent.push_back(std::string("adapter ") + name); };
+    prefs.set("adapter", "wlan1");
+    prefs.set("barista", 2);
+    sent.clear();
+    prefs.resend();
+    assert((sent == std::vector<std::string>{"adapter wlan1", "barista 2"}));
 }

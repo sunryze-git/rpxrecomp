@@ -89,6 +89,8 @@ struct CafeUiHost {
     //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.
     //   "stylus": 1 lets the mouse touch the GamePad's screen.
     //   "barista": a physical GamePad on Linux: 0 none, 1 through Barista, 2 on Cafe's own radio.
+    //   "gamepad.release": 1 lets the physical GamePad go while a title's process owns it, 0 takes it back as
+    //     "barista" says.
     //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
     //     plus, minus, home); 0 unbinds it.
     void (*setting)(void *user, const char *key, double value);
