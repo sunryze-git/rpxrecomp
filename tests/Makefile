@@ -67,6 +67,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< initial-color-clear
 	RECOMP_VK_VALIDATION=1 $< tbdr-render-passes
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< tbdr-render-passes
+	RECOMP_VK_VALIDATION=1 $< tbdr-extended
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_OPTIONAL=1 $< tbdr-extended
 	RECOMP_VK_VALIDATION=1 $< inline-uniform-blocks
 	RECOMP_VK_VALIDATION=1 $< cube-address-fold
 	RECOMP_VK_VALIDATION=1 $< raster-registers
@@ -216,7 +218,7 @@ VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdBindPipeline
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetBlendConstants,--wrap=vkCmdSetDepthBias,--wrap=vkCmdSetStencilReference
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdSetStencilCompareMask,--wrap=vkCmdSetStencilWriteMask
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkUpdateDescriptorSets,--wrap=vkCmdPushConstants
-VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdResolveImage
+VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdDispatch,--wrap=vkCmdClearDepthStencilImage,--wrap=vkCmdClearColorImage,--wrap=vkCmdResolveImage
 VK_PIPELINE_TEST_LDFLAGS += -Wl,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
 endif
 $(BUILD)/vk-objects/%.o: ../runtime/%.cpp Makefile

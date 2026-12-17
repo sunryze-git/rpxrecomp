@@ -597,6 +597,7 @@ public:
                page_table.range_has_flag(span.addr,span.size,PageKind::DepthTarget);
     }
     void stream_barrier();
+    TextureSpan stream_write_span(const Binding &, TextureSpan);
     void prepare_stream_buffers(std::span<const Binding>, std::span<const TextureSpan>, bool markers);
     uint32_t stream_marker_offset(TextureSpan span) { return stream_buffer(span)->size; }
     Recorder::BufferSlice stream_output(TextureSpan, std::shared_ptr<void> *owner = nullptr);
@@ -618,7 +619,8 @@ public:
     void end_batch() { batch_epoch = 0; }
     void bump_batch() { if (batch_epoch) begin_batch(); }
     uint64_t current_batch() const { return batch_epoch; }
-    Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded);
+    Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded,
+                                        bool *stream_read = nullptr);
     template <typename Assemble>
     const IndexBinding &index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");

@@ -96,6 +96,8 @@ private:
     VmaAllocation memory{};
     struct State {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImageAspectFlags clear_aspects{};
+        VkClearValue clear{};
         VkPipelineStageFlags2 stage{};
         VkAccessFlags2 access{};
         VkPipelineStageFlags2 avail_stage{};
@@ -125,8 +127,7 @@ public:
     ImageInfo info{};
     // Recorded writes per subresource, so a scaled copy can tell when it is out of date.
     std::vector<uint64_t> writes;
-    // A fresh single-plane target can defer this clear until its first layout transition.
-    std::optional<VkClearValue> initial_clear;
+    void initialize_clear(const VkClearValue &, size_t discard = SIZE_MAX);
     std::shared_ptr<ScaledCopy> scaled;
     // A shadow map, which draws at native size.
     bool no_scale = false;
@@ -140,11 +141,11 @@ public:
     bool host_copy_ready(VkImageLayout layout) {
         if (active_slots.load()) return false;
         std::lock_guard guard(lock);
-        return std::ranges::all_of(committed,[&](const State &state) { return state.layout == layout; });
+        return std::ranges::all_of(committed,[&](const State &state) { return !state.clear_aspects && state.layout == layout; });
     }
     void set_host_layout(VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access) {
         std::lock_guard guard(lock);
-        for (auto &st : committed) st = {layout, stage, access, VK_PIPELINE_STAGE_2_NONE};
+        for (auto &st : committed) st = {.layout = layout, .stage = stage, .access = access};
         for (auto &count : writes) ++count;
     }
     Image(const Image &) = delete;
@@ -207,9 +208,7 @@ private:
     void discard() noexcept;
     void validate(const ImagePtr &image) const;
     bool transition(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access,
-                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0,
-                    VkRenderingAttachmentInfo *full_attachment = nullptr);
-    void record_clear(const ImagePtr &, VkImageSubresourceRange, const VkClearValue &);
+                    VkImageMemoryBarrier2 &barrier, uint32_t mip = 0, uint32_t layer = 0);
     void transfer_pair(const ImagePtr &from, const ImagePtr &to);
     VkCommandBuffer bind(VkPipelineBindPoint point, VkPipelineLayout layout, std::span<const Bindings::Ref> refs);
     void use(const ImagePtr &image, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access);
@@ -244,9 +243,10 @@ public:
     std::vector<uint8_t> readback(const ImagePtr &image, const char *label = nullptr);
     // An RGBA8 readback that submits without waiting.
     std::shared_ptr<PendingReadback> readback_async(const ImagePtr &image, ReadbackReason reason);
-    // A clear of every aspect of a single-plane image waits for the image's next use, so a rendering
-    // scope covering the whole image can load the clear instead. Other clears record now.
+    // Clears travel with the subresource layout until a rendering load or another access consumes them.
     void clear_image(const ImagePtr &, VkImageSubresourceRange, const VkClearValue &);
+    void discard_plane(const ImagePtr &, uint32_t mip, uint32_t layer);
+    std::optional<VkClearValue> pending_clear(const ImagePtr &, uint32_t mip, uint32_t layer);
     std::vector<uint8_t> readback_plane(const ImagePtr &, VkImageAspectFlagBits, uint32_t mip, uint32_t layer,
                                         uint32_t texel_bytes, ReadbackReason reason, const char *label = nullptr);
     std::vector<uint8_t> readback_plane(const ImagePtr &image, VkImageAspectFlagBits aspect, uint32_t mip,
@@ -287,9 +287,10 @@ public:
     // destination width must be even.
     void depth_to_r16(const ImagePtr &from, uint32_t src_layer, const ImagePtr &to, uint32_t dst_layer,
                       VkExtent2D src, VkExtent2D dst);
-    // A full_attachment covering the image's only plane can take its pending clear as a load clear.
-    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2,
-                            VkRenderingAttachmentInfo *full_attachment = nullptr);
+    void queue_attachment(const ImagePtr &, VkImageSubresourceRange, VkExtent2D area, VkFormat,
+                          VkRenderingAttachmentInfo &, VkRenderingAttachmentInfo *stencil = nullptr,
+                          VkPipelineStageFlags2 feedback = 0);
+    void queue_image_access(const ImagePtr &, VkImageSubresourceRange, VkImageLayout, VkPipelineStageFlags2, VkAccessFlags2);
     void flush_barriers();
     VkCommandBuffer commands();
     template <class T>

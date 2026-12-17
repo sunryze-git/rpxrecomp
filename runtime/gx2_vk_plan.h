@@ -1,5 +1,5 @@
 #pragma once
-// Orders a flushed batch: copies, clears and resolves queued between draws move to the earliest draw
+// Orders a flushed batch: independent operations between draws move to the earliest draw
 // boundary their images allow, so draws to the same attachments that only they separated record in one
 // rendering scope. The plan also tells which attachment stores are dead and which resolves can run as
 // resolve attachments of the scope before them.
@@ -11,19 +11,40 @@
 
 namespace gx2::vk {
 
-// Images are compared by address only.
+// A bare resource denotes all its subresources, including buffers used by compute.
+struct PlanAccess {
+    const void *image;
+    uint32_t aspects, mip, layer, levels, layers;
+    constexpr PlanAccess(const void *image = nullptr) : PlanAccess(image, ~0u, 0, 0, ~0u, ~0u) {}
+    constexpr PlanAccess(const void *image, uint32_t aspects, uint32_t mip, uint32_t layer,
+                         uint32_t levels = 1, uint32_t layers = 1)
+        : image(image), aspects(aspects), mip(mip), layer(layer), levels(levels), layers(layers) {}
+    bool overlaps(const PlanAccess &b) const {
+        return image && image == b.image && (aspects & b.aspects) &&
+            mip < uint64_t(b.mip) + b.levels && b.mip < uint64_t(mip) + levels &&
+            layer < uint64_t(b.layer) + b.layers && b.layer < uint64_t(layer) + layers;
+    }
+    bool covers(const PlanAccess &b) const {
+        return image && image == b.image && !(b.aspects & ~aspects) &&
+            mip <= b.mip && uint64_t(mip) + levels >= uint64_t(b.mip) + b.levels &&
+            layer <= b.layer && uint64_t(layer) + layers >= uint64_t(b.layer) + b.layers;
+    }
+};
+
 struct PlanDraw {
     uint16_t attachment_idx{};
-    std::span<const void *const> writes, reads;
+    std::span<const PlanAccess> writes, reads;
 };
 
 // An operation queued while recording draw before_draw. A copy reads from and writes to, a clear
 // replaces every texel of to and has no from, and a resolve reads multisampled from into to.
 struct PlanCrop {
-    enum class Kind : uint8_t { Copy, Clear, Resolve };
+    enum class Kind : uint8_t { Copy, Clear, Resolve, Compute };
     size_t before_draw{};
-    const void *from{}, *to{};
+    PlanAccess from{}, to{};
     Kind kind{};
+    // Additional dispatch resources or aliases of the destination.
+    std::span<const PlanAccess> reads{}, writes{};
 };
 
 struct PlanStep {
@@ -44,19 +65,25 @@ struct Plan {
 };
 
 namespace plan_detail {
-inline bool holds(std::span<const void *const> images, const void *image) {
-    return std::ranges::find(images, image) != images.end();
+inline bool holds(std::span<const PlanAccess> images, const PlanAccess &image) {
+    return image.image && std::ranges::any_of(images, [&](const auto &a) { return a.overlaps(image); });
 }
-inline bool touches(const PlanCrop &crop, const void *image) {
-    return image && (crop.from == image || crop.to == image);
+inline bool writes(const PlanCrop &op, const PlanAccess &a) {
+    return op.to.overlaps(a) || holds(op.writes, a);
 }
-// Whether a crop has to stay after the draw.
-inline bool after(const PlanDraw &draw, const PlanCrop &crop) {
-    return (crop.from && holds(draw.writes, crop.from)) || holds(draw.writes, crop.to) || holds(draw.reads, crop.to);
+inline bool touches(const PlanCrop &op, const PlanAccess &a) {
+    return writes(op, a) || op.from.overlaps(a) || holds(op.reads, a);
 }
-// Whether a crop has to stay after an earlier one.
-inline bool after(const PlanCrop &earlier, const PlanCrop &crop) {
-    return (crop.from && earlier.to == crop.from) || earlier.to == crop.to || (earlier.from && earlier.from == crop.to);
+inline bool replaces(const PlanCrop &op, const PlanAccess &a) {
+    return op.kind == PlanCrop::Kind::Clear && (op.to.covers(a) ||
+        std::ranges::any_of(op.writes, [&](const auto &out) { return out.covers(a); }));
+}
+inline bool after(const PlanDraw &earlier, const PlanCrop &op) {
+    return std::ranges::any_of(earlier.writes, [&](const auto &a) { return touches(op, a); }) ||
+           std::ranges::any_of(earlier.reads, [&](const auto &a) { return writes(op, a); });
+}
+inline bool after(const PlanCrop &earlier, const PlanCrop &op) {
+    return touches(op, earlier.to) || writes(op, earlier.from) || after({0, earlier.writes, earlier.reads}, op);
 }
 } // namespace plan_detail
 
@@ -68,8 +95,9 @@ void plan_submission(std::span<const PlanDraw> draws, std::span<const PlanCrop> 
     using namespace plan_detail;
     plan.steps.clear();
     plan.crop_order.clear();
-    plan.boundary.assign(crops.size(), 0);
-    plan.inlined.assign(crops.size(), 0);
+    plan.boundary.resize(crops.size());
+    plan.inlined.resize(crops.size());
+    std::ranges::fill(plan.inlined, 0);
     for (size_t i = 0; i < crops.size(); ++i) {
         const auto &crop = crops[i];
         size_t lowest = 0;
@@ -121,11 +149,9 @@ inline void plan_submission(std::span<const PlanDraw> draws, std::span<const Pla
 // Whether what Draws step `step` leaves in `image` is never read: the next use of the image in the plan
 // is a clear, and only resolves running inside the step read it before that.
 inline bool plan_discards(const Plan &plan, std::span<const PlanDraw> draws, std::span<const PlanCrop> crops,
-                          size_t step, const void *image) {
+                          size_t step, const PlanAccess &image) {
     using namespace plan_detail;
-    if (!image || std::ranges::none_of(crops, [image](const PlanCrop &crop) {
-            return crop.kind == PlanCrop::Kind::Clear && crop.to == image;
-        })) return false;
+    if (!image.image || std::ranges::none_of(crops, [&](const auto &op) { return replaces(op, image); })) return false;
     for (size_t s = step + 1; s < plan.steps.size(); ++s) {
         const auto &next = plan.steps[s];
         if (next.kind == PlanStep::Kind::Draws) {
@@ -136,7 +162,7 @@ inline bool plan_discards(const Plan &plan, std::span<const PlanDraw> draws, std
         for (size_t k = next.first; k < next.first + next.count; ++k) {
             const size_t i = plan.crop_order[k];
             const auto &op = crops[i];
-            if (op.kind == PlanCrop::Kind::Clear && op.to == image) return true;
+            if (replaces(op, image)) return true;
             if (s == step + 1 && plan.inlined[i]) continue;
             if (touches(op, image)) return false;
         }

@@ -13,11 +13,11 @@ static int images[8];
 static const void *const target = &images[0], *const source = &images[1], *const copy = &images[2],
                          *const other = &images[3], *const texture = &images[4], *const depth = &images[5],
                          *const msaa = &images[6], *const resolved = &images[7];
-static const void *const writes_target[] = {target}, *const writes_source[] = {source},
-                         *const writes_copy[] = {copy}, *const reads_copy[] = {copy},
-                         *const reads_texture[] = {texture}, *const writes_depth[] = {target, depth},
-                         *const reads_depth[] = {depth}, *const writes_msaa[] = {msaa, depth},
-                         *const reads_resolved[] = {resolved};
+static const PlanAccess writes_target[] = {target}, writes_source[] = {source},
+                        writes_copy[] = {copy}, reads_copy[] = {copy},
+                        reads_texture[] = {texture}, writes_depth[] = {target, depth},
+                        reads_depth[] = {depth}, writes_msaa[] = {msaa, depth},
+                        reads_resolved[] = {resolved};
 using Op = PlanCrop::Kind;
 static const auto inline_all = [](uint16_t, size_t) { return true; };
 
@@ -28,6 +28,59 @@ static bool step(const Plan &plan, size_t i, Kind kind, size_t first, size_t cou
 
 int main() {
     Plan plan;
+
+    // An independent dispatch runs before both draws. Any input/output can pin it in place.
+    {
+        const PlanDraw draws[] = {{0, writes_target, reads_texture}, {0, writes_target, reads_copy}};
+        PlanCrop ops[] = {{1, source, other, Op::Compute, reads_depth, writes_copy}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 0 && step(plan, 1, Kind::Draws, 0, 2));
+        ops[0].reads = writes_target;
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 1);
+        ops[0].reads = {};
+        for (auto output : {target, texture}) {
+            ops[0].to = output;
+            plan_submission(draws, ops, plan);
+            CHECK(plan.boundary[0] == 1);
+        }
+        const PlanCrop chain[] = {{1, target, source}, {1, nullptr, nullptr, Op::Compute, writes_source, writes_copy},
+                                  {1, copy, other}, {1, nullptr, source, Op::Clear}};
+        plan_submission(draws, chain, plan);
+        CHECK(std::ranges::all_of(plan.boundary, [](size_t b) { return b == 1; }));
+        CHECK(step(plan, 1, Kind::Crops, 0, 4));
+    }
+    {
+        const PlanAccess ds[] = {{depth, 6, 1, 0}};
+        const PlanAccess z{depth, 2, 1, 0}, stencil{depth, 4, 1, 0};
+        const PlanDraw draws[] = {{0, ds, {}}, {0, ds, {}}};
+        const PlanCrop ops[] = {{1, nullptr, {depth, 6, 1, 1}, Op::Clear},
+                                {1, nullptr, {depth, 6, 0, 0}, Op::Clear}, {1, nullptr, z, Op::Clear}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 0 && plan.boundary[1] == 0 && plan.boundary[2] == 1);
+        CHECK(plan_discards(plan, draws, ops, 1, z));
+        CHECK(!plan_discards(plan, draws, ops, 1, stencil));
+        CHECK(!plan_discards(plan, draws, ops, 1, ds[0]));
+        CHECK(!plan_discards(plan, draws, ops, 1, {depth, 2, 0, 0}));
+        CHECK(!plan_discards(plan, draws, ops, 1, {depth, 2, 1, 1}));
+        const PlanCrop read[] = {{1, z, copy, Op::Compute}, {1, nullptr, ds[0], Op::Clear}};
+        plan_submission(draws, read, plan);
+        CHECK(!plan_discards(plan, draws, read, 0, z));
+        CHECK(plan_discards(plan, draws, read, 0, stencil));
+    }
+    // An attachment and its scaled copy are two names for the same contents.
+    {
+        const PlanAccess both[] = {target, copy};
+        const PlanDraw draws[] = {{0, both, {}}, {1, writes_source, reads_copy}};
+        const PlanCrop clear[] = {{2, nullptr, target, Op::Clear, {}, writes_copy}};
+        plan_submission(draws, clear, plan);
+        CHECK(plan.boundary[0] == 2);
+        CHECK(!plan_discards(plan, draws, clear, 0, copy));
+        const PlanCrop ops[] = {{1, copy, source}, {1, nullptr, target, Op::Clear, {}, writes_copy}};
+        plan_submission(draws, ops, plan);
+        CHECK(plan.boundary[0] == 1 && plan.boundary[1] == 1);
+        CHECK(!plan_discards(plan, draws, ops, 0, copy));
+    }
 
     // A crop between two draws to one attachment, from an image neither draw touches.
     {
