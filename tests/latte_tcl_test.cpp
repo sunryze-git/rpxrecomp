@@ -28,6 +28,7 @@ void latte::render_draw(Processor &) {
 }
 static unsigned renderer_prepares{};
 void latte::prepare_renderer() { ++renderer_prepares; }
+void latte::bind_display_lists(Processor &) {}
 void latte::invalidate_textures(uint32_t, uint32_t) {}
 void latte::invalidate_texture_cache() {}
 bool latte::present_scans() { return false; }

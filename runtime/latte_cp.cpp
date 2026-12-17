@@ -1,4 +1,6 @@
 #include "latte_cp.h"
+#include "gx2_flat_map.h"
+#include "gx2_texture_tracker.h"
 #include "latte_stats.h"
 #include <algorithm>
 #include <atomic>
@@ -187,6 +189,8 @@ Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate inva
 }
 
 void Processor::reset() {
+    set_display_list_tracker(list_tracker);
+    list_hits = list_compiles = list_invalidations = 0;
     {
         std::lock_guard guard(wb_lock);
         writebacks.clear();
@@ -281,77 +285,395 @@ void Processor::mark_all_dirty() {
     dirty = next;
 }
 
-void Processor::mark_dirty(uint32_t r) {
+namespace {
+enum class Field : uint8_t {
+    None, Attrib, Tex, Ubo, Sampler, Alu, Loop, Border, Db, Cb, Blend, VsRegs, PsRegs, ClipPlane,
+    StreamOut, Rings, Vs, Ps, Fs, Gs, Viewport, Scissor, Clip, Raster, Depth, BlendCommon, Alpha, Draw, Targets
+};
+
+struct RegisterChange {
+    Field field;
+    uint8_t stage;
+    uint16_t words;
+    uint32_t mask;
+
+    void apply(Processor::DirtyState &d) const {
+        switch (field) {
+        case Field::None: break;
+        case Field::Attrib: d.attrib |= mask; break;
+        case Field::Tex: d.tex[stage] |= mask; break;
+        case Field::Ubo: d.ubo[stage] |= mask; break;
+        case Field::Sampler: d.sampler[stage] |= mask; break;
+        case Field::Alu: ++d.alu_gen[stage]; break;
+        case Field::Loop: ++d.loop_gen[stage]; break;
+        case Field::Border: ++d.border_gen[stage]; break;
+        case Field::Db: d.db = true; break;
+        case Field::Cb: d.cb |= mask; break;
+        case Field::Blend: d.blend |= mask; break;
+        case Field::VsRegs: d.vs_regs = true; ++d.shader_regs_gen; break;
+        case Field::PsRegs: d.ps_regs = true; ++d.shader_regs_gen; break;
+        case Field::ClipPlane: d.ucp_mask |= mask; break;
+        case Field::StreamOut: d.stream_out = true; break;
+        case Field::Rings: d.gs_rings = true; break;
+        case Field::Vs: d.vs_prog = true; break;
+        case Field::Ps: d.ps_prog = true; break;
+        case Field::Fs: d.fs_prog = true; break;
+        case Field::Gs: d.gs_prog = true; break;
+        case Field::Viewport: d.viewport = true; break;
+        case Field::Scissor: d.scissor = true; break;
+        case Field::Clip: d.clip = true; break;
+        case Field::Raster: d.raster = true; break;
+        case Field::Depth: d.depth_state = true; break;
+        case Field::BlendCommon: d.blend_common = true; break;
+        case Field::Alpha: d.alpha = true; break;
+        case Field::Draw: d.draw_params = true; break;
+        case Field::Targets: d.cb = 0xFF; d.db = true; break;
+        }
+    }
+};
+
+RegisterChange register_change(uint32_t r) {
     if (r >= 0x38000 && r < 0x3C000) {
         const unsigned slot = (r - 0x38000) / 28;
-        const uint16_t bit = 1u << (slot & 15);
+        const uint32_t bit = 1u << (slot & 15);
         switch (slot / 16) {
-        case 0: dirty.tex[0] |= bit; break;
-        case 8: dirty.ubo[0] |= uint32_t(bit) << 16; break;
-        case 10: dirty.tex[1] |= bit; break;
-        case 18: dirty.ubo[1] |= uint32_t(bit) << 16; break;
-        case 20: dirty.attrib |= bit; break;
-        case 21: dirty.tex[2] |= bit; break;
-        case 29: dirty.ubo[2] |= uint32_t(bit) << 16; break;
+        case 0: return {Field::Tex,0,1,bit};
+        case 8: return {Field::Ubo,0,1,bit << 16};
+        case 10: return {Field::Tex,1,1,bit};
+        case 18: return {Field::Ubo,1,1,bit << 16};
+        case 20: return {Field::Attrib,0,1,bit};
+        case 21: return {Field::Tex,2,1,bit};
+        case 29: return {Field::Ubo,2,1,bit << 16};
         }
-        return;
+        return {};
     }
     if (r >= 0x3C000 && r < 0x3CFF0) {
         const unsigned slot = (r - 0x3C000) / 12;
-        if (slot < 52 && slot % 18 < 16) dirty.sampler[slot / 18] |= 1u << (slot % 18);
-        return;
+        if (slot < 52 && slot % 18 < 16) return {Field::Sampler,uint8_t(slot / 18),1,1u << (slot % 18)};
+        return {};
     }
-    if (r >= 0x30000 && r < 0x32000) {
-        ++dirty.alu_gen[r < 0x31000];
-        return;
-    }
-    if (r >= 0x3E200 && r < 0x3E300) {
-        ++dirty.loop_gen[r < 0x3E280];
-        return;
-    }
-    if (r >= 0xA400 && r < 0xA500) ++dirty.border_gen[1];
-    if (r >= 0xA600 && r < 0xA700) ++dirty.border_gen[0];
-    if (r >= 0x28000 && r < 0x28014) dirty.db = true;
-    if (r >= 0x28040 && r < 0x280C0) dirty.cb |= 1u << ((r / 4) & 7);
-    if (r >= 0x28780 && r < 0x287A0) dirty.blend |= 1u << ((r / 4) & 7);
+    if (r >= 0x30000 && r < 0x32000) return {Field::Alu,r < 0x31000};
+    if (r >= 0x3E200 && r < 0x3E300) return {Field::Loop,r < 0x3E280};
+    if (r >= 0xA400 && r < 0xA500) return {Field::Border,1};
+    if (r >= 0xA600 && r < 0xA700) return {Field::Border,0};
+    if (r >= 0x28000 && r < 0x28014) return {Field::Db};
+    if (r >= 0x28040 && r < 0x280C0) return {Field::Cb,0,1,1u << ((r / 4) & 7)};
+    if (r >= 0x28780 && r < 0x287A0) return {Field::Blend,0,1,1u << ((r / 4) & 7)};
     if ((r >= 0x28140 && r < 0x28200) || (r >= 0x28940 && r < 0x28A00))
-        dirty.ubo[((r >> 6) & 3) - 1] |= 1u << ((r / 4) & 15);
-    if ((r >= 0x28380 && r < 0x28400) || (r >= 0x28614 && r < 0x28634)) {
-        dirty.vs_regs = true;
-        ++dirty.shader_regs_gen;
-    }
-    if ((r >= 0x28644 && r < 0x286C4) || r == 0x286CC || r == 0x286D0) {
-        dirty.ps_regs = true;
-        ++dirty.shader_regs_gen;
-    }
-    if (r >= 0x28E20 && r < 0x28E80) dirty.ucp_mask |= 1u << ((r - 0x28E20) / 16);
+        return {Field::Ubo,uint8_t(((r >> 6) & 3) - 1),1,1u << ((r / 4) & 15)};
+    if ((r >= 0x28380 && r < 0x28400) || (r >= 0x28614 && r < 0x28634)) return {Field::VsRegs};
+    if ((r >= 0x28644 && r < 0x286C4) || r == 0x286CC || r == 0x286D0) return {Field::PsRegs};
+    if (r >= 0x28E20 && r < 0x28E80) return {Field::ClipPlane,0,1,1u << ((r - 0x28E20) / 16)};
     if ((r >= 0x8960 && r <= 0x896C) || (r >= 0x28AD0 && r < 0x28B10) ||
-        (r >= 0x28B44 && r <= 0x28B50)) dirty.stream_out = true;
+        (r >= 0x28B44 && r <= 0x28B50)) return {Field::StreamOut};
     if ((r >= 0x8C40 && r <= 0x8C4C) || (r >= 0x288A4 && r <= 0x288BC) ||
-        (r >= 0x28AB4 && r <= 0x28ACC)) dirty.gs_rings = true;
+        (r >= 0x28AB4 && r <= 0x28ACC)) return {Field::Rings};
     switch (r) {
-    case 0x28858: case 0x2885C: dirty.vs_prog = true; break;
-    case 0x28840: case 0x28844: dirty.ps_prog = true; break;
-    case 0x28894: case 0x28898: case 0x288E0: dirty.fs_prog = true; break;
-    case 0x2886C: case 0x28870: case 0x28880: case 0x28884: dirty.gs_prog = true; break;
-    case 0x288C8: case 0x28A40: case 0x28A6C: dirty.gs_rings = true; break;
+    case 0x28858: case 0x2885C: return {Field::Vs};
+    case 0x28840: case 0x28844: return {Field::Ps};
+    case 0x28894: case 0x28898: case 0x288E0: return {Field::Fs};
+    case 0x2886C: case 0x28870: case 0x28880: case 0x28884: return {Field::Gs};
+    case 0x288C8: case 0x28A40: case 0x28A6C: return {Field::Rings};
     case 0x2843C: case 0x28440: case 0x28444: case 0x28448: case 0x2844C: case 0x28450:
-    case 0x28C08: dirty.viewport = true; break;
-    case 0x28240: case 0x28244: dirty.scissor = true; break;
-    case 0x28810: dirty.clip = true; break;
+    case 0x28C08: return {Field::Viewport};
+    case 0x28240: case 0x28244: return {Field::Scissor};
+    case 0x28810: return {Field::Clip};
     case 0x28814: case 0x28818: case 0x2881C: case 0x28A00: case 0x28A04: case 0x28C48:
     case 0x28DF8: case 0x28DFC: case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C:
-        dirty.raster = true; break;
+        return {Field::Raster};
     case 0x28800: case 0x28430: case 0x28434: case 0x28028: case 0x2802C:
-        dirty.depth_state = true; break;
+        return {Field::Depth};
     case 0x28808: case 0x28414: case 0x28418: case 0x2841C: case 0x28420:
-    case 0x28238: case 0x2823C: case 0x287A0: case 0x28D0C: dirty.blend_common = true; break;
-    case 0x28410: case 0x28438: case 0x28D44: dirty.alpha = true; break;
-    case 0x28AB0: case 0x28B20: dirty.stream_out = true; break;
+    case 0x28238: case 0x2823C: case 0x287A0: case 0x28D0C: return {Field::BlendCommon};
+    case 0x28410: case 0x28438: case 0x28D44: return {Field::Alpha};
+    case 0x28AB0: case 0x28B20: return {Field::StreamOut};
     case 0x3CFF0: case 0x3CFF4: case 0x28AA0: case 0x28AA4: case 0x28A94:
-    case 0x2840C: case 0x28408: case 0x3E380: case 0x3E384: dirty.draw_params = true; break;
-    case 0x28C04: dirty.cb = 0xFF; dirty.db = true; break;
+    case 0x2840C: case 0x28408: case 0x3E380: case 0x3E384: return {Field::Draw};
+    case 0x28C04: return {Field::Targets};
+    default: return {};
     }
+}
+}
+
+struct Processor::CompiledDisplayList {
+    enum class Kind : uint8_t { Nop, WriteSingle, WriteRange, IndexType, Instances, Draw, CallIB };
+    struct Op {
+        Kind kind{};
+        uint8_t bank{0xFF};
+        uint16_t words{};
+        uint32_t header{};
+        struct Single { uint32_t reg, value; RegisterChange change; };
+        struct Range { uint32_t reg, count, values, changes; };
+        struct DrawArgs { uint32_t opcode, count, initiator, address; };
+        struct Call { uint32_t address, words; };
+        union {
+            Single single;
+            Range range;
+            DrawArgs draw;
+            Call call;
+            uint32_t value{};
+        };
+    };
+    gx2::TextureSpan span;
+    uint64_t validated_epoch{}, last_use{};
+    bool changed{};
+    std::vector<Op> ops;
+    std::vector<uint32_t> values;
+    std::vector<RegisterChange> changes;
+    std::vector<uint8_t> source;
+
+    size_t bytes() const {
+        return ops.capacity()*sizeof(Op) + values.capacity()*4 + changes.capacity()*sizeof(RegisterChange) +
+               source.capacity();
+    }
+
+    void write_range(Op &op, uint32_t reg, uint32_t count, const uint8_t *src) {
+        op.kind = Kind::WriteRange;
+        op.range = {reg,count,uint32_t(values.size()),uint32_t(changes.size())};
+        for (uint32_t i = 0; i < count; ++i) values.push_back(word(src+4*i));
+        // Match write_words' partial descriptors and its one generation bump per changed ALU bank.
+        for (uint32_t i = 0; i < count;) {
+            const auto r = reg + 4*i;
+            auto change = register_change(r);
+            uint32_t n = 1;
+            if (r >= 0x30000 && r < 0x32000) n = 1024 - (r/4)%1024;
+            if (r >= 0x38000 && r < 0x3C000) n = 7 - ((r-0x38000)/4)%7;
+            if (r >= 0x3C000 && r < 0x3CFF0) n = 3 - ((r-0x3C000)/4)%3;
+            change.words = std::min(n,count-i);
+            changes.push_back(change);
+            i += change.words;
+        }
+    }
+
+    bool decode(const Cursor &cursor, uint32_t index_type) {
+        span = {cursor.address,cursor.words*4};
+        source.assign(cursor.data,cursor.data+span.size);
+        bool known_index_type = true;
+        for (uint32_t pos = 0; pos < cursor.words;) {
+            const auto *p = source.data()+4*pos;
+            const auto header = word(p), type = header >> 30;
+            const uint32_t count = type == 2 ? 0 : ((header >> 16) & 0x3FFF)+1;
+            if (count >= cursor.words-pos) return false;
+            auto &op = ops.emplace_back();
+            op.header = header;
+            op.words = count+1;
+            pos += op.words;
+            if (type == 2) continue;
+            auto arg = [&](uint32_t i) { return word(p+4+4*i); };
+            auto single = [&](uint32_t reg, uint32_t value) {
+                op.kind = Kind::WriteSingle;
+                op.single = {reg,value,register_change(reg)};
+            };
+            if (!type) {
+                const uint32_t reg = (header & 0xFFFF)*4;
+                if (count == 1) single(reg,arg(0));
+                else if (reg >= 0x28000 && std::ranges::any_of(banks,[&](Bank bank) {
+                    return reg >= bank.start && reg+count*4 <= bank.end;
+                })) write_range(op,reg,count,p+4);
+                else return false;
+                continue;
+            }
+            if (type != 3) return false;
+            const auto code = (header >> 8) & 0xFF;
+            switch (code) {
+            case 0x10: break;
+            case 0x68: case 0x69: case 0x6A: case 0x6B:
+            case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
+                if (count == 1) break;
+                op.bank = code-0x68;
+                const Bank bank = banks[op.bank];
+                if (uint64_t(arg(0))+count-1 > (bank.end-bank.start)/4) return false;
+                write_range(op,bank.start+4*arg(0),count-1,p+8);
+                break;
+            }
+            case 0x74:
+                if (count != 2 || arg(0) >= (banks[1].end-banks[1].start)/4) return false;
+                single(banks[1].start+4*arg(0),arg(1));
+                break;
+            case 0x2A: case 0x2F:
+                if (count != 1) return false;
+                op.kind = code == 0x2A ? Kind::IndexType : Kind::Instances;
+                op.value = code == 0x2A ? arg(0) : std::max(1u,arg(0));
+                if (code == 0x2A) {
+                    index_type = op.value;
+                    known_index_type = true;
+                }
+                break;
+            case 0x27: case 0x2B: case 0x2D: case 0x2E:
+                if (code == 0x2E) {
+                    const uint32_t halfwords = arg(0)/2+(arg(0)&1);
+                    if (count < 2) return false;
+                    if (known_index_type) {
+                        if ((index_type & 1 ? arg(0) : halfwords) != count-2) return false;
+                    } else if (arg(0) != count-2 && halfwords != count-2) return false;
+                } else if (count != (code == 0x27 ? 5u : code == 0x2B ? 4u : 2u)) return false;
+                op.kind = Kind::Draw;
+                op.draw = {code,code == 0x2E ? arg(0) : arg(count-2),arg(code == 0x2E ? 1 : count-1),
+                           code == 0x27 ? arg(1) : code == 0x2B ? arg(0) : 0};
+                break;
+            case 0x32:
+                if (count != 3 || arg(1) || (arg(0)&3) || arg(2) > UINT32_MAX/4) return false;
+                op.kind = Kind::CallIB;
+                op.call = {arg(0),arg(2)};
+                known_index_type = false;
+                break;
+            default: return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct Processor::DisplayListCache {
+    struct Recent {
+        uint64_t key{}, hash{};
+        bool rejected{};
+    };
+    std::array<Recent,512> recent{};
+    gx2::SlabMap<uint64_t,CompiledDisplayList> entries;
+    uint64_t clock{};
+    size_t bytes{};
+
+    static void untrack(gx2::DisplayListTracker &tracker, gx2::TextureSpan span) {
+        tracker.pages.remove_flag_range(span.addr,span.size,gx2::PageKind::DisplayList);
+        tracker.writes.untrack(span);
+    }
+};
+
+Processor::~Processor() { set_display_list_tracker({}); }
+
+void Processor::set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> tracker) {
+    if (display_lists) {
+        for (auto &cursor : stack) cursor.compiled = nullptr;
+        if (auto old = list_tracker.lock()) {
+            std::lock_guard guard(old->lock);
+            for (auto &[key,entry] : display_lists->entries) DisplayListCache::untrack(*old,entry->span);
+        }
+        display_lists.reset();
+    }
+    list_tracker = std::move(tracker);
+    if (!list_tracker.expired()) display_lists = std::make_unique<DisplayListCache>();
+    lists_synced = false;
+    synced_batch = 0;
+}
+
+bool Processor::overlaps_shadow(const Cursor &cursor) const {
+    for (uint32_t mask = shadow_enable & 0xFF; mask; mask &= mask-1) {
+        const auto i = std::countr_zero(mask);
+        if (uint64_t(cursor.address) < uint64_t(shadow_base[i])+banks[i].end-banks[i].start &&
+            uint64_t(shadow_base[i]) < uint64_t(cursor.address)+cursor.words*4) return true;
+    }
+    return false;
+}
+
+void Processor::sync_display_lists() {
+    lists_synced = false;
+    synced_batch = 0;
+    list_writes.store(false,std::memory_order_release);
+    if (auto tracker = list_tracker.lock()) {
+        std::lock_guard guard(tracker->lock);
+        lists_synced = tracker->writes.is_available() &&
+                       (display_lists->entries.empty() || tracker->writes.sync_tracked_static_pages());
+        if (lists_synced && !display_lists->entries.empty()) synced_batch = batch_id();
+        if (!lists_synced)
+            for (auto &cursor : stack) cursor.compiled = nullptr;
+    } else {
+        set_display_list_tracker({});
+    }
+}
+
+void Processor::lookup_display_list(Cursor &cursor) {
+    // At most 65 pages, so even an unaligned IB needs at most two page-table groups.
+    if (!lists_synced || cursor.words > kRingWords || predicate.active || g_trace_packets ||
+        feature_stats_enabled() || overlaps_shadow(cursor)) return;
+    if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
+    if (!lists_synced) return;
+    auto tracker = list_tracker.lock();
+    if (!tracker) return;
+    std::lock_guard guard(tracker->lock);
+    auto &pages = tracker->pages;
+    auto &cache = *display_lists;
+    const auto address = cursor.address, size = cursor.words*4;
+    const uint64_t key = (uint64_t(address) << 32) | cursor.words;
+    auto &recent = cache.recent[((address ^ cursor.words)*0x9E3779B1u) >> 23];
+    auto *entry = cache.entries.get(key);
+    auto evict = [&](uint64_t old_key, CompiledDisplayList *old) {
+        // A nested call can evict a suspended ancestor. Its word cursor remains valid.
+        for (auto &frame : stack) if (frame.compiled == old) frame.compiled = nullptr;
+        cache.bytes -= old->bytes();
+        DisplayListCache::untrack(*tracker,old->span);
+        cache.entries.erase(old_key);
+    };
+    if (pages.range_has_flag(address,size,gx2::PageKind::Dynamic)) {
+        if (entry) evict(key,entry);
+        return;
+    }
+    if (entry) {
+        const auto epoch = pages.range_max_dirty_epoch(address,size);
+        if (entry->validated_epoch >= epoch || !memcmp(entry->source.data(),cursor.data,size)) {
+            entry->validated_epoch = epoch;
+            entry->last_use = ++cache.clock;
+            cursor.compiled = entry;
+            cursor.checked_epoch = pages.display_list_epoch();
+            ++list_hits;
+            return;
+        }
+        ++list_invalidations;
+        if (entry->changed) {
+            pages.mark_dynamic(address,size);
+            evict(key,entry);
+            return;
+        }
+    } else {
+        if (recent.key == key && recent.rejected) return;
+        const auto hash = gx2::hash_bytes(cursor.data,size);
+        if (recent.key != key || recent.hash != hash) {
+            recent = {key,hash};
+            return;
+        }
+    }
+    CompiledDisplayList next;
+    if (!next.decode(cursor,index_type)) {
+        recent = {key,0,true};
+        if (entry) evict(key,entry);
+        return;
+    }
+    if (entry) {
+        for (auto &frame : stack) if (frame.compiled == entry) frame.compiled = nullptr;
+        cache.bytes -= entry->bytes();
+        next.changed = true;
+    } else {
+        uint64_t seen;
+        if (!tracker->writes.track(next.span,&seen)) {
+            recent = {key,0,true};
+            return;
+        }
+        // A patch between decoding and arming the watch must not become the baseline.
+        if (memcmp(next.source.data(),cursor.data,size)) {
+            tracker->writes.untrack(next.span);
+            recent = {};
+            return;
+        }
+        pages.add_flag_range(address,size,gx2::PageKind::DisplayList);
+        entry = &cache.entries[key];
+    }
+    next.validated_epoch = pages.range_max_dirty_epoch(address,size);
+    next.last_use = ++cache.clock;
+    cache.bytes += next.bytes();
+    *entry = std::move(next);
+    while (cache.entries.size() > 4096 || cache.bytes > (32u << 20)) {
+        auto oldest = cache.entries.begin();
+        for (auto it = oldest; it != cache.entries.end(); ++it)
+            if (it->second->last_use < oldest->second->last_use) oldest = it;
+        evict(oldest->first,oldest->second);
+    }
+    cursor.compiled = entry;
+    cursor.checked_epoch = pages.display_list_epoch();
+    ++list_compiles;
+}
+
+void Processor::mark_dirty(uint32_t r) {
+    register_change(r).apply(dirty);
 }
 
 bool Processor::write(uint32_t offset, uint32_t value) {
@@ -359,11 +681,15 @@ bool Processor::write(uint32_t offset, uint32_t value) {
     const uint32_t idx = offset >> 2;
     if (std::exchange(registers[idx], value) != value) mark_dirty(offset);
     if (feature_stats_enabled() && value) [[unlikely]] count_unused_write(idx, value);
+    write_side_effects(offset,value);
+    return true;
+}
+
+void Processor::write_side_effects(uint32_t offset, uint32_t value) {
     // These writes have side effects even if the register value did not change.
     if (offset == 0x288E0) clear_vertex_semantics(dirty, registers.data(), value);
     if (offset == 0x3F40 && value) sampled_clock = clock();
     if (offset == 0xC128 && (value & 0x40000000u)) push_interrupt(177);
-    return true;
 }
 
 void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
@@ -456,7 +782,11 @@ void Processor::store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode) {
 void Processor::writeback_memory(const Writeback &write) {
     if (!write.size) return;
     if (auto *memory = map(write.address, write.span())) {
-        if (write.occlusion) return store_occlusion(memory, write.data, write.mode);
+        if (write.occlusion) {
+            store_occlusion(memory, write.data, write.mode);
+            list_writes.store(true,std::memory_order_release);
+            return;
+        }
         uint64_t data = write.clock ? clock() : write.data;
         if (write.mode == 3) {
             data = __builtin_bswap64(data);
@@ -465,6 +795,7 @@ void Processor::writeback_memory(const Writeback &write) {
             uint32_t words[]{swapped(data, write.mode), swapped(data >> 32, write.mode)};
             memcpy(memory, words, write.size);
         }
+        list_writes.store(true,std::memory_order_release);
     }
 }
 
@@ -597,6 +928,57 @@ Result Processor::fail(const char *reason) {
     return Result::Fault;
 }
 
+Result Processor::draw(uint32_t op, uint32_t count, uint32_t initiator, uint32_t address,
+                       std::span<const uint8_t> immediate) {
+    if (op == 0x2E) {
+        const uint32_t words = index_type & 1 ? count : count/2+(count&1);
+        if (words != immediate.size()/4) return fail("immediate draw length");
+    }
+    if (predicated_out()) return Result::Busy;
+    last_draw = {op,registers[0x8958 / 4],count,instances,index_type,address};
+    if (op == 0x2D && (initiator & 64)) {
+        uint32_t offset = registers[0x28B28 / 4], filled = registers[0x28B2C / 4], stride = registers[0x28B30 / 4];
+        last_draw.count = stride && filled > offset ? (filled - offset) / stride : 0;
+    }
+    static const bool trace_draws = getenv("RECOMP_LATTE_DRAWS") != nullptr;
+    if (!draw_sink || trace_draws) last_draw.color = color_target(0);
+    last_draw.fetch = registers[0x28894 / 4] << 8;
+    last_draw.vertex = registers[0x28858 / 4] << 8;
+    last_draw.pixel = registers[0x28840 / 4] << 8;
+    draws++;
+    if (draw_sink && op == 0x2E) {
+        struct Reset { Draw &draw; ~Reset() { draw.immediate = {}; } } reset{last_draw};
+        last_draw.immediate = immediate;
+        draw_sink(*this);
+    } else if (draw_sink) draw_sink(*this);
+    if (trace_draws && draws <= 40) {
+        const Draw &d = last_draw;
+        fprintf(stderr, "Latte draw %llu primitive=%X count=%u target=%08X %ux%u "
+                "format=%X array=%u mask=%X DB=%08X FS=%08X/%X VS=%08X/%X PS=%08X/%X\n",
+                (unsigned long long)draws,
+                d.primitive, d.count, d.color.address, d.color.pitch, d.color.height,
+                d.color.format, d.color.array_mode, d.color.write_mask, read(0x28D0C),
+                d.fetch, read(0x28898), d.vertex, read(0x2885C), d.pixel, read(0x28844));
+    }
+    return Result::Busy;
+}
+
+Result Processor::call_ib(Cursor &cursor, uint32_t address, uint32_t words) {
+    if ((address & 3) || stack.size() >= 8) return fail("indirect buffer descriptor");
+    if (words > UINT32_MAX/4) return fail("indirect buffer size");
+    if (words && wait_for_writeback(address,words*4)) return Result::Waiting;
+    const auto *data = words ? map(address,words*4) : nullptr;
+    if (words && !data) return fail("unmapped indirect buffer");
+    cursor.pos += 4;
+    if (cursor.compiled) ++cursor.op_pos;
+    if (words) {
+        Cursor child{data,address,words,0};
+        lookup_display_list(child);
+        stack.push_back(child);
+    }
+    return Result::Busy;
+}
+
 Result Processor::packet(Cursor &cursor) {
     const uint8_t *p = cursor.data + size_t(cursor.pos) * 4;
     uint32_t header = word(p), type = header >> 30;
@@ -626,8 +1008,9 @@ Result Processor::packet(Cursor &cursor) {
         switch (op) {
         case 0x10: break; // NOP
         case 0x20: { // SET_PREDICATION, occlusion queries only
+            if (count != 2) return fail("unsupported query predicate");
             uint32_t predicate_op = (arg(1) >> 16) & 7;
-            if (count != 2 || predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
+            if (predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
             predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100), bool(arg(1) & 0x1000)};
             break;
         }
@@ -642,7 +1025,10 @@ Result Processor::packet(Cursor &cursor) {
             if (count != 2) return fail("CONTEXT_CONTROL length");
             mark_all_dirty();
             if (arg(0) >> 31) load_enable = arg(0);
-            if (arg(1) >> 31) shadow_enable = arg(1);
+            if (arg(1) >> 31) {
+                if (shadow_enable & ~arg(1) & 0xFF) list_writes = true;
+                shadow_enable = arg(1);
+            }
             break;
         case 0x2A: case 0x2F:
             if (count != 1) return fail("draw setup length");
@@ -650,53 +1036,18 @@ Result Processor::packet(Cursor &cursor) {
             else instances = std::max(1u, arg(0));
             break;
         case 0x27: case 0x2B: case 0x2D: case 0x2E: {
-            const bool immediate = op == 0x2E;
-            if (immediate) {
-                uint32_t words = index_type & 1 ? arg(0) : arg(0) / 2 + (arg(0) & 1);
-                if (count < 2 || words != count - 2) return fail("immediate draw length");
-            } else if (count != (op == 0x27 ? 5u : op == 0x2B ? 4u : 2u)) return fail("draw length");
-            if (predicated_out()) break;
-            last_draw = {op, registers[0x8958 / 4], immediate ? arg(0) : arg(count - 2), instances, index_type,
-                         op == 0x2D || immediate ? 0 : arg(op == 0x27 ? 1 : 0)};
-            if (op == 0x2D && (arg(1) & 64)) {
-                uint32_t offset = registers[0x28B28 / 4], filled = registers[0x28B2C / 4], stride = registers[0x28B30 / 4];
-                last_draw.count = stride && filled > offset ? (filled - offset) / stride : 0;
-            }
-            static const bool trace_draws = getenv("RECOMP_LATTE_DRAWS") != nullptr;
-            if (!draw_sink || trace_draws) last_draw.color = color_target(0);
-            last_draw.fetch = registers[0x28894 / 4] << 8;
-            last_draw.vertex = registers[0x28858 / 4] << 8;
-            last_draw.pixel = registers[0x28840 / 4] << 8;
-            draws++;
-            if (draw_sink && immediate) {
-                struct Reset { Draw &draw; ~Reset() { draw.immediate = {}; } } reset{last_draw};
-                last_draw.immediate = {p + 12, (count - 2) * 4};
-                draw_sink(*this);
-            } else if (draw_sink) draw_sink(*this);
-            if (trace_draws && draws <= 40) {
-                const Draw &d = last_draw;
-                fprintf(stderr, "Latte draw %llu primitive=%X count=%u target=%08X %ux%u "
-                        "format=%X array=%u mask=%X DB=%08X FS=%08X/%X VS=%08X/%X PS=%08X/%X\n",
-                        (unsigned long long)draws,
-                        d.primitive, d.count, d.color.address, d.color.pitch, d.color.height,
-                        d.color.format, d.color.array_mode, d.color.write_mask, read(0x28D0C),
-                        d.fetch, read(0x28898), d.vertex, read(0x2885C), d.pixel, read(0x28844));
+            if (op == 0x2E) {
+                if (count < 2) return fail("immediate draw length");
+                if (draw(op,arg(0),arg(1),0,{p+12,(count-2)*4}) == Result::Fault) return Result::Fault;
+            } else {
+                if (count != (op == 0x27 ? 5u : op == 0x2B ? 4u : 2u)) return fail("draw length");
+                draw(op,arg(count-2),arg(count-1),op == 0x2D ? 0 : arg(op == 0x27 ? 1 : 0),{});
             }
             break;
         }
-        case 0x32: {
-            if (count != 3 || arg(1) || (arg(0) & 3) || stack.size() >= 8)
-                return fail("indirect buffer descriptor");
-            uint32_t words = arg(2);
-            if (words > UINT32_MAX / 4) return fail("indirect buffer size");
-            if (!words) break;
-            const uint8_t *data = map(arg(0), words * 4);
-            if (!data) return fail("unmapped indirect buffer");
-            if (wait_for_writeback(arg(0),words*4)) return Result::Waiting;
-            cursor.pos += count + 1;
-            stack.push_back({data, arg(0), words, 0});
-            return Result::Busy;
-        }
+        case 0x32:
+            if (count != 3 || arg(1)) return fail("indirect buffer descriptor");
+            return call_ib(cursor,arg(0),arg(2));
         case 0x34: { // STRMOUT_BUFFER_UPDATE
             if (count != 5 || (arg(0) & ~0x307u)) return fail("stream-out update descriptor");
             uint32_t control = arg(0), slot = control >> 8, source = (control >> 1) & 3;
@@ -719,6 +1070,7 @@ Result Processor::packet(Cursor &cursor) {
                 publish_completed_writes();
                 uint32_t value = swapped(filled, arg(1) & 3);
                 memcpy(dst, &value, 4);
+                list_writes = true;
                 if (invalidate) invalidate(arg(1) & ~3u, 4);
             }
             if (source != 3) write(0x28ADC + slot * 16, offset);
@@ -753,6 +1105,7 @@ Result Processor::packet(Cursor &cursor) {
                 return Result::Waiting;
             }
             ++batch_epoch;
+            list_writes.store(true,std::memory_order_release);
             // CPU writes made before a wait ended precede the rest of the submission. A wait the
             // command processor did not block on may have ended long before it got here.
             if (std::exchange(waited,false)) set_current_submission(cp_id << 40 | ++started);
@@ -807,7 +1160,10 @@ Result Processor::packet(Cursor &cursor) {
         case 0x43:
             if (count != 4) return fail("SURFACE_SYNC length");
             // Only invalidate host-side UBO/geometry caches when shader, vertex, texture or stream caches sync.
-            if (arg(0) & 0x18C00000u) ++batch_epoch;
+            if (arg(0) & 0x18C00000u) {
+                ++batch_epoch;
+                list_writes.store(true,std::memory_order_release);
+            }
             if (invalidate && (arg(0) & (1u << 23)) && arg(1) && arg(2) < (1u << 24)) {
                 uint64_t size = uint64_t(arg(1)) << 8;
                 // GX2Invalidate(UniformBlock, 0, -1) flushes the shader and texture caches for
@@ -843,6 +1199,7 @@ Result Processor::packet(Cursor &cursor) {
                         }
                     }
                     store_occlusion(dst, sample, mode);
+                    list_writes = true;
                     if (invalidate) invalidate(address, kOcclusionSpan);
                 };
                 if (queue_occlusion && completed_work && submit_work) {
@@ -879,6 +1236,7 @@ Result Processor::packet(Cursor &cursor) {
                     memcpy(dst, &value, 8);
                     dst += 8;
                 }
+                list_writes = true;
                 if (invalidate) invalidate(address, 16);
             } else if (count != 1) return fail("unimplemented event write-back");
             if ((arg(0) & 63) == 0x1F) write(0x8490, read(0x8490) | 1);
@@ -915,6 +1273,7 @@ Result Processor::packet(Cursor &cursor) {
                 }
             }
             mark_all_dirty();
+            if ((shadow_enable & (1u << index)) && shadow_base[index] != base) list_writes = true;
             shadow_base[index] = base;
             const uint32_t shadow_bytes = bank.end - bank.start;
             shadow_host[index] = uint64_t(base) + shadow_bytes <= (1ull << 32) ? map(base, shadow_bytes) : nullptr;
@@ -972,6 +1331,87 @@ Result Processor::packet(Cursor &cursor) {
     return Result::Busy;
 }
 
+Result Processor::replay(Cursor &cursor, unsigned &budget) {
+    using Kind = CompiledDisplayList::Kind;
+    // A child can change the shadow, predicate or guest memory before its parent resumes.
+    if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
+    auto tracker = list_tracker.lock();
+    if (!cursor.compiled || !tracker || predicate.active || feature_stats_enabled() || overlaps_shadow(cursor)) {
+        cursor.compiled = nullptr;
+        return Result::Busy;
+    }
+    const auto &list = *cursor.compiled;
+    const auto epoch = tracker->pages.display_list_epoch();
+    if (cursor.checked_epoch != epoch) {
+        std::lock_guard guard(tracker->lock);
+        if (tracker->pages.range_max_dirty_epoch(cursor.address,cursor.words*4) > list.validated_epoch) {
+            cursor.compiled = nullptr;
+            return Result::Busy;
+        }
+        cursor.checked_epoch = epoch;
+    }
+    while (cursor.pos < cursor.words && budget) {
+        const auto &op = list.ops[cursor.op_pos];
+        --budget;
+        switch (op.kind) {
+        case Kind::Nop: break;
+        case Kind::WriteSingle: {
+            const auto &s = op.single;
+            if (std::exchange(registers[s.reg/4],s.value) != s.value) s.change.apply(dirty);
+            write_side_effects(s.reg,s.value);
+            break;
+        }
+        case Kind::WriteRange: {
+            const auto &range = op.range;
+            if (op.bank < 8 && (shadow_enable & (1u << op.bank))) {
+                const auto offset = range.reg-banks[op.bank].start;
+                if (!shadow_host[op.bank]) {
+                    // Partial mappings use the interpreter's range checks and fault reporting.
+                    cursor.compiled = nullptr;
+                    return packet(cursor);
+                }
+                copy_shadow(shadow_host[op.bank]+offset,list.source.data()+cursor.pos*4+8,range.count);
+            }
+            auto *dst = registers.data()+range.reg/4;
+            const auto *src = list.values.data()+range.values;
+            const auto *change = list.changes.data()+range.changes;
+            for (uint32_t i = 0; i < range.count; ++change) {
+                const uint32_t end = i+change->words;
+                uint32_t diff = 0;
+                for (; i < end; ++i) diff |= std::exchange(dst[i],src[i]) ^ src[i];
+                if (diff) change->apply(dirty);
+            }
+            if (range.reg <= 0x288E0 && 0x288E0-range.reg < range.count*4)
+                clear_vertex_semantics(dirty,registers.data(),registers[0x288E0/4]);
+            break;
+        }
+        case Kind::IndexType: index_type = op.value; break;
+        case Kind::Instances: instances = op.value; break;
+        case Kind::Draw: {
+            fault_header = op.header;
+            fault_address = cursor.address+cursor.pos*4;
+            const auto &d = op.draw;
+            std::span<const uint8_t> indices;
+            if (d.opcode == 0x2E) indices = {list.source.data()+cursor.pos*4+12,size_t(op.words-3)*4};
+            if (draw(d.opcode,d.count,d.initiator,d.address,indices) == Result::Fault) return Result::Fault;
+            cursor.pos += op.words;
+            ++cursor.op_pos;
+            // A draw can materialize StreamOut into commands that follow it.
+            if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
+                feature_stats_enabled()) return Result::Busy;
+            continue;
+        }
+        case Kind::CallIB:
+            fault_header = op.header;
+            fault_address = cursor.address+cursor.pos*4;
+            return call_ib(cursor,op.call.address,op.call.words);
+        }
+        cursor.pos += op.words;
+        ++cursor.op_pos;
+    }
+    return Result::Busy;
+}
+
 // Standalone callers have no outer submission boundary.
 Result Processor::pump(unsigned budget) {
     const Result result = run(budget);
@@ -983,6 +1423,7 @@ Result Processor::run(unsigned budget) {
     if (error) return Result::Fault;
     ++batch_epoch;
     publish_completed_writes();
+    if (display_lists && budget && !queue.empty()) sync_display_lists();
     struct SubmissionScope {
         ~SubmissionScope() { set_current_submission(0); }
     } scope;
@@ -995,6 +1436,12 @@ Result Processor::run(unsigned budget) {
         set_current_submission(cp_id << 40 | started);
         for (;;) {
             Cursor &cursor = stack.back();
+            if (cursor.compiled && cursor.pos < cursor.words && budget) {
+                const size_t depth = stack.size();
+                const auto result = replay(cursor,budget);
+                if (result != Result::Busy) return result;
+                if (stack.size() != depth || (cursor.compiled && cursor.pos < cursor.words && budget)) continue;
+            }
             const uint8_t *const base = cursor.data;
             uint32_t pos = cursor.pos;
             const uint32_t words = cursor.words;

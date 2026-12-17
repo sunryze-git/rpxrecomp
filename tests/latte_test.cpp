@@ -2,11 +2,14 @@
 #include "latte_cp.h"
 #include "latte_stats.h"
 #include "gx2_frame_stats.h"
+#include "gx2_texture_tracker.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
 using latte::Result;
+__thread uint8_t *ppc_mem;
+void ppc_no_process(const char *) { std::abort(); }
 namespace {
 void performance_overlay() {
     gx2::vk::FrameStats stats;
@@ -59,11 +62,14 @@ void performance_overlay() {
     assert(!sample.frames && !sample.count);
 }
 
-uint8_t ram[4096];
+alignas(4096) uint8_t ram[0x20000];
 unsigned map_calls;
 uint8_t *map(uint32_t address, uint32_t bytes) {
     ++map_calls;
-    return uint64_t(address) + bytes <= sizeof ram ? ram + address : nullptr;
+    return uint64_t(address) + bytes <= 4096 ? ram + address : nullptr;
+}
+uint8_t *list_map(uint32_t address, uint32_t bytes) {
+    return uint64_t(address)+bytes <= sizeof ram ? ram+address : nullptr;
 }
 uint64_t clock_value() { return 0x1122334455667788ull; }
 uint32_t load(uint32_t addr) {
@@ -79,6 +85,257 @@ uint32_t put(uint32_t addr, std::initializer_list<uint32_t> words) {
     }
     return words.size();
 }
+void submit(latte::Processor &cp, std::initializer_list<uint32_t> words) {
+    uint64_t stamp;
+    const auto count = put(0,words);
+    assert(cp.submit({ram,count*4},0x20200000,stamp));
+}
+
+struct ListFixture {
+    gx2::GuestPageTable pages;
+    gx2::WriteTracker writes{ram,&pages};
+    std::recursive_mutex lock;
+    std::shared_ptr<gx2::DisplayListTracker> tracker = std::make_shared<gx2::DisplayListTracker>(pages,writes,lock);
+    bool watched(uint32_t addr) const { return pages.range_has_flag(addr,1,gx2::PageKind::DisplayList); }
+};
+
+struct DrawSnapshot {
+    std::array<uint32_t,9> args;
+    std::vector<uint8_t> indices;
+    latte::Processor::DirtyState dirty;
+    bool operator==(const DrawSnapshot &) const = default;
+};
+std::vector<DrawSnapshot> draw_stream;
+void record_draw(latte::Processor &cp) {
+    const auto &d = cp.last_draw;
+    draw_stream.push_back({{d.opcode,d.primitive,d.count,d.instances,d.index_type,d.address,d.fetch,d.vertex,d.pixel},
+                           {d.immediate.begin(),d.immediate.end()},cp.dirty});
+    cp.dirty.attrib = cp.dirty.tex[0] = cp.dirty.sampler[0] = cp.dirty.ubo[0] = 0;
+    cp.dirty.cb = cp.dirty.blend = cp.dirty.ucp_mask = 0;
+    cp.dirty.vs_regs = cp.dirty.fs_prog = cp.dirty.viewport = cp.dirty.db = false;
+}
+
+void nested_lists(ListFixture &f) {
+    latte::Processor ref(list_map,clock_value,record_draw), cp(list_map,clock_value,record_draw);
+    cp.set_display_list_tracker(f.tracker);
+    auto n = put(0x7000,{
+        0x80000000, 0xC0001000,0, 0x8958/4,4, 0xC0017400,0x238,1,
+        0xC0002A00,0, 0xC0002F00,3, 0xC0032E00,3,2,0x00010002,0x00030000,
+        0xC0026800,(0xA400-0x8000)/4,3,5, 0xC0036900,16,1,2,3,
+        0xC0046A00,1022,1,2,3,4, 0xC0016B00,0,17, 0xC0026C00,31,1,2,
+        0xC0046D00,5,1,2,3,4, 0xC0026E00,2,5,6, 0xC0026F00,0,7,8,
+        0x10000+0x28380/4,9,10, 0xC0016900,0x238,1, 0xC0016900,0x10F,77,
+        0xC0042700,12,0x800,0,9,0, 0xC0032B00,0x400,0,6,0,
+        0x28B28/4,4, 0x28B2C/4,28, 0x28B30/4,2, 0xC0012D00,0,64,
+    });
+    for (uint32_t i = 6; i; --i)
+        n = put(i*4096,{0xC0012D00,i,2, 0xC0023200,(i+1)*4096,0,n, 0xC0012D00,20+i,2});
+    auto run = [&](latte::Processor &p, unsigned budget) {
+        draw_stream.clear();
+        submit(p,{0xC0023200,0x1000,0,n});
+        unsigned steps = 1;
+        while (p.run(budget) == Result::Busy) ++steps;
+        assert(!p.error && p.retired == p.submitted && p.last_draw.immediate.empty());
+        return std::pair{steps,draw_stream};
+    };
+    auto shadow = [](latte::Processor &p, uint32_t address) {
+        submit(p,{0xC0012800,0x80000002,0x80000002, 0xC0036100,address,0,0,0});
+        assert(p.run(10) == Result::Idle);
+    };
+    const auto scans = f.writes.scan_count();
+    for (unsigned pass = 0; pass < 5; ++pass) {
+        if (pass == 3) {
+            shadow(ref,0x10000);
+            shadow(cp,0x11000);
+        }
+        const unsigned budget = pass == 4 ? 1 : 1000;
+        const auto reference = run(ref,budget);
+        assert(reference == run(cp,budget) && reference.second.size() == 16);
+        assert(reference.second[6].indices.size() == 8 && reference.second[9].args[2] == 12);
+        assert(ref.dirty == cp.dirty && ref.draws == cp.draws);
+        for (uint32_t reg = 0; reg < 0x40000; reg += 4) assert(ref.reg(reg) == cp.reg(reg));
+        assert(!memcmp(ram+0x10000,ram+0x11000,4096));
+        assert(load(0x11040) == (pass >= 3 ? 1u : 0u));
+        assert(cp.display_list_compiles() == (pass ? 7u : 0u));
+        if (!pass) assert(!f.watched(0x1000) && f.writes.scan_count() == scans);
+        if (pass == 2) assert(cp.display_list_hits() == 7);
+    }
+    assert(cp.display_list_hits() == 21 && !cp.display_list_invalidations());
+    std::printf("latte_test: nested lists, %llu hits, %llu compiles, %llu invalidations\n",
+                (unsigned long long)cp.display_list_hits(),(unsigned long long)cp.display_list_compiles(),
+                (unsigned long long)cp.display_list_invalidations());
+    // An active shadow over the leaf must force interpretation even on a warm hit.
+    shadow(cp,0x7000);
+    run(cp,1000);
+    assert(cp.display_list_hits() == 27);
+    cp.reset();
+    assert(f.pages.tracked_static_ranges().empty());
+}
+
+void patched_lists(ListFixture &f) {
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const auto n = put(0x8FF8,{0x8958/4,4, 0xC0012D00,3,2});
+    auto run = [&] {
+        submit(cp,{0xC0023200,0x8FF8,0,n});
+        assert(cp.run(10) == Result::Idle);
+    };
+    run();
+    run();
+    assert(cp.display_list_compiles() == 1 && f.watched(0x8000) && f.watched(0x9000));
+    put(0x9100,{7});
+    run();
+    assert(!cp.display_list_invalidations() && cp.display_list_hits() == 1);
+    put(0x9004,{13});
+    run();
+    assert(cp.last_draw.count == 13 && cp.display_list_invalidations() == 1 && cp.display_list_compiles() == 2);
+    run();
+    put(0x8FFC,{5});
+    run();
+    assert(cp.last_draw.primitive == 5 && cp.display_list_invalidations() == 2);
+    assert(!f.watched(0x8000) && !f.watched(0x9000) && f.pages.is_dynamic(0x9000));
+    const auto scans = f.writes.scan_count();
+    for (uint32_t i = 0; i < 20; ++i) {
+        put(0x9004,{i});
+        run();
+        assert(cp.last_draw.count == i);
+    }
+    assert(f.writes.scan_count() == scans && cp.display_list_compiles() == 2);
+    std::printf("latte_test: patched list, %llu hits, %llu compiles, %llu invalidations\n",
+                (unsigned long long)cp.display_list_hits(),(unsigned long long)cp.display_list_compiles(),
+                (unsigned long long)cp.display_list_invalidations());
+    f.pages.reset_dynamic(0x8000,8192);
+    // A list that changes on every call must never arm a watch in the first place.
+    for (uint32_t i = 0; i < 10; ++i) {
+        put(0x9004,{i});
+        run();
+        assert(!f.watched(0x9000) && cp.last_draw.count == i);
+    }
+}
+
+void suspended_lists(ListFixture &f) {
+    static uint64_t submitted, completed;
+    latte::Processor cp(list_map,clock_value,nullptr,nullptr,nullptr,nullptr,
+                        [](bool) { return ++submitted; },[] { return completed; });
+    cp.set_display_list_tracker(f.tracker);
+    const auto leaf = put(0xB000,{0xC0012D00,2,2});
+    const auto n = put(0xA000,{0xC0012D00,1,2, 0xC0023200,0xB000,0,leaf, 0xC0012D00,3,2});
+    for (unsigned i = 0; i < 3; ++i) {
+        submit(cp,{0xC0023200,0xA000,0,n});
+        assert(cp.run(20) == Result::Idle);
+    }
+    assert(cp.draws == 9 && cp.display_list_hits() == 2);
+    submit(cp,{0xC0033D00,0xB006,0x40000,17,0, 0xC0023200,0xA000,0,n});
+    assert(cp.run(20) == Result::Waiting && cp.draws == 10 && cp.last_draw.count == 1);
+    assert(cp.run(20) == Result::Waiting && cp.draws == 10);
+    completed = submitted;
+    assert(cp.run(2) == Result::Busy && cp.draws == 11 && cp.last_draw.count == 17);
+    put(0xA020,{33});
+    assert(cp.run(20) == Result::Idle && cp.draws == 12 && cp.last_draw.count == 33);
+    submit(cp,{0xC0023200,0xA000,0,n});
+    assert(cp.run(20) == Result::Idle && cp.display_list_invalidations() == 2);
+}
+
+void published_lists(ListFixture &f) {
+    static gx2::WriteTracker *publisher;
+    latte::Processor cp(list_map,clock_value,[](latte::Processor &p) {
+        if (publisher && p.last_draw.count == 1) {
+            put(0xD010,{19});
+            publisher->publish({0xD010,4});
+        }
+    });
+    cp.set_display_list_tracker(f.tracker);
+    const auto n = put(0xD000,{0xC0012D00,1,2, 0xC0012D00,2,2});
+    auto run = [&] {
+        submit(cp,{0xC0023200,0xD000,0,n});
+        assert(cp.run(20) == Result::Idle);
+    };
+    run();
+    run();
+    publisher = &f.writes;
+    run();
+    publisher = nullptr;
+    assert(cp.draws == 6 && cp.last_draw.count == 19 && cp.display_list_hits() == 1);
+    run();
+    assert(cp.display_list_invalidations() == 1 && cp.last_draw.count == 19);
+    // A synchronous CP write can also patch a later call within the same sweep.
+    submit(cp,{0xC0033D00,0xD012,0x40000,23,0, 0xC0023200,0xD000,0,n});
+    assert(cp.run(20) == Result::Idle && cp.last_draw.count == 23 && cp.display_list_invalidations() == 2);
+    assert(!f.watched(0xD000));
+}
+
+void list_bypasses(ListFixture &f) {
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const auto n = put(0xF000,{0xC0012D00,7,2});
+    auto run = [&] {
+        submit(cp,{0xC0023200,0xF000,0,n});
+        assert(cp.run(20) == Result::Idle && cp.last_draw.count == 7);
+    };
+    run();
+    run();
+    assert(cp.display_list_compiles() == 1);
+    latte::track_registers.store(true);
+    run();
+    latte::track_registers.store(false);
+    submit(cp,{0xC0012000,0,0x10100});
+    assert(cp.run(20) == Result::Idle);
+    run();
+    assert(!cp.display_list_hits() && cp.draws == 4);
+    submit(cp,{0xC0012000,0,0});
+    assert(cp.run(20) == Result::Idle);
+    run();
+    assert(cp.display_list_hits() == 1);
+    put(0xF000,{0xC0026900,0,1});
+    submit(cp,{0xC0023200,0xF000,0,n});
+    assert(cp.run(20) == Result::Fault && cp.fault_address == 0xF000 && !f.watched(0xF000));
+}
+
+void volatile_lists(ListFixture &f) {
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const auto wait = put(0xC000,{0xC0012D00,3,2, 0xC0053C00,0x13,0xE002,0,1,1,1, 0xC0012D00,5,2});
+    const auto sync = put(0xC100,{0xC0034300,0,1,1,1});
+    const auto event = put(0xC200,{0xC0004600,0x16});
+    const auto pred = put(0xC300,{0xC0012000,0,0});
+    for (unsigned i = 0; i < 4; ++i) {
+        put(0xE000,{0});
+        submit(cp,{0xC0023200,0xC000,0,wait, 0xC0023200,0xC100,0,sync,
+                   0xC0023200,0xC200,0,event, 0xC0023200,0xC300,0,pred});
+        assert(cp.run(100) == Result::Waiting && cp.draws == 2*i+1);
+        put(0xE000,{1});
+        assert(cp.run(100) == Result::Idle && cp.draws == 2*i+2 && cp.syncs == i+1 && cp.events == i+1);
+    }
+    assert(!cp.display_list_compiles() && !f.watched(0xC000));
+}
+
+void display_list_cache() {
+    ListFixture f;
+    f.writes.publish({4095,2});
+    assert(f.pages.page_dirty_epoch(0) && f.pages.page_dirty_epoch(4096) == f.writes.current_epoch());
+    if (!latte::feature_stats_enabled() && !std::getenv("RECOMP_LATTE_PACKETS") && f.writes.track({0x1000,4})) {
+        f.writes.untrack({0x1000,4});
+        nested_lists(f);
+        patched_lists(f);
+        suspended_lists(f);
+        assert(f.pages.tracked_static_ranges().empty());
+        published_lists(f);
+        list_bypasses(f);
+        volatile_lists(f);
+    }
+    f.writes.close();
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    for (unsigned i : {1,1,1,5}) {
+        put(0xD000,{0xC0012D00,i,2});
+        submit(cp,{0xC0023200,0xD000,0,3});
+        assert(cp.run(20) == Result::Idle && cp.last_draw.count == i && !cp.display_list_compiles());
+    }
+    const auto epoch = f.writes.current_epoch();
+    f.writes.publish({0xD000,4});
+    assert(f.pages.page_dirty_epoch(0xD000) > epoch);
+}
+
 void register_side_effects() {
     latte::Processor cp(map, clock_value);
     cp.write(0x288E0, 1);
@@ -506,6 +763,7 @@ void unsupported_feature_totals() {
 
 int main() {
     assert(latte::feature_stats_enabled() == (std::getenv("RECOMP_LATTE_STATS") != nullptr));
+    display_list_cache();
     dirty_registers();
     performance_overlay();
     register_side_effects();

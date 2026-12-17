@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -315,6 +316,7 @@ public:
 #endif
     }
     bool sync_tracked_static_pages();
+    void publish(TextureSpan span);
     void close() {
 #ifdef __linux__
         if (pagemap >= 0) {
@@ -552,9 +554,12 @@ public:
 };
 #else
 class WriteTracker {
+    GuestPageTable *table;
+    uint64_t generation{};
 public:
     enum class Dirty { Clean, Edges, Image };
-    explicit WriteTracker(uint8_t * = nullptr, GuestPageTable * = nullptr) {}
+    explicit WriteTracker(uint8_t * = nullptr, GuestPageTable *table = nullptr) : table(table) {}
+    void publish(TextureSpan span);
     bool is_available() const { return false; }
     bool sync_tracked_static_pages() { return false; }
     void close() {}
@@ -562,7 +567,7 @@ public:
     void untrack(TextureSpan) {}
     bool unprotect(TextureSpan) { return false; }
     uint64_t page_epoch(uint32_t) const { return 0; }
-    uint64_t current_epoch() const { return 0; }
+    uint64_t current_epoch() const { return generation; }
     uint64_t scan_count() const { return 0; }
     std::span<uint8_t> baseline_pages() { return {}; }
     size_t next_written_page(size_t, size_t last, uint64_t) const { return last; }
@@ -576,6 +581,20 @@ public:
     }
 };
 #endif
+
+// Explicit publications and hardware scans must advance the same clock.
+inline void WriteTracker::publish(TextureSpan span) {
+    if (!table || !span.size) return;
+    const uint64_t end = uint64_t(span.addr)+span.size;
+    table->mark_dirty_pages(span.addr/kBlockBytes,(end+kBlockBytes-1)/kBlockBytes,++generation);
+}
+
+// The renderer owns the binding. CP lookups share its lock with guest invalidations.
+struct DisplayListTracker {
+    GuestPageTable &pages;
+    WriteTracker &writes;
+    std::recursive_mutex &lock;
+};
 
 inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base, TextureSpan mips,
                                           std::array<uint64_t,2> &seen) {

@@ -9,6 +9,8 @@
 
 namespace gx2 {
 
+struct DisplayListTracker;
+
 struct Surface {
     be32 dim, width, height, depth, mip_levels, format, aa, use;
     be32 image_size, image, mipmap_size, mipmaps;
@@ -219,6 +221,7 @@ struct Backend {
     virtual ~Backend() = default;
     virtual void prepare_shutdown() {}
     virtual void prepare_startup() {}
+    virtual std::weak_ptr<DisplayListTracker> display_list_tracker() { return {}; }
     virtual void draw(const State &state, uint32_t mode, uint32_t count, uint32_t index_type, uint32_t indices,
                       uint32_t offset, uint32_t instances, std::span<const uint8_t> immediate = {}) = 0;
     virtual void clear_color(uint32_t buffer, const float rgba[4]) = 0;
@@ -228,7 +231,7 @@ struct Backend {
                               uint32_t dst_level, uint32_t dst_slice) = 0;
     virtual void invalidate(uint32_t mode, uint32_t addr, uint32_t size) = 0;
     virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture,0,UINT32_MAX); }
-    virtual void begin_batch() {}
+    virtual void begin_batch(bool = false) {}
     virtual void end_batch() {}
     virtual void bump_batch() {}
     // The command processor's current submission draws for the first time.

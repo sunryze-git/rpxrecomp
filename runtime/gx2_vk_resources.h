@@ -234,6 +234,7 @@ class Resources {
     };
     GuestPageTable page_table;
     WriteTracker writes;
+    std::shared_ptr<DisplayListTracker> display_lists;
     struct StreamOutBuffer {
         std::shared_ptr<TransferBuffer> storage;
         VkDeviceAddress address{};
@@ -550,6 +551,11 @@ public:
                      bool allow_swizzle = true);
     ~Resources();
     void detach_watches();
+    std::weak_ptr<DisplayListTracker> display_list_tracker(std::recursive_mutex &lock) {
+        if (!display_lists && writes.is_available())
+            display_lists = std::make_shared<DisplayListTracker>(page_table,writes,lock);
+        return display_lists;
+    }
     TextureView color(const Surface &, uint32_t mip = 0, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
     BorrowedView color_fast(const Surface &, uint32_t mip = 0, uint32_t layer = 0, void (*consume_fn)(void *) = nullptr, void *consume_ctx = nullptr, bool discard_reload = false);
     TextureView depth(const Surface &, uint32_t layer = 0, const std::function<void()> &consume = {}, bool discard_reload = false);
@@ -612,9 +618,9 @@ public:
     GuestPageTable &guest_page_table() { return page_table; }
     struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans; };
     GeometryStats geometry_stats() const { return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count()}; }
-    void begin_batch() {
+    void begin_batch(bool pages_synced = false) {
         batch_epoch = next_batch_epoch++;
-        static_pages_synced = writes.sync_tracked_static_pages();
+        static_pages_synced = pages_synced || writes.sync_tracked_static_pages();
     }
     void end_batch() { batch_epoch = 0; }
     void bump_batch() { if (batch_epoch) begin_batch(); }
