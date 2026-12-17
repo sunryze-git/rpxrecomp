@@ -180,7 +180,7 @@ QVariantList Preferences::adapters() const {
 
 // CAFE_UI_FAKE_PAIRING=<state 1 to 6> stands in for the host, to look at the pairing panel without a GamePad.
 bool Preferences::pair(int seconds) {
-    if (qEnvironmentVariableIsSet("CAFE_UI_FAKE_PAIRING")) return seconds > 0;
+    if (qEnvironmentVariableIntValue("CAFE_UI_FAKE_PAIRING")) return seconds > 0;
     return host && host->gamepad_pair && host->gamepad_pair(host->user, seconds);
 }
 

@@ -237,4 +237,21 @@ int main() {
     sent.clear();
     prefs.resend();
     assert((sent == std::vector<std::string>{"adapter wlan1", "barista 2"}));
+
+    // CAFE_UI_FAKE_PAIRING stands in for the host only with a state 1 to 6; empty or 0 is off.
+    static int asked = -1;
+    host.gamepad_pair = [](void *, int seconds) {
+        asked = seconds;
+        return 0;
+    };
+    host.gamepad_pairing = [](void *, CafeUiPairing *out) { *out = {.state = 4}; };
+    for (const char *off : {"", "0"}) {
+        qputenv("CAFE_UI_FAKE_PAIRING", off);
+        asked = -1;
+        assert(!prefs.pair(600) && asked == 600 && prefs.pairing()["state"].toInt() == 4);
+    }
+    qputenv("CAFE_UI_FAKE_PAIRING", "2");
+    asked = -1;
+    assert(prefs.pair(600) && asked == -1 && prefs.pairing()["code"].toString() == "0123");
+    qunsetenv("CAFE_UI_FAKE_PAIRING");
 }
