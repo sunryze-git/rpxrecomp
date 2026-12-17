@@ -283,7 +283,110 @@ void test_pairing() {
     CHECK(config.find("wpa_psk=" + psk + "\n") != std::string::npos);
     CHECK(config.find("ctrl_interface") == std::string::npos);
     CHECK(hostapd_config("wlp9s0", pairing, 6).find("hw_mode=g\n") != std::string::npos);
-    CHECK(redact("wpa_psk=" + psk, psk) == "[line withheld]" && redact("plain", psk) == "plain");
+    CHECK(redact("wpa_psk=" + psk, {psk}) == "[line withheld]" && redact("plain", {psk}) == "plain");
+    CHECK(redact("WPS: PIN 22325678", {psk, "22325678", "2232"}) == "[line withheld]");
+    CHECK(redact("code 2232", {psk, "22325678", "2232"}) == "[line withheld]");
+    CHECK(redact("plain", {psk, "", "2232"}) == "plain");
+}
+
+// Barista's pairing: core/drh/pairing.cpp and backend_linux.cpp (BuildWpsPin, WritePairingHostapdConfig,
+// WritePairingCredentialsBlob).
+void test_pairing_mode() {
+    using namespace drh_radio;
+    const Mac ap{0xf8, 0x54, 0xf6, 0x7a, 0x5c, 0xae};
+    CHECK(pairing_code(ap) == "2232");
+    CHECK(pairing_code({0, 0, 0, 0, 0, 0x1e}) == "0132");
+    CHECK(pairing_code({0, 0, 0, 0, 0, 0xff}) == "3333");
+    CHECK(wps_pin("0132") == "01325678");
+    CHECK(wps_checksum_pin("12345678") == "12345670");
+    CHECK(wps_checksum_pin("01325678") == "01325676");
+    CHECK(runtime_ssid(ap) == "WiiUf854f67a5cae");
+    CHECK(pairing_ssid(ap, "2232") == "WiiUf854f67a5caf854f67a5cae_STA1");
+    CHECK(pairing_ssid(ap, "2232").size() == 32);
+    CHECK(pairing_ssid(ap, "0000") == "WiiUf854f67a5c0f854f67a5c00_STA1");
+
+    const std::string psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const Pairing pairing{ap, runtime_ssid(ap), psk, 36};
+    std::string config = pairing_hostapd_config("wlp9s0", pairing, 36, "/run/x/cred.bin", "/run/x/ctrl");
+    CHECK(config.find("interface=wlp9s0\n") == 0);
+    for (const char *setting : {
+             "driver=nl80211\n", "logger_stdout=-1\n", "logger_stdout_level=0\n", "ctrl_interface=/run/x/ctrl\n",
+             "bssid=f8:54:f6:7a:5c:ae\n", "hw_mode=a\n", "channel=36\n", "beacon_int=100\n", "dtim_period=3\n",
+             "macaddr_acl=0\n", "auth_algs=3\n", "wmm_enabled=1\n", "uapsd_advertisement_enabled=1\n",
+             "wmm_ac_be_acm=0\n", "wmm_ac_be_aifs=2\n", "wmm_ac_be_cwmin=4\n", "wmm_ac_be_cwmax=5\n",
+             "wmm_ac_be_txop_limit=47\n", "wmm_ac_bk_acm=0\n", "wmm_ac_bk_aifs=7\n", "wmm_ac_bk_cwmin=4\n",
+             "wmm_ac_bk_cwmax=10\n", "wmm_ac_bk_txop_limit=0\n", "wmm_ac_vi_acm=0\n", "wmm_ac_vi_aifs=3\n",
+             "wmm_ac_vi_cwmin=4\n", "wmm_ac_vi_cwmax=5\n", "wmm_ac_vi_txop_limit=94\n", "wmm_ac_vo_acm=0\n",
+             "wmm_ac_vo_aifs=3\n", "wmm_ac_vo_cwmin=4\n", "wmm_ac_vo_cwmax=5\n", "wmm_ac_vo_txop_limit=47\n",
+             "ieee80211n=1\n", "ssid=WiiUf854f67a5caf854f67a5cae_STA1\n", "ieee8021x=1\n", "eapol_version=1\n",
+             "eap_server=1\n", "wps_state=2\n", "skip_cred_build=1\n", "extra_cred=/run/x/cred.bin\n",
+             "wps_cred_processing=1\n", "uuid=22210203-0405-0607-0809-0a0b0c0d0e0f\n", "manufacturer=Broadcom\n",
+             "model_name=SoftAP\n", "model_number=0\n", "serial_number=0\n", "device_type=6-a4c0e1f4-1\n",
+             "device_name=WiiUf854f67a5cae\n", "os_version=80000000\n", "config_methods=label push_button\n",
+             "vendor_elements=dd0800904c0700513206dd09001018020100040000\n"})
+        CHECK(config.find(setting) != std::string::npos);
+    CHECK(config.find("ignore_broadcast_ssid") == std::string::npos);
+    CHECK(config.find(psk) == std::string::npos && config.find("wpa") == std::string::npos);
+    CHECK(pairing_hostapd_config("wlp9s0", pairing, 6, "/c", "/d").find("hw_mode=g\nchannel=6\n") != std::string::npos);
+
+    std::vector<uint8_t> expected{0x10, 0x0e, 0x00, 0x73,
+                                  0x10, 0x26, 0x00, 0x01, 0x01,
+                                  0x10, 0x45, 0x00, 0x10};
+    for (char c : runtime_ssid(ap)) expected.push_back(uint8_t(c));
+    expected.insert(expected.end(), {0x10, 0x03, 0x00, 0x02, 0x00, 0x20, 0x10, 0x0f, 0x00, 0x02, 0x00, 0x08, 0x10, 0x27, 0x00, 0x40});
+    for (char c : psk) expected.push_back(uint8_t(c));
+    expected.insert(expected.end(), {0x10, 0x20, 0x00, 0x06, 0xf8, 0x54, 0xf6, 0x7a, 0x5c, 0xae});
+    CHECK(credential_blob(pairing) == expected);
+
+    const uint8_t bytes[] = {0x00, 0x0f, 0xa5, 0xff};
+    CHECK(hex_text(bytes, sizeof bytes) == "000fa5ff");
+}
+
+void test_save_pairing() {
+    using namespace drh_radio;
+    const Mac ap{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, pad{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, other{0x34, 0, 0, 0, 0, 1};
+    const std::string psk(64, 'b');
+    const std::string previous = "ap_mac=02:11:22:33:44:55\nssid=WiiU021122334455\npsk=" + psk +
+        "\nchannel=149\ngamepad_mac=AA:BB:CC:DD:EE:FF\ngamepad_mac=bogus\ngamepad_name_aa:bb:cc:dd:ee:ff=Pad\nnote";
+    Pairing loaded;
+    CHECK(!parse_pairing(previous, loaded));
+    std::string text = serialize_pairing(previous, loaded, {pad, other, other});
+    CHECK(text == "gamepad_name_aa:bb:cc:dd:ee:ff=Pad\nnote\nap_mac=02:11:22:33:44:55\nssid=WiiU021122334455\npsk=" + psk +
+                      "\nchannel=149\ngamepad_mac=aa:bb:cc:dd:ee:ff\ngamepad_mac=34:00:00:00:00:01\n");
+    Pairing read;
+    CHECK(!parse_pairing(text, read));
+    CHECK(read.ap_mac == ap && read.ssid == loaded.ssid && read.psk == psk && read.channel == 149);
+
+    // A fresh pairing with no file before it.
+    const Pairing fresh{pad, runtime_ssid(pad), std::string(64, 'c'), 36};
+    text = serialize_pairing("", fresh, {other});
+    CHECK(text == "ap_mac=aa:bb:cc:dd:ee:ff\nssid=WiiUaabbccddeeff\npsk=" + std::string(64, 'c') + "\nchannel=36\ngamepad_mac=34:00:00:00:00:01\n");
+    CHECK(!parse_pairing(text, read) && read.ap_mac == pad);
+    CHECK(serialize_pairing("", fresh, {}).find("gamepad_mac") == std::string::npos);
+}
+
+void test_commands() {
+    using namespace drh_radio;
+    CHECK(parse_command("pair 600").kind == Command::Pair && parse_command("pair 600").seconds == 600);
+    CHECK(parse_command("pair 1").kind == Command::Pair && parse_command("pair 3600").seconds == 3600);
+    CHECK(parse_command("pair 0").kind == Command::None);
+    CHECK(parse_command("pair 3601").kind == Command::None);
+    CHECK(parse_command("pair 60x").kind == Command::None);
+    CHECK(parse_command("pair").kind == Command::None);
+    CHECK(parse_command("pair-stop").kind == Command::PairStop);
+    CHECK(parse_command("pair-stop now").kind == Command::None);
+    CHECK(parse_command("hello").kind == Command::None);
+    CHECK(parse_command("").kind == Command::None);
+
+    CHECK(pairing_event("wlp9s0: WPS-SUCCESS").kind == PairingEvent::Success);
+    auto enrollee = pairing_event("wlp9s0: WPS-REG-SUCCESS aa:bb:cc:dd:ee:ff 12345678-9abc-def0-1234-56789abcdef0");
+    CHECK(enrollee.kind == PairingEvent::Enrollee && enrollee.mac && mac_text(*enrollee.mac) == "aa:bb:cc:dd:ee:ff");
+    enrollee = pairing_event("wlp9s0: AP-STA-CONNECTED aa:bb:cc:dd:ee:01");
+    CHECK(enrollee.kind == PairingEvent::Enrollee && enrollee.mac && mac_text(*enrollee.mac) == "aa:bb:cc:dd:ee:01");
+    CHECK(!pairing_event("wlp9s0: AP-STA-CONNECTED").mac);
+    CHECK(pairing_event("wlp9s0: AP-DISABLED").kind == PairingEvent::Disabled);
+    CHECK(pairing_event("wlp9s0: WPS-FAIL msg=8 config_error=18").kind == PairingEvent::None);
+    CHECK(pairing_event("wlp9s0: AP-STA-DISCONNECTED aa:bb:cc:dd:ee:ff").kind == PairingEvent::None);
 }
 
 void test_hostapd() {
@@ -410,6 +513,9 @@ int main(int argc, char **argv) {
     test_protocol();
     test_arguments();
     test_pairing();
+    test_pairing_mode();
+    test_save_pairing();
+    test_commands();
     test_hostapd();
     test_dhcp();
     test_radiotap();

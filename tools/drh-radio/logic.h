@@ -1,8 +1,8 @@
-// Pure parts of the privileged radio helper: arguments, the saved pairing, the hostapd runtime
-// config and event parsing, channel checks and DHCP replies. No system state is touched here.
+// Pure parts of the privileged radio helper: arguments, the saved pairing, the hostapd runtime and pairing
+// configs and event parsing, channel checks and DHCP replies. No system state is touched here.
 //
 // Adapted from Barista (https://github.com/BetaZay/Barista), GPLv2: core/drh/server/backend_linux.cpp,
-// hostapd_startup.h, wifi_capabilities.cpp, core/drh/mac_address.cpp.
+// hostapd_startup.h, wifi_capabilities.cpp, core/drh/mac_address.cpp, core/drh/pairing.cpp.
 #pragma once
 #include <algorithm>
 #include <arpa/inet.h>
@@ -71,6 +71,12 @@ inline std::optional<std::string> parse_args(int argc, char **argv, Options &out
     return std::nullopt;
 }
 
+inline std::string lower(std::string_view text) {
+    std::string out(text);
+    std::ranges::transform(out, out.begin(), [](unsigned char c) { return std::tolower(c); });
+    return out;
+}
+
 using Mac = std::array<uint8_t, 6>;
 
 inline std::optional<Mac> parse_mac(std::string_view text) {
@@ -90,12 +96,26 @@ inline std::string mac_text(const Mac &mac) {
     return text;
 }
 
+inline std::string hex_text(const uint8_t *data, size_t size) {
+    std::string out;
+    for (size_t i = 0; i < size; ++i) {
+        char pair[3];
+        snprintf(pair, sizeof pair, "%02x", data[i]);
+        out += pair;
+    }
+    return out;
+}
+
+inline std::string runtime_ssid(const Mac &ap_mac) { return "WiiU" + hex_text(ap_mac.data(), ap_mac.size()); }
+
 // Barista's credentials.conf: key=value lines (ap_mac, ssid, psk, channel, gamepad_mac, gamepad_name_*).
 struct Pairing {
     Mac ap_mac{};
     std::string ssid, psk;
     int channel = 0;
 };
+
+constexpr std::string_view kNoPairing = "no saved pairing";
 
 inline std::optional<std::string> parse_pairing(std::string_view text, Pairing &out) {
     std::string mac, ssid, psk;
@@ -118,10 +138,8 @@ inline std::optional<std::string> parse_pairing(std::string_view text, Pairing &
         }
     }
     auto parsed = parse_mac(mac);
-    if (!parsed) return "no saved pairing";
-    char name[17];
-    snprintf(name, sizeof name, "WiiU%02x%02x%02x%02x%02x%02x", (*parsed)[0], (*parsed)[1], (*parsed)[2], (*parsed)[3], (*parsed)[4], (*parsed)[5]);
-    if (ssid != name || psk.size() != 64 || !std::ranges::all_of(psk, [](unsigned char c) { return std::isxdigit(c); }) || channel <= 0)
+    if (!parsed) return std::string(kNoPairing);
+    if (ssid != runtime_ssid(*parsed) || psk.size() != 64 || !std::ranges::all_of(psk, [](unsigned char c) { return std::isxdigit(c); }) || channel <= 0)
         return "saved pairing is incomplete";
     out = {*parsed, std::move(ssid), std::move(psk), channel};
     return std::nullopt;
@@ -141,8 +159,145 @@ inline std::string hostapd_config(const std::string &interface, const Pairing &p
     return config;
 }
 
-inline std::string redact(std::string line, std::string_view secret) {
-    if (!secret.empty() && line.find(secret) != std::string::npos) return "[line withheld]";
+// The new credentials.conf: the previous file's other keys (gamepad_name_*), then the pairing and every
+// GamePad paired with it.
+inline std::string serialize_pairing(std::string_view previous, const Pairing &pairing, const std::vector<Mac> &gamepads) {
+    std::string out;
+    std::vector<Mac> pads;
+    auto add = [&](const Mac &mac) {
+        if (std::ranges::find(pads, mac) == pads.end()) pads.push_back(mac);
+    };
+    for (size_t pos = 0; pos < previous.size();) {
+        size_t end = previous.find('\n', pos);
+        if (end == std::string_view::npos) end = previous.size();
+        std::string_view line = previous.substr(pos, end - pos);
+        pos = end + 1;
+        std::string_view key = line.substr(0, line.find('='));
+        if (key == "gamepad_mac") {
+            if (auto mac = parse_mac(lower(line.substr(key.size() + 1)))) add(*mac);
+        } else if (!line.empty() && key != "ap_mac" && key != "ssid" && key != "psk" && key != "channel") {
+            out.append(line);
+            out += '\n';
+        }
+    }
+    for (const Mac &mac : gamepads) add(mac);
+    out += "ap_mac=" + mac_text(pairing.ap_mac) + "\nssid=" + pairing.ssid + "\npsk=" + pairing.psk +
+        "\nchannel=" + std::to_string(pairing.channel) + "\n";
+    for (const Mac &mac : pads) out += "gamepad_mac=" + mac_text(mac) + "\n";
+    return out;
+}
+
+// The four symbols (0..3) the guest's CCRSysGetPincode derives from the DRH MAC, highest bits first.
+inline std::string pairing_code(const Mac &ap_mac) {
+    const uint8_t b = ap_mac[5];
+    return {char('0' + (b >> 6 & 3)), char('0' + (b >> 4 & 3)), char('0' + (b >> 2 & 3)), char('0' + (b & 3))};
+}
+
+inline std::string wps_pin(std::string_view code) { return std::string(code) + "5678"; }
+
+// The standard WPS checksum in place of the eighth digit, Barista's fallback when hostapd refuses the PIN.
+inline std::string wps_checksum_pin(std::string_view pin) {
+    unsigned accum = 0, value = 0;
+    std::from_chars(pin.data(), pin.data() + 7, value);
+    for (; value; value /= 10) {
+        accum += 3 * (value % 10);
+        value /= 10;
+        accum += value % 10;
+    }
+    return std::string(pin.substr(0, 7)) + char('0' + (10 - accum % 10) % 10);
+}
+
+// WiiU<mac11><mac12>_STA1, where mac12 is the AP MAC with the code packed into its last byte.
+inline std::string pairing_ssid(const Mac &ap_mac, std::string_view code) {
+    Mac code_mac = ap_mac;
+    code_mac[5] = uint8_t((code[0] - '0') << 6 | (code[1] - '0') << 4 | (code[2] - '0') << 2 | (code[3] - '0'));
+    const std::string hex = hex_text(code_mac.data(), code_mac.size());
+    return "WiiU" + hex.substr(0, 11) + hex + "_STA1";
+}
+
+// Barista's WritePairingHostapdConfig: an open WPS registrar on the AP's BSSID that hands out the runtime
+// credentials from `credential_path`. The vendor elements match the console's pairing beacon.
+inline std::string pairing_hostapd_config(const std::string &interface, const Pairing &pairing, int channel,
+                                          const std::string &credential_path, const std::string &control_dir) {
+    return "interface=" + interface + "\n"
+        "driver=nl80211\nlogger_stdout=-1\nlogger_stdout_level=0\n"
+        "ctrl_interface=" + control_dir + "\n"
+        "bssid=" + mac_text(pairing.ap_mac) + "\n"
+        "hw_mode=" + (channel > 14 ? "a" : "g") + "\n"
+        "channel=" + std::to_string(channel) + "\n"
+        "beacon_int=100\ndtim_period=3\nmacaddr_acl=0\nauth_algs=3\nwmm_enabled=1\nuapsd_advertisement_enabled=1\n"
+        "wmm_ac_be_acm=0\nwmm_ac_be_aifs=2\nwmm_ac_be_cwmin=4\nwmm_ac_be_cwmax=5\nwmm_ac_be_txop_limit=47\n"
+        "wmm_ac_bk_acm=0\nwmm_ac_bk_aifs=7\nwmm_ac_bk_cwmin=4\nwmm_ac_bk_cwmax=10\nwmm_ac_bk_txop_limit=0\n"
+        "wmm_ac_vi_acm=0\nwmm_ac_vi_aifs=3\nwmm_ac_vi_cwmin=4\nwmm_ac_vi_cwmax=5\nwmm_ac_vi_txop_limit=94\n"
+        "wmm_ac_vo_acm=0\nwmm_ac_vo_aifs=3\nwmm_ac_vo_cwmin=4\nwmm_ac_vo_cwmax=5\nwmm_ac_vo_txop_limit=47\n"
+        "ieee80211n=1\n"
+        "ssid=" + pairing_ssid(pairing.ap_mac, pairing_code(pairing.ap_mac)) + "\n"
+        "ieee8021x=1\neapol_version=1\neap_server=1\nwps_state=2\nskip_cred_build=1\n"
+        "extra_cred=" + credential_path + "\n"
+        "wps_cred_processing=1\nuuid=22210203-0405-0607-0809-0a0b0c0d0e0f\n"
+        "manufacturer=Broadcom\nmodel_name=SoftAP\nmodel_number=0\nserial_number=0\ndevice_type=6-a4c0e1f4-1\n"
+        "device_name=" + runtime_ssid(pairing.ap_mac) + "\n"
+        "os_version=80000000\nconfig_methods=label push_button\n"
+        "vendor_elements=dd0800904c0700513206dd09001018020100040000\n";
+}
+
+// Barista's WritePairingCredentialsBlob: one WPS Credential (0x100e) for the runtime AP.
+inline std::vector<uint8_t> credential_blob(const Pairing &pairing) {
+    std::vector<uint8_t> credential;
+    auto tlv = [](std::vector<uint8_t> &out, uint16_t type, const void *data, size_t size) {
+        out.insert(out.end(), {uint8_t(type >> 8), uint8_t(type), uint8_t(size >> 8), uint8_t(size)});
+        out.insert(out.end(), (const uint8_t *)data, (const uint8_t *)data + size);
+    };
+    const uint8_t index = 1, auth[2] = {0x00, 0x20}, encryption[2] = {0x00, 0x08};
+    tlv(credential, 0x1026, &index, 1);
+    tlv(credential, 0x1045, pairing.ssid.data(), pairing.ssid.size());
+    tlv(credential, 0x1003, auth, 2);
+    tlv(credential, 0x100f, encryption, 2);
+    tlv(credential, 0x1027, pairing.psk.data(), pairing.psk.size());
+    tlv(credential, 0x1020, pairing.ap_mac.data(), pairing.ap_mac.size());
+    std::vector<uint8_t> blob;
+    tlv(blob, 0x100e, credential.data(), credential.size());
+    return blob;
+}
+
+// Command lines from Cafe.
+struct Command {
+    enum Kind { None, Pair, PairStop } kind = None;
+    int seconds = 0;
+};
+
+inline Command parse_command(std::string_view line) {
+    if (line == "pair-stop") return {Command::PairStop};
+    if (!line.starts_with("pair ")) return {};
+    std::string_view value = line.substr(5);
+    int seconds = 0;
+    auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+    if (error != std::errc{} || end != value.data() + value.size() || seconds < 1 || seconds > 3600) return {};
+    return {Command::Pair, seconds};
+}
+
+enum class PairingEvent { None, Success, Enrollee, Disabled };
+
+struct PairingLine {
+    PairingEvent kind = PairingEvent::None;
+    std::optional<Mac> mac;
+};
+
+// WPS-FAIL is left out: the GamePad may try again within the window.
+inline PairingLine pairing_event(std::string_view line) {
+    for (std::string_view tag : {"WPS-REG-SUCCESS", "AP-STA-CONNECTED"})
+        if (size_t at = line.find(tag); at != line.npos) {
+            std::string_view rest = line.substr(at + tag.size());
+            return {PairingEvent::Enrollee, rest.size() >= 18 && rest[0] == ' ' ? parse_mac(lower(rest.substr(1, 17))) : std::nullopt};
+        }
+    if (line.find("WPS-SUCCESS") != line.npos) return {PairingEvent::Success};
+    if (line.find("AP-DISABLED") != line.npos || line.find("AP_DISABLED") != line.npos) return {PairingEvent::Disabled};
+    return {};
+}
+
+inline std::string redact(std::string line, std::initializer_list<std::string_view> secrets) {
+    for (std::string_view secret : secrets)
+        if (!secret.empty() && line.find(secret) != std::string::npos) return "[line withheld]";
     return line;
 }
 
@@ -183,12 +338,6 @@ inline bool hostapd_init_failure(std::string_view line) {
 }
 
 enum class ChannelState { Usable, NoIr, Unavailable };
-
-inline std::string lower(std::string_view text) {
-    std::string out(text);
-    std::ranges::transform(out, out.begin(), [](unsigned char c) { return std::tolower(c); });
-    return out;
-}
 
 inline bool supports_ap(std::string_view phy_info) {
     return phy_info.find("* AP\n") != phy_info.npos || phy_info.find("* AP\r\n") != phy_info.npos;

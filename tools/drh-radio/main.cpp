@@ -466,7 +466,7 @@ private:
             if (result == HostapdStartup::Result::Ready) return ready = true;
             if (result == HostapdStartup::Result::Failed || hostapd_init_failure(line)) {
                 last_error = result == HostapdStartup::Result::Failed ? "hostapd disabled the access point"
-                                                                      : "hostapd failed: " + redact(line, pairing_.psk);
+                                                                      : "hostapd failed: " + redact(line, {pairing_.psk});
                 return true;
             }
             return false;
