@@ -27,7 +27,7 @@ jobs=${JOBS:-$default_jobs}
     repo=$2
     shift 2
     export CARGO_BUILD_JOBS="$jobs"
-    cargo test --manifest-path "$repo/Cargo.toml"
+    cargo test --locked --manifest-path "$repo/Cargo.toml"
     make -k -C "$repo/tests" -j"$jobs" check "$@"
 ' _ "$jobs" "$repo" "$@" >"$log" 2>&1
 status=$?
