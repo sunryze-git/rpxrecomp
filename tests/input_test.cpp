@@ -51,8 +51,12 @@ public:
     std::chrono::milliseconds age{0};
     std::vector<uint8_t> memory;
     drh::LinkStatus status() const override { return {true, true, true, uint8_t(3), 1, 5}; }
-    void command(std::vector<uint8_t>, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
-        done({drh::kCdcTimeout, {}});
+    std::vector<std::vector<uint8_t>> sent;
+    bool acknowledge = false;
+    void command(std::vector<uint8_t> request, std::chrono::milliseconds, std::function<void(drh::CdcReply)> done) override {
+        sent.push_back(request);
+        if (!acknowledge) return done({drh::kCdcTimeout, {}});
+        done({0, {0x7e, 1, request[2], request[3], 0, uint8_t(1 | (request[5] >> 5) << 2), request[6], request[7], 0, 0, 0, 0}});
     }
     std::optional<std::vector<uint8_t>> input(std::chrono::milliseconds *a) const override {
         if (a) *a = age;
@@ -191,8 +195,46 @@ static void test_pad_status() {
     call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
     assert(ld32(pressed) == 0);
 
+    // VPADDisablePowerButton stops vpadbase from following the button; the press it last saw stays.
+    r[4] = 2;
+    g_os_time = 3000;
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    call(impl_VPADDisablePowerButton, {0});
+    r[4] = 0;
+    g_os_time = 3500;
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 1 && ld32(tick) == 3000);
+    call(impl_VPADEnablePowerButton, {0});
+    call(impl_VPADBASEGetPowerButtonPressStatus, {0, tick, pressed});
+    assert(ld32(pressed) == 0);
+
+    // The setters send what the console's wrappers do, to the GamePad (destination 2), and return the wrapper's result.
+    pad.acknowledge = true;
+    auto last = [&] { return pad.sent.back(); };
+    using Bytes = std::vector<uint8_t>;
+    pad.sent.clear();
+    assert(call(impl_VPADSetSensorBar, {0, 1}) == 0);
+    assert((last() == Bytes{0x7e, 1, 0, 8, 0, 0x40, 5, 0x01, 0, 0, 0, 1, 1}));
+    assert(call(impl_VPADSetSensorBar, {0, 0}) == 0 && last().back() == 0);
+    assert(call(impl_VPADSetTVMenuInvalid, {0, 1}) == 0);
+    assert((last() == Bytes{0x7e, 1, 0, 8, 0, 0x40, 5, 0x16, 0, 0, 0, 1, 2}));
+    assert(call(impl_VPADSetTVMenuInvalid, {0, 0}) == 0 && last().back() == 1);
+    assert(call(impl_VPADSetAudioVolumeOverride, {0, 1, 0x40}) == 0);
+    Bytes volume(12 + 0x20);
+    std::copy_n(Bytes{0x7e, 1, 0, 8, 0, 0x40, 5, 0x1d, 0, 0, 0, 0x20, 0xff, 0x40}.begin(), 14, volume.begin());
+    assert(last() == volume);
+    assert(call(impl_VPADSetAudioVolumeOverride, {0, 0, 0x40}) == 0 && last()[12] == 0 && last()[13] == 0x40);
+    // Only the one GamePad, and a GamePad that does not answer is an error.
+    size_t count = pad.sent.size();
+    assert(call(impl_VPADSetSensorBar, {1, 1}) == UINT32_MAX && pad.sent.size() == count);
+    pad.acknowledge = false;
+    assert(call(impl_VPADSetSensorBar, {0, 1}) != 0);
+
     drh::Backend::get().set_link(nullptr);
     assert(read() == 1 && memory[out + 0xA1] == 6);
+    // The virtual GamePad accepts them and sends nothing.
+    assert(call(impl_VPADSetSensorBar, {0, 1}) == 0 && call(impl_VPADSetTVMenuInvalid, {0, 1}) == 0);
+    assert(call(impl_VPADSetAudioVolumeOverride, {0, 1, 0x40}) == 0);
 }
 
 int main() {

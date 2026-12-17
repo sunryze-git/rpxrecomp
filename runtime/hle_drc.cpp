@@ -87,16 +87,40 @@ HLE_UNLOCKED(VPADBASEGetTrollInvalidStatus) { RETURN(report_field(&drh::Backend:
 HLE_UNLOCKED(VPADBASEGetVideoStreamingStatus) { RETURN(report_field(&drh::Backend::PadReport::video_streaming)); }
 HLE_UNLOCKED(VPADBASEGetVolumeOverrideStatus) { RETURN(report_field(&drh::Backend::PadReport::volume_override)); }
 // The tick of the last press seen and whether the button is down. vpad polls the report; a press shorter
-// than the program's own polling goes unseen.
+// than the program's own polling goes unseen. VPADDisablePowerButton sets the flag vpadbase checks
+// before it follows the button (vpadbase.rpl 0x02001354, set at 0x02002108), so the last press stays.
+static std::atomic<bool> g_power_button_disabled{false};
 HLE_UNLOCKED(VPADBASEGetPowerButtonPressStatus) {
     static std::atomic<uint32_t> press_tick{0};
     static std::atomic<bool> held{false};
-    auto report = drh_backend().pad_report();
-    bool down = report && report->power_button;
-    if (down && !held.exchange(true)) press_tick = uint32_t(os_time());
-    else if (!down) held = false;
+    if (!g_power_button_disabled) {
+        auto report = drh_backend().pad_report();
+        bool down = report && report->power_button;
+        if (down && !held.exchange(true)) press_tick = uint32_t(os_time());
+        else if (!down) held = false;
+    }
     if (ARG(1)) st32(ARG(1), press_tick);
-    if (ARG(2)) st32(ARG(2), down);
+    if (ARG(2)) st32(ARG(2), held);
+}
+HLE_UNLOCKED(VPADDisablePowerButton) { g_power_button_disabled = true; }
+HLE_UNLOCKED(VPADEnablePowerButton) { g_power_button_disabled = false; }
+
+// The setters send one command to the GamePad (vpad.rpl 0x02005F14, 0x02001F70, 0x02006A38): the typed
+// commands 501, 529 and 522. The virtual GamePad accepts them. vpad's own record of the setting (vpadbase's
+// settings getters) is not kept.
+static uint32_t send_to_pad(uint32_t channel, uint32_t cmd, std::vector<uint8_t> payload) {
+    if (channel) return uint32_t(-1);
+    if (!drh_backend().has_link()) return 0;
+    return uint32_t(drh_backend().perform_wait(cmd, drh::Dest::Drc0, std::move(payload)).result);
+}
+HLE_UNLOCKED(VPADSetSensorBar) { RETURN(send_to_pad(ARG(0), 501, {uint8_t(ARG(1))})); }
+HLE_UNLOCKED(VPADSetTVMenuInvalid) { RETURN(send_to_pad(ARG(0), 522, {uint8_t(ARG(1) ? 2 : 1)})); }
+// The console copies 0x20 bytes of its stack after the two it sets; they are sent as zeros.
+HLE_UNLOCKED(VPADSetAudioVolumeOverride) {
+    std::vector<uint8_t> payload(0x20);
+    payload[0] = ARG(1) ? 0xFF : 0;
+    payload[1] = uint8_t(ARG(2));
+    RETURN(send_to_pad(ARG(0), 529, std::move(payload)));
 }
 HLE_UNLOCKED(VPADSetLcdMode) {
     if (ARG(0)) RETURN(-1);
