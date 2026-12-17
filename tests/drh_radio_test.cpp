@@ -486,6 +486,16 @@ void test_save_pairing() {
     CHECK(serialize_pairing("", fresh, {}).find("gamepad_mac") == std::string::npos);
 }
 
+void test_work_files() {
+    using namespace drh_radio;
+    // Nothing to clean up before the private directory exists, so never a path under /.
+    CHECK(work_files("", "wlan0").empty());
+    auto files = work_files("/run/cafe-drh-radio-abc", "wlan0");
+    CHECK(files.size() == 5);
+    for (const auto &path : files) CHECK(path.starts_with("/run/cafe-drh-radio-abc/") && path.size() > 24);
+    CHECK(std::ranges::find(files, "/run/cafe-drh-radio-abc/control/wlan0") != files.end());
+}
+
 void test_commands() {
     using namespace drh_radio;
     CHECK(parse_command("pair 600").kind == Command::Pair && parse_command("pair 600").seconds == 600);
@@ -639,6 +649,7 @@ int main(int argc, char **argv) {
     test_pairing();
     test_pairing_mode();
     test_save_pairing();
+    test_work_files();
     test_commands();
     test_hostapd();
     test_dhcp();

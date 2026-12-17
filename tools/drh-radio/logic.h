@@ -260,6 +260,14 @@ inline std::vector<uint8_t> credential_blob(const Pairing &pairing) {
     return blob;
 }
 
+// The files a run may leave in its private directory, hostapd's control socket among them. None before the
+// directory exists.
+inline std::vector<std::string> work_files(const std::string &work_dir, const std::string &interface) {
+    if (work_dir.empty()) return {};
+    return {work_dir + "/hostapd.conf", work_dir + "/pairing.conf", work_dir + "/credential.bin",
+            work_dir + "/control-client", work_dir + "/control/" + interface};
+}
+
 // Command lines from Cafe.
 struct Command {
     enum Kind { None, Pair, PairStop } kind = None;

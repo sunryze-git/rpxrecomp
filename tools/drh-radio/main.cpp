@@ -907,10 +907,10 @@ private:
         stop_hostapd();
         restore_interface();
         restore_country();
-        for (const auto &path : {config_path_, pair_config_path_, blob_path_, client_path_, control_dir_ + "/" + opt_.interface})
-            if (!path.empty()) unlink(path.c_str());
-        if (!control_dir_.empty()) rmdir(control_dir_.c_str());
-        if (!work_dir_.empty()) rmdir(work_dir_.c_str());
+        if (work_dir_.empty()) return;
+        for (const auto &path : work_files(work_dir_, opt_.interface)) unlink(path.c_str());
+        rmdir(control_dir_.c_str());
+        rmdir(work_dir_.c_str());
     }
 
     void restore_interface() {
