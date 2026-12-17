@@ -8,8 +8,22 @@
 namespace drh {
 using namespace std::chrono_literals;
 
+namespace {
+std::mutex preferred_mutex;
+std::string preferred;
+} // namespace
+
+void set_preferred_interface(std::string name) {
+    std::lock_guard guard(preferred_mutex);
+    preferred = std::move(name);
+}
+
 std::string default_interface() {
     if (const char *name = getenv("RECOMP_DRH_INTERFACE"); name && *name) return name;
+    {
+        std::lock_guard guard(preferred_mutex);
+        if (!preferred.empty()) return preferred;
+    }
     std::string found;
     std::error_code ec;
     for (const auto &entry : std::filesystem::directory_iterator("/sys/class/net", ec)) {

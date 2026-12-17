@@ -47,7 +47,10 @@ public:
     bool paired() const { return !radio.unpaired(); }
 };
 
-// The wireless adapter to use, or empty when there is not exactly one.
+// The adapter the user chose in the UI, empty for automatic. Read when the radio starts.
+void set_preferred_interface(std::string name);
+// RECOMP_DRH_INTERFACE, else the adapter the user chose, else the only wireless one, or empty when there is
+// none or several.
 std::string default_interface();
 
 } // namespace drh

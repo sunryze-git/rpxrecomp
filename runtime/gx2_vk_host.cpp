@@ -89,6 +89,7 @@ struct Session {
     std::vector<uint8_t> captured;
     std::unique_ptr<PhysicalPad> gamepad;
     int gamepad_mode = 0;
+    std::string adapter;
     ImagePtr last_drc, scaled_drc;
     std::shared_ptr<Recorder::Download> download;
     bool downloading = false;
@@ -97,6 +98,18 @@ struct Session {
     Session(Diagnostics &diagnostics, const Ui *ui)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
           device(window.get(), options(ui), diagnostics) { connect_gamepad(0); }
+    // Cafe's own radio starts over on the adapter the user chose.
+    void set_gamepad_adapter(const char *name) {
+#ifdef __linux__
+        if (adapter == name) return;
+        adapter = name;
+        drh::set_preferred_interface(adapter);
+        if (gamepad_mode != 2) return;
+        const int mode = std::exchange(gamepad_mode, 0);
+        gamepad.reset();
+        connect_gamepad(mode);
+#endif
+    }
     // 0 none, 1 through the Barista service, 2 on Cafe's own radio.
     void connect_gamepad(int mode) {
 #ifdef __linux__
@@ -308,6 +321,34 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         if (auto &pad = static_cast<Session *>(user)->gamepad) return pad->status();
 #endif
         return 0;
+    };
+    host.gamepad_adapter = [](void *user, const char *name) { static_cast<Session *>(user)->set_gamepad_adapter(name); };
+    host.gamepad_pair = [](void *user, int seconds) {
+#ifdef __linux__
+        if (auto *pad = dynamic_cast<drh::Gamepad *>(static_cast<Session *>(user)->gamepad.get())) {
+            if (seconds > 0) return int(pad->pair(seconds));
+            pad->stop_pairing();
+            return 1;
+        }
+#endif
+        return 0;
+    };
+    host.gamepad_pairing = [](void *user, CafeUiPairing *out) {
+        *out = {};
+#ifdef __linux__
+        auto *pad = dynamic_cast<drh::Gamepad *>(static_cast<Session *>(user)->gamepad.get());
+        if (!pad) return;
+        const auto status = pad->pairing();
+        using drh::PairingState;
+        out->paired = pad->paired();
+        out->state = int(status.state);
+        if (status.state == PairingState::Active) {
+            snprintf(out->code, sizeof out->code, "%s", status.code.c_str());
+            const auto left = status.deadline - std::chrono::steady_clock::now();
+            out->seconds_left = std::max(0, int(std::chrono::ceil<std::chrono::seconds>(left).count()));
+        }
+        if (status.state == PairingState::Failed) snprintf(out->message, sizeof out->message, "%s", status.message.c_str());
+#endif
     };
     host.performance = [](bool show, CafeUiPerformance *out) { frame_stats.poll(show, *out); };
     host.titles = titles.data();

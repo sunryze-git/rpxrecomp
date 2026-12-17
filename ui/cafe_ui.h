@@ -19,10 +19,32 @@ struct CafeUiTitle {
     const char *name; // standalone RPX name, or empty
 };
 
+// A GamePad pairing as the UI shows it.
+struct CafeUiPairing {
+    // 0 none or not available, 1 preparing the radio, 2 waiting for the GamePad, 3 paired, 4 timed out,
+    // 5 cancelled, 6 failed.
+    int state;
+    // While waiting: four digits, each 0 to 3, for spade, heart, diamond and club, left to right. Empty
+    // otherwise. It is the pairing secret: show it, never log it.
+    char code[5];
+    int seconds_left; // while waiting
+    int paired;       // 1 when a pairing is saved, so the GamePad connects on its own
+    char message[128]; // why the pairing failed, or empty
+};
+
 struct CafeUiHost {
     // 0 disabled, 1 waiting for a session, 2 connected, 3 receiving input, 4 pad playing video, 5 failed.
     int (*gamepad_status)(void *user);
     void (*performance)(bool show, CafeUiPerformance *out);
+    // The Wi-Fi adapter Cafe's own radio uses for the GamePad (a network interface name), or empty for the
+    // only wireless one. Called at start and when the choice changes, which restarts a running radio.
+    // RECOMP_DRH_INTERFACE overrides it.
+    void (*gamepad_adapter)(void *user, const char *name);
+    // Starts pairing a GamePad on Cafe's own radio for that many seconds, or stops it with 0. Returns nonzero
+    // when pairing started (or stopped), zero when the radio is not ready or another pairing runs.
+    int (*gamepad_pair)(void *user, int seconds);
+    // The state of the pairing, which stays after it ends until the next one.
+    void (*gamepad_pairing)(void *user, CafeUiPairing *out);
     void *user;
     VkInstance instance;
     VkPhysicalDevice gpu;
