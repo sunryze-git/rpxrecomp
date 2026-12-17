@@ -170,7 +170,11 @@ void run_mode(const char *mode, uid_t peer_uid, drh::RadioState expect, const st
     CHECK(wait_for(radio, expect));
     inspect(radio, watch);
     radio.stop();
-    if (peer_uid == getuid() && std::string_view(mode) != "silent") CHECK(std::filesystem::exists(mark));
+    // The helper is reaped in the background and writes the mark once it sees the connection close.
+    if (peer_uid == getuid() && std::string_view(mode) != "silent") {
+        for (int i = 0; i < 500 && !std::filesystem::exists(mark); ++i) usleep(10000);
+        CHECK(std::filesystem::exists(mark));
+    }
 }
 
 std::vector<int> read_ports() {
