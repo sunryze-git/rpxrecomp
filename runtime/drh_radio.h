@@ -4,8 +4,11 @@
 // follows its station events. Linux only; elsewhere this header declares nothing.
 #ifdef __linux__
 #include "drh_link.h"
+#include <array>
+#include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -27,6 +30,25 @@ struct RadioStatus {
     std::string message;
 };
 
+// A pairing attempt, apart from the radio's state. The code is the pairing secret shown on screen; it is
+// never logged.
+enum class PairingState {
+    Idle,
+    Starting,   // asked, the helper has not answered
+    Active,     // the code is valid until the deadline
+    Succeeded,  // a GamePad paired
+    TimedOut,
+    Stopped,
+    Failed,     // the message says why
+};
+
+struct PairingStatus {
+    PairingState state = PairingState::Idle;
+    std::string code;  // four digits 0 to 3 (spade, heart, diamond, club) while Active
+    std::chrono::steady_clock::time_point deadline;
+    std::string message;
+};
+
 struct RadioOptions {
     std::string interface;  // the Wi-Fi adapter dedicated to the GamePad
     std::string country;    // optional regulatory country for no-IR channels
@@ -37,7 +59,10 @@ struct RadioOptions {
 
 // One line of the helper's protocol.
 struct RadioEvent {
-    enum Kind { None, ApEnabled, Sockets, StationConnected, StationDisconnected, Error, Stopped } kind = None;
+    enum Kind {
+        None, ApEnabled, Sockets, StationConnected, StationDisconnected, Error, Stopped,
+        Ap, Unpaired, Pairing, Paired, PairTimeout, PairStopped, PairFailed,
+    } kind = None;
     std::string text;
 };
 RadioEvent parse_radio_event(std::string_view line);
@@ -47,8 +72,9 @@ RadioEvent parse_radio_event(std::string_view line);
 class Radio {
 public:
     using Callback = std::function<void(const RadioStatus &)>;
-    // The callback runs on the radio's thread and must not block.
-    explicit Radio(Callback on_change = {});
+    using PairingCallback = std::function<void(const PairingStatus &)>;
+    // The callbacks run on the radio's thread and must not block.
+    explicit Radio(Callback on_change = {}, PairingCallback on_pairing = {});
     ~Radio();
     Radio(const Radio &) = delete;
     Radio &operator=(const Radio &) = delete;
@@ -62,15 +88,34 @@ public:
     // interface).
     Sockets sockets() const;
 
+    // The access point's address once the helper has said it, and whether it runs a new pairing that no
+    // GamePad has paired with yet.
+    std::optional<std::array<uint8_t, 6>> ap_mac() const;
+    bool unpaired() const;
+
+    // Starts pairing a GamePad for `seconds` (1 to 3600). False when the sockets have not arrived, the radio
+    // failed, or pairing is under way. Pairing does not change status().
+    bool pair(int seconds);
+    // Ends a pairing under way; the result is Stopped.
+    void stop_pairing();
+    PairingStatus pairing() const;
+
 private:
     void worker(std::stop_token stop);
     void apply(const RadioEvent &event, std::vector<int> &fds);
     void set(RadioState state, std::string message);
+    void set_pairing(PairingState state, std::string message, std::string code = {});
+    void send(std::string line);
 
     Callback on_change_;
     mutable std::mutex mutex_;
     RadioStatus status_;
     Sockets sockets_;
+    PairingStatus pairing_;
+    PairingCallback on_pairing_;
+    std::optional<std::array<uint8_t, 6>> ap_mac_;
+    bool unpaired_ = false;
+    std::string outbound_;
     std::string dir_, path_;
     pid_t helper_ = -1;
     uid_t peer_uid_ = 0;

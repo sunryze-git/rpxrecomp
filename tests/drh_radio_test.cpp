@@ -4,6 +4,7 @@
 #include "../tools/drh-radio/logic.h"
 #include "drh_radio.h"
 #include <arpa/inet.h>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -16,12 +17,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+std::mutex log_lock;
+std::string captured_log;
+
 void log_line(const char *format, ...) {
+    char line[512];
     va_list args;
     va_start(args, format);
-    vfprintf(stderr, format, args);
+    vsnprintf(line, sizeof line, format, args);
     va_end(args);
-    fputc('\n', stderr);
+    fprintf(stderr, "%s\n", line);
+    std::lock_guard lock(log_lock);
+    captured_log += line;
+    captured_log += '\n';
 }
 
 namespace {
@@ -48,6 +56,9 @@ int fake_helper(int argc, char **argv) {
     if (connect(link, (sockaddr *)&address, sizeof address) != 0) return 3;
     auto say = [&](const char *line) { return write(link, line, strlen(line)); };
     say("ap-enabled\n");
+    // Before the sockets, as the helper sends them.
+    say("ap 02:11:22:33:44:55\n");
+    if (mode == "unpaired") say("unpaired\n");
 
     std::vector<int> fds;
     std::ofstream ports(getenv("FAKE_PORTS"));
@@ -88,8 +99,25 @@ int fake_helper(int argc, char **argv) {
         say("station-connected\n");
         say("station-disconnected\n");
     }
-    char scratch[16];
-    while (read(link, scratch, sizeof scratch) > 0) {}
+    // Pairing commands, answered as the helper does: pair-ok pairs, pair-timeout runs out, pair-stop waits for
+    // pair-stop, pair-busy refuses. Only "pair 90" is accepted.
+    std::string pending;
+    char scratch[64];
+    for (ssize_t n; (n = read(link, scratch, sizeof scratch)) > 0;) {
+        pending.append(scratch, n);
+        for (size_t end; (end = pending.find('\n')) != std::string::npos; pending.erase(0, end + 1)) {
+            std::string line = pending.substr(0, end);
+            if (line.starts_with("pair ")) {
+                if (mode == "pair-busy") say("pair-failed busy\n");
+                else if (line != "pair 90") say("pair-failed bad seconds\n");
+                else {
+                    say("pairing 0123\n");
+                    if (mode == "pair-ok") say("paired\n");
+                    else if (mode == "pair-timeout") say("pair-timeout\n");
+                }
+            } else if (line == "pair-stop" && mode == "pair-stop") say("pair-stopped\n");
+        }
+    }
     std::ofstream(getenv("FAKE_MARK")) << "closed\n";
     return 0;
 }
@@ -148,6 +176,21 @@ void test_protocol() {
     CHECK(drh::parse_radio_event("error no adapter").kind == RadioEvent::Error);
     CHECK(drh::parse_radio_event("error no adapter").text == "no adapter");
     CHECK(drh::parse_radio_event("sockets now").kind == RadioEvent::None);
+    CHECK(drh::parse_radio_event("ap 02:11:22:33:44:55").kind == RadioEvent::Ap);
+    CHECK(drh::parse_radio_event("ap 02:11:22:33:44:55").text == "02:11:22:33:44:55");
+    CHECK(drh::parse_radio_event("ap 02:11:22:33:44").kind == RadioEvent::None);
+    CHECK(drh::parse_radio_event("ap 02:11:22:33:44:5g").kind == RadioEvent::None);
+    CHECK(drh::parse_radio_event("unpaired").kind == RadioEvent::Unpaired);
+    CHECK(drh::parse_radio_event("pairing 0123").kind == RadioEvent::Pairing);
+    CHECK(drh::parse_radio_event("pairing 0123").text == "0123");
+    CHECK(drh::parse_radio_event("pairing 0124").kind == RadioEvent::None);
+    CHECK(drh::parse_radio_event("pairing 012").kind == RadioEvent::None);
+    CHECK(drh::parse_radio_event("paired").kind == RadioEvent::Paired);
+    CHECK(drh::parse_radio_event("pair-timeout").kind == RadioEvent::PairTimeout);
+    CHECK(drh::parse_radio_event("pair-stopped").kind == RadioEvent::PairStopped);
+    CHECK(drh::parse_radio_event("pair-failed busy").kind == RadioEvent::PairFailed);
+    CHECK(drh::parse_radio_event("pair-failed busy").text == "busy");
+    CHECK(drh::parse_radio_event("pair-failed").kind == RadioEvent::PairFailed);
     CHECK(drh::parse_radio_event("").kind == RadioEvent::None);
 }
 
@@ -215,6 +258,84 @@ void test_radio() {
     }
     // The socket directory is gone after stop.
     CHECK(std::filesystem::is_empty(scratch_dir + "/run"));
+}
+
+bool wait_pairing(const drh::Radio &radio, drh::PairingState state) {
+    for (int i = 0; i < 1000; ++i) {
+        if (radio.pairing().state == state) return true;
+        usleep(10000);
+    }
+    return false;
+}
+
+void test_radio_pairing() {
+    using drh::PairingState;
+    using drh::RadioState;
+    {
+        std::lock_guard lock(log_lock);
+        captured_log.clear();
+    }
+    run_mode("unpaired", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &watch) {
+        auto mac = radio.ap_mac();
+        CHECK(mac && *mac == (std::array<uint8_t, 6>{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}));
+        CHECK(radio.unpaired());
+        CHECK(radio.pairing().state == PairingState::Idle);
+        std::lock_guard lock(watch.lock);
+        // ap and unpaired are not radio states.
+        CHECK(watch.states.size() == 5);
+    });
+    run_mode("ok", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.ap_mac() && !radio.unpaired());
+    });
+
+    run_mode("pair-ok", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &watch) {
+        CHECK(!radio.pair(0) && !radio.pair(3601));
+        CHECK(radio.pair(90));
+        CHECK(radio.pairing().state == PairingState::Starting || radio.pairing().state == PairingState::Active ||
+              radio.pairing().state == PairingState::Succeeded);
+        CHECK(wait_pairing(radio, PairingState::Succeeded));
+        CHECK(radio.pairing().code.empty());
+        CHECK(radio.status().state == RadioState::Disconnected);
+        std::lock_guard lock(watch.lock);
+        CHECK(watch.states.size() == 5);
+    });
+
+    // The code is reported while pairing and the deadline counts from then.
+    run_mode("pair-stop", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::Active));
+        auto status = radio.pairing();
+        CHECK(status.code == "0123");
+        CHECK(status.deadline > std::chrono::steady_clock::now() + std::chrono::seconds(80));
+        CHECK(!radio.pair(90));
+        radio.stop_pairing();
+        CHECK(wait_pairing(radio, PairingState::Stopped));
+        CHECK(radio.pairing().code.empty());
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::Active));
+    });
+
+    run_mode("pair-timeout", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::TimedOut));
+    });
+
+    run_mode("pair-busy", getuid(), RadioState::Disconnected, [](drh::Radio &radio, Watch &) {
+        CHECK(radio.pair(90));
+        CHECK(wait_pairing(radio, PairingState::Failed));
+        CHECK(radio.pairing().message == "busy");
+        CHECK(radio.status().state == RadioState::Disconnected);
+    });
+
+    // Not before the sockets arrive.
+    run_mode("silent", getuid(), RadioState::Starting, [](drh::Radio &radio, Watch &) {
+        CHECK(!radio.pair(90));
+        CHECK(radio.pairing().state == PairingState::Idle);
+    });
+
+    std::lock_guard lock(log_lock);
+    CHECK(captured_log.find("0123") == std::string::npos);
+    CHECK(captured_log.find("pairing") != std::string::npos);
 }
 
 void test_arguments() {
@@ -522,6 +643,7 @@ int main(int argc, char **argv) {
     test_hostapd();
     test_dhcp();
     test_radiotap();
+    test_radio_pairing();
     test_radio();
     if (argc > 1) test_helper(argv[1]);
     std::filesystem::remove_all(scratch_dir);

@@ -53,6 +53,21 @@ void close_all(std::vector<int> &fds) {
     for (int fd : fds) close(fd);
     fds.clear();
 }
+
+std::optional<std::array<uint8_t, 6>> parse_mac(std::string_view text) {
+    std::array<uint8_t, 6> mac{};
+    if (text.size() != 17) return std::nullopt;
+    for (size_t i = 0; i < 6; ++i) {
+        if (i && text[i * 3 - 1] != ':') return std::nullopt;
+        unsigned value = 0;
+        for (char c : text.substr(i * 3, 2)) {
+            if (!isxdigit((unsigned char)c)) return std::nullopt;
+            value = value * 16 + (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+        }
+        mac[i] = value;
+    }
+    return mac;
+}
 }  // namespace
 
 RadioEvent parse_radio_event(std::string_view line) {
@@ -62,11 +77,21 @@ RadioEvent parse_radio_event(std::string_view line) {
     if (word("station-connected")) return {RadioEvent::StationConnected, {}};
     if (word("station-disconnected")) return {RadioEvent::StationDisconnected, {}};
     if (word("stopped")) return {RadioEvent::Stopped, {}};
+    if (word("unpaired")) return {RadioEvent::Unpaired, {}};
+    if (word("paired")) return {RadioEvent::Paired, {}};
+    if (word("pair-timeout")) return {RadioEvent::PairTimeout, {}};
+    if (word("pair-stopped")) return {RadioEvent::PairStopped, {}};
+    if (word("pair-failed")) return {RadioEvent::PairFailed, {}};
+    if (line.starts_with("pair-failed ")) return {RadioEvent::PairFailed, std::string(line.substr(12))};
     if (line.starts_with("error ")) return {RadioEvent::Error, std::string(line.substr(6))};
+    if (line.starts_with("ap ") && parse_mac(line.substr(3))) return {RadioEvent::Ap, std::string(line.substr(3))};
+    if (line.starts_with("pairing ") && line.size() == 12 && line.substr(8).find_first_not_of("0123") == std::string_view::npos)
+        return {RadioEvent::Pairing, std::string(line.substr(8))};
     return {};
 }
 
-Radio::Radio(Callback on_change) : on_change_(std::move(on_change)) {}
+Radio::Radio(Callback on_change, PairingCallback on_pairing)
+    : on_change_(std::move(on_change)), on_pairing_(std::move(on_pairing)) {}
 
 Radio::~Radio() { stop(); }
 
@@ -79,6 +104,10 @@ bool Radio::start(const RadioOptions &options) {
     {
         std::lock_guard lock(mutex_);
         status_ = {};
+        pairing_ = {};
+        ap_mac_.reset();
+        unpaired_ = false;
+        outbound_.clear();
     }
     peer_uid_ = options.peer_uid;
     connected_ = false;
@@ -175,6 +204,71 @@ void Radio::set(RadioState state, std::string message) {
     }
     log_line("GamePad: radio %s", status.message.c_str());
     if (on_change_) on_change_(status);
+    const PairingState pairing_state = pairing().state;
+    if (state == RadioState::Failed && (pairing_state == PairingState::Starting || pairing_state == PairingState::Active))
+        set_pairing(PairingState::Failed, "the radio failed");
+}
+
+std::optional<std::array<uint8_t, 6>> Radio::ap_mac() const {
+    std::lock_guard lock(mutex_);
+    return ap_mac_;
+}
+
+bool Radio::unpaired() const {
+    std::lock_guard lock(mutex_);
+    return unpaired_;
+}
+
+PairingStatus Radio::pairing() const {
+    std::lock_guard lock(mutex_);
+    return pairing_;
+}
+
+void Radio::send(std::string line) {
+    {
+        std::lock_guard lock(mutex_);
+        outbound_ += line;
+        outbound_ += '\n';
+    }
+    uint64_t one = 1;
+    if (wake_ >= 0) (void)!write(wake_, &one, sizeof one);
+}
+
+bool Radio::pair(int seconds) {
+    if (seconds < 1 || seconds > 3600) return false;
+    PairingStatus status;
+    {
+        std::lock_guard lock(mutex_);
+        const bool ready = status_.state == RadioState::Ready || status_.state == RadioState::Associated || status_.state == RadioState::Disconnected;
+        if (!ready || !thread_.joinable() || pairing_.state == PairingState::Starting || pairing_.state == PairingState::Active) return false;
+        pairing_ = {PairingState::Starting, {}, std::chrono::steady_clock::now() + std::chrono::seconds(seconds), {}};
+        status = pairing_;
+    }
+    log_line("GamePad: pairing for %d s", seconds);
+    send("pair " + std::to_string(seconds));
+    if (on_pairing_) on_pairing_(status);
+    return true;
+}
+
+void Radio::stop_pairing() {
+    {
+        std::lock_guard lock(mutex_);
+        if (pairing_.state != PairingState::Starting && pairing_.state != PairingState::Active) return;
+    }
+    send("pair-stop");
+}
+
+void Radio::set_pairing(PairingState state, std::string message, std::string code) {
+    PairingStatus status;
+    {
+        std::lock_guard lock(mutex_);
+        pairing_.state = state;
+        pairing_.message = std::move(message);
+        pairing_.code = std::move(code);
+        status = pairing_;
+    }
+    log_line("GamePad: pairing %s", status.state == PairingState::Active ? "active" : status.message.c_str());
+    if (on_pairing_) on_pairing_(status);
 }
 
 void Radio::apply(const RadioEvent &event, std::vector<int> &fds) {
@@ -199,6 +293,28 @@ void Radio::apply(const RadioEvent &event, std::vector<int> &fds) {
     case RadioEvent::StationDisconnected: set(RadioState::Disconnected, "GamePad disconnected"); break;
     case RadioEvent::Error: set(RadioState::Failed, event.text); break;
     case RadioEvent::Stopped: set(RadioState::Failed, "the radio helper stopped"); break;
+    case RadioEvent::Ap: {
+        std::lock_guard lock(mutex_);
+        ap_mac_ = parse_mac(event.text);
+        break;
+    }
+    case RadioEvent::Unpaired: {
+        std::lock_guard lock(mutex_);
+        unpaired_ = true;
+        break;
+    }
+    case RadioEvent::Pairing: set_pairing(PairingState::Active, {}, event.text); break;
+    case RadioEvent::Paired: {
+        {
+            std::lock_guard lock(mutex_);
+            unpaired_ = false;
+        }
+        set_pairing(PairingState::Succeeded, "paired");
+        break;
+    }
+    case RadioEvent::PairTimeout: set_pairing(PairingState::TimedOut, "timed out"); break;
+    case RadioEvent::PairStopped: set_pairing(PairingState::Stopped, "stopped"); break;
+    case RadioEvent::PairFailed: set_pairing(PairingState::Failed, event.text.empty() ? "pairing failed" : event.text); break;
     case RadioEvent::None: break;
     }
 }
@@ -236,6 +352,21 @@ void Radio::worker(std::stop_token stop) {
     while (!stop.stop_requested()) {
         pollfd events[2] = {{connection, POLLIN, 0}, {wake_, POLLIN, 0}};
         poll(events, 2, -1);
+        if (events[1].revents) {
+            uint64_t count;
+            (void)!read(wake_, &count, sizeof count);
+            std::string out;
+            {
+                std::lock_guard lock(mutex_);
+                out.swap(outbound_);
+            }
+            for (size_t done = 0; done < out.size();) {
+                ssize_t n = write(connection, out.data() + done, out.size() - done);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                done += n;
+            }
+        }
         if (!events[0].revents) continue;
         char data[512];
         alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 8)];
