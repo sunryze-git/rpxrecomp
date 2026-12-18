@@ -112,13 +112,15 @@ Reviewing Pass 1 critically against the `frontend-design` anti-default checklist
 - **Chunk 2 (`5bf3e83`)**: Redesigned `Mods.qml` as a purpose-built mod manager with a compact workspace toolbar (title `Picker`, active count, quiet `Open folder`, `Add mod…`), contextual rebuild and status banners (suppressing redundant toggle echoes), scannable mod rows with left active rail, dimmed disabled state, structured capability tags, quiet `Folder` / `Remove…` with inline confirmation, quiet drag-and-drop footer, and cleaned invalid-manifest warning callout. Verified across normal, narrow, confirm, rebuild-banner, and Graphite/Round states.
 - **Chunk 3 (`dfb7870`)**: Refined `Library.qml` bottom dock (separated product code + micro-tags without middle dots, clean accent indicator dot on `Mods` when rebuild is required), framed `ScreenPreview.qml` and `StickPreview.qml` in subtle inset panels, and added a 1px hairline border + non-middle-dot sample header to `PerformanceOverlay.qml`.
 - **Verification**: `scripts/shell.sh make -f runtime/host.mk -j$(nproc)` (clean), `make test-core` (all Rust + C + Python checks pass), `check-mods`, `check-modstore`, `nandstore_test`, `preferences_test`, `consolestore_test` (all pass), `git diff --check origin/main...HEAD` (clean), and before/after headless screenshots inspected across all surfaces.
-- Next: fresh-context cross-model review (`claude-sonnet-5-5`, medium effort).
+- **Fresh review (`claude-sonnet-5-5`, `medium`, `35a6b82`)**: Criteria 1-5 PASS, Criterion 6 UNVERIFIED (manual user visual sign-off); zero blocking findings. Verified N6 (`CafeTextField`/`NumberField` `FocusRing` clipping) has 27px clearance inside `ScrollPage`'s 32px `Theme.s6` horizontal margin. Parked minor non-blocking polish items under Later.
 
 ## Friction
 
 - `CAFE_UI_KEYS` did not switch tabs under the live desktop Wayland session because the newly spawned window opened unfocused (`isActive() == false`). Running under `gamescope --backend headless` with `QT_QPA_PLATFORM=xcb` gave the window active focus and captured clean headless screenshots without opening desktop windows.
+- Reviewer (`claude-sonnet-5-5`): `build.log` globbing across sibling worktrees' scratchpads returned other sessions' logs (switched to exact path); full `host.mk` build in the fresh worktree took several minutes.
 
 ## Later
 
 - Interactive theme preview swatches in `AppearanceSettings.qml` (showing the 4 palette colors directly on the Theme selector).
 - Optional keyboard shortcut / quick filter in `Logs.qml` (e.g., Errors only / Copy log) if users request log filtering.
+- Minor Mods / Library polish from fresh review: `Accessible.AlertMessage` role on Mods banners, Back/Escape key shortcut to dismiss inline Remove confirmation, focus restoration after deleting the last mod row, and dedicated `TitleLibrary` update/DLC roles instead of splitting `detail`.
