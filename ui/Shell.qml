@@ -81,9 +81,19 @@ Item {
             font.weight: Font.DemiBold
         }
 
+        Rectangle {
+            id: brandDivider
+            x: brand.x + brand.width + (shell.narrow ? Theme.s3 : Theme.s4)
+            anchors.verticalCenter: parent.verticalCenter
+            width: 1
+            height: 20
+            color: Theme.hairlineStrong
+        }
+
         Row {
             id: tabs
-            x: brand.x + brand.width + (shell.narrow ? Theme.s3 : Theme.s5)
+            readonly property int tabPad: shell.narrow ? Theme.s3 : Theme.s4
+            x: brandDivider.x + brandDivider.width + (shell.narrow ? Theme.s2 : Theme.s3)
             height: parent.height
             Repeater {
                 id: tabItems
@@ -93,7 +103,7 @@ Item {
                     required property string modelData
                     required property int index
                     readonly property bool selected: nav.current === index
-                    width: label.implicitWidth + 2 * (shell.narrow ? Theme.s3 : Theme.s4)
+                    width: label.implicitWidth + 2 * tabs.tabPad
                     height: tabs.height
                     // Selection changes before focus moves to the new tab.
                     activeFocusOnTab: selected || activeFocus
@@ -120,9 +130,11 @@ Item {
                         font.weight: tab.selected ? Font.DemiBold : Font.Medium
                     }
                     Rectangle {
-                        anchors.centerIn: parent
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.verticalCenterOffset: -1
                         width: parent.width - Theme.s2
-                        height: 36
+                        height: 34
                         radius: Theme.rControl
                         color: hover.hovered ? Theme.hovered : "transparent"
                         z: -1
@@ -136,14 +148,17 @@ Item {
 
         Rectangle {
             readonly property Item target: tabItems.count > nav.current ? tabItems.itemAt(nav.current) : null
-            y: bar.height - 3
-            height: 3
+            y: bar.height - 2
+            height: 2
             radius: 1
             color: Theme.accent
-            x: target ? tabs.x + target.x + Theme.s4 : 0
-            width: target ? target.width - 2 * Theme.s4 : 0
+            // Keep the underline quiet while the concentric FocusRing marks the same tab.
+            opacity: target && target.activeFocus ? 0.35 : 1
+            x: target ? tabs.x + target.x + tabs.tabPad : 0
+            width: target ? target.width - 2 * tabs.tabPad : 0
             Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
             Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Behavior on opacity { NumberAnimation { duration: 140 } }
         }
 
         Row {
@@ -202,6 +217,7 @@ Item {
                 }
                 text: "Quit"
                 quiet: true
+                subtle: true
                 onClicked: Qt.quit()
             }
         }

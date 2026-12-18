@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import Cafe.Ui
 
@@ -136,18 +135,10 @@ ScrollPage {
         title: "Console address"
         detail: "Leave empty to find the console on your network"
         enabled: NandStore.pullBlocked.length === 0
-        TextField {
+        CafeTextField {
             width: 210
             Accessible.name: "Console address"
             placeholderText: "Automatic"
-            placeholderTextColor: Theme.muted
-            color: Theme.ink
-            font.pixelSize: Theme.tBody
-            background: Rectangle {
-                color: Theme.raised2
-                radius: Theme.rSmall
-                border.color: parent.activeFocus ? Theme.accent : Theme.controlEdge
-            }
             text: Preferences.values.consoleAddress
             onTextEdited: Preferences.set("consoleAddress", text)
         }

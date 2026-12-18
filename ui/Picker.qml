@@ -14,12 +14,53 @@ CafeButton {
 
     width: 240
     alignment: Text.AlignLeft
+    rightPadding: Theme.s6 + Theme.s1
     text: model[currentIndex] ?? placeholder
     Accessible.name: label
     Accessible.description: text
     Keys.onLeftPressed: if (currentIndex > 0) activated(currentIndex - 1)
     Keys.onRightPressed: if (currentIndex + 1 < model.length) activated(currentIndex + 1)
     onClicked: list.open()
+
+    // Ensure long selected names elide cleanly before the right chevron.
+    contentItem: Text {
+        text: control.text
+        color: !control.enabled ? Theme.muted : Theme.ink
+        opacity: control.enabled ? 1 : 0.7
+        font.pixelSize: Theme.tLabel
+        font.weight: Font.Medium
+        horizontalAlignment: Text.AlignLeft
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+    }
+
+    Canvas {
+        id: chevron
+        anchors.right: parent.right
+        anchors.rightMargin: Theme.s3 + 2
+        anchors.verticalCenter: parent.verticalCenter
+        width: 12
+        height: 8
+        Accessible.ignored: true
+        readonly property color strokeColor: !control.enabled ? Theme.muted
+                                           : control.hovered || control.activeFocus || list.opened ? Theme.ink
+                                           : Theme.muted
+        onStrokeColorChanged: requestPaint()
+        onVisibleChanged: if (visible) requestPaint()
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.reset()
+            ctx.strokeStyle = strokeColor
+            ctx.lineWidth = 1.75
+            ctx.lineCap = "round"
+            ctx.lineJoin = "round"
+            ctx.beginPath()
+            ctx.moveTo(2, 2)
+            ctx.lineTo(6, 6)
+            ctx.lineTo(10, 2)
+            ctx.stroke()
+        }
+    }
 
     Popup {
         id: list
@@ -59,19 +100,29 @@ CafeButton {
                 id: entry
                 required property string modelData
                 required property int index
+                readonly property bool chosen: entry.index === control.currentIndex
                 width: ListView.view.width - Theme.s3
                 height: 36
                 radius: Theme.rSmall
                 color: entry.ListView.isCurrentItem && view.activeFocus ? Theme.selected
                      : hover.hovered ? Theme.hovered : "transparent"
+                Rectangle {
+                    visible: entry.chosen
+                    x: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 3
+                    height: 16
+                    radius: 1.5
+                    color: Theme.accent
+                }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    x: Theme.s3
-                    width: parent.width - 2 * Theme.s3
+                    x: Theme.s3 + 2
+                    width: parent.width - 2 * Theme.s3 - 2
                     text: entry.modelData
-                    color: Theme.ink
+                    color: entry.chosen ? Theme.ink : Theme.muted
                     font.pixelSize: Theme.tBody
-                    font.weight: entry.index === control.currentIndex ? Font.DemiBold : Font.Normal
+                    font.weight: entry.chosen ? Font.DemiBold : Font.Normal
                     elide: Text.ElideRight
                 }
                 HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }

@@ -44,6 +44,7 @@ QtObject {
     readonly property color glassTint: palette.glassTint
     readonly property color hairline: "#1affffff"
     readonly property color hairlineStrong: "#33ffffff"
+    readonly property color controlBorder: "#26ffffff"
     // Outline for controls with no text of their own (switch, slider), 3:1 against the panel.
     readonly property color controlEdge: palette.controlEdge
     readonly property color ink: palette.ink
@@ -52,6 +53,12 @@ QtObject {
     readonly property color accentInk: palette.accentInk
     readonly property color danger: palette.danger
     readonly property color good: palette.good
+    // Low-alpha semantic tints that stay legible on opaque surfaces and translucent Glass alike.
+    readonly property color accentSoft: Qt.alpha(palette.accent, 0.14)
+    readonly property color accentBorder: Qt.alpha(palette.accent, 0.38)
+    readonly property color dangerSoft: Qt.alpha(palette.danger, 0.14)
+    readonly property color dangerBorder: Qt.alpha(palette.danger, 0.36)
+    readonly property color surfaceSubtle: Qt.alpha(palette.raised, 0.72)
 
     // Spacing scale.
     readonly property int s1: 4

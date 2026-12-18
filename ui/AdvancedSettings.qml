@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls.Basic
 import Cafe.Ui
 
 Column {
@@ -126,17 +125,9 @@ Column {
     SettingRow {
         title: "Application ID"
         detail: "Use the public application ID from the Discord Developer Portal."
-        TextField {
+        CafeTextField {
             width: 210
-            height: Theme.controlHeight
             Accessible.name: "Discord application ID"
-            color: Theme.ink
-            font.pixelSize: Theme.tBody
-            background: Rectangle {
-                color: Theme.raised2
-                radius: Theme.rSmall
-                border.color: parent.activeFocus ? Theme.accent : Theme.controlEdge
-            }
             text: values.discordId
             validator: RegularExpressionValidator { regularExpression: /[0-9]{0,20}/ }
             onTextEdited: Preferences.set("discordId", text)
