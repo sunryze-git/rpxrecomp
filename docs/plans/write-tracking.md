@@ -69,7 +69,7 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
 
 ## Chunks
 
-- [ ] **Count the work before changing it.** After approval, use a temporary external patch
+- [x] **Count the work before changing it.** After approval, use a temporary external patch
   for `runtime/gx2_texture_tracker.h`, `runtime/gx2_vk_resources.cpp` and
   `runtime/gx2_vk_renderer.cpp`. Count every scan, including continuations and retries,
   ranges, bytes walked, dirty hits, register/unregister calls, and protection changes.
@@ -161,7 +161,36 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
   change. Expire the bitmap at frame boundaries too. The corrected case and the arena
   rollback case passed. The host build, `make test-core` and `check-vulkan` passed with
   zero VUIDs. The steady-state test reported zero allocations, frees and readback bytes.
-  The first final timing pair on Menu was 5.533 / 5.705 ms with 268 / 268 guest VMAs.
+- Baseline counters from two warm instrumented runs per scene. Calls per frame include
+  continuations and exact rearming after read-only walks. Each frame's sum matched the
+  change in `WriteTracker::scan_count()`. The two global texture invalidations per frame
+  coincided with 316-635 texture checks and no changed textures in the measured windows.
+  A check can issue separate base and mip scans.
+
+  | Scene | Static | Targets | Textures | Other | Total |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | Menu | 221 / 218 | 101 / 101 | 534 / 534 | 171 / 171 | 1027 / 1024 |
+  | MK8 race | 482 / 482 | 1504 / 1504 | 996 / 1002 | 84 / 85 | 3067 / 3073 |
+  | Splatoon title/plaza | 233 / 222 | 105 / 105 | 1157 / 1194 | 116 / 116 | 1611 / 1638 |
+
+- First implementation (`5ca0502`, 256 KiB maximum gap). The CP used 5.533 / 5.705 ms
+  on Menu, 8.635 / 8.939 on MK8 and 9.549 / 9.843 on Splatoon. Guest VMAs fell to
+  268 / 268, 203 / 203 and 148 / 150 respectively. On Menu the static calls rose to
+  705 / 696 and outweighed the reduction in texture checks. Total scans reached
+  1307 / 1297, missing criterion 4. On MK8 the first run dropped to 1881 calls, including
+  243 target scans. The first Splatoon timing pair overlapped the baseline. One additional
+  alternating pair gave 12.573 ms before and 8.680 ms after. Keep the original pairs.
+- Claude Sonnet independently reviewed `5ca0502` and ran criterion 3 successfully, including
+  100 runs of each Latte executable. It found no blocking code defects. Measurements were
+  incomplete at review time. Added its suggested case of two texture views sharing a mip
+  rearmed by another consumer and separated by a satisfied wait. A temporary build that
+  discarded the previous epoch on a clean group failed the pixel assertion. The normal
+  build passed. A regression test with a third watch about 512 KiB away failed the
+  single-scan bound at 256 KiB and passed at 1 MiB.
+- Raised the maximum gap to 1 MiB. On the first instrumented Menu run, the number of
+  static calls fell to 227 and total calls to 813. This trades more pages walked for
+  fewer kernel transitions. The 1 MiB host and core and Vulkan suites passed, with
+  zero VUIDs. Use the instrumented runs for counts only.
 
 ## Friction
 
@@ -181,6 +210,10 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
 - The broader `make test` reached an unrelated failure at `nandstore_test.cpp:132`. The
   synthetic update import expects a different message. Reproduced the same assertion in
   a clean source snapshot of `2091719`. No NAND code changed here.
+- One instrumented Splatoon startup stalled with no frames. Stopped and reran with a
+  120-second no-frame cutoff. A later 256 KiB diagnostic run exited at frame 366 and was
+  excluded. The first reviewer encountered a guard on a variable in a cleanup path and
+  switched to a literal path.
 
 ## Later
 
