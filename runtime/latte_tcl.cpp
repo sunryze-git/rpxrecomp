@@ -22,7 +22,11 @@ constexpr uint32_t kRevision = 0x47, kClockHz = 27000000;
 // (keeping ~1 frame in flight without letting latency or staging memory grow unboundedly).
 constexpr uint64_t kMaxSpeculativeSubmissions = 2;
 // Deferred retirements and writebacks are submitted at most this long after they were first deferred.
-constexpr auto kMaxDeferral = std::chrono::microseconds(500);
+// Tests raise it so a descheduled test thread cannot force an early flush.
+#ifndef LATTE_TCL_MAX_DEFERRAL_US
+#define LATTE_TCL_MAX_DEFERRAL_US 500
+#endif
+constexpr auto kMaxDeferral = std::chrono::microseconds(LATTE_TCL_MAX_DEFERRAL_US);
 bool const trace = getenv("RECOMP_LATTE_LOG") != nullptr;
 uint64_t gpu_clock() {
     uint64_t t = os_ticks();
@@ -73,8 +77,13 @@ struct Driver {
     bool flip_pending = false;
 
     std::mutex retire_lock;
-    std::condition_variable interrupt_cv;
-    std::condition_variable retire_cv;
+    bool signal_ih = false;
+    // Only the guest scheduler lock protects the list. The CP samples its minimum
+    // while publishing under retire_lock, then wakes the matching contexts outside it.
+    struct Waiter { PPCContext *context; uint64_t goal; };
+    std::vector<Waiter> waiters;
+    std::atomic<uint64_t> first_goal{0};
+    bool signal_stamp = false;
     uint64_t retired{};
     uint64_t reset_gen{};
     std::atomic<uint64_t> retired_atomic{0};
@@ -112,11 +121,6 @@ struct Driver {
     uint64_t wait_ticks() {
         std::lock_guard guard(retire_lock);
         return (recording_since ? *recording_since : now()) - recording_ticks;
-    }
-
-    // Each waiter iteration asks again: the worker may consume a request before the goal is recorded.
-    void request_flush() {
-        if (!flush_requested.exchange(true, std::memory_order_acq_rel)) wake();
     }
 
     void wake() {
@@ -192,22 +196,26 @@ struct Driver {
             retirements.pop_front();
         }
         has_retirements.store(!retirements.empty(), std::memory_order_release);
-        has_ready_interrupts.store(!ready_interrupts.empty(), std::memory_order_release);
-        if (!ready_interrupts.empty()) interrupt_cv.notify_one();
-        if (retirements.size() != queued) retire_cv.notify_all();
+        if (!ready_interrupts.empty() && !has_ready_interrupts.exchange(true, std::memory_order_release))
+            signal_ih = true;
+        if (retirements.size() != queued) check_waiters();
     }
 
-    // Blocks the calling guest thread for at most slice, or until goal retires or the ring resets.
-    bool wait_retired(uint64_t goal, std::chrono::microseconds slice) {
-        const bool had = sched_unlock_raw();
-        bool reached;
-        {
-            std::unique_lock lock(retire_lock);
-            const uint64_t gen = reset_gen;
-            reached = retire_cv.wait_for(lock, slice, [&] { return retired >= goal || reset_gen != gen; });
-        }
-        if (had) sched_relock_raw(true);
-        return reached;
+    void check_waiters() {
+        if (const uint64_t goal = first_goal.load(); goal && retired >= goal) signal_stamp = true;
+    }
+
+    void wake_retired(uint64_t stamp) {
+        for (auto &wait : waiters)
+            if (wait.goal <= stamp) kernel::signal_event(wait.context);
+    }
+
+    void signal_waiters() {
+        if (!signal_ih && !signal_stamp) return;
+        sched_enter();
+        if (std::exchange(signal_ih, false)) kernel::signal_event(&ready_interrupts);
+        if (std::exchange(signal_stamp, false)) wake_retired(retired_atomic.load());
+        sched_leave();
     }
 };
 ProcessLocal<Driver> driver;
@@ -369,7 +377,9 @@ void cp_worker(Process *process) {
             while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
             const bool overdue = d.deferred_since != std::chrono::steady_clock::time_point{} &&
                                  std::chrono::steady_clock::now() >= d.deferred_since + kMaxDeferral;
-            const bool want_flush = d.flush_requested.exchange(false,std::memory_order_acq_rel) || overdue;
+            // A waiter can request a flush before its submission reaches this burst.
+            const bool want_flush = d.flush_requested.exchange(false,std::memory_order_acq_rel) ||
+                                    d.first_goal.load() || overdue;
             const bool can_defer = render && latte::speculative_retirement() && !need_swap &&
                                    interrupts.empty() && !want_flush;
             if (cp.retired != before) d.deferred_retired = std::max(d.deferred_retired,cp.retired);
@@ -382,7 +392,7 @@ void cp_worker(Process *process) {
                         next - done <= kMaxSpeculativeSubmissions) {
                         d.retired = d.deferred_retired;
                         d.retired_atomic.store(d.retired,std::memory_order_release);
-                        d.retire_cv.notify_all();
+                        d.check_waiters();
                     }
                 }
             } else if (d.deferred_retired || !interrupts.empty() || need_swap ||
@@ -423,6 +433,7 @@ void cp_worker(Process *process) {
             d.collect();
             deferred = d.deferred_retired != 0 || d.cp.has_unsubmitted_writes();
         }
+        d.signal_waiters();
         if (!deferred) d.deferred_since = {};
         else if (d.deferred_since == std::chrono::steady_clock::time_point{})
             d.deferred_since = std::chrono::steady_clock::now();
@@ -449,24 +460,11 @@ void cp_worker(Process *process) {
 // Lightweight guest system thread: only runs guest interrupt callbacks when ready_interrupts is non-empty.
 void ih_service(PPCContext *c) {
     Driver &d = *driver;
+    sched_enter();
     for (;;) {
-        if (d.has_ready_interrupts.load(std::memory_order_acquire)) {
-            sched_enter();
-            dispatch_interrupts(c, d);
-            sched_leave();
-        }
-        if (current_process().exiting.load(std::memory_order_acquire)) {
-            sched_enter();
-            sched_leave();
-        }
-        if (kernel::runs_coreinit()) {
-            // A guest system thread must release its core through OSSleepTicks.
-            const bool active = d.has_retirements.load() || d.cp.has_pending_writes() || d.cp_queued_words.load();
-            system_thread_sleep(c, std::chrono::microseconds(active ? 100 : 1000));
-        } else {
-            std::unique_lock lock(d.retire_lock);
-            d.interrupt_cv.wait(lock, [&] { return !d.ready_interrupts.empty() || current_process().exiting.load(); });
-        }
+        while (!d.has_ready_interrupts.load(std::memory_order_acquire))
+            kernel::wait_event(c, &d.ready_interrupts);
+        dispatch_interrupts(c, d);
     }
 }
 
@@ -535,9 +533,6 @@ TCL(TCLSubmitToRing) {
         driver->host_worker = start_host_worker("Latte CP", cp_worker, [](Process *p) {
             auto &d = driver.of(*p);
             d.wake();
-            std::lock_guard guard(d.retire_lock);
-            d.interrupt_cv.notify_one();
-            d.retire_cv.notify_all();
         });
         if (driver->host_worker) {
             latte::set_cp_lock(lock_cp, unlock_cp);
@@ -592,14 +587,24 @@ TCL(TCLWaitTimestamp) {
     while (driver->retired_atomic.load(std::memory_order_acquire) < goal) {
         const uint64_t now = driver->wait_ticks();
         if (now >= deadline) RETURN(kTimeout);
-        if (driver->host_worker) driver->request_flush();
-        // Frame-ahead retirements arrive at host speed; catch them before yielding the guest core.
-        if (driver->host_worker && !frame_clock && render && latte::speculative_retirement() &&
-            driver->wait_retired(goal, std::chrono::microseconds(50)))
+        if (!driver->host_worker) {
+            const uint64_t step = std::min<uint64_t>(deadline - now, kTicksPerSecond / 2000);
+            hle_wait_until(c, os_ticks() + (frame_clock ? 1 : step));
+            driver->collect();
             continue;
-        const uint64_t step = driver->host_worker ? kTicksPerSecond / 10000 : kTicksPerSecond / 2000;
-        hle_wait_until(c, os_ticks() + (frame_clock ? 1 : std::min<uint64_t>(deadline - now, step)));
-        if (!driver->host_worker) driver->collect();
+        }
+        {
+            std::lock_guard guard(driver->retire_lock);
+            if (driver->retired >= goal) RETURN(0);
+            driver->waiters.push_back({c, goal});
+            const uint64_t first = driver->first_goal.load();
+            if (!first || goal < first) driver->first_goal = goal;
+        }
+        if (!driver->flush_requested.exchange(true)) driver->wake();
+        kernel::wait_event(c, c, deadline == UINT64_MAX ? UINT64_MAX : deadline - now);
+        auto &waiters = driver->waiters;
+        std::erase_if(waiters, [c](const auto &w) { return w.context == c; });
+        driver->first_goal = waiters.empty() ? 0 : std::ranges::min(waiters, {}, &Driver::Waiter::goal).goal;
     }
     RETURN(0);
 }
@@ -685,7 +690,7 @@ TCL(TCLReset) {
         driver->has_ready_interrupts.store(false, std::memory_order_release);
         ++driver->reset_gen;
     }
-    driver->retire_cv.notify_all();
+    driver->wake_retired(UINT64_MAX);
     RETURN(0);
 }
 TCL(TCLSetTimeout) { RETURN(0); }

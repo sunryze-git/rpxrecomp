@@ -2,6 +2,7 @@
 // OSSaveContext leaves its vehicle free for another context, and the vehicles of an exited process
 // end their host threads.
 #include "runtime.h"
+#include <cassert>
 #include <dirent.h>
 #include <sys/mman.h>
 
@@ -33,17 +34,123 @@ void crash_thread_init() {}
 namespace display {
 void quit(int) {}
 } // namespace display
+static std::vector<Process *> live;
+struct StopTimer {};
+static bool stop_timer;
 const std::vector<Process *> &processes() {
-    static std::vector<Process *> none;
-    return none;
+    if (stop_timer) throw StopTimer{};
+    return live;
 }
 uint64_t os_ticks() { return 0; }
+uint32_t bundle_link(const char *) { abort(); }
 uint32_t bundle_link_or_zero(const char *) { return 0; }
-ppc_func_t *ppc_lookup(uint32_t) { abort(); }
+uint32_t loaded_library_function(const char *, const char *) { abort(); }
+uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
+bool kernel::log_enabled() { return false; }
+void kernel::log(const char *, ...) { abort(); }
+
+static uint32_t delivered;
+static void signal(PPCContext *c) {
+    assert(!sched_holds_lock() && !ld32(kernel::core_word(c->core, kernel::kWordEnabled)));
+    delivered = c->r[3];
+    c->r[7] = 0;
+    c->lr = 0;
+}
+static void wait_before_park(PPCContext *c) {
+    assert(!sched_holds_lock());
+    if (c->r[3] == 4) {
+        host_IdlePoll(c);
+        return;
+    }
+    sched_enter();
+    kernel::signal_event(&current_process());
+    sched_leave();
+    // A completion between registration and OSWaitEvent must remain signaled.
+    ppc_interrupt(c, 0);
+    assert(delivered == c->r[3]);
+}
+ppc_func_t *ppc_lookup(uint32_t addr) {
+    if (addr == 0x1238) return wait_before_park;
+    assert(addr == 0x1234);
+    return signal;
+}
 
 namespace {
 
 constexpr uint32_t kThread = 0x10000000, kOtherContext = 0x10001000, kTagThread = 0x74487244;
+
+void test_event_interrupt(Process &process) {
+    Cores &cores = g_cores.of(process);
+    cores.runs_coreinit = 1;
+    cores.signal_event = 0x1234;
+    auto &core = cores.core[1];
+    Vehicle running;
+    running.process = &process;
+    running.ctx.core = 1;
+    running.ctx.r[1] = kThread;
+    running.ctx.lr = running.ctx.r[7] = 42;
+    core.context = kOtherContext;
+    core.running = tls_vehicle = &running;
+    sched_enter();
+    cores.waiters.push_back({&process, 1, 1, UINT64_MAX});
+    cores.waiters.push_back({&process, 2, 1, 10});
+    kernel::signal_event(&core);
+    wake_events(&process, nullptr, 9);
+    assert(!core.pending);
+    kernel::signal_event(&process);
+    wake_events(&process, nullptr, 10);
+    kernel::signal_event(&process);
+    assert(core.signals.size() == 2 && ppc_attention(&running.ctx));
+    sched_leave();
+    ppc_interrupt(&running.ctx, 0);
+    assert(!delivered && core.pending && ld32(kernel::core_word(1, kernel::kWordPending)));
+    st32(kernel::core_word(1, kernel::kWordEnabled), 1);
+    ppc_interrupt(&running.ctx, 0);
+    assert(delivered == 1 && ppc_attention(&running.ctx));
+    ppc_interrupt(&running.ctx, 0);
+    assert(delivered == 2 && !core.pending && !ld32(kernel::core_word(1, kernel::kWordPending)));
+    assert(running.ctx.r[1] == kThread && running.ctx.lr == 42 && running.ctx.r[7] == 42);
+    sched_enter();
+    cores.wait_event = 0x1238;
+    running.event = 3;
+    kernel::wait_event(&running.ctx, &process);
+    assert(delivered == 3 && cores.waiters.empty() && !core.pending);
+    guest_clock::state().configure("1");
+    // The host timer must wake a core in its idle loop even with guest time frozen.
+    live.push_back(&process);
+    cores.idle_links_ready = true;
+    running.event = 4;
+    g_timer_started = true;
+    std::thread timer([] {
+        try { timer_main(nullptr); }
+        catch (StopTimer) { sched_leave(); }
+    });
+    kernel::wait_event(&running.ctx, &process, kTicksPerSecond / 1000);
+    assert(delivered == 4 && !core.pending && guest_clock::ticks() == 0);
+    kernel::signal_event(&process);
+    assert(core.signals.empty());
+    stop_timer = true;
+    sched_notify(&g_timer_key);
+    sched_leave();
+    timer.join();
+    g_timer_started = stop_timer = false;
+    live.clear();
+    guest_clock::state().configure(nullptr);
+    core.running = tls_vehicle = nullptr;
+    cores.runs_coreinit = -1;
+    // The host-coreinit path uses the scheduler's keyed wait without a PPC vehicle.
+    sched_enter();
+    std::thread notifier([&] {
+        ProcessScope scope(&process);
+        sched_enter();
+        assert(g_waiter_map.contains(&process));
+        kernel::signal_event(&process);
+        sched_leave();
+    });
+    kernel::wait_event(nullptr, &process);
+    sched_leave();
+    notifier.join();
+}
 
 int task_count() {
     int count = 0;
@@ -139,6 +246,7 @@ int main() {
     // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.
     std::thread([] {}).join();
     int before = task_count();
+    test_event_interrupt(process);
     bool reused = test_exiting_thread_vehicle(process);
     bool freed = test_free_timer_drops_pending(process);
     bool ended = test_exited_process_vehicles(process, before);

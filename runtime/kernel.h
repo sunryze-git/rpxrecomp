@@ -168,6 +168,10 @@ void register_drivers(PPCContext *c);
 // An answer to an IPC message of the calling process's core waits for the core's IPC callback as an
 // interrupt; dropped once the core's IPC driver has closed. Needs the runtime lock.
 void complete_ipc(uint32_t core, uint32_t message);
+// With the runtime lock held, park a guest thread until a host worker signals its key.
+// As with sched_wait, the caller rechecks its predicate after every return.
+void wait_event(PPCContext *c, const void *key, uint64_t ticks = UINT64_MAX);
+void signal_event(const void *key);
 
 // RECOMP_KERNEL_LOG
 bool log_enabled();

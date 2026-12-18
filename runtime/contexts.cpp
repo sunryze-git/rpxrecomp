@@ -44,7 +44,7 @@ constexpr uint32_t kMsrUser = 0x7072, kMsrEnabled = 0x8000;
 constexpr uint32_t kWordThread = 0xE0, kWordEnabled = 0xE4, kWordPending = 0xE8, kWordFpuOwner = 0xEC;
 
 // Interrupt sources a core can have pending: a bit per timer slot, an ICI, and IPC completions.
-constexpr uint32_t kSourceIci = 1u << 8, kSourceIpc = 1u << 9;
+constexpr uint32_t kSourceIci = 1u << 8, kSourceIpc = 1u << 9, kSourceEvent = 1u << 10;
 // Exception type the kernel calls coreinit's ICI handler for (0x02016B1C).
 constexpr uint32_t kExceptionIci = 0xE;
 
@@ -85,6 +85,7 @@ struct Vehicle {
     int core = -1;
     bool scheduler = false;
     bool in_free = false;
+    uint32_t event = 0;
 };
 
 // A user-mode callback the kernel calls with its own stack and context buffer.
@@ -113,6 +114,7 @@ struct Core {
     Callback ipc;
     uint32_t ipc_batch = 0;
     std::vector<uint32_t> ipc_done;
+    std::vector<uint32_t> signals;
 };
 
 struct IdleLinks {
@@ -136,6 +138,13 @@ struct Cores {
     std::atomic<bool> idle_links_ready{false};
     std::once_flag idle_links_once;
     IdleLinks idle_links;
+    uint32_t init_event = 0, wait_event = 0, signal_event = 0;
+    struct EventWait {
+        const void *key;
+        uint32_t event, core;
+        uint64_t deadline;
+    };
+    std::vector<EventWait> waiters;
 };
 ProcessLocal<Cores> g_cores;
 thread_local Vehicle *tls_vehicle;
@@ -146,6 +155,7 @@ thread_local jmp_buf *tls_vehicle_stop;
 pthread_t g_timer_thread;
 bool g_timer_started = false;
 uint64_t g_timer_next_deadline = UINT64_MAX;
+uint64_t g_event_next_deadline = UINT64_MAX;
 const int g_timer_key = 0;
 
 const IdleLinks &get_idle_links(Cores &cores) {
@@ -405,6 +415,45 @@ void set_pending(Process *process, uint32_t number, uint32_t source) {
     sched_notify(&core);
 }
 
+// Remove the registration before delivering the signal. Timeouts and host completions
+// compete under the runtime lock, so exactly one can release an auto-reset event.
+void wake_events(Process *process, const void *key, uint64_t now) {
+    Cores &cores = g_cores.of(*process);
+    std::erase_if(cores.waiters, [&](const Cores::EventWait &wait) {
+        if (key ? wait.key != key : wait.deadline > now) {
+            if (!key) g_event_next_deadline = std::min(g_event_next_deadline, wait.deadline);
+            return false;
+        }
+        cores.core[wait.core].signals.push_back(wait.event);
+        set_pending(process, wait.core, kSourceEvent);
+        return true;
+    });
+}
+
+// A host worker cannot call coreinit. At an interrupt boundary the interrupted thread can
+// signal the event itself, including a reschedule inside OSSignalEvent. Preserve the interrupted
+// registers and leave room for the PPC stack red zone and the callee's linkage area.
+void deliver_event(Vehicle *v) {
+    PPCContext &c = v->ctx;
+    Core &core = g_cores->core[c.core];
+    uint32_t event = core.signals.front();
+    core.signals.erase(core.signals.begin());
+    if (core.signals.empty()) core.pending &= ~kSourceEvent;
+    if (!core.pending) st32(core_word(c.core, kWordPending), 0);
+    st32(core_word(c.core, kWordEnabled), 0);
+    PPCContext saved = c;
+    c.r[1] -= 0x140;
+    st32(c.r[1], saved.r[1]);
+    sched_leave();
+    guest_call(&c, g_cores->signal_event, event);
+    sched_enter();
+    saved.core = c.core;
+    saved.reserve_addr = UINT32_MAX;
+    saved.attention = g_cores->core[c.core].pending != 0;
+    c = saved;
+    st32(core_word(c.core, kWordEnabled), 1);
+}
+
 // Calls the callback for one of the core's pending interrupt sources as the kernel does: the
 // registers go into the current context with SRR0 = resume, the callback runs on its own stack
 // with interrupts disabled, and its final load of the interrupted context returns to `point`.
@@ -416,6 +465,11 @@ void set_pending(Process *process, uint32_t number, uint32_t source) {
     uint32_t interrupted = core.context;
     if (!interrupted) fatal("an interrupt on core %u, which has no current context", number);
     uint32_t source = core.pending & -core.pending;
+    if (source == kSourceEvent) {
+        deliver_event(v);
+        sched_leave();
+        _longjmp(*point, 1);
+    }
     core.pending &= ~source;
     if (!core.pending) st32(core_word(number, kWordPending), 0);
     const Callback *callback;
@@ -475,9 +529,12 @@ void *timer_main(void *) {
     sched_enter();
     for (;;) {
         uint64_t now = os_ticks(), next = UINT64_MAX;
+        const uint64_t host_now = guest_clock::host_ticks();
+        g_event_next_deadline = UINT64_MAX;
         for (Process *process : processes()) {
             if (process->exiting) continue;
             Cores &cores = g_cores.of(*process);
+            if (!cores.waiters.empty()) wake_events(process, nullptr, host_now);
             for (uint32_t number = 0; number < kCores; number++)
                 for (uint32_t slot = 0; slot < kTimersPerCore; slot++) {
                     Timer &timer = cores.core[number].timers[slot];
@@ -491,10 +548,13 @@ void *timer_main(void *) {
                 }
         }
         g_timer_next_deadline = next;
-        if (next == UINT64_MAX) sched_wait(&g_timer_key);
-        else if (guest_clock::enabled()) {
-            sched_wait_host_ticks(guest_clock::timer_wait_ticks(next, now), &g_timer_key);
-            guest_clock::maybe_advance_idle(next);
+        if (next == UINT64_MAX && g_event_next_deadline == UINT64_MAX) sched_wait(&g_timer_key);
+        else if (guest_clock::enabled() || g_event_next_deadline != UINT64_MAX) {
+            uint64_t delay = g_event_next_deadline - host_now;
+            if (next != UINT64_MAX)
+                delay = std::min(delay, guest_clock::enabled() ? guest_clock::timer_wait_ticks(next, now) : next - now);
+            sched_wait_host_ticks(delay, &g_timer_key);
+            if (guest_clock::enabled() && next != UINT64_MAX) guest_clock::maybe_advance_idle(next);
         } else {
             sched_wait_until(next, &g_timer_key);
         }
@@ -502,7 +562,7 @@ void *timer_main(void *) {
     }
 }
 
-void wake_timers() {
+void arm_timer_thread() {
     g_timer_next_deadline = 0;
     if (!g_timer_started) {
         g_timer_started = true;
@@ -713,7 +773,7 @@ void timer_call(PPCContext *c, uint32_t number) {
             timer->deadline = (uint64_t)c->r[5] << 32 | c->r[6];
             timer->argument = c->r[9];
             timer->armed = true;
-            if (!g_timer_started || timer->deadline < g_timer_next_deadline) wake_timers();
+            if (!g_timer_started || timer->deadline < g_timer_next_deadline) arm_timer_thread();
         } else {
             timer->armed = false;
         }
@@ -797,6 +857,51 @@ void complete_ipc(uint32_t number, uint32_t message) {
     if (!core.ipc_batch) return;
     core.ipc_done.push_back(message);
     set_pending(&current_process(), number, kSourceIpc);
+}
+
+void wait_event(PPCContext *c, const void *key, uint64_t ticks) {
+    if (!runs_coreinit()) {
+        if (ticks == UINT64_MAX) sched_wait(key);
+        else sched_wait_host_ticks(ticks, key);
+        return;
+    }
+    Vehicle *v = self("waiting for a host event");
+    Cores &cores = *g_cores;
+    if (!v->event) {
+        if (!cores.init_event) {
+            cores.init_event = loaded_library_function("coreinit", "OSInitEvent");
+            cores.wait_event = loaded_library_function("coreinit", "OSWaitEvent");
+            cores.signal_event = loaded_library_function("coreinit", "OSSignalEvent");
+            if (!cores.init_event || !cores.wait_event || !cores.signal_event)
+                fatal("coreinit is missing event functions");
+        }
+        v->event = system_arena().alloc(0x30, 8);
+        if (!v->event) fatal("cannot allocate a coreinit event");
+        sched_leave();
+        guest_call(c, cores.init_event, v->event, 0, 1);
+        sched_enter();
+        return; // Initialization dropped the lock. Recheck before arming.
+    }
+    // A frame-locked clock can stop until this very wait ends. Use host time for the
+    // wakeup, then let the caller account for pauses and excluded recording time.
+    const uint64_t now = guest_clock::host_ticks();
+    const uint64_t deadline = now + std::min(ticks, UINT64_MAX - now);
+    cores.waiters.push_back({key, v->event, c->core, deadline});
+    if (deadline < g_event_next_deadline) {
+        g_event_next_deadline = deadline;
+        const uint64_t guest_now = os_ticks();
+        if (!g_timer_started || guest_clock::enabled() ||
+            (g_timer_next_deadline > guest_now && ticks < g_timer_next_deadline - guest_now))
+            arm_timer_thread();
+    }
+    sched_leave();
+    guest_call(c, cores.wait_event, v->event);
+    sched_enter();
+}
+
+void signal_event(const void *key) {
+    if (!runs_coreinit()) return sched_notify(key);
+    if (!current_process().exiting) wake_events(&current_process(), key, 0);
 }
 
 void map_coreinit_memory(uint32_t start) {

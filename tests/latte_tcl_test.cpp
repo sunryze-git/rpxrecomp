@@ -72,7 +72,8 @@ std::optional<latte::OcclusionSample> latte::queue_occlusion(bool) { return latt
 void latte::reset_occlusion() { ++occlusion_resets; }
 void latte::set_work_publisher(void (*)()) {}
 void mem_commit(uint32_t, uint32_t) { abort(); }
-namespace kernel { bool runs_coreinit() { return false; } }
+static bool guest_scheduler;
+namespace kernel { bool runs_coreinit() { return guest_scheduler; } }
 namespace kernel { std::pair<uint32_t, uint32_t> foreground_bucket(Process &) { return {}; } }
 
 extern "C" {
@@ -94,7 +95,7 @@ std::vector<Type> &types() { static std::vector<Type> t; return t; }
 
 uint8_t ram[4096];
 std::atomic<uint64_t> ticks{10000};
-unsigned locked = 0;
+thread_local unsigned locked = 0;
 PPCContext cpu{}, gpu_thread{}, vsync_thread{};
 using Body = void (*)(PPCContext *);
 Body vsync;
@@ -131,8 +132,47 @@ Process::~Process() { for (size_t i = 0; i < types().size(); i++) types()[i].dro
 void ppc_no_process(const char *) { abort(); }
 void fatal(const char *, ...) { abort(); }
 void log_line(const char *, ...) {}
-void sched_enter() { assert(locked++ == 0); }
-void sched_leave() { assert(locked-- == 1); }
+static std::mutex scheduler;
+void sched_enter() { assert(locked++ == 0); scheduler.lock(); }
+void sched_leave() { assert(locked-- == 1); scheduler.unlock(); }
+static std::atomic<unsigned> signals{};
+static const void *ih_key;
+static std::atomic<unsigned> retire_signals{};
+static unsigned timestamp_parks;
+namespace kernel {
+void signal_event(const void *key) {
+    assert(locked);
+    if (ih_key && key != ih_key) ++retire_signals;
+    ++signals;
+}
+void wait_event(PPCContext *c, const void *key, uint64_t budget) {
+    assert(locked);
+    if (c == &gpu_thread) {
+        assert(budget == UINT64_MAX);
+        ih_key = key;
+        sched_leave();
+        throw TickOver{};
+    }
+    assert(c == &cpu && key != ih_key);
+    const auto before = retire_signals.load();
+    sched_leave();
+    ++timestamp_parks;
+    if (budget == 5) {
+        ticks += budget;
+    } else {
+        assert(budget == kTicksPerSecond);
+        if (hold_draw) ticks += 2 * kTicksPerSecond;
+        hold_draw = step_worker = false;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (retire_signals == before) {
+            assert(std::chrono::steady_clock::now() < until);
+            completed_work = submitted_work.load();
+            std::this_thread::yield();
+        }
+    }
+    sched_enter();
+}
+}
 bool guest_is_paused() { return false; }
 uint64_t guest_pause_generation() { return 0; }
 bool sched_unlock_raw() { return false; }
@@ -160,6 +200,7 @@ void start_system_thread(const char *name, Body body, int, uint32_t) {
 }
 void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds) {
     assert(!locked);
+    assert(!guest_scheduler && "a parked IH must not poll");
     if (c == &vsync_thread && first_vblank) {
         first_vblank = false;
         return;
@@ -168,20 +209,14 @@ void system_thread_sleep(PPCContext *c, std::chrono::nanoseconds) {
 }
 bool hle_wait_until(PPCContext *, uint64_t deadline) {
     assert(locked);
+    assert(!threaded && "a timestamp must park until retirement or timeout");
     ticks = deadline;
     if (service_in_wait) {
         // The Latte CP thread runs while the guest thread waits.
-        --locked;
+        sched_leave();
         tick();
-        ++locked;
+        sched_enter();
         completed_work = submitted_work.load();
-    } else if (threaded && hold_draw) {
-        ticks += 2 * kTicksPerSecond;
-        hold_draw = false;
-    } else if (threaded) {
-        step_worker = false;
-        completed_work = submitted_work.load();
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     return true;
 }
@@ -477,6 +512,7 @@ int main() {
     assert(!avm_call("AVMIsDRCFirstFlippDone"));
     service = nullptr;
     threaded = true;
+    guest_scheduler = true;
     st32(0x40, 0x20000000);
     for (uint32_t i = 1; i <= 32; ++i) {
         if (i == 6) {
@@ -502,6 +538,8 @@ int main() {
     }
     track_allocations = false;
     assert(!allocations);
+    assert(signals == 1); // A burst only wakes IH on the empty-to-ready transition.
+    tick();
     st32(0x40,0x20000000);
     if (latte::render_enabled()) {
         // The CP worker publishes frame-ahead retirements without waiting for the GPU.
@@ -544,8 +582,9 @@ int main() {
         assert(burst(4,true,false) == ahead+2 && submitted_work == start);
         assert(burst(5,false,false) == ahead+2 && submitted_work == start+1);
         assert(burst(6,false,false) == ahead+2 && ld32(0x220) != 0x12345678);
-        // The guest wait releases the worker in hle_wait_until and requests an immediate flush.
+        // The guest wait releases the worker and requests an immediate flush.
         assert(!call(host_TCLWaitTimestamp,{1,0,0,uint32_t(ahead+6),0,kTicksPerSecond}));
+        assert(timestamp_parks == 1);
         assert(submitted_work == start+2 && ld32(0x220) == 0x12345678);
         // No swap, interrupt or waiter. Idle retirement must still submit and publish.
         completed_work = submitted_work.load();
