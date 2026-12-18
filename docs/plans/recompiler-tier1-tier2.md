@@ -116,6 +116,32 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
     callee-saved register and stack swap costs 6.7-7.6 ns; a futex handover between two pthreads
     costs 3.6-6.2 us. Trapping every gather-pipe store is not viable; trapping rare stragglers is.
 
+## Tier 2 counters (host-only probe)
+
+A host-only counter patch (`counters/counters-probe.patch` in the state dir, not committed) ran
+once per title with unmodified ABI 3 bundles (shared Menu, private `-O2` MK8 and Splatoon).
+Callers of `ppc_gather_store` were resolved by return address to bundle symbols and then to
+guest modules through the section tables. Per-frame averages over 300-frame windows:
+
+| Per frame | Menu | MK8 race | Splatoon |
+| --- | ---: | ---: | ---: |
+| `ppc_gather_store` calls | 96,733 | 73,245 | 93,580 |
+| `ppc_read_pipe_status` calls | 26,723 | 20,912 | 24,089 |
+| Share of both from `gx2.rpl` | 100% | 100% | 100% |
+| Handovers (`hand_over`, each one `give` and one wake-up) | 106.5 | 144.1 | 134.1 |
+| Vehicles resumed on another core | 0 | 0 | 0 |
+| `give` to another core's vehicle | 0 | 0 | 0 |
+| `host_IdlePoll` waits (timed out / notified) | 4.0 / 47.0 | 1.9 / 63.8 | 6.0 / 70.5 |
+
+- Only GX2 writes the pipe in these titles, and it does so about 100,000 times per frame. A
+  fault per gather store would cost about 200 ms/frame, so gather-writing code must keep
+  checked stores. A module split (checked stores only in `gx2.rpl`) matches every observed
+  store, but it is sound only with a fault fallback for code outside GX2, which needs the
+  ABI v4 host handler.
+- No vehicle migrated between cores and no handover crossed cores. Same-core fiber switches
+  cover every handover seen. The hazard of compiler-cached thread-locals on another carrier
+  (F3) can be avoided by keeping a vehicle on its core.
+
 ## Tier 2 blocker map (draft, before the 2A audit and the adversarial review)
 
 Read-only research at `704b212`. Line numbers are approximate pointers into that revision.
@@ -179,6 +205,12 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
   frame lines.
 - The guard blocks shell variables in `cp` paths and in-place `sed`; use literal paths, `find
   -print0 | xargs -0 cp -t`, and Python rewrites into new files.
+- Counter worker: the stop hook asked three times for a repo test run on throwaway
+  instrumentation that is never committed; a `pkill` meant for a queued chain killed the
+  worker's own shell; `t3_background_wait` returned at once instead of blocking. The bench lock
+  was busy for about 40 minutes before its first run.
+- The planner's first brief to the counter worker pointed at the ABI 2 shared bundles; a queued
+  correction reached it before those runs started.
 
 ## Later
 
