@@ -7744,9 +7744,30 @@ void layered_depth_reconcile_clear() {
     assert(std::ranges::all_of(layer0_px,[](uint8_t v) { return v == 0; }));
     assert(std::ranges::all_of(layer1_px,[](uint8_t v) { return v == 0x3c; }));
 
-    // Per-layer uniform cache must not hide an unannounced write to layer 1, and must keep submission-order CPU writes.
+    // A CPU write after depth_words_written must invalidate any uniform_clears hint so merge_reconciled
+    // uploads the new guest bytes instead of issuing a stale clear (both without and with guest_changed).
+    resources.written(color,0,0);
+    resources.written(color,0,1);
     std::memset(MEM(address),0,depth.image_size);
     latte::set_current_submission(2);
+    resources.submission_draw();
+    assert(resources.fill_depth_words(depth,span0,0));
+    resources.depth_words_written(depth,0,0,true);
+    assert(resources.fill_depth_words(depth,span1,0));
+    resources.depth_words_written(depth,0,1,true);
+    std::memset(MEM(span0.addr),0x42,span0.size);
+    std::memset(MEM(span1.addr),0x63,span1.size);
+    resources.guest_changed(span1.addr,span1.size,0,0,true);
+    auto stale_check = resources.color(color,0,0);
+    recorder.finish(true);
+    const auto stale0 = recorder.readback_plane(stale_check.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    const auto stale1 = recorder.readback_plane(stale_check.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,4);
+    assert(std::ranges::all_of(stale0,[](uint8_t v) { return v == 0x42; }));
+    assert(std::ranges::all_of(stale1,[](uint8_t v) { return v == 0x63; }));
+
+    // Per-layer uniform cache must not hide an unannounced write to layer 1, and must keep submission-order CPU writes.
+    std::memset(MEM(address),0,depth.image_size);
+    latte::set_current_submission(3);
     resources.submission_draw();
     assert(resources.fill_depth_words(depth,span0,0));
     resources.depth_words_written(depth,0,0,true);
@@ -7756,7 +7777,7 @@ void layered_depth_reconcile_clear() {
     assert(resources.fill_depth_words(depth,span1,0));
 
     MEM(span1.addr)[128] = 0x55;
-    latte::set_current_submission(3);
+    latte::set_current_submission(4);
     resources.submission_draw();
     assert(resources.fill_depth_words(depth,span0,0));
     assert(MEM(span1.addr)[128] == 0x55);
@@ -7764,7 +7785,7 @@ void layered_depth_reconcile_clear() {
     assert(MEM(span1.addr)[128] == 0);
     resources.depth_words_written(depth,0,1,true);
 
-    latte::set_current_submission(4);
+    latte::set_current_submission(5);
     resources.submission_draw();
     std::fill_n(MEM(span1.addr + 0x100),8,uint8_t(0x77));
     assert(!resources.fill_depth_words(depth,span1,0));
@@ -7878,6 +7899,88 @@ void db_clear_discards_reload(latte::Processor &cp) {
     const uint16_t quarter1 = read_d16(1,4,4);
     assert(quarter1 >= 0x3ff0 && quarter1 <= 0x4010);
     assert(read_d16(1,48,48) == 0xffff);
+
+    // Combined D24S8 target: depth-only (0x801) and stencil-only (0x802) clears must preserve
+    // the untouched aspect across a pending reload, while combined (0x803) discards reload.
+    constexpr uint32_t d24_addr = 0x30000, d24_copy_addr = 0x38000;
+    auto d24 = fixture_surface(d24_addr,0x11);
+    d24.width = d24.height = 64;
+    d24.tile_mode = 4;
+    gx2::calc_surface(d24);
+    assert(d24.image_size == 0x4000);
+    auto d24_copy = fixture_surface(d24_copy_addr,0x11);
+    d24_copy.width = d24_copy.height = 64;
+    gx2::calc_surface(d24_copy);
+    auto emit_d24_clear = [&](uint32_t db_render, float z, uint32_t stencil) {
+        cmds.clear();
+        reg(0x28894,0);
+        reg(0x28858,vs >> 8);
+        reg(0x2885C,7);
+        reg(0x28C04,0);
+        reg(0x286CC,0);
+        reg(0x28818,0x300);
+        reg(0x28810,0x90000);
+        reg(0x8958,0x11);
+        reg(0x28000,(63u << 10) | 7u);
+        reg(0x28004,0);
+        reg(0x2800C,d24_addr >> 8);
+        reg(0x28010,(4u << 15) | 3u); // D24S8 (info&7 == 3), tile_mode=4
+        reg(0x28238,0);
+        reg(0x28808,0x00CC0010);
+        reg(0x28800,0x76);
+        reg(0x28240,0);
+        reg(0x28244,(8192u << 16) | 8192u);
+        reg(0x2802C,std::bit_cast<uint32_t>(z));
+        reg(0x28028,stencil);
+        reg(0x28D0C,db_render);
+        for (unsigned i = 0; i < 4; ++i) {
+            reg(0x31000 + i * 16,std::bit_cast<uint32_t>(i == 1 || i == 2 ? 64.f : 0.f));
+            reg(0x31004 + i * 16,std::bit_cast<uint32_t>(i >= 2 ? 64.f : 0.f));
+            reg(0x31008 + i * 16,std::bit_cast<uint32_t>(z));
+            reg(0x3100C + i * 16,std::bit_cast<uint32_t>(1.f));
+        }
+        cmds.insert(cmds.end(),{0xC0012D00,4,2});
+        submit(cp,cmds,false);
+    };
+    auto fill_half_d24 = [&](uint32_t word) {
+        for (uint32_t off = 0; off < 0x2000; off += 4) std::memcpy(MEM(d24_addr + off),&word,4);
+        gx2::renderer().invalidate(gx2::kInvalidateCpu,d24_addr,0x2000);
+    };
+    auto read_d24s8 = [&](uint32_t x, uint32_t y) {
+        assert(gx2::renderer().copy_depth(d24,0,d24_copy,0,12,{0,0,64,64}));
+        uint32_t w = 0, h = 0;
+        auto rows = gx2::read_level(d24_copy,0,0,w,h);
+        uint32_t v;
+        std::memcpy(&v,rows.data() + (y * w + x) * 4,4);
+        return v;
+    };
+    // Depth-only clear (0x801) with pending reload: depth updates to 0.75f, reloaded stencil 0x5a survives.
+    emit_d24_clear(0x803,0.25f,0x11);
+    fill_half_d24(0x5a400000u);
+    emit_d24_clear(0x801,0.75f,0x99);
+    const uint32_t d_only = read_d24s8(4,4);
+    assert((d_only & 0xffffffu) >= 0xbfff00u && (d_only & 0xffffffu) <= 0xc00100u);
+    assert((d_only >> 24) == 0x5au);
+
+    // Stencil-only clear (0x802) with pending reload: stencil updates to 0x33, reloaded depth 0.5f survives.
+    emit_d24_clear(0x803,0.25f,0x5a);
+    fill_half_d24(0x22800000u);
+    emit_d24_clear(0x802,0.9f,0x33);
+    const uint32_t s_only = read_d24s8(4,4);
+    assert((s_only & 0xffffffu) >= 0x7fff00u && (s_only & 0xffffffu) <= 0x800100u);
+    assert((s_only >> 24) == 0x33u);
+
+    // Combined depth+stencil clear (0x803) discards the pending reload with zero compute dispatches.
+    fill_half_d24(0x22800000u);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto d24_dispatches = compute_dispatches.load();
+#endif
+    emit_d24_clear(0x803,1.f,0x77);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == d24_dispatches);
+#endif
+    const uint32_t both = read_d24s8(4,4);
+    assert((both & 0xffffffu) == 0xffffffu && (both >> 24) == 0x77u);
 }
 
 // Render-to-mip chains skip uploading unviewed mips, clamp level-zero-only samplers to mip 0,
@@ -7956,39 +8059,78 @@ void by_level_mip_uploads() {
     assert(!m1.empty() && std::ranges::all_of(m1,[](uint8_t v) { return v == 0; }));
     assert(!m2.empty() && std::ranges::all_of(m2,[](uint8_t v) { return v == 0; }));
 
-    // A CPU write to guest mip 1 must invalidate zero_levels and upload the new bytes.
+    // A CPU write to guest mip 1 and mip 2 must invalidate zero_levels and upload the new bytes.
     const uint32_t mip1_addr = s.mipmaps;
     const uint32_t mip1_size = gx2::surface_level_info(s,1).size;
+    const uint32_t mip2_addr = s.mipmaps + uint32_t(s.mip_offsets[1]);
+    const uint32_t mip2_size = gx2::surface_level_info(s,2).size;
     std::memset(MEM(mip1_addr),0x3c,mip1_size);
-    resources.invalidate(mip1_addr,mip1_size);
+    std::memset(MEM(mip2_addr),0x5a,mip2_size);
+    resources.invalidate(mip1_addr,s.mipmap_size);
     auto after_cpu = resources.sample(tex);
     recorder.finish(true);
     const auto m1_cpu = recorder.readback_plane(after_cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
     assert(!m1_cpu.empty() && std::ranges::all_of(m1_cpu,[](uint8_t v) { return v == 0x3c; }));
 
-    // A narrow view (view_num_mips = 1) after rendering mip 0 must not upload non-zero guest mip 1..2.
+    // Use a same-bpp raw alias (0x11a R8G8B8A8_UINT over 0x816 target) so view_num_mips=1 stays on
+    // by_level instead of color_pixels while keeping valid 64x64 tiled TexelLevel addressing.
+    auto alias_tex = tex;
+    alias_tex.surface.format = 0x11a;
+    // Narrow view_num_mips=1 must skip uploading unviewed non-zero guest mips 1..2.
     draw(level_target(1),{0.f,1.f,0.f,1.f});
     draw(level_target(2),{0.f,0.f,1.f,1.f});
-    (void)resources.sample(tex);
+    (void)resources.sample(alias_tex);
     draw(over,{0.25f,0.25f,0.25f,1.f});
     draw(level_target(0),{1.f,0.f,0.f,1.f});
     recorder.finish(true);
     recorder.take_activity();
-    auto narrow = tex;
-    narrow.surface.width = 60; // Forces by_level instead of direct color_pixels hit.
-    narrow.view_num_mips = 1;
-    (void)resources.sample(narrow);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto narrow_dispatches = compute_dispatches.load();
+#endif
+    alias_tex.view_num_mips = 1;
+    (void)resources.sample(alias_tex);
     recorder.finish(true);
     assert(recorder.take_activity().upload_bytes == 0);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == narrow_dispatches);
+#endif
 
-    // Raster clamps view_num_mips to 1 when the pixel sampler disables mip filtering at min_lod=0,
-    // so sampling a 3-mip view with non-zero guest mips 1..2 neither uploads them nor dispatches TexelPipe.
+    // Narrow-then-widen: once non-zero guest mips 1..2 are resident in cached.guest_levels,
+    // advancing alias_revision with view_num_mips=1 must not drop them when widening back to 3.
+    alias_tex.view_num_mips = 3;
+    (void)resources.sample(alias_tex);
+    recorder.finish(true);
+    draw(level_target(0),{0.25f,0.75f,0.5f,1.f});
+    alias_tex.view_num_mips = 1;
+    (void)resources.sample(alias_tex);
+    recorder.finish(true);
+    recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto widen_dispatches = compute_dispatches.load();
+#endif
+    alias_tex.view_num_mips = 3;
+    (void)resources.sample(alias_tex);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == 0);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == widen_dispatches);
+#endif
+
+    // Raster clamps view_num_mips to 1 when the pixel sampler disables mip filtering at min_lod=0.
+    // Use valid 64x64 tiled tex (gpu_texels=true) with non-zero guest mips 1..2 not in guest_levels.
+    draw(level_target(1),{0.f,1.f,0.f,1.f});
+    draw(level_target(2),{0.f,0.f,1.f,1.f});
+    (void)resources.sample(tex);
+    draw(over,{0.25f,0.25f,0.25f,1.f});
+    draw(level_target(0),{0.f,0.5f,1.f,1.f});
+    recorder.finish(true);
+
     gx2::vk::Raster raster(device,recorder,resources);
     gx2::ShaderRegisters regs{};
     auto state = triangle_state(regs);
     state.color_buffers[0].surface = fixture_surface(0x40000);
     state.pixel_texture_set[0] = true;
-    state.pixel_textures[0] = narrow;
+    state.pixel_textures[0] = tex;
     state.pixel_textures[0].view_num_mips = 3;
     state.pixel_samplers[0][0] = 0; // mip_filter = 0 (NONE)
     state.pixel_samplers[0][1] = 0; // min_lod = 0, max_lod = 0
@@ -7999,19 +8141,29 @@ void by_level_mip_uploads() {
     gpu_word(sample_ps+24,0x924u<<20); gpu_word(sample_ps+28,0);
     state.pixel_shader = sample_ps;
     regs.ps_size = 32;
-    draw(over,{0.25f,0.25f,0.25f,1.f});
-    draw(level_target(0),{0.f,0.5f,1.f,1.f});
-    recorder.finish(true);
     recorder.take_activity();
 #ifdef GX2_TEST_WRAP_PIPELINE
     const auto clamp_dispatches = compute_dispatches.load();
 #endif
-    raster.draw(state,3,0,false,0,0,0);
+    raster.draw(state,4,3,0,0,0,1);
     raster.flush();
     recorder.finish(true);
     assert(recorder.take_activity().upload_bytes < mip1_size);
 #ifdef GX2_TEST_WRAP_PIPELINE
     assert(compute_dispatches.load() == clamp_dispatches);
+#endif
+
+    // Enabling mip filtering with max_lod > 0 lifts the clamp and uploads the non-zero guest mips.
+    state.pixel_samplers[0][0] = 2u << 17; // mip_filter = LINEAR
+    state.pixel_samplers[0][1] = 128u << 10; // min_lod = 0, max_lod = 2.0
+    ++state.samplers_gen[1];
+    recorder.take_activity();
+    raster.draw(state,4,3,0,0,0,1);
+    raster.flush();
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes >= mip1_size + mip2_size);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() > clamp_dispatches);
 #endif
 }
 

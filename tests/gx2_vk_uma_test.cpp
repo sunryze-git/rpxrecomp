@@ -93,18 +93,31 @@ static void check_bulk_wc_upload(Device &device) {
     recorder.finish(true);
     act = recorder.take_activity();
     assert(act.upload_bytes >= small_pixels.size());
+    const uint64_t small_bounce = act.wc_bounce_bytes;
     assert(recorder.readback(small_img) == small_pixels);
 
-    // Mixed bulk + small in the same submission: only the small upload bounces through RAM.
+    // Mixed bulk + small in the same submission: small upload bounces identically, bulk adds 0 bounce bytes.
     recorder.take_activity();
     recorder.upload_plane(bulk_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bulk_pixels);
     recorder.upload_plane(small_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, small_pixels);
     recorder.finish(true);
     act = recorder.take_activity();
     assert(act.upload_bytes >= bulk_pixels.size() + small_pixels.size());
-    assert(act.wc_bounce_bytes < bulk_pixels.size());
+    assert(act.wc_bounce_bytes == small_bounce);
     assert(recorder.readback(bulk_img) == bulk_pixels);
     assert(recorder.readback(small_img) == small_pixels);
+
+    // Discarding an in-progress recording after a bulk upload resets bulk chunks cleanly for the next submission.
+    recorder.upload_plane(bulk_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bulk_pixels);
+    (void)recorder.abandon_acquire();
+    for (auto &b : bulk_pixels) b ^= 0xa5u;
+    recorder.take_activity();
+    recorder.upload_plane(bulk_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, bulk_pixels);
+    recorder.finish(true);
+    act = recorder.take_activity();
+    assert(act.upload_bytes >= bulk_pixels.size());
+    assert(act.wc_bounce_bytes == 0);
+    assert(recorder.readback(bulk_img) == bulk_pixels);
 }
 
 int main() {

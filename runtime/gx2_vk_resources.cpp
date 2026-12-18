@@ -3979,6 +3979,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 const auto width = std::max(1u, info.extent.width >> mip), height = std::max(1u, info.extent.height >> mip);
                 if (by_level && !(view_levels >> mip & 1)) continue;
                 if (by_level && level_targets[mip]) {
+                    // Targets in drawn/level_targets have revision >= 1, and every non-target write clears level_revisions[mip].
                     if (reuse_image && cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
                     if (alias_levels >> mip & 1) {
