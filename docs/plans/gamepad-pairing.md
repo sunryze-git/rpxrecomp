@@ -93,6 +93,41 @@ Cafe:
   (`Gamepad` message, checked every 250 ms, sent when changed), so Qt and System Settings drive one pairing flow.
   The resend order sends the adapter before `barista`, so the title's radio starts on the chosen adapter.
 
+## Second round: console SYNC and the pairing wizard
+
+Findings (static disassembly of `set.rpx`, `men.rpx`, `hbm.rpx` and IOS-PAD/AUXIL in `fw.img`; not run):
+
+- System Settings' first-boot pairing first waits in FirstBoot_00 ("press the SYNC Button on the Wii U console")
+  for padscore's sync-device callback (`WPADSetSyncDeviceCallback`, called with `(0, 0)`), then runs FirstBoot_03
+  (`CCRSysStartPairing`). Cafe's padscore HLE stores that callback but never calls it.
+- On a console, IOS-PAD handles the SYNC press: it calls the registered sync callback through padscore (else
+  starts Wii Remote sync), and always sends `/dev/im` ioctlv 4 with state 5 (SYNC), then 2, then 1, each only
+  if the one before succeeded. AUXIL turns state 5 into IM event 0x80 for every client listening for it.
+- The Menu and the HOME Button Menu listen for 0x80. HBM's controller-sync screen goes to GamePad pairing on the
+  next press (`StartPairing`, 180 s) and a further press stops it, so the Menu's SYNC does pair a GamePad, on
+  the second press (corrects Findings above).
+
+Design:
+
+- `iosu::press_sync_button(process)` beside `press_home_button`: the three IM requests as IOS-PAD sends them,
+  and the stored WPAD sync callback called with `(0, 0)` on a guest thread when one is set.
+- Cafe's in-title menu (Esc) gets a "Press SYNC" button, the console's SYNC button; `CafeUiHost` gains
+  `console_sync(user)`, forwarded by `remote` to the title's process. No pad binding: it is a console button.
+- The pairing wizard replaces the inline panel: "Pair a GamePad" in Controls opens its own page with three
+  steps. Code: "Press SYNC on the GamePad, then tap these symbols", the four symbols, time left, Cancel.
+  Connecting: "Connecting to your GamePad..." with a busy indicator, from the helper's `paired` until the
+  GamePad session is ready, with a 60 s limit ("The GamePad took the code but did not connect"). Paired: a
+  short confirmation, then back to Controls. Timeout, cancel and failure show their message with Try again.
+
+Done criteria for this round:
+
+9. An injected SYNC press sends IM states 5, 2, 1 in order and calls a registered WPAD sync callback with
+   `(0, 0)`; without one, only the IM requests. Proof: a test in `check-input` or the IOSU tests.
+10. The wizard's three steps and the failure page at 1024x600 and 1280x720, using `CAFE_UI_FAKE_PAIRING`.
+    Proof: screenshots on the virtual KWin.
+11. **Manual (user):** System Settings' pairing reaches the symbols after Press SYNC and pairs the pad; the Qt
+    wizard shows Connecting and then returns to Controls.
+
 ## Done criteria
 
 1. The helper's pure pairing logic matches Barista's test vectors (code from MAC, PIN, SSID
@@ -123,6 +158,11 @@ Cafe:
 - [x] 3. Qt pairing panel and adapter picker: `ui/cafe_ui.h`, `ui/ControlsSettings.qml`, a new pairing component,
   `ui/preferences.*`, `runtime/gx2_vk_host.cpp`. Skills: `frontend-design`. Verify with `make host` and screenshots.
 - [ ] 4. Review against these criteria, then the hardware check with the user.
+- [ ] 5. Console SYNC: `runtime/iosu_ipc.cpp`, `iosu.h`, `hle_wpad.cpp`, `ui/cafe_ui.h`, `ui/remote.*`, the Esc
+  menu, `runtime/gx2_vk_host.cpp`, tests. Skills: `test-driven-development`.
+- [ ] 6. Pairing wizard: `ui/PairingPanel.qml` becomes the wizard page, the Connecting state in
+  `drh::Gamepad::pairing()` and the UI ABI. Skills: `frontend-design`. Screenshots.
+- [ ] 7. Cross-model review of 5 and 6, then the hardware check with the user.
 
 ## Progress
 
