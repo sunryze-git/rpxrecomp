@@ -900,6 +900,27 @@ void render_draw(Processor &cp) {
     shaders.vs_alu_gen = dirty.alu_gen[0];
     shaders.ps_alu_gen = dirty.alu_gen[1];
     if ((db_render & 3) && shaders.rectangle && shaders.window_xy && special == 1 && !target_mask && s.depth_set) {
+        const auto &depth = s.depth_buffer.surface;
+        const bool full_rect = !d.indexed() && (d.count == 3 || d.count == 4) && d.instances == 1 &&
+            !enabled && !gs_mode && !has_fetch && !shaders.clip_planes && !shaders.clip_exports.key() &&
+            (!depth.aa || (shaders.sample_mask & ((1u << (1u << std::min(uint32_t(depth.aa), 3u))) - 1u)) ==
+                          ((1u << (1u << std::min(uint32_t(depth.aa), 3u))) - 1u)) &&
+            !(cp.reg(0x28410) & 8) && !cp.reg(0x28D44) &&
+            depth.width == target_width && depth.height == target_height &&
+            !s.scissor[0] && !s.scissor[1] && s.scissor[2] >= target_width && s.scissor[3] >= target_height &&
+            reg_float(0x31000) == 0.f && reg_float(0x31004) == 0.f &&
+            reg_float(0x31010) == float(target_width) && reg_float(0x31014) == 0.f &&
+            (d.count == 3
+                ? (reg_float(0x31020) == 0.f && reg_float(0x31024) == float(target_height))
+                : (reg_float(0x31020) == float(target_width) && reg_float(0x31024) == float(target_height) &&
+                   reg_float(0x31030) == 0.f && reg_float(0x31034) == float(target_height)));
+        const float clear_z = reg_float(0x2802C);
+        if (full_rect && (!(db_render & 1) || (std::isfinite(clear_z) && clear_z >= 0.f && clear_z <= 1.f))) {
+            resolve_surface_saves(cp,depth);
+            if (gx2::renderer().clear_depth_surface(depth,s.depth_buffer.view_first_slice,clear_z,
+                                                    cp.reg(0x28028) & 255,db_render & 3))
+                return;
+        }
         // Keep the draw's coverage. The DRC blit clears 854 pixels in a target with pitch 864.
         sf.depth_overridden = true;
         s.draw_state_gen = s.targets_gen = gen;

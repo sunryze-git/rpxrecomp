@@ -7775,6 +7775,111 @@ void layered_depth_reconcile_clear() {
     recorder.finish(true);
 }
 
+// A full, un-scissored DB_RENDER_CONTROL depth clear discards a pending reload on a multi-layer
+// depth target instead of running merge_reconciled, while partial and scissored clears keep pixels outside.
+void db_clear_discards_reload(latte::Processor &cp) {
+    submit_triangle(cp,false,0,target,false);
+    // Install a RECTLIST vertex shader reading window-space positions from c0..c3 (0x31000..0x3103C).
+    constexpr uint32_t rgba = 0x688;
+    auto instruction = [&](uint32_t address, uint32_t lo, uint32_t hi) {
+        gpu_word(address,lo); gpu_word(address + 4,hi);
+    };
+    instruction(vs,2,(8u << 26) | (4u << 18));
+    instruction(vs + 8,60 | (1u << 13),(0x28u << 23) | (1u << 21) | rgba);
+    instruction(vs + 16,1u << 31,0x18 << 7); // MOVA_INT R0.x
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t src = 256 | (1 << 9) | (i << 10);
+        instruction(vs + 24 + 8 * i,src | (i == 3 ? 1u << 31 : 0),
+                    (0x19 << 7) | (1 << 4) | (i << 29));
+    }
+    constexpr uint32_t daddr = 0x10000, copy_addr = 0x20000;
+    auto depth = fixture_surface(daddr,5);
+    depth.dim = 5;
+    depth.width = depth.height = 64;
+    depth.depth = 2;
+    depth.tile_mode = 4;
+    gx2::calc_surface(depth);
+    assert(depth.image_size == 0x4000);
+    auto copy_out = fixture_surface(copy_addr,5);
+    copy_out.width = copy_out.height = 64;
+    gx2::calc_surface(copy_out);
+
+    std::vector<uint32_t> cmds;
+    auto reg = [&](uint32_t addr, uint32_t value) { cmds.push_back(addr / 4); cmds.push_back(value); };
+    auto emit_db_clear = [&](uint32_t slice, float z, float rw, float rh, uint32_t sc_w, uint32_t sc_h) {
+        cmds.clear();
+        reg(0x28894,0);
+        reg(0x28858,vs >> 8);
+        reg(0x2885C,7);
+        reg(0x28C04,0);
+        reg(0x286CC,0);
+        reg(0x28818,0x300); // window_xy=1
+        reg(0x28810,0x90000);
+        reg(0x8958,0x11); // RECTLIST
+        // 64x64 pitch=64 -> size_reg = ((64*64/64 - 1) << 10) | (64/8 - 1) = (63 << 10) | 7
+        reg(0x28000,(63u << 10) | 7u);
+        reg(0x28004,slice | (slice << 13));
+        reg(0x2800C,daddr >> 8);
+        // fmt=5 (D16 -> info&7 == 1), tile_mode=4 -> (4 << 15) | 1
+        reg(0x28010,(4u << 15) | 1u);
+        reg(0x28238,0);
+        reg(0x28808,0x00CC0010); // special=1 (CB_DISABLE)
+        reg(0x28800,0x76);
+        reg(0x28240,0);
+        reg(0x28244,(sc_h << 16) | sc_w);
+        reg(0x2802C,std::bit_cast<uint32_t>(z));
+        reg(0x28028,0);
+        reg(0x28D0C,0x801); // DEPTH_CLEAR_ENABLE + bit 11 as in Splatoon
+        for (unsigned i = 0; i < 4; ++i) {
+            reg(0x31000 + i * 16,std::bit_cast<uint32_t>(i == 1 || i == 2 ? rw : 0.f));
+            reg(0x31004 + i * 16,std::bit_cast<uint32_t>(i >= 2 ? rh : 0.f));
+            reg(0x31008 + i * 16,std::bit_cast<uint32_t>(z));
+            reg(0x3100C + i * 16,std::bit_cast<uint32_t>(1.f));
+        }
+        cmds.insert(cmds.end(),{0xC0012D00,4,2});
+        submit(cp,cmds,false);
+    };
+
+    // Prime both layers of the 2-layer D16 depth target to 0.25f.
+    emit_db_clear(0,0.25f,64.f,64.f,8192,8192);
+    emit_db_clear(1,0.25f,64.f,64.f,8192,8192);
+    // Straddle both layers with an un-covering CPU write so depth stays alive with reload=0x3.
+    for (uint32_t i = 0; i < 0x2000; ++i) MEM(daddr + 0x1000)[i] = uint8_t(0x11 + (i & 0x7f));
+    gx2::renderer().invalidate(gx2::kInvalidateCpu,daddr + 0x1000,0x2000);
+
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto dispatches_before = compute_dispatches.load();
+#endif
+    // Full-surface un-scissored DB_RENDER_CONTROL clears on slice 0 then slice 1 must discard reload without TexelPipe merge.
+    emit_db_clear(0,1.f,64.f,64.f,8192,8192);
+    emit_db_clear(1,1.f,64.f,64.f,8192,8192);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == dispatches_before);
+#endif
+    auto read_d16 = [&](uint32_t layer, uint32_t x, uint32_t y) {
+        assert(gx2::renderer().copy_depth(depth,layer,copy_out,0,4,{0,0,64,64}));
+        uint32_t w = 0, h = 0;
+        auto rows = gx2::read_level(copy_out,0,0,w,h);
+        uint16_t v;
+        std::memcpy(&v,rows.data() + (y * w + x) * 2,2);
+        return v;
+    };
+    assert(read_d16(0,4,4) == 0xffff && read_d16(0,48,48) == 0xffff);
+    assert(read_d16(1,4,4) == 0xffff && read_d16(1,48,48) == 0xffff);
+
+    // Partial rectangle clear updates only its sub-rectangle.
+    emit_db_clear(0,0.5f,32.f,32.f,8192,8192);
+    const uint16_t half0 = read_d16(0,4,4);
+    assert(half0 >= 0x7ff0 && half0 <= 0x8010);
+    assert(read_d16(0,48,48) == 0xffff);
+
+    // Scissored full-rectangle clear updates only inside the scissor.
+    emit_db_clear(1,0.25f,64.f,64.f,32,32);
+    const uint16_t quarter1 = read_d16(1,4,4);
+    assert(quarter1 >= 0x3ff0 && quarter1 <= 0x4010);
+    assert(read_d16(1,48,48) == 0xffff);
+}
+
 // The Menu draws a 192x192 Mii mask, then clears a 96x192 face at the same address through a depth alias.
 void depth_clear_replaced_target(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
@@ -13516,6 +13621,7 @@ int main(int argc, char **argv) {
                 depth_clear_baseline(name == "depth-clear-baseline-overlap");
             else if (name == "depth-clear-submission-order") depth_clear_submission_order();
             else if (name == "layered-depth-reconcile-clear") layered_depth_reconcile_clear();
+            else if (name == "db-clear-discards-reload") db_clear_discards_reload(cp);
             else if (name == "depth-copy-shared-page") {
                 depth_copy_shared_page();
                 depth_copy_gpu();

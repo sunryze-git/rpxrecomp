@@ -265,6 +265,14 @@ public:
         c.raster.clear_depth(s,layer,std::bit_cast<float>(word),0,1);
         c.resources.depth_words_written(s,word,layer,c.resources.fill_depth_words(s,span,word));
     }
+    bool clear_depth_surface(const Surface &s, uint32_t layer, float depth, uint32_t stencil, uint32_t mode) override {
+        RenderGuard guard(render_lock);
+        if (!s.image || layer >= s.depth || !(mode & 3)) return false;
+        auto &c = context();
+        if (c.raster.has_open_queries()) return false;
+        c.raster.clear_depth(s,layer,depth,stencil,mode);
+        return true;
+    }
     bool copy_depth(const Surface &from, uint32_t src_layer, const Surface &to, uint32_t dst_layer,
                     uint32_t mode, const std::array<uint32_t,4> &rect) override {
         RenderGuard guard(render_lock);

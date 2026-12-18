@@ -21,6 +21,7 @@ public:
     std::optional<uint64_t> sample_occlusion(bool begin);
     std::optional<OcclusionSample> queue_occlusion(bool begin);
     void reset_occlusion();
+    bool has_open_queries() const;
     Counts take_counts();
 };
 }
