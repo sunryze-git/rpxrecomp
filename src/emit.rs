@@ -437,7 +437,7 @@ impl Emitter<'_> {
     /// make one. A function that may longjmp keeps the LR and r1 it was entered with, and its tail
     /// transfers become calls that check them on return: the function it transfers to, such as
     /// a final blr that is an entry of its own, starts from the restored LR and r1.
-    fn function(&mut self, function: &Function, out: &mut String) {
+    fn function(&mut self, function: &Function, out: &mut String, hooked: bool) {
         if let Some(host) = self.host_functions.get(&function.entry) {
             writeln!(
                 out,
@@ -516,12 +516,9 @@ impl Emitter<'_> {
             }
         }
 
-        writeln!(
-            out,
-            "void fn_{:08X}(PPCContext *restrict c) {{",
-            function.entry
-        )
-        .unwrap();
+        let addr = function.entry;
+        let prefix = if hooked { "fn_orig" } else { "fn" };
+        writeln!(out, "void {prefix}_{addr:08X}(PPCContext *restrict c) {{").unwrap();
         let has_buffer = |line: &&Line| {
             line.text.contains("ppc_save_point") || line.text.contains("ppc_guest_setjmp")
         };
@@ -581,6 +578,18 @@ impl Emitter<'_> {
             }
         }
         out.push_str("}\n\n");
+        if hooked {
+            writeln!(
+                out,
+                "ppc_func_t *hook_slot_{addr:08X} = fn_orig_{addr:08X};"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "void fn_{addr:08X}(PPCContext *restrict c) {{ TAIL hook_slot_{addr:08X}(c); }}\n"
+            )
+            .unwrap();
+        }
     }
 
     fn body(&mut self, function: &Function) -> Vec<Line> {
@@ -749,6 +758,7 @@ pub const IMAGE_EPILOGUE: &str =
 
 fn tables<'a>(
     modules: &'a [Module<'a>],
+    hooks: &BTreeSet<u32>,
     title_id: u64,
 ) -> (String, String, Vec<(String, &'a [u8])>) {
     let main = modules[0].program.rpx;
@@ -797,6 +807,18 @@ fn tables<'a>(
         function_count += 1;
     }
     text.push_str("};\n\n");
+
+    if !hooks.is_empty() {
+        text.push_str("static const RecompHook recomp_hooks[] = {\n");
+        for addr in hooks {
+            writeln!(
+                text,
+                "  {{ {addr:#x}, fn_orig_{addr:08X}, &hook_slot_{addr:08X} }},"
+            )
+            .unwrap();
+        }
+        text.push_str("};\n\n");
+    }
 
     text.push_str("static const RecompModule recomp_modules[] = {\n");
     for module in modules {
@@ -899,6 +921,16 @@ fn tables<'a>(
         ("import_count", imports().count().to_string()),
         ("funcs", "recomp_funcs".into()),
         ("func_count", function_count.to_string()),
+        (
+            "hooks",
+            if hooks.is_empty() {
+                "NULL"
+            } else {
+                "recomp_hooks"
+            }
+            .into(),
+        ),
+        ("hook_count", hooks.len().to_string()),
         ("sections", "recomp_sections".into()),
         ("section_count", count.to_string()),
         ("links", "recomp_links".into()),
@@ -933,6 +965,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     output.check(&options.app)?;
     output.check(&format!("{}.so", options.app))?;
     let mut stats = Stats::default();
+    let mut hooks = BTreeSet::new();
     let mut chunk = String::new();
     let mut flush = |chunk: &mut String| -> io::Result<()> {
         let text = format!("#include \"recomp_funcs.h\"\n\n{chunk}");
@@ -951,7 +984,13 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             stats: Stats::default(),
         };
         for function in &module.program.functions {
-            emitter.function(function, &mut chunk);
+            let addr = function.entry;
+            let hooked = module.overrides.hooks.contains(&addr)
+                && !module.overrides.functions.contains_key(&addr);
+            if hooked {
+                hooks.insert(addr);
+            }
+            emitter.function(function, &mut chunk, hooked);
             if chunk.len() >= CHUNK_BYTES {
                 flush(&mut chunk)?;
             }
@@ -976,6 +1015,10 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     for function in modules.iter().flat_map(|m| &m.program.functions) {
         writeln!(header, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
     }
+    for addr in &hooks {
+        writeln!(header, "void fn_orig_{addr:08X}(PPCContext *c);").unwrap();
+        writeln!(header, "extern ppc_func_t *hook_slot_{addr:08X};").unwrap();
+    }
     let import_count: usize = modules.iter().map(|m| m.program.rpx.imports.len()).sum();
     for index in 0..import_count {
         writeln!(header, "void imp_{index}(PPCContext *c);").unwrap();
@@ -993,7 +1036,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         } else {
             Slot::Master
         });
-    let (text, image, blobs) = tables(modules, options.title_id);
+    let (text, image, blobs) = tables(modules, &hooks, options.title_id);
     output.write("recomp_tables.c", text.as_bytes())?;
     output.write("recomp_image.S", image.as_bytes())?;
     for (file, data) in blobs {
@@ -1037,7 +1080,7 @@ pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
     let mut entries = Vec::with_capacity(program.functions.len());
     for function in &program.functions {
         entries.push(function.entry);
-        emitter.function(function, &mut out);
+        emitter.function(function, &mut out, false);
     }
     (entries, out)
 }
@@ -1082,9 +1125,85 @@ mod tests {
         };
         let mut out = String::new();
         for function in &program.functions {
-            emitter.function(function, &mut out);
+            emitter.function(function, &mut out, false);
         }
         out
+    }
+
+    #[test]
+    fn hooks_export_only_emitted_guest_functions() {
+        let rpx = Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[
+                0x4800_0009,
+                0x4E80_0020,
+                0x4E80_0020,
+                0x4E80_0020,
+                0x4E80_0020,
+                0x4E80_0020,
+            ],
+        );
+        let overrides = Overrides {
+            hooks: BTreeSet::from([0x1014, 0x100c, 0x1010, 0x2000]),
+            functions: BTreeMap::from([(0x1010, "test".into())]),
+            ..Overrides::default()
+        };
+        let modules = [Module {
+            name: "main".into(),
+            program: Program::analyze(&rpx, &overrides.entries()),
+            import_base: 0,
+            overrides,
+        }];
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("hooks")).unwrap();
+        let options = Options {
+            runtime: PathBuf::from("runtime"),
+            trace_pc: false,
+            title_id: 0,
+            app: "app".into(),
+            slot: None,
+            interrupt_tests: false,
+            real_gx2: false,
+        };
+        write(&modules, Output::new(&scratch.path, &[]).unwrap(), &options).unwrap();
+        let read = |name| fs::read_to_string(scratch.path.join(name)).unwrap();
+        assert!(
+            std::process::Command::new("cc")
+                .current_dir(&scratch.path)
+                .args(["-std=gnu2x", "-O1", "-w", "-shared", "-fPIC", "-I"])
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+                .args([
+                    "code_000.c",
+                    "recomp_tables.c",
+                    "recomp_image.S",
+                    "-o",
+                    "hooks.so",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let code = read("code_000.c");
+        let header = read("recomp_funcs.h");
+        let tables = read("recomp_tables.c");
+        assert!(code.contains("fn_00001008(c);"));
+        assert!(!code.contains("hook_slot_00001008"));
+        assert!(!code.contains("hook_slot_00001010"));
+        assert!(code.contains("void fn_orig_0000100C(PPCContext *restrict c) {"));
+        assert!(code.contains("ppc_func_t *hook_slot_0000100C = fn_orig_0000100C;"));
+        assert!(
+            code.contains(
+                "void fn_0000100C(PPCContext *restrict c) { TAIL hook_slot_0000100C(c); }"
+            )
+        );
+        assert!(header.contains("void fn_orig_0000100C(PPCContext *c);"));
+        assert!(header.contains("extern ppc_func_t *hook_slot_0000100C;"));
+        assert!(tables.contains(".hooks = recomp_hooks,"));
+        assert!(tables.contains(".hook_count = 2,"));
+        assert!(tables.contains(
+            "{ 0x100c, fn_orig_0000100C, &hook_slot_0000100C },
+  { 0x1014, fn_orig_00001014, &hook_slot_00001014 },"
+        ));
     }
 
     #[test]
@@ -1096,7 +1215,10 @@ mod tests {
             import_base: 0,
             overrides: Overrides::default(),
         }];
-        let (text, _, _) = tables(&modules, 0);
+        let (text, _, _) = tables(&modules, &BTreeSet::new(), 0);
+        assert!(text.contains(".hooks = NULL,"));
+        assert!(text.contains(".hook_count = 0,"));
+        assert!(!text.contains("hook_slot_"));
         for arch in ["x86", "arm64"] {
             let level = format!("RECOMP_{}_LEVEL", arch.to_uppercase());
             assert!(text.contains(&format!(

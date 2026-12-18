@@ -28,6 +28,12 @@ typedef struct {
 } RecompFunc;
 
 typedef struct {
+    uint32_t addr;
+    ppc_func_t *orig;
+    ppc_func_t **slot;
+} RecompHook;
+
+typedef struct {
     const char *name;
     uint32_t module;
     uint32_t addr;
@@ -57,7 +63,7 @@ typedef struct {
 } RecompLink;
 
 // Changes whenever RecompBundle or the tables it points to change layout.
-#define RECOMP_ABI_VERSION 2
+#define RECOMP_ABI_VERSION 3
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
@@ -70,6 +76,8 @@ typedef struct {
     uint32_t import_count;
     const RecompFunc *funcs;
     uint32_t func_count;
+    const RecompHook *hooks;
+    uint32_t hook_count;
     const RecompSection *sections;
     uint32_t section_count;
     const RecompLink *links;

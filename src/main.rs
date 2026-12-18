@@ -3,13 +3,14 @@
 use rpxrecomp::{analysis, emit, iosu, nand, output, overrides, rpx, run_make, title};
 
 use overrides::Coreinit;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
 options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+                  [--hook <hex-addr> ...] [--hooks <file> ...]
        rpxrecomp nand init | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
                       [--listing <file>]
@@ -120,6 +121,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hook_options_merge_addresses_and_report_bad_lines() {
+        let file = std::env::temp_dir().join(format!("rpx-hooks-{}", std::process::id()));
+        let path = file.to_str().unwrap();
+        let mut hooks = BTreeSet::new();
+        add_hooks(&mut hooks, "--hook", "0xAB").unwrap();
+        add_hooks(&mut hooks, "--hook", "ff").unwrap();
+        std::fs::File::create_new(&file).unwrap();
+        std::fs::write(&file, "# comment\n  \n ab # duplicate\n0x1234\n").unwrap();
+        add_hooks(&mut hooks, "--hooks", path).unwrap();
+        assert_eq!(hooks, [0xab, 0xff, 0x1234].into());
+        std::fs::write(&file, "\nxyz").unwrap();
+        let err = add_hooks(&mut hooks, "--hooks", path).unwrap_err();
+        assert!(err.contains(&format!("{path}:2")) && err.contains("xyz"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(
+            add_hooks(&mut hooks, "--hooks", path)
+                .unwrap_err()
+                .contains(path)
+        );
+        for bad in ["0x", "no", "100000000", "+1"] {
+            assert!(add_hooks(&mut hooks, "--hook", bad).is_err());
+        }
+    }
+
+    #[test]
     fn a_module_without_a_kind_of_section_keeps_the_earlier_ends() {
         let mut code_only = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4E80_0020; 0x100]);
         code_only.add_data(0x1000_0000, &[0; 0x4000]);
@@ -161,7 +187,34 @@ mod tests {
     }
 }
 
+fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), String> {
+    let mut insert = |text: &str| {
+        let digits = text
+            .strip_prefix("0x")
+            .or_else(|| text.strip_prefix("0X"))
+            .unwrap_or(text);
+        let addr = u32::from_str_radix(digits, 16)
+            .ok()
+            .filter(|_| !digits.starts_with('+'))
+            .ok_or_else(|| format!("invalid hexadecimal hook address {text:?}"))?;
+        hooks.insert(addr);
+        Ok::<_, String>(())
+    };
+    if flag == "--hook" {
+        return insert(value).map_err(|e| format!("{flag}: {e}"));
+    }
+    let contents = std::fs::read_to_string(value).map_err(|e| format!("{flag} {value}: {e}"))?;
+    for (i, line) in contents.lines().enumerate() {
+        let text = line.split('#').next().unwrap().trim();
+        if !text.is_empty() {
+            insert(text).map_err(|e| format!("{value}:{}: {e}", i + 1))?;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
+    let mut hooks = BTreeSet::new();
     let mut inputs = Vec::new();
     let mut output = None;
     let mut storage = None;
@@ -194,6 +247,7 @@ fn run() -> Result<(), String> {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
             "--trace-pc" => options.trace_pc = true,
             "--slot" => {
                 let name = args.next().ok_or(USAGE)?;
@@ -256,6 +310,7 @@ fn run() -> Result<(), String> {
                 build,
                 clean,
                 use_nand,
+                &hooks,
                 coreinit.as_ref(),
             )
         }
@@ -279,6 +334,7 @@ fn run() -> Result<(), String> {
                 &output,
                 &options,
                 coreinit.as_ref(),
+                &hooks,
                 HashMap::new(),
                 inputs.len(),
             )?;
@@ -371,6 +427,7 @@ fn recompile_title(
     build: bool,
     clean: bool,
     use_nand: bool,
+    hooks: &BTreeSet<u32>,
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
@@ -413,6 +470,7 @@ fn recompile_title(
         &sources,
         &options,
         coreinit,
+        hooks,
         discovered,
         first_system_module,
     )?;
@@ -453,6 +511,7 @@ fn recompile(
     output: &Path,
     options: &emit::Options,
     coreinit: Option<&Coreinit>,
+    hooks: &BTreeSet<u32>,
     discovered: HashMap<PathBuf, rpx::Rpx>,
     first_system_module: usize,
 ) -> Result<(), String> {
@@ -464,7 +523,7 @@ fn recompile(
     let mut modules = Vec::new();
     let mut import_base = 0;
     for (index, (name, rpx)) in loaded.iter().enumerate() {
-        let overrides = match coreinit {
+        let mut overrides = match coreinit {
             _ if index >= first_system_module && name.eq_ignore_ascii_case("snd_core") => {
                 overrides::Overrides::snd_core(rpx)?
             }
@@ -474,6 +533,9 @@ fn recompile(
             Some(coreinit) if is_coreinit(name) => overrides::Overrides::coreinit(rpx, coreinit)?,
             _ => overrides::Overrides::default(),
         };
+        if index == 0 {
+            overrides.hooks.extend(hooks);
+        }
         let program = analysis::Program::analyze(rpx, &overrides.entries());
         println!(
             "{name}: {} functions, {} jump tables, {} imports, {} exports",

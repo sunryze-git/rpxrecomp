@@ -182,6 +182,8 @@ impl Coreinit {
 pub struct Overrides {
     /// Function entry to host function name.
     pub functions: BTreeMap<u32, String>,
+    /// Guest function entries that can be redirected at runtime.
+    pub hooks: BTreeSet<u32>,
     /// The exports imports may bind to; all of them when `None`.
     pub bound: Option<BTreeSet<String>>,
     /// Replaces the module's entry point.
@@ -220,7 +222,11 @@ impl Overrides {
     pub fn entries(&self) -> BTreeSet<u32> {
         let links = self.links.iter().map(|&(_, addr)| addr);
         let functions = self.functions.keys().copied();
-        functions.chain(links).chain(self.start).collect()
+        functions
+            .chain(links)
+            .chain(self.start)
+            .chain(self.hooks.iter().copied())
+            .collect()
     }
 
     pub fn binds(&self, export: &str) -> bool {
@@ -352,6 +358,7 @@ impl Overrides {
                     links.push((name.into(), addr));
                 }
                 return Ok(Overrides {
+                    hooks: BTreeSet::new(),
                     functions,
                     bound: None,
                     start: None,
@@ -366,6 +373,7 @@ impl Overrides {
             }
         }
         Ok(Overrides {
+            hooks: BTreeSet::new(),
             functions: code(COREINIT).into_iter().collect(),
             bound: Some(bound.iter().cloned().collect()),
             start: Some(COREINIT_START.wrapping_add(shift)),
