@@ -9,6 +9,7 @@ Item {
     signal launch(string titleId, string name)
     signal resume
     signal openNand
+    signal openMods(string titleId)
     property bool running: false
     property string runningId
     property string runningTitle
@@ -42,6 +43,15 @@ Item {
         standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
         titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
     })
+
+    property int modRevision: 0
+    Connections {
+        target: ModStore
+        function onChanged() { page.modRevision += 1 }
+    }
+    readonly property bool canManageMods: currentTitle.titleId.length > 0 && !currentTitle.standalone
+    readonly property int currentModCount: modRevision >= 0 && canManageMods ? ModStore.titleModCount(currentTitle.titleId) : 0
+    readonly property bool currentNeedsRebuild: modRevision >= 0 && canManageMods && ModStore.titleNeedsRebuild(currentTitle.titleId)
 
     Column {
         anchors.centerIn: parent
@@ -230,6 +240,8 @@ Item {
                 font.weight: Font.DemiBold
             }
             Text {
+                width: dock.width - 2 * page.gutter - dockActions.width - Theme.s4
+                elide: Text.ElideRight
                 text: NandStore.busy ? "Waiting for the NAND operation to finish"
                       : page.running && !page.canResume ? "Stop the running title to start this one" : page.currentTitle.detail
                 color: Theme.muted
@@ -242,6 +254,12 @@ Item {
             anchors.rightMargin: page.gutter
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
+            CafeButton {
+                text: page.currentNeedsRebuild ? "Mods (Rebuild)"
+                    : page.currentModCount > 0 ? "Mods (" + page.currentModCount + ")" : "Mods"
+                enabled: page.canManageMods
+                onClicked: page.openMods(page.currentTitle.titleId)
+            }
             CafeButton {
                 id: optionsButton
                 text: "Options"

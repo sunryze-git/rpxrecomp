@@ -14,6 +14,7 @@ Item {
     }
 
     property alias page: nav.current
+    property string modFilterTitleId: ""
     property bool running: false
     property bool starting: false
     property string runningTitle
@@ -86,7 +87,7 @@ Item {
             height: parent.height
             Repeater {
                 id: tabItems
-                model: ["Library", "NAND", "Settings", "Logs"]
+                model: ["Library", "Mods", "NAND", "Settings", "Logs"]
                 delegate: Item {
                     id: tab
                     required property string modelData
@@ -218,19 +219,29 @@ Item {
         y: bar.height
         width: parent.width
         height: parent.height - bar.height
-        sourceComponent: [library, nandPage, settingsPage, logsPage][nav.current]
+        sourceComponent: [library, modsPage, nandPage, settingsPage, logsPage][nav.current]
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
-    // A dropped dump folder is added to the NAND, whichever page is open.
+    Connections {
+        target: NandStore
+        function onFinished() {
+            if (NandStore.succeeded && (NandStore.lastJob === "rebuild" || NandStore.lastJob === "import")
+                    && NandStore.rebuildingId.length > 0)
+                ModStore.clearRebuildNeeded(NandStore.rebuildingId)
+        }
+    }
     DropArea {
         anchors.fill: parent
         enabled: !shell.running && !shell.starting && !NandStore.busy
         onDropped: drop => {
             if (!drop.hasUrls) return
-            nav.current = 1
+            const url = drop.urls[0].toString()
+            const mod = ModStore.isModFolder(url)
+            nav.current = mod ? 1 : 2
             shell.focusTab()
-            NandStore.importTitle(drop.urls[0].toString())
+            if (mod) ModStore.importMod(url, shell.modFilterTitleId)
+            else NandStore.importTitle(url)
         }
     }
     Component {
@@ -242,7 +253,20 @@ Item {
             starting: shell.starting
             onLaunch: (id, name) => shell.launch(id, name)
             onResume: shell.resume()
-            onOpenNand: { nav.current = 1; shell.focusTab() }
+            onOpenNand: { nav.current = 2; shell.focusTab() }
+            onOpenMods: id => {
+                shell.modFilterTitleId = id
+                nav.current = 1
+                shell.focusTab()
+            }
+        }
+    }
+    Component {
+        id: modsPage
+        Mods {
+            running: shell.running || shell.starting
+            filterTitleId: shell.modFilterTitleId
+            onFilterTitleIdChanged: shell.modFilterTitleId = filterTitleId
         }
     }
     Component { id: nandPage; Nand { running: shell.running || shell.starting } }
