@@ -92,24 +92,27 @@ Reviewing Pass 1 critically against the `frontend-design` anti-default checklist
 
 ## Chunks
 
-- [ ] **Chunk 1: Theme tokens, `Picker`, `CafeButton`, `CafeTextField`, and `Shell` top-bar polish**
-  - Files: `ui/Theme.qml`, `ui/CafeButton.qml`, `ui/Picker.qml`, `ui/CafeTextField.qml` (new), `ui/Shell.qml`, `ui/Nand.qml`, `ui/AudioSettings.qml`, `ui/AdvancedSettings.qml`, `ui/CMakeLists.txt`
+- [x] **Chunk 1: Theme tokens, `Picker`, `CafeButton`, `CafeTextField`, and `Shell` top-bar polish**
+  - Files: `ui/Theme.qml`, `ui/CafeButton.qml`, `ui/Picker.qml`, `ui/CafeTextField.qml` (new), `ui/NumberField.qml`, `ui/Shell.qml`, `ui/Nand.qml`, `ui/AudioSettings.qml`, `ui/AdvancedSettings.qml`, `ui/CMakeLists.txt`
   - Skills: `frontend-design`, `verification-before-completion`
   - Verification: `scripts/shell.sh make -f runtime/host.mk -j$(nproc)` + headless screenshots of `Shell` tabs (`1280x720` & `760x480`), `NAND`, `Settings`.
-- [ ] **Chunk 2: Purpose-built `Mods.qml` manager workspace**
+- [x] **Chunk 2: Purpose-built `Mods.qml` manager workspace**
   - Files: `ui/Mods.qml`
   - Skills: `frontend-design`, `verification-before-completion`
-  - Verification: `scripts/shell.sh make -f runtime/host.mk -j$(nproc)` + headless screenshots of `Mods` (`1280x720`, `760x480`, filtered, and warning/confirm states).
-- [ ] **Chunk 3: Targeted surface polish (`Library.qml`, `ScreenPreview.qml`, `StickPreview.qml`, `PerformanceOverlay.qml`) + full verification**
+  - Verification: `scripts/shell.sh make -f runtime/host.mk -j$(nproc)` + headless screenshots of `Mods` (`1280x720`, `760x480`, confirm, rebuild banner, and Graphite/Round + warning states).
+- [x] **Chunk 3: Targeted surface polish (`Library.qml`, `ScreenPreview.qml`, `StickPreview.qml`, `PerformanceOverlay.qml`) + full verification**
   - Files: `ui/Library.qml`, `ui/ScreenPreview.qml`, `ui/StickPreview.qml`, `ui/PerformanceOverlay.qml`
   - Skills: `frontend-design`, `verification-before-completion`
   - Verification: `make host`, `make test-core`, Qt UI C++ tests (`check-mods`, `check-modstore`, `nandstore_test`, `preferences_test`, `consolestore_test`), full before/after screenshot pass, `git diff --check`.
 
 ## Progress
 
-- Renamed branch `t3/cafe-ui-design-pass` to `feat/cafe-ui-design-pass`.
-- Built host binary and captured synthetic baseline screenshots (`library`, `mods`, `mods_narrow`, `nand`, `settings_display`, `settings_controls`, `settings_appearance`, `settings_narrow`, `logs`) via headless `gamescope`.
-- Awaiting alignment on the visual audit and design plan before committing the plan file and starting Chunk 1.
+- Renamed branch `t3/cafe-ui-design-pass` to `feat/cafe-ui-design-pass` and committed plan (`cf4b6fc`).
+- **Chunk 1 (`e3bfbf3`)**: Added derived semantic tint/border tokens to `Theme.qml`, subtle/danger hover polish to `CafeButton.qml`, right chevron and active-item marker to `Picker.qml`, unified `CafeTextField.qml` (adopted in `Nand.qml`, `AudioSettings.qml`, `AdvancedSettings.qml`) plus `FocusRing` in `NumberField.qml`, and fixed top-bar focus/underline collision + narrow underline width + brand divider in `Shell.qml`. Verified with host build and headless screenshots (`1280x720` and `760x480`).
+- **Chunk 2 (`5bf3e83`)**: Redesigned `Mods.qml` as a purpose-built mod manager with a compact workspace toolbar (title `Picker`, active count, quiet `Open folder`, `Add mod…`), contextual rebuild and status banners (suppressing redundant toggle echoes), scannable mod rows with left active rail, dimmed disabled state, structured capability tags, quiet `Folder` / `Remove…` with inline confirmation, quiet drag-and-drop footer, and cleaned invalid-manifest warning callout. Verified across normal, narrow, confirm, rebuild-banner, and Graphite/Round states.
+- **Chunk 3 (`dfb7870`)**: Refined `Library.qml` bottom dock (separated product code + micro-tags without middle dots, clean accent indicator dot on `Mods` when rebuild is required), framed `ScreenPreview.qml` and `StickPreview.qml` in subtle inset panels, and added a 1px hairline border + non-middle-dot sample header to `PerformanceOverlay.qml`.
+- **Verification**: `scripts/shell.sh make -f runtime/host.mk -j$(nproc)` (clean), `make test-core` (all Rust + C + Python checks pass), `check-mods`, `check-modstore`, `nandstore_test`, `preferences_test`, `consolestore_test` (all pass), `git diff --check origin/main...HEAD` (clean), and before/after headless screenshots inspected across all surfaces.
+- Next: fresh-context cross-model review (`claude-sonnet-5-5`, medium effort).
 
 ## Friction
 
