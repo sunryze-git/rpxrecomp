@@ -163,4 +163,11 @@ int main(int argc, char **argv) {
     assert(importer.rebuildingId() == "00050000abcdef12");
     waiting.exec();
     assert(importer.succeeded() && !importer.staleBuild() && listed == 5);
+
+    // Importing a title with no program clears stale rebuildingId from the prior rebuild.
+    qputenv("FAKE_ID", "0005000c12345600");
+    qputenv("FAKE_WORD", "installed");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && importer.rebuildingId().isEmpty());
 }

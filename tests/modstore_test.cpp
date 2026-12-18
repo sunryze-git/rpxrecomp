@@ -46,6 +46,8 @@ int main(int argc, char **argv) {
                                 "refresh_hz = 120\nplugin = \"plugin.so\"\npatches = [\"patches.txt\"]\n"
                                 "code_hooks = [\"02001000\"]\n[data_patches]\n0x1000 = u8:255\n[extra]\nenabled = false\n";
     write(native + "/mod.toml", manifest);
+    write(native + "/plugin.so", "elf");
+    write(native + "/patches.txt", "[p]\nmoduleMatches=0\n");
     write(native + "/content/a/b", "one");
     write(native + "/content/c", "two");
     assert(QFile::link(native + "/content/c", native + "/link"));
@@ -123,4 +125,18 @@ int main(int argc, char **argv) {
     assert(findMod(store, game, "Hooks")["requiresRebuild"].toBool());
     store.clearRebuildNeeded("");
     assert(store.removeMod("Hooks") && store.titleNeedsRebuild(game));
+
+    // Native mod referencing a symlinked patch file is rejected at import time.
+    const QString symMod = scratch.path() + "/SymPatch";
+    write(symMod + "/mod.toml", "[mod]\ntitle_ids = [\"000500001234abcd\"]\npatches = [\"p.txt\"]\n");
+    write(scratch.path() + "/real_patch.txt", "[p]\nmoduleMatches=0\n");
+    assert(QFile::link(scratch.path() + "/real_patch.txt", symMod + "/p.txt"));
+    assert(!store.importMod(symMod) && !store.succeeded() && store.status().contains("symbolic link"));
+
+    // Cemu rules.txt with UTF-8 BOM and $var preset notes preset limitation.
+    const QString bomPack = scratch.path() + "/BomPack";
+    write(bomPack + "/rules.txt", "\xEF\xBB\xBF[Definition]\nname = BomMod\ntitleIds = 000500001234abcd\n[Preset]\n$w = 2560\n");
+    write(bomPack + "/patches.txt", "[p]\nmoduleMatches=0\n");
+    assert(store.importMod(bomPack) && store.succeeded() && store.status().contains("preset"));
+    assert(findMod(store, game, "BomPack")["name"] == "BomMod");
 }

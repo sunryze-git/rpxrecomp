@@ -176,17 +176,28 @@ bool copyTree(const QString &source, const QString &destination) {
     return true;
 }
 
-QString importPack(const QString &source, const QString &destination, const QString &fallback) {
+QString importPack(const QString &source, const QString &destination, const QString &fallback, bool &hasPresetVars) {
     QFile rules(source + "/rules.txt");
     if (!rules.open(QIODevice::ReadOnly | QIODevice::Text)) return rules.errorString();
     QString name, titles;
-    bool definition = false;
+    bool definition = false, firstLine = true;
+    hasPresetVars = false;
     QTextStream stream(&rules);
     while (!stream.atEnd()) {
-        const QString line = stream.readLine().section('#', 0, 0).trimmed();
-        if (line.startsWith('[')) definition = line == "[Definition]";
-        if (!definition || !line.contains('=')) continue;
+        QString raw = stream.readLine();
+        if (firstLine) {
+            firstLine = false;
+            if (raw.startsWith(QChar(0xFEFF))) raw.remove(0, 1);
+        }
+        const QString line = raw.section('#', 0, 0).trimmed();
+        if (line.startsWith('[')) {
+            definition = line == "[Definition]";
+            continue;
+        }
+        if (!line.contains('=')) continue;
         const QString key = line.section('=', 0, 0).trimmed(), value = line.section('=', 1).trimmed();
+        if (key.startsWith('$')) hasPresetVars = true;
+        if (!definition) continue;
         if (key == "name") name = value;
         if (key == "titleIds") titles = value;
     }
@@ -240,7 +251,8 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     if (root.isEmpty() || !QDir().mkpath(root)) return finish("Could not create the mods folder");
     const QString parent = QFileInfo(root).canonicalFilePath();
     const QString relative = QDir(source).relativeFilePath(parent);
-    if (parent.isEmpty() || (QDir::isRelativePath(relative) && relative != ".." && !relative.startsWith("../")))
+    if (parent.isEmpty() ||
+        (QDir::isRelativePath(relative) && relative != ".." && !relative.startsWith("../") && !relative.startsWith("..\\")))
         return finish("The mods folder cannot be inside the source folder");
     QString slug = QFileInfo(source).fileName().replace(QRegularExpression("[^a-zA-Z0-9_-]+"), "-");
     if (slug.isEmpty() || slug == "-") slug = "mod";
@@ -253,23 +265,37 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
     if (!staging.isValid()) return finish(staging.errorString());
     const QString staged = staging.path() + "/mod";
     if (!QDir().mkdir(staged)) return finish("Could not create the mod folder");
+    bool hasPresetVars = false;
     if (native) {
         if (!copyTree(source, staged)) return finish("Could not copy the mod folder");
     } else {
-        const auto problem = importPack(source, staged, fallbackTitleId);
+        const auto problem = importPack(source, staged, fallbackTitleId, hasPresetVars);
         if (!problem.isEmpty()) return finish(problem);
+    }
+    if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), staged.toStdString(), mod, error))
+        return finish("Invalid mod.toml: " + QString::fromStdString(error));
+    if (native) {
+        for (const auto &patch : mod.patches)
+            if (!regular(QString::fromStdString(patch)))
+                return finish("Mod patch file is missing or a symbolic link");
+        if (!mod.plugin_path.empty() && !regular(QString::fromStdString(mod.plugin_path)))
+            return finish("Mod plugin file is missing or a symbolic link");
     }
     if (!mods::parse_manifest((staged + "/mod.toml").toStdString(), destination.toStdString(), mod, error))
         return finish("Invalid mod.toml: " + QString::fromStdString(error));
     if (!QDir().rename(staged, destination)) return finish("Could not install the mod in " + destination);
     if (mod.enabled) markRebuild(inspect(mod));
-    return finish("Imported " + QString::fromStdString(mod.name), true);
+    const QString imported = "Imported " + QString::fromStdString(mod.name);
+    return finish(hasPresetVars ? imported + " (rules.txt preset variables are not imported yet)" : imported, true);
 }
 
 bool ModStore::removeMod(const QString &modId) {
     const auto entry = installed(modId);
     if (entry.isEmpty()) return finish("Could not find an installed mod named " + modId);
-    if (!QDir(entry["dir"].toString()).removeRecursively()) return finish("Could not remove " + modId);
+    if (!QDir(entry["dir"].toString()).removeRecursively()) {
+        refresh();
+        return finish("Could not remove " + modId);
+    }
     if (entry["enabled"].toBool()) markRebuild(entry);
     return finish("Removed " + entry["name"].toString(), true);
 }

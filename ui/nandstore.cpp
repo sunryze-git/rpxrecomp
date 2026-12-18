@@ -319,6 +319,7 @@ void NandStore::importTitle(const QString &location) {
     const QString source = url.isLocalFile() ? url.toLocalFile() : location;
     reasonPrefix = "Could not add the title";
     stale = false;
+    building.clear();
     run("import", tool, {"nand", "install", source, root}, {}, "Could not add the title, see Logs",
         [this] {
             const auto installed = QRegularExpression(R"(: (?:already )?installed ([0-9a-f]{16}) \((.+)\)$)").match(lastLine);
@@ -355,6 +356,7 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
     }
     running = "rebuild";
     stale = false;
+    building.clear();
     if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked, false);
     if (!QRegularExpression(R"(^00050000[0-9a-fA-F]{8}\z)").match(id).hasMatch())
         return finish("Invalid game title ID", false);

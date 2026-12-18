@@ -347,26 +347,29 @@ fn load_mods(
     hooks: &mut BTreeSet<u32>,
     patches: &mut PatchFiles,
 ) -> Result<(), String> {
-    let mut discovered = Vec::new();
+    let mut found = Vec::new();
     for root in roots {
-        for m in mods::discover_for_title(root, title_id) {
-            if m.patches.is_empty() && m.code_hooks.is_empty() {
-                continue;
-            }
-            for file in &m.patches {
-                add_patch(
-                    &mut discovered,
-                    Some(file.to_str().ok_or("non-UTF-8 mod patch path")?),
-                )?;
-            }
-            println!(
-                "mod {}: {} hooks, {} patch files",
-                m.id,
-                m.code_hooks.len(),
-                m.patches.len()
-            );
-            hooks.extend(m.code_hooks);
+        found.extend(mods::discover_for_title(root, title_id));
+    }
+    found.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let mut discovered = Vec::new();
+    for m in found {
+        if m.patches.is_empty() && m.code_hooks.is_empty() {
+            continue;
         }
+        for file in &m.patches {
+            add_patch(
+                &mut discovered,
+                Some(file.to_str().ok_or("non-UTF-8 mod patch path")?),
+            )?;
+        }
+        println!(
+            "mod {}: {} hooks, {} patch files",
+            m.id,
+            m.code_hooks.len(),
+            m.patches.len()
+        );
+        hooks.extend(m.code_hooks);
     }
     patches.splice(..0, discovered);
     Ok(())

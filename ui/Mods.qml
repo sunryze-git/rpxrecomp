@@ -40,7 +40,9 @@ ScrollPage {
     readonly property string targetId: {
         if (revision < 0) return ""
         if (filterTitleId) return ModStore.titleNeedsRebuild(filterTitleId) ? filterTitleId : ""
-        return ModStore.titlesNeedingRebuild()[0] ?? ""
+        for (const id of ModStore.titlesNeedingRebuild())
+            if (id && filters.ids.includes(id)) return id
+        return ""
     }
     onFilterTitleIdChanged: confirmingId = ""
 
@@ -154,11 +156,20 @@ ScrollPage {
                     }
                 }
                 CafeSwitch {
+                    id: modToggle
                     anchors.verticalCenter: parent.verticalCenter
-                    checked: entry.mod.enabled
                     enabled: !page.locked
                     label: entry.mod.name
-                    onToggled: ModStore.setEnabled(entry.mod.id, checked)
+                    Binding {
+                        target: modToggle
+                        property: "checked"
+                        value: entry.mod.enabled
+                        restoreMode: Binding.RestoreBindingOrValue
+                    }
+                    onToggled: {
+                        if (!ModStore.setEnabled(entry.mod.id, checked))
+                            checked = entry.mod.enabled
+                    }
                 }
             }
         }
