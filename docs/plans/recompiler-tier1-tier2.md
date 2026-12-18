@@ -88,7 +88,101 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   instructions (3,579 of 3,423,823), 0.33% of MK8 (14,199 of 4,267,873) and 0.35% of Splatoon
   (16,197 of 4,667,407). r1-relative stores are 41% of Menu stores (207,237 of 506,695), 37% of
   MK8 (264,372 of 707,916) and 42% of Splatoon (326,277 of 775,692).
+- 1C probe input: Menu sources with every r1-based store (D-form, `stwu` and `stmw` blocks)
+  rewritten to helpers without the gather check. 311,247 static stores changed (207,237 direct,
+  104,010 in update and store-multiple blocks). Script `1c/make_probe.py` in the state dir.
+- **1B result: deferred, not implemented.** Two profiled runs per title (`1b/` in the state dir,
+  windows Menu and Splatoon 1200-1499, MK8 2200-2499; MK8 and Splatoon used the older ABI 2
+  bundles and host because the shared bundles are ABI 2). Functions that contain paired-single
+  arithmetic hold 17% of Menu guest samples, 23-24% of MK8 and 35-36% of Splatoon, so the
+  function-level gate passes. The instructions themselves are a small slice (line-weighted
+  estimate): paired-single arithmetic 1.6% (Menu), 1.8-1.9% (MK8) and 3.8-3.9% (Splatoon) of guest
+  time; moves and merges 0.5-0.7%; `psq_l_`/`psq_st_` 2.8-5.3%. Splatoon's C lacked 17-19% of its
+  hot samples (one hot function missing from the fresh sources), so its shares are uncertain.
+  A synthetic kernel (`1b/vecbench.c`: psq load, `ps_muls0` and three `ps_madds`, psq store, same
+  flags as bundles, identical output digests) ran at 1.67 ns per pair in today's form, 2.81 ns
+  with per-op 2-lane vectors that pack and unpack the separate `f`/`ps` lanes around each op, and
+  1.29 ns with pairs kept packed across ops. Per-op vector emission is a 68% regression; only a
+  packed register representation in the emitter wins, by about 23% on pure paired-single code.
+  Its ceiling is about 2% of Splatoon guest time (23% of at most 9-10%), under the 0.1 ms/frame
+  bar for most titles and a large emitter change, so it moves to Later.
+- Tier 2 synthetic prototypes (`2b-proto/` in the state dir, kernel 7.4, 7800X3D under other load):
+  - `views.c`: with `UFFD_FEATURE_WP_ASYNC` on a `memfd` mapped twice, a write through view B
+    does not show in a `PAGEMAP_SCAN` of view A, and writes through an unregistered third view
+    show in no scan. Write protection is per mapping, so per-core views would need every view
+    registered and scanned (three or four times today's scan work) unless write tracking moves
+    off userfaultfd.
+  - `costs.c`: a store to a `PROT_NONE` page emulated by a SIGSEGV handler costs 2.5-2.6 us; a
+    callee-saved register and stack swap costs 6.7-7.6 ns; a futex handover between two pthreads
+    costs 3.6-6.2 us. Trapping every gather-pipe store is not viable; trapping rare stragglers is.
+
+## Tier 2 blocker map (draft, before the 2A audit and the adversarial review)
+
+Read-only research at `704b212`. Line numbers are approximate pointers into that revision.
+
+### Facts that reshape the original 2B/2C ideas
+
+- Guest memory is one 4 GiB anonymous private reservation per process at the bundle's
+  compile-time `MEM_BASE` (`(slot + 1) << 32`, `src/emit.rs` `Slot::mem_base`), committed with
+  `mprotect` (`runtime/platform_posix.cpp`, `runtime/core.cpp`). Generated code reaches it through
+  one macro, `MEM` in `runtime/ppc.h`. The host reaches it through the thread-local `ppc_mem`.
+- In the `-O2` Menu library, 816,640 of 28.0 million instructions (2.9%, about 8 MB of `.text`)
+  are `movabs $0x200000000`: GCC rematerializes the base at almost every access (about 903,000
+  `movbe`). A checked register-addressed store adds about five more instructions (`ppc_ea`
+  range check and the gather range check).
+- Write protection is per mapping (prototype `views.c` above). Per-core views multiply
+  registration and `PAGEMAP_SCAN` work, which is already the largest CP thread cost.
+- With `--coreinit all`, each guest context already runs on its own host thread (a "vehicle",
+  `runtime/contexts.cpp`), one vehicle per core runs at a time, and saves and resumes already use
+  `_setjmp`/`_longjmp` on the vehicle's stack. A handover is `give` (notify under `g_lock`) plus
+  `park` (condvar wait). The event-driven-waits plan counted 106-144 handovers per frame; at the
+  measured 0.95-1.25 ms/frame that is 7-12 us each, mostly wake latency, which is why a futex
+  alone saved only 0.035-0.06 ms/frame.
+- Idle and wait loops poll guest memory that other cores write without a host notify
+  (`runtime/kernel.cpp` near the 0x0201E100 poll, `host_IdlePoll`'s 5 ms timeout). Fibers keep
+  those timed polls, so they neither cause nor cure the earlier deadlock.
+
+### 2B blockers (per-core memfd views, pinned base, trapped gather pipe)
+
+| # | Blocker | Change needed | Risk | Scope |
+| --- | --- | --- | --- | --- |
+| B1 | Writes through another view are invisible to the tracker | Register and scan every view, or replace userfaultfd tracking | high | host |
+| B2 | Anonymous private reservation per process | `memfd` per process and slot, several shared views, teardown | med | host |
+| B3 | Base is a build constant that the bundle declares (`recomp_abi.h` `mem_base`) | Host-chosen base read from `%gs`, a pinned register or the context | high | ABI |
+| B4 | Host `ppc_mem` and crash fault mapping assume one range | Designate a host view; map faults from every view | low | host |
+| B5 | The per-core page shares page `0xFFFFF000` with host-only copies, used through `core_word` (about 20 sites, `contexts.cpp`) | Private page per view; host reaches core words through its own pointers | med | host |
+| B6 | Migrated vehicles (`ctx.core` rewritten on resume) and `_longjmp` restore a stale pinned register | Reload the base after every resume point, or use `%gs` or the context | high | ABI |
+| B7 | Gather stores are frequent; a fault costs 2.5 us | Keep checked stores in code that writes the pipe; trap only stragglers; async-signal-safe `ppc_gather_store`; x86 and AArch64 store decode | high | ABI and host |
+| B8 | Windows uses `MEM_WRITE_WATCH` and `%gs` is the TEB | Keep Windows on the v3 layout or a software fallback | high | host and bundle variant |
+| B9 | Mods compile against `PPC_MEM_BASE` (`recomp_mod_abi.h`) | Pass the base through the mod host interface; mod ABI bump | med | mod ABI |
+| B10 | Shared memory loses transparent huge pages (`shmem_enabled` is `advise` here, anonymous is `always`) | Measure dTLB misses; `madvise(MADV_HUGEPAGE)` | med | host |
+
+### 2C blockers (one host thread per core, fiber switches)
+
+| # | Blocker | Change needed | Risk | Scope |
+| --- | --- | --- | --- | --- |
+| F1 | Guest setjmp records are `static __thread` in `ppc.h` and keyed by host frame address | Per-fiber storage reached from the context or swapped on switch; `PPCContext` is size-asserted | high | ABI |
+| F2 | Per-vehicle thread-locals (`tls_vehicle`, `tls_thread`, `tls_waiter`, `tls_host_function`, `gx2.cpp` `tls_recording`, `hle_sock.cpp` `t_last_error` and others) | Move into a fiber struct behind one pointer swapped at each switch | med | host |
+| F3 | A fiber resumed on another carrier sees TLS addresses the compiler cached | No-inline accessors in switching code, or same-core resumes only | high | host |
+| F4 | `g_lock` is a thread-owned mutex held across a handover | Release on the carrier that resumes; drop before cross-carrier wakes | med | host |
+| F5 | `give` across cores (`start_core`) and carrier lifetime | Per-core carrier with an inbox and futex wake; end carriers at process exit | med | host |
+| F6 | Blocking host calls (`sc_wait` 10 ms, `host_IdlePoll` 5 ms, synchronous FSA I/O under `g_lock`) | Same stall as today; optional I/O offload later | low | host |
+| F7 | HLE-coreinit mode (`threads.cpp`) is one pthread per guest thread throughout | Leave it on pthreads | high | host |
+| F8 | Crash reports and stack-overflow detection identify host stacks | Fiber identity in crash reports; guard pages per fiber stack | low | host |
 
 ## Friction
 
+- The shared MK8 and Splatoon bundles are ABI 2 and the shared host is ABI 3, so profiles of
+  those titles needed an older host and fresh ABI 3 bundles had to be built privately
+  (`src/mk8`, `src/splatoon` in the state dir). The 1B worker's driver reported exit 0 for runs
+  that failed this check because `perf` swallowed the host's exit status; validate runs by their
+  frame lines.
+- The guard blocks shell variables in `cp` paths and in-place `sed`; use literal paths, `find
+  -print0 | xargs -0 cp -t`, and Python rewrites into new files.
+
 ## Later
+
+- **Packed paired-single representation (1B).** Keep each FPR pair as one 2-lane vector local in
+  functions that use paired singles: scalar single results broadcast, scalar double results
+  blend into lane 0, `psq_l_`/`psq_st_` load and store both lanes at once. Expected ceiling about
+  2% of Splatoon guest time; worth it only bundled with other emitter work.
