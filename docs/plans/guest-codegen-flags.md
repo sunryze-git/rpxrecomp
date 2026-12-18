@@ -2,221 +2,108 @@
 
 Branch `perf/guest-codegen-flags`, based on `origin/main` at `704b212`.
 
-## Goal
+## Decision
 
-Target 0.5-1.5 ms less CPU time per frame executing recompiled PowerPC code across
-all three guest cores. Measure the saving per title on the 7800X3D and weaker CPUs.
+Keep Chunk 1. [The generated PPC bundle rules](../../runtime/recomp.mk) default
+to `-O2` and accept `OPT=-O1` for faster builds. On the Ryzen 7 7800X3D, Menu
+used 0.293 ms less guest CPU per frame in the median pair. This falls short of
+the original 0.5-1.5 ms/frame target. Other titles and CPUs remain unverified.
 
-## Scope and evidence
-
-- At `704b212` [the bundle rules](../../runtime/recomp.mk) set `OPT ?= -O1`, select the CPU level
-  and already undo Nix fortification for generated C. The host uses the same
-  [development shell](../../shell.nix). Check whether its compiler wrapper adds
-  `-O2` before `-O1`, `-fzero-call-used-regs=used-gpr` and `-fstack-protector-strong`.
-  Limit flag changes to generated PPC C. Keep stack protection intact.
-- [Address generation](../../src/ppc.rs) maps constant per-core addresses directly.
-  D-form accesses through r1 skip that mapping check. Indexed forms still check.
-  [The helpers](../../runtime/ppc.h) also check stores for the gather pipe when
-  [the emitter](../../src/emit.rs) enables `PPC_GATHER_PIPE` for real GX2.
-- [Function discovery](../../src/analysis.rs) stops at the next known entry.
-  `Emitter::body` emits a tail transfer when execution falls through to that entry.
-  Removing entries would break callers that start partway through a save or restore.
-- Keep [bundle ABI v3](../../runtime/recomp_abi.h), the `PPCContext` layout, host
-  imports, code table and hook slots unchanged. Use bundle-local helpers. Leave
-  `runtime/gx2_*`, `runtime/latte_*`, IOSU and scheduling alone. Never overwrite a
-  shared build. If an interface change proves necessary, pause it for coordination
-  with `perf/pagemap-scan`. Wait for its Chunk 1 decision and batch any v4 work into
-  one rebuild. No multi-game rebuild during the Menu experiments.
+Drop Chunk 2. The combined store and register-save changes used more guest CPU
+in four of five pairs. Only the measurement record remains below. The emitter,
+PPC helpers, tests, host, IOSU, renderer and bundle ABI v3 are unchanged.
 
 ## Done criteria
 
-1. Record effective flags, CPU time and build costs for every Menu variant.
-   Use compiler diagnostics and `objdump -d` on the same functions to confirm which
-   options took effect. Record the decision even if defaults stay put.
-   Verify the host and IOSU compile commands are unchanged.
-2. Synthetic generated C and helper tests pass the boundary cases below with the
-   gather pipe enabled and disabled. Check exact guest bytes, raw update registers,
-   per-core isolation and the ordered log of gather addresses, values and widths.
-   Disassembly of a variable-address scalar store with real GX2 shows one conditional
-   branch to handle high addresses and no second range check on the ordinary path.
-3. For each supported save and restore pattern, execution from every original entry
-   agrees with the unmerged sequence on context, memory and return behavior. Inspect
-   generated C and disassembly for a single fall-through body without transfers per
-   register. Negative fixtures must retain their original dispatch and hook behavior.
-4. The focused checks and `make test-core` pass at each implementation commit.
-   Run the full verification block at final HEAD.
-   Preserve `-frounding-math`, `-ffp-contract=off`, wrapping and aliasing flags,
-   FPSCR mode boundaries, signed zeros and NaN behavior. Require zero PPC differential
-   mismatches and identical reference output in `check-recomp-flags`. Load a synthetic
-   v3 bundle from each revision with the same v3 host and exercise an interior hook.
-5. Compare the final build to the original baseline using the protocol below. Report
-   per-title savings, noise, build costs and any shortfall against the goal. Require a
-   repeatable guest CPU reduction without a repeatable regression in any measured
-   title's CPU time, frame pacing or behavior. Mark missing workloads unverified.
-   **Manual (user)** covers private title runs and visual checks when required, and
-   a weaker CPU if unavailable on the measurement host.
-6. A fresh Sonnet reviewer at medium effort grades these criteria against the exact
-   head in an isolated worktree. Resolve blocking findings and rerun affected checks
-   and final measurements after code changes.
+1. Compare Menu builds A-E under matched conditions. Record compiler options,
+   disassembly, guest CPU, build time, peak memory and file sizes. Require a
+   repeatable gain before changing the default.
+2. Verify `OPT=-O1`, `MARCH`, hardening and host and IOSU flag isolation. Keep
+   `-frounding-math`, `-ffp-contract=off`, wrapping and aliasing flags intact.
+3. Run `make test-core` on the retained build. Require zero PPC differential
+   mismatches and byte-identical floating-point reference output.
+4. Check the diff and history against `origin/main`. Keep the rejected experiment's
+   measurements and remove its code and tests. Record unavailable workloads.
 
 ## Menu experiment
 
-Use an isolated Menu build with the same generated sources, v3 host, compiler,
-`MARCH`, job count and shader cache state. The title path in [main.rs](../../src/main.rs)
-emits `build/Makefile` with `APP := ../<title name>`. [setup.sh](../../scripts/setup.sh)
-also builds the host, IOSU and root with `--title menu`. Build only the Menu shared
-object in a fresh private directory per variant. Use the local benchmark harness to
-prepare Menu with `--nand --coreinit all --gx2 real --no-build` if needed. Set
-`menu_build` to its generated build directory and `menu_so` to the generated `APP`
-value plus `.so`, relative to that directory. Set `opt` to the optimization level
-and append the return-clearing override only for the variants that use it.
+Keep generated sources, host, compiler, `MARCH`, jobs and shader cache fixed. Prepare
+Menu using `--nand --coreinit all --gx2 real --no-build` and `--system-libs`.
+Build only the shared object in the generated build directory, using the generated
+`APP` value plus `.so` for `menu_so`. The original procedure is in plan commit `10249b8`.
 
 ```sh
 flock /tmp/rpxrecomp-bench.lock env RECOMP_NO_CACHE=1 CCACHE_DISABLE=1 \
   scripts/shell.sh make -C "$menu_build" -f Makefile -B -j"$jobs" "$menu_so" OPT="$opt"
 ```
 
-| Variant | Optimization | Return clearing | Comparison |
-| --- | --- | --- | --- |
-| A | Existing `-O1` | Wrapper default | Rebuild baseline |
-| B | `-O1` | `-fzero-call-used-regs=skip` | B vs A isolates clearing |
-| C | Whole bundle `-O2` | Wrapper default | C vs A isolates optimization |
-| D | Whole bundle `-O2` | `skip` | Compare D with B and C for interaction |
-| E | Hot chunks `-O2`, rest `-O1` | Same as the faster whole-bundle `-O2` run | Compare with matching whole-bundle and `-O1` runs |
-
-For E, rank `code_*.o` by baseline Menu guest CPU samples mapped through symbols.
-Freeze the smallest set covering 80% of those samples before timing. Pass a second
-`-f` pointing to an external makefile with target-specific `CFLAGS += -O2` for those
-objects. Check the actual compiler invocations. Never commit a title-specific list.
-Verify the Nix wrapper with `cc -###` and effective option output. If it overrides a
-flag, correct the bundle command and rerun the variant before drawing conclusions.
-
-Measure compile and link wall time, peak aggregate build memory with a fresh cgroup
-or process-tree sampling, maximum compiler RSS, and file and text bytes with `stat`
-and `size`. Exclude lock wait and shell startup. Compare peak compiler RSS to the
-[1 GiB per job budget](../../src/lib.rs). Prefer the cheaper build for indistinguishable
-timings. Keep current defaults if gains are inconclusive, the job budget fails or the
-only win depends on a private profile. Document any return-clearing tradeoff and retain
-an override for hardened builds. Do not apply shell-wide `hardeningDisable`.
+A and B use `-O1`, C and D use `-O2`. Append `-fzero-call-used-regs=skip` for
+B and D. E uses the faster whole-bundle return policy and target-specific `-O2`
+only for the fewest chunks covering 80% of baseline samples. Never commit that list.
+Inspect effective compiler flags, file and text sizes, wall time, peak aggregate
+and per-compiler RSS. Exclude lock waits and shell startup. Keep the old default
+for inconclusive gains, private profiles or a breach of the 1 GiB per job budget.
 
 ## Measurement protocol
 
-Use `flock /tmp/rpxrecomp-bench.lock` around every build, test, profile and benchmark,
-including worker and reviewer runs. After approval give one measurement worker the
-exact local harness commands and inputs. Keep raw logs and any temporary probe patch
-outside the repo in persistent storage. Check the logs before recording results.
-Keep console inputs, generated title code, captures and private paths out of the repo
-and agent context. Use synthetic fixtures for automated tests.
+A measurement worker takes `flock /tmp/rpxrecomp-bench.lock` for every build, test
+and benchmark, as must the planner and reviewer. Verify raw logs in persistent
+storage outside the repo. Keep console inputs, generated title code, captures and
+private paths out of the repo and agent context. Use synthetic tests.
 
-Run at least three warm pairs, alternating build order with identical host settings,
-scripted input and cache state. Use the [existing scene windows](write-tracking.md).
-Sample Menu frames 1200-1499. For final validation add MK8 race
-2200-2499 and Splatoon title/plaza 1200-1499 at its own 30 FPS cadence. Count all
-300 frames. Record frame intervals, scene and draw counts, and whole-process CPU.
-For guest CPU ms/frame, sum the periods in nanoseconds of in-window `perf` CPU-clock
-samples in the recompiled guest code across all threads and divide by 300 million.
-Report per-thread `schedstat` deltas separately since they include host work.
+Alternate at least three warm pairs with identical input, cache and host settings.
+Use Menu [frames 1200-1499](write-tracking.md). Sum in-window guest DSO CPU-clock
+periods across threads and divide nanoseconds by 300 million. Check scene, draws,
+pacing and process CPU via thread `schedstat`.
 
-Report each pair, the median delta and range. If the direction varies or the ranges
-overlap, extend to five pairs and label unresolved changes inconclusive. Repeat a
-crash, stall, incomplete window or scene mismatch on both revisions under identical
-conditions. Record signatures and counts, require zero new failures in five runs,
-and exclude invalid windows from timing. Report unavailable Menu data as a blocked
-measurement and retain the baseline flags. Synthetic timings cannot establish title gains.
+Report pairs, median difference and range. Extend to five when direction varies
+or ranges overlap. Label unresolved changes inconclusive. Reproduce failures on
+both revisions, record signatures and counts, exclude invalid windows and require
+zero new failures in five runs. Retain baseline flags if Menu data is unavailable.
 
-## Verification
+## Chunks and progress
 
-Run from the scope worktree. For every candidate flag set, repeat the focused checks
-with `OPT` exported and a fresh `BUILD` directory so earlier objects cannot mask a change.
-Record exit status, failures and skips. Run the full suite on the final build where
-Vulkan is available.
+- [x] **Chunk 1. Bundle flags.** Compare A-E, verify the chosen default and
+  fallback, and check the host and IOSU commands. See `10249b8` for the original
+  plan, `ba8faea` for the default and `19abc44` for the full flag study.
+- [x] **Chunk 2. Guest code generation.** Test boundary behavior, combine scalar
+  store checks and merge split saves and restores. Reject both changes after
+  the Menu comparison. These experiments were steps 2-4 in the original plan.
+- [x] **Final verification.** Restore the Chunk 1 code, rerun the compiler probes
+  and core tests, then verify the two-file diff. No shared bundles were rebuilt.
+
+### Retained build
+
+A fresh test build passed 158 Rust tests including devkitPPC homebrew, all
+16,764 PPC differential checks, three helper variants and exact FP comparisons.
+The default and fallback synthetic objects matched C and A byte for byte.
+`MARCH` still worked and the host and IOSU flags matched their original values.
+The retained code is identical to the code used for the Menu flag measurements.
 
 ```sh
-flock /tmp/rpxrecomp-bench.lock scripts/shell.sh make -C tests check-ppc-helpers check-ppc-diff check-recomp-flags
-flock /tmp/rpxrecomp-bench.lock scripts/shell.sh make test-core
-flock /tmp/rpxrecomp-bench.lock scripts/shell.sh make host
-flock /tmp/rpxrecomp-bench.lock scripts/shell.sh make test
+flock /tmp/rpxrecomp-bench.lock scripts/shell.sh cargo build --release --locked
+flock /tmp/rpxrecomp-bench.lock env WIIU_FLAKE="$HOME/flake#wiiu" scripts/shell.sh make test-core
 git diff --check origin/main...HEAD
 ```
 
-## Chunks
+MK8 and Splatoon each had one shared library and no matching private pair or
+intermediate objects. A paired check would require fresh title builds, so final
+verification used Menu and the core suite. No weaker CPU or visual check was run.
 
-- [x] **1. Measure Menu flags first.** Use `linux-perf` and `assembly-x86`. Read
-  `runtime/recomp.mk`, `shell.nix`, `src/output.rs` and the generated build rules.
-  Run A-E and the focused checks above. Record the winning configuration or no change
-  here. Only then change `runtime/recomp.mk` and `tests/Makefile` if warranted. Keep
-  `OPT` and `MARCH` overrides working, check unsupported compilers and ensure the
-  setting stays local to PPC objects. Verify the chosen default with `make test-core`.
-- [ ] **2. Pin address behavior before optimization.** Use `test-driven-development`
-  and `rust-testing` in `src/ppc.rs`, `tests/ppc_helpers_test.c` and `tests/Makefile`.
-  Extend the existing mapped-memory fixture and gather recorder. Exercise both sides
-  of `0xFC000000`, the pipe interval `[0xFC2A0000, 0xFC300000)`, its internal
-  boundaries at `0xFC2C0000` and `0xFC2E0000`, the backing area at `0xFFFFFC00`
-  and the remap at `0xFFFFFF00`. Compare against the original two checks.
-  Include `0xFFFFFFFF` byte access, 32-bit address wrap, unaligned accesses and a
-  store starting below the pipe that overlaps it. Test widths 1/2/4/8, cores 0-2,
-  absolute, stack, indexed and update forms, byte reversal, floating-point and paired
-  stores that straddle a boundary. Run the focused checks and `make test-core` on
-  the original semantics. Prove the fixtures detect an off-by-one range error.
-- [ ] **3. Combine scalar store checks.** Use `rust-testing` and `assembly-x86` in
-  `src/ppc.rs` and `runtime/ppc.h`. Pass the raw 32-bit address and context once
-  for checked scalar stores with gather enabled. Below `0xFC000000u`, store directly
-  in big-endian order. In a cold helper, remap only `0xFFFFFFxx`, call
-  `ppc_gather_store` only when the store starts inside the pipe interval, and store
-  other high addresses normally. Preserve the original value and size at dispatch.
-  Write back the raw address after access.
-  Keep the single per-core test for loads and gather-disabled builds. Retain stack
-  and constant shortcuts and existing mapping order for multiple, string and paired
-  operations. Leave reservations and `dcbz` on their specialized paths. Run the
-  focused checks, `make test-core` and `make host`. Inspect disassembly and compare
-  Menu against Chunk 1 using the measurement protocol.
-- [ ] **4. Merge split save and restore chains.** Use `test-driven-development`,
-  `rust-testing` and `assembly-x86` in `src/emit.rs`, `src/ppc.rs` and PPC tests.
-  Recognize only adjacent, straight-line, non-updating GPR or FPR spills or reloads
-  with a stable base, consecutive registers, matching displacement stride and final
-  unconditional `blr`. Require a split at a known entry. Emit one local body with
-  entry-specific labels and thin callable wrappers in the same C chunk. Preserve
-  the PC trace and per-instruction memory semantics. Fall back for hooks, overrides,
-  internal control flow, imports, save points, jump recovery or landing pads and any
-  ambiguous pattern. Test every entry via direct calls and table lookup. Cover
-  mismatched chains and an interior hook. Run `make test-core`, inspect machine
-  code and measure Menu against Chunk 3, including text growth.
-- [ ] **5. Validate and review.** Use `verification-before-completion` and `linux-perf`.
-  Update this plan with commits, evidence and remaining gaps. Run the verification
-  block, compare baseline and final bundles under the ABI constraint above, and
-  request fresh review of `git diff origin/main...HEAD` and
-  `git log --oneline origin/main..HEAD`. Drop changes that fail the correctness
-  checks or show a repeatable regression.
-
-## Progress
-
-- Inspected `origin/main` at `704b212`, the bundle build path and existing PPC and
-  hook tests. The maintainer approved Chunk 1 on 2026-12-18. Chunks 2-5 remain pending.
-- Plan commit `10249b8`. On the Ryzen 7 7800X3D, Nix GCC 16.2.0 passed `-O2 -O1`
-  to `cc1` for A and B. The later optimization level took effect. The wrapper
-  supplied `-fzero-call-used-regs=used-gpr` before the optional `skip` override.
-  In a synthetic leaf that updates one guest register, `objdump -d` showed two
-  clearing XORs before return for A and C and none for B and D. The compiler's
-  `-Q --help=optimizers --help=common` output confirmed strong stack protection,
-  rounding math, signed zeros, wrapping and disabled FP contraction for all four.
-- The focused verification command exited 0 for A-D with separate build directories
-  and `OPT` exported. Each passed all 16,764 differential checks and the helper and
-  flag tests at x86-64, v2 and v3. All four floating-point outputs matched the
-  original reference byte for byte. E uses a mix of the tested optimization levels.
-- Baseline `make test-core` exited 0. The separate training run mapped 99.16% of
-  sampled Menu CPU time to generated objects via `nm -A --defined-only`. The first
-  23 objects by CPU time covered 80.56%. E used this fixed set. Both pilots were
-  excluded from timings. The harness used `perf record -k monotonic -e cpu-clock
-  -F 1999` and summed periods for `men.so` between the end of frames 1199 and 1499.
-- Chunk 1 landed in `ba8faea`. No shared bundles were rebuilt.
+## Chunk 1 results
 
 ### Menu build results
 
-All five builds used 12 jobs and GCC 16.2.0 targeting x86-64-v3 with caches off.
-The build logs confirm 242 generated code objects per variant and no host or IOSU
-build. E compiled exactly the 23 selected objects at `-O2` and the other 219 at
-`-O1`. In five preliminary pairs C and D had medians of 4.217 and 4.220 guest
-ms/frame. Their ranges overlapped. E used C's default return clearing.
+- On the 7800X3D, Nix GCC 16.2.0 used `-O2 -O1` for A/B and
+  `-fzero-call-used-regs=used-gpr` before any override. Synthetic return sites
+  had two clearing XORs in A/C and none in B/D. Compiler diagnostics confirmed
+  strong stack protection, rounding, signed zeros, wrapping and no FP contraction.
+- A-D each passed 16,764 differential checks, helper tests and exact FP comparisons
+  at x86-64, v2 and v3. The baseline passed `make test-core`.
+- Twelve jobs built 242 x86-64-v3 code objects per variant without caches.
+  Training mapped 99.16% of guest samples. E used `-O2` on the 23 objects covering
+  80.56% and `-O1` on 219. Preliminary C/D medians overlapped at 4.217/4.220
+  ms/frame, so E retained C's clearing policy. Timing excludes training.
 
 | Variant | Build (s) | Link estimate (s) | Peak tree RSS (MiB) | Peak compiler RSS (MiB) | File (bytes) | ELF `.text` (bytes) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -225,29 +112,22 @@ ms/frame. Their ranges overlapped. E used C's default return clearing.
 | C | 287.7 | 0.77 | 4,055 | 447 | 160,512,080 | 130,025,003 |
 | D | 285.2 | 0.75 | 4,180 | 488 | 159,299,664 | 128,811,979 |
 | E | 166.2 | 0.66 | 4,015 | 410 | 149,996,104 | 121,575,141 |
+| C + stores | 268.1 | 0.71 | 4,213 | 458 | 151,045,144 | 119,601,467 |
+| C + both | 265.0 | 0.77 | 4,176 | 461 | 151,039,264 | 119,595,675 |
 
-Build time covers one complete `make` including the link. The link estimate uses
-the interval between the last object and shared library modification times. RSS
-samples cover the build process tree at roughly 50 ms intervals and can count shared
-pages more than once. D's compiler peak comes from a separate byte-identical build.
-Local measurements are under `rpxrecomp-bench/guest-codegen-flags` in the user's
-state directory. The `checks` directory holds the compiler probes and verification
-logs, and `menu` holds the measurement scripts and run summaries.
+Wall time includes linking. Link estimates use the final object and library mtimes.
+Tree RSS sampled every 50 ms may count shared pages twice. D's compiler peak comes
+from a byte-identical rebuild. Logs are under `rpxrecomp-bench/guest-codegen-flags`
+in the user's state directory, with probes in `checks` and runs in `menu`.
 
 ### Menu runtime results and decision
 
-Use `-O2` for generated PPC C and keep the compiler's return clearing policy.
-C saved 0.17-0.36 ms of guest CPU per frame in all five pairs against A. Its
-median paired saving was 0.29 ms/frame. The build took 134 seconds longer and
-the library grew by 11.7 MB. Use `OPT=-O1` to trade that saving for faster builds.
-E came close to C at much lower build cost, but required a profile specific to
-one Menu build. The default must also work for an unseen title.
-
-The five rounds alternated A through E and E through A. Each run used the same
-v3 host, offscreen performance mode, a private NAND copy and no input. Guest
-times and paired differences are in ms/frame. Negative differences mean less
-CPU time. The last column is the median sum of thread `schedstat` deltas per
-frame for the whole process, including host work.
+`ba8faea` defaults to `-O2` with return clearing intact. C saved 0.29 ms/frame
+in the median pair at a cost of 134 seconds and 11.7 MB. `OPT=-O1` allows faster
+builds. E required a private profile. Five rounds alternated A-E and E-A on the
+same v3 host with private NAND copies, offscreen performance mode and no input.
+Times are ms/frame. Process includes host work. The harness sums `men.so` periods
+from `perf record -k monotonic -e cpu-clock -F 1999` for frames 1200-1499.
 
 | Variant | Guest CPU by round | Median | Median difference vs A | Paired range vs A | Process |
 | --- | --- | ---: | ---: | --- | ---: |
@@ -257,55 +137,78 @@ frame for the whole process, including host work.
 | D | 4.135, 4.197, 4.132, 4.294, 4.140 | 4.140 | -0.422 | -0.487 to -0.278 | 11.010 |
 | E | 4.339, 4.267, 4.366, 4.065, 4.372 | 4.339 | -0.247 | -0.507 to -0.188 | 11.122 |
 
-D had the lowest final median. The extra gain from disabling register clearing
-was inconsistent. D beat C in four of five final pairs but only two of five
-preliminary pairs. B beat A once. Across 87,813 matched symbols, disassembly
-showed self-XORs immediately before 90,450 of 96,715 return sites in A and
-103,962 of 110,227 in C. Both counts fell to zero with `skip`. These static
-counts confirm the override worked. They do not establish a repeatable runtime
-benefit from removing a hardening measure.
+D beat C in four final pairs but only two preliminary pairs. B beat A once.
+Across 87,813 matched symbols, `skip` removed all pre-return self-XORs
+(A 90,450/96,715, C 103,962/110,227) without a consistent runtime gain.
 
-Rechecking the raw profiles and frame logs confirmed all 35 preliminary and final
-windows contained exactly the requested 300 frames and exited 0. The 25 final runs
-averaged 16.660-16.672 ms between frames and 1,177-1,213 draws/frame. Three host
-command failures and a crash-related startup message appeared in all variants,
-including baseline. Every run finished. No visual comparison was performed. Menu alone
-does not establish the full scope target or results for other CPUs and titles.
+All 35 windows exited 0 with 300 frames. Final runs averaged 16.660-16.672 ms
+and 1,177-1,213 draws/frame. All variants logged three host command failures
+and a crash-related startup message. No visual comparison was performed.
 
-After the default changed, `make test-core` exited 0 with 158 Rust tests and
-16,764 PPC differential checks passing. A synthetic default object matched C
-byte for byte. The same check had failed against the prior default. All 245
-compile and link commands from `make -n -B` matched C, and `OPT=-O1` reproduced A.
-Explicit `MARCH` selection still worked. Host and IOSU flags matched the baseline.
-The experiment introduced no compiler-specific option and no ABI change.
+## Chunk 2 measurement record (rejected)
+
+**Do not reapply these changes on the strength of code size or synthetic timing.**
+Against C, both changes reduced ELF text by 10,429,328 bytes but increased guest
+CPU by a median 0.165 ms/frame. The direction varied in all three comparisons.
+None established a repeatable improvement.
+
+The store experiment combined gather and per-core checks in one branch below
+`0xFC000000` with a cold path for high addresses. All six store probes showed
+a single ordinary-path check at `-O1` and `-O2`. Synthetic tests covered both
+gather modes, three cores, boundary overlaps and address wrap. Moving the pipe
+limit by one byte triggered the expected assertion.
+
+The second experiment merged r11-relative GPR and FPR saves and restores,
+including LR and stack restoration. Menu kept 237 entry points across 60 shared
+bodies. Declarations, tables and image assembly matched the store-only build.
+A v3 test host compared 90 synthetic entries on full CPU context and 4 KiB of
+memory, interior hooks and 18 ordered gather writes. All matched. In five warm
+pairs, a full 18-register transfer took a median 6.076 ns before merging and
+5.442 ns after. That saving did not carry over to Menu.
+
+The experimental code passed `make host`, `make test-core` (160 Rust tests and
+16,764 PPC checks) and `make test`. Five reported skips covered an unsupported
+depth format, missing shader corpus and UCDB data, and two invalid mod fixtures.
+The `verification` and `codegen` directories beside the flag results hold the logs.
+All differences below are candidate minus control in ms/frame.
+
+| Change vs control | Guest CPU differences by pair (ms/frame) | Median | Process median difference |
+| --- | --- | ---: | ---: |
+| Stores vs C | +0.133, -0.297, -0.097, +0.248, +0.142 | +0.133 | +0.126 |
+| Chains vs stores | +0.048, +0.042, +0.005, +0.017, -0.030 | +0.017 | +0.058 |
+| Both vs C | +0.213, -0.295, +0.173, +0.137, +0.165 | +0.165 | +0.178 |
+
+All 32 windows exited 0 with 300 consecutive frames and the same startup messages.
+The third chain pair had a 211.667 ms gap on the new build (4.467 to 4.721 guest
+ms/frame). This failed the initial zero-stall gate. The table uses a matched retry.
+The stall did not recur. The 30 selected windows averaged 16.655-16.671 ms/frame
+and 1,179-1,215 draws/frame. Visual equivalence and results on other CPUs are unverified.
 
 ## Friction
 
-- Initial searches included absent `tools/` and `src/analyze.rs` paths. The build
-  scripts are under `scripts/` and function discovery is in `src/analysis.rs`.
-  Checked branch and remote hashes together with `git rev-parse HEAD origin/main`
-  after the short form rejected two revisions.
-- This worktree has no build output and the shared Menu build has no intermediates.
-  Generate fresh private outputs. The shared benchmark lock has other users.
-  The host lacks the standalone `hostname` and GNU `time` tools. Use procfs for host
-  and memory data and a monotonic clock for build times.
-- The first Menu preparation used a guessed region and failed to locate `gx2.rpl`
-  (exit 1). Matching a single installed Menu and passing the OS code directory
-  through `--system-libs` succeeded.
-- Hard-linked build logs and manifests let a later variant overwrite earlier log
-  files. The objects and shared libraries had separate inodes. Rebuilding A and B
-  with independent writable metadata restored separate logs and timings.
-- Without `ip`, `perf script` returned no Menu library names. Reprocessing the same
-  pilot with `-F time,period,ip,sym,dso --no-inline` resolved 2,727 Menu samples.
-  The first symbol lookup used the build subdirectory as its working directory.
-  Running it from the bundle root resolved the object paths.
-- The monitor confused a compiler feature probe with the final link on A and B.
-  Use end-to-end wall time for comparisons. A process-name lookup missed D's
-  compiler RSS. Repeating D with corrected sampling produced the same library
-  (`cmp` exited 0).
-- The first independent check expected draw arrays in the summary after it had
-  switched to aggregate counts. Rechecking the original frame logs supplied all
-  300 draw counts in each window.
+- The original searches assumed nonexistent paths. Use `src/analysis.rs` and
+  `scripts/`. Pass both revisions together to `git rev-parse`. No shared intermediates
+  or standalone GNU time and hostname tools were available. Use fresh private builds,
+  procfs and monotonic time. The benchmark lock often queues several scopes.
+- A guessed region missed `gx2.rpl` (exit 1). Resolve the installed Menu and pass
+  the OS code directory via `--system-libs`. Hard-linked metadata overwrote earlier
+  logs. Rebuilding A and B with independent writable files fixed this.
+- `perf script` needed `-F time,period,ip,sym,dso --no-inline` for DSO attribution.
+  Resolve object paths from the bundle root. The first monitor mistook a feature
+  probe for a link and missed D's compiler RSS. Use total wall time and repeat D
+  with corrected sampling. The library was byte-identical. Verify draw counts
+  against frame logs after summaries switched to aggregates.
+- A temporary compiler wrapper recursed through the cache. Disable caching and
+  restore the original search path before invoking the real compiler. The first
+  spill scan lost suffixes at returns. Recount complete sequences through the return.
+- The default development shell skipped homebrew. Passing the Wii U toolchain
+  flake to the existing test runner exercised it successfully. The default runner
+  counts the skip as a passing test.
+- The harness marked the stalled window valid. Check maximum intervals and draws
+  separately. Perf recorded paths without build IDs. Verified all library copies
+  by SHA-256 and checked the host path and modification time.
+- A saved command helper was unavailable after resuming the session. Restoring
+  it let the clean verification run start. No build had run in the failed call.
 
 ## Later
 
