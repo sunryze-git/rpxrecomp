@@ -77,6 +77,10 @@ void mem_commit(uint32_t addr, uint32_t size);
 uint32_t map_codegen_area(uint32_t size);
 // Returns the host pointer only if the entire guest range is committed.
 uint8_t *mapped_memory(uint32_t addr, uint32_t size);
+// The largest contiguous committed range as [begin, end), or {0, 0} before any commit. Mappings only grow,
+// so a caller may keep an address range it found inside.
+struct MappedRange { uint64_t begin, end; };
+MappedRange mapped_largest_range();
 // Restores a module's sections to their initial contents, as loading it would.
 void module_load_image(uint32_t module);
 // The recompiled module with this library name (path and .rpl extension ignored), or -1.

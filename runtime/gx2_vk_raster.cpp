@@ -386,8 +386,10 @@ struct Program {
     std::unique_ptr<PipelineSet> specialized;
     uint8_t clip_distances{};
     bool fragment_clip{};
-    uint16_t vs_tex_mask{}, ps_tex_mask{};
+    uint16_t vs_tex_mask{}, ps_tex_mask{}, ps_shadow_mask{};
     uint8_t ps_output_mask{};
+    // Whether any texture use compares depth. Such uses may need a soft border whatever the sampler says.
+    bool vs_has_comparison{true}, ps_has_comparison{true};
     uint64_t last_used{};
 };
 
@@ -669,6 +671,19 @@ struct ShaderBytes {
     FlatMap<uint32_t,BoundEntry> bound;
     FlatMap<std::string_view,std::shared_ptr<ShaderBlob>> contents;
     size_t content_bytes{};
+    // Bytes read since the last reset span [lo,hi). A flush outside it cannot have changed a bound shader.
+    uint64_t lo{UINT64_MAX}, hi{0}, salt{};
+    uint64_t key(uint64_t batch) const { return batch ? batch ^ salt : 0; }
+    void note(uint32_t address, uint32_t size) {
+        lo = std::min<uint64_t>(lo,address);
+        hi = std::max<uint64_t>(hi,uint64_t(address)+size);
+    }
+    bool overlaps(uint64_t begin, uint64_t end) const { return begin < hi && lo < end; }
+    void reset(uint64_t epoch) {
+        salt = epoch * 0x9E3779B97F4A7C15ull;
+        lo = UINT64_MAX;
+        hi = 0;
+    }
     std::shared_ptr<ShaderBlob> intern(std::string_view guest) {
         if (auto found = contents.find(guest); found != contents.end()) return found->second;
         if (contents.size() >= 4096 || content_bytes + guest.size() > (64u << 20)) {
@@ -687,6 +702,7 @@ struct ShaderBytes {
                 return at->second.code;
             auto *bytes = mapped_memory(address,size);
             if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
+            note(address,size);
             std::string_view guest(reinterpret_cast<const char *>(bytes),size);
             if (at->second.code && at->second.code->bytes == guest) {
                 at->second.batch = batch;
@@ -697,6 +713,7 @@ struct ShaderBytes {
         }
         auto *bytes = mapped_memory(address,size);
         if (!bytes || !size) throw std::invalid_argument("GX2 shader byte range");
+        note(address,size);
         std::string_view guest(reinterpret_cast<const char *>(bytes),size);
         if (bound.size() >= 8192) bound.clear();
         return bound.try_emplace(address,BoundEntry{size,batch,intern(guest)}).first->second.code;
@@ -714,7 +731,7 @@ StageInput stage_input(const State &s, Resources &resources, ShaderBytes &bytes,
     StageInput input{};
     input.address = regs ? shader : ld32(shader + size_offset + 4);
     const auto size = regs ? (vertex ? regs->vs_size : regs->ps_size) : ld32(shader + size_offset);
-    input.code = bytes.get(input.address,size,resources.current_batch());
+    input.code = bytes.get(input.address,size,bytes.key(resources.current_batch()));
     const auto *words = regs ? (vertex ? regs->vs : regs->ps) : nullptr;
     const unsigned word_count = vertex ? 52 : 41;
     if (words) std::copy_n(words,word_count,input.regs.begin());
@@ -908,7 +925,7 @@ struct FetchInputs {
         std::vector<Stream> streams;
         std::vector<PreparedStream> prepared;
         std::array<int8_t, 256> by_semantic;
-        std::array<uint8_t, 2> used_bufs{};
+        std::array<uint8_t, 8> used_bufs{};
         uint8_t used_buf_count{};
         bool any_instanced{}, resource_formats{};
         std::array<uint16_t,16> formats{};
@@ -948,10 +965,14 @@ struct FetchInputs {
             }
             used_buf_count = 0;
             for (uint16_t m = buf_mask; m; m &= uint16_t(m - 1)) {
-                if (used_buf_count < 2) used_bufs[used_buf_count] = uint8_t(std::countr_zero(m));
+                if (used_buf_count < used_bufs.size()) used_bufs[used_buf_count] = uint8_t(std::countr_zero(m));
                 ++used_buf_count;
             }
         }
+    };
+    struct FastBuf {
+        uint32_t addr{}, size{}, stride{};
+        bool operator==(const FastBuf &) const = default;
     };
     struct FastFetchEntry {
         uint64_t dedup_epoch{}, batch{}, prog_epoch{};
@@ -959,19 +980,22 @@ struct FetchInputs {
         const void *refl{};
         uint32_t max_vertex{};
         int32_t base_vertex{};
-        uint32_t addr0{}, size0{}, stride0{};
-        uint32_t addr1{}, size1{}, stride1{};
+        std::array<FastBuf, 8> bufs{};
         abi::DeviceAddressWords bda{};
         uint32_t count{};
     };
+    // Direct mapped by the hashed fetch shader address.
+    struct DecodeSlot {
+        uint32_t addr{};
+        uint64_t batch{};
+        std::array<uint32_t, 2> rates{};
+        const Layout *layout{};
+    };
     SlabMap<uint32_t,Layout> layouts;
     Layout hle;
-    uint32_t last_addr{};
-    uint64_t last_batch{};
-    std::array<uint32_t, 2> last_rates{};
-    const Layout *last_layout{};
+    std::array<DecodeSlot, 32> decode_cache{};
     uint64_t fast_prog_epoch{1};
-    std::array<FastFetchEntry, 128> fast_cache{};
+    std::array<FastFetchEntry, 64> fast_cache{};
     std::vector<abi::FetchRecord> records;
     std::vector<uint8_t> buffers;
     const Layout *decode(const State &s, ShaderBytes &bytes, uint64_t batch) {
@@ -984,13 +1008,14 @@ struct FetchInputs {
             return &hle;
         }
         const std::array rates{regs->step_rates[0],regs->step_rates[1]};
-        if (batch && last_layout && last_addr == s.fetch_shader && last_batch == batch && last_rates == rates &&
-            last_layout->code && last_layout->code->bytes.size() == regs->fs_size &&
-            last_layout->matches(*regs))
-            return last_layout;
+        auto &memo = decode_cache[(s.fetch_shader * 0x9E3779B1u) >> 27];
+        if (batch && memo.layout && memo.addr == s.fetch_shader && memo.batch == batch && memo.rates == rates &&
+            memo.layout->code && memo.layout->code->bytes.size() == regs->fs_size &&
+            memo.layout->matches(*regs))
+            return memo.layout;
         if (layouts.size() >= 2048 && !layouts.get(s.fetch_shader)) {
             layouts.clear();
-            last_layout = nullptr;
+            decode_cache = {};
             ++fast_prog_epoch;
         }
         auto &layout = layouts[s.fetch_shader];
@@ -1004,14 +1029,8 @@ struct FetchInputs {
             layout.code = unsupported ? nullptr : code;
             ++fast_prog_epoch;
         }
-        if (layout.code && batch) {
-            last_addr = s.fetch_shader;
-            last_batch = batch;
-            last_rates = rates;
-            last_layout = &layout;
-        } else {
-            last_layout = nullptr;
-        }
+        if (layout.code && batch) memo = {s.fetch_shader, batch, rates, &layout};
+        else if (memo.addr == s.fetch_shader) memo = {};
         return &layout;
     }
 };
@@ -1043,35 +1062,40 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     if (!direct.empty()) dedup_epoch = 0;
     const uint64_t batch = resources.current_batch();
     FetchInputs::FastFetchEntry *fast_slot = nullptr;
-    uint32_t fa0 = 0, fs0 = 0, fst0 = 0, fa1 = 0, fs1 = 0, fst1 = 0;
-    // A cached address alone cannot tell a new draw batch which StreamOut ranges it reads.
-    if (dedup_epoch && batch && !resources.has_stream_outputs() && layout && layout->code &&
-        !layout->any_instanced && layout->used_buf_count <= 2) {
-        if (layout->used_buf_count >= 1) {
-            const auto &b0 = s.attrib_buffers[layout->used_bufs[0]];
-            fa0 = b0.addr; fs0 = b0.size; fst0 = b0.stride;
+    std::array<FetchInputs::FastBuf, 8> fast_bufs{};
+    // A cached address alone cannot tell a new draw batch which StreamOut ranges it reads. A fetch
+    // that touches a pending export resolves it again, so only the clear ones are cached.
+    if (dedup_epoch && batch && layout && layout->code && !layout->any_instanced && layout->used_buf_count <= fast_bufs.size()) {
+        bool clear = true;
+        for (unsigned i = 0; i < layout->used_buf_count; ++i) {
+            const auto &b = s.attrib_buffers[layout->used_bufs[i]];
+            fast_bufs[i] = {b.addr, b.size, b.stride};
+            // Fetches round the address down and can read a few bytes past the binding.
+            clear &= !resources.stream_overlaps(b.addr & ~3u, b.size > UINT32_MAX - 32 ? UINT32_MAX : b.size + 32);
         }
-        if (layout->used_buf_count == 2) {
-            const auto &b1 = s.attrib_buffers[layout->used_bufs[1]];
-            fa1 = b1.addr; fs1 = b1.size; fst1 = b1.stride;
-        }
-        uint64_t fh = (uintptr_t(layout) * 0x9E3779B97F4A7C15ull) ^ (uintptr_t(&reflection) * 0xBF58476D1CE4E5B9ull);
-        fh = (fh ^ fa0 ^ (uint64_t(fs0) << 32)) * 0x94D049BB133111EBull;
-        fh = (fh ^ (uint64_t(max_vertex) << 32 | uint32_t(push.base_vertex))) * 0xBF58476D1CE4E5B9ull;
-        fh ^= fa1 ^ (uint64_t(fst0) << 32) ^ (uint64_t(fs1) << 16) ^ fst1;
-        fh ^= fh >> 33;
-        fh *= 0xFF51AFD7ED558CCDull;
-        fh ^= fh >> 33;
-        fast_slot = &inputs.fast_cache[fh & 127u];
-        if (fast_slot->dedup_epoch == dedup_epoch && fast_slot->batch == batch &&
-            fast_slot->prog_epoch == inputs.fast_prog_epoch && fast_slot->layout == layout &&
-            fast_slot->refl == &reflection && fast_slot->max_vertex == max_vertex &&
-            fast_slot->base_vertex == push.base_vertex &&
-            fast_slot->addr0 == fa0 && fast_slot->size0 == fs0 && fast_slot->stride0 == fst0 &&
-            fast_slot->addr1 == fa1 && fast_slot->size1 == fs1 && fast_slot->stride1 == fst1) {
-            push.fetch_records = fast_slot->bda;
-            push.fetch_record_count = fast_slot->count;
-            return;
+        if (clear) {
+            uint64_t fh = (uintptr_t(layout) * 0x9E3779B97F4A7C15ull) ^ (uintptr_t(&reflection) * 0xBF58476D1CE4E5B9ull);
+            fh = (fh ^ fast_bufs[0].addr ^ (uint64_t(fast_bufs[0].size) << 32)) * 0x94D049BB133111EBull;
+            fh = (fh ^ (uint64_t(max_vertex) << 32 | uint32_t(push.base_vertex))) * 0xBF58476D1CE4E5B9ull;
+            fh ^= fast_bufs[1].addr ^ (uint64_t(fast_bufs[0].stride) << 32) ^ (uint64_t(fast_bufs[1].size) << 16) ^
+                  fast_bufs[1].stride;
+            fh = (fh ^ fast_bufs[2].addr ^ (uint64_t(fast_bufs[2].size) << 32) ^ fast_bufs[2].stride) * 0x94D049BB133111EBull;
+            fh ^= fast_bufs[3].addr ^ (uint64_t(fast_bufs[3].size) << 32) ^ (uint64_t(fast_bufs[3].stride) << 16);
+            for (unsigned i = 4; i < layout->used_buf_count; ++i)
+                fh = (fh ^ fast_bufs[i].addr ^ (uint64_t(fast_bufs[i].size) << 32) ^ (uint64_t(fast_bufs[i].stride) << 16)) *
+                     0x94D049BB133111EBull;
+            fh ^= fh >> 33;
+            fh *= 0xFF51AFD7ED558CCDull;
+            fh ^= fh >> 33;
+            fast_slot = &inputs.fast_cache[fh & 63u];
+            if (fast_slot->dedup_epoch == dedup_epoch && fast_slot->batch == batch &&
+                fast_slot->prog_epoch == inputs.fast_prog_epoch && fast_slot->layout == layout &&
+                fast_slot->refl == &reflection && fast_slot->max_vertex == max_vertex &&
+                fast_slot->base_vertex == push.base_vertex && fast_slot->bufs == fast_bufs) {
+                push.fetch_records = fast_slot->bda;
+                push.fetch_record_count = fast_slot->count;
+                return;
+            }
         }
     }
     const uint64_t before_cb = r.graphics_state_epoch();
@@ -1189,7 +1213,7 @@ void fetch_records(Recorder &r, Resources &resources, FetchInputs &inputs, const
     auto store_fast = [&] {
         if (fast_slot && r.graphics_state_epoch() == before_cb) {
             *fast_slot = {dedup_epoch, batch, inputs.fast_prog_epoch, layout, &reflection, max_vertex,
-                          push.base_vertex, fa0, fs0, fst0, fa1, fs1, fst1, push.fetch_records, uint32_t(sem_count)};
+                          push.base_vertex, fast_bufs, push.fetch_records, uint32_t(sem_count)};
         }
     };
     if (dedup_epoch && sem_count <= 16) {
@@ -1403,13 +1427,18 @@ struct Raster::Impl {
         uint32_t vs_addr{}, ps_addr{}, vs_size{}, ps_size{};
         uint64_t flags{};
         uint64_t regs_gen{}, batch{};
+        // Nonzero when the draw's registers were keyed by content instead of regs_gen.
+        uint64_t vs_regs_hash{}, ps_regs_hash{};
         uint8_t color_set_mask{};
-        std::array<uint32_t, 8> color_formats{};
+        std::array<abi::NumericClass, 8> color_numeric{};
         uint16_t vs_bound_mask{}, ps_bound_mask{};
-        std::array<uint32_t, 16> vs_tex_sig{}, ps_tex_sig{};
+        // Packed view classes of the bound textures.
+        std::array<uint16_t, 16> vs_tex_sig{}, ps_tex_sig{};
         Program *prog{};
     };
-    std::array<FastProg, 256> fast_programs{};
+    std::array<std::array<FastProg, 2>, 64> fast_programs{};
+    uint8_t fast_prog_rr{};
+    bool cube_linear_gather_823{};
     template<typename Stage> struct ModuleCacheEntry {
         std::shared_ptr<StageTask<Stage>> task;
         uint64_t last_used{};
@@ -1418,6 +1447,8 @@ struct Raster::Impl {
     std::map<StageDigest,ModuleCacheEntry<TranslatedPs>> pixel_modules;
     uint64_t module_epoch{};
     uint64_t program_epoch{};
+    // Counts programs erased, so pointers into a program's reflection never outlive it unnoticed.
+    uint64_t program_evict_epoch{};
     const size_t program_limit = std::getenv("RECOMP_VK_TEST_SMALL_CACHE") ? 2 : 4096;
     std::vector<Packet> pending;
     unsigned recorded_draws{};
@@ -1451,6 +1482,11 @@ struct Raster::Impl {
     uint64_t ubo_cache_epoch{1}, stage_dedup_epoch{1};
     struct UboCacheEntry { uint64_t epoch{}, key{}; VkDeviceAddress addr{}; };
     std::array<std::array<UboCacheEntry, 2>, 1024> ubo_cache{};
+    // Guest ranges the live entries cover, and which entries those are, for ranged invalidation.
+    uint64_t ubo_range_lo{UINT64_MAX}, ubo_range_hi{0};
+    std::array<uint16_t, 512> ubo_active_slots{};
+    uint32_t ubo_active_count{};
+    uint64_t shader_inval_epoch{1}, last_host_inval_seq{}, last_host_full_inval{};
     uint8_t cache_rr{};
     struct AluCacheEntry {
         uint64_t epoch{}, hash{};
@@ -1486,8 +1522,11 @@ struct Raster::Impl {
         uint32_t w0{}, w1{}, flags{};
         Resources::Sampler *sampler{};
     };
-    std::array<FastSampMemo, 2> fast_samp_memo{};
-    uint8_t fast_samp_rr{};
+    // Direct mapped by sampler key.
+    std::array<FastSampMemo, 16> fast_samp_memo{};
+    static size_t samp_memo_index(const Resources::SamplerKey &k) {
+        return ((k.w0 ^ k.w1 ^ k.flags) * 0x9E3779B1u) >> 28;
+    }
     struct CachedAtt {
         uint64_t ver{};
         uint32_t aa{};
@@ -1515,7 +1554,7 @@ struct Raster::Impl {
         const State *source{};
         Program *program{};
         const FetchInputs::Layout *layout{};
-        uint64_t batch{}, retain{}, graphics{}, targets{}, samples{}, stream{}, fetch_layout{}, dedup{};
+        uint64_t batch{}, retain{}, graphics{}, targets{}, samples{}, stream{}, fetch_layout{}, dedup{}, shader_inval{};
         uint64_t program_gen{}, targets_gen{}, draw_state_gen{}, vbs_gen{};
         struct Stage {
             uint64_t textures{}, samplers{};
@@ -1694,19 +1733,59 @@ struct Raster::Impl {
         batch_owner_seen.clear();
         ++batch_retain_epoch;
     }
+    void reset_ubo_cache() {
+        ++ubo_cache_epoch;
+        ubo_range_lo = UINT64_MAX;
+        ubo_range_hi = 0;
+        ubo_active_count = 0;
+    }
+    void reset_shader_cache() {
+        shader_bytes.reset(++shader_inval_epoch);
+    }
+    // Applies the guest cache flushes reported since the last draw, without ending the batch.
+    [[gnu::always_inline]] inline void process_host_invalidations() {
+        if (resources.host_inval_sequence() == last_host_inval_seq && resources.host_full_inval() == last_host_full_inval)
+            [[likely]] return;
+        process_host_invalidations_slow();
+    }
+    [[gnu::noinline]] void process_host_invalidations_slow() {
+        const uint64_t seq = resources.host_inval_sequence(), full = resources.host_full_inval();
+        const bool all = full != last_host_full_inval || seq - last_host_inval_seq > Resources::host_inval_capacity();
+        const uint64_t first = last_host_inval_seq;
+        last_host_inval_seq = seq;
+        last_host_full_inval = full;
+        if (all) {
+            reset_ubo_cache();
+            reset_shader_cache();
+            return;
+        }
+        for (uint64_t at = first; at < seq; ++at) {
+            const auto range = resources.host_inval_at(at);
+            const uint64_t begin = range.addr, end = begin + range.size;
+            if (begin < ubo_range_hi && ubo_range_lo < end) {
+                for (uint32_t i = 0; i < ubo_active_count; ++i) {
+                    auto &entry = ubo_cache[ubo_active_slots[i] >> 1][ubo_active_slots[i] & 1u];
+                    const uint64_t entry_begin = entry.key >> 32, entry_end = entry_begin + uint32_t(entry.key);
+                    if (entry.epoch == ubo_cache_epoch && entry_begin < end && begin < entry_end) entry.epoch = 0;
+                }
+            }
+            if (shader_bytes.overlaps(begin,end)) reset_shader_cache();
+        }
+    }
     void sync_cb_caches(uint64_t cb_epoch, uint64_t batch) {
+        process_host_invalidations();
         if (staged_cb_epoch != cb_epoch) {
             staged_cb_epoch = cb_epoch;
             recorded_draws = 0;
             staged_batch = batch;
-            ++ubo_cache_epoch;
+            reset_ubo_cache();
             ++stage_dedup_epoch;
             last_alu_count = {0, 0};
             last_alu_bda = {0, 0};
             last_alu_gen = {0, 0};
         } else if (staged_batch != batch) {
             staged_batch = batch;
-            ++ubo_cache_epoch;
+            reset_ubo_cache();
             // ALU generations are local to a CP, and a new batch can switch processors.
             last_alu_gen = {};
         }
@@ -1726,6 +1805,7 @@ struct Raster::Impl {
         : device(dev), r(rec), resources(res), pipeline_factory(dev), archive(dev,title),
         image_scope(dev.descriptors().capacity.images),
         image_stages(dev.descriptors().capacity.images) {
+        cube_linear_gather_823 = device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         pending.reserve(1024);
         pending_textures.reserve(2048);
         batch_attachments.reserve(16);
@@ -1991,6 +2071,18 @@ struct Raster::Impl {
                (uint32_t(t.surface.dim) << 4) | uint32_t(t.surface.aa);
     }
 
+    // Textures whose class a FastProg cannot take from the descriptor alone: depth-capable and multisampled.
+    static bool fast_prog_excluded(const Texture &t) {
+        return (t.surface.format & 63u) == 0x0eu || t.surface.aa || t.surface.dim >= 6;
+    }
+    // Equals resources.classify(t).pack() for every texture fast_prog_excluded accepts, without calling out.
+    [[gnu::always_inline]] inline uint16_t tex_view_pack(const Texture &t, bool shadow) const {
+        auto view = texture_class(t);
+        apply_cube_rules(view, t.surface.format, device.enabled.imageCubeArray, cube_linear_gather_823);
+        if (shadow) view.unorm_shadow_rrrr = unorm_shadow_rrrr(t);
+        return uint16_t(view.pack());
+    }
+
     Program &program(const State &s) {
         const uint32_t dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
         if (dual && !device.enabled.dualSrcBlend)
@@ -2012,21 +2104,27 @@ struct Raster::Impl {
         const uint32_t ps_addr = regs ? s.pixel_shader : ld32(s.pixel_shader + 0xa8);
         const uint32_t vs_size = regs ? regs->vs_size : ld32(s.vertex_shader + 0xd0);
         const uint32_t ps_size = regs ? regs->ps_size : ld32(s.pixel_shader + 0xa4);
-        const uint64_t batch = resources.current_batch();
-        FastProg *fp_slot = nullptr;
+        const uint64_t batch = shader_bytes.key(resources.current_batch());
+        std::array<FastProg, 2> *fp_set = nullptr;
+        const bool hashed = regs && regs->vs_regs_hash && regs->ps_regs_hash;
         if (regs && regs->regs_gen && batch) {
             const uint32_t fh = ((vs_addr >> 4) * 0x9E3779B1u) ^ ((ps_addr >> 4) * 0x85EBCA6Bu) ^ flags;
-            fp_slot = &fast_programs[(fh ^ (fh >> 16)) & 255u];
-            if (fp_slot->prog && fp_slot->vs_addr == vs_addr && fp_slot->ps_addr == ps_addr &&
-                fp_slot->vs_size == vs_size && fp_slot->ps_size == ps_size &&
-                fp_slot->flags == flags && fp_slot->regs_gen == regs->regs_gen && fp_slot->batch == batch) {
-                Program *p = fp_slot->prog;
+            fp_set = &fast_programs[(fh ^ (fh >> 16)) & 63u];
+            const auto same_key = [&](const FastProg &fp) {
+                return fp.prog && fp.vs_addr == vs_addr && fp.ps_addr == ps_addr &&
+                    fp.vs_size == vs_size && fp.ps_size == ps_size && fp.flags == flags && fp.batch == batch &&
+                    (hashed ? fp.vs_regs_hash == regs->vs_regs_hash && fp.ps_regs_hash == regs->ps_regs_hash
+                            : !fp.vs_regs_hash && fp.regs_gen == regs->regs_gen);
+            };
+            for (const auto &fp : *fp_set) {
+                if (!same_key(fp)) continue;
+                Program *p = fp.prog;
                 bool ok = true;
                 for (uint32_t om = p->ps_output_mask; om; om &= om - 1) {
                     const unsigned i = std::countr_zero(om);
                     const bool set = s.color_set[i];
-                    if (set != bool((fp_slot->color_set_mask >> i) & 1u) ||
-                        (set && s.color_buffers[i].surface.format != fp_slot->color_formats[i])) {
+                    if (set != bool((fp.color_set_mask >> i) & 1u) ||
+                        (set && numeric_class(guest_format(s.color_buffers[i].surface.format)) != fp.color_numeric[i])) {
                         ok = false; break;
                     }
                 }
@@ -2034,8 +2132,9 @@ struct Raster::Impl {
                     for (uint32_t vm = p->vs_tex_mask; vm; vm &= vm - 1) {
                         const unsigned i = std::countr_zero(vm);
                         const bool bound = s.vertex_texture_set[i];
-                        if (bound != bool((fp_slot->vs_bound_mask >> i) & 1u) ||
-                            (bound && pack_tex_sig(s.vertex_textures[i]) != fp_slot->vs_tex_sig[i])) {
+                        if (bound != bool((fp.vs_bound_mask >> i) & 1u) ||
+                            (bound && (fast_prog_excluded(s.vertex_textures[i]) ||
+                                       tex_view_pack(s.vertex_textures[i],false) != fp.vs_tex_sig[i]))) {
                             ok = false; break;
                         }
                     }
@@ -2044,8 +2143,9 @@ struct Raster::Impl {
                     for (uint32_t pm = p->ps_tex_mask; pm; pm &= pm - 1) {
                         const unsigned i = std::countr_zero(pm);
                         const bool bound = s.pixel_texture_set[i];
-                        if (bound != bool((fp_slot->ps_bound_mask >> i) & 1u) ||
-                            (bound && pack_tex_sig(s.pixel_textures[i]) != fp_slot->ps_tex_sig[i])) {
+                        if (bound != bool((fp.ps_bound_mask >> i) & 1u) ||
+                            (bound && (fast_prog_excluded(s.pixel_textures[i]) ||
+                                       tex_view_pack(s.pixel_textures[i],p->ps_shadow_mask & (1u << i)) != fp.ps_tex_sig[i]))) {
                             ok = false; break;
                         }
                     }
@@ -2057,38 +2157,48 @@ struct Raster::Impl {
             }
         }
         auto store_fast_prog = [&](Program *p) {
-            if (!fp_slot || !p->vs.error.empty() || !p->ps.error.empty()) return;
+            if (!fp_set || !p->vs.error.empty() || !p->ps.error.empty()) return;
             FastProg fp{};
             fp.vs_addr = vs_addr; fp.ps_addr = ps_addr;
             fp.vs_size = vs_size; fp.ps_size = ps_size;
             fp.flags = flags; fp.regs_gen = regs->regs_gen; fp.batch = batch;
+            if (hashed) { fp.vs_regs_hash = regs->vs_regs_hash; fp.ps_regs_hash = regs->ps_regs_hash; }
             for (uint32_t om = p->ps_output_mask; om; om &= om - 1) {
                 const unsigned i = std::countr_zero(om);
                 if (s.color_set[i]) {
                     fp.color_set_mask |= uint8_t(1u << i);
-                    fp.color_formats[i] = s.color_buffers[i].surface.format;
+                    fp.color_numeric[i] = numeric_class(guest_format(s.color_buffers[i].surface.format));
                 }
             }
             for (uint32_t vm = p->vs_tex_mask; vm; vm &= vm - 1) {
                 const unsigned i = std::countr_zero(vm);
                 if (s.vertex_texture_set[i]) {
                     const auto &t = s.vertex_textures[i];
-                    if ((t.surface.format & 63u) == 0x0eu || t.surface.aa) return;
+                    if (fast_prog_excluded(t)) return;
                     fp.vs_bound_mask |= uint16_t(1u << i);
-                    fp.vs_tex_sig[i] = pack_tex_sig(t);
+                    fp.vs_tex_sig[i] = tex_view_pack(t,false);
                 }
             }
             for (uint32_t pm = p->ps_tex_mask; pm; pm &= pm - 1) {
                 const unsigned i = std::countr_zero(pm);
                 if (s.pixel_texture_set[i]) {
                     const auto &t = s.pixel_textures[i];
-                    if ((t.surface.format & 63u) == 0x0eu || t.surface.aa) return;
+                    if (fast_prog_excluded(t)) return;
                     fp.ps_bound_mask |= uint16_t(1u << i);
-                    fp.ps_tex_sig[i] = pack_tex_sig(t);
+                    fp.ps_tex_sig[i] = tex_view_pack(t,p->ps_shadow_mask & (1u << i));
                 }
             }
             fp.prog = p;
-            *fp_slot = fp;
+            // Replace the same key first, then an empty way, then the older one.
+            auto &ways = *fp_set;
+            unsigned way = ways[0].prog && ways[0].vs_addr == vs_addr && ways[0].ps_addr == ps_addr &&
+                    ways[0].flags == flags && ways[0].vs_regs_hash == fp.vs_regs_hash &&
+                    ways[0].ps_regs_hash == fp.ps_regs_hash && ways[0].prog == p ? 0u
+                : ways[1].prog && ways[1].vs_addr == vs_addr && ways[1].ps_addr == ps_addr &&
+                    ways[1].flags == flags && ways[1].vs_regs_hash == fp.vs_regs_hash &&
+                    ways[1].ps_regs_hash == fp.ps_regs_hash && ways[1].prog == p ? 1u
+                : !ways[0].prog ? 0u : !ways[1].prog ? 1u : (fast_prog_rr++ & 1u);
+            ways[way] = fp;
         };
         const auto address_key = (uint64_t(vs_addr)<<32) | ps_addr;
         if (auto it = selected.find(address_key); it != selected.end()) {
@@ -2179,6 +2289,7 @@ struct Raster::Impl {
             if (previous.program == victim_ptr) previous.program = nullptr;
             fast_programs = {};
             ++fetch_inputs.fast_prog_epoch;
+            ++program_evict_epoch;
             for (auto sit = selected.begin(); sit != selected.end(); ) {
                 auto &bucket = sit->second;
                 auto tail = std::ranges::remove(bucket.entries(),victim_ptr,&Selected::value);
@@ -2216,6 +2327,9 @@ struct Raster::Impl {
             for (const auto *list : {&out.vs.unsupported,&out.ps.unsupported})
                 for (const auto &name : *list) latte::count_feature(name);
             if (out.vs.error.empty() && out.ps.error.empty()) {
+                out.ps_shadow_mask = ps_masks.shadow_mask;
+                out.vs_has_comparison = std::ranges::any_of(out.vs.reflection.textures, &abi::TextureUseDesc::comparison);
+                out.ps_has_comparison = std::ranges::any_of(out.ps.reflection.textures, &abi::TextureUseDesc::comparison);
                 for (const auto &u : out.vs.reflection.textures)
                     if (u.texture_unit < 16) out.vs_tex_mask |= uint16_t(1u << u.texture_unit);
                 out.ps_tex_mask |= out.ps.typed_constant_mask;
@@ -2243,7 +2357,7 @@ struct Raster::Impl {
     const std::shared_ptr<CaptureProgram> &capture_program(const State &s) {
         const auto &regs = *s.shader_regs;
         const uint32_t copy_stride = regs.ring_stage == RingStage::Copy ? regs.geometry->vertex_stride : 0;
-        const uint64_t batch = resources.current_batch();
+        const uint64_t batch = shader_bytes.key(resources.current_batch());
         FastCaptureProg *fc_slot = nullptr;
         if (batch && regs.regs_gen) {
             const uint32_t fh = ((s.vertex_shader >> 4) * 0x9E3779B1u) ^ (uint32_t(regs.ring_stage) * 0x85EBCA6Bu) ^ copy_stride;
@@ -3202,17 +3316,14 @@ struct Raster::Impl {
             Resources::Sampler *cached = nullptr;
             const bool custom = (resolved.key.flags & 0x38u) == 0x38u;
             if (!custom) {
-                for (const auto &memo : fast_samp_memo) {
-                    if (memo.sampler && memo.w0 == resolved.key.w0 && memo.w1 == resolved.key.w1 &&
-                        memo.flags == resolved.key.flags) {
-                        cached = memo.sampler;
-                        break;
-                    }
-                }
+                const auto &memo = fast_samp_memo[samp_memo_index(resolved.key)];
+                if (memo.sampler && memo.w0 == resolved.key.w0 && memo.w1 == resolved.key.w1 &&
+                    memo.flags == resolved.key.flags)
+                    cached = memo.sampler;
             }
             if (!cached) {
                 cached = &resources.sampler_fast(resolved.key);
-                if (!custom) fast_samp_memo[fast_samp_rr++ & 1u] =
+                if (!custom) fast_samp_memo[samp_memo_index(resolved.key)] =
                     {resolved.key.w0, resolved.key.w1, resolved.key.flags, cached};
             }
             tex_out.back().sampler = cached->handle;
@@ -3269,6 +3380,7 @@ struct Raster::Impl {
                                   std::span<const float> clip_plane_values = {}) {
         const uint64_t cb_epoch = r.graphics_state_epoch();
         const uint64_t batch = resources.current_batch();
+        process_host_invalidations();
         if (staged_cb_epoch != cb_epoch || staged_batch != batch) sync_cb_caches(cb_epoch, batch);
         struct Payload {
             const void *source;
@@ -3520,8 +3632,12 @@ struct Raster::Impl {
             *part.address = abi::make_bda(addr);
             if (part.ubo_key) {
                 const size_t uh = ((part.ubo_key ^ (part.ubo_key >> 27)) * 0x9E3779B97F4A7C15ull) >> 54;
+                if (ubo_active_count == ubo_active_slots.size()) reset_ubo_cache();
                 auto &ue = pick_way(ubo_cache[uh], ubo_cache_epoch);
                 ue = {ubo_cache_epoch, part.ubo_key, addr};
+                ubo_active_slots[ubo_active_count++] = uint16_t(uh * 2 + (&ue != &ubo_cache[uh][0]));
+                ubo_range_lo = std::min<uint64_t>(ubo_range_lo,part.ubo_key >> 32);
+                ubo_range_hi = std::max<uint64_t>(ubo_range_hi,(part.ubo_key >> 32) + uint32_t(part.ubo_key));
             }
             if (int(pi) == alu_part_idx) {
                 last_alu_bda[stage_idx] = addr;
@@ -3577,6 +3693,7 @@ struct Raster::Impl {
                           uint32_t instances, uint32_t first_instance,
                           const Recorder::ImmutableSlice &ring = {}, Recorder::ImmutableSlice *produced = nullptr) {
         if (vertices.empty() || !instances) return;
+        process_host_invalidations();
         const auto &regs = *s.shader_regs;
         auto &stream = *regs.stream_out;
         const auto &program = capture_program(s);
@@ -3706,7 +3823,7 @@ struct Raster::Impl {
             push.base_vertex = std::bit_cast<int32_t>(regs.base_vertex);
             push.start_instance = regs.start_instance;
             const auto *layout = kernel.attribute_semantics.empty() ? nullptr :
-                fetch_inputs.decode(s,shader_bytes,resources.current_batch());
+                fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
             fetch_records(r,resources,fetch_inputs,layout,s,kernel,max_vertex,push,first_instance+instances,fetch_rec_cache,0,
                           [&](const GeometryKey &key, auto bytes) {
                               if (reads_pending({key.address,key.size})) flush();
@@ -3875,6 +3992,7 @@ struct Raster::Impl {
         stage.vertex_shader = g.gs;
         regs.vs_size = g.gs_size;
         stage.fetch_shader = regs.fs_size = regs.vs[16] = 0;
+        regs.vs_regs_hash = regs.ps_regs_hash = 0;
         regs.base_vertex = regs.start_instance = 0;
         regs.ring_stage = RingStage::Geometry;
         regs.primitive_vertices = per;
@@ -4147,6 +4265,7 @@ struct Raster::Impl {
               uint32_t offset, uint32_t instances, const Recorder::ImmutableSlice &ring = {},
               std::span<const uint8_t> immediate = {}) {
         if (!count || !instances || !s.vertex_shader) return;
+        process_host_invalidations();
         if (open_queries) reserve_occlusion();
         auto regs = s.shader_regs;
         if (regs && (regs->geometry || regs->stream_out)) {
@@ -4178,7 +4297,8 @@ struct Raster::Impl {
         const auto batch = resources.current_batch();
         const bool tracked = batch && s.program_gen && regs && !regs->geometry && !regs->stream_out;
         const bool continuous = std::exchange(previous.source, nullptr) == &s && tracked &&
-            previous.batch == batch && previous.retain == batch_retain_epoch && !pending.empty() &&
+            previous.batch == batch && previous.shader_inval == shader_inval_epoch &&
+            previous.retain == batch_retain_epoch && !pending.empty() &&
             previous.graphics == r.graphics_state_epoch() && previous.stream == resources.stream_out_epoch() &&
             previous.targets == resources.target_version() && previous.samples == resources.sample_version();
         const bool dual = (s.blend_enable_mask & 1u) && uses_second_source(s.blend[0]);
@@ -4343,6 +4463,10 @@ struct Raster::Impl {
             const uint32_t border_min = device.sampler_mirror_clamp ? 4u : 3u;
             auto stage_needs_soft_border = [&](bool vertex, const std::vector<abi::TextureUseDesc> &uses) {
                 if (!regs || uses.empty()) return false;
+                // No sampler of the stage names a border and no use compares depth in software.
+                if (regs->sampler_masks_valid && !regs->sampler_border_mask[vertex ? 0 : 1] &&
+                    !(vertex ? prog.vs_has_comparison : prog.ps_has_comparison))
+                    return false;
                 const auto *samplers = vertex ? s.vertex_samplers : s.pixel_samplers;
                 const auto *borders = vertex ? regs->vs_borders : regs->ps_borders;
                 for (const auto &use : uses) {
@@ -4376,7 +4500,8 @@ struct Raster::Impl {
             state.ps_textures = PsTextureMode::Normal;
             state.vs_soft_border = stage_needs_soft_border(true, prog.vs.reflection.textures);
             const auto &ps_uses = prog.ps.reflection.textures;
-            if (std::ranges::any_of(ps_uses, [&](const auto &use) {
+            if ((!regs || !regs->sampler_masks_valid || regs->sampler_minor_mask[1]) &&
+                std::ranges::any_of(ps_uses, [&](const auto &use) {
                     return use.implicit_lod_2d && s.pixel_texture_set[use.texture_unit] &&
                            (s.pixel_samplers[use.sampler_unit][0] & (1u << 31));
                 }))
@@ -4385,7 +4510,7 @@ struct Raster::Impl {
                 state.ps_textures = PsTextureMode::SoftBorder;
         }
         const auto *layout = prog.vs.reflection.attribute_semantics.empty() ? nullptr :
-            fetch_inputs.decode(s,shader_bytes,resources.current_batch());
+            fetch_inputs.decode(s,shader_bytes,shader_bytes.key(resources.current_batch()));
         auto &set = pipelines_for(prog, layout, s);
         auto &slot = set.lookup(state, device.eds3_blend);
         if (!slot.future.valid()) {
@@ -4647,6 +4772,7 @@ struct Raster::Impl {
             previous.layout = layout;
             previous.fetch_layout = fetch_inputs.fast_prog_epoch;
             previous.dedup = stage_dedup_epoch;
+            previous.shader_inval = shader_inval_epoch;
             previous.max_vertex = index.max_vertex;
             previous.instances = instances;
             previous.base_vertex = push.base_vertex;

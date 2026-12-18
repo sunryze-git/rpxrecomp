@@ -107,6 +107,13 @@ struct ShaderRegisters {
     uint32_t vs_bools = 0, ps_bools = 0;
     const uint32_t *vs_borders = nullptr, *ps_borders = nullptr;
     uint64_t regs_gen = 0, vs_alu_gen = 0, ps_alu_gen = 0;
+    // Hashes of the registers the program cache keys on (VS words 4..11, 16 and 17..; PS words 2..4 and 5..).
+    // Zero leaves a draw to regs_gen.
+    uint64_t vs_regs_hash = 0, ps_regs_hash = 0;
+    // Per stage (VS, PS), bit i is set when sampler i clamps to a border (or half border) in X or Y, or
+    // flips the minor axis. Valid once every sampler has been written.
+    uint16_t sampler_border_mask[2]{}, sampler_minor_mask[2]{};
+    bool sampler_masks_valid = false;
 };
 
 struct State {
@@ -232,6 +239,8 @@ struct Backend {
                               uint32_t dst_level, uint32_t dst_slice) = 0;
     virtual void invalidate(uint32_t mode, uint32_t addr, uint32_t size) = 0;
     virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture,0,UINT32_MAX); }
+    // A bounded flush of guest memory for caches that are not textures or render targets.
+    virtual void invalidate_host_range(uint32_t, uint32_t) {}
     virtual void begin_batch(bool = false) {}
     virtual void end_batch() {}
     virtual void bump_batch() {}

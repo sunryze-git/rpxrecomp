@@ -715,6 +715,53 @@ void fetch_formats() {
     expect_rgba(rec.readback(images[5]),{0,255,0,255});
 }
 
+// Fetch shaders 256 bytes apart, each reading five buffers, decode and draw right in any order.
+void fetch_shader_slots() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    gpu_word(ps,0);
+    gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    constexpr unsigned shaders = 8, buffers = 5;
+    regs.fs_size = 16 + 16*buffers;
+    // The first fetch is the position, and odd shaders read it as one float so the triangle is empty. The others
+    // fetch semantics the vertex shader never reads.
+    for (unsigned k = 0; k < shaders; ++k) {
+        const uint32_t address = fs + 0x100*(k+1);
+        gpu_word(address,2);
+        gpu_word(address+4,(2u<<23) | (1u<<21) | ((buffers-1)<<10));
+        for (unsigned i = 0; i < buffers; ++i) {
+            const uint32_t format = i == 0 && (k & 1) ? 0x0eu : 0x1eu;
+            gpu_word(address+16+16*i,(160+i) << 8);
+            gpu_word(address+20+16*i,(i ? 10+i : 0) | (format << 22) | 1 << 12 | 4 << 15 | 5 << 18);
+            gpu_word(address+24+16*i,2u << 16);
+            gpu_word(address+28+16*i,0);
+        }
+    }
+    std::vector<ImagePtr> images;
+    resources.begin_batch();
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (unsigned i = 1; i < buffers; ++i) state.attrib_buffers[i] = {positions+0x100*(pass+i),24,8};
+        for (unsigned k = 0; k < shaders; ++k) {
+            state.fetch_shader = fs + 0x100*(k+1);
+            auto &surface = state.color_buffers[0].surface;
+            surface = fixture_surface(target + 0x1000*uint32_t(images.size()));
+            images.push_back(resources.color(surface).image);
+            rec.clear(images.back(),{1,0,0,1});
+            resources.written(surface);
+            raster.draw(state,4,3,0,0,0,1);
+        }
+    }
+    raster.flush();
+    resources.end_batch();
+    for (unsigned i = 0; i < images.size(); ++i)
+        expect_rgba(rec.readback(images[i]),i & 1 ? std::array<uint8_t,4>{255,0,0,255} : std::array<uint8_t,4>{0,255,0,255});
+}
+
 void long_draw_batch() {
     using namespace gx2::vk;
     auto &device = display::open_vulkan().device;
@@ -1356,6 +1403,181 @@ void inline_uniform_blocks() {
     auto relative = draw(target+0x8000);
     raster.flush();
     expect_rgba(rec.readback(relative),{64,191,0,255});
+}
+
+// Only a flush that overlaps a cached uniform block makes the next draw read it again.
+void ubo_range_invalidation() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 32;
+    gpu_word(ps,2 | (2u<<22) | (5u<<26) | (1u<<30));
+    gpu_word(ps+4,(8u<<26) | (1<<18) | (1<<2) | 1);
+    gpu_word(ps+8,0);
+    gpu_word(ps+12,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(ps+16,128); gpu_word(ps+20,(0x19<<7) | (1<<4));
+    gpu_word(ps+24,(1u<<31) | 160); gpu_word(ps+28,(0x19<<7) | (1<<4) | (1<<29));
+    auto &out = state.color_buffers[0].surface;
+    auto draw = [&](uint32_t address) {
+        out = fixture_surface(address);
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(out);
+    };
+    // Bank 2 supplies red and bank 5 selects a vector in dynamically indexed bank 19, which is not inlined.
+    const uint32_t mixed = ps+0x100;
+    state.pixel_shader = mixed;
+    regs.ps_size = 56;
+    gpu_word(mixed,3 | (2u<<22) | (5u<<26) | (1u<<30));
+    gpu_word(mixed+4,(8u<<26) | (1<<18) | (1<<2) | 1);
+    gpu_word(mixed+8,5); gpu_word(mixed+12,1<<23);
+    std::memcpy(ram+mixed+16,ram+ps+8,24);
+    gpu_word(mixed+40,(2<<5) | (131<<8) | (1<<24));
+    gpu_word(mixed+44,(7<<9) | (7<<15) | (7<<18));
+    gpu_word(mixed+48,16); gpu_word(mixed+52,0);
+    gpu_word(0x7100,std::bit_cast<uint32_t>(0.25f));
+    gpu_word(0x7220,1);
+    gpu_word(0x7410,std::bit_cast<uint32_t>(0.5f));
+    gpu_word(0x7420,std::bit_cast<uint32_t>(0.75f));
+    resources.begin_batch();
+    state.pixel_blocks[2] = {0x7000,260};
+    state.pixel_blocks[5] = {0x7220,4};
+    state.pixel_blocks[19] = {0x7400,36};
+    auto first = draw(target);
+    gpu_word(0x7420,std::bit_cast<uint32_t>(0.5f));
+    const auto batch = resources.current_batch(), version = resources.sample_version();
+    resources.invalidate(0x9000,4);
+    resources.invalidate_host_range(0x7500,0x100);
+    assert(resources.current_batch() == batch && resources.sample_version() == version);
+    auto unrelated = draw(target+0x1000);
+    resources.invalidate_host_range(0x7420,4);
+    auto overlapped = draw(target+0x2000);
+    gpu_word(0x7420,std::bit_cast<uint32_t>(0.25f));
+    resources.begin_batch();
+    auto next_batch = draw(target+0x3000);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(first),{64,191,0,255});
+    expect_rgba(rec.readback(unrelated),{64,191,0,255});
+    expect_rgba(rec.readback(overlapped),{64,128,0,255});
+    expect_rgba(rec.readback(next_batch),{64,64,0,255});
+}
+
+// Repeated draws that bind the same constants through the ALU cache must not stage them again. Inline uniform
+// stages copy their blocks per draw, and a guest flush or a new batch must bring changes in to both.
+void staged_constant_dedup() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.ps_size = 32;
+    auto &out = state.color_buffers[0].surface;
+    uint32_t next_target = target;
+    auto draw = [&] {
+        out = fixture_surface(next_target);
+        next_target += 0x1000;
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(out);
+    };
+    // Bytes staged by n draws in a fresh batch.
+    auto staged = [&](unsigned n) {
+        rec.finish(false);
+        rec.take_activity();
+        resources.begin_batch();
+        for (unsigned i = 0; i < n; ++i) draw();
+        raster.flush();
+        resources.end_batch();
+        rec.finish(false);
+        return rec.take_activity().upload_bytes;
+    };
+    // Copy red from the first vector of KC0 line `first` of bank 2 and green from vector 0 of bank 5.
+    auto block_shader = [&](uint32_t address, uint32_t first) {
+        gpu_word(address,2 | (2u<<22) | (5u<<26) | (1u<<30));
+        gpu_word(address+4,(8u<<26) | (1<<18) | (first<<2) | 1);
+        gpu_word(address+8,0);
+        gpu_word(address+12,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+        gpu_word(address+16,128); gpu_word(address+20,(0x19<<7) | (1<<4));
+        gpu_word(address+24,(1u<<31) | 160); gpu_word(address+28,(0x19<<7) | (1<<4) | (1<<29));
+        state.pixel_shader = address;
+    };
+    const auto blocks = [&](uint32_t red_offset, uint32_t red_size) {
+        gpu_word(0x7000+red_offset,std::bit_cast<uint32_t>(0.25f));
+        gpu_word(0x7200,std::bit_cast<uint32_t>(0.75f));
+        state.pixel_blocks[2] = {0x7000,red_size};
+        state.pixel_blocks[5] = {0x7200,4};
+    };
+    // Bank 2 vector 16 plus bank 5 vector 0 is 18 vectors, and vector 0 of each is two. Both stay inline stages
+    // and must follow a flush of the block bytes and a change of batch.
+    for (const bool large : {true,false}) {
+        block_shader(large ? 0x3000 : 0x3100,large ? 1 : 0);
+        const uint32_t red_offset = large ? 0x100 : 0;
+        blocks(red_offset,large ? 272 : 16);
+        const auto one = staged(2), many = staged(8);
+        std::fprintf(stderr,"staged-constant-dedup: %s 2 draws %llu bytes, 8 draws %llu bytes\n",large ? "large ubo" : "small inline",
+                    (unsigned long long)one,(unsigned long long)many);
+        // Inline stages copy their blocks for each draw, so only the flush and batch behavior is checked here.
+
+        resources.begin_batch();
+        auto first = draw();
+        gpu_word(0x7000+red_offset,std::bit_cast<uint32_t>(0.5f));
+        resources.invalidate_host_range(0x7000+red_offset,4);
+        auto second = draw();
+        auto third = draw();
+        gpu_word(0x7000+red_offset,std::bit_cast<uint32_t>(0.75f));
+        resources.begin_batch();
+        auto next_batch = draw();
+        raster.flush();
+        resources.end_batch();
+        expect_rgba(rec.readback(first),{64,191,0,255});
+        expect_rgba(rec.readback(second),{128,191,0,255});
+        expect_rgba(rec.readback(third),{128,191,0,255});
+        expect_rgba(rec.readback(next_batch),{191,191,0,255});
+    }
+
+    // Two 16 word constant sets used alternately stay cached beyond the last-used slot.
+    std::array<uint32_t,16> constants{};
+    regs.ps_constants = constants.data();
+    gpu_word(0x3200,2); gpu_word(0x3204,(8u<<26) | (1<<18));
+    gpu_word(0x3208,0);
+    gpu_word(0x320c,(0x28u<<23) | (1u<<21) | (1<<3) | (4<<6) | (5<<9));
+    gpu_word(0x3210,256+3); gpu_word(0x3214,(0x19<<7) | (1<<4));
+    gpu_word(0x3218,(1u<<31) | 256); gpu_word(0x321c,(0x19<<7) | (1<<4) | (1<<29));
+    state.pixel_shader = 0x3200;
+    state.pixel_blocks[2] = state.pixel_blocks[5] = {};
+    auto set = [&](bool b) {
+        constants[3*4] = std::bit_cast<uint32_t>(b ? 0.5f : 0.25f);
+        constants[0] = std::bit_cast<uint32_t>(b ? 0.25f : 0.75f);
+        ++regs.ps_alu_gen;
+    };
+    auto alternate = [&](unsigned n, std::vector<ImagePtr> *images) {
+        rec.finish(false);
+        rec.take_activity();
+        resources.begin_batch();
+        for (unsigned i = 0; i < n; ++i) {
+            set(i & 1);
+            auto image = draw();
+            if (images) images->push_back(image);
+        }
+        raster.flush();
+        resources.end_batch();
+        rec.finish(false);
+        return rec.take_activity().upload_bytes;
+    };
+    const auto two = alternate(2,nullptr);
+    std::vector<ImagePtr> images;
+    const auto eight = alternate(8,&images);
+    std::fprintf(stderr,"staged-constant-dedup: alu 2 draws %llu bytes, 8 draws %llu bytes\n",
+                (unsigned long long)two,(unsigned long long)eight);
+    // Each re-staged constant set would add 64 bytes.
+    assert(eight <= two + 128);
+    for (size_t i = 0; i < images.size(); ++i)
+        expect_rgba(rec.readback(images[i]),i & 1 ? std::array<uint8_t,4>{128,64,0,255} : std::array<uint8_t,4>{64,191,0,255});
 }
 
 void cube_address_fold() {
@@ -3474,6 +3696,422 @@ void dirty_draw() {
     raster.flush();
     resources.end_batch();
     expect_rgba(rec.readback(second),{0,0,255,255});
+}
+
+// Draw-state reuse caches must keep following guest state. A StreamOut export that is still on the GPU
+// blocks only the fetches and samples that overlap it.
+void stream_out_fast_paths() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{}, capture_regs{}, textured_regs{};
+    constexpr uint32_t output = 0x8000, direct = 0x1600, capture_vs = 0x1900, green = ps+0x100;
+    constexpr uint32_t plain_texture = 0x28000;
+    std::memcpy(ram+direct,ram+fs,32);
+    gpu_word(direct+24,0);
+    gpu_word(green,0);
+    gpu_word(green+4,(0x28u<<23) | (1u<<21) | 4 | (5<<3) | (4<<6) | (5<<9));
+    auto capture = triangle_state(capture_regs);
+    gx2::StreamOut stream{};
+    capture_regs.stream_out = &stream;
+    stream.rasterize = false;
+    capture.vertex_shader = capture_vs;
+    capture_regs.vs_size = 24;
+    std::memcpy(ram+capture_vs,ram+vs,8);
+    gpu_word(capture_vs+8,1u<<15);
+    gpu_word(capture_vs+12,(0x20u<<23) | (3<<12) | 1);
+    std::memcpy(ram+capture_vs+16,ram+vs+8,8);
+    stream.buffers[0] = {output,112,4};
+    stream.written[0] = 1;
+    for (unsigned i = 0; i < fixture_surface(plain_texture).image_size; i += 4) gpu_word(plain_texture+i,0xff0000ff);
+    auto fetch_plain = triangle_state(regs);
+    fetch_plain.pixel_shader = green;
+    auto fetch_stream = triangle_state(regs);
+    fetch_stream.pixel_shader = green;
+    fetch_stream.fetch_shader = direct;
+    fetch_stream.attrib_buffers[0] = {output+4,48,16};
+    auto sample = triangle_state(textured_regs);
+    write_ps(textured_regs,tex_at(0x10,-0.5f,-0.5f));
+    auto &t = sample.pixel_textures[0];
+    t.surface = fixture_surface(plain_texture);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    sample.pixel_texture_set[0] = true;
+    resources.begin_batch();
+    std::memset(ram+output,0x55,112);
+    resources.guest_changed(output,112,0,0,true);
+    raster.draw(capture,4,3,0,0,0,1);
+    assert(resources.has_stream_outputs());
+    assert(resources.stream_overlaps(output+4,8) && resources.stream_overlaps(output-64,128));
+    assert(!resources.stream_overlaps(output+112,16) && !resources.stream_overlaps(0x30000,16));
+    assert(!resources.stream_overlaps(output,0));
+    const auto draw = [&](gx2::State &state, uint32_t address) {
+        state.color_buffers[0].surface = fixture_surface(address);
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(state.color_buffers[0].surface);
+    };
+    rec.take_activity();
+    std::array<ImagePtr,4> images;
+    {
+        NoReadbackScope no_readback;
+        // Repeated fetches away from the export keep reusing their records.
+        for (unsigned i = 0; i < 3; ++i) images[0] = draw(fetch_plain,target);
+        images[1] = draw(fetch_stream,target+0x1000);
+        images[2] = draw(sample,target+0x2000);
+        draw(sample,target+0x2000);
+        assert(resources.has_stream_outputs());
+    }
+    assert(!rec.take_activity().readback_reason_bytes[size_t(ReadbackReason::StreamOut)]);
+    // A texture that includes the export must see its bytes first.
+    t.surface = fixture_surface(output);
+    images[3] = draw(sample,target+0x3000);
+    raster.flush();
+    resources.end_batch();
+    assert(rec.take_activity().readback_reason_bytes[size_t(ReadbackReason::StreamOut)]);
+    assert(!resources.has_stream_outputs());
+    expect_rgba(rec.readback(images[0]),{0,255,0,255});
+    expect_rgba(rec.readback(images[1]),{0,255,0,255});
+    expect_rgba(rec.readback(images[2]),{255,0,0,255});
+}
+
+// Formats of one view class share a program. Another class selects another one.
+void fast_program_views() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    regs.regs_gen = 1;
+    regs.vs_regs_hash = 0x1234;
+    regs.ps_regs_hash = 0x5678;
+    constexpr uint32_t blue = ps+0x100, texels = 0x20000;
+    gpu_word(blue,0);
+    gpu_word(blue+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (5<<6) | (5<<9));
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    const auto textured_size = regs.ps_size;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(texels);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(texels+i,0xff0000ff);
+    resources.begin_batch();
+    std::vector<ImagePtr> images;
+    auto draw = [&](bool textured, uint32_t format) {
+        state.pixel_shader = textured ? ps : blue;
+        regs.ps_size = textured ? textured_size : 8;
+        t.surface.format = format;
+        auto &out = state.color_buffers[0].surface = fixture_surface(target+0x1000*uint32_t(images.size()));
+        images.push_back(resources.color(out).image);
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    raster.take_counts();
+    draw(true,0x1a);
+    draw(false,0x1a);
+    draw(true,0x41a);
+    draw(false,0x41a);
+    draw(true,0x1a);
+    draw(true,0x41a);
+    const auto settled = raster.take_counts().programs;
+    assert(settled == 2 || settled == 3);
+    // Only an integer view needs a different shader.
+    draw(true,0x11a);
+    assert(raster.take_counts().programs == 1);
+    draw(true,0x1a);
+    draw(false,0x1a);
+    assert(raster.take_counts().programs == 0);
+    raster.flush();
+    resources.end_batch();
+    const std::array<std::array<uint8_t,4>,6> expected{{{255,0,0,255},{0,0,255,255},{255,0,0,255},{0,0,255,255},
+                                                          {255,0,0,255},{255,0,0,255}}};
+    for (unsigned i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
+    expect_rgba(rec.readback(images[7]),{255,0,0,255});
+    expect_rgba(rec.readback(images[8]),{0,0,255,255});
+}
+
+// Two materials that alternate in one batch follow their texels, and a texture that is also a render target
+// follows the latest pass over it.
+void alternating_materials() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    state.targets_gen = state.program_gen = state.draw_state_gen = state.vbs_gen = 1;
+    for (unsigned i = 0; i < 2; ++i) state.textures_gen[i] = state.samplers_gen[i] = 1;
+    constexpr uint32_t material_a = 0x20000, material_b = 0x24000, source = 0x2c000;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(material_a);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) {
+        gpu_word(material_a+i,0xff0000ff);
+        gpu_word(material_b+i,0xff00ff00);
+    }
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    resources.begin_batch();
+    std::vector<ImagePtr> images;
+    auto draw = [&](uint32_t material) {
+        t.surface.image = material;
+        ++state.textures_gen[1];
+        ++state.targets_gen;
+        auto &out = state.color_buffers[0].surface = fixture_surface(target+0x1000*uint32_t(images.size()));
+        images.push_back(resources.color(out).image);
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        draw(material_a);
+        draw(material_b);
+    }
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(material_a+i,0xffff0000);
+    resources.invalidate(material_a,t.surface.image_size);
+    draw(material_a);
+    draw(material_b);
+    draw(material_a);
+    // A texture that is also a render target follows the latest pass over it.
+    const auto src_surface = fixture_surface(source);
+    state.pixel_shader = ps+0x100;
+    gpu_word(ps+0x100,0);
+    gpu_word(ps+0x104,(0x28u<<23) | (1u<<21) | 5 | (4<<3) | (4<<6) | (5<<9));
+    regs.ps_size = 8;
+    state.color_buffers[0].surface = src_surface;
+    ++state.targets_gen;
+    raster.draw(state,4,3,0,0,0,1);
+    state.pixel_shader = ps;
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    t.surface = src_surface;
+    auto sample_source = [&] {
+        ++state.textures_gen[1];
+        ++state.targets_gen;
+        auto &out = state.color_buffers[0].surface = fixture_surface(target+0x1000*uint32_t(images.size()));
+        images.push_back(resources.color(out).image);
+        raster.draw(state,4,3,0,0,0,1);
+        state.color_buffers[0].surface = src_surface;
+    };
+    sample_source();
+    // The batch keeps the bytes of a shader address it has read, so the blue one lives elsewhere.
+    gpu_word(ps+0x120,0);
+    gpu_word(ps+0x124,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (5<<6) | (5<<9));
+    regs.ps_size = 8;
+    state.pixel_shader = ps+0x120;
+    ++state.targets_gen;
+    raster.draw(state,4,3,0,0,0,1);
+    state.pixel_shader = ps;
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    sample_source();
+    raster.flush();
+    resources.end_batch();
+    const std::array<std::array<uint8_t,4>,6> loop{{{255,0,0,255},{0,255,0,255}}};
+    for (unsigned i = 0; i < 6; ++i) expect_rgba(rec.readback(images[i]),loop[i & 1]);
+    expect_rgba(rec.readback(images[6]),{0,0,255,255});
+    expect_rgba(rec.readback(images[7]),{0,255,0,255});
+    expect_rgba(rec.readback(images[8]),{0,0,255,255});
+    expect_rgba(rec.readback(images[9]),{255,0,0,255});
+    expect_rgba(rec.readback(images[10]),{0,0,255,255});
+}
+
+// A clamp-to-edge sampler skips the soft border test. Binding a border sampler must still turn it on.
+void soft_border_skip() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    state.targets_gen = state.program_gen = state.draw_state_gen = state.vbs_gen = 1;
+    for (unsigned i = 0; i < 2; ++i) state.textures_gen[i] = state.samplers_gen[i] = 1;
+    regs.sampler_masks_valid = true;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(0x20000);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(0x20000+i,0xff0000ff);
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    resources.begin_batch();
+    std::vector<ImagePtr> images;
+    auto draw = [&](uint32_t sampler, uint16_t border_mask) {
+        state.pixel_samplers[0][0] = sampler;
+        regs.sampler_border_mask[1] = border_mask;
+        ++state.samplers_gen[1];
+        auto &out = state.color_buffers[0].surface = fixture_surface(target+0x1000*uint32_t(images.size()));
+        images.push_back(resources.color(out).image);
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    draw(0,0);
+    draw(2 | (2 << 3),0);
+    draw(6 | (6 << 3) | (2 << 22),1);
+    draw(2 | (2 << 3),0);
+    draw(6 | (6 << 3) | (2 << 22),1);
+    raster.flush();
+    resources.end_batch();
+    const std::array<std::array<uint8_t,4>,5> expected{{{255,0,0,255},{255,0,0,255},{255,255,255,255},
+                                                          {255,0,0,255},{255,255,255,255}}};
+    for (unsigned i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
+}
+
+// A texture is read again only when a flush overlaps it, and an unrelated flush leaves the sample caches alone.
+void texture_range_invalidation() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto &out = state.color_buffers[0].surface;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(0x20000);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(0x20000+i,0xff0000ff);
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    auto draw = [&](uint32_t address) {
+        out = fixture_surface(address);
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(out);
+    };
+    resources.begin_batch();
+    auto first = draw(target);
+    for (unsigned i = 0; i < t.surface.image_size; i += 4) gpu_word(t.surface.image+i,0xff00ff00);
+    const auto version = resources.sample_version(), batch = resources.current_batch();
+    resources.invalidate(0x30000,4);
+    resources.invalidate(t.surface.image+t.surface.image_size,4);
+    assert(resources.sample_version() == version && resources.current_batch() == batch);
+    resources.invalidate(t.surface.image+8,4);
+    assert(resources.sample_version() != version);
+    auto changed = draw(target+0x1000);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(first),{255,0,0,255});
+    expect_rgba(rec.readback(changed),{0,255,0,255});
+}
+
+// A bounded flush of one texture refreshes its views and leaves the other textures' cached views in use.
+void bounded_texture_invalidation() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t first_texture = 0x20000, second_texture = 0x24000;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(first_texture);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    const uint32_t size = t.surface.image_size;
+    auto fill = [&](uint32_t address, uint32_t color) {
+        for (unsigned i = 0; i < size; i += 4) gpu_word(address+i,color);
+    };
+    fill(first_texture,0xff0000ff);
+    fill(second_texture,0xff00ff00);
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    std::vector<ImagePtr> images;
+    auto draw = [&](uint32_t texture) {
+        t.surface.image = texture;
+        auto &out = state.color_buffers[0].surface = fixture_surface(target+0x1000*uint32_t(images.size()));
+        images.push_back(resources.color(out).image);
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    resources.begin_batch();
+    for (unsigned i = 0; i < 2; ++i) {
+        draw(first_texture);
+        draw(second_texture);
+    }
+    fill(first_texture,0xffff0000);
+    const auto batch = resources.current_batch(), version = resources.sample_version();
+    resources.invalidate(first_texture+4,4);
+    assert(resources.sample_version() != version && resources.current_batch() == batch);
+    for (unsigned i = 0; i < 2; ++i) {
+        draw(first_texture);
+        draw(second_texture);
+    }
+    // A flush that finds the bytes unchanged leaves the texture as it was.
+    resources.invalidate(second_texture,size);
+    draw(second_texture);
+    draw(first_texture);
+    raster.flush();
+    resources.end_batch();
+    const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+    const std::array<std::array<uint8_t,4>,10> expected{{red,green,red,green,blue,green,blue,green,green,blue}};
+    for (unsigned i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
+}
+
+// A tiled texture that no target overlaps keeps its cached view across target updates and frames, still follows
+// a bounded flush of its bytes, and gives way to a target that later covers it.
+void static_sample_epoch() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    constexpr uint32_t first_texture = 0x20000, second_texture = 0x28000;
+    auto &t = state.pixel_textures[0];
+    t.surface = fixture_surface(first_texture);
+    t.surface.tile_mode = 4;
+    gx2::calc_surface(t.surface);
+    t.view_num_mips = t.view_num_slices = 1;
+    t.component_map = 0x00010203;
+    state.pixel_texture_set[0] = true;
+    auto fill = [&](uint32_t address, std::array<uint8_t,4> color) {
+        auto surface = t.surface;
+        surface.image = address;
+        std::vector<uint8_t> pixels(32*32*4);
+        for (size_t i = 0; i < pixels.size(); i += 4) std::copy(color.begin(),color.end(),pixels.begin()+i);
+        gx2::write_level(surface,0,0,pixels);
+    };
+    const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+    fill(first_texture,red);
+    fill(second_texture,blue);
+    write_ps(regs,tex_at(0x10,-0.5f,-0.5f));
+    std::vector<ImagePtr> images;
+    auto draw = [&](uint32_t texture, uint32_t destination) {
+        t.surface.image = texture;
+        auto &out = state.color_buffers[0].surface = fixture_surface(destination);
+        raster.draw(state,4,3,0,0,0,1);
+        images.push_back(resources.drawn_color(out));
+    };
+    resources.begin_batch();
+    draw(first_texture,target);
+    draw(first_texture,target+0x1000);
+    // Target updates and a new frame leave the texture's bytes alone.
+    resources.next_frame();
+    draw(first_texture,target+0x1000);
+    draw(first_texture,target+0x2000);
+    // A bounded flush of the texture refreshes it.
+    fill(first_texture,green);
+    resources.invalidate(first_texture+4,4);
+    draw(first_texture,target+0x3000);
+    // A second texture that is rewritten and flushed shows its new bytes, and the static one is unaffected.
+    constexpr uint32_t dynamic_texture = 0x30000;
+    fill(dynamic_texture,red);
+    draw(dynamic_texture,target+0x5000);
+    fill(dynamic_texture,blue);
+    resources.invalidate(dynamic_texture+4,4);
+    draw(dynamic_texture,target+0x6000);
+    draw(first_texture,target+0x7000);
+    // A target drawn over the texture's bytes supplies them from then on.
+    draw(second_texture,first_texture);
+    draw(first_texture,target+0x4000);
+    raster.flush();
+    resources.end_batch();
+    const std::array<std::array<uint8_t,4>,10> expected{{red,red,red,red,green,red,blue,green,blue,blue}};
+    assert(images.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
 }
 
 // GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
@@ -9848,6 +10486,49 @@ void geometry_rewrites() {
     recorder.finish(true);
 }
 
+// A buffer confirmed clean is reused across batches, and a write is found by the next rescan whichever buffer
+// asks first.
+void geometry_static_epoch() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder);
+    constexpr GeometryKey first{0x20000,128}, second{0x22000,16384};
+    auto vertex = [&](GeometryKey key) {
+        return resources.geometry_data(key,std::as_bytes(std::span(ram+key.address,key.size)));
+    };
+    std::fill_n(ram+first.address,first.size,1);
+    std::fill_n(ram+second.address,second.size,2);
+    resources.begin_batch();
+    const auto v0 = vertex(first), v1 = vertex(second);
+    recorder.finish(true);
+    recorder.take_activity();
+    // New batches without a rescan, and repeats inside one, reuse both buffers.
+    for (unsigned i = 0; i < 3; ++i) {
+        resources.bump_batch(false);
+        assert(vertex(first).address == v0.address && vertex(second).address == v1.address);
+        assert(vertex(first).address == v0.address && vertex(second).address == v1.address);
+    }
+    assert(!recorder.take_activity().upload_bytes);
+    // The first buffer to ask after a rescan finds the other one's write.
+    ram[second.address+9] ^= 1;
+    resources.bump_batch();
+    assert(vertex(first).address == v0.address);
+    const auto changed = vertex(second);
+    assert(changed.address != v1.address && vertex(first).address == v0.address && vertex(second).address == changed.address);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == second.size);
+    // Written again, a new batch notices it once and then settles.
+    ram[first.address] ^= 1;
+    resources.bump_batch();
+    const auto rewritten = vertex(first);
+    assert(rewritten.address != v0.address && vertex(first).address == rewritten.address);
+    assert(vertex(second).address == changed.address);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == first.size);
+    resources.end_batch();
+}
+
 void geometry_tracking() {
     using namespace gx2::vk;
     using gx2::PageKind;
@@ -12990,6 +13671,9 @@ uint8_t *mapped_memory(uint32_t ea, uint32_t size) {
     if (ram != low_ram && ea >= 0xe3500000 && uint64_t(ea)+size <= 0xe3700000) return ram + ea;
     return ea && uint64_t(ea) + size <= sizeof low_ram ? ram + ea : nullptr;
 }
+MappedRange mapped_largest_range() {
+    return lookup_window ? MappedRange{0x02000000, 0x02200000} : MappedRange{0, 0};
+}
 
 static void check_hardware_profile(bool hidden) {
     using namespace gx2::vk;
@@ -13897,7 +14581,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-clear-words" || name == "foreground-depth-words")
                 depth_clear_words(cp,name == "foreground-depth-words");
             else if (name == "geometry-rewrites") { geometry_uploads(); geometry_rewrites(); geometry_eviction(false); geometry_eviction(true); }
-            else if (name == "geometry-tracking") geometry_tracking();
+            else if (name == "geometry-tracking") { geometry_tracking(); geometry_static_epoch(); }
             else if (name == "geometry-key-hash") geometry_key_hash();
 #ifdef GX2_TEST_WRAP_PIPELINE
             else if (name == "small-target-tiling") small_target_tiling();
@@ -13934,12 +14618,19 @@ int main(int argc, char **argv) {
             else if (name == "wireframe") wireframe_view(cp);
             else if (name == "draw-mask") draw_mask(cp);
             else if (name == "scaled-depth") { scaled_depth(); native_shadow_maps(); }
-            else if (name == "fetch-formats") fetch_formats();
+            else if (name == "fetch-formats") { fetch_formats(); fetch_shader_slots(); }
             else if (name == "dirty-draw") {
 #ifdef GX2_TEST_WRAP_PIPELINE
                 dynamic_state_calls();
 #endif
                 hw::dirty_draw();
+                hw::texture_range_invalidation();
+                hw::stream_out_fast_paths();
+                hw::fast_program_views();
+                hw::alternating_materials();
+                hw::bounded_texture_invalidation();
+                hw::static_sample_epoch();
+                hw::soft_border_skip();
                 hw::alpha_to_mask();
             }
             else if (name == "long-draw-batch") long_draw_batch();
@@ -13947,7 +14638,7 @@ int main(int argc, char **argv) {
             else if (name == "initial-color-clear") initial_color_clear();
             else if (name == "tbdr-render-passes") tbdr_render_passes();
             else if (name == "tbdr-extended") tbdr_extended();
-            else if (name == "inline-uniform-blocks") inline_uniform_blocks();
+            else if (name == "inline-uniform-blocks") { inline_uniform_blocks(); ubo_range_invalidation(); staged_constant_dedup(); }
             else if (name == "cube-address-fold") cube_address_fold();
             else if (name == "raster-registers") raster_registers();
             else if (name == "signed-viewport") signed_viewport(cp);

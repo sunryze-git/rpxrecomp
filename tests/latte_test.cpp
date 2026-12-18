@@ -3,9 +3,13 @@
 #include "latte_stats.h"
 #include "gx2_frame_stats.h"
 #include "gx2_texture_tracker.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <utility>
+#include <vector>
 
 using latte::Result;
 __thread uint8_t *ppc_mem;
@@ -231,10 +235,10 @@ void suspended_lists(ListFixture &f) {
     assert(cp.wait_reason == latte::Processor::Wait::Writeback && cp.blocked_work == submitted);
     completed = submitted;
     assert(cp.run(2) == Result::Busy && cp.draws == 11 && cp.last_draw.count == 17);
+    assert(cp.run(20) == Result::Idle && cp.draws == 12 && cp.last_draw.count == 3);
     put(0xA020,{33});
-    assert(cp.run(20) == Result::Idle && cp.draws == 12 && cp.last_draw.count == 33);
     submit(cp,{0xC0023200,0xA000,0,n});
-    assert(cp.run(20) == Result::Idle && cp.display_list_invalidations() == 2);
+    assert(cp.run(20) == Result::Idle && cp.last_draw.count == 33 && cp.display_list_invalidations() == 2);
 }
 
 void published_lists(ListFixture &f) {
@@ -282,11 +286,12 @@ void list_bypasses(ListFixture &f) {
     submit(cp,{0xC0012000,0,0x10100});
     assert(cp.run(20) == Result::Idle);
     run();
-    assert(!cp.display_list_hits() && cp.draws == 4);
+    // The compiled list still hits under a predicate, which only gates its draws.
+    assert(cp.display_list_hits() == 1 && cp.draws == 4);
     submit(cp,{0xC0012000,0,0});
     assert(cp.run(20) == Result::Idle);
     run();
-    assert(cp.display_list_hits() == 1);
+    assert(cp.display_list_hits() == 2);
     put(0xF000,{0xC0026900,0,1});
     submit(cp,{0xC0023200,0xF000,0,n});
     assert(cp.run(20) == Result::Fault && cp.fault_address == 0xF000 && !f.watched(0xF000));
@@ -329,13 +334,461 @@ void list_sync_boundaries(ListFixture &f) {
                0xC0023200,0x12000,0,n});
     assert(cp.run(1) == Result::Busy && cp.static_pages_synced());
     auto scans = f.writes.scan_count();
-    while (cp.run(1,false) == Result::Busy) assert(cp.static_pages_synced());
+    while (cp.run(1) == Result::Busy) assert(cp.static_pages_synced());
     assert(!cp.error && cp.static_pages_synced() && f.writes.scan_count() == scans);
     assert(cp.display_list_hits() == 1 && cp.last_draw.count == 3);
+    // A bounded flush still checks its own range for writes made after the submission.
+    submit(cp,{0xC0001000,0, 0xC0034300,0x08800000,1,0x120,0, 0xC0023200,0x12000,0,n});
+    assert(cp.run(1) == Result::Busy);
+    scans = f.writes.scan_count();
     put(0x12004,{8});
-    submit(cp,{0xC0034300,0x08800000,1,0x120,0, 0xC0023200,0x12000,0,n});
-    assert(cp.run(20,false) == Result::Idle && cp.last_draw.count == 8);
+    assert(cp.run(20) == Result::Idle && cp.last_draw.count == 8);
     assert(f.writes.scan_count() == scans+1 && cp.display_list_invalidations() == 1);
+}
+
+struct GeometryProbe {
+    static inline ListFixture *fixture;
+    static inline uint64_t validated;
+    explicit GeometryProbe(ListFixture &f) {
+        fixture = &f;
+        assert(f.writes.track({0x15000,4},&validated));
+        f.pages.add_flag_range(0x15000,4,gx2::PageKind::StaticGeom);
+    }
+    ~GeometryProbe() {
+        fixture->pages.remove_flag_range(0x15000,4,gx2::PageKind::StaticGeom);
+        fixture->writes.untrack({0x15000,4});
+    }
+};
+
+std::vector<std::pair<uint32_t,uint32_t>> noted_invalidations, noted_host_ranges;
+void note_invalidation(uint32_t address, uint32_t size) { noted_invalidations.emplace_back(address,size); }
+void note_host_range(uint32_t address, uint32_t size) { noted_host_ranges.emplace_back(address,size); }
+bool noted(uint32_t address, uint32_t size) {
+    return std::ranges::find(noted_invalidations,std::pair{address,size}) != noted_invalidations.end();
+}
+
+// The batch only advances where the CPU can have changed guest memory the renderer caches.
+void batch_boundaries(ListFixture &f) {
+    GeometryProbe geometry(f);
+    using Range = std::pair<uint32_t,uint32_t>;
+    noted_invalidations.clear();
+    noted_host_ranges.clear();
+    latte::Processor cp(list_map,clock_value,nullptr,note_invalidation,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+                        latte::StreamCallbacks{nullptr,nullptr,nullptr,note_host_range});
+    cp.set_display_list_tracker(f.tracker);
+    const auto nop = [&] { submit(cp,{0xC0001000,0}); assert(cp.run(20) == Result::Idle); };
+    nop();
+    // Slices of one submission, queued submissions, and quiet commands share a batch.
+    assert(cp.write(0x8958,1));
+    put(0x1A000,{0});
+    const std::initializer_list<uint32_t> quiet{
+        0xC0053C00,3,0x8958/4,0,1,1,1, 0xC0034300,0x80800000,0xFFFFFF,0,0, 0xC0034300,0x88100000,0xFFFFFF,0,0,
+        0xC0033D00,0x1A002,0x40000,7,0};
+    auto before = cp.batch_id();
+    submit(cp,quiet);
+    submit(cp,quiet);
+    assert(cp.run(1) == Result::Busy && cp.batch_id() == before+1);
+    const auto shared = cp.batch_id();
+    unsigned slices = 0;
+    while (cp.run(1) == Result::Busy) ++slices;
+    assert(slices > 4 && !cp.error && cp.batch_id() == shared);
+    assert(load(0x1A000) == 7 && noted(0x1A000,4));
+    assert(noted_host_ranges.empty());
+    // A submission starts a batch, and a memory wait, a blocked register wait and a uniform flush start another.
+    before = cp.batch_id();
+    nop();
+    assert(cp.batch_id() == before+1);
+    put(0x1B000,{1});
+    submit(cp,{0xC0053C00,0x13,0x1B002,0,1,1,1});
+    assert(cp.run(20) == Result::Idle && cp.batch_id() == before+3);
+    assert(cp.write(0x8958,0));
+    before = cp.batch_id();
+    submit(cp,{0xC0053C00,3,0x8958/4,0,1,1,1});
+    assert(cp.run(20) == Result::Waiting && cp.run(20) == Result::Waiting && cp.batch_id() == before+1);
+    assert(cp.write(0x8958,1) && cp.run(20) == Result::Idle && cp.batch_id() == before+2);
+    before = cp.batch_id();
+    submit(cp,{0xC0034300,0x08800000,0xFFFFFF,0,0});
+    assert(cp.run(20) == Result::Idle && cp.batch_id() == before+2);
+    // A bounded flush starts a batch only for static pages the CPU wrote, and reports its range.
+    noted_host_ranges.clear();
+    const std::initializer_list<uint32_t> bounded{0xC0001000,0, 0xC0034300,0x88100000,1,0x150,0};
+    submit(cp,bounded);
+    assert(cp.run(1) == Result::Busy);
+    before = cp.batch_id();
+    assert(cp.run(20) == Result::Idle && cp.batch_id() == before);
+    assert(noted_host_ranges == std::vector<Range>{{0x15000,0x100}});
+    submit(cp,bounded);
+    assert(cp.run(1) == Result::Busy);
+    before = cp.batch_id();
+    put(0x15000,{4});
+    assert(cp.run(20) == Result::Idle && cp.batch_id() == before+1);
+    // A texture cache flush already reports its own range.
+    noted_host_ranges.clear();
+    submit(cp,{0xC0034300,0x88800000,1,0x150,0});
+    assert(cp.run(20) == Result::Idle && noted_host_ranges.empty() && noted(0x15000,0x100));
+    // Without a range callback a write-back cannot say what it changed.
+    latte::Processor plain(list_map,clock_value);
+    submit(plain,{0xC0033D00,0x1A002,0x40000,7,0});
+    before = plain.batch_id();
+    assert(plain.run(20) == Result::Idle && plain.batch_id() == before+2);
+}
+
+uint64_t occlusion_end;
+std::optional<uint64_t> occlusion_sample(bool begin) { return begin ? 0 : occlusion_end; }
+
+// A list first seen while a predicate is active stays interpreted and is never watched. A list compiled before
+// the predicate started still replays under it, with the interpreter's draws and register writes.
+void predicated_lists(ListFixture &f) {
+    for (const uint64_t samples : {0ull,5ull}) {
+        occlusion_end = samples;
+        latte::Processor ref(list_map,clock_value,nullptr,nullptr,nullptr,occlusion_sample);
+        latte::Processor cp(list_map,clock_value,nullptr,nullptr,nullptr,occlusion_sample);
+        cp.set_display_list_tracker(f.tracker);
+        const auto n = put(0x1D000,{0xC0016900,0x91,0x777, 0xC0012D00,7,2, 0xC0012D00,9,2});
+        for (auto *p : {&ref,&cp}) {
+            submit(*p,{0xC0024600,0x115,0x1D800,0, 0xC0024600,0x115,0x1D808,0, 0xC0012000,0x1D800,0x10100});
+            assert(p->run(20) == Result::Idle);
+        }
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            for (auto *p : {&ref,&cp}) {
+                assert(p->write(0x28244,0));
+                submit(*p,{0xC0023200,0x1D000,0,n});
+                assert(p->run(20) == Result::Idle && p->reg(0x28244) == 0x777);
+            }
+            assert(ref.draws == cp.draws && cp.draws == (samples ? 2*(pass+1) : 0));
+            assert(ref.dirty == cp.dirty);
+            for (uint32_t reg = 0; reg < 0x40000; reg += 4) assert(ref.reg(reg) == cp.reg(reg));
+        }
+        assert(!cp.display_list_compiles() && !cp.display_list_hits() && !f.watched(0x1D000));
+        // The same list compiled without a predicate keeps hitting once one is active.
+        latte::Processor ref2(list_map,clock_value,nullptr,nullptr,nullptr,occlusion_sample);
+        latte::Processor cp2(list_map,clock_value,nullptr,nullptr,nullptr,occlusion_sample);
+        cp2.set_display_list_tracker(f.tracker);
+        const auto m = put(0x1D400,{0xC0016900,0x91,0x555, 0xC0012D00,7,2, 0xC0012D00,9,2});
+        for (unsigned pass = 0; pass < 3; ++pass)
+            for (auto *p : {&ref2,&cp2}) {
+                submit(*p,{0xC0023200,0x1D400,0,m});
+                assert(p->run(20) == Result::Idle && p->reg(0x28244) == 0x555);
+            }
+        assert(cp2.display_list_compiles() == 1 && cp2.display_list_hits() == 1 && f.watched(0x1D400));
+        for (auto *p : {&ref2,&cp2}) {
+            submit(*p,{0xC0024600,0x115,0x1D800,0, 0xC0024600,0x115,0x1D808,0, 0xC0012000,0x1D800,0x10100});
+            assert(p->run(20) == Result::Idle);
+        }
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            const auto hits = cp2.display_list_hits();
+            for (auto *p : {&ref2,&cp2}) {
+                assert(p->write(0x28244,0));
+                submit(*p,{0xC0023200,0x1D400,0,m});
+                assert(p->run(20) == Result::Idle && p->reg(0x28244) == 0x555);
+            }
+            assert(cp2.display_list_hits() == hits+1 && cp2.display_list_compiles() == 1);
+            assert(ref2.draws == cp2.draws && ref2.dirty == cp2.dirty);
+            for (uint32_t reg = 0; reg < 0x40000; reg += 4) assert(ref2.reg(reg) == cp2.reg(reg));
+        }
+    }
+}
+
+// A write of an unchanged 0x288E0 still resets the vertex semantics.
+void noop_semantic_clear() {
+    latte::Processor cp(map,clock_value);
+    auto &d = cp.dirty;
+    cp.write(0x288E0,5);
+    for (auto words : {std::initializer_list<uint32_t>{0xC0016900,0x238,5},
+                       {0xC0026900,0x237,0x1234,5}, {0xC0017400,0x238,5}, {0x288E0/4,5}}) {
+        cp.write(0x28380,7);
+        d.vs_regs = false;
+        const auto gen = d.shader_regs_gen;
+        const auto n = put(0x100,words);
+        uint64_t stamp;
+        assert(cp.submit({ram+0x100,n*4},0,stamp) && cp.pump(10) == Result::Idle);
+        assert(cp.read(0x28380) == 0xFF && d.vs_regs && d.shader_regs_gen != gen && cp.read(0x288E0) == 5);
+    }
+}
+void noop_semantic_clear_lists(ListFixture &f) {
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const auto n = put(0x1D100,{0xC0016900,0x238,5});
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        cp.write(0x28380,7);
+        cp.dirty.vs_regs = false;
+        const auto gen = cp.dirty.shader_regs_gen;
+        submit(cp,{0xC0023200,0x1D100,0,n});
+        assert(cp.run(20) == Result::Idle);
+        assert(cp.read(0x28380) == 0xFF && cp.dirty.vs_regs && cp.dirty.shader_regs_gen != gen);
+    }
+    assert(cp.display_list_hits() == 2);
+}
+
+// Shadow stores land whether or not they change bytes.
+void shadow_stores() {
+    latte::Processor cp(list_map,clock_value);
+    put(0x1A000,{0x11,0x22,0x33});
+    submit(cp,{0xC0012800,0x80000010,0x80000010, 0xC0036400,0x1A000,0,0,3});
+    assert(cp.run(20) == Result::Idle && cp.read(0x3E208) == 0x33);
+    submit(cp,{0xC0016C00,0,0x11, 0xC0036C00,0,0x11,0x22,0x33});
+    assert(cp.run(20) == Result::Idle);
+    assert(load(0x1A000) == 0x11 && load(0x1A004) == 0x22 && load(0x1A008) == 0x33);
+    submit(cp,{0xC0036C00,0,0x11,0x44,0x33});
+    assert(cp.run(20) == Result::Idle);
+    assert(load(0x1A000) == 0x11 && load(0x1A004) == 0x44 && load(0x1A008) == 0x33 && cp.read(0x3E204) == 0x44);
+}
+// A compiled list stores into the shadow the same bytes the interpreter does.
+void shadow_lists(ListFixture &f) {
+    latte::Processor ref(list_map,clock_value), cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const std::pair<latte::Processor *,uint32_t> procs[]{{&ref,0x1A000},{&cp,0x1A400}};
+    for (const auto &[p,base] : procs) {
+        put(base,{0x11,0x22,0x33});
+        submit(*p,{0xC0012800,0x80000010,0x80000010, 0xC0036400,base,0,0,3});
+        assert(p->run(20) == Result::Idle);
+    }
+    const auto first = put(0x1B000,{0xC0016C00,0,0x11, 0xC0036C00,0,0x11,0x22,0x33});
+    const auto second = put(0x1B100,{0xC0036C00,0,0x55,0x22,0x66});
+    for (unsigned pass = 0; pass < 4; ++pass)
+        for (const auto &[address,words] : {std::pair{0x1B000u,first},{0x1B100u,second}}) {
+            for (const auto &[p,base] : procs) {
+                submit(*p,{0xC0023200,address,0,words});
+                assert(p->run(20) == Result::Idle);
+            }
+            for (uint32_t i = 0; i < 3; ++i) assert(load(0x1A000+4*i) == load(0x1A400+4*i));
+            assert(ref.read(0x3E208) == cp.read(0x3E208) && ref.read(0x3E200) == cp.read(0x3E200));
+        }
+    assert(cp.display_list_hits() >= 2);
+    assert(load(0x1A400) == 0x55 && load(0x1A404) == 0x22 && load(0x1A408) == 0x66 && cp.read(0x3E208) == 0x66);
+}
+
+// Lists that hash alike must both compile, and a few hundred lists must not evict each other.
+void recent_lists(ListFixture &f) {
+    auto old_slot = [](uint32_t address) { return ((address ^ 3u)*0x9E3779B1u) >> 22; };
+    uint32_t other = 0x1C010;
+    while (old_slot(other) != old_slot(0x1C000)) other += 16;
+    assert(other < 0x1F000);
+    {
+        latte::Processor cp(list_map,clock_value);
+        cp.set_display_list_tracker(f.tracker);
+        const auto n = put(0x1C000,{0xC0012D00,1,2});
+        put(other,{0xC0012D00,2,2});
+        for (unsigned i = 0; i < 2; ++i)
+            for (uint32_t address : {0x1C000u,other}) {
+                submit(cp,{0xC0023200,address,0,n});
+                assert(cp.run(20) == Result::Idle);
+            }
+        assert(cp.display_list_compiles() == 2);
+    }
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    constexpr uint32_t lists = 600;
+    for (uint32_t i = 0; i < lists; ++i) put(0x1C000+16*i,{0xC0012D00,i,2});
+    for (unsigned pass = 0; pass < 3; ++pass)
+        for (uint32_t i = 0; i < lists; ++i) {
+            submit(cp,{0xC0023200,0x1C000+16*i,0,3});
+            assert(cp.run(20) == Result::Idle && cp.last_draw.count == i);
+        }
+    std::printf("latte_test: %u lists, %llu compiles, %llu hits\n",lists,
+                (unsigned long long)cp.display_list_compiles(),(unsigned long long)cp.display_list_hits());
+    assert(cp.display_list_compiles() >= lists*95/100 && cp.display_list_hits() >= lists*95/100);
+}
+
+void expect_same(latte::Processor &ref, latte::Processor &cp) {
+    assert(ref.draws == cp.draws && ref.last_draw.count == cp.last_draw.count && ref.dirty == cp.dirty);
+    for (uint32_t reg = 0; reg < 0x40000; reg += 4) assert(ref.reg(reg) == cp.reg(reg));
+}
+
+// Compiled lists strip NOPs and charge them to the next op. Every budget boundary, including one
+// inside a run of NOPs, must still match the interpreter.
+void compiled_nops() {
+    ListFixture f;
+    put(0x1E000,{0x80000000,0x80000000,0xC0001000,0xDEAD,
+                 0xC0016900,0x10F,77,
+                 0x80000000,0xC0006900,0x10,
+                 0xC0012D00,7,2,
+                 0xC0026900,0x100,1,2,
+                 0xC0012D00,8,2,
+                 0x80000000,0x80000000,0xC0001000,0});
+    for (const unsigned budget : {1u,2u,3u,4u,5u,7u,100u}) {
+        latte::Processor ref(list_map,clock_value), cp(list_map,clock_value);
+        cp.set_display_list_tracker(f.tracker);
+        for (unsigned pass = 0; pass < 5; ++pass) {
+            for (auto *p : {&ref,&cp}) {
+                p->write(0x2843C,0);
+                p->write(0x28400,0);
+                submit(*p,{0xC0023200,0x1E000,0,24, 0xC0012D00,9,2});
+            }
+            unsigned slices = 0;
+            for (;;) {
+                const auto result = ref.run(budget);
+                assert(result == cp.run(budget) && !ref.error && !cp.error);
+                expect_same(ref,cp);
+                ++slices;
+                if (result == Result::Idle) break;
+            }
+            assert(ref.retired == cp.retired && ref.reg(0x2843C) == 77 && ref.reg(0x28400) == 1);
+            assert(budget != 1 || slices > 12);
+        }
+        assert(cp.display_list_hits() == 3 && cp.display_list_compiles() == 1);
+    }
+}
+
+// One-word SET packets take the single-register path. Shadow bytes, registers, dirty state and the
+// semantic clear must match the interpreter on every pass, including when the shadow is only partly mapped.
+void compiled_singles() {
+    ListFixture f;
+    latte::Processor ref(list_map,clock_value), cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    const std::pair<latte::Processor *,uint32_t> procs[]{{&ref,0x10000},{&cp,0x11000}};
+    for (const auto &[p,base] : procs) {
+        submit(*p,{0xC0012800,0x80000002,0x80000002, 0xC0036100,base,0,0,0});
+        assert(p->run(10) == Result::Idle);
+    }
+    const auto first = put(0x1E000,{0xC0016900,0x10F,77, 0xC0016900,0x10F,77, 0xC0016900,0x238,5,
+                                    0xC0017400,0x111,9, 0x288E0/4,5, 0xC0016900,0x200,0x1234});
+    const auto second = put(0x1E100,{0xC0016900,0x10F,78, 0xC0016900,0x10F,78, 0xC0016900,0x238,5,
+                                     0xC0017400,0x111,9, 0xC0016900,0x200,0x1234, 0xC0016900,0x3FF,3});
+    for (unsigned pass = 0; pass < 6; ++pass)
+        for (const auto &[address,words] : {std::pair{0x1E000u,first},{0x1E100u,second}}) {
+            for (const auto &[p,base] : procs) {
+                p->write(0x28380,7);
+                submit(*p,{0xC0023200,address,0,words});
+                assert(p->run(20) == Result::Idle && p->reg(0x28380) == 0xFF && !p->error);
+            }
+            expect_same(ref,cp);
+            assert(!memcmp(ram+0x10000,ram+0x11000,0x1000));
+            assert(load(0x1143C) == (address == 0x1E000u ? 77u : 78u) && load(0x11800) == 0x1234);
+            assert(load(0x11444) == 0 && load(0x11000+4*0x3FF) == (address == 0x1E100u ? 3u : load(0x11000+4*0x3FF)));
+        }
+    assert(cp.display_list_hits() >= 8);
+    // A shadow whose end is unmapped must report the same bytes the interpreter writes.
+    latte::Processor part(list_map,clock_value);
+    part.set_display_list_tracker(f.tracker);
+    submit(part,{0xC0012800,0x80000002,0x80000002, 0xC0036100,0x1F800,0,0,0});
+    assert(part.run(10) == Result::Idle);
+    const auto low = put(0x1E200,{0xC0016900,0x10F,81, 0xC0016900,0x1FF,82, 0xC0026900,0x100,1,2});
+    for (unsigned pass = 0; pass < 5; ++pass) {
+        put(0x1FC3C,{0});
+        submit(part,{0xC0023200,0x1E200,0,low});
+        assert(part.run(20) == Result::Idle && !part.error);
+        assert(load(0x1FC3C) == 81 && load(0x1FFFC) == 82 && load(0x1F800+4*0x100) == 1);
+        assert(part.reg(0x2843C) == 81 && part.reg(0x28400) == 1 && part.reg(0x28404) == 2);
+    }
+    assert(part.display_list_hits() >= 2);
+}
+
+// A callee that is patched or evicted must not be reached through its caller's cached target.
+void cached_calls() {
+    ListFixture f;
+    static std::vector<uint32_t> counts;
+    latte::Processor cp(list_map,clock_value,[](latte::Processor &p) { counts.push_back(p.last_draw.count); });
+    cp.set_display_list_tracker(f.tracker);
+    const auto leaf = put(0x1C400,{0xC0012D00,1,2});
+    const auto parent = put(0x1E500,{0xC0012D00,10,2, 0xC0023200,0x1C400,0,leaf, 0xC0012D00,11,2});
+    auto run = [&](uint32_t expected) {
+        counts.clear();
+        submit(cp,{0xC0023200,0x1E500,0,parent});
+        assert(cp.run(20) == Result::Idle);
+        assert((counts == std::vector<uint32_t>{10,expected,11}));
+    };
+    for (unsigned i = 0; i < 8; ++i) run(1);
+    // Both lists compile on their second sighting and hit on each call after.
+    assert(cp.display_list_compiles() == 2 && cp.display_list_hits() == 12);
+    put(0x1C404,{5});
+    for (unsigned i = 0; i < 5; ++i) run(5);
+    assert(cp.display_list_invalidations() == 1 && cp.display_list_compiles() == 3);
+    const auto hits = cp.display_list_hits();
+    run(5);
+    assert(cp.display_list_hits() == hits+2);
+    // A second patch makes the leaf volatile: it is evicted and stays interpreted.
+    put(0x1C404,{6});
+    for (unsigned i = 0; i < 5; ++i) run(6);
+    assert(cp.display_list_invalidations() == 2 && cp.display_list_compiles() == 3);
+    assert(cp.display_list_hits() == hits+2+5);
+    put(0x1C404,{7});
+    run(7);
+    cp.reset();
+    assert(f.pages.tracked_static_ranges().empty());
+}
+
+// The shadow bounds follow the base and enable state, so a list is compiled exactly when it sits
+// outside every enabled bank.
+void shadow_bounds() {
+    ListFixture f;
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    for (const uint32_t address : {0x10800u,0x1E600u,0x12800u}) put(address,{0xC0012D00,address >> 8,2});
+    auto call = [&](uint32_t address) {
+        for (unsigned i = 0; i < 4; ++i) {
+            submit(cp,{0xC0023200,address,0,3});
+            assert(cp.run(20) == Result::Idle && cp.last_draw.count == address >> 8);
+        }
+    };
+    auto shadow = [&](uint32_t base) {
+        submit(cp,{0xC0012800,0x80000002,0x80000002, 0xC0036100,base,0,0,0});
+        assert(cp.run(10) == Result::Idle);
+    };
+    shadow(0x10000);
+    call(0x1E600);
+    call(0x10800);
+    assert(cp.display_list_compiles() == 1 && cp.display_list_hits() == 2);
+    shadow(0x12000);
+    call(0x10800);
+    call(0x12800);
+    assert(cp.display_list_compiles() == 2 && cp.display_list_hits() == 4);
+    submit(cp,{0xC0012800,0,0x80000000});
+    assert(cp.run(10) == Result::Idle);
+    call(0x12800);
+    assert(cp.display_list_compiles() == 3 && cp.display_list_hits() == 6);
+    // A base loaded while the bank is off takes effect when CONTEXT_CONTROL enables it.
+    put(0x14800,{0xC0012D00,0x148,2});
+    submit(cp,{0xC0036100,0x14000,0,0,0});
+    assert(cp.run(10) == Result::Idle);
+    call(0x14800);
+    assert(cp.display_list_compiles() == 4 && cp.display_list_hits() == 8);
+    submit(cp,{0xC0012800,0,0x80000002});
+    assert(cp.run(10) == Result::Idle);
+    call(0x14800);
+    assert(cp.display_list_compiles() == 4 && cp.display_list_hits() == 8);
+}
+
+// A shadow store from a compiled list waits for a stream-out save that overlaps it, and leaves one
+// that does not overlap pending.
+void shadow_stream_saves() {
+    static uint64_t submissions, completed;
+    ListFixture f;
+    auto make = [] {
+        return std::make_unique<latte::Processor>(list_map,clock_value,nullptr,nullptr,[] { completed = submissions; },
+                                                  nullptr,[](bool) { return ++submissions; },[] { return completed; });
+    };
+    const auto n = put(0x1E800,{0xC0016C00,0,0xBEEF, 0xC0036C00,4,0x11,0x22,0x33});
+    for (const uint32_t address : {0x400u,0x414u,0x440u}) {
+        auto ref = make(), cp = make();
+        cp->set_display_list_tracker(f.tracker);
+        const std::pair<latte::Processor *,std::array<uint32_t,32>> procs[]{{ref.get(),{}},{cp.get(),{}}};
+        for (const auto &[p,snapshot] : procs) {
+            put(0x400,{0x1111});
+            submit(*p,{0xC0012800,0x80000010,0x80000010, 0xC0036400,0x400,0,0,1});
+            assert(p->pump(20) == Result::Idle);
+        }
+        for (unsigned pass = 0; pass < 5; ++pass) {
+            std::array<uint32_t,32> memory[2];
+            bool pending[2];
+            for (unsigned i = 0; i < 2; ++i) {
+                auto &p = *procs[i].first;
+                for (uint32_t w = 0; w < 32; ++w) put(0x400+4*w,{0x7000+w});
+                p.write(0x8960,19+pass);
+                submit(p,{0xC0043400,7,address|2,0,0,0, 0xC0023200,0x1E800,0,n});
+                assert(p.pump(20) == Result::Idle && !p.error);
+                pending[i] = p.has_pending_writes();
+                p.publish_completed_writes(submissions);
+                assert(!p.has_pending_writes());
+                for (uint32_t w = 0; w < 32; ++w) memory[i][w] = load(0x400+4*w);
+            }
+            assert(pending[0] == pending[1] && pending[0] == (address == 0x440u) && memory[0] == memory[1]);
+            assert(memory[1][0] == 0xBEEF && memory[1][5] == 0x22 && (address != 0x440u || memory[1][16] != 0x7010));
+        }
+        assert(cp->display_list_hits() == 3 && ref->reg(0x3E200) == cp->reg(0x3E200));
+    }
+    // Later tests expect the low words untouched.
+    memset(ram+0x400,0,0x80);
 }
 
 void display_list_cache() {
@@ -350,8 +803,18 @@ void display_list_cache() {
         assert(f.pages.tracked_static_ranges().empty());
         published_lists(f);
         list_sync_boundaries(f);
+        batch_boundaries(f);
         list_bypasses(f);
         volatile_lists(f);
+        predicated_lists(f);
+        noop_semantic_clear_lists(f);
+        shadow_lists(f);
+        recent_lists(f);
+        compiled_nops();
+        compiled_singles();
+        cached_calls();
+        shadow_bounds();
+        shadow_stream_saves();
     }
     f.writes.close();
     latte::Processor cp(list_map,clock_value);
@@ -432,12 +895,27 @@ void dirty_registers() {
         for (const auto &group : groups) d.*group.flag = false;
         d.cb = d.ucp_mask = d.attrib = d.tex[2] = 0;
     };
+    auto clean = [&] {
+        d.attrib = 0;
+        for (unsigned i = 0; i < 3; ++i) d.tex[i] = d.sampler[i] = 0, d.ubo[i] = 0;
+        d.cb = d.blend = d.ucp_mask = 0;
+        d.db = d.vs_regs = d.ps_regs = false;
+        for (const auto &group : groups) d.*group.flag = false;
+    };
+    // Neither CONTEXT_CONTROL nor a LOAD that changes nothing may dirty anything.
+    clean();
+    const auto before = d;
     run({0xC0012800,0x80000002,0});
-    all_dirty();
-    const auto gen = d.shader_regs_gen;
-    run({0xC0036100,0x800,0,0,1});
-    assert(d.shader_regs_gen > gen);
-    all_dirty();
+    assert(d == before);
+    put(0xA44,{cp.reg(0x28244)});
+    run({0xC0036100,0x800,0,0x91,1});
+    assert(d == before);
+    // A LOAD that changes one register dirties only that register's group.
+    put(0xA44,{cp.reg(0x28244) ^ 1});
+    run({0xC0036100,0x800,0,0x91,1});
+    assert(d.scissor);
+    d.scissor = false;
+    assert(d == before);
     cp.reset();
     all_dirty();
 }
@@ -845,6 +1323,8 @@ void unsupported_feature_totals() {
 int main() {
     assert(latte::feature_stats_enabled() == (std::getenv("RECOMP_LATTE_STATS") != nullptr));
     display_list_cache();
+    noop_semantic_clear();
+    shadow_stores();
     dirty_registers();
     performance_overlay();
     register_side_effects();

@@ -23,7 +23,9 @@ struct Surfaces {
         std::array<uint32_t, 7> words{};
         gx2::Texture texture{};
     };
-    Descriptor tex_cache[256];
+    // Two ways per set; a miss replaces the ways in turn.
+    Descriptor tex_cache[512][2];
+    uint8_t tex_cache_rr{};
     gx2::FlatMap<uint32_t, gx2::Surface> targets;
     gx2::FlatSet<uint32_t> multisample_depth;
     std::set<std::pair<std::string, uint32_t>> unsupported;
@@ -61,11 +63,8 @@ struct Surfaces {
     uint16_t active_attrib_mask = 0;
     std::array<std::array<uint32_t, 7>, 16> state_tex_words[2]{};
     bool state_tex_valid[2][16]{};
-    // Direct-mapped memo of effective_address results that cannot change.
-    struct Resolved {
-        uint32_t address = 0, size = 0, result = 0;
-    };
-    Resolved resolved[512];
+    // A committed MEM2 range found by effective_address. Mappings only grow, so it stays valid.
+    uint64_t mem2_lo{UINT64_MAX}, mem2_hi{};
 };
 ProcessLocal<Surfaces> surfaces;
 bool saved_bucket{};
@@ -86,19 +85,31 @@ void unsupported(const char *name, uint32_t value) {
     if (surfaces->unsupported.emplace(name, value).second) log_line("Latte unsupported %s=%X", name, value);
 }
 
+// The hash behind texture_cache_slot, keeping one more bit of it.
+inline uint32_t texture_cache_set(const uint32_t *words) noexcept {
+    uint32_t hash = (words[0] * 0x9E3779B1u) ^ (words[1] * 0x85EBCA6Bu) ^
+                    (words[2] * 0xC2B2AE35u) ^ words[3] ^ (words[4] * 0x27D4EB2Fu) ^
+                    (words[5] * 0x165667B1u) ^ (words[6] * 0xD3A2646Du);
+    hash ^= hash >> 16;
+    hash *= 0x85EBCA6Bu;
+    return (hash ^ (hash >> 13)) & 511u;
+}
+
 inline uint32_t effective_address_sf(Surfaces &sf, uint32_t address, uint32_t size) {
-    auto &memo = sf.resolved[(address * 0x9E3779B1u ^ size * 0x85EBCA6Bu) >> 23];
-    if (memo.result && memo.address == address && memo.size == size) return memo.result;
-    uint32_t result;
+    // Nearly every address is in MEM2. A range committed there stays committed, so it needs no lookup.
+    if (address >= sf.mem2_lo && uint64_t(address) + size <= sf.mem2_hi) return address;
     // MEM1 is visible to Latte at zero and to Espresso at 0xF4000000.
     if (uint64_t(address) + size <= 0x02000000 && mapped_memory(0xF4000000 + address, size))
-        result = 0xF4000000 + address;
-    else
-        result = address && mapped_memory(address, size) ? address : 0;
-    // Mappings only grow, so a result stays valid. A low address that resolved to itself
-    // does not: a later MEM1 mapping can supersede it.
-    if (result && (address >= 0x02000000 || result != address)) memo = {address, size, result};
-    return result;
+        return 0xF4000000 + address;
+    if (!address || !mapped_memory(address, size)) return 0;
+    if (address >= 0x02000000) {
+        const auto range = mapped_largest_range();
+        if (range.begin >= 0x02000000 && address >= range.begin && uint64_t(address) + size <= range.end) {
+            sf.mem2_lo = range.begin;
+            sf.mem2_hi = range.end;
+        }
+    }
+    return address;
 }
 
 uint32_t effective_address(uint32_t address, uint32_t size) {
@@ -263,6 +274,14 @@ void resolve_box(Processor &cp) {
 
 void prepare_renderer() { gx2::renderer().prepare_startup(); }
 void bind_display_lists(Processor &cp) { cp.set_display_list_tracker(gx2::renderer().display_list_tracker()); }
+
+// Never zero: zero tells the renderer to fall back on regs_gen.
+static uint64_t hash_words(std::span<const uint32_t> head, uint32_t count, std::span<const uint32_t> tail) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ count;
+    for (const auto words : {head, tail})
+        for (const uint32_t w : words) h = (h ^ w) * 0x100000001B3ull + (h >> 29);
+    return h | 1ull;
+}
 
 void render_draw(Processor &cp) {
     Surfaces &sf = *surfaces;
@@ -877,6 +896,8 @@ void render_draw(Processor &cp) {
         }
         if (shaders.vs[16] != prev_cnt || direct != sf.direct_fetch) ++dirty.shader_regs_gen;
         sf.direct_fetch = direct;
+        shaders.vs_regs_hash = hash_words(std::span(shaders.vs + 4, 8), shaders.vs[16],
+                                          std::span(shaders.vs + 17, std::min(shaders.vs[16], 32u)));
         dirty.vs_regs = false;
     }
     sf.last_has_fetch = has_fetch;
@@ -886,6 +907,8 @@ void render_draw(Processor &cp) {
         shaders.ps[2] = cp.reg(0x286CC);
         shaders.ps[3] = cp.reg(0x286D0);
         shaders.ps[4] = shaders.ps[2] & 63;
+        shaders.ps_regs_hash = hash_words(std::span(shaders.ps + 2, 3), 0,
+                                          std::span(shaders.ps + 5, std::min(shaders.ps[4], 32u)));
         dirty.ps_regs = false;
     }
     if (shaders.rectangle && has_fetch && (stream.rasterize || !enabled)) {
@@ -1010,9 +1033,12 @@ void render_draw(Processor &cp) {
             set = true;
             return false;
         }
-        auto &cached = sf.tex_cache[texture_cache_slot(words)];
+        auto &ways = sf.tex_cache[texture_cache_set(words)];
+        Surfaces::Descriptor *found = same_7_words(ways[0].words.data(), words) ? &ways[0]
+                                    : same_7_words(ways[1].words.data(), words) ? &ways[1] : nullptr;
+        auto &cached = found ? *found : ways[sf.tex_cache_rr & 1];
         bool keep_dirty = false;
-        if (same_7_words(cached.words.data(), words)) {
+        if (found) {
             if (!cached.texture.surface.mipmap_size.raw && !t.surface.mipmap_size.raw) {
                 std::memcpy(&t.surface, &cached.texture.surface, 16 * sizeof(be32));
                 t.view_first_mip = cached.texture.view_first_mip;
@@ -1034,6 +1060,7 @@ void render_draw(Processor &cp) {
                 if (t.surface.image >= 0x02000000 && (!t.surface.mipmaps || t.surface.mipmaps >= 0x02000000)) {
                     std::copy_n(words, cached.words.size(), cached.words.begin());
                     cached.texture = t;
+                    ++sf.tex_cache_rr;
                     if (stage < 2) {
                         sf.state_tex_words[stage][i] = cached.words;
                         sf.state_tex_valid[stage][i] = true;
@@ -1070,6 +1097,14 @@ void render_draw(Processor &cp) {
             for (; sm; sm &= uint16_t(sm - 1)) {
                 const unsigned i = std::countr_zero(sm);
                 std::copy_n(cp.sampler(i + stage * 18u), 3, samplers[i]);
+                if (stage < 2) {
+                    const uint16_t bit = uint16_t(1u << i);
+                    const uint32_t w0 = samplers[i][0];
+                    auto assign = [&](uint16_t &mask, bool on) { mask = on ? uint16_t(mask | bit) : uint16_t(mask & ~bit); };
+                    assign(shaders.sampler_border_mask[st], (w0 & 7u) >= 3u || ((w0 >> 3) & 7u) >= 3u);
+                    assign(shaders.sampler_minor_mask[st], w0 & (1u << 31));
+                    shaders.sampler_masks_valid = true;
+                }
             }
             dirty.sampler[stage] = 0;
         }
@@ -1235,6 +1270,13 @@ void invalidate_textures(uint32_t address, uint32_t size) {
     gx2::renderer().invalidate(gx2::kInvalidateTexture, address, size);
 }
 
+void invalidate_host_range(uint32_t address, uint32_t size) {
+    if (surfaces->targets.empty()) return;
+    if (size && uint64_t(address) + size <= 0x02000000 && mapped_memory(0xF4000000 + address, size))
+        address += 0xF4000000;
+    gx2::renderer().invalidate_host_range(address, size);
+}
+
 void invalidate_texture_cache() {
     if (!surfaces->targets.empty()) gx2::renderer().invalidate_texture_cache();
 }
@@ -1255,7 +1297,7 @@ void publish_completed_stream_outputs(uint64_t done) {
 StreamCallbacks stream_callbacks() {
     return {request_stream_publish,publish_completed_stream_outputs,[](uint32_t address, uint32_t size) {
         if (surfaces->rendered) gx2::renderer().invalidate(gx2::kInvalidateCpu,address,size);
-    }};
+    },invalidate_host_range};
 }
 void wait_work() { submit_work(true); }
 bool speculative_retirement() { return gx2::vk::speculative_retirement(); }

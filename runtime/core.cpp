@@ -406,6 +406,11 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return MEM(addr);
 }
 
+MappedRange mapped_largest_range() {
+    const RangeList *snap = g_mappings->snapshot.load(std::memory_order_acquire);
+    return snap ? MappedRange{snap->largest.first, snap->largest.second} : MappedRange{0, 0};
+}
+
 void mem_commit(uint32_t addr, uint32_t size) {
     uint64_t start = addr & ~0xFFFull;
     uint64_t end = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;

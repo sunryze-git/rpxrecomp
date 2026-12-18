@@ -11,7 +11,49 @@
 
 namespace gx2::vk {
 VkFormat guest_format(uint32_t format);
-abi::ViewClass texture_class(const Texture &texture);
+inline VkImageViewType view_type(const Surface &s) {
+    switch (s.dim) {
+    case 2: return VK_IMAGE_VIEW_TYPE_3D;
+    case 3: return s.depth > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    case 5: case 7: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    default: return VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+inline abi::NumericClass numeric_class_from_guest(uint32_t format) {
+    if (format == 0x111 || format == 0x11C) return abi::NumericClass::UInt;
+    const uint32_t base = format & 63;
+    if (base == 0xd || base == 0x1d || base == 0x22) return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+    if (format == 0x319 || ((base == 0x19 || base == 0x1b) && (format & 0x300) == 0x100)) return abi::NumericClass::UInt;
+    if (format & 0x100) {
+        switch (base) {
+        case 1: case 5: case 7: case 0xf: case 0x1a: case 0x1f: case 0x2d:
+            return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
+        default: break;
+        }
+    }
+    return abi::NumericClass::Float;
+}
+// The view class a descriptor alone determines, before the device and the bound images refine it.
+inline abi::ViewClass texture_class(const Texture &t) {
+    abi::ViewClass v;
+    switch (view_type(t.surface)) {
+    case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: v.dim = abi::ViewDim::CubeArray; break;
+    case VK_IMAGE_VIEW_TYPE_CUBE: v.dim = abi::ViewDim::Cube; break;
+    case VK_IMAGE_VIEW_TYPE_3D: v.dim = abi::ViewDim::D3; break;
+    case VK_IMAGE_VIEW_TYPE_2D_ARRAY: v.dim = abi::ViewDim::D2Array; break;
+    default: break;
+    }
+    v.msaa = t.surface.dim == 6 || t.surface.dim == 7;
+    v.numeric = numeric_class_from_guest(t.surface.format);
+    v.signed_rgb10 = t.surface.format == 0x319 || t.surface.format == 0x219;
+    return v;
+}
+// Device-dependent cube rules shared by Resources::classify and the draw-path fast check.
+inline void apply_cube_rules(abi::ViewClass &v, uint32_t format, bool cube_array_enabled, bool linear_gather_823) {
+    if (v.dim == abi::ViewDim::Cube)
+        v.cube_linear_gather = format == 0x1a || (format == 0x823 && linear_gather_823);
+    if (v.dim == abi::ViewDim::CubeArray && !cube_array_enabled) v.dim = abi::ViewDim::Cube;
+}
 abi::NumericClass numeric_class(VkFormat format);
 // Channels a guest format stores. The hardware fills the other lanes from channel k mod n.
 uint32_t guest_channels(uint32_t format);
@@ -271,6 +313,16 @@ class Resources {
         std::shared_ptr<TransferBuffer> scratch;
         uint64_t epoch{};
         size_t dirty{};
+        // Covers every gpu_dirty span and queued copy since all of them were last empty.
+        uint64_t bound_lo{UINT64_MAX}, bound_hi{0};
+        void grow(TextureSpan span) {
+            if (!span.size) return;
+            bound_lo = std::min<uint64_t>(bound_lo,span.addr);
+            bound_hi = std::max<uint64_t>(bound_hi,uint64_t(span.addr)+span.size);
+        }
+        void settle() {
+            if (!dirty && !pending && !recording) { bound_lo = UINT64_MAX; bound_hi = 0; }
+        }
         void preserve(uint32_t base, const StreamOutBuffer &buffer) {
             if (!previous.try_emplace(base,used).second) return;
             // Assignment reuses spill storage for strided exports with many disjoint writes.
@@ -327,6 +379,8 @@ class Resources {
         // Mip levels whose guest bytes have been checked for all-zero in the current clean epoch.
         uint32_t zero_checked{}, zero_levels{};
         bool invalidated{};
+        // Moves when the image or layout is replaced, which ends every sample_cache entry that references this one.
+        uint32_t generation{1};
         // Depth tile order of a shadow texture's guest upload.
         bool depth_order{};
         VkFormat view_format = VK_FORMAT_UNDEFINED;
@@ -423,8 +477,28 @@ private:
     std::vector<uint8_t> texture_rows, converted_rows;
     uint64_t target_coverage_epoch = 1;
     uint64_t target_version_epoch = 1;
-    uint64_t sample_cache_epoch = 1;
+    // sample_cache entries are live while their epoch matches: static entries (tiled textures no target
+    // overlaps) follow static_sample_epoch, which only moves when a texture bucket or target coverage changes;
+    // every other entry follows rt_sample_epoch, which also moves on each target update and frame. The version
+    // also moves on a bounded texture invalidation, which the cache survives through the per-entry
+    // invalidated check.
+    uint64_t static_sample_epoch = 1, rt_sample_epoch = 1, sample_version_epoch = 1;
+    void bump_rt_samples() {
+        ++rt_sample_epoch;
+        ++sample_version_epoch;
+    }
+    void bump_all_samples() {
+        ++static_sample_epoch;
+        ++rt_sample_epoch;
+        ++sample_version_epoch;
+    }
     uint64_t batch_epoch = 0, next_batch_epoch = 1;
+    // Bounded invalidations the draw caches have not seen yet. A consumer that falls more than one
+    // ring behind treats the next one as a full invalidation.
+    static constexpr size_t kHostRanges = 64;
+    std::array<TextureSpan, kHostRanges> host_ranges{};
+    uint64_t host_range_seq = 0, host_full_epoch = 1;
+    void invalidate_host(uint32_t address, uint32_t bytes, bool published);
     struct TargetCacheSlot { uint32_t addr_raw{}; Target *target{}; };
     std::array<TargetCacheSlot, 8> color_mru{};
     std::array<TargetCacheSlot, 4> depth_mru{};
@@ -440,9 +514,14 @@ private:
         VkImageSubresourceRange range{};
         VkFormat vk_format{};
         Image::ViewSlots *slots{};
+        // The primary texture entry the view came from, null for a render target.
+        const Cached *cached_tex{};
+        uint32_t cached_tex_gen{};
         struct MipSource { const Target *target{}; uint64_t revision{}; };
         std::array<MipSource,2> mip_sources{};
         uint64_t mip_epoch{};
+        bool static_entry{};
+        bool live(uint64_t static_ep, uint64_t rt_ep) const { return epoch == (static_entry ? static_ep : rt_ep); }
         bool mips_current(uint64_t epoch) const {
             if (mip_epoch != epoch) return false;
             for (const auto &[target,revision] : mip_sources)
@@ -450,16 +529,17 @@ private:
             return true;
         }
     };
-    std::array<SampleCacheEntry, 256> sample_cache{};
+    std::array<std::array<SampleCacheEntry, 2>, 512> sample_cache{};
+    uint8_t sample_cache_rr{};
     void clear_target_mru() {
         color_mru = {};
         depth_mru = {};
-        ++sample_cache_epoch;
+        bump_rt_samples();
         ++target_version_epoch;
     }
     void bump_target_coverage() {
         ++target_coverage_epoch;
-        ++sample_cache_epoch;
+        bump_all_samples();
         ++target_version_epoch;
     }
     std::function<void()> before_texture_overwrite;
@@ -492,7 +572,7 @@ private:
     void promote_geometry(const GeometryKey &, Geometry &);
     Geometry &stream_geometry(const GeometryKey &, size_t h);
     Geometry &find_geometry_slow(const GeometryKey &key, size_t h);
-    inline Geometry &find_geometry(const GeometryKey &key) {
+    [[gnu::always_inline]] inline Geometry &find_geometry(const GeometryKey &key) {
         const size_t h = GeometryHash{}(key);
         auto &slot = geom_cache[h & 4095u];
         if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch)
@@ -600,7 +680,7 @@ public:
         }
         written(s, mip, layer, depth);
     }
-    uint64_t sample_version() const noexcept { return sample_cache_epoch; }
+    uint64_t sample_version() const noexcept { return sample_version_epoch; }
     uint64_t target_version() const noexcept { return target_version_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.
     ImagePtr drawn_color(const Surface &surface);
@@ -626,6 +706,16 @@ public:
     void reload_stream(std::span<const TextureSpan>);
     uint64_t stream_out_epoch() const { return stream_out.epoch; }
     bool has_stream_outputs() const { return stream_out.dirty != 0; }
+    // A cheap bound on the exports that are on the GPU or still copying back.
+    bool stream_might_overlap(uint32_t addr, uint32_t size) const noexcept {
+        return (stream_out.dirty || stream_out.pending) && size &&
+            uint64_t(addr) < stream_out.bound_hi && uint64_t(addr) + size > stream_out.bound_lo;
+    }
+    bool stream_overlaps(uint32_t addr, uint32_t size) const {
+        if (!stream_might_overlap(addr,size)) return false;
+        if (stream_out.pending) return true;
+        return page_table.range_has_flag(addr,size,PageKind::StreamOut);
+    }
     bool resolve_stream_geometry(TextureSpan);
     bool stream_target_overlap(TextureSpan span) const {
         return page_table.range_has_flag(span.addr,span.size,PageKind::ColorTarget) ||
@@ -726,6 +816,12 @@ public:
     void next_frame();
     InvalidationCounts take_invalidations() { return std::exchange(invalidation_counts,{}); }
     void invalidate(uint32_t address, uint32_t bytes, bool published = false);
+    // A guest cache flush that reaches no texture or render target, such as a uniform or shader flush.
+    void invalidate_host_range(uint32_t address, uint32_t bytes) { invalidate_host(address,bytes,false); }
+    static constexpr size_t host_inval_capacity() { return kHostRanges; }
+    uint64_t host_inval_sequence() const { return host_range_seq; }
+    uint64_t host_full_inval() const { return host_full_epoch; }
+    TextureSpan host_inval_at(uint64_t seq) const { return host_ranges[seq & (kHostRanges-1)]; }
     void invalidate_textures_only() { bump_batch(false); invalidate_textures(0,0); }
     // Returns whether a kept target's write watch scanned the entire range.
     bool guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_color = 0, uint32_t keep_depth = 0,
