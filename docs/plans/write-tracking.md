@@ -105,7 +105,7 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
   untracked hashes and linear-texture frame checks. Extend `tests/latte_gpu_test.cpp`,
   `tests/latte_test.cpp` and `tests/Makefile`. Use `test-driven-development` and
   `linux-perf`. Run criteria 1-4. Keep only changes that pay for the extra pages scanned.
-- [ ] **Verify and review.** Use the shared lock for each heavy build, suite, benchmark and
+- [x] **Verify and review.** Use the shared lock for each heavy build, suite, benchmark and
   profile. Use the same local scan harness, with the built host copied outside the checkout.
   Repeat failures under matching conditions on both builds. Keep failed attempts separate,
   record their signatures, and rerun known launch failures or a missed race start. Collect
@@ -192,6 +192,58 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
   fewer kernel transitions. The 1 MiB host and core and Vulkan suites passed, with
   zero VUIDs. Use the instrumented runs for counts only.
 
+### Results at `272d8ee`
+
+The table uses plain hosts. Menu and Splatoon use the alternating pairs collected to
+check timing noise. MK8 uses the original baseline and final race pair. Values are
+per-run means over 300 frames, with VMAs sampled once per run.
+
+| Scene | CP ms before | CP ms after | Mean saving | Guest VMAs before | Guest VMAs after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Menu | 6.732 / 6.796 | 6.002 / 6.804 | 0.36 ms | 1815 / 1819 | 270 / 268 |
+| MK8 race | 10.769 / 10.398 | 8.348 / 8.060 | 2.38 ms | 3087 / 3101 | 203 / 203 |
+| Splatoon title/plaza | 10.099 / 10.919 | 9.933 / 10.212 | 0.44 ms | 1517 / 1577 | 148 / 150 |
+
+MK8 has the clearest improvement. Both race windows stayed near 1200 draws per frame.
+Only MK8 reached the estimated 2-4 ms saving. Timing on Menu and Splatoon was variable.
+The original Menu comparison was 6.352 / 6.689 versus 6.863 / 5.565 ms (274 VMAs in both
+updated runs). The repeat pairs also favored the update on average, but the second was
+effectively tied. Splatoon's original baseline of 9.838 / 9.445 was faster than the later
+updated runs. Both alternating pairs favored the update, with savings of 0.17 and 0.71 ms.
+These observations do not establish a consistent speedup across runs on those two scenes.
+
+Each scan column gives calls per frame in two runs, rounded independently. The probes
+matched the tracker's scan counter on every measured frame. No probes are in the branch.
+
+| Scene | Static | Targets | Textures | Other | Total | Change in total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Menu | 227 / 231 | 100 / 100 | 314 / 318 | 171 / 171 | 813 / 820 | -20% |
+| MK8 race | 627 / 620 | 196 / 195 | 629 / 613 | 85 / 86 | 1537 / 1514 | -50% |
+| Splatoon title/plaza | 270 / 258 | 85 / 85 | 509 / 517 | 116 / 116 | 980 / 976 | -40% |
+
+The biggest reduction on MK8 came from filtering dirty intersections in the target
+snapshot. On Menu and Splatoon, nearby textures shared probes. Static calls still rose,
+especially on MK8. Repeated page coverage on Menu increased from 1.14 to 1.18 GB per frame.
+On MK8 it decreased from 1.65 to 1.40 GB and on Splatoon from 1.30 to 1.27 GB.
+
+Both implementation commits passed criterion 3, including 100 runs of each Latte test,
+zero VUIDs and zero allocations, frees and readback bytes. A fresh Claude Sonnet review
+at each commit ran the same checks and found no blocking code defects. The second reviewer
+checked the fail-first logs. The final measurements above were still in progress at review
+time. A CPU write racing a texture probe within a submission remains unordered until a
+required boundary. A wait that was already satisfied does not establish such a boundary.
+Windows was not built or run.
+
+The TV and GamePad captures matched the baseline dimensions in all six runs. Local RGB
+differences include animation and camera variation. The side-by-side comparison is in
+`review.html` alongside the private run directories. **Manual (user)** visual sign-off
+is still open.
+
+Local evidence is in the same state directory as the initial measurements. Plain runs
+use `wt-wide-`, with `noise-` for the extra Menu pairs and `base-` for the repeated
+baselines. Counter logs use `instrumentation/runs/wt-instr-` and `wt-tune-`. Use the
+completed retries for MK8 and Splatoon on the base, and MK8 runs 1 and 3 on the update.
+
 ## Friction
 
 - The first Menu sampler looked for the wrong process name and missed the guest slot count.
@@ -214,6 +266,18 @@ cheaper across workloads. The longer-term renderer goal is 1-2 ms per frame. The
   120-second no-frame cutoff. A later 256 KiB diagnostic run exited at frame 366 and was
   excluded. The first reviewer encountered a guard on a variable in a cleanup path and
   switched to a literal path.
+- The initial diagnostic patch for the shared scan walker put a static counter around
+  only the geometry caller. Moved it into the shared static sync before collecting results.
+  The second instrumented MK8 run at 1 MiB had 87 anomalous draw counts in 300 frames
+  and a mean interval of 23.72 ms. Kept its 1590 calls/frame in the logs and repeated
+  the capture. Runs 1 and 3 both averaged 16.67 ms between frames. The two plain race
+  runs were unaffected. The second reviewer reported a blocked sleep and an early return
+  from a background wait while waiting for the shared lock.
+- The repeat Menu timing windows include double and empty draw frames on the updated
+  build, and the second averaged 17.11 ms between frames. Splatoon's second updated
+  window also contained a double and empty frame. Retained all 300 frames in each mean.
+  The measurement helper queued a duplicate diagnostic MK8 run that was canceled before
+  launch. Some of the shared lock queues took several minutes.
 
 ## Later
 
