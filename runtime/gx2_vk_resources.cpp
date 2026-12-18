@@ -3722,6 +3722,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     };
     uint32_t alias_levels = 0;
     for (uint32_t level = 0; per_level && level < mips; ++level) {
+        if (!(view_levels >> level & 1)) continue;
         auto span = level_span(s,level);
         const auto want = level_addressing(s,level);
         if (cube) {
@@ -3855,20 +3856,26 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     if (transcode) {
         changed |= bool(cached.guest);
         cached.guest.reset();
+        cached.zero_checked = cached.zero_levels = 0;
     } else if (gpu_pixels) {
         changed |= cached.revision != rt->revision || bool(cached.guest);
         cached.guest.reset();
+        cached.zero_checked = cached.zero_levels = 0;
     } else if (!cached.guest) {
         cached.guest = std::make_unique<GuestWatch>(writes,s,mips,frame);
         changed = true;
         cached.guest_levels = 0;
+        cached.zero_checked = cached.zero_levels = 0;
     } else {
         const bool check_all = cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16);
         if (cached.invalidated || check_all) {
             guest_dirty = cached.guest->changed_levels(frame,check_all);
             changed |= guest_dirty != 0;
+            cached.zero_checked &= ~guest_dirty;
+            cached.zero_levels &= ~guest_dirty;
         }
     }
+    if (!refresh_guest) cached.zero_checked = cached.zero_levels = 0;
     if (changed) {
         // Other views can still point to the primary image and its old mip contents.
         if (slot == &bucket.primary && cached.image) ++sample_cache_epoch;
@@ -3916,7 +3923,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (info.alternate == VK_FORMAT_UNDEFINED || device.host_transfer_supported(info.alternate));
         if (allow_host_copy) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
         const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
-        const auto resident = reuse_image && refresh_guest ? cached.levels & cached.guest_levels : 0u;
+        const auto resident = reuse_image && refresh_guest ? cached.guest_levels : 0u;
         ImagePtr image;
         if (reuse_image) {
             if (!queued && before_texture_overwrite) before_texture_overwrite();
@@ -3928,6 +3935,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             cached.view_memo_pos = 0;
             cached.level_revisions = {};
             cached.guest_levels = 0;
+            cached.zero_checked = cached.zero_levels = 0;
             cached.levels = 0;
             image = std::make_shared<Image>(device, info);
         }
@@ -3938,12 +3946,20 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             if (!texels->transcode(t.target->image,t.from,t.layers,image,t.to,t.conversion,
                                    VkImageAspectFlagBits(aspect),info.layers,t.guest))
                 throw std::logic_error("texel pipe rejected a covered transcode");
+            cached.level_revisions = {};
+            cached.guest_levels = 0;
         } else if (bc_alias) {
             copy_bc_blocks(device, recorder, rt->image, image, s.format, decode_bc ? &bc : nullptr);
+            cached.level_revisions = {};
+            cached.guest_levels = 0;
         } else if (queued) {
             queued->to = image;
+            cached.level_revisions = {};
+            cached.guest_levels = 0;
         } else if (color_pixels) {
             copy_pixels(crop ? crop : rt->image,image);
+            cached.level_revisions = {};
+            cached.guest_levels = 0;
         } else {
             // The GPU texel pipe loads the levels it covers. Host copies stay for the rest.
             const auto gpu_level = gpu_guest_upload(device) && !decode_bc && !compressed
@@ -3961,10 +3977,9 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             }
             for (uint32_t mip = 0; mip < info.mips; ++mip) {
                 const auto width = std::max(1u, info.extent.width >> mip), height = std::max(1u, info.extent.height >> mip);
-                if (by_level && !(gpu_levels >> mip & 1)) continue;
+                if (by_level && !(view_levels >> mip & 1)) continue;
                 if (by_level && level_targets[mip]) {
-                    if (reuse_image && (cached.levels & (1u << mip)) &&
-                        cached.level_revisions[mip] == level_targets[mip]->revision)
+                    if (reuse_image && cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
                     if (alias_levels >> mip & 1) {
                         copy_texels(level_targets[mip]->image,source_mips[mip],image,mip,info.layers,{width,height});
@@ -3979,6 +3994,28 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 }
                 const bool update = resident & (1u << mip);
                 if (update && !(guest_dirty & (1u << mip))) continue;
+                if (!update && !use_host_copy && !comparison && !decode_bc && !compressed && raw_color_transfer(s) &&
+                    info.type != VK_IMAGE_VIEW_TYPE_3D && mip < 16) {
+                    const uint32_t bit = 1u << mip;
+                    if (!(cached.zero_checked & bit)) {
+                        const auto span = level_span(s,mip);
+                        const uint32_t need = surface_level_info(s,mip).size;
+                        const auto *guest = (need && span.size >= need) ? mapped_memory(span.addr,span.size) : nullptr;
+                        cached.zero_checked |= bit;
+                        if (guest && !guest[0] && (span.size == 1 || !std::memcmp(guest,guest+1,span.size-1)))
+                            cached.zero_levels |= bit;
+                    }
+                    if (cached.zero_levels & bit) {
+                        const VkImageSubresourceRange sub{aspect, mip, 1, 0, info.layers};
+                        recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                        VkClearColorValue zero{};
+                        vkCmdClearColorImage(recorder.commands(), image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &sub);
+                        cached.guest_levels |= bit;
+                        cached.level_revisions[mip] = 0;
+                        continue;
+                    }
+                }
                 uint32_t slices = info.type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, info.extent.depth >> mip) : info.layers;
                 VkImageSubresourceRange sub{aspect, mip, 1, 0, info.layers};
                 const bool separate_layers = update && info.layers > 1;
@@ -4108,8 +4145,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         }
         cached.layout = s;
         cached.depth_order = depth_order;
+        const uint64_t prev_revision = cached.revision;
         cached.revision = gpu_pixels ? rt->revision : alias_revision;
-        cached.levels = by_level ? gpu_levels : ~0u;
+        cached.levels = by_level
+            ? ((reuse_image && prev_revision == alias_revision ? (cached.levels & ~guest_dirty) : 0u) | view_levels)
+            : ~0u;
     }
     cached.view_format = format;
     cached.no_overlap_epoch = (!comparison && drawn.empty() && !ds && !rt &&
