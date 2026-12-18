@@ -13,6 +13,11 @@ static void second_hook(PPCContext *c) {
   c->r[3] = c->r[3] * 10 + 3;
 }
 static void rejected_hook(PPCContext *c) { c->r[3] = 999; }
+static void post_init_hook_tick(uint64_t frame, void *user) {
+  (void)frame;
+  if (api->install_hook(user, 256, rejected_hook, NULL))
+    *(uint8_t *)(uintptr_t)api->mem_base = 254;
+}
 
 static void tick(uint64_t frame, void *user) {
   uint8_t byte = (uint8_t)frame;
@@ -36,7 +41,8 @@ bool recomp_mod_init(const RecompModHost *host) {
       return false;
     switch (*step) {
     case 0:
-      if (!host->install_hook(ctx, 256, first_hook, &first_orig))
+      if (!host->install_hook(ctx, 256, first_hook, &first_orig) ||
+          !host->register_vblank_callback(ctx, post_init_hook_tick, ctx))
         return false;
       break;
     case 1:
@@ -133,6 +139,8 @@ static void test_hooks(const fs::path &plugin) {
     step = 0;
     session.activate_for_bundle(bundle, &step, nullptr, 0, 0,
                                 std::vector<mods::Mod>(count, mod));
+    CHECK(step == count);
+    session.on_vblank(1);
     CHECK(step == count);
     PPCContext c{};
     wrapper(&c);

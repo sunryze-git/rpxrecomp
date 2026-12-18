@@ -86,38 +86,59 @@ impl Patch {
     }
 
     /// All modules share an address space, including caves from earlier patch files.
-    pub fn apply(&self, modules: &mut [(String, Rpx)]) -> Result<()> {
+    pub fn apply(&self, modules: &mut [(String, Rpx)]) -> Result<Vec<(String, String)>> {
         let mut end = modules
             .iter()
             .flat_map(|(_, r)| &r.sections)
-            .filter(|s| s.is_loaded())
+            .filter(|s| s.is_loaded() && s.is_code())
             .map(|s| u64::from(s.addr) + u64::from(s.size))
             .max()
             .unwrap_or(0);
-        for (name, rpx) in modules {
-            let checksum = rpx.patch_checksum;
+        let mut applied = Vec::new();
+        for index in 0..modules.len() {
+            let checksum = modules[index].1.patch_checksum;
             for group in self.0.iter().filter(|g| g.checksums.contains(&checksum)) {
                 let mut layout = Layout::default();
                 for (n, line) in &group.lines {
-                    layout
-                        .line(line, *n, end)
-                        .map_err(|e| format!("{name} [{}] line {n}: {e}", group.name))?;
+                    layout.line(line, *n, end).map_err(|e| {
+                        format!("{} [{}] line {n}: {e}", modules[index].0, group.name)
+                    })?;
                 }
                 if let Some(base) = layout.base {
                     let size = layout.cave - base;
                     if size != 0 {
-                        rpx.sections.push(Section::codecave(base, size));
-                        end = layout.cave.into();
+                        let cave_start = u64::from(base);
+                        let cave_end = cave_start + u64::from(size);
+                        for (other_name, other_rpx) in modules.iter() {
+                            for s in &other_rpx.sections {
+                                if !s.is_loaded() || s.size == 0 {
+                                    continue;
+                                }
+                                let sec_start = u64::from(s.addr);
+                                let sec_end = sec_start + u64::from(s.size);
+                                if cave_start < sec_end && cave_end > sec_start {
+                                    return Err(format!(
+                                        "{} [{}]: codecave {base:#x}..{cave_end:#x} overlaps {other_name} section {} ({sec_start:#x}..{sec_end:#x})",
+                                        modules[index].0, group.name, s.name
+                                    ));
+                                }
+                            }
+                        }
+                        modules[index].1.sections.push(Section::codecave(base, size));
+                        end = cave_end;
                     }
                 }
                 for (n, pc, text) in layout.writes {
                     encode(text, pc, &layout.symbols)
-                        .and_then(|data| write(rpx, pc, &data))
-                        .map_err(|e| format!("{name} [{}] line {n}: {e}", group.name))?;
+                        .and_then(|data| write(&mut modules[index].1, pc, &data))
+                        .map_err(|e| {
+                            format!("{} [{}] line {n}: {e}", modules[index].0, group.name)
+                        })?;
                 }
+                applied.push((modules[index].0.clone(), group.name.clone()));
             }
         }
-        Ok(())
+        Ok(applied)
     }
 }
 
@@ -462,7 +483,7 @@ mod tests {
     fn apply(source: &str, rpx: &mut Rpx) -> Result<(), String> {
         let patch = Patch::parse(source)?;
         let mut modules = [("test".into(), std::mem::replace(rpx, image()))];
-        let result = patch.apply(&mut modules);
+        let result = patch.apply(&mut modules).map(|_| ());
         let [(_, module)] = modules;
         *rpx = module;
         result
@@ -544,11 +565,30 @@ mod tests {
         .unwrap();
         let cave = &r.sections[2];
         assert!(cave.is_loaded() && cave.is_code());
-        assert_eq!(cave.addr, 0x3000);
-        assert_eq!(cave.data, [0x38, 0x60, 0, 42, 0x4b, 0xff, 0xe0, 0]);
-        assert_eq!(&r.sections[0].data[..4], &[0x48, 0, 0x20, 0]);
+        assert_eq!(cave.addr, 0x2000);
+        assert_eq!(cave.data, [0x38, 0x60, 0, 42, 0x4b, 0xff, 0xf0, 0]);
+        assert_eq!(&r.sections[0].data[..4], &[0x48, 0, 0x10, 0]);
         let (_, c) = emit::emit_program(&r);
-        assert!(c.contains("00003000") && c.contains("0x2a"), "{c}");
+        assert!(c.contains("00002000") && c.contains("0x2a"), "{c}");
+    }
+
+    #[test]
+    fn cave_stays_in_code_region_and_rejects_section_overlap() {
+        let mut r = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4e80_0020; 16]);
+        r.add_data(0x1000_0000, &[0; 0x100]);
+        patch(
+            "0x02000000 = bl _cave\n.origin=codecave\n_cave:\nblr",
+            &mut r,
+        )
+        .unwrap();
+        let cave = &r.sections[2];
+        assert_eq!(cave.addr, 0x0200_1000);
+        assert!(cave.addr < 0x1000_0000);
+
+        let mut tight = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0x4e80_0020; 16]);
+        tight.add_data(0x0200_1000, &[0; 0x100]);
+        let err = patch(".origin=codecave\nblr", &mut tight).unwrap_err();
+        assert!(err.contains("overlaps"), "{err}");
     }
 
     #[test]

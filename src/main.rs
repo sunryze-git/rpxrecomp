@@ -162,7 +162,6 @@ mod tests {
         let mut hooks = BTreeSet::new();
         add_hooks(&mut hooks, "--hook", "0xAB").unwrap();
         add_hooks(&mut hooks, "--hook", "ff").unwrap();
-        std::fs::File::create_new(&file).unwrap();
         std::fs::write(&file, "# comment\n  \n ab # duplicate\n0x1234\n").unwrap();
         add_hooks(&mut hooks, "--hooks", path).unwrap();
         assert_eq!(hooks, [0xab, 0xff, 0x1234].into());
@@ -574,9 +573,16 @@ fn recompile(
 
     let mut loaded = load(inputs, coreinit, discovered)?;
     for (file, patch) in patches {
-        patch
+        let applied = patch
             .apply(&mut loaded)
             .map_err(|e| format!("{file}: {e}"))?;
+        if applied.is_empty() {
+            println!("warning: {file}: no patch groups matched any loaded module");
+        } else {
+            for (module, group) in applied {
+                println!("patched {module} [{group}]");
+            }
+        }
     }
     let mut modules = Vec::new();
     let mut import_base = 0;
@@ -595,6 +601,13 @@ fn recompile(
             overrides.hooks.extend(hooks);
         }
         let program = analysis::Program::analyze(rpx, &overrides.entries());
+        for &addr in &overrides.hooks {
+            if overrides.functions.contains_key(&addr) {
+                println!("warning: {name}: --hook {addr:#010x} ignored (host-overridden function)");
+            } else if !program.functions.iter().any(|f| f.entry == addr) {
+                println!("warning: {name}: --hook {addr:#010x} ignored (not an emitted guest function)");
+            }
+        }
         println!(
             "{name}: {} functions, {} jump tables, {} imports, {} exports",
             program.functions.len(),

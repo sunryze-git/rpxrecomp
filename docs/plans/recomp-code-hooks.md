@@ -60,12 +60,14 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
 
 ## Progress
 
-- Worktree at `/home/sunryze/workspace/rpxrecomp-recomp-code-hooks` on branch `feat/recomp-code-hooks`, fast-forwarded to `origin/main` (`ce4dba7`).
+- Scope worktree on branch `feat/recomp-code-hooks`, fast-forwarded to `origin/main` (`ce4dba7`).
 - User approved plan ("go", `gpt-6.3-astra` at `low` reasoning effort).
 - **Chunk 1 (`4012793b`):** Bumped `RECOMP_ABI_VERSION` to 3, added `RecompHook` and `hooks`/`hook_count` to `RecompBundle`, added `Overrides::hooks` (seeded into analysis), emitted `fn_orig_<ADDR>` / `hook_slot_<ADDR>` wrappers and sorted `recomp_hooks` in `recomp_tables.c` while keeping unhooked functions direct, and added `--hook` / `--hooks` CLI flags. Verified: `cargo test --locked`, `make test-core`, `make -C tests check-mods`, `git diff --check`.
 - **Chunk 2 (`317213d1`):** Bumped `RECOMP_MOD_ABI_VERSION` to 2, added `RecompModHost::install_hook` with chaining (`out_orig`), failed-init rollback, and automatic `shutdown()` slot restoration, plus synthetic C11 plugin tests in `tests/mods_test.cpp`. Verified: `process_test`, `check-mods`, `make host`, `make test-core`, `git diff --check`.
 - **Chunk 3 (`d0b4ac06`):** Added `src/cemu_patch.rs` (Cemu `patches.txt` parser, `moduleMatches` checksum matching, `$var` preset substitution, big-endian data directives, PPC32 mini-assembler, `.origin = codecave` allocation, checked section writes) and wired repeatable `--patch <file>` into `src/main.rs` for program and title builds. Verified: `cargo test --locked` (147 passed), `make test-core`, `clock_test`, `nand_test`, `process_test`, `check-mods`, `check-fs`, `make host`, `git diff --check`.
-- Starting fresh cross-model review (`claude-sonnet-5-5`, `medium`, isolated worktree).
+- **Fresh review (`claude-sonnet-5-5`, `medium`):** Passed Criteria 1, 2, 4, 5; flagged blocking B1 (codecave placed after all loaded sections instead of after highest `SHF_EXECINSTR` code section) plus non-blocking N1-N5.
+- **Review fixes:** Fixed B1 (codecave after highest code section + cross-module loaded-section overlap check + tests), N4 (enforce `s.initializing` in `install_hook` + post-init rejection test), N1/N2 (warnings for ignored `--hook` and unmatched `--patch`, log applied patch groups), N5 (removed absolute path from plan and `File::create_new` in test), and logged N3 under Later. Re-ran full verification (`cargo test --locked`, `make test-core`, `clock_test`, `nand_test`, `process_test`, `check-mods`, `check-fs`, `make host`, `git diff --check`): all passed.
+- Starting fresh re-review of fixes (`claude-sonnet-5-5`, `medium`, isolated worktree).
 
 ## Friction
 
@@ -77,3 +79,4 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
 - **Scope 3 (`feat/cafe-mod-ui`):** Per-title Mods panel in Cafe's Qt Quick UI (enable/disable, inspect changes, rebuild prompt for code mods).
 - **Mod-manifest `[code_hooks]` & `patches.txt` auto-discovery:** Let `rpxrecomp` read a title's enabled mods directory directly to collect `--hook` and `--patch` inputs automatically during `make system` / Cafe rebuilds.
 - **Renderer mod hooks (post PR #97):** Host-side Vulkan pass / shader-hash hooks and camera/jitter metadata plumbing for FSR/DLSS/RT mods.
+- **Extended Cemu `patches.txt` syntax (from Scope 2 review N3):** Support `$var` chains and arithmetic expressions (e.g. `.float ($w/$h)/(16/9)`), top-level `$var` definitions before `[group]`, and additional PPC32 instructions (`cmpwi cr1, ...`, `bctrl`, `blrl`, `bdnz`).

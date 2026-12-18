@@ -441,7 +441,7 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
         auto &s = *session->state;
         std::lock_guard lock(s.lock);
         const auto &b = s.bundle;
-        if (s.stopped || !replacement || !b.hooks || !b.hook_count)
+        if (!s.initializing || s.stopped || !replacement || !b.hooks || !b.hook_count)
           return false;
         const auto end = b.hooks + b.hook_count;
         auto entry = std::lower_bound(b.hooks, end, addr,
