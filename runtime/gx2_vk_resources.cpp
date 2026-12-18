@@ -1972,6 +1972,44 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
     return imported;
 }
 
+static bool decode_uniform_depth_word(uint32_t format, uint32_t w0, float &z, uint32_t &stencil,
+                                      VkImageAspectFlags &aspect) {
+    z = 0.f;
+    stencil = 0;
+    aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    switch (format) {
+    case 5:
+        if ((w0 & 0xFFFFu) != (w0 >> 16)) return false;
+        z = (w0 & 0xFFFFu) / 65535.f;
+        return true;
+    case 0x0E:
+        z = std::bit_cast<float>(w0);
+        return !std::isnan(z) && z >= 0.f && z <= 1.f;
+    case 0x11:
+        z = (w0 & 0xFFFFFFu) / 16777215.f;
+        stencil = w0 >> 24;
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        return true;
+    case 0x12:
+        z = latte::unpack_depth24_float(w0 & 0xFFFFFFu);
+        stencil = w0 >> 24;
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        return !std::isnan(z) && z >= 0.f && z <= 1.f;
+    case 0x1C:
+        if (w0 != 0) return false;
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool bytes_uniform_word(const uint8_t *data, size_t size, uint32_t &word) {
+    if (size < 4 || (size & 3u)) return false;
+    std::memcpy(&word, data, 4);
+    return size == 4 || !std::memcmp(data, data + 4, size - 4);
+}
+
 void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
     const auto &s = target.layout;
     const auto &image = target.image;
@@ -2003,64 +2041,23 @@ void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
         s.image_size >= 4 && !(s.image_size & 3u)) {
         const auto *data = mapped_memory(s.image, s.image_size);
         if (data) {
-            uint32_t w0;
-            std::memcpy(&w0, data, 4);
-            const uint64_t pair = (uint64_t(w0) << 32) | w0;
-            bool uniform = true;
-            size_t off = 0;
-            for (; off + 8 <= s.image_size; off += 8) {
-                uint64_t v;
-                std::memcpy(&v, data + off, 8);
-                if (v != pair) { uniform = false; break; }
-            }
-            if (uniform && off < s.image_size) {
-                uint32_t v;
-                std::memcpy(&v, data + off, 4);
-                if (v != w0) uniform = false;
-            }
-            if (uniform) {
-                bool ok = false;
-                float z = 0.f;
-                uint32_t stencil = 0;
-                VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-                switch (format) {
-                case 5:
-                    if ((w0 & 0xFFFFu) == (w0 >> 16)) { z = (w0 & 0xFFFFu) / 65535.f; ok = true; }
-                    break;
-                case 0x0E:
-                    z = std::bit_cast<float>(w0);
-                    ok = !std::isnan(z) && z >= 0.f && z <= 1.f;
-                    break;
-                case 0x11:
-                    z = (w0 & 0xFFFFFFu) / 16777215.f;
-                    stencil = w0 >> 24;
-                    aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-                    ok = true;
-                    break;
-                case 0x12:
-                    z = latte::unpack_depth24_float(w0 & 0xFFFFFFu);
-                    stencil = w0 >> 24;
-                    aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-                    ok = !std::isnan(z) && z >= 0.f && z <= 1.f;
-                    break;
-                case 0x1C:
-                    if (w0 == 0) { aspect |= VK_IMAGE_ASPECT_STENCIL_BIT; ok = true; }
-                    break;
-                default: break;
-                }
-                if (ok) {
-                    const VkImageSubresourceRange all{image->info.aspects, 0, 1, 0, image->info.layers};
-                    recorder.image_access(image, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                    const VkImageSubresourceRange clear_range{aspect & image->info.aspects, 0, 1, 0, image->info.layers};
-                    VkClearDepthStencilValue val{z, stencil};
-                    vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
-                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
-                    target.revision = ++revision;
-                    if (target.guest) target.guest->refresh();
-                    target.saved_hash.reset();
-                    return;
-                }
+            uint32_t w0{};
+            float z{};
+            uint32_t stencil{};
+            VkImageAspectFlags aspect{};
+            if (bytes_uniform_word(data, s.image_size, w0) &&
+                decode_uniform_depth_word(format, w0, z, stencil, aspect)) {
+                const VkImageSubresourceRange all{image->info.aspects, 0, 1, 0, image->info.layers};
+                recorder.image_access(image, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                const VkImageSubresourceRange clear_range{aspect & image->info.aspects, 0, 1, 0, image->info.layers};
+                VkClearDepthStencilValue val{z, stencil};
+                vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
+                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
+                target.revision = ++revision;
+                if (target.guest) target.guest->refresh();
+                target.saved_hash.reset();
+                return;
             }
         }
     }
@@ -2196,10 +2193,65 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
     const uint64_t planes = target.reload;
     collect();
     if (!covered) return false;
-    if (!texels) texels = std::make_unique<TexelPipe>(device,recorder);
+    auto find_uniform_word = [&](TextureSpan slice, uint32_t mip, const uint8_t *slice_bytes, uint32_t &word) -> bool {
+        if (slice.size >= 4 && !(slice.size & 3u) && target.guest) {
+            const auto &plane = target.guest->planes[mip != 0];
+            if (plane.tracked && plane.guest.addr <= slice.addr &&
+                uint64_t(slice.addr) + slice.size <= uint64_t(plane.guest.addr) + plane.guest.size) {
+                for (const auto &entry : uniform_clears) {
+                    if (!entry.epoch || entry.span.addr > slice.addr ||
+                        uint64_t(slice.addr) + slice.size > uint64_t(entry.span.addr) + entry.span.size ||
+                        ((slice.addr - entry.span.addr) & 3u) != 0)
+                        continue;
+                    bool scan_ok = false;
+                    writes.written(slice, nullptr, &scan_ok);
+                    const size_t first = slice.addr / kBlockBytes;
+                    const size_t last = (uint64_t(slice.addr) + slice.size + kBlockBytes - 1) / kBlockBytes;
+                    if (scan_ok && writes.next_written_page(first, last, entry.epoch) == last) {
+                        word = entry.word;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (!depth) {
+            if (!slice.size || slice_bytes[0]) return false;
+            if (slice.size > 1 && std::memcmp(slice_bytes, slice_bytes + 1, slice.size - 1) != 0) return false;
+            word = 0;
+            return true;
+        }
+        return bytes_uniform_word(slice_bytes, slice.size, word);
+    };
     for (const auto &[mip,layer,level,base,bytes,size] : loads) {
         const TextureSpan slice{base + layer*level.slice_bytes,level.slice_bytes};
         if (!target.owned.overlaps(slice)) {
+            uint32_t uniform_word{};
+            const uint8_t *slice_bytes = bytes + size_t(layer) * level.slice_bytes;
+            if (find_uniform_word(slice, mip, slice_bytes, uniform_word)) {
+                if (!depth && uniform_word == 0) {
+                    const VkImageSubresourceRange sub{color_aspect, mip, 1, layer, 1};
+                    recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    const VkClearColorValue zero{};
+                    vkCmdClearColorImage(recorder.commands(), image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         &zero, 1, &sub);
+                    continue;
+                }
+                float z{};
+                uint32_t stencil{};
+                VkImageAspectFlags clear_aspect{};
+                if (depth && decode_uniform_depth_word(s.format & 63, uniform_word, z, stencil, clear_aspect)) {
+                    const VkImageSubresourceRange sub{image->info.aspects, mip, 1, layer, 1};
+                    recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    const VkImageSubresourceRange clear_range{clear_aspect & image->info.aspects, mip, 1, layer, 1};
+                    const VkClearDepthStencilValue val{z, stencil};
+                    vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
+                                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
+                    continue;
+                }
+            }
+            if (!texels) texels = std::make_unique<TexelPipe>(device,recorder);
             if (!texels->upload(level,layer,std::span(bytes,size),
                                 *TexelPipe::conversion(level,image->format,aspect),image,aspect,mip,layer,true))
                 throw std::logic_error("texel pipe rejected a covered reload");
@@ -2212,6 +2264,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
         std::vector<TexelPipe::Patch> patches;
         for (auto part : guest.parts())
             patches.push_back({part.addr - base,std::span(bytes + (part.addr - base),part.size)});
+        if (!texels) texels = std::make_unique<TexelPipe>(device,recorder);
         if (!texels->merge(image,mip,layer,level,layer,patches)) throw std::logic_error("texel pipe rejected a covered merge");
     }
     reloaded(target,planes);
@@ -4766,23 +4819,42 @@ bool Resources::fill_depth_words(const Surface &s, TextureSpan span, uint32_t wo
         uint64_t(span.addr)+span.size <= uint64_t(plane->guest.addr)+plane->guest.size;
     auto *dest = mapped_memory(span.addr,span.size);
     if (span.size >= 4 && !cpu.overlaps(span)) {
-        const bool whole = tracked && scanned && plane->guest.addr == span.addr && plane->guest.size == span.size;
-        if (whole && watch->uniform_epoch && watch->uniform_word == word) {
-            // Another scan may have rearmed a modified page since the last full comparison.
-            const size_t first = span.addr/kBlockBytes, last = first+plane->pages.size();
-            if (writes.next_written_page(first,last,watch->uniform_epoch) == last) return true;
+        const bool cacheable = tracked && scanned;
+        if (cacheable) {
+            // Another scan may have rearmed a modified page since the last comparison of this span.
+            const size_t first = span.addr / kBlockBytes;
+            const size_t last = (uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes;
+            for (const auto &entry : watch->uniform_spans) {
+                if (entry.epoch && entry.word == word && entry.span.addr <= span.addr &&
+                    uint64_t(span.addr) + span.size <= uint64_t(entry.span.addr) + entry.span.size &&
+                    ((span.addr - entry.span.addr) & 3u) == 0 &&
+                    writes.next_written_page(first, last, entry.epoch) == last)
+                    return true;
+            }
         }
         // The first word and a four-byte shift compare every adjacent pair.
         if (!std::memcmp(dest,&word,4) && !std::memcmp(dest,dest+4,span.size-4)) {
-            if (whole) {
-                watch->uniform_epoch = writes.current_epoch();
-                watch->uniform_word = word;
+            if (cacheable) {
+                const uint64_t epoch = writes.current_epoch();
+                bool updated = false;
+                for (auto &entry : watch->uniform_spans) {
+                    if (entry.span.addr == span.addr && entry.span.size == span.size) {
+                        entry = {span, epoch, word};
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated)
+                    watch->uniform_spans[watch->uniform_pos++ % watch->uniform_spans.size()] = {span, epoch, word};
             }
             return true;
         }
     }
+    for (auto &entry : uniform_clears)
+        if (entry.epoch && overlaps(entry.span.addr, entry.span.size, span.addr, span.size)) entry.epoch = 0;
     if (tracked) {
-        watch->uniform_epoch = 0;
+        for (auto &entry : watch->uniform_spans)
+            if (entry.epoch && overlaps(entry.span.addr, entry.span.size, span.addr, span.size)) entry.epoch = 0;
         writes.unprotect(span);
     }
     auto fill = [&](uint32_t from, uint32_t to) {
@@ -4820,6 +4892,22 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
         depth_clears[s.image] = {span.size,word,target.revision,target.guest};
     else if (!layer)
         depth_clears.erase(s.image);
+    if (complete && scanned && target.guest && target.guest->planes[0].tracked) {
+        const uint64_t epoch = writes.current_epoch();
+        bool updated = false;
+        for (auto &entry : uniform_clears) {
+            if (entry.span.addr == span.addr && entry.span.size == span.size) {
+                entry = {span, epoch, word};
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+            uniform_clears[uniform_clear_pos++ % uniform_clears.size()] = {span, epoch, word};
+    } else if (!complete) {
+        for (auto &entry : uniform_clears)
+            if (entry.epoch && overlaps(entry.span.addr, entry.span.size, span.addr, span.size)) entry.epoch = 0;
+    }
     if (latte::current_submission()) record_baseline(span,scanned);
     ++target_version_epoch;
 }
@@ -4845,6 +4933,8 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     depth_clears.erase_if([&](const auto &entry) {
         return overlaps(entry.first,entry.second.size,address,bytes);
     });
+    for (auto &entry : uniform_clears)
+        if (entry.epoch && overlaps(entry.span.addr,entry.span.size,address,bytes)) entry.epoch = 0;
     recent_watches.erase_if([&](const auto &entry) {
         return std::ranges::any_of(entry.second.watch->planes,[&](const auto &plane) {
             return overlaps(plane.guest.addr,plane.guest.size,address,bytes);

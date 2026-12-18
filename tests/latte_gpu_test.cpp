@@ -7622,6 +7622,159 @@ void depth_clear_submission_order() {
     recorder.finish(true);
 }
 
+// Layered raw depth clears use per-span uniform tracking and merge_reconciled clears
+// disowned uniform color/depth slices on the GPU without staging uploads.
+void layered_depth_reconcile_clear() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    constexpr uint32_t address = 0x10000;
+    auto color = fixture_surface(address,0x816);
+    color.dim = 5;
+    color.width = color.height = 64;
+    color.depth = 2;
+    color.tile_mode = 4;
+    gx2::calc_surface(color);
+    auto depth = fixture_surface(address,0x0e);
+    depth.dim = 5;
+    depth.width = depth.height = 64;
+    depth.depth = 2;
+    depth.tile_mode = 4;
+    gx2::calc_surface(depth);
+    assert(color.image_size == depth.image_size);
+    const auto span0 = gx2::vk::Resources::depth_word_span(depth,0);
+    const auto span1 = gx2::vk::Resources::depth_word_span(depth,1);
+    assert(span0.size && span0.size == span1.size && span0.size * 2 == depth.image_size);
+
+    // Draw non-zero pixels into both layers of the 2-layer color target.
+    for (uint32_t layer : {0u,1u}) {
+        auto view = resources.color(color,0,layer);
+        constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        recorder.image_access(view.image,view.range,dst,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue fill{{1.f,0.5f,0.25f,1.f}};
+        vkCmdClearColorImage(recorder.commands(),view.image->handle,dst,&fill,1,&view.range);
+        resources.written(color,0,layer);
+    }
+    // Create the 2-layer depth alias and clear both layers to zero in two submissions.
+    resources.depth(depth,0);
+    resources.written(depth,0,0,true);
+    resources.depth(depth,1);
+    resources.written(depth,0,1,true);
+    std::memset(MEM(address),0,depth.image_size);
+    latte::set_current_submission(1);
+    resources.submission_draw();
+    for (uint32_t layer : {0u,1u}) {
+        const auto sp = layer ? span1 : span0;
+        assert(resources.fill_depth_words(depth,sp,0));
+        resources.depth_words_written(depth,0,layer,true);
+    }
+    recorder.finish(true);
+    recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto dispatches_before = compute_dispatches.load();
+#endif
+    // Rebinding the 2-layer color target reconciles both disowned all-zero layers via GPU clear.
+    auto view0 = resources.color(color,0,0);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == 0);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == dispatches_before);
+#endif
+    for (uint32_t layer : {0u,1u}) {
+        const auto pixels = recorder.readback_plane(view0.image,VK_IMAGE_ASPECT_COLOR_BIT,0,layer,4);
+        assert(!pixels.empty() && std::ranges::all_of(pixels,[](uint8_t v) { return v == 0; }));
+    }
+
+    // Uniform depth slices (1.0f on layer 0, 0.0f on layer 1) also reconcile with zero uploads.
+    constexpr uint32_t daddr = 0x20000;
+    auto depth2 = depth;
+    depth2.image = daddr;
+    const auto dspan0 = gx2::vk::Resources::depth_word_span(depth2,0);
+    const auto dspan1 = gx2::vk::Resources::depth_word_span(depth2,1);
+    for (uint32_t layer : {0u,1u}) {
+        auto dv = resources.depth(depth2,layer);
+        constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        recorder.image_access(dv.image,dv.range,dst,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearDepthStencilValue half{0.5f,0};
+        vkCmdClearDepthStencilImage(recorder.commands(),dv.image->handle,dst,&half,1,&dv.range);
+        resources.written(depth2,0,layer,true);
+    }
+    const uint32_t one = std::bit_cast<uint32_t>(1.f);
+    for (uint32_t o = 0; o < dspan0.size; o += 4) std::memcpy(MEM(dspan0.addr + o),&one,4);
+    std::memset(MEM(dspan1.addr),0,dspan1.size);
+    resources.guest_changed(dspan0.addr,dspan0.size,0,0,true);
+    resources.guest_changed(dspan1.addr,dspan1.size,0,0,true);
+    recorder.finish(true);
+    recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto depth_dispatches = compute_dispatches.load();
+#endif
+    auto dv0 = resources.depth(depth2,0);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == 0);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == depth_dispatches);
+#endif
+    auto copy_out = fixture_surface(0x30000,0x0e);
+    copy_out.width = copy_out.height = 64;
+    gx2::calc_surface(copy_out);
+    for (uint32_t layer : {0u,1u}) {
+        assert(resources.copy_depth(depth2,layer,copy_out,0,4,{0,0,64,64}));
+        uint32_t w = 0, h = 0;
+        const auto rows = gx2::read_level(copy_out,0,0,w,h);
+        const uint32_t expected = layer ? 0u : one;
+        for (size_t i = 0; i < rows.size(); i += 4) {
+            uint32_t got;
+            std::memcpy(&got,rows.data() + i,4);
+            assert(got == expected);
+        }
+    }
+
+    // Non-uniform CPU write into layer 1 still uploads and merges accurately, while layer 0 stays cleared.
+    resources.written(color,0,0);
+    resources.written(color,0,1);
+    std::memset(MEM(span0.addr),0,span0.size);
+    std::memset(MEM(span1.addr),0x3c,span1.size);
+    resources.guest_changed(span0.addr,span0.size,0,0,true);
+    resources.guest_changed(span1.addr,span1.size,0,0,true);
+    auto merged = resources.color(color,0,0);
+    recorder.finish(true);
+    const auto layer0_px = recorder.readback_plane(merged.image,VK_IMAGE_ASPECT_COLOR_BIT,0,0,4);
+    const auto layer1_px = recorder.readback_plane(merged.image,VK_IMAGE_ASPECT_COLOR_BIT,0,1,4);
+    assert(std::ranges::all_of(layer0_px,[](uint8_t v) { return v == 0; }));
+    assert(std::ranges::all_of(layer1_px,[](uint8_t v) { return v == 0x3c; }));
+
+    // Per-layer uniform cache must not hide an unannounced write to layer 1, and must keep submission-order CPU writes.
+    std::memset(MEM(address),0,depth.image_size);
+    latte::set_current_submission(2);
+    resources.submission_draw();
+    assert(resources.fill_depth_words(depth,span0,0));
+    resources.depth_words_written(depth,0,0,true);
+    assert(resources.fill_depth_words(depth,span1,0));
+    resources.depth_words_written(depth,0,1,true);
+    assert(resources.fill_depth_words(depth,span0,0));
+    assert(resources.fill_depth_words(depth,span1,0));
+
+    MEM(span1.addr)[128] = 0x55;
+    latte::set_current_submission(3);
+    resources.submission_draw();
+    assert(resources.fill_depth_words(depth,span0,0));
+    assert(MEM(span1.addr)[128] == 0x55);
+    assert(resources.fill_depth_words(depth,span1,0));
+    assert(MEM(span1.addr)[128] == 0);
+    resources.depth_words_written(depth,0,1,true);
+
+    latte::set_current_submission(4);
+    resources.submission_draw();
+    std::fill_n(MEM(span1.addr + 0x100),8,uint8_t(0x77));
+    assert(!resources.fill_depth_words(depth,span1,0));
+    assert(std::all_of(MEM(span1.addr + 0x100),MEM(span1.addr + 0x108),[](uint8_t v) { return v == 0x77; }));
+    assert(MEM(span1.addr + 0x0fc)[0] == 0 && MEM(span1.addr + 0x108)[0] == 0);
+
+    latte::set_current_submission(0);
+    recorder.finish(true);
+}
+
 // The Menu draws a 192x192 Mii mask, then clears a 96x192 face at the same address through a depth alias.
 void depth_clear_replaced_target(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
@@ -13362,6 +13515,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-clear-baseline" || name == "depth-clear-baseline-overlap")
                 depth_clear_baseline(name == "depth-clear-baseline-overlap");
             else if (name == "depth-clear-submission-order") depth_clear_submission_order();
+            else if (name == "layered-depth-reconcile-clear") layered_depth_reconcile_clear();
             else if (name == "depth-copy-shared-page") {
                 depth_copy_shared_page();
                 depth_copy_gpu();
