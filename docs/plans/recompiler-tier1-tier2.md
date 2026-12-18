@@ -83,10 +83,14 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   emitter change only for a passing gate.
 - [x] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
   bitmap, comparison at tracker scans, private host and bundles for three titles.
+- [ ] **2A v2** (worker, Sonnet high). The first probe tested a stricter rule than the proposed
+  bitmap and could not tell which bytes changed (review findings 3, 4 and 9). The rerun
+  evaluates sticky per-policy bitmaps against per-line byte diffs (state dir `2a-v2/`).
 - [x] **Tier 2 counters** (worker, Sonnet). Gather writers by module and handovers per frame,
   host-only.
 - [x] **2B/2C blocker map** (research worker, Sonnet high).
-- [ ] **ABI v4 proposal** (planner), then adversarial review (GPT-6.3 Astra high).
+- [x] **ABI v4 proposal** (planner), then adversarial review (GPT-6.3 Astra high). Blocking
+  findings resolved in the design below.
 - [ ] **Final review** (GPT-6.3 Astra) and final checks.
 
 ## Progress
@@ -98,6 +102,10 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 - 1C probe input: Menu sources with every r1-based store (D-form, `stwu` and `stmw` blocks)
   rewritten to helpers without the gather check. 311,247 static stores changed (207,237 direct,
   104,010 in update and store-multiple blocks). Script `1c/make_probe.py` in the state dir.
+  Menu sources regenerated with the 1C emitter change (`_stack` store helpers for r1 bases)
+  match the probe sources function for function (84,916 functions) once the probe's `_ng`
+  suffix is renamed, and the helper bodies are the same, so the probe's timing applies to the
+  change.
 - **1B result: deferred, not implemented.** Two profiled runs per title (`1b/` in the state dir,
   windows Menu and Splatoon 1200-1499, MK8 2200-2499; MK8 and Splatoon used the older ABI 2
   bundles and host because the shared bundles are ABI 2). Functions that contain paired-single
@@ -125,67 +133,68 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 
 ## 2A flush audit result
 
-**Verdict: a dirty bitmap driven by `dcbf`/`dcbst` (plus `dcbi`, `dcbz` and host marks) would
-miss GPU-visible changes. It cannot replace the write tracker on its own.**
+**Status: the first probe is inconclusive. It measured a stricter rule than the proposed bitmap
+and could not tell which bytes changed, so its misses are an upper bound, not proof that a
+flush-driven bitmap misses consumed bytes. The corrected probe (2A v2) decides.** The current
+write tracker stays in every design until then.
 
-The probe (`2a/flush-probe.patch` in the state dir, 851 lines, not committed) kept a state byte
-per 4 KiB guest page per process: a guest store sets W and clears coverage; a later
-`dcbf`/`dcbst` sets F, `dcbi` sets I, a bounded `SURFACE_SYNC` sets S; host writers set H (DMA
-copy and fill, locked-cache DMA, CP and GPU writebacks, target and stream-out writebacks, FSA
-file reads, publications up to 1 MiB). It also kept a 128-bit mask of stored but unflushed
-32-byte lines per page. `st8`-`st64` (and everything built on them), `stwcx_` and `dcbz_` were
-hooked in `ppc.h`; the emitter emitted a hook for `dcbf`, `dcbst` and `dcbi`. Pages were
-classified at `record_write` and, for confirmed changes, where a texture, render target or
-static geometry hash actually changed. With the probe applied, `check-ppc-diff` still passed
-16,764 checks, and a synthetic test covered store then flush, flush then store, no store, sync,
-host, `dcbi`, page-crossing and `dcbz` cases.
+The first probe (`2a/flush-probe.patch` in the state dir, 851 lines, not committed) kept a
+state byte per 4 KiB guest page per process: a guest store set W and cleared coverage; a later
+`dcbf`/`dcbst` set F, `dcbi` set I, a bounded `SURFACE_SYNC` set S; host writers set H. It also
+kept a 128-bit mask of stored but unflushed 32-byte lines per page, and classified pages at
+`record_write` and where a texture, render target or static geometry hash changed.
+`check-ppc-diff` still passed 16,764 checks with it applied.
 
-Run r3 (Menu 1,500 frames, MK8 2,500, Splatoon 1,500, all exit 0; MK8 missed events were 791,
-800, 799 and 795 over four runs, Splatoon 471 in every run):
+What the review found wrong with it (findings 3, 4 and 9):
+
+- Every store reset the page's coverage. Under the proposed sticky bitmap, "store and flush
+  line A, store line B, consume A" is covered; the probe counted it as a miss.
+- `stwcx.` was recorded before knowing whether it succeeded, and guest hooks ran before the
+  store, so the CP could consume the state between the two. `dcbi` and `dcbz` were recorded but
+  never granted coverage, so the variants that include them were not tested.
+- The render-target consumer counts full-page writes even when the bytes are restored
+  (`runtime/gx2_vk_resources.cpp` 3046-3055), geometry hashes a whole span and blamed every
+  marked page in it, and texture hashes do not say which bytes differed. "Confirmed" did not
+  mean "consumed bytes changed".
+- Host marks excluded publications over 1 MiB, and the final patch marked CP `map()` reads as
+  host writes. Earlier drafts of this section mixed numbers from runs r3 and r4.
+
+Run r3 only (Menu 1,500 frames, MK8 2,500, Splatoon 1,500, exit 0), for the record:
 
 | | `dcbf` | `dcbst` | `dcbi` | `dcbz` | Bounded syncs |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Menu | 35.4M | 7.8M | 20.1M | 11.4M | 206k |
-| MK8 | 64.7M | 6.8M | 18.3M | 60.5M | 240k |
+| MK8 | 64.7M | 6.8M | 18.3M | 60.5M | 241k |
 | Splatoon | 59.8M | 21.8M | 18.0M | 30.6M | 134k |
 
-Confirmed content changes (bytes differed) by what covered the last guest store:
+Hash-changed events by the probe's rule. "No recorded writer" means no recorded store or host
+mark in the sampled state; it does not prove that no guest store happened.
 
-| | Flush | Host mark | Sync only | Missed | No guest store (unattributed) | Missed 4 KiB pages / 64 KiB blocks |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Menu | 184 | 8,849 | 0 | 229 | 1,306 | 6 / 3 |
-| MK8 | 175 | 5,284 | 3 | 799 | 22,358 | 457 / 61 |
-| Splatoon | 4 | 611 | 0 | 471 | 4,846 | 105 / 8 |
+| | Flush | Host mark | Sync only | Page-rule misses (target / texture / geometry) | Line-rule misses | No recorded writer |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Menu | 184 | 8,849 | 0 | 229 (200 / 23 / 6) | 229 | 1,306 |
+| MK8 | 175 | 5,284 | 3 | 799 (545 / 141 / 113) | 751 | 22,358 |
+| Splatoon | 4 | 611 | 0 | 471 (471 / 0 / 0) | 475 | 4,846 |
 
-- MK8 misses are ordinary stores and atomics with no later flush: a reference-count decrement
-  (`lwarx`, `dcbst`, `stwcx.`) whose `dcbst` runs before the store, and heap-object stores on
-  pages that also hold GPU-consumed data (top pages `0x37813000`, `0x37820000`, `0x377E6000`,
-  texture pages near `0x12BE8000`). Hashes are per page, so the probe cannot prove that the
-  unflushed bytes are the consumed bytes; the line-level mask still gives 740 confirmed events.
-- Menu misses are a `dcbz` clear loop and a few stores (6 pages). Splatoon misses are all a
-  `dcbz` clear loop followed by `dcbi` on the same pages. The PowerPC architecture defines `dcbi`
-  as discarding modified lines, in which case the zeros were never meant to reach memory; if
-  Espresso or Cafe OS writes them back instead, the 471 disappear. Unverified on hardware.
-- Changes on pages no guest store touched in the whole run (1,306 Menu, 5,087 MK8, 4,096
-  Splatoon unique pages) outnumber CPU misses. Some are host paths the probe did not hook. Any
-  bitmap design must mark every host writer or keep a fallback.
-- About 95% of raw tracker events are the static-geometry and display-list sync finding the same
-  90 (Menu), 1,500 (MK8) and 220 (Splatoon) pages written about once per frame, almost never
-  with changed bytes. That repeated work is a separate CP cost lead.
-- `SURFACE_SYNC` ranges almost never decide coverage (3 confirmed pages in MK8).
-
-Consequence for Tier 2: drop the flush-driven bitmap. The candidate that would be exact for
-guest writes is a store-driven software dirty map (the probe's W bit: one byte store per guest
-store, no faults, no scans), combined with explicit marks at every host writer and the current
-tracker kept as a verified fallback until coverage is proven. Its guest cost has not been
-measured.
+- Every Splatoon miss and most Menu and MK8 misses are at the render-target consumer, which can
+  report same-value writes, so none of them is shown to be a byte change. Splatoon's are a
+  `dcbz` clear loop followed by `dcbi` on the same pages.
+- The texture misses (Menu 23, MK8 141) did change hashed bytes, but the probe cannot say that
+  the unflushed lines are the changed ones, or that a sticky bitmap would have been clean.
+- Events with no recorded writer are all at render-target and texture consumers. They exceed
+  the misses in every title, so any bitmap design needs a mark at every host writer or a
+  fallback, whatever 2A v2 finds for guest stores.
+- Excluding first scans, the static-geometry and display-list consumers make 94.8% (Menu),
+  55.3% (MK8) and 95.3% (Splatoon) of tracker reports, mostly the same pages every frame with
+  no changed bytes. That repeated scan work is a separate CP cost lead.
 
 ## Tier 2 counters (host-only probe)
 
 A host-only counter patch (`counters/counters-probe.patch` in the state dir, not committed) ran
 once per title with unmodified ABI 3 bundles (shared Menu, private `-O2` MK8 and Splatoon).
 Callers of `ppc_gather_store` were resolved by return address to bundle symbols and then to
-guest modules through the section tables. Per-frame averages over 300-frame windows:
+guest modules through the section tables (sibling tail calls could hide a caller). Per-frame
+averages over 300-frame windows:
 
 | Per frame | Menu | MK8 race | Splatoon |
 | --- | ---: | ---: | ---: |
@@ -197,18 +206,17 @@ guest modules through the section tables. Per-frame averages over 300-frame wind
 | `give` to another core's vehicle | 0 | 0 | 0 |
 | `host_IdlePoll` waits (timed out / notified) | 4.0 / 47.0 | 1.9 / 63.8 | 6.0 / 70.5 |
 
-- Only GX2 writes the pipe in these titles, and it does so about 100,000 times per frame. A
-  fault per gather store would cost about 200 ms/frame, so gather-writing code must keep
-  checked stores. A module split (checked stores only in `gx2.rpl`) matches every observed
-  store, but it is sound only with a fault fallback for code outside GX2, which needs the
-  ABI v4 host handler.
-- No vehicle migrated between cores and no handover crossed cores. Same-core fiber switches
-  cover every handover seen. The hazard of compiler-cached thread-locals on another carrier
-  (F3) can be avoided by keeping a vehicle on its core.
+- Only GX2 writes the pipe in these titles, about 100,000 times per frame. A fault per gather
+  store would cost about 200 ms/frame, and unchecked stores with a fault fallback are unsound
+  (review finding 1, below), so every store that could reach the pipe keeps its check.
+- No vehicle migrated and no handover crossed cores in these windows, but the windows exclude
+  startup, exit and contexts loaded on another core, which the scheduler supports
+  (`runtime/contexts.cpp` 287-293, 380-404). A fiber design must keep migration.
 
-## Tier 2 blocker map (draft, before the 2A audit and the adversarial review)
+## Tier 2 blocker map (draft, corrected after the review)
 
 Read-only research at `704b212`. Line numbers are approximate pointers into that revision.
+Rows changed by the review say so.
 
 ### Facts that reshape the original 2B/2C ideas
 
@@ -220,17 +228,20 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
   are `movabs $0x200000000`: GCC rematerializes the base at almost every access (about 903,000
   `movbe`). A checked register-addressed store adds about five more instructions (`ppc_ea`
   range check and the gather range check).
-- Write protection is per mapping (prototype `views.c` above). Per-core views multiply
-  registration and `PAGEMAP_SCAN` work, which is already the largest CP thread cost.
+- Write protection is per mapping (prototype `views.c` above, rerun by the review). Per-core
+  views multiply registration and `PAGEMAP_SCAN` work, which is already the largest CP thread
+  cost; the three-to-fourfold estimate is not measured.
 - With `--coreinit all`, each guest context already runs on its own host thread (a "vehicle",
   `runtime/contexts.cpp`), one vehicle per core runs at a time, and saves and resumes already use
   `_setjmp`/`_longjmp` on the vehicle's stack. A handover is `give` (notify under `g_lock`) plus
   `park` (condvar wait). The event-driven-waits plan counted 106-144 handovers per frame; at the
-  measured 0.95-1.25 ms/frame that is 7-12 us each, mostly wake latency, which is why a futex
-  alone saved only 0.035-0.06 ms/frame.
+  measured 0.95-1.25 ms/frame that is 7-12 us each, attributed (not measured) mostly to wake
+  latency, which is why a futex alone saved only 0.035-0.06 ms/frame.
 - Idle and wait loops poll guest memory that other cores write without a host notify
-  (`runtime/kernel.cpp` near the 0x0201E100 poll, `host_IdlePoll`'s 5 ms timeout). Fibers keep
-  those timed polls, so they neither cause nor cure the earlier deadlock.
+  (`runtime/kernel.cpp` near the 0x0201E100 poll, `host_IdlePoll`'s 5 ms timeout, `sc_wait`'s
+  10 ms wait). Hypothesis, not shown: fibers that keep those timed polls do not change deadlock
+  exposure. `host_IdlePoll` loops after its timeout and rechecks particular predicates, so the
+  tests in the done criteria must show it.
 
 ### 2B blockers (per-core memfd views, pinned base, trapped gather pipe)
 
@@ -238,27 +249,49 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
 | --- | --- | --- | --- | --- |
 | B1 | Writes through another view are invisible to the tracker | Register and scan every view, or replace userfaultfd tracking | high | host |
 | B2 | Anonymous private reservation per process | `memfd` per process and slot, several shared views, teardown | med | host |
-| B3 | Base is a build constant that the bundle declares (`recomp_abi.h` `mem_base`) | Host-chosen base read from `%gs`, a pinned register or the context | high | ABI |
+| B3 | Base is a build constant that the bundle declares (`recomp_abi.h` `mem_base`) | Host-chosen base from the context, a register or `%gs` | high | ABI |
 | B4 | Host `ppc_mem` and crash fault mapping assume one range | Designate a host view; map faults from every view | low | host |
 | B5 | The per-core page shares page `0xFFFFF000` with host-only copies, used through `core_word` (about 20 sites, `contexts.cpp`) | Private page per view; host reaches core words through its own pointers | med | host |
-| B6 | Migrated vehicles (`ctx.core` rewritten on resume) and `_longjmp` restore a stale pinned register | Reload the base after every resume point, or use `%gs` or the context | high | ABI |
-| B7 | Gather stores are frequent; a fault costs 2.5 us | Keep checked stores in code that writes the pipe; trap only stragglers; async-signal-safe `ppc_gather_store`; x86 and AArch64 store decode | high | ABI and host |
-| B8 | Windows uses `MEM_WRITE_WATCH` and `%gs` is the TEB | Keep Windows on the v3 layout or a software fallback | high | host and bundle variant |
-| B9 | Mods compile against `PPC_MEM_BASE` (`recomp_mod_abi.h`) | Pass the base through the mod host interface; mod ABI bump | med | mod ABI |
+| B6 | Migrated vehicles (`ctx.core` rewritten on resume) and `_longjmp` restore a stale pinned register | Reload the base after every resume point, or use the context or `%gs` | high | ABI |
+| B7 | Gather stores are frequent; a fault costs 2.5 us; the compiler merges and removes plain stores to one address (review finding 1) | Keep every check that analysis cannot exclude; no fault fallback | high | ABI and host |
+| B8 | Windows uses `MEM_WRITE_WATCH` and `%gs` is the TEB (corrected) | A v4-versioned Windows bundle variant with flat constant addressing | high | host and bundle variant |
+| B9 | Mods get `RecompModHost::mem_base` from `bundle.mem_base` (`runtime/mods.cpp` 445), and the host uses `bundle->mem_base` as slot identity when it reclaims a slot (`runtime/core.cpp` 933-953) (corrected) | Pass the process base in `mem_base`; give slots an explicit id; keep renderer release before unmapping | med | host and mod ABI |
 | B10 | Shared memory loses transparent huge pages (`shmem_enabled` is `advise` here, anonymous is `always`) | Measure dTLB misses; `madvise(MADV_HUGEPAGE)` | med | host |
 
 ### 2C blockers (one host thread per core, fiber switches)
 
 | # | Blocker | Change needed | Risk | Scope |
 | --- | --- | --- | --- | --- |
-| F1 | Guest setjmp records are `static __thread` in `ppc.h` and keyed by host frame address | Per-fiber storage reached from the context or swapped on switch; `PPCContext` is size-asserted | high | ABI |
-| F2 | Per-vehicle thread-locals (`tls_vehicle`, `tls_thread`, `tls_waiter`, `tls_host_function`, `gx2.cpp` `tls_recording`, `hle_sock.cpp` `t_last_error` and others) | Move into a fiber struct behind one pointer swapped at each switch | med | host |
-| F3 | A fiber resumed on another carrier sees TLS addresses the compiler cached | No-inline accessors in switching code, or same-core resumes only | high | host |
-| F4 | `g_lock` is a thread-owned mutex held across a handover | Release on the carrier that resumes; drop before cross-carrier wakes | med | host |
+| F1 | Guest setjmp records are `static __thread` in `ppc.h` and keyed by host frame address; `PPCContext` is copied whole (`contexts.cpp` 1199) and by interrupt delivery (corrected) | Keep records with the live host stack; a bundle-exported hook swaps them per fiber, with reset on reuse and overflow cleanup; `PPCContext` unchanged | high | ABI |
+| F2 | Per-vehicle thread-locals: `tls_vehicle`, `tls_thread`, `tls_waiter`, `tls_host_function`, `tls_vehicle_stop`, `tls_holds_g_lock`, `tls_stop`, `tls_unblocked_depth`, `tls_pausable`, `tls_wait_times`, `tls_stub`, `gx2.cpp` `tls_recording`, `hle_sock.cpp` `t_last_error`, process identity, FP rounding state (expanded) | Classify each as per fiber or per carrier; per-fiber state behind one pointer swapped at each switch | med | host |
+| F3 | A fiber resumed on another carrier sees TLS addresses the compiler cached | No-inline accessors in switching code; pinning vehicles to a core is not allowed (corrected: migration is supported today) | high | host |
+| F4 | `g_lock` is a thread-owned mutex held across a handover | Separate designs for same-carrier switches (hand ownership to the resuming fiber) and cross-carrier notifications (drop first) | med | host |
 | F5 | `give` across cores (`start_core`) and carrier lifetime | Per-core carrier with an inbox and futex wake; end carriers at process exit | med | host |
 | F6 | Blocking host calls (`sc_wait` 10 ms, `host_IdlePoll` 5 ms, synchronous FSA I/O under `g_lock`) | Same stall as today; optional I/O offload later | low | host |
 | F7 | HLE-coreinit mode (`threads.cpp`) is one pthread per guest thread throughout | Leave it on pthreads | high | host |
 | F8 | Crash reports and stack-overflow detection identify host stacks | Fiber identity in crash reports; guard pages per fiber stack | low | host |
+| F9 | Exit frees the vehicle and `_longjmp`s to its pthread's stop frame (`contexts.cpp` 1012-1031); a fiber cannot free the stack it runs on (added) | The dying fiber switches to the carrier's scheduler stack, which frees it; pause, stop and waiter checks of `threads.cpp` 864-883 are kept | high | host |
+| F10 | The synthetic swap saved six registers and `%rsp` only; CET shadow stacks, glibc `__longjmp_chk` in fortified builds, alternate signal stacks and unwinding are untested (added) | Switch shadow stacks or refuse fibers when user shadow stacks are on; save FP control per fiber; test each case | high | host |
+
+## Adversarial review (GPT-6.3 Astra, high, at `968c903`)
+
+Recommendation: approve the investigation, defer the ABI v4 rollout. Seven blocking findings,
+three should-fix; the review verified the memory reservation, r1 handling, gather details,
+counter data, 256 MiB vehicle stacks and `views.c`, and ran no title benchmarks or test
+suites. How each finding is resolved in this revision:
+
+| # | Finding | Resolution |
+| --- | --- | --- |
+| 1 | GCC merges or removes unchecked stores to one gather address (two `st32` became one, with a constant or a `%gs` base), so a fault fallback loses commands | Module split and fault fallback dropped; B7 rewritten; checks are removed only where analysis proves exclusion (1C) |
+| 2 | `%gs` pointers cannot be passed to `memcpy`, `memset` or atomics, casts drop the segment, and multi-byte accesses do not wrap | v4 item 1 compares a context base first; `%gs` only with a new access layer and the full differential suite through it |
+| 3 | The probe's confirmed changes include same-value render-target writes | 2A verdict withdrawn; 2A v2 diffs bytes per 32-byte line and counts same-value reports apart |
+| 4 | The probe reset coverage on every store, marked `stwcx.` before success and never used `dcbi`/`dcbz` | 2A v2 evaluates sticky per-policy bitmaps, successful conditional stores only, hooks after the store |
+| 5 | P3 omits the software tracker's protocol and several host writers | P3 rewritten as a complete protocol prototype with the writer list |
+| 6 | Pinning vehicles to a core changes scheduling semantics; the deadlock claim is unproven | Migration required (F3, 2C); deadlock neutrality is a hypothesis with tests |
+| 7 | Fiber ownership, teardown, more TLS, CET and fortified `longjmp` | F1, F2, F9 and F10; 2C rewritten |
+| 8 | B9 wrong; slot identity uses `mem_base`; Windows wording; fixed registers on AArch64 | B8 and B9 corrected; AArch64 uses a context base |
+| 9 | Numbers from r3 and r4 mixed; "95%" wrong for MK8 | 2A section uses r3 only; shares corrected; category renamed |
+| 10 | Probes and done criteria leave major paths untested | P1-P5 and the done criteria expanded |
 
 ## ABI v4 proposal (for approval; nothing here is implemented)
 
@@ -267,79 +300,106 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
 - **Three per-core `memfd` views.** Write protection is per mapping, so the tracker would
   register and scan every view (B1), on top of B2, B5, B6 and B10, while its main payoff, a
   native per-core page, removes one predictable compare on register-addressed accesses.
-- **A flush-driven dirty bitmap.** Not exact (2A): MK8 has unflushed GPU-visible CPU writes and
-  every title has large non-CPU writers.
-- **Trapping every gather store.** About 100,000 gather stores per frame at 2.5 us per fault.
+  Reconsider only if a complete software tracker removes B1.
+- **Trapping gather stores, in all or some code.** About 100,000 gather stores per frame at
+  2.5 us per fault, and the compiler does not keep plain stores to one address separate
+  (finding 1).
+- Not ruled out yet: a flush-driven dirty bitmap. 2A v2 decides.
 
 ### What one ABI v4 bump would contain
 
 Batch every bundle-visible change into one bump, so titles are rebuilt once.
 
-1. **Host-chosen base.** On Linux x86-64, generated code reaches guest memory through `%gs`
-   (`__seg_gs` with a 32-bit address, which wraps like the guest's address arithmetic), set
-   per host thread with `arch_prctl(ARCH_SET_GS)` on every vehicle and on each `ProcessScope`
-   switch. This removes the `movabs` before almost every access (816,640 static instances in
-   the `-O2` Menu library) and makes the base a host choice instead of `recomp_abi.h`
-   `mem_base`. AArch64 uses a pinned register (`-ffixed-x28` and a global register variable)
-   or the context. Windows keeps the v3 layout (`%gs` is the TEB, B8). Mods get the base through
-   the mod host interface (B9).
-2. **Gather checks only where the pipe is written.** At recompile time, stores in `gx2.rpl`
-   (and `tcl.rpl`) keep the range check; every other store has none. The host maps the gather
-   range `PROT_NONE`, and a SIGSEGV handler emulates any straggler store (decoding the store
-   forms the bundle compiler emits, x86-64 and AArch64), counts it and logs the first one per
-   function. On the three titles the count must be zero (100% of observed gather stores are in
-   GX2). `ppc_gather_store` becomes async-signal-safe for that path.
-3. **Guest setjmp records per context.** Move the bundle's `static __thread` jump records
-   (`ppc.h`) into storage reached from `PPCContext` (or swapped by an exported hook), so that
-   several vehicles can share one host thread (F1). The context layout and its size assertions
-   change.
-4. **Optional, decided by probe P3: store-driven dirty map.** Each guest store also writes one
-   byte per 4 KiB page into a host-owned map (the 2A probe's W bit).
+1. **Host-chosen base, context base first.** P1 compares three forms on the same Menu build:
+   today's constant, a base the host supplies through the context (or one bundle global it
+   sets), and `%gs` on Linux x86-64. The context form needs no new access layer and works on
+   every platform; it is the default unless `%gs` wins P1 by the win rule. `%gs` needs its own
+   access layer: the 32-bit effective address computed before conversion, unaligned load and
+   store primitives that do not use `memcpy` or `memset` on segment pointers, atomics through a
+   flat pointer, the wrap at the 4 GiB edge defined to match v3, and ownership of the GS base
+   on every thread entry, process switch and callback (`ARCH_SET_GS`, or `WRGSBASE` when
+   `HWCAP2_FSGSBASE` says the kernel enabled it, skipping redundant changes). AArch64 uses the
+   context form; a fixed register needs proven entry and callback trampolines first. Windows
+   gets a v4-versioned bundle variant with flat constant addressing (B8). Mods keep
+   `RecompModHost::mem_base`, set to the process base, and slots get an explicit id (B9).
+2. **Jump-state hook.** The bundle exports functions that switch its `static __thread` guest
+   jump records (`ppc.h`) to per-fiber storage kept with that fiber's host stack, with reset on
+   reuse and cleanup of overflow storage, so several fibers can share one carrier (F1).
+   `PPCContext` does not change.
+3. **Optional, decided by P3: store-driven dirty map.** Only if P3 shows a complete and exact
+   protocol at a total cost below today's tracker.
+
+Gather checks stay as in v3. Static pruning where the address provably excludes the pipe (1C,
+r1 stores) needs no ABI change.
 
 ### Host-only work after the bump (no further ABI change)
 
 - **2C fibers.** One carrier thread per core; each vehicle becomes a fiber with its own guarded
   stack (today 256 MiB pthread stacks); `give`/`park` become a user-space switch on the same
-  carrier. Per-vehicle thread-locals move into a fiber struct behind one pointer (F2), `g_lock`
-  ownership is handed to the resuming fiber (F4), and vehicles stay on their core (0
-  migrations observed), which avoids F3. Cross-core `give` (none observed per frame, but
-  `start_core` uses it) goes through a per-carrier inbox with a futex wake (F5). The
-  HLE-coreinit mode stays on pthreads (F7). Target: most of the 106-144 handovers per frame at
-  7-12 us each become switches of tens of nanoseconds (synthetic register swap 7 ns).
-- **Software write tracking.** If P3 passes, the CP reads the store-driven map at its existing
-  sync points instead of `PAGEMAP_SCAN`; every host writer marks the map explicitly; the
-  userfaultfd tracker stays available as a checked fallback (both run and must agree in a debug
-  mode) until the unattributed non-CPU changes in 2A are all explained.
+  carrier. Fibers belong to the process, not to a carrier: a context saved on one core and
+  loaded on another resumes on the other carrier, through no-inline TLS accessors (F3).
+  Per-vehicle state moves into a fiber struct (F2); `g_lock` handling differs for same-carrier
+  switches and cross-carrier notifications (F4); cross-core `give` goes through a per-carrier
+  inbox with a futex wake (F5); exit runs on the carrier's scheduler stack (F9); CET, fortified
+  `longjmp` and FP control are handled or refused at startup (F10). The HLE-coreinit mode stays
+  on pthreads (F7). Expected gain: most of the 106-144 handovers per frame at 7-12 us each
+  become user-space switches. The 7 ns register swap is a microbenchmark of a smaller operation
+  than a real switch.
+- **Software write tracking.** Only if P3 passes: the CP reads the store-driven map at its
+  sync points instead of `PAGEMAP_SCAN`, every host writer marks it explicitly, and the
+  userfaultfd tracker stays as a fallback that must agree in a debug mode, and stays for writers
+  the host does not control.
 
 ### Probes before any ABI v4 code (each a patch outside the repo, Menu first, then MK8 and Splatoon)
 
-- **P1 base:** Menu built with `MEM` through `__seg_gs` and a private host that sets the `%gs`
-  base on vehicles; five paired rounds against the same build with the constant base.
-- **P2 per-core accesses:** count register-addressed accesses that reach `0xFFFFFF00` and above
-  per frame (the `ppc_ea` slow path). Near zero would allow a fault-based per-core page later;
+- **P1 base:** the same Menu build with a constant, a context and a `%gs` base; five paired
+  rounds each against the constant; `.text` size, dynamic instruction count and the number of
+  actual GS base changes per frame. The `%gs` variant must pass the full differential suite
+  through its access layer before it is timed.
+- **P2 per-core page:** count accesses per frame to the whole top 4 KiB page, split into
+  register-addressed accesses at `0xFFFFFF00` and above, absolute accesses and the host's core
+  copies at `0xFFFFFC00`-`0xFFFFFEFF`. Near zero would allow a fault-based per-core page later;
   otherwise the compare stays.
-- **P3 dirty map cost:** Menu with one extra byte store per guest store into a host map; five
-  paired rounds. Compare the guest cost with the CP thread's `PAGEMAP_SCAN` time on the same
-  workload (1.5-2.5 ms/frame on `main`; see the `perf/pagemap-scan` results).
-- **P4 fiber handover:** a host branch that replaces same-core `give`/`park` with a register and
-  stack swap, run with probe bundles whose `ppc.h` exports a hook to swap their jump records;
-  measure handover cost per frame and frame pacing on the three titles.
+- **P3 software tracker:** a complete producer and consumer protocol, not a byte store alone:
+  page-crossing writes, atomic publication and consumption, concurrent writers, independent
+  watchers, rearming before validating untouched bytes (`gx2_vk_resources.cpp` 1854-1862),
+  renderer retirement and map scanning, with marks at every host writer (DMA copy and fill,
+  locked-cache DMA, gather destination writes in `kernel.cpp` 1163-1178, HLE
+  `memcpy`/`memmove`/`memset` in `coreinit.cpp` 80-84, IOSU IPC copybacks in `iosu_ipc.cpp`
+  597-600, FSA reads, renderer writebacks, mod callbacks), `dcbz` and successful conditional
+  stores. Pass: observer-visible results equal the userfaultfd tracker's under forced race
+  interleavings and on the three titles; total cost (guest marks, CP consumption and
+  whole-process CPU) below today's.
+- **P4 fiber handover:** a host branch that replaces `give`/`park` with fiber switches, using
+  probe bundles with the jump-state hook; measure handover CPU per frame, wake-to-run latency,
+  frame pacing and scheduler progress separately, with migrations forced in a test mode.
+- **P5 gather streams:** a command-stream differential (byte-identical pipe contents and
+  pipe pointer behaviour against v3) with repeated addresses, mixed widths, overflow, display
+  lists, gather writes outside GX2, patched code and homebrew. Required before any change to
+  gather checks beyond proven exclusions; existing crash handling (`platform_posix.cpp`
+  179-200) stays intact, and logging stays outside signal handlers.
 
 ### Done criteria for the ABI v4 scope (proposed)
 
-1. `RECOMP_ABI_VERSION` is bumped once; a v3 bundle on a v4 host (and the reverse) is refused
-   with a clear message; Windows still builds and runs v3-layout bundles.
-2. `make test-core` passes (16,764 PPC checks) on x86-64 at every level and on AArch64; new
-   synthetic tests cover `%gs`-based access with address wrap, the gather straggler handler
-   (each store width, both architectures), jump records shared by two vehicles on one thread,
-   and the per-core page.
-3. Menu, MK8 and Splatoon reach their benchmark frames with zero trapped gather stores and draw
-   counts matching v3; the user checks frames visually (**manual (user)**).
-4. Paired guest CPU (five rounds, Tier 1 protocol) improves on all three titles, and the CP
+1. `RECOMP_ABI_VERSION` is bumped once; a v3 bundle on a v4 host and the reverse are refused
+   with a clear message, also when `RTLD_NOW` symbol resolution would fail before the version
+   check; Windows builds and runs its v4 flat-addressing variant.
+2. `make test-core` passes (16,764 PPC checks) on x86-64 at every level and on AArch64, with
+   the differential suite run through each base form that ships; new synthetic tests cover
+   address wrap and unaligned and atomic accesses through the shipped base, jump records of two
+   fibers on one carrier, and the per-core page.
+3. Runtime tests beyond `test-core` (which does not cover the runtime, `Makefile` 39-41, and
+   whose differential test overrides the memory base): host and mods (`mem_base`), IOSU,
+   several processes, slot reuse, frame-ahead readback retirement, Windows and AArch64.
+4. Menu, MK8 and Splatoon reach their benchmark frames with draw counts and gather command
+   streams matching v3; the user checks frames visually (**manual (user)**).
+5. Paired guest CPU (five rounds, Tier 1 protocol) improves on all three titles, and the CP
    thread and whole-process CPU do not regress; each probe's predicted gain is reported next
    to the measured one.
-5. 2C lands only if handover CPU per frame drops by at least half with no new deadlock in five
-   runs per title, including cross-core idle loads.
+6. 2C lands only if handover CPU per frame drops by at least half, five runs per title show no
+   deadlock or progress regression, and forced migration, affinity change, interrupt, startup,
+   exit, CET and fortified-build tests pass (or the mode is refused at startup where they
+   cannot).
 
 ## Friction
 
@@ -361,6 +421,10 @@ Batch every bundle-visible change into one bump, so titles are rebuilt once.
   times while it waited on background jobs. A trailing `tail` on several files made a bundle
   job report failure although all three bundles built. Lock contention cost tens of minutes per
   queued job across four host rebuilds and twelve runs.
+- The planner's 2A brief described per-page store and flush state instead of the sticky bitmap
+  it meant to test, and the planner wrote the verdict from a summary that mixed two probe
+  revisions; the review caught both, and the probe had to be rerun. Briefs for probes of a
+  proposed mechanism should state its exact rule, and each table should name its run.
 
 ## Later
 
