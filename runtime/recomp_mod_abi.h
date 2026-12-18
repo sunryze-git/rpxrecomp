@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define RECOMP_MOD_ABI_VERSION 1u
+#define RECOMP_MOD_ABI_VERSION 2u
 
 typedef void (*RecompModVblankCallback)(uint64_t frame, void *user);
 
@@ -34,6 +34,11 @@ typedef struct RecompModHost {
     // persist until shutdown.
     bool (*register_vblank_callback)(void *host_ctx, RecompModVblankCallback fn, void *user);
     void (*log)(void *host_ctx, const char *message);
+    // Install while guest execution is quiescent. If supplied, out_orig receives
+    // the previous function for chaining. Failed init rolls back its installs,
+    // and session shutdown restores the bundle originals.
+    bool (*install_hook)(void *host_ctx, uint32_t addr, ppc_func_t *replacement,
+                         ppc_func_t **out_orig);
 } RecompModHost;
 
 #if defined(RECOMP_MOD_HOST)

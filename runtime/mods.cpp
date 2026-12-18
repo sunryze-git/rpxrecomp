@@ -340,6 +340,11 @@ struct Session::State {
   std::vector<decltype(&recomp_mod_shutdown)> shutdowns;
   std::mutex lock;
   std::vector<std::pair<RecompModVblankCallback, void *>> callbacks;
+  struct InstalledHook {
+    const RecompHook *entry;
+    ppc_func_t *previous;
+  };
+  std::vector<InstalledHook> installed;
   bool stopped = false;
   size_t dispatches = 0;
   bool initializing = false;
@@ -428,6 +433,26 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
       [](void *, const char *message) {
         if (message)
           std::fprintf(stderr, "mods: %s\n", message);
+      },
+      [](void *ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig) {
+        auto session = static_cast<Session *>(ctx);
+        if (!session || !session->state)
+          return false;
+        auto &s = *session->state;
+        std::lock_guard lock(s.lock);
+        const auto &b = s.bundle;
+        if (s.stopped || !replacement || !b.hooks || !b.hook_count)
+          return false;
+        const auto end = b.hooks + b.hook_count;
+        auto entry = std::lower_bound(b.hooks, end, addr,
+            [](const RecompHook &hook, uint32_t value) { return hook.addr < value; });
+        if (entry == end || entry->addr != addr || !entry->slot || !entry->orig)
+          return false;
+        s.installed.push_back({entry, *entry->slot});
+        if (out_orig)
+          *out_orig = *entry->slot;
+        *entry->slot = replacement;
+        return true;
       }};
 
   if (!guest_clock::refresh_hz_from_env()) {
@@ -453,6 +478,7 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
     // Publish a plugin's requests only if it accepts the host ABI.
     std::unique_lock lock(s.lock);
     const auto before = s.callbacks.size();
+    const auto hooks_before = s.installed.size();
     s.initializing = true;
     s.pending_hz.reset();
     lock.unlock();
@@ -461,6 +487,11 @@ void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
     s.initializing = false;
     if (!accepted) {
       s.callbacks.resize(before);
+      while (s.installed.size() > hooks_before) {
+        auto &hook = s.installed.back();
+        *hook.entry->slot = hook.previous;
+        s.installed.pop_back();
+      }
       std::fprintf(stderr, "mods: %s rejected initialization\n", mod.plugin_path.c_str());
       continue;
     }
@@ -505,6 +536,9 @@ void Session::shutdown() {
       return;
     state->stopped = true;
     state->callbacks.clear();
+    for (const auto &hook : state->installed)
+      *hook.entry->slot = hook.entry->orig;
+    state->installed.clear();
     refresh(this, false);
     // A callback may itself trigger process exit. Let the last dispatch
     // finish before plugins free their callback data, without blocking exit.

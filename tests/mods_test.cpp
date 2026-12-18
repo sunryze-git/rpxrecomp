@@ -3,6 +3,17 @@
 
 static const RecompModHost *api;
 
+static ppc_func_t *first_orig, *second_orig;
+static void first_hook(PPCContext *c) {
+  first_orig(c);
+  c->r[3] = c->r[3] * 10 + 2;
+}
+static void second_hook(PPCContext *c) {
+  second_orig(c);
+  c->r[3] = c->r[3] * 10 + 3;
+}
+static void rejected_hook(PPCContext *c) { c->r[3] = 999; }
+
 static void tick(uint64_t frame, void *user) {
   uint8_t byte = (uint8_t)frame;
   api->write_mem(user, 18, &byte, 1);
@@ -15,13 +26,36 @@ bool recomp_mod_init(const RecompModHost *host) {
   void *ctx = host->host_ctx;
   uint8_t byte = 0;
   PPCContext c = {0};
+  if (host->abi_version != RECOMP_MOD_ABI_VERSION || host->struct_size < sizeof(*host))
+    return false;
+  if (host->title_id == 789) {
+    uint8_t *step = (uint8_t *)(uintptr_t)host->mem_base;
+    if (host->install_hook(ctx, 260, first_hook, NULL) ||
+        host->install_hook(ctx, 256, NULL, NULL) ||
+        host->install_hook(NULL, 256, first_hook, NULL))
+      return false;
+    switch (*step) {
+    case 0:
+      if (!host->install_hook(ctx, 256, first_hook, &first_orig))
+        return false;
+      break;
+    case 1:
+      if (host->install_hook(ctx, 256, rejected_hook, NULL))
+        ++*step;
+      return false;
+    default:
+      if (!host->install_hook(ctx, 256, second_hook, &second_orig))
+        return false;
+    }
+    ++*step;
+    return true;
+  }
   if (host->title_id == 456) {
     host->register_vblank_callback(ctx, tick, ctx);
     host->set_refresh_hz(ctx, 240);
     return false;
   }
-  if (host->abi_version != 1 || host->struct_size < sizeof(*host) ||
-      host->title_id != 123 || !host->mem_base ||
+  if (host->title_id != 123 || !host->mem_base ||
       !host->read_mem(ctx, 16, &byte, 1) || byte != 42 ||
       ((uint8_t *)(uintptr_t)host->mem_base)[16] != 42 ||
       host->read_mem(ctx, 15, &byte, 1) || host->write_mem(ctx, 24, &byte, 1) ||
@@ -36,6 +70,11 @@ bool recomp_mod_init(const RecompModHost *host) {
 }
 
 void recomp_mod_shutdown(void) {
+  if (api->title_id == 789) {
+    if (api->install_hook(api->host_ctx, 256, rejected_hook, NULL))
+      *(uint8_t *)(uintptr_t)api->mem_base = 255;
+    return;
+  }
   uint8_t byte = 99;
   api->write_mem(api->host_ctx, 19, &byte, 1);
 }
@@ -72,6 +111,37 @@ static void set_mods_dir(const char *value) {
   else
     unsetenv("RECOMP_MODS_DIR");
 #endif
+}
+
+static void original(PPCContext *c) { c->r[3] = 1; }
+static ppc_func_t *slot = original;
+static void wrapper(PPCContext *c) { slot(c); }
+
+static void test_hooks(const fs::path &plugin) {
+  const RecompHook hook{256, original, &slot};
+  uint8_t step = 0;
+  RecompBundle bundle{};
+  bundle.title_id = 789;
+  bundle.mem_base = (uintptr_t)&step;
+  bundle.hooks = &hook;
+  bundle.hook_count = 1;
+  mods::Mod mod;
+  mod.plugin_path = plugin.string();
+  mods::Session session;
+  // Each mod loads the same fixture with a distinct role. The middle one rejects init.
+  for (unsigned count = 1; count <= 3; ++count) {
+    step = 0;
+    session.activate_for_bundle(bundle, &step, nullptr, 0, 0,
+                                std::vector<mods::Mod>(count, mod));
+    CHECK(step == count);
+    PPCContext c{};
+    wrapper(&c);
+    CHECK(c.r[3] == (count == 3 ? 123 : 12));
+    session.shutdown();
+    CHECK(step == count && slot == original);
+    wrapper(&c);
+    CHECK(c.r[3] == 1);
+  }
 }
 
 static void test_session(const fs::path &plugin) {
@@ -136,6 +206,7 @@ static void test_session(const fs::path &plugin) {
 }
 
 int main(int, char **argv) {
+  test_hooks(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   test_session(fs::absolute(argv[0]).parent_path() / "test_mod_plugin.so");
   auto root = fs::temp_directory_path() / "rpxrecomp-mods-test";
   std::error_code ec;
