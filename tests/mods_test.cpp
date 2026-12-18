@@ -227,6 +227,11 @@ enabled = true
 priority = -2
 refresh_hz = 60
 plugin = "bin/plugin.dll"
+patches = ["patches.txt", "extra/more.txt"]
+code_hooks = ["0x02002000", "02001000"]
+[code_hooks]
+0x02001000 = same
+02003000 = third
 [data_patches]
 0x1000 = u8:255
 0x1001 = u16:0x1234
@@ -246,6 +251,10 @@ plugin = "bin/plugin.dll"
         m.refresh_hz == 60);
   CHECK(m.title_ids.size() == 2 &&
         m.plugin_path == (moddir / "bin/plugin.dll").string());
+  CHECK(m.patches == (std::vector<std::string>{
+                         (moddir / "patches.txt").string(),
+                         (moddir / "extra" / "more.txt").string()}));
+  CHECK(m.code_hooks == (std::vector<uint32_t>{0x02001000, 0x02002000, 0x02003000}));
   CHECK(m.data_patches.size() == 6);
   if (m.data_patches.size() == 6) {
     CHECK(m.data_patches[0].bytes == std::vector<uint8_t>{0xff});
@@ -258,6 +267,15 @@ plugin = "bin/plugin.dll"
   write(root / "bad" / "mod.toml", "[mod]\nplugin = \"../escape.dll\"\n");
   CHECK(!mods::parse_manifest((root / "bad/mod.toml").string(),
                               (root / "bad").string(), m, error));
+  for (const char *bad : {"patches = ../escape", "patches = /absolute",
+                          "patches = [a,,b]", "patches = [a,]", "patches = \"\"",
+                          "patches = C:\\escape", "patches = a\\..\\escape",
+                          "code_hooks = -1", "code_hooks = 100000000",
+                          "[code_hooks]\nxyz = hook", "[code_hooks]\n123 = \"\""}) {
+    write(root / "bad/mod.toml", std::string("[mod]\n") + bad);
+    CHECK(!mods::parse_manifest((root / "bad/mod.toml").string(),
+                                (root / "bad").string(), m, error));
+  }
   write(root / "invalid" / "mod.toml", "[data_patches]\nxyz = nope\n");
   CHECK(!mods::parse_manifest((root / "invalid/mod.toml").string(),
                               (root / "invalid").string(), m, error));
@@ -265,6 +283,14 @@ plugin = "bin/plugin.dll"
         "[mod]\npriority = -2\ntitle_ids = 0005000012345678\n");
   write(root / "gamma" / "mod.toml", "[mod]\npriority = 1\n");
   write(root / "disabled" / "mod.toml", "[mod]\nenabled = false\n");
+  fs::create_directories(root / "disabled/content");
+  std::vector<std::string> warnings;
+  auto all = mods::discover_all_mods(root.string(), &warnings);
+  CHECK(warnings.size() == 2);
+  CHECK(all.size() == 4 && all[0].id == "alpha" && all[1].id == "beta" &&
+        all[2].id == "disabled" && !all[2].enabled &&
+        all[2].content_dir == (root / "disabled/content").string() &&
+        all[3].id == "gamma");
   auto found = mods::discover_mods(root.string(), 0x0005000012345678ULL);
   CHECK(found.size() == 2 && found[0].id == "alpha" && found[1].id == "beta");
   CHECK(mods::default_mods_dir("/nand") == "/nand/mods");

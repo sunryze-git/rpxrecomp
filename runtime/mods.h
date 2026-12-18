@@ -16,11 +16,15 @@ struct Mod {
   bool enabled = true;
   int32_t priority = 0;
   uint32_t refresh_hz = 0;
+  std::vector<std::string> patches;
+  std::vector<uint32_t> code_hooks;
   std::vector<DataPatch> data_patches;
 };
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
                     std::string &error);
 std::string default_mods_dir(const std::string &nand_root);
+std::vector<Mod> discover_all_mods(const std::string &mods_root,
+                                   std::vector<std::string> *warnings = nullptr);
 std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id);
 
 bool range_in_sections(const RecompSection *sections, uint32_t count,

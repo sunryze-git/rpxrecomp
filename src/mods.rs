@@ -1,0 +1,314 @@
+//! Code mods selected at recompile time. Keep in sync with runtime/mods.cpp.
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default)]
+pub struct Mod {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub title_ids: Vec<u64>,
+    pub refresh_hz: u32,
+    pub plugin_path: Option<PathBuf>,
+    pub patches: Vec<PathBuf>,
+    pub code_hooks: Vec<u32>,
+}
+
+fn uncomment(line: &str) -> &str {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => return &line[..i],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    for q in ['"', '\''] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    s
+}
+
+fn hex_digits(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
+
+fn address(s: &str) -> Result<u32, String> {
+    let digits = hex_digits(s);
+    if digits.bytes().all(|c| c.is_ascii_hexdigit())
+        && let Ok(addr) = u32::from_str_radix(digits, 16)
+    {
+        return Ok(addr);
+    }
+    Err(format!("invalid address {s:?}"))
+}
+
+fn unsigned(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let digits = hex_digits(s);
+    u32::from_str_radix(digits, if digits == s { 10 } else { 16 }).ok()
+}
+
+fn valid_patch(value: &str) -> bool {
+    for (prefix, max) in [("u8:", 255), ("u16:", 65535), ("u32:", u32::MAX)] {
+        if let Some(s) = value.strip_prefix(prefix) {
+            return unsigned(s).is_some_and(|n| n <= max);
+        }
+    }
+    if let Some(s) = value.strip_prefix("f32:") {
+        let s = s.trim();
+        return s.parse::<f32>().is_ok_and(|v| {
+            !v.is_infinite()
+                || matches!(
+                    s.trim_start_matches(['+', '-'])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "inf" | "infinity"
+                )
+        });
+    }
+    let mut count = 0;
+    for c in unquote(value).bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if !c.is_ascii_hexdigit() {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0 && count % 2 == 0
+}
+
+fn mod_path(dir: &Path, s: &str) -> Result<PathBuf, String> {
+    let s = s.replace('\\', "/");
+    if s.is_empty()
+        || s.starts_with('/')
+        || s.contains([':', '\0'])
+        || s.split('/').any(|part| part == "..")
+    {
+        return Err(format!("invalid mod path {s:?}"));
+    }
+    Ok(dir.join(Path::new(&s).components().collect::<PathBuf>()))
+}
+
+fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
+    let id = dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut m = Mod {
+        name: id.clone(),
+        id,
+        enabled: true,
+        ..Mod::default()
+    };
+    let mut section = "";
+    for (i, raw) in source.lines().enumerate() {
+        let line = uncomment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = name.trim();
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("invalid line {}", i + 1))?;
+        let (key, value) = (key.trim(), value.trim());
+        let invalid = || format!("invalid {key} at line {}", i + 1);
+        match section {
+            "code_hooks" => {
+                if unquote(value).trim().is_empty() {
+                    return Err(invalid());
+                }
+                m.code_hooks.push(address(key)?);
+            }
+            "data_patches" => {
+                address(key)?;
+                if !valid_patch(value) {
+                    return Err(invalid());
+                }
+            }
+            "mod" => match key {
+                "name" => m.name = unquote(value).into(),
+                "priority" => m.priority = value.parse().map_err(|_| invalid())?,
+                "enabled" => m.enabled = value.parse().map_err(|_| invalid())?,
+                "refresh_hz" => m.refresh_hz = unsigned(value).ok_or_else(invalid)?,
+                "plugin" => m.plugin_path = Some(mod_path(dir, unquote(value))?),
+                "title_ids" | "patches" | "code_hooks" => {
+                    let list = if value.starts_with('[') || value.ends_with(']') {
+                        value
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .ok_or_else(invalid)?
+                    } else {
+                        value
+                    };
+                    if key == "title_ids" {
+                        for item in list.split_terminator(',') {
+                            let digits = hex_digits(unquote(item));
+                            if digits.len() != 16 {
+                                return Err(invalid());
+                            }
+                            m.title_ids
+                                .push(u64::from_str_radix(digits, 16).map_err(|_| invalid())?);
+                        }
+                    } else {
+                        for item in list.split(',').map(unquote) {
+                            if key == "patches" {
+                                m.patches.push(mod_path(dir, item)?);
+                            } else {
+                                m.code_hooks.push(address(item)?);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    m.code_hooks.sort_unstable();
+    m.code_hooks.dedup();
+    Ok(m)
+}
+
+/// A zero title ID selects all enabled mods, as in the runtime.
+pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut mods = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let path = dir.join("mod.toml");
+        if !path.is_file() {
+            continue;
+        }
+        match fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_manifest(&dir, &s))
+        {
+            Ok(m) if m.enabled && (title_id == 0 || m.title_ids.contains(&title_id)) => {
+                mods.push(m)
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("mods: skipping {}: {e}", path.display()),
+        }
+    }
+    mods.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    mods
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_code_mod_and_validates_runtime_fields() {
+        let dir = Path::new("mods/alpha");
+        let m = parse_manifest(
+            dir,
+            r#"[mod]
+name="Alpha #1" # comment
+priority=-2
+refresh_hz=0x3c
+title_ids=["0x0005000012345678","0005000012345679"]
+plugin='bin/plugin.so'
+patches=["patches.txt","extra/more.txt"]
+code_hooks="0x02002000", "02001000"
+[code_hooks]
+02001000=same
+0x02003000=third
+[data_patches]
+1000=u8:255
+1001=u16:0x1234
+1003=u32:305419896
+1007=f32:1.0
+100b="3f 80 00 00""#,
+        )
+        .unwrap();
+        assert_eq!(m.name, "Alpha #1");
+        assert_eq!(m.refresh_hz, 60);
+        assert_eq!(m.priority, -2);
+        assert_eq!(m.title_ids, [0x0005000012345678, 0x0005000012345679]);
+        assert_eq!(m.plugin_path, Some(dir.join("bin/plugin.so")));
+        assert_eq!(
+            m.patches,
+            [dir.join("patches.txt"), dir.join("extra/more.txt")]
+        );
+        assert_eq!(m.code_hooks, [0x02001000, 0x02002000, 0x02003000]);
+    }
+
+    #[test]
+    fn rejects_invalid_manifests() {
+        for field in [
+            "plugin=../escape",
+            "patches=/absolute",
+            "patches=[a,../b]",
+            r"patches=a\..\b",
+            r"patches=C:\escape",
+            "patches=[a,]",
+            "patches=[a,,b]",
+            "patches=''",
+            "code_hooks=-1",
+            "code_hooks=100000000",
+            "[code_hooks]\nxyz=a",
+            "[code_hooks]\n123=''",
+            "enabled=1",
+            "title_ids=1234",
+            "priority=2147483648",
+            "refresh_hz=-1",
+            "[data_patches]\n123=u8:256",
+            "[data_patches]\n123=ABC",
+            "[data_patches]\nxyz=00",
+        ] {
+            assert!(
+                parse_manifest(Path::new("mod"), &format!("[mod]\n{field}")).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_filters_and_orders_by_priority_then_directory() {
+        let root = std::env::temp_dir().join(format!("rpx-mod-discovery-{}", std::process::id()));
+        for (id, field) in [
+            ("b", ""),
+            ("a", ""),
+            ("z", "priority=-1"),
+            ("off", "enabled=false"),
+            ("bad", "patches=../x"),
+            ("other", ""),
+        ] {
+            let dir = root.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let title = if id == "other" { 2 } else { 1 };
+            fs::write(
+                dir.join("mod.toml"),
+                format!("[mod]\ntitle_ids={title:016x}\n{field}"),
+            )
+            .unwrap();
+        }
+        let found = discover_for_title(&root, 1);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["z", "a", "b"]
+        );
+    }
+}

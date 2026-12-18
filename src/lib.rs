@@ -6,6 +6,7 @@ pub mod cemu_patch;
 pub mod emit;
 mod exception;
 pub mod iosu;
+pub mod mods;
 pub mod nand;
 pub mod output;
 pub mod overrides;

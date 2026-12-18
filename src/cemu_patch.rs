@@ -5,11 +5,15 @@ use std::collections::HashMap;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
-pub struct Patch(Vec<Group>);
+pub struct Patch {
+    presets: HashMap<String, String>,
+    groups: Vec<Group>,
+}
 
 #[derive(Default)]
 struct Group {
     name: String,
+    presets: HashMap<String, String>,
     checksums: Vec<u32>,
     lines: Vec<(usize, String)>,
 }
@@ -43,6 +47,7 @@ fn hex(s: &str) -> Option<u32> {
 impl Patch {
     pub fn parse(source: &str) -> Result<Self> {
         let mut groups = Vec::new();
+        let mut presets = HashMap::new();
         for (i, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = uncomment(raw).trim();
             let n = i + 1;
@@ -62,6 +67,20 @@ impl Patch {
                 });
                 continue;
             }
+            if let Some((key, value)) = line.split_once('=')
+                && let Some(name) = key.trim().strip_prefix('$')
+                && identifier(name)
+            {
+                let vars = groups.last_mut().map_or(&mut presets, |g| &mut g.presets);
+                if value.trim().is_empty()
+                    || vars
+                        .insert(key.trim().into(), value.trim().into())
+                        .is_some()
+                {
+                    return Err(format!("line {n}: invalid or duplicate preset {key}"));
+                }
+                continue;
+            }
             let group = groups
                 .last_mut()
                 .ok_or_else(|| format!("line {n}: expected [group]"))?;
@@ -78,11 +97,11 @@ impl Patch {
             }
         }
         for g in &groups {
-            if g.checksums.is_empty() && g.lines.iter().any(|(_, s)| !s.starts_with('$')) {
+            if g.checksums.is_empty() && !g.lines.is_empty() {
                 return Err(format!("[{}] missing moduleMatches", g.name));
             }
         }
-        Ok(Self(groups))
+        Ok(Self { groups, presets })
     }
 
     /// All modules share an address space, including caves from earlier patch files.
@@ -97,8 +116,15 @@ impl Patch {
         let mut applied = Vec::new();
         for index in 0..modules.len() {
             let checksum = modules[index].1.patch_checksum;
-            for group in self.0.iter().filter(|g| g.checksums.contains(&checksum)) {
+            for group in self
+                .groups
+                .iter()
+                .filter(|g| g.checksums.contains(&checksum))
+            {
                 let mut layout = Layout::default();
+                for (name, value) in self.presets.iter().chain(&group.presets) {
+                    layout.symbols.vars.insert(name, value);
+                }
                 for (n, line) in &group.lines {
                     layout.line(line, *n, end).map_err(|e| {
                         format!("{} [{}] line {n}: {e}", modules[index].0, group.name)
@@ -197,15 +223,6 @@ impl<'a> Layout<'a> {
                 });
                 return Ok(());
             }
-            if let Some(var) = key.strip_prefix('$') {
-                if !identifier(var)
-                    || value.is_empty()
-                    || self.symbols.vars.insert(key, value).is_some()
-                {
-                    return Err(format!("invalid or duplicate preset {key}"));
-                }
-                return Ok(());
-            }
             explicit = Some(self.symbols.address(key)?);
             text = value;
         }
@@ -223,7 +240,7 @@ impl<'a> Layout<'a> {
             ".byte" => 1,
             ".short" => 2,
             ".double" => 8,
-            ".string" => u32::try_from(string(self.symbols.sub(value))?.len())
+            ".string" => u32::try_from(string(self.symbols.sub(value)?)?.len())
                 .map_err(|_| "string too long")?,
             _ => 4,
         };
@@ -246,8 +263,14 @@ struct Symbols<'a> {
 }
 
 impl Symbols<'_> {
-    fn sub<'a>(&'a self, s: &'a str) -> &'a str {
-        self.vars.get(s).copied().unwrap_or(s)
+    fn sub<'a>(&'a self, mut s: &'a str) -> Result<&'a str> {
+        for _ in 0..=self.vars.len() {
+            let Some(&next) = self.vars.get(s) else {
+                return Ok(s);
+            };
+            s = next;
+        }
+        Err(format!("preset cycle at {s}"))
     }
 
     fn address(&self, s: &str) -> Result<u32> {
@@ -255,47 +278,177 @@ impl Symbols<'_> {
     }
 
     fn number(&self, s: &str) -> Result<i64> {
-        let mut total = 0i64;
-        let mut rest = s.trim();
-        loop {
-            let negative = rest.starts_with('-');
-            rest = rest.strip_prefix(['+', '-']).unwrap_or(rest).trim_start();
-            let i = rest.find(['+', '-']).unwrap_or(rest.len());
-            let atom = rest[..i].trim();
-            let (name, suffix) = atom.split_once('@').unwrap_or((atom, ""));
-            let value = self.sub(name);
-            let v = if let Some(addr) = self.labels.get(value) {
-                i64::from(*addr)
-            } else if value.starts_with("0x") || value.starts_with("0X") {
-                i64::from(hex(value).ok_or_else(|| format!("invalid hex {value}"))?)
-            } else {
-                value
-                    .parse::<i64>()
-                    .map_err(|_| format!("unknown label or invalid value {value:?}"))?
-            };
-            let v = match suffix {
-                "" => v,
-                "l" | "h" | "ha" => {
-                    let a = u32::try_from(v).map_err(|_| "address out of range")?;
-                    i64::from(match suffix {
-                        "l" => a & 65535,
-                        "h" => a >> 16,
-                        _ => a.wrapping_add(32768) >> 16,
-                    })
-                }
-                _ => return Err(format!("unknown modifier @{suffix}")),
-            };
-            total = if negative {
-                total.checked_sub(v)
-            } else {
-                total.checked_add(v)
-            }
-            .ok_or("expression overflow")?;
-            rest = &rest[i..];
-            if rest.is_empty() {
-                return Ok(total);
-            }
+        self.evaluate(s)
+    }
+
+    fn evaluate<T: Scalar>(&self, s: &str) -> Result<T> {
+        Expression {
+            symbols: self,
+            presets: HashMap::new(),
         }
+        .complete(s, 0)
+    }
+}
+
+// Arithmetic depends on the directive, even for literals nested inside presets.
+trait Scalar: Copy + From<u32> + From<i32> + std::str::FromStr {
+    fn validate(self) -> Result<Self> {
+        Ok(self)
+    }
+    fn binary(self, op: u8, rhs: Self) -> Result<Self>;
+    fn modifier(self, suffix: &str) -> Result<Self>;
+}
+
+impl Scalar for i64 {
+    fn binary(self, op: u8, rhs: Self) -> Result<Self> {
+        match op {
+            b'+' => self.checked_add(rhs),
+            b'-' => self.checked_sub(rhs),
+            b'*' => self.checked_mul(rhs),
+            b'/' if rhs == 0 => return Err("division by zero".into()),
+            _ => self.checked_div(rhs),
+        }
+        .ok_or_else(|| "expression overflow".into())
+    }
+
+    fn modifier(self, suffix: &str) -> Result<Self> {
+        let a = u32::try_from(self).map_err(|_| "address out of range")?;
+        Ok(i64::from(match suffix {
+            "l" => a & 65535,
+            "h" => a >> 16,
+            "ha" => a.wrapping_add(32768) >> 16,
+            _ => return Err(format!("unknown modifier @{suffix}")),
+        }))
+    }
+}
+
+impl Scalar for f64 {
+    fn validate(self) -> Result<Self> {
+        if self.is_finite() {
+            Ok(self)
+        } else {
+            Err("non-finite float".into())
+        }
+    }
+
+    fn binary(self, op: u8, rhs: Self) -> Result<Self> {
+        let value = match op {
+            b'+' => self + rhs,
+            b'-' => self - rhs,
+            b'*' => self * rhs,
+            b'/' if rhs == 0.0 => return Err("division by zero".into()),
+            _ => self / rhs,
+        };
+        value.validate()
+    }
+
+    fn modifier(self, _: &str) -> Result<Self> {
+        Err("address modifier requires an integer".into())
+    }
+}
+
+struct Expression<'a, T> {
+    symbols: &'a Symbols<'a>,
+    // None marks a preset currently being evaluated. Cache completed subexpressions
+    // so repeated references in a chain cannot cause exponential expansion.
+    presets: HashMap<&'a str, Option<T>>,
+}
+
+impl<'a, T: Scalar> Expression<'a, T> {
+    fn complete(&mut self, mut text: &'a str, depth: usize) -> Result<T> {
+        let value = self.parse(&mut text, 0, depth)?;
+        if !text.is_empty() {
+            return Err(format!("unexpected expression suffix {text:?}"));
+        }
+        Ok(value)
+    }
+
+    fn parse(&mut self, text: &mut &'a str, min: u8, depth: usize) -> Result<T> {
+        if depth >= 64 {
+            return Err("expression nesting too deep".into());
+        }
+        *text = text.trim_start();
+        let mut lhs = if let Some(rest) = text.strip_prefix('(') {
+            *text = rest;
+            let v = self.parse(text, 0, depth + 1)?;
+            *text = text
+                .strip_prefix(')')
+                .ok_or("missing closing parenthesis")?;
+            v
+        } else if let Some(rest) = text.strip_prefix(['+', '-']) {
+            let neg = text.starts_with('-');
+            *text = rest;
+            let v = self.parse(text, 3, depth + 1)?;
+            if neg { v.binary(b'*', T::from(-1))? } else { v }
+        } else {
+            self.atom(text, depth)?
+        };
+        if let Some(rest) = text.strip_prefix('@') {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len());
+            lhs = lhs.modifier(&rest[..end])?;
+            *text = &rest[end..];
+        }
+        loop {
+            *text = text.trim_start();
+            let Some(&op) = text.as_bytes().first() else {
+                break;
+            };
+            let precedence = match op {
+                b'+' | b'-' => 1,
+                b'*' | b'/' => 2,
+                _ => break,
+            };
+            if precedence < min {
+                break;
+            }
+            *text = &text[1..];
+            let rhs = self.parse(text, precedence + 1, depth + 1)?;
+            lhs = lhs.binary(op, rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn atom(&mut self, text: &mut &'a str, depth: usize) -> Result<T> {
+        let input = *text;
+        let mut end = 0;
+        for (i, c) in input.char_indices() {
+            if !(c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | '$')
+                || (matches!(c, '+' | '-')
+                    && input[..i].ends_with(['e', 'E'])
+                    && input.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                    && !input.starts_with("0x")
+                    && !input.starts_with("0X")))
+            {
+                break;
+            }
+            end = i + 1;
+        }
+        let atom = &input[..end];
+        *text = &input[end..];
+        if let Some(&expr) = self.symbols.vars.get(atom) {
+            if let Some(cached) = self.presets.get(atom) {
+                return cached.ok_or_else(|| format!("preset cycle at {atom}"));
+            }
+            self.presets.insert(atom, None);
+            let value = self.complete(expr, depth + 1)?;
+            self.presets.insert(atom, Some(value));
+            return Ok(value);
+        }
+        if let Some(&addr) = self.symbols.labels.get(atom) {
+            return Ok(T::from(addr));
+        }
+        if atom.starts_with("0x") || atom.starts_with("0X") {
+            return hex(atom)
+                .map(T::from)
+                .ok_or_else(|| format!("invalid hex {atom}"));
+        }
+        let value = atom
+            .parse::<T>()
+            .map_err(|_| format!("unknown label or invalid value {atom:?}"))?;
+        value.validate()
     }
 }
 
@@ -331,18 +484,17 @@ fn string(value: &str) -> Result<Vec<u8>> {
 
 fn encode(text: &str, pc: u32, s: &Symbols) -> Result<Vec<u8>> {
     let (op, args) = parts(text);
-    let value = s.sub(args);
     let range = || format!("value out of range for {op}: {args}");
     let word = match op {
-        ".string" => return string(value),
-        ".float" => value.parse::<f32>().map_err(|_| range())?.to_bits(),
-        ".double" => {
-            return Ok(value
-                .parse::<f64>()
-                .map_err(|_| range())?
-                .to_be_bytes()
-                .to_vec());
+        ".string" => return string(s.sub(args)?),
+        ".float" => {
+            let v = s.evaluate::<f64>(args)? as f32;
+            if !v.is_finite() {
+                return Err(range());
+            }
+            v.to_bits()
         }
+        ".double" => return Ok(s.evaluate::<f64>(args)?.to_be_bytes().to_vec()),
         ".int" => i32::try_from(s.number(args)?).map_err(|_| range())? as u32,
         ".uint" => s.address(args)?,
         ".byte" | ".short" => {
@@ -374,11 +526,12 @@ fn assemble(op: &str, args: &str, pc: u32, s: &Symbols) -> Result<u32> {
     if pc & 3 != 0 {
         return Err(format!("unaligned instruction at {pc:#x}"));
     }
-    let r = |v: &str| reg(s.sub(v), 'r');
-    let f = |v: &str| reg(s.sub(v), 'f');
+    let r = |v: &str| reg(s.sub(v)?, 'r');
+    let f = |v: &str| reg(s.sub(v)?, 'f');
     let imm = |v: &str, signed: bool| -> Result<u32> {
         let n = s.number(v)?;
-        let bits = v.contains('@') || s.sub(v).starts_with("0x") || s.sub(v).starts_with("0X");
+        let raw = s.sub(v)?;
+        let bits = raw.contains('@') || raw.starts_with("0x") || raw.starts_with("0X");
         let range = if !signed {
             0..=65535
         } else if bits {
@@ -396,11 +549,14 @@ fn assemble(op: &str, args: &str, pc: u32, s: &Symbols) -> Result<u32> {
         ("nop", [""]) => 0x60000000,
         ("blr", [""]) => 0x4e800020,
         ("bctr", [""]) => 0x4e800420,
-        ("b" | "bl" | "beq" | "bne" | "blt" | "bgt" | "ble" | "bge", [target]) => {
+        ("bctrl", [""]) => 0x4e800421,
+        ("blrl", [""]) => 0x4e800021,
+        ("b" | "bl" | "bdnz" | "beq" | "bne" | "blt" | "bgt" | "ble" | "bge", [target]) => {
             let delta = i64::from(s.address(target)?) - i64::from(pc);
             let (base, bits) = match op {
                 "b" => (0x48000000, 26),
                 "bl" => (0x48000001, 26),
+                "bdnz" => (0x42000000, 16),
                 "beq" => (0x41820000, 16),
                 "bne" => (0x40820000, 16),
                 "blt" => (0x41800000, 16),
@@ -447,15 +603,29 @@ fn assemble(op: &str, args: &str, pc: u32, s: &Symbols) -> Result<u32> {
             };
             let (disp, a) = mem
                 .strip_suffix(')')
-                .and_then(|m| m.split_once('('))
+                .and_then(|m| m.rsplit_once('('))
                 .ok_or("expected displacement(register)")?;
             let d = if code >= 48 { f(d)? } else { r(d)? };
             code << 26 | d << 21 | r(a.trim())? << 16 | imm(disp.trim(), true)?
         }
-        ("cmpwi" | "cmplwi", [a, v]) => {
-            (if op == "cmpwi" { 11 } else { 10 }) << 26 | r(a)? << 16 | imm(v, op == "cmpwi")?
+        ("cmpwi" | "cmplwi" | "cmpw", [fields @ .., a, b]) => {
+            let cr = match fields {
+                [] => 0,
+                [field] => field
+                    .strip_prefix("cr")
+                    .filter(|n| n.len() == 1)
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .filter(|&n| n < 8)
+                    .ok_or_else(|| format!("invalid condition register {field}"))?,
+                _ => return Err(format!("invalid operands for {op}")),
+            };
+            let comparison = match op {
+                "cmpwi" => 11 << 26 | imm(b, true)?,
+                "cmplwi" => 10 << 26 | imm(b, false)?,
+                _ => 0x7c000000 | r(b)? << 11,
+            };
+            comparison | cr << 23 | r(a)? << 16
         }
-        ("cmpw", [a, b]) => 0x7c000000 | r(a)? << 16 | r(b)? << 11,
         ("fmr", [d, b]) => 0xfc000090 | f(d)? << 21 | f(b)? << 11,
         ("fmuls" | "fadds" | "fsubs" | "fdivs", [d, a, b]) => {
             let tail = match op {
@@ -604,6 +774,116 @@ mod tests {
         assert_eq!(modules[1].1.sections[1].addr, 0xb000);
         assert_eq!(modules[0].1.sections[2].addr, 0xc000);
         assert_eq!(modules[1].1.sections[2].addr, 0xd000);
+    }
+
+    #[test]
+    fn inherited_presets_use_local_overrides_and_context_arithmetic() {
+        let mut r = image();
+        apply(
+            "$w=2560
+$h=1080
+$a=16
+$b=$a*2
+[one]
+moduleMatches=0
+.origin=0x1000
+.float ($w/$h)/(16/9)
+.int -($b+2*3)/2
+.double 1e-2 + 1/2
+[two]
+moduleMatches=0
+$a=4
+.origin=0x1000+($b*2)
+.uint $b+1
+.short +($a*3)
+.byte 7/2",
+            &mut r,
+        )
+        .unwrap();
+        let data = &r.sections[0].data;
+        assert_eq!(&data[..4], &(4f32 / 3.).to_be_bytes());
+        assert_eq!(&data[4..8], &(-19i32).to_be_bytes());
+        assert_eq!(&data[8..16], &0.51f64.to_be_bytes());
+        assert_eq!(&data[16..23], &[0, 0, 0, 9, 0, 12, 3]);
+    }
+
+    #[test]
+    fn compare_fields_and_link_and_count_branches() {
+        let mut r = image();
+        patch(
+            ".origin=0x1000
+start:
+cmpwi cr2,r3,-1
+cmplwi cr7,r4,5
+cmpw cr1,r5,r6
+bctrl
+blrl
+bdnz start+4
+lwz r3,(2+3)*4(r1)",
+            &mut r,
+        )
+        .unwrap();
+        let words = [
+            0x2d03ffffu32,
+            0x2b840005,
+            0x7c853000,
+            0x4e800421,
+            0x4e800021,
+            0x4200fff0,
+            0x80610014,
+        ];
+        assert_eq!(
+            &r.sections[0].data[..28],
+            words.map(u32::to_be_bytes).as_flattened()
+        );
+    }
+
+    #[test]
+    fn chained_operands_keep_bit_patterns_and_signed_zero() {
+        let mut r = image();
+        patch(
+            "$a=0x12348000
+$b=$a@l
+$c=$b
+$reg=r3
+$d=$reg
+.origin=0x1000
+li $d,$c
+.float -0.0
+.double -(0/2)",
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(
+            &r.sections[0].data[..16],
+            &[
+                0x38, 0x60, 0x80, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_cycles_duplicates_and_bad_expressions() {
+        assert!(
+            patch("$a=$b\n$b=$a\n0x1000=.int $a", &mut image())
+                .unwrap_err()
+                .contains("cycle")
+        );
+        assert!(Patch::parse("$a=1\n$a=2\n[g]").is_err());
+        for body in [
+            "$a=1\n$a=2",
+            "0x1000=.float 1/0",
+            "0x1000=.double 1e309",
+            "0x1000=.float 1e40",
+            "0x1000=.int 1/(2-2)",
+            "0x1000=.int 9223372036854775807*2",
+            "0x1000=cmpwi cr8,r1,1",
+            "0x1000=cmpw cr+1,r1,r2",
+            "0x1000=bdnz 0x9000",
+            "0x1000=bdnz 0x1002",
+        ] {
+            assert!(patch(body, &mut image()).is_err(), "{body}");
+        }
     }
 
     #[test]

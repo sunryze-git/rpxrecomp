@@ -53,6 +53,25 @@ bool number(std::string s, uint64_t &v, int base = 0) {
     return false;
   }
 }
+bool address(std::string s, uint32_t &out) {
+  if (s.starts_with("0x") || s.starts_with("0X"))
+    s.erase(0, 2);
+  uint64_t v;
+  if (!std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c); }) ||
+      !number(s, v, 16) || v > UINT32_MAX)
+    return false;
+  out = (uint32_t)v;
+  return true;
+}
+bool mod_path(const std::string &dir, std::string s, std::string &out) {
+  std::replace(s.begin(), s.end(), '\\', '/');
+  fs::path p(s);
+  if (s.empty() || s.front() == '/' || s.find(':') != std::string::npos ||
+      s.find('\0') != std::string::npos || std::find(p.begin(), p.end(), "..") != p.end())
+    return false;
+  out = (fs::path(dir) / p).lexically_normal().string();
+  return true;
+}
 bool parse_bytes(std::string v, std::vector<uint8_t> &b) {
   v = unquote(trim(v));
   std::string digits;
@@ -118,7 +137,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
   m.dir = dir;
   m.id = fs::path(dir).filename().string();
   m.name = m.id;
-  enum { Other, ModSection, Patches } section = Other;
+  enum { Other, ModSection, Patches, Hooks } section = Other;
   std::string line;
   size_t lineno = 0;
   while (std::getline(f, line)) {
@@ -141,6 +160,7 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
     if (line.front() == '[' && line.back() == ']') {
       auto sec = trim(line.substr(1, line.size() - 2));
       section = sec == "mod"            ? ModSection
+                : sec == "code_hooks"   ? Hooks
                 : sec == "data_patches" ? Patches
                                         : Other;
       continue;
@@ -151,16 +171,21 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
       return false;
     }
     auto key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
-    if (section == Patches) {
-      uint64_t addr;
-      std::string a = key;
-      if (a.rfind("0x", 0) == 0 || a.rfind("0X", 0) == 0)
-        a.erase(0, 2);
-      if (!number(a, addr, 16) || addr > UINT32_MAX) {
-        error = "invalid patch address at line " + std::to_string(lineno);
+    if (section == Patches || section == Hooks) {
+      uint32_t addr;
+      if (!address(key, addr)) {
+        error = "invalid address at line " + std::to_string(lineno);
         return false;
       }
-      DataPatch p{(uint32_t)addr, {}};
+      if (section == Hooks) {
+        if (trim(unquote(val)).empty()) {
+          error = "missing hook label at line " + std::to_string(lineno);
+          return false;
+        }
+        m.code_hooks.push_back(addr);
+        continue;
+      }
+      DataPatch p{addr, {}};
       if (!patch_value(val, p.bytes)) {
         error = "invalid patch value at line " + std::to_string(lineno);
         return false;
@@ -214,19 +239,46 @@ bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
         m.title_ids.push_back(n);
       }
     } else if (key == "plugin") {
-      fs::path p(s);
-      if (p.is_absolute()) {
-        error = "plugin path must be relative";
+      if (!mod_path(dir, s, m.plugin_path)) {
+        error = "invalid plugin path";
         return false;
       }
-      for (const auto &part : p)
-        if (part == "..") {
-          error = "plugin path contains ..";
-          return false;
+    } else if (key == "patches" || key == "code_hooks") {
+      if (val.starts_with('[') && val.ends_with(']'))
+        val = trim(val.substr(1, val.size() - 2));
+      else if (val.starts_with('[') || val.ends_with(']')) {
+        error = "invalid " + key + " list";
+        return false;
+      }
+      if (val.empty() || val.back() == ',') {
+        error = "empty item in " + key;
+        return false;
+      }
+      std::stringstream items(val);
+      std::string item;
+      while (std::getline(items, item, ',')) {
+        item = unquote(item);
+        if (key == "patches") {
+          std::string path;
+          if (!mod_path(dir, item, path)) {
+            error = "invalid patch path";
+            return false;
+          }
+          m.patches.push_back(std::move(path));
+        } else {
+          uint32_t addr;
+          if (!address(item, addr)) {
+            error = "invalid code_hooks address";
+            return false;
+          }
+          m.code_hooks.push_back(addr);
         }
-      m.plugin_path = (fs::path(dir) / p).lexically_normal().string();
+      }
     }
   }
+  std::sort(m.code_hooks.begin(), m.code_hooks.end());
+  m.code_hooks.erase(std::unique(m.code_hooks.begin(), m.code_hooks.end()),
+                     m.code_hooks.end());
   out = std::move(m);
   error.clear();
   return true;
@@ -237,7 +289,8 @@ std::string default_mods_dir(const std::string &nand_root) {
     return p;
   return nand_root.empty() ? std::string() : nand_root + "/mods";
 }
-std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
+std::vector<Mod> discover_all_mods(const std::string &root,
+                                   std::vector<std::string> *warnings) {
   std::vector<Mod> out;
   std::error_code ec;
   for (fs::directory_iterator i(root, ec), end; i != end && !ec;
@@ -253,14 +306,13 @@ std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
     Mod m;
     std::string error;
     if (!parse_manifest(mf.string(), d.string(), m, error)) {
-      std::fprintf(stderr, "mods: skipping %s: %s\n", mf.string().c_str(),
-                   error.c_str());
+      auto message = "mods: skipping " + mf.string() + ": " + error;
+      if (warnings)
+        warnings->push_back(message);
+      else
+        std::fprintf(stderr, "%s\n", message.c_str());
       continue;
     }
-    if (!m.enabled ||
-        (title_id && std::find(m.title_ids.begin(), m.title_ids.end(),
-                               title_id) == m.title_ids.end()))
-      continue;
     auto content = d / "content";
     if (fs::is_directory(content, ec))
       m.content_dir = content.string();
@@ -269,6 +321,16 @@ std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
   }
   std::sort(out.begin(), out.end(), [](auto &a, auto &b) {
     return a.priority != b.priority ? a.priority < b.priority : a.id < b.id;
+  });
+  return out;
+}
+
+std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
+  auto out = discover_all_mods(root);
+  std::erase_if(out, [title_id](const Mod &m) {
+    return !m.enabled ||
+           (title_id && std::find(m.title_ids.begin(), m.title_ids.end(),
+                                  title_id) == m.title_ids.end());
   });
   return out;
 }

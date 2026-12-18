@@ -1,13 +1,15 @@
 //! Static recompiler from Wii U RPX executables to C.
 
-use rpxrecomp::{analysis, cemu_patch, emit, iosu, nand, output, overrides, rpx, run_make, title};
+use rpxrecomp::{
+    analysis, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx, run_make, title,
+};
 
 use overrides::Coreinit;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
+const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--mods-dir <dir> ...] [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
 options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
@@ -119,6 +121,88 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_hooks_merge_and_mod_patches_precede_explicit_files() {
+        let root = std::env::temp_dir().join(format!("rpx-cli-mods-{}", std::process::id()));
+        let dir = root.join("pack");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.toml"),
+            "[mod]\ntitle_ids=0000000000000001\npatches=['a','b']\ncode_hooks=[1000,1004]",
+        )
+        .unwrap();
+        for (name, value) in [("a", 1), ("b", 2), ("explicit", 3)] {
+            std::fs::write(
+                dir.join(name),
+                format!("[g]\nmoduleMatches=0\n0x1000=.uint {value}"),
+            )
+            .unwrap();
+        }
+        let mut hooks = BTreeSet::from([0x1004, 0x1008]);
+        let mut patches = Vec::new();
+        add_patch(&mut patches, dir.join("explicit").to_str()).unwrap();
+        load_mods(std::slice::from_ref(&root), 1, &mut hooks, &mut patches).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(hooks, BTreeSet::from([0x1000, 0x1004, 0x1008]));
+        let mut modules = [("test".into(), rpx::Rpx::from_code(0x1000, 0x1000, &[0]))];
+        let mut values = Vec::new();
+        for (_, patch) in patches {
+            patch.apply(&mut modules).unwrap();
+            values.push(modules[0].1.sections[0].data[3]);
+        }
+        assert_eq!(values, [1, 2, 3]);
+    }
+
+    #[test]
+    fn title_cli_reports_a_missing_discovered_patch() {
+        let root = std::env::temp_dir().join(format!("rpx-title-mods-{}", std::process::id()));
+        let code = root.join("code");
+        let pack = root.join("mods/pack");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            code.join("app.xml"),
+            "<title_id>0000000000000001</title_id>",
+        )
+        .unwrap();
+        std::fs::write(code.join("test.rpx"), []).unwrap();
+        std::fs::write(
+            pack.join("mod.toml"),
+            "[mod]\ntitle_ids=0000000000000001\npatches='missing.txt'",
+        )
+        .unwrap();
+        let args = [
+            root.to_str().unwrap(),
+            "-o",
+            root.join("out").to_str().unwrap(),
+            "--mods-dir",
+            root.join("absent").to_str().unwrap(),
+            "--mods-dir",
+            root.join("mods").to_str().unwrap(),
+        ]
+        .map(String::from);
+        let err = run(args.into_iter()).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            err.contains(pack.join("missing.txt").to_str().unwrap()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mods_dir_requires_a_value_and_title_input() {
+        for (args, reason) in [
+            (vec!["--mods-dir"], "requires a directory"),
+            (
+                vec!["--mods-dir", "mods", "game.rpx", "-o", "out"],
+                "title directory",
+            ),
+        ] {
+            let err = run(args.into_iter().map(String::from)).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
 
     #[test]
     fn patch_options_read_each_file_and_report_errors() {
@@ -257,9 +341,41 @@ fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String>
     Ok(())
 }
 
+fn load_mods(
+    roots: &[PathBuf],
+    title_id: u64,
+    hooks: &mut BTreeSet<u32>,
+    patches: &mut PatchFiles,
+) -> Result<(), String> {
+    let mut discovered = Vec::new();
+    for root in roots {
+        for m in mods::discover_for_title(root, title_id) {
+            if m.patches.is_empty() && m.code_hooks.is_empty() {
+                continue;
+            }
+            for file in &m.patches {
+                add_patch(
+                    &mut discovered,
+                    Some(file.to_str().ok_or("non-UTF-8 mod patch path")?),
+                )?;
+            }
+            println!(
+                "mod {}: {} hooks, {} patch files",
+                m.id,
+                m.code_hooks.len(),
+                m.patches.len()
+            );
+            hooks.extend(m.code_hooks);
+        }
+    }
+    patches.splice(..0, discovered);
+    Ok(())
+}
+
 fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut patches = Vec::new();
     let mut hooks = BTreeSet::new();
+    let mut mods_dirs = Vec::new();
     let mut inputs = Vec::new();
     let mut output = None;
     let mut storage = None;
@@ -292,6 +408,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--mods-dir" => mods_dirs.push(PathBuf::from(
+                args.next()
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or("--mods-dir requires a directory")?,
+            )),
             "--patch" => add_patch(&mut patches, args.next().as_deref())?,
             "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
             "--trace-pc" => options.trace_pc = true,
@@ -356,11 +477,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 build,
                 clean,
                 use_nand,
-                &hooks,
-                &patches,
+                &mods_dirs,
+                hooks,
+                patches,
                 coreinit.as_ref(),
             )
         }
+        _ if !mods_dirs.is_empty() => Err("--mods-dir requires a title directory".into()),
         _ => {
             options.real_gx2 = gx2_arg.unwrap_or(false);
             let coreinit = coreinit_arg.flatten();
@@ -475,11 +598,13 @@ fn recompile_title(
     build: bool,
     clean: bool,
     use_nand: bool,
-    hooks: &BTreeSet<u32>,
-    patches: &[(String, cemu_patch::Patch)],
+    mods_dirs: &[PathBuf],
+    mut hooks: BTreeSet<u32>,
+    mut patches: PatchFiles,
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
+    load_mods(mods_dirs, title.id, &mut hooks, &mut patches)?;
     let mut discovered = HashMap::new();
     let mut inputs = vec![title.program.clone()];
     inputs.extend(title.libraries.iter().cloned());
@@ -519,8 +644,8 @@ fn recompile_title(
         &sources,
         &options,
         coreinit,
-        hooks,
-        patches,
+        &hooks,
+        &patches,
         discovered,
         first_system_module,
     )?;
