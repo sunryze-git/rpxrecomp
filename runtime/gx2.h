@@ -256,6 +256,7 @@ struct Backend {
     virtual std::optional<OcclusionSample> queue_occlusion(bool) { return {}; }
     virtual void set_work_publisher(void (*)()) {}
     virtual void clear_depth_words(const Surface &, uint32_t, uint32_t layer = 0) {}
+    virtual bool clear_depth_surface(const Surface &, uint32_t, float, uint32_t, uint32_t) { return false; }
     virtual void discard_surfaces(uint32_t, uint32_t) {}
     virtual std::vector<Surface> acquire_surfaces(uint32_t address, uint32_t size) {
         discard_surfaces(address,size);

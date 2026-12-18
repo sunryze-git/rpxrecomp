@@ -4694,6 +4694,7 @@ void Raster::maybe_save_caches() { impl->maybe_save_caches(); }
 std::optional<uint64_t> Raster::sample_occlusion(bool begin) { return impl->sample_occlusion(begin); }
 std::optional<OcclusionSample> Raster::queue_occlusion(bool begin) { return impl->queue_occlusion(begin); }
 void Raster::reset_occlusion() { impl->reset_occlusion(); }
+bool Raster::has_open_queries() const { return impl->open_queries != 0; }
 Raster::Counts Raster::take_counts() { return std::exchange(impl->counts,{}); }
 void Raster::draw(const State &s, uint32_t mode, uint32_t count, uint32_t type, uint32_t address, uint32_t offset, uint32_t instances,
                   bool mask_colors, std::span<const uint8_t> immediate) {
