@@ -67,7 +67,7 @@ Upload size distribution (`upload_bytes` + `reserve_stage`, calls / bytes per fr
 - Three complementary, general fixes eliminate this cleanly:
   1. In `Raster::sample_texture`, when the shader/sampler provably reads only the base view mip (`!use.size_query && !use.lod_query` and either `use.level_zero_only` or a bound sampler with `ci.minLod == 0 && ci.maxLod == 0`, i.e., `mip_filter == 0 && min_lod == 0` or `min_lod == 0 && max_lod == 0`), clamp `view_num_mips` to `1` for `sample_fast`. That lets level-0 downsample reads hit the direct zero-copy `color_pixels` render-target path directly (skipping both mip 1..N uploads and mip 0 copies).
   2. In `sample_fast`, when `by_level` is active, inspect and update only levels in `view_levels` (and maintain `cached.levels` accurately when `alias_revision` moves) so unviewed mips are never uploaded.
-  3. On `GuestWatch`, cache a per-mip `zero_levels` bitmask (cleared whenever `changed_levels` reports a mip dirty). When a guest mip of a zero-invariant raw color format (`raw_color_transfer(s) && !comparison && !decode_bc && !compressed`) is all-zero, emit `vkCmdClearColorImage(0)` instead of `TexelPipe::upload` in O(1) without re-scanning guest memory.
+  3. On `Resources::Cached`, cache per-mip `zero_checked` and `zero_levels` bitmasks (cleared whenever `GuestWatch::changed_levels` reports a mip dirty, on `!refresh_guest`, or on image/guest reset). When a guest mip of a zero-invariant raw color format (`!update && !use_host_copy && raw_color_transfer(s) && !comparison && !decode_bc && !compressed`) is all-zero, emit `vkCmdClearColorImage(0)` instead of `TexelPipe::upload` in O(1) without re-scanning guest memory.
 
 ### 4. Write-combining double copy in `Recorder::Chunk` (discrete GPUs)
 - On RX 9070 XT, `Chunk` allocates ReBAR `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` without `HOST_CACHED` (`props=0x7`, `is_uma=0`). Every upload chunk allocates an equal-sized RAM `write_combining` bounce buffer (1 MiB up to 32 MiB) and copies every uploaded byte a second time in `Recorder::submit()`: `0.159 ms/fr` (Menu), `0.444 ms/fr` (MK8), `0.964 ms/fr` (Splatoon, ~90% of `submit()`).
@@ -126,19 +126,51 @@ Each chunk lands as one logical commit on `perf/upload-copies` after the user gi
 
 ## Progress
 
-- **2026-12-17: Research and baseline measurement complete (no runtime code edited).**
+- **2026-12-17: Research and baseline measurement complete (`8cebd16`).**
   - Raw logs, summary scripts, and temporary probe patches (`probe.patch`, `probe2.patch`, `nowc.patch`) are stored outside the repo in `$XDG_STATE_HOME/rpxrecomp-bench/upload-copies/`.
   - All 6 unmodified baseline runs, 3 probe-1 runs, 3 WC-bypass A/B runs, and 3 probe-2 trace runs exited 0 without stalls.
-  - Ready for user approval ("go") before editing runtime code or committing this plan.
+- **2026-12-17: Implementation landed in 4 logical commits plus test hardening after initial Claude review.**
+  - `fc57124` `gx2: cache per-span depth fills and clear uniform slices in merge_reconciled`
+  - `0fa9ea4` `latte: route full DB_RENDER_CONTROL depth clears to Raster::clear_depth`
+  - `2341d5d` `gx2: skip unviewed and zero guest mips in by-level sampling`
+  - `627b946` `gx2: stream bulk uploads directly to write-combined chunks`
+  - `a2670ae` `tests: harden upload-copies regression coverage` (addresses blocking findings B1-B3 and observations 1d/O3 from the first fresh-context Claude Sonnet 5.5 review; zero runtime logic changes).
+- **2026-12-17: Verification suite passed at `627b946`, strengthened tests and mutations verified at `a2670ae`:**
+  - `make test-core`: PASS (127 Rust unit tests + all C core checks).
+  - `make -C tests check-vulkan`: PASS with zero VUIDs (only the intentional `Fixture-UnrelatedValidationRule` negative test inside `gx2_vk_validation_test.py`).
+  - `gx2_zero_alloc_test`: PASS (10 frames, 700 draws, 0 allocations, 0 frees, 0 descriptor updates, 0 readback bytes; 10 async StreamOut frames, 0 allocations, 0 frees).
+  - `latte_tcl_test`: 100/100 consecutive runs PASS.
+  - `make host`: PASS (`build/recomp/host/cafe`).
+  - Mutation verification on all 4 chunks: reverting `find_uniform_word` fails `layered-depth-reconcile-clear`; reverting `full_rect` fails `db-clear-discards-reload`; reverting each Chunk 3 sub-fix (zero-clear, `view_levels` gating, `resident`, sampler clamp) fails `by-level-mip-uploads`; setting `kBulkUploadBytes = 1<<40` fails `gx2_vk_uma_test`.
+- **2026-12-17: Final alternating before/after desktop benchmarks (`2091719` `cafe_fix2` vs `627b946` `cafe`, warm caches, `run.sh` under `flock /tmp/rpxrecomp-bench.lock`, zero stalls):**
+
+| Title (window) | Variant | Draws | CP CPU (ms/fr) | Draw (ms/fr) | Submit (ms/fr) | GPU (ms/fr) | Upload (B/fr) | Process CPU (ms/fr) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Menu (1200-1499) | base avg (3 runs: 1,2,3) | 1197.4 | 6.329 | 2.854 | 0.260 | 0.998 | 3,635,391 | 14.036 |
+| Menu (1200-1499) | new avg (2 clean: 2,3; excl. outlier new-1) | 1208.9 | **6.215 (-0.114)** | 2.763 | **0.215 (-0.045)** | 0.967 | **2,670,378 (-26.5%)** | **13.830 (-0.206)** |
+| Menu (1200-1499) | new avg (all 3 runs incl. outlier new-1) | 1201.1 | 6.790 (+0.461) | 3.080 | 0.223 (-0.037) | 0.966 | 2,653,988 (-27.0%) | 15.803 (+1.767) |
+| MK8 race (2200-2499) | base avg (2 runs) | 1202.9 | 10.342 | 4.190 | 0.742 | 1.238 | 10,119,278 | 19.511 |
+| MK8 race (2200-2499) | new avg (2 runs) | 1209.8 | **9.935 (-0.407)** | **3.788 (-0.402)** | **0.388 (-0.354)** | 1.237 | **2,113,389 (-79.1%)** | **19.259 (-0.252)** |
+| Splatoon plaza (1200-1499, 30 FPS) | base avg (2 runs) | 1021.4 | 9.549 | 5.725 | 1.067 | 3.272 | 21,581,966 | 22.088 |
+| Splatoon plaza (1200-1499, 30 FPS) | new avg (2 runs) | 1021.2 | **7.639 (-1.910)** | **3.973 (-1.752)** | **0.206 (-0.861)** | **2.448 (-0.824)** | **2,319,377 (-89.3%)** | **18.873 (-3.215)** |
+
+  - Note on Menu `new-1`: exited 0 with full window, but hit a host CPU spike slowing every thread by ~1.4x (CP 7.940 ms, process total 19.748 ms, interval 16.889 ms). A 3rd alternating Menu pair (`base-3`: CP 6.414, total 14.284; `new-3`: CP 6.261, total 13.944) matched `base-2`/`new-2` (`6.328 -> 6.168`, `14.006 -> 13.716`), confirming zero Menu regression.
+  - Per-thread CPU breakdown (top 4 threads by `/proc/<pid>/task/*/schedstat` over exact 300-frame spans):
+    - Menu (clean avg): CP `6.364 -> 6.233`, #2 `2.841 -> 2.879`, #3 `1.162 -> 1.168`, #4 `1.053 -> 1.036` ms/fr.
+    - MK8 race: CP `10.367 -> 9.956`, #2 `2.663 -> 2.757`, #3 `1.404 -> 1.472`, #4 `1.299 -> 1.360` ms/fr.
+    - Splatoon plaza: CP `9.566 -> 7.662`, #2 `4.569 -> 4.088`, #3 `2.073 -> 1.808`, #4 `1.793 -> 1.580` ms/fr.
+  - Visual check of `shot_tv.png` / `shot_drc.png` remains **manual (user)**.
 
 ## Friction
 
 - 2026-12-17: Heavy contention on `/tmp/rpxrecomp-bench.lock` across parallel benchmark threads caused measurement builds and runs to queue for extended wall time (flock is non-FIFO).
 - 2026-12-17: Each `host.mk` build into a fresh `HOST=` directory performs a full rebuild (3 to 5 minutes). Reusing a dedicated incremental `HOST=` directory per worktree avoids repeated full rebuilds.
-- 2026-12-17: `run.sh` leaves a reflinked `nand-uc-*` directory per run inside the shared `scan-bench` directory (15 directories created across probe 1, nowc, and probe 2).
+- 2026-12-17: `run.sh` requires an absolute output path (it `cd`s into its own directory before redirecting to `$out/run.log`) and leaves reflinked `nand-*` directories in the shared `scan-bench` directory (29 directories across probe and final A/B passes).
 - 2026-12-17: In probe 2's worker summary, MK8's window 0 (frames 1200-1499) and window 1 (frames 2200-2499) were swapped in the worker's text table; checking the raw log caught the swap (window 1 is 1200 calls / 696 KB/fr, 100% identical bytes).
-- 2026-12-17: The `t3_background_wait` helper returned immediately for a child worker waiting on a long `flock` command, requiring a capped `pgrep` wait loop inside the worker.
-- 2026-12-17: A Stop hook asked for test verification on a probe worker that reverted all tracked edits before returning.
+- 2026-12-17: `t3_background_wait` returned immediately for child workers waiting on long `flock` commands, forcing capped polling loops inside workers.
+- 2026-12-17: Editing `tests/Makefile` triggers a full rebuild of `vk-objects` because `$(BUILD)/vk-objects/%.o` depends on `Makefile`; deferring `tests/Makefile` registration until after TDD green saved rebuild time.
+- 2026-12-17: First fresh-context Claude review caught that `by_level_mip_uploads` passed `instances = 0` to `Raster::draw` (making the sampler-clamp draw a no-op) and missed D24S8 clear-mode and `uniform_clears` staleness tests. Hardened in `a2670ae` and verified with mutation tests.
+- 2026-12-17: All `cafe` threads share the process binary name in `/proc/<pid>/task/*/comm`, so the CP thread was matched by rank and agreement with the logged `Latte frame` `cpu` field.
 
 ## Later
 
