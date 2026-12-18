@@ -166,9 +166,24 @@ Cafe:
   and `make host` passed.
 - Final re-review (gpt-6-luna) of `8d5c323..30b9c13`: no findings. Criteria 1-7 pass across the three review
   rounds (gpt-6.3-astra twice, gpt-6-luna); 8 waits on the hardware test with the user.
+- Hardware test with the user (2026-12-17, mt7921e adapter, existing pairing copied to root's home first): the
+  saved pairing connected and streamed; pairing from the Qt panel succeeded (WPS, then the runtime AP, the pad
+  associated and streamed again about 10 s later); `credentials.conf` and the one-time backup were written and
+  both are byte-identical to the original (same AP MAC, same SSID and PSK); after two restarts the pad
+  reconnected without pairing; the log holds no code, PIN or PSK; the helper refused the adapter that carries the
+  desktop's network; the helper and hostapd were gone after each exit. Not passed: System Settings' Pair GamePad
+  waits for the console's SYNC button, which Cafe cannot press yet (Findings were wrong to say it starts at once).
+- User feedback: pairing moves from the inline panel to its own GamePad pairing wizard: the code and time left,
+  then "Connecting to your GamePad..." with a busy indicator once the pad has the code, then back to Controls
+  when paired.
 
 ## Friction
 
+- Hardware test: pkexec refuses to run from the nix dev shell ("SHELL ... not found in /etc/shells"), so `make run`
+  gets no polkit prompt; launching with `SHELL=/usr/bin/zsh` works. A worktree has no title bundles: point
+  `RECOMP_ROOT`, `RECOMP_BUNDLES` and `RECOMP_IOSU` (the `iosu.so` file, not its directory) at the main build.
+  The planner first named the wrong adapter (the one carrying the desktop's network; the helper refused it), and a
+  `pkill -x cafe --newest` killed another thread's benchmark Cafe instead of ours: kill by PID.
 - Planner: a stray in-place `sed` in a commit command was blocked by the guard, taking the plan edit with it.
 - Third review: a 1280x720 virtual output gives a 1272x686 window (decorations); a 1600x900 output fits
   1280x720. `pkill -f` and a `pgrep -f` loop on the KWin command line matched and killed the worker's own shell
