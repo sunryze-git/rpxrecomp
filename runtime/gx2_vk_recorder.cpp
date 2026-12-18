@@ -28,6 +28,9 @@ constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 constexpr auto transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+// Contiguous uploads at or above 64 KiB stream directly into write-combined VRAM chunks
+// without a RAM bounce buffer; smaller and piecemeal writes stay batched in RAM.
+constexpr size_t kBulkUploadBytes = 64u << 10;
 
 size_t rgba_size(uint32_t pitch, uint32_t height) {
     if (!pitch || !height || size_t(pitch) > std::numeric_limits<size_t>::max() / height / 4)
@@ -317,8 +320,8 @@ struct Recorder::Slot {
     bool compute_bindless_bound{};
     std::shared_ptr<uint64_t> receipt;
     Bindings::Batches descriptors;
-    std::vector<std::unique_ptr<Chunk>> uploads, downloads;
-    size_t upload_cursor{};
+    std::vector<std::unique_ptr<Chunk>> uploads, bulk_uploads, downloads;
+    size_t upload_cursor{}, bulk_upload_cursor{};
     explicit Slot(Device &device) : device(device) {
         images.reserve(32);
         resources.reserve(32);
@@ -357,20 +360,22 @@ struct Recorder::Slot {
         if (timestamps) vkDestroyQueryPool(device.logical(), timestamps, nullptr);
         if (acquired) vkDestroySemaphore(device.logical(), acquired, nullptr);
     }
-    Slice allocate(size_t bytes, bool read, VkDeviceSize alignment = 0) {
-        auto &chunks = read ? downloads : uploads;
+    Slice allocate(size_t bytes, bool read, VkDeviceSize alignment = 0, bool batch_writes = true) {
+        const bool bulk = !read && !batch_writes && !device.hardware.is_uma;
+        auto &chunks = read ? downloads : bulk ? bulk_uploads : uploads;
+        size_t *cursor = read ? nullptr : bulk ? &bulk_upload_cursor : &upload_cursor;
         if (!alignment) alignment = std::max<VkDeviceSize>(16, device.properties.limits.optimalBufferCopyOffsetAlignment);
-        for (size_t n = read ? 0 : upload_cursor; n < chunks.size(); ++n) {
+        for (size_t n = cursor ? *cursor : 0; n < chunks.size(); ++n) {
             auto &chunk = chunks[n];
             const auto offset = (chunk->used + alignment - 1) & ~(alignment - 1);
             if (offset <= chunk->size && chunk->size - offset >= bytes) {
-                if (!read) upload_cursor = n;
+                if (cursor) *cursor = n;
                 chunk->used = offset + bytes;
                 return {*chunk, offset};
             }
         }
-        auto &chunk = chunks.emplace_back(std::make_unique<Chunk>(device, std::max<size_t>(1 << 20, bytes), read, !read));
-        if (!read) upload_cursor = chunks.size() - 1;
+        auto &chunk = chunks.emplace_back(std::make_unique<Chunk>(device, std::max<size_t>(1 << 20, bytes), read, !read && !bulk));
+        if (cursor) *cursor = chunks.size() - 1;
         chunk->used = bytes;
         return {*chunk, 0};
     }
@@ -556,7 +561,8 @@ Recorder::Slot &Recorder::prepare() {
     if (!prepared && last_submission && !frames[index]->submitted) {
         const auto completed = device.completed();
         for (size_t i = 0; i < frames.size(); ++i) {
-            if (frames[i]->submitted && frames[i]->submitted <= completed && !frames[i]->uploads.empty()) {
+            if (frames[i]->submitted && frames[i]->submitted <= completed &&
+                (!frames[i]->uploads.empty() || !frames[i]->bulk_uploads.empty())) {
                 index = i;
                 break;
             }
@@ -576,6 +582,8 @@ Recorder::Slot &Recorder::prepare() {
         slot.descriptors.clear();
         for (auto &chunk : slot.uploads) chunk->used = 0;
         slot.upload_cursor = 0;
+        for (auto &chunk : slot.bulk_uploads) chunk->used = 0;
+        slot.bulk_upload_cursor = 0;
         for (auto &chunk : slot.downloads) chunk->used = 0;
         if (!++desc_epoch) {
             std::ranges::fill(desc_image_epoch, 0);
@@ -867,7 +875,7 @@ void Recorder::upload(const ImagePtr &image, std::span<const uint8_t> rgba, uint
         throw std::invalid_argument("invalid RGBA upload format or pitch");
     size_t bytes = rgba_size(pitch_pixels, image->extent.height) - size_t(pitch_pixels - image->extent.width) * 4;
     if (rgba.size() < bytes) throw std::invalid_argument("short RGBA upload");
-    auto [chunk, offset] = begin().allocate(bytes, false);
+    auto [chunk, offset] = begin().allocate(bytes, false, 0, bytes < kBulkUploadBytes);
     std::memcpy(chunk.staging() + offset, rgba.data(), bytes);
     use(image, dst, transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferImageCopy region{};
@@ -1322,7 +1330,7 @@ Recorder::ImmutableSlice Recorder::immutable_data(std::span<const std::byte> byt
 Recorder::BufferSlice Recorder::upload_bytes(std::span<const std::byte> bytes, VkDeviceSize alignment, size_t padding) try {
     if (bytes.empty() || bytes.size() > SIZE_MAX - (padding - 1)) throw std::invalid_argument("invalid GPU upload size");
     const auto padded = (bytes.size() + padding - 1) & ~(padding - 1);
-    auto [chunk, offset] = begin().allocate(padded, false, alignment);
+    auto [chunk, offset] = begin().allocate(padded, false, alignment, padded < kBulkUploadBytes);
     auto *target = chunk.staging() + offset;
     std::memcpy(target, bytes.data(), bytes.size());
     if (padded != bytes.size()) std::memset(target + bytes.size(), 0, padded - bytes.size());
@@ -1532,14 +1540,20 @@ uint64_t Recorder::submit(VkSemaphore acquired, VkSemaphore finished, uint64_t w
     check(vkEndCommandBuffer(slot.commands), "end commands");
     // All mapped writes to this slot are contiguous in each chunk. Make them
     // visible together before the queue can consume the first BDA or copy.
-    for (const auto &chunk : slot.uploads) {
-        if (!chunk->used) continue;
-        activity.upload_bytes += chunk->used;
-        if (chunk->write_combining)
-            std::memcpy(chunk->mapped,chunk->write_combining.get(),chunk->used);
-        if (!chunk->coherent)
-            check(vmaFlushAllocation(device.vma(),chunk->memory,0,chunk->used),"flush submission uploads");
-    }
+    auto flush_uploads = [&](const std::vector<std::unique_ptr<Chunk>> &chunks) {
+        for (const auto &chunk : chunks) {
+            if (!chunk->used) continue;
+            activity.upload_bytes += chunk->used;
+            if (chunk->write_combining) {
+                std::memcpy(chunk->mapped,chunk->write_combining.get(),chunk->used);
+                activity.wc_bounce_bytes += chunk->used;
+            }
+            if (!chunk->coherent)
+                check(vmaFlushAllocation(device.vma(),chunk->memory,0,chunk->used),"flush submission uploads");
+        }
+    };
+    flush_uploads(slot.uploads);
+    flush_uploads(slot.bulk_uploads);
     slot.submitted = device.submit(slot.commands, acquired, finished, wait_value, wait_stage);
     slot.scaled.clear();
     last_submission = slot.submitted;
