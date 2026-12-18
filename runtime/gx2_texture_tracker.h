@@ -716,7 +716,7 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
         }
     };
 #ifdef __linux__
-    constexpr uint32_t max_gap = 256u << 10;
+    constexpr uint32_t max_gap = 1u << 20;
     const uint64_t base = uint64_t(guest_base());
     page_region regions[256];
     pm_scan_arg scan{};

@@ -11100,14 +11100,21 @@ void tracked_arena() {
         writes.untrack(left);
         assert(!writes.pages_clean(left.addr,left.addr+page));
         assert(writes.track(left) && writes.written(left) == gx2::WriteTracker::Dirty::Clean);
-        const gx2::GuestPageTable::PageRange ranges[] = {{left.addr,left.addr+page},{right.addr,right.addr+page}};
+        constexpr gx2::TextureSpan distant{base+0x80000,page};
+        assert(writes.track(distant));
+        const gx2::GuestPageTable::PageRange ranges[] = {
+            {left.addr,left.addr+page},{right.addr,right.addr+page},{distant.addr,distant.addr+page}
+        };
         writes.written(right);
         const auto before = writes.scan_count();
         assert(writes.refresh_tracked_pages(ranges) && writes.scan_count() == before+1);
         ram[right.addr] = 29;
+        ram[distant.addr] = 31;
         const auto epoch = writes.current_epoch();
         assert(writes.refresh_tracked_pages(ranges));
         assert(writes.page_epoch(right.addr) > epoch && writes.page_epoch(left.addr) <= epoch);
+        assert(writes.page_epoch(distant.addr) > epoch);
+        writes.untrack(distant);
         assert(!pages.page_dirty_epoch(gap.addr) && !writes.pages_clean(gap.addr,gap.addr+page));
         // A watch straddles the arena edge, another live page and a foreign
         // registration. Roll back only the exact range acquired in this call.
@@ -11142,7 +11149,7 @@ void ordered_texture_watches() {
         tex.surface.mip_levels = tex.view_num_mips = 2;
         tex.view_num_slices = 1;
         gx2::calc_surface(tex.surface);
-        tex.surface.mipmaps = tex.surface.image+0x1000;
+        tex.surface.mipmaps = i == 1 ? 0x21000u : tex.surface.image+0x1000;
         resources.sample(tex);
     }
     const auto color = fixture_surface(0x30000), depth = fixture_surface(0x38000,0x0e);
@@ -11195,6 +11202,21 @@ void ordered_texture_watches() {
     assert(cp.run(20) == latte::Result::Idle);
     patch();
     queue({0xC0012D00,6,2});
+    assert(cp.run(20) == latte::Result::Idle);
+    // Another consumer has already rearmed the mip shared by the first two
+    // textures. Both views must see it even though the group now probes clean.
+    ram[0x21000] = 71;
+    if (binding) assert(binding->writes.written({0x21000,1}) == gx2::WriteTracker::Dirty::Image);
+    resources.invalidate_textures_only();
+    uint64_t submission = 0;
+    draw = [&](bool first) {
+        if (first) submission = latte::current_submission();
+        else assert(submission && latte::current_submission() == submission);
+        auto image = resources.sample(textures[first ? 0 : 1]).image;
+        assert(recorder.readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4)[0] == 71);
+    };
+    assert(cp.write(0x8958,1));
+    queue({0xC0012D00,3,2, 0xC0053C00,3,0x8958/4,0,1,1,1, 0xC0012D00,6,2});
     assert(cp.run(20) == latte::Result::Idle);
     draw = {};
     latte::set_current_submission(1);
