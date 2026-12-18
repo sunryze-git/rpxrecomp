@@ -2972,6 +2972,7 @@ std::shared_ptr<Resources::TargetWatch> Resources::watch_target(const Surface &s
 
 void Resources::next_frame() {
     ++frame;
+    writes.set_frame(frame);
     bump_rt_samples();
 #ifdef __linux__
     writes.invalidate_texture_checks();
@@ -2986,7 +2987,7 @@ Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uin
         const auto [address,size] = plane.guest;
         if (!size) continue;
         uint64_t initial_epoch;
-        plane.tracked = tracker.track(plane.guest,&initial_epoch);
+        plane.tracked = tracker.track(plane.guest,&initial_epoch,WriteTracker::WatchKind::Target);
         const auto count = ((address % kBlockBytes)+uint64_t(size)+kBlockBytes-1)/kBlockBytes;
         plane.pages.resize(count);
         if (plane.tracked) {
@@ -3005,7 +3006,7 @@ Resources::TargetWatch::TargetWatch(WriteTracker &tracker, const Surface &s, uin
 
 Resources::TargetWatch::~TargetWatch() {
     for (auto &plane : planes)
-        if (plane.tracked) tracker.untrack(plane.guest);
+        if (plane.tracked) tracker.untrack(plane.guest,WriteTracker::WatchKind::Target);
 }
 
 void Resources::TargetWatch::detach() {
@@ -3094,15 +3095,15 @@ bool Resources::TargetWatch::changed_in_range(TextureSpan range, uint64_t &hashe
 }
 
 bool Resources::GuestWatch::arm() {
-    if (!tracker.track(base,&seen[0])) return false;
-    if (!mips.size || tracker.track(mips,&seen[1])) return true;
-    tracker.untrack(base);
+    if (!tracker.track(base,&seen[0],WriteTracker::WatchKind::Texture)) return false;
+    if (!mips.size || tracker.track(mips,&seen[1],WriteTracker::WatchKind::Texture)) return true;
+    tracker.untrack(base,WriteTracker::WatchKind::Texture);
     return false;
 }
 void Resources::GuestWatch::disarm() {
     if (!tracked) return;
-    tracker.untrack(base);
-    tracker.untrack(mips);
+    tracker.untrack(base,WriteTracker::WatchKind::Texture);
+    tracker.untrack(mips,WriteTracker::WatchKind::Texture);
     tracked = false;
 }
 
@@ -3151,6 +3152,7 @@ void Resources::GuestWatch::invalidate(TextureSpan range) {
 
 bool Resources::GuestWatch::clean_for_global_inval() {
     if (!tracked) return false;
+    if (tracker.range_has_hot_disarmed(base) || (mips.size && tracker.range_has_hot_disarmed(mips))) return false;
     auto pages_clean_since = [&](TextureSpan span, uint64_t seen_epoch) {
         const size_t first = span.addr / kBlockBytes;
         const size_t last = (uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes;
@@ -3229,7 +3231,7 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
         pages.clear();
         for (size_t p = range.addr / kBlockBytes; p < last; ++p) {
             if (scanned) {
-                p = tracker.next_written_page(p,last,previous[mip != 0]);
+                p = tracker.next_written_or_hot_page(p,last,previous[mip != 0]);
                 if (p == last) break;
             }
             pages.push_back(uint32_t(p-base_page));
@@ -3267,7 +3269,7 @@ void Resources::release_geometry(const GeometryKey &key, Geometry &entry) {
     if (slot.ptr == &entry) slot.ptr = nullptr;
     if (entry.tracked) {
         page_table.remove_flag_range(key.address,key.size,PageKind::StaticGeom);
-        writes.untrack({key.address,key.size});
+        writes.untrack({key.address,key.size},WriteTracker::WatchKind::StaticGeom);
     } else if (key.size) {
         --untracked_geometry;
     }
@@ -3305,8 +3307,6 @@ Resources::Geometry &Resources::stream_geometry(const GeometryKey &key, size_t h
 Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
     auto &slot = geom_cache[h & 4095u];
     auto *entry = slot.ptr && slot.key == key ? slot.ptr : nullptr;
-    // Whether this call confirmed the entry against the current writes, so the fast path may skip it.
-    bool validated = false;
     if (!entry) {
         if (key.size && page_table.range_has_flag(key.address,key.size,PageKind::Dynamic))
             return stream_geometry(key,h);
@@ -3324,14 +3324,12 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
         }
         entry = &geometry[key];
         if (key.size) {
-            entry->tracked = writes.track(span,&entry->validated_epoch);
+            entry->tracked = writes.track(span,&entry->validated_epoch,WriteTracker::WatchKind::StaticGeom);
             if (entry->tracked) page_table.add_flag_range(key.address,key.size,PageKind::StaticGeom);
             else ++untracked_geometry;
             entry->hash = hash();
-            validated = true;
         }
     } else if (key.size && (!batch_epoch || entry->checked_batch != batch_epoch)) {
-        validated = true;
         bool synced = static_pages_synced;
         if (batch_epoch && entry->tracked && !static_pages_attempted) {
             static_pages_synced = writes.sync_tracked_static_pages();
@@ -3339,10 +3337,41 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             synced = static_pages_synced;
         }
         if (!batch_epoch && entry->tracked) writes.written(span,nullptr,&synced);
-        if (!entry->tracked || !synced || page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
+        const bool has_hot = entry->tracked && writes.range_has_hot_disarmed(span);
+        if (!entry->tracked || !synced || has_hot ||
+            page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
+            const uint64_t prev_epoch = entry->validated_epoch;
             entry->validated_epoch = writes.current_epoch();
-            const uint64_t current = hash();
-            if (std::exchange(entry->hash,current) != current) {
+            bool content_changed = false;
+            const size_t first_p = key.address / kBlockBytes;
+            const size_t last_p = (uint64_t(key.address) + key.size - 1) / kBlockBytes + 1;
+            const size_t page_count = last_p - first_p;
+            if (entry->tracked && (!entry->page_hashes.empty() || (has_hot && page_count > 2))) {
+                if (entry->page_hashes.empty()) {
+                    const uint64_t current = hash();
+                    content_changed = std::exchange(entry->hash,current) != current;
+                    entry->page_hashes.resize(page_count);
+                    for (size_t i = 0; i < page_count; ++i) {
+                        const auto part = span.page(i);
+                        entry->page_hashes[i] = hash_image(part.addr,part.size);
+                    }
+                } else {
+                    for (size_t i = 0; i < page_count; ++i) {
+                        const size_t p = first_p + i;
+                        if (!synced || writes.is_hot_disarmed(p) ||
+                            page_table.page_dirty_epoch(uint32_t(p * kBlockBytes)) > prev_epoch) {
+                            const auto part = span.page(i);
+                            geometry_hashed_bytes += part.size;
+                            const uint64_t ph = hash_image(part.addr,part.size);
+                            if (std::exchange(entry->page_hashes[i],ph) != ph) content_changed = true;
+                        }
+                    }
+                }
+            } else {
+                const uint64_t current = hash();
+                content_changed = std::exchange(entry->hash,current) != current;
+            }
+            if (content_changed) {
                 const auto epoch = batch_epoch ? batch_epoch : next_batch_epoch++;
                 if (page_table.note_write(key.address,key.size,epoch)) {
                     promote_geometry(key,*entry);
@@ -4681,7 +4710,7 @@ void Resources::invalidate_host(uint32_t address, uint32_t bytes, bool published
     else host_ranges[host_range_seq++ & (kHostRanges-1)] = {address,bytes};
     bool rescan = !bytes;
     const bool statics = bytes && page_table.range_has_flag(address,bytes,PageKind::StaticGeom);
-    if (statics && !published) {
+    if (statics && !published && page_table.range_has_armed_static(address,bytes)) {
         bool ok = false;
         if (writes.is_available()) writes.written({address,bytes},nullptr,&ok);
         rescan = !ok;
@@ -5088,5 +5117,6 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
     previous_colors.erase_if(in_bucket);
     previous_depths.erase_if(in_bucket);
     invalidate_geometry(bucket);
+    writes.reset_hot_pages(bucket);
 }
 }

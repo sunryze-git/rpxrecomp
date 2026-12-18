@@ -184,7 +184,7 @@ public:
         }
     };
     StreamSaveRange stream_save_range() const { return stream_saves.load(std::memory_order_acquire); }
-    void resolve_stream_save(uint32_t address, uint32_t size);
+    bool resolve_stream_save(uint32_t address, uint32_t size);
     ColorTarget color_target(unsigned slot) const;
 
     uint64_t submitted = 0, retired = 0, draws = 0, syncs = 0, events = 0;
@@ -207,6 +207,7 @@ private:
         CompiledDisplayList *compiled{};
         uint32_t op_pos{};
         uint64_t checked_epoch{};
+        uint64_t verify_run{};
     };
     std::weak_ptr<gx2::DisplayListTracker> list_tracker;
     std::unique_ptr<DisplayListCache> display_lists;
@@ -215,6 +216,8 @@ private:
     bool lists_synced{};
     bool unsynced_submissions{};
     uint64_t synced_batch{};
+    uint64_t run_seq{};
+    void evict_display_list(gx2::DisplayListTracker &tracker, uint64_t key, CompiledDisplayList *entry);
     void advance_batch(bool preserve_sync = true);
     void note_guest_write(uint32_t address, uint32_t size);
     void sync_surface(uint32_t control, uint32_t units, uint32_t base);

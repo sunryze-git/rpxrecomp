@@ -791,6 +791,78 @@ void shadow_stream_saves() {
     memset(ram+0x400,0,0x80);
 }
 
+// A needs_verify compiled list whose shadow WriteSingle/WriteRange resolves a pending stream-out
+// save that patches a later op in the same list must drop out of replay and execute the patched op.
+void hot_list_stream_save() {
+    static uint64_t submissions, completed;
+    static uint32_t patch_addr = 0, patch_val = 0;
+    ListFixture f;
+    latte::Processor cp(list_map,clock_value,nullptr,nullptr,
+                        [] {
+                            completed = submissions;
+                            if (patch_addr) {
+                                put(patch_addr,{patch_val});
+                                patch_addr = 0;
+                            }
+                        },
+                        nullptr,[](bool) { return ++submissions; },[] { return completed; });
+    cp.set_display_list_tracker(f.tracker);
+    // Enable loop-constant shadow bank 4 at 0x400.
+    submit(cp,{0xC0012800,0x80000010,0x80000010, 0xC0036400,0x400,0,0,1});
+    assert(cp.pump(20) == Result::Idle);
+    // List on page 0x1D000: WriteSingle (bank 4, reg 0), WriteRange (bank 4, reg 4..6), Draw(count=10).
+    constexpr uint32_t list_addr = 0x1D000;
+    const auto n = put(list_addr,{
+        0xC0016C00,0,0xBEEF,
+        0xC0036C00,4,0x11,0x22,0x33,
+        0xC0012D00,10,2,
+    });
+    for (int i = 0; i < 2; ++i) {
+        submit(cp,{0xC0023200,list_addr,0,n});
+        assert(cp.pump(30) == Result::Idle && cp.last_draw.count == 10);
+    }
+    // Two distinct frames of neighbor writes make page 0x1D000 hot -> needs_verify.
+    for (uint64_t fr = 2; fr <= 3; ++fr) {
+        f.writes.set_frame(fr);
+        put(list_addr + 0xF00,{uint32_t(fr)});
+        submit(cp,{0xC0023200,list_addr,0,n});
+        assert(cp.pump(30) == Result::Idle && cp.last_draw.count == 10);
+    }
+    // Case 1: WriteSingle resolves a stream save at 0x400 that patches the trailing Draw count to 55.
+    const uint64_t hits1 = cp.display_list_hits();
+    cp.write(0x8960,1);
+    patch_addr = list_addr + 9 * 4;
+    patch_val = 55;
+    submit(cp,{0xC0043400,7,0x400|2,0,0,0, 0xC0023200,list_addr,0,n});
+    assert(cp.pump(30) == Result::Idle && !cp.error && cp.last_draw.count == 55);
+    assert(cp.display_list_hits() == hits1 + 1);
+    // Case 2: fresh needs_verify list on 0x1C000 where WriteRange resolves a stream save at 0x414 -> 66.
+    constexpr uint32_t list2_addr = 0x1C000;
+    const auto n2 = put(list2_addr,{
+        0xC0016C00,0,0xBEEF,
+        0xC0036C00,4,0x11,0x22,0x33,
+        0xC0012D00,10,2,
+    });
+    for (int i = 0; i < 2; ++i) {
+        submit(cp,{0xC0023200,list2_addr,0,n2});
+        assert(cp.pump(30) == Result::Idle && cp.last_draw.count == 10);
+    }
+    for (uint64_t fr = 4; fr <= 5; ++fr) {
+        f.writes.set_frame(fr);
+        put(list2_addr + 0xF00,{uint32_t(fr)});
+        submit(cp,{0xC0023200,list2_addr,0,n2});
+        assert(cp.pump(30) == Result::Idle && cp.last_draw.count == 10);
+    }
+    const uint64_t hits2 = cp.display_list_hits();
+    cp.write(0x8960,2);
+    patch_addr = list2_addr + 9 * 4;
+    patch_val = 66;
+    submit(cp,{0xC0043400,7,0x414|2,0,0,0, 0xC0023200,list2_addr,0,n2});
+    assert(cp.pump(30) == Result::Idle && !cp.error && cp.last_draw.count == 66);
+    assert(cp.display_list_hits() == hits2 + 1);
+    memset(ram+0x400,0,0x80);
+}
+
 void display_list_cache() {
     ListFixture f;
     f.writes.publish({4095,2});
@@ -815,6 +887,7 @@ void display_list_cache() {
         cached_calls();
         shadow_bounds();
         shadow_stream_saves();
+        hot_list_stream_save();
     }
     f.writes.close();
     latte::Processor cp(list_map,clock_value);

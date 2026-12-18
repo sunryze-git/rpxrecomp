@@ -12623,6 +12623,342 @@ void lazy_uniform_invalidation() {
     recorder.finish(true);
 }
 
+void hot_page_disarmament() {
+    using namespace gx2::vk;
+    using gx2::PageKind;
+    lookup_window = true;
+    struct ResetWindow { ~ResetWindow() { lookup_window = false; latte::set_current_submission(0); } } reset_window;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder,ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    const bool tracked = binding && binding->writes.is_available();
+    auto &pages = resources.guest_page_table();
+    auto minflt = []() -> long {
+        struct rusage ru{};
+        getrusage(RUSAGE_SELF,&ru);
+        return ru.ru_minflt;
+    };
+
+    // 1. StaticGeom per-page hot disarmament: 4-page buffer sharing page 0 with a busy neighbor.
+    constexpr uint32_t geom_page0 = 0x02010000;
+    constexpr GeometryKey geom{geom_page0 + 0x100, 0x3F00}; // covers 4 pages: 0x02010000..0x02013FFF
+    std::memset(MEM(geom_page0),0x31,0x4000);
+    auto vertex = [&](GeometryKey key) {
+        return resources.geometry_data(key,std::as_bytes(std::span(MEM(key.address),key.size)));
+    };
+    resources.begin_batch();
+    const auto v0 = vertex(geom);
+    assert(v0.buffer);
+    recorder.finish(true);
+    // Two distinct frames of neighbor writes trigger per-page disarmament on page 0.
+    for (int f = 0; f < 2; ++f) {
+        resources.next_frame();
+        MEM(geom_page0)[0] ^= 1;
+        resources.begin_batch();
+        assert(vertex(geom).address == v0.address);
+        recorder.finish(true);
+    }
+    if (tracked) {
+        // Page 0 must leave tracked_static_ranges() while logical StaticGeom stays set and pages 1..3 stay armed.
+        assert(pages.range_has_flag(geom.address,geom.size,PageKind::StaticGeom));
+        const auto runs = pages.tracked_static_ranges();
+        auto covers_page = [&](uint32_t addr) {
+            for (auto [a,b] : runs) if (a <= addr && addr < b) return true;
+            return false;
+        };
+        assert(!covers_page(geom_page0));
+        assert(covers_page(geom_page0 + 0x1000) && covers_page(geom_page0 + 0x2000) && covers_page(geom_page0 + 0x3000));
+        // Steady neighbor writes on page 0 must cause zero WP faults and hash only page 0 (<= 4096 B/fr).
+        long faults = 0;
+        for (int f = 0; f < 6; ++f) {
+            resources.next_frame();
+            const long m0 = minflt();
+            MEM(geom_page0)[0] ^= 1;
+            faults += minflt() - m0;
+            const auto h0 = resources.geometry_stats().hashed_bytes;
+            resources.begin_batch();
+            assert(vertex(geom).address == v0.address);
+            const auto h1 = resources.geometry_stats().hashed_bytes;
+            assert(h1 - h0 <= gx2::kBlockBytes);
+            recorder.finish(true);
+        }
+        assert(faults == 0);
+        // Real edit inside hot-disarmed page 0 is detected.
+        resources.next_frame();
+        MEM(geom.address)[0] ^= 0x55;
+        resources.begin_batch();
+        const auto v1 = vertex(geom);
+        assert(v1.address != v0.address);
+        recorder.finish(true);
+        // Real edit inside armed interior page 2 is detected.
+        resources.next_frame();
+        MEM(geom_page0 + 0x2200)[0] ^= 0xAA;
+        resources.begin_batch();
+        const auto v2 = vertex(geom);
+        assert(v2.address != v1.address);
+        recorder.finish(true);
+        // Mid-batch publish() (without rescanning writes) on armed interior page 3 of a hot multi-page StaticGeom is detected.
+        constexpr uint32_t geom2_page0 = 0x02014000;
+        constexpr GeometryKey geom2{geom2_page0 + 0x100, 0x3F00};
+        std::memset(MEM(geom2_page0),0x41,0x4000);
+        resources.begin_batch();
+        const auto g2_v0 = vertex(geom2);
+        recorder.finish(true);
+        for (int f = 0; f < 3; ++f) {
+            resources.next_frame();
+            MEM(geom2_page0)[0] ^= 1;
+            resources.begin_batch();
+            assert(vertex(geom2).address == g2_v0.address);
+            recorder.finish(true);
+        }
+        resources.next_frame();
+        MEM(geom2_page0 + 0x3200)[0] ^= 0x44;
+        binding->writes.publish({geom2_page0 + 0x3200, 4});
+        resources.begin_batch(true);
+        const auto g2_v1 = vertex(geom2);
+        assert(g2_v1.address != g2_v0.address);
+        recorder.finish(true);
+    }
+
+    // 2. Texture GuestWatch per-page hot disarmament: 4-page tiled texture sharing page 0 with a hot neighbor.
+    {
+        constexpr uint32_t tex_page0 = 0x02020000;
+        gx2::Texture tex{};
+        tex.surface = fixture_surface(tex_page0 + 0x100);
+        tex.surface.width = 64;
+        tex.surface.height = 64;
+        tex.surface.tile_mode = 4;
+        gx2::calc_surface(tex.surface);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = 0x00010203;
+        auto fill_solid = [&](std::array<uint8_t,4> c) {
+            std::vector<uint8_t> px(size_t(tex.surface.width) * tex.surface.height * 4);
+            for (size_t i = 0; i < px.size(); i += 4) std::copy(c.begin(),c.end(),px.begin()+i);
+            gx2::write_level(tex.surface,0,0,px);
+        };
+        auto expect_solid = [&](const std::vector<uint8_t> &px, std::array<uint8_t,4> c) {
+            assert(px.size() == size_t(tex.surface.width) * tex.surface.height * 4);
+            for (size_t i = 0; i < px.size(); i += 4) assert(std::equal(c.begin(),c.end(),px.begin()+i));
+        };
+        const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+        fill_solid(red);
+        resources.sample(tex);
+        recorder.finish(true);
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            MEM(tex_page0)[0] ^= 1;
+            latte::set_current_submission(uint64_t(100 + f));
+            resources.invalidate_textures_only();
+            resources.sample(tex);
+            recorder.finish(true);
+        }
+        if (tracked) {
+            // Mixed armed/disarmed span must still return scan_ok=true from written().
+            bool ok = false;
+            binding->writes.written({tex.surface.image,tex.surface.image_size},nullptr,&ok);
+            assert(ok);
+            // Neighbor writes on hot-disarmed edge page 0 cause zero WP faults.
+            long faults = 0;
+            for (int f = 0; f < 6; ++f) {
+                resources.next_frame();
+                const long m0 = minflt();
+                MEM(tex_page0)[0] ^= 1;
+                faults += minflt() - m0;
+                latte::set_current_submission(uint64_t(110 + f));
+                resources.invalidate_textures_only();
+                resources.sample(tex);
+                recorder.finish(true);
+            }
+            assert(faults == 0);
+            // Edits in disarmed edge page and armed interior pages are both picked up.
+            fill_solid(green);
+            resources.next_frame();
+            latte::set_current_submission(120);
+            resources.invalidate_textures_only();
+            expect_solid(recorder.readback(resources.sample(tex).image),green);
+            fill_solid(blue);
+            resources.next_frame();
+            latte::set_current_submission(121);
+            resources.invalidate_textures_only();
+            expect_solid(recorder.readback(resources.sample(tex).image),blue);
+        }
+    }
+
+    // 3. DisplayList dead-DL eviction + live hot-DL needs_verify + non-bumping list_epoch + replay checks.
+    if (tracked) {
+        auto put_words = [](uint32_t addr, std::initializer_list<uint32_t> words) -> uint32_t {
+            uint32_t p = addr;
+            for (uint32_t w : words) { st32(p,w); p += 4; }
+            return uint32_t(words.size());
+        };
+        auto submit_cp = [&](latte::Processor &cp, std::initializer_list<uint32_t> words) {
+            const uint32_t n = put_words(0x02030000,words);
+            uint64_t stamp{};
+            assert(cp.submit({MEM(0x02030000),n*4},0x20200000,stamp));
+        };
+        static uint32_t patch_on_draw_addr = 0, patch_on_draw_val = 0;
+        static uint64_t stub_sub = 0, stub_done = 0;
+        auto draw_cb = [](latte::Processor &p) {
+            if (patch_on_draw_addr && p.last_draw.count == 11) {
+                st32(patch_on_draw_addr,patch_on_draw_val);
+                patch_on_draw_addr = 0;
+            }
+        };
+        latte::Processor cp(mapped_memory,[] { return uint64_t(0); },draw_cb,nullptr,
+                            [] { stub_done = stub_sub; },nullptr,
+                            [](bool) { return ++stub_sub; },[] { return stub_done; });
+        cp.set_display_list_tracker(binding);
+
+        // 3a. Dead DL eviction on fault after >= 4 idle frames.
+        constexpr uint32_t dead_page = 0x02040000;
+        const uint32_t dead_n = put_words(dead_page,{0xC0012D00,7,2});
+        for (int i = 0; i < 2; ++i) {
+            submit_cp(cp,{0xC0023200,dead_page,0,dead_n});
+            assert(cp.run(20) == latte::Result::Idle);
+        }
+        assert(pages.range_has_flag(dead_page,4,PageKind::DisplayList));
+        for (int f = 0; f < 5; ++f) resources.next_frame();
+        MEM(dead_page + 0xF00)[0] ^= 1;
+        submit_cp(cp,{0xC0001000,0});
+        assert(cp.run(20) == latte::Result::Idle);
+        assert(!pages.range_has_flag(dead_page,4,PageKind::DisplayList));
+        {
+            long faults = 0;
+            for (int f = 0; f < 4; ++f) {
+                resources.next_frame();
+                const long m0 = minflt();
+                MEM(dead_page + 0xF00)[0] ^= 1;
+                faults += minflt() - m0;
+            }
+            assert(faults == 0);
+        }
+
+        // 3b. Live hot-DL needs_verify on parent + child CallIB + zero list_epoch bumps.
+        constexpr uint32_t parent_page = 0x02050000, child_page = 0x02051000;
+        const uint32_t child_n = put_words(child_page,{0xC0012D00,5,2});
+        const uint32_t parent_n = put_words(parent_page,{
+            0xC0012D00,11,2,
+            0xC0023200,child_page,0,child_n,
+            0xC0012D00,22,2,
+        });
+        for (int i = 0; i < 2; ++i) {
+            submit_cp(cp,{0xC0023200,parent_page,0,parent_n});
+            assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 22);
+        }
+        // Two frames of neighbor writes make both parent_page and child_page hot -> needs_verify.
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            MEM(parent_page + 0xF00)[0] ^= 1;
+            MEM(child_page + 0xF00)[0] ^= 1;
+            submit_cp(cp,{0xC0023200,parent_page,0,parent_n});
+            assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 22);
+        }
+        assert(pages.range_has_flag(parent_page,4,PageKind::DisplayList));
+        assert(pages.range_has_flag(child_page,4,PageKind::DisplayList));
+        const uint64_t dl_epoch_before = pages.display_list_epoch();
+        const uint64_t hits_before = cp.display_list_hits();
+        long dl_faults = 0;
+        for (int f = 0; f < 6; ++f) {
+            resources.next_frame();
+            const long m0 = minflt();
+            MEM(parent_page + 0xF00)[0] ^= 1;
+            MEM(child_page + 0xF00)[0] ^= 1;
+            dl_faults += minflt() - m0;
+            submit_cp(cp,{0xC0023200,parent_page,0,parent_n});
+            assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 22);
+        }
+        assert(dl_faults == 0);
+        assert(pages.display_list_epoch() == dl_epoch_before);
+        assert(cp.display_list_hits() == hits_before + 12);
+
+        // (i) Edit child DL on needs_verify page (bypasses CallIB fast path) -> detected!
+        put_words(child_page,{0xC0012D00,15,2});
+        submit_cp(cp,{0xC0023200,child_page,0,child_n});
+        assert(cp.run(20) == latte::Result::Idle && cp.last_draw.count == 15);
+        // (ii) Edit suspended needs_verify parent DL while blocked on WAIT_REG_MEM -> detected on resume!
+        constexpr uint32_t wait_mem = 0x02052000;
+        const uint32_t wait_child_n = put_words(0x02053000,{0xC0053C00,0x13,(wait_mem) | 2u,0,1,1,1});
+        constexpr uint32_t susp_page = 0x02054000;
+        const uint32_t susp_n = put_words(susp_page,{
+            0xC0012D00,3,2,
+            0xC0023200,0x02053000,0,wait_child_n,
+            0xC0012D00,44,2,
+        });
+        st32(wait_mem,1);
+        for (int i = 0; i < 2; ++i) {
+            submit_cp(cp,{0xC0023200,susp_page,0,susp_n});
+            assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 44);
+        }
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            MEM(susp_page + 0xF00)[0] ^= 1;
+            submit_cp(cp,{0xC0023200,susp_page,0,susp_n});
+            assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 44);
+        }
+        st32(wait_mem,0);
+        submit_cp(cp,{0xC0023200,susp_page,0,susp_n});
+        assert(cp.run(40) == latte::Result::Waiting && cp.last_draw.count == 3);
+        // Patch the 2nd draw in the suspended needs_verify parent before waking WAIT_REG_MEM.
+        st32(susp_page + 8 * 4, 77);
+        st32(wait_mem,1);
+        assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 77);
+
+        // (iii) Patch needs_verify DL during its own first Draw (without publish()) -> 2nd Draw sees patch!
+        patch_on_draw_addr = parent_page + 8 * 4;
+        patch_on_draw_val = 88;
+        submit_cp(cp,{0xC0023200,parent_page,0,parent_n});
+        assert(cp.run(40) == latte::Result::Idle && cp.last_draw.count == 88);
+
+        // (iv) Target + live DL sharing a hot page: target stays armed, DL goes needs_verify, list_epoch stops bumping.
+        constexpr uint32_t shared_page = 0x02060000;
+        auto shared_ct = fixture_surface(shared_page);
+        shared_ct.width = 16; shared_ct.height = 16; shared_ct.tile_mode = 0;
+        gx2::calc_surface(shared_ct);
+        resources.color(shared_ct);
+        resources.written(shared_ct);
+        const uint32_t shared_dl_addr = shared_page + 0x800;
+        const uint32_t shared_dl_n = put_words(shared_dl_addr,{0xC0012D00,9,2});
+        for (int i = 0; i < 2; ++i) {
+            submit_cp(cp,{0xC0023200,shared_dl_addr,0,shared_dl_n});
+            assert(cp.run(20) == latte::Result::Idle && cp.last_draw.count == 9);
+        }
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            MEM(shared_page + 0xF00)[0] ^= 1;
+            latte::set_current_submission(uint64_t(200 + f));
+            resources.submission_draw();
+            submit_cp(cp,{0xC0023200,shared_dl_addr,0,shared_dl_n});
+            assert(cp.run(20) == latte::Result::Idle);
+        }
+        const uint64_t shared_ep = pages.display_list_epoch();
+        for (int f = 0; f < 3; ++f) {
+            resources.next_frame();
+            MEM(shared_page + 0xF00)[0] ^= 1;
+            latte::set_current_submission(uint64_t(210 + f));
+            resources.submission_draw();
+            submit_cp(cp,{0xC0023200,shared_dl_addr,0,shared_dl_n});
+            assert(cp.run(20) == latte::Result::Idle && cp.last_draw.count == 9);
+        }
+        // Target faults on shared_page must NOT bump display_list_epoch once DL transitioned to needs_verify!
+        assert(pages.display_list_epoch() == shared_ep);
+        // Target itself MUST still be armed and detect writes.
+        const uint64_t before_t = binding->writes.current_epoch();
+        MEM(shared_page)[0] ^= 0x33;
+        latte::set_current_submission(220);
+        resources.submission_draw();
+        assert(binding->writes.page_epoch(shared_page) > before_t);
+        // And DL edits on shared_page MUST still be detected via needs_verify memcmp.
+        st32(shared_dl_addr + 4, 66);
+        submit_cp(cp,{0xC0023200,shared_dl_addr,0,shared_dl_n});
+        assert(cp.run(20) == latte::Result::Idle && cp.last_draw.count == 66);
+
+        cp.set_display_list_tracker({});
+    }
+    recorder.finish(true);
+}
+
 void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
@@ -14637,7 +14973,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
                      !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
@@ -14811,6 +15147,7 @@ int main(int argc, char **argv) {
             else if (name == "tracked-arena") tracked_arena();
             else if (name == "ordered-texture-watches") ordered_texture_watches();
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
+            else if (name == "hot-page-disarmament") hot_page_disarmament();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");

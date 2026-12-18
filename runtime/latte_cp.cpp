@@ -1,10 +1,12 @@
 #include "latte_cp.h"
 #include "gx2_flat_map.h"
+#include "gx2_frame_arena.h"
 #include "gx2_texture_tracker.h"
 #include "latte_stats.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -446,9 +448,11 @@ struct Processor::CompiledDisplayList {
         };
     };
     gx2::TextureSpan span;
-    uint64_t validated_epoch{}, last_use{};
+    uint32_t base_page{};
+    uint64_t validated_epoch{}, last_use{}, last_use_frame{};
     uint64_t checked_dl_epoch{UINT64_MAX};
-    bool changed{};
+    std::bitset<66> armed_mask{};
+    bool changed{}, needs_verify{};
     uint8_t shadow_banks_mask{};
     uint32_t trailing_nops{};
     std::vector<Op> ops;
@@ -592,16 +596,51 @@ struct Processor::DisplayListCache {
     std::array<std::array<Recent,2>,1024> recent{};
     uint8_t recent_rr{};
     gx2::SlabMap<uint64_t,CompiledDisplayList> entries;
+    gx2::FlatMap<uint32_t,gx2::SmallVector<uint64_t,4>> page_to_dls;
+    std::vector<uint32_t> scratch_fault_pages;
+    std::vector<uint64_t> scratch_keys;
     uint64_t clock{};
     // Moves whenever a list is evicted or recompiled in place, which invalidates cached CallIB targets.
     uint64_t evict_epoch{1};
     size_t bytes{};
 
-    static void untrack(gx2::DisplayListTracker &tracker, gx2::TextureSpan span) {
-        tracker.pages.remove_flag_range(span.addr,span.size,gx2::PageKind::DisplayList);
-        tracker.writes.untrack(span);
+    void add_page_ref(uint32_t page, uint64_t key) {
+        auto &list = page_to_dls[page];
+        if (std::find(list.begin(),list.end(),key) == list.end()) list.emplace_back(key);
+    }
+    void remove_page_ref(uint32_t page, uint64_t key) {
+        auto it = page_to_dls.find(page);
+        if (it == page_to_dls.end()) return;
+        auto &list = it->second;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == key) {
+                list.erase(list.begin() + i);
+                break;
+            }
+        }
+        if (list.empty()) page_to_dls.erase(it);
+    }
+    void untrack_entry(gx2::DisplayListTracker &tracker, uint64_t key, CompiledDisplayList &entry) {
+        tracker.pages.remove_display_list_logical(entry.span.addr,entry.span.size);
+        for (size_t i = 0; i < entry.armed_mask.size(); ++i) {
+            if (!entry.armed_mask.test(i)) continue;
+            const uint32_t page = entry.base_page + uint32_t(i);
+            remove_page_ref(page,key);
+            tracker.pages.remove_armed_dl_page(page);
+            tracker.writes.untrack_page(page,gx2::WriteTracker::WatchKind::DisplayList);
+        }
+        entry.armed_mask.reset();
     }
 };
+
+void Processor::evict_display_list(gx2::DisplayListTracker &tracker, uint64_t key, CompiledDisplayList *old) {
+    // A nested call can evict a suspended ancestor. Its word cursor remains valid.
+    for (auto &frame : stack) if (frame.compiled == old) frame.compiled = nullptr;
+    ++display_lists->evict_epoch;
+    display_lists->bytes -= old->bytes();
+    display_lists->untrack_entry(tracker,key,*old);
+    display_lists->entries.erase(key);
+}
 
 Processor::~Processor() { set_display_list_tracker({}); }
 
@@ -611,7 +650,7 @@ void Processor::set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> 
         if (auto old = list_tracker.lock()) {
             std::lock_guard guard(old->lock);
             if (!old->detached)
-                for (auto &[key,entry] : display_lists->entries) DisplayListCache::untrack(*old,entry->span);
+                for (auto &[key,entry] : display_lists->entries) display_lists->untrack_entry(*old,key,*entry);
         }
         display_lists.reset();
     }
@@ -649,7 +688,47 @@ void Processor::sync_display_lists() {
         std::lock_guard guard(tracker->lock);
         lists_synced = !tracker->detached && tracker->writes.is_available() &&
                        (display_lists->entries.empty() || tracker->writes.sync_tracked_static_pages());
-        if (lists_synced && !display_lists->entries.empty()) synced_batch = batch_id();
+        if (lists_synced && !display_lists->entries.empty()) {
+            synced_batch = batch_id();
+            auto &cache = *display_lists;
+            tracker->writes.take_dl_fault_pages(cache.scratch_fault_pages);
+            if (!cache.scratch_fault_pages.empty()) {
+                const uint64_t now_frame = tracker->writes.frame();
+                for (uint32_t page : cache.scratch_fault_pages) {
+                    auto it = cache.page_to_dls.find(page);
+                    if (it == cache.page_to_dls.end()) continue;
+                    cache.scratch_keys.assign(it->second.begin(),it->second.end());
+                    // Evict idle/dead DLs on the faulted page first.
+                    for (uint64_t key : cache.scratch_keys) {
+                        auto *entry = cache.entries.get(key);
+                        if (!entry || now_frame < entry->last_use_frame + 4) continue;
+                        bool active = false;
+                        for (const auto &frame : stack) if (frame.compiled == entry) { active = true; break; }
+                        if (!active) evict_display_list(*tracker,key,entry);
+                    }
+                    // On a hot page (>= 2 fault frames), convert remaining live DLs to needs_verify and disarm page.
+                    if (!tracker->writes.is_hot_disarmed(page)) continue;
+                    it = cache.page_to_dls.find(page);
+                    if (it == cache.page_to_dls.end()) continue;
+                    cache.scratch_keys.assign(it->second.begin(),it->second.end());
+                    cache.page_to_dls.erase(it);
+                    for (uint64_t key : cache.scratch_keys) {
+                        auto *entry = cache.entries.get(key);
+                        if (!entry) continue;
+                        entry->needs_verify = true;
+                        entry->checked_dl_epoch = UINT64_MAX;
+                        for (auto &frame : stack) if (frame.compiled == entry) frame.verify_run = 0;
+                        const uint32_t idx = page - entry->base_page;
+                        if (idx < entry->armed_mask.size() && entry->armed_mask.test(idx)) {
+                            entry->armed_mask.reset(idx);
+                            tracker->pages.remove_armed_dl_page(page);
+                            tracker->writes.untrack_page(page,gx2::WriteTracker::WatchKind::DisplayList);
+                        }
+                    }
+                    ++cache.evict_epoch;
+                }
+            }
+        }
         if (!lists_synced)
             for (auto &cursor : stack) cursor.compiled = nullptr;
     } else {
@@ -684,21 +763,22 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
     auto *entry = cache.entries.get(key);
     auto hit = [&](uint64_t epoch) {
         entry->last_use = ++cache.clock;
+        entry->last_use_frame = tracker->writes.frame();
         cursor.compiled = entry;
-        cursor.checked_epoch = entry->checked_dl_epoch = epoch;
+        if (entry->needs_verify) {
+            entry->checked_dl_epoch = UINT64_MAX;
+            cursor.verify_run = run_seq;
+        } else {
+            cursor.checked_epoch = entry->checked_dl_epoch = epoch;
+        }
         ++list_hits;
     };
     const auto checked = pages.display_list_epoch();
-    if (entry && entry->checked_dl_epoch == checked) return hit(checked);
+    if (entry && !entry->needs_verify && entry->checked_dl_epoch == checked) return hit(checked);
     std::lock_guard guard(tracker->lock);
     if (tracker->detached) return;
     auto evict = [&](uint64_t old_key, CompiledDisplayList *old) {
-        // A nested call can evict a suspended ancestor. Its word cursor remains valid.
-        for (auto &frame : stack) if (frame.compiled == old) frame.compiled = nullptr;
-        ++cache.evict_epoch;
-        cache.bytes -= old->bytes();
-        DisplayListCache::untrack(*tracker,old->span);
-        cache.entries.erase(old_key);
+        evict_display_list(*tracker,old_key,old);
     };
     if (pages.range_has_flag(address,size,gx2::PageKind::Dynamic)) {
         if (entry) evict(key,entry);
@@ -706,7 +786,7 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
     }
     if (entry) {
         const auto epoch = pages.range_max_dirty_epoch(address,size);
-        if (entry->validated_epoch >= epoch || !memcmp(entry->source.data(),cursor.data,size)) {
+        if ((!entry->needs_verify && entry->validated_epoch >= epoch) || !memcmp(entry->source.data(),cursor.data,size)) {
             entry->validated_epoch = epoch;
             return hit(pages.display_list_epoch());
         }
@@ -737,24 +817,51 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
         for (auto &frame : stack) if (frame.compiled == entry) frame.compiled = nullptr;
         ++cache.evict_epoch;
         cache.bytes -= entry->bytes();
+        next.base_page = entry->base_page;
+        next.armed_mask = entry->armed_mask;
+        next.needs_verify = entry->needs_verify;
         next.changed = true;
     } else {
+        const uint32_t first_p = address / gx2::kBlockBytes;
+        const uint32_t last_p = uint32_t((uint64_t(address) + size + gx2::kBlockBytes - 1) / gx2::kBlockBytes);
+        next.base_page = first_p;
+        auto rollback_armed = [&] {
+            for (size_t i = 0; i < next.armed_mask.size(); ++i)
+                if (next.armed_mask.test(i))
+                    tracker->writes.untrack_page(first_p + uint32_t(i),gx2::WriteTracker::WatchKind::DisplayList);
+            next.armed_mask.reset();
+        };
         uint64_t seen;
-        if (!tracker->writes.track(next.span,&seen)) {
-            remember({key,0,true});
-            return;
+        for (uint32_t p = first_p; p < last_p; ++p) {
+            if (tracker->writes.is_hot_disarmed(p)) {
+                next.needs_verify = true;
+            } else {
+                if (!tracker->writes.track_page(p,gx2::WriteTracker::WatchKind::DisplayList,&seen)) {
+                    rollback_armed();
+                    remember({key,0,true});
+                    return;
+                }
+                next.armed_mask.set(p - first_p);
+            }
         }
         // A patch between decoding and arming the watch must not become the baseline.
         if (memcmp(next.source.data(),cursor.data,size)) {
-            tracker->writes.untrack(next.span);
+            rollback_armed();
             if (auto *way = find_recent()) *way = {};
             return;
         }
-        pages.add_flag_range(address,size,gx2::PageKind::DisplayList);
+        pages.add_display_list_logical(address,size);
+        for (size_t i = 0; i < next.armed_mask.size(); ++i) {
+            if (!next.armed_mask.test(i)) continue;
+            const uint32_t page = first_p + uint32_t(i);
+            pages.add_armed_dl_page(page);
+            cache.add_page_ref(page,key);
+        }
         entry = &cache.entries[key];
     }
     next.validated_epoch = pages.range_max_dirty_epoch(address,size);
     next.last_use = ++cache.clock;
+    next.last_use_frame = tracker->writes.frame();
     cache.bytes += next.bytes();
     *entry = std::move(next);
     while (cache.entries.size() > 4096 || cache.bytes > (32u << 20)) {
@@ -764,7 +871,12 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
         evict(oldest->first,oldest->second);
     }
     cursor.compiled = entry;
-    cursor.checked_epoch = entry->checked_dl_epoch = pages.display_list_epoch();
+    if (entry->needs_verify) {
+        entry->checked_dl_epoch = UINT64_MAX;
+        cursor.verify_run = run_seq;
+    } else {
+        cursor.checked_epoch = entry->checked_dl_epoch = pages.display_list_epoch();
+    }
     ++list_compiles;
 }
 
@@ -929,8 +1041,12 @@ void Processor::sync_surface(uint32_t control, uint32_t units, uint32_t base) {
             if (auto tracker = list_tracker.lock()) {
                 std::lock_guard guard(tracker->lock);
                 if (!tracker->detached && (tracker->pages.range_has_flag(address,size,gx2::PageKind::StaticGeom) ||
-                    tracker->pages.range_has_flag(address,size,gx2::PageKind::DisplayList)))
-                    changed = tracker->writes.written({address,uint32_t(size)},nullptr,&ok) != gx2::WriteTracker::Dirty::Clean;
+                    tracker->pages.range_has_flag(address,size,gx2::PageKind::DisplayList))) {
+                    if (tracker->pages.range_has_armed_static(address,size))
+                        changed = tracker->writes.written({address,uint32_t(size)},nullptr,&ok) != gx2::WriteTracker::Dirty::Clean;
+                    else
+                        changed = true;
+                }
             }
         }
         if (!ok || changed) advance_batch(ok);
@@ -1053,16 +1169,17 @@ void Processor::wait_for_gpu() {
     if (wait_work) wait_work();
 }
 
-void Processor::resolve_stream_save(uint32_t address, uint32_t size) {
+bool Processor::resolve_stream_save(uint32_t address, uint32_t size) {
     {
         std::lock_guard guard(wb_lock);
         if (std::none_of(writebacks.begin(),writebacks.end(),[&](const Writeback &write) {
             return write.stream_save && write.overlaps(address,size);
-        })) return;
+        })) return false;
     }
     // Only register loads can forward a saved word. Other users need the guest bytes in order.
     wait_for_gpu();
     publish_completed_writes();
+    return true;
 }
 
 bool Processor::forward_writeback_u32(uint32_t address, uint32_t mode, uint32_t &value) {
@@ -1567,7 +1684,13 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
     }
     const auto &list = *cursor.compiled;
     const auto epoch = tracker->pages.display_list_epoch();
-    if (cursor.checked_epoch != epoch) {
+    if (list.needs_verify) {
+        if (std::exchange(cursor.verify_run,0) != run_seq &&
+            memcmp(list.source.data(),cursor.data,list.span.size) != 0) {
+            cursor.compiled = nullptr;
+            return Result::Busy;
+        }
+    } else if (cursor.checked_epoch != epoch) {
         std::lock_guard guard(tracker->lock);
         if (tracker->detached || tracker->pages.range_max_dirty_epoch(cursor.address,cursor.words*4) > list.validated_epoch) {
             cursor.compiled = nullptr;
@@ -1609,8 +1732,16 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             const auto &s = op.single;
             if (active_shadow & (1u << (op.bank & 31))) {
                 const uint32_t offset = s.reg-banks[op.bank].start;
-                if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,4))
-                    resolve_stream_save(shadow_base[op.bank]+offset,4);
+                if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,4) &&
+                    resolve_stream_save(shadow_base[op.bank]+offset,4)) {
+                    check_saves = stream_save_range().last != 0;
+                    if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
+                        (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0)) {
+                        cursor.compiled = nullptr;
+                        left += op.budget_cost;
+                        return leave(Result::Busy);
+                    }
+                }
                 const uint32_t big = __builtin_bswap32(s.value);
                 memcpy(shadow_host[op.bank]+offset,&big,4);
             }
@@ -1627,10 +1758,17 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             if (active_shadow & (1u << (op.bank & 31))) {
                 const auto offset = range.reg-banks[op.bank].start;
                 const auto *src = list.source.data()+size_t(op.pos)*4+8;
-                if (check_saves)
-                    copy_shadow<true>(*this,shadow_base[op.bank]+offset,shadow_host[op.bank]+offset,src,range.count);
-                else
-                    store_shadow_words<true>(shadow_host[op.bank]+offset,src,range.count);
+                if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,range.count*4) &&
+                    resolve_stream_save(shadow_base[op.bank]+offset,range.count*4)) {
+                    check_saves = stream_save_range().last != 0;
+                    if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
+                        (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0)) {
+                        cursor.compiled = nullptr;
+                        left += op.budget_cost;
+                        return leave(Result::Busy);
+                    }
+                }
+                store_shadow_words<true>(shadow_host[op.bank]+offset,src,range.count);
             }
             auto *dst = registers.data()+range.reg/4;
             const auto *src = list.values.data()+range.values;
@@ -1669,6 +1807,10 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             pos = op.pos+op.words;
             ++op_pos;
             // A draw can materialize StreamOut into commands that follow it.
+            if (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0) {
+                cursor.compiled = nullptr;
+                return leave(Result::Busy);
+            }
             if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
                 feature_stats_enabled()) return leave(Result::Busy);
             check_saves = stream_save_range().last != 0;
@@ -1681,7 +1823,8 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             const auto now = tracker->pages.display_list_epoch();
             auto *target = call.target;
             // A cached target skips the lookup when everything it would check still holds.
-            if (target && call.evict_epoch == display_lists->evict_epoch && target->checked_dl_epoch == now &&
+            if (target && !target->needs_verify && call.evict_epoch == display_lists->evict_epoch &&
+                target->checked_dl_epoch == now &&
                 stack.size() < 8 && lists_synced && !tracker->detached && !g_trace_packets &&
                 !feature_stats_enabled() && !list_writes.load(std::memory_order_acquire) &&
                 !overlaps_shadow(call.address,call.words*4)) {
@@ -1690,13 +1833,16 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
                     left += op.budget_cost;
                     return leave(Result::Waiting);
                 }
-                target->last_use = ++display_lists->clock;
-                ++list_hits;
-                pos = op.pos+op.words;
-                ++op_pos;
-                leave(Result::Busy);
-                stack.push_back({call.data,call.address,call.words,0,target,0,now});
-                return Result::Busy;
+                if (tracker->pages.display_list_epoch() == now) {
+                    target->last_use = ++display_lists->clock;
+                    target->last_use_frame = tracker->writes.frame();
+                    ++list_hits;
+                    pos = op.pos+op.words;
+                    ++op_pos;
+                    leave(Result::Busy);
+                    stack.push_back({call.data,call.address,call.words,0,target,0,now});
+                    return Result::Busy;
+                }
             }
             pos = op.pos;
             leave(Result::Busy);
@@ -1734,6 +1880,7 @@ Result Processor::pump(unsigned budget) {
 }
 
 Result Processor::run(unsigned budget, bool) {
+    ++run_seq;
     wait_reason = Wait::Writeback;
     blocked_work = 0;
     if (error) return Result::Fault;

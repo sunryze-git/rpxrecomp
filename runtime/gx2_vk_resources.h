@@ -561,6 +561,7 @@ private:
     struct Geometry {
         IndexBinding binding;
         uint64_t checked_batch{}, hash{}, validated_epoch{};
+        std::vector<uint64_t> page_hashes;
         bool tracked{}, streamed{};
     };
     SlabMap<GeometryKey,Geometry,GeometryHash> geometry;

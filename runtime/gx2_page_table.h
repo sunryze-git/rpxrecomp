@@ -27,6 +27,9 @@ private:
         uint64_t group_dirty_epoch[block_pages/group_pages]{};
         uint64_t flag_bits[kKindCount][block_pages/group_pages]{};
         uint16_t refs[kKindCount][block_pages]{};
+        uint64_t armed_dl_bits[block_pages/group_pages]{};
+        uint16_t armed_dl_refs[block_pages]{};
+        uint64_t hot_disarmed_bits[block_pages/group_pages]{};
         uint64_t last_write_frame[block_pages]{};
         uint8_t write_streak[block_pages]{};
     };
@@ -54,7 +57,7 @@ private:
     static uint64_t mask(uint32_t first, uint32_t end) {
         return (~uint64_t{} << (first%64)) & (~uint64_t{} >> (63-(end-1)%64));
     }
-    void change_flags(uint32_t addr, uint64_t size, Kind kind, bool add) {
+    void change_flags(uint32_t addr, uint64_t size, Kind kind, bool add, bool arm_dl = true) {
         const auto k = uint32_t(kind);
         const auto end = end_page(addr,size);
         for (uint32_t p = addr/page_size; p < end;) {
@@ -66,6 +69,19 @@ private:
                 auto &refs = block->refs[k][i];
                 auto &bits = block->flag_bits[k][i/group_pages];
                 const uint64_t bit = uint64_t{1} << (i%group_pages);
+                if (kind == Kind::DisplayList && arm_dl) {
+                    auto &dl_refs = block->armed_dl_refs[i];
+                    auto &dl_bits = block->armed_dl_bits[i/group_pages];
+                    if (add) {
+                        if (dl_refs != UINT16_MAX && ++dl_refs == 1) {
+                            dl_bits |= bit;
+                            ranges_changed = true;
+                        }
+                    } else if (dl_refs && dl_refs != UINT16_MAX && --dl_refs == 0) {
+                        dl_bits &= ~bit;
+                        ranges_changed = true;
+                    }
+                }
                 if (add) {
                     // Saturation must never turn a presence check into a false negative.
                     if (refs == UINT16_MAX) continue;
@@ -75,7 +91,7 @@ private:
                     if (!refs || refs == UINT16_MAX || --refs) continue;
                     bits &= ~bit;
                 }
-                if (kind == Kind::StaticGeom || kind == Kind::DisplayList) ranges_changed = true;
+                if (kind == Kind::StaticGeom) ranges_changed = true;
             }
         }
     }
@@ -102,26 +118,79 @@ public:
     }
     void add_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,true); }
     void remove_flag_range(uint32_t addr, uint64_t size, Kind kind) { change_flags(addr,size,kind,false); }
+    void add_display_list_logical(uint32_t addr, uint64_t size) { change_flags(addr,size,Kind::DisplayList,true,false); }
+    void remove_display_list_logical(uint32_t addr, uint64_t size) { change_flags(addr,size,Kind::DisplayList,false,false); }
+    void add_armed_dl_page(uint32_t page) {
+        if (page >= page_count) return;
+        auto &block = ensure(page);
+        const auto i = page%block_pages;
+        auto &refs = block.armed_dl_refs[i];
+        if (refs != UINT16_MAX && ++refs == 1) {
+            block.armed_dl_bits[i/group_pages] |= uint64_t{1} << (i%group_pages);
+            ranges_changed = true;
+        }
+    }
+    void remove_armed_dl_page(uint32_t page) {
+        if (page >= page_count) return;
+        auto *block = blocks[page/block_pages].get();
+        if (!block) return;
+        const auto i = page%block_pages;
+        auto &refs = block->armed_dl_refs[i];
+        if (refs && refs != UINT16_MAX && --refs == 0) {
+            block->armed_dl_bits[i/group_pages] &= ~(uint64_t{1} << (i%group_pages));
+            ranges_changed = true;
+        }
+    }
+    void set_page_hot_disarmed(uint32_t page, bool disarmed) {
+        if (page >= page_count) return;
+        auto *block = disarmed ? &ensure(page) : blocks[page/block_pages].get();
+        if (!block) return;
+        const auto i = page%block_pages;
+        const auto g = i/group_pages;
+        const uint64_t bit = uint64_t{1} << (i%group_pages);
+        const bool had = (block->hot_disarmed_bits[g] & bit) != 0;
+        if (had == disarmed) return;
+        if (disarmed) block->hot_disarmed_bits[g] |= bit;
+        else block->hot_disarmed_bits[g] &= ~bit;
+        if (block->flag_bits[uint32_t(Kind::StaticGeom)][g] & bit) ranges_changed = true;
+    }
+    bool range_has_armed_static(uint32_t addr, uint64_t size) const {
+        const auto end = end_page(addr,size);
+        for (uint32_t p = addr/page_size; p < end;) {
+            const auto &block = blocks[p/block_pages];
+            if (!block) { p = (p/block_pages+1)*block_pages; continue; }
+            const auto limit = std::min(end,(p/group_pages+1)*group_pages);
+            const auto g = p%block_pages/group_pages;
+            const uint64_t bits = (block->flag_bits[uint32_t(Kind::StaticGeom)][g] & ~block->hot_disarmed_bits[g]) |
+                                  block->armed_dl_bits[g];
+            if (bits & mask(p,limit)) return true;
+            p = limit;
+        }
+        return false;
+    }
     void clear_display_lists() {
         for (auto i : allocated) {
             auto &block = *blocks[i];
             std::ranges::fill(block.flag_bits[uint32_t(Kind::DisplayList)],0);
             std::ranges::fill(block.refs[uint32_t(Kind::DisplayList)],0);
+            std::ranges::fill(block.armed_dl_bits,0);
+            std::ranges::fill(block.armed_dl_refs,0);
         }
         ranges_changed = true;
         list_epoch.fetch_add(1,std::memory_order_release);
     }
 
     // Page numbers are half-open, as in PAGEMAP_SCAN.
-    void mark_dirty_pages(uint32_t first, uint32_t last, uint64_t epoch) {
+    void mark_dirty_pages(uint32_t first, uint32_t last, uint64_t epoch, bool logical_dl = false) {
         last = std::min(last,page_count);
         bool changed_list = false;
         while (first < last) {
             auto &block = ensure(first);
             const auto limit = std::min(last,(first/group_pages+1)*group_pages);
-            const auto flags = block.flag_bits[uint32_t(Kind::DisplayList)][first%block_pages/group_pages];
+            const auto g = first%block_pages/group_pages;
+            const auto flags = logical_dl ? block.flag_bits[uint32_t(Kind::DisplayList)][g] : block.armed_dl_bits[g];
             changed_list |= (flags & mask(first,limit)) != 0;
-            auto &group = block.group_dirty_epoch[first%block_pages/group_pages];
+            auto &group = block.group_dirty_epoch[g];
             group = std::max(group,epoch);
             for (; first < limit; ++first) {
                 auto &page = block.dirty_epoch[first%block_pages];
@@ -196,9 +265,11 @@ public:
         if (!ranges_changed) return static_ranges;
         static_ranges.clear();
         for (auto i : allocated) {
-            const auto &groups = blocks[i]->flag_bits;
+            const auto &block = *blocks[i];
+            const auto &groups = block.flag_bits;
             for (uint32_t g = 0; g < block_pages/group_pages; ++g) {
-                uint64_t bits = groups[uint32_t(Kind::StaticGeom)][g] | groups[uint32_t(Kind::DisplayList)][g];
+                uint64_t bits = (groups[uint32_t(Kind::StaticGeom)][g] & ~block.hot_disarmed_bits[g]) |
+                                block.armed_dl_bits[g];
                 while (bits) {
                     const uint32_t first = std::countr_zero(bits);
                     const uint32_t count = std::countr_one(bits >> first);
