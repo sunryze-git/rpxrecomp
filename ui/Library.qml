@@ -52,6 +52,12 @@ Item {
     readonly property bool canManageMods: currentTitle.titleId.length > 0 && !currentTitle.standalone
     readonly property int currentModCount: modRevision >= 0 && canManageMods ? ModStore.titleModCount(currentTitle.titleId) : 0
     readonly property bool currentNeedsRebuild: modRevision >= 0 && canManageMods && ModStore.titleNeedsRebuild(currentTitle.titleId)
+    readonly property var detailParts: {
+        if (!currentTitle.detail) return []
+        return currentTitle.detail.split(" · ").filter(part => part.length > 0)
+    }
+    readonly property string dockStatusMessage: NandStore.busy ? "Waiting for the NAND operation to finish"
+        : running && !canResume ? "Stop the running title to start this one" : ""
 
     Column {
         anchors.centerIn: parent
@@ -230,9 +236,10 @@ Item {
         Column {
             x: page.gutter
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 2
+            spacing: Theme.s1
+            readonly property real maxCopyWidth: Math.max(0, dock.width - 2 * page.gutter - dockActions.width - Theme.s4)
             Text {
-                width: dock.width - 2 * page.gutter - dockActions.width - Theme.s4
+                width: parent.maxCopyWidth
                 elide: Text.ElideRight
                 text: page.currentTitle.name
                 color: Theme.ink
@@ -240,12 +247,46 @@ Item {
                 font.weight: Font.DemiBold
             }
             Text {
-                width: dock.width - 2 * page.gutter - dockActions.width - Theme.s4
+                visible: page.dockStatusMessage.length > 0
+                width: parent.maxCopyWidth
                 elide: Text.ElideRight
-                text: NandStore.busy ? "Waiting for the NAND operation to finish"
-                      : page.running && !page.canResume ? "Stop the running title to start this one" : page.currentTitle.detail
+                text: page.dockStatusMessage
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
+            }
+            Row {
+                visible: page.dockStatusMessage.length === 0 && page.detailParts.length > 0
+                width: parent.maxCopyWidth
+                spacing: Theme.s2
+                clip: true
+                Text {
+                    visible: page.currentTitle.code.length > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: page.currentTitle.code
+                    color: Theme.muted
+                    font.pixelSize: Theme.tBody
+                    font.features: { "tnum": 1 }
+                }
+                Repeater {
+                    model: page.detailParts.filter(part => part !== page.currentTitle.code)
+                    delegate: Rectangle {
+                        required property string modelData
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 20
+                        width: metaTag.implicitWidth + Theme.s2 * 2
+                        radius: Math.min(Theme.rSmall, 5)
+                        color: Theme.raised2
+                        border.color: Theme.hairline
+                        Text {
+                            id: metaTag
+                            anchors.centerIn: parent
+                            text: parent.modelData
+                            color: Theme.muted
+                            font.pixelSize: 12
+                            font.features: { "tnum": 1 }
+                        }
+                    }
+                }
             }
         }
         Row {
@@ -255,10 +296,32 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
             CafeButton {
-                text: page.currentNeedsRebuild ? "Mods (Rebuild)"
-                    : page.currentModCount > 0 ? "Mods (" + page.currentModCount + ")" : "Mods"
+                id: modsButton
+                text: page.currentModCount > 0 ? "Mods (" + page.currentModCount + ")" : "Mods"
                 enabled: page.canManageMods
+                Accessible.name: page.currentNeedsRebuild ? text + ", rebuild required" : text
                 onClicked: page.openMods(page.currentTitle.titleId)
+                contentItem: Row {
+                    spacing: Theme.s2
+                    Rectangle {
+                        visible: page.currentNeedsRebuild
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        color: Theme.accent
+                        Accessible.ignored: true
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modsButton.text
+                        color: !modsButton.enabled ? Theme.muted : Theme.ink
+                        opacity: modsButton.enabled ? 1 : 0.7
+                        font.pixelSize: Theme.tLabel
+                        font.weight: Font.Medium
+                        font.features: { "tnum": 1 }
+                    }
+                }
             }
             CafeButton {
                 id: optionsButton

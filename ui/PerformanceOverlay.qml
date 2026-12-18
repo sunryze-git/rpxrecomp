@@ -14,6 +14,7 @@ Rectangle {
     height: body.height + 20
     radius: Theme.rSmall
     color: Qt.alpha(Theme.bg, 0.91)
+    border.color: Theme.hairlineStrong
 
     function value(key, digits = 1, unit = "") {
         return ready && stats[key] !== undefined ? stats[key].toFixed(digits) + unit : "–"
@@ -121,11 +122,22 @@ Rectangle {
                 leftLabel: "Upload"; first: panel.value("upload", 2, " MiB")
                 rightLabel: "Readback"; second: panel.value("download", 2, " MiB")
             }
-            Label {
-                color: Theme.accent
-                topPadding: 3
-                text: !panel.ready ? "Last sample" : "Last sample  ·  " + panel.stats.frames
-                      + (panel.stats.frames === 1 ? " frame" : " frames")
+            Item {
+                width: panel.contentWidth
+                height: sampleLabel.implicitHeight + 3
+                Label {
+                    id: sampleLabel
+                    y: 3
+                    color: Theme.accent
+                    text: "Last sample"
+                }
+                NumberText {
+                    y: 3
+                    anchors.right: parent.right
+                    visible: panel.ready
+                    color: Theme.muted
+                    text: panel.stats.frames + (panel.stats.frames === 1 ? " frame" : " frames")
+                }
             }
             Pair {
                 leftLabel: "Pipelines"; first: panel.value("pipelines", 0)
