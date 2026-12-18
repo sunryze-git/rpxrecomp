@@ -163,6 +163,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< depth-clear-words
 	RECOMP_VK_VALIDATION=1 $< layered-depth-reconcile-clear
 	RECOMP_VK_VALIDATION=1 $< db-clear-discards-reload
+	RECOMP_VK_VALIDATION=1 $< by-level-mip-uploads
 	RECOMP_VK_VALIDATION=1 $< foreground-depth-words
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< depth-clear-replaced-target
 	RECOMP_VK_VALIDATION=1 $< foreground-surfaces

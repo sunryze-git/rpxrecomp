@@ -324,6 +324,8 @@ class Resources {
         uint64_t frame{}, revision{}, no_overlap_epoch{};
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
         uint32_t levels{}, guest_levels{};
+        // Mip levels whose guest bytes have been checked for all-zero in the current clean epoch.
+        uint32_t zero_checked{}, zero_levels{};
         bool invalidated{};
         // Depth tile order of a shadow texture's guest upload.
         bool depth_order{};

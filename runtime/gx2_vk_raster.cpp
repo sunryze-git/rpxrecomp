@@ -2981,8 +2981,20 @@ struct Raster::Impl {
             const auto unit = use.texture_unit;
             std::optional<Texture> view;
             const auto &source = (vertex ? s.vertex_textures : s.pixel_textures)[unit];
-            const auto &texture = sampling_view(source, use, view);
             const bool bound = (vertex ? s.vertex_texture_set : s.pixel_texture_set)[unit];
+            const auto &base_tex = sampling_view(source, use, view);
+            const auto &texture = [&]() -> const Texture & {
+                if (!bound || base_tex.view_num_mips <= 1 || base_tex.surface.mip_levels <= 1 ||
+                    use.samplerless() || use.size_query || use.lod_query || use.explicit_volume_lod)
+                    return base_tex;
+                const auto *sw = (vertex ? s.vertex_samplers : s.pixel_samplers)[use.sampler_unit];
+                if ((sw[1] & 1023u) == 0 && (use.level_zero_only || ((sw[0] >> 17) & 3u) == 0 || ((sw[1] >> 10) & 1023u) == 0)) {
+                    if (!view) view = base_tex;
+                    view->view_num_mips = 1;
+                    return *view;
+                }
+                return base_tex;
+            }();
             BorrowedView bview{};
             TextureView owned_snap{};
             const uint32_t base_format = uint32_t(texture.surface.format) & 63u;

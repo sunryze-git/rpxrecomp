@@ -7880,6 +7880,141 @@ void db_clear_discards_reload(latte::Processor &cp) {
     assert(read_d16(1,48,48) == 0xffff);
 }
 
+// Render-to-mip chains skip uploading unviewed mips, clamp level-zero-only samplers to mip 0,
+// and clear unchanged all-zero guest mips on the GPU without staging uploads.
+void by_level_mip_uploads() {
+    auto &device = display::open_vulkan().device;
+    gx2::vk::Recorder recorder(device);
+    gx2::vk::Resources resources(device,recorder);
+    gx2::Texture tex{};
+    auto &s = tex.surface;
+    s.image = 0x18000;
+    s.dim = 1;
+    s.width = s.height = 64;
+    s.depth = 1;
+    s.mip_levels = 3;
+    s.format = 0x816;
+    s.tile_mode = 4;
+    s.swizzle = 0x200;
+    gx2::calc_surface(s);
+    s.mipmaps = s.image + s.mip_offsets[0];
+    tex.view_num_mips = 3;
+    const uint32_t total_end = s.mipmaps + s.mipmap_size;
+    assert(total_end <= sizeof(low_ram));
+    std::memset(MEM(s.image),0,total_end - s.image);
+
+    auto level_target = [&](uint32_t level) {
+        const auto info = gx2::surface_level_info(s,level);
+        gx2::Surface t{};
+        t.image = level ? s.mipmaps + (level == 1 ? 0u : uint32_t(s.mip_offsets[level - 1])) : uint32_t(s.image);
+        t.dim = 1;
+        t.width = info.pitch;
+        t.height = info.height;
+        t.depth = t.mip_levels = 1;
+        t.format = 0x816;
+        t.tile_mode = info.tile_mode;
+        t.swizzle = s.swizzle & 0x700;
+        gx2::calc_surface(t);
+        return t;
+    };
+    auto draw = [&](const gx2::Surface &t, std::array<float,4> rgba) {
+        auto view = resources.color(t);
+        constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        recorder.image_access(view.image,view.range,dst,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearColorValue c{};
+        std::ranges::copy(rgba,c.float32);
+        vkCmdClearColorImage(recorder.commands(),view.image->handle,dst,&c,1,&view.range);
+        resources.written(t);
+    };
+    // Frame 1: render all 3 levels and sample full chain (clears cached.guest_levels to 0).
+    for (uint32_t l = 0; l < 3; ++l) draw(level_target(l),{1.f,0.5f,0.25f,1.f});
+    auto full = resources.sample(tex);
+    recorder.finish(true);
+
+    // Frame 2: scene target overwrites mips 1..2, then mip 0 is re-rendered and full chain is sampled.
+    auto over = fixture_surface(level_target(1).image - 0x100,0x816);
+    over.width = over.height = 64;
+    over.tile_mode = 1;
+    gx2::calc_surface(over);
+    draw(over,{0.25f,0.25f,0.25f,1.f});
+    draw(level_target(0),{0.5f,0.25f,0.125f,1.f});
+    recorder.finish(true);
+    recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto dispatches_before = compute_dispatches.load();
+#endif
+    auto resampled = resources.sample(tex);
+    recorder.finish(true);
+    assert(resampled.image == full.image);
+    assert(recorder.take_activity().upload_bytes == 0);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == dispatches_before);
+#endif
+    // Mips 1 and 2 must be cleared to zero, while mip 0 holds the newly rendered color.
+    const auto m1 = recorder.readback_plane(resampled.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    const auto m2 = recorder.readback_plane(resampled.image,VK_IMAGE_ASPECT_COLOR_BIT,2,0,4);
+    assert(!m1.empty() && std::ranges::all_of(m1,[](uint8_t v) { return v == 0; }));
+    assert(!m2.empty() && std::ranges::all_of(m2,[](uint8_t v) { return v == 0; }));
+
+    // A CPU write to guest mip 1 must invalidate zero_levels and upload the new bytes.
+    const uint32_t mip1_addr = s.mipmaps;
+    const uint32_t mip1_size = gx2::surface_level_info(s,1).size;
+    std::memset(MEM(mip1_addr),0x3c,mip1_size);
+    resources.invalidate(mip1_addr,mip1_size);
+    auto after_cpu = resources.sample(tex);
+    recorder.finish(true);
+    const auto m1_cpu = recorder.readback_plane(after_cpu.image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4);
+    assert(!m1_cpu.empty() && std::ranges::all_of(m1_cpu,[](uint8_t v) { return v == 0x3c; }));
+
+    // A narrow view (view_num_mips = 1) after rendering mip 0 must not upload non-zero guest mip 1..2.
+    draw(level_target(1),{0.f,1.f,0.f,1.f});
+    draw(level_target(2),{0.f,0.f,1.f,1.f});
+    (void)resources.sample(tex);
+    draw(over,{0.25f,0.25f,0.25f,1.f});
+    draw(level_target(0),{1.f,0.f,0.f,1.f});
+    recorder.finish(true);
+    recorder.take_activity();
+    auto narrow = tex;
+    narrow.surface.width = 60; // Forces by_level instead of direct color_pixels hit.
+    narrow.view_num_mips = 1;
+    (void)resources.sample(narrow);
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes == 0);
+
+    // Raster clamps view_num_mips to 1 when the pixel sampler disables mip filtering at min_lod=0,
+    // so sampling a 3-mip view with non-zero guest mips 1..2 neither uploads them nor dispatches TexelPipe.
+    gx2::vk::Raster raster(device,recorder,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    state.color_buffers[0].surface = fixture_surface(0x40000);
+    state.pixel_texture_set[0] = true;
+    state.pixel_textures[0] = narrow;
+    state.pixel_textures[0].view_num_mips = 3;
+    state.pixel_samplers[0][0] = 0; // mip_filter = 0 (NONE)
+    state.pixel_samplers[0][1] = 0; // min_lod = 0, max_lod = 0
+    constexpr uint32_t sample_ps = 0x1a00;
+    gpu_word(sample_ps,2); gpu_word(sample_ps+4,1u<<23);
+    gpu_word(sample_ps+8,0); gpu_word(sample_ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    gpu_word(sample_ps+16,0x10); gpu_word(sample_ps+20,(0x688u<<9) | (0xfu<<28));
+    gpu_word(sample_ps+24,0x924u<<20); gpu_word(sample_ps+28,0);
+    state.pixel_shader = sample_ps;
+    regs.ps_size = 32;
+    draw(over,{0.25f,0.25f,0.25f,1.f});
+    draw(level_target(0),{0.f,0.5f,1.f,1.f});
+    recorder.finish(true);
+    recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+    const auto clamp_dispatches = compute_dispatches.load();
+#endif
+    raster.draw(state,3,0,false,0,0,0);
+    raster.flush();
+    recorder.finish(true);
+    assert(recorder.take_activity().upload_bytes < mip1_size);
+#ifdef GX2_TEST_WRAP_PIPELINE
+    assert(compute_dispatches.load() == clamp_dispatches);
+#endif
+}
+
 // The Menu draws a 192x192 Mii mask, then clears a 96x192 face at the same address through a depth alias.
 void depth_clear_replaced_target(latte::Processor &cp) {
     submit_triangle(cp,false,0,target,false);
@@ -13622,6 +13757,7 @@ int main(int argc, char **argv) {
             else if (name == "depth-clear-submission-order") depth_clear_submission_order();
             else if (name == "layered-depth-reconcile-clear") layered_depth_reconcile_clear();
             else if (name == "db-clear-discards-reload") db_clear_discards_reload(cp);
+            else if (name == "by-level-mip-uploads") by_level_mip_uploads();
             else if (name == "depth-copy-shared-page") {
                 depth_copy_shared_page();
                 depth_copy_gpu();
