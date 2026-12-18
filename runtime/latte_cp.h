@@ -85,6 +85,8 @@ struct StreamCallbacks {
     void (*request)(){};
     void (*publish)(uint64_t done){};
     void (*saved)(uint32_t address, uint32_t size){};
+    // A bounded flush for the host caches only. It reaches no texture or render target.
+    void (*host_range)(uint32_t address, uint32_t size){};
 };
 
 class Processor {
@@ -202,7 +204,7 @@ private:
     struct Cursor {
         const uint8_t *data;
         uint32_t address, words, pos;
-        const CompiledDisplayList *compiled{};
+        CompiledDisplayList *compiled{};
         uint32_t op_pos{};
         uint64_t checked_epoch{};
     };
@@ -211,15 +213,18 @@ private:
     uint64_t list_hits{}, list_compiles{}, list_invalidations{};
     std::atomic<bool> list_writes{};
     bool lists_synced{};
+    bool unsynced_submissions{};
     uint64_t synced_batch{};
     void advance_batch(bool preserve_sync = true);
     void note_guest_write(uint32_t address, uint32_t size);
     void sync_surface(uint32_t control, uint32_t units, uint32_t base);
     void sync_display_lists();
-    bool overlaps_shadow(const Cursor &) const;
-    void lookup_display_list(Cursor &);
-    Result replay(Cursor &, unsigned &budget);
-    Result call_ib(Cursor &, uint32_t address, uint32_t words);
+    bool overlaps_shadow(uint32_t address, uint32_t size) const;
+    void update_shadow_bounds();
+    // The tracker is the one run() locked once for the whole burst.
+    void lookup_display_list(Cursor &, gx2::DisplayListTracker *tracker);
+    Result replay(Cursor &, unsigned &budget, gx2::DisplayListTracker *tracker);
+    Result call_ib(Cursor &, uint32_t address, uint32_t words, gx2::DisplayListTracker *tracker);
     Result draw(uint32_t opcode, uint32_t count, uint32_t initiator, uint32_t address,
                 std::span<const uint8_t> immediate);
 
@@ -291,6 +296,8 @@ private:
     uint64_t sampled_clock = 0;
     uint32_t load_enable = 0, shadow_enable = 0;
     std::array<uint32_t, 8> shadow_base{};
+    // Bounds of all enabled shadow banks, so most overlap tests cost two compares.
+    uint64_t shadow_lo{UINT64_MAX}, shadow_hi{0};
     // Host mapping of each bank's whole shadow area, or null when part of it is unmapped. The
     // caller's mappings only grow while the processor lives, so a successful map stays valid.
     std::array<uint8_t *, 8> shadow_host{};
@@ -299,7 +306,7 @@ private:
     uint64_t cp_id = 0;
     uint64_t started = 0;
     bool waited = false;
-    Result packet(Cursor &cursor);
+    Result packet(Cursor &cursor, gx2::DisplayListTracker *tracker);
     Result fail(const char *reason);
 };
 

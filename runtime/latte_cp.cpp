@@ -41,16 +41,31 @@ bool compare(uint32_t value, uint32_t ref, uint32_t function) {
     }
 }
 
-// Inline the common SET packet sizes. A display list can overlap its shadow.
+// Comparing first costs more than it saves: tiny shadow stores split 58/42 between unchanged and
+// changed, which mispredicts, and the compare is an out-of-line call.
+template<bool Disjoint>
+inline void store_shadow(uint8_t *dst, const uint8_t *src, size_t bytes) {
+    if constexpr (Disjoint) memcpy(dst, src, bytes);
+    else memmove(dst, src, bytes);
+}
+
+// Inline the common SET packet sizes. The interpreter's source can overlap its shadow; a compiled
+// list's source is host memory and cannot (Disjoint).
+template<bool Disjoint>
+inline void store_shadow_words(uint8_t *dst, const uint8_t *src, uint32_t words) {
+    switch (words) {
+    case 1: store_shadow<Disjoint>(dst, src, 4); break;
+    case 3: store_shadow<Disjoint>(dst, src, 12); break;
+    case 4: store_shadow<Disjoint>(dst, src, 16); break;
+    case 7: store_shadow<Disjoint>(dst, src, 28); break;
+    default: store_shadow<Disjoint>(dst, src, words * 4u); break;
+    }
+}
+
+template<bool Disjoint = false>
 inline void copy_shadow(Processor &cp, uint32_t address, uint8_t *dst, const uint8_t *src, uint32_t words) {
     if (cp.stream_save_range().overlaps(address,words*4)) cp.resolve_stream_save(address,words*4);
-    switch (words) {
-    case 1: memmove(dst, src, 4); break;
-    case 3: memmove(dst, src, 12); break;
-    case 4: memmove(dst, src, 16); break;
-    case 7: memmove(dst, src, 28); break;
-    default: memmove(dst, src, words * 4u); break;
-    }
+    store_shadow_words<Disjoint>(dst, src, words);
 }
 
 struct Bank { uint32_t start, end; };
@@ -229,6 +244,7 @@ void Processor::reset() {
     sampled_clock = 0;
     load_enable = shadow_enable = 0;
     shadow_base.fill(0);
+    update_shadow_bounds();
     shadow_host.fill(nullptr);
     shadow_len.fill(0);
     batch_epoch.store(1, std::memory_order_relaxed);
@@ -258,6 +274,7 @@ bool Processor::submit_owned(std::vector<uint8_t> bytes, uint32_t flags, uint64_
         words >= kRingWords - queued_words) return false;
     uint64_t stamp = fence ? submitted + 1 : 0;
     queue.push_back({std::move(bytes), stamp, fence && !(flags & 0x00200000)});
+    unsynced_submissions = true;
     if (fence) submitted = stamp;
     timestamp = submitted;
     queued_words += words;
@@ -403,12 +420,23 @@ struct Processor::CompiledDisplayList {
     struct Op {
         Kind kind{};
         uint8_t bank{0xFF};
+        bool has_side_effect{};
         uint16_t words{};
+        // Word offset in the list, and the budget this op costs: one unit for it plus one for each
+        // NOP packet stripped in front of it, so a budget boundary matches the interpreter's.
+        uint32_t pos{}, budget_cost{1};
         uint32_t header{};
         struct Single { uint32_t reg, value; RegisterChange change; };
-        struct Range { uint32_t reg, count, values, changes; };
+        struct Range { uint32_t reg, count, values, changes; bool clears_semantics, single_change; };
         struct DrawArgs { uint32_t opcode, count, initiator, address; };
-        struct Call { uint32_t address, words; };
+        // The target is cached after a call that resolved to a compiled list. It holds while the
+        // cache's evict_epoch is unchanged and the target was checked at the current page epoch.
+        struct Call {
+            uint32_t address, words;
+            mutable CompiledDisplayList *target;
+            mutable const uint8_t *data;
+            mutable uint64_t evict_epoch;
+        };
         union {
             Single single;
             Range range;
@@ -421,6 +449,8 @@ struct Processor::CompiledDisplayList {
     uint64_t validated_epoch{}, last_use{};
     uint64_t checked_dl_epoch{UINT64_MAX};
     bool changed{};
+    uint8_t shadow_banks_mask{};
+    uint32_t trailing_nops{};
     std::vector<Op> ops;
     std::vector<uint32_t> values;
     std::vector<RegisterChange> changes;
@@ -433,7 +463,7 @@ struct Processor::CompiledDisplayList {
 
     void write_range(Op &op, uint32_t reg, uint32_t count, const uint8_t *src) {
         op.kind = Kind::WriteRange;
-        op.range = {reg,count,uint32_t(values.size()),uint32_t(changes.size())};
+        op.range = {reg,count,uint32_t(values.size()),uint32_t(changes.size()),reg <= 0x288E0 && 0x288E0-reg < count*4,false};
         for (uint32_t i = 0; i < count; ++i) values.push_back(word(src+4*i));
         // Match write_words' partial descriptors and its one generation bump per changed ALU bank.
         for (uint32_t i = 0; i < count;) {
@@ -447,82 +477,106 @@ struct Processor::CompiledDisplayList {
             changes.push_back(change);
             i += change.words;
         }
+        op.range.single_change = changes.size() == op.range.changes+1;
     }
 
     bool decode(const Cursor &cursor, uint32_t index_type) {
         span = {cursor.address,cursor.words*4};
         source.assign(cursor.data,cursor.data+span.size);
         bool known_index_type = true;
+        uint32_t nops = 0;
         for (uint32_t pos = 0; pos < cursor.words;) {
             const auto *p = source.data()+4*pos;
             const auto header = word(p), type = header >> 30;
             const uint32_t count = type == 2 ? 0 : ((header >> 16) & 0x3FFF)+1;
             if (count >= cursor.words-pos) return false;
-            auto &op = ops.emplace_back();
+            Op op;
             op.header = header;
             op.words = count+1;
+            op.pos = pos;
             pos += op.words;
-            if (type == 2) continue;
-            auto arg = [&](uint32_t i) { return word(p+4+4*i); };
-            auto single = [&](uint32_t reg, uint32_t value) {
-                op.kind = Kind::WriteSingle;
-                op.single = {reg,value,register_change(reg)};
-            };
-            if (!type) {
-                const uint32_t reg = (header & 0xFFFF)*4;
-                if (count == 1) single(reg,arg(0));
-                else if (reg >= 0x28000 && std::ranges::any_of(banks,[&](Bank bank) {
-                    return reg >= bank.start && reg+count*4 <= bank.end;
-                })) write_range(op,reg,count,p+4);
-                else return false;
+            if (!decode_op(op,p,type,count,index_type,known_index_type)) return false;
+            // NOPs cost budget but need no replay step. They fold into the next op's cost.
+            if (op.kind == Kind::Nop) {
+                ++nops;
                 continue;
             }
-            if (type != 3) return false;
-            const auto code = (header >> 8) & 0xFF;
-            switch (code) {
-            case 0x10: break;
-            case 0x68: case 0x69: case 0x6A: case 0x6B:
-            case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
-                if (count == 1) break;
-                op.bank = code-0x68;
-                const Bank bank = banks[op.bank];
-                if (uint64_t(arg(0))+count-1 > (bank.end-bank.start)/4) return false;
-                write_range(op,bank.start+4*arg(0),count-1,p+8);
-                break;
+            op.budget_cost = nops+1;
+            nops = 0;
+            if ((op.kind == Kind::WriteSingle || op.kind == Kind::WriteRange) && op.bank < 8)
+                shadow_banks_mask |= 1u << op.bank;
+            ops.push_back(op);
+        }
+        trailing_nops = nops;
+        return true;
+    }
+
+private:
+    bool decode_op(Op &op, const uint8_t *p, uint32_t type, uint32_t count, uint32_t &index_type,
+                   bool &known_index_type) {
+        if (type == 2) return true;
+        const auto header = op.header;
+        auto arg = [&](uint32_t i) { return word(p+4+4*i); };
+        auto single = [&](uint32_t reg, uint32_t value) {
+            op.kind = Kind::WriteSingle;
+            op.single = {reg,value,register_change(reg)};
+            op.has_side_effect = reg == 0x288E0 || reg == 0x3F40 || reg == 0xC128;
+        };
+        if (!type) {
+            const uint32_t reg = (header & 0xFFFF)*4;
+            if (count == 1) single(reg,arg(0));
+            else if (reg >= 0x28000 && std::ranges::any_of(banks,[&](Bank bank) {
+                return reg >= bank.start && reg+count*4 <= bank.end;
+            })) write_range(op,reg,count,p+4);
+            else return false;
+            return true;
+        }
+        if (type != 3) return false;
+        const auto code = (header >> 8) & 0xFF;
+        switch (code) {
+        case 0x10: break;
+        case 0x68: case 0x69: case 0x6A: case 0x6B:
+        case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
+            if (count == 1) break;
+            op.bank = code-0x68;
+            const Bank bank = banks[op.bank];
+            if (uint64_t(arg(0))+count-1 > (bank.end-bank.start)/4) return false;
+            if (count == 2) single(bank.start+4*arg(0),arg(1));
+            else write_range(op,bank.start+4*arg(0),count-1,p+8);
+            break;
+        }
+        case 0x74:
+            if (count != 2 || arg(0) >= (banks[1].end-banks[1].start)/4) return false;
+            single(banks[1].start+4*arg(0),arg(1));
+            break;
+        case 0x2A: case 0x2F:
+            if (count != 1) return false;
+            op.kind = code == 0x2A ? Kind::IndexType : Kind::Instances;
+            op.value = code == 0x2A ? arg(0) : std::max(1u,arg(0));
+            if (code == 0x2A) {
+                index_type = op.value;
+                known_index_type = true;
             }
-            case 0x74:
-                if (count != 2 || arg(0) >= (banks[1].end-banks[1].start)/4) return false;
-                single(banks[1].start+4*arg(0),arg(1));
-                break;
-            case 0x2A: case 0x2F:
-                if (count != 1) return false;
-                op.kind = code == 0x2A ? Kind::IndexType : Kind::Instances;
-                op.value = code == 0x2A ? arg(0) : std::max(1u,arg(0));
-                if (code == 0x2A) {
-                    index_type = op.value;
-                    known_index_type = true;
-                }
-                break;
-            case 0x27: case 0x2B: case 0x2D: case 0x2E:
-                if (code == 0x2E) {
-                    const uint32_t halfwords = arg(0)/2+(arg(0)&1);
-                    if (count < 2) return false;
-                    if (known_index_type) {
-                        if ((index_type & 1 ? arg(0) : halfwords) != count-2) return false;
-                    } else if (arg(0) != count-2 && halfwords != count-2) return false;
-                } else if (count != (code == 0x27 ? 5u : code == 0x2B ? 4u : 2u)) return false;
-                op.kind = Kind::Draw;
-                op.draw = {code,code == 0x2E ? arg(0) : arg(count-2),arg(code == 0x2E ? 1 : count-1),
-                           code == 0x27 ? arg(1) : code == 0x2B ? arg(0) : 0};
-                break;
-            case 0x32:
-                if (count != 3 || arg(1) || (arg(0)&3) || arg(2) > UINT32_MAX/4) return false;
-                op.kind = Kind::CallIB;
-                op.call = {arg(0),arg(2)};
-                known_index_type = false;
-                break;
-            default: return false;
-            }
+            break;
+        case 0x27: case 0x2B: case 0x2D: case 0x2E:
+            if (code == 0x2E) {
+                const uint32_t halfwords = arg(0)/2+(arg(0)&1);
+                if (count < 2) return false;
+                if (known_index_type) {
+                    if ((index_type & 1 ? arg(0) : halfwords) != count-2) return false;
+                } else if (arg(0) != count-2 && halfwords != count-2) return false;
+            } else if (count != (code == 0x27 ? 5u : code == 0x2B ? 4u : 2u)) return false;
+            op.kind = Kind::Draw;
+            op.draw = {code,code == 0x2E ? arg(0) : arg(count-2),arg(code == 0x2E ? 1 : count-1),
+                       code == 0x27 ? arg(1) : code == 0x2B ? arg(0) : 0};
+            break;
+        case 0x32:
+            if (count != 3 || arg(1) || (arg(0)&3) || arg(2) > UINT32_MAX/4) return false;
+            op.kind = Kind::CallIB;
+            op.call = {arg(0),arg(2),nullptr,nullptr,0};
+            known_index_type = false;
+            break;
+        default: return false;
         }
         return true;
     }
@@ -533,9 +587,14 @@ struct Processor::DisplayListCache {
         uint64_t key{}, hash{};
         bool rejected{};
     };
-    std::array<Recent,512> recent{};
+    // Two ways per set, filled round-robin, so a list that hashes like another still gets its second sighting.
+    // 2,048 entries keep a title's ~1,200 lists from thrashing in 48 KB.
+    std::array<std::array<Recent,2>,1024> recent{};
+    uint8_t recent_rr{};
     gx2::SlabMap<uint64_t,CompiledDisplayList> entries;
     uint64_t clock{};
+    // Moves whenever a list is evicted or recompiled in place, which invalidates cached CallIB targets.
+    uint64_t evict_epoch{1};
     size_t bytes{};
 
     static void untrack(gx2::DisplayListTracker &tracker, gx2::TextureSpan span) {
@@ -562,11 +621,22 @@ void Processor::set_display_list_tracker(std::weak_ptr<gx2::DisplayListTracker> 
     synced_batch = 0;
 }
 
-bool Processor::overlaps_shadow(const Cursor &cursor) const {
+void Processor::update_shadow_bounds() {
+    shadow_lo = UINT64_MAX;
+    shadow_hi = 0;
     for (uint32_t mask = shadow_enable & 0xFF; mask; mask &= mask-1) {
         const auto i = std::countr_zero(mask);
-        if (uint64_t(cursor.address) < uint64_t(shadow_base[i])+banks[i].end-banks[i].start &&
-            uint64_t(shadow_base[i]) < uint64_t(cursor.address)+cursor.words*4) return true;
+        shadow_lo = std::min<uint64_t>(shadow_lo,shadow_base[i]);
+        shadow_hi = std::max<uint64_t>(shadow_hi,uint64_t(shadow_base[i])+banks[i].end-banks[i].start);
+    }
+}
+
+bool Processor::overlaps_shadow(uint32_t address, uint32_t size) const {
+    if (uint64_t(address) >= shadow_hi || uint64_t(address)+size <= shadow_lo) return false;
+    for (uint32_t mask = shadow_enable & 0xFF; mask; mask &= mask-1) {
+        const auto i = std::countr_zero(mask);
+        if (uint64_t(address) < uint64_t(shadow_base[i])+banks[i].end-banks[i].start &&
+            uint64_t(shadow_base[i]) < uint64_t(address)+size) return true;
     }
     return false;
 }
@@ -587,19 +657,30 @@ void Processor::sync_display_lists() {
     }
 }
 
-void Processor::lookup_display_list(Cursor &cursor) {
-    // At most 65 pages, so even an unaligned IB needs at most two page-table groups.
-    if (!lists_synced || cursor.words > kRingWords || predicate.active || g_trace_packets ||
-        feature_stats_enabled() || overlaps_shadow(cursor)) return;
+void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tracker) {
+    // At most 65 pages, so even an unaligned IB needs at most two page-table groups. A predicate never changes
+    // register writes, only draws, so a compiled list is replayed under one. A list is compiled only without one,
+    // so predicated lists add no watches.
+    if (!lists_synced || cursor.words > kRingWords || g_trace_packets ||
+        feature_stats_enabled() || overlaps_shadow(cursor.address,cursor.words*4)) return;
+    // A sync keeps the tracker run() locked: it only resets the processor when that tracker is gone.
     if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
     if (!lists_synced) return;
-    auto tracker = list_tracker.lock();
     if (!tracker || tracker->detached) return;
     auto &pages = tracker->pages;
     auto &cache = *display_lists;
     const auto address = cursor.address, size = cursor.words*4;
     const uint64_t key = (uint64_t(address) << 32) | cursor.words;
-    auto &recent = cache.recent[((address ^ cursor.words)*0x9E3779B1u) >> 23];
+    auto &set = cache.recent[((address ^ cursor.words)*0x9E3779B1u) >> 22];
+    auto find_recent = [&]() -> DisplayListCache::Recent * {
+        for (auto &way : set) if (way.key == key) return &way;
+        return nullptr;
+    };
+    auto remember = [&](DisplayListCache::Recent value) {
+        auto *way = find_recent();
+        if (!way) way = &set[cache.recent_rr++ & 1];
+        *way = value;
+    };
     auto *entry = cache.entries.get(key);
     auto hit = [&](uint64_t epoch) {
         entry->last_use = ++cache.clock;
@@ -614,6 +695,7 @@ void Processor::lookup_display_list(Cursor &cursor) {
     auto evict = [&](uint64_t old_key, CompiledDisplayList *old) {
         // A nested call can evict a suspended ancestor. Its word cursor remains valid.
         for (auto &frame : stack) if (frame.compiled == old) frame.compiled = nullptr;
+        ++cache.evict_epoch;
         cache.bytes -= old->bytes();
         DisplayListCache::untrack(*tracker,old->span);
         cache.entries.erase(old_key);
@@ -628,6 +710,7 @@ void Processor::lookup_display_list(Cursor &cursor) {
             entry->validated_epoch = epoch;
             return hit(pages.display_list_epoch());
         }
+        if (predicate.active) return;
         ++list_invalidations;
         if (entry->changed) {
             pages.mark_dynamic(address,size);
@@ -635,33 +718,36 @@ void Processor::lookup_display_list(Cursor &cursor) {
             return;
         }
     } else {
-        if (recent.key == key && recent.rejected) return;
+        if (predicate.active) return;
+        const auto *seen = find_recent();
+        if (seen && seen->rejected) return;
         const auto hash = gx2::hash_bytes(cursor.data,size);
-        if (recent.key != key || recent.hash != hash) {
-            recent = {key,hash};
+        if (!seen || seen->hash != hash) {
+            remember({key,hash});
             return;
         }
     }
     CompiledDisplayList next;
     if (!next.decode(cursor,index_type)) {
-        recent = {key,0,true};
+        remember({key,0,true});
         if (entry) evict(key,entry);
         return;
     }
     if (entry) {
         for (auto &frame : stack) if (frame.compiled == entry) frame.compiled = nullptr;
+        ++cache.evict_epoch;
         cache.bytes -= entry->bytes();
         next.changed = true;
     } else {
         uint64_t seen;
         if (!tracker->writes.track(next.span,&seen)) {
-            recent = {key,0,true};
+            remember({key,0,true});
             return;
         }
         // A patch between decoding and arming the watch must not become the baseline.
         if (memcmp(next.source.data(),cursor.data,size)) {
             tracker->writes.untrack(next.span);
-            recent = {};
+            if (auto *way = find_recent()) *way = {};
             return;
         }
         pages.add_flag_range(address,size,gx2::PageKind::DisplayList);
@@ -689,7 +775,10 @@ void Processor::mark_dirty(uint32_t r) {
 bool Processor::write(uint32_t offset, uint32_t value) {
     if (offset >= registers.size() * 4 || offset % 4) return false;
     const uint32_t idx = offset >> 2;
-    if (std::exchange(registers[idx], value) != value) mark_dirty(offset);
+    if (registers[idx] != value) {
+        registers[idx] = value;
+        mark_dirty(offset);
+    }
     if (feature_stats_enabled() && value) [[unlikely]] count_unused_write(idx, value);
     write_side_effects(offset,value);
     return true;
@@ -702,9 +791,11 @@ void Processor::write_side_effects(uint32_t offset, uint32_t value) {
     if (offset == 0xC128 && (value & 0x40000000u)) push_interrupt(177);
 }
 
-void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
-    auto *dst = registers.data() + start_reg / 4;
-    const bool stats = feature_stats_enabled();
+// MostlyUnchanged is for LOAD packets, where 97% of the words rewrite what is already there, so
+// skipping the store is a predictable branch. SET packets change often and accumulate branchlessly.
+template<bool MostlyUnchanged, class MarkDirty>
+inline void write_register_words(uint32_t *dst, Processor::DirtyState &dirty, uint32_t *registers,
+                                 uint32_t start_reg, const uint8_t *src, uint32_t n, bool stats, MarkDirty &&mark) {
     // Compare whole descriptors and ALU banks, but only dirty the slots that changed.
     const bool alu = start_reg >= 0x30000 && start_reg < 0x32000;
     const bool resource = start_reg >= 0x38000 && start_reg < 0x3C000;
@@ -718,9 +809,16 @@ void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) 
             uint32_t diff = 0;
             for (; i < end; ++i) {
                 const auto value = word(src + 4*i);
-                diff |= std::exchange(dst[i], value) ^ value;
+                if constexpr (MostlyUnchanged) {
+                    if (dst[i] != value) {
+                        dst[i] = value;
+                        diff = 1;
+                    }
+                } else {
+                    diff |= std::exchange(dst[i], value) ^ value;
+                }
             }
-            if (diff) mark_dirty(start_reg + 4*first);
+            if (diff) mark(start_reg + 4*first);
         }
         if (stats && !alu)
             for (unsigned i = 0; i < n; ++i)
@@ -729,11 +827,23 @@ void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) 
     }
     for (unsigned i = 0; i < n; ++i) {
         const auto value = word(src + 4*i);
-        if (std::exchange(dst[i], value) != value) mark_dirty(start_reg + 4*i);
+        if constexpr (MostlyUnchanged) {
+            if (dst[i] != value) {
+                dst[i] = value;
+                mark(start_reg + 4*i);
+            }
+        } else {
+            if (std::exchange(dst[i], value) != value) mark(start_reg + 4*i);
+        }
         if (stats && value) [[unlikely]] count_unused_write(start_reg / 4 + i, value);
     }
     if (start_reg <= 0x288E0 && 0x288E0 - start_reg < n * 4)
-        clear_vertex_semantics(dirty, registers.data(), registers[0x288E0 / 4]);
+        clear_vertex_semantics(dirty, registers, registers[0x288E0 / 4]);
+}
+
+void Processor::write_words(uint32_t start_reg, const uint8_t *src, uint32_t n) {
+    write_register_words<false>(registers.data() + start_reg / 4, dirty, registers.data(), start_reg, src, n,
+                                feature_stats_enabled(), [this](uint32_t offset) { mark_dirty(offset); });
 }
 
 ColorTarget Processor::color_target(unsigned slot) const {
@@ -809,18 +919,25 @@ void Processor::sync_surface(uint32_t control, uint32_t units, uint32_t base) {
     const bool uniform = !base && size >= 0xFFFFFF00 && (control & 0x1F800000u) == 0x08800000u;
     const bool bounded = units && base < (1u << 24) && size < 0xFFFFFF00;
     const auto address = base << 8;
-    if (control & 0x18C00000u) {
-        bool ok = uniform || bounded;
+    if (uniform) {
+        advance_batch(true);
+    } else if (control & 0x18C00000u) {
+        // Only the CPU writes made before the submission are ordered ahead of it. A failed
+        // targeted scan falls back to a full one.
+        bool ok = true, changed = false;
         if (bounded && display_lists) {
             if (auto tracker = list_tracker.lock()) {
                 std::lock_guard guard(tracker->lock);
                 if (!tracker->detached && (tracker->pages.range_has_flag(address,size,gx2::PageKind::StaticGeom) ||
                     tracker->pages.range_has_flag(address,size,gx2::PageKind::DisplayList)))
-                    tracker->writes.written({address,uint32_t(size)},nullptr,&ok);
+                    changed = tracker->writes.written({address,uint32_t(size)},nullptr,&ok) != gx2::WriteTracker::Dirty::Clean;
             }
         }
-        advance_batch(ok);
+        if (!ok || changed) advance_batch(ok);
         if (!ok) list_writes.store(true,std::memory_order_release);
+        // The texture path below reports its own range.
+        if (bounded && !(control & (1u << 23)) && stream_callbacks.host_range)
+            stream_callbacks.host_range(address,uint32_t(size));
     }
     if (invalidate && (control & (1u << 23)) && units && base < (1u << 24)) {
         if (uniform && invalidate_texture_cache) invalidate_texture_cache();
@@ -847,11 +964,15 @@ void Processor::writeback_memory(const Writeback &write) {
 }
 
 void Processor::writeback(const Writeback &write) {
-    advance_batch();
     if (write.size) {
         writeback_memory(write);
         note_guest_write(write.address,write.span());
-        if (invalidate && map(write.address, write.size)) invalidate(write.address, write.size);
+        // The invalidation names the range, so only a write nobody hears about ends the batch.
+        if (invalidate) {
+            if (map(write.address, write.size)) invalidate(write.address, write.size);
+        } else {
+            advance_batch();
+        }
     }
     if (write.interrupt) push_interrupt(181);
 }
@@ -900,13 +1021,12 @@ void Processor::publish_completed_writes(uint64_t done) {
         }
         pending_writes.store(!writebacks.empty(), std::memory_order_release);
     }
-    if (!ready.empty()) {
-        advance_batch();
-        for (const auto &job : ready) {
-            note_guest_write(job.address,job.span());
-            auto notify = job.stream_save && stream_callbacks.saved ? stream_callbacks.saved : invalidate;
-            if (notify && job.size && map(job.address,job.span())) notify(job.address,job.span());
-        }
+    for (const auto &job : ready) {
+        if (!job.size) continue;
+        note_guest_write(job.address,job.span());
+        auto notify = job.stream_save && stream_callbacks.saved ? stream_callbacks.saved : invalidate;
+        if (!notify) advance_batch();
+        else if (map(job.address,job.span())) notify(job.address,job.span());
     }
     ready.clear();
     std::lock_guard guard(wb_lock);
@@ -1055,7 +1175,7 @@ Result Processor::draw(uint32_t op, uint32_t count, uint32_t initiator, uint32_t
     return Result::Busy;
 }
 
-Result Processor::call_ib(Cursor &cursor, uint32_t address, uint32_t words) {
+Result Processor::call_ib(Cursor &cursor, uint32_t address, uint32_t words, gx2::DisplayListTracker *tracker) {
     if ((address & 3) || stack.size() >= 8) return fail("indirect buffer descriptor");
     if (words > UINT32_MAX/4) return fail("indirect buffer size");
     if (words && wait_for_writeback(address,words*4)) return Result::Waiting;
@@ -1065,13 +1185,13 @@ Result Processor::call_ib(Cursor &cursor, uint32_t address, uint32_t words) {
     if (cursor.compiled) ++cursor.op_pos;
     if (words) {
         Cursor child{data,address,words,0};
-        lookup_display_list(child);
+        lookup_display_list(child,tracker);
         stack.push_back(child);
     }
     return Result::Busy;
 }
 
-Result Processor::packet(Cursor &cursor) {
+Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
     const uint8_t *p = cursor.data + size_t(cursor.pos) * 4;
     uint32_t header = word(p), type = header >> 30;
     fault_header = header;
@@ -1115,7 +1235,6 @@ Result Processor::packet(Cursor &cursor) {
         }
         case 0x28:
             if (count != 2) return fail("CONTEXT_CONTROL length");
-            mark_all_dirty();
             if (arg(0) >> 31) load_enable = arg(0);
             if (arg(1) >> 31) {
                 for (uint32_t mask = shadow_enable & ~arg(1) & 0xFF; mask; mask &= mask-1) {
@@ -1123,6 +1242,7 @@ Result Processor::packet(Cursor &cursor) {
                     note_guest_write(shadow_base[i],banks[i].end-banks[i].start);
                 }
                 shadow_enable = arg(1);
+                update_shadow_bounds();
             }
             break;
         case 0x2A: case 0x2F:
@@ -1142,7 +1262,7 @@ Result Processor::packet(Cursor &cursor) {
         }
         case 0x32:
             if (count != 3 || arg(1)) return fail("indirect buffer descriptor");
-            return call_ib(cursor,arg(0),arg(2));
+            return call_ib(cursor,arg(0),arg(2),tracker);
         case 0x34: { // STRMOUT_BUFFER_UPDATE
             if (count != 5 || (arg(0) & ~0x307u)) return fail("stream-out update descriptor");
             uint32_t control = arg(0), slot = control >> 8, source = (control >> 1) & 3;
@@ -1216,11 +1336,16 @@ Result Processor::packet(Cursor &cursor) {
                 waited = true;
                 return Result::Waiting;
             }
-            advance_batch(!(arg(0) & 16));
-            if (arg(0) & 16) list_writes.store(true,std::memory_order_release);
             // CPU writes made before a wait ended precede the rest of the submission. A wait the
-            // command processor did not block on may have ended long before it got here.
-            if (std::exchange(waited,false)) set_current_submission(cp_id << 40 | ++started);
+            // command processor did not block on may have ended long before it got here. The guest
+            // can end a register wait with TCLWriteRegister, so one that blocked also rescans.
+            const bool blocked = std::exchange(waited,false);
+            const bool rescan = (arg(0) & 16) || blocked;
+            if (rescan) {
+                advance_batch(false);
+                list_writes.store(true,std::memory_order_release);
+            }
+            if (blocked) set_current_submission(cp_id << 40 | ++started);
             break;
         }
         case 0x3D: case 0x47: {
@@ -1370,10 +1495,10 @@ Result Processor::packet(Cursor &cursor) {
                     if (wait_for_writeback(base+offset*4,n*4)) return Result::Waiting;
                 }
             }
-            mark_all_dirty();
             if ((shadow_enable & (1u << index)) && shadow_base[index] != base)
                 note_guest_write(shadow_base[index],bank.end-bank.start);
             shadow_base[index] = base;
+            update_shadow_bounds();
             const uint32_t shadow_bytes = bank.end - bank.start;
             shadow_host[index] = uint64_t(base) + shadow_bytes <= (1ull << 32) ? map(base, shadow_bytes) : nullptr;
             shadow_len[index] = shadow_host[index] ? shadow_bytes : 0;
@@ -1382,7 +1507,8 @@ Result Processor::packet(Cursor &cursor) {
                 if (!n) continue;
                 const uint8_t *memory = i / 2 - 1 < std::size(sources) ? sources[i / 2 - 1] : map(base+offset*4,n*4);
                 const uint32_t start_reg = bank.start + offset * 4;
-                write_words(start_reg, memory, n);
+                write_register_words<true>(registers.data() + start_reg / 4, dirty, registers.data(), start_reg, memory, n,
+                                           feature_stats_enabled(), [this](uint32_t offset) { mark_dirty(offset); });
             }
             break;
         }
@@ -1430,12 +1556,12 @@ Result Processor::packet(Cursor &cursor) {
     return Result::Busy;
 }
 
-Result Processor::replay(Cursor &cursor, unsigned &budget) {
+Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTracker *tracker) {
     using Kind = CompiledDisplayList::Kind;
     // A child can change the shadow, predicate or guest memory before its parent resumes.
     if (list_writes.load(std::memory_order_acquire)) sync_display_lists();
-    auto tracker = list_tracker.lock();
-    if (!cursor.compiled || !tracker || tracker->detached || predicate.active || feature_stats_enabled() || overlaps_shadow(cursor)) {
+    if (!cursor.compiled || !tracker || tracker->detached || feature_stats_enabled() ||
+        overlaps_shadow(cursor.address,cursor.words*4)) {
         cursor.compiled = nullptr;
         return Result::Busy;
     }
@@ -1449,67 +1575,155 @@ Result Processor::replay(Cursor &cursor, unsigned &budget) {
         }
         cursor.checked_epoch = epoch;
     }
-    while (cursor.pos < cursor.words && budget) {
-        const auto &op = list.ops[cursor.op_pos];
-        --budget;
+    // Partial shadow mappings use the interpreter's range checks and fault reporting.
+    const uint32_t active_shadow = shadow_enable & list.shadow_banks_mask;
+    for (uint32_t mask = active_shadow; mask; mask &= mask-1)
+        if (!shadow_host[std::countr_zero(mask)]) {
+            cursor.compiled = nullptr;
+            return Result::Busy;
+        }
+    // Stream-out saves are only added by STRMOUT packets, which a compiled list never holds, so
+    // an empty set stays empty until the draws below resolve it.
+    bool check_saves = stream_save_range().last != 0;
+    // Hold the loop state in locals: register stores could alias the cursor and the budget.
+    unsigned left = budget;
+    uint32_t op_pos = cursor.op_pos, pos = cursor.pos;
+    const uint32_t op_count = list.ops.size();
+    auto leave = [&](Result result) {
+        budget = left;
+        cursor.op_pos = op_pos;
+        cursor.pos = pos;
+        return result;
+    };
+    while (op_pos < op_count && left) {
+        const auto &op = list.ops[op_pos];
+        // Stripped NOPs make an op cost more than one. Let the interpreter split the budget exactly.
+        if (left < op.budget_cost) {
+            cursor.compiled = nullptr;
+            return leave(Result::Busy);
+        }
+        left -= op.budget_cost;
         switch (op.kind) {
         case Kind::Nop: break;
         case Kind::WriteSingle: {
             const auto &s = op.single;
-            if (std::exchange(registers[s.reg/4],s.value) != s.value) s.change.apply(dirty);
-            write_side_effects(s.reg,s.value);
+            if (active_shadow & (1u << (op.bank & 31))) {
+                const uint32_t offset = s.reg-banks[op.bank].start;
+                if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,4))
+                    resolve_stream_save(shadow_base[op.bank]+offset,4);
+                const uint32_t big = __builtin_bswap32(s.value);
+                memcpy(shadow_host[op.bank]+offset,&big,4);
+            }
+            auto &dst = registers[s.reg >> 2];
+            if (dst != s.value) {
+                dst = s.value;
+                s.change.apply(dirty);
+            }
+            if (op.has_side_effect) write_side_effects(s.reg,s.value);
             break;
         }
         case Kind::WriteRange: {
             const auto &range = op.range;
-            if (op.bank < 8 && (shadow_enable & (1u << op.bank))) {
+            if (active_shadow & (1u << (op.bank & 31))) {
                 const auto offset = range.reg-banks[op.bank].start;
-                if (!shadow_host[op.bank]) {
-                    // Partial mappings use the interpreter's range checks and fault reporting.
-                    cursor.compiled = nullptr;
-                    return packet(cursor);
-                }
-                copy_shadow(*this,shadow_base[op.bank]+offset,shadow_host[op.bank]+offset,
-                            list.source.data()+cursor.pos*4+8,range.count);
+                const auto *src = list.source.data()+size_t(op.pos)*4+8;
+                if (check_saves)
+                    copy_shadow<true>(*this,shadow_base[op.bank]+offset,shadow_host[op.bank]+offset,src,range.count);
+                else
+                    store_shadow_words<true>(shadow_host[op.bank]+offset,src,range.count);
             }
             auto *dst = registers.data()+range.reg/4;
             const auto *src = list.values.data()+range.values;
-            const auto *change = list.changes.data()+range.changes;
-            for (uint32_t i = 0; i < range.count; ++change) {
-                const uint32_t end = i+change->words;
-                uint32_t diff = 0;
-                for (; i < end; ++i) diff |= std::exchange(dst[i],src[i]) ^ src[i];
-                if (diff) change->apply(dirty);
+            if (range.single_change) {
+                // One descriptor or bank covers the whole run: one change test, one dirty mark.
+                if (range.count <= 16) {
+                    uint32_t diff = 0;
+                    for (uint32_t i = 0; i < range.count; ++i) diff |= std::exchange(dst[i],src[i]) ^ src[i];
+                    if (diff) list.changes[range.changes].apply(dirty);
+                } else if (memcmp(dst,src,range.count*4u)) {
+                    memcpy(dst,src,range.count*4u);
+                    list.changes[range.changes].apply(dirty);
+                }
+            } else if (range.count <= 16 || memcmp(dst,src,range.count*4u)) {
+                const auto *change = list.changes.data()+range.changes;
+                for (uint32_t i = 0; i < range.count; ++change) {
+                    const uint32_t end = i+change->words;
+                    uint32_t diff = 0;
+                    for (; i < end; ++i) diff |= std::exchange(dst[i],src[i]) ^ src[i];
+                    if (diff) change->apply(dirty);
+                }
             }
-            if (range.reg <= 0x288E0 && 0x288E0-range.reg < range.count*4)
-                clear_vertex_semantics(dirty,registers.data(),registers[0x288E0/4]);
+            // SQ_VTX_SEMANTIC_CLEAR resets the semantics on every write, changed or not.
+            if (range.clears_semantics) clear_vertex_semantics(dirty,registers.data(),registers[0x288E0/4]);
             break;
         }
         case Kind::IndexType: index_type = op.value; break;
         case Kind::Instances: instances = op.value; break;
         case Kind::Draw: {
             fault_header = op.header;
-            fault_address = cursor.address+cursor.pos*4;
+            fault_address = cursor.address+op.pos*4;
             const auto &d = op.draw;
             std::span<const uint8_t> indices;
-            if (d.opcode == 0x2E) indices = {list.source.data()+cursor.pos*4+12,size_t(op.words-3)*4};
-            if (draw(d.opcode,d.count,d.initiator,d.address,indices) == Result::Fault) return Result::Fault;
-            cursor.pos += op.words;
-            ++cursor.op_pos;
+            if (d.opcode == 0x2E) indices = {list.source.data()+size_t(op.pos)*4+12,size_t(op.words-3)*4};
+            if (draw(d.opcode,d.count,d.initiator,d.address,indices) == Result::Fault) return leave(Result::Fault);
+            pos = op.pos+op.words;
+            ++op_pos;
             // A draw can materialize StreamOut into commands that follow it.
             if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
-                feature_stats_enabled()) return Result::Busy;
+                feature_stats_enabled()) return leave(Result::Busy);
+            check_saves = stream_save_range().last != 0;
             continue;
         }
-        case Kind::CallIB:
+        case Kind::CallIB: {
+            const auto &call = op.call;
             fault_header = op.header;
-            fault_address = cursor.address+cursor.pos*4;
-            return call_ib(cursor,op.call.address,op.call.words);
+            fault_address = cursor.address+op.pos*4;
+            const auto now = tracker->pages.display_list_epoch();
+            auto *target = call.target;
+            // A cached target skips the lookup when everything it would check still holds.
+            if (target && call.evict_epoch == display_lists->evict_epoch && target->checked_dl_epoch == now &&
+                stack.size() < 8 && lists_synced && !tracker->detached && !g_trace_packets &&
+                !feature_stats_enabled() && !list_writes.load(std::memory_order_acquire) &&
+                !overlaps_shadow(call.address,call.words*4)) {
+                if (wait_for_writeback(call.address,call.words*4)) {
+                    // Retry the whole op, NOPs included.
+                    left += op.budget_cost;
+                    return leave(Result::Waiting);
+                }
+                target->last_use = ++display_lists->clock;
+                ++list_hits;
+                pos = op.pos+op.words;
+                ++op_pos;
+                leave(Result::Busy);
+                stack.push_back({call.data,call.address,call.words,0,target,0,now});
+                return Result::Busy;
+            }
+            pos = op.pos;
+            leave(Result::Busy);
+            const size_t depth = stack.size();
+            const auto *parent = cursor.compiled;
+            const auto result = call_ib(cursor,call.address,call.words,tracker);
+            // The lookup can evict this very list, which also nulls its frame.
+            if (result == Result::Busy && stack.size() == depth+1 && stack[depth-1].compiled == parent &&
+                stack.back().compiled) {
+                call.target = stack.back().compiled;
+                call.data = stack.back().data;
+                call.evict_epoch = display_lists->evict_epoch;
+            }
+            return result;
         }
-        cursor.pos += op.words;
-        ++cursor.op_pos;
+        }
+        pos = op.pos+op.words;
+        ++op_pos;
     }
-    return Result::Busy;
+    if (op_pos == op_count && left >= list.trailing_nops) {
+        left -= list.trailing_nops;
+        pos = cursor.words;
+    } else if (op_pos == op_count && left) {
+        // Too little budget for the trailing NOPs: the interpreter spends it one packet at a time.
+        cursor.compiled = nullptr;
+    }
+    return leave(Result::Busy);
 }
 
 // Standalone callers have no outer submission boundary.
@@ -1519,14 +1733,22 @@ Result Processor::pump(unsigned budget) {
     return result;
 }
 
-Result Processor::run(unsigned budget, bool sync_pages) {
+Result Processor::run(unsigned budget, bool) {
     wait_reason = Wait::Writeback;
     blocked_work = 0;
     if (error) return Result::Fault;
-    advance_batch(!sync_pages);
+    // A batch is what the CPU could not have written into. It only ends at a new submission or a
+    // requested rescan, not at every slice of a submission that ran out of budget.
+    const bool new_work = budget && !queue.empty() &&
+        (std::exchange(unsynced_submissions,false) ||
+         (display_lists && (!lists_synced || list_writes.load(std::memory_order_acquire))));
+    const bool do_sync = display_lists && new_work;
+    if (new_work) advance_batch(!do_sync);
     publish_completed_writes();
-    if (display_lists && budget && !queue.empty() &&
-        (sync_pages || !lists_synced || list_writes.load(std::memory_order_acquire))) sync_display_lists();
+    if (do_sync) sync_display_lists();
+    // Locked once: lookups and replays take the raw pointer instead of refcounting it per list.
+    const auto tracker_ref = display_lists ? list_tracker.lock() : nullptr;
+    auto *const tracker = tracker_ref.get();
     struct SubmissionScope {
         ~SubmissionScope() { set_current_submission(0); }
     } scope;
@@ -1541,7 +1763,7 @@ Result Processor::run(unsigned budget, bool sync_pages) {
             Cursor &cursor = stack.back();
             if (cursor.compiled && cursor.pos < cursor.words && budget) {
                 const size_t depth = stack.size();
-                const auto result = replay(cursor,budget);
+                const auto result = replay(cursor,budget,tracker);
                 if (result != Result::Busy) return result;
                 if (stack.size() != depth || (cursor.compiled && cursor.pos < cursor.words && budget)) continue;
             }
@@ -1550,6 +1772,8 @@ Result Processor::run(unsigned budget, bool sync_pages) {
             const uint32_t words = cursor.words;
             const size_t depth = stack.size();
             bool depth_changed = false;
+            // Only packet() can add a stream-out save, so the register fast paths below skip the overlap test.
+            bool no_saves = !stream_save_range().last;
             while (pos < words && budget) {
                 const uint32_t header = word(base + size_t(pos) * 4);
                 if (!g_trace_packets) {
@@ -1580,11 +1804,25 @@ Result Processor::run(unsigned budget, bool sync_pages) {
                                     const uint32_t byte_off = reg_off * 4u;
                                     const bool shadowed = (shadow_enable & (1u << bank_idx)) != 0;
                                     if (!shadowed || uint64_t(byte_off) + n * 4u <= shadow_len[bank_idx]) {
-                                        if (shadowed)
-                                            copy_shadow(*this,shadow_base[bank_idx]+byte_off,
-                                                        shadow_host[bank_idx]+byte_off,p+8,n);
+                                        if (shadowed) {
+                                            if (no_saves)
+                                                store_shadow_words<false>(shadow_host[bank_idx]+byte_off,p+8,n);
+                                            else
+                                                copy_shadow(*this,shadow_base[bank_idx]+byte_off,
+                                                            shadow_host[bank_idx]+byte_off,p+8,n);
+                                        }
                                         const uint32_t start_reg = bank.start + byte_off;
-                                        if (n == 1) write(start_reg, word(p + 8));
+                                        if (n == 1 && start_reg != 0x288E0) {
+                                            // No banked register has another side effect.
+                                            const uint32_t v = word(p + 8);
+                                            auto &dst = registers[start_reg >> 2];
+                                            if (dst != v) {
+                                                dst = v;
+                                                mark_dirty(start_reg);
+                                            }
+                                            if (feature_stats_enabled() && v) [[unlikely]]
+                                                count_unused_write(start_reg >> 2, v);
+                                        } else if (n == 1) write(start_reg, word(p + 8));
                                         else write_words(start_reg, p + 8, n);
                                         --budget;
                                         pos += count + 1u;
@@ -1619,8 +1857,9 @@ Result Processor::run(unsigned budget, bool sync_pages) {
                 }
                 cursor.pos = pos;
                 --budget;
-                Result result = packet(cursor);
+                Result result = packet(cursor,tracker);
                 if (result != Result::Busy) return result;
+                no_saves = !stream_save_range().last;
                 if (stack.size() != depth) {
                     depth_changed = true;
                     break;
@@ -1644,7 +1883,6 @@ Result Processor::run(unsigned budget, bool sync_pages) {
             read_index = (read_index + words) % kRingWords;
             recycled.push_back(std::move(submission.bytes));
             queue.pop_front();
-            advance_batch();
         }
     }
     return queue.empty() ? Result::Idle : Result::Busy;

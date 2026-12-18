@@ -442,6 +442,10 @@ public:
             c.raster.flush();
         });
     }
+    void invalidate_host_range(uint32_t address, uint32_t size) override {
+        RenderGuard guard(render_lock);
+        if (auto *c = existing_context()) c->resources.invalidate_host_range(address,size);
+    }
     void invalidate_texture_cache() override {
         RenderGuard guard(render_lock);
         if (auto *c = existing_context()) c->resources.invalidate_textures_only();

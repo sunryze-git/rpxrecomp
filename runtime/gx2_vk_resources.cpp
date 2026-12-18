@@ -17,14 +17,6 @@ namespace {
 constexpr auto color_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 constexpr VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-VkImageViewType view_type(const Surface &s) {
-    switch (s.dim) {
-    case 2: return VK_IMAGE_VIEW_TYPE_3D;
-    case 3: return s.depth > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
-    case 5: case 7: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    default: return VK_IMAGE_VIEW_TYPE_2D;
-    }
-}
 VkFormat alternate(VkFormat format) {
     if (format == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
     if (format == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
@@ -431,21 +423,6 @@ abi::NumericClass numeric_class(VkFormat f) {
     }
 }
 
-abi::NumericClass numeric_class_from_guest(uint32_t format) {
-    if (format == 0x111 || format == 0x11C) return abi::NumericClass::UInt;
-    const uint32_t base = format & 63;
-    if (base == 0xd || base == 0x1d || base == 0x22) return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
-    if (format == 0x319 || ((base == 0x19 || base == 0x1b) && (format & 0x300) == 0x100)) return abi::NumericClass::UInt;
-    if (format & 0x100) {
-        switch (base) {
-        case 1: case 5: case 7: case 0xf: case 0x1a: case 0x1f: case 0x2d:
-            return (format & 0x200) ? abi::NumericClass::SInt : abi::NumericClass::UInt;
-        default: break;
-        }
-    }
-    return abi::NumericClass::Float;
-}
-
 uint32_t guest_channels(uint32_t format) {
     // As measured, FLOAT_X8_X24 returns its depth in every lane.
     if (format == 0x11C || ((format & 63) == 0x1c && (format & 0x800))) return 1;
@@ -578,21 +555,6 @@ bool border_exact(uint32_t format, VkFormat view_format) {
     return true;
 }
 
-abi::ViewClass texture_class(const Texture &t) {
-    abi::ViewClass v;
-    switch (view_type(t.surface)) {
-    case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: v.dim = abi::ViewDim::CubeArray; break;
-    case VK_IMAGE_VIEW_TYPE_CUBE: v.dim = abi::ViewDim::Cube; break;
-    case VK_IMAGE_VIEW_TYPE_3D: v.dim = abi::ViewDim::D3; break;
-    case VK_IMAGE_VIEW_TYPE_2D_ARRAY: v.dim = abi::ViewDim::D2Array; break;
-    default: break;
-    }
-    v.msaa = t.surface.dim == 6 || t.surface.dim == 7;
-    v.numeric = numeric_class_from_guest(t.surface.format);
-    v.signed_rgb10 = t.surface.format == 0x319 || t.surface.format == 0x219;
-    return v;
-}
-
 uint32_t Resources::depth_clear_color(const Surface &s, uint64_t drawn) {
     auto clear = depth_clears.find(s.image);
     if (clear == depth_clears.end() || s.image_size > clear->second.size || drawn > clear->second.revision) return 0;
@@ -646,14 +608,14 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
         if (!compatible) {
             store_replaced(t, discard_reload ? cleared_span(s,mip,layer) : TextureSpan{}, false);
             t.reload = 0;
-            ++sample_cache_epoch;
+            bump_rt_samples();
             ++target_version_epoch;
         } else if (replaced) {
             recorder.discard_plane(t.image, mip, layer);
             t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
-            ++sample_cache_epoch;
+            bump_rt_samples();
             ++target_version_epoch;
         } else if (!discard_plane(t, s, mip, layer, discard_reload)) {
             reload_reconciled(t, false);
@@ -709,9 +671,16 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             copy_pixels(t.image,image);
         }
         previous_colors.try_emplace(s.image,t);
-        auto watch = compatible && same_coverage(t.layout,s) ? t.guest : watch_target(s);
+        // The same addresses stay covered, so textures that overlap no target still overlap none.
+        const bool covered = t.image && same_coverage(t.layout,s);
+        auto watch = compatible && covered ? t.guest : watch_target(s);
         color_index.replace(t,s,watch);
-        bump_target_coverage();
+        if (covered) {
+            bump_rt_samples();
+            ++target_version_epoch;
+        } else {
+            bump_target_coverage();
+        }
         auto owned = compatible ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = compatible ? t.drawn : 0, pending = compatible ? t.reload : 0;
         t = {s,std::move(image),compatible ? t.revision : 0,std::move(watch),
@@ -725,8 +694,11 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             auto watch = watch_target(s);
             color_index.replace(t,s,watch);
             t.guest = std::move(watch);
+            bump_target_coverage();
+        } else {
+            bump_rt_samples();
+            ++target_version_epoch;
         }
-        bump_target_coverage();
         t.layout = s;
         t.saved_hash.reset();
     }
@@ -921,14 +893,14 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
         if (!compatible) {
             store_replaced(t, discard_reload ? cleared_span(s,0,layer) : TextureSpan{}, true);
             t.reload = 0;
-            ++sample_cache_epoch;
+            bump_rt_samples();
             ++target_version_epoch;
         } else if (replaced) {
             recorder.discard_plane(t.image, 0, layer);
             t.reload = 0;
             t.saved_hash.reset();
             if (t.guest) t.guest->refresh();
-            ++sample_cache_epoch;
+            bump_rt_samples();
             ++target_version_epoch;
         } else if (!discard_plane(t, s, 0, layer, discard_reload)) {
             reload_reconciled(t, true);
@@ -977,9 +949,15 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             vkCmdCopyImage(recorder.commands(),t.image->handle,src,next->handle,dst,planes,copies);
         }
         previous_depths.try_emplace(s.image,t);
-        auto watch = keep && same_coverage(t.layout,s) ? t.guest : watch_target(s);
+        const bool covered = t.image && same_coverage(t.layout,s);
+        auto watch = keep && covered ? t.guest : watch_target(s);
         depth_index.replace(t,s,watch);
-        bump_target_coverage();
+        if (covered) {
+            bump_rt_samples();
+            ++target_version_epoch;
+        } else {
+            bump_target_coverage();
+        }
         auto owned = keep ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = keep ? t.drawn : 0, pending = compatible ? t.reload : 0;
         t = {s,std::move(next),keep ? (transcoded ? ++revision : t.revision) : 0,std::move(watch),
@@ -2137,7 +2115,7 @@ bool Resources::discard_plane(Target &t, const Surface &s, uint32_t mip, uint32_
     if (t.reload & bit) recorder.discard_plane(t.image, mip, layer);
     t.saved_hash.reset();
     if ((t.reload &= ~bit) == 0) {
-        ++sample_cache_epoch;
+        bump_rt_samples();
         ++target_version_epoch;
     }
     return true;
@@ -2277,7 +2255,7 @@ void Resources::reload_reconciled(Target &target, bool depth) {
     if (Target before = target; merge_reconciled(target,depth)) {
         (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,std::move(before));
         target.reload = 0;
-        ++sample_cache_epoch;
+        bump_rt_samples();
         ++target_version_epoch;
         return;
     }
@@ -2297,7 +2275,7 @@ void Resources::reload_reconciled(Target &target, bool depth) {
     (depth ? previous_depths : previous_colors).try_emplace(target.layout.image,target);
     reload_target(target,depth,planes);
     target.reload = 0;
-    ++sample_cache_epoch;
+    bump_rt_samples();
     ++target_version_epoch;
 }
 
@@ -2326,7 +2304,9 @@ void Resources::set_stream_range(StreamOutBuffer &buf, TextureSpan span) {
     if (buf.gpu_dirty) {
         page_table.add_flag_range(span.addr,span.size,PageKind::StreamOut);
         ++stream_out.dirty;
+        stream_out.grow(span);
     }
+    stream_out.settle();
 }
 
 Resources::StreamOutBuffer *Resources::stream_buffer(TextureSpan span) {
@@ -2612,6 +2592,7 @@ void Resources::publish_completed_stream_outputs(uint64_t completed) {
     if (done) {
         std::rotate(copies.begin(),copies.begin()+done,copies.end());
         stream_out.pending -= done;
+        stream_out.settle();
     }
 }
 
@@ -2788,12 +2769,9 @@ TextureView Resources::view(const ImagePtr &i, const Texture &t, VkFormat format
 
 abi::ViewClass Resources::classify(const Texture &tex) const {
     auto result = texture_class(tex);
-    if (result.dim == abi::ViewDim::Cube) {
-        result.cube_linear_gather = tex.surface.format == 0x1a ||
-            (tex.surface.format == 0x823 &&
-             (device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
-    }
-    if (result.dim == abi::ViewDim::CubeArray && !device.enabled.imageCubeArray) result.dim = abi::ViewDim::Cube;
+    apply_cube_rules(result, tex.surface.format, device.enabled.imageCubeArray,
+        result.dim == abi::ViewDim::Cube && tex.surface.format == 0x823 &&
+        (device.optimal_features(VK_FORMAT_R32G32B32A32_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
     const auto *depth = (tex.surface.format & 63) == 0x0e ? depths.get(tex.surface.image) : nullptr;
     if (depth && depth->image) {
         const auto *color = colors.get(tex.surface.image);
@@ -2880,6 +2858,7 @@ void Resources::finish_recording(bool submitted) {
         }
     }
     stream_out.recording = 0;
+    stream_out.settle();
     if (stream_out.used) {
         for (auto [base,index] : stream_out.previous) {
             auto &old = stream_out.backups[index];
@@ -2942,6 +2921,7 @@ void Resources::detach_watches() {
     recorder.on_before_wait({});
     recorder.on_before_submit({});
     stream_out.pending = stream_out.recording = 0;
+    stream_out.settle();
     if (display_lists) {
         display_lists->detached.store(true,std::memory_order_release);
         display_lists.reset();
@@ -2991,7 +2971,7 @@ std::shared_ptr<Resources::TargetWatch> Resources::watch_target(const Surface &s
 
 void Resources::next_frame() {
     ++frame;
-    ++sample_cache_epoch;
+    bump_rt_samples();
 #ifdef __linux__
     writes.invalidate_texture_checks();
 #endif
@@ -3284,6 +3264,8 @@ Resources::Geometry &Resources::stream_geometry(const GeometryKey &key, size_t h
 Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
     auto &slot = geom_cache[h & 4095u];
     auto *entry = slot.ptr && slot.key == key ? slot.ptr : nullptr;
+    // Whether this call confirmed the entry against the current writes, so the fast path may skip it.
+    bool validated = false;
     if (!entry) {
         if (key.size && page_table.range_has_flag(key.address,key.size,PageKind::Dynamic))
             return stream_geometry(key,h);
@@ -3305,8 +3287,10 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             if (entry->tracked) page_table.add_flag_range(key.address,key.size,PageKind::StaticGeom);
             else ++untracked_geometry;
             entry->hash = hash();
+            validated = true;
         }
     } else if (key.size && (!batch_epoch || entry->checked_batch != batch_epoch)) {
+        validated = true;
         bool synced = static_pages_synced;
         if (batch_epoch && entry->tracked && !static_pages_attempted) {
             static_pages_synced = writes.sync_tracked_static_pages();
@@ -3407,7 +3391,11 @@ int view_type_slot(VkImageViewType t) {
 
 BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool scaled_crop, SampleCopy *queued) {
     const Surface &s = tex.surface;
-    if (stream_out.dirty) materialize_stream_outputs(surface_spans(s));
+    if (stream_out.dirty || stream_out.pending) {
+        const auto spans = surface_spans(s);
+        if (stream_might_overlap(spans[0].addr,spans[0].size) || stream_might_overlap(spans[1].addr,spans[1].size))
+            materialize_stream_outputs(spans);
+    }
     if (s.dim == 3 && s.depth > 6 && !device.enabled.imageCubeArray) {
         // Keep the array's mip addresses but expose only its first cube.
         auto first = tex;
@@ -3419,32 +3407,44 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                        (s.format.raw * 0xC2B2AE35u) ^ (tex.view_first_mip.raw * 0x27D4EB2Fu) ^
                        (tex.view_first_slice.raw * 0x165667B1u) ^ uint32_t(comparison);
     sc_hash ^= sc_hash >> 16;
-    auto &sc = sample_cache[sc_hash & 255u];
+    auto &sc_set = sample_cache[sc_hash & 511u];
     const uint32_t *sh = reinterpret_cast<const uint32_t *>(&s);
-    if (sc.epoch == sample_cache_epoch && sc.comparison == comparison && (!comparison || sc.hdr_raw[7] == sh[7]) &&
-        sc.component_map_raw == tex.component_map.raw &&
-        sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
-        sc.hdr_raw[1] == sh[1] && sc.hdr_raw[2] == sh[2] &&
-        sc.hdr_raw[8] == sh[8] && sc.hdr_raw[10] == sh[10] &&
-        sc.hdr_raw[12] == sh[12] && sc.hdr_raw[13] == sh[13] &&
-        sc.hdr_raw[15] == sh[15] && sc.hdr_raw[0] == sh[0] &&
-        sc.hdr_raw[3] == sh[3] && sc.hdr_raw[4] == sh[4] &&
-        sc.hdr_raw[6] == sh[6] && sc.hdr_raw[11] == sh[11] &&
-        sc.view_first_mip_raw == tex.view_first_mip.raw && sc.view_num_mips_raw == tex.view_num_mips.raw &&
-        sc.view_first_slice_raw == tex.view_first_slice.raw && sc.view_num_slices_raw == tex.view_num_slices.raw &&
-        (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
-        (!sc.rt_target || !sc.rt_target->reload) &&
-        (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
-        return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots, !sc.mip_epoch};
+    for (const auto &sc : sc_set) {
+        if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison && (!comparison || sc.hdr_raw[7] == sh[7]) &&
+            sc.component_map_raw == tex.component_map.raw &&
+            sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
+            sc.hdr_raw[1] == sh[1] && sc.hdr_raw[2] == sh[2] &&
+            sc.hdr_raw[8] == sh[8] && sc.hdr_raw[10] == sh[10] &&
+            sc.hdr_raw[12] == sh[12] && sc.hdr_raw[13] == sh[13] &&
+            sc.hdr_raw[15] == sh[15] && sc.hdr_raw[0] == sh[0] &&
+            sc.hdr_raw[3] == sh[3] && sc.hdr_raw[4] == sh[4] &&
+            sc.hdr_raw[6] == sh[6] && sc.hdr_raw[11] == sh[11] &&
+            sc.view_first_mip_raw == tex.view_first_mip.raw && sc.view_num_mips_raw == tex.view_num_mips.raw &&
+            sc.view_first_slice_raw == tex.view_first_slice.raw && sc.view_num_slices_raw == tex.view_num_slices.raw &&
+            (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
+            (!sc.rt_target || !sc.rt_target->reload) && (!sc.cached_tex || (sc.cached_tex->generation == sc.cached_tex_gen && !sc.cached_tex->invalidated)) &&
+            (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
+            return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots, !sc.mip_epoch};
+        }
     }
-    auto store_sc = [&](const Surface *layout_ptr, BorrowedView &bv, Target *rt_ptr) {
+    // The entry the last store filled, for callers that add to it.
+    SampleCacheEntry *sc = &sc_set[0];
+    auto store_sc = [&](const Surface *layout_ptr, BorrowedView &bv, Target *rt_ptr, const Cached *tex_entry = nullptr,
+                        bool is_static = false) {
         bv.reusable = true;
         std::array<uint32_t, 16> hdr{};
         std::memcpy(hdr.data(), &s, sizeof(hdr));
-        sc = {sample_cache_epoch, hdr, tex.view_first_mip.raw, tex.view_num_mips.raw,
+        // An entry from an older epoch is dead, so fill it before evicting a live one.
+        const unsigned way = !sc_set[0].live(static_sample_epoch,rt_sample_epoch) ? 0u :
+                             !sc_set[1].live(static_sample_epoch,rt_sample_epoch) ? 1u : (sample_cache_rr++ & 1u);
+        sc = &sc_set[way];
+        *sc = {is_static ? static_sample_epoch : rt_sample_epoch, hdr, tex.view_first_mip.raw, tex.view_num_mips.raw,
               tex.view_first_slice.raw, tex.view_num_slices.raw, tex.component_map.raw, comparison,
-              layout_ptr, bv.owner, rt_ptr, bv.view, bv.range, bv.format, bv.slots};
+              layout_ptr, bv.owner, rt_ptr, bv.view, bv.range, bv.format, bv.slots, tex_entry, tex_entry ? tex_entry->generation : 0u};
+        sc->static_entry = is_static;
     };
+    // Linear textures are rechecked each frame, so only tiled ones outlive target updates.
+    const bool static_tiling = s.tile_mode != 1 && s.tile_mode != 16;
     if (!comparison) {
         if (auto *bucket_it = textures.get(s.image)) {
             auto try_fast = [&](Cached &entry) -> bool {
@@ -3463,7 +3463,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             if (try_fast(bucket_it->primary)) {
                 auto bv = view_borrowed(bucket_it->primary.image, bucket_it->primary.view_memos,
                                         bucket_it->primary.view_memo_pos, tex, bucket_it->primary.view_format, color_aspect);
-                store_sc(&bucket_it->primary.layout, bv, nullptr);
+                store_sc(&bucket_it->primary.layout, bv, nullptr, &bucket_it->primary, static_tiling);
                 return bv;
             }
             for (auto &extra : bucket_it->extra)
@@ -3877,8 +3877,10 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     }
     if (!refresh_guest) cached.zero_checked = cached.zero_levels = 0;
     if (changed) {
-        // Other views can still point to the primary image and its old mip contents.
-        if (slot == &bucket.primary && cached.image) ++sample_cache_epoch;
+        // Entries for this texture end with its generation. Other views can still point to the primary image
+        // and its old mip contents, but their entries follow their own targets and textures.
+        ++cached.generation;
+        if (slot == &bucket.primary && cached.image) ++sample_version_epoch;
         auto info = info_for(s, storage_format, sampled, aspect);
         // Barriers cover both aspects even though the sampled view and copies use depth alone.
         if (storage_format == VK_FORMAT_D24_UNORM_S8_UINT) info.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -4159,15 +4161,15 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     cached.invalidated = false;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, aspect, !comparison);
     if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch) {
-        store_sc(&cached.layout, bv, nullptr);
+        store_sc(&cached.layout, bv, nullptr, &cached, static_tiling);
     } else if (slot == &bucket.primary && by_level && !queued && !changed &&
-               drawn.size() <= sc.mip_sources.size()) {
+               drawn.size() <= sc->mip_sources.size()) {
         // A draw can make any overlapping target the newest writer, even if it owns no levels now.
-        store_sc(&cached.layout, bv, nullptr);
+        store_sc(&cached.layout, bv, nullptr, &cached);
         bv.reusable = false;
-        sc.mip_epoch = target_version_epoch;
+        sc->mip_epoch = target_version_epoch;
         for (size_t i = 0; i < drawn.size(); ++i)
-            sc.mip_sources[i] = {drawn[i].first,drawn[i].first->revision};
+            sc->mip_sources[i] = {drawn[i].first,drawn[i].first->revision};
     }
     return bv;
 }
@@ -4621,14 +4623,23 @@ void Resources::SurfaceIndex::find(TextureSpan range, std::vector<uint32_t> &key
     }
 }
 
-void Resources::invalidate(uint32_t address, uint32_t bytes, bool published) {
+void Resources::invalidate_host(uint32_t address, uint32_t bytes, bool published) {
+    if (!bytes || bytes >= 0xFFFFFF00u) ++host_full_epoch;
+    else host_ranges[host_range_seq++ & (kHostRanges-1)] = {address,bytes};
     bool rescan = !bytes;
-    if (bytes && !published && page_table.range_has_flag(address,bytes,PageKind::StaticGeom)) {
+    const bool statics = bytes && page_table.range_has_flag(address,bytes,PageKind::StaticGeom);
+    if (statics && !published) {
         bool ok = false;
         if (writes.is_available()) writes.written({address,bytes},nullptr,&ok);
         rescan = !ok;
     }
-    bump_batch(rescan);
+    // Geometry is the only thing a batch caches against guest memory the CPU reads.
+    if (rescan || !bytes || bytes == UINT32_MAX || statics || untracked_geometry ||
+        page_table.range_has_flag(address,bytes,PageKind::Dynamic)) bump_batch(rescan);
+}
+
+void Resources::invalidate(uint32_t address, uint32_t bytes, bool published) {
+    invalidate_host(address,bytes,published);
     invalidate_textures(address,bytes);
 }
 
@@ -4636,7 +4647,6 @@ void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
 #ifdef __linux__
     writes.invalidate_texture_checks();
 #endif
-    ++sample_cache_epoch;
     auto mark = [&](Cached &cached) {
         cached.invalidated = true;
         if (cached.guest) cached.guest->invalidate({address,bytes});
@@ -4646,10 +4656,14 @@ void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
         for (auto &extra : bucket.extra) mark(extra);
     };
     if (!bytes) {
+        bump_all_samples();
         for (auto &[key,bucket] : textures) invalidate_bucket(*bucket);
         return;
     }
     texture_index.find({address,bytes},changed_textures);
+    if (changed_textures.empty()) return;
+    // Only these textures' cached views are stale, and their entries see the invalidated flag.
+    ++sample_version_epoch;
     for (auto key : changed_textures) invalidate_bucket(textures.at(key));
 }
 
@@ -4990,6 +5004,8 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
         });
         if (overlaps(bucket.primary.layout,address,bytes)) {
             texture_index.erase(bucket.primary.layout);
+            // Cached views point at the primary entry, which is replaced or freed here.
+            bump_all_samples();
             if (!bucket.extra.empty()) {
                 bucket.primary = std::move(bucket.extra.back());
                 bucket.extra.pop_back();

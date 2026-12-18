@@ -25,6 +25,7 @@ void render_draw(Processor &cp);
 void prepare_renderer();
 void bind_display_lists(Processor &cp);
 void invalidate_textures(uint32_t address, uint32_t size);
+void invalidate_host_range(uint32_t address, uint32_t size);
 void invalidate_texture_cache();
 uint64_t submit_work(bool wait = false);
 uint64_t completed_work();

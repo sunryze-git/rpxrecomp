@@ -353,7 +353,10 @@ void exercise() {
             assert(!std::memcmp(ram+stream,&first,4));
         }
     };
-    for (int i = 0; i < 5; ++i) draw();
+    // Per-frame uploads are small and submission is fast, so the first 1 MiB staging-chunk rollover can land
+    // inside the measured frames unless warm-up has already filled the steady-state pool. The count keeps the
+    // triangle position of the last frame the pixel check expects.
+    for (int i = 0; i < 20; ++i) draw();
     frame_stats.poll(true,activity);
 #ifdef GX2_WRAP_MALLOC
     assert(image_writes >= 4 && sampler_writes >= 2);
@@ -466,6 +469,7 @@ void log_line(const char *fmt, ...) {
 uint8_t *mapped_memory(uint32_t address, uint32_t size) {
     return address && uint64_t(address)+size <= sizeof ram ? ram+address : nullptr;
 }
+MappedRange mapped_largest_range() { return {0, sizeof ram}; }
 
 int main() {
     self_check = true;
