@@ -1104,23 +1104,27 @@ void Resources::submission_draw() {
     w.submission = submission;
     w.cpu.ranges.clear();
     auto &ranges = w.scanned.ranges;
-    ranges.clear();
-    // Merge the two address-ordered indexes before scanning. Each tracked page must be
-    // sampled again at this submission, even when the set of targets hasn't changed.
-    auto color = color_index.entries.begin(), depth = depth_index.entries.begin();
-    const auto color_end = color_index.entries.end(), depth_end = depth_index.entries.end();
-    while (color != color_end || depth != depth_end) {
-        const auto &plane = depth == depth_end || (color != color_end && color->start < depth->start)
-                          ? *color++ : *depth++;
-        if (!plane.tracked) continue;
-        const uint32_t first = plane.start & ~(kBlockBytes-1u);
-        const uint64_t last = (plane.end+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
-        if (!ranges.empty() && first <= ranges.back().second)
-            ranges.back().second = std::max(ranges.back().second,last);
-        else
-            ranges.emplace_back(first,last);
+    // Reuse the range list, never its dirty state. Freeze coverage at the first
+    // draw so a later alias cannot retroactively change the submission boundary.
+    if (w.colors != color_index.version || w.depths != depth_index.version) {
+        w.colors = color_index.version;
+        w.depths = depth_index.version;
+        ranges.clear();
+        auto color = color_index.entries.begin(), depth = depth_index.entries.begin();
+        const auto color_end = color_index.entries.end(), depth_end = depth_index.entries.end();
+        while (color != color_end || depth != depth_end) {
+            const auto &plane = depth == depth_end || (color != color_end && color->start < depth->start)
+                              ? *color++ : *depth++;
+            if (!plane.tracked) continue;
+            const uint32_t first = plane.start & ~(kBlockBytes-1u);
+            const uint64_t last = (plane.end+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+            if (!ranges.empty() && first <= ranges.back().second)
+                ranges.back().second = std::max(ranges.back().second,last);
+            else
+                ranges.emplace_back(first,last);
+        }
     }
-    refresh_tracked_pages(writes,ranges);
+    writes.refresh_tracked_pages(ranges);
     w.since = writes.current_epoch();
 }
 
@@ -2797,6 +2801,9 @@ TextureView Resources::dummy(abi::ViewClass type) {
 }
 
 Resources::Resources(Device &dev, Recorder &rec, uint8_t *guest_mem) : device(dev), recorder(rec), writes(guest_mem,&page_table) {
+#ifdef __linux__
+    writes.register_arenas();
+#endif
     for (auto &row : native_bc_cache) row.fill(-1);
     recorder.on_resource_completion([this](bool submitted) { finish_recording(submitted); });
     recorder.on_before_submit([this] { queue_stream_copies(); });
@@ -2932,6 +2939,9 @@ std::shared_ptr<Resources::TargetWatch> Resources::watch_target(const Surface &s
 void Resources::next_frame() {
     ++frame;
     ++sample_cache_epoch;
+#ifdef __linux__
+    writes.invalidate_texture_checks();
+#endif
     recent_watches.erase_if([this](const auto &entry) { return frame-entry.second.frame > 1; });
 }
 
@@ -3120,8 +3130,17 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
     const auto previous = seen;
     bool scanned = tracked;
     if (tracked) {
-        tracker.written(base,&seen[0],&scanned);
-        if (scanned && mips.size) tracker.written(mips,&seen[1],&scanned);
+        auto check = [&](TextureSpan span, uint64_t &epoch) {
+#ifdef __linux__
+            if (tracker.texture_pages_clean(span,latte::current_submission())) {
+                epoch = tracker.current_epoch();
+                return;
+            }
+#endif
+            tracker.written(span,&epoch,&scanned);
+        };
+        check(base,seen[0]);
+        if (scanned && mips.size) check(mips,seen[1]);
         if (!scanned) check_all = true;
     }
     uint32_t changed = 0;
@@ -4434,12 +4453,14 @@ std::vector<TextureSpan> Resources::Intervals::parts(TextureSpan within) const {
 }
 
 void Resources::SurfaceIndex::clear() {
+    ++version;
     for (const auto &entry : entries) pages.remove_flag_range(entry.start,entry.end-entry.start,kind);
     entries.clear();
     prefix_max_end.clear();
 }
 
 void Resources::SurfaceIndex::insert(const Surface &s, const TargetWatch *watch) {
+    ++version;
     auto add = [&](uint32_t start, uint32_t size, unsigned plane) {
         if (!size) return;
         pages.add_flag_range(start,size,kind);
@@ -4460,6 +4481,7 @@ void Resources::SurfaceIndex::insert(const Surface &s, const TargetWatch *watch)
 }
 
 void Resources::SurfaceIndex::erase(const Surface &s) {
+    ++version;
     auto remove = [&](uint32_t start, uint32_t size) {
         if (!size) return;
         const uint64_t end = uint64_t(start) + size;
@@ -4517,6 +4539,9 @@ void Resources::invalidate(uint32_t address, uint32_t bytes, bool published) {
 }
 
 void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
+#ifdef __linux__
+    writes.invalidate_texture_checks();
+#endif
     ++sample_cache_epoch;
     auto mark = [&](Cached &cached) {
         cached.invalidated = true;

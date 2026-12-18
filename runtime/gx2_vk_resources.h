@@ -361,6 +361,7 @@ private:
         PageKind kind;
         std::vector<Entry> entries;
         std::vector<uint64_t> prefix_max_end;
+        uint64_t version{};
         void clear();
         void insert(const Surface &, const TargetWatch *);
         void erase(const Surface &);
@@ -390,7 +391,7 @@ private:
     // with the write tracker's epoch after, and the bytes the CPU changed on them since. Hardware
     // finishes the submission before such CPU writes, so its clears and draws keep them.
     struct SubmissionWrites {
-        uint64_t submission{}, since{};
+        uint64_t submission{}, since{}, colors{}, depths{};
         Intervals scanned, cpu;
     } submission_writes;
     const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);

@@ -266,6 +266,12 @@ class WriteTracker {
     GuestPageTable *table;
 #ifdef __linux__
     int uffd = -1, pagemap = -1;
+    static constexpr uint32_t slab_bytes = 2u << 20, slab_pages = slab_bytes / kBlockBytes;
+    std::array<bool,GuestPageTable::page_count/slab_pages> registered_slabs{};
+    bool persistent(size_t page) const { return registered_slabs[page/slab_pages]; }
+    struct TextureGroup { uint64_t epoch{}, dirty{}; };
+    std::vector<TextureGroup> texture_groups;
+    uint64_t texture_epoch = 1, texture_submission{};
 #else
     bool available = true;
     std::vector<uint64_t> found;
@@ -315,6 +321,7 @@ public:
         return available;
 #endif
     }
+    bool refresh_tracked_pages(std::span<const GuestPageTable::PageRange> ranges);
     bool sync_tracked_static_pages();
     void publish(TextureSpan span);
     void close() {
@@ -333,6 +340,27 @@ public:
     }
     ~WriteTracker() { close(); }
 
+#ifdef __linux__
+    // Only the renderer owns a process's mappings. Standalone trackers can share a
+    // mapping, so they register exact ranges, as do watches outside these arenas.
+    void register_arenas() {
+        if (!base || !is_available()) return;
+        auto mapped = [&](uint32_t addr) {
+            return uintptr_t(mapped_memory(addr,slab_bytes)) == uintptr_t(base)+addr;
+        };
+        for (size_t i = 0; i < registered_slabs.size();) {
+            const auto begin = i;
+            while (i < registered_slabs.size() && mapped(i*slab_bytes)) ++i;
+            if (i != begin) {
+                uffdio_register reg{{uint64_t(base)+begin*slab_bytes,(i-begin)*slab_bytes},UFFDIO_REGISTER_MODE_WP,0};
+                if (ioctl(uffd,UFFDIO_REGISTER,&reg) == 0)
+                    std::fill(registered_slabs.begin()+begin,registered_slabs.begin()+i,true);
+            }
+            ++i;
+        }
+    }
+#endif
+
     // Starts tracking a range. Returns false when it cannot be tracked.
     bool track(TextureSpan span, uint64_t *seen = nullptr) {
         auto [addr, size] = span;
@@ -344,15 +372,19 @@ public:
             baseline_valid.resize(last);
             page_write.resize(last);
             group_write.resize((last+pages_per_group-1)/pages_per_group);
+#ifdef __linux__
+            texture_groups.resize(group_write.size());
+#endif
         }
         for (size_t p = first; p < last; ++p)
             if ((!seen && page_users[p]) || page_users[p] == UINT16_MAX) return false;
 #ifdef __linux__
+        ++texture_epoch;
         std::vector<uffdio_range> registered;
         for (size_t p = first; p < last;) {
-            if (page_users[p]) { ++p; continue; }
+            if (page_users[p] || persistent(p)) { ++p; continue; }
             const size_t begin = p++;
-            while (p < last && !page_users[p]) ++p;
+            while (p < last && !page_users[p] && !persistent(p)) ++p;
             uffdio_register reg{{start+(begin-first)*kBlockBytes,(p-begin)*kBlockBytes}, UFFDIO_REGISTER_MODE_WP, 0};
             if (ioctl(uffd, UFFDIO_REGISTER, &reg) != 0) {
                 for (auto range : registered) ioctl(uffd, UFFDIO_UNREGISTER, &range);
@@ -384,12 +416,19 @@ public:
                 fingerprints.erase(p);
             }
 #ifdef __linux__
+        ++texture_epoch;
         for (size_t p = first; p < last;) {
             if (page_users[p]) { ++p; continue; }
+            const bool keep = persistent(p);
             const size_t begin = p++;
-            while (p < last && !page_users[p]) ++p;
+            while (p < last && !page_users[p] && persistent(p) == keep) ++p;
             uffdio_range range{start+(begin-first)*kBlockBytes,(p-begin)*kBlockBytes};
-            ioctl(uffd, UFFDIO_UNREGISTER, &range);
+            if (keep) {
+                uffdio_writeprotect protect{range,0};
+                ioctl(uffd,UFFDIO_WRITEPROTECT,&protect);
+            } else {
+                ioctl(uffd, UFFDIO_UNREGISTER, &range);
+            }
         }
 #endif
     }
@@ -406,6 +445,7 @@ public:
             if (!page_users[p]) return false;
 #ifdef __linux__
         uffdio_writeprotect protect{{start,end-start},0};
+        ++texture_epoch;
         return ioctl(uffd, UFFDIO_WRITEPROTECT, &protect) == 0;
 #else
         return true;
@@ -442,6 +482,44 @@ public:
     }
 
 #ifdef __linux__
+    void invalidate_texture_checks() { ++texture_epoch; }
+
+    // One read-only probe covers nearby textures. A dirty bit still needs the
+    // exact rearming scan. A clean bit never supersedes another watch's epoch.
+    bool texture_pages_clean(TextureSpan span, uint64_t submission) {
+        if (!submission || pagemap < 0 || !span.size) return false;
+        const size_t first = span.addr/kBlockBytes, last = (uint64_t(span.addr)+span.size-1)/kBlockBytes;
+        const size_t group = first/pages_per_group;
+        if (group != last/pages_per_group || group >= texture_groups.size()) return false;
+        if (texture_submission != submission) {
+            texture_submission = submission;
+            ++texture_epoch;
+        }
+        auto &entry = texture_groups[group];
+        if (entry.epoch != texture_epoch) {
+            static_assert(pages_per_group == 64);
+            page_region regions[pages_per_group/2+1];
+            pm_scan_arg scan{};
+            scan.size = sizeof scan;
+            scan.start = uint64_t(guest_base())+group*pages_per_group*kBlockBytes;
+            scan.end = scan.start+pages_per_group*kBlockBytes;
+            scan.vec = uintptr_t(regions);
+            scan.vec_len = std::size(regions);
+            scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
+            ++scans;
+            const long count = ioctl(pagemap,PAGEMAP_SCAN,&scan);
+            if (count < 0 || scan.walk_end != scan.end) return false;
+            entry = {texture_epoch,0};
+            for (long i = 0; i < count; ++i) {
+                const auto begin = (regions[i].start-scan.start)/kBlockBytes;
+                const auto end = (regions[i].end-scan.start)/kBlockBytes;
+                entry.dirty |= (~uint64_t{} << begin) & (~uint64_t{} >> (64-end));
+            }
+        }
+        const auto mask = (~uint64_t{} << (first%64)) & (~uint64_t{} >> (63-last%64));
+        return !(entry.dirty & mask);
+    }
+
     // A read-only query can span gaps without rearming unrelated write watches.
     bool pages_clean(uint32_t first, uint64_t last, bool require_tracking = false) {
         page_region region{};
@@ -480,6 +558,12 @@ public:
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
         if (pagemap < 0 || !size || uint64_t(addr)+size > (1ull << 32)) return Dirty::Image;
+        // A bounded flush can extend past the last watch or cross unarmed pages.
+        // Never let WP_MATCHING arm those gaps or index them as live watches.
+        const auto first = page_number(page_start(addr)), last = page_number(page_end(addr,size));
+        if (last > page_users.size() ||
+            std::find(page_users.begin()+first,page_users.begin()+last,0) != page_users.begin()+last)
+            return Dirty::Image;
         page_region regions[256];
         pm_scan_arg scan{};
         scan.size = sizeof scan;
@@ -561,6 +645,7 @@ public:
     explicit WriteTracker(uint8_t * = nullptr, GuestPageTable *table = nullptr) : table(table) {}
     void publish(TextureSpan span);
     bool is_available() const { return false; }
+    bool refresh_tracked_pages(std::span<const GuestPageTable::PageRange>) { return false; }
     bool sync_tracked_static_pages() { return false; }
     void close() {}
     bool track(TextureSpan, uint64_t * = nullptr) { return false; }
@@ -585,6 +670,9 @@ public:
 // Explicit publications and hardware scans must advance the same clock.
 inline void WriteTracker::publish(TextureSpan span) {
     if (!table || !span.size) return;
+#ifdef __linux__
+    invalidate_texture_checks();
+#endif
     const uint64_t end = uint64_t(span.addr)+span.size;
     table->mark_dirty_pages(span.addr/kBlockBytes,(end+kBlockBytes-1)/kBlockBytes,++generation);
 }
@@ -613,55 +701,38 @@ inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base
     return dirty;
 }
 
-// Sorted, disjoint page ranges. A dirty or incomplete probe takes the exact path.
-inline bool refresh_tracked_pages(WriteTracker &writes, std::span<const GuestPageTable::PageRange> ranges) {
+#if defined(__linux__) || defined(_WIN32)
+// Sorted, disjoint page ranges. A read-only walk can include unarmed gaps and
+// other consumers' watches. Only rearm the intersections with this snapshot.
+inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::PageRange> ranges) {
     bool ok = true;
-    auto scan = [&](TextureSpan span) {
-        bool scanned;
-        writes.written(span,nullptr,&scanned);
-        ok &= scanned;
-    };
-    auto refresh = [&](auto group) {
-        for (auto [first,last] : group) {
-            if (last-first > UINT32_MAX) {
-                scan({first,kBlockBytes});
-                first += kBlockBytes;
-            }
-            scan({first,uint32_t(last-first)});
+    auto refresh = [&](uint64_t first, uint64_t last) {
+        while (first < last) {
+            const auto size = std::min<uint64_t>(last-first,UINT32_MAX & ~(kBlockBytes-1u));
+            bool scanned;
+            written({uint32_t(first),uint32_t(size)},nullptr,&scanned);
+            ok &= scanned;
+            first += size;
         }
     };
 #ifdef __linux__
-    constexpr uint32_t max_gap = 512u << 10;
-    while (!ranges.empty()) {
-        size_t n = 1;
-        while (n < ranges.size() && ranges[n].first-ranges[n-1].second <= max_gap) ++n;
-        if (n == 1 || !writes.pages_clean(ranges.front().first,ranges[n-1].second)) refresh(ranges.first(n));
-        ranges = ranges.subspan(n);
-    }
-#else
-    refresh(ranges);
-#endif
-    return ok;
-}
-
-#if defined(__linux__) || defined(_WIN32)
-inline bool WriteTracker::sync_tracked_static_pages() {
-    if (!is_available() || !table) return false;
-    const auto ranges = table->tracked_static_ranges();
-#ifdef __linux__
-    constexpr uint64_t max_gap = 2ull << 20;
+    constexpr uint32_t max_gap = 256u << 10;
     const uint64_t base = uint64_t(guest_base());
     page_region regions[256];
     pm_scan_arg scan{};
     scan.size = sizeof scan;
     scan.vec = uintptr_t(regions);
     scan.vec_len = std::size(regions);
-    scan.category_mask = PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN;
-    scan.return_mask = PAGE_IS_WRITTEN;
-    bool ok = true;
+    // PAGE_IS_WRITTEN alone selects the kernel's fast PTE walk. The live ranges
+    // supply the membership check even when a gap reports every page as written.
+    scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
     for (size_t i = 0, j; i < ranges.size(); i = j) {
         j = i+1;
         while (j < ranges.size() && ranges[j].first-ranges[j-1].second <= max_gap) ++j;
+        if (j == i+1) {
+            refresh(ranges[i].first,ranges[i].second);
+            continue;
+        }
         scan.end = base+ranges[j-1].second;
         size_t run = i;
         for (uint64_t start = base+ranges[i].first; start < scan.end; start = scan.walk_end) {
@@ -669,33 +740,25 @@ inline bool WriteTracker::sync_tracked_static_pages() {
             ++scans;
             const long count = ioctl(pagemap,PAGEMAP_SCAN,&scan);
             if (count < 0 || scan.walk_end <= start) {
-                ok &= refresh_tracked_pages(*this,ranges.subspan(i,j-i));
+                for (auto [first,last] : ranges.subspan(i,j-i)) refresh(first,last);
                 break;
             }
             for (long n = 0; n < count; ++n) {
                 const uint64_t first = regions[n].start-base, end = regions[n].end-base;
-                if (!table->range_has_flag(first,end-first,PageKind::StaticGeom) &&
-                    !table->range_has_flag(first,end-first,PageKind::DisplayList)) continue;
-                // A single dirty region can cross texture-only watches in the gaps.
                 while (run < j && ranges[run].second <= first) ++run;
-                for (size_t k = run; k < j && ranges[k].first < end; ++k) {
-                    uint64_t addr = std::max<uint64_t>(first,ranges[k].first);
-                    const uint64_t limit = std::min(end,ranges[k].second);
-                    while (addr < limit) {
-                        const auto size = std::min<uint64_t>(limit-addr,UINT32_MAX & ~4095u);
-                        bool scanned;
-                        written({uint32_t(addr),uint32_t(size)},nullptr,&scanned);
-                        ok &= scanned;
-                        addr += size;
-                    }
-                }
+                for (size_t k = run; k < j && ranges[k].first < end; ++k)
+                    refresh(std::max<uint64_t>(first,ranges[k].first),std::min(end,ranges[k].second));
             }
         }
     }
-    return ok;
 #else
-    return refresh_tracked_pages(*this,ranges);
+    for (auto [first,last] : ranges) refresh(first,last);
 #endif
+    return ok;
+}
+
+inline bool WriteTracker::sync_tracked_static_pages() {
+    return is_available() && table && refresh_tracked_pages(table->tracked_static_ranges());
 }
 #endif
 

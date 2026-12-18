@@ -11063,6 +11063,161 @@ void osscreen() {
     }
 }
 
+void tracked_arena() {
+#ifdef __linux__
+    using namespace gx2::vk;
+    constexpr uint32_t base = 0x02000000, page = gx2::kBlockBytes;
+    constexpr gx2::TextureSpan left{base+page,page}, right{base+3*page,page}, gap{base+2*page,page};
+    gx2::WriteTracker other(ram);
+    if (!other.track(left)) {
+        std::puts("tracked-arena: asynchronous write tracking unavailable");
+        return;
+    }
+    other.untrack(left);
+    lookup_window = true;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder,ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    assert(binding && binding->writes.track(left));
+    {
+        auto &writes = binding->writes;
+        auto &pages = binding->pages;
+        uint64_t shared;
+        assert(writes.track(right) && writes.track(left,&shared));
+        // The unarmed gap shares the registration. A broad flush must not arm it.
+        assert(!writes.pages_clean(gap.addr,gap.addr+page));
+        ram[left.addr] = ram[right.addr] = 17;
+        writes.written({left.addr,3*page});
+        assert(!writes.pages_clean(gap.addr,gap.addr+page));
+        assert(!pages.page_dirty_epoch(gap.addr));
+        writes.untrack(left);
+        assert(writes.written(left,&shared) == gx2::WriteTracker::Dirty::Image);
+        assert(writes.written(left,&shared) == gx2::WriteTracker::Dirty::Clean);
+        ram[left.addr] = 23;
+        assert(writes.written(left,&shared) == gx2::WriteTracker::Dirty::Image && ram[left.addr] == 23);
+        writes.untrack(left);
+        assert(!writes.pages_clean(left.addr,left.addr+page));
+        assert(writes.track(left) && writes.written(left) == gx2::WriteTracker::Dirty::Clean);
+        const gx2::GuestPageTable::PageRange ranges[] = {{left.addr,left.addr+page},{right.addr,right.addr+page}};
+        writes.written(right);
+        const auto before = writes.scan_count();
+        assert(writes.refresh_tracked_pages(ranges) && writes.scan_count() == before+1);
+        ram[right.addr] = 29;
+        const auto epoch = writes.current_epoch();
+        assert(writes.refresh_tracked_pages(ranges));
+        assert(writes.page_epoch(right.addr) > epoch && writes.page_epoch(left.addr) <= epoch);
+        assert(!pages.page_dirty_epoch(gap.addr) && !writes.pages_clean(gap.addr,gap.addr+page));
+        // A watch straddles the arena edge, another live page and a foreign
+        // registration. Roll back only the exact range acquired in this call.
+        constexpr uint32_t end = 0x02200000;
+        assert(other.track({end+2*page,page}));
+        assert(writes.track({end+page,page}));
+        assert(!writes.track({end-page,4*page},&shared));
+        assert(other.track({end,page}));
+        ram[end+page] = 37;
+        assert(writes.written({end+page,page}) == gx2::WriteTracker::Dirty::Image);
+        writes.untrack({end+page,page});
+        writes.untrack(left);
+        writes.untrack(right);
+        writes.close();
+        assert(other.track(gap));
+    }
+    lookup_window = false;
+#endif
+}
+
+void ordered_texture_watches() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder,ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    std::array<gx2::Texture,4> textures{};
+    for (unsigned i = 0; i < textures.size(); ++i) {
+        auto &tex = textures[i];
+        tex.surface = fixture_surface(0x20000+i*0x2000);
+        tex.surface.mip_levels = tex.view_num_mips = 2;
+        tex.view_num_slices = 1;
+        gx2::calc_surface(tex.surface);
+        tex.surface.mipmaps = tex.surface.image+0x1000;
+        resources.sample(tex);
+    }
+    const auto color = fixture_surface(0x30000), depth = fixture_surface(0x38000,0x0e);
+    resources.color(color);
+    resources.depth(depth);
+    recorder.finish(true);
+    auto &s = textures.back().surface;
+    uint8_t value = 0;
+    auto patch = [&] {
+        ++value;
+        ram[s.image] = ram[s.mipmaps] = ram[color.image] = ram[depth.image] = value;
+    };
+    static std::function<void(bool)> draw;
+    draw = [&](bool first) {
+        const auto before = binding ? binding->writes.current_epoch() : 0;
+        resources.submission_draw();
+        if (first) {
+            resources.invalidate_textures_only();
+            resources.sample(textures.front());
+            return;
+        }
+        if (binding) {
+            assert(binding->writes.page_epoch(color.image) > before);
+            assert(binding->writes.page_epoch(depth.image) > before);
+        }
+        auto image = resources.sample(textures.back()).image;
+        for (unsigned mip : {0,1})
+            assert(recorder.readback_plane(image,VK_IMAGE_ASPECT_COLOR_BIT,mip,0,4)[0] == value);
+    };
+    latte::Processor cp(mapped_memory,[] { return uint64_t(0); },
+                        [](latte::Processor &cp) { draw(cp.last_draw.count == 3); });
+    auto queue = [&](std::initializer_list<uint32_t> words) {
+        unsigned n = 0;
+        for (auto word : words) st32(0x3000+4*n++,word);
+        uint64_t stamp;
+        assert(cp.submit({ram+0x3000,4*n},0,stamp));
+    };
+    for (bool memory : {true,false}) {
+        st32(0x4000,0);
+        assert(cp.write(0x8958,0));
+        queue({0xC0012D00,3,2, 0xC0053C00,memory ? 0x13u : 3u,memory ? 0x4002u : 0x8958u/4,0,1,1,1,
+               0xC0012D00,6,2});
+        assert(cp.run(20) == latte::Result::Waiting);
+        patch();
+        if (memory) st32(0x4000,1);
+        else assert(cp.write(0x8958,1));
+        assert(cp.run(20) == latte::Result::Idle);
+    }
+    queue({0xC0012D00,3,2});
+    assert(cp.run(20) == latte::Result::Idle);
+    patch();
+    queue({0xC0012D00,6,2});
+    assert(cp.run(20) == latte::Result::Idle);
+    draw = {};
+    latte::set_current_submission(1);
+    resources.invalidate_textures_only();
+#ifdef __linux__
+    const auto scans = binding ? binding->writes.scan_count() : 0;
+#endif
+    for (const auto &tex : textures) resources.sample(tex);
+#ifdef __linux__
+    if (binding) assert(binding->writes.scan_count() == scans+1);
+#endif
+    ram[s.mipmaps] = 33;
+    resources.invalidate(s.mipmaps,1);
+    assert(recorder.readback_plane(resources.sample(textures.back()).image,VK_IMAGE_ASPECT_COLOR_BIT,1,0,4)[0] == 33);
+    // Linear textures are checked again on a new frame even if the CP is
+    // still executing the same submission and no new invalidate was issued.
+    ram[s.image] = 42;
+    resources.next_frame();
+    assert(recorder.readback(resources.sample(textures.back()).image)[0] == 42);
+    latte::set_current_submission(0);
+    recorder.finish(true);
+}
+
 void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
@@ -11081,13 +11236,13 @@ void tracked_page_ranges() {
         ranges.emplace_back(addr,addr+page);
     }
     auto before = tracker.scan_count();
-    gx2::refresh_tracked_pages(tracker,ranges);
+    tracker.refresh_tracked_pages(ranges);
     assert(tracker.scan_count()-before == 1);
 
     auto epoch = tracker.current_epoch(), other_epoch = other.current_epoch();
     MEM(gap.addr)[0] = MEM(separate.addr)[0] = 1;
     MEM(base)[0] = MEM(base+7*page-1)[0] = 2;
-    gx2::refresh_tracked_pages(tracker,ranges);
+    tracker.refresh_tracked_pages(ranges);
     assert(tracker.page_epoch(base) > epoch && tracker.page_epoch(base+6*page) > epoch);
     assert(tracker.page_epoch(base+2*page) <= epoch && tracker.page_epoch(gap.addr) <= epoch);
     assert(tracker.written(gap) == gx2::WriteTracker::Dirty::Image);
@@ -11095,10 +11250,10 @@ void tracked_page_ranges() {
     assert(other.page_epoch(separate.addr) > other_epoch);
 
     epoch = tracker.current_epoch();
-    gx2::refresh_tracked_pages(tracker,ranges);
+    tracker.refresh_tracked_pages(ranges);
     assert(tracker.current_epoch() == epoch);
     MEM(base)[0] = 3;
-    gx2::refresh_tracked_pages(tracker,ranges);
+    tracker.refresh_tracked_pages(ranges);
     assert(tracker.page_epoch(base) > epoch);
 
     // A contiguous dirty run crossing a texture-only page must leave that watch armed for its owner.
@@ -13074,7 +13229,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
                      !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
@@ -13235,6 +13390,8 @@ int main(int argc, char **argv) {
                 conformance::run(cp,suite,result,getenv("RECOMP_CONFORMANCE_NOTES"),
                                  getenv("RECOMP_CONFORMANCE_CONSOLE"));
             }
+            else if (name == "tracked-arena") tracked_arena();
+            else if (name == "ordered-texture-watches") ordered_texture_watches();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
