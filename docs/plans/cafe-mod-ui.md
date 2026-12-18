@@ -22,7 +22,7 @@ Finish Scope 3 of #53 so mods and Cemu graphic packs work end-to-end without man
 
 ## Chunks
 
-- [ ] **Chunk 1: Manifest code-mod fields, `--mods-dir` auto-discovery, and extended Cemu `patches.txt`**
+- [x] **Chunk 1: Manifest code-mod fields, `--mods-dir` auto-discovery, and extended Cemu `patches.txt`**
   - Worker: `codex` / `gpt-6.3-astra` (`reasoningEffort: "medium"`)
   - Files: `src/mods.rs` (new), `src/lib.rs`, `src/main.rs`, `src/cemu_patch.rs`, `runtime/mods.h`, `runtime/mods.cpp`, `tests/mods_test.cpp`
   - Skills: `test-driven-development`, `rust-best-practices`, `rust-testing`
@@ -34,7 +34,7 @@ Finish Scope 3 of #53 so mods and Cemu graphic packs work end-to-end without man
     - Add thorough Rust and C++ unit tests.
   - Verification: `cargo test --locked && make -C tests check-mods && make -C tests ../build/recomp/tests/process_test && ./build/recomp/tests/process_test`
 
-- [ ] **Chunk 2: Cafe `ModStore` backend, Cemu pack importer, and `NandStore` rebuild wiring**
+- [x] **Chunk 2: Cafe `ModStore` backend, Cemu pack importer, and `NandStore` rebuild wiring**
   - Worker: `codex` / `gpt-6.3-astra` (`reasoningEffort: "medium"`)
   - Files: `ui/modstore.h` (new), `ui/modstore.cpp` (new), `ui/nandstore.h`, `ui/nandstore.cpp`, `ui/CMakeLists.txt`, `tests/modstore_test.cpp` (new), `tests/nandstore_test.cpp`, `tests/Makefile`
   - Skills: `test-driven-development`
@@ -47,7 +47,7 @@ Finish Scope 3 of #53 so mods and Cemu graphic packs work end-to-end without man
     - Add `tests/modstore_test.cpp`, wire `check-modstore` into `tests/Makefile` (`check`), and extend `tests/nandstore_test.cpp` for `--mods-dir` and `rebuildTitle`.
   - Verification: `make -C tests check-modstore ../build/recomp/tests/nandstore_test && ./build/recomp/tests/nandstore_test && make host`
 
-- [ ] **Chunk 3: Cafe Mods UI, Library dock shortcut, and smart drag-and-drop**
+- [x] **Chunk 3: Cafe Mods UI, Library dock shortcut, and smart drag-and-drop**
   - Worker: `codex` / `gpt-6.3-astra` (`reasoningEffort: "medium"`)
   - Files: `ui/Mods.qml` (new), `ui/Library.qml`, `ui/Shell.qml`, `ui/CMakeLists.txt`
   - Skills: `frontend-design`, `verification-before-completion`
@@ -62,11 +62,16 @@ Finish Scope 3 of #53 so mods and Cemu graphic packs work end-to-end without man
 ## Progress
 
 - Scope worktree created at `../rpxrecomp-cafe-mod-ui` on branch `feat/cafe-mod-ui` from `origin/main` (`3424704`).
-- Plan file written and ready for execution.
+- Plan committed (`fbf8355`).
+- **Chunk 1 (`a2c8350c`):** Extended `runtime/mods.{h,cpp}` with `patches`, `code_hooks`, `[code_hooks]`, and `discover_all_mods`; added pure-Rust `src/mods.rs` and repeatable `--mods-dir` auto-discovery in `src/main.rs`; extended `src/cemu_patch.rs` with top-level `$var`, chained `$var` + cycle checks, float/int arithmetic expressions, and `cmpwi`/`cmplwi`/`cmpw` with `crN`, `bctrl`, `blrl`, `bdnz`. Verified: `cargo test --locked` (158 passed), `check-mods`, `process_test`, `git diff --check`.
+- **Chunk 2 (`178d9f41`):** Implemented `ModStore` (`ui/modstore.{h,cpp}`) with inspection metadata, atomic `mod.toml` enable toggling, native mod + Cemu graphic pack (`rules.txt`) import, safe removal, and rebuild tracking; added `NandStore::rebuildTitle` and conditional `--mods-dir` passing (`ui/nandstore.{h,cpp}`); added `tests/modstore_test.cpp` and extended `tests/nandstore_test.cpp`. Verified: `check-modstore`, `nandstore_test`, `consolestore_test`, `check-mods`, `make host`, `JOBS=5 make test` (passed), `git diff --check`.
+- **Chunk 3 (`d0f6f7a1`):** Added `ui/Mods.qml`, Library dock Mods button + rebuild/count hint (`ui/Library.qml`), Mods tab + rebuild-clear wiring + smart drag-and-drop routing (`ui/Shell.qml`), and CMake QML registration (`ui/CMakeLists.txt`). Verified: `make host`, `make test-core`, `check-mods`, `check-modstore`, `check-fs`, `clock_test`, `nand_test`, `process_test`, `nandstore_test`, `preferences_test`, `git diff --check`, plus synthetic 760x480 UI smoke test.
 
 ## Friction
 
-- None yet.
+- Chunk 1 (`gpt-6.3-astra`): follow-up tests caught chained register substitution and malformed `cr+1` acceptance (both fixed); one Cargo test-filter command needed correction.
+- Chunk 2 (`gpt-6.3-astra`): pre-existing stale expectation in `tests/nandstore_test.cpp:132` (update fixture already had base game installed, so unchanged `NandStore` rebuilt it) failed before edits; updated expectation while adding `--mods-dir` and `rebuildTitle` coverage.
+- Chunk 3 (`gpt-6.3-astra`): Cafe keyboard injection stayed on Library during synthetic UI smoke testing, so direct X11 events were used to exercise Mods UI interactions.
 
 ## Later
 
