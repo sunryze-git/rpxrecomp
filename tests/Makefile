@@ -450,7 +450,7 @@ $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.
 
 $(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -DLATTE_TCL_MAX_DEFERRAL_US=100000 -o $@ latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp $(MOD_SOURCES) -lpthread -ldl
 
 RUNTIME := ../runtime
 
