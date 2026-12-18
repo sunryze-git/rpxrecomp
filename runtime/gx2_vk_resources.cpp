@@ -1208,7 +1208,8 @@ void Resources::store_replaced(Target &t, TextureSpan cleared, bool depth) {
 
 // The newest writer owns the bytes it drew.
 void Resources::claim(Target &owner, TextureSpan span) {
-    const auto &cpu = cpu_writes_after_gpu(span);
+    bool cpu_scanned = false;
+    const auto &cpu = cpu_writes_after_gpu(span,&cpu_scanned);
     auto &keys = scratch_keys;
     auto take = [&](SurfaceIndex &index, auto &targets, auto &previous) {
         index.find(span,keys);
@@ -1229,7 +1230,7 @@ void Resources::claim(Target &owner, TextureSpan span) {
         std::vector<TextureSpan> stale;
         uint64_t bytes{};
         const bool had_owned = !owner.owned.ranges.empty();
-        owner.guest->changed_in_range(span,bytes,false,&stale,had_owned ? baseline.get() : nullptr,&scanned);
+        owner.guest->changed_in_range(span,bytes,cpu_scanned,&stale,had_owned ? baseline.get() : nullptr,&scanned);
         if (had_owned && !stale.empty()) {
             std::vector<TextureSpan> outside;
             const uint64_t s_end = uint64_t(span.addr)+span.size;
@@ -3148,6 +3149,46 @@ void Resources::GuestWatch::invalidate(TextureSpan range) {
         include_span(level.pending, range.size ? intersect(level.span, range) : level.span);
 }
 
+bool Resources::GuestWatch::clean_for_global_inval() {
+    if (!tracked) return false;
+    auto pages_clean_since = [&](TextureSpan span, uint64_t seen_epoch) {
+        const size_t first = span.addr / kBlockBytes;
+        const size_t last = (uint64_t(span.addr) + span.size + kBlockBytes - 1) / kBlockBytes;
+        return tracker.next_written_page(first, last, seen_epoch) == last;
+    };
+    if (!pages_clean_since(base, seen[0])) return false;
+    if (mips.size && !pages_clean_since(mips, seen[1])) return false;
+#ifdef __linux__
+    const uint64_t submission = latte::current_submission();
+    if (submission) {
+        if (!tracker.texture_pages_clean(base, submission)) return false;
+        if (mips.size && !tracker.texture_pages_clean(mips, submission)) return false;
+    } else if (!tracker.texture_clean(base, mips, seen)) {
+        return false;
+    }
+    const uint64_t now = tracker.current_epoch();
+    seen[0] = now;
+    if (mips.size) seen[1] = now;
+    written_checks = 0;
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool Resources::try_ack_global_inval(Cached &entry) {
+    if (entry.tex_inval_ack == global_tex_inval_epoch) return true;
+    if (entry.invalidated || entry.no_overlap_epoch != target_coverage_epoch ||
+        !entry.image || !entry.guest || !entry.guest->tracked)
+        return false;
+    if (entry.frame != frame && (entry.layout.tile_mode == 1 || entry.layout.tile_mode == 16))
+        return false;
+    if (!entry.guest->clean_for_global_inval()) return false;
+    entry.tex_inval_ack = global_tex_inval_epoch;
+    entry.frame = frame;
+    return true;
+}
+
 LevelRows Resources::GuestWatch::Level::rows(const Surface &s, uint32_t mip, uint32_t slice) const {
     LevelRows band{UINT32_MAX,0};
     for (const auto part : dirty) {
@@ -3409,7 +3450,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
     sc_hash ^= sc_hash >> 16;
     auto &sc_set = sample_cache[sc_hash & 511u];
     const uint32_t *sh = reinterpret_cast<const uint32_t *>(&s);
-    for (const auto &sc : sc_set) {
+    const Cached *failed_ack = nullptr;
+    for (auto &sc : sc_set) {
         if (sc.live(static_sample_epoch,rt_sample_epoch) && sc.comparison == comparison && (!comparison || sc.hdr_raw[7] == sh[7]) &&
             sc.component_map_raw == tex.component_map.raw &&
             sc.hdr_raw[9] == sh[9] && sc.hdr_raw[5] == sh[5] &&
@@ -3422,14 +3464,20 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             sc.view_first_mip_raw == tex.view_first_mip.raw && sc.view_num_mips_raw == tex.view_num_mips.raw &&
             sc.view_first_slice_raw == tex.view_first_slice.raw && sc.view_num_slices_raw == tex.view_num_slices.raw &&
             (!s.mipmap_size.raw || std::memcmp(sc.cached_layout->mip_offsets, s.mip_offsets, sizeof(s.mip_offsets)) == 0) &&
-            (!sc.rt_target || !sc.rt_target->reload) && (!sc.cached_tex || (sc.cached_tex->generation == sc.cached_tex_gen && !sc.cached_tex->invalidated)) &&
+            (!sc.rt_target || !sc.rt_target->reload) &&
+            (!sc.cached_tex || (sc.cached_tex->generation == sc.cached_tex_gen && !sc.cached_tex->invalidated)) &&
             (!sc.mip_epoch || (!queued && sc.mips_current(target_version_epoch)))) {
+            if (sc.cached_tex && sc.cached_tex->tex_inval_ack != global_tex_inval_epoch &&
+                !try_ack_global_inval(*sc.cached_tex)) {
+                failed_ack = sc.cached_tex;
+                break;
+            }
             return {sc.owner, sc.view, sc.range, sc.vk_format, sc.rt_target, sc.slots, !sc.mip_epoch};
         }
     }
     // The entry the last store filled, for callers that add to it.
     SampleCacheEntry *sc = &sc_set[0];
-    auto store_sc = [&](const Surface *layout_ptr, BorrowedView &bv, Target *rt_ptr, const Cached *tex_entry = nullptr,
+    auto store_sc = [&](const Surface *layout_ptr, BorrowedView &bv, Target *rt_ptr, Cached *tex_entry = nullptr,
                         bool is_static = false) {
         bv.reusable = true;
         std::array<uint32_t, 16> hdr{};
@@ -3457,6 +3505,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 const uint32_t view_levels = (1u << (first_mip + std::clamp(uint32_t(tex.view_num_mips), 1u, mips - first_mip))) -
                     (1u << first_mip);
                 if (view_levels & ~entry.levels) return false;
+                if (&entry == failed_ack || !try_ack_global_inval(entry)) return false;
                 entry.frame = frame;
                 return true;
             };
@@ -3785,9 +3834,11 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         gpu_levels |= 1u << level;
         if (alias) alias_levels |= 1u << level;
     }
+    const bool global_invalidated = cached.tex_inval_ack != global_tex_inval_epoch;
+    const bool cached_invalidated = cached.invalidated || global_invalidated;
     bool changed = !cached.image || (reinterpret && cached.revision != alias_revision) || (view_levels & ~cached.levels);
     // CPU writes the aliased bytes have not claimed yet keep the guest path.
-    for (uint32_t level = 0; (changed || cached.invalidated) && level < mips; ++level)
+    for (uint32_t level = 0; (changed || cached_invalidated) && level < mips; ++level)
         if ((alias_levels >> level & 1) && !claim_written(level_span(s,level),nullptr).empty())
             gpu_levels &= ~(1u << level);
     const bool by_level = per_level && !(view_levels & ~gpu_levels);
@@ -3830,7 +3881,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                         uint64_t(s.depth)*to_level->slice_bytes);
         const auto *guest = bytes <= UINT32_MAX ? mapped_memory(s.image,uint32_t(bytes)) : nullptr;
         if (!layers || !guest) return std::nullopt;
-        if ((changed || cached.invalidated) && !claim_written(spans[0],nullptr).empty()) return std::nullopt;
+        if ((changed || cached_invalidated) && !claim_written(spans[0],nullptr).empty()) return std::nullopt;
         return Transcode{target,*from_level,*to_level,*conversion,layers,std::span(guest,size_t(bytes))};
     }();
     if (transcode) {
@@ -3868,7 +3919,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         cached.zero_checked = cached.zero_levels = 0;
     } else {
         const bool check_all = cached.frame != frame && (s.tile_mode == 1 || s.tile_mode == 16);
-        if (cached.invalidated || check_all) {
+        if (cached_invalidated || check_all) {
+            if (global_invalidated) cached.guest->invalidate({0,0});
             guest_dirty = cached.guest->changed_levels(frame,check_all);
             changed |= guest_dirty != 0;
             cached.zero_checked &= ~guest_dirty;
@@ -4159,6 +4211,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                                !gpu_pixels && !reinterpret) ? target_coverage_epoch : 0;
     cached.frame = frame;
     cached.invalidated = false;
+    cached.tex_inval_ack = global_tex_inval_epoch;
     auto bv = view_borrowed(cached.image, cached.view_memos, cached.view_memo_pos, tex, format, aspect, !comparison);
     if (slot == &bucket.primary && cached.no_overlap_epoch == target_coverage_epoch) {
         store_sc(&cached.layout, bv, nullptr, &cached, static_tiling);
@@ -4647,6 +4700,11 @@ void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
 #ifdef __linux__
     writes.invalidate_texture_checks();
 #endif
+    if (!bytes || (!address && bytes >= 0xFFFFFF00u)) {
+        ++global_tex_inval_epoch;
+        bump_rt_samples();
+        return;
+    }
     auto mark = [&](Cached &cached) {
         cached.invalidated = true;
         if (cached.guest) cached.guest->invalidate({address,bytes});
@@ -4655,11 +4713,6 @@ void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
         mark(bucket.primary);
         for (auto &extra : bucket.extra) mark(extra);
     };
-    if (!bytes) {
-        bump_all_samples();
-        for (auto &[key,bucket] : textures) invalidate_bucket(*bucket);
-        return;
-    }
     texture_index.find({address,bytes},changed_textures);
     if (changed_textures.empty()) return;
     // Only these textures' cached views are stale, and their entries see the invalidated flag.

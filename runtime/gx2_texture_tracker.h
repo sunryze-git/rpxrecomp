@@ -489,35 +489,42 @@ public:
     bool texture_pages_clean(TextureSpan span, uint64_t submission) {
         if (!submission || pagemap < 0 || !span.size) return false;
         const size_t first = span.addr/kBlockBytes, last = (uint64_t(span.addr)+span.size-1)/kBlockBytes;
-        const size_t group = first/pages_per_group;
-        if (group != last/pages_per_group || group >= texture_groups.size()) return false;
+        const size_t first_group = first/pages_per_group, last_group = last/pages_per_group;
+        if (last_group >= texture_groups.size()) return false;
+        if (last_group - first_group > 4)
+            return pages_clean(uint32_t(first*kBlockBytes),uint64_t(last+1)*kBlockBytes,true);
         if (texture_submission != submission) {
             texture_submission = submission;
             ++texture_epoch;
         }
-        auto &entry = texture_groups[group];
-        if (entry.epoch != texture_epoch) {
-            static_assert(pages_per_group == 64);
-            page_region regions[pages_per_group/2+1];
-            pm_scan_arg scan{};
-            scan.size = sizeof scan;
-            scan.start = uint64_t(guest_base())+group*pages_per_group*kBlockBytes;
-            scan.end = scan.start+pages_per_group*kBlockBytes;
-            scan.vec = uintptr_t(regions);
-            scan.vec_len = std::size(regions);
-            scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
-            ++scans;
-            const long count = ioctl(pagemap,PAGEMAP_SCAN,&scan);
-            if (count < 0 || scan.walk_end != scan.end) return false;
-            entry = {texture_epoch,0};
-            for (long i = 0; i < count; ++i) {
-                const auto begin = (regions[i].start-scan.start)/kBlockBytes;
-                const auto end = (regions[i].end-scan.start)/kBlockBytes;
-                entry.dirty |= (~uint64_t{} << begin) & (~uint64_t{} >> (64-end));
+        for (size_t group = first_group; group <= last_group; ++group) {
+            auto &entry = texture_groups[group];
+            if (entry.epoch != texture_epoch) {
+                static_assert(pages_per_group == 64);
+                page_region regions[pages_per_group/2+1];
+                pm_scan_arg scan{};
+                scan.size = sizeof scan;
+                scan.start = uint64_t(guest_base())+group*pages_per_group*kBlockBytes;
+                scan.end = scan.start+pages_per_group*kBlockBytes;
+                scan.vec = uintptr_t(regions);
+                scan.vec_len = std::size(regions);
+                scan.category_mask = scan.return_mask = PAGE_IS_WRITTEN;
+                ++scans;
+                const long count = ioctl(pagemap,PAGEMAP_SCAN,&scan);
+                if (count < 0 || scan.walk_end != scan.end) return false;
+                entry = {texture_epoch,0};
+                for (long i = 0; i < count; ++i) {
+                    const auto begin = (regions[i].start-scan.start)/kBlockBytes;
+                    const auto end = (regions[i].end-scan.start)/kBlockBytes;
+                    entry.dirty |= (~uint64_t{} << begin) & (~uint64_t{} >> (64-end));
+                }
             }
+            const size_t g_first = std::max(first,group*pages_per_group) - group*pages_per_group;
+            const size_t g_last = std::min(last,(group+1)*pages_per_group-1) - group*pages_per_group;
+            const auto mask = (~uint64_t{} << g_first) & (~uint64_t{} >> (63-g_last));
+            if (entry.dirty & mask) return false;
         }
-        const auto mask = (~uint64_t{} << (first%64)) & (~uint64_t{} >> (63-last%64));
-        return !(entry.dirty & mask);
+        return true;
     }
 
     // A read-only query can span gaps without rearming unrelated write watches.

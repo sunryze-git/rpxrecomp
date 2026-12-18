@@ -364,6 +364,7 @@ class Resources {
         GuestWatch(const GuestWatch &) = delete;
         GuestWatch &operator=(const GuestWatch &) = delete;
         void invalidate(TextureSpan range);
+        bool clean_for_global_inval();
         uint32_t changed_levels(uint64_t frame, bool check_all);
     private:
         bool arm();
@@ -379,6 +380,7 @@ class Resources {
         // Mip levels whose guest bytes have been checked for all-zero in the current clean epoch.
         uint32_t zero_checked{}, zero_levels{};
         bool invalidated{};
+        uint64_t tex_inval_ack{};
         // Moves when the image or layout is replaced, which ends every sample_cache entry that references this one.
         uint32_t generation{1};
         // Depth tile order of a shadow texture's guest upload.
@@ -483,6 +485,8 @@ private:
     // also moves on a bounded texture invalidation, which the cache survives through the per-entry
     // invalidated check.
     uint64_t static_sample_epoch = 1, rt_sample_epoch = 1, sample_version_epoch = 1;
+    uint64_t global_tex_inval_epoch = 1;
+    bool try_ack_global_inval(Cached &entry);
     void bump_rt_samples() {
         ++rt_sample_epoch;
         ++sample_version_epoch;
@@ -515,7 +519,7 @@ private:
         VkFormat vk_format{};
         Image::ViewSlots *slots{};
         // The primary texture entry the view came from, null for a render target.
-        const Cached *cached_tex{};
+        Cached *cached_tex{};
         uint32_t cached_tex_gen{};
         struct MipSource { const Target *target{}; uint64_t revision{}; };
         std::array<MipSource,2> mip_sources{};

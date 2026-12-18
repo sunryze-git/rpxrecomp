@@ -12466,6 +12466,163 @@ void ordered_texture_watches() {
     recorder.finish(true);
 }
 
+void lazy_uniform_invalidation() {
+    using namespace gx2::vk;
+    lookup_window = true;
+    struct ResetWindow { ~ResetWindow() { lookup_window = false; latte::set_current_submission(0); } } reset_window;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device,recorder,ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    const bool tracked = binding && binding->writes.is_available();
+
+    auto make_tiled = [](uint32_t addr, uint32_t w = 64, uint32_t h = 64) {
+        gx2::Texture tex{};
+        tex.surface = fixture_surface(addr);
+        tex.surface.width = w;
+        tex.surface.height = h;
+        tex.surface.tile_mode = 4;
+        gx2::calc_surface(tex.surface);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = 0x00010203;
+        return tex;
+    };
+    auto fill_tiled = [](const gx2::Surface &s, std::array<uint8_t,4> color) {
+        std::vector<uint8_t> pixels(size_t(s.width) * s.height * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4) std::copy(color.begin(),color.end(),pixels.begin()+i);
+        gx2::write_level(s,0,0,pixels);
+    };
+
+    // 1. Four tiled textures straddling the 256 KiB group boundary at 0x02040000.
+    // Under multi-group texture_pages_clean + lazy global invalidation, all four share 2 group probes.
+    std::array<gx2::Texture,4> straddle = {
+        make_tiled(0x0203E000, 64, 64),
+        make_tiled(0x0203D000, 64, 64),
+        make_tiled(0x0203F000, 64, 64),
+        make_tiled(0x0203C000, 128, 64),
+    };
+    const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+    for (auto &t : straddle) {
+        fill_tiled(t.surface,red);
+        resources.sample(t);
+    }
+    recorder.finish(true);
+    latte::set_current_submission(1);
+    resources.invalidate_textures_only();
+#ifdef __linux__
+    const auto straddle_scans = tracked ? binding->writes.scan_count() : 0;
+#endif
+    for (auto &t : straddle) resources.sample(t);
+#ifdef __linux__
+    if (tracked) assert(binding->writes.scan_count() == straddle_scans + 2);
+#endif
+    auto expect_solid = [](const std::vector<uint8_t> &pixels, uint32_t w, uint32_t h, std::array<uint8_t,4> c) {
+        assert(pixels.size() == size_t(w) * h * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4)
+            assert(std::equal(c.begin(),c.end(),pixels.begin()+i));
+    };
+    // Edits on both the high-group side and the low-group side of the boundary must be detected.
+    fill_tiled(straddle[0].surface,green);
+    latte::set_current_submission(2);
+    resources.invalidate_textures_only();
+    expect_solid(recorder.readback(resources.sample(straddle[0]).image),64,64,green);
+    fill_tiled(straddle[1].surface,blue);
+    latte::set_current_submission(3);
+    resources.invalidate_textures_only();
+    expect_solid(recorder.readback(resources.sample(straddle[1]).image),64,64,blue);
+
+    // 2. Disarmed GuestWatch (after kWrittenChecksBeforeHashing full rewrites) still refreshes on uniform sync.
+    auto dyn = make_tiled(0x02080000, 32, 32);
+    fill_tiled(dyn.surface,red);
+    resources.sample(dyn);
+    for (unsigned step = 0; step < 5; ++step) {
+        const std::array<uint8_t,4> c{uint8_t(20 + step * 30), uint8_t(40 + step * 20), 90, 255};
+        fill_tiled(dyn.surface,c);
+        resources.invalidate(dyn.surface.image,dyn.surface.image_size);
+        expect_rgba(recorder.readback(resources.sample(dyn).image),c);
+    }
+    const std::array<uint8_t,4> final_dyn{17, 222, 88, 255};
+    fill_tiled(dyn.surface,final_dyn);
+    latte::set_current_submission(4);
+    resources.invalidate_textures_only();
+    expect_rgba(recorder.readback(resources.sample(dyn).image),final_dyn);
+
+    // 3. Aliased depth transcode (cached.guest == nullptr) still runs claim_written on uniform sync.
+    auto depth_src = fixture_surface(0x020A0000,0x0e);
+    depth_src.width = 64;
+    depth_src.tile_mode = 4;
+    depth_src.use = 4;
+    gx2::calc_surface(depth_src);
+    std::fill_n(MEM(depth_src.image),uint32_t(depth_src.image_size),uint8_t(0x11));
+    auto depth_img = resources.depth(depth_src).image;
+    std::vector<float> init_depth(64*32, 0.25f);
+    recorder.upload_plane(depth_img,VK_IMAGE_ASPECT_DEPTH_BIT,0,0,depth_plane(depth_img->format,init_depth));
+    resources.written(depth_src,0,0,true);
+    gx2::Texture alias{};
+    alias.surface = depth_src;
+    alias.surface.use = 0;
+    alias.surface.format = 0x1a;
+    alias.view_num_mips = alias.view_num_slices = 1;
+    alias.component_map = 0x00010203;
+    const auto before_alias = recorder.readback(resources.sample(alias).image);
+    std::fill_n(MEM(depth_src.image),uint32_t(depth_src.image_size),uint8_t(0xEE));
+    latte::set_current_submission(5);
+    resources.invalidate_textures_only();
+    const auto after_alias = recorder.readback(resources.sample(alias).image);
+    assert(after_alias != before_alias);
+    assert(after_alias[0] == 0xEE && after_alias[1] == 0xEE && after_alias[2] == 0xEE && after_alias[3] == 0xEE);
+
+    // 4. Retained draw state in Raster must not reuse stale stage textures across invalidate_textures_only().
+    {
+        Raster raster(device,recorder,resources);
+        gx2::ShaderRegisters regs{};
+        auto state = triangle_state(regs);
+        auto sampled = make_tiled(0x020C0000, 32, 32);
+        fill_tiled(sampled.surface,red);
+        state.pixel_textures[0] = sampled;
+        state.pixel_texture_set[0] = true;
+        state.textures_gen[1] = 1;
+        state.samplers_gen[1] = 1;
+        state.targets_gen = 1;
+        state.program_gen = 1;
+        hw::write_ps(regs,hw::tex_at(0x10,-0.5f,-0.5f));
+        auto out0 = fixture_surface(0x020E0000);
+        auto out1 = fixture_surface(0x020E4000);
+        resources.begin_batch();
+        state.color_buffers[0].surface = out0;
+        raster.draw(state,4,3,0,0,0,1);
+        auto img0 = resources.drawn_color(out0);
+        fill_tiled(sampled.surface,blue);
+        latte::set_current_submission(6);
+        resources.invalidate_textures_only();
+        state.color_buffers[0].surface = out1;
+        raster.draw(state,4,3,0,0,0,1);
+        auto img1 = resources.drawn_color(out1);
+        raster.flush();
+        resources.end_batch();
+        expect_rgba(recorder.readback(img0),red);
+        expect_rgba(recorder.readback(img1),blue);
+    }
+
+    // 5. claim() must not scan the claimed target span twice in a submission.
+    auto ct = fixture_surface(0x02100000);
+    std::memset(MEM(ct.image),0x22,ct.image_size);
+    resources.color(ct);
+    resources.written(ct);
+    resources.guest_changed(ct.image,4,0,0,true);
+    latte::set_current_submission(10);
+    resources.submission_draw();
+#ifdef __linux__
+    const auto claim_scans = tracked ? binding->writes.scan_count() : 0;
+#endif
+    resources.written(ct);
+#ifdef __linux__
+    if (tracked) assert(binding->writes.scan_count() == claim_scans + 1);
+#endif
+    recorder.finish(true);
+}
+
 void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
@@ -14480,7 +14637,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
                      !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
@@ -14653,6 +14810,7 @@ int main(int argc, char **argv) {
             }
             else if (name == "tracked-arena") tracked_arena();
             else if (name == "ordered-texture-watches") ordered_texture_watches();
+            else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
