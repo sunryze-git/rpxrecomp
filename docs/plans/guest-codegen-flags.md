@@ -9,7 +9,7 @@ all three guest cores. Measure the saving per title on the 7800X3D and weaker CP
 
 ## Scope and evidence
 
-- [The bundle rules](../../runtime/recomp.mk) set `OPT ?= -O1`, select the CPU level
+- At `704b212` [the bundle rules](../../runtime/recomp.mk) set `OPT ?= -O1`, select the CPU level
   and already undo Nix fortification for generated C. The host uses the same
   [development shell](../../shell.nix). Check whether its compiler wrapper adds
   `-O2` before `-O1`, `-fzero-call-used-regs=used-gpr` and `-fstack-protector-strong`.
@@ -141,7 +141,7 @@ git diff --check origin/main...HEAD
 
 ## Chunks
 
-- [ ] **1. Measure Menu flags first.** Use `linux-perf` and `assembly-x86`. Read
+- [x] **1. Measure Menu flags first.** Use `linux-perf` and `assembly-x86`. Read
   `runtime/recomp.mk`, `shell.nix`, `src/output.rs` and the generated build rules.
   Run A-E and the focused checks above. Record the winning configuration or no change
   here. Only then change `runtime/recomp.mk` and `tests/Makefile` if warranted. Keep
@@ -192,6 +192,92 @@ git diff --check origin/main...HEAD
 
 - Inspected `origin/main` at `704b212`, the bundle build path and existing PPC and
   hook tests. The maintainer approved Chunk 1 on 2026-12-18. Chunks 2-5 remain pending.
+- Plan commit `10249b8`. On the Ryzen 7 7800X3D, Nix GCC 16.2.0 passed `-O2 -O1`
+  to `cc1` for A and B. The later optimization level took effect. The wrapper
+  supplied `-fzero-call-used-regs=used-gpr` before the optional `skip` override.
+  In a synthetic leaf that updates one guest register, `objdump -d` showed two
+  clearing XORs before return for A and C and none for B and D. The compiler's
+  `-Q --help=optimizers --help=common` output confirmed strong stack protection,
+  rounding math, signed zeros, wrapping and disabled FP contraction for all four.
+- The focused verification command exited 0 for A-D with separate build directories
+  and `OPT` exported. Each passed all 16,764 differential checks and the helper and
+  flag tests at x86-64, v2 and v3. All four floating-point outputs matched the
+  original reference byte for byte. E uses a mix of the tested optimization levels.
+- Baseline `make test-core` exited 0. The separate training run mapped 99.16% of
+  sampled Menu CPU time to generated objects via `nm -A --defined-only`. The first
+  23 objects by CPU time covered 80.56%. E used this fixed set. Both pilots were
+  excluded from timings. The harness used `perf record -k monotonic -e cpu-clock
+  -F 1999` and summed periods for `men.so` between the end of frames 1199 and 1499.
+- Chunk 1 landed in `ba8faea`. No shared bundles were rebuilt.
+
+### Menu build results
+
+All five builds used 12 jobs and GCC 16.2.0 targeting x86-64-v3 with caches off.
+The build logs confirm 242 generated code objects per variant and no host or IOSU
+build. E compiled exactly the 23 selected objects at `-O2` and the other 219 at
+`-O1`. In five preliminary pairs C and D had medians of 4.217 and 4.220 guest
+ms/frame. Their ranges overlapped. E used C's default return clearing.
+
+| Variant | Build (s) | Link estimate (s) | Peak tree RSS (MiB) | Peak compiler RSS (MiB) | File (bytes) | ELF `.text` (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 153.4 | 0.69 | 4,135 | 404 | 148,860,416 | 120,690,981 |
+| B | 153.0 | 0.67 | 4,092 | 403 | 147,975,680 | 119,806,001 |
+| C | 287.7 | 0.77 | 4,055 | 447 | 160,512,080 | 130,025,003 |
+| D | 285.2 | 0.75 | 4,180 | 488 | 159,299,664 | 128,811,979 |
+| E | 166.2 | 0.66 | 4,015 | 410 | 149,996,104 | 121,575,141 |
+
+Build time covers one complete `make` including the link. The link estimate uses
+the interval between the last object and shared library modification times. RSS
+samples cover the build process tree at roughly 50 ms intervals and can count shared
+pages more than once. D's compiler peak comes from a separate byte-identical build.
+Local measurements are under `rpxrecomp-bench/guest-codegen-flags` in the user's
+state directory. The `checks` directory holds the compiler probes and verification
+logs, and `menu` holds the measurement scripts and run summaries.
+
+### Menu runtime results and decision
+
+Use `-O2` for generated PPC C and keep the compiler's return clearing policy.
+C saved 0.17-0.36 ms of guest CPU per frame in all five pairs against A. Its
+median paired saving was 0.29 ms/frame. The build took 134 seconds longer and
+the library grew by 11.7 MB. Use `OPT=-O1` to trade that saving for faster builds.
+E came close to C at much lower build cost, but required a profile specific to
+one Menu build. The default must also work for an unseen title.
+
+The five rounds alternated A through E and E through A. Each run used the same
+v3 host, offscreen performance mode, a private NAND copy and no input. Guest
+times and paired differences are in ms/frame. Negative differences mean less
+CPU time. The last column is the median sum of thread `schedstat` deltas per
+frame for the whole process, including host work.
+
+| Variant | Guest CPU by round | Median | Median difference vs A | Paired range vs A | Process |
+| --- | --- | ---: | ---: | --- | ---: |
+| A | 4.622, 4.514, 4.554, 4.572, 4.569 | 4.569 | 0 | 0 | 11.405 |
+| B | 4.549, 4.639, 4.576, 4.642, 4.584 | 4.584 | +0.022 | -0.073 to +0.125 | 11.410 |
+| C | 4.329, 4.346, 4.265, 4.214, 4.232 | 4.265 | -0.293 | -0.359 to -0.168 | 11.136 |
+| D | 4.135, 4.197, 4.132, 4.294, 4.140 | 4.140 | -0.422 | -0.487 to -0.278 | 11.010 |
+| E | 4.339, 4.267, 4.366, 4.065, 4.372 | 4.339 | -0.247 | -0.507 to -0.188 | 11.122 |
+
+D had the lowest final median. The extra gain from disabling register clearing
+was inconsistent. D beat C in four of five final pairs but only two of five
+preliminary pairs. B beat A once. Across 87,813 matched symbols, disassembly
+showed self-XORs immediately before 90,450 of 96,715 return sites in A and
+103,962 of 110,227 in C. Both counts fell to zero with `skip`. These static
+counts confirm the override worked. They do not establish a repeatable runtime
+benefit from removing a hardening measure.
+
+Rechecking the raw profiles and frame logs confirmed all 35 preliminary and final
+windows contained exactly the requested 300 frames and exited 0. The 25 final runs
+averaged 16.660-16.672 ms between frames and 1,177-1,213 draws/frame. Three host
+command failures and a crash-related startup message appeared in all variants,
+including baseline. Every run finished. No visual comparison was performed. Menu alone
+does not establish the full scope target or results for other CPUs and titles.
+
+After the default changed, `make test-core` exited 0 with 158 Rust tests and
+16,764 PPC differential checks passing. A synthetic default object matched C
+byte for byte. The same check had failed against the prior default. All 245
+compile and link commands from `make -n -B` matched C, and `OPT=-O1` reproduced A.
+Explicit `MARCH` selection still worked. Host and IOSU flags matched the baseline.
+The experiment introduced no compiler-specific option and no ABI change.
 
 ## Friction
 
@@ -203,6 +289,23 @@ git diff --check origin/main...HEAD
   Generate fresh private outputs. The shared benchmark lock has other users.
   The host lacks the standalone `hostname` and GNU `time` tools. Use procfs for host
   and memory data and a monotonic clock for build times.
+- The first Menu preparation used a guessed region and failed to locate `gx2.rpl`
+  (exit 1). Matching a single installed Menu and passing the OS code directory
+  through `--system-libs` succeeded.
+- Hard-linked build logs and manifests let a later variant overwrite earlier log
+  files. The objects and shared libraries had separate inodes. Rebuilding A and B
+  with independent writable metadata restored separate logs and timings.
+- Without `ip`, `perf script` returned no Menu library names. Reprocessing the same
+  pilot with `-F time,period,ip,sym,dso --no-inline` resolved 2,727 Menu samples.
+  The first symbol lookup used the build subdirectory as its working directory.
+  Running it from the bundle root resolved the object paths.
+- The monitor confused a compiler feature probe with the final link on A and B.
+  Use end-to-end wall time for comparisons. A process-name lookup missed D's
+  compiler RSS. Repeating D with corrected sampling produced the same library
+  (`cmp` exited 0).
+- The first independent check expected draw arrays in the summary after it had
+  switched to aggregate counts. Rechecking the original frame logs supplied all
+  300 draw counts in each window.
 
 ## Later
 
