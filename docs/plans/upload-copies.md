@@ -160,6 +160,9 @@ Each chunk lands as one logical commit on `perf/upload-copies` after the user gi
     - MK8 race: CP `10.367 -> 9.956`, #2 `2.663 -> 2.757`, #3 `1.404 -> 1.472`, #4 `1.299 -> 1.360` ms/fr.
     - Splatoon plaza: CP `9.566 -> 7.662`, #2 `4.569 -> 4.088`, #3 `2.073 -> 1.808`, #4 `1.793 -> 1.580` ms/fr.
   - Visual check of `shot_tv.png` / `shot_drc.png` remains **manual (user)**.
+- **2026-12-17: Fresh-context Claude Sonnet 5.5 re-review at `b885a44`: PASS (0 blocking findings).**
+  - Confirmed B1, B2, B3 and 1d/O3/O6 closed; all four updated synthetic tests and `gx2_zero_alloc_test` passed under `RECOMP_VK_VALIDATION=1` with 0 errors and 0 warnings; independently killed Chunk 3 sampler-clamp and `view_levels` mutants; verified benchmark tables against raw `ab-final` logs.
+  - Full `make test-core`, `make -C tests check-vulkan`, `make host`, and 100x `latte_tcl_test` ran at `627b946` (only test additions, 1 comment line in `runtime/gx2_vk_resources.cpp`, and plan updates landed after `627b946`).
 
 ## Friction
 
@@ -171,6 +174,7 @@ Each chunk lands as one logical commit on `perf/upload-copies` after the user gi
 - 2026-12-17: Editing `tests/Makefile` triggers a full rebuild of `vk-objects` because `$(BUILD)/vk-objects/%.o` depends on `Makefile`; deferring `tests/Makefile` registration until after TDD green saved rebuild time.
 - 2026-12-17: First fresh-context Claude review caught that `by_level_mip_uploads` passed `instances = 0` to `Raster::draw` (making the sampler-clamp draw a no-op) and missed D24S8 clear-mode and `uniform_clears` staleness tests. Hardened in `a2670ae` and verified with mutation tests.
 - 2026-12-17: All `cafe` threads share the process binary name in `/proc/<pid>/task/*/comm`, so the CP thread was matched by rank and agreement with the logged `Latte frame` `cpu` field.
+- 2026-12-17: Building Vulkan tests directly with `make -C tests` outside `./scripts/shell.sh` fails (missing `vk_mem_alloc.h`), and a scratch copy for mutation testing also needs `ui/` because `runtime/gx2_frame_stats.h` includes `../ui/performance.h`.
 
 ## Later
 
