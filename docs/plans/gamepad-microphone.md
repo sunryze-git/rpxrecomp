@@ -167,8 +167,9 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   - System Settings called MICInit, MICOpen, then MICSetState 7=0, 8=0, 1=0, and later MICClose.
     Packets stopped after MICClose.
   - The user saw System Settings' mic meter follow their voice. Criterion 8 passes.
-- Run setup: the GamePad adapter is `wlp9s0`. The USB adapter is on another network and the helper refuses
-  it. `RECOMP_IOSU` must point at the main checkout's `iosu.so`, because this worktree builds no IOSU bundle.
+- Run setup: `RECOMP_DRH_INTERFACE` must name the dedicated GamePad adapter (the helper refuses one that is
+  connected to a network), and `RECOMP_IOSU` must point at a built `iosu.so`, because a scope worktree builds
+  no IOSU bundle.
 
 ## Friction
 
