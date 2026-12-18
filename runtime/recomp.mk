@@ -2,7 +2,8 @@
 # runs, and $(APP), a script that runs it. Included from the generated Makefile, which sets RUNTIME
 # and may set APP. With a MinGW CC it builds $(APP).dll for the Windows host instead.
 CC ?= cc
-OPT ?= -O1
+# Use OPT=-O1 for faster rebuilds at the cost of slower guest execution.
+OPT ?= -O2
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
 TARGET_MACHINE := $(shell $(CC) -dumpmachine)
 WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
