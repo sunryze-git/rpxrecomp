@@ -34,20 +34,49 @@ void latte::invalidate_texture_cache() {}
 bool latte::has_pending_stream_publishes() { return false; }
 latte::StreamCallbacks latte::stream_callbacks() { return {}; }
 static std::atomic<bool> step_worker{};
+static std::atomic<bool> request_swap{}, in_swap{};
 static std::atomic<unsigned> worker_step{}, released_step{};
-bool latte::present_scans(Processor &) {
+bool latte::present_scans(Processor &cp) {
     if (step_worker) {
         const auto step = ++worker_step;
         while (step_worker && released_step < step) std::this_thread::yield();
     }
-    return false;
+    return request_swap && cp.retired;
 }
-void latte::swap_frame() {}
+void latte::swap_frame() {
+    in_swap = true;
+    while (request_swap) std::this_thread::yield();
+    in_swap = false;
+}
 void latte::present(Processor &) {}
 void latte::present_osscreen(uint32_t) {}
 void latte::set_cp_lock(void (*)(), void (*)()) {}
 static std::atomic<uint64_t> submitted_work{};
 static std::atomic<uint64_t> completed_work{};
+static std::atomic<uint64_t> waiting_work{}, wake_value{};
+static std::atomic<unsigned> gpu_waits{};
+std::unique_ptr<latte::WorkWait> latte::make_work_wait() {
+    struct Wait : WorkWait {
+        bool wait(uint64_t work, uint64_t interrupt, uint64_t ns) override {
+            ++gpu_waits;
+            waiting_work = work;
+            const auto start = std::chrono::steady_clock::now();
+            while (::completed_work.load() < work && wake_value < interrupt) {
+                auto elapsed = std::chrono::steady_clock::now() - start;
+                assert(elapsed < std::chrono::seconds(2));
+                if (uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) >= ns) {
+                    waiting_work = 0;
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            waiting_work = 0;
+            return true;
+        }
+        void signal(uint64_t value) override { wake_value = value; }
+    };
+    return std::make_unique<Wait>();
+}
 static bool complete_after_snapshot{};
 static bool complete_on_wait{};
 static bool service_in_wait{};
@@ -76,18 +105,7 @@ static bool guest_scheduler;
 namespace kernel { bool runs_coreinit() { return guest_scheduler; } }
 namespace kernel { std::pair<uint32_t, uint32_t> foreground_bucket(Process &) { return {}; } }
 
-extern "C" {
-void host_TCLGetInfo(PPCContext *);
-void host_TCLSubmitToRing(PPCContext *);
-void host_TCLReadTimestamp(PPCContext *);
-void host_TCLWaitTimestamp(PPCContext *);
-void host_TCLIHRegister(PPCContext *);
-void host_TCLIHUnregister(PPCContext *);
-void host_TCLIHEnableInterrupt(PPCContext *);
-void host_TCLReadRegister(PPCContext *);
-void host_TCLWriteRegister(PPCContext *);
-void host_TCLReset(PPCContext *);
-}
+#include "../runtime/latte_tcl.cpp"
 
 namespace {
 struct Type { void *(*make)(); void (*drop)(void *); };
@@ -101,13 +119,13 @@ using Body = void (*)(PPCContext *);
 Body vsync;
 bool first_vblank;
 auto &functions() { static std::map<std::string, ppc_func_t *> table; return table; }
-Body service;
+Body service_body;
 std::vector<uint32_t> callbacks;
 std::vector<uint32_t> drc_connections;
 struct TickOver {};
 
 void tick() {
-    try { service(&gpu_thread); }
+    try { service_body(&gpu_thread); }
     catch (TickOver) {}
     assert(locked == 0);
 }
@@ -194,7 +212,7 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return addr && uint64_t(addr) + size <= sizeof ram ? ram + addr : nullptr;
 }
 void start_system_thread(const char *name, Body body, int, uint32_t) {
-    Body &thread = !strcmp(name, "vsync") ? vsync : service;
+    Body &thread = !strcmp(name, "vsync") ? vsync : service_body;
     assert(locked && !thread);
     thread = body;
 }
@@ -253,7 +271,37 @@ uint32_t guest_call(PPCContext *c, uint32_t fn, uint32_t a0, uint32_t a1, uint32
     callbacks.push_back(fn);
     return 0;
 }
+// Model the lock boundaries without a live worker. No timeout or unrelated IRQ can
+// release a waiter if a retirement, flush request or reset notification is missing.
+static void test_wait_registration() {
+    Process p;
+    p.mem = ram;
+    ProcessScope scope(&p);
+    auto &d = *driver;
+    d.host_worker = true;
+    // The first load saw zero. Retirement won the race to retire_lock.
+    d.retired = 1;
+    assert(!call(host_TCLWaitTimestamp, {1, 0, 0, 1, 0, 5}));
+    assert(!timestamp_parks && d.waiters.empty());
+    d.retired_atomic = 1;
+    assert(call(host_TCLWaitTimestamp, {1, 0, 0, 2, 0, 5}) == 22);
+    assert(d.flush_requested && d.flip_pending && !d.first_goal && d.waiters.empty());
+    d.waiters = {{&cpu, 3}, {&vsync_thread, 4}};
+    d.first_goal = 3;
+    d.retire_later(2, 0, {}, false);
+    d.collect();
+    assert(!d.signal_stamp);
+    d.retire_later(3, 0, {}, false);
+    d.collect();
+    assert(d.signal_stamp);
+    d.signal_waiters();
+    assert(signals == 1);
+    assert(!call(host_TCLReset, {}) && signals == 3 && !d.retired_atomic);
+    timestamp_parks = signals = occlusion_resets = 0;
+}
+
 int main() {
+    test_wait_registration();
     Process process;
     process.mem = ram;
     ProcessScope scope(&process);
@@ -510,7 +558,7 @@ int main() {
     ProcessScope second(&other);
     assert(avm::scan_buffers(scans) && !scans[0].flips && !scans[1].flips);
     assert(!avm_call("AVMIsDRCFirstFlippDone"));
-    service = nullptr;
+    service_body = nullptr;
     threaded = true;
     guest_scheduler = true;
     st32(0x40, 0x20000000);
@@ -540,10 +588,52 @@ int main() {
     assert(!allocations);
     assert(signals == 1); // A burst only wakes IH on the empty-to-ready transition.
     tick();
+    // Release a failed comparison without another packet. A register write can wake
+    // the CP, but a plain guest store has no notification.
+    auto comparison = [&](bool memory) {
+        if (memory) st32(0x240, 0);
+        else assert(!call(host_TCLWriteRegister, {0x8958 / 4, 0}));
+        uint32_t cursor = 0x100;
+        for (uint32_t word : {0xC0053C00u, memory ? 0x13u : 3u, memory ? 0x242u : 0x8958u / 4, 0u, 1u, 1u, 1u}) {
+            st32(cursor, word);
+            cursor += 4;
+        }
+        step_worker = latte::render_enabled();
+        assert(!call(host_TCLSubmitToRing, {0x100, 7, 0x40, 0x48}));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (step_worker && !worker_step) {
+            assert(std::chrono::steady_clock::now() < limit);
+            std::this_thread::yield();
+        }
+        if (memory) st32(0x240, 1);
+        step_worker = false;
+        if (!memory) assert(!call(host_TCLWriteRegister, {0x8958 / 4, 1}));
+        do {
+            assert(std::chrono::steady_clock::now() < limit);
+            completed_work = submitted_work.load();
+            assert(!call(host_TCLReadTimestamp, {1, 0x58}));
+        } while (ld64(0x58) < ld64(0x48));
+        worker_step = 0;
+    };
+    comparison(false);
     st32(0x40,0x20000000);
     if (latte::render_enabled()) {
-        // The CP worker publishes frame-ahead retirements without waiting for the GPU.
+        comparison(true);
+        // A flush consumed before the packet arrived must still submit the goal.
         frame_ahead = true;
+        const auto flushed = submitted_work.load();
+        driver->first_goal = ld64(0x48) + 1;
+        st32(0x40, 0x20200000);
+        st32(0x100, 0xC0001000);
+        st32(0x104, 0);
+        assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
+        const auto flush_limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (driver->retired_atomic < ld64(0x48)) assert(std::chrono::steady_clock::now() < flush_limit);
+        assert(submitted_work > flushed);
+        driver->first_goal = 0;
+        completed_work = submitted_work.load();
+        st32(0x40, 0x20000000);
+        // The CP worker publishes frame-ahead retirements without waiting for the GPU.
         st32(0x100, 0xC0001000);
         st32(0x104, 0);
         assert(call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}) == 0);
@@ -644,6 +734,44 @@ int main() {
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, 0}) == 22);
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next, 0, kTicksPerSecond}) == 0);
         assert(call(host_TCLWaitTimestamp, {1, 0, 0, next + 1, 0, 5}) == 22);
+        // Withhold GPU completion. A new packet and then shutdown must each interrupt
+        // the timeline wait without advancing the fake GPU.
+        auto await_progress = [&](unsigned previous) {
+            auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (gpu_waits <= previous || !waiting_work) {
+                assert(std::chrono::steady_clock::now() < until);
+                std::this_thread::yield();
+            }
+        };
+        auto prior = gpu_waits.load();
+        st32(0x100, 0xC0001000);
+        st32(0x104, 0);
+        assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
+        await_progress(prior);
+        prior = gpu_waits;
+        auto before_wake = wake_value.load();
+        assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
+        await_progress(prior);
+        assert(wake_value > before_wake && waiting_work > completed_work);
+        prior = gpu_waits;
+        assert(avm_call("AVMFlipTVScanBuffer", {1, 0, 0x18000}));
+        await_progress(prior);
+        prior = gpu_waits;
+        assert(call(host_TCLWaitTimestamp, {1, 0, 0, uint32_t(ld64(0x48)), 0, 5}) == 22);
+        await_progress(prior);
+        before_wake = wake_value;
+        assert(!call(host_TCLReset, {}) && wake_value > before_wake);
+        request_swap = true;
+        assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!in_swap) assert(std::chrono::steady_clock::now() < limit);
+        assert(!call(host_TCLReset, {}));
+        completed_work = submitted_work.load();
+        request_swap = false;
+        prior = gpu_waits;
+        assert(!call(host_TCLSubmitToRing, {0x100, 2, 0x40, 0x48}));
+        await_progress(prior);
+        assert(!call(host_TCLReadTimestamp, {1, 0x58}) && !ld64(0x58));
     }
     other.exiting = true;
     wake_worker(&other);

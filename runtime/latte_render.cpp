@@ -1221,6 +1221,7 @@ void invalidate_texture_cache() {
 uint64_t submit_work(bool wait) { return surfaces->rendered ? gx2::renderer().submit_work(wait) : 0; }
 uint64_t completed_work() { return gx2::renderer().completed_work(); }
 uint64_t submitted_work() { return gx2::renderer().submitted_work(); }
+std::unique_ptr<WorkWait> make_work_wait() { return gx2::renderer().make_work_wait(); }
 void request_stream_publish() {
     if (surfaces->rendered) gx2::renderer().request_stream_publish();
 }

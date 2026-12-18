@@ -958,19 +958,31 @@ bool Processor::forward_writeback_u32(uint32_t address, uint32_t mode, uint32_t 
     return false;
 }
 
+uint64_t Processor::next_writeback() {
+    if (!has_pending_writes()) return kNextSubmission;
+    std::lock_guard guard(wb_lock);
+    return writebacks.empty() ? kNextSubmission : writebacks.front().work;
+}
+
 bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     if (!pending_writes.load(std::memory_order_acquire)) return false;
-    publish_completed_writes();
-    bool unsubmitted = false;
-    {
+    auto pending = [&] {
         std::lock_guard guard(wb_lock);
         auto it = std::find_if(writebacks.begin(), writebacks.end(), [=](const Writeback &write) {
             return write.overlaps(address,bytes);
         });
-        if (it == writebacks.end()) return false;
-        unsubmitted = it->work == kNextSubmission;
+        return it == writebacks.end() ? std::optional<uint64_t>{} : it->work;
+    };
+    // Reading GPU progress is a system call, so only pay it when this range has a pending write.
+    if (!pending()) return false;
+    publish_completed_writes();
+    auto work = pending();
+    if (!work) return false;
+    if (*work == kNextSubmission) {
+        submit_unsubmitted();
+        work = pending();
     }
-    if (unsubmitted) submit_unsubmitted();
+    blocked_work = work.value_or(0);
     return true;
 }
 
@@ -1200,6 +1212,7 @@ Result Processor::packet(Cursor &cursor) {
                 value = read(target * 4);
             }
             if (!compare(value & arg(4), arg(3), arg(0) & 7)) {
+                wait_reason = (arg(0) & 16) ? Wait::Memory : Wait::Register;
                 waited = true;
                 return Result::Waiting;
             }
@@ -1507,6 +1520,8 @@ Result Processor::pump(unsigned budget) {
 }
 
 Result Processor::run(unsigned budget, bool sync_pages) {
+    wait_reason = Wait::Writeback;
+    blocked_work = 0;
     if (error) return Result::Fault;
     advance_batch(!sync_pages);
     publish_completed_writes();

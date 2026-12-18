@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 
 namespace latte {
@@ -28,6 +29,14 @@ void invalidate_texture_cache();
 uint64_t submit_work(bool wait = false);
 uint64_t completed_work();
 uint64_t submitted_work();
+// Per-worker interrupt timeline. The caller arms it under the inbox lock, then drops
+// the lock before waiting for either GPU progress or the corresponding host wake.
+struct WorkWait {
+    virtual ~WorkWait() = default;
+    virtual bool wait(uint64_t work, uint64_t interrupt, uint64_t timeout_ns) = 0;
+    virtual void signal(uint64_t interrupt) = 0;
+};
+std::unique_ptr<WorkWait> make_work_wait();
 void request_stream_publish();
 bool has_pending_stream_publishes();
 void publish_completed_stream_outputs(uint64_t done);

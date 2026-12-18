@@ -73,16 +73,56 @@ git diff --check 091e3ae...HEAD
 
 - [x] Measure the polling overhead and separate the sources of command processor waits.
 - [x] Wake the guest IH thread and timestamp waiters through the kernel interrupt path.
-- [ ] Wake the CP on GPU progress, register changes, new work, reset and shutdown.
+- [x] Wake the CP on GPU progress, register changes, new work, reset and shutdown.
 - [ ] Validate the stacked changes with the checks above and compare matched warm runs.
 
 ## Progress
 
-The original investigation used a local renderer revision. The published renderer branch
-has a different CP interface and scan cadence. Repeat timings on the published base before
-drawing conclusions about this PR.
+The guest bridge uses a reusable auto-reset event for each context vehicle. Completion
+and timeout compete under the scheduler lock. The guest signals the event at an interrupt
+boundary. A frame-locked clock can stop while waiting for work, so the timer thread tracks
+host deadlines and the waiter rechecks the budget after recording or pause.
+
+The CP waits on either GPU completion or its own host-signaled timeline. Submissions,
+flips, flushes, register writes, reset and shutdown can interrupt the wait. The renderer
+keeps the existing speculative retirement bound and deferred submission deadline.
+
+### Initial investigation
+
+The first measurements used a local renderer revision with a different display-list scan
+cadence. In two warm runs per build, whole-process CPU fell by 1.53 ms/frame on Menu,
+3.24 on MK8 and 1.38 on Splatoon. These observations motivated the change. The PR reports
+fresh measurements against the published renderer base separately.
+
+Separate probes on that local revision measured the following counts per frame over
+300-frame windows. The only remaining timed CP checks were for plain memory in MK8
+(0.12 per frame). There was no additional host worker.
+
+| Scene | Empty IH returns | Timestamp waits | Timer expirations | Guest handovers | Scheduler entries |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Menu before | 44.59 | 13.93 | 66.64 | 233.05 | 1029.43 |
+| Menu after | 0 | 2.00 | 9.15 | 106.01 | 438.49 |
+| MK8 before | 79.21 | 37.78 | 110.25 | 398.36 | 1554.37 |
+| MK8 after | 0 | 2.00 | 23.64 | 143.83 | 605.29 |
+| Splatoon before | 79.65 | 3.71 | 105.38 | 312.23 | 1450.52 |
+| Splatoon after | 0 | 2.00 | 19.84 | 129.46 | 600.72 |
+
+Menu CPU-clock samples in the suspected scheduler lock function fell from 333 of 8,381
+to 142 of 8,391. The precise retry edge is unverified. The emitter already yields on some
+short reservation loops. Leave PPC helpers and bundles unchanged.
+
+The original polling loops failed the new synthetic assertions. A review found gaps in
+the timestamp tests. Removing the retirement recheck, either flush safeguard, reset wake
+or goal filter, or waking on every IH push now fails a dedicated assertion. The tests
+exercise the real timer loop and idle delivery with a frozen guest clock. The guest
+event callbacks are stubs, so migration and rounding changes inside the actual guest
+signal call remain untested in isolation.
 
 ## Friction
+
+The published base has a different CP run signature and different test fixtures. Keep
+its scan cadence and check the wait reasons in the existing suspended and volatile lists.
+The original local base also failed an unrelated NAND importer assertion in the full suite.
 
 The first waiter test also woke when a lower timestamp retired. Matching the registration
 to the requested goal removed the extra wake. The fixture raises the maximum deferral so

@@ -1076,6 +1076,39 @@ void Device::wait(uint64_t value) const {
     check(vkWaitSemaphores(handle, &wait, UINT64_MAX), "wait for queue timeline");
 }
 
+std::unique_ptr<latte::WorkWait> Device::make_work_wait() const {
+    struct Wait final : latte::WorkWait {
+        VkDevice device;
+        VkSemaphore semaphores[2];
+        Wait(VkDevice device, VkSemaphore gpu) : device(device), semaphores{gpu, {}} {
+            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+            check(vkCreateSemaphore(device, &info, nullptr, &semaphores[1]), "create CP wake timeline");
+        }
+        ~Wait() override { vkDestroySemaphore(device, semaphores[1], nullptr); }
+        bool wait(uint64_t work, uint64_t interrupt, uint64_t timeout_ns) override {
+            const uint64_t values[] = {work, interrupt};
+            VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+            info.semaphoreCount = 2;
+            info.pSemaphores = semaphores;
+            info.pValues = values;
+            const VkResult result = vkWaitSemaphores(device, &info, timeout_ns);
+            if (result == VK_TIMEOUT) return false;
+            check(result, "wait for GPU progress or CP wake");
+            return true;
+        }
+        void signal(uint64_t interrupt) override {
+            VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+            info.semaphore = semaphores[1];
+            info.value = interrupt;
+            check(vkSignalSemaphore(device, &info), "wake CP");
+        }
+    };
+    return std::make_unique<Wait>(handle, timeline);
+}
+
 uint64_t Device::completed() const {
     uint64_t value;
     check(vkGetSemaphoreCounterValue(handle, timeline, &value), "read queue timeline");
