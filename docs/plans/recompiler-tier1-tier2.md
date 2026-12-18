@@ -116,6 +116,63 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
     callee-saved register and stack swap costs 6.7-7.6 ns; a futex handover between two pthreads
     costs 3.6-6.2 us. Trapping every gather-pipe store is not viable; trapping rare stragglers is.
 
+## 2A flush audit result
+
+**Verdict: a dirty bitmap driven by `dcbf`/`dcbst` (plus `dcbi`, `dcbz` and host marks) would
+miss GPU-visible changes. It cannot replace the write tracker on its own.**
+
+The probe (`2a/flush-probe.patch` in the state dir, 851 lines, not committed) kept a state byte
+per 4 KiB guest page per process: a guest store sets W and clears coverage; a later
+`dcbf`/`dcbst` sets F, `dcbi` sets I, a bounded `SURFACE_SYNC` sets S; host writers set H (DMA
+copy and fill, locked-cache DMA, CP and GPU writebacks, target and stream-out writebacks, FSA
+file reads, publications up to 1 MiB). It also kept a 128-bit mask of stored but unflushed
+32-byte lines per page. `st8`-`st64` (and everything built on them), `stwcx_` and `dcbz_` were
+hooked in `ppc.h`; the emitter emitted a hook for `dcbf`, `dcbst` and `dcbi`. Pages were
+classified at `record_write` and, for confirmed changes, where a texture, render target or
+static geometry hash actually changed. With the probe applied, `check-ppc-diff` still passed
+16,764 checks, and a synthetic test covered store then flush, flush then store, no store, sync,
+host, `dcbi`, page-crossing and `dcbz` cases.
+
+Run r3 (Menu 1,500 frames, MK8 2,500, Splatoon 1,500, all exit 0; MK8 missed events were 791,
+800, 799 and 795 over four runs, Splatoon 471 in every run):
+
+| | `dcbf` | `dcbst` | `dcbi` | `dcbz` | Bounded syncs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Menu | 35.4M | 7.8M | 20.1M | 11.4M | 206k |
+| MK8 | 64.7M | 6.8M | 18.3M | 60.5M | 240k |
+| Splatoon | 59.8M | 21.8M | 18.0M | 30.6M | 134k |
+
+Confirmed content changes (bytes differed) by what covered the last guest store:
+
+| | Flush | Host mark | Sync only | Missed | No guest store (unattributed) | Missed 4 KiB pages / 64 KiB blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Menu | 184 | 8,849 | 0 | 229 | 1,306 | 6 / 3 |
+| MK8 | 175 | 5,284 | 3 | 799 | 22,358 | 457 / 61 |
+| Splatoon | 4 | 611 | 0 | 471 | 4,846 | 105 / 8 |
+
+- MK8 misses are ordinary stores and atomics with no later flush: a reference-count decrement
+  (`lwarx`, `dcbst`, `stwcx.`) whose `dcbst` runs before the store, and heap-object stores on
+  pages that also hold GPU-consumed data (top pages `0x37813000`, `0x37820000`, `0x377E6000`,
+  texture pages near `0x12BE8000`). Hashes are per page, so the probe cannot prove that the
+  unflushed bytes are the consumed bytes; the line-level mask still gives 740 confirmed events.
+- Menu misses are a `dcbz` clear loop and a few stores (6 pages). Splatoon misses are all a
+  `dcbz` clear loop followed by `dcbi` on the same pages. The PowerPC architecture defines `dcbi`
+  as discarding modified lines, in which case the zeros were never meant to reach memory; if
+  Espresso or Cafe OS writes them back instead, the 471 disappear. Unverified on hardware.
+- Changes on pages no guest store touched in the whole run (1,306 Menu, 5,087 MK8, 4,096
+  Splatoon unique pages) outnumber CPU misses. Some are host paths the probe did not hook. Any
+  bitmap design must mark every host writer or keep a fallback.
+- About 95% of raw tracker events are the static-geometry and display-list sync finding the same
+  90 (Menu), 1,500 (MK8) and 220 (Splatoon) pages written about once per frame, almost never
+  with changed bytes. That repeated work is a separate CP cost lead.
+- `SURFACE_SYNC` ranges almost never decide coverage (3 confirmed pages in MK8).
+
+Consequence for Tier 2: drop the flush-driven bitmap. The candidate that would be exact for
+guest writes is a store-driven software dirty map (the probe's W bit: one byte store per guest
+store, no faults, no scans), combined with explicit marks at every host writer and the current
+tracker kept as a verified fallback until coverage is proven. Its guest cost has not been
+measured.
+
 ## Tier 2 counters (host-only probe)
 
 A host-only counter patch (`counters/counters-probe.patch` in the state dir, not committed) ran
