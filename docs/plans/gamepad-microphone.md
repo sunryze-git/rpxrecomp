@@ -10,7 +10,7 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
 
 ## Findings
 
-### Pad to console (libdrc `sc-astrm`, Vanilla `lib/gamepad/audio.c`; not yet seen from our pad)
+### Pad to console (libdrc `sc-astrm`, Vanilla `lib/gamepad/audio.c`; confirmed on the pad 2026-12-17)
 
 - Microphone audio arrives on the astrm port (pad 50121 to console 50021), on the socket the transport
   already polls as `Channel::Audio`. The header has 8 bytes, with the same layout as the speaker packets
@@ -108,11 +108,11 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
 - [x] 2. MIC HLE: errors, status, ring, the upsampler and filter, states 0/7/8/9, silence without a pad
   (`runtime/hle_drc.cpp`, `tests/input_test.cpp`). Before writing the filter, extract its coefficients
   from 0x914. Verify with `check-input check-drh-backend` and `make host`.
-- [ ] 3. **Hardware probe (measurement worker, with the user).** Add temporary logging of the
+- [x] 3. **Hardware probe (measurement worker, with the user).** Add temporary logging of the
   `Channel::Audio` headers and the first bytes of payload, then run Cafe with a title that opens the
   mic. Keep the patch outside the repo. Answers: format value, payload size, packet rate, byte order and
   seq behavior. It also answers how the pad reports its default gain.
-- [ ] 4. Review against these criteria, then the manual check with the user.
+- [x] 4. Review against these criteria, then the manual check with the user.
 
 ## Open questions
 
@@ -157,6 +157,19 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   the microphone is gone after the write. The 4 checks, `make host` and `git diff --check` passed.
 - Next: the hardware probe (chunk 3) with the user, then the manual criterion 8.
 
+- Hardware probe 2026-12-17, System Settings on Cafe's radio. The temporary logging patch and the run logs
+  are outside the repo, under the user's local probe directory. The patch was removed from the worktree
+  afterwards. Results:
+  - Packets started only after `MICOpen`. Every packet had header `d0` (format 6, mono, audio), 520 bytes
+    (512 of payload), seq incrementing and timestamp 0, at 62.6 per second, which is 16 kHz.
+  - Little-endian decoding gives a smooth waveform, with RMS 1200-1700 while talking and 32 while quiet.
+    Big-endian decoding gives 8000-18000, noise.
+  - System Settings called MICInit, MICOpen, then MICSetState 7=0, 8=0, 1=0, and later MICClose.
+    Packets stopped after MICClose.
+  - The user saw System Settings' mic meter follow their voice. Criterion 8 passes.
+- Run setup: the GamePad adapter is `wlp9s0`. The USB adapter is on another network and the helper refuses
+  it. `RECOMP_IOSU` must point at the main checkout's `iosu.so`, because this worktree builds no IOSU bundle.
+
 ## Friction
 
 - The guard blocked `cp` with a shell variable in the path; a literal path worked.
@@ -164,6 +177,10 @@ ring-buffer behavior of the console's `mic.rpl`. The pad's microphone is on only
   brief said was present. Compressed RPL sections defeat a plain `grep` for names.
 - The chunk 1 worker's first commit was blocked by the style hook because its grep pattern held a literal em dash.
 - The fix worker was blocked once by `sed -i` and used the Edit tool.
+- Probe setup took four runs:
+  - I guessed the wrong adapter. The helper refused it, correctly.
+  - The first run lacked `RECOMP_IOSU` and crashed in nn_acp.
+  - A `pkill` pattern missed the earlier Cafe, which kept the NAND locked.
 
 ## Later
 
