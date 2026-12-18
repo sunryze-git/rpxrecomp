@@ -115,8 +115,9 @@ class Resources {
         };
         WriteTracker &tracker;
         std::array<Plane,2> planes;
-        uint64_t uniform_epoch{};
-        uint32_t uniform_word{};
+        struct UniformSpan { TextureSpan span{}; uint64_t epoch{}; uint32_t word{}; };
+        std::array<UniformSpan,8> uniform_spans{};
+        uint8_t uniform_pos{};
         TargetWatch(WriteTracker &, const Surface &, uint64_t &hashed_bytes);
         ~TargetWatch();
         TargetWatch(const TargetWatch &) = delete;
@@ -384,6 +385,10 @@ private:
     std::vector<TextureSpan> cpu_claims;
     // A 4 GiB scratch guest address space for target stores, mapped once.
     std::shared_ptr<uint8_t> shadow;
+    // Recent uniform raw depth clears, reused by merge_reconciled to clear disowned slices without memcmp.
+    struct UniformClear { TextureSpan span{}; uint64_t epoch{}; uint32_t word{}; };
+    std::array<UniformClear,8> uniform_clears{};
+    uint8_t uniform_clear_pos{};
     // Guest bytes at last GPU claim, indexed by guest address (pairwise disjoint owned spans).
     std::shared_ptr<uint8_t> baseline;
     void record_baseline(TextureSpan, bool scanned = false);
