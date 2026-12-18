@@ -49,6 +49,10 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
    Vector emission is implemented only if those functions hold at least 5% of guest samples in
    a title. If implemented: `make test-core` passes with zero mismatches and a paired gain is
    shown on that title. Otherwise the numbers and the reason are recorded here.
+   *Deviation, recorded after measuring:* the function-level gate passed (17-36%), but the
+   instruction-level share was 1.6-3.9% and a synthetic kernel showed the only ABI v3-compatible
+   form (per-op vectors over the separate lanes) 68% slower, so 1B was not implemented. See
+   Progress.
 4. **1C gather checks.** An upper-bound probe measures what removing the gather check from every
    store whose base is r1 saves on Menu (the emitter already treats r1 as the stack pointer
    when it skips the per-core check, `src/ppc.rs` `ea_disp`). If the probe meets the win rule,
@@ -73,13 +77,16 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   the generated sources of the guest-codegen-flags study. Wrapped Nixpkgs Clang 23.1.6 and LLD
   keep the Nix hardening flags and libc of the GCC baseline.
 - [ ] **1A wiring** (planner) if a mode wins.
-- [ ] **1B/1C measurements** (measurement worker, Sonnet). Dynamic paired-single share on the
-  three titles; r1 store gather-check upper bound on Menu.
-- [ ] **1B/1C implementation** (planner or worker) only for a passing gate.
-- [ ] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
+- [x] **1B measurements** (measurement worker, Sonnet). Dynamic paired-single share on the
+  three titles, plus the planner's synthetic vector kernel. Deferred to Later.
+- [ ] **1C** r1 store gather-check upper bound on Menu (run inside the 1A batch), then the
+  emitter change only for a passing gate.
+- [x] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
   bitmap, comparison at tracker scans, private host and bundles for three titles.
-- [ ] **2B/2C blocker map** (research worker, Sonnet high), then design (planner), then
-  adversarial review (GPT-6.3 Astra high).
+- [x] **Tier 2 counters** (worker, Sonnet). Gather writers by module and handovers per frame,
+  host-only.
+- [x] **2B/2C blocker map** (research worker, Sonnet high).
+- [ ] **ABI v4 proposal** (planner), then adversarial review (GPT-6.3 Astra high).
 - [ ] **Final review** (GPT-6.3 Astra) and final checks.
 
 ## Progress
@@ -253,6 +260,87 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
 | F7 | HLE-coreinit mode (`threads.cpp`) is one pthread per guest thread throughout | Leave it on pthreads | high | host |
 | F8 | Crash reports and stack-overflow detection identify host stacks | Fiber identity in crash reports; guard pages per fiber stack | low | host |
 
+## ABI v4 proposal (for approval; nothing here is implemented)
+
+### What the measurements rule out
+
+- **Three per-core `memfd` views.** Write protection is per mapping, so the tracker would
+  register and scan every view (B1), on top of B2, B5, B6 and B10, while its main payoff, a
+  native per-core page, removes one predictable compare on register-addressed accesses.
+- **A flush-driven dirty bitmap.** Not exact (2A): MK8 has unflushed GPU-visible CPU writes and
+  every title has large non-CPU writers.
+- **Trapping every gather store.** About 100,000 gather stores per frame at 2.5 us per fault.
+
+### What one ABI v4 bump would contain
+
+Batch every bundle-visible change into one bump, so titles are rebuilt once.
+
+1. **Host-chosen base.** On Linux x86-64, generated code reaches guest memory through `%gs`
+   (`__seg_gs` with a 32-bit address, which wraps like the guest's address arithmetic), set
+   per host thread with `arch_prctl(ARCH_SET_GS)` on every vehicle and on each `ProcessScope`
+   switch. This removes the `movabs` before almost every access (816,640 static instances in
+   the `-O2` Menu library) and makes the base a host choice instead of `recomp_abi.h`
+   `mem_base`. AArch64 uses a pinned register (`-ffixed-x28` and a global register variable)
+   or the context. Windows keeps the v3 layout (`%gs` is the TEB, B8). Mods get the base through
+   the mod host interface (B9).
+2. **Gather checks only where the pipe is written.** At recompile time, stores in `gx2.rpl`
+   (and `tcl.rpl`) keep the range check; every other store has none. The host maps the gather
+   range `PROT_NONE`, and a SIGSEGV handler emulates any straggler store (decoding the store
+   forms the bundle compiler emits, x86-64 and AArch64), counts it and logs the first one per
+   function. On the three titles the count must be zero (100% of observed gather stores are in
+   GX2). `ppc_gather_store` becomes async-signal-safe for that path.
+3. **Guest setjmp records per context.** Move the bundle's `static __thread` jump records
+   (`ppc.h`) into storage reached from `PPCContext` (or swapped by an exported hook), so that
+   several vehicles can share one host thread (F1). The context layout and its size assertions
+   change.
+4. **Optional, decided by probe P3: store-driven dirty map.** Each guest store also writes one
+   byte per 4 KiB page into a host-owned map (the 2A probe's W bit).
+
+### Host-only work after the bump (no further ABI change)
+
+- **2C fibers.** One carrier thread per core; each vehicle becomes a fiber with its own guarded
+  stack (today 256 MiB pthread stacks); `give`/`park` become a user-space switch on the same
+  carrier. Per-vehicle thread-locals move into a fiber struct behind one pointer (F2), `g_lock`
+  ownership is handed to the resuming fiber (F4), and vehicles stay on their core (0
+  migrations observed), which avoids F3. Cross-core `give` (none observed per frame, but
+  `start_core` uses it) goes through a per-carrier inbox with a futex wake (F5). The
+  HLE-coreinit mode stays on pthreads (F7). Target: most of the 106-144 handovers per frame at
+  7-12 us each become switches of tens of nanoseconds (synthetic register swap 7 ns).
+- **Software write tracking.** If P3 passes, the CP reads the store-driven map at its existing
+  sync points instead of `PAGEMAP_SCAN`; every host writer marks the map explicitly; the
+  userfaultfd tracker stays available as a checked fallback (both run and must agree in a debug
+  mode) until the unattributed non-CPU changes in 2A are all explained.
+
+### Probes before any ABI v4 code (each a patch outside the repo, Menu first, then MK8 and Splatoon)
+
+- **P1 base:** Menu built with `MEM` through `__seg_gs` and a private host that sets the `%gs`
+  base on vehicles; five paired rounds against the same build with the constant base.
+- **P2 per-core accesses:** count register-addressed accesses that reach `0xFFFFFF00` and above
+  per frame (the `ppc_ea` slow path). Near zero would allow a fault-based per-core page later;
+  otherwise the compare stays.
+- **P3 dirty map cost:** Menu with one extra byte store per guest store into a host map; five
+  paired rounds. Compare the guest cost with the CP thread's `PAGEMAP_SCAN` time on the same
+  workload (1.5-2.5 ms/frame on `main`; see the `perf/pagemap-scan` results).
+- **P4 fiber handover:** a host branch that replaces same-core `give`/`park` with a register and
+  stack swap, run with probe bundles whose `ppc.h` exports a hook to swap their jump records;
+  measure handover cost per frame and frame pacing on the three titles.
+
+### Done criteria for the ABI v4 scope (proposed)
+
+1. `RECOMP_ABI_VERSION` is bumped once; a v3 bundle on a v4 host (and the reverse) is refused
+   with a clear message; Windows still builds and runs v3-layout bundles.
+2. `make test-core` passes (16,764 PPC checks) on x86-64 at every level and on AArch64; new
+   synthetic tests cover `%gs`-based access with address wrap, the gather straggler handler
+   (each store width, both architectures), jump records shared by two vehicles on one thread,
+   and the per-core page.
+3. Menu, MK8 and Splatoon reach their benchmark frames with zero trapped gather stores and draw
+   counts matching v3; the user checks frames visually (**manual (user)**).
+4. Paired guest CPU (five rounds, Tier 1 protocol) improves on all three titles, and the CP
+   thread and whole-process CPU do not regress; each probe's predicted gain is reported next
+   to the measured one.
+5. 2C lands only if handover CPU per frame drops by at least half with no new deadlock in five
+   runs per title, including cross-core idle loads.
+
 ## Friction
 
 - The shared MK8 and Splatoon bundles are ABI 2 and the shared host is ABI 3, so profiles of
@@ -268,6 +356,11 @@ Read-only research at `704b212`. Line numbers are approximate pointers into that
   was busy for about 40 minutes before its first run.
 - The planner's first brief to the counter worker pointed at the ABI 2 shared bundles; a queued
   correction reached it before those runs started.
+- Flush audit worker: the brief missed that `stwcx_` does not go through `st32`, that Menu needs
+  `--system-libs`, and that several consumers share one static scan. The stop hook fired many
+  times while it waited on background jobs. A trailing `tail` on several files made a bundle
+  job report failure although all three bundles built. Lock contention cost tens of minutes per
+  queued job across four host rebuilds and twelve runs.
 
 ## Later
 
