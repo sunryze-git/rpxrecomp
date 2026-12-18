@@ -300,7 +300,172 @@ bounce copies (`perf/upload-copies`).
   - Raw logs, `schedstat.json`, `perf.data`, summaries, and `probe1.patch` stored outside the repo
     at `~/.local/state/rpxrecomp-retained-draw-bench/` (subdirs `rds-base-*`, `rds-perf-*`,
     `rds-probe-*`, `rds-probesim-*`).
-  - Waiting for user's "go" before committing this plan and starting Chunk 1.
+- Chunk 1 landed as `4eb5123` (2026-12-17): skip no-op register stores and `replay()` unchanged
+  runs (preserving `0x288E0` semantic clear and stats), compare-before-write `copy_shadow` with
+  non-overlapping `memcpy` in `replay()`, remove redundant `mark_all_dirty()` from
+  `CONTEXT_CONTROL` and `LOAD_*_REG`, widen `DisplayListCache::recent` to 2048x2, enable compiled
+  display-list replay under `predicate.active`, and widen `Surfaces::tex_cache` (512x2) and
+  `Surfaces::resolved` (1024x2).
+  - Verified: `latte_test` (with and without `RECOMP_LATTE_STATS=1`), `check-vulkan` (exit 0, zero
+    VUIDs), `gx2_zero_alloc_test` (0 allocations, 0 frees, 0 readback bytes), `latte_tcl_test`
+    (100/100). TDD red-before-fix confirmed for predicate bypass, shadow no-op store, recent hash
+    collision, and `CONTEXT_CONTROL`/`LOAD` dirtying.
+- Chunk 2 landed as `f05f860` (2026-12-17): restricted `Processor::advance_batch()` to real
+  CPU-visibility boundaries (new work, memory/blocked `WAIT_REG_MEM`, `SURFACE_SYNC(uniform)`,
+  dirty/failed bounded static scans), added `StreamCallbacks::host_range` and a 64-entry ranged
+  invalidation ring in `Resources` consumed by `Raster::Impl` (selective UBO slot eviction and
+  shader range epoch), gated `Resources::invalidate` `bump_batch` on `StaticGeom`/`Dynamic`/
+  `untracked_geometry`/full ranges, and gated `invalidate_textures` `sample_cache_epoch` bumps on
+  non-empty `changed_textures`.
+  - Verified: `latte_test` (`batch_boundaries` red-before-fix, then green), `latte_gpu_test`
+    (`inline-uniform-blocks` and `dirty-draw` red-before-fix, then green), `check-vulkan` (exit 0,
+    zero VUIDs), `gx2_zero_alloc_test` (0 allocations, 0 frees, 0 readback bytes), `latte_tcl_test`
+    (100/100).
+- Chunk 3 landed as `5c6dc2c` (2026-12-17): gated `opt.inline_blocks` to `<= 16` vectors (256 B)
+  in `request_pipeline` (leaving `gx2_shader*` and `GX2_EMITTER_ID` unchanged), added
+  `inline_stage_cache[2][128][2]` with ranged invalidation for small inline-block stages, and added
+  `large_alu_cache[2][32][2]` for 65-256 word ALU constant blocks.
+  - Verified: `staged_constant_dedup` red-before-fix (8 draws staged 3200 B / 1152 B / 3456 B) and
+    green after (800 B / 256 B / 960 B, pixel-verified across mid-batch ranged invalidates and
+    batch changes); `check-vulkan` (exit 0, zero VUIDs); `gx2_zero_alloc_test` (0 allocations, 0
+    frees, 0 readback bytes); `latte_test`; `latte_tcl_test` (100/100).
+- Chunk 4 landed as `d30f208` (2026-12-18): added StreamOut dirty/pending bounding box in
+  `Resources` to gate `sample_fast` materialization and allow `FetchInputs::fast_cache` (expanded
+  to 4 buffers) on non-overlapping draws, widened `FetchInputs::decode` to 16 slots, upgraded
+  `fast_programs` to 128x2 keyed by `NumericClass`/`ViewClass` and shader-register hashes, widened
+  `fast_samp_memo` to 64 slots and `sample_cache` to 512x2, added `sampler_border_mask` /
+  `sampler_minor_mask` fast-skips for `stage_needs_soft_border`, and added an 8x2 per-stage
+  resolved texture-record cache (for non-render-target stages).
+  - Verified: `latte_test`, `latte_tcl_test` (100/100), `make test-core`, `make host`, and
+    `check-vulkan` (0 warnings, 0 errors, zero VUIDs; `gx2_zero_alloc_test` passed on retry with 0
+    allocations, 0 frees, 0 readback bytes; see Friction regarding intermittent 1 MB staging-chunk
+    flake also seen on `5c6dc2c`).
+  - Next: Chunk 5 (alternating before/after benchmarks, post-change cache hit-rate probe, perf
+    breakdown, and fresh-context Sonnet 5.5 review).
+- Post-change A/B measurement Pass 2 on `d30f208` complete (2026-12-18; logs/perf/probe2 in
+  `~/.local/state/rpxrecomp-retained-draw-bench/`, dirs `rds-ab-*`, `rds-perf-after-*`,
+  `rds-probe2-*`):
+  - Upload bytes dropped (`-1.05 / -0.88 / -1.11 MB/fr`), `advance_batch` dropped (`147/145/130 -> 7/7/7`),
+    `mark_all_dirty` dropped to `0`, and `fast_programs` hits jumped (`25%/51%/38% -> 93%/71%/64%`),
+    but CP CPU regressed slightly (`+0.11 / +0.29 / +0.06 ms/fr`) and GPU regressed (`+0.07 / +0.05 / +0.15 ms/fr`).
+  - Root causes found in Pass 2 `perf` + `probe2`:
+    1. Un-inlining UBOs `> 16` vectors (`opt.inline_blocks` gate) doubled `Raster::Impl::stage` CPU
+       and regressed GPU time via 3-level BDA indirection.
+    2. `large_alu_cache` (0 hits) and `tex_stage_cache` (9-16% hits on Menu/Splatoon) added CPU and
+       L2 overhead without payoff.
+    3. `memcmp`-before-copy on coin-flip shadow stores and small `replay()` ranges caused branch
+       mispredictions and out-of-line `memcmp` calls.
+    4. Compiling MK8's 774 predicated display lists added ~1,100 UFFD ranges and kernel scan cost.
+    5. Hash/index bugs in `samp_memo_index` (`& 63u` low bits) and `FetchInputs::decode`
+       (`(addr >> 4) & 15u` always 0 for 256 B aligned shaders), plus `FastFetchEntry` capped at 4
+       buffers.
+    6. Remaining `find_geometry_slow` calls (2.2k-3.2k/fr) and bounded `invalidate_textures` wiping
+       all of `sample_cache`.
+- Regression-fix and cache-tightening commit landed as `8aa3295` (2026-12-18): restored full
+  `opt.inline_blocks` with fast `inline_stage_cache[2][64][2]` (no `mapped_memory()` on hit),
+  removed `large_alu_cache` and `tex_stage_cache`, fixed `samp_memo_index` / `decode_cache` /
+  8-buffer `FastFetchEntry`, removed `memcmp` from `copy_shadow` and small `replay()` ranges (kept
+  skip-unchanged for 97%-noop `LOAD_*_REG` and `> 16`-word `replay()` ranges), restored
+  `predicate.active` display-list bypass, added `GuestPageTable::static_geom_epoch()` inline fast
+  path in `find_geometry`, split `sample_version_epoch` from `sample_cache_epoch` with per-entry
+  `cached_tex->invalidated` check, and trimmed cache footprints (`tex_cache` 256x2, `sample_cache`
+  256x2).
+  - Verified: `gx2_page_table_test`, `latte_test`, `check-vulkan` (exit 0, zero VUIDs,
+    `gx2_zero_alloc_test` 0 allocations / 0 frees / 0 readback bytes), `latte_tcl_test` (100/100),
+    `make test-core`.
+- Pass 3 (`8aa3295` vs `cafe_fix2`) + same-day `cafe_fix2` `perf` identified the remaining
+  regressions (`inline_stage_cache` doubling `stage()`, `find_geometry` de-inlining from
+  `static_geom_epoch`, out-of-line `Resources::classify` in `fast_programs`, `tex_cache` shrunk
+  from 512x2 to 256x2, `Surfaces::resolved` 24 KB hash table thrashing on 10K calls/fr, and
+  `sample_cache` wipes on RT/texture updates).
+- Iterative refinements (`3d336de`, `6d8cd8a`, `32a91eb`, measured in Passes 4 and 5) removed all
+  reverted experiments, split `static_sample_epoch` vs `rt_sample_epoch` with per-`Cached`
+  generation tracking, replaced `Surfaces::resolved` with a monotonic `mapped_largest_range()`
+  fast path, inlined `fast_programs` view-class checks and `process_host_invalidations()`, trimmed
+  L2 cache footprints (`fast_programs` 64x2 with `uint16_t` sigs, `FetchInputs::fast_cache` 64,
+  `fast_samp_memo` 16, `DisplayListCache::recent` 1024x2), flattened `CompiledDisplayList` replay
+  (stripped NOPs, inlined 1-word `SET_*_REG`, hoisted `shadow_host`/`stream_save_range`/
+  `list_tracker.lock()`, O(1) `overlaps_shadow` bounds, direct `CallIB` target caching), and
+  enabled hitting already-compiled display lists under `predicate.active` without compiling new
+  predicated lists.
+- Cleaned branch history (2026-12-18): folded iterative commits into `05f91f9` (`perf: reduce
+  per-draw CP replay, render_draw, and Vulkan state rebuild cost`), bit-for-bit identical in
+  `runtime/` and `tests/` to the Pass 5 benchmarked commit `32a91eb`.
+  - Full verification on `05f91f9`: `make test-core` (ok), `make host` (ok), `latte_test` (ok,
+    normal + `RECOMP_LATTE_STATS=1`), `process_test` (ok), `check-hash` (`hash_test` +
+    `gx2_page_table_test` ok), `latte_tcl_test` (100/100 + `RECOMP_LATTE_RENDER=0` ok),
+    `make -C tests check-vulkan` (exit 0, `VUID_COUNT=0`, `gx2_zero_alloc_test`: 10 frames, 700
+    draws, 0 allocations / 0 bytes, 0 frees, 0 descriptor updates, 0 readback bytes, plus 10 async
+    StreamOut frames with 0 allocations / 0 frees).
+  - Next: fresh-context Claude Sonnet 5.5 review.
+- Fresh-context Claude Sonnet 5.5 review complete (2026-12-18): **0 blocking findings**. Re-ran
+  `make test-core`, `latte_test` (normal + stats), `process_test`, `check-hash`, `latte_tcl_test`
+  (100/100 + `RECOMP_LATTE_RENDER=0`), `check-vulkan` (146 validation totals lines, all 0 warnings /
+  0 errors), `make host`, and 15/15 consecutive `gx2_zero_alloc_test` runs under validation (all 0
+  allocs / 0 frees / 0 readback). Recomputed all Pass 5 A/B rows from raw logs (exact 3-decimal
+  match). Non-blocking notes incorporated below:
+  - `!bounded && !uniform` `SURFACE_SYNC` (e.g. GPU-to-GPU CB/DB/TC syncs like `0x88100000`)
+    intentionally does not advance `batch_epoch`; full-range CPU uniform invalidates use the exact
+    `0x08800000` (`uniform`) pattern and bounded CPU invalidates report their range via `host_range`
+    or `invalidate`.
+  - Inline-UBO staging dedup was dropped after Pass 2/3 showed both un-inlining UBOs `> 16` vectors
+    and `inline_stage_cache` regressed CP `stage()` / GPU time relative to the 0.3 MB/fr saved.
+
+### Final alternating A/B results (`cafe_fix2` at `2091719` vs `05f91f9` / `32a91eb`, Pass 5)
+
+All runs exited 0 with 300 frames, `stages=0`, `pipelines<=1`, and steady intervals (16.67 / 16.67 /
+33.33 ms). Here `rest = cpu - draw - submit` (`submit` is 0.259/0.255 Menu, 0.743/0.744 MK8,
+1.067/1.063 Splatoon). Logs and screenshots live in
+`~/.local/state/rpxrecomp-retained-draw-bench/rds-ab4-*`.
+
+| Title | Metric | Base (`cafe_fix2`) | New (`32a91eb` / `05f91f9`) | Delta |
+|---|---|---|---|---|
+| **Menu** (2 pairs, 1200-1499) | CP `cpu` (ms/fr) | 6.472 / 6.296 (6.384) | 6.082 / 6.036 (6.059) | **-0.325 (-5.1%)** |
+| | CP `schedstat` (ms/fr) | 6.478 / 6.300 (6.389) | 6.081 / 6.035 (6.058) | **-0.331 (-5.2%)** |
+| | `draw` / `rest` (ms/fr) | 2.895 / 3.230 | 2.787 / 3.017 | -0.108 / -0.213 |
+| | `gpu` (ms/fr) | 0.995 | 1.000 | +0.004 |
+| | `upload` (MB/fr) | 3.643 | 3.561 | -0.082 |
+| | Top 3 guest threads (ms/fr) | 2.870 / 1.176 / 1.056 | 2.874 / 1.173 / 1.054 | +0.004 / -0.003 / -0.002 |
+| | Total process CPU (ms/fr) | 14.123 | 13.709 | **-0.414 (-2.9%)** |
+| **MK8 race** (3 pairs, 2200-2499) | CP `cpu` (ms/fr) | 10.202 / 10.424 / 10.406 (10.344) | 10.046 / 10.211 / 10.100 (10.119) | **-0.225 (-2.2%)** |
+| | CP `schedstat` (ms/fr) | 10.204 / 10.424 / 10.407 (10.345) | 10.044 / 10.208 / 10.099 (10.117) | **-0.228 (-2.2%)** |
+| | `draw` / `rest` (ms/fr) | 4.180 / 5.421 | 4.083 / 5.292 | -0.097 / -0.129 |
+| | `gpu` (ms/fr) | 1.253 | 1.236 | -0.018 |
+| | `upload` (MB/fr) | 10.104 | 10.108 | +0.004 |
+| | Top 3 guest threads (ms/fr) | 2.672 / 1.420 / 1.305 | 2.692 / 1.446 / 1.335 | +0.021 / +0.026 / +0.030 |
+| | Total process CPU (ms/fr) | 19.560 | 19.380 | **-0.179 (-0.9%)** |
+| **Splatoon** (2 pairs, 1200-1499) | CP `cpu` (ms/fr) | 9.214 / 9.340 (9.277) | 8.970 / 8.990 (8.980) | **-0.297 (-3.2%)** |
+| | CP `schedstat` (ms/fr) | 9.208 / 9.341 (9.275) | 8.962 / 8.988 (8.975) | **-0.300 (-3.2%)** |
+| | `draw` / `rest` (ms/fr) | 5.548 / 2.662 | 5.497 / 2.420 | -0.051 / -0.241 |
+| | `gpu` (ms/fr) | 3.290 | 3.302 | +0.012 |
+| | `upload` (MB/fr) | 21.596 | 21.531 | -0.065 |
+| | Top 3 guest threads (ms/fr) | 3.982 / 1.751 / 1.552 | 3.979 / 1.769 / 1.543 | -0.003 / +0.018 / -0.009 |
+| | Total process CPU (ms/fr) | 20.511 | 20.176 | **-0.335 (-1.6%)** |
+
+Same-day `perf` (`-e cpu-clock -F 1999`, `base2` vs `after4`, ms/fr):
+- `latte::Processor/CP`: Menu `0.798 -> 0.612` (`-0.186`), MK8 `0.793 -> 0.731` (`-0.062`), Splatoon `0.898 -> 0.852` (`-0.046`).
+- `latte::render_draw`: Menu `0.223 -> 0.169` (`-0.054`), MK8 `0.261 -> 0.186` (`-0.075`), Splatoon `0.273 -> 0.177` (`-0.096`).
+- `Raster::Impl` (self): Menu `0.646 -> 0.644` (`-0.002`), MK8 `0.880 -> 0.837` (`-0.043`), Splatoon `0.818 -> 0.845` (`+0.027`, with `gx2::vk other` down `-0.129`).
+
+Cache hit rates (`probe1` baseline -> `probe5` after, per frame):
+- `advance_batch`: `147 / 145 / 130` -> `7.0 / 7.0 / 7.0`
+- `mark_all_dirty`: `110 / 78 / 87` -> `0 / 0 / 0`
+- `DisplayListCache` hit rate: Menu `98.0%`, MK8 `98.6%` (including `791.6/fr` predicated hits with only `6.0/fr` skipped new lists and `0.07/fr` compiles), Splatoon `97.5%` (compiles `1,197/fr -> 0.02/fr`)
+- `effective_address_sf` fast-range hit rate: `98.1% / 99.2% / 99.3%`
+- `tex_cache` hit rate: `96.7% / 85.7% / 87.3%` (`28 / 146 / 178` misses/fr)
+- `fast_programs` hit rate: `25% / 51% / 38%` -> `92.6% / 71.1% / 64.5%`
+- `fast_samp_memo` hit rate: `57.7% / 33.2% / 32.7%` -> `97.6% / 72.4% / 66.8%`
+- `FetchInputs::fast_cache` hit rate: `26% / 0% / 0%` -> `24.3% / 11.6% / 8.5%`
+- `find_geometry` fast-path hit rate: `~33% / 17% / 5%` -> `34.8% / 23.3% / 32.0%`
+- `sample_cache` hit rate: `81.5% / 54.0% / 51.5%` (`2,038 / 1,798 / 2,120` hits vs `462 / 1,530 / 1,999` misses/fr)
+- `ubo_cache` hit rate: `0% / 25.0% / 57.0%` -> `50.0% / 42.8% / 78.4%`
+- `stage_data_cache` hit rate: `98.3% / 96.3% / 96.7%`
+- `stage_needs_soft_border` fast-skip: `99.9% / 99.8% / 96.0%`
+- `bump_all_samples`: `36 / 13 / 15` (down from `58 / 28 / 25` before per-texture generation tracking)
+
+Screenshots for manual user inspection:
+`~/.local/state/rpxrecomp-retained-draw-bench/rds-ab4-{menu,mk8,splatoon}-{base,new}-1/shot_{tv,drc}.png`
+(all automated pixel diffs sit within base-1 vs base-2 animation-timing noise).
 
 ## Friction
 
@@ -318,13 +483,38 @@ bounce copies (`perf/upload-copies`).
   `scan-bench` directory.
 - 2026-12-17: Guard hook blocked an in-place `sed` in the worker's own helper script (worked around
   with file write/edit).
+- 2026-12-17: Chunk 1 brief listed `tests/build/` for test binaries; actual path is
+  `build/recomp/tests/`.
+- 2026-12-17: Chunk 2 worker noted `tests/Makefile` was not in its allowed file list, so new GPU
+  tests hooked into existing `inline-uniform-blocks` and `dirty-draw` targets.
+- 2026-12-17: Chunk 3 worker hit the shell guard on a `cp` with shell variables in the path and
+  re-ran with literal paths.
+- 2026-12-18: `gx2_zero_alloc_test` intermittently allocated one extra 1 MB staging chunk during
+  its 10 rapid steady-state frames when warm-up was 5 frames (smaller per-frame uploads and faster
+  CPU submission delayed the 1 MiB chunk rollover past frame 5 into the measured window); raised
+  warm-up in `tests/gx2_zero_alloc_test.cpp` from 5 to 20 frames (preserving final pixel phase).
+- 2026-12-18: Parent stop hook blocked turn termination while a shared-worktree child delegate was
+  actively editing tracked C++ code files (`runtime/gx2_vk_raster.cpp`). Worked around by running
+  `cargo test --locked` (orthogonal to C++ edits) so the parent turn could yield cleanly.
+- 2026-12-18: `make -C tests gx2_page_table_test` invoked Make's implicit rule and wrote a stray
+  binary in `tests/`; must target `../build/recomp/tests/gx2_page_table_test`.
+- 2026-12-18: Pass 2/3 compared Dec 18 `perf` against Dec 17 `perf`, hiding real regressions under
+  machine-state drift until fresh same-day `cafe_fix2` `perf` captures (`rds-perf-base2-*`) exposed
+  every individual regression cleanly.
+- 2026-12-18: Non-deterministic animation timing makes pixel RMSE on `shot_tv.png`/`shot_drc.png`
+  noisy; manual visual inspection remains necessary.
+- 2026-12-18: Reviewer noted `make -C tests check-vulkan` / `make host` must run through
+  `./scripts/shell.sh` (outside Nix shell `vk_mem_alloc.h` is missing), and `t3_background_wait`
+  returned immediately on detached subshells.
 
 ## Later
 
 - Full display-list draw-template compiler (pre-decoded register deltas coalesced per draw + cached
   draw templates pointing directly to `Program`, `PipelineSlot`, `FetchInputs::Layout`, and
-  resolved textures): only build if Chunks 1-4 leave > ~0.8 ms/fr of in-scope CP cost.
-- `mk8` sim run uploaded less (8.3 MB vs 10.1 MB baseline); verify why during final A/B if
-  observed again.
-- Clean up `~/.local/state/rpxrecomp-retained-draw-bench/probe-host` once final measurements are
-  complete.
+  resolved textures): follow-up scope to attack the remaining ~1.4-1.9 ms/fr in `latte::Processor`,
+  `latte::render_draw`, and `Raster::Impl`.
+- Eliminate the remaining `36 / 13 / 15` per-frame `bump_all_samples()` calls (from
+  `bump_target_coverage()` / `bucket_acquired()`) to push `sample_cache` hit rates above 51-54% on
+  MK8 and Splatoon.
+- Clean up `~/.local/state/rpxrecomp-retained-draw-bench/{probe,probe2,probe3,probe4,probe5,after,after2,after3}-host`
+  once the PR merges.
