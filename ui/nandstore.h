@@ -20,7 +20,7 @@ class NandStore : public QObject {
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(int built READ built CONSTANT)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
-    // The running command (verify, init, reset, backup, pull, build or import), or empty.
+    // The running command (verify, init, reset, backup, pull, build, rebuild or import), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
     // What a running setup.sh is doing, from its step lines.
     Q_PROPERTY(QString step READ step NOTIFY changed)
@@ -34,7 +34,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QString pullBlocked READ pullBlocked CONSTANT)
     Q_PROPERTY(QString buildBlocked READ buildBlocked NOTIFY changed)
     Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
-    // The last import rebuilt a title the running Cafe had loaded, so it needs a restart to use the new build.
+    Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
+    // The last build replaced a title the running Cafe had loaded, so it needs a restart to use the new build.
     Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
 
 public:
@@ -64,8 +65,9 @@ public:
     QString pullBlocked() const;
     QString buildBlocked() const;
     QString importBlocked() const;
+    QString rebuildingId() const { return building; }
     bool staleBuild() const { return stale; }
-    // Called after an import built a title, to list it. Set by the interface.
+    // Called after Cafe built a title, to list it. Set by the interface.
     static inline std::function<void()> onTitlesBuilt;
     // Whether the library lists a title (id in hex), so that a build of it replaces one in use.
     static inline std::function<bool(const QString &)> isListed;
@@ -89,6 +91,7 @@ public:
     Q_INVOKABLE void build();
     // Installs a decrypted game dump (a folder path or file URL) into the NAND, then builds it.
     Q_INVOKABLE void importTitle(const QString &location);
+    Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
     Q_INVOKABLE void cancel();
 
 signals:
@@ -105,6 +108,8 @@ private:
              const QString &failed, std::function<void()> then = {}, const QStringList &environment = {},
              const QString &step = {});
     void buildInstalled(const QString &id, const QString &name);
+    void buildTitleBundle(const QString &job, const QString &id, const QString &name, const QString &directory);
+    QString building;
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix;

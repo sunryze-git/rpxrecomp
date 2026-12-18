@@ -1,4 +1,5 @@
 #include "nandstore.h"
+#include "../runtime/mods.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -340,19 +341,48 @@ void NandStore::buildInstalled(const QString &installedId, const QString &name) 
     if (update && directory.isEmpty())
         return finish("Added the update for " + name + " to the NAND. It applies when the game is added.", true);
     if (directory.isEmpty()) return finish("Could not find " + name + " in the NAND, see Logs", false);
+    buildTitleBundle("import", id, name, directory);
+}
+
+void NandStore::rebuildTitle(const QString &id, const QString &name) {
+    if (busy()) {
+        // finish() would discard the running process.
+        success = false;
+        outcome = "Cafe is busy. Wait for the current job to finish.";
+        emit changed();
+        emit finished(outcome);
+        return;
+    }
+    running = "rebuild";
+    stale = false;
+    if (const QString blocked = importBlocked(); !blocked.isEmpty()) return finish(blocked, false);
+    if (!QRegularExpression(R"(^00050000[0-9a-fA-F]{8}\z)").match(id).hasMatch())
+        return finish("Invalid game title ID", false);
+    const QString game = id.toLower();
+    const QString directory = titleDirectory(game);
+    if (directory.isEmpty()) return finish("Could not find " + game + " in the NAND", false);
+    buildTitleBundle("rebuild", game, name.isEmpty() ? game : name, directory);
+}
+
+void NandStore::buildTitleBundle(const QString &job, const QString &id, const QString &name, const QString &directory) {
+    building = id;
     reasonPrefix.clear();
     const QString bundle = output_directory() + "/bundles/" + id;
     // A bundle Cafe has loaded keeps running its old build.
     const bool loaded = isListed && isListed(id);
     QStringList arguments{directory, "-o", bundle, "--nand", "--coreinit", "all", "--gx2", "real", "--clean"};
+    const QString modsDir = QString::fromStdString(mods::default_mods_dir(root.toStdString()));
+    if (QFileInfo(modsDir).isDir()) arguments << "--mods-dir" << modsDir;
     // The generated build needs the compiler of the dev shell.
     if (!shell.isEmpty()) arguments.prepend(tool);
-    run("import", shell.isEmpty() ? tool : shell, arguments, {},
-        "Added " + name + " to the NAND, but building it failed. See Logs",
-        [this, name, loaded] {
+    const bool rebuild = job == "rebuild";
+    run(job, shell.isEmpty() ? tool : shell, arguments, {},
+        rebuild ? "Could not rebuild " + name + ". See Logs" : "Added " + name + " to the NAND, but building it failed. See Logs",
+        [this, name, loaded, rebuild] {
             stale = loaded;
             if (onTitlesBuilt) onTitlesBuilt();
-            finish(loaded ? "Rebuilt " + name + ". Restart Cafe to use the new build." : "Added " + name + " to your library.", true);
+            finish(loaded ? "Rebuilt " + name + ". Restart Cafe to use the new build."
+                          : rebuild ? "Built " + name + "." : "Added " + name + " to your library.", true);
         },
         {"HOST=" + QCoreApplication::applicationDirPath()}, "Recompiling " + name);
 }

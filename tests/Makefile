@@ -399,15 +399,27 @@ $(BUILD)/moc_nandstore.cpp: ../ui/nandstore.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
-$(BUILD)/nandstore_test: nandstore_test.cpp ../ui/nandstore.cpp $(BUILD)/moc_nandstore.cpp
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan)
+NANDSTORE_SOURCES := ../ui/nandstore.cpp $(BUILD)/moc_nandstore.cpp $(MOD_SOURCES)
+
+.PHONY: check-modstore
+check: check-modstore
+check-modstore: $(BUILD)/modstore_test
+	$<
+
+$(BUILD)/moc_modstore.cpp: ../ui/modstore.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+
+$(BUILD)/modstore_test: modstore_test.cpp ../ui/modstore.cpp $(BUILD)/moc_modstore.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/nandstore_test: nandstore_test.cpp $(NANDSTORE_SOURCES)
+$(BUILD)/consolestore_test: consolestore_test.cpp ../ui/consolestore.cpp $(BUILD)/moc_consolestore.cpp ../runtime/ucdb.cpp $(NANDSTORE_SOURCES)
+
+$(BUILD)/modstore_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test: $(MOD_HEADERS)
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan) -lpthread -ldl
 
 $(BUILD)/moc_consolestore.cpp: ../ui/consolestore.h
 	mkdir -p $(BUILD)
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
-
-$(BUILD)/consolestore_test: consolestore_test.cpp ../ui/consolestore.cpp ../ui/nandstore.cpp $(BUILD)/moc_consolestore.cpp $(BUILD)/moc_nandstore.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml vulkan) -lpthread
 
 $(BUILD)/moc_logs.cpp: ../ui/logs.h
 	mkdir -p $(BUILD)

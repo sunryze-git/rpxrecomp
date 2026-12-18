@@ -1,0 +1,126 @@
+#include "modstore.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QUrl>
+#include <cassert>
+
+namespace {
+void write(const QString &path, const QByteArray &data) {
+    assert(QDir().mkpath(QFileInfo(path).absolutePath()));
+    QFile file(path);
+    assert(file.open(QIODevice::WriteOnly) && file.write(data) == data.size());
+}
+
+QByteArray read(const QString &path) {
+    QFile file(path);
+    assert(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+
+QVariantMap findMod(const ModStore &store, const QString &title, const QString &id) {
+    for (const auto &item : store.modsForTitle(title))
+        if (item.toMap()["id"] == id) return item.toMap();
+    return {};
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+    QTemporaryDir scratch;
+    assert(scratch.isValid());
+    qputenv("RECOMP_NAND", scratch.path().toUtf8());
+    qunsetenv("RECOMP_MODS_DIR");
+    ModStore store;
+    assert(store.modsDir() == scratch.path() + "/mods");
+    const QString root = scratch.path() + "/custom";
+    qputenv("RECOMP_MODS_DIR", root.toUtf8());
+    store.refresh();
+    assert(store.modsDir() == root && !store.count());
+
+    const QString game = "000500001234abcd", other = "0005000012340000";
+    const QString native = scratch.path() + "/Native";
+    const QByteArray manifest = "# keep\n[mod] # settings\nname = \"Example\"\n\n  enabled  = false # keep\n"
+                                "title_ids = [\"000500001234ABCD\", \"0005000012340000\"]\npriority = -2\n"
+                                "refresh_hz = 120\nplugin = \"plugin.so\"\npatches = [\"patches.txt\"]\n"
+                                "code_hooks = [\"02001000\"]\n[data_patches]\n0x1000 = u8:255\n[extra]\nenabled = false\n";
+    write(native + "/mod.toml", manifest);
+    write(native + "/content/a/b", "one");
+    write(native + "/content/c", "two");
+    assert(QFile::link(native + "/content/c", native + "/link"));
+    const QString url = QUrl::fromLocalFile(native).toString();
+    assert(store.isModFolder(url) && !store.isModFolder(scratch.path()));
+    assert(!store.importMod(scratch.path()) && !store.succeeded() && !store.status().isEmpty());
+    assert(store.importMod(url) && store.succeeded() && store.titlesNeedingRebuild().isEmpty());
+    assert(!QFileInfo::exists(root + "/Native/link"));
+    assert(store.importMod(native) && QFileInfo::exists(root + "/Native-2/content/a/b"));
+    assert(store.removeMod("Native-2") && !store.titleNeedsRebuild(game));
+    write(root + "/plain/mod.toml", "[mod]\r\ntitle_ids = [\"000500001234abcd\"]\r\n");
+    write(root + "/bad/mod.toml", "[mod]\nenabled = broken\n");
+    store.refresh();
+    assert(store.count() == 2 && store.warnings().size() == 1 && store.modsForTitle("").size() == 2);
+    assert(store.titleModCount(game.toUpper()) == 2 && store.titleEnabledModCount(game) == 1);
+    assert(store.titleModCount(other) == 1 && !store.titleModCount("1234abcd"));
+    const auto info = store.modsForTitle(other).first().toMap();
+    assert(info["id"] == "Native" && info["name"] == "Example" && info["dir"] == root + "/Native");
+    assert(!info["enabled"].toBool() && info["priority"] == -2 && info["refreshHz"] == 120);
+    assert((info["titleIds"].toStringList() == QStringList{game, other}));
+    assert(info["contentFiles"] == 2 && info["dataPatchCount"] == 1 && info["codePatchCount"] == 1);
+    assert(info["codeHookCount"] == 1 && info["hasPlugin"].toBool() && info["requiresRebuild"].toBool());
+    assert(info["summary"].toString().contains("120 Hz") && info["summary"].toString().contains("2 content files"));
+    assert(findMod(store, game, "plain")["summary"] == "No runtime or code changes");
+    assert(store.setEnabled("plain", false) && store.titlesNeedingRebuild().isEmpty());
+    assert(read(root + "/plain/mod.toml") == "[mod]\r\nenabled = false\r\ntitle_ids = [\"000500001234abcd\"]\r\n");
+    assert(store.setEnabled("Native", true) && store.titleEnabledModCount(game) == 1);
+    assert(read(root + "/Native/mod.toml") == QByteArray(manifest).replace("false # keep", "true # keep"));
+    assert(store.titleNeedsRebuild(game.toUpper()) && store.titleNeedsRebuild(other));
+    store.clearRebuildNeeded(game.toUpper());
+    assert(store.titlesNeedingRebuild() == QStringList{other});
+    store.clearRebuildNeeded("");
+    assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game));
+    assert(read(root + "/Native/mod.toml") == manifest);
+    assert(!store.importMod(root + "/bad") && !store.succeeded());
+    assert(!store.removeMod("../Native") && !store.setEnabled("unknown", true));
+    assert(QFile::link(native, root + "/outside"));
+    store.refresh();
+    assert(!store.removeMod("outside") && !store.setEnabled("outside", true));
+    assert(read(native + "/mod.toml") == manifest);
+    write(scratch.path() + "/mod.toml", manifest);
+    assert(!store.importMod(scratch.path()));
+
+    store.clearRebuildNeeded("");
+    const QString pack = scratch.path() + "/Pack";
+    write(pack + "/rules.txt", "[Definition]\nname = Frame rate\ntitleIds = 0x000500001234ABCD, 0005000012340000\n"
+                               "[Preset]\nname = Ignored\n");
+    write(pack + "/shader_vs.txt", "shader");
+    assert(store.isModFolder(pack) && !store.importMod(pack) && store.status().contains("shader", Qt::CaseInsensitive));
+    write(pack + "/patches.txt", "patch");
+    write(pack + "/patch_extra.asm", "other patch");
+    write(pack + "/content/data", "payload");
+    assert(store.importMod(pack) && store.titleNeedsRebuild(game) && store.titleNeedsRebuild(other));
+    const auto imported = findMod(store, other, "Pack");
+    assert(imported["name"] == "Frame rate" && imported["codePatchCount"] == 2 && imported["contentFiles"] == 1);
+    assert(read(root + "/Pack/patch_extra.asm") == "other patch" && read(root + "/Pack/patches.txt") == "patch");
+    assert(!QFileInfo::exists(root + "/Pack/shader_vs.txt") && !QFileInfo::exists(root + "/Pack/rules.txt"));
+    store.clearRebuildNeeded("");
+    assert(store.removeMod("Pack") && !QFileInfo::exists(root + "/Pack") && store.titleNeedsRebuild(game));
+    const QString fallback = scratch.path() + "/Fallback";
+    write(fallback + "/rules.txt", "[Definition]\ntitleIds = \n");
+    write(fallback + "/content/data", "payload");
+    assert(!store.importMod(fallback, "bad"));
+    store.clearRebuildNeeded("");
+    assert(store.importMod(fallback, game.toUpper()) && !store.titleNeedsRebuild(game));
+    assert(store.titleEnabledModCount(game) == 1);
+    const auto content = findMod(store, game, "Fallback");
+    assert(content["name"] == "Fallback" && content["titleIds"].toStringList() == QStringList{game});
+    assert(!content["requiresRebuild"].toBool() && content["contentFiles"] == 1);
+    assert(read(root + "/Fallback/content/data") == "payload");
+
+    const QString hooks = scratch.path() + "/Hooks";
+    write(hooks + "/mod.toml", "[mod]\ntitle_ids = [\"000500001234abcd\"]\n[code_hooks]\n02001000 = entry\n");
+    assert(store.importMod(hooks) && store.titleNeedsRebuild(game));
+    assert(findMod(store, game, "Hooks")["requiresRebuild"].toBool());
+    store.clearRebuildNeeded("");
+    assert(store.removeMod("Hooks") && store.titleNeedsRebuild(game));
+}

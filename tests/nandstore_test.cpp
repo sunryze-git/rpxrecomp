@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
     QTemporaryDir scratch;
     assert(scratch.isValid());
     const QString nand = scratch.path() + "/nand";
+    qunsetenv("RECOMP_MODS_DIR");
     qputenv("RECOMP_NAND", nand.toUtf8());
     qputenv("CAFE_REPO", (scratch.path() + "/repo").toUtf8());
     qputenv("CAFE_DUMPS", (scratch.path() + "/dumps").toUtf8());
@@ -125,11 +126,14 @@ int main(int argc, char **argv) {
     waiting.exec();
     assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path");
 
-    // An update has no program to build.
+    // An update rebuilds the installed base game, including its code mods.
+    assert(QDir().mkpath(nand + "/mods"));
     qputenv("FAKE_ID", "0005000e12345600");
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && message == "Added Gambit to the NAND. It has no program to build.");
+    assert(importer.succeeded() && listed == 2);
+    const QString build = lines[1] + " --mods-dir " + nand + "/mods";
+    assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
 
     // A title that is already installed is built again, which retries a build that failed. One whose
     // bundle is loaded needs a restart to use the new build.
@@ -138,6 +142,25 @@ int main(int argc, char **argv) {
     NandStore::isListed = [](const QString &id) { return id == "0005000012345600"; };
     importer.importTitle(dump);
     waiting.exec();
-    assert(importer.succeeded() && importer.staleBuild() && listed == 2);
+    assert(importer.succeeded() && importer.staleBuild() && listed == 3);
     assert(message == "Rebuilt Gambit. Restart Cafe to use the new build.");
+
+    logged.readAll();
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    assert(importer.busy() && importer.job() == "rebuild" && importer.rebuildingId() == "0005000012345600");
+    importer.rebuildTitle("bad");
+    assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
+    waiting.exec();
+    assert(importer.succeeded() && importer.staleBuild() && listed == 4 && importer.lastJob() == "rebuild");
+    assert(message.contains("Restart Cafe") && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
+
+    importer.rebuildTitle("00050000../badid");
+    assert(!importer.busy() && !importer.succeeded() && message.contains("invalid", Qt::CaseInsensitive));
+    importer.rebuildTitle("0005000011111111");
+    assert(!importer.busy() && !importer.succeeded() && message.contains("NAND"));
+    assert(QDir().mkpath(nand + "/mlc/usr/title/00050000/abcdef12"));
+    importer.rebuildTitle("00050000ABCDEF12");
+    assert(importer.rebuildingId() == "00050000abcdef12");
+    waiting.exec();
+    assert(importer.succeeded() && !importer.staleBuild() && listed == 5);
 }
