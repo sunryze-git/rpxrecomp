@@ -791,6 +791,15 @@ int main(int argc, char **argv) try {
         }
         auto start = Clock::now();
         Device device(window.get(), options, diagnostics);
+        {
+            auto progress = device.make_work_wait();
+            const auto target = device.last_submitted() + 1;
+            require(!progress->wait(target, 1, 0), "CP wait passed without a signal");
+            progress->signal(1);
+            require(progress->wait(target, 1, 0) && device.completed() < target, "lost host wake before CP parked");
+            device.submit({}, {}, {});
+            require(progress->wait(target, 2, 2000000000ull), "GPU completion did not wake CP");
+        }
         Recorder recorder(device);
         {
             Recorder timed(device);

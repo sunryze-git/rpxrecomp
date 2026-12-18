@@ -64,6 +64,8 @@ struct Driver {
     std::mutex cp_lock;
     std::mutex inbox_lock;
     std::condition_variable work_cv;
+    latte::WorkWait *armed = nullptr;
+    uint64_t interrupt = 0;
     std::vector<PendingSubmit> inbox, batch;
     std::vector<std::vector<uint8_t>> buffers;
     size_t inbox_words = 0;
@@ -123,13 +125,18 @@ struct Driver {
         return (recording_since ? *recording_since : now()) - recording_ticks;
     }
 
+    // Protected by inbox_lock. A signal arriving before the Vulkan wait is latched
+    // on the host timeline and does not advance the GPU's completion counter.
+    void notify_locked() {
+        if (armed) std::exchange(armed, nullptr)->signal(++interrupt);
+        else work_cv.notify_one();
+    }
+
     void wake() {
         flip_pending_atomic.store(true, std::memory_order_release);
-        {
-            std::lock_guard guard(inbox_lock);
-            flip_pending = true;
-        }
-        work_cv.notify_one();
+        std::lock_guard guard(inbox_lock);
+        flip_pending = true;
+        notify_locked();
     }
 
     // Moves all queued submissions from inbox into cp under cp_lock.
@@ -159,10 +166,10 @@ struct Driver {
         has_retirements.store(true,std::memory_order_release);
     }
 
-    void collect() {
+    uint64_t collect() {
         const bool pending_ret = has_retirements.load(std::memory_order_acquire);
         const bool pending_wb = cp.has_pending_writes() || (render && latte::has_pending_stream_publishes());
-        if (!pending_ret && !pending_wb) return;
+        if (!pending_ret && !pending_wb) return latte::kNextSubmission;
         bool need_done = pending_wb;
         if (pending_ret && !need_done) {
             std::lock_guard guard(retire_lock);
@@ -178,6 +185,8 @@ struct Driver {
         writeback_interrupts.clear();
         while (uint32_t source = cp.take_writeback_interrupt()) writeback_interrupts.push_back(source);
         const bool speculate = render && latte::speculative_retirement() && !cp.has_pending_writes();
+        uint64_t progress = cp.next_writeback();
+        if (pending_wb && render && latte::has_pending_stream_publishes()) progress = std::min(progress, done + 1);
         auto ready = [&](const Retirement &next) {
             if (next.work <= done) return true;
             return speculate && !next.has_writebacks && next.work - done <= kMaxSpeculativeSubmissions;
@@ -199,6 +208,12 @@ struct Driver {
         if (!ready_interrupts.empty() && !has_ready_interrupts.exchange(true, std::memory_order_release))
             signal_ih = true;
         if (retirements.size() != queued) check_waiters();
+        if (!retirements.empty()) {
+            const auto &head = retirements.front();
+            const auto ahead = speculate && !head.has_writebacks ? kMaxSpeculativeSubmissions : 0;
+            progress = std::min(progress, head.work - ahead);
+        }
+        return progress;
     }
 
     void check_waiters() {
@@ -318,6 +333,7 @@ void dispatch_interrupts(PPCContext *c, Driver &d) {
 // emulated PPC cores and without holding the global scheduler lock.
 void cp_worker(Process *process) {
     Driver &d = *driver;
+    auto gpu = render ? latte::make_work_wait() : nullptr;
     std::vector<uint32_t> interrupts;
     for (;;) {
         if (process->exiting.load(std::memory_order_acquire)) break;
@@ -428,30 +444,54 @@ void cp_worker(Process *process) {
         }
         d.end_recording();
         bool deferred = false;
+        bool poll_memory = false;
+        uint64_t progress;
         {
             std::lock_guard guard(d.cp_lock);
-            d.collect();
+            progress = d.collect();
+            if (waiting) {
+                poll_memory = d.cp.wait_reason == latte::Processor::Wait::Memory;
+                if (d.cp.wait_reason == latte::Processor::Wait::Writeback)
+                    progress = std::min(progress, d.cp.blocked_work);
+            }
             deferred = d.deferred_retired != 0 || d.cp.has_unsubmitted_writes();
         }
         d.signal_waiters();
         if (!deferred) d.deferred_since = {};
         else if (d.deferred_since == std::chrono::steady_clock::time_point{})
             d.deferred_since = std::chrono::steady_clock::now();
-        if (busy) continue;
+        if (busy || !progress) continue;
         std::unique_lock lk(d.inbox_lock);
         if (!d.inbox.empty() || std::exchange(d.flip_pending, false) ||
             process->exiting.load(std::memory_order_acquire))
             continue;
-        const bool pending = waiting || d.has_retirements.load(std::memory_order_acquire) ||
-                             d.cp.has_pending_writes();
         auto ready = [&] {
             // Register reads can move an entire submission into the CP before we wake.
             return !d.inbox.empty() || d.flip_pending || d.flush_requested.load(std::memory_order_acquire) ||
                    process->exiting.load() ||
                    (!waiting && d.cp_queued_words.load());
         };
-        if (deferred) d.work_cv.wait_until(lk, d.deferred_since + kMaxDeferral, ready);
-        else if (pending) d.work_cv.wait_for(lk, std::chrono::microseconds(100), ready);
+        if (ready()) continue;
+        using Clock = std::chrono::steady_clock;
+        auto deadline = deferred ? d.deferred_since + kMaxDeferral : Clock::time_point::max();
+        // Plain guest stores have no producer notification. Register writes, on the
+        // other hand, go through TCLWriteRegister and can wake us directly.
+        if (poll_memory || (!gpu && progress != latte::kNextSubmission))
+            deadline = std::min(deadline, Clock::now() + std::chrono::microseconds(100));
+        if (gpu && progress != latte::kNextSubmission) {
+            uint64_t timeout = UINT64_MAX;
+            if (deadline != Clock::time_point::max()) {
+                const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now());
+                if (left.count() <= 0) continue;
+                timeout = left.count();
+            }
+            const uint64_t interrupt = d.interrupt + 1;
+            d.armed = gpu.get();
+            lk.unlock();
+            gpu->wait(progress, interrupt, timeout);
+            lk.lock();
+            d.armed = nullptr;
+        } else if (deadline != Clock::time_point::max()) d.work_cv.wait_until(lk, deadline, ready);
         else d.work_cv.wait(lk, ready);
         d.flip_pending = false;
     }
@@ -562,8 +602,8 @@ TCL(TCLSubmitToRing) {
             item.bytes.assign(ring,ring+words*4u);
             item.flags = flags;
             driver->inbox_words += qwords;
+            driver->notify_locked();
         }
-        driver->work_cv.notify_one();
     } else {
         if (!driver->cp.submit({ring, words * 4u}, flags, stamp)) RETURN(kTimeout);
     }
@@ -612,7 +652,9 @@ TCL(TCLReadRegister) {
     if (trace) log_line("TCLReadRegister %08X %08X", ARG(0), ARG(1));
     if (ARG(0) >= 0x10000 || !mapped_memory(ARG(1), 4)) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
-    driver->drain_inbox_locked();
+    // Draining advances the ring write index, which can itself satisfy a register wait.
+    if (driver->drain_inbox_locked() && driver->cp.wait_reason == latte::Processor::Wait::Register)
+        driver->wake();
     st32(ARG(1), driver->cp.read(ARG(0) * 4));
     RETURN(0);
 }
@@ -621,7 +663,8 @@ TCL(TCLWriteRegister) {
     CpGuard guard(driver->cp_lock);
     driver->drain_inbox_locked();
     if (!driver->cp.write(ARG(0) * 4, ARG(1))) RETURN(kInvalid);
-    if (driver->host_worker && ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000)) driver->wake();
+    if (driver->host_worker && (driver->cp.wait_reason == latte::Processor::Wait::Register ||
+                                (ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000)))) driver->wake();
     RETURN(0);
 }
 TCL(TCLGetInfo) {
@@ -691,6 +734,7 @@ TCL(TCLReset) {
         ++driver->reset_gen;
     }
     driver->wake_retired(UINT64_MAX);
+    if (driver->host_worker) driver->wake();
     RETURN(0);
 }
 TCL(TCLSetTimeout) { RETURN(0); }

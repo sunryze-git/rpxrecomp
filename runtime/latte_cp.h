@@ -166,6 +166,10 @@ public:
     void publish_completed_writes();
     void publish_completed_writes(uint64_t done);
     bool has_pending_writes() const { return pending_writes.load(std::memory_order_acquire); }
+    uint64_t next_writeback();
+    enum class Wait { Writeback, Register, Memory };
+    Wait wait_reason = Wait::Writeback;
+    uint64_t blocked_work = 0;
     bool has_unsubmitted_writes() const { return unsubmitted_writes; }
     struct StreamSaveRange {
         uint32_t first{UINT32_MAX}, last{};

@@ -343,6 +343,7 @@ public:
     }
     uint64_t completed_work() override { return graphics.device.completed(); }
     uint64_t submitted_work() override { return graphics.device.last_submitted(); }
+    std::unique_ptr<latte::WorkWait> make_work_wait() override { return graphics.device.make_work_wait(); }
     void request_stream_publish() override {
         RenderGuard guard(render_lock);
         if (existing_context()) context().resources.request_stream_publish();

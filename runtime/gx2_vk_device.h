@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL_video.h>
 #include <vulkan/vulkan.h>
+#include "latte_render.h"
 #define VMA_VULKAN_VERSION 1003000
 #include <vk_mem_alloc.h>
 #include <array>
@@ -254,6 +255,7 @@ public:
                     VkPipelineStageFlags2 wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     VkResult present(const VkPresentInfoKHR &info);
     void wait(uint64_t value) const;
+    std::unique_ptr<latte::WorkWait> make_work_wait() const;
     uint64_t completed() const;
     uint64_t last_submitted() const { return submitted.load(std::memory_order_acquire); }
     VkResult idle() noexcept;

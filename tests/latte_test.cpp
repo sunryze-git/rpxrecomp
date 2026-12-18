@@ -228,6 +228,7 @@ void suspended_lists(ListFixture &f) {
     submit(cp,{0xC0033D00,0xB006,0x40000,17,0, 0xC0023200,0xA000,0,n});
     assert(cp.run(20) == Result::Waiting && cp.draws == 10 && cp.last_draw.count == 1);
     assert(cp.run(20) == Result::Waiting && cp.draws == 10);
+    assert(cp.wait_reason == latte::Processor::Wait::Writeback && cp.blocked_work == submitted);
     completed = submitted;
     assert(cp.run(2) == Result::Busy && cp.draws == 11 && cp.last_draw.count == 17);
     put(0xA020,{33});
@@ -303,10 +304,15 @@ void volatile_lists(ListFixture &f) {
         submit(cp,{0xC0023200,0xC000,0,wait, 0xC0023200,0xC100,0,sync,
                    0xC0023200,0xC200,0,event, 0xC0023200,0xC300,0,pred});
         assert(cp.run(100) == Result::Waiting && cp.draws == 2*i+1);
+        assert(cp.wait_reason == latte::Processor::Wait::Memory);
         put(0xE000,{1});
         assert(cp.run(100) == Result::Idle && cp.draws == 2*i+2 && cp.syncs == i+1 && cp.events == i+1);
     }
     assert(!cp.display_list_compiles() && !f.watched(0xC000));
+    assert(cp.write(0x8958,0));
+    submit(cp,{0xC0053C00,3,0x8958/4,0,1,1,1});
+    assert(cp.run(20) == Result::Waiting && cp.wait_reason == latte::Processor::Wait::Register);
+    assert(cp.write(0x8958,1) && cp.run(20) == Result::Idle);
 }
 
 void list_sync_boundaries(ListFixture &f) {
