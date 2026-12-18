@@ -20,7 +20,7 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
 
 ## Chunks
 
-- [ ] **Chunk 1: Recompiler hookable functions and `RecompHook` ABI**
+- [x] **Chunk 1: Recompiler hookable functions and `RecompHook` ABI**
   - Worker: `gpt-6.3-astra` (`reasoningEffort: "low"`)
   - Files: `runtime/recomp_abi.h`, `src/overrides.rs`, `src/emit.rs`, `src/main.rs`, `tests/process_test.cpp` (if `RecompBundle` init needs update)
   - Skills: `test-driven-development`, `rust-best-practices`, `rust-testing`
@@ -32,7 +32,7 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
     - Add Rust unit tests in `src/emit.rs` and `src/main.rs` verifying hooked wrapper emission, non-hooked direct calls, and CLI parsing.
   - Verification: `cargo test --locked`
 
-- [ ] **Chunk 2: Runtime `install_hook` plugin API and chaining/restore**
+- [x] **Chunk 2: Runtime `install_hook` plugin API and chaining/restore**
   - Worker: `gpt-6.3-astra` (`reasoningEffort: "low"`)
   - Files: `runtime/recomp_mod_abi.h`, `runtime/mods.h`, `runtime/mods.cpp`, `tests/mods_test.cpp`
   - Skills: `test-driven-development`
@@ -42,7 +42,7 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
     - Extend `tests/mods_test.cpp` (including the synthetic C11 test plugin) to test installing a hook, chaining to `orig`, rejecting an unhookable address, rolling back a hook on failed init, and restoring `orig` on `shutdown()`.
   - Verification: `make -C tests ../build/recomp/tests/process_test check-mods && ./build/recomp/tests/process_test && make host`
 
-- [ ] **Chunk 3: Pre-translation Cemu `patches.txt` parser, PPC32 mini-assembler, and `--patch` CLI**
+- [x] **Chunk 3: Pre-translation Cemu `patches.txt` parser, PPC32 mini-assembler, and `--patch` CLI**
   - Worker: `gpt-6.3-astra` (`reasoningEffort: "low"`)
   - Files: `src/cemu_patch.rs` (new), `src/lib.rs`, `src/rpx.rs`, `src/main.rs`
   - Skills: `test-driven-development`, `rust-best-practices`, `rust-testing`, `verification-before-completion`
@@ -61,11 +61,16 @@ Enable native C/C++ function hooking (`install_hook` with chaining and `orig(ctx
 ## Progress
 
 - Worktree at `/home/sunryze/workspace/rpxrecomp-recomp-code-hooks` on branch `feat/recomp-code-hooks`, fast-forwarded to `origin/main` (`ce4dba7`).
-- User approved plan ("go", `gpt-6.3-astra` at `low` reasoning effort). Starting Chunk 1.
+- User approved plan ("go", `gpt-6.3-astra` at `low` reasoning effort).
+- **Chunk 1 (`4012793b`):** Bumped `RECOMP_ABI_VERSION` to 3, added `RecompHook` and `hooks`/`hook_count` to `RecompBundle`, added `Overrides::hooks` (seeded into analysis), emitted `fn_orig_<ADDR>` / `hook_slot_<ADDR>` wrappers and sorted `recomp_hooks` in `recomp_tables.c` while keeping unhooked functions direct, and added `--hook` / `--hooks` CLI flags. Verified: `cargo test --locked`, `make test-core`, `make -C tests check-mods`, `git diff --check`.
+- **Chunk 2 (`317213d1`):** Bumped `RECOMP_MOD_ABI_VERSION` to 2, added `RecompModHost::install_hook` with chaining (`out_orig`), failed-init rollback, and automatic `shutdown()` slot restoration, plus synthetic C11 plugin tests in `tests/mods_test.cpp`. Verified: `process_test`, `check-mods`, `make host`, `make test-core`, `git diff --check`.
+- **Chunk 3 (`d0b4ac06`):** Added `src/cemu_patch.rs` (Cemu `patches.txt` parser, `moduleMatches` checksum matching, `$var` preset substitution, big-endian data directives, PPC32 mini-assembler, `.origin = codecave` allocation, checked section writes) and wired repeatable `--patch <file>` into `src/main.rs` for program and title builds. Verified: `cargo test --locked` (147 passed), `make test-core`, `clock_test`, `nand_test`, `process_test`, `check-mods`, `check-fs`, `make host`, `git diff --check`.
+- Starting fresh cross-model review (`claude-sonnet-5-5`, `medium`, isolated worktree).
 
 ## Friction
 
-- None yet.
+- Chunk 1: `cargo fmt` reformatted unrelated files (restored by worker); brief mentioned `bundle.c` while actual generated table file is `recomp_tables.c`.
+- Chunk 3: Clippy hit incompatible compiler artifacts in shared target dir and existing repo-wide warnings; note on codecave placement (after all loaded sections vs. after highest code section for PPC +/-32 MiB branch reach) flagged for review.
 
 ## Later
 
