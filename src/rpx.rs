@@ -39,6 +39,19 @@ pub struct Section {
 }
 
 impl Section {
+    pub(crate) fn codecave(addr: u32, size: u32) -> Self {
+        Self {
+            name: ".codecave".into(),
+            kind: SHT_PROGBITS,
+            flags: SHF_ALLOC | SHF_EXECINSTR,
+            addr,
+            size,
+            data: vec![0; size as usize],
+            link: 0,
+            info: 0,
+        }
+    }
+
     fn import_library(&self) -> Option<&str> {
         (self.kind == SHT_RPL_IMPORTS).then(|| {
             self.name

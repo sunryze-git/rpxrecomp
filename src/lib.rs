@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod arm;
+pub mod cemu_patch;
 pub mod emit;
 mod exception;
 pub mod iosu;

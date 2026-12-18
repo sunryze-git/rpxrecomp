@@ -1,6 +1,6 @@
 //! Static recompiler from Wii U RPX executables to C.
 
-use rpxrecomp::{analysis, emit, iosu, nand, output, overrides, rpx, run_make, title};
+use rpxrecomp::{analysis, cemu_patch, emit, iosu, nand, output, overrides, rpx, run_make, title};
 
 use overrides::Coreinit;
 use std::collections::{BTreeSet, HashMap};
@@ -10,7 +10,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
 options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
-                  [--hook <hex-addr> ...] [--hooks <file> ...]
+                  [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp nand init | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
                       [--listing <file>]
@@ -121,6 +121,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn patch_options_read_each_file_and_report_errors() {
+        let mut patches = Vec::new();
+        let path = std::env::temp_dir().join(format!("rpx-patches-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        for value in [1, 2] {
+            std::fs::write(
+                &path,
+                format!("[test]\nmoduleMatches=0\n0x1000 = .uint {value}"),
+            )
+            .unwrap();
+            add_patch(&mut patches, Some(file)).unwrap();
+        }
+        let mut modules = [("test".into(), rpx::Rpx::from_code(0x1000, 0x1000, &[0]))];
+        for (_, patch) in patches.iter() {
+            patch.apply(&mut modules).unwrap();
+        }
+        assert_eq!(modules[0].1.sections[0].data, [0, 0, 0, 2]);
+        let repeated = ["--patch", file, "--patch"].into_iter().map(String::from);
+        assert_eq!(run(repeated).unwrap_err(), "--patch requires a file");
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(
+            add_patch(&mut patches, Some(file))
+                .unwrap_err()
+                .contains(file)
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            add_patch(&mut patches, Some(file))
+                .unwrap_err()
+                .contains(file)
+        );
+        assert!(add_patch(&mut patches, None).is_err());
+    }
+
+    #[test]
     fn hook_options_merge_addresses_and_report_bad_lines() {
         let file = std::env::temp_dir().join(format!("rpx-hooks-{}", std::process::id()));
         let path = file.to_str().unwrap();
@@ -213,7 +248,18 @@ fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+type PatchFiles = Vec<(String, cemu_patch::Patch)>;
+
+fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
+    let file = file.ok_or("--patch requires a file")?;
+    let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let patch = cemu_patch::Patch::parse(&source).map_err(|e| format!("{file}: {e}"))?;
+    patches.push((file.into(), patch));
+    Ok(())
+}
+
+fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut patches = Vec::new();
     let mut hooks = BTreeSet::new();
     let mut inputs = Vec::new();
     let mut output = None;
@@ -233,7 +279,7 @@ fn run() -> Result<(), String> {
         interrupt_tests: false,
         real_gx2: false,
     };
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = args.peekable();
     if args.next_if(|arg| arg == "nand").is_some() {
         return nand::run(args.collect());
     }
@@ -247,6 +293,7 @@ fn run() -> Result<(), String> {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--patch" => add_patch(&mut patches, args.next().as_deref())?,
             "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
             "--trace-pc" => options.trace_pc = true,
             "--slot" => {
@@ -311,6 +358,7 @@ fn run() -> Result<(), String> {
                 clean,
                 use_nand,
                 &hooks,
+                &patches,
                 coreinit.as_ref(),
             )
         }
@@ -335,6 +383,7 @@ fn run() -> Result<(), String> {
                 &options,
                 coreinit.as_ref(),
                 &hooks,
+                &patches,
                 HashMap::new(),
                 inputs.len(),
             )?;
@@ -428,6 +477,7 @@ fn recompile_title(
     clean: bool,
     use_nand: bool,
     hooks: &BTreeSet<u32>,
+    patches: &[(String, cemu_patch::Patch)],
     coreinit: Option<&Coreinit>,
 ) -> Result<(), String> {
     println!("{}: title {:016x}", title.name, title.id);
@@ -471,6 +521,7 @@ fn recompile_title(
         &options,
         coreinit,
         hooks,
+        patches,
         discovered,
         first_system_module,
     )?;
@@ -506,12 +557,14 @@ fn recompile_title(
 
 /// Recompiles the modules. With `coreinit`, the module named coreinit gets its host overrides and
 /// imports bind only to the exports of it that `coreinit` names.
+#[allow(clippy::too_many_arguments)]
 fn recompile(
     inputs: &[PathBuf],
     output: &Path,
     options: &emit::Options,
     coreinit: Option<&Coreinit>,
     hooks: &BTreeSet<u32>,
+    patches: &[(String, cemu_patch::Patch)],
     discovered: HashMap<PathBuf, rpx::Rpx>,
     first_system_module: usize,
 ) -> Result<(), String> {
@@ -519,7 +572,12 @@ fn recompile(
         return Err("at most 64 modules".into());
     }
 
-    let loaded = load(inputs, coreinit, discovered)?;
+    let mut loaded = load(inputs, coreinit, discovered)?;
+    for (file, patch) in patches {
+        patch
+            .apply(&mut loaded)
+            .map_err(|e| format!("{file}: {e}"))?;
+    }
     let mut modules = Vec::new();
     let mut import_base = 0;
     for (index, (name, rpx)) in loaded.iter().enumerate() {
@@ -572,7 +630,7 @@ fn recompile(
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(std::env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
