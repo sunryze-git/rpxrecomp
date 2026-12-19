@@ -39,6 +39,8 @@ private:
     bool ranges_changed{};
     std::atomic<uint64_t> list_epoch{};
     std::atomic<uint64_t> geom_epoch{1};
+    std::atomic<uint64_t> dyn_mark_epoch{1};
+    std::atomic<uint64_t> dyn_reset_epoch{1};
 
     PageBlock &ensure(uint32_t page) {
         const uint16_t i = page/block_pages;
@@ -106,6 +108,8 @@ public:
         ranges_changed = false;
         list_epoch.fetch_add(1,std::memory_order_release);
         geom_epoch.fetch_add(1,std::memory_order_release);
+        dyn_mark_epoch.fetch_add(1,std::memory_order_release);
+        dyn_reset_epoch.fetch_add(1,std::memory_order_release);
     }
     bool range_has_flag(uint32_t addr, uint64_t size, Kind kind) const {
         const auto end = end_page(addr,size);
@@ -209,6 +213,8 @@ public:
     }
     uint64_t display_list_epoch() const { return list_epoch.load(std::memory_order_acquire); }
     uint64_t static_geom_epoch() const { return geom_epoch.load(std::memory_order_acquire); }
+    uint64_t dynamic_mark_epoch() const { return dyn_mark_epoch.load(std::memory_order_acquire); }
+    uint64_t dynamic_reset_epoch() const { return dyn_reset_epoch.load(std::memory_order_acquire); }
     void bump_static_geom_epoch() { geom_epoch.fetch_add(1,std::memory_order_release); }
     uint64_t page_dirty_epoch(uint32_t addr) const {
         const auto p = addr/page_size;
@@ -238,9 +244,15 @@ public:
     bool is_dynamic(uint32_t addr) const { return range_has_flag(addr,1,Kind::Dynamic); }
     void mark_dynamic(uint32_t addr, uint64_t size) {
         if (range_has_flag(addr,size,Kind::StaticGeom)) geom_epoch.fetch_add(1,std::memory_order_release);
+        bool marked = false;
         const auto end = end_page(addr,size);
-        for (uint32_t p = addr/page_size; p < end; ++p)
-            if (!is_dynamic(p*page_size)) add_flag_range(p*page_size,1,Kind::Dynamic);
+        for (uint32_t p = addr/page_size; p < end; ++p) {
+            if (!is_dynamic(p*page_size)) {
+                add_flag_range(p*page_size,1,Kind::Dynamic);
+                marked = true;
+            }
+        }
+        if (marked) dyn_mark_epoch.fetch_add(1,std::memory_order_release);
     }
     // Count verified content changes only. Writes to a neighbor on the same page don't qualify.
     bool note_write(uint32_t addr, uint64_t size, uint64_t frame) {
@@ -261,14 +273,19 @@ public:
         return dynamic;
     }
     void reset_dynamic(uint32_t addr, uint64_t size) {
+        bool cleared = false;
         const auto end = end_page(addr,size);
         for (uint32_t p = addr/page_size; p < end; ++p) {
             if (auto &block = blocks[p/block_pages]) {
                 block->write_streak[p%block_pages] = 0;
                 block->last_write_frame[p%block_pages] = 0;
-                if (is_dynamic(p*page_size)) remove_flag_range(p*page_size,1,Kind::Dynamic);
+                if (is_dynamic(p*page_size)) {
+                    remove_flag_range(p*page_size,1,Kind::Dynamic);
+                    cleared = true;
+                }
             }
         }
+        if (cleared) dyn_reset_epoch.fetch_add(1,std::memory_order_release);
     }
 
     // Build runs only when a page gains its first static watch or loses its last one.

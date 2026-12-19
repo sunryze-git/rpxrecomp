@@ -4,10 +4,15 @@
 #include "gx2_frame_stats.h"
 #include "gx2_texture_tracker.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -863,6 +868,100 @@ void hot_list_stream_save() {
     memset(ram+0x400,0,0x80);
 }
 
+// Hot-disarmed (needs_verify) display lists, nested CallIB targets on hot pages, and Dynamic-page
+// display lists must resolve on the CP fast path without taking tracker->lock, while still
+// noticing byte patches, late mark_dynamic(), and reset_dynamic().
+void hot_list_lockfree_and_cached_call() {
+    ListFixture f;
+    latte::Processor cp(list_map,clock_value);
+    cp.set_display_list_tracker(f.tracker);
+    // Child list on hot page 0x1E000, parent list on cold page 0x1B000 calling child,
+    // and dynamic list on page 0x1F000.
+    constexpr uint32_t child_addr = 0x1E000;
+    constexpr uint32_t parent_addr = 0x1B000;
+    constexpr uint32_t dyn_addr = 0x1F000;
+    const auto child_n = put(child_addr,{
+        0xC0066900,(0x2843C - 0x28000)/4, 1,2,3,4,5,6,
+        0xC0012D00,17,2,
+    });
+    const auto parent_n = put(parent_addr,{
+        0xC0023200,child_addr,0,child_n,
+    });
+    const auto dyn_n = put(dyn_addr,{
+        0xC0012D00,9,2,
+    });
+    // Compile child and parent.
+    for (int i = 0; i < 2; ++i) {
+        submit(cp,{0xC0023200,parent_addr,0,parent_n});
+        assert(cp.run(50) == Result::Idle && cp.last_draw.count == 17);
+    }
+    assert(cp.display_list_compiles() == 2);
+    // Make child page hot -> needs_verify, and mark dyn_addr page Dynamic.
+    for (uint64_t fr = 2; fr <= 3; ++fr) {
+        f.writes.set_frame(fr);
+        put(child_addr + 0xF00,{uint32_t(fr)});
+        submit(cp,{0xC0023200,parent_addr,0,parent_n});
+        assert(cp.run(50) == Result::Idle && cp.last_draw.count == 17);
+    }
+    f.pages.mark_dynamic(dyn_addr,dyn_n*4);
+    // Warm up once so child's checked_dl_epoch matches dynamic_mark_epoch and dyn_addr is remembered.
+    submit(cp,{0xC0023200,parent_addr,0,parent_n, 0xC0023200,dyn_addr,0,dyn_n});
+    assert(cp.run(50) == Result::Idle && cp.last_draw.count == 9);
+    // Submit a leading NOP + direct hot child CallIB + dynamic CallIB + nested parent->hot child CallIB.
+    // Spend 1 budget to consume the NOP and complete sync_display_lists(), leaving lists_synced == true.
+    submit(cp,{
+        0x80000000u,
+        0xC0023200,child_addr,0,child_n,
+        0xC0023200,dyn_addr,0,dyn_n,
+        0xC0023200,parent_addr,0,parent_n,
+    });
+    assert(cp.run(1) == Result::Busy);
+    const uint64_t hits_before = cp.display_list_hits();
+    // Hold f.lock on this thread while a worker runs cp.run(50): none of the three CallIBs may block on it.
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool finished = false;
+    Result run_res = Result::Fault;
+    std::unique_lock tracker_lk(f.lock);
+    std::thread worker([&] {
+        run_res = cp.run(50);
+        {
+            std::lock_guard g(done_mu);
+            finished = true;
+        }
+        done_cv.notify_one();
+    });
+    bool completed_without_lock = false;
+    {
+        std::unique_lock g(done_mu);
+        completed_without_lock = done_cv.wait_for(g,std::chrono::milliseconds(200),[&] { return finished; });
+    }
+    tracker_lk.unlock();
+    worker.join();
+    assert(completed_without_lock && run_res == Result::Idle && cp.last_draw.count == 17);
+    // Expect 3 hits: direct hot child + parent + cached nested hot child.
+    assert(cp.display_list_hits() == hits_before + 3);
+    // Patching the hot child's draw count must still be observed through the cached parent CallIB.
+    put(child_addr + 9*4,{29});
+    submit(cp,{0xC0023200,parent_addr,0,parent_n});
+    assert(cp.run(50) == Result::Idle && cp.last_draw.count == 29);
+    // Marking the hot child's page Dynamic later must evict it on the next call.
+    f.pages.mark_dynamic(child_addr,child_n*4);
+    const uint64_t hits_dyn = cp.display_list_hits();
+    submit(cp,{0xC0023200,parent_addr,0,parent_n});
+    assert(cp.run(50) == Result::Idle && cp.last_draw.count == 29);
+    // Only parent hits; child was evicted because its page became Dynamic.
+    assert(cp.display_list_hits() == hits_dyn + 1);
+    // Resetting Dynamic on dyn_addr must let it compile and hit again after two sightings.
+    f.pages.reset_dynamic(dyn_addr,dyn_n*4);
+    const uint64_t compiles_before = cp.display_list_compiles();
+    for (int i = 0; i < 3; ++i) {
+        submit(cp,{0xC0023200,dyn_addr,0,dyn_n});
+        assert(cp.run(50) == Result::Idle && cp.last_draw.count == 9);
+    }
+    assert(cp.display_list_compiles() == compiles_before + 1);
+}
+
 void display_list_cache() {
     ListFixture f;
     f.writes.publish({4095,2});
@@ -888,6 +987,7 @@ void display_list_cache() {
         shadow_bounds();
         shadow_stream_saves();
         hot_list_stream_save();
+        hot_list_lockfree_and_cached_call();
     }
     f.writes.close();
     latte::Processor cp(list_map,clock_value);

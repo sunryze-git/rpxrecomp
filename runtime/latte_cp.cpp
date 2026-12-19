@@ -4,12 +4,15 @@
 #include "gx2_texture_tracker.h"
 #include "latte_stats.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <bitset>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 
 namespace latte {
@@ -310,148 +313,169 @@ void Processor::mark_all_dirty() {
 }
 
 namespace {
-enum class Field : uint8_t {
-    None, Attrib, Tex, Ubo, Sampler, Alu, Loop, Border, Db, Cb, Blend, VsRegs, PsRegs, ClipPlane,
-    StreamOut, Rings, Vs, Ps, Fs, Gs, Viewport, Scissor, Clip, Raster, Depth, BlendCommon, Alpha, Draw, Targets
+static_assert(std::is_standard_layout_v<Processor::DirtyState>);
+static_assert(sizeof(Processor::DirtyState) <= 255);
+
+enum class ChangeKind : uint8_t {
+    None, Or32, Or16, Or8, SetBool, Inc64, VsRegs, PsRegs, Targets
 };
 
 struct RegisterChange {
-    Field field;
-    uint8_t stage;
-    uint16_t words;
-    uint32_t mask;
+    ChangeKind kind{ChangeKind::None};
+    uint8_t offset{};
+    uint16_t words{1};
+    uint32_t mask{};
 
-    void apply(Processor::DirtyState &d) const {
-        switch (field) {
-        case Field::None: break;
-        case Field::Attrib: d.attrib |= mask; break;
-        case Field::Tex: d.tex[stage] |= mask; break;
-        case Field::Ubo: d.ubo[stage] |= mask; break;
-        case Field::Sampler: d.sampler[stage] |= mask; break;
-        case Field::Alu: ++d.alu_gen[stage]; break;
-        case Field::Loop: ++d.loop_gen[stage]; break;
-        case Field::Border: ++d.border_gen[stage]; break;
-        case Field::Db: d.db = true; break;
-        case Field::Cb: d.cb |= mask; break;
-        case Field::Blend: d.blend |= mask; break;
-        case Field::VsRegs: d.vs_regs = true; ++d.shader_regs_gen; break;
-        case Field::PsRegs: d.ps_regs = true; ++d.shader_regs_gen; break;
-        case Field::ClipPlane: d.ucp_mask |= mask; break;
-        case Field::StreamOut: d.stream_out = true; break;
-        case Field::Rings: d.gs_rings = true; break;
-        case Field::Vs: d.vs_prog = true; break;
-        case Field::Ps: d.ps_prog = true; break;
-        case Field::Fs: d.fs_prog = true; break;
-        case Field::Gs: d.gs_prog = true; break;
-        case Field::Viewport: d.viewport = true; break;
-        case Field::Scissor: d.scissor = true; break;
-        case Field::Clip: d.clip = true; break;
-        case Field::Raster: d.raster = true; break;
-        case Field::Depth: d.depth_state = true; break;
-        case Field::BlendCommon: d.blend_common = true; break;
-        case Field::Alpha: d.alpha = true; break;
-        case Field::Draw: d.draw_params = true; break;
-        case Field::Targets: d.cb = 0xFF; d.db = true; break;
+    constexpr bool idempotent() const {
+        return kind != ChangeKind::Inc64 && kind != ChangeKind::VsRegs && kind != ChangeKind::PsRegs;
+    }
+    constexpr bool same_effect(const RegisterChange &other) const {
+        return kind == other.kind && offset == other.offset && mask == other.mask;
+    }
+
+    [[gnu::always_inline]] void apply(Processor::DirtyState &d) const {
+        auto *base = reinterpret_cast<uint8_t *>(&d) + offset;
+        switch (kind) {
+        case ChangeKind::None: return;
+        case ChangeKind::Or32: *reinterpret_cast<uint32_t *>(base) |= mask; return;
+        case ChangeKind::Or16: *reinterpret_cast<uint16_t *>(base) |= uint16_t(mask); return;
+        case ChangeKind::Or8: *base |= uint8_t(mask); return;
+        case ChangeKind::SetBool: *reinterpret_cast<bool *>(base) = true; return;
+        case ChangeKind::Inc64: ++(*reinterpret_cast<uint64_t *>(base)); return;
+        case ChangeKind::VsRegs: d.vs_regs = true; ++d.shader_regs_gen; return;
+        case ChangeKind::PsRegs: d.ps_regs = true; ++d.shader_regs_gen; return;
+        case ChangeKind::Targets: d.cb = 0xFF; d.db = true; return;
         }
     }
 };
+static_assert(sizeof(RegisterChange) == 8);
 
-RegisterChange register_change(uint32_t r) {
+constexpr RegisterChange rc_or32(size_t off, uint32_t mask) { return {ChangeKind::Or32,uint8_t(off),1,mask}; }
+constexpr RegisterChange rc_or16(size_t off, uint32_t mask) { return {ChangeKind::Or16,uint8_t(off),1,mask}; }
+constexpr RegisterChange rc_or8(size_t off, uint32_t mask) { return {ChangeKind::Or8,uint8_t(off),1,mask}; }
+constexpr RegisterChange rc_bool(size_t off) { return {ChangeKind::SetBool,uint8_t(off),1,0}; }
+constexpr RegisterChange rc_inc64(size_t off) { return {ChangeKind::Inc64,uint8_t(off),1,0}; }
+
+constexpr RegisterChange compute_context_register_change(uint32_t r) {
+    using D = Processor::DirtyState;
+    if (r >= 0x28000 && r < 0x28014) return rc_bool(offsetof(D, db));
+    if (r >= 0x28040 && r < 0x280C0) return rc_or8(offsetof(D, cb), 1u << ((r / 4) & 7));
+    if (r >= 0x28780 && r < 0x287A0) return rc_or8(offsetof(D, blend), 1u << ((r / 4) & 7));
+    if ((r >= 0x28140 && r < 0x28200) || (r >= 0x28940 && r < 0x28A00)) {
+        const size_t stage = ((r >> 6) & 3) - 1;
+        return rc_or32(offsetof(D, ubo) + stage * sizeof(uint32_t), 1u << ((r / 4) & 15));
+    }
+    if ((r >= 0x28380 && r < 0x28400) || (r >= 0x28614 && r < 0x28634)) return {ChangeKind::VsRegs};
+    if ((r >= 0x28644 && r < 0x286C4) || r == 0x286CC || r == 0x286D0) return {ChangeKind::PsRegs};
+    if (r >= 0x28E20 && r < 0x28E80) return rc_or8(offsetof(D, ucp_mask), 1u << ((r - 0x28E20) / 16));
+    if ((r >= 0x28AD0 && r < 0x28B10) || (r >= 0x28B44 && r <= 0x28B50)) return rc_bool(offsetof(D, stream_out));
+    if ((r >= 0x288A4 && r <= 0x288BC) || (r >= 0x28AB4 && r <= 0x28ACC)) return rc_bool(offsetof(D, gs_rings));
+    switch (r) {
+    case 0x28858: case 0x2885C: return rc_bool(offsetof(D, vs_prog));
+    case 0x28840: case 0x28844: return rc_bool(offsetof(D, ps_prog));
+    case 0x28894: case 0x28898: case 0x288E0: return rc_bool(offsetof(D, fs_prog));
+    case 0x2886C: case 0x28870: case 0x28880: case 0x28884: return rc_bool(offsetof(D, gs_prog));
+    case 0x288C8: case 0x28A40: case 0x28A6C: return rc_bool(offsetof(D, gs_rings));
+    case 0x2843C: case 0x28440: case 0x28444: case 0x28448: case 0x2844C: case 0x28450:
+    case 0x28C08: return rc_bool(offsetof(D, viewport));
+    case 0x28240: case 0x28244: return rc_bool(offsetof(D, scissor));
+    case 0x28810: return rc_bool(offsetof(D, clip));
+    case 0x28814: case 0x28818: case 0x2881C: case 0x28A00: case 0x28A04: case 0x28C48:
+    case 0x28DF8: case 0x28DFC: case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C:
+        return rc_bool(offsetof(D, raster));
+    case 0x28800: case 0x28430: case 0x28434: case 0x28028: case 0x2802C:
+        return rc_bool(offsetof(D, depth_state));
+    case 0x28808: case 0x28414: case 0x28418: case 0x2841C: case 0x28420:
+    case 0x28238: case 0x2823C: case 0x287A0: case 0x28D0C: return rc_bool(offsetof(D, blend_common));
+    case 0x28410: case 0x28438: case 0x28D44: return rc_bool(offsetof(D, alpha));
+    case 0x28AB0: case 0x28B20: return rc_bool(offsetof(D, stream_out));
+    case 0x28AA0: case 0x28AA4: case 0x28A94:
+    case 0x2840C: case 0x28408: return rc_bool(offsetof(D, draw_params));
+    case 0x28C04: return {ChangeKind::Targets};
+    default: return {};
+    }
+}
+
+constexpr std::array<RegisterChange, 1024> kContextRegChange = [] {
+    std::array<RegisterChange, 1024> table{};
+    for (uint32_t i = 0; i < 1024; ++i)
+        table[i] = compute_context_register_change(0x28000u + i * 4u);
+    return table;
+}();
+
+inline RegisterChange register_change(uint32_t r) {
+    using D = Processor::DirtyState;
+    if ((r & ~0xFFCu) == 0x28000u) return kContextRegChange[(r - 0x28000u) >> 2];
     if (r >= 0x38000 && r < 0x3C000) {
         const unsigned slot = (r - 0x38000) / 28;
         const uint32_t bit = 1u << (slot & 15);
         switch (slot / 16) {
-        case 0: return {Field::Tex,0,1,bit};
-        case 8: return {Field::Ubo,0,1,bit << 16};
-        case 10: return {Field::Tex,1,1,bit};
-        case 18: return {Field::Ubo,1,1,bit << 16};
-        case 20: return {Field::Attrib,0,1,bit};
-        case 21: return {Field::Tex,2,1,bit};
-        case 29: return {Field::Ubo,2,1,bit << 16};
+        case 0: return rc_or16(offsetof(D, tex) + 0 * sizeof(uint16_t), bit);
+        case 8: return rc_or32(offsetof(D, ubo) + 0 * sizeof(uint32_t), bit << 16);
+        case 10: return rc_or16(offsetof(D, tex) + 1 * sizeof(uint16_t), bit);
+        case 18: return rc_or32(offsetof(D, ubo) + 1 * sizeof(uint32_t), bit << 16);
+        case 20: return rc_or16(offsetof(D, attrib), bit);
+        case 21: return rc_or16(offsetof(D, tex) + 2 * sizeof(uint16_t), bit);
+        case 29: return rc_or32(offsetof(D, ubo) + 2 * sizeof(uint32_t), bit << 16);
         }
         return {};
     }
     if (r >= 0x3C000 && r < 0x3CFF0) {
         const unsigned slot = (r - 0x3C000) / 12;
-        if (slot < 52 && slot % 18 < 16) return {Field::Sampler,uint8_t(slot / 18),1,1u << (slot % 18)};
+        if (slot < 52 && slot % 18 < 16)
+            return rc_or16(offsetof(D, sampler) + size_t(slot / 18) * sizeof(uint16_t), 1u << (slot % 18));
         return {};
     }
-    if (r >= 0x30000 && r < 0x32000) return {Field::Alu,r < 0x31000};
-    if (r >= 0x3E200 && r < 0x3E300) return {Field::Loop,r < 0x3E280};
-    if (r >= 0xA400 && r < 0xA500) return {Field::Border,1};
-    if (r >= 0xA600 && r < 0xA700) return {Field::Border,0};
-    if (r >= 0x28000 && r < 0x28014) return {Field::Db};
-    if (r >= 0x28040 && r < 0x280C0) return {Field::Cb,0,1,1u << ((r / 4) & 7)};
-    if (r >= 0x28780 && r < 0x287A0) return {Field::Blend,0,1,1u << ((r / 4) & 7)};
-    if ((r >= 0x28140 && r < 0x28200) || (r >= 0x28940 && r < 0x28A00))
-        return {Field::Ubo,uint8_t(((r >> 6) & 3) - 1),1,1u << ((r / 4) & 15)};
-    if ((r >= 0x28380 && r < 0x28400) || (r >= 0x28614 && r < 0x28634)) return {Field::VsRegs};
-    if ((r >= 0x28644 && r < 0x286C4) || r == 0x286CC || r == 0x286D0) return {Field::PsRegs};
-    if (r >= 0x28E20 && r < 0x28E80) return {Field::ClipPlane,0,1,1u << ((r - 0x28E20) / 16)};
-    if ((r >= 0x8960 && r <= 0x896C) || (r >= 0x28AD0 && r < 0x28B10) ||
-        (r >= 0x28B44 && r <= 0x28B50)) return {Field::StreamOut};
-    if ((r >= 0x8C40 && r <= 0x8C4C) || (r >= 0x288A4 && r <= 0x288BC) ||
-        (r >= 0x28AB4 && r <= 0x28ACC)) return {Field::Rings};
-    switch (r) {
-    case 0x28858: case 0x2885C: return {Field::Vs};
-    case 0x28840: case 0x28844: return {Field::Ps};
-    case 0x28894: case 0x28898: case 0x288E0: return {Field::Fs};
-    case 0x2886C: case 0x28870: case 0x28880: case 0x28884: return {Field::Gs};
-    case 0x288C8: case 0x28A40: case 0x28A6C: return {Field::Rings};
-    case 0x2843C: case 0x28440: case 0x28444: case 0x28448: case 0x2844C: case 0x28450:
-    case 0x28C08: return {Field::Viewport};
-    case 0x28240: case 0x28244: return {Field::Scissor};
-    case 0x28810: return {Field::Clip};
-    case 0x28814: case 0x28818: case 0x2881C: case 0x28A00: case 0x28A04: case 0x28C48:
-    case 0x28DF8: case 0x28DFC: case 0x28E00: case 0x28E04: case 0x28E08: case 0x28E0C:
-        return {Field::Raster};
-    case 0x28800: case 0x28430: case 0x28434: case 0x28028: case 0x2802C:
-        return {Field::Depth};
-    case 0x28808: case 0x28414: case 0x28418: case 0x2841C: case 0x28420:
-    case 0x28238: case 0x2823C: case 0x287A0: case 0x28D0C: return {Field::BlendCommon};
-    case 0x28410: case 0x28438: case 0x28D44: return {Field::Alpha};
-    case 0x28AB0: case 0x28B20: return {Field::StreamOut};
-    case 0x3CFF0: case 0x3CFF4: case 0x28AA0: case 0x28AA4: case 0x28A94:
-    case 0x2840C: case 0x28408: case 0x3E380: case 0x3E384: return {Field::Draw};
-    case 0x28C04: return {Field::Targets};
-    default: return {};
-    }
+    if (r >= 0x30000 && r < 0x32000)
+        return rc_inc64(offsetof(D, alu_gen) + size_t(r < 0x31000) * sizeof(uint64_t));
+    if (r >= 0x3E200 && r < 0x3E300)
+        return rc_inc64(offsetof(D, loop_gen) + size_t(r < 0x3E280) * sizeof(uint64_t));
+    if (r >= 0xA400 && r < 0xA500) return rc_inc64(offsetof(D, border_gen) + sizeof(uint64_t));
+    if (r >= 0xA600 && r < 0xA700) return rc_inc64(offsetof(D, border_gen));
+    if (r >= 0x8960 && r <= 0x896C) return rc_bool(offsetof(D, stream_out));
+    if (r >= 0x8C40 && r <= 0x8C4C) return rc_bool(offsetof(D, gs_rings));
+    if (r == 0x3CFF0 || r == 0x3CFF4 || r == 0x3E380 || r == 0x3E384)
+        return rc_bool(offsetof(D, draw_params));
+    return {};
 }
 }
 
 struct Processor::CompiledDisplayList {
     enum class Kind : uint8_t { Nop, WriteSingle, WriteRange, IndexType, Instances, Draw, CallIB };
+    static constexpr uint8_t kSideEffect = 1u << 0;
+    static constexpr uint8_t kClearsSemantics = 1u << 0;
+    static constexpr uint8_t kSingleChange = 1u << 1;
+    // The target is cached after a call that resolved to a compiled list. It holds while the
+    // cache's evict_epoch is unchanged and the target's validity epoch still holds.
+    struct Call {
+        uint32_t header, address, words;
+        mutable CompiledDisplayList *target;
+        mutable const uint8_t *data;
+        mutable uint64_t evict_epoch;
+    };
     struct Op {
         Kind kind{};
-        uint8_t bank{0xFF};
-        bool has_side_effect{};
+        uint8_t bank{0xFF}; // Shadow bank index for writes, PM4 opcode for Draw.
+        uint8_t flags{};
         uint16_t words{};
         // Word offset in the list, and the budget this op costs: one unit for it plus one for each
         // NOP packet stripped in front of it, so a budget boundary matches the interpreter's.
         uint32_t pos{}, budget_cost{1};
-        uint32_t header{};
         struct Single { uint32_t reg, value; RegisterChange change; };
-        struct Range { uint32_t reg, count, values, changes; bool clears_semantics, single_change; };
-        struct DrawArgs { uint32_t opcode, count, initiator, address; };
-        // The target is cached after a call that resolved to a compiled list. It holds while the
-        // cache's evict_epoch is unchanged and the target was checked at the current page epoch.
-        struct Call {
-            uint32_t address, words;
-            mutable CompiledDisplayList *target;
-            mutable const uint8_t *data;
-            mutable uint64_t evict_epoch;
-        };
+        struct Range { uint32_t reg, values, changes; uint16_t count; };
+        struct DrawArgs { uint32_t header, count, initiator, address; };
         union {
             Single single;
             Range range;
             DrawArgs draw;
-            Call call;
             uint32_t value{};
         };
     };
+    static_assert(sizeof(Op) == 32);
     gx2::TextureSpan span;
     uint32_t base_page{};
     uint64_t validated_epoch{}, last_use{}, last_use_frame{};
+    // Tracks display_list_epoch() when !needs_verify, or dynamic_mark_epoch() when needs_verify.
     uint64_t checked_dl_epoch{UINT64_MAX};
     std::bitset<66> armed_mask{};
     bool changed{}, needs_verify{};
@@ -460,18 +484,22 @@ struct Processor::CompiledDisplayList {
     std::vector<Op> ops;
     std::vector<uint32_t> values;
     std::vector<RegisterChange> changes;
+    std::vector<Call> calls;
     std::vector<uint8_t> source;
 
     size_t bytes() const {
         return ops.capacity()*sizeof(Op) + values.capacity()*4 + changes.capacity()*sizeof(RegisterChange) +
-               source.capacity();
+               calls.capacity()*sizeof(Call) + source.capacity();
     }
 
     void write_range(Op &op, uint32_t reg, uint32_t count, const uint8_t *src) {
         op.kind = Kind::WriteRange;
-        op.range = {reg,count,uint32_t(values.size()),uint32_t(changes.size()),reg <= 0x288E0 && 0x288E0-reg < count*4,false};
+        const uint32_t first_change = uint32_t(changes.size());
+        op.range = {reg,uint32_t(values.size()),first_change,uint16_t(count)};
+        op.flags = (reg <= 0x288E0 && 0x288E0-reg < count*4) ? kClearsSemantics : 0;
         for (uint32_t i = 0; i < count; ++i) values.push_back(word(src+4*i));
-        // Match write_words' partial descriptors and its one generation bump per changed ALU bank.
+        // Match write_words' partial descriptors and its one generation bump per changed ALU bank,
+        // while coalescing adjacent identical idempotent dirty marks (viewport, depth, clip planes, etc.).
         for (uint32_t i = 0; i < count;) {
             const auto r = reg + 4*i;
             auto change = register_change(r);
@@ -479,11 +507,17 @@ struct Processor::CompiledDisplayList {
             if (r >= 0x30000 && r < 0x32000) n = 1024 - (r/4)%1024;
             if (r >= 0x38000 && r < 0x3C000) n = 7 - ((r-0x38000)/4)%7;
             if (r >= 0x3C000 && r < 0x3CFF0) n = 3 - ((r-0x3C000)/4)%3;
-            change.words = std::min(n,count-i);
-            changes.push_back(change);
-            i += change.words;
+            const uint32_t step = std::min(n,count-i);
+            if (changes.size() > first_change && change.idempotent() &&
+                changes.back().same_effect(change) && uint32_t(changes.back().words) + step <= UINT16_MAX) {
+                changes.back().words = uint16_t(changes.back().words + step);
+            } else {
+                change.words = uint16_t(step);
+                changes.push_back(change);
+            }
+            i += step;
         }
-        op.range.single_change = changes.size() == op.range.changes+1;
+        if (changes.size() == first_change+1) op.flags |= kSingleChange;
     }
 
     bool decode(const Cursor &cursor, uint32_t index_type) {
@@ -497,11 +531,10 @@ struct Processor::CompiledDisplayList {
             const uint32_t count = type == 2 ? 0 : ((header >> 16) & 0x3FFF)+1;
             if (count >= cursor.words-pos) return false;
             Op op;
-            op.header = header;
             op.words = count+1;
             op.pos = pos;
             pos += op.words;
-            if (!decode_op(op,p,type,count,index_type,known_index_type)) return false;
+            if (!decode_op(op,header,p,type,count,index_type,known_index_type)) return false;
             // NOPs cost budget but need no replay step. They fold into the next op's cost.
             if (op.kind == Kind::Nop) {
                 ++nops;
@@ -518,15 +551,14 @@ struct Processor::CompiledDisplayList {
     }
 
 private:
-    bool decode_op(Op &op, const uint8_t *p, uint32_t type, uint32_t count, uint32_t &index_type,
-                   bool &known_index_type) {
+    bool decode_op(Op &op, uint32_t header, const uint8_t *p, uint32_t type, uint32_t count,
+                   uint32_t &index_type, bool &known_index_type) {
         if (type == 2) return true;
-        const auto header = op.header;
         auto arg = [&](uint32_t i) { return word(p+4+4*i); };
         auto single = [&](uint32_t reg, uint32_t value) {
             op.kind = Kind::WriteSingle;
             op.single = {reg,value,register_change(reg)};
-            op.has_side_effect = reg == 0x288E0 || reg == 0x3F40 || reg == 0xC128;
+            op.flags = (reg == 0x288E0 || reg == 0x3F40 || reg == 0xC128) ? kSideEffect : 0;
         };
         if (!type) {
             const uint32_t reg = (header & 0xFFFF)*4;
@@ -573,13 +605,15 @@ private:
                 } else if (arg(0) != count-2 && halfwords != count-2) return false;
             } else if (count != (code == 0x27 ? 5u : code == 0x2B ? 4u : 2u)) return false;
             op.kind = Kind::Draw;
-            op.draw = {code,code == 0x2E ? arg(0) : arg(count-2),arg(code == 0x2E ? 1 : count-1),
+            op.bank = uint8_t(code);
+            op.draw = {header,code == 0x2E ? arg(0) : arg(count-2),arg(code == 0x2E ? 1 : count-1),
                        code == 0x27 ? arg(1) : code == 0x2B ? arg(0) : 0};
             break;
         case 0x32:
             if (count != 3 || arg(1) || (arg(0)&3) || arg(2) > UINT32_MAX/4) return false;
             op.kind = Kind::CallIB;
-            op.call = {arg(0),arg(2),nullptr,nullptr,0};
+            op.value = uint32_t(calls.size());
+            calls.push_back({header,arg(0),arg(2),nullptr,nullptr,0});
             known_index_type = false;
             break;
         default: return false;
@@ -591,7 +625,8 @@ private:
 struct Processor::DisplayListCache {
     struct Recent {
         uint64_t key{}, hash{};
-        bool rejected{};
+        // 0 = sighting hash, 1 = uncompilable/unwatchable, 2 = Dynamic page (hash stores dynamic_reset_epoch).
+        uint8_t reject_kind{};
     };
     // Two ways per set, filled round-robin, so a list that hashes like another still gets its second sighting.
     // 2,048 entries keep a title's ~1,200 lists from thrashing in 48 KB.
@@ -767,16 +802,31 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
         entry->last_use = ++cache.clock;
         entry->last_use_frame = tracker->writes.frame();
         cursor.compiled = entry;
+        entry->checked_dl_epoch = epoch;
         if (entry->needs_verify) {
-            entry->checked_dl_epoch = UINT64_MAX;
             cursor.verify_run = run_seq;
         } else {
-            cursor.checked_epoch = entry->checked_dl_epoch = epoch;
+            cursor.checked_epoch = epoch;
         }
         ++list_hits;
     };
-    const auto checked = pages.display_list_epoch();
-    if (entry && !entry->needs_verify && entry->checked_dl_epoch == checked) return hit(checked);
+    if (entry) {
+        if (!entry->needs_verify) {
+            const auto checked = pages.display_list_epoch();
+            if (entry->checked_dl_epoch == checked) return hit(checked);
+        } else {
+            const auto dyn_ep = pages.dynamic_mark_epoch();
+            if (entry->checked_dl_epoch == dyn_ep && !memcmp(entry->source.data(),cursor.data,size))
+                return hit(dyn_ep);
+        }
+    } else {
+        if (predicate.active) return;
+        if (const auto *seen = find_recent()) {
+            if (seen->reject_kind == 1 ||
+                (seen->reject_kind == 2 && seen->hash == pages.dynamic_reset_epoch()))
+                return;
+        }
+    }
     std::lock_guard guard(tracker->lock);
     if (tracker->detached) return;
     auto evict = [&](uint64_t old_key, CompiledDisplayList *old) {
@@ -784,34 +834,35 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
     };
     if (pages.range_has_flag(address,size,gx2::PageKind::Dynamic)) {
         if (entry) evict(key,entry);
+        remember({key,pages.dynamic_reset_epoch(),2});
         return;
     }
     if (entry) {
         const auto epoch = pages.range_max_dirty_epoch(address,size);
         if ((!entry->needs_verify && entry->validated_epoch >= epoch) || !memcmp(entry->source.data(),cursor.data,size)) {
             entry->validated_epoch = epoch;
-            return hit(pages.display_list_epoch());
+            return hit(entry->needs_verify ? pages.dynamic_mark_epoch() : pages.display_list_epoch());
         }
         if (predicate.active) return;
         ++list_invalidations;
         if (entry->changed) {
             pages.mark_dynamic(address,size);
             evict(key,entry);
+            remember({key,pages.dynamic_reset_epoch(),2});
             return;
         }
     } else {
-        if (predicate.active) return;
         const auto *seen = find_recent();
-        if (seen && seen->rejected) return;
+        if (seen && seen->reject_kind == 1) return;
         const auto hash = gx2::hash_bytes(cursor.data,size);
-        if (!seen || seen->hash != hash) {
-            remember({key,hash});
+        if (!seen || seen->reject_kind != 0 || seen->hash != hash) {
+            remember({key,hash,0});
             return;
         }
     }
     CompiledDisplayList next;
     if (!next.decode(cursor,index_type)) {
-        remember({key,0,true});
+        remember({key,0,1});
         if (entry) evict(key,entry);
         return;
     }
@@ -840,7 +891,7 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
             } else {
                 if (!tracker->writes.track_page(p,gx2::WriteTracker::WatchKind::DisplayList,&seen)) {
                     rollback_armed();
-                    remember({key,0,true});
+                    remember({key,0,1});
                     return;
                 }
                 next.armed_mask.set(p - first_p);
@@ -874,7 +925,7 @@ void Processor::lookup_display_list(Cursor &cursor, gx2::DisplayListTracker *tra
     }
     cursor.compiled = entry;
     if (entry->needs_verify) {
-        entry->checked_dl_epoch = UINT64_MAX;
+        entry->checked_dl_epoch = pages.dynamic_mark_epoch();
         cursor.verify_run = run_seq;
     } else {
         cursor.checked_epoch = entry->checked_dl_epoch = pages.display_list_epoch();
@@ -1724,7 +1775,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
     while (op_pos < op_count && left) {
         const auto &op = list.ops[op_pos];
         // Stripped NOPs make an op cost more than one. Let the interpreter split the budget exactly.
-        if (left < op.budget_cost) {
+        if (left < op.budget_cost) [[unlikely]] {
             cursor.compiled = nullptr;
             return leave(Result::Busy);
         }
@@ -1736,7 +1787,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             if (active_shadow & (1u << (op.bank & 31))) {
                 const uint32_t offset = s.reg-banks[op.bank].start;
                 if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,4) &&
-                    resolve_stream_save(shadow_base[op.bank]+offset,4)) {
+                    resolve_stream_save(shadow_base[op.bank]+offset,4)) [[unlikely]] {
                     check_saves = stream_save_range().last != 0;
                     if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
                         (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0)) {
@@ -1753,7 +1804,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
                 dst = s.value;
                 s.change.apply(dirty);
             }
-            if (op.has_side_effect) write_side_effects(s.reg,s.value);
+            if (op.flags & CompiledDisplayList::kSideEffect) [[unlikely]] write_side_effects(s.reg,s.value);
             break;
         }
         case Kind::WriteRange: {
@@ -1762,7 +1813,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
                 const auto offset = range.reg-banks[op.bank].start;
                 const auto *src = list.source.data()+size_t(op.pos)*4+8;
                 if (check_saves && stream_save_range().overlaps(shadow_base[op.bank]+offset,range.count*4) &&
-                    resolve_stream_save(shadow_base[op.bank]+offset,range.count*4)) {
+                    resolve_stream_save(shadow_base[op.bank]+offset,range.count*4)) [[unlikely]] {
                     check_saves = stream_save_range().last != 0;
                     if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
                         (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0)) {
@@ -1775,7 +1826,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             }
             auto *dst = registers.data()+range.reg/4;
             const auto *src = list.values.data()+range.values;
-            if (range.single_change) {
+            if (op.flags & CompiledDisplayList::kSingleChange) {
                 // One descriptor or bank covers the whole run: one change test, one dirty mark.
                 if (range.count <= 16) {
                     uint32_t diff = 0;
@@ -1795,56 +1846,68 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
                 }
             }
             // SQ_VTX_SEMANTIC_CLEAR resets the semantics on every write, changed or not.
-            if (range.clears_semantics) clear_vertex_semantics(dirty,registers.data(),registers[0x288E0/4]);
+            if (op.flags & CompiledDisplayList::kClearsSemantics) [[unlikely]]
+                clear_vertex_semantics(dirty,registers.data(),registers[0x288E0/4]);
             break;
         }
         case Kind::IndexType: index_type = op.value; break;
         case Kind::Instances: instances = op.value; break;
         case Kind::Draw: {
-            fault_header = op.header;
-            fault_address = cursor.address+op.pos*4;
             const auto &d = op.draw;
+            fault_header = d.header;
+            fault_address = cursor.address+op.pos*4;
             std::span<const uint8_t> indices;
-            if (d.opcode == 0x2E) indices = {list.source.data()+size_t(op.pos)*4+12,size_t(op.words-3)*4};
-            if (draw(d.opcode,d.count,d.initiator,d.address,indices) == Result::Fault) return leave(Result::Fault);
+            if (op.bank == 0x2E) indices = {list.source.data()+size_t(op.pos)*4+12,size_t(op.words-3)*4};
+            if (draw(op.bank,d.count,d.initiator,d.address,indices) == Result::Fault) return leave(Result::Fault);
             pos = op.pos+op.words;
             ++op_pos;
             // A draw can materialize StreamOut into commands that follow it.
-            if (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0) {
+            if (list.needs_verify && memcmp(list.source.data(),cursor.data,list.span.size) != 0) [[unlikely]] {
                 cursor.compiled = nullptr;
                 return leave(Result::Busy);
             }
             if (tracker->pages.display_list_epoch() != epoch || list_writes.load(std::memory_order_acquire) ||
-                feature_stats_enabled()) return leave(Result::Busy);
+                feature_stats_enabled()) [[unlikely]] return leave(Result::Busy);
             check_saves = stream_save_range().last != 0;
             continue;
         }
         case Kind::CallIB: {
-            const auto &call = op.call;
-            fault_header = op.header;
+            const auto &call = list.calls[op.value];
+            fault_header = call.header;
             fault_address = cursor.address+op.pos*4;
             const auto now = tracker->pages.display_list_epoch();
             auto *target = call.target;
             // A cached target skips the lookup when everything it would check still holds.
-            if (target && call.evict_epoch == display_lists->evict_epoch && !target->needs_verify &&
-                target->checked_dl_epoch == now &&
+            if (target && call.evict_epoch == display_lists->evict_epoch &&
                 stack.size() < 8 && lists_synced && !tracker->detached && !g_trace_packets &&
                 !feature_stats_enabled() && !list_writes.load(std::memory_order_acquire) &&
                 !overlaps_shadow(call.address,call.words*4)) {
-                if (wait_for_writeback(call.address,call.words*4)) {
-                    // Retry the whole op, NOPs included.
-                    left += op.budget_cost;
-                    return leave(Result::Waiting);
-                }
-                if (tracker->pages.display_list_epoch() == now) {
-                    target->last_use = ++display_lists->clock;
-                    target->last_use_frame = tracker->writes.frame();
-                    ++list_hits;
-                    pos = op.pos+op.words;
-                    ++op_pos;
-                    leave(Result::Busy);
-                    stack.push_back({call.data,call.address,call.words,0,target,0,now});
-                    return Result::Busy;
+                const uint64_t dyn_ep = target->needs_verify ? tracker->pages.dynamic_mark_epoch() : 0;
+                const bool target_ok = target->needs_verify
+                    ? (target->checked_dl_epoch == dyn_ep)
+                    : (target->checked_dl_epoch == now);
+                if (target_ok) {
+                    if (wait_for_writeback(call.address,call.words*4)) {
+                        // Retry the whole op, NOPs included.
+                        left += op.budget_cost;
+                        return leave(Result::Waiting);
+                    }
+                    const bool still_ok = !list_writes.load(std::memory_order_acquire) &&
+                        (target->needs_verify
+                             ? (tracker->pages.dynamic_mark_epoch() == dyn_ep &&
+                                memcmp(target->source.data(),call.data,target->span.size) == 0)
+                             : (tracker->pages.display_list_epoch() == now));
+                    if (still_ok) {
+                        target->last_use = ++display_lists->clock;
+                        target->last_use_frame = tracker->writes.frame();
+                        ++list_hits;
+                        pos = op.pos+op.words;
+                        ++op_pos;
+                        leave(Result::Busy);
+                        stack.push_back({call.data,call.address,call.words,0,target,0,
+                                         target->needs_verify ? 0 : now,target->needs_verify ? run_seq : 0});
+                        return Result::Busy;
+                    }
                 }
             }
             pos = op.pos;

@@ -226,12 +226,22 @@ void guest_pages() {
     pages.remove_armed_dl_page(2 * block / page);
     pages.remove_display_list_logical(2 * block, page);
     assert(!pages.range_has_flag(2 * block, page, PageKind::DisplayList));
+    const uint64_t dm0 = pages.dynamic_mark_epoch();
+    const uint64_t dr0 = pages.dynamic_reset_epoch();
     assert(!pages.note_write(block-2,4,1) && !pages.note_write(block-2,4,1));
+    assert(pages.dynamic_mark_epoch() == dm0 && pages.dynamic_reset_epoch() == dr0);
     assert(pages.note_write(block-2,4,2));
     assert(pages.is_dynamic(block-1) && pages.is_dynamic(block));
+    assert(pages.dynamic_mark_epoch() == dm0 + 1 && pages.dynamic_reset_epoch() == dr0);
+    pages.mark_dynamic(block-2,4);
+    assert(pages.dynamic_mark_epoch() == dm0 + 1);
     pages.reset_dynamic(block-2,4);
     assert(!pages.is_dynamic(block) && !pages.note_write(block-2,4,3));
+    assert(pages.dynamic_reset_epoch() == dr0 + 1);
+    pages.reset_dynamic(block-2,4);
+    assert(pages.dynamic_reset_epoch() == dr0 + 1);
     pages.clear();
+    assert(pages.dynamic_mark_epoch() > dm0 + 1 && pages.dynamic_reset_epoch() > dr0 + 1);
     assert(!pages.allocated_blocks() && pages.tracked_static_ranges().empty() && !pages.range_max_dirty_epoch(0,all));
 }
 }
