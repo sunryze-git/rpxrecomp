@@ -343,7 +343,7 @@ void list_sync_boundaries(ListFixture &f) {
     scans = f.writes.scan_count();
     put(0x12004,{8});
     assert(cp.run(20) == Result::Idle && cp.last_draw.count == 8);
-    assert(f.writes.scan_count() == scans+1 && cp.display_list_invalidations() == 1);
+    assert(f.writes.scan_count() == scans + (f.writes.is_sync_mode() ? 0u : 1u) && cp.display_list_invalidations() == 1);
 }
 
 struct GeometryProbe {

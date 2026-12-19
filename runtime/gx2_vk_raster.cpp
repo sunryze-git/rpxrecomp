@@ -844,7 +844,8 @@ const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratc
                     const ShaderRegisters *regs, uint32_t mode, uint32_t count, uint32_t type,
                     uint32_t address, std::span<const uint8_t> immediate, uint32_t offset, bool last,
                     std::optional<uint32_t> restart = {},
-                    bool host_last = false) {
+                    bool host_last = false,
+                    std::span<const uint8_t> snapshot = {}) {
     result.primitive = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     result.max_vertex = 0;
     auto &index = result.data;
@@ -876,11 +877,29 @@ const ConvertedIndices &indices_for(ConvertedIndices &result, latte::IndexScratc
         // The console compares the restart index before adding the offset.
         const auto wide = type & 1;
         const uint32_t add = restart ? 0 : offset;
-        for (auto &i : index) {
-            if (wide) i = (type == 9 ? ld32(address) : __builtin_bswap32(ld32(address)));
-            else i = (type == 4 ? ld16(address) : __builtin_bswap16(ld16(address)));
-            i += add;
-            address += wide ? 4 : 2;
+        const uint8_t *const src = snapshot.size() == size_t(count) * (wide ? 4u : 2u) ? snapshot.data() : nullptr;
+        for (size_t idx = 0; idx < index.size(); ++idx) {
+            uint32_t v;
+            if (wide) {
+                if (src) {
+                    uint32_t raw;
+                    std::memcpy(&raw, src + idx * 4, 4);
+                    v = type == 9 ? __builtin_bswap32(raw) : raw;
+                } else {
+                    v = type == 9 ? ld32(address) : __builtin_bswap32(ld32(address));
+                }
+                address += 4;
+            } else {
+                if (src) {
+                    uint16_t raw;
+                    std::memcpy(&raw, src + idx * 2, 2);
+                    v = type == 4 ? __builtin_bswap16(raw) : raw;
+                } else {
+                    v = type == 4 ? ld16(address) : __builtin_bswap16(ld16(address));
+                }
+                address += 2;
+            }
+            index[idx] = v + add;
         }
     }
     uint32_t primitive = 0;
@@ -4324,9 +4343,9 @@ struct Raster::Impl {
                               (uint32_t(rotate_last)<<2) | (uint32_t(restart)<<3) |
                               (uint32_t(provoking_last)<<4),
                               restart ? s.primitive_restart : 0};
-        auto assemble = [&]() -> const ConvertedIndices & {
+        auto assemble = [&](std::span<const uint8_t> snapshot = {}) -> const ConvertedIndices & {
             return indices_for(converted,index_scratch,regs,mode,count,type,address,immediate,offset,rotate_last,
-                               restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last);
+                               restart ? std::optional(s.primitive_restart) : std::nullopt,provoking_last,snapshot);
         };
         struct DrawIndices {
             Recorder::BufferSlice slice;

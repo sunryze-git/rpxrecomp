@@ -69,6 +69,8 @@ struct Draw {
 // WAIT_REG_MEM it blocks on starts a new one. GPU writes to guest memory are ordered by it.
 uint64_t current_submission();
 void set_current_submission(uint64_t);
+// Monotonic per-thread epoch bumped on every WAIT_REG_MEM ordering boundary (including already-satisfied memory waits).
+uint64_t memory_wait_epoch();
 
 // OcclusionSample::work for a sample in commands that are not submitted yet. The command
 // processor replaces it with the work of its next submission.
@@ -308,6 +310,7 @@ private:
     std::atomic<uint64_t> batch_epoch{1};
     uint64_t cp_id = 0;
     uint64_t started = 0;
+    uint64_t memory_waits = 0;
     bool waited = false;
     Result packet(Cursor &cursor, gx2::DisplayListTracker *tracker);
     Result fail(const char *reason);

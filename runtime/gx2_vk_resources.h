@@ -456,6 +456,7 @@ private:
     struct SubmissionWrites {
         uint64_t submission{}, since{}, colors{}, depths{};
         Intervals scanned, cpu;
+        std::unordered_map<uint32_t, std::array<uint8_t, kBlockBytes>> broken_submission_pages;
     } submission_writes;
     const Intervals &cpu_writes_after_gpu(TextureSpan, bool *scanned_range = nullptr);
     struct Consume {
@@ -576,13 +577,15 @@ private:
     void release_geometry(const GeometryKey &, Geometry &);
     void promote_geometry(const GeometryKey &, Geometry &);
     Geometry &stream_geometry(const GeometryKey &, size_t h);
-    Geometry &find_geometry_slow(const GeometryKey &key, size_t h);
-    [[gnu::always_inline]] inline Geometry &find_geometry(const GeometryKey &key) {
+    Geometry &find_geometry_slow(const GeometryKey &key, size_t h, std::vector<uint8_t> *upload_snapshot = nullptr);
+    [[gnu::always_inline]] inline Geometry &find_geometry(const GeometryKey &key,
+                                                          std::vector<uint8_t> *upload_snapshot = nullptr) {
         const size_t h = GeometryHash{}(key);
         auto &slot = geom_cache[h & 4095u];
-        if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch)
+        if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch &&
+            (!upload_snapshot || slot.ptr->binding.slice.buffer))
             return *slot.ptr;
-        return find_geometry_slow(key, h);
+        return find_geometry_slow(key, h, upload_snapshot);
     }
     void upload_geometry(Geometry &, std::span<const std::byte>);
     std::map<uint32_t, TextureView> dummy_views;
@@ -748,6 +751,7 @@ public:
     void begin_batch(bool pages_synced = false) {
         batch_epoch = next_batch_epoch++;
         static_pages_synced = static_pages_attempted = pages_synced;
+        if (!pages_synced) writes.invalidate_texture_checks();
     }
     void end_batch() {
         batch_epoch = 0;
@@ -755,7 +759,10 @@ public:
     }
     void bump_batch(bool rescan_static = true) {
         if (batch_epoch) batch_epoch = next_batch_epoch++;
-        if (rescan_static) static_pages_synced = static_pages_attempted = false;
+        if (rescan_static) {
+            static_pages_synced = static_pages_attempted = false;
+            writes.invalidate_texture_checks();
+        }
     }
     uint64_t current_batch() const { return batch_epoch; }
     Recorder::BufferSlice geometry_data(const GeometryKey &, std::span<const std::byte> encoded,
@@ -764,10 +771,15 @@ public:
     const IndexBinding &index_data(const GeometryKey &key, Assemble &&assemble) {
         if (key.size && !mapped_memory(key.address,key.size)) throw std::invalid_argument("GX2 index range");
         if (key.size) materialize_stream_input({key.address,key.size});
-        auto &entry = find_geometry(key);
+        constexpr bool takes_snapshot = std::is_invocable_v<Assemble, std::span<const uint8_t>>;
+        std::vector<uint8_t> upload_snapshot;
+        auto &entry = find_geometry(key, takes_snapshot ? &upload_snapshot : nullptr);
         auto &binding = entry.binding;
         if (!binding.slice.buffer) {
-            auto &&indices = assemble();
+            auto &&indices = [&]() -> decltype(auto) {
+                if constexpr (takes_snapshot) return assemble(std::span<const uint8_t>(upload_snapshot));
+                else return assemble();
+            }();
             if (indices.data.empty()) return binding;
             upload_geometry(entry,std::as_bytes(std::span(indices.data)));
             binding.primitive = indices.primitive;

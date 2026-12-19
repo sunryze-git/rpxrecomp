@@ -122,6 +122,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=0 $< guest-thread-invalidate
 	RECOMP_VK_VALIDATION=1 $< bounded-target-hash
 	RECOMP_VK_VALIDATION=1 $< coalesced-target-scan
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< coalesced-target-scan
 	RECOMP_VK_VALIDATION=1 $< replaced-target-mips
 	RECOMP_VK_VALIDATION=1 $< remapped-target-mips
 	RECOMP_VK_VALIDATION=1 $< retained-target-pages
@@ -174,11 +175,18 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-after-draw
 	RECOMP_VK_VALIDATION=1 $< cpu-scan-reuse
 	RECOMP_VK_VALIDATION=1 $< tracked-page-ranges
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tracked-page-ranges
 	RECOMP_VK_VALIDATION=1 $< tracked-arena
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tracked-arena
 	RECOMP_VK_VALIDATION=1 $< ordered-texture-watches
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< ordered-texture-watches
 	RECOMP_VK_VALIDATION=1 $< lazy-uniform-invalidation
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< lazy-uniform-invalidation
 	RECOMP_VK_VALIDATION=1 $< hot-page-disarmament
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< hot-page-disarmament
 	RECOMP_VK_VALIDATION=1 $< staged-guest-read
+	RECOMP_VK_VALIDATION=1 $< tiered-sync-uffd
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< tiered-sync-uffd
 	RECOMP_VK_VALIDATION=1 $< stream-capture
 	RECOMP_VK_VALIDATION=1 $< async-stream-capture
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< stream-out-gpu-resident
@@ -286,6 +294,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_test
+	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
 	$(BUILD)/nand_test
 	$(BUILD)/mods_test
 	$(BUILD)/ios_test
@@ -466,7 +475,7 @@ $(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtim
 
 $(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../ui/performance.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp
+	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
 
 $(BUILD)/latte_tcl_test: $(MOD_SOURCES) $(MOD_HEADERS) latte_tcl_test.cpp ../runtime/latte_tcl.cpp ../runtime/latte_cp.cpp ../runtime/avm.cpp ../runtime/avm.h ../runtime/latte_cp.h ../runtime/latte_render.h ../runtime/latte_stats.h ../runtime/runtime.h ../runtime/kernel.h
 	mkdir -p $(BUILD)
@@ -638,6 +647,7 @@ check-vulkan-resources: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< depth-copy-shared-page
 	RECOMP_VK_VALIDATION=1 $< geometry-rewrites
 	RECOMP_VK_VALIDATION=1 $< geometry-tracking
+	RECOMP_VK_VALIDATION=1 RECOMP_WRITE_TRACKER=async $< geometry-tracking
 	RECOMP_VK_VALIDATION=1 $< geometry-key-hash
 	RECOMP_VK_VALIDATION=1 $< depth-allocation-failure
 

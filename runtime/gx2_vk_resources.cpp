@@ -1063,6 +1063,16 @@ void Resources::record_baseline(TextureSpan span, bool scanned) {
         std::memcpy(baseline.get()+span.addr+begin,src+begin,end-begin);
         invalidation_counts.baseline_bytes += end-begin;
     };
+    if (!submission_writes.broken_submission_pages.empty()) {
+        const uint64_t end = uint64_t(span.addr) + span.size;
+        for (uint64_t pg = span.addr & ~(kBlockBytes - 1u); pg < end; pg += kBlockBytes) {
+            auto it = submission_writes.broken_submission_pages.find(uint32_t(pg));
+            if (it == submission_writes.broken_submission_pages.end()) continue;
+            const auto piece = intersect(span, {uint32_t(pg), kBlockBytes});
+            std::memcpy(it->second.data() + (piece.addr - uint32_t(pg)),
+                        src + (piece.addr - span.addr), piece.size);
+        }
+    }
     if (!scanned || span.size < kBlockBytes) return copy(0,span.size);
     // GPU aliases share the same guest baseline. Only a successful page scan can reuse it.
     auto valid = writes.baseline_pages();
@@ -1102,19 +1112,30 @@ void Resources::submission_draw() {
                 ranges.emplace_back(first,last);
         }
     }
-    writes.refresh_tracked_pages(ranges);
+    const bool refreshed = writes.refresh_tracked_pages(ranges);
     w.since = writes.current_epoch();
+    w.broken_submission_pages.clear();
+    if (!refreshed) {
+        for (const auto &r : ranges) {
+            for (uint64_t pg = r.first; pg < r.second; pg += kBlockBytes) {
+                if (!writes.is_page_broken(pg / kBlockBytes)) continue;
+                if (const auto *src = mapped_memory(uint32_t(pg), kBlockBytes)) {
+                    auto &snap = w.broken_submission_pages[uint32_t(pg)];
+                    std::memcpy(snap.data(), src, kBlockBytes);
+                }
+            }
+        }
+    }
 }
 
 const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bool *scanned_range) {
     static const Intervals none;
     auto &w = submission_writes;
     if (!w.submission || w.submission != latte::current_submission()) return none;
-    if (!baseline || !mapped_memory(span.addr,span.size)) return w.cpu;
+    if (!baseline || !writes.is_available() || !mapped_memory(span.addr,span.size)) return w.cpu;
     bool scanned = false;
     writes.written(span,nullptr,&scanned);
-    if (!scanned) return w.cpu;
-    if (scanned_range) *scanned_range = true;
+    if (scanned && scanned_range) *scanned_range = true;
     auto &keys = disown_keys;
     auto disown = [&](TextureSpan part, SurfaceIndex &index, auto &targets, bool depth) {
         index.find(part,keys);
@@ -1136,13 +1157,27 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
         cpu_claims.push_back(part);
     };
     const uint8_t *before = baseline.get();
+    const auto base_valid = writes.baseline_pages();
     const uint64_t end = uint64_t(span.addr)+span.size;
     for (uint64_t page = span.addr & ~(kBlockBytes-1u); page < end; page += kBlockBytes) {
-        if (!w.scanned.overlaps({uint32_t(page),kBlockBytes}) || writes.page_epoch(uint32_t(page)) <= w.since)
+        const auto broken_it = w.broken_submission_pages.empty()
+            ? w.broken_submission_pages.end()
+            : w.broken_submission_pages.find(uint32_t(page));
+        const bool broken_at_sub = broken_it != w.broken_submission_pages.end();
+        const size_t pi = page / kBlockBytes;
+        // When a healthy page's post-submission scan fails, baseline matches the submission
+        // boundary iff baseline_valid[pi] stayed set across submission_draw().
+        const bool broken_now = !scanned && pi < base_valid.size() && base_valid[pi] != 0 &&
+                                writes.is_page_broken(pi);
+        if (!w.scanned.overlaps({uint32_t(page),kBlockBytes}) ||
+            (!broken_at_sub && !broken_now && writes.observed_page_epoch(uint32_t(page)) <= w.since))
             continue;
         const auto piece = intersect(span,{uint32_t(page),kBlockBytes});
         const uint64_t piece_end = uint64_t(piece.addr)+piece.size;
-        auto same = [&](uint64_t a, size_t n) { return !std::memcmp(MEM(uint32_t(a)),before+a,n); };
+        auto same = [&](uint64_t a, size_t n) {
+            const uint8_t *ref = broken_at_sub ? broken_it->second.data() + (a - page) : before + a;
+            return !std::memcmp(MEM(uint32_t(a)),ref,n);
+        };
         for (uint64_t a = piece.addr; a < piece_end;) {
             if (piece_end-a >= 8 && same(a,8)) {
                 a += 8;
@@ -3163,8 +3198,9 @@ bool Resources::GuestWatch::clean_for_global_inval() {
 #ifdef __linux__
     const uint64_t submission = latte::current_submission();
     if (submission) {
-        if (!tracker.texture_pages_clean(base, submission)) return false;
-        if (mips.size && !tracker.texture_pages_clean(mips, submission)) return false;
+        const uint64_t wait_epoch = latte::memory_wait_epoch();
+        if (!tracker.texture_pages_clean(base, submission, wait_epoch)) return false;
+        if (mips.size && !tracker.texture_pages_clean(mips, submission, wait_epoch)) return false;
     } else if (!tracker.texture_clean(base, mips, seen)) {
         return false;
     }
@@ -3208,7 +3244,7 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
     if (tracked) {
         auto check = [&](TextureSpan span, uint64_t &epoch) {
 #ifdef __linux__
-            if (tracker.texture_pages_clean(span,latte::current_submission())) {
+            if (tracker.texture_pages_clean(span,latte::current_submission(),latte::memory_wait_epoch())) {
                 epoch = tracker.current_epoch();
                 return;
             }
@@ -3304,7 +3340,8 @@ Resources::Geometry &Resources::stream_geometry(const GeometryKey &key, size_t h
     return entry;
 }
 
-Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h) {
+Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h,
+                                                   std::vector<uint8_t> *upload_snapshot) {
     auto &slot = geom_cache[h & 4095u];
     auto *entry = slot.ptr && slot.key == key ? slot.ptr : nullptr;
     if (!entry) {
@@ -3317,6 +3354,20 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
         geometry_hashed_bytes += key.size;
         return hash_image(key.address,key.size);
     };
+    auto snapshot_and_hash = [&](std::vector<uint8_t> &snap, bool fill_pages, size_t page_count) {
+        snap.resize(key.size);
+        std::memcpy(snap.data(), MEM(key.address), key.size);
+        geometry_hashed_bytes += key.size;
+        const uint64_t current = hash_bytes(snap.data(), snap.size());
+        if (fill_pages) {
+            entry->page_hashes.resize(page_count);
+            for (size_t i = 0; i < page_count; ++i) {
+                const auto part = span.page(i);
+                entry->page_hashes[i] = hash_bytes(snap.data() + (part.addr - key.address), part.size);
+            }
+        }
+        return current;
+    };
     if (!entry) {
         if (geometry.size() >= 16384 || geometry_bytes >= (64u << 20)) {
             for (auto &[k,data] : geometry) release_geometry(k,*data);
@@ -3327,7 +3378,8 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             entry->tracked = writes.track(span,&entry->validated_epoch,WriteTracker::WatchKind::StaticGeom);
             if (entry->tracked) page_table.add_flag_range(key.address,key.size,PageKind::StaticGeom);
             else ++untracked_geometry;
-            entry->hash = hash();
+            if (upload_snapshot) entry->hash = snapshot_and_hash(*upload_snapshot, false, 0);
+            else entry->hash = hash();
         }
     } else if (key.size && (!batch_epoch || entry->checked_batch != batch_epoch)) {
         bool synced = static_pages_synced;
@@ -3346,15 +3398,12 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             const size_t first_p = key.address / kBlockBytes;
             const size_t last_p = (uint64_t(key.address) + key.size - 1) / kBlockBytes + 1;
             const size_t page_count = last_p - first_p;
+            std::vector<uint8_t> local_snap;
             if (entry->tracked && (!entry->page_hashes.empty() || (has_hot && page_count > 2))) {
                 if (entry->page_hashes.empty()) {
-                    const uint64_t current = hash();
+                    // Snapshot once so full-buffer, per-page hashes, and any re-upload describe the same bytes.
+                    const uint64_t current = snapshot_and_hash(local_snap, true, page_count);
                     content_changed = std::exchange(entry->hash,current) != current;
-                    entry->page_hashes.resize(page_count);
-                    for (size_t i = 0; i < page_count; ++i) {
-                        const auto part = span.page(i);
-                        entry->page_hashes[i] = hash_image(part.addr,part.size);
-                    }
                 } else {
                     for (size_t i = 0; i < page_count; ++i) {
                         const size_t p = first_p + i;
@@ -3366,7 +3415,15 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                             if (std::exchange(entry->page_hashes[i],ph) != ph) content_changed = true;
                         }
                     }
+                    if (content_changed && upload_snapshot) {
+                        // Re-snapshot once so uploaded bytes and per-page hashes agree identically.
+                        entry->hash = snapshot_and_hash(local_snap, true, page_count);
+                    }
                 }
+            } else if (upload_snapshot) {
+                const uint64_t current = hash();
+                content_changed = std::exchange(entry->hash,current) != current;
+                if (content_changed) entry->hash = snapshot_and_hash(local_snap, false, 0);
             } else {
                 const uint64_t current = hash();
                 content_changed = std::exchange(entry->hash,current) != current;
@@ -3377,10 +3434,17 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                     promote_geometry(key,*entry);
                     return stream_geometry(key,h);
                 }
+                if (upload_snapshot) *upload_snapshot = std::move(local_snap);
+                else entry->page_hashes.clear();
                 geometry_bytes -= geometry_upload_bytes(key,entry->binding);
                 entry->binding = {};
             }
         }
+    }
+    if (key.size && !entry->streamed && !entry->binding.slice.buffer && upload_snapshot && upload_snapshot->empty()) {
+        const size_t first_p = key.address / kBlockBytes;
+        const size_t last_p = (uint64_t(key.address) + key.size - 1) / kBlockBytes + 1;
+        entry->hash = snapshot_and_hash(*upload_snapshot, !entry->page_hashes.empty(), last_p - first_p);
     }
     entry->checked_batch = batch_epoch;
     slot = {key,entry};
@@ -3415,8 +3479,13 @@ Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span
     const bool resident = stream_out.dirty && resolve_stream_geometry(span);
     if (stream_read) *stream_read = resident;
     if (resident) return stream_output(span);
-    auto &entry = find_geometry(key);
-    if (!entry.binding.slice.buffer) upload_geometry(entry,encoded);
+    std::vector<uint8_t> upload_snapshot;
+    auto &entry = find_geometry(key, &upload_snapshot);
+    if (!entry.binding.slice.buffer) {
+        const bool use_snap = !upload_snapshot.empty() && encoded.size() == upload_snapshot.size() &&
+                              key.size && encoded.data() == reinterpret_cast<const std::byte *>(MEM(key.address));
+        upload_geometry(entry, use_snap ? std::as_bytes(std::span(upload_snapshot)) : encoded);
+    }
     if (entry.binding.owner) recorder.retain(entry.binding.owner);
     return entry.binding.slice;
 }

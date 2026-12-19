@@ -16,6 +16,7 @@ namespace latte {
 namespace {
 std::atomic<uint64_t> next_cp_id{1};
 thread_local uint64_t running_submission = 0;
+thread_local uint64_t running_memory_wait = 0;
 
 uint32_t word(const uint8_t *p) {
     uint32_t value;
@@ -186,6 +187,7 @@ inline void clear_vertex_semantics(Processor::DirtyState &dirty, uint32_t *regis
 
 uint64_t current_submission() { return running_submission; }
 void set_current_submission(uint64_t submission) { running_submission = submission; }
+uint64_t memory_wait_epoch() { return running_memory_wait; }
 
 Processor::Processor(Map map, Clock clock, DrawSink sink, TextureInvalidate invalidate)
     : Processor(map,clock,sink,invalidate,nullptr,nullptr) {}
@@ -1459,6 +1461,7 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
             const bool blocked = std::exchange(waited,false);
             const bool rescan = (arg(0) & 16) || blocked;
             if (rescan) {
+                running_memory_wait = cp_id << 40 | ++memory_waits;
                 advance_batch(false);
                 list_writes.store(true,std::memory_order_release);
             }
@@ -1823,7 +1826,7 @@ Result Processor::replay(Cursor &cursor, unsigned &budget, gx2::DisplayListTrack
             const auto now = tracker->pages.display_list_epoch();
             auto *target = call.target;
             // A cached target skips the lookup when everything it would check still holds.
-            if (target && !target->needs_verify && call.evict_epoch == display_lists->evict_epoch &&
+            if (target && call.evict_epoch == display_lists->evict_epoch && !target->needs_verify &&
                 target->checked_dl_epoch == now &&
                 stack.size() < 8 && lists_synced && !tracker->detached && !g_trace_packets &&
                 !feature_stats_enabled() && !list_writes.load(std::memory_order_acquire) &&
@@ -1897,7 +1900,7 @@ Result Processor::run(unsigned budget, bool) {
     const auto tracker_ref = display_lists ? list_tracker.lock() : nullptr;
     auto *const tracker = tracker_ref.get();
     struct SubmissionScope {
-        ~SubmissionScope() { set_current_submission(0); }
+        ~SubmissionScope() { set_current_submission(0); running_memory_wait = 0; }
     } scope;
     while (!queue.empty() && budget) {
         if (stack.empty()) {
@@ -1906,6 +1909,7 @@ Result Processor::run(unsigned budget, bool) {
             ++started;
         }
         set_current_submission(cp_id << 40 | started);
+        running_memory_wait = cp_id << 40 | memory_waits;
         for (;;) {
             Cursor &cursor = stack.back();
             if (cursor.compiled && cursor.pos < cursor.words && budget) {

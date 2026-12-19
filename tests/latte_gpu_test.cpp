@@ -6274,7 +6274,7 @@ void bounded_target_hash(bool overlap) {
     assert(counts.target_bytes == (trackable ? 0u : (overlap ? 2 : 1)*uint32_t(s.image_size)));
     if (trackable) {
         assert(counts.watch_bytes == 0);
-        assert(counts.scans == 1);
+        assert(counts.scans == (tracker.is_sync_mode() ? 0u : 1u));
     }
     recorder.finish(true);
 }
@@ -10577,7 +10577,7 @@ void geometry_tracking() {
         assert(vertex(small).address == v0.address && vertex(large).address == v1.address);
         assert(indices(small_indices).slice.address == i0.slice.address && indices(large_indices).slice.address == i1.slice.address);
         const auto after = resources.geometry_stats();
-        if (tracked) assert(after.hashed_bytes == before.hashed_bytes && after.scans == swept.scans+1);
+        if (tracked) assert(after.hashed_bytes == before.hashed_bytes && after.scans == swept.scans + (probe.is_sync_mode() ? 0u : 1u));
         assert(assembled == 2 && after.entries == 4);
         recorder.finish(true);
         assert(!recorder.take_activity().upload_bytes);
@@ -10595,7 +10595,7 @@ void geometry_tracking() {
     ram[large.address+7] ^= 1;
     resources.invalidate(large.address+7,1);
     assert(vertex(large).address != v1.address);
-    if (tracked) assert(resources.geometry_stats().scans == scans+1);
+    if (tracked) assert(resources.geometry_stats().scans == scans + (probe.is_sync_mode() ? 0u : 1u));
     recorder.finish(true);
     recorder.take_activity();
 
@@ -12337,7 +12337,7 @@ void tracked_arena() {
         };
         writes.written(right);
         const auto before = writes.scan_count();
-        assert(writes.refresh_tracked_pages(ranges) && writes.scan_count() == before+1);
+        assert(writes.refresh_tracked_pages(ranges) && writes.scan_count() == before + (writes.is_sync_mode() ? 0u : 1u));
         ram[right.addr] = 29;
         ram[distant.addr] = 31;
         const auto epoch = writes.current_epoch();
@@ -12456,7 +12456,7 @@ void ordered_texture_watches() {
 #endif
     for (const auto &tex : textures) resources.sample(tex);
 #ifdef __linux__
-    if (binding) assert(binding->writes.scan_count() == scans+1);
+    if (binding) assert(binding->writes.scan_count() == scans + (binding->writes.is_sync_mode() ? 0u : 1u));
 #endif
     ram[s.mipmaps] = 33;
     resources.invalidate(s.mipmaps,1);
@@ -12467,6 +12467,106 @@ void ordered_texture_watches() {
     resources.next_frame();
     assert(recorder.readback(resources.sample(textures.back()).image)[0] == 42);
     latte::set_current_submission(0);
+    // An already-satisfied memory wait (blocked == false) still establishes an ordering boundary
+    // and must invalidate cached multi-group texture probes in async mode.
+    {
+        auto make_straddle = [](uint32_t addr) {
+            gx2::Texture t{};
+            t.surface = fixture_surface(addr);
+            t.surface.width = 64;
+            t.surface.height = 32;
+            t.surface.tile_mode = 4;
+            gx2::calc_surface(t.surface);
+            t.view_num_mips = t.view_num_slices = 1;
+            t.component_map = 0x00010203;
+            return t;
+        };
+        auto fill_solid = [](const gx2::Surface &surf, std::array<uint8_t,4> c) {
+            std::vector<uint8_t> px(size_t(surf.width) * surf.height * 4);
+            for (size_t i = 0; i < px.size(); i += 4) std::copy(c.begin(),c.end(),px.begin()+i);
+            gx2::write_level(surf,0,0,px);
+        };
+        auto write_group0_only = [](uint32_t addr, uint32_t limit, std::array<uint8_t,4> c) {
+            assert(addr < limit);
+            for (uint32_t a = addr; a < limit; a += 4) std::memcpy(MEM(a), c.data(), 4);
+        };
+        auto tex_a = make_straddle(0x3B000); // group 0 (0x3B000..0x3CFFF)
+        auto tex_b = make_straddle(0x3F000); // straddles group 0 & group 1 (0x3F000..0x40FFF)
+        assert(tex_b.surface.image == 0x3F000 && tex_b.surface.image + tex_b.surface.image_size > 0x40000);
+        const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+        fill_solid(tex_a.surface, red);
+        fill_solid(tex_b.surface, red);
+        resources.sample(tex_a);
+        const auto base_b = recorder.readback(resources.sample(tex_b).image);
+        recorder.finish(true);
+
+        st32(0x4000, 1); // already satisfied BEFORE CP reaches WAIT_REG_MEM(memory)!
+        resources.invalidate_textures_only();
+        draw = [&](bool first) {
+            if (first) {
+                // Prime group 0 clean via tex_a, then edit ONLY tex_b's group-0 page before WAIT_REG_MEM.
+                resources.sample(tex_a);
+                write_group0_only(0x3F000, 0x40000, green);
+                return;
+            }
+            const auto after_b = recorder.readback(resources.sample(tex_b).image);
+            assert(after_b != base_b);
+            size_t green_px = 0;
+            for (size_t i = 0; i < after_b.size(); i += 4)
+                if (after_b[i] == 0 && after_b[i+1] == 255 && after_b[i+2] == 0 && after_b[i+3] == 255) ++green_px;
+            assert(green_px >= 1024);
+        };
+        queue({0xC0012D00,3,2, 0xC0053C00,0x13u,0x4002u,0,1,1,1, 0xC0012D00,6,2});
+        assert(cp.run(20) == latte::Result::Idle);
+        draw = {};
+
+        // Resuming a budget-paused submission before an already-satisfied WAIT_REG_MEM on a brand-new
+        // host thread keeps current_submission() identical and must not collide with an earlier
+        // wait epoch cached by a fresh first thread (which would both observe TLS epoch == 1 under
+        // the old thread-local counter).
+        fill_solid(tex_b.surface, red);
+        resources.invalidate_textures_only();
+        resources.sample(tex_a);
+        resources.sample(tex_b);
+        recorder.finish(true);
+
+        st32(0x4000, 1); // already satisfied -> blocked == false, submission ID stays identical
+        resources.invalidate_textures_only();
+        uint64_t mig_sub = 0, mig_wait1 = 0, mig_wait2 = 0;
+#ifdef __linux__
+        bool mig_clean_after = true;
+#endif
+        draw = [&](bool first) {
+            if (first) {
+                mig_sub = latte::current_submission();
+                mig_wait1 = latte::memory_wait_epoch();
+#ifdef __linux__
+                if (binding && binding->writes.is_available())
+                    assert(binding->writes.texture_pages_clean({0x3B000, 8192}, mig_sub, mig_wait1));
+#endif
+                write_group0_only(0x3F000, 0x40000, blue);
+                return;
+            }
+            assert(latte::current_submission() == mig_sub);
+            mig_wait2 = latte::memory_wait_epoch();
+#ifdef __linux__
+            if (binding && binding->writes.is_available())
+                mig_clean_after = binding->writes.texture_pages_clean({0x3F000, 8192}, mig_sub, mig_wait2);
+#endif
+        };
+        // Queue a single satisfied wait before the first draw so Thread 1 has exactly 1 completed wait
+        // (TLS == 1 under a per-thread counter), then pause before the second satisfied wait and
+        // resume on Thread 2 (which would also increment TLS 0 -> 1 and collide!).
+        queue({0xC0053C00,0x13u,0x4002u,0,1,1,1, 0xC0012D00,3,2,
+               0xC0053C00,0x13u,0x4002u,0,1,1,1, 0xC0012D00,6,2});
+        std::thread([&] { ppc_mem = ram; assert(cp.run(2) == latte::Result::Busy); }).join();
+        std::thread([&] { ppc_mem = ram; assert(cp.run(20) == latte::Result::Idle); }).join();
+        assert(mig_wait1 != 0 && mig_wait2 != 0 && mig_wait2 != mig_wait1);
+#ifdef __linux__
+        if (binding && binding->writes.is_available()) assert(!mig_clean_after);
+#endif
+        draw = {};
+    }
     recorder.finish(true);
 }
 
@@ -12519,7 +12619,7 @@ void lazy_uniform_invalidation() {
 #endif
     for (auto &t : straddle) resources.sample(t);
 #ifdef __linux__
-    if (tracked) assert(binding->writes.scan_count() == straddle_scans + 2);
+    if (tracked) assert(binding->writes.scan_count() == straddle_scans + (binding->writes.is_sync_mode() ? 0u : 2u));
 #endif
     auto expect_solid = [](const std::vector<uint8_t> &pixels, uint32_t w, uint32_t h, std::array<uint8_t,4> c) {
         assert(pixels.size() == size_t(w) * h * 4);
@@ -12622,7 +12722,7 @@ void lazy_uniform_invalidation() {
 #endif
     resources.written(ct);
 #ifdef __linux__
-    if (tracked) assert(binding->writes.scan_count() == claim_scans + 1);
+    if (tracked) assert(binding->writes.scan_count() == claim_scans + (binding->writes.is_sync_mode() ? 0u : 1u));
 #endif
     recorder.finish(true);
 }
@@ -12804,7 +12904,9 @@ void hot_page_disarmament() {
         };
         static uint32_t patch_on_draw_addr = 0, patch_on_draw_val = 0;
         static uint64_t stub_sub = 0, stub_done = 0;
+        static std::vector<uint32_t> *draw_counts = nullptr;
         auto draw_cb = [](latte::Processor &p) {
+            if (draw_counts) draw_counts->push_back(p.last_draw.count);
             if (patch_on_draw_addr && p.last_draw.count == 11) {
                 st32(patch_on_draw_addr,patch_on_draw_val);
                 patch_on_draw_addr = 0;
@@ -12877,10 +12979,14 @@ void hot_page_disarmament() {
         assert(pages.display_list_epoch() == dl_epoch_before);
         assert(cp.display_list_hits() == hits_before + 12);
 
-        // (i) Edit child DL on needs_verify page (bypasses CallIB fast path) -> detected!
+        // (i) Edit child DL on needs_verify page -> invoking compiled parent bypasses CallIB fast path!
         put_words(child_page,{0xC0012D00,15,2});
-        submit_cp(cp,{0xC0023200,child_page,0,child_n});
-        assert(cp.run(20) == latte::Result::Idle && cp.last_draw.count == 15);
+        std::vector<uint32_t> recorded_draws;
+        draw_counts = &recorded_draws;
+        submit_cp(cp,{0xC0023200,parent_page,0,parent_n});
+        assert(cp.run(40) == latte::Result::Idle);
+        draw_counts = nullptr;
+        assert((recorded_draws == std::vector<uint32_t>{11, 15, 22}));
         // (ii) Edit suspended needs_verify parent DL while blocked on WAIT_REG_MEM -> detected on resume!
         constexpr uint32_t wait_mem = 0x02052000;
         const uint32_t wait_child_n = put_words(0x02053000,{0xC0053C00,0x13,(wait_mem) | 2u,0,1,1,1});
@@ -13141,6 +13247,1770 @@ void staged_guest_read() {
 #endif
 }
 
+void tiered_sync_uffd() {
+#ifdef __linux__
+    using namespace gx2::vk;
+    using Dirty = gx2::WriteTracker::Dirty;
+    using WatchKind = gx2::WriteTracker::WatchKind;
+    constexpr uint32_t kPage = gx2::kBlockBytes;
+    const char *env_mode = std::getenv("RECOMP_WRITE_TRACKER");
+    const bool expect_async = env_mode && !std::strcmp(env_mode, "async");
+
+    auto count_vmas = [](uintptr_t start, uintptr_t end) -> size_t {
+        FILE *f = std::fopen("/proc/self/maps", "r");
+        assert(f);
+        size_t n = 0;
+        char line[512];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long a = 0, b = 0;
+            if (std::sscanf(line, "%llx-%llx", &a, &b) == 2 && b > start && a < end) ++n;
+        }
+        std::fclose(f);
+        return n;
+    };
+
+    lookup_window = true;
+    struct ResetWindow { ~ResetWindow() { lookup_window = false; latte::set_current_submission(0); } } reset_window;
+
+    // 1. Mode selection + unpopulated zero-page first write + 0 PAGEMAP_SCAN on cold sync pages.
+    {
+        gx2::GuestPageTable pages;
+        gx2::WriteTracker tracker(ram, &pages);
+        if (!tracker.is_available()) {
+            std::puts("tiered-sync-uffd: write tracking unavailable");
+            return;
+        }
+        if (expect_async) {
+            assert(!tracker.is_sync_mode());
+            assert(tracker.track({0x02010000, kPage}, nullptr, WatchKind::Target));
+            ram[0x02010000] = 0x5A;
+            assert(tracker.written({0x02010000, kPage}) == Dirty::Image);
+            tracker.untrack({0x02010000, kPage}, WatchKind::Target);
+            return;
+        }
+        assert(tracker.is_sync_mode());
+        tracker.register_arenas();
+        const uintptr_t arena_start = uintptr_t(ram) + 0x02000000u;
+        const uintptr_t arena_end = arena_start + (2u << 20);
+        assert(count_vmas(arena_start, arena_end) == 1);
+
+        // Freshly mmapped, never-touched page inside 2 MiB slab tests UFFD_FEATURE_WP_UNPOPULATED.
+        constexpr uint32_t unpop_addr = 0x021E0000;
+        assert(tracker.track({unpop_addr, kPage}, nullptr, WatchKind::Target));
+        assert(tracker.scan_count() == 0);
+        const uint64_t f0 = tracker.sync_fault_count();
+        ram[unpop_addr + 7] = 0x42;
+        assert(tracker.sync_fault_count() == f0 + 1);
+        assert(tracker.written({unpop_addr, kPage}) == Dirty::Image);
+        assert(tracker.scan_count() == 0);
+        assert(tracker.written({unpop_addr, kPage}) == Dirty::Clean);
+        ram[unpop_addr + 7] = 0x43;
+        assert(tracker.sync_fault_count() == f0 + 2);
+        assert(tracker.written({unpop_addr, kPage}) == Dirty::Image);
+        assert(tracker.scan_count() == 0);
+
+        // 2. Duplicate concurrent faults from 4 threads on the same page.
+        constexpr uint32_t race_addr = 0x021D0000;
+        assert(tracker.track({race_addr, kPage}, nullptr, WatchKind::Target));
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::array<std::thread, 4> writers;
+        for (int t = 0; t < 4; ++t) {
+            writers[t] = std::thread([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) {}
+                for (int r = 0; r < 16; ++r) ram[race_addr + t * 64 + r] = uint8_t(0xA0 + t);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) {}
+        go.store(true, std::memory_order_release);
+        for (auto &w : writers) w.join();
+        for (int t = 0; t < 4; ++t) assert(ram[race_addr + t * 64] == uint8_t(0xA0 + t));
+        assert(tracker.written({race_addr, kPage}) == Dirty::Image);
+        assert(tracker.written({race_addr, kPage}) == Dirty::Clean);
+        tracker.untrack({race_addr, kPage}, WatchKind::Target);
+
+        // 3. Explicit unprotect() on cold Sync pages reports dirty without inflating fault_frames / demoting.
+        constexpr uint32_t unprot_addr = 0x021C0000;
+        assert(tracker.track({unprot_addr, 4 * kPage}, nullptr, WatchKind::Target));
+        for (int f = 1; f <= 5; ++f) {
+            tracker.set_frame(uint64_t(f));
+            const uint64_t sf_before = tracker.sync_fault_count();
+            assert(tracker.unprotect({unprot_addr, 4 * kPage}));
+            std::memset(ram + unprot_addr, uint8_t(f), 4 * kPage);
+            assert(tracker.sync_fault_count() == sf_before);
+            assert(tracker.written({unprot_addr, 4 * kPage}) == Dirty::Image);
+            assert(tracker.written({unprot_addr, 4 * kPage}) == Dirty::Clean);
+        }
+        assert(tracker.hot_async_page_count() == 0);
+        tracker.untrack({unprot_addr, 4 * kPage}, WatchKind::Target);
+
+        // 4. Hot target demotion uffd_sync -> uffd_async after >= 3 fault frames, same-byte 0x77->0x77 detection,
+        //    neighbor isolation, mixed-tier unprotect(), and VMA coalescing back to 1 VMA on untrack.
+        constexpr uint32_t hot_addr = 0x02180000, cold_neighbor = 0x02181000;
+        assert(tracker.track({hot_addr, kPage}, nullptr, WatchKind::Target));
+        assert(tracker.track({cold_neighbor, kPage}, nullptr, WatchKind::Target));
+        for (int f = 1; f <= 3; ++f) {
+            tracker.set_frame(uint64_t(10 + f));
+            ram[hot_addr] = uint8_t(0x70 + f);
+            assert(tracker.written({hot_addr, kPage}) == Dirty::Image);
+        }
+        assert(tracker.hot_async_page_count() == 1);
+        // Same-byte 0x77 -> 0x77 rewrites on demoted hot target must incur 0 sync faults and still bump page_epoch!
+        ram[hot_addr] = 0x77;
+        assert(tracker.written({hot_addr, kPage}) == Dirty::Image);
+        const uint64_t sf_steady = tracker.sync_fault_count();
+        for (int f = 0; f < 6; ++f) {
+            tracker.set_frame(uint64_t(20 + f));
+            const uint64_t ep_before = tracker.current_epoch();
+            ram[hot_addr] = 0x77;
+            assert(tracker.written({hot_addr, kPage}) == Dirty::Image);
+            assert(tracker.page_epoch(hot_addr) > ep_before);
+        }
+        assert(tracker.sync_fault_count() == sf_steady);
+        // Neighbor page must still be in uffd_sync and trigger a sync fault.
+        ram[cold_neighbor] = 0x99;
+        assert(tracker.sync_fault_count() == sf_steady + 1);
+        assert(tracker.written({cold_neighbor, kPage}) == Dirty::Image);
+        assert(tracker.hot_async_page_count() == 1);
+        // Mixed-tier unprotect spanning both hot_addr (Async) and cold_neighbor (Sync).
+        const uint64_t sf_mix = tracker.sync_fault_count();
+        assert(tracker.unprotect({hot_addr, 2 * kPage}));
+        std::memset(ram + hot_addr, 0x55, 2 * kPage);
+        assert(tracker.sync_fault_count() == sf_mix);
+        assert(tracker.written({hot_addr, 2 * kPage}) == Dirty::Image);
+        assert(tracker.written({hot_addr, 2 * kPage}) == Dirty::Clean);
+        // Untracking a hot Target while a surviving Texture shares the page migrates back to Sync
+        // and records a handoff epoch so the surviving Texture never misses a concurrent write.
+        uint64_t tex_seen = 0;
+        assert(tracker.track({hot_addr, kPage}, &tex_seen, WatchKind::Texture));
+        ram[hot_addr] = 0xAB;
+        tracker.untrack({hot_addr, kPage}, WatchKind::Target);
+        assert(tracker.hot_async_page_count() == 0);
+        assert(tracker.written({hot_addr, kPage}, &tex_seen) == Dirty::Image);
+        tracker.untrack({hot_addr, kPage}, WatchKind::Texture);
+        tracker.untrack({cold_neighbor, kPage}, WatchKind::Target);
+        tracker.untrack({unpop_addr, kPage}, WatchKind::Target);
+        assert(tracker.hot_async_page_count() == 0);
+        assert(count_vmas(arena_start, arena_end) == 1);
+
+        // 5. Non-target sequential fault-around (StaticGeom) with hard boundary stop at Target and DisplayList,
+        //    and dirty-epoch accounting for EVERY unprotected page.
+        constexpr uint32_t seq_pages = 128;
+        constexpr uint32_t seq_base = 0x02040000;
+        constexpr uint32_t target_guard = seq_base + seq_pages * kPage;
+        constexpr uint32_t dl_guard = target_guard + kPage;
+        assert(tracker.track({seq_base, seq_pages * kPage}, nullptr, WatchKind::StaticGeom));
+        pages.add_flag_range(seq_base, seq_pages * kPage, gx2::PageKind::StaticGeom);
+        assert(tracker.track({target_guard, kPage}, nullptr, WatchKind::Target));
+        assert(tracker.track({dl_guard, kPage}, nullptr, WatchKind::DisplayList));
+        tracker.set_frame(40);
+        const uint64_t sf_seq0 = tracker.sync_fault_count();
+        const uint64_t fa_seq0 = tracker.fault_around_pages();
+        const uint64_t ep_seq0 = tracker.current_epoch();
+        for (uint32_t i = 0; i < seq_pages; ++i) ram[seq_base + i * kPage] = uint8_t(i + 1);
+        const uint64_t sf_seq_delta = tracker.sync_fault_count() - sf_seq0;
+        const uint64_t fa_seq_delta = tracker.fault_around_pages() - fa_seq0;
+        assert(sf_seq_delta <= 16);
+        assert(fa_seq_delta >= 100);
+        assert(tracker.sync_tracked_static_pages());
+        for (uint32_t i = 0; i < seq_pages; ++i) {
+            const uint32_t a = seq_base + i * kPage;
+            assert(tracker.page_epoch(a) > ep_seq0);
+            assert(pages.page_dirty_epoch(a) > ep_seq0);
+        }
+        // Adjacent Target and DisplayList guard pages MUST remain armed and clean!
+        assert(tracker.written({target_guard, kPage}) == Dirty::Clean);
+        assert(tracker.written({dl_guard, kPage}) == Dirty::Clean);
+        const uint64_t sf_guard = tracker.sync_fault_count();
+        ram[target_guard] = 0xEE;
+        assert(tracker.sync_fault_count() == sf_guard + 1);
+        assert(tracker.written({target_guard, kPage}) == Dirty::Image);
+        ram[dl_guard] = 0xDD;
+        assert(tracker.sync_fault_count() == sf_guard + 2);
+        assert(tracker.written({dl_guard, kPage}) == Dirty::Image);
+        pages.remove_flag_range(seq_base, seq_pages * kPage, gx2::PageKind::StaticGeom);
+        tracker.untrack({seq_base, seq_pages * kPage}, WatchKind::StaticGeom);
+        tracker.untrack({target_guard, kPage}, WatchKind::Target);
+        tracker.untrack({dl_guard, kPage}, WatchKind::DisplayList);
+
+        // 6. Clean idempotent close() teardown under active concurrent writer threads.
+        constexpr uint32_t close_base = 0x02100000;
+        constexpr uint32_t close_pages = 64;
+        assert(tracker.track({close_base, close_pages * kPage}, nullptr, WatchKind::Target));
+        std::atomic<bool> stop_writers{false};
+        std::array<std::thread, 4> hammer;
+        for (int t = 0; t < 4; ++t) {
+            hammer[t] = std::thread([&, t] {
+                uint32_t idx = uint32_t(t) * 16;
+                while (!stop_writers.load(std::memory_order_relaxed)) {
+                    ram[close_base + (idx % close_pages) * kPage + t] ^= 1;
+                    ++idx;
+                }
+            });
+        }
+        for (int i = 0; i < 8; ++i) {
+            tracker.written({close_base, close_pages * kPage});
+            std::this_thread::yield();
+        }
+        tracker.close();
+        tracker.close(); // idempotent
+        assert(!tracker.is_available() && !tracker.is_sync_mode());
+        stop_writers.store(true, std::memory_order_relaxed);
+        for (auto &w : hammer) w.join();
+    }
+
+    // 7. End-to-end Resources test: fault-around StaticGeom upload detects edit on page 100 (non-faulting page)
+    //    and hot Target preserves 40da95d depth-clear-submission-order same-byte rewrite after Async demotion.
+    {
+        auto &device = display::open_vulkan().device;
+        Recorder recorder(device);
+        Resources resources(device, recorder, ram);
+        std::recursive_mutex lock;
+        auto binding = resources.display_list_tracker(lock).lock();
+        assert(binding && binding->writes.is_sync_mode());
+
+        // 7a. 128-page StaticGeom sequential overwrite: edit on page 100 must NOT reuse stale geometry.
+        constexpr uint32_t vb_base = 0x02040000;
+        constexpr uint32_t vb_size = 128 * kPage;
+        std::memset(MEM(vb_base), 0x11, vb_size);
+        constexpr GeometryKey vb_key{vb_base, vb_size};
+        resources.begin_batch();
+        const auto s0 = resources.geometry_data(vb_key, std::as_bytes(std::span(MEM(vb_base), vb_size)));
+        assert(s0.buffer);
+        recorder.finish(true);
+
+        resources.next_frame();
+        // Write pages 0..99 with unchanged byte 0x11 (triggers fault-around over page 100), then edit page 100!
+        for (uint32_t i = 0; i < 100; ++i) MEM(vb_base + i * kPage)[0] = 0x11;
+        MEM(vb_base + 100 * kPage)[0] = 0x99;
+        resources.begin_batch();
+        const auto s1 = resources.geometry_data(vb_key, std::as_bytes(std::span(MEM(vb_base), vb_size)));
+        assert(s1.address != s0.address);
+        recorder.finish(true);
+
+        // 7b. Hot Target demoted to uffd_async preserves full 40da95d depth-clear-submission-order for 0x77 -> 0x77.
+        constexpr uint32_t target_addr = 0x021A0000, word = 0x3d3d3d3d, cpu = target_addr + 0x100;
+        const auto depth = fixture_surface(target_addr, 0x0e);
+        const auto dspan = Resources::depth_word_span(depth, 0);
+        auto clear_depth = [&](uint32_t value) {
+            resources.depth_words_written(depth, value, 0, resources.fill_depth_words(depth, dspan, value));
+        };
+        auto expect_depth = [&](bool kept) {
+            for (uint32_t a = target_addr; a < target_addr + dspan.size; ++a)
+                assert(MEM(a)[0] == (kept && a >= cpu && a < cpu + 8 ? 0x77 : 0x3d));
+        };
+        std::memset(MEM(target_addr), 0x00, dspan.size);
+        resources.depth(depth);
+        resources.written(depth, 0, 0, true);
+        // Fault target_addr across 3 frames so page 0 demotes to uffd_async.
+        for (int f = 0; f < 3; ++f) {
+            resources.next_frame();
+            MEM(target_addr)[0] = uint8_t(0x10 + f);
+            latte::set_current_submission(uint64_t(500 + f));
+            resources.submission_draw();
+        }
+        assert(binding->writes.hot_async_page_count() >= 1);
+        // Pre-submission write of 0x77 is overwritten by submission's depth clear; mid-submission
+        // same-byte 0x77 rewrite (0 sync faults!) survives depth clear AND store_surface.
+        std::fill_n(MEM(cpu), 8, uint8_t(0x77));
+        latte::set_current_submission(600);
+        resources.submission_draw();
+        const uint64_t sf_sub = binding->writes.sync_fault_count();
+        clear_depth(word);
+        expect_depth(false);
+        resources.written(depth, 0, 0, true);
+        std::fill_n(MEM(cpu), 8, uint8_t(0x77)); // same-byte rewrite during stall!
+        clear_depth(word);
+        expect_depth(true);
+        resources.written(depth, 0, 0, true);
+        resources.store_surface(depth);
+        expect_depth(true);
+        assert(binding->writes.sync_fault_count() == sf_sub);
+
+        // 7c. Permanent rearm failure during submission_draw(): pre-submission CPU writes MUST be
+        //     overwritten by the submission's clear/store (never falsely preserved), while
+        //     post-submission CPU writes ARE preserved across fill_depth_words / store_surface.
+        constexpr uint32_t fail_addr = 0x021B0000, fail_cpu = fail_addr + 0x100;
+        const auto fail_depth = fixture_surface(fail_addr, 0x0e);
+        const auto fail_span = Resources::depth_word_span(fail_depth, 0);
+        std::memset(MEM(fail_addr), 0x00, fail_span.size);
+        latte::set_current_submission(0);
+        resources.depth(fail_depth);
+        resources.written(fail_depth, 0, 0, true);
+        MEM(fail_addr)[0] = 0x22; // pre-submission write: triggers fault before submission_draw
+        static uint64_t s_fail_rearm_start = 0;
+        static uint64_t s_fail_rearm_end = 0;
+        s_fail_rearm_start = uint64_t(ram) + fail_addr;
+        s_fail_rearm_end = s_fail_rearm_start + fail_span.size;
+        binding->writes.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+            if (req == UFFDIO_WRITEPROTECT) {
+                const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                if ((wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) &&
+                    wp->range.start < s_fail_rearm_end &&
+                    wp->range.start + wp->range.len > s_fail_rearm_start) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        });
+        // (i) With no post-submission CPU write, pre-submission 0x22 must be overwritten to 0x3d.
+        latte::set_current_submission(700);
+        resources.submission_draw(); // rearm fails -> broken submission snapshot captures 0x22
+        resources.depth_words_written(fail_depth, word, 0, resources.fill_depth_words(fail_depth, fail_span, word));
+        assert(MEM(fail_addr)[0] == 0x3d);
+        resources.store_surface(fail_depth);
+        assert(MEM(fail_addr)[0] == 0x3d);
+
+        // (ii) With both pre-submission 0x22 and post-submission 0x77, 0x22 is overwritten and 0x77 survives.
+        MEM(fail_addr)[0] = 0x22;
+        latte::set_current_submission(701);
+        resources.submission_draw(); // still broken -> snapshot captures 0x22
+        std::fill_n(MEM(fail_cpu), 8, uint8_t(0x77)); // written after submission boundary while broken
+        resources.depth_words_written(fail_depth, word, 0, resources.fill_depth_words(fail_depth, fail_span, word));
+        resources.store_surface(fail_depth);
+        assert(MEM(fail_addr)[0] == 0x3d);
+        for (uint32_t a = fail_cpu; a < fail_cpu + 8; ++a) assert(MEM(a)[0] == 0x77);
+        binding->writes.set_test_ioctl(nullptr);
+        bool recovered = false;
+        binding->writes.written(fail_span, nullptr, &recovered);
+        assert(recovered);
+
+        // 7d. Failed PAGEMAP_SCAN on a demoted hot-async target during submission_draw() marks the
+        //     page broken so submission_draw() snapshots it: pre-submission 0x22 is overwritten to
+        //     0x3d while post-submission 0x77 survives fill_depth_words and store_surface.
+        static uint64_t s_fail_scan_start = 0, s_fail_scan_end = 0;
+        s_fail_scan_start = uint64_t(ram) + target_addr;
+        s_fail_scan_end = s_fail_scan_start + dspan.size;
+        MEM(target_addr)[0] = 0x22;
+        binding->writes.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+            if (req == PAGEMAP_SCAN) {
+                const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                if (sc->start < s_fail_scan_end && sc->end > s_fail_scan_start) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        });
+        latte::set_current_submission(710);
+        resources.submission_draw(); // PAGEMAP_SCAN on hot_async target_addr fails -> marks kBrokenAsync -> snapshots 0x22
+        assert(binding->writes.is_page_broken(target_addr / kPage));
+        std::fill_n(MEM(cpu), 8, uint8_t(0x88));
+        clear_depth(word);
+        resources.store_surface(depth);
+        assert(MEM(target_addr)[0] == 0x3d);
+        for (uint32_t a = cpu; a < cpu + 8; ++a) assert(MEM(a)[0] == 0x88);
+        binding->writes.set_test_ioctl(nullptr);
+        recovered = false;
+        binding->writes.written(dspan, nullptr, &recovered);
+        assert(recovered);
+        assert(!binding->writes.is_page_broken(target_addr / kPage));
+
+        // 7e. Healthy submission_draw() followed by failed PAGEMAP_SCAN inside cpu_writes_after_gpu():
+        //     (i) With valid baseline (no pre-submission write), post-submission 0x99 is preserved
+        //         even though page_epoch did not advance past submission_draw().
+        //     (ii) With pre-submission 0x22 (clears baseline_valid at submission_draw()) and NO
+        //          post-submission write, pre-submission 0x22 is NOT falsely preserved.
+        latte::set_current_submission(0);
+        clear_depth(word); // establish clean 0x3d baseline BEFORE submission 711
+        resources.written(depth, 0, 0, true);
+        recovered = false;
+        binding->writes.written(dspan, nullptr, &recovered);
+        assert(recovered);
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 1);
+        latte::set_current_submission(711);
+        resources.submission_draw();
+        const uint64_t ep_at_711 = binding->writes.page_epoch(target_addr);
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 1);
+        std::fill_n(MEM(cpu), 8, uint8_t(0x99));
+        binding->writes.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+            if (req == PAGEMAP_SCAN) {
+                const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                if (sc->start < s_fail_scan_end && sc->end > s_fail_scan_start) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        });
+        assert(binding->writes.page_epoch(target_addr) == ep_at_711);
+        clear_depth(word);
+        resources.store_surface(depth);
+        for (uint32_t a = cpu; a < cpu + 8; ++a) assert(MEM(a)[0] == 0x99);
+        binding->writes.set_test_ioctl(nullptr);
+        recovered = false;
+        binding->writes.written(dspan, nullptr, &recovered);
+        assert(recovered);
+
+        // (ii) Pre-submission 0x22 + healthy submission 712 + failed PAGEMAP_SCAN -> 0x22 overwritten to 0x3d.
+        latte::set_current_submission(0);
+        clear_depth(word);
+        resources.written(depth, 0, 0, true);
+        MEM(target_addr)[0] = 0x22;
+        latte::set_current_submission(712);
+        resources.submission_draw();
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 0);
+        auto fail_target_scan = [](int fd, unsigned long req, void *arg) -> int {
+            if (req == PAGEMAP_SCAN) {
+                const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                if (sc->start < s_fail_scan_end && sc->end > s_fail_scan_start) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        };
+        binding->writes.set_test_ioctl(fail_target_scan);
+        clear_depth(word);
+        resources.store_surface(depth);
+        assert(MEM(target_addr)[0] == 0x3d);
+        binding->writes.set_test_ioctl(nullptr);
+        recovered = false;
+        binding->writes.written(dspan, nullptr, &recovered);
+        assert(recovered);
+
+        // (iii) Intervening failed scan between healthy submission 713 and clear_depth must not
+        //       fabricate a post-submission write epoch via recovery and falsely preserve 0x22.
+        latte::set_current_submission(0);
+        clear_depth(word);
+        resources.written(depth, 0, 0, true);
+        MEM(target_addr)[0] = 0x22;
+        latte::set_current_submission(713);
+        resources.submission_draw();
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 0);
+        const uint64_t obs_at_713 = binding->writes.observed_page_epoch(target_addr);
+        binding->writes.set_test_ioctl(fail_target_scan);
+        bool failed_mid = true;
+        binding->writes.written(dspan, nullptr, &failed_mid);
+        assert(!failed_mid);
+        assert(binding->writes.is_page_broken(target_addr / kPage));
+        clear_depth(word);
+        resources.store_surface(depth);
+        assert(binding->writes.observed_page_epoch(target_addr) == obs_at_713);
+        assert(MEM(target_addr)[0] == 0x3d);
+        binding->writes.set_test_ioctl(nullptr);
+        recovered = false;
+        binding->writes.written(dspan, nullptr, &recovered);
+        assert(recovered);
+        assert(!binding->writes.is_page_broken(target_addr / kPage));
+
+        // (iv) Transient scan failure ending before clear_depth:
+        //      (a) Clean page recovers without advancing observed_page_epoch (0x22 overwritten).
+        //      (b) Genuine post-submission 0x99 is still observed on recovery and preserved.
+        latte::set_current_submission(0);
+        clear_depth(word);
+        resources.written(depth, 0, 0, true);
+        MEM(target_addr)[0] = 0x22;
+        latte::set_current_submission(714);
+        resources.submission_draw();
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 0);
+        binding->writes.set_test_ioctl(fail_target_scan);
+        failed_mid = true;
+        binding->writes.written(dspan, nullptr, &failed_mid);
+        assert(!failed_mid);
+        assert(binding->writes.is_page_broken(target_addr / kPage));
+        binding->writes.set_test_ioctl(nullptr);
+        clear_depth(word);
+        resources.store_surface(depth);
+        assert(!binding->writes.is_page_broken(target_addr / kPage));
+        assert(MEM(target_addr)[0] == 0x3d);
+
+        latte::set_current_submission(0);
+        clear_depth(word);
+        resources.written(depth, 0, 0, true);
+        MEM(target_addr)[0] = 0x22;
+        latte::set_current_submission(715);
+        resources.submission_draw();
+        assert(binding->writes.baseline_pages()[target_addr / kPage] == 0);
+        std::fill_n(MEM(cpu), 8, uint8_t(0x99));
+        binding->writes.set_test_ioctl(fail_target_scan);
+        failed_mid = true;
+        binding->writes.written(dspan, nullptr, &failed_mid);
+        assert(!failed_mid);
+        assert(binding->writes.is_page_broken(target_addr / kPage));
+        binding->writes.set_test_ioctl(nullptr);
+        clear_depth(word);
+        resources.store_surface(depth);
+        assert(!binding->writes.is_page_broken(target_addr / kPage));
+        for (uint32_t a = cpu; a < cpu + 8; ++a) assert(MEM(a)[0] == 0x99);
+
+        // (v) Cold sync target with pre-submission 0x22 (invalidating baseline_valid) followed by
+        //     post-submission 0x99 whose worker WP-clear fails and emergency-unregisters: recovery
+        //     must preserve the genuine pending fault as observed=true so 0x99 survives clear_depth.
+        {
+            constexpr uint32_t cold_addr = 0x021C0000, cold_cpu = cold_addr + 0x100;
+            const auto cold_depth = fixture_surface(cold_addr, 0x0e);
+            const auto cold_span = Resources::depth_word_span(cold_depth, 0);
+            std::memset(MEM(cold_addr), 0x00, cold_span.size);
+            auto clear_cold = [&](uint32_t w) {
+                resources.depth_words_written(cold_depth, w, 0,
+                                              resources.fill_depth_words(cold_depth, cold_span, w));
+            };
+            latte::set_current_submission(0);
+            resources.depth(cold_depth);
+            clear_cold(word);
+            resources.written(cold_depth, 0, 0, true);
+            MEM(cold_addr)[0] = 0x22;
+            latte::set_current_submission(716);
+            resources.submission_draw();
+            assert(binding->writes.baseline_pages()[cold_addr / kPage] == 0);
+
+            static uint64_t s_cold_fail_addr = 0;
+            static std::atomic<bool> s_cold_unreg_done{false};
+            s_cold_fail_addr = uint64_t(ram) + cold_addr;
+            s_cold_unreg_done.store(false, std::memory_order_release);
+            binding->writes.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                if (req == UFFDIO_WRITEPROTECT) {
+                    const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                    if (wp->mode == 0 &&
+                        wp->range.start <= s_cold_fail_addr &&
+                        wp->range.start + wp->range.len > s_cold_fail_addr) {
+                        errno = EIO;
+                        return -1;
+                    }
+                }
+                const int rc = ::ioctl(fd, req, arg);
+                if (req == UFFDIO_UNREGISTER && rc == 0) {
+                    const auto *r = static_cast<const uffdio_range *>(arg);
+                    if (r->start <= s_cold_fail_addr && r->start + r->len > s_cold_fail_addr)
+                        s_cold_unreg_done.store(true, std::memory_order_release);
+                }
+                return rc;
+            });
+            std::fill_n(MEM(cold_cpu), 8, uint8_t(0x99));
+            assert(s_cold_unreg_done.load(std::memory_order_acquire));
+            binding->writes.set_test_ioctl(nullptr);
+            clear_cold(word);
+            resources.store_surface(cold_depth);
+            assert(!binding->writes.is_page_broken(cold_addr / kPage));
+            for (uint32_t a = cold_cpu; a < cold_cpu + 8; ++a) assert(MEM(a)[0] == 0x99);
+        }
+        latte::set_current_submission(0);
+        recorder.finish(true);
+    }
+
+    // 7f. Failed explicit unprotect() with no subsequent write must not fabricate an observed epoch,
+    //     and windowed fault_frames + coalesced PAGE_IS_WPALLOWED async scanning work cleanly.
+    {
+        gx2::GuestPageTable pt;
+        gx2::WriteTracker tr(ram, &pt);
+        if (tr.is_sync_mode()) {
+            // (i) Failed explicit unprotect() with no subsequent write.
+            constexpr uint32_t u_addr = 0x021E0000;
+            const gx2::TextureSpan u_span{u_addr, kPage};
+            uint64_t seen = 0;
+            assert(tr.track(u_span, &seen, gx2::WriteTracker::WatchKind::Target));
+            MEM(u_addr)[0] = 0x11;
+            bool ok = false;
+            assert(tr.written(u_span, &seen, &ok) != gx2::WriteTracker::Dirty::Clean);
+            assert(ok);
+            assert(tr.baseline_pages()[u_addr / kPage] == 0);
+            const uint64_t obs_before = tr.observed_page_epoch(u_addr);
+
+            static uint64_t s_u_addr = 0;
+            s_u_addr = uint64_t(ram) + u_addr;
+            tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                if (req == UFFDIO_WRITEPROTECT) {
+                    const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                    if (wp->mode == 0 &&
+                        wp->range.start <= s_u_addr && wp->range.start + wp->range.len > s_u_addr) {
+                        errno = EIO;
+                        return -1;
+                    }
+                }
+                return ::ioctl(fd, req, arg);
+            });
+            assert(!tr.unprotect(u_span));
+            tr.set_test_ioctl(nullptr);
+            ok = false;
+            tr.written(u_span, nullptr, &ok);
+            assert(ok);
+            assert(tr.observed_page_epoch(u_addr) == obs_before);
+            tr.untrack(u_span, gx2::WriteTracker::WatchKind::Target);
+
+            // (ii) Windowed fault_frames and coalesced PAGE_IS_WPALLOWED async scanning:
+            //      - Distant faults (> 32 frames apart) never demote a cold target page to async.
+            //      - Across [Async0, DisarmedSync1, ArmedSync2, Async3], one coalesced PAGEMAP_SCAN
+            //        detects both async writes, leaves DisarmedSync1 writable (no sync fault), leaves
+            //        ArmedSync2 armed (triggers sync fault on write), and marks both async pages
+            //        broken if PAGEMAP_SCAN fails.
+            constexpr uint32_t sparse_addr = 0x021E2000;
+            constexpr uint32_t layout_base = 0x021E4000;
+            const gx2::TextureSpan s_span{sparse_addr, kPage};
+            const gx2::TextureSpan p0{layout_base, kPage};
+            const gx2::TextureSpan p1{layout_base + kPage, kPage};
+            const gx2::TextureSpan p2{layout_base + 2 * kPage, kPage};
+            const gx2::TextureSpan p3{layout_base + 3 * kPage, kPage};
+            const gx2::TextureSpan all4{layout_base, 4 * kPage};
+            assert(tr.track(s_span, &seen, gx2::WriteTracker::WatchKind::Target));
+            assert(tr.track(p0, &seen, gx2::WriteTracker::WatchKind::Target));
+            assert(tr.track(p1, &seen, gx2::WriteTracker::WatchKind::StaticGeom));
+            assert(tr.track(p2, &seen, gx2::WriteTracker::WatchKind::Target));
+            assert(tr.track(p3, &seen, gx2::WriteTracker::WatchKind::Target));
+            for (uint64_t fr : {uint64_t(1), uint64_t(100), uint64_t(200)}) {
+                tr.set_frame(fr);
+                MEM(sparse_addr)[0] ^= 1;
+                ok = false;
+                assert(tr.written(s_span, nullptr, &ok) != gx2::WriteTracker::Dirty::Clean && ok);
+            }
+            assert(tr.hot_async_page_count() == 0);
+
+            // Disarm StaticGeom p1 in 2 frames; demote Target p0 and p3 to async in 3 frames.
+            for (uint64_t fr : {uint64_t(301), uint64_t(302), uint64_t(303)}) {
+                tr.set_frame(fr);
+                MEM(p0.addr)[0] ^= 1;
+                if (fr <= 302) MEM(p1.addr)[0] ^= 1;
+                MEM(p3.addr)[0] ^= 1;
+                bool ok0 = false, ok1 = false, ok3 = false;
+                assert(tr.written(p0, nullptr, &ok0) != gx2::WriteTracker::Dirty::Clean && ok0);
+                if (fr <= 302) assert(tr.written(p1, nullptr, &ok1) != gx2::WriteTracker::Dirty::Clean && ok1);
+                assert(tr.written(p3, nullptr, &ok3) != gx2::WriteTracker::Dirty::Clean && ok3);
+            }
+            assert(tr.hot_async_page_count() == 2);
+            assert(tr.is_hot_disarmed(p1.addr / kPage));
+
+            // Write both async pages p0 and p3, scan all4: must use exactly 1 PAGEMAP_SCAN ioctl,
+            // observe both p0 and p3, and not re-arm disarmed p1 or unprotect armed p2.
+            const uint64_t ep0_before = tr.observed_page_epoch(p0.addr);
+            const uint64_t ep3_before = tr.observed_page_epoch(p3.addr);
+            const uint64_t scans_before = tr.scan_count();
+            MEM(p0.addr)[0] ^= 1;
+            MEM(p3.addr)[0] ^= 1;
+            ok = false;
+            assert(tr.written(all4, nullptr, &ok) != gx2::WriteTracker::Dirty::Clean && ok);
+            assert(tr.scan_count() == scans_before + 1);
+            assert(tr.observed_page_epoch(p0.addr) > ep0_before);
+            assert(tr.observed_page_epoch(p3.addr) > ep3_before);
+
+            // p1 must still be disarmed (0 sync faults on write), while p2 must still be armed (+1 sync fault).
+            const uint64_t sf_mid = tr.sync_fault_count();
+            MEM(p1.addr)[0] ^= 1;
+            assert(tr.sync_fault_count() == sf_mid);
+            MEM(p2.addr)[0] ^= 1;
+            assert(tr.sync_fault_count() == sf_mid + 1);
+            ok = false;
+            assert(tr.written(p2, nullptr, &ok) != gx2::WriteTracker::Dirty::Clean && ok);
+
+            // Failure on coalesced scan must mark BOTH async pages p0 and p3 broken (leaving p2 healthy).
+            static uint64_t s_coal_start = 0, s_coal_end = 0;
+            s_coal_start = uint64_t(ram) + layout_base;
+            s_coal_end = s_coal_start + 4 * kPage;
+            tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                if (req == PAGEMAP_SCAN) {
+                    const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                    if (sc->start < s_coal_end && sc->end > s_coal_start) {
+                        errno = ENOMEM;
+                        return -1;
+                    }
+                }
+                return ::ioctl(fd, req, arg);
+            });
+            ok = true;
+            tr.written(all4, nullptr, &ok);
+            assert(!ok);
+            assert(tr.is_page_broken(p0.addr / kPage));
+            assert(!tr.is_page_broken(p2.addr / kPage));
+            assert(tr.is_page_broken(p3.addr / kPage));
+            tr.set_test_ioctl(nullptr);
+            ok = false;
+            tr.written(all4, nullptr, &ok);
+            assert(ok);
+            assert(!tr.is_page_broken(p0.addr / kPage));
+            assert(!tr.is_page_broken(p3.addr / kPage));
+
+            tr.untrack(s_span, gx2::WriteTracker::WatchKind::Target);
+            tr.untrack(p0, gx2::WriteTracker::WatchKind::Target);
+            tr.untrack(p1, gx2::WriteTracker::WatchKind::StaticGeom);
+            tr.untrack(p2, gx2::WriteTracker::WatchKind::Target);
+            tr.untrack(p3, gx2::WriteTracker::WatchKind::Target);
+
+            // (iii) Coalesced refresh_tracked_pages() ownership isolation:
+            //       Coalesces across registered arena slabs, but must NOT coalesce across slabs
+            //       outside registered_slabs where another tracker owns an intervening async page.
+            {
+                gx2::GuestPageTable pt_a, pt_b;
+                gx2::WriteTracker tr_a(ram, &pt_a), tr_b(ram, &pt_b);
+                assert(tr_a.is_sync_mode() && tr_b.is_sync_mode());
+                tr_a.register_arenas(); // registers [0x02000000, 0x02200000)
+                auto demote_async = [](gx2::WriteTracker &t, uint32_t addr, uint64_t base_frame) {
+                    uint64_t s = 0;
+                    const gx2::TextureSpan sp{addr, kPage};
+                    assert(t.track(sp, &s, gx2::WriteTracker::WatchKind::Target));
+                    for (uint64_t i = 0; i < 3; ++i) {
+                        t.set_frame(base_frame + i);
+                        MEM(addr)[0] ^= 1;
+                        bool scan_ok = false;
+                        assert(t.written(sp, &s, &scan_ok) != gx2::WriteTracker::Dirty::Clean && scan_ok);
+                    }
+                };
+
+                // Inside registered arena: two disjoint async pages around a sync page coalesce to 1 scan.
+                constexpr uint32_t in_a0 = 0x021E8000, in_a1 = 0x021EA000;
+                demote_async(tr_a, in_a0, 400);
+                demote_async(tr_a, in_a1, 400);
+                MEM(in_a0)[0] ^= 1;
+                MEM(in_a1)[0] ^= 1;
+                const uint64_t in_scans = tr_a.scan_count();
+                const uint64_t in_ep0 = tr_a.observed_page_epoch(in_a0);
+                const uint64_t in_ep1 = tr_a.observed_page_epoch(in_a1);
+                const gx2::GuestPageTable::PageRange in_ranges[] = {
+                    {in_a0, in_a0 + kPage}, {in_a1, in_a1 + kPage},
+                };
+                assert(tr_a.refresh_tracked_pages(in_ranges));
+                assert(tr_a.scan_count() == in_scans + 1);
+                assert(tr_a.observed_page_epoch(in_a0) > in_ep0);
+                assert(tr_a.observed_page_epoch(in_a1) > in_ep1);
+
+                // Outside registered arena (0x02210000+): tr_b owns the intervening async page ext_b.
+                // tr_a's refresh must not coalesce across ext_b or steal tr_b's dirty state.
+                constexpr uint32_t ext_a0 = 0x02210000, ext_b = 0x02211000, ext_a1 = 0x02212000;
+                demote_async(tr_a, ext_a0, 410);
+                demote_async(tr_a, ext_a1, 410);
+                demote_async(tr_b, ext_b, 410);
+                bool ok_b = false;
+                assert(tr_b.written({ext_b, kPage}, nullptr, &ok_b) == gx2::WriteTracker::Dirty::Clean && ok_b);
+                MEM(ext_a0)[0] ^= 1;
+                MEM(ext_b)[0] ^= 1;
+                MEM(ext_a1)[0] ^= 1;
+                const uint64_t ext_scans = tr_a.scan_count();
+                const uint64_t ext_ep0 = tr_a.observed_page_epoch(ext_a0);
+                const uint64_t ext_ep1 = tr_a.observed_page_epoch(ext_a1);
+                const uint64_t b_ep = tr_b.observed_page_epoch(ext_b);
+                const gx2::GuestPageTable::PageRange ext_ranges[] = {
+                    {ext_a0, ext_a0 + kPage}, {ext_a1, ext_a1 + kPage},
+                };
+                assert(tr_a.refresh_tracked_pages(ext_ranges));
+                assert(tr_a.scan_count() == ext_scans + 2);
+                assert(tr_a.observed_page_epoch(ext_a0) > ext_ep0);
+                assert(tr_a.observed_page_epoch(ext_a1) > ext_ep1);
+                ok_b = false;
+                assert(tr_b.written({ext_b, kPage}, nullptr, &ok_b) == gx2::WriteTracker::Dirty::Image && ok_b);
+                assert(tr_b.observed_page_epoch(ext_b) > b_ep);
+
+                tr_a.untrack({in_a0, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_a.untrack({in_a1, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_a.untrack({ext_a0, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_a.untrack({ext_a1, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_b.untrack({ext_b, kPage}, gx2::WriteTracker::WatchKind::Target);
+            }
+
+            // (iv) Per-page reverse migration failure, strict pages_clean(), and no claimed-prefix leak:
+            //      - Strict pages_clean(require_tracking=true) enforces PM_SCAN_CHECK_WPASYNC per async run.
+            //      - Untracking [q0, q1] issues per-page UFFDIO_UNREGISTER(uffd_async): q0 transitions
+            //        cleanly to kTierSync when q1 fails ENOMEM, q1 refuses re-track until unregister succeeds.
+            //      - Failing UFFDIO_REGISTER(uffd_sync) on r1 during [r0, r1] reverse migration with a
+            //        surviving DisplayList watch does not leak r0's registration when DisplayList untracks.
+            {
+                constexpr uint32_t q0 = 0x02214000, q1 = 0x02215000, q2 = 0x02216000, q3 = 0x02217000;
+                uint64_t qs = 0;
+                assert(tr.track({q0, 2 * kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                assert(tr.track({q2, kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                assert(tr.track({q3, kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                for (uint64_t fr : {uint64_t(500), uint64_t(501), uint64_t(502)}) {
+                    tr.set_frame(fr);
+                    MEM(q0)[0] ^= 1;
+                    MEM(q1)[0] ^= 1;
+                    MEM(q3)[0] ^= 1;
+                    bool qok = false;
+                    assert(tr.written({q0, 2 * kPage}, nullptr, &qok) != gx2::WriteTracker::Dirty::Clean && qok);
+                    assert(tr.written({q3, kPage}, nullptr, &qok) != gx2::WriteTracker::Dirty::Clean && qok);
+                }
+                assert(tr.hot_async_page_count() == 3);
+
+                // Verify strict pages_clean(require_tracking=true) across [q0..q3] passes
+                // PM_SCAN_CHECK_WPASYNC on every PAGEMAP_SCAN ioctl (no coalesced bypass).
+                static std::atomic<int> s_strict_scans{0};
+                static std::atomic<bool> s_strict_all_checked{true};
+                s_strict_scans.store(0, std::memory_order_release);
+                s_strict_all_checked.store(true, std::memory_order_release);
+                tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                    if (req == PAGEMAP_SCAN) {
+                        const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                        s_strict_scans.fetch_add(1, std::memory_order_acq_rel);
+                        if (!(sc->flags & PM_SCAN_CHECK_WPASYNC))
+                            s_strict_all_checked.store(false, std::memory_order_release);
+                    }
+                    return ::ioctl(fd, req, arg);
+                });
+                assert(tr.pages_clean(q0, q3 + kPage, /*require_tracking=*/true));
+                assert(s_strict_scans.load(std::memory_order_acquire) == 2);
+                assert(s_strict_all_checked.load(std::memory_order_acquire));
+
+                // Fail UFFDIO_UNREGISTER on q1 while asserting q0's real kernel unregister succeeds per-page.
+                struct PartialSpec {
+                    uint64_t q0_addr = 0, q1_addr = 0;
+                    std::atomic<bool> fail_q1{true};
+                    std::atomic<int> q0_unreg_ok{0};
+                    std::atomic<int> multi_unreg{0};
+                };
+                static PartialSpec *s_part = nullptr;
+                PartialSpec pspec{uint64_t(ram) + q0, uint64_t(ram) + q1, true, 0, 0};
+                s_part = &pspec;
+                tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                    if (auto *ps = s_part; ps && req == UFFDIO_UNREGISTER) {
+                        const auto *r = static_cast<const uffdio_range *>(arg);
+                        if (r->len > kPage) ps->multi_unreg.fetch_add(1, std::memory_order_acq_rel);
+                        if (r->start == ps->q1_addr && r->len == kPage && ps->fail_q1.load(std::memory_order_acquire)) {
+                            errno = ENOMEM;
+                            return -1;
+                        }
+                        const int rc = ::ioctl(fd, req, arg);
+                        if (rc == 0 && r->start == ps->q0_addr && r->len == kPage)
+                            ps->q0_unreg_ok.fetch_add(1, std::memory_order_acq_rel);
+                        return rc;
+                    }
+                    return ::ioctl(fd, req, arg);
+                });
+                tr.untrack({q0, 2 * kPage}, gx2::WriteTracker::WatchKind::Target);
+                assert(pspec.multi_unreg.load(std::memory_order_acquire) == 0);
+                assert(pspec.q0_unreg_ok.load(std::memory_order_acquire) == 1);
+                // q0 transitioned back to kTierSync; only q1 (stuck) and q3 remain in hot_async_pages.
+                assert(tr.hot_async_page_count() == 2);
+
+                // Re-tracking q0 must re-register it in uffd_sync and detect writes even with strict pages_clean.
+                assert(tr.track({q0, kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                assert(tr.pages_clean(q0, q0 + kPage, /*require_tracking=*/true));
+                const uint64_t sf_q0 = tr.sync_fault_count();
+                MEM(q0)[0] ^= 1;
+                assert(tr.sync_fault_count() == sf_q0 + 1);
+                assert(!tr.pages_clean(q0, q0 + kPage, /*require_tracking=*/true));
+                bool qok = false;
+                assert(tr.written({q0, kPage}, nullptr, &qok) == gx2::WriteTracker::Dirty::Image && qok);
+
+                // Re-tracking stuck q1 must fail while UFFDIO_UNREGISTER(q1) fails, then recover cleanly.
+                assert(!tr.track({q1, kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                pspec.fail_q1.store(false, std::memory_order_release);
+                assert(tr.track({q1, kPage}, &qs, gx2::WriteTracker::WatchKind::Target));
+                assert(tr.hot_async_page_count() == 1); // only q3 remains in async
+                assert(tr.pages_clean(q0, q3 + kPage, /*require_tracking=*/true));
+                const uint64_t sf_q1 = tr.sync_fault_count();
+                MEM(q1)[0] ^= 1;
+                assert(tr.sync_fault_count() == sf_q1 + 1);
+                assert(!tr.pages_clean(q0, q3 + kPage, /*require_tracking=*/true));
+                qok = false;
+                assert(tr.written({q1, kPage}, nullptr, &qok) == gx2::WriteTracker::Dirty::Image && qok);
+
+                tr.set_test_ioctl(nullptr);
+                s_part = nullptr;
+                tr.untrack({q0, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr.untrack({q1, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr.untrack({q2, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr.untrack({q3, kPage}, gx2::WriteTracker::WatchKind::Target);
+
+                // Reverse registration failure on r1 with surviving DisplayList must NOT leave r0 leaked
+                // after DisplayList untracks before recovery.
+                constexpr uint32_t r0 = 0x02218000, r1 = 0x02219000;
+                uint64_t rs = 0, rdl = 0;
+                assert(tr.track({r0, 2 * kPage}, &rs, gx2::WriteTracker::WatchKind::Target));
+                assert(tr.track({r0, 2 * kPage}, &rdl, gx2::WriteTracker::WatchKind::DisplayList));
+                for (uint64_t fr : {uint64_t(520), uint64_t(521), uint64_t(522)}) {
+                    tr.set_frame(fr);
+                    MEM(r0)[0] ^= 1;
+                    MEM(r1)[0] ^= 1;
+                    bool rok = false;
+                    assert(tr.written({r0, 2 * kPage}, nullptr, &rok) != gx2::WriteTracker::Dirty::Clean && rok);
+                }
+                assert(tr.hot_async_page_count() == 2);
+                struct RevRegSpec {
+                    uint64_t r0_addr = 0, r1_addr = 0;
+                    std::atomic<int> r0_reg_ok{0};
+                    std::atomic<int> multi_reg{0};
+                };
+                static RevRegSpec *s_revreg = nullptr;
+                RevRegSpec rrspec{uint64_t(ram) + r0, uint64_t(ram) + r1, 0, 0};
+                s_revreg = &rrspec;
+                tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                    if (auto *rr = s_revreg; rr && req == UFFDIO_REGISTER) {
+                        const auto *reg = static_cast<const uffdio_register *>(arg);
+                        if (reg->range.len > kPage) rr->multi_reg.fetch_add(1, std::memory_order_acq_rel);
+                        if (reg->range.start <= rr->r1_addr && reg->range.start + reg->range.len > rr->r1_addr) {
+                            errno = ENOMEM;
+                            return -1;
+                        }
+                        const int rc = ::ioctl(fd, req, arg);
+                        if (rc == 0 && reg->range.start == rr->r0_addr && reg->range.len == kPage)
+                            rr->r0_reg_ok.fetch_add(1, std::memory_order_acq_rel);
+                        return rc;
+                    }
+                    return ::ioctl(fd, req, arg);
+                });
+                tr.untrack({r0, 2 * kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr.set_test_ioctl(nullptr);
+                s_revreg = nullptr;
+                assert(rrspec.multi_reg.load(std::memory_order_acquire) == 0);
+                assert(rrspec.r0_reg_ok.load(std::memory_order_acquire) == 1);
+                tr.untrack({r0, 2 * kPage}, gx2::WriteTracker::WatchKind::DisplayList);
+                // Another tracker must be able to claim both r0 and r1 with zero EBUSY.
+                gx2::GuestPageTable pt_claim;
+                gx2::WriteTracker tr_claim(ram, &pt_claim);
+                assert(tr_claim.is_sync_mode());
+                assert(tr_claim.track({r0, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+                assert(tr_claim.track({r1, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+                tr_claim.untrack({r0, 2 * kPage}, gx2::WriteTracker::WatchKind::Target);
+            }
+
+            // (v) Failed track() across [P, Q] where another tracker owns Q must NEVER issue
+            //     UFFDIO_UNREGISTER overlapping Q (protects Linux 6.4..6.17 where UNREGISTER does
+            //     not validate descriptor ownership) and must roll back P cleanly.
+            {
+                constexpr uint32_t p_free = 0x0221A000, q_foreign = 0x0221B000;
+                gx2::GuestPageTable pt_b;
+                gx2::WriteTracker tr_b(ram, &pt_b);
+                assert(tr_b.is_sync_mode());
+                assert(tr_b.track({q_foreign, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+
+                static uint64_t s_foreign_q = 0;
+                static std::atomic<int> s_foreign_unregs{0};
+                s_foreign_q = uint64_t(ram) + q_foreign;
+                s_foreign_unregs.store(0, std::memory_order_release);
+                tr.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                    if (req == UFFDIO_UNREGISTER) {
+                        const auto *r = static_cast<const uffdio_range *>(arg);
+                        if (r->start <= s_foreign_q && r->start + r->len > s_foreign_q)
+                            s_foreign_unregs.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                    return ::ioctl(fd, req, arg);
+                });
+                uint64_t s_try = 0;
+                assert(!tr.track({p_free, 2 * kPage}, &s_try, gx2::WriteTracker::WatchKind::Target));
+                tr.set_test_ioctl(nullptr);
+                assert(s_foreign_unregs.load(std::memory_order_acquire) == 0);
+                // P was rolled back cleanly so tr_b can claim it, and Q's WP on tr_b is intact.
+                assert(tr_b.track({p_free, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+                const uint64_t sf_b = tr_b.sync_fault_count();
+                MEM(q_foreign)[0] ^= 1;
+                assert(tr_b.sync_fault_count() == sf_b + 1);
+                assert(!tr_b.pages_clean(q_foreign, q_foreign + kPage, /*require_tracking=*/true));
+                bool ok_b = false;
+                assert(tr_b.written({q_foreign, kPage}, nullptr, &ok_b) == gx2::WriteTracker::Dirty::Image && ok_b);
+                tr_b.untrack({p_free, 2 * kPage}, gx2::WriteTracker::WatchKind::Target);
+
+                // Compound cleanup rollback: a failed untrack(P) that left armed_sync_bits[P] set,
+                // followed by a fault + WP-clear failure queueing worker_unreg_pending_bits[P] while
+                // track([P, Q]) fails on foreign Q, must retire P's pending worker unregister on rollback
+                // so wp_worker does not unregister tr_b's new ownership of P once vma_mutex releases.
+                {
+                    constexpr uint32_t p_cmp = 0x0221C000, q_cmp = 0x0221D000;
+                    gx2::GuestPageTable pt_c1, pt_c2;
+                    gx2::WriteTracker tr_c1(ram, &pt_c1), tr_c2(ram, &pt_c2);
+                    assert(tr_c1.is_sync_mode() && tr_c2.is_sync_mode());
+                    assert(tr_c1.track({p_cmp, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+                    assert(tr_c2.track({q_cmp, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+
+                    struct CompoundSpec {
+                        uint64_t p_addr = 0, q_addr = 0;
+                        std::atomic<bool> fail_untrack{true};
+                        std::atomic<bool> hold_q_reg{false};
+                        std::atomic<bool> q_reg_entered{false};
+                        std::atomic<bool> release_q_reg{false};
+                        std::atomic<bool> worker_wp_failed{false};
+                        std::atomic<int> p_unregs_after_rollback{0};
+                        std::atomic<bool> track_returned{false};
+                    };
+                    static CompoundSpec *s_cmp = nullptr;
+                    CompoundSpec cspec{uint64_t(ram) + p_cmp, uint64_t(ram) + q_cmp};
+                    s_cmp = &cspec;
+                    tr_c1.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                        if (auto *cs = s_cmp) {
+                            if (req == UFFDIO_WRITEPROTECT) {
+                                const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                                if (wp->mode == 0 && wp->range.start == cs->p_addr) {
+                                    if (!cs->fail_untrack.load(std::memory_order_acquire))
+                                        cs->worker_wp_failed.store(true, std::memory_order_release);
+                                    errno = ENOMEM;
+                                    return -1;
+                                }
+                            } else if (req == UFFDIO_UNREGISTER) {
+                                const auto *r = static_cast<const uffdio_range *>(arg);
+                                if (r->start == cs->p_addr) {
+                                    if (cs->fail_untrack.load(std::memory_order_acquire)) {
+                                        errno = ENOMEM;
+                                        return -1;
+                                    }
+                                    if (cs->track_returned.load(std::memory_order_acquire))
+                                        cs->p_unregs_after_rollback.fetch_add(1, std::memory_order_acq_rel);
+                                }
+                            } else if (req == UFFDIO_REGISTER && cs->hold_q_reg.load(std::memory_order_acquire)) {
+                                const auto *reg = static_cast<const uffdio_register *>(arg);
+                                if (reg->range.start == cs->q_addr) {
+                                    cs->q_reg_entered.store(true, std::memory_order_release);
+                                    while (!cs->release_q_reg.load(std::memory_order_acquire))
+                                        std::this_thread::yield();
+                                }
+                            }
+                        }
+                        return ::ioctl(fd, req, arg);
+                    });
+
+                    // Step 1: untrack(p_cmp) fails both WP clears and UNREGISTER -> armed_sync_bits[p_cmp] stays 1.
+                    tr_c1.untrack({p_cmp, kPage}, gx2::WriteTracker::WatchKind::Target);
+                    cspec.fail_untrack.store(false, std::memory_order_release);
+                    cspec.hold_q_reg.store(true, std::memory_order_release);
+
+                    // Step 2: track([p_cmp, q_cmp]) registers p_cmp, then pauses right before q_cmp's EBUSY.
+                    std::atomic<bool> tr_ok{true};
+                    std::thread t_track([&] {
+                        uint64_t sc = 0;
+                        tr_ok.store(tr_c1.track({p_cmp, 2 * kPage}, &sc, gx2::WriteTracker::WatchKind::Target),
+                                    std::memory_order_release);
+                        cspec.track_returned.store(true, std::memory_order_release);
+                    });
+                    while (!cspec.q_reg_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+
+                    // Step 3: fault p_cmp so wp_worker fails WP clear and queues worker_unreg_pending_bits[p_cmp].
+                    std::thread t_fault([&] { ram[p_cmp] = 0x7E; });
+                    while (!cspec.worker_wp_failed.load(std::memory_order_acquire)) std::this_thread::yield();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+                    // Step 4: release q_cmp -> EBUSY -> rollback unregisters p_cmp, wakes writer, retires pending bit.
+                    cspec.release_q_reg.store(true, std::memory_order_release);
+                    t_track.join();
+                    t_fault.join();
+                    assert(!tr_ok.load(std::memory_order_acquire));
+                    assert(ram[p_cmp] == 0x7E);
+
+                    // Step 5: tr_c2 claims p_cmp; tr_c1's worker must NOT emit a delayed UFFDIO_UNREGISTER.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    assert(cspec.p_unregs_after_rollback.load(std::memory_order_acquire) == 0);
+                    assert(tr_c2.track({p_cmp, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+                    const uint64_t sf_c2 = tr_c2.sync_fault_count();
+                    MEM(p_cmp)[0] = 0x7F;
+                    assert(tr_c2.sync_fault_count() == sf_c2 + 1);
+                    bool ok_c2 = false;
+                    assert(tr_c2.written({p_cmp, kPage}, nullptr, &ok_c2) == gx2::WriteTracker::Dirty::Image && ok_c2);
+
+                    tr_c1.set_test_ioctl(nullptr);
+                    s_cmp = nullptr;
+                    tr_c2.untrack({p_cmp, 2 * kPage}, gx2::WriteTracker::WatchKind::Target);
+                }
+            }
+
+            // (vi) Concurrent emergency unregister on a gap sync page G cannot race an approved
+            //      coalesced PAGEMAP_SCAN (via both refresh_tracked_pages and written_impl): vma_mutex
+            //      blocks wp_worker's emergency unregister until the scan completes.
+            for (bool via_written : {false, true}) {
+                gx2::GuestPageTable pt_a, pt_b;
+                gx2::WriteTracker tr_a(ram, &pt_a), tr_b(ram, &pt_b);
+                assert(tr_a.is_sync_mode() && tr_b.is_sync_mode());
+                tr_a.register_arenas(); // registers [0x02000000, 0x02200000)
+                constexpr uint32_t g0 = 0x021EC000, g_mid = 0x021ED000, g2 = 0x021EE000;
+                uint64_t sa = 0;
+                assert(tr_a.track({g0, kPage}, &sa, gx2::WriteTracker::WatchKind::Target));
+                assert(tr_a.track({g_mid, kPage}, &sa, gx2::WriteTracker::WatchKind::Target));
+                assert(tr_a.track({g2, kPage}, &sa, gx2::WriteTracker::WatchKind::Target));
+                for (uint64_t fr : {uint64_t(600), uint64_t(601), uint64_t(602)}) {
+                    tr_a.set_frame(fr);
+                    MEM(g0)[0] ^= 1;
+                    MEM(g2)[0] ^= 1;
+                    bool ok_a = false;
+                    assert(tr_a.written({g0, kPage}, nullptr, &ok_a) != gx2::WriteTracker::Dirty::Clean && ok_a);
+                    assert(tr_a.written({g2, kPage}, nullptr, &ok_a) != gx2::WriteTracker::Dirty::Clean && ok_a);
+                }
+                assert(tr_a.hot_async_page_count() == 2);
+
+                struct RaceSpec {
+                    uint64_t scan_start = 0, scan_end = 0, mid_addr = 0;
+                    std::atomic<bool> scan_entered{false};
+                    std::atomic<bool> wp_clear_failed{false};
+                    std::atomic<bool> release_scan{false};
+                };
+                static RaceSpec *s_race = nullptr;
+                RaceSpec rspec{uint64_t(ram) + g0, uint64_t(ram) + g2 + kPage, uint64_t(ram) + g_mid};
+                s_race = &rspec;
+                tr_a.set_test_ioctl([](int fd, unsigned long req, void *arg) -> int {
+                    if (auto *rs = s_race) {
+                        if (req == PAGEMAP_SCAN) {
+                            const auto *sc = static_cast<const pm_scan_arg *>(arg);
+                            if (sc->start == rs->scan_start && sc->end == rs->scan_end) {
+                                rs->scan_entered.store(true, std::memory_order_release);
+                                while (!rs->release_scan.load(std::memory_order_acquire))
+                                    std::this_thread::yield();
+                            }
+                        } else if (req == UFFDIO_WRITEPROTECT) {
+                            const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                            if (wp->mode == 0 && wp->range.start <= rs->mid_addr &&
+                                wp->range.start + wp->range.len > rs->mid_addr) {
+                                rs->wp_clear_failed.store(true, std::memory_order_release);
+                                errno = ENOMEM;
+                                return -1;
+                            }
+                        }
+                    }
+                    return ::ioctl(fd, req, arg);
+                });
+
+                const gx2::GuestPageTable::PageRange r_end[] = {
+                    {g0, g0 + kPage}, {g2, g2 + kPage},
+                };
+                std::atomic<bool> scan_done{false};
+                std::atomic<bool> refresh_ok{false};
+                std::thread t_scan([&] {
+                    if (via_written) {
+                        bool wok = false;
+                        (void)tr_a.written({g0, 3 * kPage}, nullptr, &wok);
+                        refresh_ok.store(wok, std::memory_order_release);
+                    } else {
+                        refresh_ok.store(tr_a.refresh_tracked_pages(r_end), std::memory_order_release);
+                    }
+                    scan_done.store(true, std::memory_order_release);
+                });
+                for (int i = 0; i < 5000 && !rspec.scan_entered.load(std::memory_order_acquire) &&
+                                !scan_done.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                assert(rspec.scan_entered.load(std::memory_order_acquire));
+
+                // Fault g_mid while tr_a is paused inside the coalesced PAGEMAP_SCAN under vma_mutex.
+                std::thread t_writer([&] { ram[g_mid] = 0x5A; });
+                for (int i = 0; i < 5000 && !rspec.wp_clear_failed.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                assert(rspec.wp_clear_failed.load(std::memory_order_acquire));
+                // Give wp_worker plenty of time to reach vma_mutex (without the lock, unregister takes ~10 us).
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+                // wp_worker must be blocked on vma_mutex, so g_mid is still owned by tr_a (tr_b gets EBUSY).
+                assert(!tr_b.track({g_mid, kPage}, nullptr, gx2::WriteTracker::WatchKind::Target));
+
+                rspec.release_scan.store(true, std::memory_order_release);
+                t_scan.join();
+                t_writer.join();
+                assert(refresh_ok.load(std::memory_order_acquire));
+                assert(MEM(g_mid)[0] == 0x5A);
+
+                // After emergency unregister completes, tr_a sees worker_has_failures and must NOT coalesce.
+                tr_a.set_test_ioctl(nullptr);
+                s_race = nullptr;
+                const uint64_t sc_after = tr_a.scan_count();
+                assert(tr_a.refresh_tracked_pages(r_end));
+                assert(tr_a.scan_count() == sc_after + 2);
+
+                tr_a.untrack({g0, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_a.untrack({g_mid, kPage}, gx2::WriteTracker::WatchKind::Target);
+                tr_a.untrack({g2, kPage}, gx2::WriteTracker::WatchKind::Target);
+            }
+        }
+    }
+
+    // 8. Stale duplicate worker notifications cannot unprotect uffd_async or a replacement sync tracker.
+    {
+        auto wait_sleeping = [](pid_t tid) {
+            char path[64];
+            std::snprintf(path, sizeof path, "/proc/self/task/%d/stat", int(tid));
+            for (int iter = 0; iter < 50000; ++iter) {
+                FILE *f = std::fopen(path, "r");
+                if (f) {
+                    char buf[256]{};
+                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                    std::fclose(f);
+                    buf[n] = '\0';
+                    if (const char *rp = std::strrchr(buf, ')')) {
+                        if (rp[1] == ' ' && (rp[2] == 'S' || rp[2] == 'D')) return;
+                    }
+                }
+                std::this_thread::yield();
+            }
+            assert(false && "writer thread never blocked in userfaultfd");
+        };
+
+        struct HookState {
+            uint64_t gate_addr = 0;
+            uint64_t target_addr = 0;
+            std::atomic<bool> gate_entered{false};
+            std::atomic<bool> release_gate{false};
+            std::atomic<int> wp_clear_count{0};
+            std::atomic<int> wake_count{0};
+        };
+        static HookState *s_hook = nullptr;
+        auto stale_hook = [](int fd, unsigned long req, void *arg) -> int {
+            if (auto *h = s_hook) {
+                if (req == UFFDIO_WRITEPROTECT) {
+                    const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                    if (wp->mode == 0 && wp->range.start == h->gate_addr) {
+                        h->gate_entered.store(true, std::memory_order_release);
+                        while (!h->release_gate.load(std::memory_order_acquire)) std::this_thread::yield();
+                    } else if (wp->mode == 0 && wp->range.start <= h->target_addr &&
+                               wp->range.start + wp->range.len > h->target_addr) {
+                        h->wp_clear_count.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                } else if (req == UFFDIO_WAKE) {
+                    const auto *r = static_cast<const uffdio_range *>(arg);
+                    if (r->start <= h->target_addr && r->start + r->len > h->target_addr)
+                        h->wake_count.fetch_add(1, std::memory_order_acq_rel);
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        };
+
+        // 8a. Duplicate fault on page about to demote to uffd_async: only 1 UFFDIO_WRITEPROTECT(mode=0),
+        //     duplicate uses UFFDIO_WAKE, and demoted uffd_async page reports 0 spurious dirty writes.
+        {
+            gx2::GuestPageTable pages;
+            gx2::WriteTracker tracker(ram, &pages);
+            assert(tracker.is_sync_mode());
+            constexpr uint32_t p_gate = 0x02170000, p_hot = 0x02171000;
+            assert(tracker.track({p_gate, kPage}, nullptr, WatchKind::Target));
+            assert(tracker.track({p_hot, kPage}, nullptr, WatchKind::Target));
+            for (int f = 1; f <= 2; ++f) {
+                tracker.set_frame(uint64_t(f));
+                ram[p_hot] = uint8_t(f);
+                assert(tracker.written({p_hot, kPage}) == Dirty::Image);
+            }
+            tracker.set_frame(3);
+
+            HookState h;
+            h.gate_addr = uint64_t(ram) + p_gate;
+            h.target_addr = uint64_t(ram) + p_hot;
+            s_hook = &h;
+            tracker.set_test_ioctl(stale_hook);
+
+            std::thread t_gate([&] { ram[p_gate] = 0x01; });
+            while (!h.gate_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+
+            std::atomic<pid_t> tid1{0}, tid2{0};
+            std::thread w1([&] {
+                tid1.store(pid_t(syscall(SYS_gettid)), std::memory_order_release);
+                ram[p_hot + 0] = 0x31;
+            });
+            std::thread w2([&] {
+                tid2.store(pid_t(syscall(SYS_gettid)), std::memory_order_release);
+                ram[p_hot + 1] = 0x32;
+            });
+            while (!tid1.load(std::memory_order_acquire) || !tid2.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            wait_sleeping(tid1.load(std::memory_order_acquire));
+            wait_sleeping(tid2.load(std::memory_order_acquire));
+
+            h.release_gate.store(true, std::memory_order_release);
+            t_gate.join();
+            w1.join();
+            w2.join();
+
+            assert(tracker.written({p_hot, kPage}) == Dirty::Image);
+            assert(tracker.hot_async_page_count() == 1);
+            assert(h.wp_clear_count.load(std::memory_order_acquire) == 1);
+            assert(h.wake_count.load(std::memory_order_acquire) >= 1);
+            assert(tracker.written({p_hot, kPage}) == Dirty::Clean);
+
+            tracker.set_test_ioctl(nullptr);
+            s_hook = nullptr;
+            tracker.untrack({p_hot, kPage}, WatchKind::Target);
+            tracker.untrack({p_gate, kPage}, WatchKind::Target);
+        }
+
+        // 8b. Duplicate fault followed by untrack + replacement WriteTracker: zero late unprotects on tracker2.
+        {
+            gx2::GuestPageTable pages1, pages2;
+            gx2::WriteTracker t1(ram, &pages1);
+            assert(t1.is_sync_mode());
+            constexpr uint32_t p_gate = 0x02172000, p2 = 0x02173000;
+            assert(t1.track({p_gate, kPage}, nullptr, WatchKind::Target));
+            assert(t1.track({p2, kPage}, nullptr, WatchKind::Target));
+
+            HookState h;
+            h.gate_addr = uint64_t(ram) + p_gate;
+            h.target_addr = uint64_t(ram) + p2;
+            s_hook = &h;
+            t1.set_test_ioctl(stale_hook);
+
+            std::thread t_gate([&] { ram[p_gate] = 0x02; });
+            while (!h.gate_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+
+            std::atomic<pid_t> tid1{0}, tid2{0};
+            std::thread w1([&] {
+                tid1.store(pid_t(syscall(SYS_gettid)), std::memory_order_release);
+                ram[p2 + 0] = 0x41;
+            });
+            std::thread w2([&] {
+                tid2.store(pid_t(syscall(SYS_gettid)), std::memory_order_release);
+                ram[p2 + 1] = 0x42;
+            });
+            while (!tid1.load(std::memory_order_acquire) || !tid2.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            wait_sleeping(tid1.load(std::memory_order_acquire));
+            wait_sleeping(tid2.load(std::memory_order_acquire));
+
+            h.release_gate.store(true, std::memory_order_release);
+            t_gate.join();
+            w1.join();
+            w2.join();
+
+            t1.untrack({p2, kPage}, WatchKind::Target);
+            gx2::WriteTracker t2(ram, &pages2);
+            assert(t2.is_sync_mode());
+            // A page still registered by t1 (p_gate) must be rejected (EBUSY), never stolen by t2.
+            assert(!t2.track({p_gate, kPage}, nullptr, WatchKind::Target));
+            assert(t2.track({p2, kPage}, nullptr, WatchKind::Target));
+            assert(h.wp_clear_count.load(std::memory_order_acquire) == 1);
+            assert(h.wake_count.load(std::memory_order_acquire) >= 1);
+            const uint64_t f2 = t2.sync_fault_count();
+            ram[p2] = 0x5E;
+            assert(t2.sync_fault_count() == f2 + 1);
+            assert(t2.written({p2, kPage}) == Dirty::Image);
+            t2.untrack({p2, kPage}, WatchKind::Target);
+            t1.set_test_ioctl(nullptr);
+            s_hook = nullptr;
+            t1.untrack({p_gate, kPage}, WatchKind::Target);
+        }
+    }
+
+    // 9. Fault-injection coverage: failed rearm, failed demotion+rollback, failed reverse migration,
+    //    and failed worker resolution all keep consumers conservative until recovery succeeds.
+    {
+        struct FailSpec {
+            uint64_t target_addr = 0;
+            std::atomic<bool> fail_wp_arm{false};
+            std::atomic<bool> fail_reg{false};
+            std::atomic<bool> fail_wp_clear_always{false};
+            std::atomic<int> fail_wp_clear_once{0};
+        };
+        static FailSpec *s_fail = nullptr;
+        auto fail_hook = [](int fd, unsigned long req, void *arg) -> int {
+            if (auto *f = s_fail) {
+                if (req == UFFDIO_WRITEPROTECT) {
+                    const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                    if (wp->range.start <= f->target_addr && wp->range.start + wp->range.len > f->target_addr) {
+                        if ((wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) && f->fail_wp_arm.load(std::memory_order_acquire)) {
+                            errno = ENOMEM;
+                            return -1;
+                        }
+                        if (wp->mode == 0) {
+                            if (f->fail_wp_clear_always.load(std::memory_order_acquire)) {
+                                errno = ENOMEM;
+                                return -1;
+                            }
+                            int cur = f->fail_wp_clear_once.load(std::memory_order_acquire);
+                            while (cur > 0 && !f->fail_wp_clear_once.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+                            if (cur > 0) {
+                                errno = ENOMEM;
+                                return -1;
+                            }
+                        }
+                    }
+                } else if (req == UFFDIO_REGISTER && f->fail_reg.load(std::memory_order_acquire)) {
+                    const auto *reg = static_cast<const uffdio_register *>(arg);
+                    if (reg->range.start <= f->target_addr && reg->range.start + reg->range.len > f->target_addr) {
+                        errno = ENOMEM;
+                        return -1;
+                    }
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        };
+
+        gx2::GuestPageTable pages;
+        gx2::WriteTracker tracker(ram, &pages);
+        assert(tracker.is_sync_mode());
+        FailSpec spec;
+        s_fail = &spec;
+        tracker.set_test_ioctl(fail_hook);
+
+        // 9a. Failed rearm -> scan_ok=false, pages_clean=false, texture_pages_clean=false -> recovery restores WP.
+        constexpr uint32_t p_rearm = 0x02174000;
+        spec.target_addr = uint64_t(ram) + p_rearm;
+        uint64_t seen = 0;
+        assert(tracker.track({p_rearm, kPage}, &seen, WatchKind::Target));
+        ram[p_rearm] = 0x11;
+        spec.fail_wp_arm.store(true, std::memory_order_release);
+        bool ok = true;
+        assert(tracker.written({p_rearm, kPage}, &seen, &ok) == Dirty::Image && !ok);
+        assert(!tracker.pages_clean(p_rearm, p_rearm + kPage));
+        assert(!tracker.texture_pages_clean({p_rearm, kPage}, 1));
+        const uint64_t sf_broken = tracker.sync_fault_count();
+        ram[p_rearm] = 0x79; // unobserved while broken
+        assert(tracker.sync_fault_count() == sf_broken);
+        assert(tracker.written({p_rearm, kPage}, &seen, &ok) == Dirty::Image && !ok);
+        spec.fail_wp_arm.store(false, std::memory_order_release);
+        const uint64_t ep_before_rec = tracker.page_epoch(p_rearm);
+        assert(tracker.written({p_rearm, kPage}, &seen, &ok) == Dirty::Image && ok);
+        assert(tracker.page_epoch(p_rearm) > ep_before_rec);
+        assert(tracker.written({p_rearm, kPage}, &seen, &ok) == Dirty::Clean && ok);
+        assert(tracker.pages_clean(p_rearm, p_rearm + kPage));
+        ram[p_rearm] = 0x7A;
+        assert(tracker.sync_fault_count() == sf_broken + 1);
+        assert(tracker.written({p_rearm, kPage}, &seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_rearm, kPage}, WatchKind::Target);
+
+        // 9b. Failed hot-target demotion + failed rollback -> conservative until recovered.
+        constexpr uint32_t p_dem = 0x02175000;
+        spec.target_addr = uint64_t(ram) + p_dem;
+        assert(tracker.track({p_dem, kPage}, &seen, WatchKind::Target));
+        for (int f = 1; f <= 2; ++f) {
+            tracker.set_frame(uint64_t(100 + f));
+            ram[p_dem] = uint8_t(f);
+            assert(tracker.written({p_dem, kPage}, &seen, &ok) == Dirty::Image && ok);
+        }
+        tracker.set_frame(103);
+        ram[p_dem] = 0x03;
+        spec.fail_reg.store(true, std::memory_order_release);
+        spec.fail_wp_arm.store(true, std::memory_order_release);
+        assert(tracker.written({p_dem, kPage}, &seen, &ok) == Dirty::Image && !ok);
+        assert(tracker.hot_async_page_count() == 0);
+        assert(!tracker.pages_clean(p_dem, p_dem + kPage));
+        ram[p_dem] = 0x88;
+        spec.fail_reg.store(false, std::memory_order_release);
+        spec.fail_wp_arm.store(false, std::memory_order_release);
+        assert(tracker.written({p_dem, kPage}, &seen, &ok) == Dirty::Image && ok);
+        const uint64_t sf_dem = tracker.sync_fault_count();
+        ram[p_dem] = 0x89;
+        assert(tracker.sync_fault_count() == sf_dem + 1);
+        assert(tracker.written({p_dem, kPage}, &seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_dem, kPage}, WatchKind::Target);
+
+        // 9c. Failed reverse migration (Async -> Sync) with surviving armed DisplayList watch -> conservative until recovered.
+        constexpr uint32_t p_rev = 0x02176000;
+        spec.target_addr = uint64_t(ram) + p_rev;
+        assert(tracker.track({p_rev, kPage}, &seen, WatchKind::Target));
+        for (int f = 1; f <= 3; ++f) {
+            tracker.set_frame(uint64_t(200 + f));
+            ram[p_rev] = uint8_t(0x20 + f);
+            assert(tracker.written({p_rev, kPage}, &seen, &ok) == Dirty::Image && ok);
+        }
+        assert(tracker.hot_async_page_count() == 1);
+        uint64_t dl_seen = 0;
+        assert(tracker.track({p_rev, kPage}, &dl_seen, WatchKind::DisplayList));
+        spec.fail_reg.store(true, std::memory_order_release);
+        spec.fail_wp_arm.store(true, std::memory_order_release);
+        tracker.untrack({p_rev, kPage}, WatchKind::Target);
+        assert(!tracker.pages_clean(p_rev, p_rev + kPage));
+        assert(!tracker.texture_pages_clean({p_rev, kPage}, 1));
+        assert(tracker.written({p_rev, kPage}, &dl_seen, &ok) == Dirty::Image && !ok);
+        spec.fail_reg.store(false, std::memory_order_release);
+        spec.fail_wp_arm.store(false, std::memory_order_release);
+        assert(tracker.written({p_rev, kPage}, &dl_seen, &ok) == Dirty::Image && ok);
+        const uint64_t sf_rev = tracker.sync_fault_count();
+        ram[p_rev] = 0xCE;
+        assert(tracker.sync_fault_count() == sf_rev + 1);
+        assert(tracker.written({p_rev, kPage}, &dl_seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_rev, kPage}, WatchKind::DisplayList);
+
+        // 9d. Transient worker UFFDIO_WRITEPROTECT(mode=0) failure: emergency UNREGISTER wakes writer,
+        //     page stays broken until written() re-registers and rearms WP.
+        constexpr uint32_t p_wrk = 0x02177000;
+        spec.target_addr = uint64_t(ram) + p_wrk;
+        assert(tracker.track({p_wrk, kPage}, &seen, WatchKind::Target));
+        spec.fail_wp_clear_once.store(1, std::memory_order_release);
+        ram[p_wrk] = 0x33;
+        assert(ram[p_wrk] == 0x33);
+        assert(!tracker.pages_clean(p_wrk, p_wrk + kPage));
+        assert(tracker.written({p_wrk, kPage}, &seen, &ok) == Dirty::Image && ok);
+        assert(tracker.written({p_wrk, kPage}, &seen, &ok) == Dirty::Clean && ok);
+        const uint64_t sf_wrk = tracker.sync_fault_count();
+        ram[p_wrk] = 0x34;
+        assert(tracker.sync_fault_count() == sf_wrk + 1);
+        assert(tracker.written({p_wrk, kPage}, &seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_wrk, kPage}, WatchKind::Target);
+
+        // 9e. Persistent worker UFFDIO_WRITEPROTECT(mode=0) failure: emergency UFFDIO_UNREGISTER breaks
+        //     out of the fault loop without livelocking writers, and recovery restores WP once clears work.
+        constexpr uint32_t p_perm = 0x02178000;
+        spec.target_addr = uint64_t(ram) + p_perm;
+        assert(tracker.track({p_perm, kPage}, &seen, WatchKind::Target));
+        spec.fail_wp_clear_always.store(true, std::memory_order_release);
+        ram[p_perm] = 0x66; // WP clear always fails -> emergency UNREGISTER releases writer without hang!
+        assert(ram[p_perm] == 0x66);
+        assert(tracker.is_page_broken(p_perm / kPage));
+        assert(!tracker.pages_clean(p_perm, p_perm + kPage));
+        assert(!tracker.texture_pages_clean({p_perm, kPage}, 1));
+        spec.fail_wp_clear_always.store(false, std::memory_order_release);
+        assert(tracker.written({p_perm, kPage}, &seen, &ok) == Dirty::Image && ok);
+        assert(!tracker.is_page_broken(p_perm / kPage));
+        const uint64_t sf_perm = tracker.sync_fault_count();
+        ram[p_perm] = 0x67;
+        assert(tracker.sync_fault_count() == sf_perm + 1);
+        assert(tracker.written({p_perm, kPage}, &seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_perm, kPage}, WatchKind::Target);
+
+        // 9f. Failed reverse migration (Async -> Sync) with a surviving hot-disarmed Texture must NOT
+        //     let a replacement Target watch skip UFFDIO_REGISTER and corrupt another tracker's VMA.
+        constexpr uint32_t p_own = 0x02179000;
+        spec.target_addr = uint64_t(ram) + p_own;
+        assert(tracker.track({p_own, kPage}, &seen, WatchKind::Target));
+        for (int f = 1; f <= 3; ++f) {
+            tracker.set_frame(uint64_t(300 + f));
+            ram[p_own] = uint8_t(0x40 + f);
+            assert(tracker.written({p_own, kPage}, &seen, &ok) == Dirty::Image && ok);
+        }
+        assert(tracker.hot_async_page_count() == 1);
+        assert(tracker.is_hot_disarmed(p_own / kPage));
+        uint64_t tex_seen = 0;
+        assert(tracker.track({p_own, kPage}, &tex_seen, WatchKind::Texture));
+        spec.fail_reg.store(true, std::memory_order_release);
+        tracker.untrack({p_own, kPage}, WatchKind::Target); // UNREGISTER async succeeds; REGISTER sync fails!
+        spec.fail_reg.store(false, std::memory_order_release);
+        {
+            gx2::GuestPageTable pages_b;
+            gx2::WriteTracker tracker_b(ram, &pages_b);
+            assert(tracker_b.is_sync_mode());
+            assert(tracker_b.track({p_own, kPage}, nullptr, WatchKind::Target));
+            uint64_t repl_seen = 0;
+            // Tracker A does NOT own p_own anymore -> replacement Target watch must fail (EBUSY).
+            assert(!tracker.track({p_own, kPage}, &repl_seen, WatchKind::Target));
+            const uint64_t sf_b = tracker_b.sync_fault_count();
+            ram[p_own] = 0x91;
+            assert(tracker_b.sync_fault_count() == sf_b + 1);
+            assert(tracker_b.written({p_own, kPage}) == Dirty::Image);
+            tracker_b.untrack({p_own, kPage}, WatchKind::Target);
+        }
+        // Once Tracker B releases p_own, Tracker A re-registers and detects writes cleanly.
+        uint64_t repl_seen = 0;
+        assert(tracker.track({p_own, kPage}, &repl_seen, WatchKind::Target));
+        const uint64_t sf_a = tracker.sync_fault_count();
+        ram[p_own] = 0x92;
+        assert(tracker.sync_fault_count() == sf_a + 1);
+        assert(tracker.written({p_own, kPage}, &repl_seen, &ok) == Dirty::Image && ok);
+        tracker.untrack({p_own, kPage}, WatchKind::Target);
+        tracker.untrack({p_own, kPage}, WatchKind::Texture);
+
+        tracker.set_test_ioctl(nullptr);
+        s_fail = nullptr;
+    }
+
+    // 9g. Persistent-slab final untrack() with failed UFFDIO_WRITEPROTECT(mode=0) must NOT livelock
+    //     subsequent writers (transient or persistent clear failure).
+    {
+        struct UntrackSpec {
+            uint64_t target_addr = 0;
+            std::atomic<int> fail_once{0};
+            std::atomic<bool> fail_always{false};
+        };
+        static UntrackSpec *s_ut = nullptr;
+        auto ut_hook = [](int fd, unsigned long req, void *arg) -> int {
+            if (auto *u = s_ut; u && req == UFFDIO_WRITEPROTECT) {
+                const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                if (wp->mode == 0 && wp->range.start <= u->target_addr &&
+                    wp->range.start + wp->range.len > u->target_addr) {
+                    if (u->fail_always.load(std::memory_order_acquire)) {
+                        errno = ENOMEM;
+                        return -1;
+                    }
+                    int cur = u->fail_once.load(std::memory_order_acquire);
+                    while (cur > 0 && !u->fail_once.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+                    if (cur > 0) {
+                        errno = ENOMEM;
+                        return -1;
+                    }
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        };
+        gx2::GuestPageTable pages;
+        gx2::WriteTracker tracker(ram, &pages);
+        assert(tracker.is_sync_mode());
+        tracker.register_arenas();
+        constexpr uint32_t p_slab = 0x0217A000;
+        UntrackSpec u;
+        u.target_addr = uint64_t(ram) + p_slab;
+        s_ut = &u;
+        tracker.set_test_ioctl(ut_hook);
+
+        // Transient failure during untrack(): armed_sync_bits stays set so wp_worker resolves the next write.
+        assert(tracker.track({p_slab, kPage}, nullptr, WatchKind::Target));
+        u.fail_once.store(1, std::memory_order_release);
+        tracker.untrack({p_slab, kPage}, WatchKind::Target);
+        ram[p_slab] = 0x51;
+        assert(ram[p_slab] == 0x51);
+
+        // Persistent failure during untrack() + write: wp_worker emergency-unregisters so writer never hangs,
+        // and subsequent track() re-registers the slab page and resumes tracking.
+        assert(tracker.track({p_slab, kPage}, nullptr, WatchKind::Target));
+        u.fail_always.store(true, std::memory_order_release);
+        tracker.untrack({p_slab, kPage}, WatchKind::Target);
+        ram[p_slab] = 0x52;
+        assert(ram[p_slab] == 0x52);
+        u.fail_always.store(false, std::memory_order_release);
+        assert(tracker.track({p_slab, kPage}, nullptr, WatchKind::Target));
+        const uint64_t sf_after = tracker.sync_fault_count();
+        ram[p_slab] = 0x53;
+        assert(tracker.sync_fault_count() == sf_after + 1);
+        assert(tracker.written({p_slab, kPage}) == Dirty::Image);
+        tracker.untrack({p_slab, kPage}, WatchKind::Target);
+
+        tracker.set_test_ioctl(nullptr);
+        s_ut = nullptr;
+    }
+
+    // 9h. Late fault arriving deterministically (blocked in kernel userfaultfd) between track()'s
+    //     drain and final arming loop must NEVER leave a stale armed_sync_bits bit across tier
+    //     demotion + reverse migration + replacement Target watch.
+    {
+        auto wait_sleeping = [](pid_t tid) {
+            char path[64];
+            std::snprintf(path, sizeof path, "/proc/self/task/%d/stat", int(tid));
+            for (int iter = 0; iter < 50000; ++iter) {
+                FILE *f = std::fopen(path, "r");
+                if (f) {
+                    char buf[256]{};
+                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                    std::fclose(f);
+                    buf[n] = '\0';
+                    if (const char *rp = std::strrchr(buf, ')')) {
+                        if (rp[1] == ' ' && (rp[2] == 'S' || rp[2] == 'D')) return;
+                    }
+                }
+                std::this_thread::yield();
+            }
+            assert(false && "writer thread never blocked in userfaultfd");
+        };
+        struct LateFaultState {
+            uint64_t trig_addr = 0;
+            std::atomic<bool> armed_trigger{false};
+            std::atomic<bool> go_write{false};
+            std::atomic<pid_t> writer_tid{0};
+            decltype(wait_sleeping) *wait_fn = nullptr;
+        };
+        static LateFaultState *s_lf = nullptr;
+        auto lf_hook = [](int fd, unsigned long req, void *arg) -> int {
+            const int rc = ::ioctl(fd, req, arg);
+            if (auto *lf = s_lf; lf && req == UFFDIO_WRITEPROTECT) {
+                const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                if ((wp->mode & UFFDIO_WRITEPROTECT_MODE_WP) &&
+                    wp->range.start == lf->trig_addr &&
+                    lf->armed_trigger.exchange(false, std::memory_order_acq_rel)) {
+                    lf->go_write.store(true, std::memory_order_release);
+                    pid_t tid = 0;
+                    while (!(tid = lf->writer_tid.load(std::memory_order_acquire))) std::this_thread::yield();
+                    (*lf->wait_fn)(tid);
+                }
+            }
+            return rc;
+        };
+        gx2::GuestPageTable pages;
+        gx2::WriteTracker tracker(ram, &pages);
+        assert(tracker.is_sync_mode());
+        constexpr uint32_t p_trig = 0x0217B000, p_late = 0x0217C000;
+        uint64_t seen_t = 0, seen_l = 0;
+        assert(tracker.track({p_trig, kPage}, &seen_t, WatchKind::Target));
+        assert(tracker.track({p_late, kPage}, &seen_l, WatchKind::Target));
+        for (int f = 1; f <= 2; ++f) {
+            tracker.set_frame(uint64_t(400 + f));
+            ram[p_late] = uint8_t(0x10 + f);
+            assert(tracker.written({p_late, kPage}, &seen_l) == Dirty::Image);
+        }
+        tracker.set_frame(403);
+        ram[p_trig] = 0x55; // primes sync_drain_range inside track() to rearm p_trig
+
+        LateFaultState lf;
+        lf.trig_addr = uint64_t(ram) + p_trig;
+        lf.wait_fn = &wait_sleeping;
+        lf.armed_trigger.store(true, std::memory_order_release);
+        s_lf = &lf;
+        tracker.set_test_ioctl(lf_hook);
+
+        std::thread writer([&] {
+            while (!lf.go_write.load(std::memory_order_acquire)) std::this_thread::yield();
+            lf.writer_tid.store(pid_t(syscall(SYS_gettid)), std::memory_order_release);
+            ram[p_late] = 0x77; // blocks in kernel userfaultfd while sync_drain_range still holds fault_mutex!
+        });
+        uint64_t tex_seen = 0;
+        assert(tracker.track({p_trig, 2 * kPage}, &tex_seen, WatchKind::Texture));
+        writer.join();
+        tracker.set_test_ioctl(nullptr);
+        s_lf = nullptr;
+
+        // Drain the 3rd-frame fault (and trigger a 4th-frame fault if demotion was deferred because
+        // p_late was already armed) so p_late transitions to hot_async and back cleanly.
+        assert(tracker.written({p_late, kPage}, &seen_l) == Dirty::Image);
+        if (tracker.hot_async_page_count() == 0) {
+            tracker.set_frame(404);
+            ram[p_late] = 0x78;
+            assert(tracker.written({p_late, kPage}, &seen_l) == Dirty::Image);
+        }
+        assert(tracker.hot_async_page_count() == 1);
+        assert(tracker.is_hot_disarmed(p_late / kPage));
+        // Untrack Target leaving surviving hot-disarmed Texture -> reverse migration requires no rearm.
+        tracker.untrack({p_late, kPage}, WatchKind::Target);
+        assert(tracker.hot_async_page_count() == 0);
+        // Replacement Target watch MUST physically install WP (no stale armed_sync_bits) and detect writes!
+        uint64_t repl_seen = 0;
+        assert(tracker.track({p_late, kPage}, &repl_seen, WatchKind::Target));
+        const uint64_t sf_before = tracker.sync_fault_count();
+        ram[p_late] = 0x88;
+        assert(tracker.sync_fault_count() == sf_before + 1);
+        assert(tracker.written({p_late, kPage}, &repl_seen) == Dirty::Image);
+        tracker.untrack({p_late, kPage}, WatchKind::Target);
+        tracker.untrack({p_trig, 2 * kPage}, WatchKind::Texture);
+        tracker.untrack({p_trig, kPage}, WatchKind::Target);
+    }
+
+    // 9i. Cross-tracker handoff after emergency unregister + non-persistent untrack():
+    //     (a) Tracker A emergency-unregisters non-persistent p_np; Tracker B registers & arms p_np
+    //         BEFORE A absorbs worker failures; A's final untrack() MUST NOT double-unregister B!
+    //     (b) Sequential failed WP-clear on non-persistent final untrack() strips WP via
+    //         UFFDIO_UNREGISTER + UFFDIO_WAKE and cleanly hands off to Tracker B.
+    {
+        struct NonPersSpec {
+            uint64_t target_addr = 0;
+            std::atomic<bool> fail_clear{true};
+        };
+        static NonPersSpec *s_np = nullptr;
+        auto np_hook = [](int fd, unsigned long req, void *arg) -> int {
+            if (auto *np = s_np; np && req == UFFDIO_WRITEPROTECT) {
+                const auto *wp = static_cast<const uffdio_writeprotect *>(arg);
+                if (wp->mode == 0 && np->fail_clear.load(std::memory_order_acquire) &&
+                    wp->range.start <= np->target_addr &&
+                    wp->range.start + wp->range.len > np->target_addr) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            return ::ioctl(fd, req, arg);
+        };
+        // (a) Emergency unregister on A -> B claims p_np -> A's unabsorbed final untrack() leaves B intact.
+        {
+            gx2::GuestPageTable pages_a, pages_b;
+            gx2::WriteTracker ta(ram, &pages_a), tb(ram, &pages_b);
+            assert(ta.is_sync_mode() && tb.is_sync_mode());
+            constexpr uint32_t p_np = 0x0217D000;
+            NonPersSpec np;
+            np.target_addr = uint64_t(ram) + p_np;
+            s_np = &np;
+            ta.set_test_ioctl(np_hook);
+            assert(ta.track({p_np, kPage}, nullptr, WatchKind::Target));
+            ram[p_np] = 0x61; // wp_worker fails WP clear -> emergency UFFDIO_UNREGISTER + UFFDIO_WAKE!
+            assert(ram[p_np] == 0x61);
+            // Do NOT absorb on ta yet! Tracker B immediately registers & WP-arms p_np.
+            assert(tb.track({p_np, kPage}, nullptr, WatchKind::Target));
+            // Tracker A's final untrack() must see worker_unreg_bits before decrementing page_users
+            // and MUST NOT call UFFDIO_UNREGISTER on B's registration!
+            ta.untrack({p_np, kPage}, WatchKind::Target);
+            const uint64_t sf_b = tb.sync_fault_count();
+            ram[p_np] = 0x62;
+            assert(tb.sync_fault_count() == sf_b + 1);
+            assert(tb.written({p_np, kPage}) == Dirty::Image);
+            tb.untrack({p_np, kPage}, WatchKind::Target);
+            ta.set_test_ioctl(nullptr);
+            s_np = nullptr;
+        }
+        // (b) Sequential failed WP-clear on non-persistent final untrack() leaves page writable
+        //     and cleanly hands off to Tracker B.
+        {
+            gx2::GuestPageTable pages_a, pages_b;
+            gx2::WriteTracker ta(ram, &pages_a), tb(ram, &pages_b);
+            assert(ta.is_sync_mode() && tb.is_sync_mode());
+            constexpr uint32_t p_np2 = 0x0217E000;
+            NonPersSpec np;
+            np.target_addr = uint64_t(ram) + p_np2;
+            s_np = &np;
+            ta.set_test_ioctl(np_hook);
+            assert(ta.track({p_np2, kPage}, nullptr, WatchKind::Target));
+            ta.untrack({p_np2, kPage}, WatchKind::Target);
+            ram[p_np2] = 0x63;
+            assert(ram[p_np2] == 0x63);
+            ta.set_test_ioctl(nullptr);
+            s_np = nullptr;
+            assert(tb.track({p_np2, kPage}, nullptr, WatchKind::Target));
+            const uint64_t sf_b = tb.sync_fault_count();
+            ram[p_np2] = 0x64;
+            assert(tb.sync_fault_count() == sf_b + 1);
+            assert(tb.written({p_np2, kPage}) == Dirty::Image);
+            tb.untrack({p_np2, kPage}, WatchKind::Target);
+        }
+    }
+    std::puts("tiered-sync-uffd: passed");
+#endif
+}
+
 void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
@@ -13160,7 +15030,7 @@ void tracked_page_ranges() {
     }
     auto before = tracker.scan_count();
     tracker.refresh_tracked_pages(ranges);
-    assert(tracker.scan_count()-before == 1);
+    assert(tracker.scan_count()-before == (tracker.is_sync_mode() ? 0u : 1u));
 
     auto epoch = tracker.current_epoch(), other_epoch = other.current_epoch();
     MEM(gap.addr)[0] = MEM(separate.addr)[0] = 1;
@@ -13185,7 +15055,7 @@ void tracked_page_ranges() {
     MEM(base)[0] = MEM(gap.addr)[0] = MEM(base+2*page)[0] = 4;
     epoch = tracker.current_epoch();
     before = tracker.scan_count();
-    assert(tracker.sync_tracked_static_pages() && tracker.scan_count() == before+3);
+    assert(tracker.sync_tracked_static_pages() && tracker.scan_count() == before + (tracker.is_sync_mode() ? 0u : 3u));
     assert(tracker.page_epoch(base) > epoch && tracker.page_epoch(base+2*page) > epoch);
     assert(tracker.page_epoch(gap.addr) <= epoch && tracker.written(gap) == gx2::WriteTracker::Dirty::Image);
     pages.remove_flag_range(base,page,gx2::PageKind::StaticGeom);
@@ -13198,7 +15068,7 @@ void tracked_page_ranges() {
     assert(tracker.track(mips,&seen[1]));
     before = tracker.scan_count();
     assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Clean);
-    assert(tracker.scan_count() == before+1);
+    assert(tracker.scan_count() == before + (tracker.is_sync_mode() ? 0u : 1u));
     MEM(mips.addr)[mips.size-1] = 4;
     assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Image);
     assert(gx2::texture_writes(tracker,image,mips,seen) == Dirty::Clean);
@@ -13229,7 +15099,7 @@ void tracked_page_ranges() {
     seen[0] = tracker.current_epoch();
     before = tracker.scan_count();
     assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Clean);
-    assert(tracker.scan_count() == before+1);
+    assert(tracker.scan_count() == before + (tracker.is_sync_mode() ? 0u : 1u));
     MEM(image.addr)[0] = 10;
     assert(gx2::texture_writes(tracker,image,prefix,seen) == Dirty::Image);
     tracker.untrack(prefix);
@@ -15155,7 +17025,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"staged-guest-read") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"staged-guest-read") || !strcmp(argv[1],"tiered-sync-uffd") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
                      !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
@@ -15331,6 +17201,7 @@ int main(int argc, char **argv) {
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
             else if (name == "hot-page-disarmament") hot_page_disarmament();
             else if (name == "staged-guest-read") staged_guest_read();
+            else if (name == "tiered-sync-uffd") tiered_sync_uffd();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");
