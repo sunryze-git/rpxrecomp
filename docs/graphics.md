@@ -194,7 +194,8 @@ or 16) sets the same level and overrides the setting.
 - It applies to samplers with linear minification and mipmaps, and not to depth comparisons, so
   point-sampled text and sprites keep their look.
 - The device's limit caps the level, and devices without `samplerAnisotropy` ignore it.
-- Off leaves the samplers as before. It ignores the anisotropy ratio a title asks for.
+- Off turns anisotropic filtering off.
+- At every level, the setting ignores the anisotropy ratio a title asks for.
 - A change applies to samplers resolved from the next draw on.
 
 ## Output scaling
@@ -269,7 +270,7 @@ both operands of each of these multiplies to match.
 
 | | |
 |---|---|
-| Setting | Settings > Graphics > Hacks > Fast shader math |
+| Setting | Settings → Graphics → Hacks → Fast shader math |
 | Variable | `RECOMP_LATTE_FAST_MATH=1` |
 | Effect | Drops the check, so the multiplies follow IEEE rules and the driver can fuse them with the following add |
 | Applies | At the next start |
@@ -294,7 +295,7 @@ so results can differ from the console in the last bit and the driver may fuse t
 
 | | |
 |---|---|
-| Setting | Settings > Graphics > Accuracy > Exact multiply-add |
+| Setting | Settings → Graphics → Accuracy → Exact multiply-add |
 | Variable | `RECOMP_LATTE_EXACT_MULADD=1` |
 | Effect | Rebuilds the console's datapath from integer operations, so the results no longer depend on how the driver rounds or fuses float math |
 | Applies | At the next start |
@@ -380,12 +381,12 @@ A valid override sets the view and overrides the setting.
 - Draws are numbered from 0 at each flip and count every draw the title issues, so the highest number
   is one less than `draws` in `RECOMP_LATTE_FRAME_STATS`.
 - A masked draw is not skipped: it still writes depth and stencil, so later passes that depend on
-  them behave as before.
+  them behave as they would without the mask.
 - Only its color is missing, and an offscreen target keeps what it held before the draw.
 
 ## Hacks
 
-Settings > Graphics > Hacks holds options that trade accuracy for speed.
+Settings → Graphics → Hacks holds options that trade accuracy for speed.
 
 - They are off by default.
 - They take effect the next time a texture is rebuilt (Fast shader math at the next start).

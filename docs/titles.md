@@ -3,9 +3,6 @@
 The titles this project has been run against, with where each one stands. Status comes from boot
 surveys and fixes recorded in the project's task list and GitHub issues, last updated 2026-12-18.
 
-- **Direct** means launched from Cafe's library.
-- **From Menu** means launched by the Wii U Menu the way the console does.
-
 | Status | Meaning |
 |---|---|
 | Works | Reaches its main screen and is usable |

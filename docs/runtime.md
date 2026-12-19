@@ -372,7 +372,7 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 
 | Variable | Effect |
 |---|---|
-| `SDL_VIDEODRIVER=offscreen` | Run without a window, for screenshots |
+| `SDL_VIDEO_DRIVER=offscreen` | Run without a window, for screenshots |
 | `SDL_AUDIODRIVER=dummy` | Run without an audio device |
 
 ## Window and input
@@ -572,9 +572,9 @@ them all at start.
 | Setting | Variable |
 |---|---|
 | Compatibility mode | `RECOMP_VK_DISABLE_OPTIONAL` |
-| Waiting for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
-| GPU texture decoding | `RECOMP_VK_GPU_DETILE` |
-| Unsigned titles | `RECOMP_ALLOW_UNSIGNED` |
+| Wait for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
+| GPU texture conversion | `RECOMP_VK_GPU_DETILE` |
+| Allow unsigned titles | `RECOMP_ALLOW_UNSIGNED` |
 | Internet access | `RECOMP_NETWORK` |
 
 At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for,
@@ -585,7 +585,7 @@ Other actions:
 | Action | Does |
 |---|---|
 | `restart` | Re-executes the host with its own arguments |
-| Clear shader cache | Deletes `~/.cache/rpxrecomp/latte/vulkan` (not a directory moved with `RECOMP_LATTE_CACHE_DIR`) |
+| Shader cache → Clear | Deletes `~/.cache/rpxrecomp/latte/vulkan` (not a directory moved with `RECOMP_LATTE_CACHE_DIR`) |
 | NAND page | Runs `rpxrecomp nand verify\|init`, and checks the NAND lock before resetting |
 | Reset | Moves the existing tree to a sibling named `nand.backup <date> <time>`, then creates a fresh NAND |
 | Pull, Build | Run `scripts/setup.sh` in their own process group, which Cancel stops |

@@ -233,7 +233,7 @@ Device features:
 - Miiverse does not start.
 - With `wave.rpx` in the dump, setup builds the Nintendo eShop overlay:
   - The Wii U Menu starts it only for an account linked to a Nintendo Network ID.
-  - Started directly, it connects to Nintendo's servers and stops at error 111-1809, "Could not display page".
+  - Started directly, it tries to reach Nintendo's servers and stops at error 111-1809, "Could not display page".
 - Only one overlay applet runs at a time, as they share the overlay's address space. Opening a second overlay applet while another stays resident in the background automatically asks the parked applet to exit before loading the new one.
 
 ### Internet Browser

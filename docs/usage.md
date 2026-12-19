@@ -212,7 +212,7 @@ choices:
 | Setting | Effect |
 |---|---|
 | Latency | How much mixed audio waits in the output queue. See the table below. Applies at once |
-| Resampling | How a voice played at a different rate is interpolated. Linear (the default) is what the runtime always did; Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
+| Resampling | How a voice played at a different rate is interpolated. Linear is the default. Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
 | Play | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
 | Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Needs a restart |
 
@@ -221,7 +221,7 @@ Latency levels:
 | Level | Queued audio |
 |---|---|
 | Low | 25 ms, or 20 ms plus one device buffer, whichever is more |
-| Normal (the default, as before) | 50 ms, or 45 ms plus one device buffer |
+| Normal (the default) | 50 ms, or 45 ms plus one device buffer |
 | High | 100 ms, or 95 ms plus one device buffer |
 
 Low answers sooner and can crackle when the host stalls. High survives stalls at the cost of delay.

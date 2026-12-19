@@ -118,8 +118,16 @@ original arguments.
 
 #### Processes and applets
 
-- **Process numbers.** The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers
-  them (`SYSGetUPIDFromTitleID`).
+- **Process numbers.** Each title runs as the process number sysapp gives it
+  (`SYSGetUPIDFromTitleID`):
+
+  | Title | Process |
+  |---|---|
+  | Wii U Menu | 2 |
+  | HOME Menu | 5 |
+  | Internet Browser, Miiverse, Nintendo eShop, Friend List, Download Management | 8, 9, 10, 11, 12 |
+  | Games and the other system titles, such as System Settings | 15 |
+
 - **Overlay applets.** Applets the HOME Menu opens, such as Download Management (`000500301001810A`),
   share the overlay's address space and RAM partition (4). Build them with `--slot overlay`. The kernel
   starts one the first time the HOME Menu switches to it.
@@ -133,14 +141,12 @@ original arguments.
 > [!TIP]
 > Rebuild older Menu bundles that lack `nn_vctl` if installed titles incorrectly ask for an update.
 
-#### Titles that only start from the Wii U Menu
-
-Some titles only start from the Wii U Menu, as on the console.
+#### Titles with launch requirements
 
 | Title | Behavior |
 |---|---|
 | HOME Menu | Never launched as a title. Runs only as root's process 5 |
-| Wii U Chat | Reads the frame the Menu saved with `GX2GetLastFrame` and traps without one |
+| Wii U Chat | Only starts from the Wii U Menu, as on the console. Reads the frame the Menu saved with `GX2GetLastFrame` and traps without one |
 | Nintendo eShop | Panics when `ACPGetNetworkTime` is invalid, which it is until the console has fetched the time online (`usr/save/system/acp/networkTime/offset.dat`) |
 
 The Menu asks for an NNID before it launches Wii U Chat or the eShop.
