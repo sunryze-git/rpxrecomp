@@ -12,7 +12,7 @@ ScrollPage {
     readonly property bool setupIncomplete: !NandStore.exists || NandStore.built === 0
     maxWidth: 760
 
-    Component.onCompleted: if (!NandStore.busy) NandStore.recheck()
+    Component.onCompleted: if (!page.setupIncomplete && !NandStore.busy) NandStore.recheck()
 
     // A row's detail: the step or outcome of its command, else what the row is for.
     function detail(job, idle) {

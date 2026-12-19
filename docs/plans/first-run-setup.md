@@ -52,24 +52,28 @@ This is **Scope 1** of a broader GUI UX roadmap. Subsequent scopes will be separ
 
 ## Chunks
 
-- [ ] **Chunk 1: `NandStore` & `Preferences` path configuration, `hasFirmware`, live `recheck()`, and C++ unit tests**
+- [x] **Chunk 1: `NandStore` & `Preferences` path configuration, `hasFirmware`, live `recheck()`, and C++ unit tests**
   - Files: `ui/preferences.h`, `ui/preferences.cpp`, `ui/nandstore.h`, `ui/nandstore.cpp`, `tests/preferences_test.cpp`, `tests/nandstore_test.cpp`
   - Skills: `test-driven-development`, `verification-before-completion`
   - Verification: build and run `preferences_test` and `nandstore_test`, plus `make test-core`.
-- [ ] **Chunk 2: `SetupGuide.qml`, `Library.qml`, `Nand.qml`, `Shell.qml` integration and `CMakeLists.txt`**
+- [x] **Chunk 2: `SetupGuide.qml`, `Library.qml`, `Nand.qml`, `Shell.qml` integration and `CMakeLists.txt`**
   - Files: `ui/SetupGuide.qml` (new), `ui/Library.qml`, `ui/Nand.qml`, `ui/Shell.qml`, `ui/CMakeLists.txt`
   - Skills: `frontend-design`, `verification-before-completion`
   - Verification: `make host`, headless screenshots at `1280x720` and `760x480` across setup states (empty/no dump, dump+fw ready, NAND created, populated).
-- [ ] **Chunk 3: Fresh-context cross-model review & polish**
+- [x] **Chunk 3: Fresh-context cross-model review & polish**
   - Reviewer: `claude-sonnet-5-5` (`medium` effort) via `delegate_task` (`isolation: "worktree"`) against all Done Criteria.
 
 ## Progress
 
-- 2026-12-19: Created scope worktree `/home/sunryze/workspace/rpxrecomp-first-run-setup` on branch `feat/first-run-setup` and drafted plan. Waiting for user approval ("go").
+- 2026-12-19: Created scope worktree on branch `feat/first-run-setup` and committed plan (`f8f137e8`).
+- **Chunk 1 (`d31b4290`):** Added `dumpPath` and `firmwarePath` to `Preferences`, added `firmware`, `hasFirmware`, `restartNeeded`, `setDumpPath`, `setFirmwarePath`, `recheck()`, and notify-able `dumps`/`built` to `NandStore`, plus `mkpath` in `showDumps()` and unit tests in `preferences_test` and `nandstore_test`. Both test binaries compiled cleanly (`-Wall`) and passed.
+- **Chunk 2 (`32585432`):** Added `SetupGuide.qml`, integrated it into empty `Library.qml` and incomplete `Nand.qml`, added `Choose...`/`Recheck` controls under `Console dump`, and added a top-bar `Restart` callout in `Shell.qml`. Verified with `make host`, `make test-core`, and headless `gamescope` captures (`1280x720` empty, `760x480` empty, `1280x720` dump+firmware ready, `1280x720` NAND tab, and `1280x720` Midnight theme).
+- **Chunk 3 (Fresh review, `claude-sonnet-5-5`, `medium` on `32585432`):** Zero blocking findings; Criterion 1 PASS, Criterion 3 PASS (code trace), Criteria 2 and 4 partial (reviewer ran `preferences_test`, `nandstore_test`, `git diff --check`, and inspected screenshots), Criterion 5 UNVERIFIED (manual user visual sign-off). Applied non-blocking polish: reactive `hasTitles` in `Library.qml`, initial focus into `SetupGuide` on empty Library, removed duplicate `recheck()` in `Nand.qml`, and removed local path from this plan.
 
 ## Friction
 
-- None yet.
+- `CAFE_UI_SIZE` and `CAFE_UI_KEYS` (`Key@ms` format) were needed for `760x480` and tab-switching headless captures under `gamescope --backend headless`.
+- Reviewer: `scripts/shell.sh make -C tests ...` prints verbose compiler commands, and piping to `tail` masks exit status; reran test binaries directly.
 
 ## Later
 

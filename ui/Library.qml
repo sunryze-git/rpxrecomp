@@ -31,10 +31,23 @@ Item {
     readonly property real row: tile + labelHeight + Theme.s4
 
     Component.onCompleted: {
-        if (titles.rowCount()) scroller.forceActiveFocus()
+        if (hasTitles) scroller.forceActiveFocus()
+        else if (setupScroll.visible) setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)
     }
 
     TitleLibrary { id: titles }
+    property int libraryRevision: 0
+    Connections {
+        target: titles
+        function onModelReset() { page.libraryRevision += 1 }
+        function onRowsInserted() { page.libraryRevision += 1 }
+        function onRowsRemoved() { page.libraryRevision += 1 }
+    }
+    Connections {
+        target: NandStore
+        function onChanged() { page.libraryRevision += 1 }
+    }
+    readonly property bool hasTitles: libraryRevision >= 0 && titles.rowCount() > 0
     readonly property var currentTitle: ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
@@ -60,7 +73,7 @@ Item {
 
     Column {
         anchors.centerIn: parent
-        visible: titles.rowCount() === 0 && (page.running || page.starting)
+        visible: !page.hasTitles && (page.running || page.starting)
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -81,7 +94,7 @@ Item {
     ScrollPage {
         id: setupScroll
         anchors.fill: parent
-        visible: titles.rowCount() === 0 && !page.running && !page.starting
+        visible: !page.hasTitles && !page.running && !page.starting
         maxWidth: 760
 
         SetupGuide {
@@ -105,7 +118,7 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1 }
-        activeFocusOnTab: titles.rowCount() > 0
+        activeFocusOnTab: page.hasTitles
         Keys.onLeftPressed: page.move(-1)
         Keys.onRightPressed: page.move(1)
         Keys.onUpPressed: event => {
@@ -229,7 +242,7 @@ Item {
 
     Item {
         id: dock
-        visible: titles.rowCount() > 0
+        visible: page.hasTitles
         width: parent.width
         height: page.dockHeight
         anchors.bottom: parent.bottom
