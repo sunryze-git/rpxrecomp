@@ -205,10 +205,20 @@ void guest_pages() {
     assert(pages.range_has_flag(2 * block, page, PageKind::DisplayList));
     assert(!pages.range_has_armed_static(2 * block, page));
     const uint64_t ep0 = pages.display_list_epoch();
+    const uint64_t gp0 = pages.static_geom_epoch();
     pages.mark_dirty_pages(2 * block / page, 2 * block / page + 1, 99, false);
     assert(pages.display_list_epoch() == ep0);
+    assert(pages.static_geom_epoch() == gp0);
     pages.mark_dirty_pages(2 * block / page, 2 * block / page + 1, 100, true);
     assert(pages.display_list_epoch() == ep0 + 1);
+    assert(pages.static_geom_epoch() == gp0);
+    // Marking a StaticGeom page dirty or hot-disarmed bumps static_geom_epoch.
+    pages.mark_dirty_pages(block / page + 1, block / page + 2, 102, false);
+    assert(pages.static_geom_epoch() == gp0 + 1);
+    pages.set_page_hot_disarmed(block / page + 1, true);
+    assert(pages.static_geom_epoch() == gp0 + 2);
+    pages.set_page_hot_disarmed(block / page + 1, false);
+    assert(pages.static_geom_epoch() == gp0 + 2);
     pages.add_armed_dl_page(2 * block / page);
     assert(pages.range_has_armed_static(2 * block, page));
     pages.mark_dirty_pages(2 * block / page, 2 * block / page + 1, 101, false);

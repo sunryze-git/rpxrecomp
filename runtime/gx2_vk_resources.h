@@ -571,7 +571,7 @@ private:
     uint64_t snapshot_uses{};
     struct Geometry {
         IndexBinding binding;
-        uint64_t checked_batch{}, hash{}, validated_epoch{};
+        uint64_t checked_batch{}, hash{}, validated_epoch{}, fast_geom_epoch{}, retained_upload_epoch{};
         std::vector<uint64_t> page_hashes;
         bool tracked{}, streamed{};
     };
@@ -581,7 +581,7 @@ private:
     struct StreamSlot { GeometryKey key{}; Geometry data; };
     std::array<StreamSlot,64> streamed_geometry{};
     size_t geometry_bytes{}, untracked_geometry{};
-    uint64_t geometry_hashed_bytes{};
+    uint64_t geometry_hashed_bytes{}, geometry_slow_lookups{};
     bool static_pages_synced{};
     bool static_pages_attempted{};
     void release_geometry(const GeometryKey &, Geometry &);
@@ -592,7 +592,9 @@ private:
                                                           std::vector<uint8_t> *upload_snapshot = nullptr) {
         const size_t h = GeometryHash{}(key);
         auto &slot = geom_cache[h & 4095u];
-        if (slot.ptr && slot.key == key && batch_epoch && slot.ptr->checked_batch == batch_epoch &&
+        if (slot.ptr && slot.key == key && batch_epoch &&
+            (slot.ptr->checked_batch == batch_epoch ||
+             (static_pages_synced && slot.ptr->fast_geom_epoch == page_table.static_geom_epoch())) &&
             (!upload_snapshot || slot.ptr->binding.slice.buffer))
             return *slot.ptr;
         return find_geometry_slow(key, h, upload_snapshot);
@@ -753,7 +755,8 @@ public:
     void publish_completed_stream_outputs(uint64_t completed);
     bool materialize_stream_outputs(std::span<const TextureSpan> ranges = {});
     void materialize_stream_input(TextureSpan span) {
-        if (stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut))
+        if (stream_out.dirty && stream_might_overlap(span.addr,span.size) &&
+            page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut))
             materialize_stream_outputs(std::span(&span,1));
     }
     void on_texture_overwrite(std::function<void()> fn,
@@ -764,8 +767,10 @@ public:
         image_written_in_pending = std::move(written_in_pending);
     }
     GuestPageTable &guest_page_table() { return page_table; }
-    struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans; };
-    GeometryStats geometry_stats() const { return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count()}; }
+    struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans, slow_lookups; };
+    GeometryStats geometry_stats() const {
+        return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count(),geometry_slow_lookups};
+    }
     void begin_batch(bool pages_synced = false) {
         batch_epoch = next_batch_epoch++;
         static_pages_synced = static_pages_attempted = pages_synced;

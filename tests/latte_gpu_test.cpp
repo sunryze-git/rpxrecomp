@@ -4382,6 +4382,60 @@ void texture_overwrite_renaming() {
     rec.finish(true);
 }
 
+// Tracked non-hot static geometry stays on the inline find_geometry fast path across synced batches
+// and texture/uniform invalidations while still detecting writes and targeted/global invalidations.
+void static_geometry_epoch_fast_path() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev, rec, ram);
+    std::recursive_mutex lock;
+    auto binding = resources.display_list_tracker(lock).lock();
+    const bool tracked = binding && binding->writes.is_available();
+    constexpr uint32_t vb_addr = 0x22000;
+    constexpr uint32_t vb_size = 256;
+    std::fill_n(MEM(vb_addr), vb_size, uint8_t(0x11));
+    const GeometryKey key{vb_addr, vb_size, 0, 0};
+    auto span = std::as_bytes(std::span(MEM(vb_addr), vb_size));
+
+    // Batch 1: initial upload and tracking.
+    resources.begin_batch(false);
+    const auto s0 = resources.geometry_data(key, span);
+    assert(s0.buffer != VK_NULL_HANDLE);
+    // Batch 2: synced batch validates once and arms the static_geom_epoch fast path.
+    resources.begin_batch(false);
+    const auto s1 = resources.geometry_data(key, span);
+    assert(s1.address == s0.address);
+
+    // Batch 3..5: synced batches and uniform/texture invalidations must stay on the inline fast path.
+    const auto before = resources.geometry_stats();
+    for (int i = 0; i < 3; ++i) {
+        resources.invalidate_textures_only();
+        resources.begin_batch(true);
+        const auto s2 = resources.geometry_data(key, span);
+        assert(s2.address == s0.address);
+    }
+    if (tracked) assert(resources.geometry_stats().slow_lookups == before.slow_lookups);
+
+    // A targeted invalidation after modifying the buffer must still re-upload fresh bytes.
+    std::fill_n(MEM(vb_addr), vb_size, uint8_t(0x22));
+    resources.invalidate(vb_addr, vb_size);
+    const auto s3 = resources.geometry_data(key, span);
+    assert(s3.address != s0.address);
+
+    // A write detected via WriteTracker on a new unsynced batch must also re-upload fresh bytes.
+    resources.begin_batch(false);
+    const auto s4 = resources.geometry_data(key, span);
+    assert(s4.address == s3.address);
+    std::fill_n(MEM(vb_addr), vb_size, uint8_t(0x33));
+    resources.begin_batch(false);
+    const auto s5 = resources.geometry_data(key, span);
+    assert(s5.address != s3.address);
+
+    resources.end_batch();
+    rec.finish(true);
+}
+
 // GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
 // gather red whatever the component map says; RGBA8 returns the average of the taps in each component.
 void gather4_taps() {
@@ -17441,6 +17495,7 @@ int main(int argc, char **argv) {
                 hw::static_sample_epoch();
                 hw::scoped_target_coverage_invalidation();
                 hw::texture_overwrite_renaming();
+                hw::static_geometry_epoch_fast_path();
                 hw::soft_border_skip();
                 hw::alpha_to_mask();
             }
@@ -17467,6 +17522,7 @@ int main(int argc, char **argv) {
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
             else if (name == "scoped-target-coverage") hw::scoped_target_coverage_invalidation();
             else if (name == "texture-overwrite-renaming") hw::texture_overwrite_renaming();
+            else if (name == "static-geometry-epoch") hw::static_geometry_epoch_fast_path();
             else if (name == "hot-page-disarmament") hot_page_disarmament();
             else if (name == "staged-guest-read") staged_guest_read();
             else if (name == "tiered-sync-uffd") tiered_sync_uffd();

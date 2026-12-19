@@ -38,6 +38,7 @@ private:
     std::vector<PageRange> static_ranges;
     bool ranges_changed{};
     std::atomic<uint64_t> list_epoch{};
+    std::atomic<uint64_t> geom_epoch{1};
 
     PageBlock &ensure(uint32_t page) {
         const uint16_t i = page/block_pages;
@@ -104,6 +105,7 @@ public:
         static_ranges.clear();
         ranges_changed = false;
         list_epoch.fetch_add(1,std::memory_order_release);
+        geom_epoch.fetch_add(1,std::memory_order_release);
     }
     bool range_has_flag(uint32_t addr, uint64_t size, Kind kind) const {
         const auto end = end_page(addr,size);
@@ -152,7 +154,10 @@ public:
         if (had == disarmed) return;
         if (disarmed) block->hot_disarmed_bits[g] |= bit;
         else block->hot_disarmed_bits[g] &= ~bit;
-        if (block->flag_bits[uint32_t(Kind::StaticGeom)][g] & bit) ranges_changed = true;
+        if (block->flag_bits[uint32_t(Kind::StaticGeom)][g] & bit) {
+            ranges_changed = true;
+            if (disarmed) geom_epoch.fetch_add(1,std::memory_order_release);
+        }
     }
     bool range_has_armed_static(uint32_t addr, uint64_t size) const {
         const auto end = end_page(addr,size);
@@ -183,13 +188,15 @@ public:
     // Page numbers are half-open, as in PAGEMAP_SCAN.
     void mark_dirty_pages(uint32_t first, uint32_t last, uint64_t epoch, bool logical_dl = false) {
         last = std::min(last,page_count);
-        bool changed_list = false;
+        bool changed_list = false, changed_geom = false;
         while (first < last) {
             auto &block = ensure(first);
             const auto limit = std::min(last,(first/group_pages+1)*group_pages);
             const auto g = first%block_pages/group_pages;
+            const auto m = mask(first,limit);
             const auto flags = logical_dl ? block.flag_bits[uint32_t(Kind::DisplayList)][g] : block.armed_dl_bits[g];
-            changed_list |= (flags & mask(first,limit)) != 0;
+            changed_list |= (flags & m) != 0;
+            changed_geom |= (block.flag_bits[uint32_t(Kind::StaticGeom)][g] & m) != 0;
             auto &group = block.group_dirty_epoch[g];
             group = std::max(group,epoch);
             for (; first < limit; ++first) {
@@ -198,8 +205,11 @@ public:
             }
         }
         if (changed_list) list_epoch.fetch_add(1,std::memory_order_release);
+        if (changed_geom) geom_epoch.fetch_add(1,std::memory_order_release);
     }
     uint64_t display_list_epoch() const { return list_epoch.load(std::memory_order_acquire); }
+    uint64_t static_geom_epoch() const { return geom_epoch.load(std::memory_order_acquire); }
+    void bump_static_geom_epoch() { geom_epoch.fetch_add(1,std::memory_order_release); }
     uint64_t page_dirty_epoch(uint32_t addr) const {
         const auto p = addr/page_size;
         const auto &block = blocks[p/block_pages];
@@ -227,6 +237,7 @@ public:
 
     bool is_dynamic(uint32_t addr) const { return range_has_flag(addr,1,Kind::Dynamic); }
     void mark_dynamic(uint32_t addr, uint64_t size) {
+        if (range_has_flag(addr,size,Kind::StaticGeom)) geom_epoch.fetch_add(1,std::memory_order_release);
         const auto end = end_page(addr,size);
         for (uint32_t p = addr/page_size; p < end; ++p)
             if (!is_dynamic(p*page_size)) add_flag_range(p*page_size,1,Kind::Dynamic);

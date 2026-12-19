@@ -400,7 +400,9 @@ void cp_worker(Process *process) {
                                    interrupts.empty() && !want_flush;
             if (cp.retired != before) d.deferred_retired = std::max(d.deferred_retired,cp.retired);
             if (can_defer) {
-                if (d.deferred_retired && !cp.has_pending_writes()) {
+                if (d.deferred_retired && !cp.has_pending_writes() &&
+                    !d.has_retirements.load(std::memory_order_acquire) &&
+                    d.retired_atomic.load(std::memory_order_acquire) < d.deferred_retired) {
                     // The deferred work lands in the next submission at the earliest.
                     const uint64_t done = latte::completed_work(), next = latte::submitted_work() + 1;
                     std::lock_guard rg(d.retire_lock);

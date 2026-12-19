@@ -1156,38 +1156,46 @@ const Resources::Intervals &Resources::cpu_writes_after_gpu(TextureSpan span, bo
         disown(part,depth_index,depths,true);
         cpu_claims.push_back(part);
     };
+    const uint64_t span_first_page = span.addr & ~(kBlockBytes-1u);
+    const uint64_t span_last_page = (uint64_t(span.addr)+span.size+kBlockBytes-1) & ~uint64_t(kBlockBytes-1);
+    const auto &sr = w.scanned.ranges;
+    auto it = std::ranges::upper_bound(sr, span_first_page, {}, &std::pair<uint32_t,uint64_t>::second);
+    if (it == sr.end() || it->first >= span_last_page) return w.cpu;
+    if (scanned && w.broken_submission_pages.empty() && writes.current_epoch() <= w.since) return w.cpu;
     const uint8_t *before = baseline.get();
     const auto base_valid = writes.baseline_pages();
-    const uint64_t end = uint64_t(span.addr)+span.size;
-    for (uint64_t page = span.addr & ~(kBlockBytes-1u); page < end; page += kBlockBytes) {
-        const auto broken_it = w.broken_submission_pages.empty()
-            ? w.broken_submission_pages.end()
-            : w.broken_submission_pages.find(uint32_t(page));
-        const bool broken_at_sub = broken_it != w.broken_submission_pages.end();
-        const size_t pi = page / kBlockBytes;
-        // When a healthy page's post-submission scan fails, baseline matches the submission
-        // boundary iff baseline_valid[pi] stayed set across submission_draw().
-        const bool broken_now = !scanned && pi < base_valid.size() && base_valid[pi] != 0 &&
-                                writes.is_page_broken(pi);
-        if (!w.scanned.overlaps({uint32_t(page),kBlockBytes}) ||
-            (!broken_at_sub && !broken_now && writes.observed_page_epoch(uint32_t(page)) <= w.since))
-            continue;
-        const auto piece = intersect(span,{uint32_t(page),kBlockBytes});
-        const uint64_t piece_end = uint64_t(piece.addr)+piece.size;
-        auto same = [&](uint64_t a, size_t n) {
-            const uint8_t *ref = broken_at_sub ? broken_it->second.data() + (a - page) : before + a;
-            return !std::memcmp(MEM(uint32_t(a)),ref,n);
-        };
-        for (uint64_t a = piece.addr; a < piece_end;) {
-            if (piece_end-a >= 8 && same(a,8)) {
-                a += 8;
-            } else if (same(a,1)) {
-                ++a;
-            } else {
-                uint64_t b = a+1;
-                while (b < piece_end && !same(b,1)) ++b;
-                found({uint32_t(a),uint32_t(b-a)});
-                a = b;
+    for (; it != sr.end() && it->first < span_last_page; ++it) {
+        const uint64_t seg_start = std::max<uint64_t>(span_first_page, it->first);
+        const uint64_t seg_end = std::min<uint64_t>(span_last_page, it->second);
+        for (uint64_t page = seg_start; page < seg_end; page += kBlockBytes) {
+            const auto broken_it = w.broken_submission_pages.empty()
+                ? w.broken_submission_pages.end()
+                : w.broken_submission_pages.find(uint32_t(page));
+            const bool broken_at_sub = broken_it != w.broken_submission_pages.end();
+            const size_t pi = page / kBlockBytes;
+            // When a healthy page's post-submission scan fails, baseline matches the submission
+            // boundary iff baseline_valid[pi] stayed set across submission_draw().
+            const bool broken_now = !scanned && pi < base_valid.size() && base_valid[pi] != 0 &&
+                                    writes.is_page_broken(pi);
+            if (!broken_at_sub && !broken_now && writes.observed_page_epoch(uint32_t(page)) <= w.since)
+                continue;
+            const auto piece = intersect(span,{uint32_t(page),kBlockBytes});
+            const uint64_t piece_end = uint64_t(piece.addr)+piece.size;
+            auto same = [&](uint64_t a, size_t n) {
+                const uint8_t *ref = broken_at_sub ? broken_it->second.data() + (a - page) : before + a;
+                return !std::memcmp(MEM(uint32_t(a)),ref,n);
+            };
+            for (uint64_t a = piece.addr; a < piece_end;) {
+                if (piece_end-a >= 8 && same(a,8)) {
+                    a += 8;
+                } else if (same(a,1)) {
+                    ++a;
+                } else {
+                    uint64_t b = a+1;
+                    while (b < piece_end && !same(b,1)) ++b;
+                    found({uint32_t(a),uint32_t(b-a)});
+                    a = b;
+                }
             }
         }
     }
@@ -3341,6 +3349,7 @@ Resources::Geometry &Resources::stream_geometry(const GeometryKey &key, size_t h
 
 Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_t h,
                                                    std::vector<uint8_t> *upload_snapshot) {
+    ++geometry_slow_lookups;
     auto &slot = geom_cache[h & 4095u];
     auto *entry = slot.ptr && slot.key == key ? slot.ptr : nullptr;
     if (!entry) {
@@ -3437,8 +3446,12 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
                 else entry->page_hashes.clear();
                 geometry_bytes -= geometry_upload_bytes(key,entry->binding);
                 entry->binding = {};
+                entry->retained_upload_epoch = 0;
+                entry->fast_geom_epoch = 0;
             }
         }
+        entry->fast_geom_epoch = (batch_epoch && entry->tracked && synced && !has_hot && entry->binding.slice.buffer)
+            ? page_table.static_geom_epoch() : 0;
     }
     if (key.size && !entry->streamed && !entry->binding.slice.buffer && upload_snapshot && upload_snapshot->empty()) {
         const size_t first_p = key.address / kBlockBytes;
@@ -3451,6 +3464,7 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
 }
 
 void Resources::upload_geometry(Geometry &entry, std::span<const std::byte> bytes) {
+    entry.retained_upload_epoch = 0;
     if (entry.streamed) {
         entry.binding.slice = recorder.upload_data(bytes,4);
         entry.validated_epoch = recorder.upload_epoch();
@@ -3463,7 +3477,8 @@ void Resources::upload_geometry(Geometry &entry, std::span<const std::byte> byte
 }
 
 bool Resources::resolve_stream_geometry(TextureSpan span) {
-    if (span.size && stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut)) {
+    if (span.size && stream_out.dirty && stream_might_overlap(span.addr,span.size) &&
+        page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut)) {
         auto *buf = stream_buffer(span);
         if (buf && buf->gpu_dirty && buf->seeded &&
             page_table.range_max_dirty_epoch(span.addr,span.size) <= buf->synced_epoch) return true;
@@ -3485,7 +3500,13 @@ Recorder::BufferSlice Resources::geometry_data(const GeometryKey &key, std::span
                               key.size && encoded.data() == reinterpret_cast<const std::byte *>(MEM(key.address));
         upload_geometry(entry, use_snap ? std::as_bytes(std::span(upload_snapshot)) : encoded);
     }
-    if (entry.binding.owner) recorder.retain(entry.binding.owner);
+    if (entry.binding.owner) {
+        const uint64_t up = recorder.upload_epoch();
+        if (!up || entry.retained_upload_epoch != up) {
+            recorder.retain(entry.binding.owner);
+            entry.retained_upload_epoch = recorder.upload_epoch();
+        }
+    }
     return entry.binding.slice;
 }
 
@@ -4873,6 +4894,7 @@ void Resources::invalidate_host(uint32_t address, uint32_t bytes, bool published
     else host_ranges[host_range_seq++ & (kHostRanges-1)] = {address,bytes};
     bool rescan = !bytes;
     const bool statics = bytes && page_table.range_has_flag(address,bytes,PageKind::StaticGeom);
+    if (!bytes || bytes >= 0xFFFFFF00u || statics) page_table.bump_static_geom_epoch();
     if (statics && !published && page_table.range_has_armed_static(address,bytes)) {
         bool ok = false;
         if (writes.is_available()) writes.written({address,bytes},nullptr,&ok);
