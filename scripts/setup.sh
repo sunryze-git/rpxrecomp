@@ -152,20 +152,6 @@ else
     fi
 fi
 
-out=$(realpath -m "$out")
-export HOST=$out/host
-clean_flag=()
-((clean)) && clean_flag=(--clean)
-
-echo "== host ($HOST/cafe)"
-make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
-
-echo "== iosu"
-"$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
-
-echo "== root"
-"$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
-
 # name:title directory:extra rpxrecomp options. HOME Menu uses slot hbm; overlay applets share slot overlay.
 bundles+=(
     "set:00050010/10047100:"
@@ -197,6 +183,36 @@ want_title() {
     return 1
 }
 
+# With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime, IOSU, root and the bundles.
+stages=3
+for bundle in "${bundles[@]}"; do
+    IFS=: read -r name title _ <<<"$bundle"
+    if want_title "$name" && [[ -d $titles/$title/code ]]; then stages=$((stages + 1)); fi
+done
+stage=0
+announce() {
+    [[ -n ${RPX_PROGRESS-} ]] || return 0
+    stage=$((stage + 1))
+    echo "rpx-progress: stage $stage $stages $1"
+}
+
+out=$(realpath -m "$out")
+export HOST=$out/host
+clean_flag=()
+((clean)) && clean_flag=(--clean)
+
+announce host
+echo "== host ($HOST/cafe)"
+make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
+
+announce iosu
+echo "== iosu"
+"$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
+
+announce root
+echo "== root"
+"$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
+
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title options <<<"$bundle"
     want_title "$name" || continue
@@ -204,6 +220,7 @@ for bundle in "${bundles[@]}"; do
         echo "== $name (skipped: $titles/$title/code not in dump)"
         continue
     fi
+    announce "$name"
     echo "== $name"
     # shellcheck disable=SC2086
     "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${clean_flag[@]}" $options

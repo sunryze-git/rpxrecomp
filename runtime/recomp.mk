@@ -70,6 +70,14 @@ endif
 
 OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
 
+# Cafe sets RPX_PROGRESS to follow a build: one line when make starts, one per object and one at the link.
+RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
+ifneq ($(RPX_PROGRESS),)
+ifeq ($(filter clean clean-intermediates,$(MAKECMDGOALS)),)
+$(info rpx-progress: build $(words $(OBJECTS)))
+endif
+endif
+
 APP ?= app
 
 # Never delete files make considers intermediate: on 2026-11-28 a build removed two runtime sources.
@@ -92,6 +100,7 @@ host:
 endif
 
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
+	$(call RPX_PROGRESS_LINE,link)
 	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
 	@$(RPX_RECORD)
 
@@ -109,6 +118,7 @@ $(APP): $(APP).so
 %.o: %.c recomp_funcs.h $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk Makefile
 	$(CC) $(CFLAGS) -c -o $@ $<
 	@$(RPX_RECORD)
+	$(call RPX_PROGRESS_LINE,object)
 
 ifeq ($(PGO),use)
 # Without a profile GCC builds an ordinary LTO program, silently under -w.
@@ -121,6 +131,7 @@ endif
 recomp_image.o: recomp_image.S $(BLOBS)
 	$(CC) -c -o $@ $<
 	@$(RPX_RECORD)
+	$(call RPX_PROGRESS_LINE,object)
 
 .PHONY: clean-intermediates
 clean-intermediates:
