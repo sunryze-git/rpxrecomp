@@ -3397,6 +3397,7 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             synced = static_pages_synced;
         }
         if (!batch_epoch && entry->tracked) writes.written(span,nullptr,&synced);
+        const uint64_t geom_ep = page_table.static_geom_epoch();
         const bool has_hot = entry->tracked && writes.range_has_hot_disarmed(span);
         if (!entry->tracked || !synced || has_hot ||
             page_table.range_max_dirty_epoch(key.address,key.size) > entry->validated_epoch) {
@@ -3451,7 +3452,7 @@ Resources::Geometry &Resources::find_geometry_slow(const GeometryKey &key, size_
             }
         }
         entry->fast_geom_epoch = (batch_epoch && entry->tracked && synced && !has_hot && entry->binding.slice.buffer)
-            ? page_table.static_geom_epoch() : 0;
+            ? geom_ep : 0;
     }
     if (key.size && !entry->streamed && !entry->binding.slice.buffer && upload_snapshot && upload_snapshot->empty()) {
         const size_t first_p = key.address / kBlockBytes;
@@ -4472,7 +4473,7 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
     for (uint32_t mip=range.baseMipLevel; !any && mip<range.baseMipLevel+range.levelCount; ++mip)
         for (uint32_t layer=range.baseArrayLayer; !any && layer<range.baseArrayLayer+range.layerCount; ++layer)
             any = stale(mip,layer);
-    if (any && before_texture_overwrite && image_written_in_pending && image_written_in_pending(from.image.get()))
+    if (any && before_texture_overwrite && (!image_written_in_pending || image_written_in_pending(from.image.get())))
         before_texture_overwrite();
     bool renamed = false;
     if (reuse && any) {

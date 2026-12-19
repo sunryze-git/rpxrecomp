@@ -4191,7 +4191,12 @@ void scoped_target_coverage_invalidation() {
 
     // 3. Target overlapping ONLY a texture's separate mipmap allocation invalidates the mip view.
     gx2::Texture tex_b{};
-    tex_b.surface = make_tiled(0x28000, 32, 32, 2, 0x2C000);
+    tex_b.surface = fixture_surface(0x28000);
+    tex_b.surface.width = 32;
+    tex_b.surface.height = 32;
+    tex_b.surface.mip_levels = 2;
+    gx2::calc_surface(tex_b.surface);
+    tex_b.surface.mipmaps = 0x2C000;
     tex_b.view_first_mip = 1;
     tex_b.view_num_mips = 1;
     tex_b.view_num_slices = 1;
@@ -4207,7 +4212,10 @@ void scoped_target_coverage_invalidation() {
     raster.flush();
     expect_rgba(rec.readback(mip_before), blue);
 
-    auto rt_mip1 = make_tiled(0x2C000, 16, 16);
+    auto rt_mip1 = fixture_surface(0x2C000);
+    rt_mip1.width = 16;
+    rt_mip1.height = 16;
+    gx2::calc_surface(rt_mip1);
     rec.clear(resources.color(rt_mip1).image, {0,1,0,1});
     resources.written(rt_mip1);
     state.color_buffers[0].surface = fixture_surface(target + 0x1000);

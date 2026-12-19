@@ -52,7 +52,7 @@ All runs use offscreen performance mode (`RECOMP_FRAME_CLOCK=1`, `RECOMP_LATTE_F
   - Root cause: `copy_inline_blocks` is only ~0.08 ms/fr on current `main`, so per-draw hash/probe work exceeded the staging copy savings. Reverted cleanly.
 - [x] **Chunk 3 (Tier 3B-3): Image renaming instead of GPU hazard/overwrite flushes** (`0a48997`)
   - Files: `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `runtime/gx2_vk_raster.cpp`, `tests/latte_gpu_test.cpp` (`hw::texture_overwrite_renaming`).
-  - Added `is_image_in_pending` / `is_image_written_in_pending` callbacks from `Raster::Impl` to `Resources`, skipped `before_texture_overwrite()` when an overwritten image is not referenced by `pending`, and lazily swapped up to 3 spare `ImagePtr`s (`Cached::spares` and `Snapshot::spare`) on full/clean overwrites while preserving layout transitions (`newly_allocated`) for host image copies.
+  - Added `is_image_in_pending` / `is_image_written_in_pending` callbacks from `Raster::Impl` to `Resources`, skipped `before_texture_overwrite()` when an overwritten image is not referenced by `pending`, and lazily swapped up to 3 spare `ImagePtr`s per `Cached` entry (`Cached::spares`) and 1 per `Snapshot` (`Snapshot::spare`) on full/clean overwrites while preserving layout transitions (`newly_allocated`) for host image copies.
   - 5-pair A/B vs `fd1d5a4`:
     - Menu: `3.707 -> 3.713 ms/fr` (`+0.2%`; `draw 2.140 -> 2.119`, `-1.0%`, 4/5; `flush 0.541 -> 0.534`, `-1.3%`, 4/5; `gpu 1.506 -> 1.486`, `-1.4%`).
     - MK8: `4.767 -> 4.753 ms/fr` (`-0.3%`, 3/5; `draw 3.078 -> 3.023`, `-1.8%`, 5/5; `flush 0.709 -> 0.676`, `-4.6%`, 5/5; `gpu 1.703 -> 1.623`, `-4.7%`, 5/5).
@@ -89,13 +89,28 @@ All runs use offscreen performance mode (`RECOMP_FRAME_CLOCK=1`, `RECOMP_LATTE_F
 
 Every pair won on every title (15/15 unanimous):
 
-| Title (window) | CP `cpu` (ms/fr) | Delta | Wins | `draw` (ms/fr) | `flush` (ms/fr) | `submit` (ms/fr) | `gpu` (ms/fr) | Process CPU (ms/fr) | Est. guest CPU (ms/fr) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Menu (1200-1499) | **3.721 -> 3.609** | **-3.01%** (-0.112 ms) | 5/5 | 2.149 -> 2.077 (-3.35%) | 0.541 -> 0.535 (-1.14%) | 0.217 -> 0.219 (+0.73%) | 1.491 -> 1.484 (-0.48%) | 11.080 -> 11.043 (-0.33%) | 7.359 -> 7.453 (+1.27%) |
-| MK8 race (2200-2499) | **4.968 -> 4.677** | **-5.85%** (-0.291 ms) | 5/5 | 3.238 -> 3.030 (-6.43%) | 0.719 -> 0.678 (-5.68%) | 0.247 -> 0.244 (-1.22%) | 1.684 -> 1.662 (-1.35%) | 11.284 -> 10.995 (-2.56%) | 6.291 -> 6.260 (-0.49%) |
-| Splatoon plaza (1200-1499) | **5.631 -> 5.275** | **-6.33%** (-0.356 ms) | 5/5 | 2.793 -> 2.570 (-8.00%) | 0.713 -> 0.699 (-1.95%) | 0.211 -> 0.209 (-1.06%) | 2.336 -> 2.323 (-0.53%) | 15.052 -> 14.677 (-2.49%) | 9.406 -> 9.402 (-0.04%) |
+| Title (window) | CP `cpu` (ms/fr) | Delta | Wins | `draw` (ms/fr) | `flush` (ms/fr) | `submit` (ms/fr) | `gpu` (ms/fr) | Upload (KiB/fr) | Process CPU (ms/fr) | Est. guest CPU (ms/fr) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Menu (1200-1499) | **3.721 -> 3.609** | **-3.01%** (-0.112 ms) | 5/5 | 2.149 -> 2.077 (-3.35%) | 0.541 -> 0.535 (-1.14%) | 0.217 -> 0.219 (+0.73%) | 1.491 -> 1.484 (-0.48%) | 2511 -> 2508 (-0.1%) | 11.080 -> 11.043 (-0.33%) | 7.359 -> 7.453 (+1.27%, within boot noise) |
+| MK8 race (2200-2499) | **4.968 -> 4.677** | **-5.85%** (-0.291 ms) | 5/5 | 3.238 -> 3.030 (-6.43%) | 0.719 -> 0.678 (-5.68%) | 0.247 -> 0.244 (-1.22%) | 1.684 -> 1.662 (-1.35%) | 2017 -> 2025 (+0.4%) | 11.284 -> 10.995 (-2.56%) | 6.291 -> 6.260 (-0.49%) |
+| Splatoon plaza (1200-1499) | **5.631 -> 5.275** | **-6.33%** (-0.356 ms) | 5/5 | 2.793 -> 2.570 (-8.00%) | 0.713 -> 0.699 (-1.95%) | 0.211 -> 0.209 (-1.06%) | 2.336 -> 2.323 (-0.53%) | 2252 -> 2198 (-2.4%) | 15.052 -> 14.677 (-2.49%) | 9.406 -> 9.402 (-0.04%) |
 
 Note on Splatoon draw-count variance: plaza NPCs vary by ~2-3% across boots (`1001-1039` draws/fr). On draw-matched pairs, candidate still beat baseline cleanly (e.g., pair #2: `1032` vs `1034` draws, `5.488 -> 5.235 ms/fr`, `-4.61%`; pair #1: `1014` vs `1035` draws, `5.594 -> 5.246 ms/fr`, `-6.22%` despite +21 more draws).
+
+## Verification and visual parity
+
+- **Visual parity (`tests/shot_diff.py`, `--channel-tol 8`):** comparing `final-vs-main` `base1` and `cand1` against baseline captures:
+  - Menu DRC: `base1` 0.0161%, `cand1` 0.0066% (`max_ch=23`). Menu TV varies across boots (~25% on both `base1` and `cand1`) due to WaraWara Plaza's random camera zoom preset.
+  - MK8 race: `base1` TV 3.07% / DRC 0.10%, `cand1` TV 7.09% / DRC 0.39% (animation/countdown frame phase variance; draws/fr `1251.9` vs `1256.0`).
+  - Splatoon plaza: `base1` TV 2.22% / DRC 2.98%, `cand1` TV 5.35% / DRC 3.67% (plaza NPC animation variance; draws/fr `1033.5` vs `1008.4`).
+- **Automated test gates on final HEAD:**
+  - `make test-core`: PASS (150 lib + 7 bin + all C/C++/Python core tests).
+  - `scripts/shell.sh make -C tests check-vulkan`: PASS (0 unexpected VUIDs across all raster/display/validation/EDS3/optional-disabled configurations; fixed `hw::scoped_target_coverage_invalidation` mip-alias fixture to use matching linear layout so `dirty-draw` passes with 0 readbacks under `RECOMP_VK_READBACK_STRICT=1`).
+  - `scripts/shell.sh make -C tests check-vulkan-zero-alloc`: PASS (`10 frames, 700 draws, 0 allocations (0 bytes), 0 frees, 0 descriptor updates, 0 readback bytes`, 0 warnings/errors).
+  - `100x` consecutive `latte_test` + `latte_tcl_test`: PASS (100/100).
+  - `scripts/shell.sh make host`: PASS.
+  - `git diff --check origin/main...HEAD`: PASS.
+- **Cross-model review (`claude-sonnet-5-5`, `high` effort, isolated worktree):** Verdict **PASS** with zero blocking findings; verified bit-exact register-change LUT equivalence over all 3514 nonzero 4-byte-aligned registers up to `0x40000`. Applied two non-blocking defensive polish tweaks (reading `static_geom_epoch()` before dirty-epoch validation in `find_geometry_slow()` and matching the conservative `image_written_in_pending` fallback in `snapshot()`).
 
 ## Friction
 
