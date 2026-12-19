@@ -40,6 +40,10 @@ Item {
         return false
     }
     function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
+    function openLogs() {
+        nav.current = 4
+        focusTab()
+    }
     function step(forward) {
         const current = Window.window.activeFocusItem
         const entering = !(current && inPage(current))
@@ -352,5 +356,5 @@ Item {
     }
     Component { id: nandPage; Nand { running: shell.running || shell.starting } }
     Component { id: settingsPage; Settings { running: shell.running || shell.starting } }
-    Component { id: logsPage; Logs {} }
+    Component { id: logsPage; Logs { onNotice: message => shell.notice(message) } }
 }

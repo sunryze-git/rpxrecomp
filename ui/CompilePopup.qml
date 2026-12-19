@@ -6,6 +6,8 @@ import Cafe.Ui
 // background, and the NAND page reopens this. When the command ends it shows the outcome until closed.
 Popup {
     id: popup
+    signal openLogs
+    signal copied
     // The outcome of the command that ended while this was open, or empty while one runs.
     property string outcome
     property bool outcomeOk: false
@@ -136,16 +138,24 @@ Popup {
         }
 
         // After it ends.
-        Text {
+        Flickable {
             visible: popup.done
             width: parent.width
-            text: popup.outcome
-            color: popup.outcomeOk ? Theme.ink : Theme.danger
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            maximumLineCount: 6
-            elide: Text.ElideRight
-            font.pixelSize: Theme.tBody
+            height: Math.min(180, outcomeText.implicitHeight)
+            contentWidth: width
+            contentHeight: outcomeText.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: CafeScrollBar {}
+            Text {
+                id: outcomeText
+                width: parent.width - Theme.s3
+                text: popup.outcome
+                color: popup.outcomeOk ? Theme.ink : Theme.danger
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.tBody
+            }
         }
 
         Row {
@@ -159,6 +169,23 @@ Popup {
                 text: "Close"
                 primary: true
                 onClicked: popup.close()
+            }
+            CafeButton {
+                visible: popup.done && !popup.outcomeOk
+                text: "Open Logs"
+                onClicked: {
+                    popup.close()
+                    popup.openLogs()
+                }
+            }
+            CafeButton {
+                visible: popup.done && !popup.outcomeOk
+                text: "Copy"
+                quiet: true
+                onClicked: {
+                    LogModel.copyText(popup.outcome)
+                    popup.copied()
+                }
             }
             CafeButton {
                 id: hideButton

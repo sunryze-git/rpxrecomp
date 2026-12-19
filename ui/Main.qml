@@ -188,7 +188,7 @@ Item {
     Popup {
         id: runtimeError
         anchors.centerIn: parent
-        width: Math.min(480, root.width - 64)
+        width: Math.min(540, root.width - 64)
         padding: Theme.s5
         modal: true
         focus: true
@@ -199,22 +199,52 @@ Item {
         contentItem: Column {
             spacing: Theme.s4
             Text { text: "Title stopped unexpectedly"; color: Theme.ink; font.pixelSize: 20 }
-            Text {
-                id: errorText
+            Flickable {
                 width: parent.width
-                color: Theme.ink
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                maximumLineCount: 8
-                elide: Text.ElideRight
+                height: Math.min(220, errorText.implicitHeight)
+                contentWidth: width
+                contentHeight: errorText.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: CafeScrollBar {}
+                Text {
+                    id: errorText
+                    width: parent.width - Theme.s3
+                    color: Theme.ink
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    font.pixelSize: Theme.tBody
+                }
             }
-            CafeButton { id: dismiss; text: "OK"; primary: true; onClicked: runtimeError.close() }
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                layoutDirection: Qt.RightToLeft
+                CafeButton { id: dismiss; text: "OK"; primary: true; onClicked: runtimeError.close() }
+                CafeButton {
+                    text: "Open Logs"
+                    onClicked: {
+                        runtimeError.close()
+                        shell.openLogs()
+                    }
+                }
+                CafeButton {
+                    text: "Copy"
+                    quiet: true
+                    onClicked: {
+                        LogModel.copyText(errorText.text)
+                        toast.show("Copied")
+                    }
+                }
+            }
         }
     }
 
     CompilePopup {
         id: compile
         returnFocus: shell
+        onOpenLogs: shell.openLogs()
+        onCopied: toast.show("Copied")
     }
 
     // A short message at the bottom of the window: the menu hint, and how NAND commands ended.

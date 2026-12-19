@@ -16,6 +16,35 @@ Column {
         function onChanged() { ConsoleStore.refresh() }
     }
 
+    Item {
+        visible: ConsoleStore.problem.length > 0
+        width: parent.width
+        implicitHeight: visible ? problemCard.implicitHeight + Theme.s3 : 0
+        Rectangle {
+            id: problemCard
+            y: Theme.s3
+            width: parent.width
+            implicitHeight: problemText.implicitHeight + Theme.s3 * 2
+            radius: Theme.rSmall
+            color: Theme.dangerSoft
+            border.color: Theme.dangerBorder
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: ConsoleStore.problem
+            Text {
+                id: problemText
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.s4
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.s4
+                anchors.verticalCenter: parent.verticalCenter
+                text: ConsoleStore.problem
+                color: Theme.danger
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.WordWrap
+            }
+        }
+    }
+
     Text {
         width: parent.width
         topPadding: Theme.s2
@@ -110,15 +139,5 @@ Column {
         title: "Microphone"
         detail: "Records silence"
         Text { text: "Present"; color: Theme.muted; font.pixelSize: Theme.tBody }
-    }
-
-    Text {
-        visible: ConsoleStore.problem.length > 0
-        width: parent.width
-        topPadding: Theme.s4
-        text: ConsoleStore.problem + "."
-        color: Theme.danger
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
     }
 }
