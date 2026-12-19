@@ -75,10 +75,10 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 
 ## Chunks
 
-- [ ] **1A. Compiler shootout** (measurement worker, Sonnet). Private Menu builds per mode from
+- [x] **1A. Compiler shootout** (measurement worker, Sonnet). Private Menu builds per mode from
   the generated sources of the guest-codegen-flags study. Wrapped Nixpkgs Clang 23.1.6 and LLD
   keep the Nix hardening flags and libc of the GCC baseline.
-- [ ] **1A wiring** (planner) if a mode wins.
+- [x] **1A wiring** (planner) if a mode wins: PGO as an opt-in (`recomp.mk` `PGO=`).
 - [x] **1B measurements** (measurement worker, Sonnet). Dynamic paired-single share on the
   three titles, plus the planner's synthetic vector kernel. Deferred to Later.
 - [x] **1C** r1 store gather-check upper bound on Menu (run inside the 1A batch), then the
@@ -129,7 +129,37 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   writes the raw address instead of the core's copy, in the parent commit too (pre-existing,
   under Later). The review verified the rest: 147,456 D-form translations differ only by the
   intended suffix, and the helpers match the checked stores byte for byte at five levels on
-  x86-64 and AArch64.
+  x86-64 and AArch64. Timing (1A batch below, variant S): 4 of 5 paired wins, median paired gain
+  0.248 ms/frame (5.9%), so the upper bound met the win rule.
+- **1A result: PGO wins and is wired as an opt-in; no default changes.** Menu sources of the
+  guest-codegen-flags study, `make -B -j12` without caches, five ABBA rounds of all six variants
+  (`1a/` in the state dir; all 30 windows valid, exit 0, 300 frames, no gap over 100 ms):
+
+  | Variant | Build / link s | `.text` MB | Median guest ms/frame | Median paired vs G | Wins | Process ms/frame |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | G: GCC 16.2 `-O2` | 290 / 0.8 | 130.0 | 4.245 | | | 11.02 |
+  | L: Clang 23.1.6 `-O2` | 110 / 0.4 | 122.0 | 4.334 | +0.103 | 0/5 | 11.14 |
+  | LT: Clang ThinLTO, LLD | 143 / 93 | 122.9 | 4.289 | +0.120 | 1/5 | 11.05 |
+  | GL: GCC `-flto=auto` | 370 / 323 | 135.3 | 4.170 | -0.070 | 4/5 | 11.01 |
+  | P: GCC LTO and PGO | 236 / 182 | 85.0 | 3.965 | -0.290 (-7.0%) | 5/5 | 10.92 |
+  | S: 1C probe, GCC `-O2` | 261 / 0.8 | 111.8 | 4.007 | -0.248 | 4/5 | 10.88 |
+
+  - Clang loses at `-O2` and with ThinLTO. GCC LTO alone wins 4 of 5 but misses the 0.1 ms bar.
+    Only P meets the win rule. Clang passed `ppc_helpers_test`, `ppc_diff_test` (16,764 checks)
+    and `check-recomp-flags` with the same hardening flags as GCC.
+  - P is an upper bound: it was trained on the same 300 Menu frames it was measured on, and
+    built without `-fprofile-partial-training`, so code the profile missed is optimized for
+    size (most of the `.text` shrink). P's first two rounds ran after the other variants' because
+    the brief chose its compiler from them. The instrumented build took 356 s with a 5.3 GiB
+    memory peak.
+  - It needs a per-title profile, so it is opt-in: `runtime/recomp.mk` takes `PGO=generate` and
+    `PGO=use` (GCC on Linux, with LTO, the flags P was measured with), `docs/usage.md` gives the
+    steps, and `check-ppc-diff-pgo` (in `test-core`) builds the differential cases both ways and
+    runs them; both phases pass at `-O1` and `-O2`, and an object built with the profile differs
+    from one built without it, so the profile is read.
+  - End to end on the Menu through the wired `recomp.mk` (`1a/wiring/e2e.sh` in the state dir):
+    the instrumented build, a training run (exit 0, 243 `.gcda` files), the rebuild (`.text`
+    85,054,405 bytes against P's 85,042,789) and a run of the result to frame 1,500 (exit 0).
 - **1B result: deferred, not implemented.** Two profiled runs per title (`1b/` in the state dir,
   windows Menu and Splatoon 1200-1499, MK8 2200-2499; MK8 and Splatoon used the older ABI 2
   bundles and host because the shared bundles are ABI 2). Functions that contain paired-single
@@ -451,6 +481,12 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
   proposed mechanism should state its exact rule, and each table should name its run.
 - The 1C soundness review found no AArch64 GCC or sysroot on polaris and checked the helpers
   with a freestanding Clang harness under QEMU instead.
+- Compiler shootout worker: the default 30-minute cap on background commands killed a GCC LTO
+  link (rerun with an explicit timeout); a `pgrep -f` wait loop matched its own command line;
+  `task_cancel` on its own background loop returned `task_not_found`; the brief did not say
+  which compiler PGO should use if the first rounds were mixed.
+- The planner called `t3_background_wait` in the same batch as the background command it waited
+  on, with a guessed ID, twice; the ID exists only once the command returns.
 
 ## Later
 
@@ -458,6 +494,9 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
   functions that use paired singles: scalar single results broadcast, scalar double results
   blend into lane 0, `psq_l_`/`psq_st_` load and store both lanes at once. Expected ceiling about
   2% of Splatoon guest time; worth it only bundled with other emitter work.
+- **PGO without the measured workload (1A).** Train on one part of a title and measure another,
+  and try `-fprofile-partial-training`, to find how much of P's 7% survives a profile that
+  differs from the measured run. Also time MK8 and Splatoon.
 - **Sound r1 gather pruning (1C).** Unreviewed sketch. The host never commits guest memory within
   128 KiB of the gather window (nothing is committed there today; a title section there would be
   refused). A `stwu r1,d(r1)` keeps its checked store and aborts with a diagnostic when the new
