@@ -447,7 +447,7 @@ $(BUILD)/moc_logs.cpp: ../ui/logs.h
 	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
 
 $(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
-	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Qml)
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)

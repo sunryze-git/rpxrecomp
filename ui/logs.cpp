@@ -1,4 +1,6 @@
 #include "logs.h"
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QRegularExpression>
 #include <QTime>
 #include <cerrno>
@@ -116,6 +118,63 @@ LogModel::~LogModel() {
     model = nullptr;
 }
 
+bool LogModel::matches(const Line &line) const {
+    if (errors_only && !line.error) return false;
+    const QString needle = query.trimmed();
+    return needle.isEmpty() || line.text.contains(needle, Qt::CaseInsensitive) || line.time.contains(needle, Qt::CaseInsensitive);
+}
+
+void LogModel::rebuildVisible() {
+    visible.clear();
+    visible.reserve(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (matches(lines[i])) visible.push_back(i);
+}
+
+void LogModel::setErrorsOnly(bool value) {
+    if (value == errors_only) return;
+    beginResetModel();
+    errors_only = value;
+    rebuildVisible();
+    endResetModel();
+    emit filterChanged();
+}
+
+void LogModel::setFilter(const QString &value) {
+    if (value == query) return;
+    beginResetModel();
+    query = value;
+    rebuildVisible();
+    endResetModel();
+    emit filterChanged();
+}
+
+QString LogModel::formattedText() const {
+    QStringList out;
+    out.reserve(int(visible.size()));
+    for (size_t idx : visible) {
+        const Line &line = lines[idx];
+        out << (line.time + "  " + line.text);
+    }
+    return out.join('\n');
+}
+
+void LogModel::copyText(const QString &text) const {
+    if (auto *clipboard = QGuiApplication::clipboard()) clipboard->setText(text);
+}
+
+void LogModel::copyAll() const { copyText(formattedText()); }
+
+void LogModel::clear() {
+    if (lines.empty()) return;
+    beginResetModel();
+    lines.clear();
+    visible.clear();
+    error_count = 0;
+    endResetModel();
+    emit countsChanged();
+}
+
 void LogModel::take() {
     std::deque<std::pair<QString, QString>> fresh;
     {
@@ -125,22 +184,42 @@ void LogModel::take() {
     }
     if (fresh.empty()) return;
     static const QRegularExpression problem("\\b(error|failed|fatal|crash)", QRegularExpression::CaseInsensitiveOption);
-    beginInsertRows({}, int(lines.size()), int(lines.size() + fresh.size() - 1));
-    for (auto &[time, text] : fresh) lines.push_back({time, text, problem.match(text).hasMatch()});
-    endInsertRows();
-    if (lines.size() > kKept) {
-        const int extra = int(lines.size() - kKept);
-        beginRemoveRows({}, 0, extra - 1);
-        lines.erase(lines.begin(), lines.begin() + extra);
-        endRemoveRows();
+    const bool unfiltered = !errors_only && query.trimmed().isEmpty();
+    const bool will_trim = lines.size() + fresh.size() > kKept;
+    if (unfiltered && !will_trim) {
+        const int start = int(lines.size());
+        beginInsertRows({}, start, start + int(fresh.size()) - 1);
+        for (auto &[time, text] : fresh) {
+            const bool is_err = problem.match(text).hasMatch();
+            if (is_err) ++error_count;
+            visible.push_back(lines.size());
+            lines.push_back({time, text, is_err});
+        }
+        endInsertRows();
+    } else {
+        beginResetModel();
+        for (auto &[time, text] : fresh) {
+            const bool is_err = problem.match(text).hasMatch();
+            if (is_err) ++error_count;
+            lines.push_back({time, text, is_err});
+        }
+        if (lines.size() > kKept) {
+            const size_t extra = lines.size() - kKept;
+            for (size_t i = 0; i < extra; ++i)
+                if (lines[i].error) --error_count;
+            lines.erase(lines.begin(), lines.begin() + ptrdiff_t(extra));
+        }
+        rebuildVisible();
+        endResetModel();
     }
+    emit countsChanged();
 }
 
-int LogModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(lines.size()); }
+int LogModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(visible.size()); }
 
 QVariant LogModel::data(const QModelIndex &index, int role) const {
     if (index.row() < 0 || index.row() >= rowCount()) return {};
-    const Line &line = lines[index.row()];
+    const Line &line = lines[visible[index.row()]];
     switch (role) {
     case TimeRole: return line.time;
     case TextRole: return line.text;
