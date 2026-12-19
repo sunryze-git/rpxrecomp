@@ -318,21 +318,21 @@ static inline uint32_t *reserve_slot_(uint32_t ea) {
 static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
     c->reserve_addr = ea;
     c->reserve_version = __atomic_load_n(reserve_slot_(ea), __ATOMIC_ACQUIRE);
-    c->reserve_value = __atomic_load_n((uint32_t *)MEM(ea), __ATOMIC_SEQ_CST);
+    c->reserve_value = __atomic_load_n((uint32_t *)MEM(ea), __ATOMIC_ACQUIRE);
     return __builtin_bswap32(c->reserve_value);
 }
-// Returns whether the store happened. A claim whose store then fails still cancels the other
-// reservations on the granule, which only makes their store conditionals fail and retry.
+// Returns whether the store happened. Read the granule version before touching MEM(ea) so
+// cancelled reservations bail out without stealing the word's cache line, and advance the version
+// only when the store succeeds (avoiding an odd-version claim CAS that livelocks contended ARM64
+// spinlocks).
 static inline int stwcx_(PPCContext *c, uint32_t ea, uint32_t v) {
     uint32_t version = c->reserve_version, expected = c->reserve_value;
     int stored = 0;
-    // Odd versions keep the granule claimed until the word update is visible.
     if (c->reserve_addr == ea && !(version & 1) &&
-        __atomic_compare_exchange_n(reserve_slot_(ea), &version, version + 1, 0, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_RELAXED)) {
+        __atomic_load_n(reserve_slot_(ea), __ATOMIC_ACQUIRE) == version) {
         stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0,
-                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        __atomic_store_n(reserve_slot_(ea), version + 2, __ATOMIC_RELEASE);
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (stored) __atomic_fetch_add(reserve_slot_(ea), 2, __ATOMIC_RELEASE);
     }
     c->reserve_addr = 0xFFFFFFFFu;
     return stored;
