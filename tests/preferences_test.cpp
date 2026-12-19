@@ -51,8 +51,7 @@ int main() {
         }
         assert(prefs.bind("a", Qt::Key_X));
         assert(prefs.integer("bind.a") == Qt::Key_X && prefs.integer("bind.b") == Qt::Key_Z);
-        assert(!prefs.integer("discordEnabled") && prefs.values()["discordId"].toString().isEmpty());
-        prefs.set("discordId", "1234567890123456789");
+        assert(!prefs.integer("discordEnabled"));
         prefs.set("discordEnabled", true);
         assert(state.volume == 1 && !prefs.integer("muteAll"));
         assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
@@ -78,7 +77,7 @@ int main() {
     assert(prefs.integer("motion") == 2);
     prefs.reset("controls");
     assert(prefs.integer("motion") == 0);
-    assert(prefs.integer("discordEnabled") && prefs.values()["discordId"].toString() == "1234567890123456789");
+    assert(prefs.integer("discordEnabled"));
     assert(state.volume == 0 && prefs.integer("muteAll"));
     assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));
     assert(state.paused == 0);

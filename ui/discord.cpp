@@ -23,23 +23,23 @@ DiscordPresence::DiscordPresence() {
         else retry();
     });
     connect(&socket, &QLocalSocket::connected, this, [this] {
-        send(0, json({{"v", 1}, {"client_id", id}}));
+        send(0, json({{"v", 1}, {"client_id", applicationId}}));
     });
     connect(&socket, &QLocalSocket::readyRead, this, &DiscordPresence::receive);
     connect(&socket, &QLocalSocket::disconnected, this, &DiscordPresence::retry);
     connect(&socket, &QLocalSocket::errorOccurred, this, &DiscordPresence::retry);
 }
 
-DiscordPresence::~DiscordPresence() { setClientId({}); }
+DiscordPresence::~DiscordPresence() { setEnabled(false); }
 
-void DiscordPresence::setClientId(const QString &value) {
-    if (value == id) return;
-    id.clear();
+void DiscordPresence::setEnabled(bool value) {
+    if (value == on) return;
+    on = false;
     retry();
     timer.stop();
     endpoint = 0;
-    if (value.size() < 17 || value.size() > 20 || !value.toULongLong()) return;
-    id = value;
+    if (!value) return;
+    on = true;
     connectNext();
 }
 
@@ -72,7 +72,7 @@ void DiscordPresence::retry() {
     input.clear();
     const QSignalBlocker blocker(socket);
     socket.abort();
-    if (!id.isEmpty()) timer.start(0);
+    if (on) timer.start(0);
 }
 
 void DiscordPresence::play(const QString &title) {

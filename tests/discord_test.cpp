@@ -24,10 +24,9 @@ int main(int argc, char **argv) {
     QLocalServer server;
     assert(server.listen(dir.filePath("discord-ipc-1")));
     DiscordPresence presence;
-    presence.setClientId("123");
-    assert(!server.hasPendingConnections());
-    const QString id = "1234567890123456789";
-    presence.setClientId(id);
+    assert(!presence.enabled() && !server.hasPendingConnections());
+    const QString id = DiscordPresence::applicationId;
+    presence.setEnabled(true);
     auto accept = [&] {
         assert(QTest::qWaitFor([&] { return server.hasPendingConnections(); }, 2000));
         auto *peer = server.nextPendingConnection();
@@ -59,6 +58,6 @@ int main(int argc, char **argv) {
     assert(activity() == playing);
     presence.play({});
     assert(activity()["details"] == "Playing a Wii U title");
-    presence.setClientId({});
+    presence.setEnabled(false);
     assert(QTest::qWaitFor([&] { return peer->state() == QLocalSocket::UnconnectedState; }, 2000));
 }

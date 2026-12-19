@@ -75,7 +75,6 @@ const std::vector<Entry> &entries() {
             {"showMenuHint", "appearance", true},
 
             {"discordEnabled", "discord", false},
-            {"discordId", "discord", QString()},
 
             {"consoleAddress", "console", QString()},
 
@@ -138,6 +137,8 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
         if (!settings.contains("display/scaling")) settings.setValue("display/scaling", settings.value("display/sharp").toBool() ? 0 : 1);
         settings.remove("display/sharp");
     }
+    // The Discord application ID became built in.
+    settings.remove("discord/discordId");
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
     resend();

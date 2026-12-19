@@ -123,22 +123,10 @@ Column {
 
     SettingGroup { text: "Discord Rich Presence" }
     SettingRow {
-        title: "Application ID"
-        detail: "Use the public application ID from the Discord Developer Portal."
-        CafeTextField {
-            width: 210
-            Accessible.name: "Discord application ID"
-            text: values.discordId
-            validator: RegularExpressionValidator { regularExpression: /[0-9]{0,20}/ }
-            onTextEdited: Preferences.set("discordId", text)
-        }
-    }
-    SettingRow {
         title: "Share activity"
         detail: "Show library browsing, the launched title and elapsed play time on Discord."
         CafeSwitch {
             label: "Share activity"
-            enabled: values.discordId.length >= 17 || checked
             checked: values.discordEnabled
             onToggled: Preferences.set("discordEnabled", checked)
         }

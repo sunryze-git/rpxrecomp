@@ -142,10 +142,9 @@ set the same choices from the environment and win over the settings
 
 ## Discord Rich Presence
 
-Sharing is off by default. Create an application named Cafe in the
-[Discord Developer Portal](https://discord.com/developers/applications) and copy its public
-Application ID from General Information. In Cafe, open **Settings → Advanced → Discord Rich Presence**,
-paste the ID and enable **Share activity**. No token or client secret is needed.
+Sharing is off by default. To turn it on, open **Settings → Advanced → Discord Rich Presence** and
+enable **Share activity**. Cafe uses its own built-in application ID, so no setup in the Discord
+Developer Portal, token or client secret is needed.
 
 Cafe connects to the local Discord desktop client and retries if it is closed. It shows
 "Browsing the library" until the first frame, then the running title's name and elapsed play

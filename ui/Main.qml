@@ -18,7 +18,7 @@ Item {
                 runtimeError.open()
             } else shell.forceActiveFocus()
         }
-        discordId: Preferences.values.discordEnabled ? Preferences.values.discordId : ""
+        discordEnabled: Preferences.values.discordEnabled
     }
 
     property bool menuOpen: false

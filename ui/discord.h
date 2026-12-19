@@ -6,8 +6,10 @@ class DiscordPresence : public QObject {
 public:
     DiscordPresence();
     ~DiscordPresence() override;
-    QString clientId() const { return id; }
-    void setClientId(const QString &value);
+    // Cafe's public application ID in the Discord Developer Portal.
+    static constexpr const char *applicationId = "1581158702587580500";
+    bool enabled() const { return on; }
+    void setEnabled(bool value);
     void play(const QString &title);
 
 private:
@@ -20,8 +22,8 @@ private:
     QLocalSocket socket;
     QTimer timer;
     QByteArray input;
-    QString id, details = "Browsing the library";
+    QString details = "Browsing the library";
     qint64 started = 0;
     int endpoint = 0;
-    bool ready = false;
+    bool on = false, ready = false;
 };

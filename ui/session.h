@@ -13,7 +13,7 @@ class Session : public QObject {
     Q_PROPERTY(QString titleId READ titleId NOTIFY titleChanged)
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
-    Q_PROPERTY(QString discordId READ discordId WRITE setDiscordId)
+    Q_PROPERTY(bool discordEnabled READ discordEnabled WRITE setDiscordEnabled)
 
 public:
     static void setHost(const CafeUiHost *host);
@@ -21,8 +21,8 @@ public:
     QString titleId() const;
     bool hasLibrary() const;
     bool starting() const { return waiting; }
-    QString discordId() const { return discord.clientId(); }
-    void setDiscordId(const QString &id) { discord.setClientId(id); }
+    bool discordEnabled() const { return discord.enabled(); }
+    void setDiscordEnabled(bool value) { discord.setEnabled(value); }
 
     // Starts the system on a title (id in hex); its name is shown while it runs.
     Q_INVOKABLE void launch(const QString &id, const QString &name);
