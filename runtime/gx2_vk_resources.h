@@ -547,6 +547,7 @@ private:
         bump_all_samples();
         ++target_version_epoch;
     }
+    void invalidate_target_coverage(const Surface &s);
     std::function<void()> before_texture_overwrite;
     // Copies for draws that sample their own attachment. Each follows one source image and recopies only
     // the subresources written since, so repeated feedback draws reuse one image.
@@ -690,6 +691,8 @@ public:
     }
     uint64_t sample_version() const noexcept { return sample_version_epoch; }
     uint64_t target_version() const noexcept { return target_version_epoch; }
+    uint64_t static_sample_version() const noexcept { return static_sample_epoch; }
+    uint64_t target_coverage_version() const noexcept { return target_coverage_epoch; }
     // Null for a target the CPU claimed bytes of. Its remaining pixels are stored first.
     ImagePtr drawn_color(const Surface &surface);
     bool copy_surface(const Surface &from, uint32_t src_mip, uint32_t src_layer, const Surface &to,

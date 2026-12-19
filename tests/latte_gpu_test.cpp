@@ -4118,6 +4118,143 @@ void static_sample_epoch() {
     for (size_t i = 0; i < expected.size(); ++i) expect_rgba(rec.readback(images[i]),expected[i]);
 }
 
+// Target coverage changes invalidate only overlapping cached textures, leaving unrelated static
+// textures live in sample_cache and on try_fast while still catching base, mip, depth, and
+// delayed first-write overlaps.
+void scoped_target_coverage_invalidation() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev,rec);
+    Raster raster(dev,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    const std::array<uint8_t,4> red{255,0,0,255}, green{0,255,0,255}, blue{0,0,255,255};
+    auto fill_solid = [](const gx2::Surface &s, uint32_t mip, std::array<uint8_t,4> color) {
+        const uint32_t w = std::max(1u, uint32_t(s.width) >> mip);
+        const uint32_t h = std::max(1u, uint32_t(s.height) >> mip);
+        std::vector<uint8_t> pixels(size_t(w) * h * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4) std::copy(color.begin(), color.end(), pixels.begin() + i);
+        gx2::write_level(s, mip, 0, pixels);
+    };
+    auto make_tiled = [](uint32_t addr, uint32_t w = 32, uint32_t h = 32, uint32_t mips = 1, uint32_t mip_addr = 0) {
+        auto s = fixture_surface(addr);
+        s.width = w;
+        s.height = h;
+        s.mip_levels = mips;
+        s.tile_mode = 4;
+        gx2::calc_surface(s);
+        if (mips > 1 && mip_addr) s.mipmaps = mip_addr;
+        return s;
+    };
+
+    // 1. Cache an unrelated static tiled texture and verify unrelated target churn does not bump
+    //    static_sample_epoch or target_coverage_epoch.
+    gx2::Texture tex_a{};
+    tex_a.surface = make_tiled(0x20000);
+    tex_a.view_num_mips = tex_a.view_num_slices = 1;
+    tex_a.component_map = 0x00010203;
+    fill_solid(tex_a.surface, 0, red);
+    resources.begin_batch();
+    auto view_a0 = resources.sample(tex_a);
+    const uint64_t static_ep = resources.static_sample_version();
+    const uint64_t cov_ep = resources.target_coverage_version();
+
+    // Unrelated color target creation, coverage resize, first write, depth target, and full overwrite.
+    auto rt_unrel = make_tiled(0x40000, 32, 32);
+    rec.clear(resources.color(rt_unrel).image, {0,1,0,1});
+    resources.written(rt_unrel);
+    auto rt_unrel_wide = make_tiled(0x40000, 64, 32);
+    rec.clear(resources.color(rt_unrel_wide).image, {0,0,1,1});
+    resources.written(rt_unrel_wide);
+    auto ds_unrel = make_tiled(0x48000, 32, 32);
+    ds_unrel.format = 5;
+    ds_unrel.use = 4;
+    gx2::calc_surface(ds_unrel);
+    raster.clear_depth(ds_unrel, 0, 1.f, 0, 1);
+    resources.guest_changed(rt_unrel_wide.image, rt_unrel_wide.image_size);
+    assert(resources.static_sample_version() == static_ep);
+    assert(resources.target_coverage_version() == cov_ep);
+
+    // Global uniform invalidation must still let tex_a stay on the fast path.
+    resources.invalidate_textures_only();
+    auto view_a1 = resources.sample(tex_a);
+    assert(view_a1.image == view_a0.image);
+    assert(resources.static_sample_version() == static_ep);
+    assert(resources.target_coverage_version() == cov_ep);
+
+    // 2. Overlapping base target invalidates tex_a's cached static view.
+    auto rt_over_a = tex_a.surface;
+    rec.clear(resources.color(rt_over_a).image, {0,1,0,1});
+    resources.written(rt_over_a);
+    expect_rgba(rec.readback(resources.sample(tex_a).image), green);
+
+    // 3. Target overlapping ONLY a texture's separate mipmap allocation invalidates the mip view.
+    gx2::Texture tex_b{};
+    tex_b.surface = make_tiled(0x28000, 32, 32, 2, 0x2C000);
+    tex_b.view_first_mip = 1;
+    tex_b.view_num_mips = 1;
+    tex_b.view_num_slices = 1;
+    tex_b.component_map = 0x00010203;
+    fill_solid(tex_b.surface, 0, red);
+    fill_solid(tex_b.surface, 1, blue);
+    write_ps(regs, tex_at(0x10, -0.5f, -0.5f));
+    state.pixel_textures[0] = tex_b;
+    state.pixel_texture_set[0] = true;
+    state.color_buffers[0].surface = fixture_surface(target);
+    raster.draw(state, 4, 3, 0, 0, 0, 1);
+    auto mip_before = resources.drawn_color(state.color_buffers[0].surface);
+    raster.flush();
+    expect_rgba(rec.readback(mip_before), blue);
+
+    auto rt_mip1 = make_tiled(0x2C000, 16, 16);
+    rec.clear(resources.color(rt_mip1).image, {0,1,0,1});
+    resources.written(rt_mip1);
+    state.color_buffers[0].surface = fixture_surface(target + 0x1000);
+    raster.draw(state, 4, 3, 0, 0, 0, 1);
+    auto mip_after = resources.drawn_color(state.color_buffers[0].surface);
+    raster.flush();
+    expect_rgba(rec.readback(mip_after), green);
+
+    // 4. Offset texture cached while an overlapping target exists at revision == 0 must be invalidated
+    //    when written() promotes that target's revision from 0 to >0.
+    auto rt_big = make_tiled(0x30000, 64, 64);
+    auto rt_big_view = resources.color(rt_big); // revision is still 0
+    gx2::Texture tex_off{};
+    tex_off.surface = make_tiled(0x31000, 32, 32);
+    tex_off.view_num_mips = tex_off.view_num_slices = 1;
+    tex_off.component_map = 0x00010203;
+    fill_solid(tex_off.surface, 0, red);
+    auto off_before = resources.sample(tex_off);
+    expect_rgba(rec.readback(off_before.image), red);
+    // Now draw to rt_big and call written() (0 -> >0).
+    rec.clear(rt_big_view.image, {0,1,0,1});
+    resources.written(rt_big);
+    auto off_after = resources.sample(tex_off);
+    expect_rgba(rec.readback(off_after.image), green);
+
+    // 5. Overlapping depth target at same base address invalidates a previously cached static texture.
+    gx2::Texture tex_d{};
+    tex_d.surface = make_tiled(0x38000, 32, 32);
+    tex_d.surface.format = 0x80e;
+    tex_d.surface.use = 4;
+    gx2::calc_surface(tex_d.surface);
+    tex_d.view_num_mips = tex_d.view_num_slices = 1;
+    tex_d.component_map = 0x00010203;
+    std::fill_n(MEM(0x38000), tex_d.surface.image_size, uint8_t(0));
+    auto d_before = resources.sample(tex_d);
+    auto ds_over = tex_d.surface;
+    raster.clear_depth(ds_over, 0, 0.5f, 0, 1);
+    raster.flush();
+    auto ds_over_view = resources.depth(ds_over);
+    auto d_after = resources.sample(tex_d);
+    assert(d_after.image == ds_over_view.image);
+    assert(d_after.image != d_before.image);
+
+    resources.end_batch();
+    rec.finish(true);
+}
+
 // GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
 // gather red whatever the component map says; RGBA8 returns the average of the taps in each component.
 void gather4_taps() {
@@ -17175,6 +17312,7 @@ int main(int argc, char **argv) {
                 hw::alternating_materials();
                 hw::bounded_texture_invalidation();
                 hw::static_sample_epoch();
+                hw::scoped_target_coverage_invalidation();
                 hw::soft_border_skip();
                 hw::alpha_to_mask();
             }
@@ -17199,6 +17337,7 @@ int main(int argc, char **argv) {
             else if (name == "tracked-arena") tracked_arena();
             else if (name == "ordered-texture-watches") ordered_texture_watches();
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
+            else if (name == "scoped-target-coverage") hw::scoped_target_coverage_invalidation();
             else if (name == "hot-page-disarmament") hot_page_disarmament();
             else if (name == "staged-guest-read") staged_guest_read();
             else if (name == "tiered-sync-uffd") tiered_sync_uffd();

@@ -679,7 +679,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             bump_rt_samples();
             ++target_version_epoch;
         } else {
-            bump_target_coverage();
+            invalidate_target_coverage(s);
         }
         auto owned = compatible ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = compatible ? t.drawn : 0, pending = compatible ? t.reload : 0;
@@ -694,7 +694,7 @@ BorrowedView Resources::color_fast(const Surface &s, uint32_t mip, uint32_t laye
             auto watch = watch_target(s);
             color_index.replace(t,s,watch);
             t.guest = std::move(watch);
-            bump_target_coverage();
+            invalidate_target_coverage(s);
         } else {
             bump_rt_samples();
             ++target_version_epoch;
@@ -956,7 +956,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             bump_rt_samples();
             ++target_version_epoch;
         } else {
-            bump_target_coverage();
+            invalidate_target_coverage(s);
         }
         auto owned = keep ? std::move(t.owned) : Intervals{};
         const uint64_t prev_drawn = keep ? t.drawn : 0, pending = compatible ? t.reload : 0;
@@ -971,7 +971,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             auto watch = watch_target(s);
             depth_index.replace(t,s,watch);
             t.guest = std::move(watch);
-            bump_target_coverage();
+            invalidate_target_coverage(s);
         }
         t.layout = s;
     }
@@ -1041,7 +1041,7 @@ void Resources::written(const Surface &s, uint32_t mip, uint32_t layer, bool dep
     if (target.saved_hash || missing || claims || (!depth_clears.empty() && depth_clears.contains(s.image)))
         previous.try_emplace(s.image,target);
     if (missing) target.planes.insert(plane);
-    if (!target.revision) bump_target_coverage();
+    if (!target.revision) invalidate_target_coverage(target.layout);
     target.revision = target.drawn = ++revision;
     target.saved_hash.reset();
     if (claims) claim(target,span);
@@ -1959,7 +1959,6 @@ std::vector<Resources::MultisampleBacking> Resources::store_surfaces(uint32_t ad
         }
         (depth ? depth_index : color_index).erase(backing.layout);
         (depth ? depths : colors).erase(backing.layout.image);
-        bump_target_coverage();
         clear_target_mru();
         multisample.push_back(std::move(backing));
     }
@@ -1974,7 +1973,7 @@ std::vector<Surface> Resources::import_surfaces(std::vector<MultisampleBacking> 
         auto &target = (backing.depth ? depths : colors)[s.image];
         auto watch = watch_target(s);
         (backing.depth ? depth_index : color_index).replace(target,s,watch);
-        bump_target_coverage();
+        invalidate_target_coverage(s);
         clear_target_mru();
         target = {s,std::move(backing.image),++revision,std::move(watch),PlaneSet::from_set(backing.planes),backing.saved_hash};
         target.drawn = target.revision;
@@ -3580,9 +3579,12 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         bv.reusable = true;
         std::array<uint32_t, 16> hdr{};
         std::memcpy(hdr.data(), &s, sizeof(hdr));
-        // An entry from an older epoch is dead, so fill it before evicting a live one.
-        const unsigned way = !sc_set[0].live(static_sample_epoch,rt_sample_epoch) ? 0u :
-                             !sc_set[1].live(static_sample_epoch,rt_sample_epoch) ? 1u : (sample_cache_rr++ & 1u);
+        // An entry from an older epoch or invalidated texture is dead, so fill it before evicting a live one.
+        auto slot_live = [&](const SampleCacheEntry &e) {
+            return e.live(static_sample_epoch, rt_sample_epoch) &&
+                   (!e.cached_tex || (e.cached_tex->generation == e.cached_tex_gen && !e.cached_tex->invalidated));
+        };
+        const unsigned way = !slot_live(sc_set[0]) ? 0u : !slot_live(sc_set[1]) ? 1u : (sample_cache_rr++ & 1u);
         sc = &sc_set[way];
         *sc = {is_static ? static_sample_epoch : rt_sample_epoch, hdr, tex.view_first_mip.raw, tex.view_num_mips.raw,
               tex.view_first_slice.raw, tex.view_num_slices.raw, tex.component_map.raw, comparison,
@@ -4794,6 +4796,27 @@ void Resources::invalidate(uint32_t address, uint32_t bytes, bool published) {
     invalidate_textures(address,bytes);
 }
 
+void Resources::invalidate_target_coverage(const Surface &s) {
+    bump_rt_samples();
+    ++target_version_epoch;
+    auto clear_bucket = [](TextureBucket &bucket) {
+        auto clear_entry = [](Cached &entry) {
+            if (!entry.no_overlap_epoch) return;
+            entry.no_overlap_epoch = 0;
+            ++entry.generation;
+        };
+        clear_entry(bucket.primary);
+        for (auto &extra : bucket.extra) clear_entry(extra);
+    };
+    if (auto *exact = textures.get(s.image)) clear_bucket(*exact);
+    for (auto span : surface_spans(s)) {
+        if (!span.size) continue;
+        texture_index.find(span, changed_textures);
+        for (auto key : changed_textures)
+            if (auto *bucket = textures.get(key)) clear_bucket(*bucket);
+    }
+}
+
 void Resources::invalidate_textures(uint32_t address, uint32_t bytes) {
 #ifdef __linux__
     writes.invalidate_texture_checks();
@@ -4965,7 +4988,6 @@ bool Resources::guest_changed(uint32_t address, uint32_t bytes, uint32_t keep_co
         (depth ? previous_depths : previous_colors).erase(base);
         (depth ? depth_index : color_index).erase(s);
         (depth ? depths : colors).erase(base);
-        bump_target_coverage();
         clear_target_mru();
     }
     bool kept_scanned = false;
@@ -5175,7 +5197,6 @@ void Resources::bucket_acquired(uint32_t address, uint32_t bytes) {
             return true;
         });
         if (erased) {
-            bump_target_coverage();
             clear_target_mru();
         }
         for (auto &[key,target] : targets)
