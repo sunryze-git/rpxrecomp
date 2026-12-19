@@ -20,9 +20,12 @@ Item {
     property string runningTitle
     property string runningId
     readonly property bool restartNeeded: Preferences.restartNeeded || (NandStore.restartNeeded && !NandStore.busy)
+    readonly property bool backgroundBuild: NandStore.compiling && NandStore.progressHidden
     signal launch(string titleId, string name)
+    signal switchTitle(string titleId, string name)
     signal resume
     signal stop
+    signal notice(string message)
 
     QtObject {
         id: nav
@@ -115,7 +118,7 @@ Item {
                     Keys.onLeftPressed: shell.switchTab(-1)
                     Keys.onRightPressed: {
                         if (index + 1 < tabItems.count) shell.switchTab(1)
-                        else (shell.running ? resumeButton : restartButton.visible ? restartButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
+                        else (shell.running ? resumeButton : progressButton.visible ? progressButton : restartButton.visible ? restartButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
                     }
                     Accessible.role: Accessible.PageTab
                     Accessible.name: modelData
@@ -167,7 +170,7 @@ Item {
             anchors.rightMargin: Theme.s4
             anchors.verticalCenter: parent.verticalCenter
             spacing: Theme.s2
-            visible: statusText.width >= Math.min(64, statusText.implicitWidth)
+            visible: !shell.backgroundBuild && statusText.width >= Math.min(64, statusText.implicitWidth)
             Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 8
@@ -215,9 +218,20 @@ Item {
                 onClicked: shell.stop()
             }
             CafeButton {
+                id: progressButton
+                visible: shell.backgroundBuild && !shell.running
+                Keys.onLeftPressed: shell.focusTab()
+                KeyNavigation.right: restartButton.visible ? restartButton : quitButton
+                text: NandStore.progressIndeterminate ? "Compiling…" : "Compiling " + NandStore.progressPercent + "%"
+                onClicked: NandStore.showProgress()
+            }
+            CafeButton {
                 id: restartButton
                 visible: shell.restartNeeded && !shell.running
-                Keys.onLeftPressed: shell.focusTab()
+                Keys.onLeftPressed: {
+                    if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
+                    else shell.focusTab()
+                }
                 KeyNavigation.right: quitButton
                 text: "Restart"
                 primary: true
@@ -228,6 +242,7 @@ Item {
                 Keys.onLeftPressed: {
                     if (shell.running) stopButton.forceActiveFocus(Qt.BacktabFocusReason)
                     else if (restartButton.visible) restartButton.forceActiveFocus(Qt.BacktabFocusReason)
+                    else if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
                     else shell.focusTab()
                 }
                 text: "Quit"
@@ -263,16 +278,50 @@ Item {
         }
     }
     DropArea {
+        id: dropArea
         anchors.fill: parent
         enabled: !shell.running && !shell.starting && !NandStore.busy
         onDropped: drop => {
-            if (!drop.hasUrls) return
-            const url = drop.urls[0].toString()
-            const mod = ModStore.isModFolder(url)
+            if (!drop.hasUrls || drop.urls.length === 0) return
+            const urls = []
+            for (let i = 0; i < drop.urls.length; ++i) urls.push(drop.urls[i].toString())
+            const mod = ModStore.isModFolder(urls[0])
             nav.current = mod ? 1 : 2
             shell.focusTab()
-            if (mod) ModStore.importMod(url, shell.modFilterTitleId)
-            else NandStore.importTitle(url)
+            if (mod) {
+                let imported = 0
+                for (const url of urls) {
+                    if (!ModStore.isModFolder(url)) continue
+                    ModStore.importMod(url, shell.modFilterTitleId)
+                    imported += 1
+                }
+                if (imported < urls.length) shell.notice("Skipped non-mod folders")
+            } else {
+                NandStore.importTitle(urls[0])
+                if (urls.length > 1) shell.notice("Importing first folder (1 game at a time)")
+            }
+        }
+    }
+    Rectangle {
+        anchors.fill: parent
+        visible: dropArea.containsDrag
+        color: Theme.scrim
+        z: 50
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(360, parent.width - 2 * Theme.s6)
+            height: 96
+            radius: Theme.rTile
+            color: Theme.surfaceSubtle
+            border.color: Theme.accent
+            border.width: 2
+            Text {
+                anchors.centerIn: parent
+                text: "Drop game or mod folder"
+                color: Theme.ink
+                font.pixelSize: Theme.tLabel
+                font.weight: Font.DemiBold
+            }
         }
     }
     Component {
@@ -283,6 +332,7 @@ Item {
             runningTitle: shell.runningTitle
             starting: shell.starting
             onLaunch: (id, name) => shell.launch(id, name)
+            onSwitchTitle: (id, name) => shell.switchTitle(id, name)
             onResume: shell.resume()
             onOpenNand: { nav.current = 2; shell.focusTab() }
             onOpenMods: id => {

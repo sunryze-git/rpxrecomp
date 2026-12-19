@@ -7,6 +7,7 @@ import Cafe.Ui
 Item {
     id: page
     signal launch(string titleId, string name)
+    signal switchTitle(string titleId, string name)
     signal resume
     signal openNand
     signal openMods(string titleId)
@@ -22,7 +23,9 @@ Item {
     readonly property real span: width - 2 * gutter
     readonly property int labelHeight: 28
     readonly property int dockHeight: height < 540 ? 72 : 88
-    readonly property real availableHeight: height - dockHeight - 2 * inset
+    readonly property bool showFilter: titles.totalCount > 1
+    readonly property int filterBarHeight: showFilter ? Theme.controlHeight + Theme.s4 : 0
+    readonly property real availableHeight: height - dockHeight - 2 * inset - filterBarHeight
 
     // Fit two rows at minimum size and keep icons at or below their native resolution.
     readonly property int columns: Math.max(1, Math.round((span + Theme.s4) / (128 + Theme.s4)))
@@ -31,7 +34,7 @@ Item {
     readonly property real row: tile + labelHeight + Theme.s4
 
     Component.onCompleted: {
-        if (hasTitles) scroller.forceActiveFocus()
+        if (visibleCount > 0) scroller.forceActiveFocus()
         else if (setupScroll.visible) setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)
     }
 
@@ -47,7 +50,9 @@ Item {
         target: NandStore
         function onChanged() { page.libraryRevision += 1 }
     }
-    readonly property bool hasTitles: libraryRevision >= 0 && titles.rowCount() > 0
+    readonly property bool hasTitles: titles.totalCount > 0
+    readonly property int visibleCount: libraryRevision >= 0 ? titles.rowCount() : 0
+    onVisibleCountChanged: if (current >= visibleCount) current = Math.max(0, visibleCount - 1)
     readonly property var currentTitle: ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
@@ -68,8 +73,7 @@ Item {
         if (!currentTitle.detail) return []
         return currentTitle.detail.split(" · ").filter(part => part.length > 0)
     }
-    readonly property string dockStatusMessage: NandStore.busy ? "Waiting for the NAND operation to finish"
-        : running && !canResume ? "Stop the running title to start this one" : ""
+    readonly property string dockStatusMessage: NandStore.busy ? "NAND job running" : ""
 
     Column {
         anchors.centerIn: parent
@@ -104,10 +108,89 @@ Item {
         }
     }
 
+    Item {
+        id: filterBar
+        visible: page.showFilter
+        x: page.gutter
+        y: page.inset
+        width: page.span
+        height: Theme.controlHeight
+
+        CafeTextField {
+            id: filterField
+            width: Math.min(320, parent.width - countLabel.implicitWidth - (clearFilterButton.visible ? clearFilterButton.width + Theme.s2 : 0) - Theme.s4)
+            placeholderText: "Filter titles…"
+            Accessible.name: "Filter titles"
+            text: titles.filter
+            onTextEdited: {
+                titles.filter = text
+                page.current = 0
+            }
+            Keys.onDownPressed: event => {
+                if (page.visibleCount > 0) {
+                    scroller.forceActiveFocus(Qt.TabFocusReason)
+                    event.accepted = true
+                }
+            }
+            Keys.onEscapePressed: event => {
+                if (text.length > 0) {
+                    titles.filter = ""
+                    page.current = 0
+                    event.accepted = true
+                }
+            }
+        }
+        CafeButton {
+            id: clearFilterButton
+            visible: titles.filter.length > 0
+            x: filterField.width + Theme.s2
+            text: "Clear"
+            quiet: true
+            onClicked: {
+                titles.filter = ""
+                page.current = 0
+                filterField.forceActiveFocus()
+            }
+        }
+        Text {
+            id: countLabel
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: page.visibleCount === titles.totalCount
+                ? titles.totalCount + " titles"
+                : page.visibleCount + " of " + titles.totalCount
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+            font.features: { "tnum": 1 }
+        }
+    }
+
+    Column {
+        anchors.centerIn: parent
+        visible: page.hasTitles && page.visibleCount === 0
+        spacing: Theme.s3
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "No matching titles"
+            color: Theme.muted
+            font.pixelSize: Theme.tLabel
+        }
+        CafeButton {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Clear filter"
+            onClicked: {
+                titles.filter = ""
+                page.current = 0
+                scroller.forceActiveFocus()
+            }
+        }
+    }
+
     Flickable {
         id: scroller
+        visible: page.visibleCount > 0
         x: page.gutter - 6
-        y: page.inset - 6
+        y: page.inset + page.filterBarHeight - 6
         width: page.width - x
         height: page.availableHeight + 12
         contentWidth: width
@@ -118,7 +201,7 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1 }
-        activeFocusOnTab: page.hasTitles
+        activeFocusOnTab: page.visibleCount > 0
         Keys.onLeftPressed: page.move(-1)
         Keys.onRightPressed: page.move(1)
         Keys.onUpPressed: event => {
@@ -223,6 +306,7 @@ Item {
 
     function play() {
         if (canResume) resume()
+        else if (running && !starting && !NandStore.busy && currentTitle.titleId) switchTitle(currentTitle.titleId, currentTitle.name)
         else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
     }
 
@@ -242,7 +326,7 @@ Item {
 
     Item {
         id: dock
-        visible: page.hasTitles
+        visible: page.visibleCount > 0
         width: parent.width
         height: page.dockHeight
         anchors.bottom: parent.bottom
@@ -271,7 +355,7 @@ Item {
                 font.pixelSize: Theme.tBody
             }
             Row {
-                visible: page.dockStatusMessage.length === 0 && page.detailParts.length > 0
+                visible: page.dockStatusMessage.length === 0 && (page.detailParts.length > 0 || page.currentNeedsRebuild)
                 width: parent.maxCopyWidth
                 spacing: Theme.s2
                 clip: true
@@ -301,6 +385,22 @@ Item {
                             font.pixelSize: 12
                             font.features: { "tnum": 1 }
                         }
+                    }
+                }
+                Rectangle {
+                    visible: page.currentNeedsRebuild
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 20
+                    width: rebuildTag.implicitWidth + Theme.s2 * 2
+                    radius: Math.min(Theme.rSmall, 5)
+                    color: Theme.accentSoft
+                    border.color: Theme.accentBorder
+                    Text {
+                        id: rebuildTag
+                        anchors.centerIn: parent
+                        text: "Rebuild required"
+                        color: Theme.accent
+                        font.pixelSize: 12
                     }
                 }
             }
@@ -347,9 +447,9 @@ Item {
             }
             CafeButton {
                 id: playButton
-                text: page.canResume ? "Resume" : page.starting ? "Starting…" : "Play"
+                text: page.canResume ? "Resume" : page.starting ? "Starting…" : page.running ? "Switch" : "Play"
                 primary: true
-                enabled: page.canResume || (!page.running && !page.starting && !NandStore.busy)
+                enabled: page.canResume || (!page.starting && !NandStore.busy && page.currentTitle.titleId.length > 0)
                 leftPadding: Theme.s6
                 rightPadding: Theme.s6
                 onClicked: page.play()

@@ -13,6 +13,17 @@ Item {
         id: session
         onReturnedToLibrary: error => {
             root.launchedId = ""
+            if (!error && root.pendingLaunchId.length > 0) {
+                const id = root.pendingLaunchId
+                const name = root.pendingLaunchName
+                root.pendingLaunchId = ""
+                root.pendingLaunchName = ""
+                root.launchedId = id
+                session.launch(id, name)
+                return
+            }
+            root.pendingLaunchId = ""
+            root.pendingLaunchName = ""
             if (error) {
                 errorText.text = error
                 runtimeError.open()
@@ -23,6 +34,8 @@ Item {
 
     property bool menuOpen: false
     property string launchedId
+    property string pendingLaunchId
+    property string pendingLaunchName
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen
     Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
@@ -157,8 +170,18 @@ Item {
             runningTitle: session.title
             runningId: session.titleId || root.launchedId
             onLaunch: (id, name) => { root.launchedId = id; session.launch(id, name) }
+            onSwitchTitle: (id, name) => {
+                root.pendingLaunchId = id
+                root.pendingLaunchName = name
+                session.stop()
+            }
             onResume: root.menuOpen = false
-            onStop: session.stop()
+            onStop: {
+                root.pendingLaunchId = ""
+                root.pendingLaunchName = ""
+                session.stop()
+            }
+            onNotice: message => toast.show(message)
         }
     }
 
