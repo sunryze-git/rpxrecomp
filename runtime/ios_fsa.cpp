@@ -272,8 +272,9 @@ int32_t transfer(Client &client, uint32_t request, ios::Buffer data, bool write)
     if (!file) return kInvalidFileHandle;
     if (size && (uint64_t)size * count > data.len) count = data.len / size;
     if (ld32(request + 0x18) & kWithPosition) fseek(file->file, position, SEEK_SET);
-    platform::prepare_access(MEM(data.addr), (uint64_t)size * count);
-    size_t moved = write ? fwrite(MEM(data.addr), size, count, file->file) : fread(MEM(data.addr), size, count, file->file);
+    if (write) platform::prepare_access(MEM(data.addr), (uint64_t)size * count);
+    size_t moved = write ? fwrite(MEM(data.addr), size, count, file->file)
+                         : platform::fread_staged(MEM(data.addr), size, count, file->file);
     if (moved == 0 && ferror(file->file)) return kAccessError;
     return (int32_t)moved;
 }

@@ -283,7 +283,7 @@ HLE(FSAReadFile) {
     bool err = false;
     {
         std::lock_guard io(fl->io_lock);
-        count = fread(dst, size, num, fp);
+        count = platform::fread_staged(dst, size, num, fp);
         err = count == 0 && ferror(fp);
     }
     sched_enter();

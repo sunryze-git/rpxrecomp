@@ -2,8 +2,13 @@
 // recompiled bundles, file and process details, timed waits and crash handling.
 // platform_posix.cpp implements it for Linux and platform_win32.cpp for Windows.
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <pthread.h>
@@ -30,6 +35,52 @@ bool read_memory(const void *at, void *out, size_t size);
 // Readies untouched pages of map_fixed's or map's memory for a system call to read or write: on
 // Windows a touch commits them, but a system call does not.
 void prepare_access(void *at, uint64_t size);
+
+inline std::atomic<uint64_t> g_staged_read_efaults{0};
+
+inline uint64_t staged_read_efaults() { return g_staged_read_efaults.load(std::memory_order_relaxed); }
+inline void note_staged_read_efault() { g_staged_read_efaults.fetch_add(1, std::memory_order_relaxed); }
+
+inline uint8_t *staged_read_buffer(size_t bytes) {
+    static thread_local std::vector<uint8_t> buf;
+    if (buf.size() < bytes) buf.resize(bytes);
+    return buf.data();
+}
+
+// Reads from fp into host memory and copies only the received bytes into dst via userspace memcpy,
+// so write-protected guest pages take user-mode WP faults instead of kernel EFAULT and pages past
+// EOF stay untouched.
+inline size_t fread_staged(void *dst, size_t size, size_t count, FILE *fp) {
+    if (!size || !count || !dst || !fp) return 0;
+    if (count > SIZE_MAX / size) {
+        errno = EOVERFLOW;
+        return 0;
+    }
+    const size_t want_bytes = size * count;
+    constexpr size_t kChunkBytes = 256u << 10;
+    uint8_t *stage = staged_read_buffer(std::min(want_bytes, kChunkBytes));
+    auto *out = static_cast<uint8_t *>(dst);
+    size_t total_bytes = 0;
+    while (total_bytes < want_bytes) {
+        const size_t take = std::min(want_bytes - total_bytes, kChunkBytes);
+        errno = 0;
+        const size_t got = std::fread(stage, 1, take, fp);
+        const int read_errno = errno;
+        if (got) {
+            std::memcpy(out, stage, got);
+            out += got;
+            total_bytes += got;
+        }
+        if (got < take) {
+            if (std::ferror(fp)) {
+                if (read_errno == EFAULT) note_staged_read_efault();
+                errno = read_errno;
+            }
+            break;
+        }
+    }
+    return total_bytes / size;
+}
 #ifdef _WIN32
 // The addresses of the pages of reserve_fixed's memory in [at, at + size) written since the last call,
 // which Windows watches. False for other memory.

@@ -178,6 +178,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 $< ordered-texture-watches
 	RECOMP_VK_VALIDATION=1 $< lazy-uniform-invalidation
 	RECOMP_VK_VALIDATION=1 $< hot-page-disarmament
+	RECOMP_VK_VALIDATION=1 $< staged-guest-read
 	RECOMP_VK_VALIDATION=1 $< stream-capture
 	RECOMP_VK_VALIDATION=1 $< async-stream-capture
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_READBACK_STRICT=1 $< stream-out-gpu-resident

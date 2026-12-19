@@ -360,8 +360,14 @@ class Nssl : public ios::Device {
         }
         // SSL_get_error reads the thread's error queue, which must hold only this call's errors.
         ERR_clear_error();
-        int result = SSL_read(found->ssl, host(buffer.addr), (int)buffer.len);
-        if (result <= 0) return ssl_error(*found, result, kLibError);
+        const uint32_t chunk = std::min<uint32_t>(buffer.len, 256u << 10);
+        uint8_t *stage = platform::staged_read_buffer(chunk);
+        int result = SSL_read(found->ssl, stage, (int)chunk);
+        if (result <= 0) {
+            if (result < 0 && errno == EFAULT) platform::note_staged_read_efault();
+            return ssl_error(*found, result, kLibError);
+        }
+        std::memcpy(host(buffer.addr), stage, (size_t)result);
         st32(request.out[1].addr, result);
         return kOk;
     }

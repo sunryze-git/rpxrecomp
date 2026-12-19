@@ -25,6 +25,10 @@
 #include "gx2_shader.h"
 #include <sys/mman.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <poll.h>
+#include <sys/eventfd.h>
+#endif
 void check_pipeline_archive(gx2::vk::Device &);
 namespace {
 using ProfileClock = std::chrono::steady_clock;
@@ -12959,6 +12963,184 @@ void hot_page_disarmament() {
     recorder.finish(true);
 }
 
+void staged_guest_read() {
+    // 0. Portable fread_staged semantics (unconditional, independent of userfaultfd availability).
+    {
+        uint8_t pbuf[16];
+        std::memset(pbuf, 0xCC, sizeof pbuf);
+        // Partial trailing element (6-byte file read as 2 x 4-byte elements): copies all 6 bytes,
+        // returns 1 complete element, and leaves bytes past EOF untouched (0xCC).
+        FILE *fp_partial = std::tmpfile();
+        assert(fp_partial);
+        const uint8_t partial_data[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        assert(std::fwrite(partial_data, 1, sizeof partial_data, fp_partial) == sizeof partial_data);
+        std::rewind(fp_partial);
+        assert(platform::fread_staged(pbuf, 4, 2, fp_partial) == 1);
+        std::fclose(fp_partial);
+        assert(std::memcmp(pbuf, partial_data, sizeof partial_data) == 0);
+        assert(pbuf[6] == 0xCC && pbuf[7] == 0xCC);
+
+        // Oversized element at EOF must NOT attempt a huge allocation, and size*count overflow returns 0 with EOVERFLOW.
+        FILE *fp_empty = std::tmpfile();
+        assert(fp_empty);
+        assert(platform::fread_staged(pbuf, size_t(512u) << 20, 1, fp_empty) == 0);
+        errno = 0;
+        assert(platform::fread_staged(pbuf, SIZE_MAX / 2 + 1, 3, fp_empty) == 0 && errno == EOVERFLOW);
+        std::fclose(fp_empty);
+
+#if defined(__linux__) && defined(__GLIBC__)
+        // Real stream error (EIO after 3 bytes): preserves ferror + errno, copies only bytes read, leaves tail untouched.
+        struct FailCookie {
+            size_t pos = 0;
+            uint8_t data[3] = {0xAA, 0xBB, 0xCC};
+        };
+        auto run_cookie_case = [](size_t elem_size, size_t elem_count, size_t expect_ret) {
+            FailCookie cookie;
+            cookie_io_functions_t funcs{};
+            funcs.read = [](void *c, char *out, size_t len) -> ssize_t {
+                auto *fc = static_cast<FailCookie *>(c);
+                if (fc->pos < sizeof fc->data) {
+                    const size_t n = std::min(len, sizeof(fc->data) - fc->pos);
+                    std::memcpy(out, fc->data + fc->pos, n);
+                    fc->pos += n;
+                    return ssize_t(n);
+                }
+                errno = EIO;
+                return -1;
+            };
+            FILE *fp_err = fopencookie(&cookie, "rb", funcs);
+            assert(fp_err);
+            std::setvbuf(fp_err, nullptr, _IONBF, 0);
+            uint8_t err_buf[8];
+            std::memset(err_buf, 0xDD, sizeof err_buf);
+            errno = 0;
+            const size_t got = platform::fread_staged(err_buf, elem_size, elem_count, fp_err);
+            const int saved_errno = errno;
+            const int has_err = std::ferror(fp_err);
+            std::fclose(fp_err);
+            assert(got == expect_ret);
+            assert(has_err != 0);
+            assert(saved_errno == EIO);
+            assert(err_buf[0] == 0xAA && err_buf[1] == 0xBB && err_buf[2] == 0xCC);
+            for (size_t i = 3; i < sizeof err_buf; ++i) assert(err_buf[i] == 0xDD);
+        };
+        run_cookie_case(4, 2, 0);
+        run_cookie_case(1, 8, 3);
+#endif
+    }
+#ifdef __linux__
+    using namespace gx2::vk;
+    lookup_window = true;
+    struct ResetWindow { ~ResetWindow() { lookup_window = false; } } reset_window;
+
+    // 1. Sync-UFFD WP test: read a 9,192-byte (2.24-page) file into an 8-page WP-armed buffer.
+    // Direct fread fails with EFAULT; staged fread succeeds with 0 EFAULT, faults only pages 0..2,
+    // and leaves pages 3..7 untouched and still WP-armed.
+    constexpr size_t kPage = gx2::kBlockBytes;
+    constexpr size_t kPages = 8;
+    constexpr size_t kFileBytes = 9192;
+    uint8_t *buf = static_cast<uint8_t *>(mmap(nullptr, kPages * kPage, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    assert(buf != MAP_FAILED);
+    std::memset(buf, 0xCC, kPages * kPage);
+    int uffd = int(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+    if (uffd >= 0) {
+        uffdio_api api{UFFD_API, UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_WP_UNPOPULATED, 0};
+        if (ioctl(uffd, UFFDIO_API, &api) == 0) {
+            uffdio_register reg{{uint64_t(buf), kPages * kPage}, UFFDIO_REGISTER_MODE_WP, 0};
+            assert(ioctl(uffd, UFFDIO_REGISTER, &reg) == 0);
+            uffdio_writeprotect arm{{uint64_t(buf), kPages * kPage}, UFFDIO_WRITEPROTECT_MODE_WP};
+            assert(ioctl(uffd, UFFDIO_WRITEPROTECT, &arm) == 0);
+
+            int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            assert(wake >= 0);
+            std::atomic<bool> stop{false};
+            std::atomic<uint32_t> fault_mask{0};
+            std::thread worker([&] {
+                pollfd pfds[2]{{uffd, POLLIN, 0}, {wake, POLLIN, 0}};
+                while (!stop.load(std::memory_order_acquire)) {
+                    if (poll(pfds, 2, -1) <= 0) continue;
+                    if (pfds[0].revents & POLLIN) {
+                        uffd_msg msg{};
+                        while (read(uffd, &msg, sizeof msg) == sizeof msg) {
+                            if (msg.event == UFFD_EVENT_PAGEFAULT) {
+                                const uint64_t pg = msg.arg.pagefault.address & ~(uint64_t(kPage) - 1);
+                                const size_t idx = (pg - uint64_t(buf)) / kPage;
+                                if (idx < kPages) fault_mask.fetch_or(1u << idx, std::memory_order_relaxed);
+                                uffdio_writeprotect wp{{pg, kPage}, 0};
+                                ioctl(uffd, UFFDIO_WRITEPROTECT, &wp);
+                            }
+                        }
+                    }
+                }
+            });
+
+            std::vector<uint8_t> expected(kFileBytes);
+            for (size_t i = 0; i < kFileBytes; ++i) expected[i] = uint8_t((i * 73 + 19) & 0xFF);
+            FILE *fp = std::tmpfile();
+            assert(fp);
+            assert(std::fwrite(expected.data(), 1, kFileBytes, fp) == kFileBytes);
+            std::rewind(fp);
+
+            // Staged read with size=1, count=kPages*kPage (EOF ends at page 2, before pages 3..7).
+            const uint64_t efaults0 = platform::staged_read_efaults();
+            const size_t got = platform::fread_staged(buf, 1, kPages * kPage, fp);
+            assert(got == kFileBytes);
+            assert(platform::staged_read_efaults() == efaults0);
+            assert(std::memcmp(buf, expected.data(), kFileBytes) == 0);
+            for (size_t i = kFileBytes; i < kPages * kPage; ++i) assert(buf[i] == 0xCC);
+            assert(fault_mask.load() == 0x7u); // pages 0, 1, 2 only; pages 3..7 stayed armed
+
+            // Reset buffer, re-arm, and test size > 1 (512-byte elements: 9192 / 512 = 17 full elements + 488-byte tail).
+            std::memset(buf, 0xCC, kPages * kPage);
+            assert(ioctl(uffd, UFFDIO_WRITEPROTECT, &arm) == 0);
+            fault_mask.store(0);
+            std::rewind(fp);
+            const size_t elems = platform::fread_staged(buf, 512, 64, fp);
+            assert(elems == kFileBytes / 512);
+            assert(platform::staged_read_efaults() == efaults0);
+            assert(std::memcmp(buf, expected.data(), kFileBytes) == 0);
+            for (size_t i = kFileBytes; i < kPages * kPage; ++i) assert(buf[i] == 0xCC);
+            assert(fault_mask.load() == 0x7u); // 9192 bytes touches pages 0, 1, 2 only
+
+            std::fclose(fp);
+            stop.store(true, std::memory_order_release);
+            const uint64_t one = 1;
+            assert(write(wake, &one, sizeof one) == sizeof one);
+            worker.join();
+            close(wake);
+        }
+        close(uffd);
+    }
+    munmap(buf, kPages * kPage);
+
+    // 2. Adjacent GPU-owned color target past EOF must retain GPU ownership when fread_staged reads up to EOF.
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    Resources resources(device, recorder, ram);
+    constexpr uint32_t read_addr = 0x02070000;
+    constexpr uint32_t ct_addr = 0x02073000; // page 3: right after 9,192-byte file
+    auto ct = fixture_surface(ct_addr);
+    std::memset(MEM(ct_addr), 0x11, ct.image_size);
+    auto img = resources.color(ct).image;
+    recorder.clear(img, {0, 1, 0, 1});
+    resources.written(ct);
+    FILE *fp = std::tmpfile();
+    assert(fp);
+    std::vector<uint8_t> payload(kFileBytes, 0x5A);
+    assert(std::fwrite(payload.data(), 1, payload.size(), fp) == payload.size());
+    std::rewind(fp);
+    const size_t moved = platform::fread_staged(MEM(read_addr), 1, 8 * kPage, fp);
+    std::fclose(fp);
+    assert(moved == kFileBytes);
+    assert(MEM(read_addr)[0] == 0x5A && MEM(read_addr)[kFileBytes - 1] == 0x5A);
+    assert(MEM(ct_addr)[0] == 0x11);
+    resources.guest_changed(read_addr, 8 * kPage);
+    expect_rgba(recorder.readback(resources.drawn_color(ct)), {0, 255, 0, 255});
+    recorder.finish(true);
+#endif
+}
+
 void tracked_page_ranges() {
 #ifdef __linux__
     constexpr uint32_t base = 0x10000, page = gx2::kBlockBytes;
@@ -14973,7 +15155,7 @@ int main(int argc, char **argv) {
                      !strcmp(argv[1],"foreground-free-area-discard") || !strcmp(argv[1],"tiled-texture-upload") ||
                      !strcmp(argv[1],"tbdr-render-passes") || !strcmp(argv[1],"dirty-texture-levels") ||
                      !strcmp(argv[1],"depth-array-views") || !strcmp(argv[1],"draw-address-lookups") ||
-                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
+                     !strcmp(argv[1],"tracked-arena") || !strcmp(argv[1],"lazy-uniform-invalidation") || !strcmp(argv[1],"hot-page-disarmament") || !strcmp(argv[1],"staged-guest-read") || !strcmp(argv[1],"tiling-parity") || !strcmp(argv[1],"texel-pipe-parity") ||
                      !strcmp(argv[1],"fragment-texture-slots") || !strcmp(argv[1],"conformance"))) {
         ram = static_cast<uint8_t *>(mmap(nullptr,uint64_t{1}<<32,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
         assert(ram != MAP_FAILED);
@@ -15148,6 +15330,7 @@ int main(int argc, char **argv) {
             else if (name == "ordered-texture-watches") ordered_texture_watches();
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
             else if (name == "hot-page-disarmament") hot_page_disarmament();
+            else if (name == "staged-guest-read") staged_guest_read();
             else if (name == "tracked-page-ranges") tracked_page_ranges();
             else if (name == "cpu-scan-after-draw" || name == "cpu-scan-reuse")
                 cpu_scan_after_draw(cp,name == "cpu-scan-reuse");

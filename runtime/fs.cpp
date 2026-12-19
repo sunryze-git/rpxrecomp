@@ -337,7 +337,7 @@ HLE(FSReadFile) {
     size_t result;
     {
         std::lock_guard io(gate->io_lock);
-        result = fread(buf, size, count, fp);
+        result = platform::fread_staged(buf, size, count, fp);
     }
     sched_enter();
     unpin_file(gate);
@@ -356,7 +356,7 @@ HLE(FSReadFileAsync) {
         sched_leave();
         {
             std::lock_guard io(gate->io_lock);
-            status = (int32_t)fread(buf, size, count, fp);
+            status = (int32_t)platform::fread_staged(buf, size, count, fp);
         }
         sched_enter();
         unpin_file(gate);
@@ -495,7 +495,7 @@ std::pair<uint32_t, uint32_t> shared_font(uint32_t type) {
         sizes[type] = (uint32_t)ftell(file);
         rewind(file);
         addresses[type] = system_arena().alloc(sizes[type], 0x40);
-        if (!addresses[type] || fread(MEM(addresses[type]), 1, sizes[type], file) != sizes[type]) fatal("cannot load %s", path.host.c_str());
+        if (!addresses[type] || platform::fread_staged(MEM(addresses[type]), 1, sizes[type], file) != sizes[type]) fatal("cannot load %s", path.host.c_str());
         fclose(file);
     }
     return {addresses[type], sizes[type]};
