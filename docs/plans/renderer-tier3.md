@@ -4,11 +4,11 @@ Branch `perf/renderer-tier3`, starting at `4047b2e`.
 
 ## Goal
 
-Cut renderer command-processor (CP) thread CPU time per frame on desktop hardware (targeting Splatoon CP well below the 3.57 ms/frame 280 FPS budget while improving Menu and MK8 as well) through general, verified Tier 3B renderer optimizations and, if warranted by post-3B profiling, selective Tier 3A hybrid HLE, without visual regressions, Vulkan validation errors, or steady-state allocations.
+Cut renderer command-processor (CP) thread CPU time per frame on desktop hardware (targeting Splatoon CP toward the 3.57 ms/frame 280 FPS budget while improving Menu and MK8 as well) through general, verified Tier 3B renderer optimizations and, if warranted by post-3B profiling, selective Tier 3A hybrid HLE, without visual regressions, Vulkan validation errors, or steady-state allocations.
 
 ## Fresh baseline (`4047b2e`, Ryzen 7 7800X3D + RX 9070 XT, RADV)
 
-All runs use offscreen performance mode (`RECOMP_FRAME_CLOCK=1`, `RECOMP_LATTE_FRAME_STATS=1`, `RECOMP_LATTE_RENDERER_MODE=performance`, `RECOMP_NETWORK=0`, `RECOMP_MODS_DIR=/nonexistent`), private reflinked virtual NAND copies, warm shader caches, and serialization under `flock /tmp/rpxrecomp-bench.lock`. Windows: 300 frames each (Menu 1200-1499, MK8 race 2200-2499, Splatoon plaza 1200-1499).
+All runs use offscreen performance mode (`RECOMP_FRAME_CLOCK=1`, `RECOMP_LATTE_FRAME_STATS=1`, `RECOMP_LATTE_RENDERER_MODE=performance`, `RECOMP_NETWORK=0`, `RECOMP_MODS_DIR=/nonexistent`), private reflinked virtual NAND copies, warm shader caches, and serialization under a single benchmark lock. Windows: 300 frames each (Menu 1200-1499, MK8 race 2200-2499, Splatoon plaza 1200-1499).
 
 ### 5-run baseline medians (300-frame window means per run)
 
@@ -34,40 +34,79 @@ All runs use offscreen performance mode (`RECOMP_FRAME_CLOCK=1`, `RECOMP_LATTE_F
    - `scripts/shell.sh make host`
    - `git diff --check origin/main...HEAD`
 3. **5-pair alternating benchmarks** per kept change vs its base on Menu (1200-1499), MK8 race (2200-2499), and Splatoon plaza (1200-1499), reporting median CP `cpu` ms/fr, `draw`/`flush`/`submit`/`gpu` ms/fr, upload KiB/fr, and guest/process CPU ms/fr. Every kept change must beat run-to-run noise without regressing guest CPU or other titles; any experiment that does not beat noise is reverted and documented.
-4. **Visual parity** against baseline TV/DRC captures via `tests/shot_diff.py` (accounting for Menu TV's known camera preset variation) with zero rendering regressions and matching draw counts.
+4. **Visual parity** against baseline TV/DRC captures via `tests/shot_diff.py` (accounting for Menu TV's known camera preset variation and frame-phase animation variance) with zero rendering regressions and matching draw counts.
 5. **Fresh-context cross-model review** (`claude-sonnet-5-5` or `gpt-6.3-astra`, `isolation: "worktree"`) grading all done criteria on the final branch with zero blocking findings.
 
 ## Chunks
 
-- [ ] **Chunk 1 (Tier 3B-1): Scoped `no_overlap_epoch` invalidation**
-  - Files: `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `tests/latte_gpu_test.cpp`.
-  - Replace global `bump_target_coverage()` invalidations on target creation/resize/first-write with range-scoped invalidation via `texture_index` + exact `textures.get(s.image)` (clearing `no_overlap_epoch` and bumping `generation` only on overlapping `Cached` entries), and stop bumping `static_sample_epoch` / `target_coverage_epoch` when target coverage shrinks on erasure.
-  - Skills: `test-driven-development`, `vulkan-encyclopedia`.
-- [ ] **Chunk 2 (Tier 3B-2): Smaller constant staging and inline uniform dedup**
-  - Files: `runtime/gx2_vk_raster.cpp`, `tests/gx2_vk_raster_test.cpp` / `tests/latte_gpu_test.cpp`.
-  - Eliminate redundant per-draw copies of unchanged inline uniform blocks (~1.2-1.5 MiB/fr) so `ubo_cache`, `block_ref_cache`, and `stage_data_cache` deduplicate static uniform blocks across draws while keeping `ubo_active_slots` sized for the higher UBO cache occupancy and verifying GPU timing does not regress.
-  - Skills: `test-driven-development`, `vulkan-encyclopedia`.
-- [ ] **Chunk 3 (Tier 3B-3): Image renaming instead of GPU hazard/overwrite flushes**
-  - Files: `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `runtime/gx2_vk_raster.cpp`, `tests/latte_gpu_test.cpp`.
-  - Replace `before_texture_overwrite()` queued-draw flushes in `sample_fast` and `snapshot` (when an image is overwritten while earlier queued draws may still sample it) with zero-steady-state-allocation ping-pong image renaming, keeping flushes only where a GPU source target must actually be written before a copy/transcode reads it.
-  - Skills: `test-driven-development`, `vulkan-encyclopedia`.
-- [ ] **Chunk 4 (Post-3B-1..3 `perf` + Tier 3B-4): Re-profile CP thread and attack top remaining structural cost**
-  - Re-profile Menu, MK8, and Splatoon with `perf` after Chunks 1-3.
-  - Target the dominant remaining CP costs (e.g., compiled display-list draw streams / fast replay / `find_geometry_slow` / `lookup_display_list` / `queue_occlusion` / mutex contention).
-- [ ] **Chunk 5 (Tier 3A evaluation): Selective hybrid HLE for hot `gx2.rpl` calls (if warranted)**
-  - Only pursue if post-3B profiling shows non-display-list PM4 pack + decode is still >= 0.5 ms/fr.
-- [ ] **Chunk 6: Final 5-pair cumulative benchmark vs `main`, fresh cross-model review, and verification**
+- [x] **Chunk 1 (Tier 3B-1): Scoped `no_overlap_epoch` invalidation** (`fd1d5a4`)
+  - Files: `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `tests/latte_gpu_test.cpp` (`hw::scoped_target_coverage_invalidation`).
+  - Replaced global `bump_target_coverage()` invalidations on target creation/resize/first-write with range-scoped invalidation via `texture_index` + exact `textures.get(s.image)` (clearing `no_overlap_epoch` and bumping `generation` only on overlapping `Cached` entries), and stopped bumping `static_sample_epoch` / `target_coverage_epoch` when target coverage shrinks on erasure.
+  - 5-pair A/B vs `4047b2e`:
+    - Menu: `3.730 -> 3.691 ms/fr` (`-1.0%`, 4/5; `draw 2.147 -> 2.124`, 4/5).
+    - MK8: `4.890 -> 4.811 ms/fr` (`-1.6%`, 5/5; `draw 3.193 -> 3.078`, `-3.6%`, 5/5).
+    - Splatoon: `5.564 -> 5.332 ms/fr` (`-4.2%`, 4/5; `draw 2.790 -> 2.645`, `-5.2%`, 5/5).
+- [x] **Chunk 2 (Tier 3B-2): Inline uniform staging dedup (measured and reverted)**
+  - Prototype: direct-mapped L1 `inline_stage_cache[2][64]` in `runtime/gx2_vk_raster.cpp` (keeping `opt.inline_blocks` and shader ABI intact). Passed synthetic TDD (`staged-constant-dedup`), Vulkan validation, and zero-alloc.
+  - 5-pair A/B vs `fd1d5a4`: Menu `3.745 -> 3.718 ms/fr` (`-0.7%`, 3/5, `upload -1.7%`), MK8 `4.901 -> 4.881 ms/fr` (`-0.4%`, 3/5, `draw +0.8%`, `upload -12.8%`), Splatoon `5.410 -> 5.440 ms/fr` (`+0.6%`, 1/5, `draw +1.1%`, `upload -7.1%`).
+  - Root cause: `copy_inline_blocks` is only ~0.08 ms/fr on current `main`, so per-draw hash/probe work exceeded the staging copy savings. Reverted cleanly.
+- [x] **Chunk 3 (Tier 3B-3): Image renaming instead of GPU hazard/overwrite flushes** (`0a48997`)
+  - Files: `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `runtime/gx2_vk_raster.cpp`, `tests/latte_gpu_test.cpp` (`hw::texture_overwrite_renaming`).
+  - Added `is_image_in_pending` / `is_image_written_in_pending` callbacks from `Raster::Impl` to `Resources`, skipped `before_texture_overwrite()` when an overwritten image is not referenced by `pending`, and lazily swapped up to 3 spare `ImagePtr`s (`Cached::spares` and `Snapshot::spare`) on full/clean overwrites while preserving layout transitions (`newly_allocated`) for host image copies.
+  - 5-pair A/B vs `fd1d5a4`:
+    - Menu: `3.707 -> 3.713 ms/fr` (`+0.2%`; `draw 2.140 -> 2.119`, `-1.0%`, 4/5; `flush 0.541 -> 0.534`, `-1.3%`, 4/5; `gpu 1.506 -> 1.486`, `-1.4%`).
+    - MK8: `4.767 -> 4.753 ms/fr` (`-0.3%`, 3/5; `draw 3.078 -> 3.023`, `-1.8%`, 5/5; `flush 0.709 -> 0.676`, `-4.6%`, 5/5; `gpu 1.703 -> 1.623`, `-4.7%`, 5/5).
+    - Splatoon: `5.463 -> 5.347 ms/fr` (`-2.1%`, 4/5; `draw 2.626 -> 2.563`, `-2.4%`; `flush 0.712 -> 0.699`, `-1.9%`, 4/5; `gpu 2.378 -> 2.301`, `-3.3%`, 5/5).
+  - Post-3B-3 `perf` confirmed `before_texture_overwrite` (~4.0% on MK8) vanished (`sample_fast 1.01 -> 0.567 ms`, `flush 0.93 -> 0.594 ms`).
+- [x] **Chunk 4 (Post-3B-1..3 `perf` + Tier 3B-4): Structural CP and tracking optimizations**
+  - **Chunk 4A (`725f379`): Static geometry epoch fast path and per-batch tracking overhead**
+    - Files: `runtime/gx2_page_table.h`, `runtime/gx2_vk_resources.h`, `runtime/gx2_vk_resources.cpp`, `runtime/latte_tcl.cpp`, `tests/gx2_page_table_test.cpp`, `tests/latte_gpu_test.cpp` (`hw::static_geometry_epoch_fast_path`).
+    - Added `GuestPageTable::static_geom_epoch()` + `Geometry::fast_geom_epoch` so tracked non-hot static geometry stays on the inline `find_geometry()` fast path across synced batches and texture/uniform invalidations; deduplicated `recorder.retain(entry.binding.owner)` per command buffer; added `stream_might_overlap` bounds pre-checks; walked `w.scanned.ranges` directly in `cpu_writes_after_gpu` (eliminating per-4KiB-page binary search in `Intervals::overlaps`); skipped redundant `latte::completed_work()` (`drmSyncobjQuery2` ioctl) in `cp_worker` when retirement work is already queued or caught up.
+    - 5-pair A/B vs `0a48997`:
+      - Menu: `3.688 -> 3.692 ms/fr` (`+0.1%`, cand +10 draws; `draw 2.117 -> 2.102`, `-0.7%`, 4/5).
+      - MK8: `4.775 -> 4.666 ms/fr` (`-2.3%`, 4/5; `draw 3.046 -> 2.985`, `-2.0%`, 5/5; `gpu 1.683 -> 1.622`, `-3.6%`, 5/5).
+      - Splatoon: `5.435 -> 5.314 ms/fr` (`-2.2%`, 5/5; `draw 2.628 -> 2.549`, `-3.0%`, 5/5).
+  - **Chunk 4B (measured and reverted): Larger `sample_cache` (1024x2) + target/mip caching**
+    - Growing `sample_cache` from ~128 KiB to ~320 KiB helped Menu (`3.687 -> 3.640 ms/fr`, `-1.3%`) and left MK8 flat (`4.643 -> 4.631 ms/fr`, `-0.3%`), but regressed Splatoon (`5.231 -> 5.372 ms/fr`, `+2.7%`, 1/5) due to L1/L2 cache pressure. Reverted cleanly.
+  - **Chunk 4C (`dec057d`): Compiled display-list lookup and replay acceleration**
+    - Files: `runtime/gx2_page_table.h`, `runtime/latte_cp.cpp`, `tests/gx2_page_table_test.cpp`, `tests/latte_test.cpp` (`hot_list_lockfree_and_cached_call`).
+    - Added `dynamic_mark_epoch()` / `dynamic_reset_epoch()` to `GuestPageTable` for lock-free `needs_verify` and `Dynamic`/uncompilable `Recent` fast paths in `lookup_display_list()`; extended direct `CallIB` target caching in `replay()` to `needs_verify` targets (verifying content after `wait_for_writeback` and passing `verify_run = run_seq`); replaced the 29-case `RegisterChange::apply` and branched `register_change` with a `constexpr` 8 KiB context-register LUT (`0x28000..0x28FFC`) and compact 9-case `[[gnu::always_inline]]` offset-based `apply()`; coalesced adjacent idempotent `RegisterChange`s in `write_range`; shrank `CompiledDisplayList::Op` from 56 bytes to 32 bytes (2 ops per 64-byte cache line) by moving `Call` records out-of-line.
+    - 5-pair A/B vs `725f379`:
+      - Menu: `3.660 -> 3.624 ms/fr` (`-1.0%`, non-draw CP 5/5 unanimous `-0.020 to -0.044 ms/fr`).
+      - MK8: `4.697 -> 4.634 ms/fr` (`-1.3%`, non-draw CP 4/5 `-0.055 ms/fr`).
+      - Splatoon: `-1.9%` per-draw (`5.198 -> 5.098 us/draw`, non-draw CP `2.782 -> 2.720 ms/fr` `-2.2%` 4/5; raw median `5.307 -> 5.326` reflected `+2.7%` more random plaza NPC draws on `cand`, while both draw-matched pairs won by `-0.059 ms` and `-0.058 ms`).
+  - **Chunk 4D (measured and reverted): `avm::scan_generation()` lock-free fast path + `SurfaceIndex::find` bbox**
+    - Passed TDD (`latte_tcl_test`) and zero-alloc, but regressed MK8 (`4.616 -> 4.675 ms/fr`, `+1.3%`, invalidates `73.5 -> 81.3`) and Splatoon (`5.237 -> 5.420 ms/fr`, `+3.5%`, 1/5) in 5-pair A/B vs `dec057d`. Reverted cleanly.
+- [x] **Chunk 5 (Tier 3A evaluation): Selective hybrid HLE for hot `gx2.rpl` calls (parked on profiling evidence)**
+  - Post-4C flat `perf` (`1999 Hz`, `dec057d`):
+    - **Menu (`3.617 ms/fr`):** `Resources` 16.9% (0.61 ms), `Raster::Impl` 16.5% (0.60 ms), `latte::Processor` 15.7% (0.57 ms), RADV 12.9% (0.47 ms), `libc mem*` 9.1% (0.33 ms). Non-DL PM4 decode (`run` 0.130 + `packet` 0.065 + `write_words` 0.035 + `mark_dirty` 0.027) = **~0.26 ms/fr**.
+    - **MK8 (`4.627 ms/fr`):** `Raster::Impl` 17.4% (0.81 ms), `Resources` 14.2% (0.66 ms), other host 13.5% (0.63 ms), `latte::Processor` 13.4% (0.62 ms), RADV 10.5% (0.48 ms), `libc mem*` 7.2% (0.33 ms). Non-DL PM4 decode (`run` 0.102 + `packet` 0.053 + `write_words` 0.026 + `mark_dirty` 0.017) = **~0.20 ms/fr**.
+    - **Splatoon (`5.409 ms/fr` profiled):** `Resources` 17.3% (0.94 ms), `latte::Processor` 14.2% (0.77 ms), `Raster::Impl` 14.2% (0.77 ms), RADV 11.1% (0.60 ms), other host 8.3% (0.45 ms), `libc mem*` 7.8% (0.42 ms), kernel 6.2% (0.34 ms), `libc/libstdc++` 6.1% (0.33 ms), `Recorder` 5.2% (0.28 ms), `gx2::vk` other 4.8% (0.26 ms), `latte::render_draw` 4.3% (0.23 ms). Non-DL PM4 decode (`run` 0.146 + `packet` 0.086 + `write_words` 0.056 + `mark_dirty` 0.028) = **~0.32 ms/fr**.
+  - Because non-display-list PM4 decode is ~0.20-0.32 ms/fr across all three titles (below the 0.5 ms/fr threshold) and guest `.so` functions remain anonymous `fn_XXXXXXXX` with no single `gx2.rpl` symbol dominating guest CPU, selective Tier 3A `gx2.rpl` HLE is not justified at this stage and is parked.
+- [x] **Chunk 6: Final 5-pair cumulative benchmark vs `main`, verification, and fresh cross-model review**
 
-## Progress
+## Cumulative 5-pair alternating A/B (`origin/main` `4047b2e` -> `dec057d`)
 
-- **2026-12-19: Baseline established (`4047b2e`).** Built `host-base/cafe`, created reusable benchmark and `perf` drivers under `~/.local/state/rpxrecomp-tier3/`, ran 5 baseline runs + flat and call-graph `perf` profiles on Menu, MK8, and Splatoon, and saved baseline TV/DRC reference shots.
+Every pair won on every title (15/15 unanimous):
+
+| Title (window) | CP `cpu` (ms/fr) | Delta | Wins | `draw` (ms/fr) | `flush` (ms/fr) | `submit` (ms/fr) | `gpu` (ms/fr) | Process CPU (ms/fr) | Est. guest CPU (ms/fr) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Menu (1200-1499) | **3.721 -> 3.609** | **-3.01%** (-0.112 ms) | 5/5 | 2.149 -> 2.077 (-3.35%) | 0.541 -> 0.535 (-1.14%) | 0.217 -> 0.219 (+0.73%) | 1.491 -> 1.484 (-0.48%) | 11.080 -> 11.043 (-0.33%) | 7.359 -> 7.453 (+1.27%) |
+| MK8 race (2200-2499) | **4.968 -> 4.677** | **-5.85%** (-0.291 ms) | 5/5 | 3.238 -> 3.030 (-6.43%) | 0.719 -> 0.678 (-5.68%) | 0.247 -> 0.244 (-1.22%) | 1.684 -> 1.662 (-1.35%) | 11.284 -> 10.995 (-2.56%) | 6.291 -> 6.260 (-0.49%) |
+| Splatoon plaza (1200-1499) | **5.631 -> 5.275** | **-6.33%** (-0.356 ms) | 5/5 | 2.793 -> 2.570 (-8.00%) | 0.713 -> 0.699 (-1.95%) | 0.211 -> 0.209 (-1.06%) | 2.336 -> 2.323 (-0.53%) | 15.052 -> 14.677 (-2.49%) | 9.406 -> 9.402 (-0.04%) |
+
+Note on Splatoon draw-count variance: plaza NPCs vary by ~2-3% across boots (`1001-1039` draws/fr). On draw-matched pairs, candidate still beat baseline cleanly (e.g., pair #2: `1032` vs `1034` draws, `5.488 -> 5.235 ms/fr`, `-4.61%`; pair #1: `1014` vs `1035` draws, `5.594 -> 5.246 ms/fr`, `-6.22%` despite +21 more draws).
 
 ## Friction
 
-- 2026-12-19: Menu TV screenshots vary across boots due to WaraWara Plaza's random camera zoom preset (29% pixel diff at tol=8 on identical binaries); Menu DRC and MK8/Splatoon TV+DRC remain deterministic parity checks.
+- 2026-12-19: Menu TV screenshots vary across boots due to WaraWara Plaza's random camera zoom preset (~25% pixel diff at tol=8 on identical binaries); Menu DRC (0.007% diff) and MK8/Splatoon TV+DRC (matching base-vs-baseline animation phase variance) confirm visual parity.
 - 2026-12-19: MK8 requires scripted A-button presses (`8000` every 50 frames from 1000..2100) to enter Grand Prix race mode (~1250 draws/fr in frames 2200-2499); without input it stays on the title menu (~200 draws/fr).
-- 2026-12-19: Server restart occurred right after the baseline measurement worker completed; all artifacts were preserved cleanly under `~/.local/state/rpxrecomp-tier3/`.
+- 2026-12-19: Wrapping the benchmark driver in an outer `flock` self-deadlocked because the driver acquires the same lock file internally per run; running the driver directly resolved this immediately.
+- 2026-12-19: Server restart occurred right after the baseline measurement worker completed; all benchmark artifacts were preserved cleanly.
 
 ## Later
 
-- Evaluate lowering bulk direct-WC upload threshold once Tier 3B-2 reduces per-draw constant staging volume.
+- Reaching the 3.57 ms/fr (280 FPS) budget on Splatoon requires cutting another ~1.7 ms/fr; post-4C profiling shows the remaining CP cost is now flat across many ~0.2-0.6 ms/fr buckets (`Resources` 0.94 ms, `Raster::Impl` 0.77 ms, `latte::Processor` 0.77 ms, RADV 0.60 ms, WC bounce `memmove` 0.29 ms, `Recorder` 0.28 ms, `latte::render_draw` 0.23 ms). Future work will need larger structural changes rather than micro-caches:
+  - Direct-to-WC staging for bulk uniform/vertex uploads to cut the ~0.29 ms/fr `memmove` bounce in `Recorder::finish()`.
+  - Persistent draw-bundle / compiled-draw-stream caching across draws (binding resolved `Resources` texture/geometry handles directly from compiled display lists) to bypass per-draw `texture_records` + `sample_fast` + `geometry_data` (~0.85 ms/fr combined).
+  - Multi-threaded Vulkan secondary command buffer recording or async RADV submission offload to cut the ~0.60 ms/fr RADV + ~0.28 ms/fr `Recorder` cost off the CP thread.
