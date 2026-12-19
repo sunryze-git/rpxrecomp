@@ -1,26 +1,33 @@
 # System boot
 
 During [system boot](#booting-the-whole-system), the PowerPC supervisor `root` starts
-the HOME Menu and a main application called the *master title*. The HOME Menu runs as an
-overlay that can take the foreground while the master stays loaded. The Wii U Menu,
-where you select a title, can itself be the master.
+the HOME Menu and a main application called the *master title*.
+
+- The HOME Menu runs as an overlay that can take the foreground while the master stays loaded.
+- The Wii U Menu, where you select a title, can itself be the master.
 
 These programs use the console's coreinit library and [IOSU services](runtime.md#iosu-processes).
 
 ## Recompiled coreinit
 
 `--coreinit <export,...>` recompiles the OS title's `coreinit.rpl` and binds the listed exports to it.
-Every other export stays a host function. `--coreinit all` binds them all. This is how coreinit's own
-process and title-switch code runs.
+
+- Every other export stays a host function.
+- `--coreinit all` binds them all.
+- This is how coreinit's own process and title-switch code runs.
 
 Functions it calls that need the host scheduler, heaps or logging (`src/overrides.rs`) become calls to
 `host_*` functions in `runtime/coreinit_host.cpp`.
 
-The [host PowerPC kernel](../runtime/kernel.cpp) handles coreinit's system calls. It
-tracks the foreground owner, switches between processes and delivers kernel messages.
-It also manages the 64 MiB foreground bucket and coreinit's drivers, including the
-runtime's audio driver. The implementation follows the behavior inferred from how
-coreinit uses each call.
+The [host PowerPC kernel](../runtime/kernel.cpp) handles coreinit's system calls. It:
+
+- tracks the foreground owner
+- switches between processes
+- delivers kernel messages
+- manages the 64 MiB foreground bucket
+- manages coreinit's drivers, including the runtime's audio driver
+
+The implementation follows the behavior inferred from how coreinit uses each call.
 
 ### Running root on its own
 
@@ -36,8 +43,10 @@ __OSSetTransitionAudioSize,OSDriver_Register,OSDriver_Deregister
 ```
 
 Root draws its splash, starts the error display and the HOME Menu, then waits for the master title.
-A run of root alone has no master title. The error display does not run yet: a stand-in takes
-the foreground from root and hands it straight back.
+
+> [!NOTE]
+> A run of root alone has no master title. The error display does not run yet: a stand-in takes
+> the foreground from root and hands it straight back.
 
 ## Booting the whole system
 
@@ -46,15 +55,19 @@ the foreground from root and hands it straight back.
 Before root runs, MCP starts the [IOSU services](iosu.md) and answers the PowerPC kernel's
 startup request.
 
-With no arguments, `build/recomp/host/cafe` shows a library of titles from
-`build/recomp/bundles`. Standalone RPX bundles have no installed title ID and start directly.
-Choosing an installed title boots `build/recomp/root` on the user's NAND and overrides
-the initial title. SDL and offscreen runs boot immediately, as does setting
-`RECOMP_COLDBOOT_TITLE`.
+With no arguments, `build/recomp/host/cafe` shows a library of titles from `build/recomp/bundles`.
 
-1. Root starts the HOME Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`) as
-   process 5.
-2. Root starts the selected title or, by default, `system.default_title_id`.
+| Case | What happens |
+|---|---|
+| Standalone RPX bundle | Has no installed title ID and starts directly |
+| Installed title chosen in the library | Boots `build/recomp/root` on the user's NAND and overrides the initial title |
+| SDL or offscreen run | Boots immediately |
+| `RECOMP_COLDBOOT_TITLE` set | Boots immediately |
+
+Root then starts two programs:
+
+1. The HOME Menu (`hbm.rpx`, title `000500301001010A`, built with `--slot hbm`), as process 5.
+2. The selected title or, by default, `system.default_title_id`.
 
 Close Software returns to `system.default_title_id` even when the library or
 `RECOMP_COLDBOOT_TITLE` selected a different title at startup.
@@ -77,35 +90,57 @@ When the master requests another title, `prepare` in [kernel.cpp](../runtime/ker
 and arguments before asking the master to exit. The caller can free its argument buffer
 as soon as the request returns.
 
-Root can request the default title while the old master is still running. The kernel
-keeps the pending choice and waits for the master to exit before sending root the
-recycle message. Once all three cores enter the recycle call, the kernel creates the
-new process and [asks MCP to launch it](architecture.md#how-the-two-sides-talk).
+Root can request the default title while the old master is still running. The sequence is:
+
+1. The kernel keeps the pending choice and waits for the master to exit.
+2. The kernel sends root the recycle message.
+3. Once all three cores enter the recycle call, the kernel creates the new process and
+   [asks MCP to launch it](architecture.md#how-the-two-sides-talk).
+
 [The launch test](../tests/kernel_test.cpp) checks that the new process receives the
 original arguments.
 
 ### Launch paths and special cases
 
-- The Menu checks the installed version with `nn_vctl` before launching a tile. Rebuild older Menu
-  bundles that lack this library if installed titles incorrectly ask for an update.
+#### Launch calls
+
 - `_SYSLaunchTitleByPathFromLauncher` calls `OSLaunchTitleByPathl` with the title directory.
-  Launches by path, by title ID (`OSLaunchTitlel/v`) and restarts (`OSRestartGame`) all prepare
+- Launches by path, by title ID (`OSLaunchTitlel/v`) and restarts (`OSRestartGame`) all prepare
   the next master and tell the current one to exit.
 - The new coreinit reads the NUL-separated argument list with `__KernelGetInfo(3)`. Without an
-  explicit list it gets the RPX name. Sysapp also passes structured data in the
-  [foreground bucket](memory.md#switching-the-active-view).
-- To return to the Menu, System Settings switches to HOME, which launches the default title.
-  If the master exits on its own, root also starts the default title.
-- The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers them
-  (`SYSGetUPIDFromTitleID`).
-- Applets the HOME Menu opens, such as Download Management (`000500301001810A`), share the overlay's
-  address space and RAM partition (4). Build them with `--slot overlay`. The kernel starts one the
-  first time the HOME Menu switches to it.
+  explicit list it gets the RPX name.
+- Sysapp also passes structured data in the [foreground bucket](memory.md#switching-the-active-view).
+
+#### Returning to the Menu
+
+- System Settings switches to HOME, which launches the default title.
+- If the master exits on its own, root also starts the default title.
+
+#### Processes and applets
+
+- **Process numbers.** The Wii U Menu runs as process 2 and every other title as 15, as sysapp numbers
+  them (`SYSGetUPIDFromTitleID`).
+- **Overlay applets.** Applets the HOME Menu opens, such as Download Management (`000500301001810A`),
+  share the overlay's address space and RAM partition (4). Build them with `--slot overlay`. The kernel
+  starts one the first time the HOME Menu switches to it.
+
+#### Menu and titles
+
+- The Menu checks the installed version with `nn_vctl` before launching a tile.
 - The launch sound a title plays with `AXStartTransitionAudio` has a host stream of its own. It fades
   out as its parameters ask once the next title calls `AXInit`.
-- Some titles only start from the Wii U Menu, as on the console. The HOME Menu is never launched
-  as a title: it runs only as root's process 5. Wii U Chat reads the frame the Menu saved with
-  `GX2GetLastFrame` and traps without one. The Nintendo eShop panics when `ACPGetNetworkTime` is
-  invalid, which it is until the console has fetched the time online
-  (`usr/save/system/acp/networkTime/offset.dat`). The Menu asks for an NNID before it launches
-  Wii U Chat or the eShop.
+
+> [!TIP]
+> Rebuild older Menu bundles that lack `nn_vctl` if installed titles incorrectly ask for an update.
+
+#### Titles that only start from the Wii U Menu
+
+Some titles only start from the Wii U Menu, as on the console.
+
+| Title | Behavior |
+|---|---|
+| HOME Menu | Never launched as a title. Runs only as root's process 5 |
+| Wii U Chat | Reads the frame the Menu saved with `GX2GetLastFrame` and traps without one |
+| Nintendo eShop | Panics when `ACPGetNetworkTime` is invalid, which it is until the console has fetched the time online (`usr/save/system/acp/networkTime/offset.dat`) |
+
+The Menu asks for an NNID before it launches Wii U Chat or the eShop.

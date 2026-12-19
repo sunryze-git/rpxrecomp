@@ -12,20 +12,35 @@ release the core.
 
 In [threads.cpp](../runtime/threads.cpp), the runtime groups threads waiting for the same
 event by a key. For example, `OSWaitEventWithTimeout` uses the address of the event
-object as its key. While holding the lock that protects the wait lists, `wait_on` adds the thread to the list
-for that key. It then calls `core_release` and sleeps on a condition variable.
+object as its key.
+
+### Waiting for the event
+
+1. While holding the lock that protects the wait lists, `wait_on` adds the thread to the list for that key.
+2. It then calls `core_release` and sleeps on a condition variable.
+
 By the time another thread can take the lock and signal the event, the waiting thread
 is already on the list.
 
-A call to `sched_notify` with a non-null key signals all waiters on that key. A timed wait can
-also end at its deadline. On return, the thread leaves the wait list and checks for process
-exit, pause and suspension before calling `core_acquire`.
+### Waking up
 
-If the assigned core is busy, the thread waits on that core's availability condition.
-Releasing a core wakes the threads waiting for it. Threads waiting for unrelated events
-stay asleep. The runtime tracks ownership separately for each of the three PowerPC cores.
-After waking, `OSWaitEventWithTimeout` checks the event again. It returns 1 for a signal
-or 0 if the deadline passes without one.
+- A call to `sched_notify` with a non-null key signals all waiters on that key.
+- A timed wait can also end at its deadline.
+- On return, the thread leaves the wait list and checks for process exit, pause and suspension
+  before calling `core_acquire`.
+
+### Waiting for the core
+
+- If the assigned core is busy, the thread waits on that core's availability condition.
+- Releasing a core wakes the threads waiting for it. Threads waiting for unrelated events stay asleep.
+- The runtime tracks ownership separately for each of the three PowerPC cores.
+
+After waking, `OSWaitEventWithTimeout` checks the event again. It returns:
+
+| Result | Meaning |
+|---|---|
+| 1 | The event signaled |
+| 0 | The deadline passed without a signal |
 
 ## IOSU scheduling
 
@@ -33,7 +48,9 @@ or 0 if the deadline passes without one.
 ARM code at a time. If a PowerPC request makes a higher-priority thread ready, that
 thread takes over at the next IOSU system call.
 
-For a [synchronous request to MCP](iosu.md#following-a-reply), the PowerPC caller waits
-using the request itself as the key. When the reply arrives, `finish` copies the output,
-records the result and calls `sched_notify` with that key. The caller can then compete
-for its core again.
+A [synchronous request to MCP](iosu.md#following-a-reply) uses the request itself as the wait key:
+
+1. The PowerPC caller waits on the request.
+2. When the reply arrives, `finish` copies the output.
+3. `finish` records the result and calls `sched_notify` with that key.
+4. The caller can then compete for its core again.

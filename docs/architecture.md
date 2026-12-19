@@ -22,10 +22,18 @@ data or build steps.
 ![RPX and RPL files and the decrypted fw.img body become C, then set.so and iosu.so, which cafe loads.](architecture-build.svg)
 
 A [bundle](usage.md#what-a-bundle-holds) contains a compiled program and the files it needs.
-The recompiler writes C and a Makefile for each bundle. The C compiler builds
-`set.so` for a PowerPC program and `iosu.so` for the ARM processes.
-Follow [PowerPC function discovery](internals.md#function-discovery) or see the
-[build options](usage.md) and [IOSU process selection](runtime.md#iosu-processes).
+The recompiler writes C and a Makefile for each bundle. The C compiler builds:
+
+| Output | Holds |
+|---|---|
+| `set.so` | A PowerPC program |
+| `iosu.so` | The ARM processes |
+
+Further reading:
+
+- [PowerPC function discovery](internals.md#function-discovery)
+- [Build options](usage.md)
+- [IOSU process selection](runtime.md#iosu-processes)
 
 ## Recompiled code and host implementations
 
@@ -41,35 +49,46 @@ Follow [PowerPC function discovery](internals.md#function-discovery) or see the
 ## The kernels
 
 During [system boot](system.md#booting-the-whole-system), the PowerPC supervisor
-`root` starts the HOME Menu and the first title. The host implementation of the
-PowerPC kernel tracks which process owns the foreground and passes messages between
-processes. When the foreground changes hands, the kernel copies [shared data](memory.md)
-to the new owner. [Guest threads](threading.md) share three PowerPC cores.
+`root` starts the HOME Menu and the first title.
 
-The IOSU kernel runs [one ARM thread at a time](threading.md#iosu-scheduling) by priority.
-It manages queues, timers, heaps, semaphores and access to services.
+| Kernel | Does |
+|---|---|
+| Host PowerPC kernel | Tracks which process owns the foreground and passes messages between processes. When the foreground changes hands, it copies [shared data](memory.md) to the new owner. [Guest threads](threading.md) share three PowerPC cores. |
+| IOSU kernel | Runs [one ARM thread at a time](threading.md#iosu-scheduling) by priority. Manages queues, timers, heaps, semaphores and access to services. |
 
 ## How the two sides talk
 
-PowerPC programs use interprocess communication (IPC) to call IOSU services. A client
-opens a device by name, then sends requests through the handle it receives. For an
-installed title, the PowerPC kernel itself acts as a client of `/dev/mcp`.
+PowerPC programs use interprocess communication (IPC) to call IOSU services.
+
+1. A client opens a device by name.
+2. It sends requests through the handle it receives.
+
+For an installed title, the PowerPC kernel itself acts as a client of `/dev/mcp`.
 
 ![For an installed title, the PowerPC kernel sends PartitionTitles, PrepareTitle and LaunchTitle to MCP. PrepareTitle returns the memory layout. The kernel maps code generation memory if requested.](architecture-launch.svg)
 
 MCP returns the memory layout when it prepares the title. If any request fails,
 the kernel stops the launch sequence.
-Follow [one request and its reply](iosu.md) or see how [root replaces a running title](system.md#launching-titles).
+
+Further reading:
+
+- [One request and its reply](iosu.md)
+- [How root replaces a running title](system.md#launching-titles)
 
 ## Graphics, audio and input
 
 ![The graphics path: with --gx2 real, recompiled GX2 writes Latte packets for the command processor and Vulkan renderer. With --gx2 hle, the host GX2 layer feeds the renderer.](architecture-graphics.svg)
 
-GX2 is the Wii U graphics API. With `--gx2 real`, recompiled GX2 generates commands
-for Latte, the Wii U GPU. The host handles [TCL hardware calls](../runtime/latte_tcl.cpp)
-and decodes the commands. With `--gx2 hle`, the host implements GX2 calls directly. Both paths use the
-[Vulkan renderer](graphics.md#renderer). The host mixes
-[AX audio](audio.md) for the TV and GamePad and takes [input](runtime.md#window-and-input)
+GX2 is the Wii U graphics API. Latte is the Wii U GPU.
+
+| Mode | Path |
+|---|---|
+| `--gx2 real` | Recompiled GX2 generates commands for Latte. The host handles [TCL hardware calls](../runtime/latte_tcl.cpp) and decodes the commands. |
+| `--gx2 hle` | The host implements GX2 calls directly. |
+
+Both paths use the [Vulkan renderer](graphics.md#renderer).
+
+The host mixes [AX audio](audio.md) for the TV and GamePad and takes [input](runtime.md#window-and-input)
 from the Qt Quick or SDL3 window.
 
 ## Storage
