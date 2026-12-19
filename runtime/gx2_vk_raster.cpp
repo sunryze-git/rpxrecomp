@@ -1809,6 +1809,29 @@ struct Raster::Impl {
             last_alu_gen = {};
         }
     }
+    bool is_image_in_pending(const Image *img) const {
+        if (pending.empty() && batch_images.empty() && pending_crops.empty()) return false;
+        if (!img) return !pending.empty();
+        if (batch_img_seen.contains(const_cast<Image *>(img))) return true;
+        for (const auto &c : pending_crops)
+            if (c.from.get() == img || c.to.get() == img) return true;
+        return false;
+    }
+    bool is_image_written_in_pending(const Image *img) const {
+        if (pending.empty() && pending_crops.empty()) return false;
+        if (!img) return !pending.empty();
+        auto matches_target = [img](const Image *target) {
+            return target && (target == img || (target->scaled && target->scaled->image.get() == img));
+        };
+        for (const auto &att : batch_attachments) {
+            for (unsigned i = 0; i < att.color_count; ++i)
+                if (matches_target(att.colors[i].image)) return true;
+            if (matches_target(att.depth.image)) return true;
+        }
+        for (const auto &c : pending_crops)
+            if (matches_target(c.to.get())) return true;
+        return false;
+    }
     uint32_t retain_batch_image(const ImagePtr &img) {
         auto [it,added] = batch_img_seen.try_emplace(img.get(),uint32_t(batch_images.size()));
         if (added) batch_images.push_back(img);
@@ -1835,7 +1858,10 @@ struct Raster::Impl {
         occlusion_counter = std::make_shared<OcclusionCounter>();
         r.on_descriptor_pressure([this] { flush_queued_draws(); }, [this] { return !pending.empty(); },
                                  [this] { clear_batch_state(); });
-        resources.on_texture_overwrite([this] { flush_queued_draws(); });
+        resources.on_texture_overwrite(
+            [this] { flush_queued_draws(); },
+            [this](const Image *img) { return is_image_in_pending(img); },
+            [this](const Image *img) { return is_image_written_in_pending(img); });
         if (archive.file.enabled()) {
             auto loaded = archive.file.load();
             for (auto &saved : loaded) {

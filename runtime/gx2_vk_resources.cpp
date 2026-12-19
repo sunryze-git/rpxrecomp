@@ -4077,24 +4077,99 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
             (info.alternate == VK_FORMAT_UNDEFINED || device.host_transfer_supported(info.alternate));
         if (allow_host_copy) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
         const bool reuse_image = cached.image && same_image_info(cached.image->info, info);
-        const auto resident = reuse_image && refresh_guest ? cached.guest_levels : 0u;
+        // Immediate GPU copies must run after any pending draws that write their source target.
+        auto flush_if_source_written = [&](const Image *src) {
+            if (queued || !before_texture_overwrite) return;
+            if (!image_written_in_pending || image_written_in_pending(src)) before_texture_overwrite();
+        };
+        if (transcode) {
+            flush_if_source_written(transcode->target->image.get());
+        } else if (bc_alias) {
+            flush_if_source_written(rt->image.get());
+        } else if (color_pixels) {
+            flush_if_source_written((crop ? crop : rt->image).get());
+        } else if (by_level) {
+            for (uint32_t mip = 0; mip < info.mips; ++mip) {
+                if ((view_levels >> mip & 1) && level_targets[mip])
+                    flush_if_source_written(level_targets[mip]->image.get());
+            }
+        }
+        const auto prev_resident = reuse_image && refresh_guest ? cached.guest_levels : 0u;
+        bool renamed = false;
+        bool newly_allocated = false;
         ImagePtr image;
         if (reuse_image) {
-            if (!queued && before_texture_overwrite) before_texture_overwrite();
+            const bool in_pending = image_in_pending ? image_in_pending(cached.image.get())
+                                                     : bool(before_texture_overwrite);
+            if (in_pending) {
+                bool can_rename = false;
+                if (image_in_pending) {
+                    if (transcode || bc_alias || queued || color_pixels) {
+                        can_rename = true;
+                    } else if (!by_level) {
+                        can_rename = !prev_resident || (!decode_bc && info.mips == 1 && level_span(s, 0).size <= 262144);
+                    } else {
+                        can_rename = true;
+                        for (uint32_t mip = 0; mip < info.mips; ++mip) {
+                            if (!(view_levels >> mip & 1)) continue;
+                            if (level_targets[mip]) {
+                                if (cached.level_revisions[mip] == level_targets[mip]->revision) {
+                                    can_rename = false;
+                                    break;
+                                }
+                            } else if ((prev_resident & (1u << mip)) && !(guest_dirty & (1u << mip))) {
+                                can_rename = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (can_rename) {
+                    size_t spare_idx = cached.spares.size();
+                    for (size_t i = 0; i < cached.spares.size(); ++i) {
+                        if (cached.spares[i].image && same_image_info(cached.spares[i].image->info, info) &&
+                            !image_in_pending(cached.spares[i].image.get())) {
+                            spare_idx = i;
+                            break;
+                        }
+                    }
+                    if (spare_idx == cached.spares.size() && cached.spares.size() < 3) {
+                        cached.spares.push_back({std::make_shared<Image>(device, info), {}, 0});
+                        spare_idx = cached.spares.size() - 1;
+                        newly_allocated = true;
+                    }
+                    if (spare_idx < cached.spares.size()) {
+                        auto &spare = cached.spares[spare_idx];
+                        std::swap(cached.image, spare.image);
+                        std::swap(cached.view_memos, spare.view_memos);
+                        std::swap(cached.view_memo_pos, spare.view_memo_pos);
+                        cached.level_revisions = {};
+                        cached.guest_levels = 0;
+                        cached.zero_checked = cached.zero_levels = 0;
+                        cached.levels = 0;
+                        ++sample_version_epoch;
+                        renamed = true;
+                    }
+                }
+                if (!renamed && !queued && before_texture_overwrite) before_texture_overwrite();
+            }
             image = cached.image;
-            cached.guest_levels &= ~guest_dirty;
+            if (!renamed) cached.guest_levels &= ~guest_dirty;
         } else {
             cached.image.reset();
+            cached.spares.clear();
             cached.view_memos = {};
             cached.view_memo_pos = 0;
             cached.level_revisions = {};
             cached.guest_levels = 0;
             cached.zero_checked = cached.zero_levels = 0;
             cached.levels = 0;
+            newly_allocated = true;
             image = std::make_shared<Image>(device, info);
         }
+        const bool reused_contents = reuse_image && !renamed;
+        const auto resident = reused_contents && refresh_guest ? prev_resident : 0u;
         if (transcode) {
-            if (!reuse_image && before_texture_overwrite) before_texture_overwrite();
             if (!texels) texels = std::make_unique<TexelPipe>(device,recorder);
             const auto &t = *transcode;
             if (!texels->transcode(t.target->image,t.from,t.layers,image,t.to,t.conversion,
@@ -4120,8 +4195,8 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 ? TexelLevel::of(s,0,depth_order) : std::nullopt;
             const bool gpu_texels = gpu_level && TexelPipe::conversion(*gpu_level,image->format,aspect);
             const bool use_host_copy = allow_host_copy && !gpu_texels &&
-                (!reuse_image || image->host_copy_ready(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-            if (use_host_copy && !reuse_image) {
+                (newly_allocated || image->host_copy_ready(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+            if (use_host_copy && newly_allocated) {
                 VkHostImageLayoutTransitionInfoEXT trans{VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT};
                 trans.image = image->handle;
                 trans.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4134,7 +4209,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                 if (by_level && !(view_levels >> mip & 1)) continue;
                 if (by_level && level_targets[mip]) {
                     // Targets in drawn/level_targets have revision >= 1, and every non-target write clears level_revisions[mip].
-                    if (reuse_image && cached.level_revisions[mip] == level_targets[mip]->revision)
+                    if (reused_contents && cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
                     if (alias_levels >> mip & 1) {
                         copy_texels(level_targets[mip]->image,source_mips[mip],image,mip,info.layers,{width,height});
@@ -4267,7 +4342,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                         copy_info.regionCount = 1;
                         copy_info.pRegions = &region;
                         check(device.cmd_copy_memory_to_image(device.logical(), &copy_info), "host copy texture");
-                        if (reuse_image) ++image->writes[size_t(slice)*info.mips+mip];
+                        if (!newly_allocated) ++image->writes[size_t(slice)*info.mips+mip];
                         continue;
                     }
                     // All supported texel blocks divide 16. The driver's preferred
@@ -4285,7 +4360,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     cached.level_revisions[mip] = 0;
                 }
             }
-            if (use_host_copy && !reuse_image) {
+            if (use_host_copy && newly_allocated) {
                 image->set_host_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -4303,7 +4378,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
         const uint64_t prev_revision = cached.revision;
         cached.revision = gpu_pixels ? rt->revision : alias_revision;
         cached.levels = by_level
-            ? ((reuse_image && prev_revision == alias_revision ? (cached.levels & ~guest_dirty) : 0u) | view_levels)
+            ? ((reused_contents && prev_revision == alias_revision ? (cached.levels & ~guest_dirty) : 0u) | view_levels)
             : ~0u;
     }
     cached.view_format = format;
@@ -4363,24 +4438,41 @@ TextureView Resources::snapshot(const TextureView &from,const Texture &texture,s
     entry->used = ++snapshot_uses;
     if (!reuse) {
         entry->source.reset();
+        entry->spare.reset();
         entry->image = std::make_shared<Image>(device,info);
         entry->synced.assign(from.image->writes.size(),UINT64_MAX);
         entry->source = from.image;
     }
-    const auto &image = entry->image;
     auto stale = [&](uint32_t mip, uint32_t layer) {
         const size_t idx = size_t(layer)*info.mips+mip;
         return entry->synced[idx] != from.image->writes[idx];
     };
-    if (reuse && before_texture_overwrite) {
-        bool any = false;
-        for (uint32_t mip=range.baseMipLevel; !any && mip<range.baseMipLevel+range.levelCount; ++mip)
-            for (uint32_t layer=range.baseArrayLayer; !any && layer<range.baseArrayLayer+range.layerCount; ++layer)
-                any = stale(mip,layer);
-        // Queued draws may still read the previous contents.
-        if (any) before_texture_overwrite();
+    bool any = false;
+    for (uint32_t mip=range.baseMipLevel; !any && mip<range.baseMipLevel+range.levelCount; ++mip)
+        for (uint32_t layer=range.baseArrayLayer; !any && layer<range.baseArrayLayer+range.layerCount; ++layer)
+            any = stale(mip,layer);
+    if (any && before_texture_overwrite && image_written_in_pending && image_written_in_pending(from.image.get()))
+        before_texture_overwrite();
+    bool renamed = false;
+    if (reuse && any) {
+        const bool in_pending = image_in_pending ? image_in_pending(entry->image.get())
+                                                 : bool(before_texture_overwrite);
+        if (in_pending) {
+            if (image_in_pending) {
+                if (!entry->spare || !same_image_info(entry->spare->info, info))
+                    entry->spare = std::make_shared<Image>(device, info);
+                if (!image_in_pending(entry->spare.get())) {
+                    std::swap(entry->image, entry->spare);
+                    entry->synced.assign(from.image->writes.size(), UINT64_MAX);
+                    renamed = true;
+                }
+            }
+            // Queued draws may still read the previous contents.
+            if (!renamed && before_texture_overwrite) before_texture_overwrite();
+        }
     }
-    const bool tight = region && reuse && info.mips == 1 && info.layers == 1 && info.extent.depth == 1 &&
+    const auto &image = entry->image;
+    const bool tight = region && reuse && !renamed && info.mips == 1 && info.layers == 1 && info.extent.depth == 1 &&
                        tight_feedback_snapshots();
     // Both aspects of a depth/stencil image, so a later view of the other aspect finds it current.
     auto &copies = snapshot_copies;

@@ -4255,6 +4255,133 @@ void scoped_target_coverage_invalidation() {
     rec.finish(true);
 }
 
+// Overwriting a cached texture that is not referenced in the pending batch does not flush queued
+// draws, and overwriting a texture that is referenced in pending renames to a spare image instead
+// of flushing while preserving earlier queued draws' texels and steady-state image reuse.
+void texture_overwrite_renaming() {
+    using namespace gx2::vk;
+    auto &dev = display::open_vulkan().device;
+    Recorder rec(dev);
+    Resources resources(dev, rec);
+    Raster raster(dev, rec, resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    write_ps(regs, tex_at(0x10, -0.5f, -0.5f));
+    state.pixel_texture_set[0] = true;
+    const std::array<uint8_t, 4> red{255, 0, 0, 255}, green{0, 255, 0, 255},
+        blue{0, 0, 255, 255}, yellow{255, 255, 0, 255}, cyan{0, 255, 255, 255}, white{255, 255, 255, 255};
+    auto fill_solid = [](const gx2::Surface &s, std::array<uint8_t, 4> color) {
+        std::vector<uint8_t> pixels(32 * 32 * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4) std::copy(color.begin(), color.end(), pixels.begin() + i);
+        gx2::write_level(s, 0, 0, pixels);
+    };
+    auto make_tex = [](uint32_t addr) {
+        gx2::Texture tex{};
+        tex.surface = fixture_surface(addr);
+        tex.view_num_mips = tex.view_num_slices = 1;
+        tex.component_map = 0x00010203;
+        return tex;
+    };
+    const auto tex_a = make_tex(0x20000);
+    const auto tex_b = make_tex(0x24000);
+    const auto rt0 = fixture_surface(0x28000);
+    const auto rt1 = fixture_surface(0x2C000);
+    const auto rt2 = fixture_surface(0x30000);
+    const auto rt3 = fixture_surface(0x34000);
+    const auto rt4 = fixture_surface(0x38000);
+    auto draw_tex = [&](const gx2::Texture &tex, const gx2::Surface &rt) {
+        state.pixel_textures[0] = tex;
+        state.color_buffers[0].surface = rt;
+        ++state.textures_gen[1];
+        raster.draw(state, 4, 3, 0, 0, 0, 1);
+    };
+
+    // Warm up both textures so subsequent updates take the reuse_image path.
+    fill_solid(tex_a.surface, red);
+    fill_solid(tex_b.surface, blue);
+    resources.begin_batch();
+    draw_tex(tex_a, rt0);
+    draw_tex(tex_b, rt1);
+    raster.flush();
+    resources.end_batch();
+    rec.finish(true);
+    raster.take_counts();
+
+    // 1. Overwriting an unrelated cached texture (tex_b) while draw 1 (tex_a) is queued must not flush.
+    resources.begin_batch();
+    draw_tex(tex_a, rt0);
+    fill_solid(tex_b.surface, green);
+    resources.guest_changed(tex_b.surface.image, tex_b.surface.image_size);
+    draw_tex(tex_b, rt1);
+    assert(raster.take_counts().flushes == 0);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(resources.drawn_color(rt0)), red);
+    expect_rgba(rec.readback(resources.drawn_color(rt1)), green);
+    rec.finish(true);
+    raster.take_counts();
+
+    // 2. Overwriting tex_a while an earlier queued draw reads tex_a renames to a spare image without flushing.
+    resources.begin_batch();
+    draw_tex(tex_a, rt0); // reads red
+    fill_solid(tex_a.surface, yellow);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt1); // reads yellow
+    assert(raster.take_counts().flushes == 0);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(resources.drawn_color(rt0)), red);
+    expect_rgba(rec.readback(resources.drawn_color(rt1)), yellow);
+    rec.finish(true);
+    raster.take_counts();
+
+    // 3. Five overwrites of tex_a in a single batch (exceeds spare cap, falls back cleanly to flush)
+    //    must preserve every draw's exact texel color.
+    resources.begin_batch();
+    fill_solid(tex_a.surface, red);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt0);
+    fill_solid(tex_a.surface, green);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt1);
+    fill_solid(tex_a.surface, blue);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt2);
+    fill_solid(tex_a.surface, cyan);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt3);
+    fill_solid(tex_a.surface, white);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt4);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(resources.drawn_color(rt0)), red);
+    expect_rgba(rec.readback(resources.drawn_color(rt1)), green);
+    expect_rgba(rec.readback(resources.drawn_color(rt2)), blue);
+    expect_rgba(rec.readback(resources.drawn_color(rt3)), cyan);
+    expect_rgba(rec.readback(resources.drawn_color(rt4)), white);
+    rec.finish(true);
+    raster.take_counts();
+
+    // 4. Subsequent batch reusing the same two images ping-pongs with zero flushes.
+    resources.begin_batch();
+    fill_solid(tex_a.surface, red);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt0);
+    const auto img0 = resources.sample(tex_a).image;
+    fill_solid(tex_a.surface, blue);
+    resources.guest_changed(tex_a.surface.image, tex_a.surface.image_size);
+    draw_tex(tex_a, rt1);
+    const auto img1 = resources.sample(tex_a).image;
+    assert(img0 != img1);
+    assert(raster.take_counts().flushes == 0);
+    raster.flush();
+    resources.end_batch();
+    expect_rgba(rec.readback(resources.drawn_color(rt0)), red);
+    expect_rgba(rec.readback(resources.drawn_color(rt1)), blue);
+    rec.finish(true);
+}
+
 // GATHER4 returns the taps (x+1,y), (x,y+1), (x+1,y+1) and (x,y) in x, y, z and w. One-channel formats
 // gather red whatever the component map says; RGBA8 returns the average of the taps in each component.
 void gather4_taps() {
@@ -17313,6 +17440,7 @@ int main(int argc, char **argv) {
                 hw::bounded_texture_invalidation();
                 hw::static_sample_epoch();
                 hw::scoped_target_coverage_invalidation();
+                hw::texture_overwrite_renaming();
                 hw::soft_border_skip();
                 hw::alpha_to_mask();
             }
@@ -17338,6 +17466,7 @@ int main(int argc, char **argv) {
             else if (name == "ordered-texture-watches") ordered_texture_watches();
             else if (name == "lazy-uniform-invalidation") lazy_uniform_invalidation();
             else if (name == "scoped-target-coverage") hw::scoped_target_coverage_invalidation();
+            else if (name == "texture-overwrite-renaming") hw::texture_overwrite_renaming();
             else if (name == "hot-page-disarmament") hot_page_disarmament();
             else if (name == "staged-guest-read") staged_guest_read();
             else if (name == "tiered-sync-uffd") tiered_sync_uffd();

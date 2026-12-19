@@ -373,6 +373,12 @@ class Resources {
     struct Cached {
         Surface layout{};
         ImagePtr image;
+        struct Spare {
+            ImagePtr image;
+            std::array<ViewMemo, 2> view_memos{};
+            uint8_t view_memo_pos{};
+        };
+        std::vector<Spare> spares;
         float scale = 1;
         uint64_t frame{}, revision{}, no_overlap_epoch{};
         // Mip levels the image holds. Render-to-mip copies can leave out levels outside the view.
@@ -549,12 +555,15 @@ private:
     }
     void invalidate_target_coverage(const Surface &s);
     std::function<void()> before_texture_overwrite;
+    std::function<bool(const Image *)> image_in_pending;
+    std::function<bool(const Image *)> image_written_in_pending;
     // Copies for draws that sample their own attachment. Each follows one source image and recopies only
     // the subresources written since, so repeated feedback draws reuse one image.
     struct Snapshot {
         std::weak_ptr<Image> source;
         ImagePtr image;
         std::vector<uint64_t> synced;
+        ImagePtr spare;
         uint64_t used{};
     };
     std::array<Snapshot, 4> snapshots{};
@@ -747,7 +756,13 @@ public:
         if (stream_out.dirty && page_table.range_has_flag(span.addr,span.size,PageKind::StreamOut))
             materialize_stream_outputs(std::span(&span,1));
     }
-    void on_texture_overwrite(std::function<void()> fn) { before_texture_overwrite = std::move(fn); }
+    void on_texture_overwrite(std::function<void()> fn,
+                              std::function<bool(const Image *)> in_pending = {},
+                              std::function<bool(const Image *)> written_in_pending = {}) {
+        before_texture_overwrite = std::move(fn);
+        image_in_pending = std::move(in_pending);
+        image_written_in_pending = std::move(written_in_pending);
+    }
     GuestPageTable &guest_page_table() { return page_table; }
     struct GeometryStats { size_t entries, bytes; uint64_t hashed_bytes, scans; };
     GeometryStats geometry_stats() const { return {geometry.size(),geometry_bytes,geometry_hashed_bytes,writes.scan_count()}; }
