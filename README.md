@@ -21,12 +21,13 @@ IOSU kernels, so a title boots and launches other titles the way it does on the 
 
 ## Status
 
-Experimental. The HOME Menu and several system applets run, other titles may not, and Nintendo
-Network services are not supported, though titles can reach the internet through the host. The
-[limits](docs/internals.md#limits) list what is known to be missing.
+Experimental.
 
-Linux x86_64 is the supported host. Cafe and the bundles also cross-compile for Windows and run
-under Wine, but that port is less complete ([host platforms](docs/internals.md#host-platforms)).
+- **Running:** the HOME Menu and several system applets. Other titles may not.
+- **Not supported:** Nintendo Network services, though titles can reach the internet through the host.
+- **Known gaps:** the [limits](docs/internals.md#limits) list what is known to be missing.
+- **Host:** Linux x86_64 is the supported host. Cafe and the bundles also cross-compile for Windows and run
+  under Wine, but that port is less complete ([host platforms](docs/internals.md#host-platforms)).
 
 ## Features
 
@@ -47,15 +48,14 @@ under Wine, but that port is less complete ([host platforms](docs/internals.md#h
 
 ## Contributing
 
-All changes go through pull requests to `main`. Start with a [topic branch](CONTRIBUTING.md#start-a-branch)
-and keep each PR focused on one change.
-
-You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
-On Linux x86_64 with current Rust, GCC 15 or newer, G++, GNU Make, binutils and Python 3 with Pillow, run
-`make test-core`. If you use Nix, run `make shell` first to get the tools.
-
-The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
-problem. The [source layout](docs/internals.md#layout) is a good place to start reading the code.
+- All changes go through pull requests to `main`. Start with a [topic branch](CONTRIBUTING.md#start-a-branch)
+  and keep each PR focused on one change.
+- You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
+  - **Needs:** Linux x86_64 with current Rust, GCC 15 or newer, G++, GNU Make, binutils and Python 3 with Pillow.
+  - **Run:** `make test-core`. If you use Nix, run `make shell` first to get the tools.
+- The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
+  problem.
+- The [source layout](docs/internals.md#layout) is a good place to start reading the code.
 
 ## Quick start
 
@@ -102,15 +102,16 @@ GitHub Actions runs `make test-core` on pull requests. For the full suite, run
 make test
 ```
 
-This runs the Rust, C++ and Vulkan tests. It needs a Vulkan driver but no dump, and tests that read a
-dump skip themselves when it is absent. The renderer regression gate and the PowerPC instruction
-harness are described in [Graphics](docs/graphics.md#tests).
+- **Runs:** the Rust, C++ and Vulkan tests.
+- **Needs:** a Vulkan driver but no dump. Tests that read a dump skip themselves when it is absent.
+- **See also:** the renderer regression gate and the PowerPC instruction harness are described in
+  [Graphics](docs/graphics.md#tests).
 
 ## Legal
 
-This repository holds only original source code. It has no Nintendo code, firmware, keys or dumps.
-You dump the files from your own console and build locally. The recompiled output is derived from
-your dump, so do not redistribute it.
+- This repository holds only original source code. It has no Nintendo code, firmware, keys or dumps.
+- You dump the files from your own console and build locally.
+- The recompiled output is derived from your dump, so do not redistribute it.
 
 rpxrecomp is not affiliated with or endorsed by Nintendo.
 
