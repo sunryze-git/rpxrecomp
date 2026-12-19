@@ -54,12 +54,23 @@ Per-theme values that the other themes keep at today's numbers become palette fi
 
 ## Progress
 
-- 2026-12-18: worktree and plan created. Waiting for "go".
+- 2026-12-18: worktree and plan created; user said go.
+- Chunks 1 to 3 landed in `ui: add the Frostline theme`. Qt Quick does not follow `QGuiApplication::setFont` at run time (scratch test: plain Text and a Basic Button both kept the old family), so the font is picked at start from the saved theme and `restartNeeded` covers a change of typeface. `make -C tests check` and `preferences_test` (new theme assertions) pass.
+- Chunk 4 (Sonnet measurement worker), captures in `~/.cache/rpxrecomp-frostline-measure/`:
+  - Criterion 2: themes 0 to 3 match `origin/main` within the build-to-build noise floor (max channel difference 1) on Library; on Appearance only the Theme row differs, because it gained the Frostline segment.
+  - Criterion 3: factor 4 at 1280x720 and 1024x600 by code path; not visible in captures because the glass covers the window.
+  - Criterion 4: brightest flat glass in the Library capture is rgb 61,59,58: ink 9.4:1, muted 7.5:1. White frame, computed: ink 8.78:1, muted 6.98:1.
+  - Criteria 1, 5, 6: fresh config starts on Frostline with Plex; theme 0 matches main (Fira); 12 Frostline captures across corners and sizes, no layout defects found.
+- Deviations from the Frostline spec, by decision or by toolkit: controller sizes; corner setting instead of the closed radius scale; popups (error, compile) stay opaque `raised` because Qt Quick popups cannot blur what is behind them; switch thumb stays `accentInk`.
 
 ## Friction
 
+- Measurement worker: its capture helper wrote 12 shots into the worktree before it moved them; it ran `pkill -f cafe-test`, which stopped the planner's virtual KWin (no other user).
+- The brief gave no key sequence for Settings > Appearance; the worker found one with timing races on some runs.
 - The first pass searched the rpxrecomp repo and the installed KDE theme before finding the Frostline repo at `~/frostline`; the user had to point at it.
 
 ## Later
+
+- Frostline draws the switch thumb in the text color; Cafe keeps the dark `accentInk` thumb because a light thumb on the ice-blue track is about 1.9:1.
 
 - Record the controller-size deviation in the Frostline repo's `docs/design-guidelines.md` limits section (that checkout has uncommitted work, so not touched here).
