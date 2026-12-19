@@ -121,7 +121,7 @@ LogModel::~LogModel() {
 bool LogModel::matches(const Line &line) const {
     if (errors_only && !line.error) return false;
     const QString needle = query.trimmed();
-    return needle.isEmpty() || line.text.contains(needle, Qt::CaseInsensitive) || line.time.contains(needle, Qt::CaseInsensitive);
+    return needle.isEmpty() || line.text.contains(needle, Qt::CaseInsensitive);
 }
 
 void LogModel::rebuildVisible() {
@@ -184,33 +184,34 @@ void LogModel::take() {
     }
     if (fresh.empty()) return;
     static const QRegularExpression problem("\\b(error|failed|fatal|crash)", QRegularExpression::CaseInsensitiveOption);
-    const bool unfiltered = !errors_only && query.trimmed().isEmpty();
-    const bool will_trim = lines.size() + fresh.size() > kKept;
-    if (unfiltered && !will_trim) {
-        const int start = int(lines.size());
-        beginInsertRows({}, start, start + int(fresh.size()) - 1);
-        for (auto &[time, text] : fresh) {
-            const bool is_err = problem.match(text).hasMatch();
-            if (is_err) ++error_count;
-            visible.push_back(lines.size());
-            lines.push_back({time, text, is_err});
-        }
+    std::vector<size_t> added;
+    added.reserve(fresh.size());
+    for (auto &[time, text] : fresh) {
+        const bool is_err = problem.match(text).hasMatch();
+        if (is_err) ++error_count;
+        const size_t idx = lines.size();
+        lines.push_back({time, text, is_err});
+        if (matches(lines.back())) added.push_back(idx);
+    }
+    if (!added.empty()) {
+        const int start = int(visible.size());
+        beginInsertRows({}, start, start + int(added.size()) - 1);
+        visible.insert(visible.end(), added.begin(), added.end());
         endInsertRows();
-    } else {
-        beginResetModel();
-        for (auto &[time, text] : fresh) {
-            const bool is_err = problem.match(text).hasMatch();
-            if (is_err) ++error_count;
-            lines.push_back({time, text, is_err});
+    }
+    if (lines.size() > kKept) {
+        const size_t extra = lines.size() - kKept;
+        for (size_t i = 0; i < extra; ++i)
+            if (lines[i].error) --error_count;
+        lines.erase(lines.begin(), lines.begin() + ptrdiff_t(extra));
+        size_t removed = 0;
+        while (removed < visible.size() && visible[removed] < extra) ++removed;
+        if (removed > 0) {
+            beginRemoveRows({}, 0, int(removed - 1));
+            visible.erase(visible.begin(), visible.begin() + ptrdiff_t(removed));
+            endRemoveRows();
         }
-        if (lines.size() > kKept) {
-            const size_t extra = lines.size() - kKept;
-            for (size_t i = 0; i < extra; ++i)
-                if (lines[i].error) --error_count;
-            lines.erase(lines.begin(), lines.begin() + ptrdiff_t(extra));
-        }
-        rebuildVisible();
-        endResetModel();
+        for (size_t &idx : visible) idx -= extra;
     }
     emit countsChanged();
 }

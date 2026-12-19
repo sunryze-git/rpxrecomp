@@ -39,19 +39,22 @@ Make failures in Cafe immediately readable and actionable: scrollable and copyab
 
 ## Chunks
 
-- [ ] **Chunk 1: `LogModel` filtering, counts, copy/clear helpers, and `ui_logs_test.cpp`**
+- [x] **Chunk 1: `LogModel` filtering, counts, copy/clear helpers, and `ui_logs_test.cpp`**
   - Files: `ui/logs.h`, `ui/logs.cpp`, `tests/ui_logs_test.cpp`, `tests/Makefile`
-- [ ] **Chunk 2: `Logs.qml`, `Main.qml`, `CompilePopup.qml`, `Shell.qml`, `ConsoleSettings.qml`, `Mods.qml`**
+- [x] **Chunk 2: `Logs.qml`, `Main.qml`, `CompilePopup.qml`, `Shell.qml`, `ConsoleSettings.qml`, `Mods.qml`**
   - Files: `ui/Logs.qml`, `ui/Main.qml`, `ui/CompilePopup.qml`, `ui/Shell.qml`, `ui/ConsoleSettings.qml`, `ui/Mods.qml`
-- [ ] **Chunk 3: Verification, headless screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
+- [x] **Chunk 3: Verification, headless screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
 
 ## Progress
 
-- 2026-12-19: Created scope worktree on branch `feat/error-recovery` and drafted plan.
+- 2026-12-19: Created scope worktree on branch `feat/error-recovery` and committed plan (`a49b64d5`).
+- **Chunk 1 (`5ea7aa03`):** Added `errorsOnly`, `filter`, `totalCount`, `errorCount`, `formattedText()`, `copyAll()`, `copyText()`, and `clear()` to `LogModel`, plus unit tests in `ui_logs_test.cpp`.
+- **Chunk 2 (`ea190e7b`):** Upgraded `Logs.qml` (toolbar + line wrapping + tap-to-copy), made `Main.qml` (`runtimeError`) and `CompilePopup.qml` scrollable with `Copy` and `Open Logs`, moved `ConsoleStore.problem` to a top alert banner in `ConsoleSettings.qml`, and added `Dismiss` on `Mods.qml`'s `"Rebuild complete"` banner. Verified with `make host`, `make test-core`, and headless `gamescope` captures of `Logs` at `1280x720` and `760x480`.
+- **Chunk 3 (Fresh review, `claude-sonnet-5-5`, `medium` on `ea190e7b`):** Caught 1 blocking issue (`LogModel::take()` using `beginResetModel()` when filtered or at the 2000-line cap, losing scroll position). Replaced with incremental `beginInsertRows`/`beginRemoveRows` + index shifting, narrowed `matches()` to `line.text`, and added live-filtered + 2000-line-cap incremental tests in `ui_logs_test.cpp`.
 
 ## Friction
 
-- None yet.
+- Reviewer: `qmllint` cannot resolve `QtQuick` / `Cafe.Ui` imports inside `scripts/shell.sh`.
 
 ## Later
 

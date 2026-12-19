@@ -62,6 +62,32 @@ int main(int argc, char **argv) {
     model.setFilter("vulkan");
     assert(model.rowCount() == 1 && model.data(model.index(0), LogModel::TextRole) == "info: vulkan ready");
 
+    // Live incoming lines while filtered and past the 2000-line cap update incrementally without modelReset.
+    int resets = 0, inserts = 0, removes = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, [&] { ++resets; });
+    QObject::connect(&model, &QAbstractItemModel::rowsInserted, [&] { ++inserts; });
+    QObject::connect(&model, &QAbstractItemModel::rowsRemoved, [&] { ++removes; });
+    model.setErrorsOnly(true);
+    model.setFilter({});
+    resets = inserts = removes = 0;
+    {
+        QTemporaryFile third;
+        assert(third.open());
+        int saved3 = dup(STDERR_FILENO);
+        assert(saved3 >= 0 && dup2(third.handle(), STDERR_FILENO) >= 0);
+        {
+            LogCapture capture;
+            const QByteArray bulk = QByteArray("noise line\n").repeated(600) + "error: live after cap\n";
+            assert(write(STDERR_FILENO, bulk.data(), bulk.size()) == bulk.size());
+        }
+        assert(dup2(saved3, STDERR_FILENO) >= 0);
+        close(saved3);
+    }
+    QCoreApplication::processEvents();
+    assert(resets == 0 && inserts > 0 && model.totalCount() == 2000);
+    assert(model.errorCount() == 3 && model.rowCount() == 3);
+    assert(model.data(model.index(2), LogModel::TextRole) == "error: live after cap");
+
     model.clear();
     assert(model.rowCount() == 0 && model.totalCount() == 0 && model.errorCount() == 0);
 }
