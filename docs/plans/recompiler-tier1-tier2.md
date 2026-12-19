@@ -58,6 +58,8 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
    when it skips the per-core check, `src/ppc.rs` `ea_disp`). If the probe meets the win rule,
    a GPT-6.3 Astra review checks the soundness argument, the change lands with synthetic tests,
    and `make test-core` passes. Otherwise it is dropped with the numbers.
+   *Result:* the review found the r1 rule unsound (Progress, 1C result), so the change did not
+   land although its tests and `make test-core` passed. Sound variants are under Later.
 5. **2A flush audit.** A temporary probe (patch file outside the repo, not committed) compares
    pages the write tracker finds dirty with pages covered by `dcbf`/`dcbst`/`dcbi`/`dcbz`,
    host writers and bounded `SURFACE_SYNC` since the page was armed, on Menu, MK8 and Splatoon.
@@ -79,8 +81,9 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 - [ ] **1A wiring** (planner) if a mode wins.
 - [x] **1B measurements** (measurement worker, Sonnet). Dynamic paired-single share on the
   three titles, plus the planner's synthetic vector kernel. Deferred to Later.
-- [ ] **1C** r1 store gather-check upper bound on Menu (run inside the 1A batch), then the
-  emitter change only for a passing gate.
+- [x] **1C** r1 store gather-check upper bound on Menu (run inside the 1A batch), then the
+  emitter change only for a passing gate. Not landed: the soundness review found
+  counterexamples (scratch branch `perf/r1-store-gather-wip`, commit `0392ac2`).
 - [x] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
   bitmap, comparison at tracker scans, private host and bundles for three titles.
 - [ ] **2A v2** (worker, Sonnet high). The first probe tested a stricter rule than the proposed
@@ -106,6 +109,27 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   match the probe sources function for function (84,916 functions) once the probe's `_ng`
   suffix is renamed, and the helper bodies are the same, so the probe's timing applies to the
   change.
+- **1C result: not landed, unsound.** The emitter change (`0392ac2` on the scratch branch
+  `perf/r1-store-gather-wip`: `_stack` store helpers for r1 D-form stores, emitter tests, helper
+  tests) passed `make test-core` and the homebrew test, but the GPT-6.3 Astra soundness review
+  found the rule unsound with two synthetic counterexamples, each reproduced at `-O0` through
+  `-Os` with `PPC_GATHER_PIPE`:
+  - r1 used as a temporary: `mr r12,r1; lis r1,0xfc2a; stw r3,0(r1); mr r1,r12`. The parent
+    commit sends the store to the pipe; the change writes RAM or faults.
+  - A title section next to the window: an RPX with writable `.bss` at `0xFC290000` loads, and
+    with `r1 = 0xFC297FF0`, `stmw r26,32764(r1)` reaches the pipe with its last word. The
+    hazardous r1 range is `0xFC298001`-`0xFC307FFF` for single stores and starts at `0xFC297F85`
+    for `stmw`. The runtime takes stacks from guest input in many places (HLE `OSCreateThread`
+    and fiber switches, guest context loads, scheduler switches, callback stacks, guest jump
+    records, mod contexts).
+
+  No shipping title is known to do either, and every runtime-allocated stack is far from the
+  window, but the brief asked for sound pruning. The same weakness already affects the
+  per-core shortcut: with `r1 = 0x10` on core 1, `stw r3,-44(r1)` wraps to `0xFFFFFFE4` and
+  writes the raw address instead of the core's copy, in the parent commit too (pre-existing,
+  under Later). The review verified the rest: 147,456 D-form translations differ only by the
+  intended suffix, and the helpers match the checked stores byte for byte at five levels on
+  x86-64 and AArch64.
 - **1B result: deferred, not implemented.** Two profiled runs per title (`1b/` in the state dir,
   windows Menu and Splatoon 1200-1499, MK8 2200-2499; MK8 and Splatoon used the older ABI 2
   bundles and host because the shared bundles are ABI 2). Functions that contain paired-single
@@ -282,7 +306,7 @@ suites. How each finding is resolved in this revision:
 
 | # | Finding | Resolution |
 | --- | --- | --- |
-| 1 | GCC merges or removes unchecked stores to one gather address (two `st32` became one, with a constant or a `%gs` base), so a fault fallback loses commands | Module split and fault fallback dropped; B7 rewritten; checks are removed only where analysis proves exclusion (1C) |
+| 1 | GCC merges or removes unchecked stores to one gather address (two `st32` became one, with a constant or a `%gs` base), so a fault fallback loses commands | Module split and fault fallback dropped; B7 rewritten; checks are removed only where analysis proves exclusion (the 1C r1 rule did not, see Later) |
 | 2 | `%gs` pointers cannot be passed to `memcpy`, `memset` or atomics, casts drop the segment, and multi-byte accesses do not wrap | v4 item 1 compares a context base first; `%gs` only with a new access layer and the full differential suite through it |
 | 3 | The probe's confirmed changes include same-value render-target writes | 2A verdict withdrawn; 2A v2 diffs bytes per 32-byte line and counts same-value reports apart |
 | 4 | The probe reset coverage on every store, marked `stwcx.` before success and never used `dcbi`/`dcbz` | 2A v2 evaluates sticky per-policy bitmaps, successful conditional stores only, hooks after the store |
@@ -329,8 +353,8 @@ Batch every bundle-visible change into one bump, so titles are rebuilt once.
 3. **Optional, decided by P3: store-driven dirty map.** Only if P3 shows a complete and exact
    protocol at a total cost below today's tracker.
 
-Gather checks stay as in v3. Static pruning where the address provably excludes the pipe (1C,
-r1 stores) needs no ABI change.
+Gather checks stay as in v3. Static pruning where the address provably excludes the pipe needs
+no ABI change; the r1 rule alone is not such a proof (1C result), see Later for a sound one.
 
 ### Host-only work after the bump (no further ABI change)
 
@@ -425,6 +449,8 @@ r1 stores) needs no ABI change.
   it meant to test, and the planner wrote the verdict from a summary that mixed two probe
   revisions; the review caught both, and the probe had to be rerun. Briefs for probes of a
   proposed mechanism should state its exact rule, and each table should name its run.
+- The 1C soundness review found no AArch64 GCC or sysroot on polaris and checked the helpers
+  with a freestanding Clang harness under QEMU instead.
 
 ## Later
 
@@ -432,3 +458,18 @@ r1 stores) needs no ABI change.
   functions that use paired singles: scalar single results broadcast, scalar double results
   blend into lane 0, `psq_l_`/`psq_st_` load and store both lanes at once. Expected ceiling about
   2% of Splatoon guest time; worth it only bundled with other emitter work.
+- **Sound r1 gather pruning (1C).** Unreviewed sketch. The host never commits guest memory within
+  128 KiB of the gather window (nothing is committed there today; a title section there would be
+  refused). A `stwu r1,d(r1)` keeps its checked store and aborts with a diagnostic when the new
+  r1 lands in that band, the one case where the result differs from v3, which would gather the
+  back chain. A store through r1 skips the check only when every path from such a `stwu` in the
+  same function reaches it with no call, no other write to r1, and r1 moved only by constant
+  `addi` of at most 32 KiB in total. Each skipped store is then within 64 KiB of an r1 value
+  whose back-chain store showed it lies outside the band. Coverage in Menu (linear-order
+  estimate): 173,848 of 311,247 r1 stores (56%); the 40,649 `stwu` stores stay checked. A band
+  check after each call (one compare with a cold abort, at about 240,000 call sites) would add
+  89,441 stores (about 85%). Each variant needs its own paired timing and soundness review.
+- **Per-core shortcut through r1 (pre-existing, review finding).** An r1 D-form access whose
+  address wraps into `0xFFFFFF00` and above (for example `r1 = 0x10`, displacement -44) skips
+  `ppc_ea` and reaches the raw address instead of the running core's copy. Same class as the 1C
+  counterexamples; a fix could reuse the band argument above. A candidate for a GitHub issue.
