@@ -10,17 +10,19 @@ Item {
     // Tighter rows, for long lists.
     property bool compact: false
     default property alias control: slot.data
+    readonly property bool stacked: !compact && slot.width > 0 && (width - slot.width - Theme.s5) < 220
 
     width: parent ? parent.width : 0
     opacity: enabled ? 1 : 0.5
-    implicitHeight: Math.max(compact ? 56 : 72, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
+    implicitHeight: stacked
+        ? copy.implicitHeight + slot.height + Theme.s3 * 2 + Theme.s2
+        : Math.max(compact ? 56 : 72, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
 
     Column {
         id: copy
-        anchors.left: parent.left
-        anchors.right: slot.left
-        anchors.rightMargin: Theme.s5
-        anchors.verticalCenter: parent.verticalCenter
+        x: 0
+        y: row.stacked ? Theme.s3 : Math.round((row.height - implicitHeight) / 2)
+        width: row.stacked ? row.width : Math.max(0, row.width - slot.width - Theme.s5)
         spacing: Theme.s1
         Text { text: row.title; color: Theme.ink; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
         Text {
@@ -36,8 +38,8 @@ Item {
     }
     Item {
         id: slot
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
+        x: row.stacked ? 0 : row.width - width
+        y: row.stacked ? copy.y + copy.implicitHeight + Theme.s2 : Math.round((row.height - height) / 2)
         width: childrenRect.width
         height: childrenRect.height
     }

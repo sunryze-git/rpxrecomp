@@ -77,6 +77,12 @@ ScrollPage {
         return ""
     }
     onFilterTitleIdChanged: confirmingId = ""
+    Keys.onPressed: event => {
+        if (page.confirmingId.length > 0 && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
+            page.confirmingId = ""
+            event.accepted = true
+        }
+    }
 
     // Top workspace toolbar: title filter + live count on the left, add/folder actions on the right.
     Item {
@@ -173,6 +179,7 @@ ScrollPage {
             radius: Theme.rControl
             color: rebuildWrap.failed ? Theme.dangerSoft : Theme.accentSoft
             border.color: rebuildWrap.failed ? Theme.dangerBorder : Theme.accentBorder
+            Accessible.role: Accessible.AlertMessage
 
             Column {
                 id: rebuildCopy
@@ -257,6 +264,7 @@ ScrollPage {
             radius: Theme.rSmall
             color: ModStore.succeeded ? Theme.surfaceSubtle : Theme.dangerSoft
             border.color: ModStore.succeeded ? Theme.hairlineStrong : Theme.dangerBorder
+            Accessible.role: Accessible.AlertMessage
 
             Text {
                 id: statusText

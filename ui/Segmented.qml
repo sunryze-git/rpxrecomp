@@ -48,6 +48,10 @@ Item {
                 required property int index
                 width: Math.max(56, label.implicitWidth + 2 * Theme.s4)
                 height: row.height
+                Accessible.role: Accessible.RadioButton
+                Accessible.name: modelData
+                Accessible.checked: control.currentIndex === index
+                Accessible.onPressAction: control.activated(index)
                 Text {
                     id: label
                     anchors.centerIn: parent

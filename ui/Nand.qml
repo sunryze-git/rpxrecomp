@@ -12,6 +12,13 @@ ScrollPage {
     readonly property bool setupIncomplete: !NandStore.exists || NandStore.built === 0
     maxWidth: 760
 
+    Keys.onPressed: event => {
+        if (page.confirming && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
+            page.confirming = false
+            event.accepted = true
+        }
+    }
+
     Component.onCompleted: if (!page.setupIncomplete && !NandStore.busy) NandStore.recheck()
 
     // A row's detail: the step or outcome of its command, else what the row is for.

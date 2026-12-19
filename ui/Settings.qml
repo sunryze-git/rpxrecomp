@@ -6,25 +6,42 @@ Item {
     id: page
     property bool running: false
     property int section: 0
+    readonly property var sectionNames: ["Display", "Graphics", "Audio", "Controls", "Appearance", "Console", "Advanced"]
     readonly property var sections: [displayPage, graphicsPage, audioPage, controlsPage, appearancePage, consolePage, advancedPage]
+    readonly property bool compactNav: page.width < names.implicitWidth + 2 * Theme.s5
+
+    function selectSection(index) {
+        if (index === page.section) return
+        flick.toTop()
+        page.section = index
+    }
 
     Segmented {
         id: names
+        visible: !page.compactNav
         y: page.height < 540 ? Theme.s3 : Theme.s5
         anchors.horizontalCenter: parent.horizontalCenter
         label: "Settings section"
-        model: ["Display", "Graphics", "Audio", "Controls", "Appearance", "Console", "Advanced"]
+        model: page.sectionNames
         currentIndex: page.section
-        onActivated: index => {
-            if (index === page.section) return
-            flick.toTop()
-            page.section = index
-        }
+        onActivated: index => page.selectSection(index)
+    }
+
+    Picker {
+        id: sectionPicker
+        visible: page.compactNav
+        y: page.height < 540 ? Theme.s3 : Theme.s5
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(280, page.width - 2 * Theme.s5)
+        label: "Settings section"
+        model: page.sectionNames
+        currentIndex: page.section
+        onActivated: index => page.selectSection(index)
     }
 
     ScrollPage {
         id: flick
-        y: names.y + names.height + Theme.s3
+        y: (page.compactNav ? sectionPicker.y + sectionPicker.height : names.y + names.height) + Theme.s3
         width: parent.width
         height: parent.height - y
 
