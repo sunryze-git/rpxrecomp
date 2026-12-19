@@ -26,10 +26,10 @@ qt_add_qml_module(cafe
         Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
         Theme.qml CafeButton.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
         ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
-        ControlsSettings.qml PerformanceOverlay.qml
+        ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml
         AppearanceSettings.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
         ScreenPreview.qml StickPreview.qml
-    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h)
+    SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
     fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)

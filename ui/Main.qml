@@ -65,7 +65,7 @@ Item {
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        enabled: root.running && !Preferences.capturing
+        enabled: root.running && !Preferences.capturing && !compile.visible
         onActivated: root.menuOpen = !root.menuOpen
     }
 
@@ -168,6 +168,11 @@ Item {
             }
             CafeButton { id: dismiss; text: "OK"; primary: true; onClicked: runtimeError.close() }
         }
+    }
+
+    CompilePopup {
+        id: compile
+        returnFocus: shell
     }
 
     // A short message at the bottom of the window: the menu hint, and how NAND commands ended.

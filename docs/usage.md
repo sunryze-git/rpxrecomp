@@ -58,6 +58,13 @@ that is already installed is left as it is and built again, which is how to retr
 canceled build. A rebuilt game that Cafe has already loaded runs its old build until you restart
 Cafe.
 
+While Cafe builds titles (add, rebuild or **Build titles**), a popup shows the title, a progress bar
+and an estimate of the time left. The estimate appears after a few of the generated C files have
+compiled. **Hide** keeps the build running, and **Show progress** on the NAND or Mods page brings the
+popup back. **Cancel** stops the build. Cafe sets `RPX_PROGRESS` for the commands it runs, which makes
+`scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for it. They print nothing
+without it.
+
 **Settings → Console** changes what the system software reads from the NAND's settings files
 (`slc/proc/prefs`): language, country, initial setup, parental controls and the GamePad's rumble
 setting. It writes nothing while a title runs and copies each file to `backups/console/` before it

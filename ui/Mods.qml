@@ -169,7 +169,7 @@ ScrollPage {
                 id: rebuildCopy
                 anchors.left: parent.left
                 anchors.leftMargin: Theme.s4
-                anchors.right: rebuildAction.left
+                anchors.right: showProgress.visible ? showProgress.left : rebuildAction.left
                 anchors.rightMargin: Theme.s4
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Theme.s1
@@ -203,6 +203,15 @@ ScrollPage {
                 }
             }
 
+            CafeButton {
+                id: showProgress
+                anchors.right: rebuildAction.left
+                anchors.rightMargin: Theme.s2
+                anchors.verticalCenter: parent.verticalCenter
+                visible: rebuildWrap.active && NandStore.progressHidden
+                text: "Show progress"
+                onClicked: NandStore.showProgress()
+            }
             CafeButton {
                 id: rebuildAction
                 anchors.right: parent.right

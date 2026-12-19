@@ -93,6 +93,11 @@ ScrollPage {
                 onClicked: Preferences.restart()
             }
             CafeButton {
+                visible: NandStore.job === "import" && NandStore.progressHidden
+                text: "Show progress"
+                onClicked: NandStore.showProgress()
+            }
+            CafeButton {
                 text: NandStore.job === "import" ? "Cancel" : "Add game…"
                 enabled: NandStore.job === "import" || (!page.locked && NandStore.importBlocked.length === 0)
                 onClicked: NandStore.job === "import" ? NandStore.cancel() : chooser.open()
@@ -157,14 +162,22 @@ ScrollPage {
         readonly property bool restart: NandStore.lastJob === "build" && NandStore.succeeded && !NandStore.busy
         title: "Build titles"
         detail: page.detail("build", NandStore.buildBlocked || "Recompile the system titles from the dump. This takes a while.")
-        CafeButton {
-            text: NandStore.job === "build" ? "Cancel" : buildRow.restart ? "Restart" : "Build"
-            primary: buildRow.restart
-            enabled: NandStore.job === "build" || (!page.locked && (buildRow.restart || NandStore.buildBlocked.length === 0))
-            onClicked: {
-                if (NandStore.job === "build") NandStore.cancel()
-                else if (buildRow.restart) Preferences.restart()
-                else NandStore.build()
+        Row {
+            spacing: Theme.s2
+            CafeButton {
+                visible: NandStore.job === "build" && NandStore.progressHidden
+                text: "Show progress"
+                onClicked: NandStore.showProgress()
+            }
+            CafeButton {
+                text: NandStore.job === "build" ? "Cancel" : buildRow.restart ? "Restart" : "Build"
+                primary: buildRow.restart
+                enabled: NandStore.job === "build" || (!page.locked && (buildRow.restart || NandStore.buildBlocked.length === 0))
+                onClicked: {
+                    if (NandStore.job === "build") NandStore.cancel()
+                    else if (buildRow.restart) Preferences.restart()
+                    else NandStore.build()
+                }
             }
         }
     }
