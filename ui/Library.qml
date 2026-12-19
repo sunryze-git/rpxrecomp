@@ -32,7 +32,6 @@ Item {
 
     Component.onCompleted: {
         if (titles.rowCount()) scroller.forceActiveFocus()
-        else if (nandButton.visible) nandButton.forceActiveFocus()
     }
 
     TitleLibrary { id: titles }
@@ -61,12 +60,11 @@ Item {
 
     Column {
         anchors.centerIn: parent
-        visible: titles.rowCount() === 0
+        visible: titles.rowCount() === 0 && (page.running || page.starting)
         spacing: Theme.s2
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: page.running ? page.runningTitle || "A title is running"
-                : page.starting ? "Starting title…" : "No titles yet"
+            text: page.running ? page.runningTitle || "A title is running" : "Starting title…"
             color: Theme.ink
             font.pixelSize: Theme.tTitle
             font.weight: Font.DemiBold
@@ -74,17 +72,22 @@ Item {
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
             visible: !page.starting
-            text: page.running ? "Open Cafe without a title to choose from your library."
-                               : "Build titles from your console dump, or add a game, on the NAND page."
+            text: "Open Cafe without a title to choose from your library."
             color: Theme.muted
             font.pixelSize: Theme.tBody
         }
-        CafeButton {
-            id: nandButton
-            anchors.horizontalCenter: parent.horizontalCenter
-            visible: !page.running && !page.starting
-            text: "Open NAND"
-            onClicked: page.openNand()
+    }
+
+    ScrollPage {
+        id: setupScroll
+        anchors.fill: parent
+        visible: titles.rowCount() === 0 && !page.running && !page.starting
+        maxWidth: 760
+
+        SetupGuide {
+            running: page.running
+            topPadding: Theme.s4
+            bottomPadding: Theme.s4
         }
     }
 

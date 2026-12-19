@@ -9,7 +9,10 @@ ScrollPage {
     property bool running: false
     property bool confirming: false
     readonly property bool locked: running || NandStore.busy
+    readonly property bool setupIncomplete: !NandStore.exists || NandStore.built === 0
     maxWidth: 760
+
+    Component.onCompleted: if (!NandStore.busy) NandStore.recheck()
 
     // A row's detail: the step or outcome of its command, else what the row is for.
     function detail(job, idle) {
@@ -18,7 +21,18 @@ ScrollPage {
         return idle
     }
 
-    SettingGroup { text: "Virtual NAND"; topPadding: Theme.s4 }
+    SettingGroup {
+        visible: page.setupIncomplete
+        text: "First-time setup"
+        topPadding: Theme.s4
+    }
+    SetupGuide {
+        visible: page.setupIncomplete
+        running: page.running
+        showHeading: false
+    }
+
+    SettingGroup { text: "Virtual NAND"; topPadding: page.setupIncomplete ? Theme.s5 : Theme.s4 }
     SettingRow {
         title: "Location"
         detail: NandStore.path
@@ -129,12 +143,47 @@ ScrollPage {
     SettingGroup { text: "Console dump" }
     SettingRow {
         title: "Dump folder"
-        detail: NandStore.hasDump ? NandStore.dumps : "Nothing at " + NandStore.dumps + " yet"
-        CafeButton {
-            text: "Show in files"
-            enabled: NandStore.hasDump
-            onClicked: NandStore.showDumps()
+        detail: NandStore.hasDump ? NandStore.dumps : "Not found at " + NandStore.dumps
+        Row {
+            spacing: Theme.s2
+            CafeButton {
+                text: "Choose…"
+                enabled: !page.locked
+                onClicked: dumpChooser.open()
+            }
+            CafeButton {
+                text: "Show in files"
+                quiet: true
+                enabled: !page.locked
+                onClicked: NandStore.showDumps()
+            }
+            CafeButton {
+                text: "Recheck"
+                quiet: true
+                enabled: !page.locked
+                onClicked: NandStore.recheck()
+            }
         }
+    }
+    SettingRow {
+        title: "Firmware body"
+        detail: NandStore.hasFirmware ? NandStore.firmware : "Not found at " + NandStore.firmware
+        CafeButton {
+            text: "Choose…"
+            enabled: !page.locked
+            onClicked: fwChooser.open()
+        }
+    }
+    FolderDialog {
+        id: dumpChooser
+        title: "Choose your Wii U console dump folder"
+        onAccepted: NandStore.setDumpPath(selectedFolder.toString())
+    }
+    FileDialog {
+        id: fwChooser
+        title: "Choose decrypted fw-body.bin"
+        nameFilters: ["Firmware body (fw-body.bin *.bin)", "All files (*)"]
+        onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
     }
     SettingRow {
         title: "Console address"
@@ -159,7 +208,7 @@ ScrollPage {
     }
     SettingRow {
         id: buildRow
-        readonly property bool restart: NandStore.lastJob === "build" && NandStore.succeeded && !NandStore.busy
+        readonly property bool restart: NandStore.restartNeeded && !NandStore.busy
         title: "Build titles"
         detail: page.detail("build", NandStore.buildBlocked || "Recompile the system titles from the dump. This takes a while.")
         Row {

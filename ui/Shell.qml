@@ -19,6 +19,7 @@ Item {
     property bool starting: false
     property string runningTitle
     property string runningId
+    readonly property bool restartNeeded: Preferences.restartNeeded || (NandStore.restartNeeded && !NandStore.busy)
     signal launch(string titleId, string name)
     signal resume
     signal stop
@@ -114,7 +115,7 @@ Item {
                     Keys.onLeftPressed: shell.switchTab(-1)
                     Keys.onRightPressed: {
                         if (index + 1 < tabItems.count) shell.switchTab(1)
-                        else (shell.running ? resumeButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
+                        else (shell.running ? resumeButton : restartButton.visible ? restartButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
                     }
                     Accessible.role: Accessible.PageTab
                     Accessible.name: modelData
@@ -173,13 +174,17 @@ Item {
                 height: 8
                 radius: 4
                 Accessible.ignored: true
-                color: shell.running || NandStore.exists ? Theme.good : Theme.danger
+                color: shell.running ? Theme.good
+                     : shell.restartNeeded ? Theme.accent
+                     : NandStore.exists ? Theme.good : Theme.danger
             }
             Text {
                 id: statusText
                 width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
                 elide: Text.ElideRight
-                text: shell.running ? shell.runningTitle || "Running" : NandStore.exists ? "NAND ready" : "No NAND"
+                text: shell.running ? shell.runningTitle || "Running"
+                    : shell.restartNeeded ? "Restart to apply"
+                    : NandStore.exists ? "NAND ready" : "No NAND"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
             }
@@ -210,9 +215,19 @@ Item {
                 onClicked: shell.stop()
             }
             CafeButton {
+                id: restartButton
+                visible: shell.restartNeeded && !shell.running
+                Keys.onLeftPressed: shell.focusTab()
+                KeyNavigation.right: quitButton
+                text: "Restart"
+                primary: true
+                onClicked: Preferences.restart()
+            }
+            CafeButton {
                 id: quitButton
                 Keys.onLeftPressed: {
                     if (shell.running) stopButton.forceActiveFocus(Qt.BacktabFocusReason)
+                    else if (restartButton.visible) restartButton.forceActiveFocus(Qt.BacktabFocusReason)
                     else shell.focusTab()
                 }
                 text: "Quit"
