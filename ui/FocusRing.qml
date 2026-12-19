@@ -9,5 +9,5 @@ Rectangle {
     radius: parent.radius > 0 ? parent.radius + gap + border.width : 0
     color: "transparent"
     border.color: Theme.accent
-    border.width: 3
+    border.width: Theme.focusWidth
 }

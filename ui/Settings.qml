@@ -38,7 +38,7 @@ Item {
     Component { id: graphicsPage; GraphicsSettings { running: page.running } }
     Component { id: audioPage; AudioSettings { running: page.running } }
     Component { id: controlsPage; ControlsSettings {} }
-    Component { id: appearancePage; AppearanceSettings {} }
+    Component { id: appearancePage; AppearanceSettings { running: page.running } }
     Component { id: consolePage; ConsoleSettings { running: page.running } }
     Component { id: advancedPage; AdvancedSettings { running: page.running } }
 }

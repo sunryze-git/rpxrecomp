@@ -31,7 +31,9 @@ qt_add_qml_module(cafe
         ScreenPreview.qml StickPreview.qml
     SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
-    fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf)
+    fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf
+    fonts/IBMPlexSans-Regular.ttf fonts/IBMPlexSans-Medium.ttf fonts/IBMPlexSans-SemiBold.ttf)
+qt_add_resources(cafe images PREFIX /images BASE images FILES images/frostline.png)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
 
 # Guest bundles resolve runtime calls against the executable.

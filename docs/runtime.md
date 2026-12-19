@@ -615,10 +615,21 @@ with the layout of the view's own screens, so the stylus works in either window.
 
 #### Typeface
 
-The menu's typeface is Fira Sans (regular, medium and semibold; SIL Open Font License 1.1, text in
-`ui/fonts/OFL.txt`). The files are compiled into the executable's resources and loaded with
-`QFontDatabase` at startup, so a machine without Fira Sans draws the same text. The Logs page keeps
-the system monospace.
+The menu's typeface is Fira Sans, or IBM Plex Sans with the Frostline theme (regular, medium and
+semibold of each; SIL Open Font License 1.1, texts in `ui/fonts/OFL.txt` and
+`ui/fonts/IBMPlexSans-OFL.txt`). The files are compiled into the executable's resources and loaded
+with `QFontDatabase` at startup, so a machine without them draws the same text. Qt Quick keeps the
+font it started with, so a theme change that changes the typeface waits for a restart, and the
+Appearance page offers one. The Logs page keeps the system monospace.
+
+#### Themes
+
+Appearance > Theme picks one of five dark palettes: Midnight, Graphite, Moss, Dusk and Frostline,
+the default. Frostline follows the [Frostline design language](https://github.com/sunryze-git/frostline):
+ice-blue accent, translucent hover, pressed and selected fills, 80% frame glass with a flat top
+highlight and a 2px focus ring. With Frostline and no title running, the manager is glass over its
+320x180 pixel-art wallpaper (`ui/images/frostline.png`), scaled by the smallest whole factor that
+covers the window. The corner setting applies to every theme.
 
 ### Foreground switches
 

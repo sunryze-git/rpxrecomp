@@ -2,6 +2,8 @@ import QtQuick
 import Cafe.Ui
 
 Column {
+    id: page
+    property bool running: false
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
 
@@ -24,6 +26,8 @@ Column {
             onActivated: index => Preferences.set("corners", index)
         }
     }
+
+    RestartRow { running: page.running }
 
     SettingGroup { text: "In game" }
     SettingRow {

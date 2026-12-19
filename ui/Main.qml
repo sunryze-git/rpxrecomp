@@ -74,6 +74,25 @@ Item {
         color: Theme.bg
     }
 
+    // The theme's pixel art, scaled by the smallest whole factor that covers the window so every
+    // pixel stays square, and centered.
+    Item {
+        id: wallpaper
+        readonly property bool shown: !root.running && Theme.wallpaper.toString() !== ""
+        anchors.fill: parent
+        visible: shown
+        clip: true
+        Image {
+            readonly property int factor: Math.max(1, Math.ceil(Math.max(root.width / implicitWidth, root.height / implicitHeight)))
+            anchors.centerIn: parent
+            width: implicitWidth * factor
+            height: implicitHeight * factor
+            source: Theme.wallpaper
+            smooth: false
+            mipmap: false
+        }
+    }
+
     GuestView {
         id: guest
         anchors.fill: parent
@@ -114,9 +133,9 @@ Item {
         anchors.fill: parent
         anchors.margins: floating ? Math.min(56, Math.max(0, (root.width - 760) / 2), Math.max(0, (root.height - 480) / 2)) : 0
         radius: floating ? Theme.rPanel : 0
-        tintAlpha: floating && Preferences.values.transparentMenu ? Theme.glassAlpha : 1
+        tintAlpha: (floating || wallpaper.shown) && Preferences.values.transparentMenu ? Theme.glassAlpha : 1
         blur: Theme.glassBlur
-        backdropItem: guest
+        backdropItem: wallpaper.shown ? wallpaper : guest
         backdropRect: Qt.rect(x, y, width, height)
         opacity: root.shellShown ? 1 : 0
         scale: root.shellShown ? 1 : 0.97

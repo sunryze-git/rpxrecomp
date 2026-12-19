@@ -70,6 +70,17 @@ int main() {
         prefs.set("transparentMenu", false);
         prefs.set("showMenuHint", false);
         assert(!prefs.restartNeeded());
+        // Frostline is the default theme. Its typeface differs from the others', and Qt Quick keeps the
+        // font it started with, so only a change of typeface waits for a restart.
+        assert(prefs.integer("theme") == 4 && Preferences::fontFamily(4) == "IBM Plex Sans");
+        prefs.set("theme", 9);
+        assert(prefs.integer("theme") == 4 && !prefs.restartNeeded());
+        prefs.set("theme", 0);
+        assert(prefs.restartNeeded() && Preferences::fontFamily(0) == "Fira Sans");
+        prefs.set("theme", 3);
+        assert(prefs.restartNeeded());
+        prefs.set("theme", 4);
+        assert(!prefs.restartNeeded());
     }
 
     state = {};

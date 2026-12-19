@@ -13,11 +13,19 @@ QtObject {
 
     // Strength of the blur behind the menu, 0.3 to 1.
     readonly property real glassBlur: Preferences.values.blur
-    readonly property real glassAlpha: 0.78
-    readonly property real glassDim: -0.5
+    readonly property real glassAlpha: palette.glassAlpha ?? 0.78
+    readonly property real glassDim: palette.glassDim ?? -0.5
+    readonly property real glassSaturation: palette.glassSaturation ?? 0.5
+    // The highlight along the pane's top edge: a centered fade, or one flat line from corner to corner.
+    readonly property bool glassHighlightFlat: palette.glassHighlightFlat ?? false
+    readonly property color glassHighlight: palette.glassHighlight ?? "#59ffffff"
+    // Drawn behind the manager while nothing runs, when the theme has one.
+    readonly property url wallpaper: palette.wallpaper ?? ""
 
-    // Built-in color themes, all dark: the glass dims whatever is behind it.
-    readonly property var names: ["Midnight", "Graphite", "Moss", "Dusk"]
+    // Built-in color themes, all dark: the glass dims whatever is behind it. Frostline follows the
+    // Frostline design language (github.com/sunryze-git/frostline): its palette, glass tier, state
+    // fills, edges and wallpaper; its typeface is chosen at start (Preferences::fontFamily).
+    readonly property var names: ["Midnight", "Graphite", "Moss", "Dusk", "Frostline"]
     readonly property var palettes: [
         { bg: "#0e1218", raised: "#151b23", raised2: "#1c232d", hovered: "#252e3a", pressed: "#2b3441", selected: "#34404f",
           glassTint: "#0f151d", scrim: "#cc0e1218", ink: "#e8edf3", muted: "#aeb8c6", accent: "#5bb4e0",
@@ -30,7 +38,12 @@ QtObject {
           accentInk: "#08160c", danger: "#f0787a", good: "#7ccf8e", controlEdge: "#627a69" },
         { bg: "#14111c", raised: "#1c1826", raised2: "#251f31", hovered: "#2f2840", pressed: "#382f4b", selected: "#433858",
           glassTint: "#17131f", scrim: "#cc14111c", ink: "#ede9f5", muted: "#bab2cc", accent: "#b9a2f2",
-          accentInk: "#140c26", danger: "#f08a8c", good: "#78cfa6", controlEdge: "#75698d" }
+          accentInk: "#140c26", danger: "#f08a8c", good: "#78cfa6", controlEdge: "#75698d" },
+        { bg: "#141824", raised: "#161b26", raised2: "#1c2230", hovered: "#14ffffff", pressed: "#21ffffff", selected: "#337fb4d8",
+          glassTint: "#0c101a", scrim: "#bc121622", ink: "#e8ecf2", muted: "#cdd4df", accent: "#7fb4d8",
+          accentInk: "#0e1420", danger: "#ec9494", good: "#8fd0a9", controlEdge: "#7d889f",
+          glassAlpha: 0.80, glassDim: 0, glassSaturation: 0.35, glassHighlightFlat: true, glassHighlight: "#14ffffff",
+          hairlineStrong: "#29ffffff", focusWidth: 2, wallpaper: "qrc:/images/frostline.png" }
     ]
     readonly property var palette: palettes[Preferences.values.theme]
 
@@ -43,7 +56,7 @@ QtObject {
     readonly property color scrim: palette.scrim
     readonly property color glassTint: palette.glassTint
     readonly property color hairline: "#1affffff"
-    readonly property color hairlineStrong: "#33ffffff"
+    readonly property color hairlineStrong: palette.hairlineStrong ?? "#33ffffff"
     readonly property color controlBorder: "#26ffffff"
     // Outline for controls with no text of their own (switch, slider), 3:1 against the panel.
     readonly property color controlEdge: palette.controlEdge
@@ -76,4 +89,5 @@ QtObject {
     readonly property int tDisplay: 28
 
     readonly property int controlHeight: 44
+    readonly property int focusWidth: palette.focusWidth ?? 3
 }

@@ -67,7 +67,7 @@ const std::vector<Entry> &entries() {
             {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
 
-            {"theme", "appearance", 0, 0, 3},
+            {"theme", "appearance", 4, 0, 4},
             {"corners", "appearance", 1, 0, 2},
             {"transparentMenu", "appearance", true},
             {"blur", "appearance", 1.0, 0.3, 1},
@@ -153,6 +153,8 @@ QVariant Preferences::saved(const QString &name) {
     return entry ? normalized(*entry, QSettings("cafe", "cafe").value(path(*entry), entry->fallback)) : QVariant();
 }
 
+QString Preferences::fontFamily(int theme) { return theme == 4 ? "IBM Plex Sans" : "Fira Sans"; }
+
 void Preferences::exportEnvironment(void (*set)(const char *, const char *)) {
     for (const Entry &entry : entries())
         if (entry.env && saved(entry.name) != entry.fallback)
@@ -230,6 +232,7 @@ QString Preferences::keyName(int key) const {
 }
 
 bool Preferences::restartNeeded() const {
+    if (fontFamily(current["theme"].toInt()) != fontFamily(started["theme"].toInt())) return true;
     return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
         return entry.at_start && current[entry.name] != started[entry.name];
     });

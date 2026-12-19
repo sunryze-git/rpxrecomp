@@ -56,7 +56,7 @@ Item {
             blurEnabled: true
             blurMax: 32
             blur: glass.blur
-            saturation: 0.5
+            saturation: Theme.glassSaturation
             brightness: glass.dim
         }
         Rectangle {
@@ -73,15 +73,15 @@ Item {
         opacity: glass.glassiness
     }
     Rectangle {
-        x: Math.max(glass.radius, 24)
+        x: Theme.glassHighlightFlat ? glass.radius : Math.max(glass.radius, 24)
         width: parent.width - 2 * x
         height: 1
         opacity: glass.glassiness
         gradient: Gradient {
             orientation: Gradient.Horizontal
-            GradientStop { position: 0; color: "#00ffffff" }
-            GradientStop { position: 0.5; color: "#59ffffff" }
-            GradientStop { position: 1; color: "#00ffffff" }
+            GradientStop { position: 0; color: Theme.glassHighlightFlat ? Theme.glassHighlight : "#00ffffff" }
+            GradientStop { position: 0.5; color: Theme.glassHighlight }
+            GradientStop { position: 1; color: Theme.glassHighlightFlat ? Theme.glassHighlight : "#00ffffff" }
         }
     }
 

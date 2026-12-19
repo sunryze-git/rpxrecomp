@@ -32,6 +32,8 @@ public:
     static void exportEnvironment(void (*set)(const char *name, const char *value));
     // A setting as saved, for what is read before the interface loads.
     static QVariant saved(const QString &name);
+    // The typeface a theme uses. Qt Quick keeps the font it started with, so it is set at start.
+    static QString fontFamily(int theme);
 
     QVariantMap values() const { return current; }
     bool menuOpen() const { return menu_open; }

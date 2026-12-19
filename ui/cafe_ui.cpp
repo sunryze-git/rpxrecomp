@@ -218,11 +218,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     app.installEventFilter(&watcher);
     bool fullscreen = false; // whether the window was last asked to fill the screen
     QQuickStyle::setStyle("Basic");
-    // The menu's face comes with the library, so a machine without Fira Sans looks the same.
-    for (const char *weight : {"Regular", "Medium", "SemiBold"})
-        if (QFontDatabase::addApplicationFont(QString(":/fonts/FiraSans-%1.ttf").arg(weight)) < 0)
-            std::fprintf(stderr, "cafe: cannot load Fira Sans %s\n", weight);
-    app.setFont(QFont("Fira Sans"));
+    // The menu's faces come with the library, so a machine without them looks the same.
+    for (const char *face : {"FiraSans", "IBMPlexSans"})
+        for (const char *weight : {"Regular", "Medium", "SemiBold"})
+            if (QFontDatabase::addApplicationFont(QString(":/fonts/%1-%2.ttf").arg(face, weight)) < 0)
+                std::fprintf(stderr, "cafe: cannot load %s %s\n", face, weight);
+    app.setFont(QFont(Preferences::fontFamily(Preferences::saved("theme").toInt())));
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 
     QVulkanInstance instance;
