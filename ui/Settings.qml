@@ -9,6 +9,10 @@ Item {
     readonly property var sectionNames: ["Display", "Graphics", "Audio", "Controls", "Appearance", "Console", "Advanced"]
     readonly property var sections: [displayPage, graphicsPage, audioPage, controlsPage, appearancePage, consolePage, advancedPage]
     readonly property bool compactNav: page.width < names.implicitWidth + 2 * Theme.s5
+    onCompactNavChanged: {
+        if (names.activeFocus || sectionPicker.activeFocus)
+            (compactNav ? sectionPicker : names).forceActiveFocus()
+    }
 
     function selectSection(index) {
         if (index === page.section) return

@@ -35,16 +35,18 @@ Keep Cafe comfortable at narrow window sizes (such as 760x480 or the floating in
 
 ## Chunks
 
-- [ ] **Chunk 1: `Settings.qml`, `SettingRow.qml`, `Segmented.qml`, `Nand.qml`, `Mods.qml`**
-- [ ] **Chunk 2: Verification, narrow/wide screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
+- [x] **Chunk 1: `Settings.qml`, `SettingRow.qml`, `Segmented.qml`, `Nand.qml`, `Mods.qml`**
+- [x] **Chunk 2: Verification, narrow/wide screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
 
 ## Progress
 
-- 2026-12-19: Created scope worktree on branch `feat/responsive-ergonomics` and drafted plan.
+- 2026-12-19: Created scope worktree on branch `feat/responsive-ergonomics` and committed plan (`2e6d881c`).
+- **Chunk 1 (`f64f200e`):** Added responsive `Picker` fallback in `Settings.qml`, adaptive vertical stacking in `SettingRow.qml`, `Accessible.RadioButton` semantics in `Segmented.qml`, Back/Escape confirmation dismissal in `Nand.qml` and `Mods.qml`, and `Accessible.AlertMessage` on `Mods.qml` banners. Verified with `make host`, `make test-core`, `git diff --check`, and headless `gamescope` captures of `Settings` at `1280x720`, `760x480`, and `640x480`.
+- **Chunk 2 (Fresh review, `claude-sonnet-5-5`, `medium` on `f64f200e`):** Zero blocking code defects; Criterion 4 UNVERIFIED (manual user sign-off). Added focus transfer on `compactNav` resize in `Settings.qml`.
 
 ## Friction
 
-- None yet.
+- None.
 
 ## Later
 
