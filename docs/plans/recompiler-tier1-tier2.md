@@ -83,7 +83,7 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   three titles, plus the planner's synthetic vector kernel. Deferred to Later.
 - [x] **1C** r1 store gather-check upper bound on Menu (run inside the 1A batch), then the
   emitter change only for a passing gate. Not landed: the soundness review found
-  counterexamples (scratch branch `perf/r1-store-gather-wip`, commit `0392ac2`).
+  counterexamples (the change stays on a local scratch branch).
 - [x] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
   bitmap, comparison at tracker scans, private host and bundles for three titles.
 - [x] **2A v2** (worker, Sonnet high). The first probe tested a stricter rule than the proposed
@@ -94,7 +94,8 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 - [x] **2B/2C blocker map** (research worker, Sonnet high).
 - [x] **ABI v4 proposal** (planner), then adversarial review (GPT-6.3 Astra high). Blocking
   findings resolved in the design below.
-- [ ] **Final review** (GPT-6.3 Astra) and final checks.
+- [x] **Final review** (GPT-6.3 Astra) and final checks. Changes requested; all findings
+  resolved (Final review below).
 
 ## Progress
 
@@ -109,10 +110,10 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   match the probe sources function for function (84,916 functions) once the probe's `_ng`
   suffix is renamed, and the helper bodies are the same, so the probe's timing applies to the
   change.
-- **1C result: not landed, unsound.** The emitter change (`0392ac2` on the scratch branch
-  `perf/r1-store-gather-wip`: `_stack` store helpers for r1 D-form stores, emitter tests, helper
-  tests) passed `make test-core` and the homebrew test, but the GPT-6.3 Astra soundness review
-  found the rule unsound with two synthetic counterexamples, each reproduced at `-O0` through
+- **1C result: not landed, unsound.** The emitter change (kept on a local scratch branch, not in
+  this PR: `_stack` store helpers for r1 D-form stores, emitter tests, helper tests) passed
+  `make test-core` and the homebrew test, but the GPT-6.3 Astra soundness review found the rule
+  unsound with two synthetic counterexamples, each reproduced at `-O0` through
   `-Os` with `PPC_GATHER_PIPE`:
   - r1 used as a temporary: `mr r12,r1; lis r1,0xfc2a; stw r3,0(r1); mr r1,r12`. The parent
     commit sends the store to the pipe; the change writes RAM or faults.
@@ -135,28 +136,39 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   guest-codegen-flags study, `make -B -j12` without caches, five ABBA rounds of all six variants
   (`1a/` in the state dir; all 30 windows valid, exit 0, 300 frames, no gap over 100 ms):
 
-  | Variant | Build / link s | `.text` MB | Median guest ms/frame | Median paired vs G | Wins | Process ms/frame |
-  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-  | G: GCC 16.2 `-O2` | 290 / 0.8 | 130.0 | 4.245 | | | 11.02 |
-  | L: Clang 23.1.6 `-O2` | 110 / 0.4 | 122.0 | 4.334 | +0.103 | 0/5 | 11.14 |
-  | LT: Clang ThinLTO, LLD | 143 / 93 | 122.9 | 4.289 | +0.120 | 1/5 | 11.05 |
-  | GL: GCC `-flto=auto` | 370 / 323 | 135.3 | 4.170 | -0.070 | 4/5 | 11.01 |
-  | P: GCC LTO and PGO | 236 / 182 | 85.0 | 3.965 | -0.290 (-7.0%) | 5/5 | 10.92 |
-  | S: 1C probe, GCC `-O2` | 261 / 0.8 | 111.8 | 4.007 | -0.248 | 4/5 | 10.88 |
+  | Variant | Total / link s | Peak RSS, tree / cgroup GiB | `.so` / `.text` MB | Median guest ms/frame | Median paired vs G | Wins | Process ms/frame |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | G: GCC 16.2 `-O2` | 290 / 0.8 | 4.2 / 3.7 | 160.5 / 130.0 | 4.245 | | | 11.02 |
+  | L: Clang 23.1.6 `-O2` | 110 / 0.4 | 2.7 / 2.1 | 150.8 / 122.0 | 4.334 | +0.103 | 0/5 | 11.13 |
+  | LT: Clang ThinLTO, LLD | 142 / 92 | 2.5 / 1.8 | 151.8 / 122.9 | 4.289 | +0.120 | 1/5 | 11.05 |
+  | GL: GCC `-flto=auto` | 370 / 323 | 18.1 / 3.5 | 165.8 / 135.3 | 4.170 | -0.070 | 4/5 | 11.01 |
+  | P: GCC LTO and PGO | 236 / 182 | 13.4 / 3.0 | 113.9 / 85.0 | 3.965 | -0.290 (-7.0%) | 5/5 | 10.92 |
+  | S: 1C probe, GCC `-O2` | 261 / 0.8 | 4.2 / 3.8 | 142.3 / 111.8 | 4.007 | -0.248 | 4/5 | 10.88 |
+
+  Tree RSS sums every process of the build, so the forked GCC LTO workers count shared pages many
+  times; the cgroup peak (`memory.peak`, page cache included) is the real footprint. S is not a
+  compiler mode; it is the 1C probe built like G.
 
   - Clang loses at `-O2` and with ThinLTO. GCC LTO alone wins 4 of 5 but misses the 0.1 ms bar.
-    Only P meets the win rule. Clang passed `ppc_helpers_test`, `ppc_diff_test` (16,764 checks)
-    and `check-recomp-flags` with the same hardening flags as GCC.
-  - P is an upper bound: it was trained on the same 300 Menu frames it was measured on, and
-    built without `-fprofile-partial-training`, so code the profile missed is optimized for
-    size (most of the `.text` shrink). P's first two rounds ran after the other variants' because
-    the brief chose its compiler from them. The instrumented build took 356 s with a 5.3 GiB
-    memory peak.
+    P is the only compiler mode that meets the win rule. Clang passed `ppc_helpers_test`,
+    `ppc_diff_test` (16,764 checks) and `check-recomp-flags` with the same hardening flags as
+    GCC.
+  - P is an upper bound: its profile came from one run from startup to frame 1,500, which
+    includes the measured frames 1,200-1,499, and it was built without
+    `-fprofile-partial-training`, so code the profile missed is optimized for size (most of the
+    `.text` shrink). P's first two rounds ran after the other variants' because the brief chose
+    its compiler from them. The instrumented build took 356 s with a 5.2 GiB cgroup peak.
   - It needs a per-title profile, so it is opt-in: `runtime/recomp.mk` takes `PGO=generate` and
-    `PGO=use` (GCC on Linux, with LTO, the flags P was measured with), `docs/usage.md` gives the
-    steps, and `check-ppc-diff-pgo` (in `test-core`) builds the differential cases both ways and
-    runs them; both phases pass at `-O1` and `-O2`, and an object built with the profile differs
-    from one built without it, so the profile is read.
+    `PGO=use` (GCC on a Linux target, with LTO, the flags P was measured with; other values,
+    compilers and targets stop the build, and `PGO=use` stops when no `.gcda` file is present),
+    and `docs/usage.md` gives the steps. `check-ppc-diff-pgo` (in `test-core`) builds the
+    differential cases instrumented, runs them, then rebuilds them from that profile without
+    `-w` and with `-Werror=missing-profile` and runs them again; it checks that each phase's
+    link flags carry `-fprofile-generate` or `-fprofile-use`. Both phases pass at `-O1` and
+    `-O2`; with the use flags emptied or pointed at a missing profile directory, it fails. LTO
+    objects differ between identical builds, so comparing objects cannot show that a profile was
+    read. The ordinary flag queries of `tests/Makefile` clear `PGO`, so a `PGO` on the command
+    line no longer breaks `check-ppc-diff`.
   - End to end on the Menu through the wired `recomp.mk` (`1a/wiring/e2e.sh` in the state dir):
     the instrumented build, a training run (exit 0, 243 `.gcda` files), the rebuild (`.text`
     85,054,405 bytes against P's 85,042,789) and a run of the result to frame 1,500 (exit 0).
@@ -212,9 +224,14 @@ parentheses where it differs by more than a few percent.
 | MK8 | 660,242 | 8,429,050 | 362,738 | 361,759 | 322,741 | 781 / 192, 479 / 143 | 58 (22) |
 | Splatoon | 4,321 | 4,695,636 (1,505,776) | 154,761 | 141,449 | 139,333 | 170 / 56, 65 / 48 | 28 (1) |
 
-- 96-99% of MISSED lines lie inside the consumer's range. Static geometry and display-list sync
-  hold most of them (Menu 153,391 of 156,514), then render targets (MK8 about 117,000, Splatoon
-  about 14,500, Menu 2,687); textures are small (MK8 about 6,600).
+- Consumed pages: of the page reports with changed bytes (V0, r1), classified by their worst
+  line, Menu had 134,760 (all lines flush-covered 9,971, host 54,147, no recorded writer 160,
+  MISSED 70,482), MK8 219,937 (32,130 / 93,782 / 40 / 93,985) and Splatoon 123,483 (1,345 /
+  49,201 / 22 / 72,915).
+- 92.3-99.5% of MISSED lines lie inside the consumer's range (lowest Splatoon r1). Static
+  geometry and display-list sync hold most of them (Menu 153,391 of 156,514), then render
+  targets (MK8 about 117,000, Splatoon about 14,500, Menu 2,687); textures are small (MK8 about
+  6,600).
 - What else covers them (V0): an unbounded `SURFACE_SYNC` only for Menu 143,342, MK8 352,103
   and Splatoon 96,557 lines; a bounded sync for 150, 2,908 and 13,312; nothing for 13,022,
   7,727 and 44,892. A flush-driven design would have to treat every global sync as "everything
@@ -232,7 +249,8 @@ parentheses where it differs by more than a few percent.
   DMA, HLE `memcpy`/`memmove`/`memset`/`OSBlockMove`/`OSBlockSet`, IPC copybacks, FSA and FS
   reads, H.264 output, render-target copy-back, stream-out, depth fills, `note_guest_write`
   results, publish and unprotect. This is evidence for P3's store-driven map, not against it.
-- Run-to-run spread of MISSED lines is 3-8%. Splatoon's host-covered gather lines differ 3x
+- V0 MISSED lines differ between the two runs by 4.4% (Menu), 2.9% (MK8) and 3.1% (Splatoon)
+  of r1. Splatoon's host-covered gather lines differ 3x
   between runs, unexplained; it does not touch MISSED. Not measured: windows follow the current
   renderer's validation points, consumed ranges are `written()` spans rather than sampled
   texels, writers outside the copy wrap (libav internals, kernel `read`, sockets) are caught
@@ -316,7 +334,8 @@ averages over 300-frame windows:
 
 ## Tier 2 blocker map (draft, corrected after the review)
 
-Read-only research at `704b212`. Line numbers are approximate pointers into that revision.
+Read-only research at `704b212`. Line numbers are approximate pointers into that revision; rows
+without a `file:line` need one before implementation.
 Rows changed by the review say so.
 
 ### Facts that reshape the original 2B/2C ideas
@@ -365,7 +384,7 @@ Rows changed by the review say so.
 | --- | --- | --- | --- | --- |
 | F1 | Guest setjmp records are `static __thread` in `ppc.h` and keyed by host frame address; `PPCContext` is copied whole (`contexts.cpp` 1199) and by interrupt delivery (corrected) | Keep records with the live host stack; a bundle-exported hook swaps them per fiber, with reset on reuse and overflow cleanup; `PPCContext` unchanged | high | ABI |
 | F2 | Per-vehicle thread-locals: `tls_vehicle`, `tls_thread`, `tls_waiter`, `tls_host_function`, `tls_vehicle_stop`, `tls_holds_g_lock`, `tls_stop`, `tls_unblocked_depth`, `tls_pausable`, `tls_wait_times`, `tls_stub`, `gx2.cpp` `tls_recording`, `hle_sock.cpp` `t_last_error`, process identity, FP rounding state (expanded) | Classify each as per fiber or per carrier; per-fiber state behind one pointer swapped at each switch | med | host |
-| F3 | A fiber resumed on another carrier sees TLS addresses the compiler cached | No-inline accessors in switching code; pinning vehicles to a core is not allowed (corrected: migration is supported today) | high | host |
+| F3 | A fiber resumed on another carrier sees TLS addresses the compiler cached, in any suspended generated or host frame and after LTO inlining | No-inline accessors in switching code, plus a check (or a rule on which frames may switch) that no suspended frame holds a TLS address; pinning vehicles to a core is not allowed (corrected: migration is supported today) | high | host |
 | F4 | `g_lock` is a thread-owned mutex held across a handover | Separate designs for same-carrier switches (hand ownership to the resuming fiber) and cross-carrier notifications (drop first) | med | host |
 | F5 | `give` across cores (`start_core`) and carrier lifetime | Per-core carrier with an inbox and futex wake; end carriers at process exit | med | host |
 | F6 | Blocking host calls (`sc_wait` 10 ms, `host_IdlePoll` 5 ms, synchronous FSA I/O under `g_lock`) | Same stall as today; optional I/O offload later | low | host |
@@ -374,7 +393,7 @@ Rows changed by the review say so.
 | F9 | Exit frees the vehicle and `_longjmp`s to its pthread's stop frame (`contexts.cpp` 1012-1031); a fiber cannot free the stack it runs on (added) | The dying fiber switches to the carrier's scheduler stack, which frees it; pause, stop and waiter checks of `threads.cpp` 864-883 are kept | high | host |
 | F10 | The synthetic swap saved six registers and `%rsp` only; CET shadow stacks, glibc `__longjmp_chk` in fortified builds, alternate signal stacks and unwinding are untested (added) | Switch shadow stacks or refuse fibers when user shadow stacks are on; save FP control per fiber; test each case | high | host |
 
-## Adversarial review (GPT-6.3 Astra, high, at `968c903`)
+## Adversarial review (GPT-6.3 Astra, high, of "Draft the ABI v4 proposal")
 
 Recommendation: approve the investigation, defer the ABI v4 rollout. Seven blocking findings,
 three should-fix; the review verified the memory reservation, r1 handling, gather details,
@@ -413,9 +432,14 @@ suites. How each finding is resolved in this revision:
 Batch every bundle-visible change into one bump, so titles are rebuilt once.
 
 1. **Host-chosen base, context base first.** P1 compares three forms on the same Menu build:
-   today's constant, a base the host supplies through the context (or one bundle global it
-   sets), and `%gs` on Linux x86-64. The context form needs no new access layer and works on
-   every platform; it is the default unless `%gs` wins P1 by the win rule. `%gs` needs its own
+   today's constant, a base the host supplies, and `%gs` on Linux x86-64. Today's helpers
+   (`MEM`, `ld32`, `st32` in `ppc.h`) take no context argument and `PPCContext` has an asserted
+   size, so the host-supplied base is either a context field every helper reaches through a new
+   argument (helper signatures and the context layout change) or a bundle global the host sets
+   when the base changes (signatures stay, but every core must share that base; one load per
+   access unless the compiler hoists it). P1 times both. Neither needs a new access layer and
+   both work on every platform; the faster one is the default unless `%gs` wins P1 by the win
+   rule. `%gs` needs its own
    access layer: the 32-bit effective address computed before conversion, unaligned load and
    store primitives that do not use `memcpy` or `memset` on segment pointers, atomics through a
    flat pointer, the wrap at the 4 GiB edge defined to match v3, and ownership of the GS base
@@ -455,10 +479,10 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
 
 ### Probes before any ABI v4 code (each a patch outside the repo, Menu first, then MK8 and Splatoon)
 
-- **P1 base:** the same Menu build with a constant, a context and a `%gs` base; five paired
-  rounds each against the constant; `.text` size, dynamic instruction count and the number of
-  actual GS base changes per frame. The `%gs` variant must pass the full differential suite
-  through its access layer before it is timed.
+- **P1 base:** the same Menu build with a constant base, a context field, a bundle global and
+  `%gs`; five paired rounds each against the constant; `.text` size, dynamic instruction count
+  and the number of actual GS base changes per frame. The `%gs` variant must pass the full
+  differential suite through its access layer before it is timed.
 - **P2 per-core page:** count accesses per frame to the whole top 4 KiB page, split into
   register-addressed accesses at `0xFFFFFF00` and above, absolute accesses and the host's core
   copies at `0xFFFFFC00`-`0xFFFFFEFF`. Near zero would allow a fault-based per-core page later;
@@ -504,6 +528,64 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
    exit, CET and fortified-build tests pass (or the mode is refused at startup where they
    cannot).
 
+## Final review (GPT-6.3 Astra, before the fixes below)
+
+Verdict: request changes, for the PGO test and for measurement and documentation errors; the
+optimization choices and the decision to defer ABI v4 were supported. The review recalculated
+the paired results from all 30 window records (each exit 0, 300 consecutive frames, no
+duplicates) and matched the table except for the rounding and range errors fixed below. It did
+not rerun title timings, full bundle builds, the full core suite or AArch64 tests, and found no
+retained timing output for `vecbench` and `2b-proto`.
+
+| Criterion | Grade | After the fixes |
+| --- | --- | --- |
+| 1. Compiler shootout | Partly met: peak RSS and `.so` size missing | Both columns added, tree and cgroup RSS apart |
+| 2. Wiring | Met, with the blocking test findings 1-2 | Fixed (below) |
+| 3. Paired singles | Met with justified deviation | Unchanged |
+| 4. Gather checks | Partly met, rejection justified; all 84,916 generated functions matched | Unchanged |
+| 5. Flush audit | Partly met: page-level counts missing, in-range share wrong | Counts added, percentages corrected |
+| 6. ABI design | Partly met: `file:line` gaps, context and TLS choices | Choices stated, gaps flagged (finding 7) |
+| 7. Final checks | Left to the planner | Below |
+
+| # | Finding | Resolution |
+| --- | --- | --- |
+| 1 | Blocking. `check-ppc-diff-pgo` passed with the use flags emptied or pointed at a missing profile, because `-w` hides `-Werror=missing-profile`; `PGO=use` built a bundle with no profile | The use phase drops `-w` and adds `-Werror=missing-profile`; each phase's link flags must carry its `-fprofile-*` flag; `PGO=use` stops when no `.gcda` file is present. Both false positives now fail |
+| 2 | Blocking. `PGO=generate check-ppc-diff` failed on undefined `__gcov_*` symbols and left objects that broke the next plain run | The ordinary flag queries pass `PGO=`; both runs pass |
+| 3 | Blocking. Peak RSS and `.so` size per mode, and consumed and covered page counts, were missing | Added from the raw evidence |
+| 4 | Blocking. Training was described as the measured 300 frames (it ran from startup to frame 1,500, including them); the in-range share was 96-99% (raw 92.3-99.5%); the run-to-run spread was undefined | Corrected in `docs/usage.md` and here; spread given as V0 differences relative to r1 |
+| 5 | Guards accepted `generate use`, `use bad`, unknown compilers and Darwin | One exact mode; GCC identified by the preprocessor; Linux targets only |
+| 6 | The usage example's paths did not match the preceding examples, and the profile lifecycle was missing | One title example with `--no-build` and without `--clean`; accumulation, fresh start, retraining, moving and going back documented |
+| 7 | ABI precision: context field or bundle global, TLS addresses in suspended frames, r1 sketch bounds, missing `file:line` | v4 item 1, F3, the Later r1 sketch and the blocker map note |
+
+Smaller corrections: the instrumented build peak (5.2 GiB cgroup, not 5.3), L process time
+(11.13), LT build and link time (142 / 92 s), and P named as the only compiler mode that meets
+the win rule (S also passes but is the rejected 1C probe).
+
+Final checks (criterion 7), on the code with every fix (later edits touched only `docs/`):
+`make test-core` passed under the lock
+(exit 0, 16,764 checks in both `check-ppc-diff` and the two `check-ppc-diff-pgo` phases,
+`final/test-core.log` in the state dir), and the homebrew test passed (`final/homebrew.log`).
+The fixups were then folded with `git rebase --autosquash` onto the same base, which left the
+tree unchanged, and `git diff --check main...HEAD` is clean. After `main` made `-O2` the default
+(#127), the branch was rebased onto it without conflicts and `make test-core` passed again under
+the lock, now at `-O2`: 16,764 checks in `check-ppc-diff` and in both PGO phases
+(`final/test-core-rebased.log`).
+
+Re-check of the fixes (GPT-6.3 Astra, medium, on the fixed branch): findings 1-5 resolved and
+reproduced against the fixed code (both false positives and a bundle with no profile now stop;
+an inherited `PGO=generate` and the plain run after it pass 16,764 checks; malformed modes,
+`CC=false` and a Darwin target stop), 6 and 7 partly. What remained, and how it was resolved:
+
+- Blocking: the documented training build had no `-B`, so on an existing build `make` found the
+  bundle up to date and the title trained uninstrumented. Both builds now take `-B` and name
+  `../set.so`, and the run starts the host on the bundle directory, as the end-to-end run did.
+  A dry run on a synthetic existing build now issues the instrumented compiles and link, and
+  `PGO=use` there stops without a profile.
+- `docs/usage.md` said `--clean` removes the `build` directory; it removes the intermediates the
+  bundle owns and does nothing with `--no-build`, so the remark was dropped.
+- P1 lacked the bundle-global variant that v4 item 1 promises; added. Blocker rows without a
+  `file:line` stay open and must be filled before any ABI v4 implementation.
+
 ## Friction
 
 - The shared MK8 and Splatoon bundles are ABI 2 and the shared host is ABI 3, so profiles of
@@ -528,8 +610,8 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
   it meant to test, and the planner wrote the verdict from a summary that mixed two probe
   revisions; the review caught both, and the probe had to be rerun. Briefs for probes of a
   proposed mechanism should state its exact rule, and each table should name its run.
-- The 1C soundness review found no AArch64 GCC or sysroot on polaris and checked the helpers
-  with a freestanding Clang harness under QEMU instead.
+- The 1C soundness review found no AArch64 GCC or sysroot on the build machine and checked the
+  helpers with a freestanding Clang harness under QEMU instead.
 - Compiler shootout worker: the default 30-minute cap on background commands killed a GCC LTO
   link (rerun with an explicit timeout); a `pgrep -f` wait loop matched its own command line;
   `task_cancel` on its own background loop returned `task_not_found`; the brief did not say
@@ -539,6 +621,14 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
 - Flush audit v2 worker: `pkill -f` killed its own shell twice; a patch script once wrote into
   the worktree root; it ran three full sets of six runs because classification dimensions (sync
   kinds, more host writers) were added after the first sets, and only the last set is reported.
+- Final review: the bench lock was busy long enough that the reviewer's first 60-second lock
+  attempt timed out. The planner's own PGO test had passed without proving a profile was read;
+  a test of a new mode needs a case that must fail.
+- Planner: GNU make 4.4 keeps `\#` literally inside `$(shell)`, so the first GCC check never
+  matched (printf `\043` works). The style guard blocked a command whose text quoted a banned
+  phrase, and the removal check blocked an `rm` inside `bash -c`. The context ran out once
+  mid-review and the work resumed from a summary.
+- Re-check: another benchmark held the lock during both of the reviewer's test batches.
 
 ## Later
 
@@ -549,17 +639,19 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
 - **PGO without the measured workload (1A).** Train on one part of a title and measure another,
   and try `-fprofile-partial-training`, to find how much of P's 7% survives a profile that
   differs from the measured run. Also time MK8 and Splatoon.
-- **Sound r1 gather pruning (1C).** Unreviewed sketch. The host never commits guest memory within
-  128 KiB of the gather window (nothing is committed there today; a title section there would be
-  refused). A `stwu r1,d(r1)` keeps its checked store and aborts with a diagnostic when the new
-  r1 lands in that band, the one case where the result differs from v3, which would gather the
-  back chain. A store through r1 skips the check only when every path from such a `stwu` in the
-  same function reaches it with no call, no other write to r1, and r1 moved only by constant
-  `addi` of at most 32 KiB in total. Each skipped store is then within 64 KiB of an r1 value
-  whose back-chain store showed it lies outside the band. Coverage in Menu (linear-order
-  estimate): 173,848 of 311,247 r1 stores (56%); the 40,649 `stwu` stores stay checked. A band
-  check after each call (one compare with a cold abort, at about 240,000 call sites) would add
-  89,441 stores (about 85%). Each variant needs its own paired timing and soundness review.
+- **Sound r1 gather pruning (1C).** Unreviewed sketch. The host never commits guest memory
+  within 128 KiB of the gather window (nothing is committed there today; a title section there
+  would be refused). A `stwu r1,d(r1)` keeps its checked store and aborts with a diagnostic when
+  the new r1 lands in that band, the one case where the result differs from v3, which would
+  gather the back chain. A store through r1 skips the check only when such a `stwu` dominates it
+  on every path, alternate entries and resume points (setjmp returns, context resumes) included,
+  with no call, no other write to r1, and r1 moved only by constant `addi` of at most 32 KiB in
+  total. Each skipped store then starts within 64 KiB of an r1 value whose back-chain store
+  showed it lies outside the band, and ends at most 124 bytes further (`stmw`). Coverage in Menu
+  (linear-order estimate): 173,848 of 311,247 r1 stores (56%); the 40,649 `stwu` stores stay
+  checked. A band check after each call (one compare with a cold abort, at about 240,000 call
+  sites) would add 89,441 stores (about 85%). Each variant needs its own paired timing and
+  soundness review.
 - **Per-core shortcut through r1 (pre-existing, review finding).** An r1 D-form access whose
   address wraps into `0xFFFFFF00` and above (for example `r1 = 0x10`, displacement -44) skips
   `ppc_ea` and reaches the raw address instead of the running core's copy. Same class as the 1C
