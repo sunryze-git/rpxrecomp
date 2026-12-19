@@ -86,7 +86,7 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
   counterexamples (scratch branch `perf/r1-store-gather-wip`, commit `0392ac2`).
 - [x] **2A probe and audit** (worker, Sonnet high). Emitter hook for cache-block ops, store page
   bitmap, comparison at tracker scans, private host and bundles for three titles.
-- [ ] **2A v2** (worker, Sonnet high). The first probe tested a stricter rule than the proposed
+- [x] **2A v2** (worker, Sonnet high). The first probe tested a stricter rule than the proposed
   bitmap and could not tell which bytes changed (review findings 3, 4 and 9). The rerun
   evaluates sticky per-policy bitmaps against per-line byte diffs (state dir `2a-v2/`).
 - [x] **Tier 2 counters** (worker, Sonnet). Gather writers by module and handovers per frame,
@@ -187,10 +187,58 @@ Raw logs live under `rpxrecomp-bench/recompiler-tier1-tier2` in the user's state
 
 ## 2A flush audit result
 
-**Status: the first probe is inconclusive. It measured a stricter rule than the proposed bitmap
-and could not tell which bytes changed, so its misses are an upper bound, not proof that a
-flush-driven bitmap misses consumed bytes. The corrected probe (2A v2) decides.** The current
-write tracker stays in every design until then.
+**Verdict (2A v2): a dirty bitmap driven by guest cache flushes is not exact in any title or
+variant. Guest stores change GPU-consumed bytes with no flush before the consumer reads them,
+mostly in static geometry and render targets, where the titles rely on whole-cache
+`SURFACE_SYNC`s instead.** The write tracker stays.
+
+The corrected probe (`2a-v2/flush-probe-v2.patch` in the state dir, SHA-256 `e57c7d25...`,
+recorded in every log; not committed) keeps sticky per-page flags per policy until the page's
+next report: V0 `dcbf`/`dcbst`, V1 adds `dcbi`, V2 adds `dcbz`. It records stores after they
+complete and `stwcx.` only on success, and hooks the HLE `DCFlushRange` family (called 0 times:
+these titles flush with guest `dcbf` loops). Each watched page has a shadow copy, so every
+tracker, hash-validation or first-scan report is diffed per 32-byte line and each changed line is
+classified: covered (a flush of its page since the last report), host (a host writer marked
+it), MISSED (a guest store, neither of those) or no recorded writer. Host marks sit at the real
+destination of every writer found, with no size limit, plus a link-time wrap of
+`memcpy`/`memmove`/`memset`. A synthetic test (23 cases, including the review's counterexample
+and a failed `stwcx.`) passes, and `check-ppc-diff` passes 16,764 checks with the patch. Two runs
+per title (Menu 1,500 frames, MK8 2,500, Splatoon 1,500), all exit 0; tables are run r1, r2 in
+parentheses where it differs by more than a few percent.
+
+| Run r1, main process | Covered (V0) | Host | MISSED V0 | MISSED V1 | MISSED V2 | MISSED pages / 64 KiB blocks (V0, V2) | No recorded writer (ever guest-written) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Menu | 178,040 | 3,507,305 | 156,514 | 156,514 | 147,825 | 106 / 78, 86 / 74 | 206 (16) |
+| MK8 | 660,242 | 8,429,050 | 362,738 | 361,759 | 322,741 | 781 / 192, 479 / 143 | 58 (22) |
+| Splatoon | 4,321 | 4,695,636 (1,505,776) | 154,761 | 141,449 | 139,333 | 170 / 56, 65 / 48 | 28 (1) |
+
+- 96-99% of MISSED lines lie inside the consumer's range. Static geometry and display-list sync
+  hold most of them (Menu 153,391 of 156,514), then render targets (MK8 about 117,000, Splatoon
+  about 14,500, Menu 2,687); textures are small (MK8 about 6,600).
+- What else covers them (V0): an unbounded `SURFACE_SYNC` only for Menu 143,342, MK8 352,103
+  and Splatoon 96,557 lines; a bounded sync for 150, 2,908 and 13,312; nothing for 13,022,
+  7,727 and 44,892. A flush-driven design would have to treat every global sync as "everything
+  dirty", which is today's full revalidation.
+- Top functions of the last store on MISSED pages: Menu `fn_02489138` (about 114,000 lines),
+  MK8 `fn_025C6888` and `fn_025C56AC` (about 55,000 each), Splatoon `fn_029FF590` (about
+  27,000). Per-page attribution, so approximate. Pages and blocks are listed in
+  `logs/final-*/missed-pages.tsv`.
+- Same-value reports (reported, no byte changed) are large: MK8 80,110 target and 71,559
+  static geometry tracker reports, Splatoon 138,315 static geometry. Render-target ownership
+  depends on them (`gx2_vk_resources.cpp` 3046-3055), so any replacement must deliver them.
+- With every host writer marked, guest stores and host marks explain all but 28-206 changed
+  lines per run (a store and report race is the likely cause of those also guest-written). The
+  host writers that must mark: gather-pipe destination writes, DMA copy and fill, locked-cache
+  DMA, HLE `memcpy`/`memmove`/`memset`/`OSBlockMove`/`OSBlockSet`, IPC copybacks, FSA and FS
+  reads, H.264 output, render-target copy-back, stream-out, depth fills, `note_guest_write`
+  results, publish and unprotect. This is evidence for P3's store-driven map, not against it.
+- Run-to-run spread of MISSED lines is 3-8%. Splatoon's host-covered gather lines differ 3x
+  between runs, unexplained; it does not touch MISSED. Not measured: windows follow the current
+  renderer's validation points, consumed ranges are `written()` spans rather than sampled
+  texels, writers outside the copy wrap (libav internals, kernel `read`, sockets) are caught
+  only by the no-recorded-writer residue, and only the main process was exercised.
+
+### First probe (superseded)
 
 The first probe (`2a/flush-probe.patch` in the state dir, 851 lines, not committed) kept a
 state byte per 4 KiB guest page per process: a guest store set W and cleared coverage; a later
@@ -235,9 +283,8 @@ mark in the sampled state; it does not prove that no guest store happened.
   `dcbz` clear loop followed by `dcbi` on the same pages.
 - The texture misses (Menu 23, MK8 141) did change hashed bytes, but the probe cannot say that
   the unflushed lines are the changed ones, or that a sticky bitmap would have been clean.
-- Events with no recorded writer are all at render-target and texture consumers. They exceed
-  the misses in every title, so any bitmap design needs a mark at every host writer or a
-  fallback, whatever 2A v2 finds for guest stores.
+- Events with no recorded writer are all at render-target and texture consumers. 2A v2 traced
+  them to unmarked host writers (H.264 output in MK8, depth fills in Splatoon).
 - Excluding first scans, the static-geometry and display-list consumers make 94.8% (Menu),
   55.3% (MK8) and 95.3% (Splatoon) of tracker reports, mostly the same pages every frame with
   no changed bytes. That repeated scan work is a separate CP cost lead.
@@ -358,7 +405,8 @@ suites. How each finding is resolved in this revision:
 - **Trapping gather stores, in all or some code.** About 100,000 gather stores per frame at
   2.5 us per fault, and the compiler does not keep plain stores to one address separate
   (finding 1).
-- Not ruled out yet: a flush-driven dirty bitmap. 2A v2 decides.
+- **A flush-driven dirty bitmap.** Not exact in any title under any variant (2A v2): guest
+  stores reach GPU-consumed bytes with no flush, covered only by whole-cache syncs.
 
 ### What one ABI v4 bump would contain
 
@@ -400,7 +448,8 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
   become user-space switches. The 7 ns register swap is a microbenchmark of a smaller operation
   than a real switch.
 - **Software write tracking.** Only if P3 passes: the CP reads the store-driven map at its
-  sync points instead of `PAGEMAP_SCAN`, every host writer marks it explicitly, and the
+  sync points instead of `PAGEMAP_SCAN`, every host writer marks it explicitly (2A v2 lists
+  them), and the
   userfaultfd tracker stays as a fallback that must agree in a debug mode, and stays for writers
   the host does not control.
 
@@ -487,6 +536,9 @@ no ABI change; the r1 rule alone is not such a proof (1C result), see Later for 
   which compiler PGO should use if the first rounds were mixed.
 - The planner called `t3_background_wait` in the same batch as the background command it waited
   on, with a guessed ID, twice; the ID exists only once the command returns.
+- Flush audit v2 worker: `pkill -f` killed its own shell twice; a patch script once wrote into
+  the worktree root; it ran three full sets of six runs because classification dimensions (sync
+  kinds, more host writers) were added after the first sets, and only the last set is reported.
 
 ## Later
 
