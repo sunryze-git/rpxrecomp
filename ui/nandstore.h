@@ -15,13 +15,16 @@ class NandStore : public QObject {
     QML_ELEMENT
     QML_SINGLETON
     Q_PROPERTY(QString path READ path CONSTANT)
-    Q_PROPERTY(QString dumps READ dumpsPath CONSTANT)
+    Q_PROPERTY(QString dumps READ dumpsPath NOTIFY changed)
+    Q_PROPERTY(QString firmware READ firmwarePath NOTIFY changed)
     Q_PROPERTY(QString backups READ backupsPath CONSTANT)
     Q_PROPERTY(bool canVerify READ canVerify CONSTANT)
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     Q_PROPERTY(bool hasDump READ hasDump NOTIFY changed)
+    Q_PROPERTY(bool hasFirmware READ hasFirmware NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
-    Q_PROPERTY(int built READ built CONSTANT)
+    Q_PROPERTY(int built READ built NOTIFY changed)
+    Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // The running command (verify, init, reset, backup, pull, build, rebuild or import), or empty.
     Q_PROPERTY(QString job READ job NOTIFY changed)
@@ -66,12 +69,15 @@ public:
 
     QString path() const { return root; }
     QString dumpsPath() const { return dumps; }
+    QString firmwarePath() const { return firmware; }
     QString backupsPath() const;
     bool canVerify() const { return !tool.isEmpty(); }
     bool exists() const { return initialized; }
     bool hasDump() const { return dumped; }
+    bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
     int built() const;
+    bool restartNeeded() const { return needs_restart; }
     bool busy() const { return process != nullptr; }
     QString job() const { return running; }
     QString step() const { return status; }
@@ -101,6 +107,9 @@ public:
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();
     Q_INVOKABLE void showDumps();
+    Q_INVOKABLE void setDumpPath(const QString &location);
+    Q_INVOKABLE void setFirmwarePath(const QString &location);
+    Q_INVOKABLE void recheck();
     Q_INVOKABLE void verify();
     Q_INVOKABLE void initialize();
     // Moves the NAND aside under a dated name before creating a new one from the dump.
@@ -142,8 +151,8 @@ private:
     QString building;
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
-    QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
-    bool initialized = false, dumped = false, success = false, canceled = false, stale = false, hidden = false;
+    QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
+    bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, stale = false, hidden = false;
     int installed = 0;
     QProcess *process = nullptr;
     BuildProgress progress;

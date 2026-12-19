@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
     assert(scratch.isValid());
     const QString nand = scratch.path() + "/nand";
     qunsetenv("RECOMP_MODS_DIR");
+    qputenv("XDG_CONFIG_HOME", (scratch.path() + "/config").toUtf8());
     qputenv("RECOMP_NAND", nand.toUtf8());
     qputenv("CAFE_REPO", (scratch.path() + "/repo").toUtf8());
     qputenv("CAFE_DUMPS", (scratch.path() + "/dumps").toUtf8());
@@ -177,4 +178,40 @@ int main(int argc, char **argv) {
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.succeeded() && importer.rebuildingId().isEmpty());
+    // restartNeeded remains true after a stale rebuild even when another non-stale job finishes.
+    assert(importer.restartNeeded());
+
+    // Custom dump and firmware paths persist, accept file URLs, normalize storage_mlc01, and recheck live.
+    qunsetenv("CAFE_DUMPS");
+    qunsetenv("FW_BODY");
+    NandStore setupStore;
+    assert(!setupStore.hasDump() && !setupStore.hasFirmware() && !setupStore.restartNeeded());
+    const QString customDump = scratch.path() + "/my-dump";
+    const QString customFw = scratch.path() + "/my-fw/fw-body.bin";
+    write(customDump + "/storage_mlc01/sys/title/00050010/10040100/meta/meta.xml", "<meta/>");
+    // Picking storage_mlc01 directly steps up to the parent dump root.
+    setupStore.setDumpPath(QUrl::fromLocalFile(customDump + "/storage_mlc01").toString());
+    assert(setupStore.dumpsPath() == customDump && setupStore.hasDump());
+    setupStore.setFirmwarePath(QUrl::fromLocalFile(customFw).toString());
+    assert(setupStore.firmwarePath() == customFw && !setupStore.hasFirmware());
+    write(customFw, "fw");
+    setupStore.recheck();
+    assert(setupStore.hasFirmware());
+    // Saved paths reload on a new NandStore instance when env vars are unset.
+    NandStore reloaded;
+    assert(reloaded.dumpsPath() == customDump && reloaded.hasDump());
+    assert(reloaded.firmwarePath() == customFw && reloaded.hasFirmware());
+    // Env vars take precedence over saved paths.
+    qputenv("CAFE_DUMPS", (scratch.path() + "/env-dumps").toUtf8());
+    qputenv("FW_BODY", (scratch.path() + "/env-fw.bin").toUtf8());
+    NandStore overridden;
+    assert(overridden.dumpsPath() == scratch.path() + "/env-dumps" && !overridden.hasDump());
+    assert(overridden.firmwarePath() == scratch.path() + "/env-fw.bin" && !overridden.hasFirmware());
+    // Empty string clears saved path back to default.
+    qunsetenv("CAFE_DUMPS");
+    qunsetenv("FW_BODY");
+    reloaded.setDumpPath({});
+    reloaded.setFirmwarePath({});
+    assert(reloaded.dumpsPath() == scratch.path() + "/repo/build/dumps/console");
+    assert(reloaded.firmwarePath() == scratch.path() + "/repo/build/dumps/fw/fw-body.bin");
 }

@@ -255,4 +255,11 @@ int main() {
         assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
         assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));
     });
+
+    assert(prefs.values()["dumpPath"].toString().isEmpty() && prefs.values()["firmwarePath"].toString().isEmpty());
+    prefs.set("dumpPath", "/tmp/wiiu-dump");
+    prefs.set("firmwarePath", "/tmp/fw-body.bin");
+    assert(Preferences::saved("dumpPath").toString() == "/tmp/wiiu-dump");
+    assert(Preferences::saved("firmwarePath").toString() == "/tmp/fw-body.bin");
+    assert(!prefs.restartNeeded());
 }

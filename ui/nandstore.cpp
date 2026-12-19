@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
 #include <cstdio>
@@ -94,8 +95,19 @@ NandStore::NandStore(QObject *parent)
     if (QFileInfo(repo + "/scripts/setup.sh").isExecutable()) setup = repo + "/scripts/setup.sh";
     if (QFileInfo(repo + "/scripts/shell.sh").isExecutable()) shell = repo + "/scripts/shell.sh";
     agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
-    dumps = QDir::cleanPath(qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console"));
-    firmware = qEnvironmentVariable("FW_BODY", repo + "/build/dumps/fw/fw-body.bin");
+    default_dumps = QDir::cleanPath(repo + "/build/dumps/console");
+    default_firmware = QDir::cleanPath(repo + "/build/dumps/fw/fw-body.bin");
+    QSettings saved("cafe", "cafe");
+    const QString savedDump = saved.value("console/dumpPath").toString().trimmed();
+    const QString savedFw = saved.value("console/firmwarePath").toString().trimmed();
+    const QString envDump = qEnvironmentVariable("CAFE_DUMPS").trimmed();
+    const QString envFw = qEnvironmentVariable("FW_BODY").trimmed();
+    dumps = !envDump.isEmpty()   ? QDir::cleanPath(envDump)
+          : !savedDump.isEmpty() ? QDir::cleanPath(savedDump)
+                                 : default_dumps;
+    firmware = !envFw.isEmpty()   ? QDir::cleanPath(envFw)
+             : !savedFw.isEmpty() ? QDir::cleanPath(savedFw)
+                                  : default_firmware;
     clock.start();
     ticker.setInterval(1000);
     connect(&ticker, &QTimer::timeout, this, &NandStore::progressChanged);
@@ -159,8 +171,8 @@ QString NandStore::pullBlocked() const {
 
 QString NandStore::buildBlocked() const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
-    if (!dumped) return "Pull a console dump first";
-    if (!QFileInfo(firmware).isFile()) return "No decrypted fw.img body at " + firmware;
+    if (!dumped) return "Choose or pull a console dump first";
+    if (!firmware_ready) return "Choose a decrypted fw.img body (fw-body.bin)";
     return {};
 }
 
@@ -173,14 +185,50 @@ QString NandStore::importBlocked() const {
 void NandStore::refresh() {
     initialized = QFileInfo::exists(root + "/nand.json");
     dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
+    firmware_ready = QFileInfo(firmware).isFile();
     installed = 0;
     for (const char *group : {"00050010", "0005001b", "00050030"})
         installed += int(QDir(root + "/mlc/sys/title/" + group).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size());
     emit changed();
 }
 
+void NandStore::recheck() { refresh(); }
+
 void NandStore::showInFiles() { open_folder(root); }
-void NandStore::showDumps() { open_folder(dumps); }
+void NandStore::showDumps() {
+    if (dumps.isEmpty()) return;
+    QDir().mkpath(dumps);
+    open_folder(dumps);
+}
+
+void NandStore::setDumpPath(const QString &location) {
+    if (busy()) return;
+    const QUrl url(location);
+    QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    if (!chosen.isEmpty()) {
+        chosen = QDir::cleanPath(chosen);
+        // If the user picked storage_mlc01 directly, step up to the dump root containing it.
+        if (QFileInfo(chosen).fileName() == "storage_mlc01" && QFileInfo(chosen + "/sys/title").isDir())
+            chosen = QFileInfo(chosen).absolutePath();
+    }
+    QSettings saved("cafe", "cafe");
+    if (chosen.isEmpty()) saved.remove("console/dumpPath");
+    else saved.setValue("console/dumpPath", chosen);
+    dumps = chosen.isEmpty() ? default_dumps : chosen;
+    refresh();
+}
+
+void NandStore::setFirmwarePath(const QString &location) {
+    if (busy()) return;
+    const QUrl url(location);
+    QString chosen = (url.isLocalFile() ? url.toLocalFile() : location).trimmed();
+    if (!chosen.isEmpty()) chosen = QDir::cleanPath(chosen);
+    QSettings saved("cafe", "cafe");
+    if (chosen.isEmpty()) saved.remove("console/firmwarePath");
+    else saved.setValue("console/firmwarePath", chosen);
+    firmware = chosen.isEmpty() ? default_firmware : chosen;
+    refresh();
+}
 
 void NandStore::showBackups() {
     QDir().mkpath(backupsPath());
@@ -197,6 +245,8 @@ void NandStore::finish(const QString &message, bool ok) {
     ticker.stop();
     outcome = message;
     success = ok;
+    if (ok && (ended == "build" || ((ended == "import" || ended == "rebuild") && stale)))
+        needs_restart = true;
     if (process) {
         process->deleteLater();
         process = nullptr;
