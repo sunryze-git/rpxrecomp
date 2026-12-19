@@ -546,6 +546,31 @@ $(BUILD)/ppc_diff_test.o: ppc_diff_test.c ppc_diff_cases.h ../runtime/ppc.h Make
 $(BUILD)/ppc_diff_test: $(BUILD)/ppc_diff_test.o $(BUILD)/ppc_diff_cases.o
 	$(CC) -o $@ $^ -lm
 
+# The differential cases compiled with $(2), linked as recomp.mk links a PGO=$(1) bundle, then run.
+define PPC_DIFF_PGO
+link="$(call RECOMP_PGO_VAR,$(1),PGO_LINK)"; \
+case " $$link " in *" -fprofile-$(1) "*) ;; *) echo "check-ppc-diff-pgo: recomp.mk gave no PGO=$(1) flags (its error is above)"; exit 1;; esac; \
+$(CC) $(2) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c -o $(BUILD)/pgo/ppc_diff_cases.o $< \
+	2>$(BUILD)/pgo/$(1).log || { cat $(BUILD)/pgo/$(1).log; exit 1; }; \
+$(CC) $$link -o $(BUILD)/pgo/ppc_diff_test $(BUILD)/ppc_diff_test.o $(BUILD)/pgo/ppc_diff_cases.o -lm && \
+$(BUILD)/pgo/ppc_diff_test
+endef
+
+# check-ppc-diff for profile-guided builds: instrumented, run, then rebuilt from that profile. -w
+# hides a missing or mismatched profile, so the rebuild drops it and makes a missing one an error.
+.PHONY: check-ppc-diff-pgo
+check: check-ppc-diff-pgo
+ifneq ($(findstring clang,$(shell $(CC) --version)),)
+check-ppc-diff-pgo:
+	@echo "check-ppc-diff-pgo: skipped, PGO builds need GCC"
+else
+check-ppc-diff-pgo: $(BUILD)/ppc_diff_cases.c $(BUILD)/ppc_diff_test.o ../runtime/recomp.mk
+	mkdir -p $(BUILD)/pgo
+	rm -f $(BUILD)/pgo/ppc_diff_cases.gcda
+	$(call PPC_DIFF_PGO,generate,$(call RECOMP_PGO_VAR,generate,CFLAGS))
+	$(call PPC_DIFF_PGO,use,$(filter-out -w,$(call RECOMP_PGO_VAR,use,CFLAGS)) -Werror=missing-profile)
+endif
+
 # The test maps guest memory at the default base, so it drops the base FLAGS_NEW gives.
 $(BUILD)/ppc_helpers_test: ppc_helpers_test.c ../runtime/ppc.h ../runtime/recomp.mk
 	mkdir -p $(BUILD)
@@ -566,8 +591,9 @@ else
 OLDER_LEVELS :=
 endif
 FLAGS_OLD := -O1 $(addprefix -march=,$(firstword $(OLDER_LEVELS))) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -w -fPIC -fvisibility=hidden -I$(RUNTIME)
-FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 --eval='flags:; @echo $$(CFLAGS)' flags)
-FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) --eval='flags:; @echo $$(CFLAGS)' flags)
+FLAGS_NEW = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
+FLAGS_AT = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 MARCH=$(1) PGO= --eval='flags:; @echo $$(CFLAGS)' flags)
+RECOMP_PGO_VAR = $(shell $(MAKE) -s --no-print-directory -f $(RUNTIME)/recomp.mk CC="$(CC)" RUNTIME=$(RUNTIME) MEM_BASE=0 PGO=$(1) --eval='flags:; @echo $$($(2))' flags)
 
 .PHONY: check-recomp-flags
 check: check-recomp-flags

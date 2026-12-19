@@ -46,6 +46,28 @@ CFLAGS := $(OPT) $(MARCH) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=
 	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE='$(GUEST_BASE)' \
 	-I$(RUNTIME) -I.
 
+# Profile-guided builds with GCC, per title (docs/usage.md): PGO=generate builds a program that
+# writes .gcda profiles beside its objects when it exits normally, and PGO=use rebuilds from them.
+# Both use link-time optimization, so the link takes the flags too. Rebuild with make -B when PGO
+# changes: objects do not depend on it.
+ifdef PGO
+ifneq ($(PGO),$(filter generate use,$(firstword $(PGO))))
+$(error PGO must be generate or use)
+endif
+PGO_GCC := $(shell printf '\043if defined __GNUC__ && !defined __clang__\ngcc\n\043endif\n' | $(CC) -E -P -x c - 2>/dev/null)
+ifneq ($(strip $(PGO_GCC)),gcc)
+$(error PGO needs GCC)
+endif
+ifeq ($(findstring linux,$(TARGET_MACHINE)),)
+$(error PGO builds Linux bundles only)
+endif
+PGO_FLAGS_generate := -fprofile-generate -fprofile-update=prefer-atomic
+PGO_FLAGS_use := -fprofile-use -fprofile-correction
+PGO_FLAGS := -flto=auto $(PGO_FLAGS_$(PGO))
+CFLAGS += $(PGO_FLAGS)
+PGO_LINK := $(OPT) $(PGO_FLAGS)
+endif
+
 OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
 
 APP ?= app
@@ -70,7 +92,7 @@ host:
 endif
 
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
-	$(CC) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
+	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
 	@$(RPX_RECORD)
 
 # A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
@@ -87,6 +109,14 @@ $(APP): $(APP).so
 %.o: %.c recomp_funcs.h $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk Makefile
 	$(CC) $(CFLAGS) -c -o $@ $<
 	@$(RPX_RECORD)
+
+ifeq ($(PGO),use)
+# Without a profile GCC builds an ordinary LTO program, silently under -w.
+$(OBJECTS): | pgo-profile
+.PHONY: pgo-profile
+pgo-profile:
+	@ls *.gcda >/dev/null 2>&1 || { echo 'PGO=use: no .gcda profile here; build with PGO=generate and run the title first' >&2; exit 1; }
+endif
 
 recomp_image.o: recomp_image.S $(BLOBS)
 	$(CC) -c -o $@ $<

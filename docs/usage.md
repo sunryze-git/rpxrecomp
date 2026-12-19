@@ -186,6 +186,32 @@ the build CPU supports Large System Extensions (LSE). Otherwise bundles use `-ma
 and the host uses the compiler default. For machines without LSE, build both from scratch with
 `MARCH=-march=armv8-a`. Set `MARCH=` to use compiler defaults for both.
 
+With GCC on Linux, a bundle can be rebuilt from a profile of how the title runs. Generate it with
+`--no-build`, build it instrumented, run the parts that matter and quit normally, then rebuild
+from the profile. Objects do not depend on `PGO`, so both builds take `-B`. The `.so` is named
+after the RPX, and the host must already be built:
+
+```sh
+target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
+    -o build/recomp/bundles/set --nand --no-build
+make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=generate ../set.so
+build/recomp/host/cafe build/recomp/bundles/set
+make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=use ../set.so
+```
+
+The instrumented program writes `.gcda` files into the `build` directory it was built in when it
+exits, so do not move the bundle in between. Each further run adds to them; delete them to start a
+fresh profile. `PGO=use` stops if it finds none. GCC silently ignores the profile of a function
+whose code changed, so delete the `.gcda` files and train again after regenerating the bundle or
+changing the compiler or `OPT`. Rebuild `../set.so` with `-B` and without `PGO` to go back.
+
+Both builds use link-time optimization. For the Wii U Menu the instrumented build took 6 minutes and
+up to 5.2 GiB of memory, and the rebuild 4 minutes, against 5 minutes for the default `-O2` build.
+The instrumented program runs slower. Code the profile never reached is optimized for size, so parts
+of the title the profile run did not reach can get slower. Trained on one Menu run from startup to
+frame 1,500 and measured on frames 1,200-1,499 of other runs, the rebuilt Menu used 7% less guest
+CPU time than the default build.
+
 ### Title directories
 
 - The title ID comes from `code/app.xml`, or from the directory path (`<high>/<low>`).
