@@ -35,7 +35,7 @@ Per-theme values that the other themes keep at today's numbers become palette fi
 ## Done criteria
 
 1. Appearance > Theme lists Frostline; a fresh settings file starts on Frostline; a saved theme 0 to 3 still loads. Check: `preferences.cpp` default and range, plus a run with an empty `XDG_CONFIG_HOME`.
-2. Midnight, Graphite, Moss and Dusk are pixel-identical to `origin/main` at 1280x720 in the Library and Settings pages. Check: `CAFE_UI_SHOT` captures from both builds, compared with `cmp` or an image diff.
+2. Midnight, Graphite, Moss and Dusk are pixel-identical to `origin/main` at 1280x720 in the Library and Settings pages, apart from the Theme row, which gains the Frostline segment (wording corrected after review). Check: `CAFE_UI_SHOT` captures from both builds, compared with `cmp` or an image diff.
 3. Frostline shows the wallpaper behind manager glass with no title running, pixelated (no smoothing). Check: capture at 1280x720 and 1024x600; inspect pixel blocks.
 4. Body and muted text on Frostline glass hold 4.5:1 over the brightest wallpaper spot and over a pure white game frame. Check: measure sampled pixels from captures (manager over wallpaper; floating menu over white).
 5. Frostline uses IBM Plex Sans, loaded from bundled fonts; the other themes keep Fira Sans. Switching theme changes the face, either live or after the restart prompt (whichever Qt supports, verified). Check: capture plus `fc`-independent run (fonts loaded from resources).
@@ -61,6 +61,8 @@ Per-theme values that the other themes keep at today's numbers become palette fi
   - Criterion 3: factor 4 at 1280x720 and 1024x600 by code path; not visible in captures because the glass covers the window.
   - Criterion 4: brightest flat glass in the Library capture is rgb 61,59,58: ink 9.4:1, muted 7.5:1. White frame, computed: ink 8.78:1, muted 6.98:1.
   - Criteria 1, 5, 6: fresh config starts on Frostline with Plex; theme 0 matches main (Fira); 12 Frostline captures across corners and sizes, no layout defects found.
+- Review (`gpt-6-luna`, medium, on `5397b88`): criteria 1, 3, 4, 5, 8, 9 pass; 6 and 7 unverified (manual); 2 failed only on its original wording (whole-page identity), now corrected. No blocking findings. Non-blocking: the wallpaper ships with no license note (it is the user's own art from sunryze-git/frostline, bundled by their choice).
+- PR #133 opened as a draft; required CI passed on `1e8603e`.
 - Deviations from the Frostline spec, by decision or by toolkit: controller sizes; corner setting instead of the closed radius scale; popups (error, compile) stay opaque `raised` because Qt Quick popups cannot blur what is behind them; switch thumb stays `accentInk`.
 
 ## Friction
