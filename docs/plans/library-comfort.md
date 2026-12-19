@@ -41,21 +41,24 @@ Reduce daily friction in Cafe with one-click title switching while a title is ru
 
 ## Chunks
 
-- [ ] **Chunk 1: `TitleLibrary` filtering, `totalCount`, live `reload()`, and unit test**
+- [x] **Chunk 1: `TitleLibrary` filtering, `totalCount`, live `reload()`, and unit test**
   - Files: `ui/titles.h`, `ui/titles.cpp`, `tests/titles_test.cpp`, `tests/Makefile`
   - Skills: `test-driven-development`, `verification-before-completion`
-- [ ] **Chunk 2: `Main.qml`, `Shell.qml`, `Library.qml` (Switch, filter bar, progress pill, drop overlay)**
+- [x] **Chunk 2: `Main.qml`, `Shell.qml`, `Library.qml` (Switch, filter bar, progress pill, drop overlay)**
   - Files: `ui/Main.qml`, `ui/Shell.qml`, `ui/Library.qml`
   - Skills: `frontend-design`, `verification-before-completion`
-- [ ] **Chunk 3: Verification, headless screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
+- [x] **Chunk 3: Verification, headless screenshots, and fresh-context review (`claude-sonnet-5-5`, `medium`)**
 
 ## Progress
 
-- 2026-12-19: Created scope worktree on branch `feat/library-comfort` and drafted plan.
+- 2026-12-19: Created scope worktree on branch `feat/library-comfort` and committed plan (`2a4f1121`).
+- **Chunk 1 (`29d996eb`):** Added `filter`, `totalCount`, and live model reset on `setTitles()`/`reload()` in `TitleLibrary`, plus `tests/titles_test.cpp` wired into `tests/Makefile`. `titles_test`, `preferences_test`, and `nandstore_test` compiled cleanly (`-Wall`) and passed.
+- **Chunk 2 (`fd73847d`):** Added one-click `Switch` title queueing (`Main.qml`, `Shell.qml`, `Library.qml`), compact `Library` filter bar + `Rebuild required` dock tag, clickable top-bar background progress pill (`Shell.qml`), and drag-and-drop overlay with multi-item handling (`Shell.qml`). Verified with `make host`, `make test-core`, and headless `gamescope` captures at `1280x720` and `760x480` with 4 synthetic titles.
+- **Chunk 3 (Fresh review, `claude-sonnet-5-5`, `medium` on `fd73847d`):** Zero blocking code defects; Criterion 1 PASS, Criteria 2–4 verified via `make host`, `make test-core`, unit tests, and screenshots, Criterion 5 UNVERIFIED (manual user sign-off). Fixed non-blocking edge case so `showFilter` stays visible if a filter is active when `totalCount` drops to 1.
 
 ## Friction
 
-- None yet.
+- `CAFE_UI_KEYS` sends `QKeyEvent` without text payload, so headless key injection focuses `filterField` but does not type characters; filtering behavior is verified by `titles_test`.
 
 ## Later
 

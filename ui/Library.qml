@@ -23,7 +23,7 @@ Item {
     readonly property real span: width - 2 * gutter
     readonly property int labelHeight: 28
     readonly property int dockHeight: height < 540 ? 72 : 88
-    readonly property bool showFilter: titles.totalCount > 1
+    readonly property bool showFilter: titles.totalCount > 1 || titles.filter.length > 0
     readonly property int filterBarHeight: showFilter ? Theme.controlHeight + Theme.s4 : 0
     readonly property real availableHeight: height - dockHeight - 2 * inset - filterBarHeight
 
