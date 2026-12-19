@@ -96,6 +96,9 @@ NandStore::NandStore(QObject *parent)
     agent = executable(qEnvironmentVariable("CAFE_DEBUG", "cafe-debug"));
     dumps = QDir::cleanPath(qEnvironmentVariable("CAFE_DUMPS", repo + "/build/dumps/console"));
     firmware = qEnvironmentVariable("FW_BODY", repo + "/build/dumps/fw/fw-body.bin");
+    clock.start();
+    ticker.setInterval(1000);
+    connect(&ticker, &QTimer::timeout, this, &NandStore::progressChanged);
     refresh();
 }
 
@@ -105,6 +108,37 @@ NandStore::~NandStore() {
     process->disconnect(this);
     stop(process);
     process->waitForFinished(3000);
+}
+
+bool NandStore::compiling() const { return running == "build" || running == "rebuild" || running == "import"; }
+
+QString NandStore::progressTitle() const {
+    if (!compiling()) return {};
+    if (!subject.isEmpty()) return "Compiling " + subject;
+    if (running == "import") return "Adding to the NAND";
+    if (progress.stageIndex() == 0) return "Preparing the build";
+    const QString name = QString::fromStdString(progress.stageName());
+    return name == "host" ? "Compiling the runtime" : name == "iosu" ? "Compiling IOSU" : "Compiling " + name;
+}
+
+QString NandStore::progressDetail() const {
+    using Phase = BuildProgress::Phase;
+    switch (progress.currentPhase()) {
+    case Phase::Compiling: return QString("Compiling code, %1 of %2").arg(progress.objectsDone()).arg(progress.objectsTotal());
+    case Phase::Linking: return "Linking";
+    case Phase::Preparing: break;
+    }
+    if (progress.stageName() == "host") return "Building the runtime";
+    if (subject.isEmpty() && progress.stageIndex() == 0) return status.isEmpty() ? "Working" : status;
+    return "Generating code";
+}
+
+QString NandStore::progressStep() const {
+    return progress.stageCount() > 0 ? QString("Step %1 of %2").arg(progress.stageIndex()).arg(progress.stageCount()) : QString();
+}
+
+QString NandStore::progressEta() const {
+    return QString::fromStdString(BuildProgress::describe(progress.remaining(clock.elapsed())));
 }
 
 int NandStore::built() const { return int(host->title_count); }
@@ -158,6 +192,9 @@ void NandStore::finish(const QString &message, bool ok) {
     running.clear();
     status.clear();
     reasonPrefix.clear();
+    subject.clear();
+    hidden = false;
+    ticker.stop();
     outcome = message;
     success = ok;
     if (process) {
@@ -174,11 +211,11 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     if (process) return;
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
-    if (!environment.isEmpty()) {
-        QProcessEnvironment values = QProcessEnvironment::systemEnvironment();
-        for (const QString &entry : environment) values.insert(entry.section('=', 0, 0), entry.section('=', 1));
-        process->setProcessEnvironment(values);
-    }
+    // Makes the builds print the lines that progress follows.
+    QProcessEnvironment values = QProcessEnvironment::systemEnvironment();
+    values.insert("RPX_PROGRESS", "1");
+    for (const QString &entry : environment) values.insert(entry.section('=', 0, 0), entry.section('=', 1));
+    process->setProcessEnvironment(values);
     // In a process group of their own, so that cancel reaches everything they start.
 #ifndef Q_OS_WIN
     process->setChildProcessModifier([] { setpgid(0, 0); });
@@ -186,6 +223,10 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     connect(process, &QProcess::readyRead, this, [this] {
         while (process->canReadLine()) {
             const QString line = QString::fromUtf8(process->readLine()).trimmed();
+            if (progress.feed(line.toStdString(), clock.elapsed())) {
+                emit progressChanged();
+                continue;
+            }
             report(line);
             if (!line.isEmpty()) lastLine = line;
             if (const QString step = describeStep(line); !step.isEmpty()) {
@@ -222,14 +263,30 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
     outcome.clear();
     canceled = false;
     lastLine.clear();
+    progress.reset(clock.elapsed());
+    ticker.start();
     process->start(program, arguments);
     emit changed();
+    emit progressChanged();
 }
 
 void NandStore::cancel() {
     if (!process || canceled) return;
     canceled = true;
     stop(process);
+    emit changed();
+}
+
+void NandStore::showProgress() {
+    if (!hidden) return;
+    hidden = false;
+    emit changed();
+}
+
+void NandStore::hideProgress() {
+    if (hidden || !compiling()) return;
+    hidden = true;
+    emit changed();
 }
 
 void NandStore::verify() {
@@ -368,6 +425,7 @@ void NandStore::rebuildTitle(const QString &id, const QString &name) {
 
 void NandStore::buildTitleBundle(const QString &job, const QString &id, const QString &name, const QString &directory) {
     building = id;
+    subject = name;
     reasonPrefix.clear();
     const QString bundle = output_directory() + "/bundles/" + id;
     // A bundle Cafe has loaded keeps running its old build.

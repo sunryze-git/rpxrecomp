@@ -96,7 +96,9 @@ int main(int argc, char **argv) {
                 "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
-                "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "; fi\n");
+                "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
+                "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
+                "fi\n");
     QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
     NandStore importer;
     assert(importer.importBlocked().isEmpty());
@@ -111,9 +113,14 @@ int main(int argc, char **argv) {
     int listed = 0;
     NandStore::onTitlesBuilt = [&] { ++listed; };
     qputenv("FAKE_ID", "0005000012345600");
+    // The progress lines a build prints reach the popup, and stay out of the logs and the outcome.
+    QStringList progress;
+    QObject::connect(&importer, &NandStore::progressChanged, [&] { progress << importer.progressTitle() + "|" + importer.progressDetail(); });
     importer.importTitle(QUrl::fromLocalFile(dump).toString());
     assert(importer.busy() && importer.job() == "import" && importer.step() == "Adding to the NAND");
+    assert(importer.compiling() && importer.progressTitle() == "Adding to the NAND" && importer.progressIndeterminate());
     waiting.exec();
+    assert(progress.contains("Compiling Gambit|Compiling code, 2 of 4") && progress.last() == "Compiling Gambit|Linking" && importer.progressPercent() == 99 && !importer.compiling());
     assert(importer.succeeded() && message == "Added Gambit to your library." && !importer.staleBuild() && listed == 1);
     QFile logged(log);
     assert(logged.open(QIODevice::ReadOnly));

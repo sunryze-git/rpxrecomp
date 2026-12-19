@@ -1,10 +1,13 @@
 // The virtual NAND on disk and its save backups, and the commands that create the NAND, pull the console
 // dump and build titles from it (rpxrecomp, tar and scripts/setup.sh). One command runs at a time.
 #pragma once
+#include "buildprogress.h"
 #include "cafe_ui.h"
 #include <QObject>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QQmlEngine>
+#include <QTimer>
 #include <functional>
 
 class NandStore : public QObject {
@@ -37,6 +40,20 @@ class NandStore : public QObject {
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
     // The last build replaced a title the running Cafe had loaded, so it needs a restart to use the new build.
     Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
+    // Whether the running command compiles titles (build, rebuild or import), and how far it is.
+    Q_PROPERTY(bool compiling READ compiling NOTIFY changed)
+    // The progress popup was hidden, so the build runs on in the background, until the command ends.
+    Q_PROPERTY(bool progressHidden READ progressHidden NOTIFY changed)
+    // cancel() was called and the command has not ended yet.
+    Q_PROPERTY(bool canceling READ canceling NOTIFY changed)
+    Q_PROPERTY(QString progressTitle READ progressTitle NOTIFY progressChanged)
+    Q_PROPERTY(QString progressDetail READ progressDetail NOTIFY progressChanged)
+    // "Step 3 of 17" for a build of several titles, or empty.
+    Q_PROPERTY(QString progressStep READ progressStep NOTIFY progressChanged)
+    Q_PROPERTY(int progressPercent READ progressPercent NOTIFY progressChanged)
+    Q_PROPERTY(bool progressIndeterminate READ progressIndeterminate NOTIFY progressChanged)
+    // "Estimating...", "< 1 minute", "3 minutes". It changes every second while a command runs.
+    Q_PROPERTY(QString progressEta READ progressEta NOTIFY progressChanged)
 
 public:
     explicit NandStore(QObject *parent = nullptr);
@@ -67,6 +84,15 @@ public:
     QString importBlocked() const;
     QString rebuildingId() const { return building; }
     bool staleBuild() const { return stale; }
+    bool compiling() const;
+    bool progressHidden() const { return hidden; }
+    bool canceling() const { return canceled && process; }
+    QString progressTitle() const;
+    QString progressDetail() const;
+    QString progressStep() const;
+    int progressPercent() const { return progress.percent(); }
+    bool progressIndeterminate() const { return progress.indeterminate(); }
+    QString progressEta() const;
     // Called after Cafe built a title, to list it. Set by the interface.
     static inline std::function<void()> onTitlesBuilt;
     // Whether the library lists a title (id in hex), so that a build of it replaces one in use.
@@ -93,9 +119,13 @@ public:
     Q_INVOKABLE void importTitle(const QString &location);
     Q_INVOKABLE void rebuildTitle(const QString &id, const QString &name = {});
     Q_INVOKABLE void cancel();
+    Q_INVOKABLE void showProgress();
+    Q_INVOKABLE void hideProgress();
 
 signals:
     void changed();
+    // The progress of a compiling command moved, or a second passed.
+    void progressChanged();
     // A command ended, with its outcome.
     void finished(const QString &message);
 
@@ -112,8 +142,11 @@ private:
     QString building;
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
-    QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix;
-    bool initialized = false, dumped = false, success = false, canceled = false, stale = false;
+    QString root, repo, tool, setup, shell, agent, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
+    bool initialized = false, dumped = false, success = false, canceled = false, stale = false, hidden = false;
     int installed = 0;
     QProcess *process = nullptr;
+    BuildProgress progress;
+    QElapsedTimer clock;
+    QTimer ticker;
 };
