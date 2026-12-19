@@ -38,27 +38,14 @@ Column {
         return idle
     }
 
-    Column {
+    Text {
         visible: guide.showHeading
         width: parent.width
-        spacing: Theme.s1
-        bottomPadding: Theme.s2
-
-        Text {
-            width: parent.width
-            text: "Set up Cafe"
-            color: Theme.ink
-            font.pixelSize: Theme.tTitle
-            font.weight: Font.DemiBold
-            wrapMode: Text.WordWrap
-        }
-        Text {
-            width: parent.width
-            text: "Point Cafe at your Wii U dump, create the virtual NAND, build the system titles, and add any games you want to play."
-            color: Theme.muted
-            font.pixelSize: Theme.tBody
-            wrapMode: Text.WordWrap
-        }
+        bottomPadding: Theme.s1
+        text: "Set up Cafe"
+        color: Theme.ink
+        font.pixelSize: Theme.tTitle
+        font.weight: Font.DemiBold
     }
 
     component StepCard: Rectangle {
@@ -129,6 +116,7 @@ Column {
                     wrapMode: Text.WordWrap
                 }
                 Text {
+                    visible: card.detail.length > 0
                     width: parent.width
                     text: card.detail
                     color: Theme.muted
@@ -152,8 +140,8 @@ Column {
         active: guide.activeStep === 1
         detail: {
             if (NandStore.job === "pull") return guide.jobDetail("pull", "")
-            const dumpState = NandStore.hasDump ? "Dump ready (" + NandStore.dumps + ")" : "Dump missing (" + NandStore.dumps + ")"
-            const fwState = NandStore.hasFirmware ? "Firmware ready (" + NandStore.firmware + ")" : "fw-body.bin missing (" + NandStore.firmware + ")"
+            const dumpState = "Dump: " + (NandStore.hasDump ? NandStore.dumps : "Not found")
+            const fwState = "fw-body.bin: " + (NandStore.hasFirmware ? NandStore.firmware : "Not found")
             return dumpState + "\n" + fwState
         }
 
@@ -195,14 +183,16 @@ Column {
     // Step 2: Virtual NAND.
     StepCard {
         number: 2
-        title: "Create virtual NAND"
+        title: "Virtual NAND"
         done: guide.step2Done
         active: guide.activeStep === 2
         detail: NandStore.exists
-            ? "Ready at " + NandStore.path
-            : guide.jobDetail("init", NandStore.missingTools.length > 0
-                ? "Waiting: " + NandStore.missingTools
-                : "Creates the local Wii U storage and system files from your console dump")
+            ? NandStore.path
+            : guide.jobDetail("init", !NandStore.hasDump
+                ? "Needs console dump"
+                : NandStore.missingTools.length > 0
+                    ? NandStore.missingTools
+                    : NandStore.path)
 
         CafeButton {
             visible: !NandStore.exists
@@ -222,16 +212,20 @@ Column {
     // Step 3: Build initial system titles.
     StepCard {
         number: 3
-        title: "Build initial system"
+        title: "System titles"
         done: guide.step3Done
         active: guide.activeStep === 3
         detail: NandStore.built > 0
-            ? NandStore.built + (NandStore.built === 1 ? " title built and ready" : " titles built and ready")
+            ? NandStore.built + (NandStore.built === 1 ? " title built" : " titles built")
             : NandStore.restartNeeded
-                ? "System titles are built. Restart Cafe to load them into your library."
-                : guide.jobDetail("build", NandStore.buildBlocked.length > 0
-                    ? NandStore.buildBlocked
-                    : "Recompile the HOME Menu and system applets from your dump. This takes a while.")
+                ? "Restart required"
+                : guide.jobDetail("build", !NandStore.hasDump
+                    ? "Needs console dump"
+                    : !NandStore.hasFirmware
+                        ? "Needs fw-body.bin"
+                        : NandStore.buildBlocked.length > 0
+                            ? NandStore.buildBlocked
+                            : "HOME Menu and system applets")
 
         CafeButton {
             visible: NandStore.job === "build" && NandStore.progressHidden
@@ -257,12 +251,14 @@ Column {
     // Step 4: Add games or apps.
     StepCard {
         number: 4
-        title: "Add games and apps"
+        title: "Games and apps"
         done: false
         active: guide.activeStep === 4
-        detail: guide.jobDetail("import", NandStore.importBlocked.length > 0
-            ? NandStore.importBlocked
-            : "Choose a decrypted game, update or DLC folder (code, content and meta), or drop it anywhere on this window")
+        detail: guide.jobDetail("import", !NandStore.exists
+            ? "Needs virtual NAND"
+            : NandStore.importBlocked.length > 0
+                ? NandStore.importBlocked
+                : "Decrypted folders (code, content, meta) or drag and drop")
 
         CafeButton {
             visible: NandStore.job === "import" && NandStore.progressHidden
