@@ -90,6 +90,11 @@ std::vector<TitleLibrary::Entry> &TitleLibrary::entries() {
     return list;
 }
 
+std::vector<TitleLibrary *> &TitleLibrary::instances() {
+    static std::vector<TitleLibrary *> list;
+    return list;
+}
+
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
     Entry entry{id, {}, {}, {}, meta};
     QFile file(meta + "/meta.xml");
@@ -117,6 +122,7 @@ void TitleLibrary::reload() {
 }
 
 void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
+    for (TitleLibrary *model : instances()) model->beginResetModel();
     auto &list = entries();
     list.clear();
     for (uint32_t i = 0; i < count; ++i) {
@@ -128,6 +134,11 @@ void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
         list.push_back(std::move(entry));
     }
     std::ranges::sort(list, [](const Entry &a, const Entry &b) { return a.name.localeAwareCompare(b.name) < 0; });
+    for (TitleLibrary *model : instances()) {
+        model->rebuildFiltered();
+        model->endResetModel();
+        emit model->totalCountChanged();
+    }
 }
 
 bool TitleLibrary::contains(uint64_t id) {
@@ -155,15 +166,51 @@ QImage TitleLibrary::icon(uint64_t id) {
     return {};
 }
 
-TitleLibrary::TitleLibrary(QObject *parent) : QAbstractListModel(parent) {}
+TitleLibrary::TitleLibrary(QObject *parent) : QAbstractListModel(parent) {
+    instances().push_back(this);
+    rebuildFiltered();
+}
+
+TitleLibrary::~TitleLibrary() {
+    auto &list = instances();
+    list.erase(std::remove(list.begin(), list.end(), this), list.end());
+}
+
+void TitleLibrary::setFilter(const QString &value) {
+    if (value == query) return;
+    beginResetModel();
+    query = value;
+    rebuildFiltered();
+    endResetModel();
+    emit filterChanged();
+}
+
+void TitleLibrary::rebuildFiltered() {
+    visible.clear();
+    const QString needle = query.trimmed();
+    const auto &list = entries();
+    visible.reserve(list.size());
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (needle.isEmpty()) {
+            visible.push_back(i);
+            continue;
+        }
+        const Entry &entry = list[i];
+        const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
+        if (entry.name.contains(needle, Qt::CaseInsensitive)
+            || entry.code.contains(needle, Qt::CaseInsensitive)
+            || id.contains(needle, Qt::CaseInsensitive))
+            visible.push_back(i);
+    }
+}
 
 int TitleLibrary::rowCount(const QModelIndex &parent) const {
-    return parent.isValid() ? 0 : int(entries().size());
+    return parent.isValid() ? 0 : int(visible.size());
 }
 
 QVariant TitleLibrary::data(const QModelIndex &index, int role) const {
     if (index.row() < 0 || index.row() >= rowCount()) return {};
-    const Entry &entry = entries()[index.row()];
+    const Entry &entry = entries()[visible[index.row()]];
     const QString id = QStringLiteral("%1").arg(entry.id, 16, 16, QLatin1Char('0'));
     switch (role) {
     case NameRole: return entry.name;
