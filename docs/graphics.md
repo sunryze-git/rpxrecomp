@@ -494,6 +494,10 @@ Frame statistics fields:
 | `gpu_batches` | Should track `submits` |
 | `cached_pipelines` | Pipeline requests found in the recipe cache |
 | `shader_wait` | Time blocked on compilation, in milliseconds |
+| `guest` | Guest execution thread CPU time (including HLE) on Linux, in milliseconds |
+| `present` | Swapchain acquire and present call time, in milliseconds |
+| `vsync` | Time spent sleeping in the vsync thread, in milliseconds |
+| `wakes` | Number of vsync thread wakes since the previous flip |
 
 - The `gpu` samples lag submission. Average over a steady interval and check that `gpu_batches`
   tracks `submits`.
