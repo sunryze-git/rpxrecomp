@@ -353,13 +353,43 @@ sessions. Carry only a title ID and an owned archive path into startup.
 
 ### Done criteria and chunks
 
-- [ ] Device and display: pass an optional startup callback from open_vulkan
+- [x] Device and display: pass an optional startup callback from open_vulkan
   to the device after feature selection. Build with scripts/shell.sh make
   -f runtime/host.mk -j4 JOBS=4 and link the standalone display test.
-- [ ] Renderer and prewarm: consume the result once for the matching archive.
+- [x] Renderer and prewarm: consume the result once for the matching archive.
   Preserve the normal loader, cache checks and synchronous fallback. Verify
   cold, warm, corrupt, mismatched and abandoned loads using the synthetic
   Vulkan raster fixture and tests/gx2_vk_prewarm_test.py.
 - [ ] Check the final host against the baseline with reversed direct launches,
   check shutdown and device failure paths, and review the diff independently.
   UI visual parity remains manual. No change to eager session policy.
+
+### Progress and verification
+
+- c18bcfa6 added device-owned prefetch and synchronous fallback. 094f72f6
+  extended tests. Both received independent review with no blocking findings.
+- Host, raster fixture and standalone display fixture built. The prewarm suite
+  passed with warm, missing, disabled, truncated and digest-damaged caches.
+  The cache fixture consumes once and discards a title 1 job for title 2.
+  Tests abandon a job at teardown and throw during device initialization after
+  starting a load. Both display_test and display_test stop passed with zero
+  Vulkan validation warnings or errors. No Windows, non-x86 or UI visual checks.
+- Local logs and commands are in `~/.local/state/rpxrecomp/fsa-9774/impl/`
+  (check.sh, final.log, synthetic.sh, bench.inc and synthetic.log).
+  An external fixture linked the final Vulkan test objects and loaded 32
+  synthetic recipes with 60 MiB of stage data. Four reversed pairs measured
+  from open_vulkan to both device and archive readiness. Serial mean was
+  691.949 ms, parallel 465.126 ms. All eight launches passed payload and
+  hash-presence checks. The fixture did not submit synthetic shaders to Vulkan.
+  This measures overlap, not first frame or gameplay speed.
+
+### Friction and remaining checks
+
+- The first build worker did not retain logs. The logged rerun hit a compiler
+  scratch quota under /tmp. Setting TMPDIR on the workspace disk fixed it.
+- The old ABI 4 benchmark worktree was gone. The title runner stopped before
+  launch, and the other installed benchmark bundles checked were ABI 3.
+  The final host first-flip comparison remains open. Earlier title results
+  are prototype measurements only.
+- A mismatched job can take time to join before fallback. Check portability
+  of atomic shared pointers on older C++20 toolchains when testing other hosts.
