@@ -344,3 +344,22 @@ follows from timed sampling. No production code was retained.
 
 An analysis pass reached a new run directory before stats.json existed.
 The extractor now skips incomplete launches and check.py requires all 16.
+
+## Implementation: on-demand archive prefetch
+
+Goal: overlap recipe loading with driver cache creation when a renderer
+requests a new device. Preserve lazy session creation and pre-existing UI
+sessions. Carry only a title ID and an owned archive path into startup.
+
+### Done criteria and chunks
+
+- [ ] Device and display: pass an optional startup callback from open_vulkan
+  to the device after feature selection. Build with scripts/shell.sh make
+  -f runtime/host.mk -j4 JOBS=4 and link the standalone display test.
+- [ ] Renderer and prewarm: consume the result once for the matching archive.
+  Preserve the normal loader, cache checks and synchronous fallback. Verify
+  cold, warm, corrupt, mismatched and abandoned loads using the synthetic
+  Vulkan raster fixture and tests/gx2_vk_prewarm_test.py.
+- [ ] Check the final host against the baseline with reversed direct launches,
+  check shutdown and device failure paths, and review the diff independently.
+  UI visual parity remains manual. No change to eager session policy.
