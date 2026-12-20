@@ -4,6 +4,9 @@
 #include "runtime.h"
 #include <cassert>
 #include <dirent.h>
+#ifdef PPC_FIBERS
+#include <execinfo.h>
+#endif
 #include <sys/mman.h>
 
 inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
@@ -332,6 +335,9 @@ extern "C" void fiber_test_callback(PPCContext *c) {
 }
 
 static void stress_entry(PPCContext *c) {
+    void *frames[32];
+    int depth = backtrace(frames, 32);
+    assert(depth > 0 && depth < 32);
     current_fiber()->socket_error = c->fpscr;
     for (unsigned i = 0; i < 10000; ++i) {
         c->r[1] = 0x10000;

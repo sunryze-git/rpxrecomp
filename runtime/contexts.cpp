@@ -263,7 +263,10 @@ bool fibers_enabled() {
 }
 
 [[noreturn]] __attribute__((naked)) void enter_stack(void *, Vehicle *, void (*)(Vehicle *)) {
-    __asm__("mov %rdi,%rsp; mov %rsi,%rdi; call *%rdx; ud2");
+    // Terminate both frame-pointer and DWARF walks inside the mapping. There
+    // is no caller on this stack, even when the crash reporter unwinds it.
+    __asm__("mov %rdi,%rsp; xor %ebp,%ebp; push %rbp; push %rbp;"
+            "mov %rsi,%rdi; call *%rdx; ud2");
 }
 
 [[noreturn]] void activate(Vehicle *v) {
