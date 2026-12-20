@@ -1607,7 +1607,11 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                 const bool begin = address < 8 || !open_queries.contains(address - 8);
                 const bool async = queue_occlusion && completed_work && submit_work;
                 const bool after_clear = async && pending_query_clear(address,begin);
-                if (!after_clear && wait_for_writeback(address,8)) return Result::Waiting;
+                if (!after_clear) {
+                    // Begin and end counters are interleaved. Only wait for the slots we overwrite.
+                    for (unsigned rb = 0; rb < kRenderBackends; ++rb)
+                        if (wait_for_writeback(address + 16*rb,8)) return Result::Waiting;
+                }
                 auto apply_immediate = [&](uint64_t sample) {
                     publish_completed_writes();
                     {

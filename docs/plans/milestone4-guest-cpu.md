@@ -538,3 +538,15 @@ pairs by means of 0.226 and 0.231 ms/frame. Mean submits fell from 12.33
 to 4.17 and 12.67 to 4.08. GPU differences were below 0.004 ms. The median
 frame interval barely changed. These are not independent trials or a
 measurement of ABI 4 gameplay.
+
+### Review follow-up
+
+The independent review passed both changes, confirmed six-layer copies
+under GDB and reproduced a pre-existing hazard. The fallback waited only
+for the first backend's eight bytes. A lone clear of the second backend
+could still overwrite the immediate result. The new test failed at the
+missing wait. Check each backend's slot separately to preserve the gap
+between begin and end counters. The partial-clear and HINT_WAIT cases
+passed in both tracker modes. Friction: the first result check used the
+big-endian load helper for an unswapped sample. It now reads the same
+native 64-bit value as the full-clear test.

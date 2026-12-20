@@ -1395,6 +1395,21 @@ void ordered_occlusion_clears() {
     assert(cp.run(20) == Result::Waiting && submitted == 2);
     completed = submitted;
     assert(cp.run(20) == Result::Idle);
+    // HINT_WAIT must resolve the new query and use its nonzero delta to skip this draw.
+    samples = 5;
+    submit(cp,{0xC0033D00,0xA00,0,0,0, 0xC0033D00,0xA08,0,0,0,
+               0xC0033D00,0xA10,0,0,0, 0xC0033D00,0xA18,0,0,0,
+               0xC0024600,0x115,0xA00,0, 0xC0024600,0x115,0xA08,0,
+               0xC0012000,0xA00,0x11000, 0xC0012D00,3,2});
+    assert(cp.run(20) == Result::Idle && submitted == 3 && completed == 3 && cp.draws == 1);
+    // A lone clear of the second backend must finish before the immediate sample writes it.
+    submit(cp,{0xC0033D00,0xB10,0,0,0, 0xC0024600,0x115,0xB00,0});
+    assert(cp.run(20) == Result::Waiting && submitted == 4);
+    completed = submitted;
+    assert(cp.run(20) == Result::Idle);
+    uint64_t second;
+    memcpy(&second,ram+0xB10,8);
+    assert(second == (1ull << 63));
 }
 void idle_load() {
     static unsigned waits;
