@@ -231,3 +231,167 @@ Reversing launch order gave 3.614 ms/frame for LLVM and 3.692 for GCC.
 The two-run means were 3.644 and 3.659 respectively. The result changed
 direction with run order. Treat this as runtime parity at spike precision,
 with no demonstrated repeatable win over GCC or the original 3.604 target.
+
+## FP provenance, range guards and acyclic leaf calls
+
+The FP path carries lane 0 and lane 1 separately. Local consumers use SSA values.
+A backwards pass marks definitions that a later write replaces in the same
+block. Those definitions need no context write. A join, call, interrupt edge or
+context helper ends the proof. Rounding produces both a double and the original
+float, so stfs can bitcast the float directly. An lfs retains its raw i32 for
+stfs and exact widening. Only arithmetic and comparisons can consume a bare
+fpext. Raw reads and escaping lanes still use the signaling-NaN-preserving path.
+
+The fixture covers all four rounding modes with NI clear and set, positive and
+negative zero, denormals, infinities and both kinds of NaN. Neither a general
+double nor an arbitrary signaling NaN is assumed safe to narrow with fptrunc.
+A first pass deferred all lane writes, causing 992 stack references in 022702E4.
+Writing escaping results earlier and limiting promotion reduced that pressure.
+
+For D-form stores the generated code shares a range predicate until the base is
+written or control flow invalidates it. A stack update keeps its original store
+check. The first following stack store tests the updated r1 against the gather
+window extended by 128 KiB on each side. Near the band the cold path preserves
+the original behavior, including gather writes. No host mapping restriction or
+abort is needed. Other bases also exclude the bottom 32 KiB so a negative offset
+cannot wrap to the per-core page. The proof is block-local and stops even at a
+constant addi to the base. Sharing the predicate does not guarantee that LLVM
+merges every branch. In the Settings IR, 140,029 stack stores moved to the
+checked cold path. The corresponding count of unsigned high comparisons fell
+from 306,250 to 113,466 before broadening call specialization.
+
+The internal fastcc experiment accepts forward branches, conditional returns,
+scalar and paired FP, and mixed result types in acyclic leaves of up to 24
+instructions. It reserves two integer arguments for context and memory, permits
+four more integer and four FP arguments and returns at most two scalars. A
+conditional definition takes its old value as an input. Larger functions still
+use the existing ABI. A three-output synthetic callee tests the fallback, since
+the original two-output compare-and-load fixture now qualifies for fastcc.
+
+### Isolated 022702E4 diagnostics
+
+| Variant | IR widen | IR cut | Double stores in IR | Static calls | Stack refs |
+|---|---:|---:|---:|---:|---:|
+| Previous LLVM | 192 | 79 | 719 | 379 | 24 |
+| Local FP facts, three promoted lanes | 113 | 4 | 478 | 228 | 590 |
+| Shared guards, one promoted lane | 113 | 4 | 434 | 228 | 324 |
+
+An offline non-shipping compile of the last variant replaced the body's
+constrained add, subtract, multiply, FMA and FP conversions with ordinary LLVM
+operations. The main symbol went from 8,924 to 8,813 static instructions and
+324 to 308 stack references. This is a code-size diagnostic only. It does not
+establish a runtime benefit or that callees preserve the rounding mode. The
+executable measurements keep dynamic rounding and disabled contraction.
+
+In the linked Settings symbol, cold_nan calls fell from 191 to 107 and
+cold_cut from 73 to 6. LLVM retained 75 direct gather sites and 25 calls to
+the checked stack helper. The extra stack references include spills on cold
+paths. Static references include loads and stores and do not measure executed
+spills. In direct_0229AAB4 the counts stayed at 40 calls and six stack
+references, with five of the 12 gather sites now calling the stack helper.
+
+Settings has 5,258 specialized sites, up from 5,042. Of these, 69 use FP and
+133 contain a conditional branch to a guest label. The remaining 93,079
+two-pointer direct sites still exchange registers through the context.
+The expanded signatures cover too few calls to transform the overall result.
+
+A separate instrumented rebuild of the C objects counted gather calls by
+originating module. Only GX2 recorded any during the short launches, including
+startup. Settings recorded 19,698,912, Menu 34,257,456, MK8 16,868,072 and
+Splatoon 13,188,392. These totals are workload observations. Other modules
+retain full gather semantics.
+
+### Four-title build comparison
+
+Clean bundle builds used 12 jobs, O2, x86-64-v3 and disabled ccache. The
+Settings GCC baseline is the earlier build on the same machine. Times exclude
+generation. RSS is the maximum child value in KiB, not total parallel memory.
+The separate instrumented launches overlapped some builds, so these single
+build times are approximate. Timed frame samples ran without concurrent builds.
+
+| Title | LLVM functions / total | GCC s | LLVM s | GCC RSS | LLVM RSS | GCC .text bytes | LLVM .text bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Settings | 66,740 / 71,113 | 206.242 | 85.731 | 490,520 | 273,104 | 109,968,705 | 92,961,180 |
+| Menu | 79,765 / 84,916 | 271.147 | 120.921 | 505,880 | 287,992 | 128,980,721 | 109,010,332 |
+| MK8 | 86,111 / 93,009 | 381.742 | 133.156 | 673,328 | 358,476 | 179,507,665 | 159,894,060 |
+| Splatoon | 105,574 / 116,435 | 504.252 | 137.226 | 607,712 | 409,720 | 195,055,521 | 168,877,580 |
+
+### Quick frame and profile results
+
+Each pair ran GCC then LLVM, then in reverse order. Settings and Menu used
+12 seconds with five excluded. Games used 18 seconds with nine excluded.
+These are short startup scenes with a concurrent desktop VR workload.
+Compare within pairs. GCC Settings itself moved well above the earlier
+3.659 ms/frame, and some wall intervals exceeded the vsync target.
+
+| Title | GCC guest ms/frame | LLVM guest ms/frame | Mean LLVM change | Entry | GCC cycles | LLVM cycles |
+|---|---:|---:|---:|---|---:|---:|
+| Settings | 4.762, 4.769 | 4.670, 4.610 | -2.6% | 0229AAB4 | 10.40% | 9.89% |
+| Settings | | | | 022702E4 | 4.47% | 4.94% |
+| Menu | 6.918, 7.134 | 6.799, 6.768 | -3.5% | 0244F5D0 | 4.98% | 4.80% |
+| MK8 | 4.076, 3.628 | 3.958, 3.708 | -0.5% | 02680F98 | 5.39% | 5.64% |
+| Splatoon | 11.738, 11.089 | 12.489, 12.067 | +7.6% | 02829C54 | 1.82% | 1.77% |
+| Splatoon | | | | 02C52CCC | 1.19% | 1.84% |
+
+Separate perf runs sampled user cycles at 2,999 Hz after the loading window.
+Shares are for the main symbol, including direct entries where applicable.
+MK8 changed direction on the retry. Splatoon was slower on both runs even
+though both delivered 33.333 ms wall intervals. The 022702E4 gap persists.
+
+A separate sequential Settings comparison measured previous LLVM at 4.412,
+local FP facts at 4.150, shared guards with one promoted lane at 4.099 and
+the final call specialization at 4.212 guest ms/frame. The corresponding
+.text sizes were 95,885,756, 96,248,380, 92,925,804 and 92,961,180 bytes.
+This is one sample per variant with 19.2 to 19.9 ms wall intervals.
+The guard variant also changes promotion pressure, so this cannot isolate
+the guard benefit. The extra specialized calls showed no clear speedup.
+
+Both C and mixed differential runs passed 16,764 checks. The mixed suite
+entered LLVM for 9,220 checks across 147 of 280 functions. The remaining
+7,544 checks entered C. The x86-64-v3 mixed run and the edge fixture passed.
+
+### ThinLTO spike
+
+For the mixed bundle, compile with clang, OPT=-O2 -flto=thin and link with
+lld, -march=x86-64-v3 -flto=thin -Wl,--thinlto-jobs=12. Both the C objects
+and textual IR participate. The normal build defaults are unchanged.
+The first attempt omitted the link architecture. That introduced 57 libm
+FMA calls in 022702E4. Supplying the target at link time removed those calls
+and gave 227 static calls and 324 stack references for that function.
+
+The following is a fresh back-to-back comparison, with both launch orders
+for Settings and one GCC, LLVM, ThinLTO sequence for each other title.
+The last column shows ThinLTO user-cycle shares for the same entries above.
+
+| Title | ThinLTO s | RSS KiB | .text bytes | GCC guest ms | LLVM guest ms | ThinLTO guest ms | ThinLTO cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Settings | 103.679 | 1,919,392 | 93,893,482 | 4.396, 4.487 | 4.489, 4.322 | 4.216, 4.249 | 9.68%, 4.10% |
+| Menu | 128.490 | 2,124,684 | 110,112,522 | 6.383 | 6.384 | 6.181 | 5.69% |
+| MK8 | 171.271 | 2,894,728 | 161,774,794 | 3.712 | 3.730 | 3.885 | 5.05% |
+| Splatoon | 186.953 | 3,085,576 | 172,394,730 | 10.904 | 10.993 | 11.575 | 1.80%, 1.77% |
+
+The mixed ThinLTO x86-64-v3 executable passed all 16,764 differential checks.
+ThinLTO improved Settings guest time by 4.7% versus GCC in this comparison
+and won the Menu sample. It lost both game samples and used about seven times
+the ordinary LLVM peak child memory on Settings. Keep it experimental.
+Ordinary LLVM builds were 2.24 to 3.67 times faster than GCC, with smaller
+text on all four titles. The current evidence supports faster iteration.
+There is no consistent runtime lead across titles. A useful next measurement
+is executed spills and context traffic in Splatoon 02C52CCC and Settings
+022702E4 under stable desktop load.
+
+### Friction
+
+Editing the scratch benchmark driver during the MK8 build interrupted the next
+launch. The completed MK8 measurement was intact. Splatoon was launched again
+after checking the driver. The original two-output ABI assertion was superseded
+by the broader specialization and was updated to exercise both paths.
+
+The first Splatoon probe failed because a local high-FPS mod expected a hook
+absent from the benchmark bundle. Removing mods from the disposable NAND copy
+allowed the unmodified title to launch. All timed comparisons used that copy.
+
+One reverse-order MK8 GCC launch exited 139 on an unmapped guest read at
+address zero before the sample window. Its cause is unresolved. The table
+uses the full replacement pair. The first ThinLTO build also needed an
+explicit CPU target at link time as described above.
