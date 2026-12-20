@@ -104,6 +104,27 @@ Local artifacts (outside git) are in
 See bench.patch, run.log, raw.csv and analysis.py. The build omits FSA
 device registration to isolate the transfer and does not change repo sources.
 
+### Independent repeats after review
+
+The first five rounds shared one process. Run `bash repeats/run.sh` from
+the artifact directory for five fresh processes with independent temporary
+files, then `python3 check_repeats.py`. All five exited 0 with empty stderr,
+5000 trials each. No acquisition preceded transfer return in any locked case.
+Each process alternated the same five rounds. The zero-byte control calls
+transfer with count and position flags cleared, so it performs no file I/O.
+
+| Case | Transfer median / p95 (µs) | Hold median / p95 (µs) | Wait median / p95 (µs) |
+| --- | ---: | ---: | ---: |
+| Free | n/a | n/a | 0.020 / 0.031 |
+| Zero bytes | 0.040 / 0.041 | 0.060 / 0.061 | 0.040 / 0.051 |
+| Warm 64 KiB | 4.759 / 6.844 | 4.779 / 6.864 | 7.083 / 9.898 |
+| Warm 1 MiB | 107.836 / 130.058 | 107.856 / 130.078 | 109.564 / 132.543 |
+| 64 KiB with delay | 2064.240 / 2068.348 | 2064.260 / 2068.368 | 2066.945 / 2072.616 |
+
+Per-process median wait ranged from 6.803 to 7.364 µs for warm 64 KiB
+and 108.392 to 111.447 µs for warm 1 MiB. The review reproduced the initial
+summary from raw data and ran a 125-sample smoke check before these repeats.
+
 ## Friction
 
 - The earlier contexts_test executable was absent at the guessed tests/ path.
@@ -114,6 +135,9 @@ device registration to isolate the transfer and does not change repo sources.
   contender too late. The replacement used the runtime and recorded overlap.
 - Including contexts_test.cpp emitted warnings about unnamed namespace linkage
   and the unused renamed main. The probe calls neither that main nor its stress test.
+
+- The first review launch selected the wrong provider. Explicitly selecting
+  Claude resolved it. The local build script assumes this worktree path.
 
 ## Later
 
