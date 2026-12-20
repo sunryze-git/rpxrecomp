@@ -763,3 +763,13 @@ check-conformance:
 	$(if $(CONFORMANCE_VTX),python3 conformance/compare_vtx.py $(BUILD)/conformance/suites $(CONFORMANCE_RESULTS) \
 		$(BUILD)/conformance/host $(CONFORMANCE_VTX_REPORT) $(foreach s,$(CONFORMANCE_VTX),--suite $(s)) \
 		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)
+
+.PHONY: check-ppc-diff-llvm
+check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
+	mkdir -p $(BUILD)
+	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $(BUILD)/mixed.c $(BUILD)/mixed.ll
+	clang -O2 -x ir -c $(BUILD)/mixed.ll -o $(BUILD)/mixed_ir.o
+	$(CC) $(FLAGS_NEW) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c $(BUILD)/mixed.c -o $(BUILD)/mixed.o
+	$(CC) -o $(BUILD)/ppc_diff_llvm $< $(BUILD)/mixed.o $(BUILD)/mixed_ir.o -lm
+	$(BUILD)/ppc_diff_llvm
+	cargo test --quiet --manifest-path ../Cargo.toml --lib llvm_edges -- --ignored

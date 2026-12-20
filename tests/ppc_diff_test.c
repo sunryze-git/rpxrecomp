@@ -1274,6 +1274,7 @@ static void init_context(PPCContext *c, uint32_t iter, uint32_t flags) {
     }
 }
 
+static unsigned long llvm_checks;
 static unsigned long run_standard_cases(void) {
     unsigned long checks = 0;
     for (uint32_t i = 0; i < g_diff_case_count; i++) {
@@ -1312,6 +1313,7 @@ static unsigned long run_standard_cases(void) {
                                 dc->flags)) {
                 exit(1);
             }
+            llvm_checks += dc->llvm;
             checks++;
         }
     }
@@ -1481,6 +1483,9 @@ int main(void) {
     unsigned long std_checks = run_standard_cases();
     unsigned long jmp_checks = run_setjmp_cases();
     unsigned long res_checks = run_reservation_interleaving();
+    if (g_diff_llvm_reserve) llvm_checks += res_checks;
+    if (llvm_checks) printf("LLVM entry checks %lu, C entry checks %lu\n", llvm_checks,
+                            std_checks + jmp_checks + res_checks - llvm_checks);
     printf("ppc_diff_test: PASS (%u cases, %lu checks: %lu standard, %lu setjmp, %lu reserve-interleave)\n",
            g_diff_case_count, std_checks + jmp_checks + res_checks,
            std_checks, jmp_checks, res_checks);

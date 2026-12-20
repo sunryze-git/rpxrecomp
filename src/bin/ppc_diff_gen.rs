@@ -956,7 +956,9 @@ fn build_all_cases() -> Builder {
     b
 }
 
-fn generate() -> String {
+fn generate(mut llvm: Option<&mut String>) -> String {
+    let mut total = 0;
+    let mut lowered = std::collections::BTreeSet::new();
     let builder = build_all_cases();
     let lwarx_entry = 0x00F0_0000u32;
     let stwcx_entry = 0x00F0_1000u32;
@@ -985,6 +987,9 @@ fn generate() -> String {
     out.push_str("void ppc_unsupported(PPCContext *c, uint32_t addr, uint32_t w) { (void)c; fprintf(stderr, \"unsupported 0x%08x: 0x%08x\\n\", addr, w); abort(); }\n");
     out.push_str("void ppc_bad_branch(PPCContext *c, uint32_t addr, uint32_t t) { (void)c; fprintf(stderr, \"bad branch 0x%08x -> 0x%08x\\n\", addr, t); abort(); }\n\n");
 
+    if llvm.is_some() {
+        out.push_str("#include \"llvm_bridge.h\"\n");
+    }
     let mut decls = String::new();
     let mut bodies = String::new();
 
@@ -993,7 +998,9 @@ fn generate() -> String {
         if case.name == "exception_return" {
             rpx.landing_pads.insert(case.entry + 4, case.entry + 0x10);
         }
-        let (entries, code) = emit::emit_program(&rpx);
+        let (entries, code, native) = emit::emit_mixed(&rpx, llvm.as_deref_mut());
+        total += entries.len();
+        lowered.extend(native);
         assert!(
             entries.contains(&case.entry),
             "entry {:08x} missing for case {}",
@@ -1001,7 +1008,8 @@ fn generate() -> String {
             case.name
         );
         for entry in entries {
-            writeln!(decls, "static void fn_{entry:08X}(PPCContext *c);").unwrap();
+            let scope = if lowered.contains(&entry) { "" } else { "static " };
+            writeln!(decls, "{scope}void fn_{entry:08X}(PPCContext *c);").unwrap();
         }
         // Make emitted functions static to keep symbols clean inside the test binary.
         bodies.push_str(&code.replace("void fn_", "static void fn_"));
@@ -1013,13 +1021,21 @@ fn generate() -> String {
         (stw_entry, &stw_words[..]),
     ] {
         let rpx = Rpx::from_code(entry, entry, words);
-        let (entries, code) = emit::emit_program(&rpx);
+        let (entries, code, native) = emit::emit_mixed(&rpx, llvm.as_deref_mut());
+        total += entries.len();
+        lowered.extend(native);
         for e in entries {
-            writeln!(decls, "static void fn_{e:08X}(PPCContext *c);").unwrap();
+            let scope = if lowered.contains(&e) { "" } else { "static " };
+            writeln!(decls, "{scope}void fn_{e:08X}(PPCContext *c);").unwrap();
         }
         bodies.push_str(&code.replace("void fn_", "static void fn_"));
     }
 
+    if llvm.is_some() {
+        assert!([lwarx_entry, stwcx_entry, stw_entry].iter().all(|e| lowered.contains(e)));
+        eprintln!("LLVM functions {}/{total}, C functions {}", lowered.len(), total - lowered.len());
+    }
+    writeln!(out, "const int g_diff_llvm_reserve = {};", llvm.is_some() as u8).unwrap();
     out.push_str(&decls);
     out.push('\n');
     out.push_str(&bodies);
@@ -1039,14 +1055,14 @@ fn generate() -> String {
     for (idx, case) in builder.cases.iter().enumerate() {
         writeln!(
             out,
-            "    {{\"{}\", \"{}\", fn_{:08X}, 0x{:08X}u, 0x{:08X}u, case_words_{idx}, {}u, {}u}},",
+            "    {{\"{}\", \"{}\", fn_{:08X}, 0x{:08X}u, 0x{:08X}u, case_words_{idx}, {}u, {}u, {}u}},",
             case.name,
             case.family,
             case.entry,
             case.entry,
             case.base,
             case.words.len(),
-            case.flags
+            case.flags, lowered.contains(&case.entry) as u8
         )
         .unwrap();
     }
@@ -1088,10 +1104,15 @@ fn generate() -> String {
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(output) = args.next() else {
-        eprintln!("usage: ppc_diff_gen <output.c>");
+        eprintln!("usage: ppc_diff_gen <output.c> [output.ll]");
         return ExitCode::FAILURE;
     };
-    let source = generate();
+    let path = args.next();
+    let mut ir = String::from(rpxrecomp::emit_llvm::HEADER);
+    let source = generate(path.as_ref().map(|_| &mut ir));
+    if let Some(path) = path {
+        fs::write(path, ir).expect("write LLVM module");
+    }
     if let Err(err) = fs::write(&output, source) {
         eprintln!("write {output}: {err}");
         return ExitCode::FAILURE;

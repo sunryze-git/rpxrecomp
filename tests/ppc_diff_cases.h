@@ -27,6 +27,7 @@ typedef struct {
     const uint32_t *words;
     uint32_t word_count;
     uint32_t flags;
+    uint32_t llvm;
 } DiffCase;
 
 extern const DiffCase g_diff_cases[];
@@ -42,3 +43,5 @@ extern const uint32_t g_diff_stw_words[];
 extern const uint32_t g_diff_lwarx_entry;
 extern const uint32_t g_diff_stwcx_entry;
 extern const uint32_t g_diff_stw_entry;
+
+extern const int g_diff_llvm_reserve;
