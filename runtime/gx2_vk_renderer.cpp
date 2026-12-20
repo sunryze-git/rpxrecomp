@@ -1,3 +1,4 @@
+#include "frame_timeline.h"
 #include "gx2_vk_raster.h"
 #include "gx2_frame_stats.h"
 #include "gx2_vk_debug.h"
@@ -109,7 +110,8 @@ class Renderer final : public Backend {
     std::optional<Bucket> bucket;
     bool shutdown_drained{};
     uint32_t frame{}, draws{};
-    const bool stats = std::getenv("RECOMP_LATTE_FRAME_STATS");
+    const bool stats = frame_timeline::enabled;
+    uint64_t last_guest_cpu{};
     uint64_t draw_ns{}, last_swap_cpu{};
     std::thread::id last_swap_tid{};
     static uint64_t thread_time() {
@@ -517,8 +519,10 @@ public:
                                counts.stages, counts.pipelines, counts.deferred,
                                activity.upload_bytes, activity.readback_bytes, counts.cached,
                                uint64_t(activity.gpu_ms * 1e6));
-        if (stats)
-            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f", frame, draws,
+        if (stats) {
+            const auto guest = frame_timeline::Guest::total();
+            const auto present = frame_timeline::present_ns.exchange(0, std::memory_order_relaxed);
+            log_line("Latte frame %u draws=%u interval=%.3f cpu=%.3f draw=%.3f gpu=%.3f programs=%llu pipelines=%llu stages=%llu pending=0 deferred=%llu flushes=%llu flush=%.3f submits=%llu submit=%.3f wait=%.3f readback=%.3f upload_bytes=%llu readback_bytes=%llu invalidates=%llu invalidate_ms=%.3f hashed_bytes=%llu invalidate_bytes=%llu invalidate_scans=%llu watch_bytes=%llu baseline_bytes=%llu gpu_batches=%llu cached_pipelines=%llu shader_wait=%.3f guest=%.3f present=%.3f vsync=%.3f wakes=%llu", frame, draws,
                      last_flip ? (now - last_flip) / 1e6 : 0., frame_cpu_ns / 1e6, draw_ns / 1e6,
                      activity.gpu_ms,
                      (unsigned long long)counts.programs,(unsigned long long)counts.pipelines,
@@ -531,7 +535,11 @@ public:
                      (unsigned long long)invalidates.requested_bytes,(unsigned long long)invalidates.scans,
                      (unsigned long long)invalidates.watch_bytes,(unsigned long long)invalidates.baseline_bytes,
                      (unsigned long long)activity.gpu_batches,(unsigned long long)counts.cached,
-                     counts.shader_wait_ns / 1e6);
+                     counts.shader_wait_ns / 1e6, (guest - last_guest_cpu) / 1e6, present / 1e6,
+                     frame_timeline::vsync_ns.exchange(0, std::memory_order_relaxed) / 1e6,
+                     (unsigned long long)frame_timeline::wakes.exchange(0, std::memory_order_relaxed));
+            last_guest_cpu = guest;
+        }
         last_flip = now;
         if (!shots.empty() && frame == shots.front()) {
             shots.pop_front();

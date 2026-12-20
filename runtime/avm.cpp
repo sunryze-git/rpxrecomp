@@ -2,6 +2,7 @@
 // callbacks of programs that present without GX2. Changes last for the run. dmae is a separate
 // library; its functions are here too.
 #include "avm.h"
+#include "frame_timeline.h"
 #include "kernel.h"
 #include "latte_render.h"
 #include "runtime.h"
@@ -115,6 +116,8 @@ void vsync_thread(PPCContext *c) {
     auto next = std::chrono::steady_clock::now();
     uint64_t pause_gen = guest_pause_generation();
     for (;;) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = frame_timeline::enabled ? Clock::now() : Clock::time_point{};
         if (guest_clock::enabled()) {
             system_thread_sleep(c, std::chrono::nanoseconds(guest_clock::vsync_sleep_ns()));
         } else {
@@ -122,6 +125,11 @@ void vsync_thread(PPCContext *c) {
             auto period = std::chrono::nanoseconds(guest_clock::vsync_period_ns());
             next = std::max(next + period, now);
             system_thread_sleep(c, next - now);
+        }
+        if (frame_timeline::enabled) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+            frame_timeline::vsync_ns.fetch_add(ns.count(), std::memory_order_relaxed);
+            frame_timeline::wakes.fetch_add(1, std::memory_order_relaxed);
         }
         if (current_process().exiting || guest_is_paused()) {
             sched_enter();

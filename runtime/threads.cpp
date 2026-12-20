@@ -1,5 +1,6 @@
 // Guest threads and the coreinit synchronization primitives.
 #include "display.h"
+#include "frame_timeline.h"
 #include "gx2.h"
 #include "kernel.h"
 #include "platform.h"
@@ -260,6 +261,7 @@ void finish_thread(GuestThread *thread) {
 }
 
 void *thread_main(void *arg) {
+    [[maybe_unused]] frame_timeline::Guest guest_timer;
     GuestThread *thread = (GuestThread *)arg;
     tls_thread = thread;
     ProcessScope scope(thread->process);
@@ -422,6 +424,7 @@ uint64_t next_period(uint64_t start, uint64_t period, uint64_t now) {
 
 // Runs due alarm callbacks. Alarms fire on their own guest thread.
 void *alarm_main(void *arg) {
+    [[maybe_unused]] frame_timeline::Guest guest_timer;
     GuestThread *thread = (GuestThread *)arg;
     tls_thread = thread;
     ProcessScope scope(thread->process);
@@ -572,6 +575,7 @@ struct SystemThreadStart {
     void (*body)(PPCContext *);
 };
 void *system_thread_main(void *arg) {
+    [[maybe_unused]] frame_timeline::Guest guest_timer;
     std::unique_ptr<SystemThreadStart> start((SystemThreadStart *)arg);
     tls_thread = start->thread;
     ProcessScope scope(start->thread->process);

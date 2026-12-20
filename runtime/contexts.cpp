@@ -12,6 +12,7 @@
 //
 // Frames that a _longjmp skips belong to generated code or to the functions here, which hold no
 // objects with destructors across a call that can jump.
+#include "frame_timeline.h"
 #include "ios.h"
 #include "kernel.h"
 #include "runtime.h"
@@ -234,6 +235,7 @@ Vehicle *self(const char *what) {
 }
 
 void *vehicle_main(void *arg) {
+    [[maybe_unused]] frame_timeline::Guest guest_timer;
     Vehicle *v = (Vehicle *)arg;
     tls_vehicle = v;
     ProcessScope::enter(v->process);

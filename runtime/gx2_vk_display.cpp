@@ -1,5 +1,7 @@
+#include "frame_timeline.h"
 #include "gx2_vk_display.h"
 #include "runtime.h"
+#include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
 #include <bit>
@@ -599,7 +601,9 @@ bool Display::present() {
     if (recreate || !current) return false;
     auto acquired = recorder.acquire_semaphore();
     uint32_t index;
+    const auto acquire_start = frame_timeline::enabled ? SDL_GetTicksNS() : 0;
     VkResult r = vkAcquireNextImageKHR(device.logical(), current->handle, 100'000'000, acquired, {}, &index);
+    if (frame_timeline::enabled) frame_timeline::present_ns.fetch_add(SDL_GetTicksNS() - acquire_start, std::memory_order_relaxed);
     if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return false; }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return false; }
@@ -647,7 +651,9 @@ bool Display::present() {
     pi.swapchainCount = 1;
     pi.pSwapchains = &current->handle;
     pi.pImageIndices = &index;
+    const auto present_start = frame_timeline::enabled ? SDL_GetTicksNS() : 0;
     r = device.present(pi);
+    if (frame_timeline::enabled) frame_timeline::present_ns.fetch_add(SDL_GetTicksNS() - present_start, std::memory_order_relaxed);
     t.pending = t.fence && enqueued(r);
     if (r == VK_ERROR_SURFACE_LOST_KHR) { restore_surface(); return false; }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { recreate = true; return false; }
