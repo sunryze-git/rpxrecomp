@@ -338,7 +338,7 @@ $(BUILD)/test_mod_plugin.so: mods_test.cpp ../runtime/recomp_mod_abi.h ../runtim
 	$(CC) -std=gnu11 -Wall -isystem ../runtime -x c -DTEST_MOD_PLUGIN -fPIC -shared -o $@ $<
 
 MOD_SOURCES := ../runtime/mods.cpp ../runtime/platform_posix.cpp
-MOD_HEADERS := ../runtime/mods.h ../runtime/recomp_mod_abi.h ../runtime/recomp_abi.h ../runtime/clock.h ../runtime/platform.h
+MOD_HEADERS := ../runtime/bundle_status.h ../runtime/mods.h ../runtime/recomp_mod_abi.h ../runtime/recomp_abi.h ../runtime/clock.h ../runtime/platform.h
 $(BUILD)/mods_test: mods_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) $(BUILD)/test_mod_plugin.so
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ mods_test.cpp $(MOD_SOURCES) -lpthread -ldl

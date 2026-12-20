@@ -1,5 +1,6 @@
 #include "nandstore.h"
 #include "../runtime/mods.h"
+#include "../runtime/bundle_status.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -151,6 +152,20 @@ QString NandStore::progressStep() const {
 
 QString NandStore::progressEta() const {
     return QString::fromStdString(BuildProgress::describe(progress.remaining(clock.elapsed())));
+}
+
+QString NandStore::staleBundle() const {
+    const QDir bundles(qEnvironmentVariable("RECOMP_BUNDLES", output_directory() + "/bundles"));
+    QStringList dirs{qEnvironmentVariable("RECOMP_ROOT", output_directory() + "/root")};
+    for (const auto &name : bundles.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        dirs << bundles.filePath(name);
+    for (const auto &dir : dirs) {
+        for (const auto &file : QDir(dir).entryInfoList({"*.so"}, QDir::Files)) {
+            auto reason = bundle_status(file.absoluteFilePath().toStdString());
+            if (!reason.empty()) return QString::fromStdString(reason);
+        }
+    }
+    return {};
 }
 
 int NandStore::built() const { return int(host->title_count); }

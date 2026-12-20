@@ -1,5 +1,6 @@
 // Guest memory, import binding, diagnostics and process startup.
 #include "avm.h"
+#include "bundle_status.h"
 #include "display.h"
 #include "fs.h"
 #include "gx2.h"
@@ -888,6 +889,8 @@ bool cpu_runs_arm64_level(unsigned level) {
 // host exits.
 const RecompBundle *open_program(const std::string &path, std::string &error) {
     char text[1024];
+    error = bundle_status(path);
+    if (!error.empty()) return nullptr;
     void *handle = platform::library_open(path);
     if (!handle) return error = platform::library_error(), nullptr;
     auto bundle = (const RecompBundle *)platform::library_symbol(handle, "recomp_bundle");
@@ -1003,12 +1006,14 @@ std::string system_directory(const char *variable, const char *name) {
     return path.substr(0, path.find_last_of('/') + 1) + name;
 }
 
-// Loads the bundles that are not loaded yet. At the start any bundle that fails stops the host. Later
-// one that cannot load, such as a build that has not finished, is skipped and tried again next time.
-void scan_titles(bool start) {
+// Loads the bundles that are not loaded yet. At the start any bundle that fails stops the host,
+// except manifested bundles built for another ABI, which are skipped so the library can offer a
+// rebuild. Later any bundle that cannot load, such as an unfinished build, is skipped and retried.
+size_t scan_titles(bool start) {
     namespace fs = std::filesystem;
     std::lock_guard scan(g_scan_mutex);
     std::error_code error;
+    size_t skipped_stale = 0;
     for (const fs::directory_entry &entry : fs::directory_iterator(system_directory("RECOMP_BUNDLES", "bundles"), error)) {
         if (!entry.is_directory()) continue;
         for (const fs::directory_entry &file : fs::directory_iterator(entry.path(), error)) {
@@ -1016,8 +1021,10 @@ void scan_titles(bool start) {
             if (file.path().extension() != platform::kLibrarySuffix || g_loaded_bundles.contains(path)) continue;
             std::string reason;
             const RecompBundle *bundle = open_program(path, reason);
-            if (!bundle && start) fatal("%s", reason.c_str());
             if (!bundle) {
+                const bool stale = !bundle_status(path).empty();
+                if (start && !stale) fatal("%s", reason.c_str());
+                if (stale) ++skipped_stale;
                 log_line("skipping %s: %s", path.c_str(), reason.c_str());
                 continue;
             }
@@ -1027,6 +1034,7 @@ void scan_titles(bool start) {
             else g_standalone.push_back(bundle);
         }
     }
+    return skipped_stale;
 }
 
 void find_titles(bool required) {
@@ -1034,10 +1042,15 @@ void find_titles(bool required) {
         std::lock_guard guard(g_titles_mutex);
         if (!g_titles.empty()) return;
     }
-    scan_titles(true);
+    const size_t skipped_stale = scan_titles(true);
     std::lock_guard guard(g_titles_mutex);
-    if (required && g_titles.empty())
-        fatal("no recompiled titles in %s", system_directory("RECOMP_BUNDLES", "bundles").c_str());
+    if (required && g_titles.empty()) {
+        const std::string dir = system_directory("RECOMP_BUNDLES", "bundles");
+        if (skipped_stale)
+            fatal("no compatible recompiled titles in %s (%zu skipped for ABI mismatch; rebuild bundles)",
+                  dir.c_str(), skipped_stale);
+        fatal("no recompiled titles in %s", dir.c_str());
+    }
 }
 
 bool has_title(uint64_t title_id) {

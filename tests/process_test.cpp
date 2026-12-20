@@ -90,6 +90,12 @@ int main() {
     }
     char root[] = "/tmp/recomp-process-XXXXXX";
     assert(mkdtemp(root));
+    // No library exists. A loader error here would mean preflight ran too late.
+    const auto stale = std::string(root) + "/old.so";
+    std::ofstream(stale + ".build.json") << R"({"abi_version": 99999})";
+    std::string reason;
+    assert(!open_program(stale, reason));
+    assert(reason.find("built for ABI 99999") != std::string::npos);
     setenv("RECOMP_MODS_DIR", root, 1);
     setenv("RECOMP_NAND", root, 1);
     const auto base = std::string(root) + "/mlc/usr/title/00050000/12345678/content";

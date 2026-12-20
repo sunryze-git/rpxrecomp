@@ -964,6 +964,7 @@ fn tables<'a>(
 pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
     output.check(&options.app)?;
     output.check(&format!("{}.so", options.app))?;
+    output.check(&format!("{}.so.build.json", options.app))?;
     let mut stats = Stats::default();
     let mut hooks = BTreeSet::new();
     let mut chunk = String::new();

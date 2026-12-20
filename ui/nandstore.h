@@ -23,6 +23,7 @@ class NandStore : public QObject {
     Q_PROPERTY(bool hasDump READ hasDump NOTIFY changed)
     Q_PROPERTY(bool hasFirmware READ hasFirmware NOTIFY changed)
     Q_PROPERTY(int titles READ titles NOTIFY changed)
+    Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
     Q_PROPERTY(int built READ built NOTIFY changed)
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
@@ -76,6 +77,7 @@ public:
     bool hasDump() const { return dumped; }
     bool hasFirmware() const { return firmware_ready; }
     int titles() const { return installed; }
+    QString staleBundle() const;
     int built() const;
     bool restartNeeded() const { return needs_restart; }
     bool busy() const { return process != nullptr; }

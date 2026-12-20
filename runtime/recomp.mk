@@ -72,9 +72,11 @@ OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
 
 # Cafe sets RPX_PROGRESS to follow a build: one line when make starts, one per object and one at the link.
 RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
+ifeq ($(RPX_INNER),)
 ifneq ($(RPX_PROGRESS),)
 ifeq ($(filter clean clean-intermediates,$(MAKECMDGOALS)),)
 $(info rpx-progress: build $(words $(OBJECTS)))
+endif
 endif
 endif
 
@@ -99,17 +101,24 @@ host:
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
 endif
 
+ifeq ($(RPX_INNER),)
+$(APP).so: FORCE
+	+@python3 "$(RUNTIME)/bundle_build.py" "$(MAKE)" "$@" "$(RUNTIME)" "$(CC)" "$(OPT)" "$(MARCH)" "$(MEM_BASE)" "$(PGO)"
+	@if test -e "$@.build.json"; then stamp=$$($(call RPX_STAMP,$@.build.json)) && { grep -Fqx -- "$$stamp" .rpxrecomp-files 2>/dev/null || printf '%s\n' "$$stamp" >> .rpxrecomp-files; }; fi
+else
 $(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
 	$(call RPX_PROGRESS_LINE,link)
 	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
 	@$(RPX_RECORD)
+
+endif
 
 # A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
 $(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
 	$(CC) -shared -o $@ $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
 	@$(RPX_RECORD)
 
-$(APP): $(APP).so
+$(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
 	printf '#!/bin/sh\nexec %s "$$(dirname "$$0")/%s" "$$@"\n' '$(HOST)/cafe' '$(notdir $(APP)).so' >$@
 	chmod +x $@
 	@$(RPX_RECORD)

@@ -56,6 +56,14 @@ int main(int argc, char **argv) {
     write(nand + "/mlc/usr/save/00050010/1004d100/meta/meta.xml", "<menu/>");
 
     NandStore store;
+    const QString bundles = scratch.path() + "/bundles";
+    qputenv("RECOMP_BUNDLES", bundles.toUtf8());
+    qputenv("RECOMP_ROOT", (scratch.path() + "/root").toUtf8());
+    const QString program = bundles + "/set/set.so";
+    write(program, "synthetic");
+    assert(store.staleBundle().isEmpty());
+    write(program + ".build.json", R"({"abi_version": 99999})");
+    assert(store.staleBundle().contains("set.so was built for ABI 99999"));
     assert(NandStore::location() == nand && store.exists() && !store.hasDump());
     assert(store.backupsPath() == scratch.path() + "/backups");
     assert(store.hasSaves("0005000010101d00") && !store.hasSaves("0005000010101e00") && !store.hasSaves("10101d00"));
