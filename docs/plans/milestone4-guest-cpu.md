@@ -139,3 +139,107 @@ Check the tracing overhead with tracing off/on in reversed pairs. Verify
 a synthetic handoff with known ordering, then run the host build, core tests
 and focused graphics tests. The ABI 3 runs cannot establish the result for
 ABI 4 or isolate memory access from register synchronization.
+
+## Guest submission to frame readiness
+
+### Method and coverage
+
+- [x] Build the temporary trace on the cached ABI 3 source and current ABI 4.
+  Time ring insertion and drain, CP execution and sleep, first draw,
+  vkQueueSubmit2, scan flip, frame readiness, vblank callbacks, vehicle
+  assignment and resume, and event waits in TCLWaitTimestamp. Offscreen
+  frame readiness excludes physical presentation. A returned queue submission
+  does not imply GPU completion.
+- [x] Run the ABI 4 latte_tcl_test and contexts_test with tracing on. Both
+  passed. All 49 synthetic ring submissions matched drain counts and sizes,
+  with no entries left. The context stress exercised core assignment. Its
+  fiber switch path does not use the pthread park resume marker.
+- [x] Rebuild the ABI 3 host, then run the same binary at 240 Hz with tracing
+  off/on/on/off. All four launches reached frame 3650. No new shader stages
+  in frames 2500-3399. Mean intervals in order were 8.694, 8.509, 9.282
+  and 8.731 ms. The traced mean was 2.1% higher, with run-to-run variation
+  larger than that difference. No precise overhead or speedup claim.
+- [ ] Repeat with a current-ABI title before promoting a runtime change.
+
+Artifacts are local under `~/.local/state/rpxrecomp/m4/timeline/`.
+Use gen.py for the source-specific patches, timeline.h for the event layout,
+series.sh for serialized launches, analyze.py on1 on2 then deadline.py on1 on2,
+paired.py and split.py on1 on2 for the analysis. Events are ordered by
+monotonic time. The two traces matched 65,042 and 65,049 guest submissions
+to drained batches. Their median enqueue-to-drain times were 13.9 and
+14.3 microseconds. The respective p95 values were 99 and 1017 microseconds.
+
+### Results on the older host
+
+Select frames 2500-3399 with 1200-1299 draws, two or three refresh periods,
+the same number of vblank callbacks and two ordered wait/return pairs with
+matching goals. 908 of 940 candidate intervals qualified. A wait here means
+the event wait within TCLWaitTimestamp, not the entire API call. Vblank
+means callback entry, not the end of callback processing.
+
+| Measure | Two periods (722) | Three periods (186) |
+| --- | ---: | ---: |
+| Median first wait return after prior flip | 7.394 ms | 8.382 ms |
+| Median second wait return after prior flip | 7.711 ms | 8.718 ms |
+| Median time left at second wait return before second vblank | 0.611 ms | -0.410 ms |
+| Second wait returned after second vblank began | 2 | 186 |
+| Mean first wait duration | 4.940 ms | 5.817 ms |
+| Within it, CP running Processor::run | 3.993 ms | 4.760 ms |
+| Within it, empty queue with GPU progress pending | 0.596 ms | 0.566 ms |
+| Within it, empty queue without GPU progress pending | 0.029 ms | 0.029 ms |
+
+No new guest submission arrived during these first waits. Time inside
+Processor::run is wall time including calls into graphics and any preemption.
+The second wait itself had medians of 214 and 222 microseconds. In the 67
+adjacent two-to-three transitions, first wait return moved later in all 67
+(median shift 848 microseconds). Second wait duration changed by a median
+of -7 microseconds. Scan flip to renderer readiness took about 11 microseconds
+in both groups. The extra empty time after missing a refresh is a consequence
+of waiting for the next callback and cannot all be counted as work to remove.
+
+### Where the first wait grew
+
+Two more 240 Hz launches (on3 and on4) recorded the submitted stamp,
+the CP's retired counter after each run, Vulkan timeline values, the runtime
+retirement decision and the guest signal. Both reached frame 3650.
+Use retire.patch on top of abi3.patch and run retirement.py on3 on4.
+The following medians use 1057 intervals with two ordered, matched event
+waits and the expected vblank count, in the same frame and draw ranges.
+All 2114 waits matched a Vulkan submission. None of those retirements
+credited work ahead of the observed GPU timeline.
+
+| First wait milestone, ms | Two periods (660) | Three periods (397) |
+| --- | ---: | ---: |
+| Goal submitted since previous frame ready | 2.512 | 2.687 |
+| Submission to batch drain | 0.009 | 0.009 |
+| Drain to first CP run return at or beyond goal | 4.201 | 5.024 |
+| That return to runtime retirement | 0.641 | 0.622 |
+| Retirement to guest signal | 0.002 | 0.002 |
+| Signal to guest event wait return | 0.029 | 0.031 |
+
+The drain-to-run-return difference repeated in both launches (4.197 vs
+5.015 ms and 4.204 vs 5.028 ms). The CP marker is a batch boundary, not
+the exact instruction that advanced the stamp. Other queued work may be
+included. Medians of individual spans do not sum to a median overall time.
+The first goal retired after the second vblank began in 242 of 397 slow
+frames. The second goal was submitted after that boundary in 295 and
+retired after it in all 397. These are overlapping counts.
+
+The largest separation is after the batch leaves the inbox and before the
+CP loop returns. Prioritize breaking down that interval into packet replay,
+draw preparation, resource checks, Vulkan recording and blocking inside
+those calls. Compare the same scene and queue depth. Check the ABI 4 path
+before changing scheduling or retirement rules. There is little evidence
+here that speeding up the wakeup alone will recover a refresh period.
+
+### Verification and friction
+
+Temporary patches were reversed in both source trees. The ABI 4 host built
+with and without tracing. The focused ring and context tests and both
+offscreen display shutdown paths passed on the restored tree. The first
+analysis parser used an extra 64-bit field. Correcting the record size to
+24 bytes and bounding the analysis at the last logged frame resolved that
+and a trailing-event lookup failure. One control was queried before exit
+and was rechecked after it finished. No source changes to the runtime remain.
+
+The restored tree also passed `make test-core` (local log: final.log).
