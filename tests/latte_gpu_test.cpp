@@ -9605,6 +9605,10 @@ void batched_occlusion() {
     // The last query wraps no draw.
     for (uint32_t i = 0; i <= queries; ++i) {
         std::fill_n(MEM(result(i))-1,kOcclusionBytes+2,uint8_t(0x6d));
+        // Initialize both counters of each backend on alternate queries, including the empty one.
+        if (i % 2 == 0)
+            for (unsigned offset = 0; offset < kOcclusionBytes; offset += 8)
+                commands.insert(commands.end(),{0xc0033d00,result(i)+offset,0,0,0});
         commands.insert(commands.end(),{0xc0024600,0x115,result(i),0});
         if (i < queries) std::ranges::copy(triangle_commands(true,0,target,i + 1),std::back_inserter(commands));
         commands.insert(commands.end(),{0xc0024600,0x115,result(i) + 8,0});

@@ -290,6 +290,7 @@ private:
         uint32_t address;
         bool active, draw_visible, wait_hint;
     } predicate{};
+    bool pending_query_clear(uint32_t address, bool begin);
     bool predicated_out();
     std::array<uint32_t, 0x40000 / 4> registers{};
     Queue<Submission> queue;

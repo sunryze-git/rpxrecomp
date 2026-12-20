@@ -502,3 +502,39 @@ cube maps, cube arrays, render to mip, per-level uploads, target format
 aliasing, replaced and remapped target mips, and cube-mips with optional
 features disabled and at 2x scale. The full Vulkan suite and an ABI 4
 gameplay capture remain unverified.
+
+### Follow-up experiment: ordered occlusion clears
+
+- [x] Use perfcp1 and cpwork1 to find how often command processing stalls
+  on earlier writes. A busy interval averaged 9.28 submissions at a ZPASS
+  event waiting to overwrite regular data. About 2,543 indirect buffer
+  lookups and 443 register load checks found no overlap per frame.
+- [x] Try queuing the new sample behind the pending initialization writes.
+  The scratch probe (occtry.patch) averaged 4.10 instead of 12.95 submits
+  per frame. Every recorded conflicting write was eight zero bytes.
+  The scene mix differed, so this is a lead only.
+- [x] Limit ordering to unsubmitted counter clears. Preserve waits for actual
+  consumers, earlier unrelated hazards and synchronous backends. Test a
+  reused result, both backends, an empty query, a real read, predication
+  and deferred completion in latte_test and the Vulkan raster tests.
+- [x] Measure the candidate against the cubemap change alone and check
+  CPU, GPU, submissions and scene comparability before keeping it.
+
+The original Vulkan fixture failed its submission bound when given real
+clear packets (six submissions for 13 queries). The corrected implementation
+used one and passed the exact per-query results. Both tracker modes of
+latte_test, latte_tcl_test and five Vulkan cases with validation passed.
+Friction: the first draft dropped an already available count on deferral
+and reported 2080 instead of 32. GDB in the Nix shell confirmed the missing
+2048 baseline. The host shell alone lacked the validation layer. A nonzero
+baseline is now part of the CPU regression.
+
+Use the same 240 Hz ABI 3 offscreen runner on top of the cubemap fix.
+occswitch.patch alternates the change in 24-frame blocks in ABBA order,
+reversed on the second launch. blocks.py pairs adjacent blocks from 2496
+through 3407, omitting their first three frames, pairs with shader creation
+or more than 75 mean draws difference. CP CPU fell in 15/15 and 16/16
+pairs by means of 0.226 and 0.231 ms/frame. Mean submits fell from 12.33
+to 4.17 and 12.67 to 4.08. GPU differences were below 0.004 ms. The median
+frame interval barely changed. These are not independent trials or a
+measurement of ABI 4 gameplay.

@@ -1360,6 +1360,42 @@ void register_runs() {
     assert(cp.read(0x288BC) == 0x4321 && stats.registers[0x288BC / 4] == before[8] + 2);
     assert(cp.read(0x288E0) == 2 && cp.read(0x28384) == 0xFF && cp.read(0x2838C) == 0x44);
 }
+void ordered_occlusion_clears() {
+    static uint64_t submitted, completed, samples;
+    latte::Processor cp(map,clock_value,nullptr,nullptr,[] { completed = submitted; },nullptr,
+        [](bool) { return ++submitted; },[] { return completed; },nullptr,
+        [](bool begin) -> std::optional<latte::OcclusionSample> {
+            return latte::OcclusionSample{0,42 + (begin ? 0 : samples)};
+        });
+    // Reuse an old, visible result. A pending replacement must not predicate a NO_WAIT draw on it.
+    samples = 9;
+    submit(cp,{0xC0024600,0x115,0x900,0, 0xC0024600,0x115,0x908,0});
+    assert(cp.run(20) == Result::Idle);
+    samples = 0;
+    std::fill_n(ram+0x8ff,34,0x6d);
+    submit(cp,{0xC0033D00,0x900,0,0,0, 0xC0033D00,0x908,0,0,0,
+               0xC0033D00,0x910,0,0,0, 0xC0033D00,0x918,0,0,0,
+               0xC0024600,0x115,0x900,0, 0xC0024600,0x115,0x908,0,
+               0xC0012000,0x900,0x10000, 0xC0012D00,3,2});
+    assert(cp.run(20) == Result::Idle && submitted == 0 && cp.draws == 1);
+    assert(cp.has_pending_writes() && load(0x900) == 0x6d6d6d6d);
+    // A real read of the second backend still submits and waits for the counter.
+    submit(cp,{0xC0043B00,1,0x91C,0,0x28B2C/4,0});
+    assert(cp.run(20) == Result::Waiting && submitted == 1);
+    completed = submitted;
+    assert(cp.run(20) == Result::Idle && cp.read(0x28B2C) == 0x80000000);
+    assert(ram[0x8ff] == 0x6d && ram[0x920] == 0x6d);
+    for (unsigned off = 0; off < 32; off += 8) {
+        uint64_t value;
+        memcpy(&value,ram+0x900+off,8);
+        assert(value == ((1ull << 63) | (off < 16 ? 42 : 0)));
+    }
+    // An ordinary write with payload must still be visible before the query replaces it.
+    submit(cp,{0xC0033D00,0x900,0,7,0, 0xC0024600,0x115,0x900,0});
+    assert(cp.run(20) == Result::Waiting && submitted == 2);
+    completed = submitted;
+    assert(cp.run(20) == Result::Idle);
+}
 void idle_load() {
     static unsigned waits;
     static uint64_t submitted, completed;
@@ -1506,6 +1542,7 @@ int main() {
     registers_and_draws();
     context_shadow();
     idle_load();
+    ordered_occlusion_clears();
     stream_offsets();
     stream_forwarding();
     ring_wrap();

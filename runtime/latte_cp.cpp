@@ -1276,6 +1276,30 @@ bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
     return true;
 }
 
+// A ZPASS event overwrites the counters without reading them. If their initial
+// clears are queued for this submission, publish the sample behind them in FIFO
+// order. Require the matching end clears too so an empty query cannot publish
+// its end ahead of a deferred begin.
+bool Processor::pending_query_clear(uint32_t address, bool begin) {
+    if (!unsubmitted_writes) return false;
+    std::lock_guard guard(wb_lock);
+    unsigned cleared = 0;
+    for (const auto &write : writebacks) {
+        for (unsigned rb = 0; rb < kRenderBackends; ++rb) {
+            const uint32_t counter = address + 16*rb;
+            if (!write.overlaps(counter,begin ? 16 : 8)) continue;
+            if (write.work != kNextSubmission || write.occlusion || write.clock || write.interrupt ||
+                write.size != 8 || write.data || (write.address & 7)) return false;
+            cleared |= 1u << ((write.address-address)/8);
+        }
+    }
+    for (unsigned rb = 0; rb < kRenderBackends; ++rb) {
+        const unsigned mask = (begin ? 3u : 1u) << (2*rb);
+        if ((cleared & mask) != mask) return false;
+    }
+    return true;
+}
+
 // A query without a result yet draws when the no-wait hint is set; with HINT_WAIT (bit 12), wait for it.
 bool Processor::predicated_out() {
     if (!predicate.active) return false;
@@ -1300,7 +1324,12 @@ bool Processor::predicated_out() {
     }
     std::lock_guard guard(wb_lock);
     auto query = query_samples.find(predicate.address);
-    return query != query_samples.end() && (query->second != 0) != predicate.draw_visible;
+    if (query == query_samples.end()) return false;
+    // NO_WAIT must not use the result of a previous query at a recycled address.
+    if (!predicate.wait_hint && std::ranges::any_of(writebacks,[&](const Writeback &w) {
+            return w.occlusion && w.occ_begin && w.address == predicate.address;
+        })) return false;
+    return (query->second != 0) != predicate.draw_visible;
 }
 
 Result Processor::fail(const char *reason) {
@@ -1575,8 +1604,10 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                 uint32_t address = arg(1) & ~7u, mode = arg(1) & 3;
                 uint8_t *dst = map(address,kOcclusionSpan);
                 if ((arg(1) & 4) || !dst) return fail("occlusion sample address");
-                if (wait_for_writeback(address, 8)) return Result::Waiting;
                 const bool begin = address < 8 || !open_queries.contains(address - 8);
+                const bool async = queue_occlusion && completed_work && submit_work;
+                const bool after_clear = async && pending_query_clear(address,begin);
+                if (!after_clear && wait_for_writeback(address,8)) return Result::Waiting;
                 auto apply_immediate = [&](uint64_t sample) {
                     publish_completed_writes();
                     {
@@ -1596,14 +1627,15 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                     note_guest_write(address,kOcclusionSpan);
                     if (invalidate) invalidate(address, kOcclusionSpan);
                 };
-                if (queue_occlusion && completed_work && submit_work) {
+                if (async) {
                     auto queued = queue_occlusion(begin);
                     if (!queued) return fail("precise occlusion unavailable");
+                    if (after_clear && !queued->work) queued->work = kNextSubmission;
                     if (begin) open_queries.insert(address);
                     else open_queries.erase(address - 8);
                     if (queued->work) {
                         std::lock_guard guard(wb_lock);
-                        writebacks.push_back({queued->work, 0, address, 8, mode, false, false, true, begin,
+                        writebacks.push_back({queued->work, queued->samples, address, 8, mode, false, false, true, begin,
                                               std::move(queued->state), queued->resolve});
                         pending_writes.store(true, std::memory_order_release);
                         if (queued->work == kNextSubmission) unsubmitted_writes = true;
