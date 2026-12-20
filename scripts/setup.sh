@@ -13,6 +13,7 @@
 #   --out <dir>          Output tree (default: build/recomp)
 #   --nand <dir>         Virtual NAND path (default: $RECOMP_NAND or ~/.local/share/rpxrecomp/nand)
 #   --title <name>       Build the named bundle(s) and the Menu; may be repeated
+#   --only <name>        Rebuild just this bundle on an existing setup, retaining intermediates
 #   --keep-build         Keep intermediate generated C/object files in each bundle
 #   --no-build           Stop after pulling/initializing the NAND
 #   --jobs <n>           Parallel build jobs (default: $JOBS or capped by available RAM)
@@ -34,6 +35,7 @@ nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand}
 build=1
 clean=1
 jobs=${JOBS:-}
+only=0
 selected_titles=()
 
 while (($#)); do
@@ -44,15 +46,16 @@ while (($#)); do
         --fw) fw_body=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --nand) nand=$2; shift 2 ;;
+        --only) only=1; clean=0; selected_titles+=("$2"); shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --keep-build) clean=0; shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
@@ -115,7 +118,9 @@ target_dir=${CARGO_TARGET_DIR:-$repo/target}
 cargo build --release -j "$jobs" --manifest-path "$repo/Cargo.toml" --target-dir "$target_dir"
 rpxrecomp=$target_dir/release/rpxrecomp
 
-if [[ -f $nand/nand.json ]]; then
+if ((only)); then
+    [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
+elif [[ -f $nand/nand.json ]]; then
     echo "== nand: checking $nand"
     "$rpxrecomp" nand upgrade --from "$dumps" "$nand"
     # Backfill sys/cert.sys if an older NAND lacks it or ES created it empty (needed for Mii Maker).
@@ -130,7 +135,7 @@ else
 fi
 
 ((build)) || exit 0
-[[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
+((only)) || [[ -f $fw_body ]] || die "$fw_body: decrypted fw.img body not found (set --fw or FW_BODY, or use --no-build)"
 
 titles=$dumps/storage_mlc01/sys/title
 # Close Software returns to the NAND's Menu, even with a different coldboot title.
@@ -139,7 +144,7 @@ menu_pattern='<default_title_id[^>]*>[[:space:]]*00050010(10040[[:xdigit:]]00)[[
 bundles=()
 if [[ -f $system && $(<"$system") =~ $menu_pattern ]]; then
     menu=${BASH_REMATCH[1],,}
-    [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
+    ((only)) || [[ -d $titles/00050010/$menu/code ]] || die "configured Menu $menu is missing from $titles/00050010"
     bundles+=("menu:00050010/$menu:")
 else
     for menu in "$titles"/00050010/10040[[:xdigit:]]00; do
@@ -175,7 +180,7 @@ fi
 
 want_title() {
     local target=$1 t
-    [[ $target == menu ]] && return 0
+    ((only)) || [[ $target != menu ]] || return 0
     ((${#selected_titles[@]} == 0)) && return 0
     for t in "${selected_titles[@]}"; do
         [[ $t == "$target" ]] && return 0
@@ -185,10 +190,15 @@ want_title() {
 
 # With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime, IOSU, root and the bundles.
 stages=3
+if ((only)); then stages=0; fi
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title _ <<<"$bundle"
     if want_title "$name" && [[ -d $titles/$title/code ]]; then stages=$((stages + 1)); fi
 done
+if ((only)); then
+    ((stages == ${#selected_titles[@]})) || die "unknown, repeated or unavailable title: ${selected_titles[*]}"
+    export RPX_SKIP_HOST=1
+fi
 stage=0
 announce() {
     [[ -n ${RPX_PROGRESS-} ]] || return 0
@@ -201,17 +211,19 @@ export HOST=$out/host
 clean_flag=()
 ((clean)) && clean_flag=(--clean)
 
-announce host
-echo "== host ($HOST/cafe)"
-make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
+if ((!only)); then
+    announce host
+    echo "== host ($HOST/cafe)"
+    make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
 
-announce iosu
-echo "== iosu"
-"$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
+    announce iosu
+    echo "== iosu"
+    "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
 
-announce root
-echo "== root"
-"$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
+    announce root
+    echo "== root"
+    "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
+fi
 
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title options <<<"$bundle"

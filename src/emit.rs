@@ -73,7 +73,7 @@ pub struct Module<'a> {
 
 struct Emitter<'a> {
     program: &'a Program<'a>,
-    import_base: usize,
+    import_prefix: &'a str,
     host_functions: &'a BTreeMap<u32, String>,
     save_points: &'a BTreeSet<u32>,
     jumps: GuestJumps,
@@ -347,7 +347,7 @@ impl Emitter<'_> {
             } else {
                 String::new()
             };
-            return format!("{poll}{SAVE} TAIL imp_{}(c);", self.import_base + import);
+            return format!("{poll}{SAVE} TAIL imp_{}{import}(c);", self.import_prefix);
         }
         let barrier = if target <= addr {
             self.back_edge(addr)
@@ -384,7 +384,7 @@ impl Emitter<'_> {
     fn call(&mut self, addr: u32, target: u32) -> String {
         let next = addr + 4;
         if let Some(import) = self.program.rpx.import_branches.get(&addr) {
-            self.invoke(addr, &format!("imp_{}", self.import_base + import))
+            self.invoke(addr, &format!("imp_{}{import}", self.import_prefix))
         } else if target == next {
             String::new()
         } else if self.save_points.contains(&target) {
@@ -756,6 +756,31 @@ pub const IMAGE_PROLOGUE: &str = "#ifdef _WIN32\n#define HIDDEN(symbol)\n.sectio
 pub const IMAGE_EPILOGUE: &str =
     "#ifndef _WIN32\n.section .note.GNU-stack,\"\",@progbits\n#endif\n";
 
+// Encode arbitrary input stems as safe, unambiguous Make and C identifiers.
+fn module_names(modules: &[Module]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    modules
+        .iter()
+        .map(|module| {
+            let mut stem = String::from("mod_");
+            for byte in module.name.bytes() {
+                if byte.is_ascii_alphanumeric() {
+                    stem.push(byte as char);
+                } else {
+                    write!(stem, "_{byte:02x}").unwrap();
+                }
+            }
+            let mut name = stem.clone();
+            let mut n = 0;
+            while !seen.insert(name.to_ascii_lowercase()) {
+                n += 1;
+                name = format!("{stem}__{n}");
+            }
+            name
+        })
+        .collect()
+}
+
 fn tables<'a>(
     modules: &'a [Module<'a>],
     hooks: &BTreeSet<u32>,
@@ -779,18 +804,28 @@ fn tables<'a>(
         })
     };
 
-    for (index, _, _) in imports() {
+    let names = module_names(modules);
+    let symbol = |index: usize, module: usize| {
+        format!(
+            "imp_{}_{}",
+            names[module],
+            index - modules[module].import_base
+        )
+    };
+    for (index, module, _) in imports() {
+        let name = symbol(index, module);
         writeln!(
             text,
-            "void imp_{index}(PPCContext *c) {{ hle_dispatch(c, {index}); }}"
+            "void {name}(PPCContext *c) {{ hle_dispatch(c, {index}); }}"
         )
         .unwrap();
     }
     text.push_str("\nstatic const RecompImport recomp_imports[] = {\n");
     for (index, module, import) in imports() {
+        let name = symbol(index, module);
         writeln!(
             text,
-            "  {{ {module}, {}, {}, {:#x}, {}, imp_{index} }},",
+            "  {{ {module}, {}, {}, {:#x}, {}, {name} }},",
             c_string(&import.lib),
             c_string(&import.name),
             import.addr,
@@ -967,17 +1002,24 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     output.check(&format!("{}.so.build.json", options.app))?;
     let mut stats = Stats::default();
     let mut hooks = BTreeSet::new();
-    let mut chunk = String::new();
-    let mut flush = |chunk: &mut String| -> io::Result<()> {
-        let text = format!("#include \"recomp_funcs.h\"\n\n{chunk}");
-        output.chunk(text.as_bytes())?;
-        chunk.clear();
-        Ok(())
-    };
-    for module in modules {
+    let mut header = String::from("#pragma once\n");
+    let mut rules = String::from(".DEFAULT_GOAL := all\n");
+    let mut headers = Vec::new();
+    for (module, name) in modules.iter().zip(module_names(modules)) {
+        let mut chunk = String::new();
+        let mut n = 0;
+        let mut flush = |chunk: &mut String| -> io::Result<()> {
+            let text = format!("#include \"{name}.h\"\n\n{chunk}");
+            let stem = format!("{name}_{n:03}");
+            output.named_chunk(&stem, text.as_bytes())?;
+            writeln!(rules, "{stem}.o: {name}.h").unwrap();
+            chunk.clear();
+            n += 1;
+            Ok(())
+        };
         let mut emitter = Emitter {
             program: &module.program,
-            import_base: module.import_base,
+            import_prefix: &format!("{name}_"),
             host_functions: &module.overrides.functions,
             save_points: &module.overrides.save_points,
             jumps: GuestJumps::find(&module.program),
@@ -996,38 +1038,40 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 flush(&mut chunk)?;
             }
         }
+        if !chunk.is_empty() {
+            flush(&mut chunk)?;
+        }
+        // Direct calls stay inside one module. Only the tables need all declarations.
+        let mut declarations = String::from("#pragma once\n");
+        if options.real_gx2 {
+            declarations.push_str("#define PPC_GATHER_PIPE 1\n");
+        }
+        declarations.push_str("#include \"ppc.h\"\n#pragma GCC visibility push(hidden)\n");
+        for function in &module.program.functions {
+            let addr = function.entry;
+            writeln!(declarations, "void fn_{addr:08X}(PPCContext *c);").unwrap();
+            if hooks.contains(&addr) {
+                writeln!(declarations, "void fn_orig_{addr:08X}(PPCContext *c);").unwrap();
+                writeln!(declarations, "extern ppc_func_t *hook_slot_{addr:08X};").unwrap();
+            }
+        }
+        for index in 0..module.program.rpx.imports.len() {
+            writeln!(declarations, "void imp_{name}_{index}(PPCContext *c);").unwrap();
+        }
+        declarations.push_str("#pragma GCC visibility pop\n");
+        for host in module.overrides.functions.values() {
+            writeln!(declarations, "void host_{host}(PPCContext *c);").unwrap();
+        }
+        output.write(&format!("{name}.h"), declarations.as_bytes())?;
+        writeln!(header, "#include \"{name}.h\"").unwrap();
+        headers.push(format!("{name}.h"));
         stats.instructions += emitter.stats.instructions;
         stats.bad_branches += emitter.stats.bad_branches;
         for (key, count) in emitter.stats.unsupported {
             *stats.unsupported.entry(key).or_default() += count;
         }
     }
-    if !chunk.is_empty() {
-        flush(&mut chunk)?;
-    }
-
-    // The bundle's own functions are hidden, so calls between them need no PLT. host_ functions are
-    // the runtime's.
-    let mut header = String::from("#pragma once\n");
-    if options.real_gx2 {
-        header.push_str("#define PPC_GATHER_PIPE 1\n");
-    }
-    header.push_str("#include \"ppc.h\"\n\n#pragma GCC visibility push(hidden)\n");
-    for function in modules.iter().flat_map(|m| &m.program.functions) {
-        writeln!(header, "void fn_{:08X}(PPCContext *c);", function.entry).unwrap();
-    }
-    for addr in &hooks {
-        writeln!(header, "void fn_orig_{addr:08X}(PPCContext *c);").unwrap();
-        writeln!(header, "extern ppc_func_t *hook_slot_{addr:08X};").unwrap();
-    }
-    let import_count: usize = modules.iter().map(|m| m.program.rpx.imports.len()).sum();
-    for index in 0..import_count {
-        writeln!(header, "void imp_{index}(PPCContext *c);").unwrap();
-    }
-    header.push_str("#pragma GCC visibility pop\n");
-    for host in modules.iter().flat_map(|m| m.overrides.functions.values()) {
-        writeln!(header, "void host_{host}(PPCContext *c);").unwrap();
-    }
+    writeln!(rules, "MODULE_HEADERS := {}", headers.join(" ")).unwrap();
     output.write("recomp_funcs.h", header.as_bytes())?;
 
     let slot = options
@@ -1045,7 +1089,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     }
     let runtime = fs::canonicalize(&options.runtime)?;
     let makefile = format!(
-        "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\n",
+        "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\n{rules}",
         runtime.display(),
         options.app,
         slot.mem_base()
@@ -1070,7 +1114,7 @@ pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
     let save_points = BTreeSet::new();
     let mut emitter = Emitter {
         program: &program,
-        import_base: 0,
+        import_prefix: "",
         host_functions: &host_functions,
         save_points: &save_points,
         jumps: GuestJumps::find(&program),
@@ -1117,7 +1161,7 @@ mod tests {
         };
         let mut emitter = Emitter {
             program: &program,
-            import_base: 0,
+            import_prefix: "",
             host_functions,
             save_points,
             jumps: GuestJumps::find(&program),
@@ -1129,6 +1173,77 @@ mod tests {
             emitter.function(function, &mut out, false);
         }
         out
+    }
+
+    #[test]
+    fn module_objects_survive_unrelated_import_changes() {
+        let scratch = crate::title::Staging::new(&std::env::temp_dir().join("modules")).unwrap();
+        let options = Options {
+            runtime: PathBuf::from("runtime"),
+            trace_pc: false,
+            title_id: 0,
+            app: "app".into(),
+            slot: None,
+            interrupt_tests: false,
+            real_gx2: false,
+        };
+        let mut main = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
+        let mut lib = Rpx::from_code(0x2000, 0x2000, &[0x4800_0000]);
+        let import = || crate::rpx::Import {
+            lib: "test".into(),
+            name: "call".into(),
+            addr: 0x3000,
+            is_func: true,
+        };
+        lib.imports.push(import());
+        lib.import_branches.insert(0x2000, 0);
+        let build = |main: &Rpx| {
+            let modules = [("main", main, 0), ("gx2", &lib, main.imports.len())].map(
+                |(name, rpx, import_base)| Module {
+                    name: name.into(),
+                    program: Program::analyze(rpx, &BTreeSet::new()),
+                    import_base,
+                    overrides: Overrides::default(),
+                },
+            );
+            write(&modules, Output::new(&scratch.path, &[]).unwrap(), &options).unwrap();
+            let result = std::process::Command::new("make")
+                .current_dir(&scratch.path)
+                .args(["-j2", "app.so"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(scratch.path.join("app.so.build.json").is_file());
+            fs::metadata(scratch.path.join("mod_gx2_000.o")).unwrap().modified().unwrap()
+        };
+        let before = build(&main);
+        main.imports.push(import());
+        assert_eq!(before, build(&main));
+        let run_make = || {
+            let result = std::process::Command::new("make")
+                .current_dir(&scratch.path)
+                .args(["-j2", "app"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            fs::read_to_string(scratch.path.join(".rpxrecomp-files")).unwrap()
+        };
+        let manifest_once = run_make();
+        assert_eq!(manifest_once, run_make());
+        let tables = fs::read_to_string(scratch.path.join("recomp_tables.c")).unwrap();
+        assert!(tables.contains("imp_mod_gx2_0(PPCContext *c) { hle_dispatch(c, 1); }"));
+    }
+
+    #[test]
+    fn module_names_dedupe_case_insensitively() {
+        let rpx = Rpx::from_code(0x1000, 0x1000, &[0x4E80_0020]);
+        let modules = ["Main", "main"].map(|name| Module {
+            name: name.into(),
+            program: Program::analyze(&rpx, &BTreeSet::new()),
+            import_base: 0,
+            overrides: Overrides::default(),
+        });
+        assert_eq!(module_names(&modules), ["mod_Main", "mod_main__1"]);
     }
 
     #[test]
@@ -1174,7 +1289,7 @@ mod tests {
                 .args(["-std=gnu2x", "-O1", "-w", "-shared", "-fPIC", "-I"])
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
                 .args([
-                    "code_000.c",
+                    "mod_main_000.c",
                     "recomp_tables.c",
                     "recomp_image.S",
                     "-o",
@@ -1184,8 +1299,8 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let code = read("code_000.c");
-        let header = read("recomp_funcs.h");
+        let code = read("mod_main_000.c");
+        let header = read("mod_main.h");
         let tables = read("recomp_tables.c");
         assert!(code.contains("fn_00001008(c);"));
         assert!(!code.contains("hook_slot_00001008"));

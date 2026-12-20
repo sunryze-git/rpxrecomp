@@ -121,9 +121,12 @@ impl<'a> Output<'a> {
     }
 
     pub fn chunk(&mut self, contents: &[u8]) -> io::Result<()> {
-        let n = self.code.len();
-        let file = format!("code_{n:03}.c");
-        self.check(&format!("code_{n:03}.o"))?;
+        self.named_chunk(&format!("code_{:03}", self.code.len()), contents)
+    }
+
+    pub fn named_chunk(&mut self, stem: &str, contents: &[u8]) -> io::Result<()> {
+        let file = format!("{stem}.c");
+        self.check(&format!("{stem}.o"))?;
         self.write(&file, contents)?;
         self.code.push(file);
         Ok(())

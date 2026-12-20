@@ -95,7 +95,7 @@ host: $(HOST)/libcafe.dll.a
 $(HOST)/libcafe.dll.a: FORCE
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
 else
-all: $(APP) $(APP).so host
+all: $(APP) $(APP).so $(if $(RPX_SKIP_HOST),,host)
 
 host:
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
@@ -123,9 +123,19 @@ $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
 	chmod +x $@
 	@$(RPX_RECORD)
 
-# The Makefile holds MEM_BASE, which the code is compiled with.
-%.o: %.c recomp_funcs.h $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk Makefile
-	$(CC) $(CFLAGS) -c -o $@ $<
+# The build driver forces a rebuild on slot or flag changes. Otherwise only
+# the tables need the entire module list. Keep legacy generated builds usable.
+$(CODE:.c=.o) recomp_tables.o: private export CCACHE_EXTRAFILES := $(RUNTIME)/recomp_abi.h$(if $(CCACHE_EXTRAFILES),:$(CCACHE_EXTRAFILES))
+ifdef WINDOWS
+$(CODE:.c=.o): Makefile
+endif
+ifdef MODULE_HEADERS
+recomp_tables.o: recomp_funcs.h $(MODULE_HEADERS) Makefile
+else
+$(CODE:.c=.o) recomp_tables.o: recomp_funcs.h Makefile
+endif
+%.o: %.c $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
+	$(CCACHE) $(CC) $(CFLAGS) -c -o $@ $<
 	@$(RPX_RECORD)
 	$(call RPX_PROGRESS_LINE,object)
 
@@ -144,4 +154,4 @@ recomp_image.o: recomp_image.S $(BLOBS)
 
 .PHONY: clean-intermediates
 clean-intermediates:
-	@$(call RPX_CLEAN,$(CODE) $(BLOBS) $(OBJECTS) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)
+	@$(call RPX_CLEAN,$(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)
