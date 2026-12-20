@@ -4233,7 +4233,7 @@ BorrowedView Resources::sample_fast(const Texture &tex, bool comparison, bool sc
                     // Targets in drawn/level_targets have revision >= 1, and every non-target write clears level_revisions[mip].
                     if (reused_contents && cached.level_revisions[mip] == level_targets[mip]->revision)
                         continue;
-                    if (alias_levels >> mip & 1) {
+                    if (cube || (alias_levels >> mip & 1)) {
                         copy_texels(level_targets[mip]->image,source_mips[mip],image,mip,info.layers,{width,height});
                     } else {
                         for (uint32_t layer = 0; layer < info.layers; ++layer)

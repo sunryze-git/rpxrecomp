@@ -412,3 +412,93 @@ Local analysis commands in the timeline directory are `python3 texparse.py
 ontbase1 ontex1 ontex2 ontbase2`, `python3 texpairs.py ontbase ontex`,
 `python3 texreport.py`, `python3 mipparse.py ontexmip1 ontexmip2`,
 `python3 mippairs.py ontexmip` and `python3 mipcheck.py`.
+
+### Cubemap copy experiment
+
+Test whether mip copies repeat the same source revision, then try recording
+the six faces of a complete cubemap level in one copy. Preserve all producer
+and guest-write checks. Check every face, a redraw and a mixed mip chain
+on ABI 4. Compare the older offscreen workload with and without timers.
+Keep this as a local experiment pending current-ABI gameplay measurements.
+
+The original probe and its reverse found no repeats of the previous target
+revision for a given guest base address and mip. The two runs with per-face
+counters found all six write counters changed in all 30,104 cubemap level
+copies where both source and destination image pointers matched the prior
+observation. Write counters indicate recorded writes, not pixel differences.
+There was no measured case for skipping individual faces here.
+
+The two common cubemap levels were 32x32 and 16x16. Both used six separate
+copy commands and six barrier calls per changed level. The cube path already
+requires a complete six-layer source with one sample and compatible texels.
+Use the existing copy_texels helper, which tracks each layer and records a
+single six-layer transfer. All six faces are still copied. Guest-backed mips
+and selection of the producing target are unchanged.
+
+| ABI 3 launch | Cubemap levels | Mean us per level | Mean ms in all mip copies per selected interval |
+| --- | ---: | ---: | ---: |
+| Original A | 14,630 | 12.49 | 0.579 |
+| Layered A | 18,660 | 8.03 | 0.394 |
+| Layered B | 14,442 | 7.95 | 0.374 |
+| Original B | 15,666 | 12.34 | 0.540 |
+
+Each instrumented layered copy recorded one copy command and one barrier
+call. The original path pays more clock reads. These times include driver
+recording, not GPU execution, and the full drain interval did not improve
+in these traces. Use separate runs for whole-frame effects.
+
+The synthetic ABI 4 test ran the two-level cube-mips fixture in both render
+orders. After 32 warmups, time 512 calls to Resources::sample per order,
+with uploads and recorder completion outside the timer. Average the two
+orders across two launches per variant in original/layered/layered/original
+order. Updating all faces of both levels went from 23.01 to 15.95 us per
+sample. Updating just face 5 of level zero went from 11.39 to 8.21 us.
+Both variants passed pixel checks and the separate cube-mips,
+by-level-mip-uploads and fast-cube-maps validation runs with no warnings
+or errors. This is a synthetic workload on one RADV device.
+
+### Offscreen comparison without copy timers
+
+The same ABI 3 binary selected the original or layered helper at startup.
+No timeline events or nested timers were enabled. Use frames 2500-3399
+with 1200-1299 draws and no new shader stages at the 240 Hz request.
+Each launch reached frame 3650 with status zero.
+
+| Launch | Frames | Mean draws | CP CPU ms | GPU ms | Interval ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original A | 467 | 1271 | 5.997 | 2.011 | 9.484 |
+| Layered A | 519 | 1247 | 5.530 | 1.644 | 8.518 |
+| Layered B | 490 | 1259 | 5.572 | 1.630 | 8.444 |
+| Original B | 470 | 1262 | 6.030 | 1.945 | 9.529 |
+
+Pair without reuse within 50 frames and five draws, with equal flushes and
+submissions. A had only eight pairs and little scene overlap. B had 318
+pairs, averaging 1257 draws on each side. In B the mean CP CPU time fell
+from 6.051 to 5.602 ms and GPU time from 1.983 to 1.625 ms. The mean frame
+interval fell from 9.408 to 8.490 ms, but the median paired change was only
+-0.010 ms. Refresh boundaries matter. Do not add CPU and GPU differences.
+
+As a sensitivity check, allow different frame numbers but require identical
+draw, flush, submit and GPU batch counts, equal readback and baseline bytes,
+and uploads within 32 KiB. The 82 A pairs and 193 B pairs showed 0.279 and
+0.361 ms less GPU time respectively. CP differences were 0.041 and 0.471 ms.
+A paired frames about 159 frames apart on average. The GPU signal repeated,
+while the size of the CPU effect depended on scene matching. These results
+do not establish a title-wide frame rate gain.
+
+Local artifacts in the timeline directory include copy.patch, layer.patch,
+face.patch, copyparse.py, copycompare.py and faceparse.py for the traces.
+cube4.patch, cube4.mk and cube4-run.sh cover the synthetic comparison.
+bare4.sh and bare4.py use the runtime hunk of cube4.patch on the restored
+cached host, followed by barecompare.py 1 2 for the sensitivity check.
+The original toggle patch depended on trace context, so the clean run used
+the equivalent hunk generated against clean source. All temporary runtime
+patches were reversed and a recursive comparison to the cache was clean.
+
+The candidate has no environment switch or probes. The final ABI 4 raster
+test binary passed ten checks in cube4-final.sh with strict readback and
+zero Vulkan validation warnings or errors. Cases covered cube-mips, fast
+cube maps, cube arrays, render to mip, per-level uploads, target format
+aliasing, replaced and remapped target mips, and cube-mips with optional
+features disabled and at 2x scale. The full Vulkan suite and an ABI 4
+gameplay capture remain unverified.
