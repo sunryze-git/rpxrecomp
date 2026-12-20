@@ -51,6 +51,20 @@ pub enum Op {
         single: bool,
         paired: bool,
     },
+    Select {
+        dst: u32,
+        test: u32,
+        yes: u32,
+        no: u32,
+        paired: bool,
+    },
+    PairSum {
+        dst: u32,
+        left: u32,
+        right: u32,
+        copy: u32,
+        sum_lane: u32,
+    },
     Round(u32, u32),
     Convert(u32, u32, bool),
     Fpscr {
@@ -194,6 +208,20 @@ impl Instruction {
                 single: i.op() != 63,
                 paired: i.op() == 4,
             },
+            4 | 63 if !i.rc() && x & 31 == 23 => Op::Select {
+                dst: d,
+                test: a,
+                yes: i.c(),
+                no: b,
+                paired: i.op() == 4,
+            },
+            4 if !i.rc() && matches!(x & 31, 10 | 11) => Op::PairSum {
+                dst: d,
+                left: a,
+                right: b,
+                copy: i.c(),
+                sum_lane: x & 1,
+            },
             63 if !i.rc() && x == 12 => Op::Round(d, b),
             63 if !i.rc() && matches!(x, 14 | 15) => Op::Convert(d, b, x == 15),
             63 if !i.rc() && matches!(x, 38 | 70 | 134 | 711) => {
@@ -271,6 +299,29 @@ impl Instruction {
                         f(left) | f(right)
                     },
                 if single { pair(dst) } else { f(dst) },
+            ),
+            Op::Select {
+                dst,
+                test,
+                yes,
+                no,
+                paired,
+            } => {
+                if paired {
+                    (pair(test) | pair(yes) | pair(no), pair(dst))
+                } else {
+                    (f(test) | f(yes) | f(no), f(dst))
+                }
+            }
+            Op::PairSum {
+                dst,
+                left,
+                right,
+                copy,
+                sum_lane,
+            } => (
+                FPSCR | f(left) | r(64 + right) | r(32 + copy + 32 * (1 - sum_lane)),
+                pair(dst),
             ),
             Op::Round(d, b) => (FPSCR | f(b), pair(d)),
             Op::Convert(d, b, _) => (FPSCR | f(b), f(d)),

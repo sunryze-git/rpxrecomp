@@ -395,3 +395,44 @@ One reverse-order MK8 GCC launch exited 139 on an unmapped guest read at
 address zero before the sample window. Its cause is unresolved. The table
 uses the full replacement pair. The first ThinLTO build also needed an
 explicit CPU target at link time as described above.
+
+## Register pressure follow-up
+
+The prior Splatoon 02C52CCC was a Clang C fallback. Adding scalar and paired
+select plus both paired sums moves it into direct LLVM. Select preserves
+the chosen operand's bits and treats an unordered test as false. Both sum
+inputs and the copied lane are read before either destination is written.
+The edge fixture checks overlapping operands, signed zero, signaling NaN
+payloads and halfway rounding in all four modes with NI clear and set.
+
+For functions touching more than eight FP slots, keep block-local forwarding
+and leave the longer-lived slots in the context. In an isolated 022702E4
+compile this reduced stack references from 324 to 201. Preserving registers
+in the exceptional stack-store helper alone gave 288 and combining both gave
+165. Normal gather writes still call the host directly.
+
+The following compares the prior LLVM binaries with the new O2 builds.
+Stack counts are static instructions referencing (%rsp). Cycle samples on
+those instructions come from separate 3,999 Hz user-cycle profiles after the
+loading window. Sampling can skid and cannot count executed spills exactly.
+
+| Function | Instructions | Static stack refs | Stack samples / symbol samples | Cycle share |
+|---|---:|---:|---:|---:|
+| Settings 022702E4 before | 8,924 | 324 | 0 / 687 | 4.38% |
+| Settings 022702E4 after | 8,685 | 165 | 0 / 664 | 4.67% |
+| Splatoon 02C52CCC before | 1,620 | 509 | 22 / 469 | 1.80% |
+| Splatoon 02C52CCC after | 973 | 2 | 0 / 447 | 1.65% |
+
+Two unprofiled launches per build used the same windows as above and reversed
+the order for the second pair. Settings guest CPU went from 4.480 and 4.330
+to 4.235 and 4.286 ms/frame, down 3.3% on average. Wall intervals varied from
+18.389 to 20.170 ms. There is no evidence attributing that gain specifically
+to stack traffic in 022702E4. Splatoon went from 11.341 and 11.467 to 11.615
+and 11.380 ms/frame, up 0.8% with the winner changing by order. Both ran at
+33.333 ms wall intervals. The local reduction did not yield a clear title win.
+
+Settings now lowers 66,871 of 71,113 functions and Splatoon 105,948 of 116,435.
+Clean builds took 80.852 and 141.818 seconds, with 90,578,716 and 164,353,452
+bytes of text respectively. Both differential suites passed all 16,764 checks.
+Mixed coverage rose to 151 of 280 functions and 9,476 LLVM entry checks.
+The other 7,288 entered C. Cargo tests and the separate edge fixture passed.

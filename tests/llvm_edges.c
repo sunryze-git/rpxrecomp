@@ -44,6 +44,7 @@ void fn_0000C000(PPCContext *);
 void fn_0000D000(PPCContext *);
 void fn_0000E000(PPCContext *);
 void fn_0000F000(PPCContext *);
+void fn_00010000(PPCContext *);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
@@ -110,9 +111,21 @@ int main(void) {
     const uint32_t inputs[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000,
         0x7f800000, 0xff800000, 0x7f800001, 0xffc01234, 0x3f800001};
     c.r[3] = 256;
-    c.f[3] = 0x1p-24;
     for (unsigned mode = 0; mode < 8; mode++) {
         ppc_apply_rounding(mode);
+        c.f[2] = -0.0; c.p1[2] = NAN;
+        c.p1[1] = f32_load_(0x7f800001);
+        c.f[3] = -0.0; c.p1[3] = 15;
+        c.p1[4] = 17;
+        c.f[5] = 1; c.p1[5] = 3; c.p1[6] = 0x1p-24;
+        c.f[7] = 2; c.p1[7] = 7;
+        fn_00010000(&c);
+        assert(f64_bits(c.f[1]) == f64_bits(-0.0) && f64_bits(c.p1[1]) == f64_bits(f32_load_(0x7f800001)));
+        assert(f64_bits(c.f[4]) == f64_bits(-0.0) && c.p1[4] == 17);
+        volatile double halfway = 1 + 0x1p-24;
+        assert(c.f[5] == (double)(float)halfway && c.p1[5] == 3);
+        assert(c.f[7] == 2 && c.p1[7] == 9);
+        c.f[3] = 0x1p-24;
         for (unsigned j = 0; j < sizeof(inputs)/sizeof(*inputs); j++) {
             st32(256, inputs[j]);
             fn_0000B000(&c);

@@ -191,13 +191,9 @@ impl Builder {
                 group.sort_by_key(|off| {
                     std::cmp::Reverse(self.reads.get(off).copied().unwrap_or_default())
                 });
-                group.truncate(if float {
-                    1
-                } else if large_fp {
-                    0
-                } else {
-                    4
-                });
+                // Even one function-wide FP live range can spill at every
+                // helper edge. Block-local FP forwarding still applies.
+                group.truncate(if large_fp { 0 } else { 4 });
             }
             promoted.extend(group);
         }
@@ -761,6 +757,41 @@ impl Builder {
                     }
                 }
             }
+            Op::Select {
+                dst,
+                test,
+                yes,
+                no,
+                paired,
+            } => {
+                for lane in 0..=u32::from(paired) {
+                    let off = 128 + 256 * lane;
+                    let test = self.arithmetic(off + 8 * test);
+                    let yes = self.read(off + 8 * yes, "double");
+                    let no = self.read(off + 8 * no, "double");
+                    let ge = self.value(format!("fcmp oge double {test}, 0.0"));
+                    let v = self.value(format!("select i1 {ge}, double {yes}, double {no}"));
+                    self.write(off + 8 * dst, "double", &v);
+                }
+            }
+            Op::PairSum {
+                dst,
+                left,
+                right,
+                copy,
+                sum_lane,
+            } => {
+                // Both input lanes can alias the destination.
+                let a = self.arithmetic(128 + 8 * left);
+                let b = self.arithmetic(384 + 8 * right);
+                let other = 128 + 256 * (1 - sum_lane);
+                let c = self.read(other + 8 * copy, "double");
+                let sum = self.value(format!(r#"call double @llvm.experimental.constrained.fadd.f64(double {a}, double {b}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let sum = self.round(&sum);
+                self.write(128 + 256 * sum_lane + 8 * dst, "double", &sum);
+                let c = self.round(&c);
+                self.write(other + 8 * dst, "double", &c);
+            }
             Op::Round(d, s) | Op::Convert(d, s, _) => {
                 let v = self.read(128 + 8 * s, "double");
                 let v = if let Op::Convert(_, _, z) = op {
@@ -941,11 +972,11 @@ impl Builder {
                 self.value(format!("zext i{width} {bits} to i64"))
             };
             let path = if stack && update.is_none() {
-                "stack_store"
+                "preserve_allcc void @stack_store"
             } else {
-                "ir_store"
+                "void @ir_store"
             };
-            writeln!(self.code,"  call void @{path}(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+            writeln!(self.code,"  call {path}(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
             ea.clone()
         } else if matches!(addr, Address::StackR1(_) | Address::AbsNormal(_)) {
             ea.clone()
@@ -1090,7 +1121,11 @@ pub fn lower(
             .map(|id| format!("imp_{prefix}{id}"));
         match op {
             Op::Alu(..) | Op::Rotate { .. } | Op::Memory { .. } => b.integer(pc, op),
-            Op::Float { .. } | Op::Round(..) | Op::Convert(..) => b.float(op),
+            Op::Float { .. }
+            | Op::Select { .. }
+            | Op::PairSum { .. }
+            | Op::Round(..)
+            | Op::Convert(..) => b.float(op),
             Op::Fpscr {
                 mask,
                 source,
@@ -1354,6 +1389,11 @@ mod tests {
             ),
             // A temporary lfs consumed exclusively by arithmetic.
             (0xf000, vec![0xc0230000, 0xec21182a, 0xd0230004, blr]),
+            // ps_sel, fsel, ps_sum0 and ps_sum1 with overlapping operands.
+            (
+                0x10000,
+                vec![0x102208ee, 0xfc8220ee, 0x10a53154, 0x10e739d6, blr],
+            ),
         ] {
             let mut rpx = Rpx::from_code(entry, entry, &words);
             if entry == 0x6000 {
