@@ -19,11 +19,15 @@ def main():
     version = subprocess.check_output([*shlex.split(cc), "--version"], text=True).splitlines()[0]
     config = dict(abi_version=abi, compiler=cc, version=version, opt=opt, march=march,
                   mem_base=base, pgo=pgo)
+    if os.environ.get("RPX_LLVM") == "1":
+        config["llvm_compiler"] = subprocess.check_output(
+            ["clang", "--version"], text=True).splitlines()[0]
     previous = {}
     if manifest.exists():
         previous = json.loads(manifest.read_text())
     command = [make, "-f", "Makefile", "RPX_INNER=1", target]
-    if any(previous.get(k) != v for k, v in config.items()):
+    if (any(previous.get(k) != v for k, v in config.items())
+            or previous.get("llvm_compiler") != config.get("llvm_compiler")):
         command.append("-B")
     start = time.monotonic()
     with subprocess.Popen(command, close_fds=False) as proc:

@@ -4,8 +4,10 @@ pub mod analysis;
 pub mod arm;
 pub mod cemu_patch;
 pub mod emit;
+pub mod emit_llvm;
 mod exception;
 pub mod iosu;
+pub mod ir;
 pub mod mods;
 pub mod nand;
 pub mod output;
@@ -123,4 +125,3 @@ pub(crate) mod tests {
         assert!(Command::new(binary).status().unwrap().success());
     }
 }
-pub mod ir;

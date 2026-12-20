@@ -16,6 +16,7 @@ const CHUNK_BYTES: usize = 1 << 20;
 pub struct Options {
     pub runtime: PathBuf,
     pub trace_pc: bool,
+    pub llvm: bool,
     /// What `OSGetTitleID` returns unless `RECOMP_TITLE_ID` overrides it.
     pub title_id: u64,
     /// The executable's path, relative to the output directory.
@@ -427,6 +428,28 @@ impl Emitter<'_> {
         } else {
             format!("{SAVE} TAIL ppc_lookup(ctr)(c);")
         }
+    }
+
+    fn llvm(&self, f: &Function, hooks: &BTreeSet<u32>) -> Option<String> {
+        let entry = f.entry;
+        if self.options.trace_pc
+            || self.host_functions.contains_key(&entry)
+            || self.jumps.longjmps.contains(&entry)
+            || self.jumps.setjmps.contains(&entry)
+            || self.save_points.contains(&entry)
+            || (!self.program.rpx.landing_pads.is_empty()
+                && f.body
+                    .last()
+                    .and_then(|pc| self.program.word(pc.wrapping_sub(4)))
+                    == Some(0x7C21_5214))
+        {
+            return None;
+        }
+        crate::emit_llvm::lower(self.program, f, self.options.interrupt_tests, |target| {
+            !hooks.contains(&target) && !self.host_functions.contains_key(&target)
+                && !self.save_points.contains(&target) && !self.jumps.setjmps.contains(&target)
+                && !self.jumps.longjmps.contains(&target)
+        })
     }
 
     /// Writes the function. The registers it uses in loops live in locals, loaded at entry and
@@ -1004,6 +1027,18 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     let mut hooks = BTreeSet::new();
     let mut header = String::from("#pragma once\n");
     let mut rules = String::from(".DEFAULT_GOAL := all\n");
+    let slot = options
+        .slot
+        .unwrap_or(if modules[0].name.eq_ignore_ascii_case("root") {
+            Slot::Root
+        } else {
+            Slot::Master
+        });
+    if options.llvm {
+        let gather = if options.real_gx2 { "#define PPC_GATHER_PIPE 1\n" } else { "" };
+        output.named_chunk("llvm_bridge", format!("{gather}#include \"llvm_bridge.h\"\n").as_bytes())?;
+        rules.push_str("export RPX_LLVM := 1\nllvm_bridge.o: $(RUNTIME)/llvm_bridge.h\n");
+    }
     let mut headers = Vec::new();
     for (module, name) in modules.iter().zip(module_names(modules)) {
         let mut chunk = String::new();
@@ -1026,6 +1061,8 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             options,
             stats: Stats::default(),
         };
+        let mut ir = Vec::<String>::new();
+        let mut count = 0;
         for function in &module.program.functions {
             let addr = function.entry;
             let hooked = module.overrides.hooks.contains(&addr)
@@ -1033,13 +1070,32 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             if hooked {
                 hooks.insert(addr);
             }
-            emitter.function(function, &mut chunk, hooked);
+            if options.llvm && !hooked && let Some(body) = emitter.llvm(function, &module.overrides.hooks) {
+                if ir.last().is_none_or(|chunk| chunk.len() >= CHUNK_BYTES) {
+                    ir.push(crate::emit_llvm::HEADER.into());
+                }
+                ir.last_mut().unwrap().push_str(&body);
+                count += 1;
+                emitter.stats.instructions += function.body.len();
+            } else {
+                emitter.function(function, &mut chunk, hooked);
+            }
             if chunk.len() >= CHUNK_BYTES {
                 flush(&mut chunk)?;
             }
         }
         if !chunk.is_empty() {
             flush(&mut chunk)?;
+        }
+        if options.llvm {
+            let reach = crate::ir::suspension(&module.program, &module.overrides, &emitter.jumps.setjmps, options.interrupt_tests);
+            eprintln!("{name}: LLVM {count}/{} functions, reachable [save, setjmp, host/import, indirect, poll, any without poll, any] {reach:?}", module.program.functions.len());
+            for (n, text) in ir.iter().enumerate() {
+                let stem = format!("{name}_ir_{n:03}");
+                output.check(&format!("{stem}.o"))?;
+                output.write(&format!("{stem}.ll"), text.as_bytes())?;
+                writeln!(rules, "LLVM_CODE += {stem}.ll").unwrap();
+            }
         }
         // Direct calls stay inside one module. Only the tables need all declarations.
         let mut declarations = String::from("#pragma once\n");
@@ -1074,13 +1130,6 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     writeln!(rules, "MODULE_HEADERS := {}", headers.join(" ")).unwrap();
     output.write("recomp_funcs.h", header.as_bytes())?;
 
-    let slot = options
-        .slot
-        .unwrap_or(if modules[0].name.eq_ignore_ascii_case("root") {
-            Slot::Root
-        } else {
-            Slot::Master
-        });
     let (text, image, blobs) = tables(modules, &hooks, options.title_id);
     output.write("recomp_tables.c", text.as_bytes())?;
     output.write("recomp_image.S", image.as_bytes())?;
@@ -1100,10 +1149,20 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
 
 /// Analyzes a standalone RPX image and returns its function entry addresses and emitted C bodies.
 pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
+    let (entries, c, _) = emit_mixed(rpx, None);
+    (entries, c)
+}
+
+pub fn emit_mixed(
+    rpx: &crate::rpx::Rpx,
+    mut llvm: Option<&mut String>,
+) -> (Vec<u32>, String, BTreeSet<u32>) {
+    let mut lowered = BTreeSet::new();
     let program = Program::analyze(rpx, &BTreeSet::new());
     let options = Options {
         runtime: PathBuf::new(),
         trace_pc: false,
+        llvm: false,
         title_id: 0,
         app: String::new(),
         slot: None,
@@ -1125,9 +1184,16 @@ pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
     let mut entries = Vec::with_capacity(program.functions.len());
     for function in &program.functions {
         entries.push(function.entry);
-        emitter.function(function, &mut out, false);
+        if let Some(ir) = llvm.as_deref_mut()
+            && let Some(body) = emitter.llvm(function, &BTreeSet::new())
+        {
+            ir.push_str(&body);
+            lowered.insert(function.entry);
+        } else {
+            emitter.function(function, &mut out, false);
+        }
     }
-    (entries, out)
+    (entries, out, lowered)
 }
 
 #[cfg(test)]
@@ -1153,6 +1219,7 @@ mod tests {
         let options = Options {
             runtime: PathBuf::new(),
             trace_pc: false,
+            llvm: false,
             title_id: 0,
             app: String::new(),
             slot: None,
@@ -1181,6 +1248,7 @@ mod tests {
         let options = Options {
             runtime: PathBuf::from("runtime"),
             trace_pc: false,
+            llvm: false,
             title_id: 0,
             app: "app".into(),
             slot: None,
@@ -1275,6 +1343,7 @@ mod tests {
         let options = Options {
             runtime: PathBuf::from("runtime"),
             trace_pc: false,
+            llvm: false,
             title_id: 0,
             app: "app".into(),
             slot: None,

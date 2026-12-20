@@ -68,7 +68,12 @@ CFLAGS += $(PGO_FLAGS)
 PGO_LINK := $(OPT) $(PGO_FLAGS)
 endif
 
-OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
+ifdef LLVM_CODE
+ifneq ($(findstring x86_64,$(TARGET_MACHINE))$(findstring linux,$(TARGET_MACHINE)),x86_64linux)
+$(error The LLVM experiment requires x86-64 Linux)
+endif
+endif
+OBJECTS := $(LLVM_CODE:.ll=.o) $(CODE:.c=.o) recomp_tables.o recomp_image.o
 
 # Cafe sets RPX_PROGRESS to follow a build: one line when make starts, one per object and one at the link.
 RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
@@ -134,6 +139,11 @@ recomp_tables.o: recomp_funcs.h $(MODULE_HEADERS) Makefile
 else
 $(CODE:.c=.o) recomp_tables.o: recomp_funcs.h Makefile
 endif
+%.o: %.ll $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
+	clang $(OPT) $(MARCH) -Wno-override-module -fPIC -x ir -c -o $@ $<
+	@$(RPX_RECORD)
+	$(call RPX_PROGRESS_LINE,object)
+
 %.o: %.c $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk
 	$(CCACHE) $(CC) $(CFLAGS) -c -o $@ $<
 	@$(RPX_RECORD)
@@ -154,4 +164,4 @@ recomp_image.o: recomp_image.S $(BLOBS)
 
 .PHONY: clean-intermediates
 clean-intermediates:
-	@$(call RPX_CLEAN,$(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)
+	@$(call RPX_CLEAN,$(LLVM_CODE) $(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)

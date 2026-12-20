@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--mods-dir <dir> ...] [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
-options for both: [--runtime <dir>] [--trace-pc] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+options for both: [--runtime <dir>] [--trace-pc] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp nand init | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
@@ -391,6 +391,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut options = emit::Options {
         runtime: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime")),
         trace_pc: false,
+        llvm: false,
         title_id: 0,
         app: "app".into(),
         slot: None,
@@ -418,6 +419,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             )),
             "--patch" => add_patch(&mut patches, args.next().as_deref())?,
             "--hook" | "--hooks" => add_hooks(&mut hooks, &arg, &args.next().ok_or(USAGE)?)?,
+            "--backend" => options.llvm = match args.next().as_deref() {
+                Some("c") => false,
+                Some("llvm") => true,
+                _ => return Err("--backend requires c or llvm".into()),
+            },
             "--trace-pc" => options.trace_pc = true,
             "--slot" => {
                 let name = args.next().ok_or(USAGE)?;

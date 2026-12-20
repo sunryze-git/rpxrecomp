@@ -1,5 +1,8 @@
 //! Guest operations for the experimental backend. Unknown effects force whole-function fallback.
+use crate::analysis::Program;
+use crate::overrides::Overrides;
 use crate::ppc::{self, Flow, Insn};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Address {
@@ -55,6 +58,9 @@ pub enum Op {
         source: Operand,
         set_bit: bool,
     },
+    Reservation(Address, u32, bool),
+    Overflow(Binary, u32, u32, u32, bool),
+    Link(u32, bool),
     Mtctr(u32),
     Bdnz(u32),
     Return,
@@ -69,6 +75,10 @@ pub struct RegSet(pub u128);
 const CTR: u128 = 1 << 96;
 const FPSCR: u128 = 1 << 97;
 const LR: u128 = 1 << 98;
+const SO: u128 = 1 << 99;
+const OV: u128 = 1 << 100;
+const CR0: u128 = 1 << 101;
+const RESERVATION: u128 = 1 << 102;
 #[derive(Clone, Copy, Debug)]
 pub struct Instruction {
     pub op: Op,
@@ -123,6 +133,19 @@ impl Instruction {
                 Reg(d),
                 Reg(b),
             ),
+            31 if matches!(x, 778 | 552 | 747) => Op::Overflow(
+                match x {
+                    778 => Add,
+                    552 => Sub,
+                    _ => Mul,
+                },
+                d,
+                a,
+                b,
+                i.rc(),
+            ),
+            31 if matches!(x, 339 | 467) && i.spr() == 8 => Op::Link(d, x == 467),
+            31 if matches!(x, 20 | 150) => Op::Reservation(Address::Indexed(a, b), d, x == 150),
             31 if x == 467 && i.spr() == 9 => Op::Mtctr(d),
             32..=41 | 44 | 45 | 48..=55 | 31
                 if i.op() != 31
@@ -252,6 +275,20 @@ impl Instruction {
             Op::Round(d, b) => (FPSCR | f(b), pair(d)),
             Op::Convert(d, b, _) => (FPSCR | f(b), f(d)),
             Op::Fpscr { source, .. } => (FPSCR | (arg(source) << 32), FPSCR),
+            Op::Overflow(_, d, a, b, record) => (
+                r(a) | r(b) | SO,
+                r(d) | SO | OV | if record { CR0 } else { 0 },
+            ),
+            Op::Reservation(Address::Indexed(a, b), d, store) => {
+                let ea = r(b) | if a == 0 { 0 } else { r(a) };
+                if store {
+                    (ea | r(d) | RESERVATION | SO, CR0 | RESERVATION)
+                } else {
+                    (ea, r(d) | RESERVATION)
+                }
+            }
+            Op::Link(n, true) => (r(n), LR),
+            Op::Link(n, false) => (LR, r(n)),
             Op::Mtctr(n) => (r(n), CTR),
             Op::Bdnz(_) => (CTR, CTR),
             Op::Return => (LR, 0),
@@ -265,9 +302,36 @@ impl Instruction {
     }
 }
 
-use crate::analysis::Program;
-use crate::overrides::Overrides;
-use std::collections::{BTreeSet, HashMap};
+/// A single-result internal call. Every written guest register is observable on return.
+/// More complex bodies retain the full context ABI until their control flow is modeled.
+pub struct Leaf {
+    pub live_in: RegSet,
+    pub live_out: RegSet,
+    pub clobbers: RegSet,
+    pub op: Op,
+}
+
+impl Leaf {
+    pub fn analyze(program: &Program<'_>, entry: u32) -> Option<Self> {
+        let ret = entry.checked_add(4)?;
+        let insn = Instruction::decode(program.word(entry)?, entry);
+        if !matches!(insn.op, Op::Alu(..))
+            || program.word(ret)? != 0x4e800020
+            || program.entries.contains(&ret)
+            || program.rpx.import_branches.contains_key(&entry)
+            || insn.reads.0.count_ones() > 4
+            || insn.writes.0.count_ones() != 1
+        {
+            return None;
+        }
+        Some(Self {
+            live_in: insn.reads,
+            live_out: insn.writes,
+            clobbers: insn.writes,
+            op: insn.op,
+        })
+    }
+}
 
 // Propagate independent reasons over reverse direct edges. Imports and unknown indirect
 // destinations are possible suspension points, never evidence of an actual blocking call.
@@ -299,17 +363,28 @@ pub fn suspension(
         } else {
             for &pc in &f.body {
                 let word = program.word(pc).unwrap();
+                let flow = ppc::flow(word, pc);
+                let next = pc.wrapping_add(4);
+                if !matches!(flow, Jump(_) | Return | IndirectJump)
+                    && !f.body.contains(&next)
+                    && program.entries.contains(&next)
+                {
+                    callers.entry(next).or_default().push(f.entry);
+                }
+                if let Some(&pad) = program.rpx.landing_pads.get(&pc) {
+                    callers.entry(pad).or_default().push(f.entry);
+                }
                 if word >> 26 == 17 {
                     bits |= HOST
                 }
                 if program.rpx.import_branches.contains_key(&pc) {
                     bits |= HOST;
-                    if polls && matches!(ppc::flow(word, pc), Jump(_) | CondJump(_)) {
+                    if polls && matches!(flow, Jump(_) | CondJump(_)) {
                         bits |= INTERRUPT
                     }
                     continue;
                 }
-                match ppc::flow(word, pc) {
+                match flow {
                     Jump(t) | CondJump(t) => {
                         if polls && t <= pc {
                             bits |= INTERRUPT
@@ -370,6 +445,18 @@ pub fn suspension(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suspension_includes_fallthrough_and_transitive_callers() {
+        let rpx = crate::rpx::Rpx::from_code(
+            0x1000,
+            0x1000,
+            &[0x48000009, 0x4e800020, 0x60000000, 0x44000002, 0x4e800020],
+        );
+        let program = Program::analyze(&rpx, &BTreeSet::from([0x100c]));
+        let reach = suspension(&program, &Overrides::default(), &BTreeSet::new(), false);
+        assert_eq!(reach, [0, 0, 3, 0, 0, 3, 3]);
+    }
+
     #[test]
     fn addresses_and_aliases() {
         for (a, addr) in [
