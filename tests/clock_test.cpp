@@ -111,8 +111,10 @@ int main() {
     st.configure("1");
     guest_clock::on_frame(1);
     assert(guest_clock::ticks() == guest_clock::kTicksPerSecond / 120);
-    assert(guest_clock::vsync_sleep_ns() ==
-           guest_clock::ticks_per_frame() * 1'000'000'000ull / guest_clock::kTicksPerSecond);
+    for (uint64_t remaining : {guest_clock::ticks_per_frame(), uint64_t{2}, uint64_t{1}}) {
+        st.ticks = guest_clock::frame_target_ticks(2) - remaining;
+        assert(guest_clock::vsync_sleep_ns() * guest_clock::kTicksPerSecond / 1'000'000'000ull == remaining);
+    }
 
     guest_clock::set_refresh_hz(144);
     assert(guest_clock::refresh_hz() == 144);

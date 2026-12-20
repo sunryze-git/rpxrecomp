@@ -147,7 +147,8 @@ inline uint64_t vsync_sleep_ns() {
     uint64_t next_target = frame_target_ticks(frame + 1);
     uint64_t step =
         next_target > cur ? std::min(next_target - cur, ticks_per_frame()) : catchup_step_ticks();
-    return step * 1000000000ull / kTicksPerSecond;
+    // Sleep converts back with floor division. Preserve even a one-tick remainder.
+    return (step * 1'000'000'000ull + kTicksPerSecond - 1) / kTicksPerSecond;
 }
 
 struct PauseGuard {
