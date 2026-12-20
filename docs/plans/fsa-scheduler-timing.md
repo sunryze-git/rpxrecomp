@@ -143,3 +143,103 @@ summary from raw data and ran a 125-sample smoke check before these repeats.
 
 - Validate any observed cost on a representative workload before changing dispatch.
 - Fiber default readiness still needs visual comparison and shutdown soak.
+
+## Workload follow-up
+
+Measure natural overlap during launch and later frames before deciding whether
+to change filesystem dispatch. Keep all instrumentation, launch inputs and raw
+traces outside the committed tree. Check for a repeatable gameplay effect,
+separate startup outliers, and compare against an uninstrumented host.
+
+### Method
+
+At 9774e232, build the host with
+`scripts/shell.sh make -f runtime/host.mk -j6 JOBS=6`. Use existing ABI 4
+workloads offscreen with pthread vehicles and disposable filesystem copies.
+The temporary probe recorded monotonic timestamps around host FSA command
+dispatch (including the read and copy), after failed trylocks through mutex
+acquisition in sched_enter and sched_relock_raw, and at renderer flips.
+Every observed FSA command entered with scheduler lock ownership.
+
+Merge simultaneous waiters into a union before intersecting with the union
+of FSA spans. Count each nanosecond once and split at frame boundaries.
+This measures concurrent wall time. It includes host scheduling delay,
+excludes wakeup after the FSA operation, and does not show whether a waiter
+was on the frame critical path. It misses other lock sites, condition variable
+reacquisition and filesystem paths outside this dispatch.
+
+The local reproduction directory is `~/.local/state/rpxrecomp/fsa-9774/live/`.
+The probe is in live.patch and trace.h. Launches use
+`flock -w 60 /tmp/rpxrecomp-bench.lock timeout 100s python3 run.py NAME TITLE SECONDS`.
+Run `python3 analyze.py mk1 sp1 mk2` and `python3 detail.py mk1 sp1 mk2`
+there. Raw event files contain timings, command IDs, frame numbers and draw
+counts. The 10-second window starts at probe initialization and includes
+time before the first flip. It overlaps the early frame window.
+
+### Friction
+
+The earlier scan-bench script was unavailable. MK8 used scripted A presses
+every 45 frames starting at frame 300. Draw counts provide a cross-check
+against prior race measurements, without visual confirmation. Splatoon stayed
+at 107 draws per frame in the late window. Treat it as a static scene.
+
+### Measurements
+
+All four primary launches exited 0. The order was mk1 (mk8, 56 s), sp1
+(splatoon, 62 s), mkbase (unmodified mk8, 56 s) and mk2 (mk8, 56 s).
+The baseline averaged 16.980 ms per interval after 10 seconds versus 16.948
+and 17.005 ms traced. One baseline cannot resolve small tracing overheads.
+Frame counts agreed with spike.py after accounting for the first flip.
+verify.py also cross-checks the late overlaps by direct interval comparison.
+
+| Run | First 10 s FSA ms | Of which overlapping ms | Later frames | Mean draws | FSA calls | FSA ms | Overlapping ms |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| mk1 | 114.123 | 5.681 | 2200-2499 | 1253 | 4 | 0.150 | 0 |
+| mk2 | 117.033 | 5.026 | 2200-2499 | 1204 | 4 | 0.053 | 0 |
+| sp1 | 110.394 | 10.911 | 1200-1499 | 107 | 2 | 0.021 | 0 |
+
+The two MK8 race windows each lasted five seconds. Even removing the full
+command duration would account directly for less than 0.001 ms per frame
+on average. No steady-state case for asynchronous FSA emerged here.
+
+Loading had bursts. From the first flip through frame 2199, mk1 and mk2
+recorded 28.616 and 38.526 ms overlap across 48 and 54 intervals respectively.
+The busiest intervals by overlap were frame 458 (7.765 ms of 16.114 ms)
+and 465 (12.465 ms of 30.784 ms). Splatoon frame 402 had 17.775 ms in
+32.644 ms. The respective intervals contained 444, 752 and 1109 commands,
+including 98, 151 and 322 reads. No individual command contributed more
+than 0.563 ms of overlap in these intervals (spikes.py). Trace the source
+of those read/write bursts before choosing an I/O architecture.
+
+### Startup finding
+
+The longest mutex acquisition in each primary trace preceded the first flip
+and had zero FSA overlap (mk1 1373 ms, mk2 1309 ms, sp1 1856 ms).
+A separate diagnostic build added owner.patch over live.patch and recorded
+return addresses for waits and scheduler scopes over 100 ms. In both 13 s
+runs (slowMK and slowSP), addr2line on launch/cafe-owner resolved the long
+wait to iosu::request entering the runtime via iosu::outside. It coincided
+with host_TCLGetInfo after AddrCreate, ending as that host call returned.
+A scheduler scope alone can include time parked without the lock.
+
+Adding phases.patch timed the calls directly. In both 13 s launches,
+TCLGetInfo reported scheduler ownership before and after prepare_renderer.
+The longest wait overlapped that call for 2387 of 2389 ms in phaseMK and
+3044 of 3044 ms in phaseSP. The following times are nested, in milliseconds.
+
+| Run | Prepare renderer | Context construction | PipelineArchive::load | Recipes |
+| --- | ---: | ---: | ---: | ---: |
+| phaseMK | 2531 | 755 | 746 | 724 |
+| phaseSP | 3158 | 1564 | 1555 | 1383 |
+
+Run `python3 phase_summary.py phaseMK phaseSP` and
+`python3 verify.py mk1 mkbase mk2 sp1 slowMK slowSP phaseMK phaseSP`.
+All eight successful launches used the same runner. The original 8 s
+diagnostic was rejected before launch because the loading cutoff was 10 s.
+A check read an unfinished summary and passed after the run completed.
+
+Startup varied substantially across launches. These spans identify work to
+profile, not a predicted speedup. Archive load includes reading, hashing,
+decoding and validating stages. Separate those costs and time open_vulkan
+before trying to overlap renderer setup with other work. Offscreen mode
+requests the Vulkan session on demand. The UI can request it earlier.
