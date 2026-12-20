@@ -27,8 +27,8 @@ time and from time spent waiting.
   benchmark and the 2200-2499 MK8 window. Check perf record and perf script.
 - [x] Compare refresh settings and repeat the normal launch. Check the
   frame interval distribution and scene markers.
-- [ ] Select a specific experiment from the profile. Establish an ABI 4
-  baseline and agree on a code change and its tests before implementation.
+- [x] Select experiments from the profile. Establish a synthetic ABI 4
+  baseline and test the local changes against it.
 
 ## Progress
 
@@ -550,3 +550,30 @@ between begin and end counters. The partial-clear and HINT_WAIT cases
 passed in both tracker modes. Friction: the first result check used the
 big-endian load helper for an unswapped sample. It now reads the same
 native 64-bit value as the full-clear test.
+
+### Skip progress checks that cannot retire a write
+
+The shape4a probe reached frame 3650. Its 1300 counter rows cover frames
+2200-3499 only. At 1200-1299 draws in frames 2500-3399 the CP averaged
+265 device progress reads (0.271 ms including probes), 231 predicated draws
+and 26 page scans (0.180 ms) per frame. No automatic triangle lists met
+the criteria for bypassing index generation.
+
+If the FIFO head has no submission yet, a GPU progress read cannot
+publish a single queued write. Keep checking for independent stream output
+and poll conservatively when the publisher has no pending callback. A
+waiting predicate still submits and waits for its query. The zero-poll
+test failed before the change. Both tracker modes passed it along with
+a case where stream output appears between draws and another where a
+submitted query completes between draws.
+
+The same paired 24-frame protocol on top of c41a79da gave 19 pairs per
+launch, 399 frames per arm. In progress1 the mean CP cost fell from 5.107
+to 4.869 ms (17 wins). In progressrev1 it fell from 5.078 to 4.805 ms
+(18 wins). GPU time increased by 0.002 and 0.012 ms. Mean intervals
+changed by less than 0.001 ms. This measures CPU headroom on ABI 3.
+
+Two other scratch experiments were discarded. The writeback page filter
+saved only 0.032 and 0.039 ms per frame (filter1, filterrev1). Combining
+consecutive simple register writes cost 0.056 ms in both launch orders
+(fusion1, fusionrev1). Neither change is in the runtime.

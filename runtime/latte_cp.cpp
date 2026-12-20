@@ -1304,7 +1304,10 @@ bool Processor::pending_query_clear(uint32_t address, bool begin) {
 bool Processor::predicated_out() {
     if (!predicate.active) return false;
     if (pending_writes.load(std::memory_order_acquire)) {
-        publish_completed_writes();
+        // Progress cannot retire an unsubmitted FIFO head. Stream output can finish independently.
+        if (next_writeback() != kNextSubmission ||
+            (stream_callbacks.publish && (!stream_callbacks.pending || stream_callbacks.pending())))
+            publish_completed_writes();
         if (predicate.wait_hint) {
             bool need_wait = false;
             {

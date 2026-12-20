@@ -89,6 +89,7 @@ struct StreamCallbacks {
     void (*saved)(uint32_t address, uint32_t size){};
     // A bounded flush for the host caches only. It reaches no texture or render target.
     void (*host_range)(uint32_t address, uint32_t size){};
+    bool (*pending)(){};
 };
 
 class Processor {
