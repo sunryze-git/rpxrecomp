@@ -17,34 +17,34 @@ impl Insn {
     pub fn op(self) -> u32 {
         self.0 >> 26
     }
-    fn d(self) -> u32 {
+    pub(crate) fn d(self) -> u32 {
         (self.0 >> 21) & 31
     }
-    fn a(self) -> u32 {
+    pub(crate) fn a(self) -> u32 {
         (self.0 >> 16) & 31
     }
-    fn b(self) -> u32 {
+    pub(crate) fn b(self) -> u32 {
         (self.0 >> 11) & 31
     }
-    fn c(self) -> u32 {
+    pub(crate) fn c(self) -> u32 {
         (self.0 >> 6) & 31
     }
-    fn xo(self) -> u32 {
+    pub(crate) fn xo(self) -> u32 {
         (self.0 >> 1) & 0x3FF
     }
-    fn rc(self) -> bool {
+    pub(crate) fn rc(self) -> bool {
         self.0 & 1 != 0
     }
-    fn simm(self) -> u32 {
+    pub(crate) fn simm(self) -> u32 {
         sext(self.0 & 0xFFFF, 16)
     }
-    fn uimm(self) -> u32 {
+    pub(crate) fn uimm(self) -> u32 {
         self.0 & 0xFFFF
     }
-    fn crf(self) -> u32 {
+    pub(crate) fn crf(self) -> u32 {
         (self.0 >> 23) & 7
     }
-    fn spr(self) -> u32 {
+    pub(crate) fn spr(self) -> u32 {
         ((self.0 >> 16) & 31) | ((self.0 >> 6) & 0x3E0)
     }
     pub fn bo(self) -> u32 {
@@ -220,7 +220,7 @@ pub fn gpr_writes(word: u32) -> u32 {
     }
 }
 
-fn mask(mb: u32, me: u32) -> u32 {
+pub(crate) fn mask(mb: u32, me: u32) -> u32 {
     let head = 0xFFFF_FFFFu32 >> mb;
     let tail = 0xFFFF_FFFFu32 << (31 - me);
     if mb <= me { head & tail } else { head | tail }

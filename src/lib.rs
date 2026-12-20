@@ -123,3 +123,4 @@ pub(crate) mod tests {
         assert!(Command::new(binary).status().unwrap().success());
     }
 }
+pub mod ir;

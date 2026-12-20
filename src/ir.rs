@@ -1,0 +1,386 @@
+//! Guest operations for the experimental backend. Unknown effects force whole-function fallback.
+use crate::ppc::{self, Flow, Insn};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Address {
+    AbsCore(u32),
+    AbsNormal(u32),
+    StackR1(u32),
+    RegDisp(u32, u32),
+    Indexed(u32, u32),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Binary {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Operand {
+    Reg(u32),
+    Imm(u32),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    Alu(Binary, u32, Operand, Operand),
+    Rotate {
+        dst: u32,
+        src: u32,
+        shift: u32,
+        mask: u32,
+    },
+    Memory {
+        addr: Address,
+        reg: u32,
+        store: bool,
+        width: u32,
+        float: bool,
+        update: Option<u32>,
+    },
+    Float {
+        kind: Binary,
+        dst: u32,
+        left: u32,
+        right: u32,
+        single: bool,
+        paired: bool,
+    },
+    Round(u32, u32),
+    Convert(u32, u32, bool),
+    Fpscr {
+        mask: u32,
+        source: Operand,
+        set_bit: bool,
+    },
+    Mtctr(u32),
+    Bdnz(u32),
+    Return,
+    Branch(Flow),
+    Syscall,
+    Unknown,
+}
+
+// Bits 0..95 are GPR, FPR and paired lane 1. Special registers follow.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RegSet(pub u128);
+const CTR: u128 = 1 << 96;
+const FPSCR: u128 = 1 << 97;
+const LR: u128 = 1 << 98;
+#[derive(Clone, Copy, Debug)]
+pub struct Instruction {
+    pub op: Op,
+    pub reads: RegSet,
+    pub writes: RegSet,
+}
+impl Instruction {
+    pub fn decode(word: u32, pc: u32) -> Self {
+        use Binary::*;
+        use Operand::*;
+        let i = Insn(word);
+        let (d, a, b, x) = (i.d(), i.a(), i.b(), i.xo());
+        let base = if a == 0 { Imm(0) } else { Reg(a) };
+        let op = match i.op() {
+            7 => Op::Alu(Mul, d, Reg(a), Imm(i.simm())),
+            14 | 15 => Op::Alu(
+                Add,
+                d,
+                base,
+                Imm(if i.op() == 14 {
+                    i.simm()
+                } else {
+                    i.uimm() << 16
+                }),
+            ),
+            21 if !i.rc() => Op::Rotate {
+                dst: a,
+                src: d,
+                shift: b,
+                mask: ppc::mask(i.c(), x & 31),
+            },
+            24..=27 => Op::Alu(
+                if i.op() < 26 { Or } else { Xor },
+                a,
+                Reg(d),
+                Imm(i.uimm() << ((i.op() & 1) * 16)),
+            ),
+            31 if !i.rc() && matches!(x, 266 | 40 | 235) => {
+                if x == 40 {
+                    Op::Alu(Sub, d, Reg(b), Reg(a))
+                } else {
+                    Op::Alu(if x == 266 { Add } else { Mul }, d, Reg(a), Reg(b))
+                }
+            }
+            31 if !i.rc() && matches!(x, 28 | 316 | 444) => Op::Alu(
+                match x {
+                    28 => And,
+                    316 => Xor,
+                    _ => Or,
+                },
+                a,
+                Reg(d),
+                Reg(b),
+            ),
+            31 if x == 467 && i.spr() == 9 => Op::Mtctr(d),
+            32..=41 | 44 | 45 | 48..=55 | 31
+                if i.op() != 31
+                    || matches!(
+                        x,
+                        23 | 55 | 151 | 183 | 535 | 567 | 599 | 631 | 663 | 695 | 727 | 759
+                    ) =>
+            {
+                let disp = i.simm();
+                let (addr, code) = if i.op() == 31 {
+                    (Address::Indexed(a, b), 32 + (x - 23) / 32)
+                } else {
+                    (
+                        match a {
+                            0 if disp >= 0xffffff00 => Address::AbsCore(disp),
+                            0 => Address::AbsNormal(disp),
+                            1 => Address::StackR1(disp),
+                            _ => Address::RegDisp(a, disp),
+                        },
+                        i.op(),
+                    )
+                };
+                Op::Memory {
+                    addr,
+                    reg: d,
+                    store: code & 4 != 0,
+                    width: match code & !1 {
+                        34 | 38 => 8,
+                        40 | 44 => 16,
+                        50 | 54 => 64,
+                        _ => 32,
+                    },
+                    float: code >= 48,
+                    update: (code & 1 != 0).then_some(a),
+                }
+            }
+            4 | 59 | 63 if !i.rc() && matches!(x & 31, 20 | 21 | 25) => Op::Float {
+                kind: match x & 31 {
+                    20 => Sub,
+                    21 => Add,
+                    _ => Mul,
+                },
+                dst: d,
+                left: a,
+                right: if x & 31 == 25 { i.c() } else { b },
+                single: i.op() != 63,
+                paired: i.op() == 4,
+            },
+            63 if !i.rc() && x == 12 => Op::Round(d, b),
+            63 if !i.rc() && matches!(x, 14 | 15) => Op::Convert(d, b, x == 15),
+            63 if !i.rc() && matches!(x, 38 | 70 | 134 | 711) => {
+                let shift = 28 - 4 * i.crf();
+                let mask = match x {
+                    134 => 15 << shift,
+                    711 => (0..8)
+                        .filter(|n| word & (1 << (17 + n)) != 0)
+                        .fold(0, |m, n| m | (15 << (4 * n))),
+                    _ => 0x80000000 >> d,
+                };
+                Op::Fpscr {
+                    mask,
+                    source: match x {
+                        711 => Reg(b),
+                        134 => Imm((word >> 12 & 15) << shift),
+                        _ => Imm(0),
+                    },
+                    set_bit: x == 38,
+                }
+            }
+            17 => Op::Syscall,
+            _ => match ppc::flow(word, pc) {
+                Flow::Next => Op::Unknown,
+                Flow::Return if word == 0x4e800020 => Op::Return,
+                Flow::CondJump(t) if i.bo() == 16 => Op::Bdnz(t),
+                flow => Op::Branch(flow),
+            },
+        };
+        let r = |n: u32| 1u128 << n;
+        let f = |n| r(32 + n);
+        let pair = |n| f(n) | r(64 + n);
+        let arg = |v| if let Reg(n) = v { r(n) } else { 0 };
+        let (reads, writes) = match op {
+            Op::Alu(_, dst, l, h) => (arg(l) | arg(h), r(dst)),
+            Op::Rotate { src, dst, .. } => (r(src), r(dst)),
+            Op::Memory {
+                addr,
+                reg,
+                store,
+                float,
+                width,
+                update,
+            } => {
+                let ea = match addr {
+                    Address::StackR1(_) => r(1),
+                    Address::RegDisp(n, _) => r(n),
+                    Address::Indexed(n, m) => arg(if n == 0 { Imm(0) } else { Reg(n) }) | r(m),
+                    _ => 0,
+                };
+                let data = if !float {
+                    r(reg)
+                } else if !store && width == 32 {
+                    pair(reg)
+                } else {
+                    f(reg)
+                };
+                (
+                    ea | if store { data } else { 0 },
+                    update.map_or(0, r) | if store { 0 } else { data },
+                )
+            }
+            Op::Float {
+                dst,
+                left,
+                right,
+                single,
+                paired,
+                ..
+            } => (
+                FPSCR
+                    | if paired {
+                        pair(left) | pair(right)
+                    } else {
+                        f(left) | f(right)
+                    },
+                if single { pair(dst) } else { f(dst) },
+            ),
+            Op::Round(d, b) => (FPSCR | f(b), pair(d)),
+            Op::Convert(d, b, _) => (FPSCR | f(b), f(d)),
+            Op::Fpscr { source, .. } => (FPSCR | (arg(source) << 32), FPSCR),
+            Op::Mtctr(n) => (r(n), CTR),
+            Op::Bdnz(_) => (CTR, CTR),
+            Op::Return => (LR, 0),
+            _ => (u128::MAX, u128::MAX),
+        };
+        Self {
+            op,
+            reads: RegSet(reads),
+            writes: RegSet(writes),
+        }
+    }
+}
+
+use crate::analysis::Program;
+use crate::overrides::Overrides;
+use std::collections::{BTreeSet, HashMap};
+
+// Propagate independent reasons over reverse direct edges. Imports and unknown indirect
+// destinations are possible suspension points, never evidence of an actual blocking call.
+pub fn suspension(
+    program: &Program<'_>,
+    overrides: &Overrides,
+    setjmps: &BTreeSet<u32>,
+    polls: bool,
+) -> [usize; 7] {
+    use Flow::*;
+    const SAVE: u8 = 1;
+    const JMP: u8 = 2;
+    const HOST: u8 = 4;
+    const INDIRECT: u8 = 8;
+    const INTERRUPT: u8 = 16;
+    let mut callers = HashMap::<u32, Vec<u32>>::new();
+    let mut reasons = HashMap::new();
+    let mut queue = Vec::new();
+    for f in &program.functions {
+        let mut bits = 0;
+        if overrides.save_points.contains(&f.entry) {
+            bits |= SAVE
+        }
+        if setjmps.contains(&f.entry) {
+            bits |= JMP
+        }
+        if overrides.functions.contains_key(&f.entry) {
+            bits |= HOST
+        } else {
+            for &pc in &f.body {
+                let word = program.word(pc).unwrap();
+                if word >> 26 == 17 {
+                    bits |= HOST
+                }
+                if program.rpx.import_branches.contains_key(&pc) {
+                    bits |= HOST;
+                    if polls && matches!(ppc::flow(word, pc), Jump(_) | CondJump(_)) {
+                        bits |= INTERRUPT
+                    }
+                    continue;
+                }
+                match ppc::flow(word, pc) {
+                    Jump(t) | CondJump(t) => {
+                        if polls && t <= pc {
+                            bits |= INTERRUPT
+                        }
+                        if !f.labels.contains(&t) {
+                            callers.entry(t).or_default().push(f.entry)
+                        }
+                    }
+                    Call(t) | CondCall(t) if t != pc + 4 => {
+                        callers.entry(t).or_default().push(f.entry)
+                    }
+                    IndirectCall => bits |= INDIRECT,
+                    IndirectJump | CondIndirectJump => {
+                        bits |= INDIRECT;
+                        if polls {
+                            bits |= INTERRUPT
+                        }
+                    }
+                    Return | CondReturn => {
+                        if let Some(t) = program.lr_entry(f, pc) {
+                            callers.entry(t).or_default().push(f.entry);
+                            if polls && t <= pc {
+                                bits |= INTERRUPT
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reasons.insert(f.entry, bits);
+        if bits != 0 {
+            queue.push(f.entry)
+        }
+    }
+    while let Some(target) = queue.pop() {
+        let bits = reasons[&target];
+        for caller in callers.get(&target).into_iter().flatten() {
+            let old = reasons.get_mut(caller).unwrap();
+            if *old | bits != *old {
+                *old |= bits;
+                queue.push(*caller)
+            }
+        }
+    }
+    [
+        SAVE,
+        JMP,
+        HOST,
+        INDIRECT,
+        INTERRUPT,
+        SAVE | JMP | HOST | INDIRECT,
+        31,
+    ]
+    .map(|mask| reasons.values().filter(|&&v| v & mask != 0).count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn addresses_and_aliases() {
+        for (a, addr) in [
+            (0, Address::AbsCore(u32::MAX)),
+            (1, Address::StackR1(u32::MAX)),
+            (3, Address::RegDisp(3, u32::MAX)),
+        ] {
+            let i = Instruction::decode((48 << 26) | (2 << 21) | (a << 16) | 65535, 0);
+            assert!(matches!(i.op,Op::Memory{addr:x,..} if x==addr));
+            assert_eq!(i.writes.0, 1 << 34 | 1 << 66);
+            assert_eq!(i.reads.0, if a == 0 { 0 } else { 1 << a });
+        }
+    }
+}
