@@ -238,6 +238,27 @@ bool sched_holds_lock();
 struct WaitTimes {
     uint64_t lock = 0, blocked = 0, asleep = 0;
 };
+struct DisplayListRecording {
+    uint32_t start = 0, size = 0, used = 0;
+};
+struct FiberState : PPCFiberState {
+    DisplayListRecording recording{};
+    int32_t socket_error = 0;
+    WaitTimes waits{};
+};
+// Used only by non-suspending helpers. Callers spanning guest code use c->fiber.
+inline thread_local FiberState *active_fiber;
+// A suspended caller may resume on a different pthread. Keep the TLS address
+// inside a separate call, even when the caller has already read it once.
+#if defined(__GNUC__) && !defined(__clang__)
+#define CARRIER_ACCESS __attribute__((noipa))
+#else
+#define CARRIER_ACCESS __attribute__((noinline))
+#endif
+CARRIER_ACCESS inline FiberState *current_fiber() {
+    __asm__ volatile("" ::: "memory");
+    return active_fiber;
+}
 WaitTimes &wait_times();
 
 // Registers a host implementation of an imported function.
@@ -261,18 +282,22 @@ extern InputState g_input;
 // keep its core from coreinit's other threads.
 extern thread_local const char *tls_host_function;
 
+inline const char *&host_function(PPCContext *c) {
+    return c->fiber ? c->fiber->host_function : tls_host_function;
+}
+
 // Guest threads run in parallel, except that threads pinned to the same core take turns: one
 // runs until it blocks, as on the console. A host implementation runs under the runtime lock,
 // which the blocking calls below release, together with the core, while they wait.
 #define HLE(name)                                              \
     static void impl_##name(PPCContext *c);                    \
     static void hle_##name(PPCContext *c) {                    \
-        const char *outer = tls_host_function;                 \
-        tls_host_function = #name;                             \
+        const char *outer = host_function(c);                  \
+        host_function(c) = #name;                              \
         sched_enter();                                         \
         impl_##name(c);                                        \
         sched_leave();                                         \
-        tls_host_function = outer;                             \
+        host_function(c) = outer;                              \
     }                                                          \
     static HleFunction hle_register_##name(#name, hle_##name); \
     static void impl_##name([[maybe_unused]] PPCContext *c)
@@ -281,10 +306,10 @@ extern thread_local const char *tls_host_function;
 #define HLE_UNLOCKED(name)                                     \
     static void impl_##name(PPCContext *c);                    \
     static void hle_##name(PPCContext *c) {                    \
-        const char *outer = tls_host_function;                 \
-        tls_host_function = #name;                             \
+        const char *outer = host_function(c);                  \
+        host_function(c) = #name;                              \
         impl_##name(c);                                        \
-        tls_host_function = outer;                             \
+        host_function(c) = outer;                              \
     }                                                          \
     static HleFunction hle_register_##name(#name, hle_##name); \
     static void impl_##name([[maybe_unused]] PPCContext *c)

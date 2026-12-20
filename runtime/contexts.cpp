@@ -3,10 +3,10 @@
 // and the start of the process on its three cores (kernel.h).
 //
 // Recompiled code calls with C calls and returns with C returns, so loading a context cannot be a
-// jump. Each context that runs gets a host thread of its own (a vehicle), and per core one vehicle
+// jump. Each context that runs gets a host stack of its own (a vehicle), and per core one vehicle
 // runs at a time. A vehicle saves its place with a jump buffer in a frame that stays alive: the
 // caller of OSSaveContext (ppc_save_point), or the host function that took an interrupt. Loading
-// that context later resumes the vehicle there with _longjmp, on its own stack. Loading any other
+// that context later resumes the vehicle there, on its own stack. Loading any other
 // context starts a vehicle at its SRR0 from the bottom of its stack. Pick-next and the idle loop
 // run on each core's scheduler vehicle, which 0x02008998 starts on the core's scheduler stack.
 //
@@ -18,12 +18,19 @@
 #include "runtime.h"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <unordered_map>
 #include <vector>
+#ifdef PPC_FIBERS
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace kernel {
 namespace {
@@ -70,6 +77,15 @@ constexpr uint32_t kLockedCacheBase = 0xFFC00000, kLockedCacheStride = 0x40000, 
 constexpr uint32_t kDmaLoad = 0x10, kDmaTrigger = 0x2, kDmaFlush = 0x1;
 
 struct Vehicle {
+#ifdef PPC_FIBERS
+    FiberState state{};
+    void *mapping = nullptr;
+    size_t length = 0;
+    ~Vehicle() {
+        free(state.jumps.extra);
+        if (mapping) munmap(mapping, length);
+    }
+#endif
     Process *process = nullptr;
     PPCContext ctx{};
     // Its save point: loading `saved` with SRR0 `resume` returns to `point`. An interrupt's save
@@ -101,6 +117,10 @@ struct Timer : Callback {
 };
 
 struct Core {
+#ifdef PPC_FIBERS
+    Process *process = nullptr;
+    jmp_buf dispatch;
+#endif
     Vehicle *running = nullptr;
     // The kernel's current context (CTX[0x58]) and FPU owner (CTX[0x5C]).
     uint32_t context = 0, fpu_owner = 0;
@@ -126,6 +146,9 @@ struct IdleLinks {
 };
 
 struct Cores {
+#ifdef PPC_FIBERS
+    unsigned carriers = 0, running_carriers = 0;
+#endif
     Core core[kCores];
     std::vector<std::unique_ptr<Vehicle>> vehicles;
     std::unordered_map<uint32_t, Vehicle *> saved_map;
@@ -149,6 +172,10 @@ struct Cores {
 };
 ProcessLocal<Cores> g_cores;
 thread_local Vehicle *tls_vehicle;
+CARRIER_ACCESS Vehicle *current_vehicle() {
+    __asm__ volatile("" ::: "memory");
+    return tls_vehicle;
+}
 // Where a vehicle's host thread ends when its process exits: the bottom of vehicle_main.
 thread_local jmp_buf *tls_vehicle_stop;
 
@@ -199,8 +226,9 @@ inline void store_bef64(uint8_t *p, double d) {
 uint32_t core_word(uint32_t core, uint32_t offset) { return PPC_CORE_AREA + core * 0x100 + offset; }
 
 Vehicle *self(const char *what) {
-    if (!tls_vehicle) fatal("%s outside a context of a process on the recompiled coreinit", what);
-    return tls_vehicle;
+    Vehicle *v = current_vehicle();
+    if (!v) fatal("%s outside a context of a process on the recompiled coreinit", what);
+    return v;
 }
 
 // --- Vehicles ------------------------------------------------------------------------------------
@@ -214,6 +242,90 @@ Vehicle *self(const char *what) {
         if (!pc) fatal("a context started at %08X returned to address 0", v->start);
     }
 }
+
+#ifdef PPC_FIBERS
+static_assert(sizeof(jmp_buf) >= 70);
+
+bool fibers_enabled() {
+    const char *mode = getenv("RECOMP_FIBERS");
+    if (!mode || strcmp(mode, "1")) return false;
+    unsigned long features = 0;
+    // ARCH_SHSTK_STATUS. Older kernels without shadow stacks return EINVAL.
+    if (::syscall(SYS_arch_prctl, 0x5005, &features) != 0) return errno == EINVAL;
+    return !(features & 1);
+}
+
+[[noreturn]] void dispatch(Core &core) {
+    // The outgoing continuation was saved at OSSaveContext or interrupt entry.
+    // Keep g_lock until the scheduler is off the outgoing stack.
+    __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(&core.dispatch) : "memory");
+    ppc_fiber_restore(&core.dispatch);
+}
+
+[[noreturn]] __attribute__((naked)) void enter_stack(void *, Vehicle *, void (*)(Vehicle *)) {
+    __asm__("mov %rdi,%rsp; mov %rsi,%rdi; call *%rdx; ud2");
+}
+
+[[noreturn]] void activate(Vehicle *v) {
+    tls_vehicle = v;
+    active_fiber = &v->state;
+    auto next = v->next;
+    v->next = Vehicle::Next::Wait;
+    jmp_buf *point = v->point;
+    v->point = nullptr;
+    if (next == Vehicle::Next::Start) {
+        free(v->state.jumps.extra);
+        v->state = {};
+    }
+    sched_leave();
+    if (next == Vehicle::Next::Resume) ppc_jump(&v->ctx, point);
+    ppc_apply_rounding(v->ctx.fpscr);
+    enter_stack((char *)v->mapping + v->length, v, run);
+}
+
+void *carrier_main(void *arg) {
+    [[maybe_unused]] frame_timeline::Guest guest_timer;
+    Core &core = *static_cast<Core *>(arg);
+    ProcessScope::enter(core.process);
+    sched_mark_pausable();
+    crash_thread_init();
+    Cores &cores = *g_cores;
+    sched_enter();
+    if (ppc_fiber_save(&core.dispatch)) {
+        tls_vehicle = nullptr;
+        active_fiber = nullptr;
+    }
+    while (!core.process->exiting && !core.running) sched_wait(&core);
+    if (!core.process->exiting) activate(core.running);
+
+    // Keep every carrier's TLS alive until all carriers have left guest frames.
+    if (!--cores.running_carriers) {
+        for (Core &other : cores.core) other.running = other.scheduler = nullptr;
+        cores.saved_map.clear();
+        cores.free_vehicles.clear();
+        cores.waiters.clear();
+        cores.vehicles.clear();
+        sched_notify(&cores.running_carriers);
+    } else {
+        while (cores.running_carriers) sched_wait(&cores.running_carriers);
+    }
+    if (!--cores.carriers) sched_notify(&cores.vehicles);
+    sched_leave();
+    return nullptr;
+}
+
+void start_carriers(Cores &cores) {
+    if (!fibers_enabled()) return;
+    for (Core &core : cores.core) {
+        core.process = &current_process();
+        pthread_t host;
+        ++cores.carriers;
+        ++cores.running_carriers;
+        if (pthread_create(&host, nullptr, carrier_main, &core)) fatal("cannot create core carrier");
+        pthread_detach(host);
+    }
+}
+#endif
 
 // Waits, with the runtime lock held, until the vehicle is given a core, then resumes it at its
 // save point or starts it, without the lock.
@@ -275,6 +387,17 @@ Vehicle *new_vehicle(Cores &cores) {
     v->process = &current_process();
     cores.vehicles.push_back(std::move(owned));
     maybe_mark_free(cores, v);
+#ifdef PPC_FIBERS
+    if (cores.carriers) {
+        size_t guard = sysconf(_SC_PAGESIZE);
+        v->length = guard + kHostStackSize;
+        v->mapping = mmap(nullptr, v->length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+        if (v->mapping == MAP_FAILED || mprotect((char *)v->mapping + guard, kHostStackSize, PROT_READ | PROT_WRITE))
+            fatal("cannot reserve guarded guest stack");
+        v->ctx.fiber = &v->state;
+        return v;
+    }
+#endif
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, kHostStackSize);
@@ -310,14 +433,26 @@ void give(Core &core, uint32_t number, Vehicle *v) {
     core.running = v;
     v->core = (int)number;
     v->ctx.core = number;
+#ifdef PPC_FIBERS
+    if (v->ctx.fiber) {
+        Vehicle *source = current_vehicle();
+        if (!source || source->process != core.process || source->ctx.core != number)
+            sched_notify(&core);
+        return;
+    }
+#endif
     sched_notify(v);
 }
 
 // Gives the core to `to` and waits in `from` until it is resumed or started again. Needs the lock.
 [[noreturn]] void hand_over(Cores &cores, Core &core, uint32_t number, Vehicle *from, Vehicle *to) {
+    if (frame_timeline::enabled) frame_timeline::handovers.fetch_add(1, std::memory_order_relaxed);
     from->core = -1;
     maybe_mark_free(cores, from);
     give(core, number, to);
+#ifdef PPC_FIBERS
+    if (from->ctx.fiber) dispatch(core);
+#endif
     park(from);
 }
 
@@ -394,6 +529,9 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
     // Clear from saved_map while holding the lock; target->next is non-Wait so it is not marked free.
     set_saved(cores, target, 0);
     if (target == v) {
+#ifdef PPC_FIBERS
+        if (c->fiber) dispatch(core);
+#endif
         v->next = Vehicle::Next::Wait;
         jmp_buf *point = resume ? v->point : nullptr;
         if (resume) v->point = nullptr;
@@ -401,7 +539,7 @@ void write_context(const PPCContext &c, uint32_t context, uint32_t resume, uint3
         sched_leave();
         ppc_apply_rounding(fpscr);
         if (!resume) _longjmp(v->base, 1);
-        _longjmp(*point, 1);
+        ppc_jump(&v->ctx, point);
     }
     hand_over(cores, core, number, v, target);
 }
@@ -470,7 +608,7 @@ void deliver_event(Vehicle *v) {
     if (source == kSourceEvent) {
         deliver_event(v);
         sched_leave();
-        _longjmp(*point, 1);
+        ppc_jump(&v->ctx, point);
     }
     core.pending &= ~source;
     if (!core.pending) st32(core_word(number, kWordPending), 0);
@@ -924,6 +1062,9 @@ void start_cores() {
         cores.exception_high[n] = cores.exception_low[n] + kExceptionStackSize;
         if (!cores.stack_low[n] || !cores.exception_low[n]) fatal("no memory for the core stacks");
     }
+#ifdef PPC_FIBERS
+    start_carriers(cores);
+#endif
     // The entry point runs on core 1, the main core, on its default thread's stack.
     give(cores.core[1], 1, new_entry_vehicle(cores, cores.stack_high[1] - 8, bundle_link("CoreinitEntry")));
 }
@@ -1012,11 +1153,14 @@ const int g_contexts_pause_hook = (guest_on_pause(contexts_on_pause, true), 0);
 } // namespace
 
 void stop_context_if_exiting() {
-    Vehicle *v = tls_vehicle;
+    Vehicle *v = current_vehicle();
     if (!v || !v->process->exiting) return;
     // The process's memory goes to the next process in its slot (create_program), so the vehicle
     // touches nothing of it again: it is freed and its host thread ends.
     Cores &cores = g_cores.of(*v->process);
+#ifdef PPC_FIBERS
+    if (v->ctx.fiber) dispatch(cores.core[v->core]);
+#endif
     for (Core &core : cores.core) {
         if (core.running == v) core.running = nullptr;
         if (core.scheduler == v) core.scheduler = nullptr;
@@ -1036,7 +1180,11 @@ void stop_context_if_exiting() {
 bool wait_contexts_stopped(Process &process) {
     uint64_t instance = process.instance;
     Cores &cores = g_cores.of(process);
+#ifdef PPC_FIBERS
+    while (!cores.vehicles.empty() || cores.carriers) {
+#else
     while (!cores.vehicles.empty()) {
+#endif
         sched_wait(&cores.vehicles);
         if (!process_by_instance(instance)) return false;
     }
@@ -1084,7 +1232,7 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
     }
     Vehicle *v = self("a system call");
     jmp_buf point;
-    if (number == 0x4A && _setjmp(point)) return true;
+    if (number == 0x4A && ppc_setjmp(c, point)) return true;
     sched_enter();
     Cores &cores = *g_cores;
     Core &core = cores.core[c->core];
@@ -1143,7 +1291,10 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
 
 using namespace kernel;
 
-PPCContext *kernel::running_context() { return tls_vehicle ? &tls_vehicle->ctx : nullptr; }
+PPCContext *kernel::running_context() {
+    Vehicle *v = current_vehicle();
+    return v ? &v->ctx : nullptr;
+}
 
 namespace {
 // Whether a context is the OSThread of the core's thread as it exits: its tag (0x74487244, "tHrD")
@@ -1175,7 +1326,7 @@ extern "C" void ppc_save_point(PPCContext *c, jmp_buf *point) {
 extern "C" void ppc_interrupt(PPCContext *c, uint32_t addr) {
     Vehicle *v = self("an interrupt test");
     jmp_buf point;
-    if (_setjmp(point)) return;
+    if (ppc_setjmp(c, point)) return;
     sched_enter();
     set_attention(v, false);
     if (g_cores->core[c->core].pending && ld32(core_word(c->core, kWordEnabled))) deliver(v, addr, &point);
@@ -1198,13 +1349,20 @@ extern "C" void host_SwitchStack(PPCContext *c) {
         core.scheduler->scheduler = true;
     }
     Vehicle *s = core.scheduler;
-    if (s != v) s->ctx = *c;
+    if (s != v) {
+        auto *fiber = s->ctx.fiber;
+        s->ctx = *c;
+        s->ctx.fiber = fiber;
+    }
     s->ctx.r[1] = stack;
     s->ctx.lr = 0;
     s->ctx.ctr = entry;
     s->start = entry;
     s->next = Vehicle::Next::Start;
     if (s == v) {
+#ifdef PPC_FIBERS
+        if (c->fiber) dispatch(core);
+#endif
         s->next = Vehicle::Next::Wait;
         sched_leave();
         _longjmp(s->base, 1);
@@ -1233,7 +1391,7 @@ extern "C" void host_IdlePoll(PPCContext *c) {
     Vehicle *v = self("the idle loop");
     uint32_t resume = c->lr;
     jmp_buf point;
-    if (_setjmp(point)) return;
+    if (ppc_setjmp(c, point)) return;
     sched_enter();
     Core &core = g_cores->core[c->core];
     bool pump = false;

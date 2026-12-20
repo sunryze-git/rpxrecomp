@@ -18,7 +18,7 @@ assert os.environ["RECOMP_LATTE_FRAME_STATS"] == "1"
 assert os.path.isdir(os.environ["RECOMP_LATTE_CACHE_DIR"])
 for frame in range(3):
     print(f"Latte frame {frame} interval=16.6 guest=9 cpu=2 present=1 vsync=15 wakes=3 "
-          "gpu_batches=0 gpu=0 wait=2 shader_wait=0 stages=2", file=sys.stderr)
+          "handovers=100 process=14 gpu_batches=0 gpu=0 wait=2 shader_wait=0 stages=2", file=sys.stderr)
 time.sleep(10)
 """)
             output = subprocess.check_output(
@@ -32,6 +32,8 @@ time.sleep(10)
             self.assertEqual(steady["frames"], 2)
             self.assertEqual(steady["cold_stages"], 4)
             self.assertEqual(steady["wakes_per_frame"], 3)
+            self.assertEqual(steady["handovers_per_frame"], 100)
+            self.assertEqual(steady["process_ms"], 14)
             self.assertIsNone(steady["gpu_ms"])
 
 

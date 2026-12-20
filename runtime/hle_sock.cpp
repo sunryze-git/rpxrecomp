@@ -15,14 +15,18 @@ constexpr uint32_t kAdminUp = 1, kAdminDown = 2;
 constexpr uint32_t kLinkDown = 2, kOperDown = 2;
 constexpr uint32_t kWifiConfigSize = 0x70;
 
-thread_local int32_t t_last_error = 0;
+int32_t &socket_error() {
+    static thread_local int32_t local;
+    auto *fiber = current_fiber();
+    return fiber ? fiber->socket_error : local;
+}
 
 uint32_t g_admin_state[2] = {kAdminDown, kAdminDown};
 std::array<uint8_t, kWifiConfigSize> g_wifi_config{};
 ProcessLocal<uint32_t> g_inet_ntoa_buffer;
 
 int32_t fail_net_down() {
-    t_last_error = kErrNetDown;
+    socket_error() = kErrNetDown;
     return -1;
 }
 
@@ -93,7 +97,7 @@ HLE(inet_ntoa) {
 
 HLE_UNLOCKED(socket_lib_init) { RETURN(0); }
 HLE_UNLOCKED(socket_lib_finish) { RETURN(0); }
-HLE_UNLOCKED(socketlasterr) { RETURN((uint32_t)t_last_error); }
+HLE_UNLOCKED(socketlasterr) { RETURN((uint32_t)socket_error()); }
 
 // No socket can be created, so every operation on one fails the same way.
 HLE_UNLOCKED(socket) { RETURN(fail_net_down()); }

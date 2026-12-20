@@ -11,9 +11,15 @@
 
 namespace frame_timeline {
 inline const bool enabled = std::getenv("RECOMP_LATTE_FRAME_STATS");
-inline std::atomic<uint64_t> present_ns{}, vsync_ns{}, wakes{};
+inline std::atomic<uint64_t> present_ns{}, vsync_ns{}, wakes{}, handovers{};
 
 #ifdef __linux__
+inline uint64_t process_cpu() {
+    timespec t{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
+
 // Sample host threads that execute guest contexts, including their HLE work.
 // Keep exited threads in the cumulative total without retaining their clock IDs.
 struct Guest {
@@ -46,6 +52,7 @@ struct Guest {
     }
 };
 #else
+inline uint64_t process_cpu() { return 0; }
 struct Guest {
     static uint64_t total() { return 0; }
 };

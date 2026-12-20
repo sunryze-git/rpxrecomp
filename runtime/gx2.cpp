@@ -30,8 +30,9 @@ struct Gx2 {
     State registers;
     std::unordered_map<uint32_t, State> contexts;
     uint32_t active_context = 0;
-    // The thread that first used the renderer, which draws the process's frames.
+    // The thread or fiber that first used the renderer, which draws the process's frames.
     std::thread::id render_thread;
+    const void *render_fiber = nullptr;
     // GX2Init ran: GX2's driver takes part in the process's foreground releases.
     bool initialized = false;
     // By display::Output: GX2SetTVEnable and GX2SetDRCEnable, and GX2ProtectLastFrame.
@@ -209,10 +210,11 @@ uint32_t add_command(const char *name, uint32_t ints, uint32_t floats, void (*ru
     return (uint32_t)commands().size() - 1;
 }
 
-struct Recording {
-    uint32_t start = 0, size = 0, used = 0;
-};
-thread_local Recording tls_recording;
+DisplayListRecording &recording() {
+    static thread_local DisplayListRecording local;
+    auto *fiber = current_fiber();
+    return fiber ? fiber->recording : local;
+}
 
 void switch_context(uint32_t context) {
     Gx2 &gx2 = *g_gx2;
@@ -228,13 +230,20 @@ Backend &backend() {
         g_backend.reset(create_gpu_backend());
     }
     Gx2 &gx2 = *g_gx2;
-    if (gx2.render_thread == std::thread::id()) gx2.render_thread = std::this_thread::get_id();
+    if (!gx2.render_fiber && gx2.render_thread == std::thread::id()) {
+        if (const void *fiber = current_fiber()) gx2.render_fiber = fiber;
+        else gx2.render_thread = std::this_thread::get_id();
+    }
     return *g_backend;
 }
 
 // The renderer mirrors surface copies only for the drawing thread: the copy in guest memory
 // already happens on every thread.
-bool on_render_thread() { return g_gx2->render_thread == std::this_thread::get_id(); }
+bool on_render_thread() {
+    const Gx2 &gx2 = *g_gx2;
+    if (const void *fiber = current_fiber()) return gx2.render_fiber == fiber;
+    return !gx2.render_fiber && gx2.render_thread == std::this_thread::get_id();
+}
 
 void run_command(uint32_t id, const Args &args) {
     if (g_log) {
@@ -255,7 +264,7 @@ void submit(PPCContext *c, uint32_t id, const uint8_t *data = nullptr, uint32_t 
     for (uint32_t n = 0; n < command.floats; n++) args.f[n] = (float)c->f[1 + n];
     args.data = data;
 
-    Recording &list = tls_recording;
+    DisplayListRecording &list = recording();
     if (!list.start) {
         backend();
         run_command(id, args);
@@ -577,21 +586,21 @@ HLE(GX2SetPixelUniformReg) {
 
 HLE(GX2BeginDisplayListEx) {
     if (g_log_lists) log_line("begin list %08X size %X", ARG(0), ARG(1));
-    tls_recording = Recording{ARG(0), ARG(1), 0};
+    recording() = DisplayListRecording{ARG(0), ARG(1), 0};
 }
 HLE(GX2EndDisplayList) {
-    uint32_t used = tls_recording.used;
-    if (g_log_lists) log_line("end list %08X used %X", tls_recording.start, used);
-    uint32_t padded = std::min((used + 31) & ~31u, tls_recording.size);
-    memset(MEM(tls_recording.start + used), 0, padded - used);
-    tls_recording = Recording{};
+    uint32_t used = recording().used;
+    if (g_log_lists) log_line("end list %08X used %X", recording().start, used);
+    uint32_t padded = std::min((used + 31) & ~31u, recording().size);
+    memset(MEM(recording().start + used), 0, padded - used);
+    recording() = DisplayListRecording{};
     RETURN(padded);
 }
-HLE(GX2GetDisplayListWriteStatus) { RETURN(tls_recording.start != 0); }
+HLE(GX2GetDisplayListWriteStatus) { RETURN(recording().start != 0); }
 HLE(GX2GetCurrentDisplayList) {
-    if (!tls_recording.start) RETURN(0);
-    if (ARG(0)) st32(ARG(0), tls_recording.start);
-    if (ARG(1)) st32(ARG(1), tls_recording.size);
+    if (!recording().start) RETURN(0);
+    if (ARG(0)) st32(ARG(0), recording().start);
+    if (ARG(1)) st32(ARG(1), recording().size);
     RETURN(1);
 }
 

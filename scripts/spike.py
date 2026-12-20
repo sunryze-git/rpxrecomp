@@ -37,6 +37,9 @@ def phase(rows):
         name = {"cpu": "cp", "wait": "recorder_wait"}.get(key, key)
         out[name + "_ms"] = round(sum(values) / len(values), 3) if values else None
     out["wakes_per_frame"] = round(sum(int(r["wakes"]) for r in rows) / len(rows), 3)
+    for key, name in (("handovers", "handovers_per_frame"), ("process", "process_ms")):
+        if key in rows[0]:
+            out[name] = round(sum(float(r[key]) for r in rows) / len(rows), 3)
     out["gpu_frames"] = sum(int(r["gpu_batches"]) > 0 for r in rows)
     return out
 
