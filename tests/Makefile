@@ -368,9 +368,13 @@ $(BUILD)/threads_test: threads_test.cpp ../runtime/threads.cpp ../runtime/kernel
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ threads_test.cpp ../runtime/platform_posix.cpp -lpthread
 
-$(BUILD)/contexts_test: contexts_test.cpp ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
+$(BUILD)/fiber_bundle.o: fiber_bundle.c ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp ../runtime/platform_posix.cpp -lpthread
+	$(CC) -O2 -fPIC -I../runtime -c -o $@ $<
+
+$(BUILD)/contexts_test: contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/threads.cpp ../runtime/contexts.cpp ../runtime/kernel.h ../runtime/runtime.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -O2 -fPIC -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ contexts_test.cpp $(BUILD)/fiber_bundle.o ../runtime/platform_posix.cpp -lpthread
 
 $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runtime/iosu.h ../runtime/runtime.h
 	mkdir -p $(BUILD)

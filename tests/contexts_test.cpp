@@ -69,7 +69,17 @@ static void wait_before_park(PPCContext *c) {
     ppc_interrupt(c, 0);
     assert(delivered == c->r[3]);
 }
+#ifdef PPC_FIBERS
+static void stress_entry(PPCContext *);
+static void stress_switch(PPCContext *);
+static void stress_schedule(PPCContext *);
+#endif
 ppc_func_t *ppc_lookup(uint32_t addr) {
+#ifdef PPC_FIBERS
+    if (addr == 0x2000) return stress_entry;
+    if (addr == 0x2004) return stress_switch;
+    if (addr == 0x2008) return stress_schedule;
+#endif
     if (addr == 0x1238) return wait_before_park;
     assert(addr == 0x1234);
     return signal;
@@ -238,6 +248,133 @@ bool test_exited_process_vehicles(Process &process, int before) {
 
 } // namespace
 
+#ifdef PPC_FIBERS
+extern "C" void ppc_guest_longjmp(PPCContext *);
+extern "C" int ppc_guest_invoke(PPCContext *, ppc_func_t *, uint32_t);
+struct Stress {
+    Vehicle *pair[2]{};
+    unsigned turns = 0;
+    std::atomic<bool> finished{false};
+};
+static ProcessLocal<Stress> stress;
+
+static void stress_schedule(PPCContext *c) {
+    sched_enter();
+    Cores &cores = *g_cores;
+    Core &core = cores.core[c->core];
+    Vehicle *v = self("scheduler");
+    assert(v == core.scheduler && c->fiber == &v->state);
+    Vehicle *other = stress->pair[c->r[5]];
+    if (!c->r[6] && ++stress->turns % 4 == 0) {
+        // Let another core's scheduler load this saved context. The old carrier
+        // goes idle and cannot release the mutex until it is on its own stack.
+        unsigned dest = (c->core + 1) % 3;
+        Core &idle = cores.core[dest];
+        assert(!idle.running);
+        if (!idle.scheduler) {
+            idle.scheduler = new_vehicle(cores);
+            idle.scheduler->scheduler = true;
+        }
+        Vehicle *next = idle.scheduler;
+        next->start = 0x2008;
+        next->next = Vehicle::Next::Start;
+        next->ctx.r[5] = c->r[5];
+        next->ctx.r[6] = 1;
+        core.running = nullptr;
+        v->core = -1;
+        give(idle, dest, next);
+        dispatch(core);
+    }
+    if (!other->saved) hand_over(cores, core, c->core, v, other);
+    load(c, other->saved);
+}
+
+static void stress_switch(PPCContext *c) {
+    assert(!host_function(c));
+    Vehicle *v = self("stress");
+    jmp_buf point;
+    if (!ppc_setjmp(c, point)) {
+        c->r[3] = v == stress->pair[0] ? kThread : kOtherContext;
+        c->lr = 0x2240;
+        ppc_save_point(c, &point);
+        write_context(*c, c->r[3], c->lr, kMsrUser);
+        // A normal save leaves the live FP state in the vehicle.
+        st32(c->r[3] + kFpscr, 0);
+        c->r[3] = 0x2008;
+        c->r[4] = 0x20000;
+        c->r[5] = v == stress->pair[0];
+        c->r[6] = 0;
+        host_SwitchStack(c);
+        abort();
+    }
+    assert(self("resumed") == v && !sched_holds_lock());
+    assert(fegetround() == (v == stress->pair[0] ? FE_DOWNWARD : FE_UPWARD));
+    assert(current_fiber() == &v->state && current_fiber()->socket_error == int(c->fpscr));
+}
+
+extern "C" void fiber_test_call(PPCContext *);
+extern "C" void fiber_test_callback(PPCContext *c) {
+    host_function(c) = "outer";
+    sched_enter();
+    Core &core = g_cores->core[c->core];
+    core.context = kOtherContext;
+    core.signals.push_back(7);
+    set_pending(&current_process(), c->core, kSourceEvent);
+    st32(core_word(c->core, kWordEnabled), 1);
+    sched_leave();
+    ppc_interrupt(c, 0x2220);
+    assert(c->r[1] == 0x10000 && !ppc_attention(c));
+    assert(host_function(c) && !strcmp(host_function(c), "outer"));
+    host_function(c) = nullptr;
+    c->lr = 0x2222;
+    ppc_guest_longjmp(c);
+    abort();
+}
+
+static void stress_entry(PPCContext *c) {
+    current_fiber()->socket_error = c->fpscr;
+    for (unsigned i = 0; i < 10000; ++i) {
+        c->r[1] = 0x10000;
+        assert(ppc_guest_invoke(c, fiber_test_call, 0x3333));
+        assert(!c->fiber->jumps.count);
+        host_function(c) = nullptr;
+    }
+    sched_enter();
+    stress->finished = true;
+    while (true) sched_wait(&stress->finished);
+}
+
+static void stress_carriers(Process &process) {
+    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    assert(process.mem != MAP_FAILED);
+    ProcessScope scope(&process);
+    sched_enter();
+    Cores &cores = *g_cores;
+    cores.signal_event = 0x2004;
+    start_carriers(cores);
+    assert(cores.carriers == 3);
+    for (unsigned i = 0; i < 2; ++i) {
+        Vehicle *v = stress->pair[i] = new_vehicle(cores);
+        v->start = 0x2000;
+        v->next = Vehicle::Next::Start;
+        v->ctx.fpscr = i ? 2 : 3;
+    }
+    give(cores.core[0], 0, stress->pair[0]);
+    sched_leave();
+    for (int i = 0; i < 10000 && !stress->finished; ++i) usleep(1000);
+    assert(stress->finished && stress->turns == 20000);
+    sched_enter();
+    process.exiting = true;
+    end_contexts(process);
+    wake_threads_for_exit();
+    while (cores.carriers) sched_wait(&cores.vehicles);
+    assert(cores.vehicles.empty());
+    sched_leave();
+    munmap(process.mem, 1ull << 32);
+}
+#endif
+
 int main() {
     Process process;
     process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
@@ -251,5 +388,24 @@ int main() {
     bool freed = test_free_timer_drops_pending(process);
     bool ended = test_exited_process_vehicles(process, before);
     if (!reused || !freed || !ended) return 1;
+#ifdef PPC_FIBERS
+    setenv("RECOMP_FIBERS", "1", 1);
+    if (fibers_enabled()) {
+        Process first, second;
+        guest_set_paused(true);
+        std::thread a(stress_carriers, std::ref(first)), b(stress_carriers, std::ref(second));
+        for (;;) {
+            sched_enter();
+            bool ready = g_cores.of(first).carriers == 3 && g_cores.of(second).carriers == 3;
+            sched_leave();
+            if (ready) break;
+            usleep(1000);
+        }
+        assert(!stress.of(first).turns && !stress.of(second).turns);
+        guest_set_paused(false);
+        a.join();
+        b.join();
+    }
+#endif
     puts("contexts_test: ok");
 }
