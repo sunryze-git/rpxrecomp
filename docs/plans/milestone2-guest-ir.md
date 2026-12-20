@@ -110,3 +110,74 @@ function were context writes, not calls to the rare NaN helpers. This makes
 context traffic and register pressure worth testing first. The profile does
 not uniquely explain the 0.121 ms/frame gap. Extend lowering to these functions
 and measure hot-path loads and spills before changing FP semantics or the ABI.
+
+## Follow-up on general lowering
+
+The original fallback probe found cmpwi in 37,941 functions, conditional jumps in
+32,177 and calls in 30,203, with overlap. Both leading symbols also used lmw/stmw.
+The FP-heavy body needed FMA, integer division, quantized loads and stores, paired
+operations and FP comparisons. The dispatcher needed condition-register tests,
+shifts, calls and back edges.
+
+The new backend covers 31,133 of 32,435 functions in Settings itself and 66,740
+of 71,113 across the bundle (93.9%). Both leading symbols have LLVM definitions.
+It emits 5,042 specialized direct call sites. These pass context and memory plus
+up to four integer live-ins and return up to two GPRs. Specialization accepts
+straight-line integer and memory callees. Other calls keep the context ABI.
+Jump tables, unsupported instructions and nonlocal control flow can still use C.
+
+Both differential targets passed all 16,764 checks. LLVM covered 147 of 280
+generated functions and 9,220 checks, including the four-mode FPSCR sequence
+and loop with dynamic rounding and ignored host FP exceptions. C covered 7,544.
+The synthetic edge test also checks a branch diamond feeding a two-result call,
+a non-contiguous import tail and unaligned multi-register transfers across pages.
+
+### Register pressure and helper costs
+
+Unbounded promotion cost 4.093 ms of guest CPU per steady frame. The two hot
+symbols had 1,070 and 11,365 static stack references. Keeping fewer values live
+and moving save/restore costs to preserve_allcc cold paths brought these down to
+0 and 565. The bounded run still took 4.054 ms. Its multi-register helper alone
+accounted for 2.55% of sampled user cycles.
+
+The final pass inlines multi-register transfers with four-word byte swaps on
+ordinary memory, retains the helper for high addresses, inlines code-table
+lookup and avoids long-lived promoted values in FP-heavy bodies. Entry allocas
+are promoted by LLVM for selected registers. Larger sets use context slots to
+bound live ranges. Gather stores can access arbitrary memory, so their bridge
+only promises read-only access through the context argument.
+
+### Measurements and decision
+
+The unchanged C bundles use the clean build measurements from the first pass.
+The final LLVM build used Clang for fallback and IR, 12 jobs and disabled ccache.
+The generated .text size is in bytes. RSS is the largest child in KiB.
+All runtime samples below are fresh 12-second cold-cache spikes with five seconds
+excluded for loading. Separate perf runs sampled user cycles at 2,999 Hz after
+five seconds. Some builds overlapped lightweight tests.
+
+| Backend | Clean s | Peak RSS | .text | Guest ms/frame | Interval ms |
+|---|---:|---:|---:|---:|---:|
+| GCC C | 206.242 | 490520 | 109968705 | 3.708 | 16.747 |
+| Clang C | 73.854 | 273476 | 102486748 | 3.738 | 16.746 |
+| LLVM with C fallback | 57.802 | 271016 | 82013452 | 4.225 | 17.027 |
+
+| Symbol | GCC stack refs | Clang stack refs | LLVM stack refs | GCC cycles | Clang cycles | LLVM cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| 0229AAB4 | 266 | 296 | 0 | 11.34% | 11.47% | 12.39% |
+| 022702E4 | 42 | 575 | 6 | 3.70% | 4.88% | 5.08% |
+
+Counts use objdump on each main symbol and count instructions referencing (%rsp).
+They include stack accesses other than spills and omit out-of-line helpers and
+cold sections. LLVM reduced movabs counts from GCC's 66 and 380 to 1 and 0.
+It also emitted 101 and 634 static calls, including rare paths, versus 39 and
+173 in GCC. The high-address store wrapper accounted for 2.30% of the final
+profile. Gather traffic can exercise this path frequently. Fewer static spills
+alone did not predict faster execution.
+
+A back-to-back repeat measured GCC at 3.592 and LLVM at 3.845 ms/frame, a
+0.253 ms (7.0%) LLVM penalty. The first gap varied with the run, but the
+direction held. This is a no-go for switching the default on runtime grounds.
+The 3.57x faster build is useful for iteration. If revisiting performance,
+measure gather-specific calling conventions and dynamic context traffic before
+expanding opcode coverage further.
