@@ -1107,7 +1107,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let path = args.next();
-    let mut ir = String::from(rpxrecomp::emit_llvm::HEADER);
+    let mut ir = rpxrecomp::emit_llvm::header(false);
     let source = generate(path.as_ref().map(|_| &mut ir));
     if let Some(path) = path {
         fs::write(path, ir).expect("write LLVM module");

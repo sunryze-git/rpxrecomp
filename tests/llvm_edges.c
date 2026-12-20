@@ -10,7 +10,10 @@ ppc_func_t **ppc_code_table;
 uint32_t ppc_code_base, ppc_code_size;
 static unsigned gathers, interrupts;
 void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
-    assert(ea == 0xfc2a0000 && value == 0x12345678 && size == 4);
+    assert(size == 4);
+    if (gathers == 0) assert(ea == 0xfc2a0000 && value == 0x12345678);
+    else if (gathers == 1) assert(ea == 0xfc2ffff8 && value == 0x3f800000);
+    else assert(gathers == 2 && ea == 0xfc2ffffc && value == 0xc0000000);
     gathers++;
 }
 void ppc_interrupt(PPCContext *c, uint32_t pc) {
@@ -29,6 +32,9 @@ void fn_00005000(PPCContext *);
 void fn_00006000(PPCContext *);
 void fn_00007000(PPCContext *);
 void fn_00008000(PPCContext *);
+void fn_00009000(PPCContext *);
+void fn_0000A000(PPCContext *);
+void fn_0000A008(PPCContext *);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
@@ -48,6 +54,18 @@ int main(void) {
     uint32_t before = ld32(0xfc2a0000);
     fn_00001000(&c);
     assert(gathers == 1 && ld32(0xfc2a0000) == before);
+    c.r[3] = 0xfc2ffff8;
+    c.f[2] = 1.0;
+    c.p1[2] = -2.0;
+    fn_00009000(&c);
+    assert(gathers == 3);
+    c.r[3] = 128;
+    st32(128, 0x98765432);
+    fn_0000A000(&c);
+    assert(c.r[4] == 0x98765432 && c.lr == 0xa004);
+    st32(128, 0x87654321);
+    fn_0000A008(&c);
+    assert(c.r[4] == 0x87654321);
     c.r[3] = 0;
     c.ctr = 3;
     c.attention = 1;

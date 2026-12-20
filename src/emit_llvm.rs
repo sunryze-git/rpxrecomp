@@ -5,32 +5,95 @@ use crate::ppc::{self, Flow, Insn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-pub const HEADER: &str = include_str!("llvm_helpers.ll");
+pub fn header(gather: bool) -> String {
+    let mut ir = String::from(include_str!("llvm_helpers.ll"));
+    ir.push_str(if gather {
+        include_str!("llvm_gather.ll")
+    } else {
+        "define internal i1 @try_gather(i32, i64, i32) alwaysinline { ret i1 false }\n"
+    });
+    ir
+}
 
 pub struct Body {
     code: String,
     refs: BTreeSet<String>,
+    calls: Vec<(usize, u32)>,
+    tail: bool,
+    fp: bool,
 }
 #[derive(Default)]
 pub struct Chunk {
-    pub code: String,
-    defs: BTreeSet<String>,
-    refs: BTreeSet<String>,
+    pub bytes: usize,
+    bodies: BTreeMap<u32, Body>,
 }
 impl Chunk {
     pub fn add(&mut self, entry: u32, body: Body) {
-        self.defs.insert(format!("fn_{entry:08X}"));
-        self.refs.extend(body.refs);
-        self.code.push_str(&body.code);
+        self.bytes += body.code.len();
+        self.bodies.insert(entry, body);
     }
-    pub fn finish(mut self) -> String {
-        for name in self.refs.difference(&self.defs) {
-            writeln!(self.code, "declare hidden void @{name}(ptr)").unwrap();
+
+    /// Resolve bl after fallback decisions for the whole module. A function with
+    /// musttail exits needs the same single-argument signature as its tail targets.
+    pub fn direct_entries(chunks: &[Self]) -> BTreeSet<u32> {
+        let mut available = BTreeSet::new();
+        let mut called = BTreeSet::new();
+        for chunk in chunks {
+            for (&entry, body) in &chunk.bodies {
+                if !body.tail {
+                    available.insert(entry);
+                }
+                called.extend(body.calls.iter().map(|&(_, t)| t));
+            }
         }
-        self.code
+        available.retain(|t| called.contains(t));
+        available
+    }
+    pub fn finish(self, direct: &BTreeSet<u32>) -> String {
+        let mut code = String::with_capacity(self.bytes);
+        let mut refs = BTreeSet::new();
+        let mut defs = BTreeSet::new();
+        let mut external = BTreeSet::new();
+        for (entry, body) in self.bodies {
+            defs.insert(format!("fn_{entry:08X}"));
+            refs.extend(body.refs);
+            let attr = if body.fp { " strictfp" } else { "" };
+            writeln!(code,"define hidden void @fn_{entry:08X}(ptr noalias %c){attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
+            if direct.contains(&entry) {
+                writeln!(code,"  tail call void @direct_{entry:08X}(ptr %c, ptr %mem){attr}\n  ret void\n}}\ndefine hidden void @direct_{entry:08X}(ptr noalias %c, ptr %mem){attr} {{").unwrap();
+            }
+            let mut prev = 0;
+            let append = |code: &mut String, s: &str| {
+                if body.fp {
+                    code.push_str(s)
+                } else {
+                    code.push_str(&s.replace(" strictfp", ""))
+                }
+            };
+            for (pos, t) in body.calls {
+                append(&mut code, &body.code[prev..pos]);
+                prev = pos;
+                if direct.contains(&t) {
+                    external.insert(t);
+                    writeln!(code, "  call void @direct_{t:08X}(ptr %c, ptr %mem){attr}").unwrap();
+                } else {
+                    refs.insert(format!("fn_{t:08X}"));
+                    writeln!(code, "  call void @fn_{t:08X}(ptr %c){attr}").unwrap();
+                }
+            }
+            append(&mut code, &body.code[prev..]);
+        }
+        for name in refs.difference(&defs) {
+            writeln!(code, "declare hidden void @{name}(ptr)").unwrap();
+        }
+        for t in external {
+            if !defs.contains(&format!("fn_{t:08X}")) {
+                writeln!(code, "declare hidden void @direct_{t:08X}(ptr, ptr)").unwrap();
+            }
+        }
+        code
     }
 }
-
 #[derive(Default)]
 struct Builder {
     code: String,
@@ -42,6 +105,9 @@ struct Builder {
     dirty: BTreeSet<u32>,
     joins: bool,
     events: Vec<(usize, bool, BTreeSet<u32>, bool)>,
+    direct: BTreeMap<usize, u32>,
+    tail: bool,
+    fp: bool,
 }
 fn ty(off: u32) -> &'static str {
     match off {
@@ -59,9 +125,9 @@ impl Builder {
             self.joins = false;
         }
     }
-    fn finish(mut self, entry: u32, helpers: String) -> Body {
+    fn finish(mut self, helpers: String) -> Body {
         let mut out = String::new();
-        writeln!(out,"define hidden void @fn_{entry:08X}(ptr %c) strictfp {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
+        let mut calls = Vec::new();
         // Large register files create long live ranges through every exceptional
         // edge. Leave overflow slots in the context and let GVN reuse local loads.
         let mut promoted = BTreeSet::new();
@@ -94,7 +160,7 @@ impl Builder {
             .unwrap();
         }
         let mut prev = 0;
-        for (at, reload, dirty, joins) in self.events {
+        for (event, (at, reload, dirty, joins)) in self.events.into_iter().enumerate() {
             out.push_str(&self.code[prev..at]);
             prev = at;
             for &off in &promoted {
@@ -112,6 +178,9 @@ impl Builder {
                 )
                 .unwrap();
             }
+            if let Some(&target) = self.direct.get(&event) {
+                calls.push((out.len(), target));
+            }
         }
         out.push_str(&self.code[prev..]);
         out.push_str("}\n");
@@ -119,6 +188,9 @@ impl Builder {
         Body {
             code: out,
             refs: self.refs,
+            calls,
+            tail: self.tail,
+            fp: self.fp,
         }
     }
     fn read(&mut self, offset: u32, t: &str) -> String {
@@ -197,6 +269,7 @@ impl Builder {
         self.joins = true;
     }
     fn tail(&mut self, name: String) {
+        self.tail = true;
         self.sync(false);
         writeln!(
             self.code,
@@ -362,7 +435,7 @@ impl Builder {
                 let low = self.value(format!("and i64 {bits}, 4294967295"));
                 writeln!(
                     self.code,
-                    "  call preserve_allcc void @cold_store(ptr %c, i32 {ea}, i64 {low}, i32 32, i32 0) strictfp"
+                    "  call void @ir_store(ptr %c, ptr %mem, i32 {ea}, i64 {low}, i32 32, i1 false) strictfp"
                 )
                 .unwrap();
             }
@@ -485,14 +558,12 @@ impl Builder {
                     let ea = if a == 1 {
                         raw.clone()
                     } else {
-                        self.value(format!(
-                            "call preserve_allcc i32 @cold_core(ptr %c, i32 {raw}) strictfp"
-                        ))
+                        self.value(format!("call i32 @ir_core(ptr %c, i32 {raw}) strictfp"))
                     };
                     self.sync(false);
                     writeln!(
                         self.code,
-                        "  call void @ir_quant(ptr %c, i32 {ea}, i32 {}) strictfp",
+                        "  call void @ir_quant(ptr %c, ptr %mem, i32 {ea}, i32 {}) strictfp",
                         i.0
                     )
                     .unwrap();
@@ -591,8 +662,18 @@ impl Builder {
     }
     fn specialize(&mut self, leaf: Leaf, name: &str, helpers: &mut String) {
         let mut callee = Builder::default();
-        let mut params = String::from("ptr %c, ptr %mem");
-        let mut args = params.clone();
+        // A gather callback can write the same guest allocation via the host.
+        // Only pure/load-only leaves access memory exclusively through %mem.
+        let stores = leaf
+            .ops
+            .iter()
+            .any(|(_, op)| matches!(op, Op::Memory { store: true, .. }));
+        let mut params = String::from(if stores {
+            "ptr noalias %c, ptr %mem"
+        } else {
+            "ptr noalias %c, ptr noalias %mem"
+        });
+        let mut args = String::from("ptr %c, ptr %mem");
         let outputs: Vec<_> = (0..32)
             .filter(|n| leaf.live_out.0 & (1 << n) != 0)
             .collect();
@@ -611,11 +692,7 @@ impl Builder {
             1 => "i32",
             _ => "{i32,i32}",
         };
-        writeln!(
-            helpers,
-            "define internal fastcc {ret} @{name}({params}) strictfp {{"
-        )
-        .unwrap();
+        writeln!(helpers, "define internal fastcc {ret} @{name}({params}) {{").unwrap();
         for off in callee.regs.keys() {
             writeln!(helpers, "  %r{off} = alloca i32").unwrap()
         }
@@ -666,36 +743,25 @@ impl Builder {
                 _ => v,
             };
         }
-        let mut mapped = ea.clone();
-        if store || !matches!(addr, Address::StackR1(_) | Address::AbsNormal(_)) {
-            let threshold = if store { 0xfc2a0000u32 } else { 0xffffff00 };
-            let high = self.value(format!("icmp uge i32 {ea}, {threshold}"));
+        let mapped = if store {
+            let high = self.value(format!("icmp uge i32 {ea}, 4230610944"));
             writeln!(
                 self.code,
                 "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
             )
             .unwrap();
-            if store {
-                let wide = if width == 64 {
-                    bits.clone()
-                } else {
-                    self.value(format!("zext i{width} {bits} to i64"))
-                };
-                writeln!(self.code,"  call preserve_allcc void @cold_store(ptr %c, i32 {ea}, i64 {wide}, i32 {width}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+            let wide = if width == 64 {
+                bits.clone()
             } else {
-                let core = self.value(format!(
-                    "call preserve_allcc i32 @cold_core(ptr %c, i32 {ea}) strictfp"
-                ));
-                writeln!(
-                    self.code,
-                    "  br label %join{pc}\nfast{pc}:\n  br label %join{pc}\njoin{pc}:"
-                )
-                .unwrap();
-                mapped = self.value(format!(
-                    "phi i32 [ {core}, %slow{pc} ], [ {ea}, %fast{pc} ]"
-                ));
-            }
-        }
+                self.value(format!("zext i{width} {bits} to i64"))
+            };
+            writeln!(self.code,"  call void @ir_store(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+            ea.clone()
+        } else if matches!(addr, Address::StackR1(_) | Address::AbsNormal(_)) {
+            ea.clone()
+        } else {
+            self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
+        };
         let ix = self.value(format!("zext i32 {mapped} to i64"));
         let p = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
         if !store {
@@ -760,6 +826,7 @@ pub fn lower(
     for &pc in &f.body {
         let i = Insn(program.word(pc)?);
         let op = Instruction::decode(i.0, pc).op;
+        b.fp |= matches!(i.op(), 4 | 48..=63) || matches!(op, Op::Memory { float: true, .. });
         let next = pc + 4;
         let label = pc == entry || f.labels.contains(&pc);
         if let Some(prev) = fall
@@ -853,15 +920,16 @@ pub fn lower(
                 let ea = b.address(addr);
                 if store {
                     let v = b.read(4 * d, "i32");
-                    b.sync(false);
-                    writeln!(
-                        b.code,
-                        "  call void @ir_conditional(ptr %c, i32 {ea}, i32 {v}) strictfp"
-                    )
-                    .unwrap();
-                    b.sync(true);
+                    let eq = b.value(format!(
+                        "call i8 @ir_conditional(ptr %c, ptr %mem, i32 {ea}, i32 {v}) strictfp"
+                    ));
+                    let so = b.read(708, "i8");
+                    let cr = b.value(format!("or i8 {eq}, {so}"));
+                    b.write(700, "i8", &cr);
                 } else {
-                    let v = b.value(format!("call i32 @ir_reserve(ptr %c, i32 {ea}) strictfp"));
+                    let v = b.value(format!(
+                        "call i32 @ir_reserve(ptr %c, ptr %mem, i32 {ea}) strictfp"
+                    ));
                     b.write(4 * d, "i32", &v);
                 }
             }
@@ -917,14 +985,9 @@ pub fn lower(
                 b.write(640, "i32", &next.to_string());
                 let pred = b.cond(i);
                 if import.is_some() || t != next {
-                    let name = if let Some(name) = import {
-                        name
-                    } else {
-                        if !eligible(t) || !program.entries.contains(&t) {
-                            return None;
-                        }
-                        format!("fn_{t:08X}")
-                    };
+                    if import.is_none() && (!eligible(t) || !program.entries.contains(&t)) {
+                        return None;
+                    }
                     if let Some(ref test) = pred {
                         writeln!(
                             b.code,
@@ -933,8 +996,12 @@ pub fn lower(
                         .unwrap()
                     }
                     b.sync(false);
-                    writeln!(b.code, "  call void @{name}(ptr %c) strictfp").unwrap();
-                    b.refs.insert(name);
+                    if let Some(name) = import {
+                        writeln!(b.code, "  call void @{name}(ptr %c) strictfp").unwrap();
+                        b.refs.insert(name);
+                    } else {
+                        b.direct.insert(b.events.len() - 1, t);
+                    }
                     b.sync(true);
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
@@ -1029,7 +1096,7 @@ pub fn lower(
             fall = None;
         }
     }
-    Some(b.finish(entry, helpers))
+    Some(b.finish(helpers))
 }
 
 #[cfg(test)]
@@ -1042,7 +1109,7 @@ mod tests {
     #[ignore = "requires Linux x86-64 and clang, run by check-ppc-diff-llvm"]
     fn llvm_edges() {
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("llvm-edges")).unwrap();
-        let mut ir = HEADER.to_string();
+        let mut ir = header(true);
         let blr = 0x4e800020;
         for (entry, words) in [
             (0x1000, vec![0x90830004, 0x80a30004, blr]),
@@ -1062,6 +1129,8 @@ mod tests {
             // Seven words exercise one vector and three scalar lanes.
             (0x7000, vec![0xbf230000, 0x4e800020]),
             (0x8000, vec![0xbb230000, 0x4e800020]),
+            // psq_st f2, 0(r3) with both lanes and GQR0.
+            (0x9000, vec![0xf0430000, blr]),
         ] {
             let mut rpx = Rpx::from_code(entry, entry, &words);
             if entry == 0x6000 {
@@ -1082,8 +1151,25 @@ mod tests {
             }
             let mut chunk = Chunk::default();
             chunk.add(entry, body);
-            ir.push_str(&chunk.finish());
+            ir.push_str(&chunk.finish(&BTreeSet::new()));
         }
+        // A compare prevents leaf specialization. Exercise a direct bl through
+        // the two-argument entry, with the canonical entry still callable.
+        let rpx = Rpx::from_code(
+            0xa000,
+            0xa000,
+            &[0x48000009, blr, 0x2c030000, 0x80830000, blr],
+        );
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        for f in &program.functions {
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+        }
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        let text = chunk.finish(&direct);
+        assert!(text.contains("  call void @direct_0000A008(ptr %c, ptr %mem)"));
+        assert!(!text.contains("strictfp"));
+        ir.push_str(&text);
         let ll = scratch.path.join("edges.ll");
         let exe = scratch.path.join("edges");
         std::fs::write(&ll, ir).unwrap();

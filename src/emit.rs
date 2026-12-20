@@ -1071,7 +1071,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 hooks.insert(addr);
             }
             if options.llvm && !hooked && let Some(body) = emitter.llvm(function, &module.overrides.hooks) {
-                if ir.last().is_none_or(|chunk| chunk.code.len() >= 4 * CHUNK_BYTES) {
+                if ir.last().is_none_or(|chunk| chunk.bytes >= 4 * CHUNK_BYTES) {
                     ir.push(Default::default());
                 }
                 ir.last_mut().unwrap().add(addr, body);
@@ -1090,8 +1090,9 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         if options.llvm {
             let reach = crate::ir::suspension(&module.program, &module.overrides, &emitter.jumps.setjmps, options.interrupt_tests);
             eprintln!("{name}: LLVM {count}/{} functions, reachable [save, setjmp, host/import, indirect, poll, any without poll, any] {reach:?}", module.program.functions.len());
+            let direct = crate::emit_llvm::Chunk::direct_entries(&ir);
             for (n, chunk) in ir.into_iter().enumerate() {
-                let text = format!("{}{}", crate::emit_llvm::HEADER, chunk.finish());
+                let text = format!("{}{}", crate::emit_llvm::header(options.real_gx2), chunk.finish(&direct));
                 let stem = format!("{name}_ir_{n:03}");
                 output.check(&format!("{stem}.o"))?;
                 output.write(&format!("{stem}.ll"), text.as_bytes())?;
@@ -1196,7 +1197,8 @@ pub fn emit_mixed(
         }
     }
     if let Some(ir) = llvm {
-        ir.push_str(&chunk.finish());
+        let direct = crate::emit_llvm::Chunk::direct_entries(std::slice::from_ref(&chunk));
+        ir.push_str(&chunk.finish(&direct));
     }
     (entries, out, lowered)
 }
