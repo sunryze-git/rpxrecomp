@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <unistd.h>
 
 namespace gx2::vk {
@@ -120,6 +121,39 @@ PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
     if (exact_multiply_add()) id += "-em";
     id += "-" + std::to_string(title);
     path = base/"vulkan"/(id+".recipes");
+}
+
+class PipelinePrefetch {
+public:
+    std::filesystem::path path;
+    std::future<std::vector<WarmPipelineRecipe>> recipes;
+};
+
+void PipelineArchive::prefetch(Device &device, uint64_t title) {
+    try {
+        PipelineArchive archive(device, title);
+        if (!archive.enabled()) return;
+        auto job = std::make_shared<PipelinePrefetch>();
+        job->path = archive.path;
+        // The worker owns only the resolved path. Destroying an unused future
+        // joins it even when device construction fails or no raster is created.
+        job->recipes = std::async(std::launch::async, [archive = std::move(archive)] { return archive.load(); });
+        device.prefetch.store(std::move(job));
+    } catch (const std::exception &) {
+        // Prefetch is optional. The raster can still load synchronously.
+    }
+}
+
+std::optional<std::vector<WarmPipelineRecipe>> PipelineArchive::take_prefetched(Device &device) const {
+    auto job = device.prefetch.exchange(nullptr);
+    if (job && job->path == path) {
+        try {
+            return job->recipes.get();
+        } catch (const std::exception &) {
+            // Retry on the caller with the normal loader's error handling.
+        }
+    }
+    return std::nullopt;
 }
 
 std::vector<WarmPipelineRecipe> PipelineArchive::load() const {

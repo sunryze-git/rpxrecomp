@@ -17,6 +17,7 @@
 #include <set>
 #include <thread>
 #include "gx2_vk_raster.h"
+#include "gx2_vk_prewarm.h"
 #include "gx2_vk_pipeline.h"
 #include "gx2_vk_bindings.h"
 #include "gx2_vk_debug.h"
@@ -9825,10 +9826,21 @@ void pipeline_archive_sharing(gx2::vk::Device &device) {
 }
 
 void startup_precompile(latte::Processor &cp, bool warm) {
+    static const RecompBundle bundle{};
+    current_process().bundle = &bundle;
+    auto &renderer = gx2::renderer();
     auto &device = display::open_vulkan().device;
+    if (warm) {
+        // Check the production request actually launched a load, then exercise
+        // raster consumption with a second copy of the same archive.
+        auto hit = gx2::vk::PipelineArchive(device,0).take_prefetched(device);
+        assert(hit && !hit->empty());
+        gx2::vk::PipelineArchive::prefetch(device,0);
+    }
     const bool gpl = device.fast_pipeline_link;
+    renderer.prepare_startup();
+    assert(!gx2::vk::PipelineArchive(device,0).take_prefetched(device));
     check_pipeline_archive(device);
-    gx2::renderer().prepare_startup();
     if (warm) {
         const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(5);
         while ((!base_pipelines_created || (gpl && !optimized_pipeline)) && std::chrono::steady_clock::now() < deadline)
@@ -9843,6 +9855,8 @@ void startup_precompile(latte::Processor &cp, bool warm) {
         pipeline_archive_retry(device);
         pipeline_archive_sharing(device);
     }
+    // Teardown also joins a load that no renderer consumes.
+    gx2::vk::PipelineArchive::prefetch(device,3);
 }
 
 void occlusion_reset(latte::Processor &cp) {
@@ -17345,6 +17359,22 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1],"prewarm-hit")) setenv("RECOMP_VK_TEST_SMALL_CACHE","1",1);
     formats_and_indices();
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (argc == 2 && !strcmp(argv[1],"prewarm-device-failure")) {
+        struct StartupFailure {};
+        std::thread request([] {
+            try {
+                display::open_vulkan([](gx2::vk::Device &device) {
+                    gx2::vk::PipelineArchive::prefetch(device,0);
+                    throw StartupFailure{};
+                });
+                assert(false);
+            } catch (const StartupFailure &) {}
+        });
+        int status = display::run();
+        request.join();
+        assert(status == 1 && display::validation_results().clean());
+        return 0;
+    }
     Process process;
     if (argc == 2 && (!strcmp(argv[1],"surface-cache") || !strcmp(argv[1],"bucket-cache") ||
                      !strcmp(argv[1],"foreground-completion") || !strcmp(argv[1],"foreground-msaa") ||

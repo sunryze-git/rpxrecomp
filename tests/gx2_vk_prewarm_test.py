@@ -35,6 +35,7 @@ for emitter in (None, "shaderc", "direct"):
         vkcache, = pathlib.Path(cache_dir).glob("vulkan/*.vkcache")
         assert vkcache.stat().st_size > 0, vkcache
         original = recipe.read_bytes()
+        run("prewarm-device-failure", env)
         run("prewarm-hit", env)
         assert recipe.read_bytes() == original
         assert vkcache.stat().st_size > 0, vkcache

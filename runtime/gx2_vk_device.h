@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -54,6 +55,9 @@ struct Diagnostics {
     void print() const;
 };
 
+class Device;
+class PipelinePrefetch;
+
 struct Options {
     static bool diagnostic_validation();
     bool validation = diagnostic_validation();
@@ -63,6 +67,7 @@ struct Options {
     // and these instance extensions but creates no surface.
     std::vector<const char *> host_instance_extensions;
     bool host_swapchain = false;
+    std::function<void(Device &)> on_device;
 };
 
 // RECOMP_VK_HIDE lists extensions, features and "Vulkan1.3" that device selection treats as absent, so
@@ -72,6 +77,8 @@ bool hidden_by_environment(std::string_view name);
 // Owns the surface (if any), logical device, allocator and queue timeline.
 // The caller owns the SDL window and diagnostics until device destruction.
 class Device {
+    friend class PipelineArchive;
+    std::atomic<std::shared_ptr<PipelinePrefetch>> prefetch;
     Device() = default;
     std::mutex queue_lock;
     std::atomic<uint64_t> submitted{0};

@@ -46,7 +46,8 @@ struct Graphics {
     gx2::vk::Device &device;
     gx2::vk::Display &display;
 };
-Graphics open_vulkan();
+// Only the first request can schedule work alongside driver cache creation.
+Graphics open_vulkan(std::function<void(gx2::vk::Device &)> on_device = {});
 void frame_ready();
 const gx2::vk::Diagnostics &validation_results();
 // For exit handlers on another thread than the main one: stops presenting and waits until the

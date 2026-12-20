@@ -940,6 +940,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     check(vkCreateSemaphore(handle, &si, nullptr, &timeline), "create queue timeline");
+    // The archive key now has the final device features and pipeline cache UUID.
+    if (options.on_device) options.on_device(*this);
     pipeline_cache_path = resolve_pipeline_cache_path(properties);
     std::vector<uint8_t> initial_cache = load_pipeline_cache_file(pipeline_cache_path);
     VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};

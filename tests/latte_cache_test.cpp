@@ -24,6 +24,17 @@ void check_pipeline_archive(gx2::vk::Device &device) {
     assert(loaded[0].vertex.has_spirv_hash && loaded[0].fragment.has_spirv_hash);
     assert(another_title.load().empty());
 
+    PipelineArchive::prefetch(device,1);
+    auto hit = archive.take_prefetched(device);
+    assert(hit && hit->size() == 1 && hit->front().key == recipe.key);
+    assert(!archive.take_prefetched(device));
+    PipelineArchive::prefetch(device,1);
+    assert(!another_title.take_prefetched(device));
+    assert(!archive.take_prefetched(device));
+    PipelineArchive::prefetch(device,2);
+    auto miss = another_title.take_prefetched(device);
+    assert(miss && miss->empty());
+
     // Deduplicated GXP2 archive supports well over 96 recipes sharing stages.
     PipelineArchive dedup_archive(device,3);
     std::vector<WarmPipelineRecipe> many;

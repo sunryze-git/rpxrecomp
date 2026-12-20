@@ -1,5 +1,6 @@
 #include "frame_timeline.h"
 #include "gx2_vk_raster.h"
+#include "gx2_vk_prewarm.h"
 #include "gx2_frame_stats.h"
 #include "gx2_vk_debug.h"
 #include "import_trace.h"
@@ -99,7 +100,13 @@ class Renderer final : public Backend {
         RenderGuard &operator=(const RenderGuard &) = delete;
     };
     std::recursive_mutex render_lock;
-    display::Graphics graphics = display::open_vulkan();
+    static display::Graphics open_graphics() {
+        if (!tls_process || !tls_process->bundle) return display::open_vulkan();
+        return display::open_vulkan([title = tls_process->bundle->title_id](Device &device) {
+            PipelineArchive::prefetch(device, title);
+        });
+    }
+    display::Graphics graphics = open_graphics();
     std::map<Process *, std::unique_ptr<Context>> processes;
     Process *last_process{};
     Context *last_context{};

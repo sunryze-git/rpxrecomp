@@ -1863,7 +1863,8 @@ struct Raster::Impl {
             [this](const Image *img) { return is_image_in_pending(img); },
             [this](const Image *img) { return is_image_written_in_pending(img); });
         if (archive.file.enabled()) {
-            auto loaded = archive.file.load();
+            auto prefetched = archive.file.take_prefetched(dev);
+            auto loaded = prefetched ? std::move(*prefetched) : archive.file.load();
             for (auto &saved : loaded) {
                 if (archive.recipes.size() >= PipelineArchive::limit) break;
                 if (!archive.recipe_keys.insert(saved.key).second) continue;

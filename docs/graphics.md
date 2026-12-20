@@ -468,6 +468,9 @@ The bars show the order of events. Their lengths are illustrative.
 
 ### Pipeline cache
 
+- When a title first opens Vulkan, a worker loads its recipe archive while the main thread
+  creates the driver pipeline cache. If the device is already open or the archive key changes,
+  the renderer loads the matching archive during GX2 initialization.
 - The renderer starts precompiling cached pipeline recipes during GX2 initialization.
 - For larger archives it queues more recipes as the title requests pipelines, so early results stay
   available.

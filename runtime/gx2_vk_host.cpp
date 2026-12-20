@@ -86,9 +86,9 @@ struct Session {
     pad::SharedTuning tuning;
     std::vector<uint8_t> captured;
 
-    Session(Diagnostics &diagnostics, const Ui *ui)
+    Session(Diagnostics &diagnostics, const Ui *ui, Options opts)
         : window(ui ? Window(nullptr, SDL_DestroyWindow) : open_window()),
-          device(window.get(), options(ui), diagnostics) {}
+          device(window.get(), std::move(opts), diagnostics) {}
     static Options options(const Ui *ui) {
         Options result;
         const char *flag = std::getenv("RECOMP_VK_DISABLE_OPTIONAL");
@@ -131,6 +131,7 @@ struct EventLoop {
     std::vector<CafeUiTitle> rescanned_ui;
     Diagnostics diagnostics;
     std::unique_ptr<Session> session;
+    std::function<void(Device &)> on_device;
     std::exception_ptr failure;
 
     void wake() {
@@ -364,9 +365,10 @@ void set_library(Library library) {
     loop.library = std::move(library);
 }
 
-Graphics open_vulkan() {
+Graphics open_vulkan(std::function<void(Device &)> on_device) {
     std::unique_lock guard(loop.mutex);
     if (loop.session) return {loop.session->device, loop.session->display};
+    if (!loop.requested) loop.on_device = std::move(on_device);
     loop.requested = true;
     loop.wake();
     loop.changed.wait(guard, [] { return loop.session || loop.failure || loop.returned; });
@@ -384,7 +386,10 @@ int run(bool *user_quit) {
     while (!loop.quit && !loop.closing) {
         if (loop.requested && !loop.session) {
             try {
-                loop.session = std::make_unique<Session>(loop.diagnostics, loop.ui ? &*loop.ui : nullptr);
+                const Ui *ui = loop.ui ? &*loop.ui : nullptr;
+                auto options = Session::options(ui);
+                options.on_device = std::move(loop.on_device);
+                loop.session = std::make_unique<Session>(loop.diagnostics, ui, std::move(options));
                 loop.session->display.set_owner(loop.owner);
                 if (!loop.ui) {
                     loop.wake_event = SDL_RegisterEvents(1);
