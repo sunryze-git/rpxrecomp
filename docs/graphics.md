@@ -498,6 +498,8 @@ Frame statistics fields:
 | `present` | Swapchain acquire and present call time, in milliseconds |
 | `vsync` | Time spent sleeping in the vsync thread, in milliseconds |
 | `wakes` | Number of vsync thread wakes since the previous flip |
+| `handovers` | Context handovers across recompiled-coreinit vehicles since the previous flip |
+| `process` | Total host process CPU time across all threads on Linux, in milliseconds |
 
 - The `gpu` samples lag submission. Average over a steady interval and check that `gpu_batches`
   tracks `submits`.

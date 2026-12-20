@@ -288,7 +288,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_RENDER` | `0` | Enabled by default for `--gx2 real` bundles. `0` records Latte CP packets without rendering |
 | `RECOMP_LATTE_RENDERER_MODE` | `accurate` / `0`, `performance` / `1` | Overrides the Renderer mode setting (default `accurate`). Performance mode enables tighter feedback snapshots, fast cube maps and bounded frame-ahead sync |
 | `RECOMP_LATTE_FRAME_AHEAD` | `0`, `1` | `1` enables bounded frame-ahead GPU submission retirement, `0` disables it, overriding Renderer mode |
-| `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`) and wakes (`wakes`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation |
+| `RECOMP_LATTE_FRAME_STATS` | set | Log flip interval, CPU, elapsed draw and completed GPU timestamp time (`gpu`), guest execution CPU (`guest`), swapchain acquire/present time (`present`), vsync sleep time (`vsync`), wakes (`wakes`), context handovers (`handovers`), whole-process CPU (`process`), draw counts and new shader stages, programs and pipelines. `deferred` counts draws queued behind compilation |
 | `RECOMP_LATTE_SHADER_TIMES` | set | Log shaderc time and GLSL byte count once for each newly compiled vertex or fragment module |
 | `RECOMP_LATTE_SYNC_SHADERS` | `1` | Wait for shader and pipeline creation at each draw. The default records pending draws in guest order |
 | `RECOMP_LATTE_FAST_MATH` | `1` | Multiply with IEEE rules in shaders, as the Fast shader math setting does ([fast shader math](graphics.md#fast-shader-math)) |
@@ -350,6 +350,7 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 | `RECOMP_SYSCONFIG` | `name=b0,b1,...[;name=...]` | The bytes a system configuration item reads as, in stored order, for this run only. Nothing of it is saved, and a write by the program replaces it. Applies to `runtime/ucdb.cpp`, not to AUXIL's `/dev/usr_cfg` |
 | `RECOMP_COLD_BOOT` | `1` | Tell root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
 | `RECOMP_FRAME_CLOCK` | `1`, or a Unix time `>= 946684800` | Start guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advance guest time from the rendered frame count at 60 Hz instead of wall time. Slower boots and shader compiles then reach each capture frame at the same guest time. Also defaults `RECOMP_LOAD_DELAY` to `0` unless set explicitly |
+| `RECOMP_FIBERS` | `1` | Opt in to three permanent carrier threads with stackful SysV continuations for recompiled-coreinit processes on Linux x86-64 (disabled automatically when a hardware shadow stack is active). Default off (one host pthread per context vehicle) |
 
 ### IOSU
 
