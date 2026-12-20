@@ -243,3 +243,84 @@ and a trailing-event lookup failure. One control was queried before exit
 and was rechecked after it finished. No source changes to the runtime remain.
 
 The restored tree also passed `make test-core` (local log: final.log).
+
+### Inside the command processor
+
+Four more offscreen ABI 3 launches at 240 Hz used exclusive nested timers
+around command processing, followed by four with a separate sampling thread.
+Each series ran control, probe, probe, control with the same binary and
+timeline events. Controls disabled the phase probe. Keep the previous frame,
+draw, vblank and wait filters. Start at the first drain after enqueue of the
+first wait goal and stop at the first CP return that reached it. Some drains
+had almost no drawing left to do. Restrict comparisons to 750-849 draws
+processed in this interval, with one 15-word submission and 140 words already
+queued. The goal can be reached before the last draw in the interval.
+
+The nested timers measured a mean 5.52 ms from drain to return across 660
+intervals versus 4.88 ms across 746 controls. Only five timed intervals
+finished in two periods. The three resource paths together accounted for
+1.49 ms out of 5.08 ms inside Processor::run. Use that only as a cross-check.
+
+The lighter probe read monotonic and thread CPU clocks around each CP run.
+A separate thread slept for a randomized 15-46 us plus scheduling delay and
+sampled the innermost active phase. Weight each interval's phase fractions
+by its measured CP wall time. These estimates include preemption and work
+inside callees. They cannot separate cache checks from uploads or driver
+execution. Packet processing includes otherwise unclassified CP work.
+
+Across 732 sampled intervals (42,268 samples), the mean drain-to-return
+time was 5.008 ms. Of that, 4.672 ms was inside CP calls, including 4.504 ms
+of thread CPU time. The remaining 0.336 ms includes work before and between
+calls. The table gives estimated exclusive wall times inside CP calls.
+
+| Phase | Mean ms | Three minus two periods, matched ms |
+| --- | ---: | ---: |
+| Draw translation, setup, binding preparation and batching | 1.625 | +0.142 |
+| Resources::sample_fast, including fallback paths | 1.168 | +0.117 |
+| Packet processing and display list replay | 0.980 | +0.047 |
+| Flush, draw issue and recorder submission | 0.710 | +0.071 |
+| Geometry data | 0.169 | +0.016 |
+| Explicit recorder, device and future waits | 0.014 | +0.003 |
+| Resource invalidation entry points | 0.006 | -0.003 |
+
+Match within a launch, without reuse, within 50 frames, ten total draws
+and five processed draws. The 144 pairs (55 and 89 per launch) averaged
+782 processed draws on both sides. The mean drain-to-return difference
+was 0.527 ms (0.556 and 0.509 ms separately). It divides into 0.242 ms
+more CP thread CPU, 0.151 ms more elapsed time off CPU inside those calls
+and 0.134 ms more outside them. This is a second breakdown of the same
+time. Do not add it to the phase differences. Off-CPU time alone cannot
+distinguish descheduling from a blocking call.
+
+The lighter controls averaged 4.964 ms across 701 intervals, with a
+0.571 ms difference across 82 matched pairs. One control contributed 77
+of those pairs. The sampled mean was 0.044 ms higher than controls, within
+the variation between launches. No new shader stages appeared in the four
+light-series windows. One detailed-series control reported six new stages
+on frame 3309, outside the selected intervals.
+
+The largest single named path was sample_fast at about 25% of CP time
+(1.186 and 1.150 ms in the two launches). Its matched difference is only
+part of the slowdown. Next, measure direct cache hits, revalidation,
+render-target overlap searches and texture creation or uploads separately
+on ABI 4. Count calls and measure time by outcome before changing cache
+policy. There is no evidence here for relaxing synchronization.
+
+### Probe verification and friction
+
+Both builds and all eight launches reached their expected endpoints
+(frame 3650, host exit zero). Synthetic nested scopes checked timer sums,
+CPU versus sleeping time, phase order and restoration. The detailed probe
+distorted pacing, so the matched results use the sampler. Reversing the
+temporary patches left the scratch runtime identical to its cached source.
+The current ABI 4 gameplay workload is still unavailable.
+
+Local reproduction in the timeline directory uses detail.patch after
+retire.patch, then light.patch for the second build. Run light.py with
+the eight capture directories in series order, then checkphase.py,
+stats.py and phasepairs.py onplain onlight. In stats.py the resource
+column represents all three resource paths for detailed runs. During
+analysis I reused the earlier paired.py filename by mistake. The new
+analysis is now phasepairs.py. I reconstructed the adjacent-frame check
+in paired.py and verified the earlier 67 transitions and both median shifts
+against deadline.csv.
