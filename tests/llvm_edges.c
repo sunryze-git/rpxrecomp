@@ -9,9 +9,13 @@ uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 ppc_func_t **ppc_code_table;
 uint32_t ppc_code_base, ppc_code_size;
 static unsigned gathers, interrupts;
+static uint32_t expected_pipe;
 void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
     assert(size == 4);
-    if (gathers == 0) assert(ea == 0xfc2a0000 && value == 0x12345678);
+    if (expected_pipe) {
+        assert(ea == expected_pipe && value == (gathers % 2 ? 0x11223344 : 0x55667788));
+        expected_pipe += 4;
+    } else if (gathers == 0) assert(ea == 0xfc2a0000 && value == 0x12345678);
     else if (gathers == 1) assert(ea == 0xfc2ffff8 && value == 0x3f800000);
     else assert(gathers == 2 && ea == 0xfc2ffffc && value == 0xc0000000);
     gathers++;
@@ -35,6 +39,11 @@ void fn_00008000(PPCContext *);
 void fn_00009000(PPCContext *);
 void fn_0000A000(PPCContext *);
 void fn_0000A008(PPCContext *);
+void fn_0000B000(PPCContext *);
+void fn_0000C000(PPCContext *);
+void fn_0000D000(PPCContext *);
+void fn_0000E000(PPCContext *);
+void fn_0000F000(PPCContext *);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
@@ -98,4 +107,44 @@ int main(void) {
         fn_00008000(&c);
         for (unsigned j = 25; j < 32; j++) assert(c.r[j] == 0xa1b20000 + j);
     }
+    const uint32_t inputs[] = {0, 0x80000000, 1, 0x80000001, 0x7fffff, 0x800000,
+        0x7f800000, 0xff800000, 0x7f800001, 0xffc01234, 0x3f800001};
+    c.r[3] = 256;
+    c.f[3] = 0x1p-24;
+    for (unsigned mode = 0; mode < 8; mode++) {
+        ppc_apply_rounding(mode);
+        for (unsigned j = 0; j < sizeof(inputs)/sizeof(*inputs); j++) {
+            st32(256, inputs[j]);
+            fn_0000B000(&c);
+            double raw = f32_load_(inputs[j]);
+            assert(ld32(260) == inputs[j] && ld64(272) == f64_bits(raw));
+            assert(ld32(264) == f32_store_((double)(float)raw));
+            assert(f64_bits(c.p1[1]) == f64_bits(raw));
+            fn_0000F000(&c);
+            double rounded = (double)(float)(raw + c.f[3]);
+            assert(ld32(260) == f32_store_(rounded));
+            assert(f64_bits(c.f[1]) == f64_bits(rounded) && f64_bits(c.p1[1]) == f64_bits(rounded));
+        }
+    }
+    ppc_apply_rounding(0);
+    c.f[1] = 9; c.p1[1] = 10; c.f[2] = 3; c.f[3] = 4;
+    c.cr[0] = 2;
+    fn_0000D000(&c);
+    assert(c.f[1] == 9 && c.p1[1] == 10);
+    c.cr[0] = 0;
+    fn_0000D000(&c);
+    assert(c.f[1] == 7 && c.p1[1] == 7);
+    c.r[4] = 0x11223344; c.r[5] = 0x55667788;
+    c.r[1] = 0xfc2a0000;
+    expected_pipe = c.r[1];
+    fn_0000C000(&c);
+    assert(gathers == 5 && ld32(0xfc29fff0) == 0xfc2a0000);
+    expected_pipe = 0;
+    c.r[1] = 0x3000;
+    fn_0000C000(&c);
+    assert(ld32(0x3000) == c.r[4] && ld32(0x3004) == c.r[5]);
+    c.r[3] = 0xfffffff8;
+    fn_0000E000(&c);
+    assert(ld32(ppc_ea(&c, 0xfffffff8)) == c.r[4] && ld32(ppc_ea(&c, 0xfffffffc)) == c.r[5]);
+    assert(ld32(0) == c.r[4]);
 }

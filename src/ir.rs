@@ -78,7 +78,7 @@ const LR: u128 = 1 << 98;
 const SO: u128 = 1 << 99;
 const OV: u128 = 1 << 100;
 const CR0: u128 = 1 << 101;
-const RESERVATION: u128 = 1 << 102;
+const RESERVATION: u128 = 1 << 109;
 #[derive(Clone, Copy, Debug)]
 pub struct Instruction {
     pub op: Op,
@@ -302,44 +302,133 @@ impl Instruction {
     }
 }
 
-/// Straight-line callees with at most four integer arguments after the context and
-/// memory pointers. Every clobbered GPR is observable through the canonical entry.
+/// Acyclic leaf with a register-only calling convention. Count the two pointer
+/// arguments against the integer budget and return at most two scalar values.
 pub struct Leaf {
-    pub live_in: RegSet,
-    pub live_out: RegSet,
-    pub ops: Vec<(u32, Op)>,
+    pub live_in: Vec<u32>,
+    pub live_out: Vec<u32>,
+    pub ops: Vec<(u32, Insn, Op)>,
+    pub fp: bool,
 }
 
 impl Leaf {
     pub fn analyze(program: &Program<'_>, entry: u32) -> Option<Self> {
+        let n = program
+            .functions
+            .binary_search_by_key(&entry, |f| f.entry)
+            .ok()?;
+        let f = &program.functions[n];
+        if f.body.first() != Some(&entry) || f.body.len() > 24 {
+            return None;
+        }
         let mut inputs = 0u128;
         let mut outputs = 0u128;
         let mut ops = Vec::new();
-        let mut pc = entry;
-        loop {
-            if (pc != entry && program.entries.contains(&pc))
-                || program.rpx.import_branches.contains_key(&pc)
+        let mut branches = false;
+        let mut fp = false;
+        for &pc in &f.body {
+            if program.rpx.import_branches.contains_key(&pc) {
+                return None;
+            }
+            let i = Insn(program.word(pc)?);
+            let insn = Instruction::decode(i.0, pc);
+            if matches!(insn.op, Op::Return)
+                && !program.rpx.landing_pads.is_empty()
+                && program.word(pc.wrapping_sub(4)) == Some(0x7c215214)
             {
                 return None;
             }
-            let insn = Instruction::decode(program.word(pc)?, pc);
-            match insn.op {
-                Op::Return => break,
-                Op::Alu(..) | Op::Rotate { .. } | Op::Memory { float: false, .. } => {}
+            let (reads, writes) = match insn.op {
+                Op::Return => (0, 0),
+                Op::Alu(..)
+                | Op::Rotate { .. }
+                | Op::Memory { .. }
+                | Op::Float { .. }
+                | Op::Round(..) => {
+                    fp |= matches!(
+                        insn.op,
+                        Op::Float { .. } | Op::Round(..) | Op::Memory { float: true, .. }
+                    );
+                    (insn.reads.0 & !FPSCR, insn.writes.0)
+                }
+                Op::Branch(Flow::CondReturn) if i.bo() & 4 != 0 => {
+                    branches = true;
+                    (CR0 << (i.bi() / 4), 0)
+                }
+                Op::Unknown if i.op() == 63 && matches!(i.xo(), 40 | 72 | 264) && !i.rc() => {
+                    fp = true;
+                    (1u128 << (32 + i.b()), 1u128 << (32 + i.d()))
+                }
+                Op::Unknown
+                    if matches!(i.op(), 59 | 63) && matches!(i.xo() & 31, 28..=31) && !i.rc() =>
+                {
+                    fp = true;
+                    let src = (1u128 << i.a()) | (1u128 << i.b()) | (1u128 << i.c());
+                    let dst = if i.op() == 59 { (1u128 << 32) | 1 } else { 1 };
+                    (src << 32, dst << (32 + i.d()))
+                }
+                Op::Branch(Flow::CondJump(t) | Flow::Jump(t))
+                    if t > pc && f.body.contains(&t) && (i.op() == 18 || i.bo() & 4 != 0) =>
+                {
+                    branches = true;
+                    (
+                        if i.op() == 16 && i.bo() & 16 == 0 {
+                            CR0 << (i.bi() / 4)
+                        } else {
+                            0
+                        },
+                        0,
+                    )
+                }
+                Op::Unknown
+                    if matches!(i.op(), 10 | 11) || i.op() == 31 && matches!(i.xo(), 0 | 32) =>
+                {
+                    let rhs = if i.op() == 31 { 1 << i.b() } else { 0 };
+                    (SO | (1 << i.a()) | rhs, CR0 << i.crf())
+                }
                 _ => return None,
-            }
-            inputs |= insn.reads.0 & !outputs;
-            outputs |= insn.writes.0;
-            if inputs.count_ones() > 4 || outputs.count_ones() > 2 {
+            };
+            if !matches!(insn.op, Op::Return | Op::Branch(Flow::Jump(_)))
+                && !f.body.contains(&pc.checked_add(4)?)
+            {
                 return None;
             }
-            ops.push((pc, insn.op));
-            pc = pc.checked_add(4)?;
+            inputs |= reads & !outputs;
+            outputs |= writes;
+            if outputs.count_ones() > 2 {
+                return None;
+            }
+            ops.push((pc, i, insn.op));
+        }
+        // A skipped definition leaves the incoming value intact.
+        if branches {
+            inputs |= outputs
+        }
+        let offsets = |mask: u128| {
+            (0..109)
+                .filter(|n| mask & (1 << n) != 0)
+                .map(|n| match n {
+                    0..32 => 4 * n,
+                    32..96 => 128 + 8 * (n - 32),
+                    99 => 708,
+                    101..109 => 700 + n - 101,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let live_in = offsets(inputs);
+        let floats = live_in
+            .iter()
+            .filter(|&&off| (128..640).contains(&off))
+            .count();
+        if floats > 4 || live_in.len() - floats > 4 {
+            return None;
         }
         Some(Self {
-            live_in: RegSet(inputs),
-            live_out: RegSet(outputs),
+            live_in,
+            live_out: offsets(outputs),
             ops,
+            fp,
         })
     }
 }

@@ -94,8 +94,20 @@ impl Chunk {
         code
     }
 }
+#[derive(Clone)]
+enum FpValue {
+    Double(String),
+    // Retain the actual rounded float. Re-narrowing after a change to NI
+    // could flush a denormal, and a raw lfs may still be a signaling NaN.
+    Rounded { wide: String, single: String },
+    Loaded(String),
+}
 #[derive(Default)]
 struct Builder {
+    pending_fp: BTreeMap<u32, FpValue>,
+    replaced: u64,
+    guards: BTreeMap<u32, String>,
+    rounded: Option<(String, String)>,
     code: String,
     next: u32,
     refs: BTreeSet<String>,
@@ -117,7 +129,43 @@ fn ty(off: u32) -> &'static str {
     }
 }
 impl Builder {
+    fn materialize(&mut self, v: FpValue) -> String {
+        match v {
+            FpValue::Double(v) | FpValue::Rounded { wide: v, .. } => v,
+            FpValue::Loaded(bits) => self.value(format!("call double @widen(i32 {bits}) strictfp")),
+        }
+    }
+    fn reset_block_facts(&mut self) {
+        self.pending_fp.clear();
+        self.guards.clear();
+        self.rounded = None;
+    }
+    fn replaced(&self, off: u32) -> bool {
+        self.replaced & (1 << ((off - 128) / 8)) != 0
+    }
+    // Arithmetic quiets signaling NaNs itself. Never replace the original
+    // bits in pending_fp: a later stfd or lane move may still observe them.
+    fn arithmetic(&mut self, off: u32) -> String {
+        if let Some(FpValue::Loaded(bits)) = self.pending_fp.get(&off) {
+            let f = self.value(format!("bitcast i32 {bits} to float"));
+            return self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"));
+        }
+        self.read(off, "double")
+    }
+    fn single_bits(&mut self, off: u32) -> String {
+        match self.pending_fp.get(&off) {
+            Some(FpValue::Loaded(bits)) => bits.clone(),
+            Some(FpValue::Rounded { single, .. }) => {
+                self.value(format!("bitcast float {single} to i32"))
+            }
+            _ => {
+                let v = self.read(off, "double");
+                self.value(format!("call i32 @cut(double {v}) strictfp"))
+            }
+        }
+    }
     fn sync(&mut self, reload: bool) {
+        self.reset_block_facts();
         self.events
             .push((self.code.len(), reload, self.dirty.clone(), self.joins));
         if reload {
@@ -143,7 +191,13 @@ impl Builder {
                 group.sort_by_key(|off| {
                     std::cmp::Reverse(self.reads.get(off).copied().unwrap_or_default())
                 });
-                group.truncate(if large_fp { 0 } else { 4 });
+                group.truncate(if float {
+                    1
+                } else if large_fp {
+                    0
+                } else {
+                    4
+                });
             }
             promoted.extend(group);
         }
@@ -194,6 +248,9 @@ impl Builder {
         }
     }
     fn read(&mut self, offset: u32, t: &str) -> String {
+        if let Some(v) = self.pending_fp.get(&offset).cloned() {
+            return self.materialize(v);
+        }
         if offset >= 648 && offset < 700 {
             let p = self.ptr(offset);
             return self.value(format!("load {t}, ptr {p}"));
@@ -204,7 +261,27 @@ impl Builder {
         self.value(format!("load {t}, ptr %r{offset}"))
     }
     fn write(&mut self, offset: u32, t: &str, v: &str) {
+        if t == "double" {
+            let value = match &self.rounded {
+                Some((wide, single)) if wide == v => FpValue::Rounded {
+                    wide: wide.clone(),
+                    single: single.clone(),
+                },
+                _ => FpValue::Double(v.into()),
+            };
+            if !self.replaced(offset) {
+                self.write_slot(offset, t, v);
+            }
+            self.pending_fp.insert(offset, value);
+        } else {
+            self.write_slot(offset, t, v)
+        }
+    }
+    fn write_slot(&mut self, offset: u32, t: &str, v: &str) {
         assert_eq!(ty(offset), t);
+        if offset < 128 {
+            self.guards.remove(&(offset / 4));
+        }
         self.regs.insert(offset, true);
         self.dirty.insert(offset);
         writeln!(self.code, "  store {t} {v}, ptr %r{offset}").unwrap();
@@ -295,7 +372,9 @@ impl Builder {
     }
     fn round(&mut self, v: &str) -> String {
         let f=self.value(format!("call float @llvm.experimental.constrained.fptrunc.f32.f64(double {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
-        self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"))
+        let wide=self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"));
+        self.rounded = Some((wide.clone(), f));
+        wide
     }
     fn address(&mut self, addr: Address) -> String {
         let (a, rhs) = match addr {
@@ -574,8 +653,8 @@ impl Builder {
                 }
             }
             63 if matches!(x, 0 | 32) && !i.rc() => {
-                let l = fp(self, a);
-                let r = fp(self, b);
+                let l = self.arithmetic(128 + 8 * a);
+                let r = self.arithmetic(128 + 8 * b);
                 let v = self.value(format!(
                     "call i32 @ir_compare(ptr %c, double {l}, double {r}) strictfp"
                 ));
@@ -592,14 +671,14 @@ impl Builder {
                 self.write(128 + 8 * d, "double", &v);
             }
             59 | 63 if matches!(x & 31, 18 | 28..=31) && !i.rc() => {
-                let l = fp(self, a);
-                let mut r = fp(self, b);
+                let l = self.arithmetic(128 + 8 * a);
+                let mut r = self.arithmetic(128 + 8 * b);
                 let mut v = if x & 31 == 18 {
                     self.value(format!(
                         "call double @ir_div(ptr %c, double {l}, double {r}) strictfp"
                     ))
                 } else {
-                    let m = fp(self, i.c());
+                    let m = self.arithmetic(128 + 8 * i.c());
                     if x & 1 == 0 {
                         r = self.value(format!("fneg double {r}"))
                     }
@@ -660,62 +739,165 @@ impl Builder {
             _ => unreachable!(),
         }
     }
+    fn float(&mut self, op: Op) {
+        match op {
+            Op::Float {
+                kind,
+                dst,
+                left,
+                right,
+                single,
+                paired,
+            } => {
+                for lane in 0..=u32::from(paired) {
+                    let off = 128 + lane * 256;
+                    let l = self.arithmetic(off + 8 * left);
+                    let r = self.arithmetic(off + 8 * right);
+                    let v=self.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp",mnemonic(kind)));
+                    let v = if single { self.round(&v) } else { v };
+                    self.write(off + 8 * dst, "double", &v);
+                    if single && !paired {
+                        self.write(384 + 8 * dst, "double", &v)
+                    }
+                }
+            }
+            Op::Round(d, s) | Op::Convert(d, s, _) => {
+                let v = self.read(128 + 8 * s, "double");
+                let v = if let Op::Convert(_, _, z) = op {
+                    self.value(format!(
+                        "call double @ir_convert(double {v}, i32 {}) strictfp",
+                        z as u8
+                    ))
+                } else {
+                    let v = self.round(&v);
+                    self.write(384 + 8 * d, "double", &v);
+                    v
+                };
+                self.write(128 + 8 * d, "double", &v);
+            }
+            _ => unreachable!(),
+        }
+    }
     fn specialize(&mut self, leaf: Leaf, name: &str, helpers: &mut String) {
         let mut callee = Builder::default();
-        // A gather callback can write the same guest allocation via the host.
-        // Only pure/load-only leaves access memory exclusively through %mem.
+        self.fp |= leaf.fp;
+        let attr = if leaf.fp { " strictfp" } else { "" };
         let stores = leaf
             .ops
             .iter()
-            .any(|(_, op)| matches!(op, Op::Memory { store: true, .. }));
+            .any(|(_, _, op)| matches!(op, Op::Memory { store: true, .. }));
         let mut params = String::from(if stores {
             "ptr noalias %c, ptr %mem"
         } else {
             "ptr noalias %c, ptr noalias %mem"
         });
         let mut args = String::from("ptr %c, ptr %mem");
-        let outputs: Vec<_> = (0..32)
-            .filter(|n| leaf.live_out.0 & (1 << n) != 0)
-            .collect();
-        for n in 0..32 {
-            if leaf.live_in.0 & (1 << n) != 0 {
-                write!(params, ", i32 %in{n}").unwrap();
-                write!(args, ", i32 {}", self.read(4 * n, "i32")).unwrap();
-                callee.write(n * 4, "i32", &format!("%in{n}"));
+        for &off in &leaf.live_in {
+            let t = ty(off);
+            write!(params, ", {t} %in{off}").unwrap();
+            write!(args, ", {t} {}", self.read(off, t)).unwrap();
+            callee.write_slot(off, t, &format!("%in{off}"));
+        }
+        writeln!(callee.code, "  br label %L{}", leaf.ops[0].0).unwrap();
+        for (pc, i, op) in leaf.ops {
+            // Each instruction starts a block, so no local facts cross a join.
+            callee.reset_block_facts();
+            writeln!(callee.code, "L{pc}:").unwrap();
+            match op {
+                Op::Return => {
+                    callee.code.push_str("  br label %exit\n");
+                    continue;
+                }
+                Op::Branch(Flow::CondReturn) => {
+                    let test = callee.cond(i).unwrap();
+                    writeln!(
+                        callee.code,
+                        "  br i1 {test}, label %exit, label %L{}",
+                        pc + 4
+                    )
+                    .unwrap();
+                    continue;
+                }
+                Op::Branch(Flow::Jump(t) | Flow::CondJump(t)) => {
+                    if let Some(test) = callee.cond(i) {
+                        writeln!(
+                            callee.code,
+                            "  br i1 {test}, label %L{t}, label %L{}",
+                            pc + 4
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(callee.code, "  br label %L{t}").unwrap()
+                    }
+                    continue;
+                }
+                Op::Unknown => callee.extra(pc, i).unwrap(),
+                Op::Float { .. } | Op::Round(..) => callee.float(op),
+                _ => callee.integer(pc, op),
             }
+            writeln!(callee.code, "  br label %L{}", pc + 4).unwrap();
         }
-        for (pc, op) in leaf.ops {
-            callee.integer(pc, op)
-        }
-        let ret = match outputs.len() {
-            0 => "void",
-            1 => "i32",
-            _ => "{i32,i32}",
+        callee.reset_block_facts();
+        callee.code.push_str("exit:\n");
+        let ret = match leaf.live_out.as_slice() {
+            [] => "void".to_string(),
+            [one] => ty(*one).to_string(),
+            [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
+            _ => unreachable!(),
         };
-        writeln!(helpers, "define internal fastcc {ret} @{name}({params}) {{").unwrap();
+        writeln!(
+            helpers,
+            "define internal fastcc {ret} @{name}({params}){attr} {{"
+        )
+        .unwrap();
         for off in callee.regs.keys() {
-            writeln!(helpers, "  %r{off} = alloca i32").unwrap()
+            writeln!(helpers, "  %r{off} = alloca {}", ty(*off)).unwrap()
         }
         let call = format!("call fastcc {ret} @{name}({args}) strictfp");
         let mut result = "poison".to_string();
-        if outputs.is_empty() {
+        if leaf.live_out.is_empty() {
             writeln!(self.code, "  {call}").unwrap();
             result.clear();
         } else {
             let value = self.value(call);
-            for (k, &n) in outputs.iter().enumerate() {
-                let v = callee.read(n * 4, "i32");
-                let part = if outputs.len() == 1 {
+            for (k, &off) in leaf.live_out.iter().enumerate() {
+                let t = ty(off);
+                let v = callee.read(off, t);
+                let part = if leaf.live_out.len() == 1 {
                     result = v;
                     value.clone()
                 } else {
-                    result = callee.value(format!("insertvalue {ret} {result}, i32 {v}, {k}"));
+                    result = callee.value(format!("insertvalue {ret} {result}, {t} {v}, {k}"));
                     self.value(format!("extractvalue {ret} {value}, {k}"))
                 };
-                self.write(4 * n, "i32", &part);
+                self.write(off, t, &part);
             }
         }
         writeln!(helpers, "{}  ret {ret} {result}\n}}", callee.code).unwrap();
+    }
+    // An unchanged base dominates every use up to the next label, transfer,
+    // reload or register definition. D-form offsets are signed 16-bit. Reject
+    // low bases as well for non-stack accesses that can wrap into the core page.
+    fn store_guard(&mut self, addr: Address, ea: &str, update: Option<u32>) -> String {
+        let base = match addr {
+            Address::StackR1(_) if update.is_none() => 1,
+            Address::RegDisp(n, _) if update.is_none() => n,
+            _ => return self.value(format!("icmp uge i32 {ea}, 4230610944")),
+        };
+        if let Some(test) = self.guards.get(&base) {
+            return test.clone();
+        }
+        let r = self.read(base * 4, "i32");
+        let test = if base == 1 {
+            let start = 0xfc2a0000u32 - 0x20000;
+            let rel = self.value(format!("sub i32 {r}, {start}"));
+            self.value(format!("icmp ult i32 {rel}, {}", 0x60000 + 2 * 0x20000))
+        } else {
+            let rel = self.value(format!("sub i32 {r}, 32768"));
+            self.value(format!("icmp uge i32 {rel}, {}", 0xfc2a0000u32 - 65536))
+        };
+        self.guards.insert(base, test.clone());
+        test
     }
     fn memory(&mut self, pc: u32, op: Op) {
         let Op::Memory {
@@ -735,16 +917,19 @@ impl Builder {
         let ty = if float { "double" } else { "i32" };
         let mut bits = String::new();
         if store {
-            let v = self.read(off, ty);
+            let v = if float && width == 32 {
+                self.single_bits(off)
+            } else {
+                self.read(off, ty)
+            };
             bits = match (float, width) {
-                (true, 32) => self.value(format!("call i32 @cut(double {v}) strictfp")),
                 (true, 64) => self.value(format!("bitcast double {v} to i64")),
                 (false, 8 | 16) => self.value(format!("trunc i32 {v} to i{width}")),
                 _ => v,
             };
         }
         let mapped = if store {
-            let high = self.value(format!("icmp uge i32 {ea}, 4230610944"));
+            let high = self.store_guard(addr, &ea, update);
             writeln!(
                 self.code,
                 "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
@@ -755,7 +940,12 @@ impl Builder {
             } else {
                 self.value(format!("zext i{width} {bits} to i64"))
             };
-            writeln!(self.code,"  call void @ir_store(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+            let path = if stack && update.is_none() {
+                "stack_store"
+            } else {
+                "ir_store"
+            };
+            writeln!(self.code,"  call void @{path}(ptr %c, ptr %mem, i32 {ea}, i64 {wide}, i32 {width}, i1 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
             ea.clone()
         } else if matches!(addr, Address::StackR1(_) | Address::AbsNormal(_)) {
             ea.clone()
@@ -779,15 +969,24 @@ impl Builder {
             )
             .unwrap();
         } else {
-            let v = match (float, width) {
-                (true, 32) => self.value(format!("call double @widen(i32 {bits}) strictfp")),
-                (true, 64) => self.value(format!("bitcast i64 {bits} to double")),
-                (false, 8 | 16) => self.value(format!("zext i{width} {bits} to i32")),
-                _ => bits,
-            };
-            self.write(off, ty, &v);
             if float && width == 32 {
-                self.write(off + 256, ty, &v)
+                if !self.replaced(off) || !self.replaced(off + 256) {
+                    let v = self.materialize(FpValue::Loaded(bits.clone()));
+                    for lane in [off, off + 256] {
+                        if !self.replaced(lane) {
+                            self.write_slot(lane, "double", &v)
+                        }
+                    }
+                }
+                self.pending_fp.insert(off, FpValue::Loaded(bits.clone()));
+                self.pending_fp.insert(off + 256, FpValue::Loaded(bits));
+            } else {
+                let v = match (float, width) {
+                    (true, 64) => self.value(format!("bitcast i64 {bits} to double")),
+                    (false, 8 | 16) => self.value(format!("zext i{width} {bits} to i32")),
+                    _ => bits,
+                };
+                self.write(off, ty, &v);
             }
         }
         if let Some(a) = update {
@@ -807,6 +1006,41 @@ fn mnemonic(kind: Binary) -> &'static str {
     }
 }
 
+// Which FP lanes will be replaced before any control transfer or helper
+// observing the full context? A local read still gets the SSA value.
+fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
+    let mut later = 0;
+    let mut out = BTreeMap::new();
+    for &pc in f.body.iter().rev() {
+        let i = Insn(program.word(pc).unwrap());
+        let insn = Instruction::decode(i.0, pc);
+        let writes = match insn.op {
+            Op::Return | Op::Branch(_) | Op::Bdnz(_) | Op::Syscall => {
+                later = 0;
+                0
+            }
+            Op::Unknown => match i.op() {
+                46 | 47 | 56 | 57 | 60 | 61 => {
+                    later = 0;
+                    0
+                }
+                4 | 59 => (1u64 << i.d()) | (1u64 << (i.d() + 32)),
+                63 if !matches!(i.xo(), 0 | 32) => 1u64 << i.d(),
+                _ => 0,
+            },
+            _ => (insn.writes.0 >> 32) as u64,
+        };
+        if later & writes != 0 {
+            out.insert(pc, later & writes);
+        }
+        later |= writes;
+        if pc == f.entry || f.labels.contains(&pc) {
+            later = 0
+        }
+    }
+    out
+}
+
 pub fn lower(
     program: &Program<'_>,
     f: &Function,
@@ -822,9 +1056,11 @@ pub fn lower(
     let mut helpers = String::new();
     b.sync(true);
     writeln!(b.code, "  br label %L{entry}").unwrap();
+    let replaced = replaced_lanes(program, f);
     let mut fall = None;
     for &pc in &f.body {
         let i = Insn(program.word(pc)?);
+        b.replaced = replaced.get(&pc).copied().unwrap_or_default();
         let op = Instruction::decode(i.0, pc).op;
         b.fp |= matches!(i.op(), 4 | 48..=63) || matches!(op, Op::Memory { float: true, .. });
         let next = pc + 4;
@@ -833,6 +1069,9 @@ pub fn lower(
             && prev != pc
         {
             return None;
+        }
+        if label || matches!(op, Op::Branch(_) | Op::Bdnz(_) | Op::Return) {
+            b.reset_block_facts();
         }
         if label {
             if fall.is_some() {
@@ -851,40 +1090,7 @@ pub fn lower(
             .map(|id| format!("imp_{prefix}{id}"));
         match op {
             Op::Alu(..) | Op::Rotate { .. } | Op::Memory { .. } => b.integer(pc, op),
-            Op::Float {
-                kind,
-                dst,
-                left,
-                right,
-                single,
-                paired,
-            } => {
-                for lane in 0..=u32::from(paired) {
-                    let off = 128 + lane * 256;
-                    let l = b.read(off + 8 * left, "double");
-                    let r = b.read(off + 8 * right, "double");
-                    let v=b.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp",mnemonic(kind)));
-                    let v = if single { b.round(&v) } else { v };
-                    b.write(off + 8 * dst, "double", &v);
-                    if single && !paired {
-                        b.write(384 + 8 * dst, "double", &v)
-                    }
-                }
-            }
-            Op::Round(d, s) | Op::Convert(d, s, _) => {
-                let v = b.read(128 + 8 * s, "double");
-                let v = if let Op::Convert(_, _, z) = op {
-                    b.value(format!(
-                        "call double @ir_convert(double {v}, i32 {}) strictfp",
-                        z as u8
-                    ))
-                } else {
-                    let v = b.round(&v);
-                    b.write(384 + 8 * d, "double", &v);
-                    v
-                };
-                b.write(128 + 8 * d, "double", &v);
-            }
+            Op::Float { .. } | Op::Round(..) | Op::Convert(..) => b.float(op),
             Op::Fpscr {
                 mask,
                 source,
@@ -1131,6 +1337,23 @@ mod tests {
             (0x8000, vec![0xbb230000, 0x4e800020]),
             // psq_st f2, 0(r3) with both lanes and GQR0.
             (0x9000, vec![0xf0430000, blr]),
+            // lfs, raw stfs, frsp, stfs, stfd. Preserve both lanes across raw observations.
+            (
+                0xb000,
+                vec![
+                    0xc0230000, 0xd0230004, 0xfc400818, 0xd0430008, 0xd8230010, blr,
+                ],
+            ),
+            // stwu r1,-16(r1) followed by two frame-relative stores.
+            (0xc000, vec![0x9421fff0, 0x90810010, 0x90a10014, blr]),
+            // A branch skips the single result on one path.
+            (0xd000, vec![0x48000009, blr, 0x41820008, 0xec22182a, blr]),
+            (
+                0xe000,
+                vec![0x90830000, 0x90a30004, 0x38630008, 0x90830000, blr],
+            ),
+            // A temporary lfs consumed exclusively by arithmetic.
+            (0xf000, vec![0xc0230000, 0xec21182a, 0xd0230004, blr]),
         ] {
             let mut rpx = Rpx::from_code(entry, entry, &words);
             if entry == 0x6000 {
@@ -1139,6 +1362,12 @@ mod tests {
             let program = Program::analyze(&rpx, &Default::default());
             let f = &program.functions[0];
             let body = lower(&program, f, true, "", |_| true).unwrap();
+            if entry == 0xd000 {
+                assert!(body.code.contains("call fastcc {double,double}"))
+            }
+            if entry == 0xf000 {
+                assert!(!body.code.contains("@widen(") && !body.code.contains("@cut("))
+            }
             if entry == 0x2000 {
                 assert!(!body.code.contains("~{memory}"));
                 assert!(body.code.contains("load atomic"));
@@ -1153,12 +1382,12 @@ mod tests {
             chunk.add(entry, body);
             ir.push_str(&chunk.finish(&BTreeSet::new()));
         }
-        // A compare prevents leaf specialization. Exercise a direct bl through
+        // Three results exceed the return budget. Exercise a direct bl through
         // the two-argument entry, with the canonical entry still callable.
         let rpx = Rpx::from_code(
             0xa000,
             0xa000,
-            &[0x48000009, blr, 0x2c030000, 0x80830000, blr],
+            &[0x48000009, blr, 0x2c030000, 0x80830000, 0x38a00001, blr],
         );
         let program = Program::analyze(&rpx, &Default::default());
         let mut chunk = Chunk::default();
@@ -1175,7 +1404,13 @@ mod tests {
         std::fs::write(&ll, ir).unwrap();
         assert!(
             Command::new("clang")
-                .args(["-O2", "-Iruntime", "tests/llvm_edges.c"])
+                .args([
+                    "-O2",
+                    "-frounding-math",
+                    "-ffp-contract=off",
+                    "-Iruntime",
+                    "tests/llvm_edges.c"
+                ])
                 .arg(ll)
                 .arg("-lm")
                 .arg("-o")
