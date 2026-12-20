@@ -94,6 +94,7 @@ struct TilingProbe {
 thread_local TilingProbe tiling;
 thread_local unsigned fail_scope{};
 thread_local unsigned sampled_copies{};
+thread_local unsigned image_copies{};
 thread_local unsigned sampled_depth_layers{};
 void count_barrier(const VkDependencyInfo *info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
@@ -371,6 +372,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdClearColorImage(VkCommandBuffe
     VkImageLayout layout, const VkClearColorValue *value, uint32_t count, const VkImageSubresourceRange *ranges) {
     ++transfer_color_clears;
     __real_vkCmdClearColorImage(cmd,image,layout,value,count,ranges);
+}
+extern "C" decltype(vkCmdCopyImage) __real_vkCmdCopyImage;
+extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdCopyImage(VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout,
+    VkImage to, VkImageLayout to_layout, uint32_t count, const VkImageCopy *regions) {
+    ++image_copies;
+    __real_vkCmdCopyImage(cmd,from,from_layout,to,to_layout,count,regions);
 }
 extern "C" decltype(vkCmdResolveImage) __real_vkCmdResolveImage;
 extern "C" VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdResolveImage(VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout,
@@ -6678,7 +6685,14 @@ void cube_mips(bool reverse) {
     for (bool redraw : {false,true}) {
         if (redraw) render(0,5,20);
         recorder.take_activity();
+#ifdef GX2_TEST_WRAP_PIPELINE
+        const auto before = image_copies;
+#endif
         auto view = resources.sample(tex);
+#ifdef GX2_TEST_WRAP_PIPELINE
+        // One copy per changed level even when it has six faces.
+        assert(image_copies == before + (redraw ? 1u : 2u));
+#endif
         assert(view.range.levelCount == 2 && recorder.take_activity().readback_bytes == 0);
         for (uint32_t level = 0; level < 2; ++level)
             for (uint32_t face = 0; face < 6; ++face) {
