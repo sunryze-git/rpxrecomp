@@ -324,3 +324,91 @@ analysis I reused the earlier paired.py filename by mistake. The new
 analysis is now phasepairs.py. I reconstructed the adjacent-frame check
 in paired.py and verified the earlier 67 transitions and both median shifts
 against deadline.csv.
+
+### Texture cache breakdown
+
+The cached ABI 3 host and d259255d have byte-identical
+`runtime/gx2_vk_resources.cpp`. The matching ABI 4 gameplay bundle is still
+unavailable. Keep the same 240 Hz offscreen runner, frame range, queue
+depth, draw filters and pairing rules. Use the light probe with texture.patch
+and texprobe.h in the local timeline directory. The order in texture.sh is
+ontbase1, ontex1, ontex2, ontbase2. Only the middle two enable the probe.
+
+Count the outcome of each non-forwarding sample_fast lookup on the CP
+thread. Time a pseudorandom one in eight from just before the cache hash
+through return. Multiply each outcome's mean duration by its calls per
+selected interval. Independently sample the active phase, including work
+before hashing, using the previous wall-time method. Outcome and phase
+estimates overlap. For example, a call returning an unchanged texture
+may have checked for overlapping targets and scanned guest memory first.
+Neither method measures GPU execution time.
+
+Across 701 instrumented intervals, 281,599 of 2,255,062 lookups were timed.
+The outcome estimates summed to 1.202 ms per interval. The independent
+phase sampler estimated 1.182 ms. Clock reads matter most for short hits.
+
+| Lookup outcome | Calls per interval | Estimated ms per interval |
+| --- | ---: | ---: |
+| Direct sample cache hit | 1766.0 | 0.073 |
+| Same cache after global invalidation check | 321.6 | 0.060 |
+| Secondary texture bucket hit | 101.0 | 0.031 |
+| Target, alias or early retry | 587.7 | 0.114 |
+| Full lookup with unchanged backing | 405.3 | 0.222 |
+| Other refresh, including queued copies | 5.1 | 0.005 |
+| Per-mip update path, including target copies | 30.3 | 0.697 |
+
+The last row was 0.687 and 0.706 ms in the two launches. Only 24 new
+images were counted in the changed-image branch across the 701 intervals.
+The phase sampler attributed 0.039 ms to try_ack_global_inval, 0.117 ms
+to collecting overlapping targets and producers, 0.140 ms to guest-watch
+setup or rechecks, and 0.616 ms to the mip update loop and its setup.
+The latter averaged only 2.02 successful gpu_upload calls and 0.12 host
+read_level_into calls. Mip updates can also copy from targets, skip resident
+levels, or clear zeros.
+
+Mean drain-to-return time was 4.911 ms with probes and 4.813 ms in 737
+controls, both averaging 790 processed draws. Two-period frames made up
+164/701 versus 278/737, so do not use these runs to estimate FPS. The
+three-minus-two-period gap was 0.500 ms across 141 probe pairs and 0.497 ms
+across 215 control pairs. Of the probe gap, 0.125 ms was sampled inside
+sample_fast, including 0.061 ms in the mip update section. A large steady
+cost need not explain most of the variation.
+
+### Which mip operations cost time?
+
+Two focused launches added mip.patch. Across 709 qualifying intervals,
+38,641 target-backed mip levels went through the copy branch after the
+revision check, averaging 54.5 per interval. A level can cover several
+layers, so this is not a Vulkan command count. This branch took an estimated
+0.558 and 0.570 ms in the two launches, or 0.564 ms pooled out of 1.104 ms
+in sample_fast. It includes image access tracking, barriers, any resolves
+and command recording. GPU upload attempts took about 0.011 ms. There were
+1,444 successful uploads, 51 host level reads and no zero clears. The
+sampler missed the rare host reads, so their cost is unresolved.
+
+Across 114 matched pairs, slower intervals had 55.7 versus 55.0 copied
+levels. Time in the copy branch grew by 0.066 ms out of a 0.529 ms gap.
+Pacing varied substantially across launches. Use the result to prioritize
+steady work, without assuming copies are redundant or predicting an FPS gain.
+
+Next, on a current ABI 4 workload, separate source and destination access
+tracking from copy or resolve recording in copy_color and copy_texels.
+Count layers and distinguish new source revisions from lost destination
+reuse before proposing batching or skipping copies. Preserve the existing
+by_level_mip_uploads coverage of guest writes and changing mip views.
+
+### Texture probe verification and friction
+
+The first build missed vk_mem_alloc.h. Explicitly entering the project
+Nix shell with RECOMP_IN_SHELL and IN_NIX_SHELL unset restored the include
+paths. Both probe builds then passed. All six launches exited zero at
+frame 3650. No selected interval reported a new shader stage. A synthetic
+70,000-call check verified outcome counts, timer sampling and counter reset.
+The focused parser checked one record per mip-path call and reconciled GPU
+and host counts against the original counters. Reversing all temporary
+patches restored a byte-identical runtime against the cached source.
+
+Local analysis commands in the timeline directory are `python3 texparse.py
+ontbase1 ontex1 ontex2 ontbase2`, `python3 texpairs.py ontbase ontex`,
+`python3 texreport.py`, `python3 mipparse.py ontexmip1 ontexmip2`,
+`python3 mippairs.py ontexmip` and `python3 mipcheck.py`.
