@@ -45,12 +45,28 @@ void fn_0000D000(PPCContext *);
 void fn_0000E000(PPCContext *);
 void fn_0000F000(PPCContext *);
 void fn_00010000(PPCContext *);
+void fn_00011000(PPCContext *);
+void fn_00012000(PPCContext *);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     assert(mem == (void *)PPC_MEM_BASE);
     PPCContext c = {.core = 1};
+    for (unsigned i = 0; i < 2; ++i) {
+        c.r[3] = i - 1;
+        c.r[4] = c.r[7] = 99;
+        fn_00011000(&c);
+        assert(c.r[3] == i && c.r[4] == (i ? 9 : 17) && c.r[5] == 3);
+        assert(c.r[7] == 33 && c.r[8] == c.r[4] + 1 && c.r[9] == 34);
+        assert(c.lr == 0x11020);
+    }
+    c.r[3] = 128;
+    st32(128, 0x3fc00000); st32(132, 0x40800000);
+    c.r[7] = 99;
+    fn_00012000(&c);
+    assert(c.f[2] == 1.5 && c.p1[2] == 1.5 && c.r[7] == 33);
+    assert(ld32(144) == 42 && c.r[31] == 42 && c.r[9] == 43);
     c.r[4] = 0x12345678;
     const uint32_t addresses[] = {0, 4095, 0xfc29ffff, 0xfc300000, 0xfffffeff, 0xffffff00};
     for (unsigned i = 0; i < sizeof(addresses) / sizeof(*addresses); i++) {

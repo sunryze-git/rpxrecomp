@@ -15,13 +15,73 @@ pub fn header(gather: bool) -> String {
     ir
 }
 
+// Only slots cached by the emitter participate. FPSCR, GQR and reservation
+// state are always accessed through the context.
+fn slot(off: u32) -> u128 {
+    1 << match off {
+        0..128 => off / 4,
+        128..640 => 32 + (off - 128) / 8,
+        640 | 644 => 96 + (off - 640) / 4,
+        700..=711 => 98 + off - 700,
+        _ => unreachable!("uncached context offset {off}"),
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Effects {
+    inputs: u128,
+    clobbers: u128,
+}
+impl Effects {
+    const ALL: Self = Self {
+        inputs: !0,
+        clobbers: !0,
+    };
+    fn transfer(mask: u128, store: bool) -> Self {
+        if store {
+            Self {
+                inputs: mask,
+                clobbers: 0,
+            }
+        } else {
+            Self {
+                inputs: 0,
+                clobbers: mask,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Boundary {
+    Full,
+    Helper(Effects),
+    Direct(u32),
+}
+
+struct SyncPoint {
+    at: usize,
+    reload: bool,
+    dirty: u128,
+    boundary: Boundary,
+}
+
 pub struct Body {
+    builder: Builder,
+    helpers: String,
+    promoted: BTreeSet<u32>,
+}
+
+struct Rendered {
     code: String,
     refs: BTreeSet<String>,
     calls: Vec<(usize, u32)>,
-    tail: bool,
     fp: bool,
 }
+
+#[derive(Default)]
+pub struct DirectEntries(BTreeMap<u32, Effects>);
+
 #[derive(Default)]
 pub struct Chunk {
     pub bytes: usize,
@@ -29,37 +89,85 @@ pub struct Chunk {
 }
 impl Chunk {
     pub fn add(&mut self, entry: u32, body: Body) {
-        self.bytes += body.code.len();
+        // Chunking precedes call resolution. Budget for the context pointers
+        // and load/store pairs that will be inserted when rendering the body.
+        let b = &body.builder;
+        let written = body.promoted.iter().filter(|off| b.regs[off]).count();
+        let transfers: usize = b
+            .events
+            .iter()
+            .map(|point| {
+                if point.reload {
+                    body.promoted.len()
+                } else {
+                    written
+                }
+            })
+            .sum();
+        self.bytes += b.code.len()
+            + body.helpers.len()
+            + 48 * b.regs.len()
+            + 20 * body.promoted.len()
+            + 60 * transfers;
         self.bodies.insert(entry, body);
     }
 
     /// Resolve bl after fallback decisions for the whole module. A function with
     /// musttail exits needs the same single-argument signature as its tail targets.
-    pub fn direct_entries(chunks: &[Self]) -> BTreeSet<u32> {
-        let mut available = BTreeSet::new();
-        let mut called = BTreeSet::new();
+    pub fn direct_entries(chunks: &[Self]) -> DirectEntries {
+        let mut callers = BTreeMap::<u32, Vec<u32>>::new();
+        let mut summaries = BTreeMap::new();
         for chunk in chunks {
             for (&entry, body) in &chunk.bodies {
-                if !body.tail {
-                    available.insert(entry);
+                let b = &body.builder;
+                if !b.tail {
+                    let mut effects = b.effects;
+                    // A conditional definition may pass the old value through.
+                    effects.inputs |= effects.clobbers & !b.defined;
+                    summaries.insert(entry, effects);
                 }
-                called.extend(body.calls.iter().map(|&(_, t)| t));
+                for point in &b.events {
+                    if let Boundary::Direct(t) = point.boundary
+                        && !point.reload
+                    {
+                        callers.entry(t).or_default().push(entry);
+                    }
+                }
             }
         }
-        available.retain(|t| called.contains(t));
-        available
+        // Propagate to a fixed point, including recursive components. Missing
+        // targets (C fallback, tail transfers) can observe and change any slot.
+        let mut work: Vec<_> = callers.keys().copied().collect();
+        while let Some(t) = work.pop() {
+            let callee = summaries.get(&t).copied().unwrap_or(Effects::ALL);
+            for caller in &callers[&t] {
+                let Some(local) = summaries.get_mut(caller) else {
+                    continue;
+                };
+                let old = *local;
+                // The call itself can be conditional.
+                local.inputs |= callee.inputs | callee.clobbers;
+                local.clobbers |= callee.clobbers;
+                if old != *local && callers.contains_key(caller) {
+                    work.push(*caller);
+                }
+            }
+        }
+        summaries.retain(|t, _| callers.contains_key(t));
+        DirectEntries(summaries)
     }
-    pub fn finish(self, direct: &BTreeSet<u32>) -> String {
+    pub fn finish(self, direct: &DirectEntries) -> String {
         let mut code = String::with_capacity(self.bytes);
         let mut refs = BTreeSet::new();
         let mut defs = BTreeSet::new();
         let mut external = BTreeSet::new();
         for (entry, body) in self.bodies {
+            let body = body.builder.finish(body.helpers, body.promoted, direct);
             defs.insert(format!("fn_{entry:08X}"));
             refs.extend(body.refs);
             let attr = if body.fp { " strictfp" } else { "" };
             writeln!(code,"define hidden void @fn_{entry:08X}(ptr noalias %c){attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
-            if direct.contains(&entry) {
+            if direct.0.contains_key(&entry) {
                 writeln!(code,"  tail call void @direct_{entry:08X}(ptr %c, ptr %mem){attr}\n  ret void\n}}\ndefine hidden void @direct_{entry:08X}(ptr noalias %c, ptr %mem){attr} {{").unwrap();
             }
             let mut prev = 0;
@@ -73,7 +181,7 @@ impl Chunk {
             for (pos, t) in body.calls {
                 append(&mut code, &body.code[prev..pos]);
                 prev = pos;
-                if direct.contains(&t) {
+                if direct.0.contains_key(&t) {
                     external.insert(t);
                     writeln!(code, "  call void @direct_{t:08X}(ptr %c, ptr %mem){attr}").unwrap();
                 } else {
@@ -114,10 +222,12 @@ struct Builder {
     regs: BTreeMap<u32, bool>,
     reads: BTreeMap<u32, usize>,
     // Calls and exits need only the registers modified since the last reload.
-    dirty: BTreeSet<u32>,
+    dirty: u128,
     joins: bool,
-    events: Vec<(usize, bool, BTreeSet<u32>, bool)>,
-    direct: BTreeMap<usize, u32>,
+    events: Vec<SyncPoint>,
+    effects: Effects,
+    defined: u128,
+    past_entry_block: bool,
     tail: bool,
     fp: bool,
 }
@@ -165,17 +275,27 @@ impl Builder {
         }
     }
     fn sync(&mut self, reload: bool) {
-        self.reset_block_facts();
-        self.events
-            .push((self.code.len(), reload, self.dirty.clone(), self.joins));
-        if reload {
-            self.dirty.clear();
-            self.joins = false;
-        }
+        self.boundary(reload, Boundary::Full);
     }
-    fn finish(mut self, helpers: String) -> Body {
-        let mut out = String::new();
-        let mut calls = Vec::new();
+    fn boundary(&mut self, reload: bool, boundary: Boundary) {
+        self.reset_block_facts();
+        if let Boundary::Helper(e) = boundary {
+            self.effects.inputs |= e.inputs & !self.defined;
+            self.effects.clobbers |= e.clobbers;
+            if !self.past_entry_block {
+                self.defined |= e.clobbers;
+            }
+        }
+        self.events.push(SyncPoint {
+            at: self.code.len(),
+            reload,
+            boundary,
+            dirty: if self.joins { !0 } else { self.dirty },
+        });
+        self.dirty = 0;
+        self.joins = false;
+    }
+    fn promoted(&self) -> BTreeSet<u32> {
         // Large register files create long live ranges through every exceptional
         // edge. Leave overflow slots in the context and let GVN reuse local loads.
         let mut promoted = BTreeSet::new();
@@ -197,6 +317,16 @@ impl Builder {
             }
             promoted.extend(group);
         }
+        promoted
+    }
+    fn finish(
+        mut self,
+        helpers: String,
+        promoted: BTreeSet<u32>,
+        direct: &DirectEntries,
+    ) -> Rendered {
+        let mut out = String::new();
+        let mut calls = Vec::new();
         for &off in self.regs.keys() {
             if !promoted.contains(&off) {
                 writeln!(out, "  %r{off} = getelementptr i8, ptr %c, i64 {off}").unwrap();
@@ -210,12 +340,32 @@ impl Builder {
             .unwrap();
         }
         let mut prev = 0;
-        for (event, (at, reload, dirty, joins)) in self.events.into_iter().enumerate() {
+        let mut dirty = 0;
+        for SyncPoint {
+            at,
+            reload,
+            dirty: changed,
+            boundary,
+        } in self.events
+        {
+            dirty |= changed;
+            let effects = match boundary {
+                Boundary::Full => Effects::ALL,
+                Boundary::Helper(e) => e,
+                Boundary::Direct(t) => direct.0.get(&t).copied().unwrap_or(Effects::ALL),
+            };
+            let mask = if reload {
+                effects.clobbers
+            } else {
+                dirty & effects.inputs
+            };
+            // Unsynchronized locals stay dirty across a partial boundary.
+            dirty &= !mask;
             out.push_str(&self.code[prev..at]);
             prev = at;
             for &off in &promoted {
                 let written = self.regs[&off];
-                if !reload && !(written && (joins || dirty.contains(&off))) {
+                if mask & slot(off) == 0 || (!reload && !written) {
                     continue;
                 }
                 let (src, dst) = if reload { ('p', 'r') } else { ('r', 'p') };
@@ -228,18 +378,19 @@ impl Builder {
                 )
                 .unwrap();
             }
-            if let Some(&target) = self.direct.get(&event) {
+            if let Boundary::Direct(target) = boundary
+                && !reload
+            {
                 calls.push((out.len(), target));
             }
         }
         out.push_str(&self.code[prev..]);
         out.push_str("}\n");
         out.push_str(&helpers);
-        Body {
+        Rendered {
             code: out,
             refs: self.refs,
             calls,
-            tail: self.tail,
             fp: self.fp,
         }
     }
@@ -252,6 +403,7 @@ impl Builder {
             return self.value(format!("load {t}, ptr {p}"));
         }
         assert_eq!(ty(offset), t);
+        self.effects.inputs |= slot(offset) & !self.defined;
         *self.reads.entry(offset).or_default() += 1;
         self.regs.entry(offset).or_default();
         self.value(format!("load {t}, ptr %r{offset}"))
@@ -279,7 +431,11 @@ impl Builder {
             self.guards.remove(&(offset / 4));
         }
         self.regs.insert(offset, true);
-        self.dirty.insert(offset);
+        self.dirty |= slot(offset);
+        self.effects.clobbers |= slot(offset);
+        if !self.past_entry_block {
+            self.defined |= slot(offset);
+        }
         writeln!(self.code, "  store {t} {v}, ptr %r{offset}").unwrap();
     }
     fn compare(&mut self, field: u32, l: &str, r: &str, signed: bool) {
@@ -323,6 +479,7 @@ impl Builder {
         pred
     }
     fn poll(&mut self, pc: u32) {
+        self.effects = Effects::ALL;
         let p = self.ptr(712);
         let att = self.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
         let test = self.value(format!("icmp ne i8 {att}, 0"));
@@ -389,7 +546,8 @@ impl Builder {
     /// remapping and individual gather checks in the cold implementation.
     fn multiple(&mut self, pc: u32, addr: Address, first: u32, store: bool) {
         let ea = self.address(addr);
-        self.sync(false);
+        let boundary = Boundary::Helper(Effects::transfer((u32::MAX << first) as u128, store));
+        self.boundary(false, boundary);
         let limit = 0xfc2a0000u32 - 4 * (32 - first);
         let high = self.value(format!("icmp ugt i32 {ea}, {limit}"));
         writeln!(
@@ -424,7 +582,7 @@ impl Builder {
             reg += len;
         }
         writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
-        self.sync(true);
+        self.boundary(true, boundary);
     }
     fn extra(&mut self, pc: u32, i: Insn) -> Option<()> {
         let (d, a, b, x) = (i.d(), i.a(), i.b(), i.xo());
@@ -635,14 +793,16 @@ impl Builder {
                     } else {
                         self.value(format!("call i32 @ir_core(ptr %c, i32 {raw}) strictfp"))
                     };
-                    self.sync(false);
+                    let lanes = slot(128 + 8 * d) | slot(384 + 8 * d);
+                    let boundary = Boundary::Helper(Effects::transfer(lanes, op >= 60));
+                    self.boundary(false, boundary);
                     writeln!(
                         self.code,
                         "  call void @ir_quant(ptr %c, ptr %mem, i32 {ea}, i32 {}) strictfp",
                         i.0
                     )
                     .unwrap();
-                    self.sync(true);
+                    self.boundary(true, boundary);
                     if op & 1 != 0 {
                         self.write(4 * a, "i32", if a == 0 { &ea } else { &raw })
                     }
@@ -1101,7 +1261,9 @@ pub fn lower(
         {
             return None;
         }
-        if label || matches!(op, Op::Branch(_) | Op::Bdnz(_) | Op::Return) {
+        let transfer = matches!(op, Op::Branch(_) | Op::Bdnz(_) | Op::Return);
+        if label || transfer {
+            b.past_entry_block |= pc != entry || transfer;
             b.reset_block_facts();
         }
         if label {
@@ -1109,7 +1271,7 @@ pub fn lower(
                 writeln!(b.code, "  br label %L{pc}").unwrap()
             }
             writeln!(b.code, "L{pc}:").unwrap();
-            b.joins = true;
+            b.joins = pc != entry || f.labels.contains(&pc);
         } else if fall.is_none() {
             return None;
         }
@@ -1151,6 +1313,7 @@ pub fn lower(
                     return None;
                 }
                 b.write(640, "i32", &(pc + 4).to_string());
+                b.effects = Effects::ALL;
                 let ctr = b.read(644, "i32");
                 b.sync(false);
                 let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
@@ -1236,14 +1399,18 @@ pub fn lower(
                         )
                         .unwrap()
                     }
-                    b.sync(false);
+                    let boundary = if import.is_some() {
+                        b.effects = Effects::ALL;
+                        Boundary::Full
+                    } else {
+                        Boundary::Direct(t)
+                    };
+                    b.boundary(false, boundary);
                     if let Some(name) = import {
                         writeln!(b.code, "  call void @{name}(ptr %c) strictfp").unwrap();
                         b.refs.insert(name);
-                    } else {
-                        b.direct.insert(b.events.len() - 1, t);
                     }
-                    b.sync(true);
+                    b.boundary(true, boundary);
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
                         b.joins = true
@@ -1337,7 +1504,11 @@ pub fn lower(
             fall = None;
         }
     }
-    Some(b.finish(helpers))
+    Some(Body {
+        promoted: b.promoted(),
+        builder: b,
+        helpers,
+    })
 }
 
 #[cfg(test)]
@@ -1345,6 +1516,66 @@ mod tests {
     use super::*;
     use crate::rpx::Rpx;
     use std::process::Command;
+
+    // The middle function only calls the inner function. The latter reads
+    // r3 and conditionally overwrites r4. Neither may touch the caller's r7.
+    const NESTED: &[u32] = &[
+        0x38630001, 0x38800011, 0x38e00021, 0x48000011, 0x39040001, 0x39270001, 0x4e800020,
+        0x48000009, 0x4e800020, 0x2c030000, 0x41820008, 0x38800009, 0x38a00003, 0x4e800020,
+    ];
+
+    #[test]
+    fn recursive_call_effects() {
+        // Two mutually recursive functions. Each reads and writes a different
+        // GPR before its call. A third caller must see both sets of effects.
+        let rpx = Rpx::from_code(
+            0x13000,
+            0x13000,
+            &[
+                0x48000009, 0x4e800020, 0x38630001, 0x48000009, 0x4e800020, 0x38840001, 0x4bfffff1,
+                0x4e800020,
+            ],
+        );
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        for f in &program.functions {
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+        }
+        let direct = Chunk::direct_entries(&[chunk]);
+        for target in [0x13008, 0x13014] {
+            let e = direct.0[&target];
+            assert_eq!(e.inputs & 0xffff_ffff, slot(12) | slot(16));
+            assert_eq!(e.clobbers, slot(12) | slot(16) | slot(640));
+        }
+    }
+
+    #[test]
+    fn cross_chunk_liveness() {
+        let rpx = Rpx::from_code(0x11000, 0x11000, NESTED);
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunks = Vec::new();
+        for f in &program.functions {
+            let mut chunk = Chunk::default();
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+            chunks.push(chunk);
+        }
+        assert_eq!(chunks.len(), 3);
+        let resolved = Chunk::direct_entries(&chunks);
+        let middle = resolved.0[&0x1101c];
+        assert_ne!(middle.inputs & slot(12), 0);
+        assert_ne!(middle.inputs & slot(16), 0);
+        assert_ne!(middle.clobbers & slot(16), 0);
+        assert_eq!((middle.inputs | middle.clobbers) & slot(28), 0);
+        // Omitting the innermost definition simulates a C fallback.
+        let fallback = Chunk::direct_entries(&chunks[..2]);
+        assert!(fallback.0[&0x1101c] == Effects::ALL);
+        let text = chunks.remove(0).finish(&resolved);
+        let (before, after) = text.split_once("  call void @direct_0001101C").unwrap();
+        assert_eq!(before.matches(", ptr %p16\n").count(), 2);
+        assert_eq!(before.matches(", ptr %p28\n").count(), 1);
+        assert_eq!(text.matches("load i32, ptr %p28\n").count(), 1);
+        assert!(after.contains(", ptr %p28\n"));
+    }
 
     #[test]
     #[ignore = "requires Linux x86-64 and clang, run by check-ppc-diff-llvm"]
@@ -1394,6 +1625,14 @@ mod tests {
                 0x10000,
                 vec![0x102208ee, 0xfc8220ee, 0x10a53154, 0x10e739d6, blr],
             ),
+            // Store, overwrite and reload the same pair and GPR range.
+            (
+                0x12000,
+                vec![
+                    0x38e00021, 0xc0430000, 0xf0430008, 0xc0430004, 0xe0430008, 0x3be0002a,
+                    0xbfe30010, 0x3be00000, 0xbbe30010, 0x393f0001, blr,
+                ],
+            ),
         ] {
             let mut rpx = Rpx::from_code(entry, entry, &words);
             if entry == 0x6000 {
@@ -1403,24 +1642,26 @@ mod tests {
             let f = &program.functions[0];
             let body = lower(&program, f, true, "", |_| true).unwrap();
             if entry == 0xd000 {
-                assert!(body.code.contains("call fastcc {double,double}"))
+                assert!(body.builder.code.contains("call fastcc {double,double}"))
             }
             if entry == 0xf000 {
-                assert!(!body.code.contains("@widen(") && !body.code.contains("@cut("))
+                assert!(
+                    !body.builder.code.contains("@widen(") && !body.builder.code.contains("@cut(")
+                )
             }
             if entry == 0x2000 {
-                assert!(!body.code.contains("~{memory}"));
-                assert!(body.code.contains("load atomic"));
+                assert!(!body.builder.code.contains("~{memory}"));
+                assert!(body.builder.code.contains("load atomic"));
             }
             if entry == 0x3000 {
                 assert!(lower(&program, f, true, "", |_| false).is_none());
             }
             if entry == 0x5000 {
-                assert!(body.code.contains("call fastcc {i32,i32}"))
+                assert!(body.builder.code.contains("call fastcc {i32,i32}"))
             }
             let mut chunk = Chunk::default();
             chunk.add(entry, body);
-            ir.push_str(&chunk.finish(&BTreeSet::new()));
+            ir.push_str(&chunk.finish(&DirectEntries::default()));
         }
         // Three results exceed the return budget. Exercise a direct bl through
         // the two-argument entry, with the canonical entry still callable.
@@ -1439,6 +1680,14 @@ mod tests {
         assert!(text.contains("  call void @direct_0000A008(ptr %c, ptr %mem)"));
         assert!(!text.contains("strictfp"));
         ir.push_str(&text);
+        let rpx = Rpx::from_code(0x11000, 0x11000, NESTED);
+        let program = Program::analyze(&rpx, &Default::default());
+        let mut chunk = Chunk::default();
+        for f in &program.functions {
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+        }
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        ir.push_str(&chunk.finish(&direct));
         let ll = scratch.path.join("edges.ll");
         let exe = scratch.path.join("edges");
         std::fs::write(&ll, ir).unwrap();

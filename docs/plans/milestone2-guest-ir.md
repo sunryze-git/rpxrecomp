@@ -436,3 +436,64 @@ Clean builds took 80.852 and 141.818 seconds, with 90,578,716 and 164,353,452
 bytes of text respectively. Both differential suites passed all 16,764 checks.
 Mixed coverage rose to 151 of 280 functions and 9,476 LLVM entry checks.
 The other 7,288 entered C. Cargo tests and the separate edge fixture passed.
+
+## Selective context synchronization
+
+Resolve register effects after deciding which functions lower to LLVM. Walk
+the reverse direct-call graph until live inputs and possible clobbers stop
+changing. The analysis covers cached GPRs, FP lanes, LR, CTR, CR fields and
+XER bytes. Other state, including FPSCR and GQR, stays in the context.
+An entry-block definition can kill the incoming value. A conditional write
+can leave the old value live. Nested calls conservatively propagate all
+clobbers as possible inputs because the call may be skipped. C fallbacks,
+tail transfers, imports, indirect calls and interrupt paths remain conservative.
+
+Each call writes only dirty inputs to the context and reloads only possible
+clobbers. A skipped store leaves the local dirty for later uses and exits.
+PSQ helpers transfer the addressed FP pair and lmw/stmw transfer the GPR
+suffix. Neither forces a round trip for unrelated cached registers. The new
+fixtures exercise mutually recursive summaries, cross-chunk nested calls,
+conditional passthrough, missing targets and helper loads after dirty writes.
+
+| Title | IR context loads before / after | IR context stores before / after |
+|---|---:|---:|
+| Settings | 1,171,453 / 1,088,125 | 927,432 / 847,527 |
+| Splatoon | 1,712,809 / 1,537,957 | 1,298,918 / 1,167,061 |
+
+These are static transfers between promoted slots and the context before
+optimization. They include entry and exit code. They do not count executed
+memory operations. Both differential runs passed 16,764 checks, with 9,476
+LLVM entries and 7,288 C entries in mixed mode. The separate edge fixture,
+155 library tests, seven CLI tests and one integration test passed.
+
+### Friction and first comparison
+
+Deferring transfer emission initially made chunk sizing ignore the context
+pointers and transfer instructions. That changed Settings from 177 to 144
+IR chunks and Splatoon from 273 to 222. Settings guest CPU averaged 4.530
+before and 4.551 ms/frame after. Splatoon was slower in three short pairs
+(11.528, 11.858, 11.469 before and 12.348, 12.618, 11.704 after).
+The emitter now budgets for those instructions before resolving targets.
+The first build of the sizing adjustment missed the promoted-set initializer.
+After fixing it the release build and tests passed.
+
+### Final comparison against 9040cf2b
+
+The adjusted estimate gave 180 Settings and 279 Splatoon chunks with the
+same transfer counts as the first experiment. Clean O2 builds used 12 jobs
+and disabled ccache. Settings took 84.701 s, 272,684 KiB peak child RSS and
+90,231,292 bytes of text. Splatoon took 136.902 s, 409,564 KiB and 163,601,468
+bytes. Static stack references in direct_0229AAB4 went from six to four.
+The 165 in fn_022702E4 were unchanged.
+
+| Guest CPU ms/frame | Previous LLVM | Selective sync |
+|---|---:|---:|
+| Settings | 4.224, 4.245 | 4.176, 4.299 |
+| Splatoon | 11.064, 10.980 | 10.935, 10.997 |
+
+One previous-build Splatoon launch stopped at an unknown Coreinit call
+target 04520EFC before the timing window. Its cause remains unresolved.
+The table replaces that whole pair, excluding the unpaired 10.818 result.
+Both completed pairs used opposite launch orders and the prior spike windows.
+Both titles changed winner with launch order. The smaller IR and linked text
+are reproducible observations here. These runs show no clear runtime lead.
