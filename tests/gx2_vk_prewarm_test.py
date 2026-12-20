@@ -20,6 +20,8 @@ def run(mode, env):
     return result.stderr
 
 
+run("prewarm-disabled", dict(os.environ, RECOMP_LATTE_CACHE_DIR="", RECOMP_VK_VALIDATION="1"))
+
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",
@@ -42,6 +44,11 @@ for emitter in (None, "shaderc", "direct"):
         recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
         cold = run("prewarm-seed", env)
         assert f"Latte {emitter or 'direct'} VS " in cold, cold
+        assert recipe.read_bytes() == original
+        damaged = bytearray(original)
+        damaged[-1] ^= 1
+        recipe.write_bytes(damaged)
+        run("prewarm-seed", env)
         assert recipe.read_bytes() == original
         recipe.write_bytes(original[:-1])
         run("prewarm-seed", env)

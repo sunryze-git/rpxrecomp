@@ -9830,13 +9830,11 @@ void startup_precompile(latte::Processor &cp, bool warm) {
     current_process().bundle = &bundle;
     auto &renderer = gx2::renderer();
     auto &device = display::open_vulkan().device;
-    if (warm) {
-        // Check the production request actually launched a load, then exercise
-        // raster consumption with a second copy of the same archive.
-        auto hit = gx2::vk::PipelineArchive(device,0).take_prefetched(device);
-        assert(hit && !hit->empty());
-        gx2::vk::PipelineArchive::prefetch(device,0);
-    }
+    // Check the production request launched a load even on a cold or corrupt
+    // cache, then exercise raster consumption with a second copy.
+    auto hit = gx2::vk::PipelineArchive(device,0).take_prefetched(device);
+    assert(hit && hit->empty() == !warm);
+    gx2::vk::PipelineArchive::prefetch(device,0);
     const bool gpl = device.fast_pipeline_link;
     renderer.prepare_startup();
     assert(!gx2::vk::PipelineArchive(device,0).take_prefetched(device));
@@ -17593,6 +17591,15 @@ int main(int argc, char **argv) {
             else if (name == "pipeline-libraries") pipeline_libraries(cp);
             else if (name == "program-retention") program_retention(cp);
             else if (name == "clip-control") clip_control(cp);
+            else if (name == "prewarm-disabled") {
+                static const RecompBundle bundle{};
+                process.bundle = &bundle;
+                auto &renderer = gx2::renderer();
+                auto &device = display::open_vulkan().device;
+                gx2::vk::PipelineArchive archive(device,0);
+                assert(!archive.enabled() && !archive.take_prefetched(device));
+                renderer.prepare_startup();
+            }
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);
