@@ -72,11 +72,12 @@ declare hidden void @ir_multiple(ptr, i32, i32, i32) cold
 declare hidden void @ir_spin() cold
 
 ; Save live caller registers only when the exceptional path is actually taken.
-define internal preserve_allcc double @cold_nan(i32 %bits) cold noinline strictfp memory(none) {
+; Disable vzeroupper so LLVM does not wipe upper ymm lanes before ret under preserve_allcc.
+define internal preserve_allcc double @cold_nan(i32 %bits) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
   %v = call double @ir_nan(i32 %bits) strictfp
   ret double %v
 }
-define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp memory(none) {
+define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
   %bits = call i32 @ir_cut(double %v) strictfp
   ret i32 %bits
 }
@@ -315,7 +316,7 @@ done:
 }
 
 ; An unusual stack can still target the gather pipe. Keep this outside the hot frame.
-define internal preserve_allcc void @stack_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) cold noinline {
+define internal preserve_allcc void @stack_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) cold noinline "target-features"="-vzeroupper" {
   call void @ir_store(ptr %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped)
   ret void
 }

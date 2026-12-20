@@ -1688,19 +1688,43 @@ mod tests {
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         ir.push_str(&chunk.finish(&direct));
+        ir.push_str(
+            r#"
+define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr %out, i32 %ea) strictfp {
+  %v0 = load <4 x double>, ptr %in, align 32
+  %v1 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v0)
+  %a = call preserve_allcc double @cold_nan(i32 2139095041) strictfp
+  %v2 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v1)
+  %b = call preserve_allcc i32 @cold_cut(double 0x3FF0000000000001) strictfp
+  %v3 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v2)
+  call preserve_allcc void @stack_store(ptr %c, ptr %mem, i32 %ea, i64 3735928559, i32 32, i1 false)
+  %v4 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v3)
+  store <4 x double> %v4, ptr %out, align 32
+  %ab = bitcast double %a to i64
+  %at = trunc i64 %ab to i32
+  %res = xor i32 %at, %b
+  ret i32 %res
+}
+"#,
+        );
         let ll = scratch.path.join("edges.ll");
         let exe = scratch.path.join("edges");
         std::fs::write(&ll, ir).unwrap();
+        let mut cmd = Command::new("clang");
+        cmd.args([
+            "-O2",
+            "-frounding-math",
+            "-ffp-contract=off",
+            "-Wno-override-module",
+            "-Iruntime",
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            cmd.arg("-march=x86-64-v3");
+        }
         assert!(
-            Command::new("clang")
-                .args([
-                    "-O2",
-                    "-frounding-math",
-                    "-ffp-contract=off",
-                    "-Iruntime",
-                    "tests/llvm_edges.c"
-                ])
-                .arg(ll)
+            cmd.arg("tests/llvm_edges.c")
+                .arg(&ll)
                 .arg("-lm")
                 .arg("-o")
                 .arg(&exe)
@@ -1709,5 +1733,35 @@ mod tests {
                 .success()
         );
         assert!(Command::new(exe).status().unwrap().success());
+        let asm = Command::new("clang")
+            .args([
+                "-O2",
+                "-march=x86-64-v3",
+                "-Wno-override-module",
+                "-fPIC",
+                "-x",
+                "ir",
+                "-S",
+                "-o",
+                "-",
+            ])
+            .arg(&ll)
+            .output()
+            .unwrap();
+        assert!(asm.status.success(), "{}", String::from_utf8_lossy(&asm.stderr));
+        let asm_text = String::from_utf8(asm.stdout).unwrap();
+        for helper in ["cold_nan:", "cold_cut:", "stack_store:"] {
+            let body = asm_text
+                .split_once(helper)
+                .unwrap_or_else(|| panic!("missing {helper} in x86-64-v3 assembly"))
+                .1
+                .split_once(".size")
+                .unwrap()
+                .0;
+            assert!(
+                !body.contains("vzeroupper"),
+                "{helper} emitted vzeroupper under preserve_allcc:\n{body}"
+            );
+        }
     }
 }

@@ -47,6 +47,7 @@ void fn_0000F000(PPCContext *);
 void fn_00010000(PPCContext *);
 void fn_00011000(PPCContext *);
 void fn_00012000(PPCContext *);
+uint32_t check_preserve_all_ymm(PPCContext *, uint8_t *, const double *, double *, uint32_t);
 void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
@@ -176,4 +177,9 @@ int main(void) {
     fn_0000E000(&c);
     assert(ld32(ppc_ea(&c, 0xfffffff8)) == c.r[4] && ld32(ppc_ea(&c, 0xfffffffc)) == c.r[5]);
     assert(ld32(0) == c.r[4]);
+    _Alignas(32) const double ymm_in[4] = {1.25, 2.5, 3.75, 5.5};
+    _Alignas(32) double ymm_out[4] = {0, 0, 0, 0};
+    (void)check_preserve_all_ymm(&c, mem, ymm_in, ymm_out, 0x3008);
+    assert(ymm_out[0] == 1.25 && ymm_out[1] == 2.5 && ymm_out[2] == 3.75 && ymm_out[3] == 5.5);
+    assert(ld32(0x3008) == 0xdeadbeefu);
 }

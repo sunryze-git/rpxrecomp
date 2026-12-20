@@ -8,29 +8,31 @@ and suspension strategies. The experiment targets x86-64 Linux and leaves ABI 3 
 Use the normal title command with `--backend llvm` and Clang on PATH. The default is
 `--backend c`. CC selects the compiler for C fallback, tables and the bridge. Clang
 compiles the generated .ll chunks. Use separate output directories for comparisons.
-Run `cargo test --locked` and `make -C tests check-ppc-diff check-ppc-diff-llvm`.
+Run `cargo test --locked` and `make -C tests check-ppc-diff check-ppc-diff-llvm`
+(also run by `make test` on x86-64 Linux when Clang is available).
 
-The mixed run passes all 16,764 checks in 261 cases. Of 280 generated functions, 67
-are LLVM and 213 are C. The 4,072 LLVM checks count standard case entries and the 56
-interleavings where all three reservation fixture functions use LLVM. The other
-12,692 enter C. These counts describe entry selection, not dynamic instruction share.
-The separate edge fixture runs a taken interrupt with changed register state, address
-wrap, unaligned page crossings, gather and per-core boundaries, and both call paths.
+In the final branch state, the mixed run passes all 16,764 checks in 261 cases with
+151 of 280 functions lowered to LLVM (9,476 LLVM entry checks, 7,288 C entry checks),
+and lowers 91% to 94% of functions across Settings, Menu, MK8 and Splatoon using
+selective context synchronization over transitive direct-call effects. The sections
+below record the chronological progression from the initial 67-function prototype to
+the final state.
 
-## Scope and assembly
+## Initial prototype scope and assembly
 
-The experimental path decodes guest words before emitting any text. C retains its
-existing local-register analysis. The LLVM path handles contiguous bodies ending in
-blr, counted backward branches, selected integer and overflow operations, scalar and
-paired FP, FPSCR writes, memory, reservations and bctrl. Both rounding sequences,
-including the four-mode loop, go through LLVM. Unsupported bodies, hooks, tracing,
-nonlocal control transfers and jump tables retain C. The indirect lookup and
-reservation operations reuse the runtime helpers.
+The initial prototype decoded guest words before emitting any text while C retained its
+existing local-register analysis. In that first step, 67 of 280 differential functions
+(4,072 entry checks) and 13,322 of 71,113 Settings functions lowered to LLVM. The
+LLVM path handled contiguous bodies ending in blr, counted backward branches, selected
+integer and overflow operations, scalar and paired FP, FPSCR writes, memory,
+reservations and bctrl. Unsupported bodies, hooks, tracing, nonlocal control transfers
+and jump tables stayed in C. The indirect lookup and reservation operations reused the
+runtime helpers.
 
-The full Settings bundle lowers 13,322 of 71,113 functions. A direct bl can specialize
-a pure one-operation integer leaf with up to two register inputs and a single result.
-Only five such sites appeared across the bundle. This is too little coverage to
-conclude anything about a general internal calling convention.
+In that initial prototype, a direct bl specialized only a pure one-operation integer
+leaf with up to two register inputs and a single result (five sites across Settings);
+later sections below expand lowering to full intra-function control flow, direct calls,
+helper inlining and selective context synchronization.
 
 In the first build LLVM propagated the literal memory base through the wrapper and
 reintroduced movabs. Loading the slot pointer from a separate translation unit
@@ -497,3 +499,21 @@ The table replaces that whole pair, excluding the unpaired 10.818 result.
 Both completed pairs used opposite launch orders and the prior spike windows.
 Both titles changed winner with launch order. The smaller IR and linked text
 are reproducible observations here. These runs show no clear runtime lead.
+
+## Review hardening and follow-ups
+
+- **Fixed `preserve_allcc` `vzeroupper` corruption on `x86-64-v3`**: Cross-model
+  differential fuzzing caught LLVM's `X86VZeroUpper` pass emitting `vzeroupper`
+  before `retq` in the three `preserve_allcc` cold helpers (`@cold_nan`,
+  `@cold_cut`, `@stack_store` in `src/llvm_helpers.ll`), zeroing the upper 128
+  bits of callers' live `ymm` registers. Adding `"target-features"="-vzeroupper"`
+  on those three helper definitions removes `vzeroupper` across all x86-64 levels.
+  The earlier Splatoon stop at `04520EFC` predated this fix.
+- **Test coverage**: `check-ppc-diff-llvm` now passes the production `MARCH` from
+  `recomp.mk` (`-march=x86-64-v3` on AVX2 hosts) to Clang and is wired into
+  `tests/Makefile`'s `check` target on x86-64 Linux when Clang is available.
+  `llvm_edges` now asserts both runtime 256-bit `ymm` preservation across all
+  three `preserve_allcc` helpers and zero `vzeroupper` instructions in their
+  `-march=x86-64-v3` assembly.
+- **Later**: Upstream a compact differential fuzzer (mixed C vs LLVM) alongside
+  `ppc_diff_gen`, and run `check-ppc-diff-llvm` in CI if a Clang lane is added.

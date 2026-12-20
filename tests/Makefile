@@ -765,10 +765,15 @@ check-conformance:
 		$(foreach c,$(CONFORMANCE_CONFIGS),--config $(c));)
 
 .PHONY: check-ppc-diff-llvm
+ifeq ($(shell uname -s)-$(PPC_TEST_ARCH),Linux-x86_64)
+ifneq ($(shell command -v clang 2>/dev/null),)
+check: check-ppc-diff-llvm
+endif
+endif
 check-ppc-diff-llvm: $(BUILD)/ppc_diff_test.o
 	mkdir -p $(BUILD)
 	cargo run --quiet --manifest-path ../Cargo.toml --bin ppc_diff_gen -- $(BUILD)/mixed.c $(BUILD)/mixed.ll
-	clang -O2 -x ir -c $(BUILD)/mixed.ll -o $(BUILD)/mixed_ir.o
+	clang -O2 $(filter -march=%,$(FLAGS_NEW)) -Wno-override-module -x ir -c $(BUILD)/mixed.ll -o $(BUILD)/mixed_ir.o
 	$(CC) $(FLAGS_NEW) -UPPC_MEM_BASE -DPPC_MEM_BASE='((uintptr_t)g_recomp_mem)' -I. -c $(BUILD)/mixed.c -o $(BUILD)/mixed.o
 	$(CC) -o $(BUILD)/ppc_diff_llvm $< $(BUILD)/mixed.o $(BUILD)/mixed_ir.o -lm
 	$(BUILD)/ppc_diff_llvm
