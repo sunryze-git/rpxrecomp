@@ -1,17 +1,210 @@
 //! Textual LLVM backend for x86-64 Linux. Reject an entire function before publishing any IR.
 use crate::analysis::{Function, Program};
 use crate::ir::{Address, Binary, Instruction, Leaf, Op, Operand};
-use crate::ppc::Flow;
+use crate::ppc::{self, Flow, Insn};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub const HEADER: &str = include_str!("llvm_helpers.ll");
+
+pub struct Body {
+    code: String,
+    refs: BTreeSet<String>,
+}
+#[derive(Default)]
+pub struct Chunk {
+    pub code: String,
+    defs: BTreeSet<String>,
+    refs: BTreeSet<String>,
+}
+impl Chunk {
+    pub fn add(&mut self, entry: u32, body: Body) {
+        self.defs.insert(format!("fn_{entry:08X}"));
+        self.refs.extend(body.refs);
+        self.code.push_str(&body.code);
+    }
+    pub fn finish(mut self) -> String {
+        for name in self.refs.difference(&self.defs) {
+            writeln!(self.code, "declare hidden void @{name}(ptr)").unwrap();
+        }
+        self.code
+    }
+}
 
 #[derive(Default)]
 struct Builder {
     code: String,
     next: u32,
+    refs: BTreeSet<String>,
+    regs: BTreeMap<u32, bool>,
+    reads: BTreeMap<u32, usize>,
+    // Calls and exits need only the registers modified since the last reload.
+    dirty: BTreeSet<u32>,
+    joins: bool,
+    events: Vec<(usize, bool, BTreeSet<u32>, bool)>,
+}
+fn ty(off: u32) -> &'static str {
+    match off {
+        128..640 => "double",
+        700..=711 => "i8",
+        _ => "i32",
+    }
 }
 impl Builder {
+    fn sync(&mut self, reload: bool) {
+        self.events
+            .push((self.code.len(), reload, self.dirty.clone(), self.joins));
+        if reload {
+            self.dirty.clear();
+            self.joins = false;
+        }
+    }
+    fn finish(mut self, entry: u32, helpers: String) -> Body {
+        let mut out = String::new();
+        writeln!(out,"define hidden void @fn_{entry:08X}(ptr %c) strictfp {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
+        // Large register files create long live ranges through every exceptional
+        // edge. Leave overflow slots in the context and let GVN reuse local loads.
+        let mut promoted = BTreeSet::new();
+        let large_fp = self.regs.keys().filter(|&&off| ty(off) == "double").count() > 8;
+        for float in [false, true] {
+            let mut group: Vec<_> = self
+                .regs
+                .keys()
+                .copied()
+                .filter(|&off| (ty(off) == "double") == float)
+                .collect();
+            if group.len() > 8 {
+                group.sort_by_key(|off| {
+                    std::cmp::Reverse(self.reads.get(off).copied().unwrap_or_default())
+                });
+                group.truncate(if large_fp { 0 } else { 4 });
+            }
+            promoted.extend(group);
+        }
+        for &off in self.regs.keys() {
+            if !promoted.contains(&off) {
+                writeln!(out, "  %r{off} = getelementptr i8, ptr %c, i64 {off}").unwrap();
+                continue;
+            }
+            writeln!(
+                out,
+                "  %r{off} = alloca {}\n  %p{off} = getelementptr i8, ptr %c, i64 {off}",
+                ty(off)
+            )
+            .unwrap();
+        }
+        let mut prev = 0;
+        for (at, reload, dirty, joins) in self.events {
+            out.push_str(&self.code[prev..at]);
+            prev = at;
+            for &off in &promoted {
+                let written = self.regs[&off];
+                if !reload && !(written && (joins || dirty.contains(&off))) {
+                    continue;
+                }
+                let (src, dst) = if reload { ('p', 'r') } else { ('r', 'p') };
+                self.next += 1;
+                let n = self.next;
+                let t = ty(off);
+                writeln!(
+                    out,
+                    "  %v{n} = load {t}, ptr %{src}{off}\n  store {t} %v{n}, ptr %{dst}{off}"
+                )
+                .unwrap();
+            }
+        }
+        out.push_str(&self.code[prev..]);
+        out.push_str("}\n");
+        out.push_str(&helpers);
+        Body {
+            code: out,
+            refs: self.refs,
+        }
+    }
+    fn read(&mut self, offset: u32, t: &str) -> String {
+        if offset >= 648 && offset < 700 {
+            let p = self.ptr(offset);
+            return self.value(format!("load {t}, ptr {p}"));
+        }
+        assert_eq!(ty(offset), t);
+        *self.reads.entry(offset).or_default() += 1;
+        self.regs.entry(offset).or_default();
+        self.value(format!("load {t}, ptr %r{offset}"))
+    }
+    fn write(&mut self, offset: u32, t: &str, v: &str) {
+        assert_eq!(ty(offset), t);
+        self.regs.insert(offset, true);
+        self.dirty.insert(offset);
+        writeln!(self.code, "  store {t} {v}, ptr %r{offset}").unwrap();
+    }
+    fn compare(&mut self, field: u32, l: &str, r: &str, signed: bool) {
+        let pred = if signed { "slt" } else { "ult" };
+        let lt = self.value(format!("icmp {pred} i32 {l}, {r}"));
+        let eq = self.value(format!("icmp eq i32 {l}, {r}"));
+        let v = self.value(format!("select i1 {lt}, i8 8, i8 4"));
+        let v = self.value(format!("select i1 {eq}, i8 2, i8 {v}"));
+        let so = self.read(708, "i8");
+        let v = self.value(format!("or i8 {v}, {so}"));
+        self.write(700 + field, "i8", &v);
+    }
+    fn cond(&mut self, i: Insn) -> Option<String> {
+        if i.op() == 18 {
+            return None;
+        }
+        let bo = i.bo();
+        let mut pred = None;
+        if bo & 4 == 0 {
+            let ctr = self.read(644, "i32");
+            let v = self.value(format!("sub i32 {ctr}, 1"));
+            self.write(644, "i32", &v);
+            pred = Some(self.value(format!(
+                "icmp {} i32 {v}, 0",
+                if bo & 2 == 0 { "ne" } else { "eq" }
+            )));
+        }
+        if bo & 16 == 0 {
+            let cr = self.read(700 + i.bi() / 4, "i8");
+            let bit = self.value(format!("and i8 {cr}, {}", 8 >> (i.bi() % 4)));
+            let test = self.value(format!(
+                "icmp {} i8 {bit}, 0",
+                if bo & 8 == 0 { "eq" } else { "ne" }
+            ));
+            pred = Some(if let Some(p) = pred {
+                self.value(format!("and i1 {p}, {test}"))
+            } else {
+                test
+            });
+        }
+        pred
+    }
+    fn poll(&mut self, pc: u32) {
+        let p = self.ptr(712);
+        let att = self.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
+        let test = self.value(format!("icmp ne i8 {att}, 0"));
+        writeln!(
+            self.code,
+            "  br i1 {test}, label %interrupt{pc}, label %resume{pc}, !prof !0\ninterrupt{pc}:"
+        )
+        .unwrap();
+        self.sync(false);
+        writeln!(
+            self.code,
+            "  call void @ppc_interrupt(ptr %c, i32 {pc}) strictfp"
+        )
+        .unwrap();
+        self.sync(true);
+        writeln!(self.code, "  br label %resume{pc}\nresume{pc}:").unwrap();
+        self.joins = true;
+    }
+    fn tail(&mut self, name: String) {
+        self.sync(false);
+        writeln!(
+            self.code,
+            "  musttail call void @{name}(ptr %c) strictfp\n  ret void"
+        )
+        .unwrap();
+        self.refs.insert(name);
+    }
     fn value(&mut self, expr: String) -> String {
         self.next += 1;
         let v = format!("%v{}", self.next);
@@ -21,14 +214,6 @@ impl Builder {
     fn ptr(&mut self, offset: u32) -> String {
         self.value(format!("getelementptr i8, ptr %c, i64 {offset}"))
     }
-    fn read(&mut self, offset: u32, ty: &str) -> String {
-        let p = self.ptr(offset);
-        self.value(format!("load {ty}, ptr {p}"))
-    }
-    fn write(&mut self, offset: u32, ty: &str, v: &str) {
-        let p = self.ptr(offset);
-        writeln!(self.code, "  store {ty} {v}, ptr {p}").unwrap();
-    }
     fn arg(&mut self, v: Operand) -> String {
         match v {
             Operand::Reg(n) => self.read(n * 4, "i32"),
@@ -36,8 +221,8 @@ impl Builder {
         }
     }
     fn round(&mut self, v: &str) -> String {
-        let f=self.value(format!("call float @llvm.experimental.constrained.fptrunc.f32.f64(double {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.strict\") strictfp"));
-        self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.strict\") strictfp"))
+        let f=self.value(format!("call float @llvm.experimental.constrained.fptrunc.f32.f64(double {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
+        self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"))
     }
     fn address(&mut self, addr: Address) -> String {
         let (a, rhs) = match addr {
@@ -51,6 +236,409 @@ impl Builder {
         }
         let l = self.read(a * 4, "i32");
         self.value(format!("add i32 {l}, {rhs}"))
+    }
+    /// Map the initial address once, as in lmw/stmw. Keep wrapping, per-core
+    /// remapping and individual gather checks in the cold implementation.
+    fn multiple(&mut self, pc: u32, addr: Address, first: u32, store: bool) {
+        let ea = self.address(addr);
+        self.sync(false);
+        let limit = 0xfc2a0000u32 - 4 * (32 - first);
+        let high = self.value(format!("icmp ugt i32 {ea}, {limit}"));
+        writeln!(
+            self.code,
+            "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
+        )
+        .unwrap();
+        let mapped = if matches!(addr, Address::StackR1(_)) {
+            ea.clone()
+        } else {
+            self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
+        };
+        writeln!(self.code,"  call void @ir_multiple(ptr %c, i32 {mapped}, i32 {first}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",store as u8).unwrap();
+        let ix = self.value(format!("zext i32 {ea} to i64"));
+        let base = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
+        let mut reg = first;
+        while reg < 32 {
+            let (t, intrinsic, len) = if reg <= 28 {
+                ("<4 x i32>", "v4i32", 4)
+            } else {
+                ("i32", "i32", 1)
+            };
+            let ctx = self.ptr(4 * reg);
+            let mem = self.value(format!(
+                "getelementptr i8, ptr {base}, i64 {}",
+                4 * (reg - first)
+            ));
+            let (from, to) = if store { (ctx, mem) } else { (mem, ctx) };
+            let v = self.value(format!("load {t}, ptr {from}, align 1"));
+            let v = self.value(format!("call {t} @llvm.bswap.{intrinsic}({t} {v})"));
+            writeln!(self.code, "  store {t} {v}, ptr {to}, align 1").unwrap();
+            reg += len;
+        }
+        writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
+        self.sync(true);
+    }
+    fn extra(&mut self, pc: u32, i: Insn) -> Option<()> {
+        let (d, a, b, x) = (i.d(), i.a(), i.b(), i.xo());
+        let op = i.op();
+        let g = |s: &mut Self, n: u32| s.read(4 * n, "i32");
+        let fp = |s: &mut Self, n: u32| s.read(128 + 8 * n, "double");
+        match op {
+            10 | 11 | 31 if op != 31 || matches!(x, 0 | 32) => {
+                let l = g(self, a);
+                let r = match op {
+                    10 => i.uimm().to_string(),
+                    11 => i.simm().to_string(),
+                    _ => g(self, b),
+                };
+                self.compare(i.crf(), &l, &r, op == 11 || op == 31 && x == 0)
+            }
+            12 | 13 | 8 => {
+                let l = g(self, a);
+                let v = if op == 8 {
+                    self.value(format!("sub i32 {}, {l}", i.simm()))
+                } else {
+                    self.value(format!("add i32 {l}, {}", i.simm()))
+                };
+                let ca = if op == 8 {
+                    self.value(format!("icmp uge i32 {}, {l}", i.simm()))
+                } else {
+                    self.value(format!("icmp ult i32 {v}, {l}"))
+                };
+                let ca = self.value(format!("zext i1 {ca} to i8"));
+                self.write(710, "i8", &ca);
+                self.write(4 * d, "i32", &v);
+                if op == 13 {
+                    self.compare(0, &v, "0", true)
+                }
+            }
+            19 if x == 150 => self
+                .code
+                .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n"),
+            19 if x == 193 && a == b => {
+                let off = 700 + d / 4;
+                let cr = self.read(off, "i8");
+                let v = self.value(format!("and i8 {cr}, {}", 15 ^ (8 >> (d % 4))));
+                self.write(off, "i8", &v);
+            }
+            20 | 21 | 23 | 28 | 29 => {
+                let l = g(self, d);
+                let mut v = if op >= 28 {
+                    self.value(format!("and i32 {l}, {}", i.uimm() << ((op & 1) * 16)))
+                } else {
+                    let n = if op == 23 { g(self, b) } else { b.to_string() };
+                    let rot = self.value(format!(
+                        "call i32 @llvm.fshl.i32(i32 {l}, i32 {l}, i32 {n})"
+                    ));
+                    self.value(format!("and i32 {rot}, {}", ppc::mask(i.c(), x & 31)))
+                };
+                if op == 20 {
+                    let old = g(self, a);
+                    let old = self.value(format!("and i32 {old}, {}", !ppc::mask(i.c(), x & 31)));
+                    v = self.value(format!("or i32 {old}, {v}"));
+                }
+                self.write(a * 4, "i32", &v);
+                if op >= 28 || i.rc() {
+                    self.compare(0, &v, "0", true)
+                }
+            }
+            31 if matches!(x, 87 | 119 | 215 | 247 | 279 | 311 | 407 | 439) => {
+                self.memory(
+                    pc,
+                    Op::Memory {
+                        addr: Address::Indexed(a, b),
+                        reg: d,
+                        store: matches!(x, 215 | 247 | 407 | 439),
+                        width: if x < 256 { 8 } else { 16 },
+                        float: false,
+                        update: (x & 32 != 0).then_some(a),
+                    },
+                );
+            }
+            31 if x == 983 => {
+                let ea = self.address(Address::Indexed(a, b));
+                let v = fp(self, d);
+                let bits = self.value(format!("bitcast double {v} to i64"));
+                let low = self.value(format!("and i64 {bits}, 4294967295"));
+                writeln!(
+                    self.code,
+                    "  call preserve_allcc void @cold_store(ptr %c, i32 {ea}, i64 {low}, i32 32, i32 0) strictfp"
+                )
+                .unwrap();
+            }
+            31 if matches!(x, 11 | 75 | 459 | 491 | 266 | 40 | 104 | 235) => {
+                let l = g(self, a);
+                let r = g(self, b);
+                let v = match x {
+                    104 => self.value(format!("sub i32 0, {l}")),
+                    266 => self.value(format!("add i32 {l}, {r}")),
+                    40 => self.value(format!("sub i32 {r}, {l}")),
+                    235 => self.value(format!("mul i32 {l}, {r}")),
+                    11 | 75 => {
+                        let ext = if x == 11 { "zext" } else { "sext" };
+                        let l = self.value(format!("{ext} i32 {l} to i64"));
+                        let r = self.value(format!("{ext} i32 {r} to i64"));
+                        let v = self.value(format!("mul i64 {l}, {r}"));
+                        let v = self.value(format!("lshr i64 {v}, 32"));
+                        self.value(format!("trunc i64 {v} to i32"))
+                    }
+                    _ => {
+                        let mut bad = self.value(format!("icmp eq i32 {r}, 0"));
+                        if x == 491 {
+                            let min = self.value(format!("icmp eq i32 {l}, -2147483648"));
+                            let neg = self.value(format!("icmp eq i32 {r}, -1"));
+                            let ov = self.value(format!("and i1 {min}, {neg}"));
+                            bad = self.value(format!("or i1 {bad}, {ov}"));
+                        }
+                        let den = self.value(format!("select i1 {bad}, i32 1, i32 {r}"));
+                        let q = self.value(format!(
+                            "{} i32 {l}, {den}",
+                            if x == 491 { "sdiv" } else { "udiv" }
+                        ));
+                        self.value(format!("select i1 {bad}, i32 0, i32 {q}"))
+                    }
+                };
+                self.write(4 * d, "i32", &v);
+                if i.rc() {
+                    self.compare(0, &v, "0", true)
+                }
+            }
+            31 if matches!(x, 24 | 26 | 28 | 60 | 316 | 444 | 536 | 824 | 922 | 954) => {
+                let l = g(self, d);
+                let v = match x {
+                    26 => self.value(format!("call i32 @llvm.ctlz.i32(i32 {l}, i1 false)")),
+                    922 | 954 => {
+                        let w = if x == 922 { 16 } else { 8 };
+                        let v = self.value(format!("trunc i32 {l} to i{w}"));
+                        self.value(format!("sext i{w} {v} to i32"))
+                    }
+                    24 | 536 => {
+                        let r = g(self, b);
+                        let n = self.value(format!("and i32 {r}, 63"));
+                        let n = self.value(format!("zext i32 {n} to i64"));
+                        let l = self.value(format!("zext i32 {l} to i64"));
+                        let v = self.value(format!(
+                            "{} i64 {l}, {n}",
+                            if x == 24 { "shl" } else { "lshr" }
+                        ));
+                        self.value(format!("trunc i64 {v} to i32"))
+                    }
+                    824 => {
+                        let neg = self.value(format!("icmp slt i32 {l}, 0"));
+                        let low = self.value(format!("and i32 {l}, {}", (1u32 << b) - 1));
+                        let bits = self.value(format!("icmp ne i32 {low}, 0"));
+                        let ca = self.value(format!("and i1 {neg}, {bits}"));
+                        let ca = self.value(format!("zext i1 {ca} to i8"));
+                        self.write(710, "i8", &ca);
+                        self.value(format!("ashr i32 {l}, {b}"))
+                    }
+                    _ => {
+                        let mut r = g(self, b);
+                        if x == 60 {
+                            r = self.value(format!("xor i32 {r}, -1"))
+                        }
+                        let kind = match x {
+                            28 | 60 => "and",
+                            316 => "xor",
+                            _ => "or",
+                        };
+                        self.value(format!("{kind} i32 {l}, {r}"))
+                    }
+                };
+                self.write(4 * a, "i32", &v);
+                if i.rc() {
+                    self.compare(0, &v, "0", true)
+                }
+            }
+            42 | 46 | 47 | 56 | 57 | 60 | 61 => {
+                let disp = if op >= 56 {
+                    ((i.0 << 20) as i32 >> 20) as u32
+                } else {
+                    i.simm()
+                };
+                let addr = match a {
+                    0 if disp >= 0xffffff00 => Address::AbsCore(disp),
+                    0 => Address::AbsNormal(disp),
+                    1 => Address::StackR1(disp),
+                    _ => Address::RegDisp(a, disp),
+                };
+                if op < 44 {
+                    self.memory(
+                        pc,
+                        Op::Memory {
+                            addr,
+                            reg: d,
+                            store: false,
+                            width: 16,
+                            float: false,
+                            update: None,
+                        },
+                    );
+                    let v = g(self, d);
+                    let v = self.value(format!("trunc i32 {v} to i16"));
+                    let v = self.value(format!("sext i16 {v} to i32"));
+                    self.write(4 * d, "i32", &v);
+                } else if op < 48 {
+                    self.multiple(pc, addr, d, op == 47);
+                } else {
+                    let raw = self.address(addr);
+                    let ea = if a == 1 {
+                        raw.clone()
+                    } else {
+                        self.value(format!(
+                            "call preserve_allcc i32 @cold_core(ptr %c, i32 {raw}) strictfp"
+                        ))
+                    };
+                    self.sync(false);
+                    writeln!(
+                        self.code,
+                        "  call void @ir_quant(ptr %c, i32 {ea}, i32 {}) strictfp",
+                        i.0
+                    )
+                    .unwrap();
+                    self.sync(true);
+                    if op & 1 != 0 {
+                        self.write(4 * a, "i32", if a == 0 { &ea } else { &raw })
+                    }
+                }
+            }
+            63 if matches!(x, 0 | 32) && !i.rc() => {
+                let l = fp(self, a);
+                let r = fp(self, b);
+                let v = self.value(format!(
+                    "call i32 @ir_compare(ptr %c, double {l}, double {r}) strictfp"
+                ));
+                let v = self.value(format!("trunc i32 {v} to i8"));
+                self.write(700 + i.crf(), "i8", &v);
+            }
+            63 if matches!(x, 40 | 72 | 264) && !i.rc() => {
+                let v = fp(self, b);
+                let v = match x {
+                    40 => self.value(format!("fneg double {v}")),
+                    264 => self.value(format!("call double @llvm.fabs.f64(double {v})")),
+                    _ => v,
+                };
+                self.write(128 + 8 * d, "double", &v);
+            }
+            59 | 63 if matches!(x & 31, 18 | 28..=31) && !i.rc() => {
+                let l = fp(self, a);
+                let mut r = fp(self, b);
+                let mut v = if x & 31 == 18 {
+                    self.value(format!(
+                        "call double @ir_div(ptr %c, double {l}, double {r}) strictfp"
+                    ))
+                } else {
+                    let m = fp(self, i.c());
+                    if x & 1 == 0 {
+                        r = self.value(format!("fneg double {r}"))
+                    }
+                    let v=self.value(format!("call double @llvm.experimental.constrained.fma.f64(double {l}, double {m}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
+                    if x & 2 != 0 {
+                        self.value(format!("fneg double {v}"))
+                    } else {
+                        v
+                    }
+                };
+                if op == 59 {
+                    v = self.round(&v);
+                    self.write(384 + 8 * d, "double", &v)
+                }
+                self.write(128 + 8 * d, "double", &v);
+            }
+            4 if matches!(x, 528 | 560 | 592 | 624) && !i.rc() => {
+                let l = self.read(128 + 8 * a + if x & 64 != 0 { 256 } else { 0 }, "double");
+                let r = self.read(128 + 8 * b + if x & 32 != 0 { 256 } else { 0 }, "double");
+                self.write(128 + 8 * d, "double", &l);
+                self.write(384 + 8 * d, "double", &r);
+            }
+            4 if matches!(x & 31, 12 | 13) && !i.rc() => {
+                let m = self.read(128 + 8 * i.c() + 256 * (x & 1), "double");
+                for off in [128, 384] {
+                    let l = self.read(off + 8 * a, "double");
+                    let v=self.value(format!("call double @llvm.experimental.constrained.fmul.f64(double {l}, double {m}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
+                    let v = self.round(&v);
+                    self.write(off + 8 * d, "double", &v);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    fn integer(&mut self, pc: u32, op: Op) {
+        match op {
+            Op::Alu(kind, d, l, r) => {
+                let l = self.arg(l);
+                let r = self.arg(r);
+                let v = self.value(format!("{} i32 {l}, {r}", mnemonic(kind)));
+                self.write(d * 4, "i32", &v);
+            }
+            Op::Rotate {
+                dst,
+                src,
+                shift,
+                mask,
+            } => {
+                let v = self.read(src * 4, "i32");
+                let v = self.value(format!(
+                    "call i32 @llvm.fshl.i32(i32 {v}, i32 {v}, i32 {shift})"
+                ));
+                let v = self.value(format!("and i32 {v}, {mask}"));
+                self.write(dst * 4, "i32", &v);
+            }
+            Op::Memory { .. } => self.memory(pc, op),
+            _ => unreachable!(),
+        }
+    }
+    fn specialize(&mut self, leaf: Leaf, name: &str, helpers: &mut String) {
+        let mut callee = Builder::default();
+        let mut params = String::from("ptr %c, ptr %mem");
+        let mut args = params.clone();
+        let outputs: Vec<_> = (0..32)
+            .filter(|n| leaf.live_out.0 & (1 << n) != 0)
+            .collect();
+        for n in 0..32 {
+            if leaf.live_in.0 & (1 << n) != 0 {
+                write!(params, ", i32 %in{n}").unwrap();
+                write!(args, ", i32 {}", self.read(4 * n, "i32")).unwrap();
+                callee.write(n * 4, "i32", &format!("%in{n}"));
+            }
+        }
+        for (pc, op) in leaf.ops {
+            callee.integer(pc, op)
+        }
+        let ret = match outputs.len() {
+            0 => "void",
+            1 => "i32",
+            _ => "{i32,i32}",
+        };
+        writeln!(
+            helpers,
+            "define internal fastcc {ret} @{name}({params}) strictfp {{"
+        )
+        .unwrap();
+        for off in callee.regs.keys() {
+            writeln!(helpers, "  %r{off} = alloca i32").unwrap()
+        }
+        let call = format!("call fastcc {ret} @{name}({args}) strictfp");
+        let mut result = "poison".to_string();
+        if outputs.is_empty() {
+            writeln!(self.code, "  {call}").unwrap();
+            result.clear();
+        } else {
+            let value = self.value(call);
+            for (k, &n) in outputs.iter().enumerate() {
+                let v = callee.read(n * 4, "i32");
+                let part = if outputs.len() == 1 {
+                    result = v;
+                    value.clone()
+                } else {
+                    result = callee.value(format!("insertvalue {ret} {result}, i32 {v}, {k}"));
+                    self.value(format!("extractvalue {ret} {value}, {k}"))
+                };
+                self.write(4 * n, "i32", &part);
+            }
+        }
+        writeln!(helpers, "{}  ret {ret} {result}\n}}", callee.code).unwrap();
     }
     fn memory(&mut self, pc: u32, op: Op) {
         let Op::Memory {
@@ -93,9 +681,11 @@ impl Builder {
                 } else {
                     self.value(format!("zext i{width} {bits} to i64"))
                 };
-                writeln!(self.code,"  call void @ir_store(ptr %c, i32 {ea}, i64 {wide}, i32 {width}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
+                writeln!(self.code,"  call preserve_allcc void @cold_store(ptr %c, i32 {ea}, i64 {wide}, i32 {width}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",stack as u8).unwrap();
             } else {
-                let core = self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"));
+                let core = self.value(format!(
+                    "call preserve_allcc i32 @cold_core(ptr %c, i32 {ea}) strictfp"
+                ));
                 writeln!(
                     self.code,
                     "  br label %join{pc}\nfast{pc}:\n  br label %join{pc}\njoin{pc}:"
@@ -155,72 +745,45 @@ pub fn lower(
     program: &Program<'_>,
     f: &Function,
     polls: bool,
+    prefix: &str,
     eligible: impl Fn(u32) -> bool,
-) -> Option<String> {
+) -> Option<Body> {
     let entry = f.entry;
-    let last = *f.body.last()?;
-    if f.body.first() != Some(&entry)
-        || (last - entry) / 4 + 1 != f.body.len() as u32
-        || program.word(last)? != 0x4e800020
-        || program.lr_entry(f, last).is_some()
-    {
+    if !f.body.contains(&entry) {
         return None;
     }
-    let mut ops = Vec::new();
+    let mut b = Builder::default();
+    let mut helpers = String::new();
+    b.sync(true);
+    writeln!(b.code, "  br label %L{entry}").unwrap();
+    let mut fall = None;
     for &pc in &f.body {
-        if program.rpx.import_branches.contains_key(&pc) {
+        let i = Insn(program.word(pc)?);
+        let op = Instruction::decode(i.0, pc).op;
+        let next = pc + 4;
+        let label = pc == entry || f.labels.contains(&pc);
+        if let Some(prev) = fall
+            && prev != pc
+        {
             return None;
         }
-        let op = Instruction::decode(program.word(pc)?, pc).op;
-        match op {
-            Op::Branch(Flow::IndirectCall)
-                if program.word(pc)? == 0x4e800421
-                    && !program.rpx.landing_pads.contains_key(&pc) =>
-            {
-                ops.push((pc, op))
+        if label {
+            if fall.is_some() {
+                writeln!(b.code, "  br label %L{pc}").unwrap()
             }
-            Op::Branch(Flow::Call(t))
-                if t != pc + 4
-                    && eligible(t)
-                    && program.entries.contains(&t)
-                    && !program.rpx.landing_pads.contains_key(&pc) =>
-            {
-                ops.push((pc, op))
-            }
-            Op::Branch(_) | Op::Unknown | Op::Syscall => return None,
-            Op::Bdnz(t) if t > pc || !f.labels.contains(&t) => return None,
-            Op::Return if pc != last => return None,
-            _ => ops.push((pc, op)),
+            writeln!(b.code, "L{pc}:").unwrap();
+            b.joins = true;
+        } else if fall.is_none() {
+            return None;
         }
-    }
-    let mut b = Builder::default();
-    writeln!(b.code,"define hidden void @fn_{entry:08X}(ptr %c) strictfp {{\n  %base = load ptr, ptr @ir_mem_base\n  tail call fastcc void @body_{entry:08X}(ptr %c, ptr %base) strictfp\n  ret void\n}}\ndefine internal fastcc void @body_{entry:08X}(ptr %c, ptr %mem) strictfp {{").unwrap();
-    let mut helpers = String::new();
-    for &(pc, op) in &ops {
-        if f.labels.contains(&pc) {
-            writeln!(b.code, "  br label %L{pc}\nL{pc}:").unwrap()
-        }
+        fall = Some(next);
+        let import = program
+            .rpx
+            .import_branches
+            .get(&pc)
+            .map(|id| format!("imp_{prefix}{id}"));
         match op {
-            Op::Alu(kind, d, l, r) => {
-                let l = b.arg(l);
-                let r = b.arg(r);
-                let v = b.value(format!("{} i32 {l}, {r}", mnemonic(kind)));
-                b.write(d * 4, "i32", &v);
-            }
-            Op::Rotate {
-                dst,
-                src,
-                shift,
-                mask,
-            } => {
-                let v = b.read(src * 4, "i32");
-                let v = b.value(format!(
-                    "call i32 @llvm.fshl.i32(i32 {v}, i32 {v}, i32 {shift})"
-                ));
-                let v = b.value(format!("and i32 {v}, {mask}"));
-                b.write(dst * 4, "i32", &v);
-            }
-            Op::Memory { .. } => b.memory(pc, op),
+            Op::Alu(..) | Op::Rotate { .. } | Op::Memory { .. } => b.integer(pc, op),
             Op::Float {
                 kind,
                 dst,
@@ -233,7 +796,7 @@ pub fn lower(
                     let off = 128 + lane * 256;
                     let l = b.read(off + 8 * left, "double");
                     let r = b.read(off + 8 * right, "double");
-                    let v=b.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.strict\") strictfp",mnemonic(kind)));
+                    let v=b.value(format!("call double @llvm.experimental.constrained.f{}.f64(double {l}, double {r}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp",mnemonic(kind)));
                     let v = if single { b.round(&v) } else { v };
                     b.write(off + 8 * dst, "double", &v);
                     if single && !paired {
@@ -262,7 +825,11 @@ pub fn lower(
             } => {
                 let v = match source {
                     Operand::Imm(n) => n.to_string(),
-                    Operand::Reg(n) => b.read(128 + 8 * n, "i32"),
+                    Operand::Reg(n) => {
+                        let v = b.read(128 + 8 * n, "double");
+                        let bits = b.value(format!("bitcast double {v} to i64"));
+                        b.value(format!("trunc i64 {bits} to i32"))
+                    }
                 };
                 writeln!(
                     b.code,
@@ -272,49 +839,42 @@ pub fn lower(
                 .unwrap();
             }
             Op::Branch(Flow::IndirectCall) => {
+                if i.0 != 0x4e800421 || program.rpx.landing_pads.contains_key(&pc) {
+                    return None;
+                }
                 b.write(640, "i32", &(pc + 4).to_string());
                 let ctr = b.read(644, "i32");
+                b.sync(false);
                 let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
                 writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
+                b.sync(true);
             }
             Op::Reservation(addr, d, store) => {
                 let ea = b.address(addr);
                 if store {
                     let v = b.read(4 * d, "i32");
+                    b.sync(false);
                     writeln!(
                         b.code,
                         "  call void @ir_conditional(ptr %c, i32 {ea}, i32 {v}) strictfp"
                     )
                     .unwrap();
+                    b.sync(true);
                 } else {
                     let v = b.value(format!("call i32 @ir_reserve(ptr %c, i32 {ea}) strictfp"));
                     b.write(4 * d, "i32", &v);
                 }
             }
-            Op::Branch(Flow::Call(t)) => {
-                let leaf = Leaf::analyze(program, t)?;
-                let Op::Alu(kind, d, l, r) = leaf.op else {
-                    return None;
-                };
-                debug_assert_eq!(leaf.live_out, leaf.clobbers);
-                debug_assert_eq!(leaf.live_out.0, 1 << d);
-                let mut params = Vec::new();
-                let mut args = Vec::new();
-                for n in 0..32 {
-                    if leaf.live_in.0 & (1 << n) != 0 {
-                        params.push(format!("i32 %r{n}"));
-                        args.push(format!("i32 {}", b.read(4 * n, "i32")));
-                    }
-                }
-                let arg = |o| match o {
-                    Operand::Imm(v) => v.to_string(),
-                    Operand::Reg(n) => format!("%r{n}"),
-                };
-                let name = format!("leaf_{entry}_{pc}");
-                writeln!(helpers,"define internal fastcc i32 @{name}({}) {{\n  %result = {} i32 {}, {}\n  ret i32 %result\n}}",params.join(", "),mnemonic(kind),arg(l),arg(r)).unwrap();
-                b.write(640, "i32", &(pc + 4).to_string());
-                let v = b.value(format!("call fastcc i32 @{name}({})", args.join(", ")));
-                b.write(d * 4, "i32", &v);
+            Op::Branch(Flow::Call(t))
+                if import.is_none()
+                    && t != next
+                    && eligible(t)
+                    && program.entries.contains(&t)
+                    && !program.rpx.landing_pads.contains_key(&pc)
+                    && let Some(leaf) = Leaf::analyze(program, t) =>
+            {
+                b.write(640, "i32", &next.to_string());
+                b.specialize(leaf, &format!("leaf_{entry}_{pc}"), &mut helpers);
             }
             Op::Link(n, set) => {
                 let (src, dst) = if set { (4 * n, 640) } else { (640, 4 * n) };
@@ -350,38 +910,126 @@ pub fn lower(
                 let v = b.read(n * 4, "i32");
                 b.write(644, "i32", &v)
             }
-            Op::Bdnz(t) => {
-                let ctr = b.read(644, "i32");
-                let v = b.value(format!("sub i32 {ctr}, 1"));
-                b.write(644, "i32", &v);
-                let take = b.value(format!("icmp ne i32 {v}, 0"));
-                writeln!(
-                    b.code,
-                    "  br i1 {take}, label %back{pc}, label %next{pc}\nback{pc}:"
-                )
-                .unwrap();
-                if ops.iter().any(|&(a, o)| {
-                    a >= t
-                        && a <= pc
-                        && matches!(o, Op::Memory { .. } | Op::Reservation(..) | Op::Branch(_))
-                }) {
-                    b.code
-                        .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n");
+            Op::Branch(Flow::Call(t) | Flow::CondCall(t)) => {
+                if program.rpx.landing_pads.contains_key(&pc) {
+                    return None;
                 }
-                if polls {
-                    let p = b.ptr(712);
-                    let att = b.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
-                    let test = b.value(format!("icmp ne i8 {att}, 0"));
-                    writeln!(b.code,"  br i1 {test}, label %interrupt{pc}, label %L{t}, !prof !0\ninterrupt{pc}:\n  call void @ppc_interrupt(ptr %c, i32 {pc}) strictfp").unwrap();
+                b.write(640, "i32", &next.to_string());
+                let pred = b.cond(i);
+                if import.is_some() || t != next {
+                    let name = if let Some(name) = import {
+                        name
+                    } else {
+                        if !eligible(t) || !program.entries.contains(&t) {
+                            return None;
+                        }
+                        format!("fn_{t:08X}")
+                    };
+                    if let Some(ref test) = pred {
+                        writeln!(
+                            b.code,
+                            "  br i1 {test}, label %call{pc}, label %skip{pc}\ncall{pc}:"
+                        )
+                        .unwrap()
+                    }
+                    b.sync(false);
+                    writeln!(b.code, "  call void @{name}(ptr %c) strictfp").unwrap();
+                    b.refs.insert(name);
+                    b.sync(true);
+                    if pred.is_some() {
+                        writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
+                        b.joins = true
+                    }
                 }
-                writeln!(b.code, "  br label %L{t}\nnext{pc}:").unwrap();
             }
-            Op::Return => b.code.push_str("  ret void\n}\n"),
-            _ => unreachable!(),
+            Op::Bdnz(_)
+            | Op::Return
+            | Op::Branch(Flow::Jump(_) | Flow::CondJump(_) | Flow::Return | Flow::CondReturn) => {
+                let pred = b.cond(i);
+                if let Some(ref test) = pred {
+                    writeln!(
+                        b.code,
+                        "  br i1 {test}, label %taken{pc}, label %skip{pc}\ntaken{pc}:"
+                    )
+                    .unwrap()
+                }
+                let target = match ppc::flow(i.0, pc) {
+                    Flow::Jump(t) | Flow::CondJump(t) => Some(t),
+                    _ => {
+                        if !program.rpx.landing_pads.is_empty()
+                            && program.word(pc.wrapping_sub(4)) == Some(0x7c215214)
+                        {
+                            return None;
+                        }
+                        program.lr_entry(f, pc)
+                    }
+                };
+                if let Some(name) = import {
+                    if polls {
+                        b.poll(pc)
+                    }
+                    b.tail(name);
+                } else if let Some(t) = target {
+                    if t <= pc {
+                        let memory = f.body.range(t..=pc).any(|&a| {
+                            !matches!(
+                                Instruction::decode(program.word(a).unwrap(), a).op,
+                                Op::Alu(..) | Op::Rotate { .. } | Op::Bdnz(_) | Op::Mtctr(_)
+                            )
+                        });
+                        if memory {
+                            b.code
+                                .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n")
+                        }
+                        if polls {
+                            b.poll(pc);
+                            if matches!(pc - t, 8 | 12 | 16)
+                                && f.labels.contains(&t)
+                                && (t..=pc).step_by(4).all(|a| {
+                                    f.body.contains(&a)
+                                        && (a == t || a != entry && !f.labels.contains(&a))
+                                })
+                            {
+                                let words: Vec<_> = (t..=pc)
+                                    .step_by(4)
+                                    .map(|a| program.word(a).unwrap())
+                                    .collect();
+                                if ppc::polls_reserved_word(&words) {
+                                    b.code.push_str("  call void @ir_spin() strictfp\n")
+                                }
+                            }
+                        }
+                    }
+                    if f.labels.contains(&t) && f.body.contains(&t) {
+                        writeln!(b.code, "  br label %L{t}").unwrap()
+                    } else if program.entries.contains(&t) {
+                        b.tail(format!("fn_{t:08X}"))
+                    } else {
+                        return None;
+                    }
+                } else {
+                    b.sync(false);
+                    b.code.push_str("  ret void\n")
+                }
+                if pred.is_some() {
+                    writeln!(b.code, "skip{pc}:").unwrap();
+                    b.joins = true
+                } else {
+                    fall = None
+                }
+            }
+            Op::Unknown => b.extra(pc, i)?,
+            _ => return None,
+        }
+        if fall.is_some() && !f.body.contains(&next) {
+            if !program.entries.contains(&next) {
+                return None;
+            }
+            b.tail(format!("fn_{next:08X}"));
+            fall = None;
         }
     }
-    b.code.push_str(&helpers);
-    Some(b.code)
+    Some(b.finish(entry, helpers))
 }
 
 #[cfg(test)]
@@ -401,19 +1049,40 @@ mod tests {
             (0x2000, vec![0x38630001, 0x4200fffc, blr]),
             (0x3000, vec![0x48000009, blr, 0x38630007, blr]),
             (0x4000, vec![0x4e800421, blr]),
+            // Both sides of the diamond feed a two-result specialized call.
+            (
+                0x5000,
+                vec![
+                    0x2c030000, 0x4182000c, 0x38630002, 0x4800000c, 0x38600005, 0x48000004,
+                    0x48000009, blr, 0x38a30007, 0x38c50001, blr,
+                ],
+            ),
+            // Skip unreachable words before a tail transfer to an import.
+            (0x6000, vec![0x4800000c, 0, 0, 0x48000000]),
+            // Seven words exercise one vector and three scalar lanes.
+            (0x7000, vec![0xbf230000, 0x4e800020]),
+            (0x8000, vec![0xbb230000, 0x4e800020]),
         ] {
-            let rpx = Rpx::from_code(entry, entry, &words);
+            let mut rpx = Rpx::from_code(entry, entry, &words);
+            if entry == 0x6000 {
+                rpx.import_branches.insert(0x600c, 0);
+            }
             let program = Program::analyze(&rpx, &Default::default());
             let f = &program.functions[0];
-            let body = lower(&program, f, true, |_| true).unwrap();
+            let body = lower(&program, f, true, "", |_| true).unwrap();
             if entry == 0x2000 {
-                assert!(!body.contains("~{memory}"));
-                assert!(body.contains("load atomic"));
+                assert!(!body.code.contains("~{memory}"));
+                assert!(body.code.contains("load atomic"));
             }
             if entry == 0x3000 {
-                assert!(lower(&program, f, true, |_| false).is_none());
+                assert!(lower(&program, f, true, "", |_| false).is_none());
             }
-            ir.push_str(&body);
+            if entry == 0x5000 {
+                assert!(body.code.contains("call fastcc {i32,i32}"))
+            }
+            let mut chunk = Chunk::default();
+            chunk.add(entry, body);
+            ir.push_str(&chunk.finish());
         }
         let ll = scratch.path.join("edges.ll");
         let exe = scratch.path.join("edges");

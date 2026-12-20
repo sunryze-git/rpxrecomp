@@ -24,6 +24,20 @@ uint32_t ir_reserve(PPCContext *c, uint32_t ea) { return lwarx_(c, ppc_ea(c, ea)
 void ir_conditional(PPCContext *c, uint32_t ea, uint32_t value) {
     c->cr[0] = (stwcx_(c, ppc_ea(c, ea), value) ? 2 : 0) | c->so;
 }
-ppc_func_t *ir_lookup(uint32_t target) { return ppc_lookup(target); }
 // Keep the slot constant in a different translation unit so LLVM cannot rematerialize it.
 uint8_t *const ir_mem_base = (uint8_t *)PPC_MEM_BASE;
+
+double ir_div(PPCContext *c, double a, double b) { return fdiv_(c, a, b); }
+uint32_t ir_compare(PPCContext *c, double a, double b) { return scalar_fcmp_(c, a, b); }
+void ir_spin(void) { ppc_spin_wait(); }
+void ir_quant(PPCContext *c, uint32_t ea, uint32_t word) {
+    uint32_t reg = (word >> 21) & 31, one = (word >> 15) & 1, gqr = c->gqr[(word >> 12) & 7];
+    if ((word >> 26) < 60) psq_l_(&c->f[reg], &c->p1[reg], ea, one, gqr);
+    else psq_st_(c->f[reg], c->p1[reg], ea, one, gqr);
+}
+void ir_multiple(PPCContext *c, uint32_t ea, uint32_t first, uint32_t store) {
+    for (uint32_t i = first; i < 32; i++, ea += 4) {
+        if (store) st32(ea, c->r[i]);
+        else c->r[i] = ld32(ea);
+    }
+}

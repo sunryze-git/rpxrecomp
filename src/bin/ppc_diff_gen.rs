@@ -992,6 +992,8 @@ fn generate(mut llvm: Option<&mut String>) -> String {
     }
     let mut decls = String::new();
     let mut bodies = String::new();
+    // Mixed modules may make direct calls across the LLVM/C boundary.
+    let scope = if llvm.is_some() { "" } else { "static " };
 
     for case in &builder.cases {
         let mut rpx = Rpx::from_code(case.base, case.entry, &case.words);
@@ -1008,11 +1010,9 @@ fn generate(mut llvm: Option<&mut String>) -> String {
             case.name
         );
         for entry in entries {
-            let scope = if lowered.contains(&entry) { "" } else { "static " };
             writeln!(decls, "{scope}void fn_{entry:08X}(PPCContext *c);").unwrap();
         }
-        // Make emitted functions static to keep symbols clean inside the test binary.
-        bodies.push_str(&code.replace("void fn_", "static void fn_"));
+        bodies.push_str(&code.replace("void fn_", &format!("{scope}void fn_")));
     }
 
     for (entry, words) in [
@@ -1025,10 +1025,9 @@ fn generate(mut llvm: Option<&mut String>) -> String {
         total += entries.len();
         lowered.extend(native);
         for e in entries {
-            let scope = if lowered.contains(&e) { "" } else { "static " };
             writeln!(decls, "{scope}void fn_{e:08X}(PPCContext *c);").unwrap();
         }
-        bodies.push_str(&code.replace("void fn_", "static void fn_"));
+        bodies.push_str(&code.replace("void fn_", &format!("{scope}void fn_")));
     }
 
     if llvm.is_some() {

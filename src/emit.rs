@@ -430,7 +430,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn llvm(&self, f: &Function, hooks: &BTreeSet<u32>) -> Option<String> {
+    fn llvm(&self, f: &Function, hooks: &BTreeSet<u32>) -> Option<crate::emit_llvm::Body> {
         let entry = f.entry;
         if self.options.trace_pc
             || self.host_functions.contains_key(&entry)
@@ -445,7 +445,7 @@ impl Emitter<'_> {
         {
             return None;
         }
-        crate::emit_llvm::lower(self.program, f, self.options.interrupt_tests, |target| {
+        crate::emit_llvm::lower(self.program, f, self.options.interrupt_tests, self.import_prefix, |target| {
             !hooks.contains(&target) && !self.host_functions.contains_key(&target)
                 && !self.save_points.contains(&target) && !self.jumps.setjmps.contains(&target)
                 && !self.jumps.longjmps.contains(&target)
@@ -1061,7 +1061,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
             options,
             stats: Stats::default(),
         };
-        let mut ir = Vec::<String>::new();
+        let mut ir = Vec::<crate::emit_llvm::Chunk>::new();
         let mut count = 0;
         for function in &module.program.functions {
             let addr = function.entry;
@@ -1071,10 +1071,10 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
                 hooks.insert(addr);
             }
             if options.llvm && !hooked && let Some(body) = emitter.llvm(function, &module.overrides.hooks) {
-                if ir.last().is_none_or(|chunk| chunk.len() >= CHUNK_BYTES) {
-                    ir.push(crate::emit_llvm::HEADER.into());
+                if ir.last().is_none_or(|chunk| chunk.code.len() >= 4 * CHUNK_BYTES) {
+                    ir.push(Default::default());
                 }
-                ir.last_mut().unwrap().push_str(&body);
+                ir.last_mut().unwrap().add(addr, body);
                 count += 1;
                 emitter.stats.instructions += function.body.len();
             } else {
@@ -1090,7 +1090,8 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
         if options.llvm {
             let reach = crate::ir::suspension(&module.program, &module.overrides, &emitter.jumps.setjmps, options.interrupt_tests);
             eprintln!("{name}: LLVM {count}/{} functions, reachable [save, setjmp, host/import, indirect, poll, any without poll, any] {reach:?}", module.program.functions.len());
-            for (n, text) in ir.iter().enumerate() {
+            for (n, chunk) in ir.into_iter().enumerate() {
+                let text = format!("{}{}", crate::emit_llvm::HEADER, chunk.finish());
                 let stem = format!("{name}_ir_{n:03}");
                 output.check(&format!("{stem}.o"))?;
                 output.write(&format!("{stem}.ll"), text.as_bytes())?;
@@ -1155,9 +1156,10 @@ pub fn emit_program(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
 
 pub fn emit_mixed(
     rpx: &crate::rpx::Rpx,
-    mut llvm: Option<&mut String>,
+    llvm: Option<&mut String>,
 ) -> (Vec<u32>, String, BTreeSet<u32>) {
     let mut lowered = BTreeSet::new();
+    let mut chunk = crate::emit_llvm::Chunk::default();
     let program = Program::analyze(rpx, &BTreeSet::new());
     let options = Options {
         runtime: PathBuf::new(),
@@ -1184,14 +1186,17 @@ pub fn emit_mixed(
     let mut entries = Vec::with_capacity(program.functions.len());
     for function in &program.functions {
         entries.push(function.entry);
-        if let Some(ir) = llvm.as_deref_mut()
+        if llvm.is_some()
             && let Some(body) = emitter.llvm(function, &BTreeSet::new())
         {
-            ir.push_str(&body);
+            chunk.add(function.entry, body);
             lowered.insert(function.entry);
         } else {
             emitter.function(function, &mut out, false);
         }
+    }
+    if let Some(ir) = llvm {
+        ir.push_str(&chunk.finish());
     }
     (entries, out, lowered)
 }

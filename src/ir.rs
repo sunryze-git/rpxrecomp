@@ -302,33 +302,44 @@ impl Instruction {
     }
 }
 
-/// A single-result internal call. Every written guest register is observable on return.
-/// More complex bodies retain the full context ABI until their control flow is modeled.
+/// Straight-line callees with at most four integer arguments after the context and
+/// memory pointers. Every clobbered GPR is observable through the canonical entry.
 pub struct Leaf {
     pub live_in: RegSet,
     pub live_out: RegSet,
-    pub clobbers: RegSet,
-    pub op: Op,
+    pub ops: Vec<(u32, Op)>,
 }
 
 impl Leaf {
     pub fn analyze(program: &Program<'_>, entry: u32) -> Option<Self> {
-        let ret = entry.checked_add(4)?;
-        let insn = Instruction::decode(program.word(entry)?, entry);
-        if !matches!(insn.op, Op::Alu(..))
-            || program.word(ret)? != 0x4e800020
-            || program.entries.contains(&ret)
-            || program.rpx.import_branches.contains_key(&entry)
-            || insn.reads.0.count_ones() > 4
-            || insn.writes.0.count_ones() != 1
-        {
-            return None;
+        let mut inputs = 0u128;
+        let mut outputs = 0u128;
+        let mut ops = Vec::new();
+        let mut pc = entry;
+        loop {
+            if (pc != entry && program.entries.contains(&pc))
+                || program.rpx.import_branches.contains_key(&pc)
+            {
+                return None;
+            }
+            let insn = Instruction::decode(program.word(pc)?, pc);
+            match insn.op {
+                Op::Return => break,
+                Op::Alu(..) | Op::Rotate { .. } | Op::Memory { float: false, .. } => {}
+                _ => return None,
+            }
+            inputs |= insn.reads.0 & !outputs;
+            outputs |= insn.writes.0;
+            if inputs.count_ones() > 4 || outputs.count_ones() > 2 {
+                return None;
+            }
+            ops.push((pc, insn.op));
+            pc = pc.checked_add(4)?;
         }
         Some(Self {
-            live_in: insn.reads,
-            live_out: insn.writes,
-            clobbers: insn.writes,
-            op: insn.op,
+            live_in: RegSet(inputs),
+            live_out: RegSet(outputs),
+            ops,
         })
     }
 }
