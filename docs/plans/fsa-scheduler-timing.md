@@ -243,3 +243,104 @@ profile, not a predicted speedup. Archive load includes reading, hashing,
 decoding and validating stages. Separate those costs and time open_vulkan
 before trying to overlap renderer setup with other work. Offscreen mode
 requests the Vulkan session on demand. The UI can request it earlier.
+
+## Renderer startup experiment
+
+### Goal and checks
+
+1. Separate archive read, digest, decode and validation time from Vulkan device
+   and driver cache work. Check counts, byte sizes and timestamps on both titles.
+2. Compare first flip on the same instrumented binary with normal startup,
+   early session request, and early request plus parallel archive loading.
+   Run twice per mode in opposite orders. Require a successful sampling run,
+   a usable archive and a matching archive path for each parallel launch.
+3. Check whether parallel loading helps with the normal on-demand session
+   policy. Remove the temporary code and rebuild the original host.
+
+### Method
+
+Local artifacts are under `~/.local/state/rpxrecomp/fsa-9774/startup/`.
+Apply probe.patch at the repo root and build with
+`scripts/shell.sh make -f runtime/host.mk -j4 JOBS=4`. Run series.sh from
+the artifact directory. For the separate on-demand check apply late.patch
+over the probe, rebuild and run late.sh. Use extract.py for results.csv.
+The runner uses the same offscreen ABI 4 bundles as above with fresh
+disposable filesystem copies, warm caches, pthreads, ten-second deadlines,
+frame stats and serialized launches. First flip is measured by spike.py
+from before host spawn to receipt of the first frame log.
+
+The normal CLI requests a session on first use. The early variant uses the
+display loop's existing UI request path for a direct launch. The parallel
+variant resolves the title-specific archive after device features are known,
+before reading the Vulkan driver cache. A worker loads and checks it using
+the existing loader. The renderer joins the worker before consuming recipes
+and checks the archive path. The worker never creates Vulkan objects.
+
+This probe is specific to single-title launches. A production implementation
+would need explicit ownership across device initialization failure, title
+switches, cache invalidation and shutdown. The library UI can initialize its
+device before a title is selected. These measurements cannot establish a
+gain for that path.
+
+### Results
+
+All 12 primary samples completed. MK8 ran normal, early, then early plus
+parallel. Splatoon ran the reverse order, then both sequences were reversed.
+First flip in ms, with both observations shown in chronological order per mode:
+
+| Title | Normal | Early session | Early session plus parallel archive | Mean saving vs normal |
+| --- | ---: | ---: | ---: | ---: |
+| MK8 | 2301, 1924 | 1941, 1792 | 1456, 1618 | 575.5 ms (27.2%) |
+| Splatoon | 2647, 2551 | 2581, 2563 | 1909, 1825 | 732 ms (28.2%) |
+
+The largest spread was 377 ms between normal MK8 launches. Each combined
+launch still beat both normal launches for its title. These are observations
+on a single machine with a small sample and variable desktop load.
+
+Mean normal timings in ms follow. The driver cache phases are nested in
+device construction, which is nested in session creation. Recipe archive
+loading follows session creation in normal mode.
+
+| Phase | MK8 | Splatoon |
+| --- | ---: | ---: |
+| Display session | 933.45 | 812.82 |
+| Vulkan device | 690.40 | 575.17 |
+| Driver cache path and read | 44.93 | 17.50 |
+| Create Vulkan pipeline cache | 401.20 | 375.51 |
+| Driver cache change-detection hash | 117.28 | 112.64 |
+| Recipe archive total | 368.56 | 818.26 |
+| Open, allocate and read archive | 14.56 | 34.54 |
+| Hash archive payload | 150.40 | 328.67 |
+| Hash individual stages | 148.18 | 327.36 |
+| Decode vertex and fragment stages | 25.95 | 55.71 |
+| Explicit stage and recipe validity checks | 0.04 | 0.07 |
+| Remaining archive work including recipe construction | 29.44 | 71.91 |
+
+The two archive hashing steps account for about 80% of archive time.
+Validation here counts explicit valid_spirv and valid_recipe calls only.
+Decoder bounds checks stay in the decode and remaining work measurements.
+The parallel runs retained all checks. The MK8 archive was ready by the
+time the renderer joined the worker in both early launches. Splatoon still
+waited 145 and 102 ms at the join.
+
+### Isolating parallel archive loading
+
+The follow-up kept session creation on demand. In one pair per title,
+MK8 went from 1992 to 1544 ms (448 ms saved, parallel launch first).
+Splatoon went from 2639 to 2050 ms (589 ms saved, normal launch first).
+Archive work overlapped the driver cache interval by 385 and 576 ms
+respectively. These four launches used the same second build. All 16
+sampling runs succeeded, with the same archive size and recipe count per
+title (724 and 1383), no path mismatches and frames after six seconds.
+Use check.py after extract.py to separate the two batches.
+
+Prioritize a scoped asynchronous archive load for direct launches. Preserve
+the on-demand session and synchronous fallback. Recheck with a selected
+library title, cold and absent caches, device failures, and repeated exits
+before considering a default change. No visual or shutdown parity claim
+follows from timed sampling. No production code was retained.
+
+### Friction
+
+An analysis pass reached a new run directory before stats.json existed.
+The extractor now skips incomplete launches and check.py requires all 16.
