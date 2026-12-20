@@ -411,7 +411,7 @@ static void test_nested_invoke(void) {
     PPCContext ctx = {0};
     ctx.r[1] = 0x1000;
     if (!ppc_guest_invoke(&ctx, nested_invoke, 0x2000)) ++failures;
-    if (ppc_guest_jump_count || ppc_guest_extra) ++failures;
+    if (ppc_thread_records.count || ppc_thread_records.extra) ++failures;
 }
 
 static void test_reservations(void) {

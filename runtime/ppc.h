@@ -25,6 +25,22 @@
 extern "C" {
 #endif
 
+typedef struct {
+    uint32_t r1, lr;
+    jmp_buf *point;
+    void *frame;
+} PPCGuestJump;
+#define PPC_INLINE_JUMPS 64
+typedef struct {
+    PPCGuestJump entries[PPC_INLINE_JUMPS], *extra;
+    size_t count, capacity;
+} PPCJumpRecords;
+
+typedef struct {
+    PPCJumpRecords jumps;
+    const char *host_function;
+} PPCFiberState;
+
 typedef struct PPCContext {
     uint32_t r[32];
     double f[32];  // paired-single slot 0, also the scalar value
@@ -42,6 +58,7 @@ typedef struct PPCContext {
     // The granule's store-conditional count when lwarx_ took the reservation. It sits in what was
     // tail padding, so the size and every other offset stay as they were.
     uint32_t reserve_version;
+    PPCFiberState *fiber;
 } PPCContext;
 
 // Bundles and the host runtime are built apart and share this layout: changing it needs an ABI bump.
@@ -50,7 +67,7 @@ typedef struct PPCContext {
 #else
 #define PPC_LAYOUT(condition) _Static_assert(condition, #condition)
 #endif
-PPC_LAYOUT(sizeof(PPCContext) == 0x2D0);
+PPC_LAYOUT(sizeof(PPCContext) == 0x2D8);
 PPC_LAYOUT(offsetof(PPCContext, f) == 0x080);
 PPC_LAYOUT(offsetof(PPCContext, p1) == 0x180);
 PPC_LAYOUT(offsetof(PPCContext, lr) == 0x280);
@@ -60,6 +77,28 @@ PPC_LAYOUT(offsetof(PPCContext, core) == 0x2B0);
 PPC_LAYOUT(offsetof(PPCContext, cr) == 0x2BC);
 PPC_LAYOUT(offsetof(PPCContext, attention) == 0x2C8);
 PPC_LAYOUT(offsetof(PPCContext, reserve_version) == 0x2CC);
+PPC_LAYOUT(offsetof(PPCContext, fiber) == 0x2D0);
+
+// A fiber can return on a different pthread. Its continuation uses the SysV ABI,
+// independent of libc's thread-specific jump buffers. Keep jmp_buf storage for
+// the pthread path and standalone bundles. The caller reapplies guest FPSCR.
+#if defined(__linux__) && defined(__x86_64__)
+#define PPC_FIBERS 1
+PPC_LAYOUT(sizeof(jmp_buf) >= 70);
+
+__attribute__((naked, noinline, returns_twice, unused)) static int ppc_fiber_save(jmp_buf *point) {
+    __asm__("mov %rbx,0(%rdi); mov %rbp,8(%rdi); mov %r12,16(%rdi); mov %r13,24(%rdi);"
+            "mov %r14,32(%rdi); mov %r15,40(%rdi); lea 8(%rsp),%rax; mov %rax,48(%rdi);"
+            "mov (%rsp),%rax; mov %rax,56(%rdi); stmxcsr 64(%rdi); fnstcw 68(%rdi); xor %eax,%eax; ret");
+}
+__attribute__((naked, noinline, noreturn, unused)) static void ppc_fiber_restore(jmp_buf *point) {
+    __asm__("mov 0(%rdi),%rbx; mov 8(%rdi),%rbp; mov 16(%rdi),%r12; mov 24(%rdi),%r13;"
+            "mov 32(%rdi),%r14; mov 40(%rdi),%r15; mov 48(%rdi),%rsp; mov $1,%eax; jmp *56(%rdi)");
+}
+#define ppc_setjmp(c, buf) ((c)->fiber ? ppc_fiber_save(&(buf)) : _setjmp(buf))
+#else
+#define ppc_setjmp(c, buf) _setjmp(buf)
+#endif
 #undef PPC_LAYOUT
 
 typedef void ppc_func_t(PPCContext *c);
@@ -85,8 +124,8 @@ uint64_t ppc_timebase(void);
 __attribute__((noreturn, cold)) void ppc_trap(PPCContext *c, uint32_t addr);
 void ppc_syscall(PPCContext *c, uint32_t addr);
 // A call to OSSaveContext (rpxrecomp --coreinit all) is emitted as
-// `if (!_setjmp(ppc_jb)) { ppc_save_point(c, &ppc_jb); call; }`: loading the context it saves
-// returns from that _setjmp, in the caller's frame, which stays alive meanwhile.
+// `if (!ppc_setjmp(c, ppc_jb)) { ppc_save_point(c, &ppc_jb); call; }`: loading the context it saves
+// returns from that ppc_setjmp, in the caller's frame, which stays alive meanwhile.
 void ppc_save_point(PPCContext *c, jmp_buf *point);
 // With all of coreinit, each loop back-edge at `addr` is emitted as
 // `if (ppc_attention(c)) { store registers; ppc_interrupt(c, addr); load registers; }`. The host
@@ -132,7 +171,7 @@ static inline ppc_func_t *ppc_lookup(uint32_t addr) {
 
 // Guest setjmp and longjmp. A call to a function the translator recognises as
 // setjmp is emitted as
-// `if (!_setjmp(ppc_jb_A)) { ppc_guest_setjmp(c, &ppc_jb_A, __builtin_frame_address(0)); call; }`,
+// `if (!ppc_setjmp(c, ppc_jb_A)) { ppc_guest_setjmp(c, &ppc_jb_A, __builtin_frame_address(0)); call; }`,
 // and each return from a function that loads r1 from memory as
 // `ppc_guest_return(c, lr, r1); return;`, with the LR and r1 the function was entered with. Its
 // tail transfers become calls followed by the same check.
@@ -366,6 +405,17 @@ static inline void ppc_apply_rounding(uint32_t fpscr) {
 #endif
 }
 
+__attribute__((noreturn)) static inline void ppc_jump(PPCContext *c, jmp_buf *point) {
+#ifdef PPC_FIBERS
+    if (c->fiber) {
+        __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(point) : "memory");
+        ppc_apply_rounding(c->fpscr);
+        ppc_fiber_restore(point);
+    }
+#endif
+    _longjmp(*point, 1);
+}
+
 // A write by mtfsf, mtfsfi, mtfsb0, mtfsb1 or mcrfs. FEX and VX follow the other bits, since these
 // instructions cannot set them. RN and NI changes affect subsequent host arithmetic. The
 // compiler assumes one mode throughout, so the barrier keeps it from reusing a result computed in
@@ -469,72 +519,70 @@ uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 // The guest setjmps whose host frames may still be live on this thread, oldest first. `frame` is
 // the frame of the generated function that called setjmp; the stack grows down, so a smaller one
 // is deeper.
-typedef struct {
-    uint32_t r1, lr;
-    jmp_buf *point;
-    void *frame;
-} PPCGuestJump;
-#define PPC_INLINE_JUMPS 64
-static __thread PPCGuestJump ppc_guest_jumps[PPC_INLINE_JUMPS];
-static __thread PPCGuestJump *ppc_guest_extra;
-static __thread size_t ppc_guest_jump_count, ppc_guest_extra_count;
+static __thread PPCJumpRecords ppc_thread_records;
+static PPCJumpRecords *ppc_records(PPCContext *c) {
+    return c->fiber ? &c->fiber->jumps : &ppc_thread_records;
+}
 
-static PPCGuestJump *ppc_guest_jump_at(size_t i) {
-    return i < PPC_INLINE_JUMPS ? &ppc_guest_jumps[i] : &ppc_guest_extra[i - PPC_INLINE_JUMPS];
+static PPCGuestJump *ppc_guest_jump_at(PPCJumpRecords *records, size_t i) {
+    return i < PPC_INLINE_JUMPS ? &records->entries[i] : &records->extra[i - PPC_INLINE_JUMPS];
 }
 
 // Keeps the records from frames at or above `frame` other than `point`'s.
-static void ppc_guest_jumps_keep(void *frame, jmp_buf *point) {
+static void ppc_guest_jumps_keep(PPCJumpRecords *records, void *frame, jmp_buf *point) {
     size_t n = 0;
-    for (size_t i = 0; i < ppc_guest_jump_count; i++) {
-        PPCGuestJump *j = ppc_guest_jump_at(i);
-        if ((uintptr_t)j->frame >= (uintptr_t)frame && j->point != point) *ppc_guest_jump_at(n++) = *j;
+    for (size_t i = 0; i < records->count; i++) {
+        PPCGuestJump *j = ppc_guest_jump_at(records, i);
+        if ((uintptr_t)j->frame >= (uintptr_t)frame && j->point != point) *ppc_guest_jump_at(records, n++) = *j;
     }
-    if (ppc_guest_extra && n <= PPC_INLINE_JUMPS) {
-        free(ppc_guest_extra);
-        ppc_guest_extra = NULL;
-        ppc_guest_extra_count = 0;
+    if (records->extra && n <= PPC_INLINE_JUMPS) {
+        free(records->extra);
+        records->extra = NULL;
+        records->capacity = 0;
     }
-    ppc_guest_jump_count = n;
+    records->count = n;
 }
 
 // A frame deeper than this call's has returned, so its records go.
-static void ppc_guest_record(uint32_t r1, uint32_t target, jmp_buf *point, void *frame) {
-    ppc_guest_jumps_keep(frame, point);
-    if (ppc_guest_jump_count == PPC_INLINE_JUMPS + ppc_guest_extra_count) {
-        ppc_guest_extra_count = ppc_guest_jump_count;
-        ppc_guest_extra = realloc(ppc_guest_extra, ppc_guest_extra_count * sizeof *ppc_guest_extra);
-        if (!ppc_guest_extra) abort();
+static void ppc_guest_record(PPCJumpRecords *records, uint32_t r1, uint32_t target, jmp_buf *point, void *frame) {
+    ppc_guest_jumps_keep(records, frame, point);
+    if (records->count == PPC_INLINE_JUMPS + records->capacity) {
+        records->capacity = records->count;
+        records->extra = realloc(records->extra, records->capacity * sizeof *records->extra);
+        if (!records->extra) abort();
     }
-    *ppc_guest_jump_at(ppc_guest_jump_count++) = (PPCGuestJump){r1, target, point, frame};
+    *ppc_guest_jump_at(records, records->count++) = (PPCGuestJump){r1, target, point, frame};
 }
 
 void ppc_guest_setjmp(PPCContext *c, jmp_buf *point, void *frame) {
-    ppc_guest_record(c->r[1], c->lr, point, frame);
+    PPCJumpRecords *records = ppc_records(c);
+    ppc_guest_record(records, c->r[1], c->lr, point, frame);
 }
 
 // The guest unwinder returns to the landing pad with the protected call's stack pointer.
 int ppc_guest_invoke(PPCContext *c, ppc_func_t *fn, uint32_t pad) {
+    PPCJumpRecords *records = ppc_records(c);
     jmp_buf point;
     void *frame = __builtin_frame_address(0);
-    if (_setjmp(point)) {
-        ppc_guest_jumps_keep(frame, &point);
+    if (ppc_setjmp(c, point)) {
+        ppc_guest_jumps_keep(records, frame, &point);
         return 1;
     }
-    ppc_guest_record(c->r[1], pad, &point, frame);
+    ppc_guest_record(records, c->r[1], pad, &point, frame);
     fn(c);
-    ppc_guest_jumps_keep(frame, &point);
+    ppc_guest_jumps_keep(records, frame, &point);
     return 0;
 }
 
 // The context already holds what the guest longjmp restored; the setjmp site loads it.
 void ppc_guest_longjmp(PPCContext *c) {
+    PPCJumpRecords *records = ppc_records(c);
     void *here = __builtin_frame_address(0);
-    for (size_t i = ppc_guest_jump_count; i-- > 0;) {
-        PPCGuestJump j = *ppc_guest_jump_at(i);
+    for (size_t i = records->count; i-- > 0;) {
+        PPCGuestJump j = *ppc_guest_jump_at(records, i);
         if (j.r1 == c->r[1] && j.lr == c->lr && (uintptr_t)j.frame > (uintptr_t)here) {
-            ppc_guest_jumps_keep(j.frame, NULL);
-            _longjmp(*j.point, 1);
+            ppc_guest_jumps_keep(records, j.frame, NULL);
+            ppc_jump(c, j.point);
         }
     }
     static int warned;

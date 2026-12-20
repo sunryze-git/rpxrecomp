@@ -390,11 +390,11 @@ impl Emitter<'_> {
             String::new()
         } else if self.save_points.contains(&target) {
             format!(
-                "{SAVE} if (!_setjmp(ppc_jb_{addr:08X})) {{ ppc_save_point(c, &ppc_jb_{addr:08X}); fn_{target:08X}(c); }} {LOAD}"
+                "{SAVE} if (!ppc_setjmp(c, ppc_jb_{addr:08X})) {{ ppc_save_point(c, &ppc_jb_{addr:08X}); fn_{target:08X}(c); }} {LOAD}"
             )
         } else if self.jumps.setjmps.contains(&target) {
             format!(
-                "{SAVE} if (!_setjmp(ppc_jb_{addr:08X})) {{ ppc_guest_setjmp(c, &ppc_jb_{addr:08X}, __builtin_frame_address(0)); fn_{target:08X}(c); }} {LOAD}"
+                "{SAVE} if (!ppc_setjmp(c, ppc_jb_{addr:08X})) {{ ppc_guest_setjmp(c, &ppc_jb_{addr:08X}, __builtin_frame_address(0)); fn_{target:08X}(c); }} {LOAD}"
             )
         } else if self.program.entries.contains(&target) {
             self.invoke(addr, &format!("fn_{target:08X}"))
@@ -1479,7 +1479,7 @@ mod tests {
             &out[out.find("void fn_00001000").unwrap()..out.find("void fn_00001008").unwrap()];
         assert!(entry.contains("jmp_buf ppc_jb_00001000;"));
         assert!(entry.contains(
-            "c->lr = 0x1004; if (!_setjmp(ppc_jb_00001000)) { ppc_save_point(c, &ppc_jb_00001000); fn_00001008(c); }"
+            "c->lr = 0x1004; if (!ppc_setjmp(c, ppc_jb_00001000)) { ppc_save_point(c, &ppc_jb_00001000); fn_00001008(c); }"
         ));
         assert!(entry.contains("return fn_00001008(c);") && !entry.contains("TAIL"));
         let callee = &out[out.find("void fn_00001008").unwrap()..];
@@ -1500,7 +1500,7 @@ mod tests {
         for site in ["00001000", "00001004"] {
             assert!(entry.contains(&format!("jmp_buf ppc_jb_{site};")), "{entry}");
             assert!(entry.contains(&format!(
-                "if (!_setjmp(ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site});"
+                "if (!ppc_setjmp(c, ppc_jb_{site})) {{ ppc_save_point(c, &ppc_jb_{site});"
             )));
         }
         assert!(!entry.contains("ppc_jb)") && !entry.contains("ppc_jb;"));
@@ -1910,7 +1910,7 @@ int main(void) {{
         let out = emit_all(&rpx);
         assert!(out.contains("jmp_buf ppc_jb_00001010;"));
         assert!(out.contains(
-            "c->lr = 0x1014; if (!_setjmp(ppc_jb_00001010)) { ppc_guest_setjmp(c, &ppc_jb_00001010, __builtin_frame_address(0)); fn_00001040(c); }"
+            "c->lr = 0x1014; if (!ppc_setjmp(c, ppc_jb_00001010)) { ppc_guest_setjmp(c, &ppc_jb_00001010, __builtin_frame_address(0)); fn_00001040(c); }"
         ));
         let longjmp = &out[out.find("void fn_00001080").unwrap()..];
         assert!(longjmp.contains("const uint32_t ppc_entry_lr = c->lr, ppc_entry_r1 = c->r[1];"));

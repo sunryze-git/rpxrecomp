@@ -63,7 +63,7 @@ typedef struct {
 } RecompLink;
 
 // Changes whenever RecompBundle or the tables it points to change layout.
-#define RECOMP_ABI_VERSION 3
+#define RECOMP_ABI_VERSION 4
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
