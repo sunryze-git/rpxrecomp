@@ -25,6 +25,11 @@ void fn_00001000(PPCContext *);
 void fn_00002000(PPCContext *);
 void fn_00003000(PPCContext *);
 void fn_00004000(PPCContext *);
+void fn_00005000(PPCContext *);
+void fn_00006000(PPCContext *);
+void fn_00007000(PPCContext *);
+void fn_00008000(PPCContext *);
+void imp_0(PPCContext *c) { c->r[7] = 77; }
 int main(void) {
     uint8_t *mem = mmap((void *)PPC_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -56,4 +61,23 @@ int main(void) {
     ppc_code_size = 4;
     fn_00004000(&c);
     assert(c.r[4] == 42);
+    c.r[3] = 0;
+    fn_00005000(&c);
+    assert(c.r[5] == 12 && c.r[6] == 13 && c.lr == 0x501c);
+    fn_00005000(&c);
+    assert(c.r[5] == 14 && c.r[6] == 15);
+    fn_00006000(&c);
+    assert(c.r[7] == 77);
+    const uint32_t blocks[] = {4093, 0xffffff00, 0xfffffefc};
+    for (unsigned i = 0; i < sizeof(blocks) / sizeof(*blocks); i++) {
+        c.r[3] = blocks[i];
+        for (unsigned j = 25; j < 32; j++) c.r[j] = 0xa1b20000 + j;
+        fn_00007000(&c);
+        for (unsigned j = 25; j < 32; j++) {
+            assert(ld32(ppc_ea(&c, blocks[i]) + 4 * (j - 25)) == 0xa1b20000 + j);
+            c.r[j] = 0;
+        }
+        fn_00008000(&c);
+        for (unsigned j = 25; j < 32; j++) assert(c.r[j] == 0xa1b20000 + j);
+    }
 }
