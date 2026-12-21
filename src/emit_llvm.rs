@@ -832,13 +832,16 @@ impl Builder {
         pred
     }
     fn poll(&mut self, pc: u32) {
+        self.poll_label(pc, "");
+    }
+    fn poll_label(&mut self, pc: u32, tag: &str) {
         self.effects = Effects::ALL;
         let p = self.ptr(712);
         let att = self.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
         let test = self.value(format!("icmp ne i8 {att}, 0"));
         writeln!(
             self.code,
-            "  br i1 {test}, label %interrupt{pc}, label %resume{pc}, !prof !0\ninterrupt{pc}:"
+            "  br i1 {test}, label %interrupt{pc}{tag}, label %resume{pc}{tag}, !prof !0\ninterrupt{pc}{tag}:"
         )
         .unwrap();
         self.sync(false);
@@ -848,7 +851,7 @@ impl Builder {
         )
         .unwrap();
         self.sync(true);
-        writeln!(self.code, "  br label %resume{pc}\nresume{pc}:").unwrap();
+        writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
         self.joins = true;
     }
     fn tail(&mut self, name: String) {
@@ -1674,6 +1677,107 @@ pub fn lower(
                 writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
                 b.sync(true);
             }
+            Op::Branch(Flow::IndirectJump) => {
+                if let Some(cases) = program.switches.get(&pc) {
+                    let ctr = b.read(644, "i32");
+                    let unique: BTreeSet<u32> = cases
+                        .iter()
+                        .copied()
+                        .filter(|c| f.labels.contains(c) && f.body.contains(c))
+                        .collect();
+                    writeln!(b.code, "  switch i32 {ctr}, label %def{pc} [").unwrap();
+                    let mut backward = Vec::new();
+                    for &case in &unique {
+                        if polls && case <= pc {
+                            writeln!(b.code, "    i32 {case}, label %swb{pc}_{case}").unwrap();
+                            backward.push(case);
+                        } else {
+                            writeln!(b.code, "    i32 {case}, label %L{case}").unwrap();
+                        }
+                    }
+                    b.code.push_str("  ]\n");
+                    for case in backward {
+                        writeln!(b.code, "swb{pc}_{case}:").unwrap();
+                        b.poll_label(pc, &format!("_{case}"));
+                        writeln!(b.code, "  br label %L{case}").unwrap();
+                    }
+                    writeln!(b.code, "def{pc}:").unwrap();
+                    if polls {
+                        let back = b.value(format!("icmp ule i32 {ctr}, {pc}"));
+                        writeln!(
+                            b.code,
+                            "  br i1 {back}, label %dpoll{pc}, label %dgo{pc}, !prof !0\ndpoll{pc}:"
+                        )
+                        .unwrap();
+                        b.poll_label(pc, "_def");
+                        writeln!(b.code, "  br label %dgo{pc}\ndgo{pc}:").unwrap();
+                    }
+                    b.effects = Effects::ALL;
+                    b.sync(false);
+                    let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
+                    writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
+                    b.sync(true);
+                    b.boundary(false, Boundary::Return);
+                } else {
+                    let ctr = b.read(644, "i32");
+                    if polls {
+                        let back = b.value(format!("icmp ule i32 {ctr}, {pc}"));
+                        writeln!(
+                            b.code,
+                            "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
+                        )
+                        .unwrap();
+                        b.poll_label(pc, "_i");
+                        writeln!(b.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
+                    }
+                    b.tail = true;
+                    b.effects = Effects::ALL;
+                    b.sync(false);
+                    let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
+                    writeln!(
+                        b.code,
+                        "  musttail call void {target}(ptr %c) strictfp\n  ret void"
+                    )
+                    .unwrap();
+                }
+                fall = None;
+            }
+            Op::Branch(Flow::CondIndirectJump) => {
+                let pred = b.cond(i);
+                if let Some(ref test) = pred {
+                    writeln!(
+                        b.code,
+                        "  br i1 {test}, label %taken{pc}, label %skip{pc}\ntaken{pc}:"
+                    )
+                    .unwrap();
+                }
+                let ctr = b.read(644, "i32");
+                if polls {
+                    let back = b.value(format!("icmp ule i32 {ctr}, {pc}"));
+                    writeln!(
+                        b.code,
+                        "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
+                    )
+                    .unwrap();
+                    b.poll_label(pc, "_i");
+                    writeln!(b.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
+                }
+                b.tail = true;
+                b.effects = Effects::ALL;
+                b.sync(false);
+                let target = b.value(format!("call ptr @ir_lookup(i32 {ctr}) strictfp"));
+                writeln!(
+                    b.code,
+                    "  musttail call void {target}(ptr %c) strictfp\n  ret void"
+                )
+                .unwrap();
+                if pred.is_some() {
+                    writeln!(b.code, "skip{pc}:").unwrap();
+                    b.joins = true;
+                } else {
+                    fall = None;
+                }
+            }
             Op::Reservation(addr, d, store) => {
                 let ea = b.address(addr);
                 if store {
@@ -1966,6 +2070,56 @@ mod tests {
         let (before_fb, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
         // r3 was never written locally, yet must be flushed to %p12 before the C fallback.
         assert!(before_fb.contains("store i32") && before_fb.contains(", ptr %p12\n"));
+    }
+
+    #[test]
+    fn switches_and_indirect_jumps_lower_to_llvm() {
+        // GHS-style inline jump table: cmplwi r3, 1; bgt +0x24 (0x1028); slwi r0, r3, 2;
+        // lis r4, 0; ori r4, r4, 0x1020; add r0, r4, r0; mtctr r0; bctr;
+        // 0x1020: b 0x1028; 0x1024: b 0x1030;
+        // 0x1028: li r3, 10; blr; 0x1030: li r3, 20; blr
+        let sw_words = [
+            0x2803_0001, // 0x1000: cmplwi r3, 1
+            0x4181_0020, // 0x1004: bgt 0x1024
+            0x3C00_0000, // 0x1008: lis r0, 0x1020@ha
+            0x5463_103A, // 0x100c: slwi r3, r3, 2
+            0x3000_1020, // 0x1010: addic r0, r0, 0x1020@l
+            0x7C03_0214, // 0x1014: add r0, r3, r0
+            0x7C09_03A6, // 0x1018: mtctr r0
+            ppc::BCTR,   // 0x101c: bctr
+            0x4800_0008, // 0x1020: b 0x1028
+            0x4800_0004, // 0x1024: b 0x1028
+            0x4E80_0020, // 0x1028: blr
+        ];
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &sw_words);
+        rpx.code_pointers.push(0x1020);
+        let program = Program::analyze(&rpx, &Default::default());
+        assert_eq!(program.switches[&0x101c], [0x1020, 0x1024]);
+        let mut chunk = Chunk::default();
+        let f = program.functions.iter().find(|f| f.entry == 0x1000).unwrap();
+        let body = lower(&program, f, true, "", |_| true).unwrap();
+        assert!(!body.builder.tail);
+        chunk.add(f.entry, body);
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        let text = chunk.finish(&direct);
+        assert!(text.contains("switch i32 "));
+        assert!(text.contains("i32 4128, label %L4128"));
+        assert!(text.contains("i32 4132, label %L4132"));
+        assert!(text.contains("call ptr @ir_lookup(i32 "));
+
+        // Non-switch bctr tail thunk: mtctr r3; bctr
+        let rpx_tail = Rpx::from_code(0x2000, 0x2000, &[0x7c6903a6, ppc::BCTR]);
+        let prog_tail = Program::analyze(&rpx_tail, &Default::default());
+        assert!(prog_tail.switches.is_empty());
+        let mut tchunk = Chunk::default();
+        let tf = &prog_tail.functions[0];
+        let tbody = lower(&prog_tail, tf, true, "", |_| true).unwrap();
+        assert!(tbody.builder.tail);
+        tchunk.add(tf.entry, tbody);
+        let tdirect = Chunk::direct_entries(std::slice::from_ref(&tchunk));
+        assert!(!tdirect.0.contains_key(&0x2000));
+        let ttext = tchunk.finish(&tdirect);
+        assert!(ttext.contains("musttail call void "));
     }
 
     #[test]
