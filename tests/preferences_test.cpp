@@ -151,15 +151,15 @@ int main() {
         else if (!std::strcmp(name, "graphics.fastCubeMaps")) fast_cube_maps = value;
         else if (!std::strcmp(name, "graphics.rendererMode")) renderer_mode = value;
     };
-    // Accurate is the default; Performance applies live in both directions without needing a restart.
-    assert(prefs.integer("rendererMode") == 0);
-    prefs.set("rendererMode", 1);
-    assert(renderer_mode == 1 && prefs.integer("rendererMode") == 1 && !prefs.restartNeeded());
+    // Performance is the default; Accurate applies live in both directions without needing a restart.
+    assert(prefs.integer("rendererMode") == 1);
     prefs.set("rendererMode", 0);
     assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
     prefs.set("rendererMode", 1);
+    assert(renderer_mode == 1 && prefs.integer("rendererMode") == 1 && !prefs.restartNeeded());
+    prefs.set("rendererMode", 0);
     prefs.reset("graphics");
-    assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
+    assert(renderer_mode == 1 && prefs.integer("rendererMode") == 1 && !prefs.restartNeeded());
     assert(prefs.integer("anisotropy") == 1);
     prefs.set("anisotropy", 32);
     assert(anisotropy == 16 && prefs.integer("anisotropy") == 16);

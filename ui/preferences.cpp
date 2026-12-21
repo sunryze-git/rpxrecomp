@@ -33,7 +33,7 @@ const std::vector<Entry> &entries() {
             {"saturation", "display", 1.0, 0, 2, "saturation"},
             {"fullscreen", "display", false},
 
-            {"rendererMode", "graphics", 0, 0, 1, "graphics.rendererMode"},
+            {"rendererMode", "graphics", 1, 0, 1, "graphics.rendererMode"},
             {"resolutionScale", "graphics", 1.0, 0.5, 4, "graphics.scale"},
             {"anisotropy", "graphics", 1, 1, 16, "graphics.anisotropy"},
             {"vsync", "graphics", false, 0, 0, nullptr, nullptr, nullptr, true},

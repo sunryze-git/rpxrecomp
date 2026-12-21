@@ -6765,10 +6765,26 @@ void cube_mips(bool reverse) {
 // reflection maps. The first sample writes face 0 back to guest memory. With the fast cube map hack,
 // later samples copy every face on the GPU anyway; without it, they read the target back.
 void fast_cube_map_hack() {
+    const auto previous = gx2::vk::renderer_mode();
+    if (!std::getenv("RECOMP_LATTE_RENDERER_MODE")) {
+        assert(previous == gx2::vk::RendererMode::Performance && gx2::vk::performance_mode());
+        if (!std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS")) assert(gx2::vk::fast_cube_maps());
+        if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(gx2::vk::tight_feedback_snapshots());
+        if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(gx2::vk::speculative_retirement());
+    }
+    gx2::vk::set_renderer_mode(gx2::vk::RendererMode::Accurate);
+    if (!std::getenv("RECOMP_LATTE_RENDERER_MODE")) {
+        assert(!gx2::vk::performance_mode());
+        if (!std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS")) assert(!gx2::vk::fast_cube_maps());
+        if (!std::getenv("RECOMP_LATTE_TIGHT_SNAPSHOTS")) assert(!gx2::vk::tight_feedback_snapshots());
+        if (!std::getenv("RECOMP_LATTE_FRAME_AHEAD")) assert(!gx2::vk::speculative_retirement());
+    }
     auto &device = display::open_vulkan().device;
     for (const bool on : {false,true}) {
         gx2::vk::set_fast_cube_maps(on);
         const bool fast = gx2::vk::fast_cube_maps();
+        if (!std::getenv("RECOMP_LATTE_RENDERER_MODE") && !std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS"))
+            assert(fast == on);
         gx2::vk::Recorder recorder(device);
         gx2::vk::Resources resources(device,recorder);
         gx2::Texture tex{};
@@ -6812,6 +6828,7 @@ void fast_cube_map_hack() {
         recorder.finish(true);
     }
     gx2::vk::set_fast_cube_maps(0);
+    gx2::vk::set_renderer_mode(previous);
 }
 
 void array_slice_2d_view() {

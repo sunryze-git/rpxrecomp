@@ -388,15 +388,15 @@ A valid override sets the view and overrides the setting.
 
 Settings → Graphics → Hacks holds options that trade accuracy for speed.
 
-- They are off by default.
+- Standalone toggles under Hacks are off by default; Performance renderer mode (the default) already enables fast cube maps.
 - They take effect the next time a texture is rebuilt (Fast shader math at the next start).
 - They can break games.
-- Restore in Graphics turns them off again.
+- Restore in Graphics resets Renderer mode to Performance and turns the standalone toggles off again.
 - [Fast shader math](#fast-shader-math) is the other hack.
 
 ### Fast cube maps
 
-`RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) sets it and overrides the setting.
+Performance renderer mode enables fast cube maps by default; the standalone toggle applies in Accurate mode. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) sets it and overrides both.
 
 Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and sample the cube
 between faces:

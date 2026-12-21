@@ -72,7 +72,7 @@ std::atomic<bool> &current_fast_cube_maps() {
 }
 
 std::atomic<RendererMode> &current_renderer_mode() {
-    static std::atomic<RendererMode> mode = forced_renderer_mode().value_or(RendererMode::Accurate);
+    static std::atomic<RendererMode> mode = forced_renderer_mode().value_or(RendererMode::Performance);
     return mode;
 }
 

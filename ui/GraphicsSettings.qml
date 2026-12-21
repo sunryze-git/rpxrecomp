@@ -12,7 +12,7 @@ Column {
     SettingGroup { text: "Rendering"; topPadding: Theme.s2 }
     SettingRow {
         title: "Renderer mode"
-        detail: "Accurate matches the console and is the default. Performance enables tighter feedback copies, fast cube maps and frame-ahead sync."
+        detail: "Performance is the default and enables tighter feedback copies, fast cube maps and frame-ahead sync. Accurate matches the console."
         Segmented {
             label: "Renderer mode"
             model: ["Accurate", "Performance"]
@@ -139,7 +139,7 @@ Column {
     SettingGroup { text: "Hacks (may break games)" }
     SettingRow {
         title: "Fast cube maps"
-        detail: "Copy cube maps that games draw face by face on the GPU. Shortens loading stutters but can show stale reflections."
+        detail: "Copy cube maps that games draw face by face on the GPU. Shortens loading stutters but can show stale reflections. Always on in Performance mode."
         CafeSwitch {
             label: "Fast cube maps"
             checked: values.fastCubeMaps

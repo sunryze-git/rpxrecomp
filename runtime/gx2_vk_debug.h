@@ -3,8 +3,8 @@
 #include <optional>
 #include <utility>
 
-// Debug views and opt-in hacks of the renderer, off by default. The environment variables override the
-// host's settings.
+// Debug views, renderer mode (Performance by default) and opt-in hacks of the renderer. The environment
+// variables override the host's settings.
 namespace gx2::vk {
 
 // Triangles drawn as lines: RECOMP_LATTE_WIREFRAME=1, else the last set_wireframe. Any thread; draws from
@@ -32,8 +32,8 @@ std::optional<std::pair<uint32_t, uint32_t>> parse_draw_range(const char *text);
 bool fast_cube_maps();
 void set_fast_cube_maps(double on);
 
-// Accurate keeps console-exact behavior. Performance turns on the faster paths below that may differ
-// from the console. RECOMP_LATTE_RENDERER_MODE=accurate, 0, performance or 1, else the last
+// Performance (the default) turns on the faster paths below that may differ from the console. Accurate
+// keeps console-exact behavior. RECOMP_LATTE_RENDERER_MODE=accurate, 0, performance or 1, else the last
 // set_renderer_mode.
 enum class RendererMode : uint8_t { Accurate = 0, Performance = 1 };
 RendererMode renderer_mode();
