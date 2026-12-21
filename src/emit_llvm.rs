@@ -1628,7 +1628,9 @@ pub fn lower(
                 writeln!(b.code, "  br label %L{pc}").unwrap()
             }
             writeln!(b.code, "L{pc}:").unwrap();
-            b.joins = pc != entry || f.labels.contains(&pc);
+            // The entry also joins when lower blocks come first: the arguments passed in
+            // registers are dirty there, whatever those blocks stored.
+            b.joins = f.body.first() != Some(&pc) || f.labels.contains(&pc);
         } else if fall.is_none() {
             return None;
         }
@@ -2070,6 +2072,42 @@ mod tests {
         let (before_fb, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
         // r3 was never written locally, yet must be flushed to %p12 before the C fallback.
         assert!(before_fb.contains("store i32") && before_fb.contains(", ptr %p12\n"));
+    }
+
+    /// A block below the entry leaves nothing dirty behind it, but the entry itself still holds
+    /// the arguments its caller passed in registers.
+    #[test]
+    fn entry_above_other_blocks_flushes_register_arguments() {
+        let words = [
+            0x3860_002a, // 0x15000: li r3, 42
+            0x4800_0011, // bl 0x15014
+            0x4e80_0020, // blr
+            0x4800_001d, // 0x1500c: bl 0x15028
+            0x4e80_0020, // blr
+            0x3883_0001, // 0x15014: addi r4, r3, 1
+            0x4800_0011, // bl 0x15028
+            0x2c03_0000, // cmpwi r3, 0
+            0x4182_ffec, // beq 0x1500c
+            0x4e80_0020, // blr
+            0x4e80_0421, // 0x15028: bctrl (omitted, as for a C fallback)
+            0x4e80_0020, // blr
+        ];
+        let rpx = Rpx::from_code(0x15000, 0x15000, &words);
+        let program = Program::analyze(&rpx, &Default::default());
+        let f = program.functions.iter().find(|f| f.entry == 0x15014).unwrap();
+        assert_eq!(f.body.first(), Some(&0x1500c));
+        assert!(!f.labels.contains(&f.entry));
+        let mut chunk = Chunk::default();
+        for f in program.functions.iter().filter(|f| f.entry != 0x15028) {
+            chunk.add(f.entry, lower(&program, f, true, "", |_| true).unwrap());
+        }
+        let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
+        assert!(direct.0[&0x15014].in_regs.contains(&12));
+        let text = chunk.finish(&direct);
+        let (_, body) = text.split_once("@direct_00015014(ptr noalias %c").unwrap();
+        let (_, entry) = body.split_once(&format!("\nL{}:\n", 0x15014)).unwrap();
+        let (before_call, _) = entry.split_once("call void @fn_00015028").unwrap();
+        assert!(before_call.contains(", ptr %p12\n"), "r3 not stored:\n{before_call}");
     }
 
     #[test]
