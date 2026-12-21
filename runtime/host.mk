@@ -21,7 +21,7 @@ endif
 CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
 CXXFLAGS += $(MARCH)
 
-RUNTIME_SOURCES := $(filter-out $(RUNTIME)/gx2_shader_reflect.cpp,$(wildcard $(RUNTIME)/*.cpp))
+RUNTIME_SOURCES := $(wildcard $(RUNTIME)/*.cpp)
 ifdef WINDOWS
 # format(printf) means msvcrt's printf to MinGW's GCC, but libstdc++ selects MinGW's C99 one, which
 # takes %zu and %lld; Linux builds check the formats.

@@ -265,8 +265,11 @@ $(BUILD)/gx2_zero_alloc_test: gx2_zero_alloc_test.cpp gx2_zero_alloc.map $(VK_RA
 -include $(VK_RASTER_OBJECTS:.o=.d) $(BUILD)/vk-objects/latte_gpu_test.d $(BUILD)/vk-objects/latte_cache_test.d
 
 VULKAN_SOURCES = ../runtime/platform_posix.cpp ../runtime/gx2_vk_bindings.cpp ../runtime/gx2_vk_debug.cpp ../runtime/gx2_vk_device.cpp ../runtime/gx2_vk_display.cpp ../runtime/gx2_vk_filter.cpp ../runtime/gx2_vk_recorder.cpp ../runtime/gx2_vk_uma.cpp ../runtime/gx2_vk_scale.cpp ../runtime/gx2_vk_scan.cpp ../runtime/gx2_vk_vma.cpp ../runtime/gx2_surface.cpp
-SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp ../runtime/gx2_shader_reflect.cpp
+SHADER_SOURCES = ../runtime/gx2_shader.cpp ../runtime/gx2_shader_vk.cpp
 SHADER_OBJECTS := $(patsubst ../runtime/%.cpp,$(BUILD)/vk-objects/%.o,$(SHADER_SOURCES))
+$(BUILD)/vk-objects/gx2_shader_reflect.o: gx2_shader_reflect.cpp gx2_shader_reflect.h
+	mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -MMD -MP -c $< -o $@
 -include $(BUILD)/vk-objects/gx2_shader_reflect.d
 check-vulkan: check-vulkan-uma
 .PHONY: check-vulkan-uma
@@ -276,9 +279,9 @@ $(BUILD)/gx2_vk_uma_test: gx2_vk_uma_test.cpp $(patsubst ../runtime/%.cpp,$(BUIL
 	$(CXX) $(CXXFLAGS) $(VK_RASTER_CFLAGS) -o $@ $^ $(shell pkg-config --libs sdl3 vulkan shaderc) -lpthread
 
 ABI_FIXTURES = fixtures/gx2_shader_abi/sample_vs.spv fixtures/gx2_shader_abi/sample_ps.spv fixtures/gx2_shader_abi/negative_mismatched_offset.spv
-$(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES) $(TEXEL_SPV)
+$(BUILD)/gx2_shader_abi_test: gx2_shader_abi_test.cpp $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(wildcard ../runtime/gx2_shader*.h) $(ABI_FIXTURES) $(TEXEL_SPV)
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(shell pkg-config --cflags --libs shaderc vulkan)
+	$(CXX) $(CXXFLAGS) $(TEXEL_TEST_FLAGS) -o $@ $< $(SHADER_OBJECTS) $(BUILD)/vk-objects/gx2_shader_reflect.o $(shell pkg-config --cflags --libs shaderc vulkan)
 
 ifeq ($(shell uname -s),Linux)
 VK_WSI_TEST_FLAGS = -DGX2_TEST_WRAP_WSI -Wl,--wrap=vkAcquireNextImageKHR,--wrap=vkQueuePresentKHR,--wrap=vkBeginCommandBuffer,--wrap=vkQueueSubmit2,--wrap=vkCmdPipelineBarrier2,--wrap=vkGetDeviceProcAddr
@@ -495,7 +498,7 @@ latte_tcl_test: $(BUILD)/latte_tcl_test
 $(BUILD)/latte_test $(BUILD)/latte_tcl_test: ../runtime/gx2_flat_map.h ../runtime/gx2_texture_tracker.h \
     ../runtime/gx2_page_table.h ../runtime/host_workers.h
 
-$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../ui/performance.h
+$(BUILD)/latte_test: latte_test.cpp ../runtime/latte_cp.cpp ../runtime/latte_cp.h ../runtime/latte_stats.h ../runtime/gx2_frame_stats.h ../runtime/performance.h
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ latte_test.cpp ../runtime/latte_cp.cpp -lpthread
 

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
-#include "../ui/performance.h"
+#include "performance.h"
 #include <mutex>
 
 namespace gx2::vk {
