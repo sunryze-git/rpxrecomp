@@ -171,10 +171,15 @@ struct Mutex {
     uint32_t waiters = 0;
 };
 struct Event {
+    struct Wait {
+        uint64_t id, deadline;
+        uint32_t priority;
+    };
     bool value = false, automatic = false;
-    uint32_t waiters = 0;
-    // Counts OSSignalEventAll, which wakes every waiter without any of them consuming the value.
-    uint32_t generation = 0;
+    // The waits no signal has released yet, in the order an auto-reset signal releases them. A signal
+    // takes a wait off this list, so it goes to that thread even if others run first.
+    std::vector<Wait> waits;
+    uint64_t next_wait = 0;
 };
 struct Semaphore {
     int32_t count = 0;
@@ -417,6 +422,45 @@ void unlock_mutex(uint32_t addr) {
     }
 }
 
+// Returns false when the deadline, if there is one, passed before a signal released this thread.
+bool wait_event(Event &event, uint64_t deadline = UINT64_MAX) {
+    const uint64_t id = event.next_wait++;
+    const uint32_t priority = tls_thread ? tls_thread->priority : 16;
+    if (!event.value) {
+        // By priority and then arrival, as coreinit queues threads (0x0202071C).
+        event.waits.insert(std::ranges::upper_bound(event.waits, priority, {}, &Event::Wait::priority),
+                           {id, deadline, priority});
+        for (bool waited = true; waited;) {
+            if (deadline == UINT64_MAX) sched_wait(&event);
+            else waited = sched_wait_until(deadline, &event);
+            const auto wait = std::ranges::find(event.waits, id, &Event::Wait::id);
+            if (wait == event.waits.end()) return true;
+            if (!waited) event.waits.erase(wait);
+        }
+        if (!event.value) return false;
+    }
+    if (event.automatic) event.value = false;
+    return true;
+}
+
+// As OSSignalEvent (0x02014D38) and OSSignalEventAll: a signaled event stays as it is, and an
+// auto-reset one becomes signaled only when no thread takes the signal. A wait that has timed out
+// takes none, though its thread may not have run since.
+void signal_event(Event &event, bool all) {
+    if (event.value) return;
+    const uint64_t now = os_ticks();
+    const auto live = [&](const Event::Wait &wait) { return wait.deadline > now; };
+    size_t released = 0;
+    if (all || !event.automatic) {
+        released = std::erase_if(event.waits, live);
+    } else if (const auto wait = std::ranges::find_if(event.waits, live); wait != event.waits.end()) {
+        event.waits.erase(wait);
+        released = 1;
+    }
+    event.value = !event.automatic || !released;
+    if (released) sched_notify(&event);
+}
+
 // The first time after now in the series start + n * period.
 uint64_t next_period(uint64_t start, uint64_t period, uint64_t now) {
     return start > now ? start : start + ((now - start) / period + 1) * period;
@@ -446,7 +490,8 @@ void *alarm_main(void *arg) {
         }
         for (uint32_t addr : due) {
             Alarm &alarm = alarms[addr];
-            if (!alarm.armed) continue;
+            // An earlier callback can have cancelled it or moved it to a later time.
+            if (!alarm.armed || alarm.deadline > now) continue;
             // A periodic alarm skips the periods it missed, as coreinit moves it to the next period
             // boundary after now (0x2003A20).
             if (alarm.period) alarm.deadline = next_period(alarm.deadline, alarm.period, now);
@@ -1293,47 +1338,23 @@ HLE(OSWaitCond) {
 
 HLE(OSInitEvent) {
     Event &event = g_tables->events[ARG(0)];
-    event.value = ARG(1) != 0;
+    event.value = false;
     event.automatic = ARG(2) == 1;
-    if (event.value && event.waiters) sched_notify(&event);
+    if (ARG(1)) signal_event(event, false);
 }
 HLE(OSInitEventEx) { impl_OSInitEvent(c); }
-HLE(OSSignalEvent) {
-    Event &event = g_tables->events[ARG(0)];
-    event.value = true;
-    if (event.waiters) sched_notify(&event);
-}
-HLE(OSSignalEventAll) {
-    Event &event = g_tables->events[ARG(0)];
-    event.generation++;
-    // The waiters consume an auto-reset event's signal; with none, it stays signaled.
-    event.value = !(event.automatic && event.waiters);
-    if (event.waiters) sched_notify(&event);
-}
+HLE(OSSignalEvent) { signal_event(g_tables->events[ARG(0)], false); }
+HLE(OSSignalEventAll) { signal_event(g_tables->events[ARG(0)], true); }
 HLE(OSResetEvent) { g_tables->events[ARG(0)].value = false; }
 HLE(OSWaitEvent) {
     Event &event = g_tables->events[ARG(0)];
-    uint32_t generation = event.generation;
-    while (!event.value && event.generation == generation) {
-        event.waiters++;
-        sched_wait(&event);
-        event.waiters--;
-    }
-    if (event.automatic && event.generation == generation) event.value = false;
+    wait_event(event);
 }
 HLE(OSWaitEventWithTimeout) {
     Event &event = g_tables->events[ARG(0)];
     uint64_t nanos = arg_u64(c, 5);
     uint64_t deadline = os_ticks() + nanos / 1000 * kTicksPerSecond / 1000000;
-    uint32_t generation = event.generation;
-    while (!event.value && event.generation == generation) {
-        event.waiters++;
-        bool waited = sched_wait_until(deadline, &event);
-        event.waiters--;
-        if (!waited) RETURN(0);
-    }
-    if (event.automatic && event.generation == generation) event.value = false;
-    RETURN(1);
+    RETURN(wait_event(event, deadline));
 }
 
 HLE(OSInitSemaphore) {

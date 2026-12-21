@@ -85,8 +85,9 @@ constexpr uint32_t kFakeCreateThread = 0x1018, kFakeCreateThreadType = 0x101C;
 constexpr uint32_t kFakeSetThreadName = 0x1020, kFakeResumeThread = 0x1024, kFakeSysEntry = 0x1028;
 constexpr uint32_t kMutexA = 0x30000000, kMutexB = 0x30000100, kMutexC = 0x30000200, kEvent = 0x30000300;
 constexpr uint32_t kAlarm = 0x30000400;
+constexpr uint32_t kRearmOtherAlarm = 0x1030, kTimedWait = 0x1034;
 constexpr uint64_t kGuestTime = 5000000;
-std::atomic<int> g_alarm_fires, g_steps, g_woken;
+std::atomic<int> g_alarm_fires, g_steps, g_woken, g_timed_result{-1};
 std::atomic<bool> g_waited, g_stop_steps;
 
 struct FakeCoreinitCreate {
@@ -123,6 +124,18 @@ void fake_resume_thread(PPCContext *c) {
 
 void get_time(PPCContext *c) { return_u64(c, kGuestTime); }
 void alarm_callback(PPCContext *) { g_alarm_fires++; }
+// Moves the other of two alarms one second away, as a callback that restarts a timeout does.
+void rearm_other_alarm(PPCContext *c) {
+    g_alarm_fires++;
+    uint32_t other = c->r[3] == kAlarm ? kAlarm + 0x100 : kAlarm;
+    sched_enter();
+    c->r[3] = other;
+    c->r[5] = 0;
+    c->r[6] = kTicksPerSecond;
+    c->r[7] = kRearmOtherAlarm;
+    impl_OSSetAlarm(c);
+    sched_leave();
+}
 // Waits on kEvent once, then counts its runtime entries until told to stop.
 void steps(PPCContext *c) {
     sched_enter();
@@ -140,6 +153,16 @@ void steps(PPCContext *c) {
     }
 }
 // Waits on kEvent and counts the wake-up.
+// Waits on kEvent for half a second of guest time.
+void timed_wait(PPCContext *c) {
+    sched_enter();
+    c->r[3] = kEvent;
+    c->r[5] = 0;
+    c->r[6] = 500000000;
+    impl_OSWaitEventWithTimeout(c);
+    g_timed_result = c->r[3];
+    sched_leave();
+}
 void wait_and_count(PPCContext *c) {
     sched_enter();
     c->r[3] = kEvent;
@@ -175,11 +198,13 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     switch (addr) {
     case kGetTime: return get_time;
     case kAlarmCallback: return alarm_callback;
+    case kRearmOtherAlarm: return rearm_other_alarm;
     case kSteps: return steps;
     case kLockAndExit: return lock_and_exit;
     case kLockAndReturn: return lock_and_return;
     case kWaitForever: return wait_forever;
     case kWaitAndCount: return wait_and_count;
+    case kTimedWait: return timed_wait;
     case kFakeCreateThread: return fake_create_thread;
     case kFakeCreateThreadType: return fake_create_thread_type;
     case kFakeSetThreadName: return fake_set_thread_name;
@@ -413,6 +438,196 @@ bool test_signal_all_auto_reset() {
     return g_woken == 2;
 }
 
+// Two threads wait on an event of the given kind, then signal() runs before either can wake.
+bool wakes_both_waiters(uint32_t automatic, const char *name, void (*signal)(TestProcess &)) {
+    TestProcess &test = *new TestProcess;
+    test.enter();
+    test.main.ctx.r[4] = 0;
+    test.main.ctx.r[5] = automatic;
+    test.call(impl_OSInitEvent, kEvent);
+    test.start(0x30001000, kWaitAndCount);
+    test.start(0x30002000, kWaitAndCount);
+    test.leave();
+    uint32_t waiting = 0;
+    for (int tries = 0; tries < 200 && waiting < 2; tries++) {
+        usleep(10000);
+        test.enter();
+        waiting = g_tables->events[kEvent].waits.size();
+        test.leave();
+    }
+    test.enter();
+    signal(test);
+    test.leave();
+    for (int tries = 0; tries < 200 && g_woken < 2; tries++) usleep(10000);
+    test.enter();
+    const bool left = g_tables->events[kEvent].value;
+    test.leave();
+    if (waiting != 2 || g_woken != 2 || left)
+        fprintf(stderr, "%s: %u waiting, %d of 2 waiters woke, signaled %d\n", name, waiting, (int)g_woken, left);
+    return waiting == 2 && g_woken == 2 && !left;
+}
+
+// Each OSSignalEvent on an auto-reset event releases one waiter, also when the second signal comes
+// before the first waiter has run.
+bool test_signal_auto_reset_twice() {
+    return wakes_both_waiters(1, "two signals", [](TestProcess &test) {
+        test.call(impl_OSSignalEvent, kEvent);
+        test.call(impl_OSSignalEvent, kEvent);
+    });
+}
+
+// A manual-reset signal releases every waiter, also when a reset follows before they have run.
+bool test_signal_then_reset() {
+    return wakes_both_waiters(0, "signal and reset", [](TestProcess &test) {
+        test.call(impl_OSSignalEvent, kEvent);
+        test.call(impl_OSResetEvent, kEvent);
+    });
+}
+
+// Starts threads that wait on an auto-reset event, runs signal() before any can wake, and returns
+// how many woke by the time things settle. The event must then hold no signal for a later wait.
+int woken_by(TestProcess &test, uint32_t threads, void (*signal)(TestProcess &)) {
+    test.enter();
+    test.main.ctx.r[4] = 0;
+    test.main.ctx.r[5] = 1;
+    test.call(impl_OSInitEvent, kEvent);
+    for (uint32_t n = 0; n < threads; n++) test.start(0x30001000 + 0x1000 * n, kWaitAndCount);
+    test.leave();
+    uint32_t waiting = 0;
+    for (int tries = 0; tries < 200 && waiting < threads; tries++) {
+        usleep(10000);
+        test.enter();
+        waiting = g_tables->events[kEvent].waits.size();
+        test.leave();
+    }
+    if (waiting != threads) return -1;
+    test.enter();
+    signal(test);
+    test.leave();
+    usleep(100000);
+    return g_woken;
+}
+
+// OSWaitEventWithTimeout with no time to wait.
+bool poll_event(TestProcess &test) {
+    test.main.ctx.r[5] = test.main.ctx.r[6] = 0;
+    return test.call(impl_OSWaitEventWithTimeout, kEvent);
+}
+
+// A signal that goes to a waiter is not left over for a later wait, whatever comes in between.
+bool test_signal_all_then_signal_and_reset() {
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 1, [](TestProcess &test) {
+        test.call(impl_OSSignalEventAll, kEvent);
+        test.call(impl_OSSignalEvent, kEvent);
+        test.call(impl_OSResetEvent, kEvent);
+    });
+    test.enter();
+    const bool left = poll_event(test);
+    test.leave();
+    if (woken != 1 || left) fprintf(stderr, "signal all, signal, reset: %d of 1 woke, signal left %d\n", woken, left);
+    return woken == 1 && !left;
+}
+
+// A thread that starts to wait after an auto-reset signal cannot take it from the one it released.
+bool test_signal_keeps_its_waiter() {
+    static bool stolen;
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 1, [](TestProcess &test) {
+        test.call(impl_OSSignalEvent, kEvent);
+        stolen = poll_event(test);
+    });
+    if (woken != 1 || stolen) fprintf(stderr, "late waiter: %d of 1 woke, signal stolen %d\n", woken, stolen);
+    return woken == 1 && !stolen;
+}
+
+// A second init with a waiter still queued leaves no signal behind either.
+bool test_init_with_released_waiter() {
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 1, [](TestProcess &test) {
+        test.call(impl_OSSignalEvent, kEvent);
+        test.main.ctx.r[4] = test.main.ctx.r[5] = 0;
+        test.call(impl_OSInitEvent, kEvent);
+        test.call(impl_OSSignalEvent, kEvent);
+        test.call(impl_OSResetEvent, kEvent);
+    });
+    test.enter();
+    const bool left = poll_event(test);
+    test.leave();
+    if (woken != 1 || left) fprintf(stderr, "init again: %d of 1 woke, signal left %d\n", woken, left);
+    return woken == 1 && !left;
+}
+
+// A wait that times out leaves the queue, so the next signal goes to a thread that still waits.
+bool test_timed_out_wait() {
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 1, [](TestProcess &test) {
+        test.main.priority = 0; // ahead of the other waiter
+        test.main.ctx.r[5] = 0;
+        test.main.ctx.r[6] = 20000000;
+        std::thread clock([] { usleep(50000); g_ticks = kTicksPerSecond; });
+        const uint32_t got = test.call(impl_OSWaitEventWithTimeout, kEvent);
+        clock.join();
+        if (got) g_woken += 100;
+        test.call(impl_OSSignalEvent, kEvent);
+    });
+    if (woken != 1) fprintf(stderr, "timed out wait: %d (expected 1)\n", woken);
+    return woken == 1;
+}
+
+// A wait whose time is up takes no signal, even while its thread is suspended and has not returned.
+bool test_expired_wait_takes_no_signal() {
+    constexpr uint32_t kTimed = 0x30008000;
+    static int early;
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 1, [](TestProcess &test) {
+        auto &waits = g_tables->events[kEvent].waits;
+        test.start(kTimed, kTimedWait);
+        while (waits.size() < 2) sched_wait_until(os_ticks() + 1, nullptr);
+        thread_at(kTimed)->priority = 0;
+        std::ranges::rotate(waits, waits.begin() + 1); // ahead of the wait without a deadline
+        test.call(impl_OSSuspendThread, kTimed);
+        g_ticks = kTicksPerSecond;
+        test.call(impl_OSSignalEvent, kEvent);
+        while (!g_woken && early++ < 1000) sched_wait_until(os_ticks() + kTicksPerSecond / 1000, nullptr);
+        early = g_woken;
+        test.call(impl_OSResumeThread, kTimed);
+    });
+    if (early != 1 || woken != 1 || g_timed_result)
+        fprintf(stderr, "expired wait: %d woke first, %d in all, timed wait returned %d\n", early, woken,
+                (int)g_timed_result);
+    return early == 1 && woken == 1 && !g_timed_result;
+}
+
+// One auto-reset signal wakes one thread, the one of highest priority.
+bool test_signal_wakes_by_priority() {
+    TestProcess &test = *new TestProcess;
+    const int woken = woken_by(test, 3, [](TestProcess &test) {
+        auto &waits = g_tables->events[kEvent].waits;
+        std::thread high([&test] {
+            static GuestThread thread;
+            thread.process = &test.process;
+            thread.started = true;
+            thread.priority = 1;
+            ProcessScope::enter(&test.process);
+            tls_thread = &thread;
+            sched_enter();
+            thread.ctx.r[3] = kEvent;
+            impl_OSWaitEvent(&thread.ctx);
+            g_woken += 10;
+            sched_leave();
+            tls_thread = nullptr;
+            ProcessScope::enter(nullptr);
+        });
+        while (waits.size() < 4) sched_wait_until(os_ticks() + 1, nullptr);
+        test.call(impl_OSSignalEvent, kEvent);
+        while (g_woken < 10) sched_wait_until(os_ticks() + 1, nullptr);
+        high.join();
+    });
+    if (woken != 10) fprintf(stderr, "signal by priority: %d (expected only the first, 10)\n", woken);
+    return woken == 10;
+}
+
 // With no waiter to wake, OSSignalEventAll leaves an auto-reset event signaled, as OSSignalEvent does.
 bool test_signal_all_without_waiters() {
     TestProcess &test = *new TestProcess;
@@ -481,6 +696,34 @@ bool test_periodic_alarm() {
         fprintf(stderr, "periodic alarm: first %llu, fires %d, next %llu\n", (unsigned long long)first, fires,
                 (unsigned long long)next);
     return aligned && once && moved;
+}
+
+// Two alarms are due together and the first callback moves the other into the future: that one
+// must wait for its new time and stay armed.
+bool test_alarm_rearmed_by_callback() {
+    constexpr uint32_t kOther = kAlarm + 0x100;
+    TestProcess &test = *new TestProcess;
+    g_ticks = 1000;
+    test.enter();
+    PPCContext &c = test.main.ctx;
+    for (uint32_t alarm : {kAlarm, kOther}) {
+        test.call(impl_OSCreateAlarm, alarm);
+        c.r[3] = alarm;
+        c.r[5] = 0;
+        c.r[6] = 500;
+        c.r[7] = kRearmOtherAlarm;
+        impl_OSSetAlarm(&c);
+    }
+    g_ticks = 2000;
+    sched_notify(&g_tables->alarms);
+    test.leave();
+    usleep(100000);
+    test.enter();
+    int fires = g_alarm_fires;
+    int armed = g_tables->alarms[kAlarm].armed + g_tables->alarms[kOther].armed;
+    test.leave();
+    if (fires != 1 || armed != 1) fprintf(stderr, "re-armed alarm: %d fires (expected 1), %d armed\n", fires, armed);
+    return fires == 1 && armed == 1;
 }
 
 int task_count() {
@@ -685,12 +928,19 @@ int main() {
     bool affinity = run(test_affinity_of_running_thread);
     bool suspend = run(test_suspend);
     bool signal_all = run(test_signal_all_auto_reset);
+    bool signal_twice = run(test_signal_auto_reset_twice);
+    bool signal_reset = run(test_signal_then_reset);
+    bool signal_kept = run(test_signal_all_then_signal_and_reset) && run(test_signal_keeps_its_waiter) &&
+                       run(test_init_with_released_waiter) && run(test_timed_out_wait) &&
+                       run(test_expired_wait_takes_no_signal) &&
+                       run(test_signal_wakes_by_priority);
     bool signal_none = run(test_signal_all_without_waiters);
     bool mutexes = run(test_mutexes_of_ended_threads);
     bool alarm = run(test_periodic_alarm);
+    bool rearmed = run(test_alarm_rearmed_by_callback);
     bool exited = run(test_exited_process_threads) && run(test_display_exit);
     bool paused = run(test_pause_resume_and_exit);
     bool band = run(test_coreinit_system_thread_band);
-    if (!interrupts || !affinity || !suspend || !signal_all || !signal_none || !mutexes || !alarm || !exited || !paused || !band) return 1;
+    if (!interrupts || !affinity || !suspend || !signal_all || !signal_twice || !signal_reset || !signal_kept || !signal_none || !mutexes || !alarm || !rearmed || !exited || !paused || !band) return 1;
     puts("threads_test: ok");
 }
