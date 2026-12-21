@@ -66,11 +66,6 @@ std::atomic<bool> &current_wireframe() {
     return on;
 }
 
-std::atomic<bool> &current_fast_cube_maps() {
-    static std::atomic<bool> on = forced_fast_cube_maps().value_or(false);
-    return on;
-}
-
 std::atomic<RendererMode> &current_renderer_mode() {
     static std::atomic<RendererMode> mode = forced_renderer_mode().value_or(RendererMode::Performance);
     return mode;
@@ -133,12 +128,7 @@ void set_wireframe(double on) {
 
 bool fast_cube_maps() {
     if (const auto &forced = forced_fast_cube_maps()) return *forced;
-    return current_fast_cube_maps().load(std::memory_order_relaxed) || performance_mode();
-}
-
-void set_fast_cube_maps(double on) {
-    if (forced_fast_cube_maps()) return;
-    current_fast_cube_maps().store(on == 1, std::memory_order_relaxed);
+    return performance_mode();
 }
 
 RendererMode renderer_mode() { return current_renderer_mode().load(std::memory_order_relaxed); }

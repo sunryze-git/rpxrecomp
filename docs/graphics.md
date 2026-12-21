@@ -396,7 +396,7 @@ Settings → Graphics → Hacks holds options that trade accuracy for speed.
 
 ### Fast cube maps
 
-Performance renderer mode enables fast cube maps by default; the standalone toggle applies in Accurate mode. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) sets it and overrides both.
+Performance renderer mode enables fast cube maps, and Accurate mode disables them. `RECOMP_LATTE_FAST_CUBE_MAPS` (`1` or `0`) overrides Renderer mode.
 
 Splatoon and Mario Kart 8 draw their reflection cube maps one face at a time and sample the cube
 between faces:

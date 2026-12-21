@@ -27,10 +27,9 @@ std::optional<std::pair<uint32_t, uint32_t>> parse_draw_range(const char *text);
 // Hack, may break games: a cube map level whose faces a render target drew is copied from the target on
 // the GPU even when some faces were already written back to guest memory, instead of reading the target
 // back and uploading the whole cube again. Faces that changed in guest memory without the renderer
-// noticing show the target's older pixels. RECOMP_LATTE_FAST_CUBE_MAPS=1 or 0, else the last
-// set_fast_cube_maps or performance_mode. Takes effect the next time a cube map is rebuilt.
+// noticing show the target's older pixels. RECOMP_LATTE_FAST_CUBE_MAPS=1 or 0, else
+// performance_mode(). Takes effect the next time a cube map is rebuilt.
 bool fast_cube_maps();
-void set_fast_cube_maps(double on);
 
 // Performance (the default) turns on the faster paths below that may differ from the console. Accurate
 // keeps console-exact behavior. RECOMP_LATTE_RENDERER_MODE=accurate, 0, performance or 1, else the last

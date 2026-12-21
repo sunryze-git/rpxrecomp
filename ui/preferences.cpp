@@ -45,7 +45,6 @@ const std::vector<Entry> &entries() {
             {"overlayGpu", "graphics", false},
             {"overlayDetails", "graphics", true},
             {"overlayCorner", "graphics", 0, 0, 3},
-            {"fastCubeMaps", "graphics", false, 0, 0, "graphics.fastCubeMaps"},
 
             {"volume", "audio", 1.0, 0, 1},
             {"volumeTv", "audio", 1.0, 0, 1, "volume.tv"},

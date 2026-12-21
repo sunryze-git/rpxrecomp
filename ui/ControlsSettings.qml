@@ -84,8 +84,6 @@ Column {
             onActivated: index => Preferences.set("motion", index)
         }
     }
-    ResetRow { group: "controls" }
-
     SettingGroup { text: "Mouse" }
     SettingRow {
         title: "Mouse as stylus"
@@ -96,6 +94,7 @@ Column {
             onToggled: Preferences.set("stylus", checked)
         }
     }
+    ResetRow { group: "controls" }
 
     SettingGroup { text: "Keyboard" }
     Text {

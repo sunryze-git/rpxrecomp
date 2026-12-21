@@ -42,7 +42,7 @@ Column {
     }
     SettingRow {
         title: "Vsync"
-        detail: "Wait for the display before showing each frame. Off lowers latency."
+        detail: "Wait for the display before showing each frame. Off lowers latency. Needs a restart."
         CafeSwitch {
             label: "Vsync"
             checked: values.vsync
@@ -137,15 +137,6 @@ Column {
     }
 
     SettingGroup { text: "Hacks (may break games)" }
-    SettingRow {
-        title: "Fast cube maps"
-        detail: "Copy cube maps that games draw face by face on the GPU. Shortens loading stutters but can show stale reflections. Always on in Performance mode."
-        CafeSwitch {
-            label: "Fast cube maps"
-            checked: values.fastCubeMaps
-            onToggled: Preferences.set("fastCubeMaps", checked)
-        }
-    }
     SettingRow {
         title: "Fast shader math"
         detail: "Multiply in shaders with PC rules instead of the console's, where 0 times anything is 0. Saves a little GPU time, but can break effects in some games. Needs a restart."

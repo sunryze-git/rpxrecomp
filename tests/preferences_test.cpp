@@ -144,11 +144,10 @@ int main() {
            !prefs.integer("performanceOverlay"));
     prefs.set("resolutionScale", 8);
     assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
-    static double anisotropy = 0, fast_cube_maps = 0, renderer_mode = -1;
+    static double anisotropy = 0, renderer_mode = -1;
     host.setting = [](void *user, const char *name, double value) {
         if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
         else if (!std::strcmp(name, "graphics.anisotropy")) anisotropy = value;
-        else if (!std::strcmp(name, "graphics.fastCubeMaps")) fast_cube_maps = value;
         else if (!std::strcmp(name, "graphics.rendererMode")) renderer_mode = value;
     };
     // Performance is the default; Accurate applies live in both directions without needing a restart.
@@ -163,10 +162,6 @@ int main() {
     assert(prefs.integer("anisotropy") == 1);
     prefs.set("anisotropy", 32);
     assert(anisotropy == 16 && prefs.integer("anisotropy") == 16);
-    // Hacks are off at first and go to the host at once.
-    assert(!prefs.integer("fastCubeMaps"));
-    prefs.set("fastCubeMaps", true);
-    assert(fast_cube_maps == 1 && !prefs.restartNeeded());
     // The overlay shows what it always has until the user picks otherwise.
     for (const char *shown : {"overlayFps", "overlayFrameTime", "overlayGraph", "overlayDetails"})
         assert(prefs.integer(shown));
@@ -184,7 +179,7 @@ int main() {
     prefs.set("vsync", true);
     assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
     prefs.reset("graphics");
-    assert(scale == 1 && anisotropy == 1 && !fast_cube_maps && !prefs.integer("performanceOverlay") &&
+    assert(scale == 1 && anisotropy == 1 && !prefs.integer("performanceOverlay") &&
            !prefs.restartNeeded());
     assert(prefs.integer("overlayFps") && !prefs.integer("overlayLows") && !prefs.integer("overlayCorner"));
     assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());

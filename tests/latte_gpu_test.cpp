@@ -6781,7 +6781,7 @@ void fast_cube_map_hack() {
     }
     auto &device = display::open_vulkan().device;
     for (const bool on : {false,true}) {
-        gx2::vk::set_fast_cube_maps(on);
+        gx2::vk::set_renderer_mode(on ? gx2::vk::RendererMode::Performance : gx2::vk::RendererMode::Accurate);
         const bool fast = gx2::vk::fast_cube_maps();
         if (!std::getenv("RECOMP_LATTE_RENDERER_MODE") && !std::getenv("RECOMP_LATTE_FAST_CUBE_MAPS"))
             assert(fast == on);
@@ -6827,7 +6827,6 @@ void fast_cube_map_hack() {
         }
         recorder.finish(true);
     }
-    gx2::vk::set_fast_cube_maps(0);
     gx2::vk::set_renderer_mode(previous);
 }
 

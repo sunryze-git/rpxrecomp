@@ -290,7 +290,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_LATTE_EXACT_MULADD` | `1` | Round MULADD and DOT4 in shaders like the console, instead of with the driver's multiply-add and dot product, as the Exact multiply-add setting does. Costs 3 to 4 times the GPU time ([multiply-add rounding](graphics.md#multiply-add-rounding)) |
 | `RECOMP_LATTE_ANISOTROPY` | `1`, `2`, `4`, `8`, `16` | Anisotropic samples for mipmapped textures, overriding the Anisotropic filtering setting ([anisotropic filtering](graphics.md#anisotropic-filtering)) |
 | `RECOMP_LATTE_WIREFRAME` | `0`, `1` | `1` draws guest triangles as lines, `0` keeps them filled, overriding the Wireframe debug setting ([debug views](graphics.md#debug-views)) |
-| `RECOMP_LATTE_FAST_CUBE_MAPS` | `0`, `1` | Turns the Fast cube maps hack off or on, overriding the setting ([hacks](graphics.md#hacks)) |
+| `RECOMP_LATTE_FAST_CUBE_MAPS` | `0`, `1` | Turns fast cube maps off or on, overriding Renderer mode ([fast cube maps](graphics.md#fast-cube-maps)) |
 | `RECOMP_LATTE_MASK_DRAWS` | `<first>[-<last>]` | Draw those draws of each frame, counted from 0, without color, overriding the Draw without color debug setting ([debug views](graphics.md#debug-views)) |
 | `RECOMP_LATTE_RENDER_SCALE` | `0.5` to `4`, in steps of `0.5` | Draw guest render targets at that multiple of their size, overriding the Internal resolution setting ([internal resolution](graphics.md#internal-resolution)) |
 | `RECOMP_HOST_WORKERS` | `0` to `16` | Host threads that help the drawing thread detile large texture levels, convert depth copies and hash large ranges of guest memory. Default: a quarter of the logical CPUs, from 1 to 4. `0` does all of it on the drawing thread. The output is the same either way |
