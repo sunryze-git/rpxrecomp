@@ -59,10 +59,10 @@ const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
 /// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
 /// host (runtime/ios.h) or to recompiled IOSU processes (runtime/iosu.h). Each is recompiled with a
 /// title when one of its modules imports it or names it, as `<name>` or `<name>.rpl`.
-const ON_DEMAND_LIBRARIES: [&str; 19] = [
+const ON_DEMAND_LIBRARIES: [&str; 20] = [
     "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
     "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
-    "nn_aoc",
+    "nn_aoc", "nn_ec",
 ];
 /// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
 const REAL_COREINIT_LIBRARIES: [&str; 10] = [

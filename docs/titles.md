@@ -20,7 +20,7 @@ surveys and fixes recorded in the project's task list and GitHub issues, last up
 | New Super Mario Bros. U | `0005000010101D00` | Works | Boots. No faults are recorded in the task list |
 | Pikmin 3 | `000500001012BD00` | Works | Tested with Update and DLC installed: creates save data and renders the intro cutscene cleanly at ~30 FPS. Gameplay past the intro not yet tested |
 | The Legend of Zelda: The Wind Waker HD | `0005000010143500` | Partial | Creates save data and renders Controller Selection cleanly at ~30 FPS. Scripted A presses did not advance past it, and the renderer logs repeated ~8 MB `reload_incompatible` CPU readbacks (#124) |
-| Minecraft: Wii U Edition | `00050000101D9D00` | Broken | Tested with Update and DLC installed: panics at startup in `OSDynLoad_Acquire` (`__OSDynLoad_gTLSHeader not initialized`, #123) |
+| Minecraft: Wii U Edition | `00050000101D9D00` | Works | Tested with Update and DLC installed: reaches the main menu, creates a new world and renders it at 60 FPS. Longer play, saving and online play not yet tested |
 | BIT.TRIP Presents... Runner2 | `000500001011AF00` | Unchecked | Requires a valid signed ticket in `slc/rights` |
 
 ## System titles
