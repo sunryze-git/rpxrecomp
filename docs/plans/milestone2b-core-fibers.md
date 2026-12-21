@@ -122,10 +122,7 @@ verified both compiler groups ended and limited the last host build to four jobs
 
 ## Later
 
-- Before flipping `RECOMP_FIBERS` on by default: run a pthread vs fiber rendered
-  screenshot comparison (`shot_diff`) and a 50+ launch shutdown soak across both
-  modes (the two-phase `running_carriers`/`carriers` exit barrier now prevents a
-  non-last carrier from releasing its TLS while another carrier still runs a
-  migrating fiber).
+- Default-on promotion gates completed in `docs/plans/fibers-default.md`
+  (Linux x86-64 now enables fibers by default; `RECOMP_FIBERS=0` opts out).
 - Check synchronous FSA stalls with a trace that attributes lock hold time.
 - Exercise active CET and non-Linux fallback on matching hosts.

@@ -248,7 +248,7 @@ static_assert(sizeof(jmp_buf) >= 70);
 
 bool fibers_enabled() {
     const char *mode = getenv("RECOMP_FIBERS");
-    if (!mode || strcmp(mode, "1")) return false;
+    if (mode && strcmp(mode, "0") == 0) return false;
     unsigned long features = 0;
     // ARCH_SHSTK_STATUS. Older kernels without shadow stacks return EINVAL.
     if (::syscall(SYS_arch_prctl, 0x5005, &features) != 0) return errno == EINVAL;

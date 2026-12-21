@@ -395,8 +395,22 @@ int main() {
     bool ended = test_exited_process_vehicles(process, before);
     if (!reused || !freed || !ended) return 1;
 #ifdef PPC_FIBERS
+    setenv("RECOMP_FIBERS", "0", 1);
+    assert(!fibers_enabled());
+    {
+        Process opt_out;
+        ProcessScope opt_scope(&opt_out);
+        sched_enter();
+        start_carriers(g_cores.of(opt_out));
+        assert(g_cores.of(opt_out).carriers == 0);
+        sched_leave();
+    }
+    unsetenv("RECOMP_FIBERS");
+    bool default_on = fibers_enabled();
     setenv("RECOMP_FIBERS", "1", 1);
-    if (fibers_enabled()) {
+    assert(fibers_enabled() == default_on);
+    unsetenv("RECOMP_FIBERS");
+    if (default_on) {
         Process first, second;
         guest_set_paused(true);
         std::thread a(stress_carriers, std::ref(first)), b(stress_carriers, std::ref(second));
