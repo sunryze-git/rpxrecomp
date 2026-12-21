@@ -1,4 +1,4 @@
-//! Static recompiler from Wii U RPX executables to C.
+//! Static recompiler for Wii U RPX/RPL executables (C and LLVM IR) and IOSU ARM firmware.
 
 use rpxrecomp::{
     analysis, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx, run_make, title,
@@ -9,11 +9,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--mods-dir <dir> ...] [--storage <dir>] [--system-libs <dir>] [--no-build] [--nand] [--clean]
+const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--mods-dir <dir> ...] [--storage <dir>] [--no-build] [--nand] [--clean]
        rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
-options for both: [--runtime <dir>] [--trace-pc] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
+options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
-       rpxrecomp nand init | migrate | verify | upgrade
+       rpxrecomp nand init | install | migrate | verify | upgrade
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
@@ -637,7 +637,9 @@ fn recompile_title(
         None if options.real_gx2 => {
             return Err("--gx2 real needs the OS title or --system-libs".into());
         }
-        None if coreinit.is_some() => return Err("--coreinit needs the OS title".into()),
+        None if coreinit.is_some() => {
+            return Err("--coreinit needs the OS title or --system-libs".into());
+        }
         None => {
             println!("warning: no OS title found, so its system libraries will not be recompiled")
         }

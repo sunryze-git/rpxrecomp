@@ -314,6 +314,7 @@ A value of **set** means any value turns the variable on, `0` included.
 | `RECOMP_VK_PUSH_DESCRIPTORS` | `0`, `1` | `0` forces packed bindless texture slots in push constants. `1` requests Vulkan push descriptors when supported. Unset defaults to packed slots on RADV and Turnip and push descriptors on other drivers ([graphics](graphics.md)) |
 | `RECOMP_VK_PUSH_REGISTERS` | `0`, `1` | `0` reads direct shader register addresses from stage data. `1` (the default) uses push constants whenever packed texture slots leave those fields free ([graphics](graphics.md)) |
 | `RECOMP_VK_HIDE` | list | Extensions, features and `Vulkan1.3` for device selection to treat as absent, to test the fallbacks ([requirements](graphics.md#testing-the-fallbacks)) |
+| `RECOMP_VK_DISABLE_COMPATIBLE_VIEWS` | `1` | Disable `VK_KHR_image_format_list` / mutable format-compatible image views |
 | `VK_DRIVER_FILES` | file | Select the Vulkan ICD manifest for the host |
 
 ### Scripted input
@@ -346,6 +347,7 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 | `RECOMP_COLD_BOOT` | `1` | Tell root the console was powered on (cold boot) rather than restarted (warm boot, the default). Root draws its splash either way |
 | `RECOMP_FRAME_CLOCK` | `1`, or a Unix time `>= 946684800` | Start guest calendar time at a fixed RTC epoch (`2026-01-01 12:00:00 UTC` by default) and advance guest time from the rendered frame count at 60 Hz instead of wall time. Slower boots and shader compiles then reach each capture frame at the same guest time. Also defaults `RECOMP_LOAD_DELAY` to `0` unless set explicitly |
 | `RECOMP_FIBERS` | `0`, `1` | Run recompiled-coreinit guest contexts as stackful SysV continuations on three permanent carrier threads on Linux x86-64 (default on; disabled automatically when a hardware shadow stack is active). Set `0` to fall back to one host pthread per context vehicle |
+| `RECOMP_WAIT_TIMES` | set | Log HLE thread wait/sleep durations in `runtime/threads.cpp` |
 
 ### IOSU
 

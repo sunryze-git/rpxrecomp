@@ -24,7 +24,7 @@ pub const USAGE: &str = "usage: rpxrecomp nand init --from <dumps> [<nand>]
        rpxrecomp nand install <title-dir> [<nand>]
        rpxrecomp nand migrate <bundles-dir> [<nand>]
        rpxrecomp nand verify [<nand>]
-       rpxrecomp nand upgrade [<nand>]
+       rpxrecomp nand upgrade [--from <dumps>] [<nand>]
 <nand> defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand";
 
 /// Layout 1 kept the OS title on the MLC and had no `slccmpt`.

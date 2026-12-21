@@ -1,5 +1,5 @@
 # Builds the host program, $(HOST)/cafe, that runs recompiled programs: cafe <bundle directory or
-# .so>. Run by each bundle's Makefile (recomp.mk), or alone: make -f recomp/runtime/host.mk
+# .so>. Run by each bundle's Makefile (recomp.mk), or alone: make -f runtime/host.mk
 # With a MinGW CXX (scripts/windows.sh) it builds $(HOST)/cafe.exe for Windows.
 CXX ?= c++
 RUNTIME ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))

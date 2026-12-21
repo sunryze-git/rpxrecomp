@@ -1,9 +1,7 @@
 build/
 target/
 
-# Local worktrees and per-machine settings
-/.claude/worktrees/
-/.claude/settings.local.json
+# Local worktrees
 /.worktrees/
 
 # Local console inputs and generated bundles

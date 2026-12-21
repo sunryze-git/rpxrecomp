@@ -1,4 +1,4 @@
-//! C source generation for an analyzed program.
+//! C and LLVM IR source generation for an analyzed program.
 
 use crate::analysis::{Function, Program};
 use crate::output::Output;

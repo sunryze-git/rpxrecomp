@@ -152,12 +152,12 @@ read at start, and Cafe offers a restart. The settings are stored in `~/.config/
 | Section | Holds |
 |---|---|
 | Display | Fullscreen, where the GamePad screen goes (beside the TV, hidden or in its own window), and the picture's scaling filter, anti-aliasing, sharpening, brightness, contrast and saturation ([graphics](graphics.md#output-scaling)) |
-| Graphics | Internal resolution, anisotropic filtering, vsync and the [performance overlay](#performance-overlay) |
+| Graphics | Renderer mode, internal resolution, anisotropic filtering, vsync, the [performance overlay](#performance-overlay), and shader hacks ([graphics](graphics.md#hacks)) |
 | Audio | Volumes, muting and the [output choices](#audio) |
 | Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
 | Appearance | The menu's theme, corners, transparency and blur, and whether the guest pauses while the menu is open |
 | Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
-| Advanced | Compatibility mode, shader waiting, GPU texture conversion, unsigned titles, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
 ## Performance overlay
 
