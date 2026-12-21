@@ -99,17 +99,9 @@ bool valid_recipe(const WarmPipelineRecipe &recipe) {
 }
 
 PipelineArchive::PipelineArchive(const Device &device, uint64_t title) {
-    std::filesystem::path base;
-    if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) base = override_dir;
-    else if (std::string cache = platform::user_directory(platform::UserDirectory::Cache); !cache.empty())
-        base = std::filesystem::path(cache)/"rpxrecomp"/"latte";
+    std::filesystem::path base = latte_cache_directory();
     if (base.empty()) return;
-    std::string id;
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : device.properties.pipelineCacheUUID) {
-        id += hex[byte >> 4];
-        id += hex[byte & 15];
-    }
+    std::string id = pipeline_cache_uuid_hex(device.properties);
     id += "-" + std::to_string(device.properties.vendorID) + "-" + std::to_string(device.properties.deviceID);
     id += "-" GX2_EMITTER_ID;
     id += device.fast_pipeline_link ? "-gpl" : "-mono";

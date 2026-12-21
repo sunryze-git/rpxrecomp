@@ -311,20 +311,11 @@ struct Candidate {
 };
 
 std::filesystem::path resolve_pipeline_cache_path(const VkPhysicalDeviceProperties &properties) {
-    std::filesystem::path base;
-    if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) base = override_dir;
-    else if (std::string cache = platform::user_directory(platform::UserDirectory::Cache); !cache.empty())
-        base = std::filesystem::path(cache) / "rpxrecomp" / "latte";
+    std::filesystem::path base = latte_cache_directory();
     if (base.empty()) return {};
-    std::string id;
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : properties.pipelineCacheUUID) {
-        id += hex[byte >> 4];
-        id += hex[byte & 15];
-    }
     char suffix[32];
     std::snprintf(suffix, sizeof(suffix), "-%04x-%04x.vkcache", properties.vendorID, properties.deviceID);
-    return base / "vulkan" / (id + suffix);
+    return base / "vulkan" / (pipeline_cache_uuid_hex(properties) + suffix);
 }
 
 uint64_t hash_cache_bytes(const std::vector<uint8_t> &bytes) {
@@ -641,7 +632,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             extensions.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
             depth_range_unrestricted = true;
         }
-        compatible_views = !std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
+        const char *disable_compatible = std::getenv("RECOMP_VK_DISABLE_COMPATIBLE_VIEWS");
+        compatible_views = !(disable_compatible && std::strcmp(disable_compatible, "1") == 0);
         enabled.textureCompressionBC = available_features.textureCompressionBC;
         enabled.imageCubeArray = available_features.imageCubeArray;
         enabled.depthClamp = available_features.depthClamp;
@@ -711,7 +703,8 @@ Device::Device(SDL_Window *window, Options options, Diagnostics &diagnostics) : 
             fast_pipeline_link = true;
             independent_interpolation = selected.gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration;
         }
-        const bool allow_eds3 = !std::getenv("RECOMP_VK_DISABLE_EDS3");
+        const char *disable_eds3 = std::getenv("RECOMP_VK_DISABLE_EDS3");
+        const bool allow_eds3 = !(disable_eds3 && std::strcmp(disable_eds3, "1") == 0);
         if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             eds3_features.extendedDynamicState3AlphaToCoverageEnable = selected.eds.extendedDynamicState3AlphaToCoverageEnable;
             eds3_features.extendedDynamicState3SampleMask = selected.eds.extendedDynamicState3SampleMask;
@@ -1115,6 +1108,23 @@ uint64_t Device::completed() const {
     uint64_t value;
     check(vkGetSemaphoreCounterValue(handle, timeline, &value), "read queue timeline");
     return value;
+}
+
+std::filesystem::path latte_cache_directory() {
+    if (const char *override_dir = std::getenv("RECOMP_LATTE_CACHE_DIR")) return override_dir;
+    if (std::string cache = platform::user_directory(platform::UserDirectory::Cache); !cache.empty())
+        return std::filesystem::path(cache) / "rpxrecomp" / "latte";
+    return {};
+}
+
+std::string pipeline_cache_uuid_hex(const VkPhysicalDeviceProperties &properties) {
+    std::string id;
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : properties.pipelineCacheUUID) {
+        id += hex[byte >> 4];
+        id += hex[byte & 15];
+    }
+    return id;
 }
 
 } // namespace gx2::vk

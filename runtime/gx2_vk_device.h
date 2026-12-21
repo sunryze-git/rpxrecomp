@@ -268,4 +268,7 @@ public:
     VkResult idle() noexcept;
 };
 
+std::filesystem::path latte_cache_directory();
+std::string pipeline_cache_uuid_hex(const VkPhysicalDeviceProperties &properties);
+
 } // namespace gx2::vk
