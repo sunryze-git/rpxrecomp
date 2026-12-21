@@ -22,6 +22,10 @@ def run(mode, env):
 
 run("prewarm-disabled", dict(os.environ, RECOMP_LATTE_CACHE_DIR="", RECOMP_VK_VALIDATION="1"))
 
+with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
+    run("prewarm-priority", dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir,
+                                 RECOMP_VK_VALIDATION="1", RECOMP_VK_DISABLE_OPTIONAL="1"))
+
 for emitter in (None, "shaderc", "direct"):
     with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
         env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1",

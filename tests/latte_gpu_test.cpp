@@ -45,6 +45,7 @@ long long profile_ns(ProfileClock::time_point start) {
 }
 #ifdef GX2_TEST_WRAP_PIPELINE
 #include <condition_variable>
+#include <optional>
 #include <utility>
 #include <shaderc/shaderc.h>
 
@@ -52,6 +53,12 @@ namespace {
 std::mutex pipeline_mutex;
 std::condition_variable pipeline_ready;
 bool hold_pipeline{}, entered_pipeline{};
+struct PrewarmOrder {
+    const unsigned workers = std::clamp(std::thread::hardware_concurrency()/2,2u,6u);
+    unsigned started{};
+    bool resume{};
+};
+std::optional<PrewarmOrder> prewarm_order;
 bool hold_optimization{}, entered_optimization{};
 VkShaderStageFlags compiling_stages{};
 const void *first_stage_rendering{};
@@ -305,6 +312,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDev
     }
     {
         std::unique_lock lock(pipeline_mutex);
+        if (prewarm_order) {
+            // With monolithic pipelines each worker makes exactly one call per recipe.
+            // Let one worker finish, then check what it picked before releasing the rest.
+            auto &order = *prewarm_order;
+            const unsigned n = ++order.started;
+            pipeline_ready.notify_all();
+            if (n <= order.workers) {
+                assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[&] {
+                    return order.started > order.workers || (n == 1 && order.resume);
+                }));
+            } else if (n == order.workers + 1) {
+                assert(info->pMultisampleState && !info->pMultisampleState->pSampleMask);
+            }
+        }
         if (hold_optimization && (info->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) && info->stageCount) {
             const auto *library = static_cast<const VkGraphicsPipelineLibraryCreateInfoEXT *>(info->pNext);
             assert(library->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
@@ -9843,6 +9864,64 @@ void pipeline_archive_sharing(gx2::vk::Device &device) {
     assert(raster.take_counts().cached == 2 && base_pipelines_created == before + 3);
 }
 
+void prewarm_priority() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    assert(!device.fast_pipeline_link);
+    constexpr uint32_t title = 7;
+    PipelineArchive file(device,title);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    auto pixel_shader = [](unsigned channel) {
+        gpu_word(ps,0);
+        gpu_word(ps+4,(0x28u<<23) | (1u<<21) | 4 | (4<<3) | (4<<6) | (5<<9) | (1u<<(3*channel)));
+    };
+    {
+        Recorder rec(device);
+        Resources resources(device,rec);
+        Raster raster(device,rec,resources,title);
+        pixel_shader(0);
+        raster.draw(state,4,3,0,0,0,1);
+        raster.flush();
+        rec.finish(true);
+    }
+    const auto seed = file.load();
+    assert(seed.size() == 1 && seed.front().key.state.sample_mask == ~0u);
+    // Only the last recipe and the new shader use the default sample mask.
+    std::vector<WarmPipelineRecipe> recipes(12,seed.front());
+    for (unsigned i = 0; i + 1 < recipes.size(); ++i) recipes[i].key.state.sample_mask = i;
+    file.store(recipes);
+    for (unsigned channel : {0u,1u}) {
+        auto &order = prewarm_order.emplace();
+        {
+            Recorder rec(device);
+            Resources resources(device,rec);
+            Raster raster(device,rec,resources,title);
+            {
+                std::unique_lock lock(pipeline_mutex);
+                assert(pipeline_ready.wait_for(lock,std::chrono::seconds(15),[&] {
+                    return order.started == order.workers;
+                }));
+            }
+            pixel_shader(channel);
+            raster.draw(state,4,3,0,0,0,1);
+            {
+                std::lock_guard lock(pipeline_mutex);
+                order.resume = true;
+            }
+            pipeline_ready.notify_all();
+            raster.flush();
+            const auto counts = raster.take_counts();
+            assert(counts.cached == 1-channel && counts.stages == channel && counts.deferred == 1);
+            std::array<uint8_t,4> expected{0,0,0,255};
+            expected[channel] = 255;
+            expect_rgba(rec.readback(resources.drawn_color(state.color_buffers[0].surface)),expected);
+        }
+        assert(order.started == recipes.size()+channel);
+        prewarm_order.reset();
+    }
+}
+
 void startup_precompile(latte::Processor &cp, bool warm) {
     static const RecompBundle bundle{};
     current_process().bundle = &bundle;
@@ -17367,6 +17446,7 @@ int main(int argc, char **argv) {
     }
     bool async = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "async-full") ||
                              !strcmp(argv[1],"prewarm-seed") || !strcmp(argv[1],"prewarm-hit") ||
+                             !strcmp(argv[1],"prewarm-priority") ||
                              !strcmp(argv[1],"async-shader-failure") || !strcmp(argv[1],"offset-target-readback"));
     bool icon_test = argc == 2 && (!strcmp(argv[1], "async") || !strcmp(argv[1], "sync-icon"));
     if (async) unsetenv("RECOMP_LATTE_SYNC_SHADERS");
@@ -17619,6 +17699,7 @@ int main(int argc, char **argv) {
                 renderer.prepare_startup();
             }
             else if (name == "prewarm-seed" || name == "prewarm-hit") startup_precompile(cp,name == "prewarm-hit");
+            else if (name == "prewarm-priority") prewarm_priority();
             else if (name == "occlusion-reset") occlusion_reset(cp);
             else if (name == "occlusion-unavailable") occlusion_unavailable(cp);
             else if (name == "pending-shutdown-write" || name == "shutdown-owner") pending_shutdown_write();

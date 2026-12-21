@@ -189,10 +189,12 @@ inline bool same_pipeline_state(const PipelineState &a, const PipelineState &b, 
 }
 
 class Compiler {
+    using Task = std::function<void()>;
     struct Pool {
         std::mutex lock;
         std::condition_variable ready;
-        std::deque<std::function<void()>> queue;
+        std::deque<Task> queue;
+        std::map<size_t,Task> prewarms;
         bool stopping{};
         std::vector<std::thread> workers;
         explicit Pool(unsigned count) {
@@ -201,10 +203,15 @@ class Compiler {
                 workers.emplace_back([this] {
                     std::unique_lock guard(lock);
                     for (;;) {
-                        ready.wait(guard, [&] { return !queue.empty() || stopping; });
-                        if (queue.empty()) return;
-                        auto task = std::move(queue.front());
-                        queue.pop_front();
+                        ready.wait(guard, [&] { return !queue.empty() || !prewarms.empty() || stopping; });
+                        Task task;
+                        if (!queue.empty()) {
+                            task = std::move(queue.front());
+                            queue.pop_front();
+                        } else {
+                            if (prewarms.empty()) return;
+                            task = std::move(prewarms.extract(prewarms.begin()).mapped());
+                        }
                         guard.unlock();
                         task();
                         guard.lock();
@@ -225,6 +232,7 @@ class Compiler {
     // Fast jobs can enqueue optimized links and cache saves until the last worker joins.
     Pool bg_pool;
     Pool fast_pool;
+    size_t next_prewarm{};
 public:
     Compiler()
         : bg_pool(std::thread::hardware_concurrency() >= 8 ? 2u : 1u),
@@ -232,6 +240,22 @@ public:
 
     void post(std::function<void()> fn, bool background = false) {
         (background ? bg_pool : fast_pool).post(std::move(fn));
+    }
+    // Increasing tickets keep archive order and let a draw claim a queued build.
+    size_t prewarm(Task fn) {
+        std::unique_lock guard(fast_pool.lock);
+        const auto id = ++next_prewarm;
+        fast_pool.prewarms.emplace(id,std::move(fn));
+        guard.unlock();
+        fast_pool.ready.notify_one();
+        return id;
+    }
+    void promote(size_t id) {
+        std::lock_guard guard(fast_pool.lock);
+        auto it = fast_pool.prewarms.find(id);
+        if (it == fast_pool.prewarms.end()) return; // A worker has already claimed it.
+        fast_pool.queue.emplace_back(std::move(it->second));
+        fast_pool.prewarms.erase(it);
     }
     void parallel(std::function<void()> vertex, std::function<void()> fragment) {
         // A worker must never wait for work still queued on its own pool.
@@ -400,6 +424,12 @@ struct WarmArchive {
     struct Result {
         Future future;
         bool requested{};
+        size_t prewarm_id{};
+        Future request(Compiler &compiler) {
+            if (prewarm_id) compiler.promote(std::exchange(prewarm_id,0));
+            requested = true;
+            return future;
+        }
     };
     using Results = std::map<WarmPipelineKey,Result>;
     Results ready;
@@ -444,7 +474,9 @@ struct WarmArchive {
     }
     void complete(const WarmPipelineKey &key, PipelinePromise &promise, std::shared_ptr<PipelineChoice> choice) {
         std::lock_guard guard(lock);
-        completed.push_back(ready.find(key));
+        auto it = ready.find(key);
+        it->second.prewarm_id = 0;
+        completed.push_back(it);
         promise.set_value(std::move(choice));
         // A program retains its requested pipeline, even when it finishes after the next prewarm.
         if (completed.size() > completed_limit) {
@@ -1882,12 +1914,11 @@ struct Raster::Impl {
         while (!pending_prewarm.empty()) {
             const auto &recipe = pending_prewarm.front();
             auto promise = std::make_shared<PipelinePromise>();
-            {
-                std::lock_guard guard(archive.lock);
-                pending_prewarm = pending_prewarm.subspan(1);
-                if (!archive.ready.try_emplace(recipe.key,promise->get_future().share(),false).second) continue;
-            }
-            compiler.post([this,&recipe,promise=std::move(promise)] {
+            std::lock_guard guard(archive.lock);
+            pending_prewarm = pending_prewarm.subspan(1);
+            auto [it,inserted] = archive.ready.try_emplace(recipe.key,promise->get_future().share(),false);
+            if (!inserted) continue;
+            it->second.prewarm_id = compiler.prewarm([this,&recipe,promise=std::move(promise)] {
                 try {
                     auto choice = build_pipeline(recipe.key.state,recipe.vertex,recipe.fragment);
                     archive.complete(recipe.key,*promise,std::move(choice));
@@ -2059,8 +2090,7 @@ struct Raster::Impl {
             std::lock_guard lock(archive.lock);
             if (auto found = archive.ready.find(*key); found != archive.ready.end()) {
                 slot.from_archive = true;
-                found->second.requested = true;
-                return found->second.future;
+                return found->second.request(compiler);
             }
             if (auto future = archive.live(*key)) {
                 slot.from_archive = true;
@@ -2076,8 +2106,7 @@ struct Raster::Impl {
             auto [it,inserted] = archive.ready.try_emplace(*key,pipe_future,true);
             if (!inserted) {
                 slot.from_archive = true;
-                it->second.requested = true;
-                return it->second.future;
+                return it->second.request(compiler);
             }
         }
         auto remaining = std::make_shared<std::atomic<int>>(2);

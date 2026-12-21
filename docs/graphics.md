@@ -472,6 +472,9 @@ The bars show the order of events. Their lengths are illustrative.
   creates the driver pipeline cache. If the device is already open or the archive key changes,
   the renderer loads the matching archive during GX2 initialization.
 - The renderer starts precompiling cached pipeline recipes during GX2 initialization.
+- Workers take shaders and pipelines requested by draws before starting another cached recipe.
+  If a draw needs a queued recipe, the worker builds it once and the draw uses that result.
+  Work already running in the driver can still delay the draw.
 - For larger archives it queues more recipes as the title requests pipelines, so early results stay
   available.
 - The cache is keyed by title, Vulkan device and emitter version.
