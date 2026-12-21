@@ -6,7 +6,7 @@
 int main() {
     QTemporaryDir config;
     if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
-    struct State { double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1, saturation = -1; } state;
+    struct State { double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1, saturation = -1; int restarts = 0; QString restoring; } state;
     CafeUiHost host{};
     host.user = &state;
     host.setting = [](void *user, const char *name, double value) {
@@ -18,6 +18,15 @@ int main() {
         else if (!std::strcmp(name, "audio.resampler")) s.resampler = value;
         else if (!std::strcmp(name, "audio.routing")) s.routing = value;
         else if (!std::strcmp(name, "saturation")) s.saturation = value;
+    };
+    // A restart that works never returns, so this stub stands for one that failed. It records the
+    // request the next start would have read.
+    host.restart = [](void *user) {
+        auto &s = *static_cast<State *>(user);
+        ++s.restarts;
+        QSettings saved("cafe", "cafe");
+        s.restoring = saved.value("restore/tab").toString() + "|" + saved.value("restore/title").toString() + "|" +
+                      saved.value("restore/launch").toString() + "|" + saved.value("restore/launchName").toString();
     };
     Preferences::setHost(&host);
     {
@@ -90,6 +99,39 @@ int main() {
         assert(prefs.restartNeeded());
         prefs.set("theme", 4);
         assert(!prefs.restartNeeded());
+    }
+
+    // A restart keeps the place and the title to launch for the next start only.
+    {
+        Preferences prefs;
+        assert(prefs.restored().isEmpty());
+        prefs.setPlace(2, "0005000010101234");
+        prefs.restart("0005000010105678", "Some Game");
+        assert(state.restarts == 1 && state.restoring == "2|0005000010101234|0005000010105678|Some Game");
+        // The restart failed, so the request is gone and a later start restores nothing.
+        assert(QSettings("cafe", "cafe").childGroups().indexOf("restore") < 0);
+        prefs.setPlace(1, "");
+        prefs.restart();
+        assert(state.restarts == 2 && state.restoring == "1|||");
+    }
+    {
+        QSettings saved("cafe", "cafe");
+        saved.setValue("restore/tab", 2);
+        saved.setValue("restore/title", "0005000010101234");
+        saved.setValue("restore/launch", "0005000010105678");
+        saved.setValue("restore/launchName", "Some Game");
+    }
+    {
+        Preferences prefs;
+        const QVariantMap restored = prefs.restored();
+        assert(restored["tab"].typeId() == QMetaType::Int && restored["tab"].toInt() == 2);
+        assert(restored["title"].toString() == "0005000010101234");
+        assert(restored["launch"].toString() == "0005000010105678" && restored["launchName"].toString() == "Some Game");
+        assert(QSettings("cafe", "cafe").childGroups().indexOf("restore") < 0);
+    }
+    {
+        Preferences prefs;
+        assert(prefs.restored().isEmpty());
     }
 
     state = {};

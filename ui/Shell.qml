@@ -29,8 +29,13 @@ Item {
 
     QtObject {
         id: nav
-        property int current: 0
+        property int current: Preferences.restored.tab ?? 0
+        onCurrentChanged: shell.savePlace()
     }
+    // The title the Library selects when it opens, and the one it last selected.
+    property string selectedId: Preferences.restored.title ?? ""
+    function savePlace() { Preferences.setPlace(nav.current, selectedId) }
+    onSelectedIdChanged: savePlace()
 
     // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
     // tabs and then closes the menu, and L and R change tabs.
@@ -190,7 +195,7 @@ Item {
                 width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
                 elide: Text.ElideRight
                 text: shell.running ? shell.runningTitle || "Running"
-                    : shell.restartNeeded ? "Restart to apply"
+                    : shell.restartNeeded ? NandStore.restartNeeded ? "Restart to use the new build" : "Restart to apply settings"
                     : NandStore.exists ? "NAND ready" : "No NAND"
                 color: Theme.muted
                 font.pixelSize: Theme.tBody
@@ -331,6 +336,11 @@ Item {
     Component {
         id: library
         Library {
+            initialId: shell.selectedId
+            // The page selects its first title before it reads initialId. A filter that matches nothing
+            // keeps the last selection.
+            onCurrentIdChanged: if (selectionReady && currentId.length > 0) shell.selectedId = currentId
+            onSelectionReadyChanged: if (currentId.length > 0) shell.selectedId = currentId
             running: shell.running
             runningId: shell.runningId
             runningTitle: shell.runningTitle

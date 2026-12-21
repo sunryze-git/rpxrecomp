@@ -218,7 +218,7 @@ Column {
         detail: NandStore.built > 0
             ? NandStore.built + (NandStore.built === 1 ? " title built" : " titles built")
             : NandStore.restartNeeded
-                ? "Restart required"
+                ? "Restart to load the system titles"
                 : guide.jobDetail("build", !NandStore.hasDump
                     ? "Needs console dump"
                     : !NandStore.hasFirmware

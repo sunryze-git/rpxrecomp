@@ -26,6 +26,10 @@ class Preferences : public QObject {
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     // The last key or click in the main window came from a controller, so hints name its buttons.
     Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
+    // Where the last run was restarted from: tab, title (the selected title ID), and launch and launchName
+    // (a title to start).
+    // Read once at start, so a normal start restores nothing.
+    Q_PROPERTY(QVariantMap restored READ restored CONSTANT)
 
 public:
     explicit Preferences(QObject *parent = nullptr);
@@ -43,6 +47,7 @@ public:
     bool capturing() const { return capture; }
     bool restartNeeded() const;
     bool controllerInput() const { return controller_input; }
+    QVariantMap restored() const { return restored_place; }
     void reload();
     void setMenuOpen(bool value);
     void setAppActive(bool value);
@@ -58,7 +63,10 @@ public:
     Q_INVOKABLE QString keyName(int key) const;
     // Tells the host every setting again, as when a new runtime starts.
     void resend();
-    Q_INVOKABLE void restart();
+    // Remembers the tab and selected title that a restart returns to.
+    Q_INVOKABLE void setPlace(int tab, const QString &title);
+    // Restarts Cafe. A title ID in launch starts that title, shown as launchName, once Cafe is back.
+    Q_INVOKABLE void restart(const QString &launch = {}, const QString &launchName = {});
 
 signals:
     void changed();
@@ -68,6 +76,8 @@ private:
     void sendVolume();
     void sendPaused();
     QSettings settings;
-    QVariantMap current, started;
+    QVariantMap current, started, restored_place;
+    int place_tab = 0;
+    QString place_title;
     bool menu_open = false, app_active = true, capture = false, controller_input = false;
 };

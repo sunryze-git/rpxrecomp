@@ -9,7 +9,7 @@ SettingRow {
     title: "Restart to apply"
     detail: running ? "Stop the current title before restarting"
           : NandStore.busy ? "Wait for the NAND task to finish"
-          : "Cafe will reopen in the library"
+          : "Cafe will reopen here"
     CafeButton {
         text: "Restart now"
         primary: true

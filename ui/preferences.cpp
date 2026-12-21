@@ -141,6 +141,14 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     settings.remove("discord/discordId");
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
+    if (settings.childGroups().contains("restore")) {
+        // QSettings reads every value back as text.
+        restored_place["tab"] = settings.value("restore/tab").toInt();
+        for (const char *key : {"title", "launch", "launchName"})
+            restored_place[key] = settings.value(QString("restore/") + key).toString();
+        settings.remove("restore");
+        settings.sync();
+    }
     resend();
 }
 
@@ -238,9 +246,21 @@ bool Preferences::restartNeeded() const {
     });
 }
 
-void Preferences::restart() {
+void Preferences::setPlace(int tab, const QString &title) {
+    place_tab = tab;
+    place_title = title;
+}
+
+void Preferences::restart(const QString &launch, const QString &launchName) {
+    settings.setValue("restore/tab", place_tab);
+    settings.setValue("restore/title", place_title);
+    settings.setValue("restore/launch", launch);
+    settings.setValue("restore/launchName", launchName);
     settings.sync();
     host->restart(host->user);
+    // restart returned, so it failed. Remove the request so that a later start doesn't act on it.
+    settings.remove("restore");
+    settings.sync();
 }
 
 void Preferences::setMenuOpen(bool value) {

@@ -17,6 +17,10 @@ Item {
     readonly property bool canResume: running && runningId === currentTitle.titleId
     property bool starting: false
     property int current: 0
+    // The title to select when the page opens. currentId follows the selection once selectionReady.
+    property string initialId
+    readonly property string currentId: currentTitle.titleId
+    property bool selectionReady: false
 
     readonly property int gutter: width < 900 ? Theme.s5 : Theme.s6
     readonly property int inset: height < 540 ? Theme.s4 : Theme.s5
@@ -34,6 +38,13 @@ Item {
     readonly property real row: tile + labelHeight + Theme.s4
 
     Component.onCompleted: {
+        for (let i = 0; initialId.length > 0 && i < titles.rowCount(); ++i) {
+            if (titles.data(titles.index(i, 0), TitleLibrary.IdRole) === initialId) {
+                current = i
+                break
+            }
+        }
+        selectionReady = true
         if (visibleCount > 0) scroller.forceActiveFocus()
         else if (setupScroll.visible) setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)
     }
@@ -53,7 +64,8 @@ Item {
     readonly property bool hasTitles: titles.totalCount > 0
     readonly property int visibleCount: libraryRevision >= 0 ? titles.rowCount() : 0
     onVisibleCountChanged: if (current >= visibleCount) current = Math.max(0, visibleCount - 1)
-    readonly property var currentTitle: ({
+    // libraryRevision: a filter or rescan can put another title at the same index.
+    readonly property var currentTitle: libraryRevision < 0 ? ({}) : ({
         name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
         code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
         detail: titles.data(titles.index(current, 0), TitleLibrary.DetailRole) ?? "",
