@@ -18,6 +18,7 @@
 #include "runtime.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -1415,12 +1416,48 @@ extern "C" void host_IdlePoll(PPCContext *c) {
     if (pump) guest_call(c, links.pump_kernel_messages);
 }
 
+// Describes each module's thread-local block for __tls_get_addr, which copies it for a thread on first
+// use. The recompiler numbers the modules that have one in the same order. The records hold only the
+// fields that __tls_get_addr reads.
+static void publish_tls_modules(PPCContext *c) {
+    constexpr uint32_t kSectionTls = 0x04000000, kModuleTls = 8;
+    constexpr uint32_t kRecordSize = 0x80, kInfo = 0x58;
+    const RecompBundle &bundle = current_bundle();
+    uint32_t count = 0, link = bundle_link_or_zero("ModuleList");
+    if (!link) return; // recompiled before thread-local variables were supported
+    for (uint32_t module = 0; module < bundle.module_count; module++) {
+        uint32_t begin = UINT32_MAX, end = 0;
+        for (uint32_t i = 0; i < bundle.section_count; i++) {
+            const RecompSection &section = bundle.sections[i];
+            if (section.module != module || !(section.flags & kSectionTls) || !section.size) continue;
+            begin = std::min(begin, section.addr);
+            end = std::max(end, section.addr + section.size);
+        }
+        if (!end) continue;
+        uint32_t record = guest_call(c, bundle_link("OSAllocFromSystem"), kRecordSize, 4);
+        if (!record) fatal("no system memory for the thread-local variables of %s", bundle.modules[module].name);
+        std::memset(MEM(record), 0, kRecordSize);
+        uint32_t info = record + kInfo;
+        st32(record + 0x24, info);
+        st32(info + 0x10, kModuleTls);
+        st16(info + 0x14, uint16_t(count++));
+        // The section's own alignment is not in the bundle, but its address has at least that much.
+        st16(info + 0x16, uint16_t(std::min(std::countr_zero(begin), 12)));
+        st32(info + 0x18, begin);
+        st32(info + 0x1C, end - begin);
+        st32(link, record);
+        link = record + 0x54;
+    }
+    st32(bundle_link("TlsHeader"), count);
+}
+
 // 0x0200EBE4, the loader init: coreinit's default heaps, the program's __preinit_user, the
 // libraries' entry points, and the RPX's entry point for coreinit's entry to call (0x0200F27C-
 // 0x0200F2F8).
 extern "C" void host_LoaderInit(PPCContext *c) {
     uint32_t heaps = bundle_link("DefaultHeaps");
     guest_call(c, bundle_link("CoreInitDefaultHeap"), heaps, heaps + 4, heaps + 8);
+    publish_tls_modules(c);
     sched_enter();
     uint32_t preinit = program_export("__preinit_user");
     sched_leave();

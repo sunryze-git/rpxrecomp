@@ -14,7 +14,10 @@ pub const SHT_RPL_IMPORTS: u32 = 0x8000_0002;
 const SHT_RPL_FILEINFO: u32 = 0x8000_0004;
 pub const SHF_ALLOC: u32 = 2;
 pub const SHF_EXECINSTR: u32 = 4;
+const SHF_RPL_TLS: u32 = 0x0400_0000;
 const SHF_RPL_ZLIB: u32 = 0x0800_0000;
+
+const STT_TLS: u8 = 6;
 
 const R_PPC_NONE: u8 = 0;
 const R_PPC_ADDR32: u8 = 1;
@@ -23,6 +26,8 @@ const R_PPC_ADDR16_HI: u8 = 5;
 const R_PPC_ADDR16_HA: u8 = 6;
 const R_PPC_REL24: u8 = 10;
 const R_PPC_REL14: u8 = 11;
+const R_PPC_DTPMOD32: u8 = 68;
+const R_PPC_DTPREL32: u8 = 78;
 const R_PPC_EMB_SDA21: u8 = 109;
 const R_PPC_GHS_REL16_HI: u8 = 252;
 const R_PPC_GHS_REL16_LO: u8 = 253;
@@ -67,6 +72,11 @@ impl Section {
 
     pub fn contains(&self, addr: u32) -> bool {
         addr >= self.addr && addr - self.addr < self.size
+    }
+
+    /// The initial contents of the module's thread-local variables.
+    fn is_tls(&self) -> bool {
+        self.is_loaded() && self.flags & SHF_RPL_TLS != 0
     }
 
     pub fn is_code(&self) -> bool {
@@ -145,6 +155,9 @@ pub struct Rpx {
     pub patch_checksum: u32,
     /// SHA-256 of the original RPX/RPL file bytes, or empty for synthetic in-memory images.
     pub sha256: String,
+    /// The module's number among those with thread-local variables. The runtime counts them in the
+    /// same order.
+    pub tls_index: u32,
     pub skipped_relocs: HashMap<u8, usize>,
 }
 
@@ -215,6 +228,8 @@ struct Symbol {
     value: u32,
     import: Option<usize>,
     undefined: bool,
+    /// The offset of one of the module's own thread-local variables.
+    thread_local: bool,
 }
 
 impl Rpx {
@@ -252,6 +267,10 @@ impl Rpx {
             }
             let kind = be32(file, h + 4);
             let flags = be32(file, h + 8);
+            if kind == SHT_RPL_IMPORTS && flags & SHF_RPL_TLS != 0 {
+                // It would count as a thread-local block of this module's own.
+                return Err(format!("section {i}: importing thread-local variables is not supported"));
+            }
             let offset = be32(file, h + 16) as usize;
             let size = be32(file, h + 20);
             let mut data = Vec::new();
@@ -316,6 +335,7 @@ impl Rpx {
             sdk_version,
             patch_checksum,
             sha256: crate::sha256::bytes(file),
+            tls_index: 0,
             sections,
             imports: Vec::new(),
             import_branches: HashMap::new(),
@@ -381,6 +401,10 @@ impl Rpx {
         }
     }
 
+    pub fn has_tls(&self) -> bool {
+        self.sections.iter().any(Section::is_tls)
+    }
+
     /// Lowest and highest-plus-one addresses of the loaded code, or of the loaded data.
     pub fn extent(&self, code: bool) -> (u32, u32) {
         let mut low = u32::MAX;
@@ -420,7 +444,11 @@ impl Rpx {
             let name_offset = be32(raw, 0) as usize;
             let named = strtab.get(name_offset).is_some_and(|&b| b != 0);
             let undefined = shndx == 0 && named;
-            let value = be32(raw, 4).wrapping_add(shifts.get(shndx).copied().unwrap_or(0));
+            let shift = match kind {
+                STT_TLS => 0, // an offset into the module's thread-local block
+                _ => shifts.get(shndx).copied().unwrap_or(0),
+            };
+            let value = be32(raw, 4).wrapping_add(shift);
             if kind == 2 && self.sections.get(shndx).is_some_and(Section::is_code) {
                 self.functions.push(value);
             }
@@ -455,6 +483,7 @@ impl Rpx {
                 value,
                 import,
                 undefined,
+                thread_local: kind == STT_TLS && self.sections.get(shndx).is_some_and(Section::is_tls),
             });
         }
         self.imports = imports;
@@ -498,7 +527,8 @@ impl Rpx {
                 }
                 let at = (offset - section.addr) as usize;
                 let width = match kind {
-                    R_PPC_ADDR32 | R_PPC_REL24 | R_PPC_REL14 | R_PPC_EMB_SDA21 => 4,
+                    R_PPC_ADDR32 | R_PPC_REL24 | R_PPC_REL14 | R_PPC_EMB_SDA21 | R_PPC_DTPMOD32
+                    | R_PPC_DTPREL32 => 4,
                     R_PPC_ADDR16_LO | R_PPC_ADDR16_HI | R_PPC_ADDR16_HA | R_PPC_GHS_REL16_HI
                     | R_PPC_GHS_REL16_LO => 2,
                     _ => 0,
@@ -519,6 +549,17 @@ impl Rpx {
                         data[at..at + 4].copy_from_slice(&value.to_be_bytes());
                         self.data_pointers.push(value);
                     }
+                    // Another module's variable, or an address, would give a pair for the wrong one.
+                    R_PPC_DTPMOD32 | R_PPC_DTPREL32 if !symbol.thread_local => {
+                        return Err(format!(
+                            "the thread-local reference at {offset:08X} is not to a variable of its own module"
+                        ));
+                    }
+                    // The pair __tls_get_addr takes: the module's number and an offset into its block.
+                    R_PPC_DTPMOD32 => {
+                        data[at..at + 4].copy_from_slice(&self.tls_index.to_be_bytes());
+                    }
+                    R_PPC_DTPREL32 => data[at..at + 4].copy_from_slice(&value.to_be_bytes()),
                     R_PPC_ADDR16_LO => {
                         data[at..at + 2].copy_from_slice(&(value as u16).to_be_bytes());
                         if section.is_code() {
@@ -628,6 +669,7 @@ impl Rpx {
             sdk_version: 0,
             patch_checksum: 0,
             sha256: String::new(),
+            tls_index: 0,
             sections: vec![Section {
                 name: ".text".into(),
                 kind: SHT_PROGBITS,
@@ -725,6 +767,92 @@ mod tests {
             false,
         )?;
         Ok(be32(&rpx.sections[0].data, 0))
+    }
+
+    #[test]
+    fn thread_local_relocations_hold_the_module_number_and_the_block_offset() {
+        let mut rpx = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0, 0]);
+        rpx.tls_index = 3;
+        // A thread-local symbol at offset 0x20, which moving the module must not change.
+        let mut symbols = vec![0u8; 32];
+        symbols[16 + 4..16 + 8].copy_from_slice(&0x20u32.to_be_bytes());
+        symbols[16 + 12] = STT_TLS;
+        symbols[16 + 15] = 1; // the .tdata section
+        let mut relocations = relocation(R_PPC_DTPMOD32, 0x0200_0000);
+        relocations.extend(relocation(R_PPC_DTPREL32, 0x0200_0004));
+        for at in [6, 18] {
+            relocations[at] = 1;
+        }
+        for (name, kind, flags, data) in [
+            (".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_RPL_TLS, vec![0; 0x24]),
+            (".symtab", SHT_SYMTAB, 0, symbols),
+            (".rela", SHT_RELA, 0, relocations),
+        ] {
+            rpx.sections.push(Section {
+                name: name.into(),
+                kind,
+                flags,
+                addr: 0,
+                size: data.len() as u32,
+                data,
+                raw_data: Vec::new(),
+                file_section_index: None,
+                link: 0,
+                info: 0,
+            });
+        }
+        let shifts = rpx
+            .place(Shift {
+                code: 0x10_0000,
+                data: 0x2_0000,
+                tables: 0,
+            })
+            .unwrap();
+        rpx.link(&shifts, &DataExports::new()).unwrap();
+        assert_eq!(rpx.sections[0].data, [0, 0, 0, 3, 0, 0, 0, 0x20]);
+        assert!(rpx.skipped_relocs.is_empty());
+    }
+
+    #[test]
+    fn thread_local_references_only_reach_the_modules_own_variables() {
+        // Imported symbols of two kinds, an undefined one, and the thread-local section itself.
+        for (kind, shndx) in [(STT_TLS, 1u16), (1, 1), (STT_TLS, 0), (3, 5)] {
+            for exported in [false, true] {
+                let mut rpx = Rpx::from_code(0x0200_0000, 0x0200_0000, &[0, 0]);
+                let mut symbols = vec![0u8; 32];
+                symbols[16..20].copy_from_slice(&1u32.to_be_bytes());
+                symbols[16 + 12] = kind;
+                symbols[16 + 14..].copy_from_slice(&shndx.to_be_bytes());
+                let mut relocations = relocation(R_PPC_DTPMOD32, 0x0200_0000);
+                relocations[6] = 1;
+                for (name, kind, flags, link, data) in [
+                    (".dimport_other.rpl", SHT_RPL_IMPORTS, 0, 0, vec![0; 8]),
+                    (".symtab", SHT_SYMTAB, 0, 3, symbols),
+                    (".strtab", 3, 0, 0, b"\0item\0".to_vec()),
+                    (".rela", SHT_RELA, 0, 0, relocations),
+                    (".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_RPL_TLS, 0, vec![0; 8]),
+                ] {
+                    rpx.sections.push(Section {
+                        name: name.into(),
+                        kind,
+                        flags,
+                        addr: 0,
+                        size: data.len() as u32,
+                        data,
+                        raw_data: Vec::new(),
+                        file_section_index: None,
+                        link,
+                        info: 0,
+                    });
+                }
+                let mut exports = DataExports::new();
+                if exported {
+                    exports.insert(("other".into(), "item".into()), 0x1000_0000);
+                }
+                let error = rpx.link(&[0; 6], &exports).unwrap_err();
+                assert!(error.contains("thread-local reference at 02000000"), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -899,6 +1027,22 @@ mod tests {
         file[0x30..0x32].copy_from_slice(&(headers.len() as u16).to_be_bytes());
         file[0x32..0x34].copy_from_slice(&shstrndx.to_be_bytes());
         file
+    }
+
+    #[test]
+    fn thread_local_import_sections_are_refused() {
+        for (flags, refused) in [(SHF_ALLOC, false), (SHF_ALLOC | SHF_RPL_TLS, true)] {
+            let file = elf(
+                &[
+                    (0, SHT_RPL_IMPORTS, flags, 0xC000_0000, &[0; 8], 4),
+                    (0, SHT_RPL_FILEINFO, 0, 0, &[0; 0x60], 4),
+                    (0, SHT_STRTAB, 0, 0, b"\0", 1),
+                ],
+                2,
+            );
+            let error = Rpx::parse(&file).err();
+            assert_eq!(error.is_some_and(|e| e.contains("thread-local")), refused);
+        }
     }
 
     #[test]

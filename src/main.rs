@@ -40,6 +40,7 @@ fn load(
     let mut placed = Placed::default();
     let mut shifts = Vec::new();
     let mut data_exports = rpx::DataExports::new();
+    let mut tls_modules = 0;
     for (index, input) in inputs.iter().enumerate() {
         let mut module = match discovered.remove(input) {
             Some(module) => module,
@@ -64,6 +65,8 @@ fn load(
                 .map_err(|e| format!("{}: {e}", input.display()))?,
         );
         placed.add(&module);
+        module.tls_index = tls_modules;
+        tls_modules += module.has_tls() as u32;
         let bound = |export: &rpx::Export| match coreinit {
             Some(coreinit) if is_coreinit(&name) => coreinit.binds(&export.name),
             _ => true,
@@ -124,6 +127,30 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modules_with_thread_local_variables_are_numbered_in_input_order() {
+        // The size of each module's thread-local section. An empty one does not count.
+        let modules = [None, Some(8), Some(0), None, Some(4), Some(8)];
+        let inputs: Vec<PathBuf> = (0..modules.len()).map(|n| format!("m{n}.rpl").into()).collect();
+        let mut discovered = HashMap::new();
+        for (input, tls) in inputs.iter().zip(modules) {
+            let mut module = rpx::Rpx::from_code(0x0200_0000, 0x0200_0000, &[0]);
+            if let Some(size) = tls {
+                let section = &mut module.sections[0];
+                section.flags = 0x0400_0003;
+                section.size = size;
+                section.data = vec![0; size as usize];
+            }
+            discovered.insert(input.clone(), module);
+        }
+        let loaded = load(&inputs, None, discovered).unwrap();
+        let numbers: Vec<_> = loaded
+            .iter()
+            .map(|(_, module)| module.has_tls().then_some(module.tls_index))
+            .collect();
+        assert_eq!(numbers, [None, Some(0), None, None, Some(1), Some(2)]);
+    }
 
     #[test]
     fn mod_hooks_merge_and_mod_patches_precede_explicit_files() {

@@ -129,7 +129,7 @@ const ALL_LINKS: &[(u32, &str)] = &[
 ];
 /// With `--coreinit all`, coreinit exports the host calls by name: the default heaps' setup for the
 /// loader init, the thread functions behind the host's system threads, and the mutex functions
-/// GX2's swaps wait with.
+/// GX2's swaps wait with. The loader init also allocates its list of modules.
 const ALL_EXPORT_LINKS: &[&str] = &[
     "CoreInitDefaultHeap",
     "MEMSetBaseHeapHandle",
@@ -141,6 +141,7 @@ const ALL_EXPORT_LINKS: &[&str] = &[
     "OSInitMutex",
     "OSLockMutex",
     "OSUnlockMutex",
+    "OSAllocFromSystem",
 ];
 const ALL_DATA_LINKS: &[(u32, &str)] = &[
     // Set at the end of the main core's OS init (0x020036C8); the idle poll checks it.
@@ -150,6 +151,10 @@ const ALL_DATA_LINKS: &[(u32, &str)] = &[
     // The MEM1, foreground and MEM2 default heap handles that CoreInitDefaultHeap and a program's
     // __preinit_user fill in (0x0200EAC8-0x0200EAD8).
     (0x1003_AFD8, "DefaultHeaps"),
+    // __OSDynLoad_gTLSHeader, the number of modules with thread-local variables, and the first of
+    // the loader's module records. __tls_get_addr reads both (0x0200C00C, 0x0200C170).
+    (0x1007_E754, "TlsHeader"),
+    (0x1008_1018, "ModuleList"),
 ];
 
 /// How much of coreinit a program runs recompiled (`--coreinit`).

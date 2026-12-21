@@ -45,8 +45,21 @@ const std::vector<Process *> &processes() {
     return live;
 }
 uint64_t os_ticks() { return 0; }
-uint32_t bundle_link(const char *) { abort(); }
-uint32_t bundle_link_or_zero(const char *) { return 0; }
+static bool links_modules;
+constexpr uint32_t kModuleList = 0x10002000, kTlsHeader = 0x10002004, kAllocate = 0x123C;
+constexpr uint32_t kHeaps = 0x10002010, kPreinit = 0x1240, kNoOp = 0x1244;
+uint32_t bundle_link(const char *name) {
+    assert(links_modules);
+    if (!strcmp(name, "TlsHeader")) return kTlsHeader;
+    if (!strcmp(name, "OSAllocFromSystem")) return kAllocate;
+    if (!strcmp(name, "DefaultHeaps")) return kHeaps;
+    if (!strcmp(name, "CoreInitDefaultHeap") || !strcmp(name, "StaticInit")) return kNoOp;
+    abort();
+}
+uint32_t bundle_link_or_zero(const char *name) { return links_modules && !strcmp(name, "ModuleList") ? kModuleList : 0; }
+uint32_t program_export(const char *) { return kPreinit; }
+void modules_start_static(PPCContext *) {}
+void kernel::register_drivers(PPCContext *) {}
 uint32_t loaded_library_function(const char *, const char *) { abort(); }
 uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
 bool kernel::log_enabled() { return false; }
@@ -72,6 +85,19 @@ static void wait_before_park(PPCContext *c) {
     ppc_interrupt(c, 0);
     assert(delivered == c->r[3]);
 }
+// Fresh system memory is not cleared.
+static void allocate(PPCContext *c) {
+    static uint32_t next = 0x10003000;
+    const uint32_t size = c->r[3], align = c->r[4];
+    assert(std::has_single_bit(align));
+    next = (next + align - 1) & ~(align - 1);
+    std::memset(MEM(next), 0xFF, size);
+    c->r[3] = next;
+    next += size;
+}
+// The program's first code, which can already use its thread-local variables.
+static uint32_t modules_at_preinit;
+static void preinit(PPCContext *) { modules_at_preinit = ld32(kTlsHeader); }
 #ifdef PPC_FIBERS
 static void stress_entry(PPCContext *);
 static void stress_switch(PPCContext *);
@@ -84,6 +110,9 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     if (addr == 0x2008) return stress_schedule;
 #endif
     if (addr == 0x1238) return wait_before_park;
+    if (addr == kAllocate) return allocate;
+    if (addr == kPreinit) return preinit;
+    if (addr == kNoOp) return [](PPCContext *) {};
     assert(addr == 0x1234);
     return signal;
 }
@@ -163,6 +192,55 @@ void test_event_interrupt(Process &process) {
     kernel::wait_event(nullptr, &process);
     sched_leave();
     notifier.join();
+}
+
+// The module records are as coreinit's __tls_get_addr reads them: found by number through the list,
+// with the block's flags, alignment shift, address and size.
+void test_tls_modules(Process &process) {
+    constexpr uint32_t kTls = 0x04000003;
+    const RecompModule modules[] = {{"plain", 0, ""}, {"program", 0, ""}, {"empty", 0, ""}, {"library", 0, ""}};
+    // One module's block can span two sections.
+    const RecompSection sections[] = {
+        {".data", 0, 0x11000000, 0x40, 3, -1, 0x40},   {".tdata", 1, 0x11001008, 0x18, kTls, -1, 0x18},
+        {".tbss", 1, 0x11001020, 0x30, kTls, -1, 0},   {".tdata", 2, 0x11002000, 0, kTls, -1, 0},
+        {".tdata", 3, 0x12000000, 0x10, kTls, -1, 0x10},
+    };
+    RecompBundle bundle{};
+    bundle.modules = modules;
+    bundle.sections = sections;
+    process.bundle = &bundle;
+    PPCContext c{};
+
+    // A program recompiled without the links still starts.
+    bundle.module_count = std::size(modules);
+    bundle.section_count = std::size(sections);
+    publish_tls_modules(&c);
+    links_modules = true;
+
+    // Without thread-local variables coreinit's empty list stays as it is.
+    bundle.module_count = bundle.section_count = 1;
+    st32(kTlsHeader, 7);
+    publish_tls_modules(&c);
+    assert(!ld32(kTlsHeader) && !ld32(kModuleList));
+
+    bundle.module_count = std::size(modules);
+    bundle.section_count = std::size(sections);
+    host_LoaderInit(&c);
+    assert(modules_at_preinit == 2);
+    const struct { uint32_t shift, start, size; } expected[] = {{3, 0x11001008, 0x48}, {12, 0x12000000, 0x10}};
+    assert(ld32(kTlsHeader) == std::size(expected));
+    uint32_t record = ld32(kModuleList);
+    for (uint32_t n = 0; n < std::size(expected); n++) {
+        assert(record);
+        const uint32_t info = ld32(record + 0x24);
+        assert(ld32(info + 0x10) & 8 && ld16(info + 0x14) == n);
+        assert(ld16(info + 0x16) == expected[n].shift);
+        assert(ld32(info + 0x18) == expected[n].start && ld32(info + 0x1C) == expected[n].size);
+        record = ld32(record + 0x54);
+    }
+    assert(!record);
+    links_modules = false;
+    process.bundle = nullptr;
 }
 
 int task_count() {
@@ -390,6 +468,7 @@ int main() {
     std::thread([] {}).join();
     int before = task_count();
     test_event_interrupt(process);
+    test_tls_modules(process);
     bool reused = test_exiting_thread_vehicle(process);
     bool freed = test_free_timer_drops_pending(process);
     bool ended = test_exited_process_vehicles(process, before);
