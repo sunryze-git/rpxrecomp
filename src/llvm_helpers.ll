@@ -100,7 +100,7 @@ normal:
 define internal void @ir_store(ptr noalias %c, ptr %mem, i32 %ea, i64 %v, i32 %width, i1 %mapped) alwaysinline {
   %size = lshr i32 %width, 3
   %gather = call i1 @try_gather(i32 %ea, i64 %v, i32 %size)
-  br i1 %gather, label %done, label %ordinary
+  br i1 %gather, label %done, label %ordinary, !prof !0
 ordinary:
   %core = call i32 @ir_core(ptr %c, i32 %ea)
   %addr = select i1 %mapped, i32 %ea, i32 %core

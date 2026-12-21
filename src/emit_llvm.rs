@@ -215,6 +215,7 @@ struct Builder {
     pending_fp: BTreeMap<u32, FpValue>,
     replaced: u64,
     guards: BTreeMap<u32, String>,
+    cold_stores: bool,
     rounded: Option<(String, String)>,
     code: String,
     next: u32,
@@ -1131,7 +1132,7 @@ impl Builder {
             } else {
                 self.value(format!("zext i{width} {bits} to i64"))
             };
-            let path = if stack && update.is_none() {
+            let path = if self.cold_stores || (stack && update.is_none()) {
                 "preserve_allcc void @stack_store"
             } else {
                 "void @ir_store"
@@ -1244,6 +1245,7 @@ pub fn lower(
         return None;
     }
     let mut b = Builder::default();
+    b.cold_stores = !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
     let mut helpers = String::new();
     b.sync(true);
     writeln!(b.code, "  br label %L{entry}").unwrap();
