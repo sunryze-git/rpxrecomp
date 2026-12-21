@@ -42,6 +42,8 @@ class NandStore : public QObject {
     Q_PROPERTY(QString buildBlocked READ buildBlocked NOTIFY changed)
     Q_PROPERTY(QString importBlocked READ importBlocked NOTIFY changed)
     Q_PROPERTY(QString rebuildingId READ rebuildingId NOTIFY changed)
+    // The name of that title, kept like its ID after the build ends.
+    Q_PROPERTY(QString rebuildingName READ rebuildingName NOTIFY changed)
     // The last build replaced a title the running Cafe had loaded, so it needs a restart to use the new build.
     Q_PROPERTY(bool staleBuild READ staleBuild NOTIFY changed)
     // Whether the running command compiles titles (build, rebuild or import), and how far it is.
@@ -91,6 +93,7 @@ public:
     QString buildBlocked() const;
     QString importBlocked() const;
     QString rebuildingId() const { return building; }
+    QString rebuildingName() const { return building_name; }
     bool staleBuild() const { return stale; }
     bool compiling() const;
     bool progressHidden() const { return hidden; }
@@ -150,7 +153,7 @@ private:
              const QString &step = {});
     void buildInstalled(const QString &id, const QString &name);
     void buildTitleBundle(const QString &job, const QString &id, const QString &name, const QString &directory);
-    QString building;
+    QString building, building_name;
     QString saveDirectory(const QString &id) const;
     QString titleDirectory(const QString &id) const;
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;

@@ -253,6 +253,12 @@ Item {
     CompilePopup {
         id: compile
         returnFocus: shell
+        canPlay: !root.running && !session.starting && session.hasLibrary
+        onPlay: (id, name) => {
+            shell.showTitle(id)
+            root.launchedId = id
+            session.launch(id, name)
+        }
         onOpenLogs: shell.openLogs()
         onCopied: toast.show("Copied")
     }

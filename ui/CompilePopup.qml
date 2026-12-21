@@ -8,6 +8,9 @@ Popup {
     id: popup
     signal openLogs
     signal copied
+    signal play(string titleId, string name)
+    // True when no title is running and Cafe has a library, so a title may start now.
+    property bool canPlay: false
     // The outcome of the command that ended while this was open, or empty while one runs.
     property string outcome
     property bool outcomeOk: false
@@ -15,6 +18,12 @@ Popup {
     // Where the focus goes when this closes.
     property Item returnFocus
     readonly property bool done: outcome.length > 0
+    // The game the command added or rebuilt, which can start from here.
+    property string builtId
+    property string builtName
+    // This command replaced a build Cafe had loaded, so the game starts only after a restart.
+    property bool builtStale: false
+    readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0
     readonly property real fraction: NandStore.progressPercent / 100
 
     anchors.centerIn: parent
@@ -28,6 +37,9 @@ Popup {
     onClosed: {
         if (NandStore.compiling) NandStore.hideProgress()
         outcome = ""
+        builtId = ""
+        builtName = ""
+        builtStale = false
         if (returnFocus) returnFocus.forceActiveFocus()
     }
 
@@ -47,7 +59,12 @@ Popup {
             if (popup.canceling) return popup.close()
             popup.outcome = message
             popup.outcomeOk = NandStore.succeeded
-            closeButton.forceActiveFocus()
+            const game = NandStore.lastJob === "import" || NandStore.lastJob === "rebuild"
+            popup.builtId = game ? NandStore.rebuildingId : ""
+            popup.builtName = game ? NandStore.rebuildingName : ""
+            popup.builtStale = game && NandStore.staleBuild
+            const target = popup.playable ? playButton : closeButton
+            target.forceActiveFocus()
         }
     }
 
@@ -164,24 +181,49 @@ Popup {
             width: parent.width
 
             CafeButton {
+                id: playButton
+                visible: popup.playable
+                text: popup.builtStale ? "Restart and play" : "Play"
+                primary: true
+                KeyNavigation.left: closeButton
+                onClicked: {
+                    const id = popup.builtId
+                    const name = popup.builtName || id
+                    if (popup.builtStale) {
+                        Preferences.setPlace(0, id)
+                        Preferences.restart(id, name)
+                        return
+                    }
+                    popup.close()
+                    popup.play(id, name)
+                }
+            }
+            CafeButton {
                 id: closeButton
                 visible: popup.done
                 text: "Close"
-                primary: true
+                primary: !popup.playable
+                KeyNavigation.left: failedLogsButton.visible ? failedLogsButton : null
+                KeyNavigation.right: playButton.visible ? playButton : null
                 onClicked: popup.close()
             }
             CafeButton {
+                id: failedLogsButton
                 visible: popup.done && !popup.outcomeOk
                 text: "Open Logs"
+                KeyNavigation.left: failedCopyButton
+                KeyNavigation.right: closeButton
                 onClicked: {
                     popup.close()
                     popup.openLogs()
                 }
             }
             CafeButton {
+                id: failedCopyButton
                 visible: popup.done && !popup.outcomeOk
                 text: "Copy"
                 quiet: true
+                KeyNavigation.right: failedLogsButton
                 onClicked: {
                     LogModel.copyText(popup.outcome)
                     popup.copied()

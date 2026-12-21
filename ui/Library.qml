@@ -37,13 +37,18 @@ Item {
                                          Math.max(112, Math.floor((availableHeight - Theme.s4) / 2) - labelHeight))
     readonly property real row: tile + labelHeight + Theme.s4
 
-    Component.onCompleted: {
-        for (let i = 0; initialId.length > 0 && i < titles.rowCount(); ++i) {
-            if (titles.data(titles.index(i, 0), TitleLibrary.IdRole) === initialId) {
+    function select(titleId) {
+        for (let i = 0; titleId.length > 0 && i < titles.rowCount(); ++i) {
+            if (titles.data(titles.index(i, 0), TitleLibrary.IdRole) === titleId) {
                 current = i
-                break
+                revealCurrent()
+                return
             }
         }
+    }
+
+    Component.onCompleted: {
+        select(initialId)
         selectionReady = true
         if (visibleCount > 0) scroller.forceActiveFocus()
         else if (setupScroll.visible) setupScroll.nextItemInFocusChain(true)?.forceActiveFocus(Qt.TabFocusReason)

@@ -35,6 +35,12 @@ Item {
     // The title the Library selects when it opens, and the one it last selected.
     property string selectedId: Preferences.restored.title ?? ""
     function savePlace() { Preferences.setPlace(nav.current, selectedId) }
+    // Opens the Library with this title selected.
+    function showTitle(titleId) {
+        selectedId = titleId
+        if (nav.current === 0) pages.item?.select(titleId)
+        else nav.current = 0
+    }
     onSelectedIdChanged: savePlace()
 
     // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
