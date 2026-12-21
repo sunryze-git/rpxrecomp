@@ -263,3 +263,9 @@ void Preferences::setCapturing(bool value) {
     capture = value;
     emit changed();
 }
+
+void Preferences::noteInput(bool controller) {
+    if (controller == controller_input) return;
+    controller_input = controller;
+    emit changed();
+}

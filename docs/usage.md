@@ -67,7 +67,7 @@ The Qt Quick interface is built into `cafe`.
 | Action | Result |
 |---|---|
 | Select a title and press Return or controller A | Boots the system with that title |
-| Escape or Guide during play | Opens the menu |
+| Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop | Returns to the library |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |
 | `CAFE_UI=sdl` | A bare SDL window |

@@ -57,9 +57,9 @@ Column {
         }
     }
     SettingRow {
-        title: "Show Esc reminder at launch"
+        title: "Show the menu hint at launch"
         CafeSwitch {
-            label: "Show Esc reminder at launch"
+            label: "Show the menu hint at launch"
             checked: values.showMenuHint
             onToggled: Preferences.set("showMenuHint", checked)
         }

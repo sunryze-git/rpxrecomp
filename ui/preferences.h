@@ -24,6 +24,8 @@ class Preferences : public QObject {
     Q_PROPERTY(bool capturing READ capturing WRITE setCapturing NOTIFY changed)
     // A setting read only at start differs from the one this run started with, so it waits for a restart.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
+    // The last key or click in the main window came from a controller, so hints name its buttons.
+    Q_PROPERTY(bool controllerInput READ controllerInput NOTIFY changed)
 
 public:
     explicit Preferences(QObject *parent = nullptr);
@@ -40,10 +42,12 @@ public:
     bool appActive() const { return app_active; }
     bool capturing() const { return capture; }
     bool restartNeeded() const;
+    bool controllerInput() const { return controller_input; }
     void reload();
     void setMenuOpen(bool value);
     void setAppActive(bool value);
     void setCapturing(bool value);
+    void noteInput(bool controller);
 
     int integer(const QString &key) const { return current.value(key).toInt(); }
     Q_INVOKABLE void set(const QString &key, const QVariant &value);
@@ -65,5 +69,5 @@ private:
     void sendPaused();
     QSettings settings;
     QVariantMap current, started;
-    bool menu_open = false, app_active = true, capture = false;
+    bool menu_open = false, app_active = true, capture = false, controller_input = false;
 };

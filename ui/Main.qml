@@ -47,7 +47,8 @@ Item {
         menuOpen = !running
         if (running) {
             session.started()
-            if (Preferences.values.showMenuHint) toast.show("Press Esc for the menu")
+            if (Preferences.values.showMenuHint)
+                toast.show(Preferences.controllerInput ? "Press Guide or L3 + R3 for the menu" : "Press Esc for the menu")
         }
     }
     onMenuOpenChanged: if (menuOpen && running) session.refresh()

@@ -35,6 +35,7 @@ QPointer<QQuickView> main_view;
 std::mutex app_lock;
 QCoreApplication *running_app;
 remote::Client *title_client; // under app_lock
+bool controller_key; // main thread, while cafe_ui_key delivers a controller's key
 
 // cafe_ui_quit may come from any thread while the application is being set up or torn down.
 struct AppScope {
@@ -93,6 +94,21 @@ struct QuitWatcher : QObject {
         if (event->type() == QEvent::PlatformSurface && object->isWindowType() &&
             static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
             GuestView::holdQueue();
+        return false;
+    }
+};
+
+// Tells Preferences whether the main window's last key or click came from a controller.
+struct InputWatcher : QObject {
+    Preferences *preferences = nullptr;
+    bool eventFilter(QObject *, QEvent *event) override {
+        switch (event->type()) {
+        case QEvent::KeyPress: preferences->noteInput(controller_key); break;
+        case QEvent::MouseButtonPress:
+        case QEvent::TouchBegin:
+        case QEvent::Wheel: preferences->noteInput(false); break;
+        default: break;
+        }
         return false;
     }
 };
@@ -289,6 +305,9 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     // Follow the main view's first frame, since the hidden GamePad cannot render its own.
     auto *guest = view.rootObject()->findChild<GuestView *>();
     auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    InputWatcher input;
+    input.preferences = preferences;
+    view.installEventFilter(&input);
     const auto show_gamepad = [guest, preferences, &gamepad_view] {
         gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2);
     };
@@ -416,6 +435,8 @@ extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
     QMetaObject::invokeMethod(running_app, [key, down, repeat] {
         if (!main_view) return;
         QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, QString(), repeat);
+        controller_key = true;
         QCoreApplication::sendEvent(main_view, &event);
+        controller_key = false;
     }, Qt::QueuedConnection);
 }

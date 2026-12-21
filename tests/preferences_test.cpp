@@ -70,6 +70,15 @@ int main() {
         prefs.set("transparentMenu", false);
         prefs.set("showMenuHint", false);
         assert(!prefs.restartNeeded());
+        // Hints follow the last input: a controller's key, then the keyboard or mouse again.
+        int notified = 0;
+        QObject::connect(&prefs, &Preferences::changed, [&notified] { ++notified; });
+        assert(!prefs.controllerInput());
+        prefs.noteInput(true);
+        prefs.noteInput(true);
+        assert(prefs.controllerInput() && notified == 1);
+        prefs.noteInput(false);
+        assert(!prefs.controllerInput() && notified == 2 && !prefs.restartNeeded());
         // Frostline is the default theme. Its typeface differs from the others', and Qt Quick keeps the
         // font it started with, so only a change of typeface waits for a restart.
         assert(prefs.integer("theme") == 4 && Preferences::fontFamily(4) == "IBM Plex Sans");
