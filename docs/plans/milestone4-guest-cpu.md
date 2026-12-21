@@ -38,13 +38,60 @@ CPU across guest-hosting threads, including HLE. RECOMP_FRAME_CLOCK changes
 guest time progression. RECOMP_REFRESH_HZ changes the AVM callback period.
 Neither is a measurement of unrestricted instruction throughput.
 
+## Combined result at 7222968f
+
+The final comparison uses one copy per changed cubemap level and bounded
+query batches. The control keeps the partial-clear correctness fix. Both
+variants use the same older ABI 3 host, GPU and input script. Each cell
+shows control / optimized means per frame. The CP column is CPU time on
+the command processor thread. It overlaps GPU execution.
+
+| Requested Hz | Mean draws | CP ms | GPU ms | Submits | Interval ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 | 1035 / 1032 | 5.658 / 5.063 | 1.516 / 1.305 | 13.71 / 5.00 | 16.666 / 16.666 |
+| 240 | 1201 / 1196 | 5.829 / 5.106 | 1.842 / 1.490 | 13.04 / 5.03 | 9.910 / 8.354 |
+| 264 | 1212 / 1210 | 5.874 / 5.110 | 1.897 / 1.530 | 12.31 / 4.97 | 10.491 / 7.675 |
+
+At each rate, alternate 24-frame blocks ABBA then BAAB on a second launch.
+Pair adjacent blocks in frames 2496-3407, omitting the first three frames
+of each block. All 38 pairs per rate met the no-new-shader and 75-draw
+mean difference limits (798 frames per version). CP cost fell in 111 of
+114 pairs and GPU time in all 114. At 240 Hz, intervals longer than 2.5
+refresh periods fell from 286 to 4. At 264 Hz they fell from 600 to 21.
+
+As a sensitivity check, match individual frames within each block pair
+without reuse. Require at most three draws and 64 KiB upload difference
+and equal readback and baseline bytes. At 60, 240 and 264 Hz, the 222, 328
+and 386 pairs gave 9.8%, 12.6% and 12.7% less CP CPU time and 14.0%, 19.5%
+and 19.1% less GPU time. Frames 2208-2495 at the two high rates showed
+only 1-3% less CP CPU time. Compare within each rate. Faster refresh changes
+scene progression and the next refresh boundary can magnify a small gain.
+
+All six runs reached frame 3650 with status zero. Local artifacts include
+final6.patch, bundle6.patch, bundle6.sh, bundle6report.py, bundle6summary.py
+and b6-sensitivity.py. The latter three use the b6 capture directories.
+The temporary runtime sources again match the cached tree byte for byte.
+One optimized frame at 264 Hz read back 3,840 bytes. It had no match
+in the tighter comparison. No selected frame at 60 or 240 Hz read back.
+
+Counter runs wait6-60-a and wait6-240-rev (wait6stats.py) counted ZPASS
+returns to the CP wait loop including retries. Per frame, these fell from
+11.32 to 1.06 and 11.07 to 1.11 respectively. Of the remaining returns,
+1.00 and 0.83 came from the batch limit. A return can be a retry of the same wait.
+
+The ABI 4 host build, core tests, both CPU tracker modes and full Vulkan
+suite passed. The 13-query test used two submissions. The extended
+query-matrix6.cpp passed 4,608 cases with deferred resolvers and NO_WAIT.
+Independent review found no blockers. ABI 4 gameplay remains unverified.
+
 ## Friction
 
 The earlier ABI 4 workload worktree is gone. The cached ABI 3 source snapshot
 has no git metadata, so its exact revision is unknown. A command-count test
 build was interrupted waiting for the benchmark lock. Retrying after the
 measurement completed worked. The standalone query matrix needed ppc.h for
-the test stub's C linkage.
+the test stub's C linkage. The extra polling guard was superseded when
+normal-paced runs exposed lost culling.
 
 ## Later
 
@@ -466,16 +513,15 @@ face.patch, copyparse.py, copycompare.py and faceparse.py for the traces.
 cube4.patch, cube4.mk and cube4-run.sh cover the synthetic comparison.
 bare4.sh and bare4.py use the runtime hunk of cube4.patch on the restored
 cached host, followed by barecompare.py 1 2 for the sensitivity check.
-The original toggle patch depended on trace context, so the clean run used
-the equivalent hunk generated against clean source. All temporary runtime
-patches were reversed and a recursive comparison to the cache was clean.
+The original toggle depended on tracing. The clean run used the same
+condition against the restored source.
 
 The ABI 4 raster binary passed ten strict readback and validation checks
 in cube4-final.sh. The Linux cube-mips fixture also counts vkCmdCopyImage
 calls. It failed on the original renderer and passed with two commands
 for the initial texture and one after redrawing face 5 of level zero.
 
-### Follow-up experiment: ordered occlusion clears
+### Ordered occlusion clears
 
 - [x] Use perfcp1 and cpwork1 to find how often command processing stalls
   on earlier writes. A busy interval averaged 9.28 submissions at a ZPASS
@@ -539,15 +585,12 @@ saved only 0.032 and 0.039 ms per frame (filter1, filterrev1). Combining
 consecutive simple register writes cost 0.056 ms in both launch orders
 (fusion1, fusionrev1). Neither change is in the runtime.
 
-### Initial verification and a rejected compiler experiment
+### Additional experiments
 
-The current ABI 4 host build, test-core, latte_test and latte_tcl_test in
-both tracker modes and the full Vulkan suite passed. The unexpected-warning
-fixture correctly exited 1. The external query-matrix.cpp checked 3,072
-combinations against synchronous samples, including all 16 clear masks,
-duplicates, reversed order, four byte orders, zero and nonzero results,
-three work-assignment modes and a waiting predicate. A second independent
-review found no blocking issues in the partial-clear or progress changes.
+The external query-matrix.cpp checked 3,072 combinations against synchronous
+samples, including all 16 clear masks, duplicates, reversed order, four byte
+orders, zero and nonzero results, three work-assignment modes and a waiting
+predicate. The extended matrix is described above.
 
 For the ABI 3 host on c41a79da, profile six command and renderer modules
 with GCC 16.2 through frame 2430. In two opposite-order comparisons using
@@ -566,8 +609,8 @@ higher-refresh timings were favorable. The kick1 probe found every
 predicated draw in the affected blocks still had a replacement query in
 the unsubmitted queue. NO_WAIT correctly let it draw.
 
-Starting the whole batch at SET_PREDICATION helped too late. In chunk-0-a
-the candidate culled 67 draws per frame versus 122 originally. The first
+Starting the whole batch at SET_PREDICATION left many draws uncullable.
+In chunk-0-a only 67 draws were culled versus 122 originally. The first
 non-query draw came at the same point (early1). Sending groups of four
 without waiting recovered only 78 versus 135 (chunk-4-rev).
 
@@ -575,8 +618,8 @@ Use the normal clear hazard path after eight pending GPU query ends.
 When a NO_WAIT predicate is enabled, submit any remaining GPU query ends
 without waiting. The CPU test first failed because neither of two draws
 saw the result. It now sees the result on the second draw and checks that
-the ninth initialization makes progress. Purely immediate samples require
-no new submission. No new wait was added to the NO_WAIT path.
+the ninth initialization waits for the first eight. The test also checks
+culling across that boundary. NO_WAIT itself never requests a GPU wait.
 
 In pred8rev the mean number of draws culled at 60 Hz rose from 126 to 130
 and submissions fell from 13.74 to 5.00. A limit of four (pred4a) also
