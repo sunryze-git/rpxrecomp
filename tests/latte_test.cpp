@@ -1438,9 +1438,10 @@ void predication_progress() {
         }
         assert(cp.run(20) == Result::Idle);
     }
-    cp.submit_unsubmitted();
-    cp.publish_completed_writes(submitted);
-    assert(submitted == 3 && !cp.has_pending_writes());
+    // NO_WAIT can cull from the first batch. HINT_WAIT waits only for the remaining query.
+    submit(cp,{0xC0012000,0xD00,0x10000, 0xC0012D00,3,2,
+               0xC0012000,0xE00,0x11000, 0xC0012D00,3,2});
+    assert(cp.run(20) == Result::Idle && cp.draws == 1 && submitted == 3 && waits == 1 && !cp.has_pending_writes());
 }
 void idle_load() {
     static unsigned waits;
