@@ -54,6 +54,8 @@ impl Effects {
 
 #[derive(Clone, Copy)]
 enum Boundary {
+    Entry,
+    Return,
     Full,
     Helper(Effects),
     Direct(u32),
@@ -75,12 +77,97 @@ pub struct Body {
 struct Rendered {
     code: String,
     refs: BTreeSet<String>,
-    calls: Vec<(usize, u32)>,
+    direct_refs: BTreeSet<u32>,
     fp: bool,
 }
 
+#[derive(Clone, Default)]
+struct DirectSig {
+    effects: Effects,
+    in_regs: Vec<u32>,
+    out_regs: Vec<u32>,
+    in_mask: u128,
+    out_mask: u128,
+}
+
+impl DirectSig {
+    fn from_effects(effects: Effects, local_regs: u128, local_written: u128) -> Self {
+        const INT_IN: [u32; 9] = [12, 16, 20, 24, 4, 28, 32, 36, 40];
+        const FP_IN: [u32; 4] = [136, 144, 152, 160];
+        const OUT: [u32; 4] = [12, 16, 136, 144];
+        let all = effects == Effects::ALL;
+        let mut in_regs = Vec::new();
+        for off in INT_IN {
+            if in_regs.len() == 4 {
+                break;
+            }
+            if effects.inputs & slot(off) != 0 && (!all || local_regs & slot(off) != 0) {
+                in_regs.push(off);
+            }
+        }
+        if !all {
+            let mut fp_count = 0;
+            for off in FP_IN {
+                if fp_count == 4 {
+                    break;
+                }
+                if effects.inputs & slot(off) != 0 {
+                    in_regs.push(off);
+                    fp_count += 1;
+                }
+            }
+        }
+        let mut out_regs = Vec::new();
+        for off in OUT {
+            if out_regs.len() == 2 {
+                break;
+            }
+            if all && ty(off) == "double" {
+                continue;
+            }
+            if effects.clobbers & slot(off) != 0 && (!all || local_written & slot(off) != 0) {
+                out_regs.push(off);
+            }
+        }
+        let in_mask = in_regs.iter().fold(0u128, |m, &o| m | slot(o));
+        let out_mask = out_regs.iter().fold(0u128, |m, &o| m | slot(o));
+        Self {
+            effects,
+            in_regs,
+            out_regs,
+            in_mask,
+            out_mask,
+        }
+    }
+
+    fn ret_ty(&self) -> String {
+        match self.out_regs.as_slice() {
+            [] => "void".to_string(),
+            [one] => ty(*one).to_string(),
+            [a, b] => format!("{{{},{}}}", ty(*a), ty(*b)),
+            _ => unreachable!(),
+        }
+    }
+
+    fn param_types(&self) -> String {
+        let mut s = String::from("ptr, ptr");
+        for &off in &self.in_regs {
+            write!(s, ", {}", ty(off)).unwrap();
+        }
+        s
+    }
+
+    fn param_defs(&self) -> String {
+        let mut s = String::from("ptr noalias %c, ptr %mem");
+        for &off in &self.in_regs {
+            write!(s, ", {} %in{off}", ty(off)).unwrap();
+        }
+        s
+    }
+}
+
 #[derive(Default)]
-pub struct DirectEntries(BTreeMap<u32, Effects>);
+pub struct DirectEntries(BTreeMap<u32, DirectSig>);
 
 #[derive(Default)]
 pub struct Chunk {
@@ -117,6 +204,7 @@ impl Chunk {
     pub fn direct_entries(chunks: &[Self]) -> DirectEntries {
         let mut callers = BTreeMap::<u32, Vec<u32>>::new();
         let mut summaries = BTreeMap::new();
+        let mut local_regs = BTreeMap::<u32, (u128, u128)>::new();
         for chunk in chunks {
             for (&entry, body) in &chunk.bodies {
                 let b = &body.builder;
@@ -125,6 +213,15 @@ impl Chunk {
                     // A conditional definition may pass the old value through.
                     effects.inputs |= effects.clobbers & !b.defined;
                     summaries.insert(entry, effects);
+                    let mut regs = 0u128;
+                    let mut written = 0u128;
+                    for (&off, &w) in &b.regs {
+                        regs |= slot(off);
+                        if w {
+                            written |= slot(off);
+                        }
+                    }
+                    local_regs.insert(entry, (regs, written));
                 }
                 for point in &b.events {
                     if let Boundary::Direct(t) = point.boundary
@@ -154,7 +251,14 @@ impl Chunk {
             }
         }
         summaries.retain(|t, _| callers.contains_key(t));
-        DirectEntries(summaries)
+        let sigs = summaries
+            .into_iter()
+            .map(|(entry, effects)| {
+                let (regs, written) = local_regs.get(&entry).copied().unwrap_or_default();
+                (entry, DirectSig::from_effects(effects, regs, written))
+            })
+            .collect();
+        DirectEntries(sigs)
     }
     pub fn finish(self, direct: &DirectEntries) -> String {
         let mut code = String::with_capacity(self.bytes);
@@ -162,41 +266,63 @@ impl Chunk {
         let mut defs = BTreeSet::new();
         let mut external = BTreeSet::new();
         for (entry, body) in self.bodies {
-            let body = body.builder.finish(body.helpers, body.promoted, direct);
+            let my_sig = direct.0.get(&entry);
+            let body = body.builder.finish(body.helpers, body.promoted, direct, my_sig);
             defs.insert(format!("fn_{entry:08X}"));
             refs.extend(body.refs);
+            external.extend(body.direct_refs);
             let attr = if body.fp { " strictfp" } else { "" };
             writeln!(code,"define hidden void @fn_{entry:08X}(ptr noalias %c){attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
-            if direct.0.contains_key(&entry) {
-                writeln!(code,"  tail call void @direct_{entry:08X}(ptr %c, ptr %mem){attr}\n  ret void\n}}\ndefine hidden void @direct_{entry:08X}(ptr noalias %c, ptr %mem){attr} {{").unwrap();
-            }
-            let mut prev = 0;
-            let append = |code: &mut String, s: &str| {
-                if body.fp {
-                    code.push_str(s)
-                } else {
-                    code.push_str(&s.replace(" strictfp", ""))
+            if let Some(sig) = my_sig {
+                let mut args = String::from("ptr %c, ptr %mem");
+                for &off in &sig.in_regs {
+                    let t = ty(off);
+                    writeln!(code, "  %wp{off} = getelementptr i8, ptr %c, i64 {off}\n  %wa{off} = load {t}, ptr %wp{off}").unwrap();
+                    write!(args, ", {t} %wa{off}").unwrap();
                 }
-            };
-            for (pos, t) in body.calls {
-                append(&mut code, &body.code[prev..pos]);
-                prev = pos;
-                if direct.0.contains_key(&t) {
-                    external.insert(t);
-                    writeln!(code, "  call void @direct_{t:08X}(ptr %c, ptr %mem){attr}").unwrap();
+                let ret_ty = sig.ret_ty();
+                if sig.out_regs.is_empty() {
+                    writeln!(code, "  tail call fastcc void @direct_{entry:08X}({args}){attr}\n  ret void\n}}").unwrap();
                 } else {
-                    refs.insert(format!("fn_{t:08X}"));
-                    writeln!(code, "  call void @fn_{t:08X}(ptr %c){attr}").unwrap();
+                    writeln!(code, "  %wret = call fastcc {ret_ty} @direct_{entry:08X}({args}){attr}").unwrap();
+                    for (k, &off) in sig.out_regs.iter().enumerate() {
+                        let t = ty(off);
+                        let val = if sig.out_regs.len() == 1 {
+                            "%wret".to_string()
+                        } else {
+                            writeln!(code, "  %wr{k} = extractvalue {ret_ty} %wret, {k}").unwrap();
+                            format!("%wr{k}")
+                        };
+                        writeln!(code, "  %wo{off} = getelementptr i8, ptr %c, i64 {off}\n  store {t} {val}, ptr %wo{off}").unwrap();
+                    }
+                    code.push_str("  ret void\n}\n");
                 }
+                writeln!(
+                    code,
+                    "define hidden fastcc {ret_ty} @direct_{entry:08X}({}){attr} {{",
+                    sig.param_defs()
+                )
+                .unwrap();
             }
-            append(&mut code, &body.code[prev..]);
+            if body.fp {
+                code.push_str(&body.code);
+            } else {
+                code.push_str(&body.code.replace(" strictfp", ""));
+            }
         }
         for name in refs.difference(&defs) {
             writeln!(code, "declare hidden void @{name}(ptr)").unwrap();
         }
         for t in external {
             if !defs.contains(&format!("fn_{t:08X}")) {
-                writeln!(code, "declare hidden void @direct_{t:08X}(ptr, ptr)").unwrap();
+                let sig = &direct.0[&t];
+                writeln!(
+                    code,
+                    "declare hidden fastcc {} @direct_{t:08X}({})",
+                    sig.ret_ty(),
+                    sig.param_types()
+                )
+                .unwrap();
             }
         }
         code
@@ -325,9 +451,11 @@ impl Builder {
         helpers: String,
         promoted: BTreeSet<u32>,
         direct: &DirectEntries,
+        my_sig: Option<&DirectSig>,
     ) -> Rendered {
         let mut out = String::new();
-        let mut calls = Vec::new();
+        let mut direct_refs = BTreeSet::new();
+        let attr = if self.fp { " strictfp" } else { "" };
         for &off in self.regs.keys() {
             if !promoted.contains(&off) {
                 writeln!(out, "  %r{off} = getelementptr i8, ptr %c, i64 {off}").unwrap();
@@ -340,8 +468,59 @@ impl Builder {
             )
             .unwrap();
         }
+        let mut written_mask = self
+            .regs
+            .iter()
+            .filter(|(_, w)| **w)
+            .fold(0u128, |m, (&o, _)| m | slot(o));
+        if let Some(sig) = my_sig {
+            written_mask |= sig.in_mask;
+        }
+        for point in &self.events {
+            if let Boundary::Direct(t) = point.boundary
+                && let Some(sig) = direct.0.get(&t)
+            {
+                written_mask |= sig.out_mask;
+            }
+        }
+        let load_slot = |out: &mut String, next: &mut u32, regs: &BTreeMap<u32, bool>, off: u32| {
+            let t = ty(off);
+            if regs.contains_key(&off) {
+                *next += 1;
+                let n = *next;
+                writeln!(out, "  %v{n} = load {t}, ptr %r{off}").unwrap();
+                format!("%v{n}")
+            } else {
+                *next += 1;
+                let p = *next;
+                *next += 1;
+                let v = *next;
+                writeln!(
+                    out,
+                    "  %v{p} = getelementptr i8, ptr %c, i64 {off}\n  %v{v} = load {t}, ptr %v{p}"
+                )
+                .unwrap();
+                format!("%v{v}")
+            }
+        };
+        let store_slot =
+            |out: &mut String, next: &mut u32, regs: &BTreeMap<u32, bool>, off: u32, val: &str| {
+                let t = ty(off);
+                if regs.contains_key(&off) {
+                    writeln!(out, "  store {t} {val}, ptr %r{off}").unwrap();
+                } else {
+                    *next += 1;
+                    let p = *next;
+                    writeln!(
+                        out,
+                        "  %v{p} = getelementptr i8, ptr %c, i64 {off}\n  store {t} {val}, ptr %v{p}"
+                    )
+                    .unwrap();
+                }
+            };
         let mut prev = 0;
-        let mut dirty = 0;
+        let mut dirty = 0u128;
+        let mut pending_ret: Option<(u32, String)> = None;
         for SyncPoint {
             at,
             reload,
@@ -350,39 +529,212 @@ impl Builder {
         } in self.events
         {
             dirty |= changed;
-            let effects = match boundary {
-                Boundary::Full => Effects::ALL,
-                Boundary::Helper(e) => e,
-                Boundary::Direct(t) => direct.0.get(&t).copied().unwrap_or(Effects::ALL),
-            };
-            let mask = if reload {
-                effects.clobbers
-            } else {
-                dirty & effects.inputs
-            };
-            // Unsynchronized locals stay dirty across a partial boundary.
-            dirty &= !mask;
             out.push_str(&self.code[prev..at]);
             prev = at;
-            for &off in &promoted {
-                let written = self.regs[&off];
-                if mask & slot(off) == 0 || (!reload && !written) {
-                    continue;
+            match boundary {
+                Boundary::Entry => {
+                    let in_mask = my_sig.map_or(0, |s| s.in_mask);
+                    for &off in &promoted {
+                        let t = ty(off);
+                        if in_mask & slot(off) != 0 {
+                            writeln!(out, "  store {t} %in{off}, ptr %r{off}").unwrap();
+                            dirty |= slot(off);
+                        } else {
+                            self.next += 1;
+                            let n = self.next;
+                            writeln!(
+                                out,
+                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                            )
+                            .unwrap();
+                        }
+                    }
+                    if let Some(sig) = my_sig {
+                        for &off in &sig.in_regs {
+                            if !promoted.contains(&off) {
+                                store_slot(&mut out, &mut self.next, &self.regs, off, &format!("%in{off}"));
+                            }
+                        }
+                    }
                 }
-                let (src, dst) = if reload { ('p', 'r') } else { ('r', 'p') };
-                self.next += 1;
-                let n = self.next;
-                let t = ty(off);
-                writeln!(
-                    out,
-                    "  %v{n} = load {t}, ptr %{src}{off}\n  store {t} %v{n}, ptr %{dst}{off}"
-                )
-                .unwrap();
-            }
-            if let Boundary::Direct(target) = boundary
-                && !reload
-            {
-                calls.push((out.len(), target));
+                Boundary::Return => {
+                    let out_mask = my_sig.map_or(0, |s| s.out_mask);
+                    let mask = dirty & !out_mask;
+                    for &off in &promoted {
+                        if mask & slot(off) == 0 || written_mask & slot(off) == 0 {
+                            continue;
+                        }
+                        self.next += 1;
+                        let n = self.next;
+                        let t = ty(off);
+                        writeln!(
+                            out,
+                            "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
+                        )
+                        .unwrap();
+                    }
+                    if let Some(sig) = my_sig
+                        && !sig.out_regs.is_empty()
+                    {
+                        let ret_ty = sig.ret_ty();
+                        let mut acc = "poison".to_string();
+                        for (k, &off) in sig.out_regs.iter().enumerate() {
+                            let val = load_slot(&mut out, &mut self.next, &self.regs, off);
+                            if sig.out_regs.len() == 1 {
+                                acc = val;
+                            } else {
+                                self.next += 1;
+                                let n = self.next;
+                                writeln!(
+                                    out,
+                                    "  %v{n} = insertvalue {ret_ty} {acc}, {} {val}, {k}",
+                                    ty(off)
+                                )
+                                .unwrap();
+                                acc = format!("%v{n}");
+                            }
+                        }
+                        writeln!(out, "  ret {ret_ty} {acc}").unwrap();
+                    } else {
+                        out.push_str("  ret void\n");
+                    }
+                }
+                Boundary::Direct(t) if !reload => {
+                    if let Some(sig) = direct.0.get(&t) {
+                        direct_refs.insert(t);
+                        let flush_mask = dirty & sig.effects.inputs & !sig.in_mask;
+                        dirty &= !flush_mask;
+                        for &off in &promoted {
+                            if flush_mask & slot(off) == 0 || written_mask & slot(off) == 0 {
+                                continue;
+                            }
+                            self.next += 1;
+                            let n = self.next;
+                            let t = ty(off);
+                            writeln!(
+                                out,
+                                "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
+                            )
+                            .unwrap();
+                        }
+                        let mut args = String::from("ptr %c, ptr %mem");
+                        for &off in &sig.in_regs {
+                            let val = load_slot(&mut out, &mut self.next, &self.regs, off);
+                            write!(args, ", {} {val}", ty(off)).unwrap();
+                        }
+                        let ret_ty = sig.ret_ty();
+                        if sig.out_regs.is_empty() {
+                            writeln!(out, "  call fastcc void @direct_{t:08X}({args}){attr}")
+                                .unwrap();
+                        } else {
+                            self.next += 1;
+                            let n = self.next;
+                            writeln!(
+                                out,
+                                "  %v{n} = call fastcc {ret_ty} @direct_{t:08X}({args}){attr}"
+                            )
+                            .unwrap();
+                            pending_ret = Some((t, format!("%v{n}")));
+                        }
+                    } else {
+                        let flush_mask = dirty;
+                        dirty = 0;
+                        for &off in &promoted {
+                            if flush_mask & slot(off) == 0 || written_mask & slot(off) == 0 {
+                                continue;
+                            }
+                            self.next += 1;
+                            let n = self.next;
+                            let t = ty(off);
+                            writeln!(
+                                out,
+                                "  %v{n} = load {t}, ptr %r{off}\n  store {t} %v{n}, ptr %p{off}"
+                            )
+                            .unwrap();
+                        }
+                        self.refs.insert(format!("fn_{t:08X}"));
+                        writeln!(out, "  call void @fn_{t:08X}(ptr %c){attr}").unwrap();
+                    }
+                }
+                Boundary::Direct(t) => {
+                    if let Some(sig) = direct.0.get(&t) {
+                        let reload_mask = sig.effects.clobbers & !sig.out_mask;
+                        dirty &= !reload_mask;
+                        for &off in &promoted {
+                            if reload_mask & slot(off) == 0 {
+                                continue;
+                            }
+                            self.next += 1;
+                            let n = self.next;
+                            let t = ty(off);
+                            writeln!(
+                                out,
+                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                            )
+                            .unwrap();
+                        }
+                        if let Some((ret_target, ret_val)) = pending_ret.take() {
+                            debug_assert_eq!(ret_target, t);
+                            let ret_ty = sig.ret_ty();
+                            for (k, &off) in sig.out_regs.iter().enumerate() {
+                                let val = if sig.out_regs.len() == 1 {
+                                    ret_val.clone()
+                                } else {
+                                    self.next += 1;
+                                    let n = self.next;
+                                    writeln!(
+                                        out,
+                                        "  %v{n} = extractvalue {ret_ty} {ret_val}, {k}"
+                                    )
+                                    .unwrap();
+                                    format!("%v{n}")
+                                };
+                                store_slot(&mut out, &mut self.next, &self.regs, off, &val);
+                                if promoted.contains(&off) {
+                                    dirty |= slot(off);
+                                }
+                            }
+                        }
+                    } else {
+                        dirty = 0;
+                        for &off in &promoted {
+                            self.next += 1;
+                            let n = self.next;
+                            let t = ty(off);
+                            writeln!(
+                                out,
+                                "  %v{n} = load {t}, ptr %p{off}\n  store {t} %v{n}, ptr %r{off}"
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                Boundary::Full | Boundary::Helper(_) => {
+                    let effects = match boundary {
+                        Boundary::Helper(e) => e,
+                        _ => Effects::ALL,
+                    };
+                    let mask = if reload {
+                        effects.clobbers
+                    } else {
+                        dirty & effects.inputs
+                    };
+                    dirty &= !mask;
+                    for &off in &promoted {
+                        if mask & slot(off) == 0 || (!reload && written_mask & slot(off) == 0) {
+                            continue;
+                        }
+                        let (src, dst) = if reload { ('p', 'r') } else { ('r', 'p') };
+                        self.next += 1;
+                        let n = self.next;
+                        let t = ty(off);
+                        writeln!(
+                            out,
+                            "  %v{n} = load {t}, ptr %{src}{off}\n  store {t} %v{n}, ptr %{dst}{off}"
+                        )
+                        .unwrap();
+                    }
+                }
             }
         }
         out.push_str(&self.code[prev..]);
@@ -391,7 +743,7 @@ impl Builder {
         Rendered {
             code: out,
             refs: self.refs,
-            calls,
+            direct_refs,
             fp: self.fp,
         }
     }
@@ -1247,7 +1599,7 @@ pub fn lower(
     let mut b = Builder::default();
     b.cold_stores = !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
     let mut helpers = String::new();
-    b.sync(true);
+    b.boundary(true, Boundary::Entry);
     writeln!(b.code, "  br label %L{entry}").unwrap();
     let replaced = replaced_lanes(program, f);
     let mut fall = None;
@@ -1485,8 +1837,7 @@ pub fn lower(
                         return None;
                     }
                 } else {
-                    b.sync(false);
-                    b.code.push_str("  ret void\n")
+                    b.boundary(false, Boundary::Return);
                 }
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
@@ -1545,9 +1896,12 @@ mod tests {
         }
         let direct = Chunk::direct_entries(&[chunk]);
         for target in [0x13008, 0x13014] {
-            let e = direct.0[&target];
+            let sig = &direct.0[&target];
+            let e = sig.effects;
             assert_eq!(e.inputs & 0xffff_ffff, slot(12) | slot(16));
             assert_eq!(e.clobbers, slot(12) | slot(16) | slot(640));
+            assert_eq!(sig.in_regs, vec![12, 16]);
+            assert_eq!(sig.out_regs, vec![12, 16]);
         }
     }
 
@@ -1563,20 +1917,55 @@ mod tests {
         }
         assert_eq!(chunks.len(), 3);
         let resolved = Chunk::direct_entries(&chunks);
-        let middle = resolved.0[&0x1101c];
-        assert_ne!(middle.inputs & slot(12), 0);
-        assert_ne!(middle.inputs & slot(16), 0);
-        assert_ne!(middle.clobbers & slot(16), 0);
-        assert_eq!((middle.inputs | middle.clobbers) & slot(28), 0);
+        let middle = &resolved.0[&0x1101c];
+        assert_ne!(middle.effects.inputs & slot(12), 0);
+        assert_ne!(middle.effects.inputs & slot(16), 0);
+        assert_ne!(middle.effects.clobbers & slot(16), 0);
+        assert_eq!((middle.effects.inputs | middle.effects.clobbers) & slot(28), 0);
+        assert_eq!(middle.in_regs, vec![12, 16, 20]);
+        assert_eq!(middle.out_regs, vec![16]);
         // Omitting the innermost definition simulates a C fallback.
         let fallback = Chunk::direct_entries(&chunks[..2]);
-        assert!(fallback.0[&0x1101c] == Effects::ALL);
+        assert!(fallback.0[&0x1101c].effects == Effects::ALL);
         let text = chunks.remove(0).finish(&resolved);
-        let (before, after) = text.split_once("  call void @direct_0001101C").unwrap();
-        assert_eq!(before.matches(", ptr %p16\n").count(), 2);
+        let (before, after) = text.split_once("call fastcc i32 @direct_0001101C").unwrap();
+        // r4 (%p16) is passed and returned in registers: only its entry load touches %p16 before the call.
+        assert_eq!(before.matches(", ptr %p16\n").count(), 1);
         assert_eq!(before.matches(", ptr %p28\n").count(), 1);
         assert_eq!(text.matches("load i32, ptr %p28\n").count(), 1);
         assert!(after.contains(", ptr %p28\n"));
+        // Verify callee-side flushing when a register-passed input reaches a C fallback.
+        let rpx_fb = Rpx::from_code(
+            0x14000,
+            0x14000,
+            &[
+                0x3860002a, // li r3, 42
+                0x48000009, // bl 0x1400c
+                0x4e800020, // blr
+                0x38830001, // addi r4, r3, 1 (reads r3 locally, does not write r3)
+                0x48000009, // bl 0x14018 (omitted -> C fallback)
+                0x4e800020, // blr
+                0x4e800421, // 0x14018: bctrl (non-leaf omitted target)
+                0x4e800020,
+            ],
+        );
+        let prog_fb = Program::analyze(&rpx_fb, &Default::default());
+        let mut fb_chunks = Vec::new();
+        for f in &prog_fb.functions {
+            if f.entry == 0x14018 {
+                continue;
+            }
+            let mut c = Chunk::default();
+            c.add(f.entry, lower(&prog_fb, f, true, "", |_| true).unwrap());
+            fb_chunks.push(c);
+        }
+        let fb_direct = Chunk::direct_entries(&fb_chunks);
+        // 0x1400c reads r3 locally, so r3 is passed in a register even with C fallback.
+        assert!(fb_direct.0[&0x1400c].in_regs.contains(&12));
+        let callee_ir = fb_chunks.remove(1).finish(&fb_direct);
+        let (before_fb, _) = callee_ir.split_once("call void @fn_00014018").unwrap();
+        // r3 was never written locally, yet must be flushed to %p12 before the C fallback.
+        assert!(before_fb.contains("store i32") && before_fb.contains(", ptr %p12\n"));
     }
 
     #[test]
@@ -1679,7 +2068,7 @@ mod tests {
         }
         let direct = Chunk::direct_entries(std::slice::from_ref(&chunk));
         let text = chunk.finish(&direct);
-        assert!(text.contains("  call void @direct_0000A008(ptr %c, ptr %mem)"));
+        assert!(text.contains("call fastcc i32 @direct_0000A008(ptr %c, ptr %mem, i32"));
         assert!(!text.contains("strictfp"));
         ir.push_str(&text);
         let rpx = Rpx::from_code(0x11000, 0x11000, NESTED);
