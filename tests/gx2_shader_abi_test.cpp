@@ -2,6 +2,7 @@
 #include "gx2_shader.h"
 #include "gx2_shader_abi.h"
 #include "gx2_shader_reflect.h"
+#include "gx2_vk_texel_shaders.h"
 #include "latte_formats.h"
 
 #include <vulkan/vulkan.h>
@@ -30,6 +31,10 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+#ifdef GX2_PRECOMPILED_TEXELS
+#include "gx2_texel_spv.inc"
+#endif
 
 // Helpers to assemble R700 microcode words cleanly in host byte order.
 struct ProgramBuilder {
@@ -668,6 +673,12 @@ void test_compute_kernels_and_gpl_keys() {
                     gx2::abi::KernelId::DepthStencilConvert}) {
         auto recipe = gx2::build_conversion_kernel(id);
         assert(recipe.error.empty());
+#ifdef GX2_PRECOMPILED_TEXELS
+        if (id == gx2::abi::KernelId::DetileToLinear)
+            assert(std::ranges::equal(recipe.spirv,texel_shaders[gx2::vk::kDetile]));
+        if (id == gx2::abi::KernelId::TileFromLinear)
+            assert(std::ranges::equal(recipe.spirv,texel_shaders[gx2::vk::kTile]));
+#endif
         run_spirv_val(recipe.spirv, "conversion_kernel");
         assert(recipe.abi_version == gx2::abi::kShaderAbiVersion);
         assert(recipe.record_version == gx2::abi::kConversionJobVersion);
@@ -678,6 +689,10 @@ void test_compute_kernels_and_gpl_keys() {
     for (auto kernel : {gx2::TexelKernel::UnpackPacked, gx2::TexelKernel::UnpackDepth, gx2::TexelKernel::PackDepth}) {
         auto recipe = gx2::build_texel_kernel(kernel);
         assert(recipe.error.empty());
+#ifdef GX2_PRECOMPILED_TEXELS
+        constexpr std::array slots{gx2::vk::kUnpackPacked,gx2::vk::kUnpackDepth,gx2::vk::kPackDepth};
+        assert(std::ranges::equal(recipe.spirv,texel_shaders[slots[size_t(kernel)]]));
+#endif
         run_spirv_val(recipe.spirv, "texel_kernel");
         assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(recipe.spirv), diag, nullptr, nullptr, &recipe));
     }
