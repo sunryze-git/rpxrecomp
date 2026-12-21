@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gx2.h"
-#include "gx2_shader.h"
+#include "gx2_vk_texel_shaders.h"
 #include "gx2_vk_recorder.h"
 #include <array>
 #include <optional>
@@ -104,7 +104,7 @@ private:
     std::vector<Live> live;
     std::vector<uint8_t> patch_bytes;
     std::vector<VkBufferCopy> patch_copies;
-    std::array<std::shared_ptr<Kernel>, 5> kernels;
+    std::array<std::shared_ptr<Kernel>, kTexelShaderCount> kernels;
     Stats stats;
 
     Scratch scratch(VkDeviceSize bytes);

@@ -64,7 +64,7 @@ VkShaderStageFlags compiling_stages{};
 const void *first_stage_rendering{};
 std::atomic<unsigned> libraries_created{}, fast_links{}, optimized_binds{};
 std::atomic<unsigned> base_pipelines_created{};
-std::atomic<unsigned> fixture_stage_compiles{};
+std::atomic<unsigned> fixture_stage_compiles{}, fixture_compute_compiles{};
 std::atomic<unsigned> compute_dispatches{};
 std::atomic<VkPipeline> optimized_pipeline{};
 std::atomic<unsigned> render_scopes{}, viewports{}, format_queries{};
@@ -230,6 +230,7 @@ extern "C" shaderc_compilation_result_t __wrap_shaderc_compile_into_spv(shaderc_
     const char *source, size_t size, shaderc_shader_kind kind, const char *file, const char *entry,
     shaderc_compile_options_t options) {
     if (kind == shaderc_vertex_shader || kind == shaderc_fragment_shader) ++fixture_stage_compiles;
+    if (kind == shaderc_compute_shader) ++fixture_compute_compiles;
     if (kind == shaderc_fragment_shader && reject_fragment.exchange(false)) {
         source = "#version 460\n#error raster_fixture_rejected_ps\n";
         size = std::strlen(source);
@@ -10617,6 +10618,7 @@ void tiled_texture_upload() {
     texture.view_num_mips = texture.view_num_slices = 1;
     std::vector<uint8_t> expected(512*512*4);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = (i ^ (i / 503)) & 255;
+    double first_ms{};
     std::vector<double> ms;
     const auto *mode = std::getenv("RECOMP_VK_GPU_DETILE");
     const bool forced = mode && !std::strcmp(mode,"1"), disabled = mode && !std::strcmp(mode,"0");
@@ -10635,13 +10637,16 @@ void tiled_texture_upload() {
         const auto actual = recorder.readback(image);
         const auto elapsed = std::chrono::steady_clock::now()-before;
         assert(actual == expected);
-        if (i) ms.push_back(std::chrono::duration<double,std::milli>(elapsed).count());
+        const double time_ms = std::chrono::duration<double,std::milli>(elapsed).count();
+        if (i) ms.push_back(time_ms);
+        else first_ms = time_ms;
     }
     std::ranges::sort(ms);
 #ifdef GX2_TEST_WRAP_PIPELINE
     assert(compute_dispatches == (forced ? 9u : unsigned(gpu)));
 #endif
-    std::printf("512x512 tiled RGBA8 %s upload and exact readback median %.3f ms\n",gpu ? "GPU" : "CPU",ms[ms.size()/2]);
+    std::printf("512x512 tiled RGBA8 %s upload and exact readback first %.3f ms, steady median %.3f ms\n",
+                gpu ? "GPU" : "CPU",first_ms,ms[ms.size()/2]);
 }
 
 void dirty_texture_levels() {
@@ -17344,6 +17349,11 @@ void texel_pipe_parity() {
     const auto stats = pipe.take_stats();
     assert(stats.ring_bytes && stats.overflow_bytes && stats.dispatches);
 #ifdef GX2_TEST_WRAP_PIPELINE
+#ifdef GX2_PRECOMPILED_TEXELS
+    assert(fixture_compute_compiles == 0);
+#else
+    assert(fixture_compute_compiles > 0);
+#endif
     // Several allocations of a discarded recording give their ring space back together.
     {
         TexelPipe ring(device, recorder, 64u << 10);

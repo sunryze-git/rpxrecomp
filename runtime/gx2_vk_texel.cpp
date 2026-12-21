@@ -7,7 +7,10 @@
 namespace gx2::vk {
 namespace {
 
-enum KernelIndex : size_t { kDetile, kTile, kUnpackPacked, kUnpackDepth, kPackDepth };
+#ifdef GX2_PRECOMPILED_TEXELS
+#include "gx2_texel_spv.inc"
+static_assert(std::size(texel_shaders) == kTexelShaderCount);
+#endif
 
 constexpr VkDeviceSize kRingAlign = 256;
 // Macro tiles swizzle a slice's bytes within 2 KiB groups, so a slice's elements can sit up to that
@@ -72,11 +75,10 @@ std::optional<TexelLevel> TexelLevel::of(const Surface &s, uint32_t mip, bool de
 struct TexelPipe::Kernel {
     Device &device;
     VkPipeline pipeline{};
-    Kernel(Device &device, const abi::KernelRecipe &recipe) : device(device) {
-        if (!recipe.error.empty()) throw std::invalid_argument(recipe.error);
+    Kernel(Device &device, std::span<const uint32_t> spirv) : device(device) {
         VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        module_info.codeSize = recipe.spirv.size() * sizeof(uint32_t);
-        module_info.pCode = recipe.spirv.data();
+        module_info.codeSize = spirv.size_bytes();
+        module_info.pCode = spirv.data();
         VkShaderModule module{};
         if (!device.maintenance5) check(vkCreateShaderModule(device.logical(), &module_info, nullptr, &module), "create texel module");
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -190,13 +192,13 @@ TexelPipe::Scratch TexelPipe::scratch(VkDeviceSize bytes) {
 const TexelPipe::Kernel &TexelPipe::kernel(size_t index) {
     auto &entry = kernels[index];
     if (!entry) {
-        switch (index) {
-        case kDetile: entry = std::make_shared<Kernel>(device, build_conversion_kernel(abi::KernelId::DetileToLinear)); break;
-        case kTile: entry = std::make_shared<Kernel>(device, build_conversion_kernel(abi::KernelId::TileFromLinear)); break;
-        case kUnpackPacked: entry = std::make_shared<Kernel>(device, build_texel_kernel(TexelKernel::UnpackPacked)); break;
-        case kUnpackDepth: entry = std::make_shared<Kernel>(device, build_texel_kernel(TexelKernel::UnpackDepth)); break;
-        default: entry = std::make_shared<Kernel>(device, build_texel_kernel(TexelKernel::PackDepth)); break;
-        }
+#ifdef GX2_PRECOMPILED_TEXELS
+        entry = std::make_shared<Kernel>(device,texel_shaders[index]);
+#else
+        const auto recipe = build_texel_shader(index);
+        if (!recipe.error.empty()) throw std::invalid_argument(recipe.error);
+        entry = std::make_shared<Kernel>(device,recipe.spirv);
+#endif
     }
     recorder.retain(entry);
     return *entry;

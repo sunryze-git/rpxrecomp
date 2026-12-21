@@ -465,6 +465,9 @@ The bars show the order of events. Their lengths are illustrative.
 - On devices with fast graphics pipeline linking, workers can build the vertex and fragment libraries
   in parallel. The first draw uses the fast link while an optimized link runs in the background.
   A cold draw can still stall when its result is needed before the libraries are ready.
+- Native Linux builds compile the five fixed texture upload and readback shaders to SPIR-V
+  and include them in the host. The driver creates each compute pipeline on first use.
+  Cross-builds compile the same shaders at runtime.
 
 ### Pipeline cache
 

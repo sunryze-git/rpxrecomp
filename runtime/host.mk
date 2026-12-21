@@ -50,4 +50,7 @@ GX2_EMITTER_SOURCES := $(sort $(wildcard $(RUNTIME)/gx2_shader*.cpp $(RUNTIME)/g
 $(HOST)/gx2_vk_prewarm.o: $(GX2_EMITTER_SOURCES)
 $(HOST)/gx2_vk_prewarm.o: CPPFLAGS += -DGX2_EMITTER_ID='"$(shell sha256sum $(GX2_EMITTER_SOURCES) | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)"'
 
+TEXEL_OBJDIR := $(HOST)
+include $(RUNTIME)/texel-shaders.mk
+
 -include $(OBJECTS:.o=.d)
