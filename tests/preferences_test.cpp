@@ -239,18 +239,7 @@ int main() {
     prefs.reset("graphics");
     assert(!prefs.integer("exactMultiplyAdd") && !prefs.restartNeeded());
 
-    assert(prefs.integer("allowUnsigned"));
-    prefs.set("allowUnsigned", false);
-    assert(prefs.restartNeeded() && !Preferences::saved("allowUnsigned").toBool());
-    static bool exported = false;
-    Preferences::exportEnvironment([](const char *name, const char *value) {
-        if (!std::strcmp(name, "RECOMP_ALLOW_UNSIGNED")) exported = !std::strcmp(value, "0");
-    });
-    assert(exported);
-    prefs.reset("engine");
-    assert(prefs.integer("allowUnsigned") && !prefs.restartNeeded());
     Preferences::exportEnvironment([](const char *name, const char *) {
-        assert(std::strcmp(name, "RECOMP_ALLOW_UNSIGNED"));
         assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
         assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
         assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));

@@ -254,27 +254,20 @@ void test_certificate() {
     CHECK(verify(handle, "another message", 0x100) == -2011);
     CHECK(verify(handle, message, 0x80) == -2014);
 
-    // Only MCP gets the exception, and only with a verified ticket or metadata signer.
+    // Signature verification is strict for every signer and process, including MCP.
     auto change_signer = [&](const char *name) {
         strcpy((char *)MEM(kCertificate + kBody + 0x44), name);
         SHA256(MEM(kCertificate + kBody), kBodySize, hash);
         sign(root, hash, kCertificate + 4);
         CHECK(import(handle) == 0);
     };
-    for (const char *name : {"XS00000001", "CP00000002", "SP00000003"}) {
+    for (const char *name : {"XS00000001", "CP00000002", "SP00000003", "MS00000004"}) {
         change_signer(name);
-        unsetenv("RECOMP_ALLOW_UNSIGNED");
-        CHECK(verify(handle, "another message", 0x100) == 0);
-        CHECK(verify(handle, "another message", 0x100, 2) == -2011);
-        CHECK(verify(handle, message, 0x80) == -2014);
-        setenv("RECOMP_ALLOW_UNSIGNED", "0", 1);
         CHECK(verify(handle, message, 0x100) == 0);
         CHECK(verify(handle, "another message", 0x100) == -2011);
-        setenv("RECOMP_ALLOW_UNSIGNED", "1", 1);
-        CHECK(verify(handle, "another message", 0x100) == 0);
+        CHECK(verify(handle, "another message", 0x100, 2) == -2011);
+        CHECK(verify(handle, message, 0x80) == -2014);
     }
-    change_signer("MS00000004");
-    CHECK(verify(handle, "another message", 0x100) == -2011);
 
     // A changed certificate fails the root's check; a key type the object does not take is refused.
     *MEM(kCertificate + kBody + 0x44) ^= 1;

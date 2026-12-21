@@ -1355,10 +1355,24 @@ mod tests {
         ]))
     }
 
+    fn seed_ticket(nand: &Path, relative_path: &str, id: u64) -> Vec<u8> {
+        let ticket = nand.join(relative_path);
+        let mut real = vec![0; 0x2A4];
+        real[0x1DC..0x1E4].copy_from_slice(&id.to_be_bytes());
+        fs::create_dir_all(ticket.parent().unwrap()).unwrap();
+        fs::write(&ticket, &real).unwrap();
+        real
+    }
+
     #[test]
-    fn install_adds_a_game_with_its_ticket() {
+    fn install_adds_a_game_when_the_nand_has_its_ticket() {
         let scratch = Scratch::new("install");
         let nand = init_in(&scratch, true);
+        let real = seed_ticket(
+            &nand,
+            "slc/rights/ticket/apps/0008/00000002.tik",
+            0x0005_0000_1017_6900,
+        );
         let game = game_dump(&scratch, "0005000010176900");
         install_game(&game, &nand).unwrap();
         let title = "mlc/usr/title/00050000/10176900";
@@ -1366,10 +1380,9 @@ mod tests {
             scratch.read(&format!("nand/{title}/content/data.bin")),
             "data"
         );
-        let ticket = fs::read(nand.join("slc/rights/ticket/apps/0008/00000002.tik")).unwrap();
         assert_eq!(
-            &ticket[0x1DC..0x1E4],
-            &0x0005_0000_1017_6900u64.to_be_bytes()
+            fs::read(nand.join("slc/rights/ticket/apps/0008/00000002.tik")).unwrap(),
+            real
         );
         let list = fs::read(nand.join("slc/rights/sys/title.list")).unwrap();
         assert_eq!(list, 0x0005_0000_1017_6900u64.to_be_bytes());
@@ -1389,6 +1402,11 @@ mod tests {
         let scratch = Scratch::new("install-add-on");
         let nand = init_in(&scratch, true);
         let id = "0005000c10176900";
+        let real = seed_ticket(
+            &nand,
+            "slc/rights/ticket/apps/0002/00000006.tik",
+            0x0005_000c_1017_6900,
+        );
         scratch.write(
             "dlc/code/app.xml",
             &format!("<app><title_id type=\"hexBinary\">{id}</title_id></app>"),
@@ -1402,17 +1420,9 @@ mod tests {
             scratch.read(&format!("nand/{title}/content/0010/pack.bin")),
             "pack"
         );
-        let ticket = fs::read(nand.join("slc/rights/ticket/apps/0002/00000006.tik")).unwrap();
-        assert_eq!(ticket.len(), 0x2A4 + 0x14 + 0x14 + 2 * 0x84);
-        assert_eq!(&ticket[0x2A4 + 0x0C..0x2A4 + 0x0E], &1u16.to_be_bytes());
         assert_eq!(
-            &ticket[0x2A4 + 0x14 + 0x04..0x2A4 + 0x14 + 0x08],
-            &2u32.to_be_bytes()
-        );
-        assert_eq!(&ticket[0x2A4 + 0x28..0x2A4 + 0x2C], &0u32.to_be_bytes());
-        assert_eq!(
-            &ticket[0x2A4 + 0x28 + 0x84..0x2A4 + 0x28 + 0x88],
-            &0x400u32.to_be_bytes()
+            fs::read(nand.join("slc/rights/ticket/apps/0002/00000006.tik")).unwrap(),
+            real
         );
         let list = fs::read(nand.join("slc/rights/sys/title.list")).unwrap();
         assert_eq!(list, 0x0005_000c_1017_6900u64.to_be_bytes());
@@ -1424,10 +1434,11 @@ mod tests {
         let scratch = Scratch::new("install-twice");
         let nand = init_in(&scratch, true);
         let ticket = nand.join("slc/rights/ticket/apps/0008/00000002.tik");
-        let mut real = vec![0; 0x2A4];
-        real[0x1DC..0x1E4].copy_from_slice(&0x0005_0000_1017_6900u64.to_be_bytes());
-        fs::create_dir_all(ticket.parent().unwrap()).unwrap();
-        fs::write(&ticket, &real).unwrap();
+        let real = seed_ticket(
+            &nand,
+            "slc/rights/ticket/apps/0008/00000002.tik",
+            0x0005_0000_1017_6900,
+        );
         let game = game_dump(&scratch, "0005000010176900");
         install_game(&game, &nand).unwrap();
         assert_eq!(fs::read(&ticket).unwrap(), real);
@@ -1444,21 +1455,23 @@ mod tests {
     }
 
     #[test]
-    fn install_adds_to_a_ticket_file_another_title_shares() {
-        let scratch = Scratch::new("install-shared");
+    fn install_refuses_a_title_without_an_es_ticket() {
+        let scratch = Scratch::new("install-no-ticket");
         let nand = init_in(&scratch, true);
+        let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
+        assert!(error.contains("no ES ticket"), "{error}");
+        assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
+        assert!(!nand.join("slc/rights/ticket/apps/0008/00000002.tik").exists());
+
+        // A shared ticket file without this title ID is also refused.
         let ticket = nand.join("slc/rights/ticket/apps/0008/00000002.tik");
         let other = vec![0; 0x2A4];
         fs::create_dir_all(ticket.parent().unwrap()).unwrap();
         fs::write(&ticket, &other).unwrap();
-        install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap();
-        let file = fs::read(&ticket).unwrap();
-        assert_eq!(&file[..0x2A4], &other[..]);
-        assert_eq!(file.len(), 0x2A4 + 0x2A4 + 0x14);
-        assert_eq!(
-            &file[0x2A4 + 0x1DC..0x2A4 + 0x1E4],
-            &0x0005_0000_1017_6900u64.to_be_bytes()
-        );
+        let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
+        assert!(error.contains("no ES ticket"), "{error}");
+        assert_eq!(fs::read(&ticket).unwrap(), other);
+        assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
     }
 
     #[test]
@@ -1475,6 +1488,11 @@ mod tests {
     fn install_adds_a_dump_that_has_no_tmd() {
         let scratch = Scratch::new("install-no-tmd");
         let nand = init_in(&scratch, true);
+        seed_ticket(
+            &nand,
+            "slc/rights/ticket/apps/0008/00000002.tik",
+            0x0005_0000_1017_6900,
+        );
         let game = game_dump(&scratch, "0005000010176900");
         fs::remove_file(game.join("code/title.tmd")).unwrap();
         install_game(&game, &nand).unwrap();

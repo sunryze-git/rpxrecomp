@@ -47,17 +47,6 @@ Column {
         }
     }
 
-    SettingGroup { text: "Installed titles" }
-    SettingRow {
-        title: "Allow unsigned titles"
-        detail: "Accept titles whose ticket or metadata signatures do not verify, such as imported decrypted titles."
-        CafeSwitch {
-            label: "Allow unsigned titles"
-            checked: values.allowUnsigned
-            onToggled: Preferences.set("allowUnsigned", checked)
-        }
-    }
-
     SettingGroup { text: "Network" }
     SettingRow {
         title: "Internet access"

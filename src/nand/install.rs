@@ -1,10 +1,9 @@
-//! `rpxrecomp nand install`: adds a decrypted title dump (`code`, `content`, `meta`) to the NAND,
-//! with the ticket and title list entry MCP checks before it launches the title. A game's add-on
-//! content (DLC) has no program, only `content`.
+//! `rpxrecomp nand install`: adds a decrypted title dump (`code`, `content`, `meta`) to the NAND
+//! when the NAND already holds a ticket for that title in `slc/rights`, and records it in MCP's
+//! title list. A game's add-on content (DLC) has no program, only `content`.
 
 use super::{Manifest, files_under, lock, relative, sha256, stage_file, sync_dir};
 use crate::title;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +43,9 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    let rights = root.join("slc/rights");
+    require_ticket(source, &rights, id)?;
+
     let io_error = |path: &Path| {
         let path = path.to_path_buf();
         move |e: std::io::Error| format!("{}: {e}", path.display())
@@ -58,13 +60,6 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
             .insert(format!("mlc/usr/title/{high:08x}/{low:08x}/{inside}"), hash);
     }
 
-    let rights = root.join("slc/rights");
-    let content_blocks = if high == ADD_ON {
-        add_on_content_blocks(source)
-    } else {
-        Vec::new()
-    };
-    add_ticket(&rights, id, &content_blocks)?;
     add_to_title_list(&rights, id)?;
     staging
         .publish(&destination)
@@ -110,76 +105,18 @@ fn ticket_id(record: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(id.try_into().unwrap()))
 }
 
-/// Content-index bitmask blocks (1024 indices each) covering an add-on's `content/<hex>` folders,
-/// always including block 0 (`0x0000..=0x03FF`).
-fn add_on_content_blocks(source: &Path) -> Vec<u32> {
-    let mut blocks = BTreeSet::from([0u32]);
-    if let Ok(entries) = fs::read_dir(source.join("content")) {
-        for entry in entries.flatten() {
-            if let Some(index) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| u16::from_str_radix(name, 16).ok())
-            {
-                blocks.insert(u32::from(index) & !0x3FF);
-            }
-        }
-    }
-    blocks.into_iter().collect()
-}
-
-/// A ticket for `id` that belongs to no console and carries no signature or title key. The host
-/// accepts it (`RECOMP_ALLOW_UNSIGNED`), and the content is already decrypted. Add-on tickets carry
-/// a v1 content-index rights section (type 3) so MCP grants access to their installed packs.
-fn placeholder_ticket(id: u64, content_blocks: &[u32]) -> Vec<u8> {
-    const ISSUER: &[u8] = b"Root-CA00000003-XS0000000c";
-    const HEADER_SIZE: u32 = 0x14;
-    const SECTION_HEADER_SIZE: u32 = 0x14;
-    const RECORD_SIZE: u32 = 0x84;
-    const CONTENT_INDEX_SECTION: u16 = 3;
-    let mut ticket = vec![0; TICKET_BASE];
-    ticket[..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
-    ticket[0x140..0x140 + ISSUER.len()].copy_from_slice(ISSUER);
-    ticket[0x1BC] = 1;
-    ticket[TICKET_TITLE_ID..TICKET_TITLE_ID + 8].copy_from_slice(&id.to_be_bytes());
-    // MCP refuses a ticket whose word at 0x1F0 is 0. The console's tickets hold 6.
-    ticket[0x1F0..0x1F4].copy_from_slice(&6u32.to_be_bytes());
-
-    let (section_count, section_size) = if content_blocks.is_empty() {
-        (0u16, 0u32)
-    } else {
-        (1u16, (content_blocks.len() as u32) * RECORD_SIZE)
-    };
-    let ext_size = HEADER_SIZE + u32::from(section_count) * SECTION_HEADER_SIZE + section_size;
-    ticket.extend_from_slice(&1u16.to_be_bytes());
-    ticket.extend_from_slice(&(HEADER_SIZE as u16).to_be_bytes());
-    ticket.extend_from_slice(&ext_size.to_be_bytes());
-    ticket.extend_from_slice(&HEADER_SIZE.to_be_bytes());
-    ticket.extend_from_slice(&section_count.to_be_bytes());
-    ticket.extend_from_slice(&(SECTION_HEADER_SIZE as u16).to_be_bytes());
-    ticket.extend_from_slice(&0u32.to_be_bytes());
-    if !content_blocks.is_empty() {
-        let data_offset = HEADER_SIZE + SECTION_HEADER_SIZE;
-        ticket.extend_from_slice(&data_offset.to_be_bytes());
-        ticket.extend_from_slice(&(content_blocks.len() as u32).to_be_bytes());
-        ticket.extend_from_slice(&RECORD_SIZE.to_be_bytes());
-        ticket.extend_from_slice(&section_size.to_be_bytes());
-        ticket.extend_from_slice(&CONTENT_INDEX_SECTION.to_be_bytes());
-        ticket.extend_from_slice(&0u16.to_be_bytes());
-        for &offset in content_blocks {
-            ticket.extend_from_slice(&offset.to_be_bytes());
-            ticket.extend_from_slice(&[0xFF; 0x80]);
-        }
-    }
-    ticket
-}
-
-/// Writes a ticket for the title unless the NAND has one, such as the console's own.
-fn add_ticket(rights: &Path, id: u64, content_blocks: &[u32]) -> Result<(), String> {
+/// Checks that `slc/rights` already holds an ES ticket for `id` from the user's console dump.
+fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
     let path = ticket_path(rights, id);
-    let mut file = match fs::read(&path) {
+    let file = match fs::read(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{}: no ES ticket for title {id:016x} in {}",
+                source.display(),
+                path.display()
+            ));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if tickets(&file)
@@ -188,9 +125,11 @@ fn add_ticket(rights: &Path, id: u64, content_blocks: &[u32]) -> Result<(), Stri
     {
         return Ok(());
     }
-    file.extend(placeholder_ticket(id, content_blocks));
-    stage_file(&path, |out| std::io::Write::write_all(out, &file))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    Err(format!(
+        "{}: no ES ticket for title {id:016x} in {}",
+        source.display(),
+        path.display()
+    ))
 }
 
 /// The title list names the titles ES holds tickets for, as consecutive big-endian IDs.
@@ -292,23 +231,24 @@ mod tests {
 
     #[test]
     fn a_ticket_file_holds_several_records() {
-        let mut file = placeholder_ticket(1, &[]);
-        file.extend(placeholder_ticket(2, &[0, 0x400]));
+        let record = |id: u64, ext_size: u32| {
+            let mut bytes = vec![0; TICKET_BASE + ext_size as usize];
+            bytes[TICKET_TITLE_ID..TICKET_TITLE_ID + 8].copy_from_slice(&id.to_be_bytes());
+            if ext_size > 0 {
+                bytes[0x1BC] = 1;
+                bytes[EXTENSION_SIZE..EXTENSION_SIZE + 4].copy_from_slice(&ext_size.to_be_bytes());
+            }
+            bytes
+        };
+        let mut file = record(1, 0);
+        file.extend(record(2, 0x14));
         let records = tickets(&file);
         assert_eq!(records.len(), 2);
         assert_eq!(
             records.iter().map(|r| ticket_id(r)).collect::<Vec<_>>(),
             [Some(1), Some(2)]
         );
-        assert_eq!(records[0].len(), TICKET_BASE + 0x14);
-        assert_eq!(records[1].len(), TICKET_BASE + 0x14 + 0x14 + 2 * 0x84);
-        assert_eq!(
-            u16::from_be_bytes(
-                records[1][TICKET_BASE + 0x14 + 0x10..TICKET_BASE + 0x14 + 0x12]
-                    .try_into()
-                    .unwrap()
-            ),
-            3
-        );
+        assert_eq!(records[0].len(), TICKET_BASE);
+        assert_eq!(records[1].len(), TICKET_BASE + 0x14);
     }
 }

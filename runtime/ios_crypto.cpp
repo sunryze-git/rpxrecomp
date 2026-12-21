@@ -6,9 +6,7 @@
 // The only one in use is key 0x19, with which ACP generates random numbers.
 #include "arm.h"
 #include "ios.h"
-#include "iosu.h"
 #include "runtime.h"
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <openssl/core_names.h>
@@ -192,7 +190,6 @@ struct Object {
     uint32_t type = 0, subtype = 0;
     std::vector<uint8_t> key, exponent;
     mutable PkeyPtr pkey;
-    bool title_signer = false;
 };
 
 // Objects clients create, with the handles CRYPTO gives them, from 0x41 (0x0400bfd8).
@@ -310,7 +307,7 @@ int rsa_verify(const Object &key, const uint8_t *hash, uint32_t hash_size, const
 
 // Checks a signature over a SHA-1 or SHA-256 hash with a public key (0x0400a0c8).
 int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const uint8_t *signature,
-               uint32_t signature_size, bool mcp_signature = false) {
+               uint32_t signature_size) {
     if (hash_size != SHA_DIGEST_LENGTH && hash_size != SHA256_DIGEST_LENGTH) return kInvalidSize;
     const Object *key = find_object(handle);
     if (!key || key->type != kPublicKey) return kInvalidObjectType;
@@ -321,14 +318,7 @@ int32_t verify(const uint8_t *hash, uint32_t hash_size, uint32_t handle, const u
         reported = true;
         return kFailInternal;
     }
-    int result = rsa_verify(*key, hash, hash_size, signature);
-    if (result == 1) return ios::kOk;
-    // Only MCP's IOSC_VerifyPubkeySign (0x05052c44) for ES title signers accepts a mismatch.
-    if (result == 0 && mcp_signature && key->title_signer) {
-        const char *setting = getenv("RECOMP_ALLOW_UNSIGNED");
-        if (!setting || strcmp(setting, "0") != 0) return ios::kOk;
-    }
-    return kFailCheckValue;
+    return rsa_verify(*key, hash, hash_size, signature) == 1 ? ios::kOk : kFailCheckValue;
 }
 
 // ioctlv 0xf, 3 in: the key's handle, the hash and the signature (0x04008618).
@@ -336,8 +326,7 @@ int32_t verify_signature(const ios::Ioctlv &request) {
     if (request.in.size() != 3 || !request.out.empty() || !request.in[0].addr || request.in[0].len != 4) return kFailInternal;
     const ios::Buffer &hash = request.in[1], &signature = request.in[2];
     if (!hash.addr || !hash.len || !signature.addr || !signature.len) return kFailInternal;
-    return verify(MEM(hash.addr), hash.len, ld32(request.in[0].addr), MEM(signature.addr), signature.len,
-                  request.iosu_pid == iosu::kMcpPid);
+    return verify(MEM(hash.addr), hash.len, ld32(request.in[0].addr), MEM(signature.addr), signature.len);
 }
 
 // A certificate is a signature block, then the signed part: issuer[0x40], key type, name[0x40], an ID
@@ -403,10 +392,6 @@ int32_t import_certificate(const ios::Ioctlv &request) {
     if (key.subtype == kEcc233) target->second.exponent.clear();
     else target->second.exponent.assign(key_bytes + key.size, key_bytes + key.size + kExponentSize);
     target->second.pkey.reset();
-    // ES VerifyContainer (0x0504cc18) checks these two bytes for tickets (type 1, XS)
-    // and TMDs (type 0, CP or SP). Type 2 requires MS.
-    const uint8_t *name = bytes + signature.block + 0x44;
-    target->second.title_signer = !memcmp(name, "XS", 2) || !memcmp(name, "CP", 2) || !memcmp(name, "SP", 2);
     return ios::kOk;
 }
 

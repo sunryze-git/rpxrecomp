@@ -88,14 +88,9 @@ it is.
 **Input.** A game, update or DLC dump with `code`, `content` and `meta`. It needs `code/app.xml`
 and, except for DLC, an RPX. `code/title.tmd` is optional.
 
-**Ticket.** Dumps carry no ticket, so `install` writes one for MCP:
-
-- It goes in `slc/rights/ticket/apps`, at the file ES derives from the SHA-1 of the title ID, and
-  the title is added to `slc/rights/sys/title.list`.
-- A ticket the NAND has, such as the console's own, is kept.
-- The new ticket has no signature, title key or console ID. The host accepts that while
-  **Allow unsigned titles** is on.
-- For DLC, it includes a v1 content-index rights section covering the dump's installed packs.
+**Ticket.** `install` requires the title's ES ticket to already exist in `slc/rights/ticket/apps`
+(from the console dump) and adds the title to `slc/rights/sys/title.list`. Titles without a valid
+signed ticket in `slc/rights` are refused.
 
 **Bundle.** `install` records the title's files in `nand.json`. The bundle is built from the
 installed copy, as in [Building and running](usage.md#title-directories).
@@ -359,7 +354,6 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 | `RECOMP_IOSU` | file | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | file, or `-` | File for the IOSU processes' system log, each line tagged with the process. Default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | set | Log every IOSU system call with its arguments and result |
-| `RECOMP_ALLOW_UNSIGNED` | `0`, `1` | Accept ES tickets and title metadata whose signatures do not verify (default `1`). `0` verifies them |
 
 ### Network
 
@@ -575,7 +569,6 @@ them all at start.
 | Compatibility mode | `RECOMP_VK_DISABLE_OPTIONAL` |
 | Wait for shaders | `RECOMP_LATTE_SYNC_SHADERS` |
 | GPU texture conversion | `RECOMP_VK_GPU_DETILE` |
-| Allow unsigned titles | `RECOMP_ALLOW_UNSIGNED` |
 | Internet access | `RECOMP_NETWORK` |
 
 At startup, the host asks `cafe_ui_environment` for the variables a non-default choice stands for,
@@ -834,14 +827,8 @@ console's kernel does, the runtime's PowerPC kernel asks MCP to prepare the titl
 into the process's RAM partition. That sets the title ID the process's requests carry, its policies
 and its file system access.
 
-MCP requires the title's ES ticket in `slc/rights`.
-
-**Settings → Advanced → Allow unsigned titles** is on by default:
-
-- The host accepts signature mismatches from MCP for tickets (XS) and title metadata (CP or SP).
-- Certificate chains, device IDs and content hashes are still checked.
-- To require valid signatures, turn the setting off and restart Cafe, or set
-  `RECOMP_ALLOW_UNSIGNED=0`.
+MCP requires a valid signed ES ticket for the title in `slc/rights`; all ticket, metadata and
+certificate signatures are verified against the console's root key.
 
 A title whose TMD has no certificate chain appended, such as Mii Maker, also needs
 `slc/rights/sys/cert.sys`. `nand init` copies it from `system/rights` in the dump.

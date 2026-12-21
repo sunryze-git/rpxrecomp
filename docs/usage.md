@@ -99,8 +99,8 @@ own console.
 1. Choose the title's folder, or drop the folder on the Cafe window. The folder holds `code`,
    `content` and `meta`. It needs `code/app.xml` and, for a game or an update, the RPX.
    `code/title.tmd` is optional.
-2. Cafe runs `rpxrecomp nand install`, which copies the title into the NAND and gives it a ticket
-   ([runtime](runtime.md#virtual-nand)).
+2. Cafe runs `rpxrecomp nand install`, which copies the title into the NAND when its signed ES
+   ticket is present in `slc/rights` ([runtime](runtime.md#virtual-nand)).
 3. Cafe recompiles the installed copy into `bundles/<title ID>`, inside the dev shell when Cafe runs
    from the source tree.
 4. The game appears in the library when the build ends.
