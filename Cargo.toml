@@ -6,5 +6,9 @@ edition = "2024"
 [dependencies]
 flate2 = "1"
 
+[features]
+default = []
+dev-artifacts = []
+
 [profile.dev]
 opt-level = 2

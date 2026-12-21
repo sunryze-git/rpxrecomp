@@ -6,7 +6,6 @@
 //! addresses in data and literal pools, and written as C over `ARMContext` (runtime/arm.h).
 
 use crate::arm::{self, Code, Flow, Insn};
-use crate::emit;
 use crate::output::Output;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,6 +25,7 @@ pub struct Segment {
     pub vaddr: u32,
     pub memsz: u32,
     pub flags: u32,
+    pub file_offset: u32,
     pub data: Vec<u8>,
 }
 
@@ -52,6 +52,7 @@ pub struct Launch {
 }
 
 pub struct Image {
+    pub fw_sha256: String,
     pub segments: Vec<Segment>,
     pub launches: Vec<Launch>,
 }
@@ -74,7 +75,11 @@ impl Image {
         let phoff = be32(elf, 0x1C).ok_or_else(bad)? as usize;
         let phentsize = be16(elf, 0x2A).ok_or_else(bad)? as usize;
         let phnum = be16(elf, 0x2C).ok_or_else(bad)? as usize;
-        let mut image = Image { segments: Vec::new(), launches: Vec::new() };
+        let mut image = Image {
+            fw_sha256: crate::sha256::bytes(file),
+            segments: Vec::new(),
+            launches: Vec::new(),
+        };
         for n in 0..phnum {
             let at = phoff + n * phentsize;
             let field = |i: usize| be32(elf, at + 4 * i).ok_or_else(bad);
@@ -82,7 +87,13 @@ impl Image {
                 (field(0)?, field(1)? as usize, field(2)?, field(4)? as usize, field(5)?, field(6)?);
             let data = elf.get(offset..offset + filesz).ok_or_else(bad)?;
             match kind {
-                1 => image.segments.push(Segment { vaddr, memsz, flags, data: data.to_vec() }),
+                1 => image.segments.push(Segment {
+                    vaddr,
+                    memsz,
+                    flags,
+                    file_offset: (ELF_OFFSET + offset) as u32,
+                    data: data.to_vec(),
+                }),
                 4 => image.launches = launch_records(data),
                 _ => {}
             }
@@ -722,21 +733,9 @@ pub fn write(
         .enumerate()
         .filter(|(_, s)| pids.contains(&s.pid()) || (Some(s.pid()) == crypto && s.flags & 7 == 4))
         .collect();
-    let mut asm = String::from(emit::IMAGE_PROLOGUE);
-    for (n, s) in &segments {
-        if !s.data.is_empty() {
-            let file = format!("seg_{n:02}.bin");
-            writeln!(asm, ".global seg_{n:02}\nHIDDEN(seg_{n:02})\nseg_{n:02}: .incbin \"{file}\"").unwrap();
-            writeln!(tables, "extern const uint8_t seg_{n:02}[];").unwrap();
-            output.blob(file, &s.data)?;
-        }
-    }
-    asm.push_str(emit::IMAGE_EPILOGUE);
-    output.write("iosu_image.S", asm.as_bytes())?;
     tables.push_str("\nstatic const IosuSegment segments[] = {\n");
-    for (n, s) in &segments {
-        let data = if s.data.is_empty() { "0".to_string() } else { format!("seg_{n:02}") };
-        writeln!(tables, "    {{{:#x}, {:#x}, {:#x}, {:#x}, {data}}},", s.vaddr, s.memsz, s.flags, s.data.len()).unwrap();
+    for (_, s) in &segments {
+        writeln!(tables, "    {{{:#x}, {:#x}, {:#x}, {:#x}, {:#x}}},", s.vaddr, s.memsz, s.flags, s.data.len(), s.file_offset).unwrap();
     }
     tables.push_str("};\n\nstatic const IosuProcess processes[] = {\n");
     let launches: Vec<&Launch> = image.launches.iter().filter(|l| pids.contains(&l.pid)).collect();
@@ -754,7 +753,8 @@ pub fn write(
     }
     writeln!(
         tables,
-        "}};\n\nIOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, processes, {}, segments, {}, funcs, {},\n}};",
+        "}};\n\nIOSU_EXPORT const IosuBundle iosu_bundle = {{\n    IOSU_ABI_VERSION, \"{}\", processes, {}, segments, {}, funcs, {},\n}};",
+        image.fw_sha256,
         launches.len(),
         segments.len(),
         program.entries.len()
@@ -804,7 +804,8 @@ mod tests {
         let mut data: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
         data.extend(thumb.iter().flat_map(|h| h.to_be_bytes()));
         Image {
-            segments: vec![Segment { vaddr: 0x1000, memsz: data.len() as u32, flags: 0xA0_0005, data }],
+            fw_sha256: String::new(),
+            segments: vec![Segment { vaddr: 0x1000, memsz: data.len() as u32, flags: 0xA0_0005, file_offset: 0, data }],
             launches: vec![Launch { pid: 10, entry: 0x1000, priority: 70, stack_size: 0x1000, stack_bottom: 0x8000 }],
         }
     }
@@ -845,6 +846,7 @@ mod tests {
             vaddr: 0x80000,
             memsz: 4,
             flags: 0x100005,
+            file_offset: 0,
             data: 0xE12F_FF1Eu32.to_be_bytes().into(),
         });
         img.launches.push(Launch {
@@ -860,10 +862,8 @@ mod tests {
         assert!(dir.join("code_001.c").exists());
         generate(BTreeSet::from([1]));
         let makefile = fs::read_to_string(dir.join("Makefile")).unwrap();
-        assert!(
-            makefile.contains("CODE := code_000.c\nBLOBS := seg_01.bin\n"),
-            "{makefile}"
-        );
+        assert!(makefile.contains("CODE := code_000.c\n"), "{makefile}");
+        assert!(!makefile.contains("seg_01.bin"), "{makefile}");
         crate::run_make(dir, "all").unwrap();
         crate::run_make(dir, "clean-intermediates").unwrap();
         assert!(dir.join("iosu.so").exists());

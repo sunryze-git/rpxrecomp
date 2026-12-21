@@ -73,7 +73,10 @@ ifneq ($(findstring x86_64,$(TARGET_MACHINE))$(findstring linux,$(TARGET_MACHINE
 $(error The LLVM experiment requires x86-64 Linux)
 endif
 endif
-OBJECTS := $(LLVM_CODE:.ll=.o) $(CODE:.c=.o) recomp_tables.o recomp_image.o
+RECOMP_BUILD_ID := $(shell sha256sum $(RUNTIME)/recomp_abi.h $(RUNTIME)/ppc.h | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1)
+CFLAGS += -DRECOMP_BUILD_ID='"$(RECOMP_BUILD_ID)"'
+
+OBJECTS := $(LLVM_CODE:.ll=.o) $(CODE:.c=.o) recomp_tables.o
 
 # Cafe sets RPX_PROGRESS to follow a build: one line when make starts, one per object and one at the link.
 RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
@@ -157,11 +160,6 @@ pgo-profile:
 	@ls *.gcda >/dev/null 2>&1 || { echo 'PGO=use: no .gcda profile here; build with PGO=generate and run the title first' >&2; exit 1; }
 endif
 
-recomp_image.o: recomp_image.S $(BLOBS)
-	$(CC) -c -o $@ $<
-	@$(RPX_RECORD)
-	$(call RPX_PROGRESS_LINE,object)
-
 .PHONY: clean-intermediates
 clean-intermediates:
-	@$(call RPX_CLEAN,$(LLVM_CODE) $(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)
+	@$(call RPX_CLEAN,$(LLVM_CODE) $(CODE) $(MODULE_HEADERS) $(BLOBS) $(OBJECTS) $(wildcard code_*.c code_*.o) recomp_tables.c recomp_funcs.h Makefile)

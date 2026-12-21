@@ -4,7 +4,7 @@ CC ?= cc
 OPT ?= -O1
 CFLAGS := $(OPT) -std=gnu2x -fno-strict-aliasing -fwrapv -w -fPIC -fvisibility=hidden -I$(RUNTIME) -I.
 
-OBJECTS := $(CODE:.c=.o) iosu_tables.o iosu_image.o
+OBJECTS := $(CODE:.c=.o) iosu_tables.o
 
 .SECONDARY:
 
@@ -33,10 +33,6 @@ iosu.dll: $(OBJECTS) $(RUNTIME)/iosu.mk $(HOST)/libcafe.dll.a
 	$(CC) $(CFLAGS) -c -o $@ $<
 	@$(RPX_RECORD)
 
-iosu_image.o: iosu_image.S $(BLOBS)
-	$(CC) -c -o $@ $<
-	@$(RPX_RECORD)
-
 .PHONY: clean-intermediates
 clean-intermediates:
-	@$(call RPX_CLEAN,$(CODE) $(BLOBS) $(OBJECTS) iosu_tables.c iosu_image.S decls.h Makefile)
+	@$(call RPX_CLEAN,$(CODE) $(OBJECTS) iosu_tables.c decls.h Makefile)

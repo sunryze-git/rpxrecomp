@@ -22,7 +22,7 @@ typedef struct {
 // A segment of a process, from the image's program headers; memory past `filesz` is zero.
 typedef struct {
     uint32_t vaddr, memsz, flags, filesz;
-    const uint8_t *data;
+    uint32_t file_offset;
 } IosuSegment;
 
 // A process's launch record from the image.
@@ -32,11 +32,12 @@ typedef struct {
     uint32_t entry, priority, stack_size, stack_bottom;
 } IosuProcess;
 
-#define IOSU_ABI_VERSION 1
+#define IOSU_ABI_VERSION 2
 
 // Everything the runtime reads from the recompiled processes, exported as iosu_bundle.
 typedef struct {
     uint32_t abi_version;
+    const char *fw_sha256;
     const IosuProcess *processes;
     uint32_t process_count;
     const IosuSegment *segments;

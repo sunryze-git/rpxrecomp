@@ -34,6 +34,8 @@ pub struct Section {
     pub addr: u32,
     pub size: u32,
     pub data: Vec<u8>,
+    pub raw_data: Vec<u8>,
+    pub file_section_index: Option<u32>,
     link: u32,
     info: u32,
 }
@@ -47,6 +49,8 @@ impl Section {
             addr,
             size,
             data: vec![0; size as usize],
+            raw_data: Vec::new(),
+            file_section_index: None,
             link: 0,
             info: 0,
         }
@@ -139,6 +143,8 @@ pub struct Rpx {
     pub sdk_version: u32,
     /// Cemu's checksum of the file, which its graphic packs name in `moduleMatches`.
     pub patch_checksum: u32,
+    /// SHA-256 of the original RPX/RPL file bytes, or empty for synthetic in-memory images.
+    pub sha256: String,
     pub skipped_relocs: HashMap<u8, usize>,
 }
 
@@ -276,7 +282,9 @@ impl Rpx {
                 flags: flags & !SHF_RPL_ZLIB,
                 addr: be32(file, h + 12),
                 size: mem_size,
+                raw_data: data.clone(),
                 data,
+                file_section_index: Some(i as u32),
                 link: be32(file, h + 24),
                 info: be32(file, h + 28),
             });
@@ -307,6 +315,7 @@ impl Rpx {
             stack_size,
             sdk_version,
             patch_checksum,
+            sha256: crate::sha256::bytes(file),
             sections,
             imports: Vec::new(),
             import_branches: HashMap::new(),
@@ -618,13 +627,16 @@ impl Rpx {
             stack_size: 0,
             sdk_version: 0,
             patch_checksum: 0,
+            sha256: String::new(),
             sections: vec![Section {
                 name: ".text".into(),
                 kind: SHT_PROGBITS,
                 flags: SHF_ALLOC | SHF_EXECINSTR,
                 addr: base,
                 size: data.len() as u32,
+                raw_data: Vec::new(),
                 data,
+                file_section_index: None,
                 link: 0,
                 info: 0,
             }],
@@ -648,7 +660,9 @@ impl Rpx {
             flags: SHF_ALLOC,
             addr: base,
             size: data.len() as u32,
+            raw_data: Vec::new(),
             data,
+            file_section_index: None,
             link: 0,
             info: 0,
         });
@@ -697,6 +711,8 @@ mod tests {
             addr: 0,
             size: 12,
             data: relocation(kind, addr),
+            raw_data: Vec::new(),
+            file_section_index: None,
             link: 0,
             info: 0,
         });
@@ -726,6 +742,8 @@ mod tests {
             addr: 0,
             size: 24,
             data,
+            raw_data: Vec::new(),
+            file_section_index: None,
             link: 0,
             info: 1,
         });
@@ -773,6 +791,8 @@ mod tests {
             addr: 0,
             size: 12,
             data: relocation(R_PPC_REL24, addr),
+            raw_data: Vec::new(),
+            file_section_index: None,
             link: 0,
             info: 0,
         });
@@ -819,7 +839,9 @@ mod tests {
                     addr: 0x2000,
                     size: 8,
                     data: Vec::new(),
-                    link: 0,
+                    raw_data: Vec::new(),
+            file_section_index: None,
+            link: 0,
                     info: 0,
                 });
                 1
@@ -833,7 +855,9 @@ mod tests {
                 addr: 0,
                 size: 12,
                 data: relocation(R_PPC_ADDR32, offset),
-                link: 0,
+                raw_data: Vec::new(),
+            file_section_index: None,
+            link: 0,
                 info: target,
             });
             let shifts = vec![0; rpx.sections.len()];
@@ -944,7 +968,9 @@ mod tests {
                 addr: 0x2000,
                 size: 8,
                 data: Vec::new(),
-                link: 0,
+                raw_data: Vec::new(),
+            file_section_index: None,
+            link: 0,
                 info: 0,
             });
             rpx.sections.push(Section {
@@ -954,7 +980,9 @@ mod tests {
                 addr: 0,
                 size: 12,
                 data: relocation(kind, 0x2004),
-                link: 0,
+                raw_data: Vec::new(),
+            file_section_index: None,
+            link: 0,
                 info: 1,
             });
             assert!(

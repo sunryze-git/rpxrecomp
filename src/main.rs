@@ -1,8 +1,11 @@
 //! Static recompiler for Wii U RPX/RPL executables (C and LLVM IR) and IOSU ARM firmware.
 
 use rpxrecomp::{
-    analysis, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx, run_make, title,
+    analysis, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx, run_make, sha256,
+    title,
 };
+
+const ALLOW_DEV_ARTIFACTS: bool = cfg!(any(debug_assertions, feature = "dev-artifacts"));
 
 use overrides::Coreinit;
 use std::collections::{BTreeSet, HashMap};
@@ -431,7 +434,15 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--storage" => storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--system-libs" => system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => build = false,
+            "--no-build" => {
+                if !ALLOW_DEV_ARTIFACTS {
+                    return Err(
+                        "--no-build is disabled in release builds (rebuild with --features dev-artifacts)"
+                            .into(),
+                    );
+                }
+                build = false;
+            }
             "--clean" => clean = true,
             "--nand" => use_nand = true,
             "--gx2" => {
@@ -453,11 +464,21 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let output = output.ok_or(USAGE)?;
+    if !ALLOW_DEV_ARTIFACTS {
+        clean = true;
+    }
     match inputs.as_slice() {
         [] => Err(USAGE.into()),
         [dir] if dir.is_dir() => {
             let title = title::Title::open(dir)?;
+            let output = match output {
+                Some(dir) => dir,
+                None => {
+                    let hash = sha256::file(&title.program)
+                        .map_err(|e| format!("{}: {e}", title.program.display()))?;
+                    cache::program_dir(&hash)?
+                }
+            };
             let storage = storage.or_else(|| title::storage_of(dir));
             let system_libraries = system_libraries
                 .or_else(|| storage.as_deref().and_then(title::system_libraries_of));
@@ -494,6 +515,14 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         _ if !mods_dirs.is_empty() => Err("--mods-dir requires a title directory".into()),
         _ => {
+            let output = match output {
+                Some(dir) => dir,
+                None => {
+                    let hash = sha256::file(&inputs[0])
+                        .map_err(|e| format!("{}: {e}", inputs[0].display()))?;
+                    cache::program_dir(&hash)?
+                }
+            };
             options.real_gx2 = gx2_arg.unwrap_or(false);
             let coreinit = coreinit_arg.flatten();
             options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
@@ -551,14 +580,22 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     let mut runtime = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"));
     let mut names = Vec::new();
     let mut build = true;
-    let mut clean = false;
+    let mut clean = !ALLOW_DEV_ARTIFACTS;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--process" => names.push(args.next().ok_or(USAGE)?),
             "--runtime" => runtime = PathBuf::from(args.next().ok_or(USAGE)?),
             "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => build = false,
+            "--no-build" => {
+                if !ALLOW_DEV_ARTIFACTS {
+                    return Err(
+                        "--no-build is disabled in release builds (rebuild with --features dev-artifacts)"
+                            .into(),
+                    );
+                }
+                build = false;
+            }
             "--clean" => clean = true,
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),

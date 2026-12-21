@@ -10,6 +10,7 @@
 #include "kernel.h"
 #include "platform.h"
 #include "runtime.h"
+#include "rpx_source.h"
 #include "ucdb.h"
 #include <algorithm>
 #include <cinttypes>
@@ -256,14 +257,32 @@ int module_by_name(const char *text) {
     return -1;
 }
 
+static std::unordered_map<const RecompBundle *, std::vector<VerifiedRpx>> g_bundle_sources;
+
 // The image includes the module's import sections, so its data imports are bound again.
 void module_load_image(uint32_t module) {
     const RecompBundle &bundle = current_bundle();
+    auto src_it = g_bundle_sources.find(&bundle);
+    const std::vector<VerifiedRpx> *sources = (src_it != g_bundle_sources.end()) ? &src_it->second : nullptr;
     for (uint32_t i = 0; i < bundle.section_count; i++) {
         const RecompSection &section = bundle.sections[i];
         if (section.module != module) continue;
         memset(MEM(section.addr), 0, section.size);
-        if (section.data) memcpy(MEM(section.addr), section.data, section.data_size);
+        if (section.file_section_index >= 0 && sources && module < sources->size()) {
+            const auto &secs = (*sources)[module].sections;
+            size_t idx = (size_t)section.file_section_index;
+            if (idx < secs.size() && !secs[idx].empty()) {
+                size_t copy_len = std::min((size_t)section.data_size, secs[idx].size());
+                memcpy(MEM(section.addr), secs[idx].data(), copy_len);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < bundle.fixup_count; i++) {
+        const RecompFixup &fixup = bundle.fixups[i];
+        if (fixup.section >= bundle.section_count) continue;
+        const RecompSection &section = bundle.sections[fixup.section];
+        if (section.module != module) continue;
+        memcpy(MEM(section.addr + fixup.offset), bundle.fixup_bytes + fixup.data_offset, fixup.size);
     }
     bind_data_imports(bundle, module);
     if (!module && current_process().mods) current_process().mods->reapply_patches();
@@ -903,6 +922,15 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
                  bundle->abi_version, RECOMP_ABI_VERSION);
         return error = text, nullptr;
     }
+#ifdef RECOMP_BUILD_ID
+    if (auto build_id = (const char *)platform::library_symbol(handle, "recomp_build_id");
+        build_id && strcmp(build_id, RECOMP_BUILD_ID) != 0) {
+        snprintf(text, sizeof text,
+                 "%s was compiled for a different cafe build (%s vs %s); recompile locally",
+                 path.c_str(), build_id, RECOMP_BUILD_ID);
+        return error = text, nullptr;
+    }
+#endif
 #if defined(__x86_64__)
     // Programs built before the level was recorded have none.
     if (auto level = (const unsigned *)platform::library_symbol(handle, "recomp_x86_level");
@@ -921,6 +949,23 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
         return error = text, nullptr;
     }
 #endif
+    std::vector<VerifiedRpx> verified(bundle->module_count);
+    for (uint32_t m = 0; m < bundle->module_count; m++) {
+        const RecompModule &mod = bundle->modules[m];
+        if (!mod.sha256 || !*mod.sha256) continue;
+        std::string rpx_path = find_module_file(path, mod.name);
+        if (rpx_path.empty()) {
+            snprintf(text, sizeof text,
+                     "%s requires original dump file for module '%s' (SHA-256 %s); set RECOMP_DUMP_DIR or place it in vol/code",
+                     path.c_str(), mod.name, mod.sha256);
+            return error = text, nullptr;
+        }
+        std::string verify_err;
+        if (!load_verified_rpx(rpx_path, mod.sha256, verified[m], verify_err)) {
+            return error = verify_err, nullptr;
+        }
+    }
+    g_bundle_sources[bundle] = std::move(verified);
     return bundle;
 }
 

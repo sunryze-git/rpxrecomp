@@ -808,14 +808,12 @@ fn tables<'a>(
     modules: &'a [Module<'a>],
     hooks: &BTreeSet<u32>,
     title_id: u64,
-) -> (String, String, Vec<(String, &'a [u8])>) {
+) -> String {
     let main = modules[0].program.rpx;
     // This file holds the bundle's state that ppc.h declares.
     let mut text = String::from(
         "#define PPC_BUNDLE_STATE 1\n#include \"recomp_funcs.h\"\n#include \"recomp_abi.h\"\n\n",
     );
-    let mut image = String::from(IMAGE_PROLOGUE);
-    let mut blobs = Vec::new();
     let imports = || {
         modules.iter().enumerate().flat_map(|(module, m)| {
             m.program
@@ -882,9 +880,10 @@ fn tables<'a>(
     for module in modules {
         writeln!(
             text,
-            "  {{ {}, {:#x} }},",
+            "  {{ {}, {:#x}, {} }},",
             c_string(&module.name),
-            module.overrides.start.unwrap_or(module.program.rpx.entry)
+            module.overrides.start.unwrap_or(module.program.rpx.entry),
+            c_string(&module.program.rpx.sha256)
         )
         .unwrap();
     }
@@ -915,33 +914,48 @@ fn tables<'a>(
     text.push_str("  { 0, 0, 0, 0 },\n};\n\n");
 
     let mut rows = String::new();
-    let mut count = 0;
+    let mut fixups: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut fixup_bytes: Vec<u8> = Vec::new();
+    let mut count = 0u32;
     for (module_index, module) in modules.iter().enumerate() {
-        for (index, section) in module
+        for section in module
             .program
             .rpx
             .sections
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_loaded())
+            .filter(|s| s.is_loaded())
         {
-            let data = if section.data.is_empty() {
-                "0".to_string()
-            } else {
-                let symbol = format!("sec_{module_index}_{index}");
-                let file = format!("{symbol}.bin");
-                writeln!(text, "extern const uint8_t {symbol}_data[];").unwrap();
-                writeln!(
-                    image,
-                    ".global {symbol}_data\nHIDDEN({symbol}_data)\n{symbol}_data: .incbin \"{file}\""
-                )
-                .unwrap();
-                blobs.push((file, section.data.as_slice()));
-                format!("{symbol}_data")
-            };
+            let file_idx = section.file_section_index.map_or(-1i32, |i| i as i32);
+            let mut i = 0;
+            while i < section.data.len() {
+                let base_byte = if file_idx >= 0 {
+                    section.raw_data.get(i).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if section.data[i] != base_byte {
+                    let start = i;
+                    while i < section.data.len() {
+                        let b = if file_idx >= 0 {
+                            section.raw_data.get(i).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if section.data[i] == b {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let data_offset = fixup_bytes.len() as u32;
+                    fixup_bytes.extend_from_slice(&section.data[start..i]);
+                    fixups.push((count, start as u32, (i - start) as u32, data_offset));
+                } else {
+                    i += 1;
+                }
+            }
             writeln!(
                 rows,
-                "  {{ {}, {module_index}, {:#x}, {:#x}, {:#x}, {data}, {:#x} }},",
+                "  {{ {}, {module_index}, {:#x}, {:#x}, {:#x}, {file_idx}, {:#x} }},",
                 c_string(&section.name),
                 section.addr,
                 section.size,
@@ -957,6 +971,20 @@ fn tables<'a>(
         "\nstatic const RecompSection recomp_sections[] = {{\n{rows}}};\n"
     )
     .unwrap();
+    text.push_str("static const RecompFixup recomp_fixups[] = {\n");
+    for &(sec, off, len, data_off) in &fixups {
+        writeln!(text, "  {{ {sec}, {off:#x}, {len:#x}, {data_off:#x} }},").unwrap();
+    }
+    text.push_str("  { 0, 0, 0, 0 },\n};\n\n");
+    text.push_str("static const uint8_t recomp_fixup_bytes[] = {\n");
+    for chunk in fixup_bytes.chunks(16) {
+        text.push_str("  ");
+        for &b in chunk {
+            write!(text, "{b:#04x}, ").unwrap();
+        }
+        text.push('\n');
+    }
+    text.push_str("  0,\n};\n\n");
     text.push_str("static const RecompLink recomp_links[] = {\n");
     let links: Vec<_> = modules.iter().flat_map(|m| &m.overrides.links).collect();
     for (name, addr) in &links {
@@ -991,6 +1019,9 @@ fn tables<'a>(
         ("hook_count", hooks.len().to_string()),
         ("sections", "recomp_sections".into()),
         ("section_count", count.to_string()),
+        ("fixups", "recomp_fixups".into()),
+        ("fixup_count", fixups.len().to_string()),
+        ("fixup_bytes", "recomp_fixup_bytes".into()),
         ("links", "recomp_links".into()),
         ("link_count", links.len().to_string()),
         ("entry", format!("{:#x}", main.entry)),
@@ -1013,10 +1044,11 @@ fn tables<'a>(
         "#ifdef RECOMP_X86_LEVEL\nRECOMP_EXPORT const unsigned recomp_x86_level = \
          RECOMP_X86_LEVEL;\n#endif\n\
          #ifdef RECOMP_ARM64_LEVEL\nRECOMP_EXPORT const unsigned recomp_arm64_level = \
-         RECOMP_ARM64_LEVEL;\n#endif\n",
+         RECOMP_ARM64_LEVEL;\n#endif\n\
+         #ifdef RECOMP_BUILD_ID\nRECOMP_EXPORT const char recomp_build_id[] = \
+         RECOMP_BUILD_ID;\n#endif\n",
     );
-    image.push_str(IMAGE_EPILOGUE);
-    (text, image, blobs)
+    text
 }
 
 pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
@@ -1132,12 +1164,8 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
     writeln!(rules, "MODULE_HEADERS := {}", headers.join(" ")).unwrap();
     output.write("recomp_funcs.h", header.as_bytes())?;
 
-    let (text, image, blobs) = tables(modules, &hooks, options.title_id);
+    let text = tables(modules, &hooks, options.title_id);
     output.write("recomp_tables.c", text.as_bytes())?;
-    output.write("recomp_image.S", image.as_bytes())?;
-    for (file, data) in blobs {
-        output.blob(file, data)?;
-    }
     let runtime = fs::canonicalize(&options.runtime)?;
     let makefile = format!(
         "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\n{rules}",
@@ -1367,7 +1395,6 @@ mod tests {
                 .args([
                     "mod_main_000.c",
                     "recomp_tables.c",
-                    "recomp_image.S",
                     "-o",
                     "hooks.so",
                 ])
@@ -1407,7 +1434,7 @@ mod tests {
             import_base: 0,
             overrides: Overrides::default(),
         }];
-        let (text, _, _) = tables(&modules, &BTreeSet::new(), 0);
+        let text = tables(&modules, &BTreeSet::new(), 0);
         assert!(text.contains(".hooks = NULL,"));
         assert!(text.contains(".hook_count = 0,"));
         assert!(!text.contains("hook_slot_"));

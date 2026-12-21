@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod arm;
+pub mod cache;
 pub mod cemu_patch;
 pub mod emit;
 pub mod emit_llvm;
@@ -14,6 +15,7 @@ pub mod output;
 pub mod overrides;
 pub mod ppc;
 pub mod rpx;
+pub mod sha256;
 pub mod title;
 
 use std::path::Path;

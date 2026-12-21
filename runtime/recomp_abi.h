@@ -39,14 +39,23 @@ typedef struct {
     uint32_t addr;
     uint32_t size;
     uint32_t flags;
-    const uint8_t *data;
+    int32_t file_section_index;
     uint32_t data_size;
 } RecompSection;
+
+// Sparse relocation/patch bytes applied on top of the original RPX/RPL section data.
+typedef struct {
+    uint32_t section;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t data_offset;
+} RecompFixup;
 
 // Module 0 is the program; the others are libraries it can load with OSDynLoad.
 typedef struct {
     const char *name;
     uint32_t entry;
+    const char *sha256;
 } RecompModule;
 
 typedef struct {
@@ -63,7 +72,7 @@ typedef struct {
 } RecompLink;
 
 // Changes whenever RecompBundle or the tables it points to change layout.
-#define RECOMP_ABI_VERSION 4
+#define RECOMP_ABI_VERSION 5
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
@@ -80,6 +89,9 @@ typedef struct {
     uint32_t hook_count;
     const RecompSection *sections;
     uint32_t section_count;
+    const RecompFixup *fixups;
+    uint32_t fixup_count;
+    const uint8_t *fixup_bytes;
     const RecompLink *links;
     uint32_t link_count;
     uint32_t entry;
