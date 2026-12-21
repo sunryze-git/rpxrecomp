@@ -1,4 +1,5 @@
 #include "cafe_ui.h"
+#include "crashreport.h"
 #include "guestview.h"
 #include "logs.h"
 #include "nandstore.h"
@@ -7,6 +8,8 @@
 #include "session.h"
 #include "titles.h"
 #include <QAnimationDriver>
+#include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -338,7 +341,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
             preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
     });
     auto *session = view.rootObject()->findChild<Session *>();
-    QString failure;
+    QString failure, report;
     QProcess runtime;
     link.follow(&runtime);
     runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
@@ -348,6 +351,8 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
             std::fwrite(line.constData(), 1, line.size(), stderr);
             if (line.startsWith("fatal [") || line.startsWith("crash ["))
                 failure = QString::fromUtf8(line.left(512)).trimmed();
+            else if (const QString file = crash_report_file(QString::fromUtf8(line)); !file.isEmpty())
+                report = QFileInfo(file).absoluteFilePath();
         }
     };
     runtime.setReadChannel(QProcess::StandardError);
@@ -355,7 +360,12 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     const auto restore = [&](const QString &error) {
         link.close();
         GuestView::frameReady();
-        session->returned(error);
+        QString crashed;
+        if (!error.isEmpty() && !report.isEmpty()) {
+            QFile file(report);
+            if (file.open(QIODevice::ReadOnly)) crashed = crash_title_id(QString::fromUtf8(file.read(4096)));
+        }
+        session->returned(error, error.isEmpty() ? QString() : report, crashed);
     };
     QObject::connect(&runtime, &QProcess::finished, &view, [&, read_errors, restore](int code, QProcess::ExitStatus how) {
         read_errors();
@@ -375,11 +385,14 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
         GuestView::frameReady(); // the views ask the title for their pictures
     });
     QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
+    // A title that crashes right after switching is reported under the title it switched to.
+    QObject::connect(&link, &remote::Link::titleArrived, session, &Session::refresh);
     QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
         QSettings("cafe", "cafe").sync();
+        failure.clear();
+        report.clear();
         const QString socket = link.open();
         if (socket.isEmpty()) return restore(QStringLiteral("Cannot listen for the runtime."));
-        failure.clear();
         auto env = QProcessEnvironment::systemEnvironment();
         env.remove("CAFE_STDERR_FD");
         env.insert("CAFE_SESSION_TITLE", id);

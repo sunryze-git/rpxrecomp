@@ -14,6 +14,10 @@ class Session : public QObject {
     Q_PROPERTY(bool hasLibrary READ hasLibrary CONSTANT)
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
     Q_PROPERTY(bool discordEnabled READ discordEnabled WRITE setDiscordEnabled)
+    // The title that last stopped with an error, with its ID and the reason. Set before returnedToLibrary.
+    Q_PROPERTY(QString failedTitle READ failedTitle NOTIFY titleChanged)
+    Q_PROPERTY(QString failedTitleId READ failedTitleId NOTIFY titleChanged)
+    Q_PROPERTY(QString failureCause READ failureCause NOTIFY titleChanged)
 
 public:
     static void setHost(const CafeUiHost *host);
@@ -23,6 +27,11 @@ public:
     bool starting() const { return waiting; }
     bool discordEnabled() const { return discord.enabled(); }
     void setDiscordEnabled(bool value) { discord.setEnabled(value); }
+    QString failedTitle() const { return failed_title; }
+    QString failedTitleId() const { return failed_id; }
+    QString failureCause() const;
+    // The failure as text for a bug report, with the settings it ran under (the Preferences values).
+    Q_INVOKABLE QString failureReport(const QVariantMap &settings) const;
 
     // Starts the system on a title (id in hex); its name is shown while it runs.
     Q_INVOKABLE void launch(const QString &id, const QString &name);
@@ -30,7 +39,9 @@ public:
     Q_INVOKABLE void started();
     // Asks the host which title the window shows, since the guest can switch titles by itself.
     Q_INVOKABLE void refresh();
-    void returned(const QString &error);
+    // error is empty when the title ended normally. report is the runtime's crash report file, if any.
+    // crashed is the title the report file names, which is exact where the shown title can lag a switch.
+    void returned(const QString &error, const QString &report = {}, const QString &crashed = {});
     Q_INVOKABLE void stop();
 
 signals:
@@ -41,7 +52,7 @@ signals:
 
 private:
     bool waiting = false;
-    QString launched, shown_name;
+    QString launched, shown_name, failed_title, failed_id, failure, failure_file;
     uint64_t shown = 0, launched_id = 0;
     DiscordPresence discord;
 };

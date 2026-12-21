@@ -16,7 +16,7 @@ find_package(PkgConfig REQUIRED)
 separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
 pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
 separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
-qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
+qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp remote.cpp logs.cpp nandstore.cpp modstore.cpp consolestore.cpp shadercache.cpp)
 qt_add_qml_module(cafe
     URI Cafe.Ui
     VERSION 1.0

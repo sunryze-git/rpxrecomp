@@ -83,6 +83,8 @@ public:
 signals:
     void ready();
     void pictureArrived();
+    // The runtime reported the title it now shows, as when HOME Menu starts a game.
+    void titleArrived();
 
 protected:
     void handle(Message type, QDataStream &in) override;

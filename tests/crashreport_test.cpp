@@ -1,0 +1,57 @@
+#include "crashreport.h"
+#include <QTimeZone>
+#include <cassert>
+
+int main() {
+    // The cause is the reason after the kind and thread, or the whole message when it has no kind and thread.
+    assert(crash_cause("crash [GX2]: SIGSEGV reading 0x10") == "SIGSEGV reading 0x10");
+    assert(crash_cause("fatal [host]: cannot open root.so") == "cannot open root.so");
+    assert(crash_cause("The runtime exited with code 3.") == "The runtime exited with code 3.");
+    assert(crash_cause("") == "");
+
+    const QDateTime when(QDate(2026, 12, 21), QTime(12, 30, 5), QTimeZone::UTC);
+    const QString report = crash_report("Some Game", "0005000010101234", "crash [GX2]: SIGSEGV reading 0x10",
+                                        "/out/recomp-crash-1.txt", {{"rendererMode", 1}, {"resolutionScale", 1.5}}, when, "/home/alice");
+    assert(report == "Some Game (0005000010101234) stopped\n"
+                     "Error: crash [GX2]: SIGSEGV reading 0x10\n"
+                     "Report: /out/recomp-crash-1.txt\n"
+                     "Renderer: Performance, 1.5x internal resolution\n"
+                     "Time: 2026-12-21T12:30:05Z\n");
+
+    // The report leaves out the name, report file and ID when it has none of them.
+    const QString bare = crash_report("", "", "The runtime crashed.", "", {{"rendererMode", 0}, {"resolutionScale", 1.0}}, when, "/home/alice");
+    assert(bare == "The title stopped\n"
+                   "Error: The runtime crashed.\n"
+                   "Renderer: Accurate, 1x internal resolution\n"
+                   "Time: 2026-12-21T12:30:05Z\n");
+
+    // Paths under home start with ~, and a longer name that only starts like home stays as it is.
+    const QString home = crash_report("Some Game", "", "fatal [host]: /home/alice/cafe/root: cannot open",
+                                      "/home/alice/out/recomp-crash-2.txt", {{"rendererMode", 1}, {"resolutionScale", 1.0}},
+                                      when, "/home/alice/");
+    assert(home.contains("Error: fatal [host]: ~/cafe/root: cannot open\n"));
+    assert(home.contains("Report: ~/out/recomp-crash-2.txt\n") && !home.contains("alice"));
+    const QString other = crash_report("", "", "/home/alicea/x", "", {}, when, "/home/alice");
+    assert(other.contains("Error: /home/alicea/x\n"));
+    // Home itself followed by punctuation is shortened too, and so is a Windows path with either separator.
+    assert(crash_report("", "", "fatal [host]: /home/alice: Permission denied", "", {}, when, "/home/alice")
+               .contains("Error: fatal [host]: ~: Permission denied\n"));
+    const QString windows = crash_report("", "", "fatal [host]: C:\\Users\\alice\\game: missing",
+                                         "C:/Users/alice/out/recomp-crash-3.txt", {}, when, "C:/Users/alice");
+    assert(windows.contains("Error: fatal [host]: ~\\game: missing\n") && windows.contains("Report: ~/out/recomp-crash-3.txt\n"));
+    assert(!windows.contains("alice"));
+
+    // A sentence can end right after home, but alice.other is another name.
+    assert(crash_report("", "", "cannot write /home/alice.", "", {}, when, "/home/alice").contains("Error: cannot write ~.\n"));
+    assert(crash_report("", "", "/home/alice.other/x", "", {}, when, "/home/alice").contains("Error: /home/alice.other/x\n"));
+
+    // Only a crash's report counts: the runtime goes on after a dump.
+    assert(crash_report_file("report: build/run-output/recomp-crash-20261221-1-42.txt\n") ==
+           "build/run-output/recomp-crash-20261221-1-42.txt");
+    assert(crash_report_file("report: build/run-output/recomp-dump-20261221-1-42.txt").isEmpty());
+    assert(crash_report_file("crash [GX2]: SIGSEGV").isEmpty());
+
+    // The report file's header names the title that crashed.
+    assert(crash_title_id("\ncrash [GX2]: SIGSEGV\ntitle 0005000010176900, pid 42, 20261221-120000\n") == "0005000010176900");
+    assert(crash_title_id("crash [GX2]: SIGSEGV\npid 42, 20261221-120000\n").isEmpty());
+}

@@ -297,7 +297,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
+check: $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/buildprogress_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -323,6 +323,8 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/geometry_test
 	$(BUILD)/gamepad_test
 	$(BUILD)/preferences_test
+	$(BUILD)/crashreport_test
+	QT_QPA_PLATFORM=offscreen $(BUILD)/session_test
 	$(BUILD)/nandstore_test
 	$(BUILD)/consolestore_test
 	$(BUILD)/titles_test
@@ -469,6 +471,17 @@ $(BUILD)/moc_logs.cpp: ../ui/logs.h
 
 $(BUILD)/ui_logs_test: ui_logs_test.cpp ../ui/logs.cpp $(BUILD)/moc_logs.cpp
 	$(CXX) $(CXXFLAGS) -I../ui -o $@ $^ $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml)
+
+$(BUILD)/crashreport_test: crashreport_test.cpp ../ui/crashreport.cpp ../ui/crashreport.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Core)
+
+$(BUILD)/moc_session.cpp: ../ui/session.h ../ui/cafe_ui.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Qml) $< -o $@
+
+$(BUILD)/session_test: session_test.cpp ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp $(BUILD)/moc_session.cpp $(BUILD)/moc_titles.cpp $(NANDSTORE_SOURCES) $(MOD_HEADERS)
+	$(CXX) $(CXXFLAGS) -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network vulkan) -lpthread -ldl
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)

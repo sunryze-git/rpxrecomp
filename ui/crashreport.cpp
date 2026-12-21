@@ -1,0 +1,39 @@
+#include "crashreport.h"
+#include <QFileInfo>
+#include <QRegularExpression>
+
+QString crash_cause(const QString &error) {
+    static const QRegularExpression line(R"(^(?:crash|fatal) \[[^\]]*\]: (.*)$)");
+    const auto match = line.match(error);
+    return match.hasMatch() ? match.captured(1) : error;
+}
+
+QString crash_report_file(const QString &line) {
+    if (!line.startsWith("report: ")) return {};
+    const QString path = line.mid(8).trimmed();
+    return QFileInfo(path).fileName().startsWith("recomp-crash-") ? path : QString();
+}
+
+QString crash_title_id(const QString &report_text) {
+    static const QRegularExpression line(R"(^title ([0-9A-Fa-f]{16}),)", QRegularExpression::MultilineOption);
+    return line.match(report_text).captured(1).toLower();
+}
+
+QString crash_report(const QString &title, const QString &title_id, const QString &error, const QString &report_path,
+                     const QVariantMap &settings, const QDateTime &when, const QString &home) {
+    // Matches either separator, but not a name that only starts like home's last part (alicea, alice.other).
+    QStringList parts;
+    for (const QString &part : QString(home).replace('\\', '/').split('/', Qt::SkipEmptyParts))
+        parts << QRegularExpression::escape(part);
+    const QString lead = home.startsWith('/') || home.startsWith('\\') ? "[/\\\\]" : "";
+    const QRegularExpression under(lead + parts.join("[/\\\\]") + "(?![\\w-]|\\.[\\w-])", QRegularExpression::CaseInsensitiveOption);
+    const auto shorten = [&](QString text) { return parts.isEmpty() ? text : text.replace(under, "~"); };
+    QString name = title.isEmpty() ? QStringLiteral("The title") : title;
+    if (!title_id.isEmpty()) name += " (" + title_id + ")";
+    QString text = name + " stopped\nError: " + shorten(error) + "\n";
+    if (!report_path.isEmpty()) text += "Report: " + shorten(report_path) + "\n";
+    text += QStringLiteral("Renderer: %1, %2x internal resolution\n")
+                .arg(settings.value("rendererMode").toInt() ? "Performance" : "Accurate")
+                .arg(settings.value("resolutionScale").toDouble());
+    return text + "Time: " + when.toString(Qt::ISODate) + "\n";
+}

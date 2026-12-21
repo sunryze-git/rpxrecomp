@@ -164,6 +164,7 @@ void Link::handle(Message type, QDataStream &in) {
         quint64 id = 0;
         in >> id;
         title_id = id;
+        emit titleArrived();
         break;
     }
     case Message::Performance: in.readRawData(reinterpret_cast<char *>(&latest), sizeof latest); break;

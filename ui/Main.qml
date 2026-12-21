@@ -34,7 +34,7 @@ Item {
             root.pendingLaunchId = ""
             root.pendingLaunchName = ""
             if (error) {
-                errorText.text = error
+                runtimeError.report = session.failureReport(Preferences.values)
                 runtimeError.open()
             } else shell.forceActiveFocus()
         }
@@ -195,31 +195,63 @@ Item {
         }
     }
 
+    // Shown when a title stops with an error.
     Popup {
         id: runtimeError
+        property string report
+        property bool details: false
+        readonly property bool canRetry: session.hasLibrary && session.failedTitleId.length > 0
         anchors.centerIn: parent
         width: Math.min(540, root.width - 64)
         padding: Theme.s5
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape
-        onOpened: dismiss.forceActiveFocus()
+        onAboutToShow: details = false
+        onOpened: (canRetry ? retry : dismiss).forceActiveFocus()
         onClosed: shell.forceActiveFocus()
         background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
-            Text { text: "Title stopped unexpectedly"; color: Theme.ink; font.pixelSize: 20 }
-            Flickable {
+            Text {
                 width: parent.width
-                height: Math.min(220, errorText.implicitHeight)
+                text: (session.failedTitle || "The title") + " stopped"
+                color: Theme.ink
+                font.pixelSize: 20
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+            }
+            Text {
+                width: parent.width
+                text: session.failureCause
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+            }
+            CafeButton {
+                id: detailsButton
+                text: runtimeError.details ? "Hide details" : "Show details"
+                quiet: true
+                KeyNavigation.down: retry.visible ? retry : dismiss
+                Accessible.description: "The text Copy puts on the clipboard"
+                onClicked: runtimeError.details = !runtimeError.details
+            }
+            Flickable {
+                visible: runtimeError.details
+                width: parent.width
+                height: Math.min(180, reportText.implicitHeight)
                 contentWidth: width
-                contentHeight: errorText.implicitHeight
+                contentHeight: reportText.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: CafeScrollBar {}
                 Text {
-                    id: errorText
+                    id: reportText
                     width: parent.width - Theme.s3
+                    text: runtimeError.report
                     color: Theme.ink
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
@@ -230,19 +262,49 @@ Item {
                 width: parent.width
                 spacing: Theme.s2
                 layoutDirection: Qt.RightToLeft
-                CafeButton { id: dismiss; text: "OK"; primary: true; onClicked: runtimeError.close() }
                 CafeButton {
+                    id: retry
+                    visible: runtimeError.canRetry
+                    text: "Restart title"
+                    primary: true
+                    KeyNavigation.left: dismiss
+                    KeyNavigation.up: detailsButton
+                    onClicked: {
+                        const id = session.failedTitleId
+                        const name = session.failedTitle || id
+                        runtimeError.close()
+                        root.launchedId = id
+                        session.launch(id, name)
+                    }
+                }
+                CafeButton {
+                    id: dismiss
+                    text: "Close"
+                    primary: !runtimeError.canRetry
+                    KeyNavigation.left: logsButton
+                    KeyNavigation.up: detailsButton
+                    KeyNavigation.right: retry.visible ? retry : null
+                    onClicked: runtimeError.close()
+                }
+                CafeButton {
+                    id: logsButton
                     text: "Open Logs"
+                    KeyNavigation.left: copyButton
+                    KeyNavigation.up: detailsButton
+                    KeyNavigation.right: dismiss
                     onClicked: {
                         runtimeError.close()
                         shell.openLogs()
                     }
                 }
                 CafeButton {
+                    id: copyButton
                     text: "Copy"
                     quiet: true
+                    KeyNavigation.right: logsButton
+                    KeyNavigation.up: detailsButton
                     onClicked: {
-                        LogModel.copyText(errorText.text)
+                        LogModel.copyText(runtimeError.report)
                         toast.show("Copied")
                     }
                 }

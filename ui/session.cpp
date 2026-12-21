@@ -1,5 +1,7 @@
 #include "session.h"
+#include "crashreport.h"
 #include "titles.h"
+#include <QDir>
 #include <utility>
 
 namespace {
@@ -24,12 +26,26 @@ void Session::launch(const QString &id, const QString &name) {
     waiting = true;
     launched = name;
     launched_id = id.toULongLong(nullptr, 16);
+    // The title shown last run is not this run's until the runtime reports it.
+    shown = 0;
+    shown_name.clear();
     emit startingChanged();
     emit titleChanged();
     emit launchRequested(id, name);
 }
 
-void Session::returned(const QString &error) {
+void Session::returned(const QString &error, const QString &report, const QString &crashed) {
+    if (!error.isEmpty()) {
+        failed_title = title();
+        failed_id = shown ? titleId() : hex(launched_id);
+        if (const uint64_t id = crashed.toULongLong(nullptr, 16); id && crashed != failed_id) {
+            failed_id = hex(id);
+            failed_title = TitleLibrary::name(id);
+            if (failed_title.isEmpty()) failed_title = failed_id;
+        }
+        failure = error;
+        failure_file = report;
+    }
     waiting = false;
     launched.clear();
     launched_id = 0;
@@ -48,11 +64,20 @@ void Session::started() {
 void Session::refresh() {
     const uint64_t id = host->title_id(host->user);
     if (!id || id == shown) return;
-    const bool switched = shown != 0;
+    // The runtime switched titles, or its first report came after the first frame and names a title other
+    // than the launched one.
+    const bool changed = shown != 0 || (!waiting && id != launched_id);
     shown = id;
     shown_name = TitleLibrary::name(id);
     emit titleChanged();
-    if (switched) discord.play(title());
+    if (changed) discord.play(title());
+}
+
+QString Session::failureCause() const { return crash_cause(failure); }
+
+QString Session::failureReport(const QVariantMap &settings) const {
+    return crash_report(failed_title, failed_id, failure, failure_file, settings, QDateTime::currentDateTime(),
+                        QDir::homePath());
 }
 
 void Session::stop() { host->stop(host->user); }

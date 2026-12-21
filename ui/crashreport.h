@@ -1,0 +1,17 @@
+// What the crash dialog shows and copies when a title's runtime ends with an error.
+#pragma once
+#include <QDateTime>
+#include <QString>
+#include <QVariantMap>
+
+// The reason in a "crash [thread]: reason" or "fatal [thread]: reason" line, else the whole error.
+QString crash_cause(const QString &error);
+// The file a runtime's "report: <path>" line names, when it is a crash report. A dump's report is not:
+// the runtime goes on after it.
+QString crash_report_file(const QString &line);
+// The title a crash report file names on its "title <16 hex digits>," line, in lower case, or empty.
+QString crash_title_id(const QString &report_text);
+// Text to paste into a bug report. settings holds the Preferences values. Paths under home start with ~, so
+// the report doesn't name the user.
+QString crash_report(const QString &title, const QString &title_id, const QString &error, const QString &report_path,
+                     const QVariantMap &settings, const QDateTime &when, const QString &home);
