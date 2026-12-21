@@ -1362,9 +1362,8 @@ void register_runs() {
 }
 void ordered_occlusion_clears() {
     static uint64_t submitted, completed, samples;
-    static unsigned polls;
     latte::Processor cp(map,clock_value,nullptr,nullptr,[] { completed = submitted; },nullptr,
-        [](bool) { return ++submitted; },[] { ++polls; return completed; },nullptr,
+        [](bool) { return ++submitted; },[] { return completed; },nullptr,
         [](bool begin) -> std::optional<latte::OcclusionSample> {
             return latte::OcclusionSample{0,42 + (begin ? 0 : samples)};
         });
@@ -1379,7 +1378,6 @@ void ordered_occlusion_clears() {
                0xC0024600,0x115,0x900,0, 0xC0024600,0x115,0x908,0,
                0xC0012000,0x900,0x10000, 0xC0012D00,3,2});
     assert(cp.run(20) == Result::Idle && submitted == 0 && cp.draws == 1);
-    assert(polls == 0);
     assert(cp.has_pending_writes() && load(0x900) == 0x6d6d6d6d);
     // A real read of the second backend still submits and waits for the counter.
     submit(cp,{0xC0043B00,1,0x91C,0,0x28B2C/4,0});
@@ -1414,27 +1412,35 @@ void ordered_occlusion_clears() {
     assert(second == (1ull << 63));
 }
 void predication_progress() {
-    static unsigned polls, published;
-    static bool stream_pending;
-    static uint64_t done;
-    latte::Processor cp(map,clock_value,[](latte::Processor &p) {
-        if (p.draws == 1) stream_pending = true;
-        if (p.draws == 4) done = 1;
-    },nullptr,nullptr,nullptr,[](bool) { return uint64_t(1); },[] { ++polls; return done; },nullptr,
+    static uint64_t submitted, completed;
+    static unsigned waits;
+    latte::Processor cp(map,clock_value,[](latte::Processor &) { completed = submitted; },
+        nullptr,[] { ++waits; completed = submitted; },nullptr,
+        [](bool) { return ++submitted; },[] { return completed; },nullptr,
         [](bool begin) -> std::optional<latte::OcclusionSample> {
-            return latte::OcclusionSample{latte::kNextSubmission,begin ? 0u : 5u};
-        },{nullptr,[](uint64_t) {
-            if (stream_pending) ++published;
-            stream_pending = false;
-        },nullptr,nullptr,[] { return stream_pending; }});
-    // Of three NO_WAIT draws only the second has stream output to publish.
+            if (begin) return latte::OcclusionSample{};
+            return latte::OcclusionSample{latte::kNextSubmission,0,{},
+                [](const std::shared_ptr<void> &) { return uint64_t(5); }};
+        });
+    // Submit the query without waiting. The first draw runs before completion, the second sees five samples.
     submit(cp,{0xC0024600,0x115,0xC00,0, 0xC0024600,0x115,0xC08,0,
-               0xC0012000,0xC00,0x10000, 0xC0012D00,3,2, 0xC0012D00,3,2, 0xC0012D00,3,2});
-    assert(cp.run(20) == Result::Idle && cp.draws == 3 && polls == 1 && published == 1);
-    // After submission, the GPU finishes between draws. The second must see the new result.
-    cp.assign_unsubmitted(1);
-    submit(cp,{0xC0012D00,3,2, 0xC0012D00,3,2});
-    assert(cp.run(20) == Result::Idle && cp.draws == 4 && !cp.has_pending_writes());
+               0xC0012000,0xC00,0x10000, 0xC0012D00,3,2, 0xC0012D00,3,2});
+    assert(cp.run(20) == Result::Idle && cp.draws == 1 && submitted == 1 && !waits && !cp.has_pending_writes());
+    // In a long run of queries, the ninth initialization orders the first eight results.
+    for (uint32_t i = 0; i <= 8; ++i) {
+        const uint32_t a = 0xD00 + 32*i;
+        submit(cp,{0xC0033D00,a,0,0,0, 0xC0033D00,a+8,0,0,0,
+                   0xC0033D00,a+16,0,0,0, 0xC0033D00,a+24,0,0,0,
+                   0xC0024600,0x115,a,0, 0xC0024600,0x115,a+8,0});
+        if (i == 8) {
+            assert(cp.run(20) == Result::Waiting && submitted == 2);
+            completed = submitted;
+        }
+        assert(cp.run(20) == Result::Idle);
+    }
+    cp.submit_unsubmitted();
+    cp.publish_completed_writes(submitted);
+    assert(submitted == 3 && !cp.has_pending_writes());
 }
 void idle_load() {
     static unsigned waits;

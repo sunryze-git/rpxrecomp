@@ -1282,9 +1282,12 @@ bool Processor::wait_for_writeback(uint32_t address, uint32_t bytes) {
 // its end ahead of a deferred begin.
 bool Processor::pending_query_clear(uint32_t address, bool begin) {
     if (!unsubmitted_writes) return false;
+    // Let the next clear synchronize a long batch before NO_WAIT draws need its results.
+    constexpr unsigned max_pending_queries = 8;
     std::lock_guard guard(wb_lock);
-    unsigned cleared = 0;
+    unsigned cleared = 0, ends = 0;
     for (const auto &write : writebacks) {
+        if (begin && write.unsubmitted_query_end() && ++ends >= max_pending_queries) return false;
         for (unsigned rb = 0; rb < kRenderBackends; ++rb) {
             const uint32_t counter = address + 16*rb;
             if (!write.overlaps(counter,begin ? 16 : 8)) continue;
@@ -1304,10 +1307,7 @@ bool Processor::pending_query_clear(uint32_t address, bool begin) {
 bool Processor::predicated_out() {
     if (!predicate.active) return false;
     if (pending_writes.load(std::memory_order_acquire)) {
-        // Progress cannot retire an unsubmitted FIFO head. Stream output can finish independently.
-        if (next_writeback() != kNextSubmission ||
-            (stream_callbacks.publish && (!stream_callbacks.pending || stream_callbacks.pending())))
-            publish_completed_writes();
+        publish_completed_writes();
         if (predicate.wait_hint) {
             bool need_wait = false;
             {
@@ -1426,6 +1426,15 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
             uint32_t predicate_op = (arg(1) >> 16) & 7;
             if (predicate_op > 1 || (arg(1) >> 31)) return fail("unsupported query predicate");
             predicate = {arg(0) & ~7u, predicate_op == 1, bool(arg(1) & 0x100), bool(arg(1) & 0x1000)};
+            // Start the remaining queries without waiting. Later draws can then use their results.
+            if (predicate.active && !predicate.wait_hint && unsubmitted_writes) {
+                bool pending;
+                {
+                    std::lock_guard guard(wb_lock);
+                    pending = std::ranges::any_of(writebacks,&Writeback::unsubmitted_query_end);
+                }
+                if (pending) submit_unsubmitted();
+            }
             break;
         }
         case 0x23: { // PRED_EXEC, single GPU with device ID 0.

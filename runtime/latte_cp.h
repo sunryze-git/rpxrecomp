@@ -89,7 +89,6 @@ struct StreamCallbacks {
     void (*saved)(uint32_t address, uint32_t size){};
     // A bounded flush for the host caches only. It reaches no texture or render target.
     void (*host_range)(uint32_t address, uint32_t size){};
-    bool (*pending)(){};
 };
 
 class Processor {
@@ -253,6 +252,9 @@ private:
         std::shared_ptr<void> occ_state;
         uint64_t (*occ_resolve)(const std::shared_ptr<void> &) = nullptr;
         bool stream_save{};
+        bool unsubmitted_query_end() const {
+            return work == kNextSubmission && occlusion && !occ_begin && occ_resolve;
+        }
         // Bytes written to memory. An occlusion job's size covers only the first backend's
         // counter, so pending-write checks keep treating its begin and end as separate.
         uint32_t span() const { return occlusion ? kOcclusionSpan : size; }

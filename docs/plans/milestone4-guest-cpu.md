@@ -41,12 +41,16 @@ Neither is a measurement of unrestricted instruction throughput.
 ## Friction
 
 The earlier ABI 4 workload worktree is gone. The cached ABI 3 source snapshot
-has no git metadata, so its exact revision is unknown.
+has no git metadata, so its exact revision is unknown. A command-count test
+build was interrupted waiting for the benchmark lock. Retrying after the
+measurement completed worked. The standalone query matrix needed ppc.h for
+the test stub's C linkage.
 
 ## Later
 
-Validate the result with a second active scene. Profile blocked waits with
-separate timestamps if the on-CPU samples do not explain slow frames.
+Repeat with an ABI 4 gameplay workload and a second active scene.
+
+## Profiling evidence
 
 ### Exploratory profile
 
@@ -124,21 +128,6 @@ simulation speed. A refresh override changes guest-visible timing.
 At 120 Hz, the extended run reached 105.6 flips/s in frames 2800-3099
 with only 1028 draws/frame. Reject a direct comparison to the 240 Hz
 window. All seven runs reached their target frames. No runtime changes.
-
-### Proposed next experiment
-
-Use a current ABI 4 workload with input and scene markers. Record timestamps
-for guest command submission, CP dequeue, draw processing, GPU submission,
-flip readiness and vblank delivery. Correlate these with the guest thread's
-next runnable time. Compare adjacent two- and three-period frames at similar
-draw counts. Test whether the CP is starved for guest submissions or already
-has queued work at a missed refresh. Do not add another rendering worker or
-change guest timing until this distinction is measured.
-
-Check the tracing overhead with tracing off/on in reversed pairs. Verify
-a synthetic handoff with known ordering, then run the host build, core tests
-and focused graphics tests. The ABI 3 runs cannot establish the result for
-ABI 4 or isolate memory access from register synchronization.
 
 ## Guest submission to frame readiness
 
@@ -225,12 +214,8 @@ The first goal retired after the second vblank began in 242 of 397 slow
 frames. The second goal was submitted after that boundary in 295 and
 retired after it in all 397. These are overlapping counts.
 
-The largest separation is after the batch leaves the inbox and before the
-CP loop returns. Prioritize breaking down that interval into packet replay,
-draw preparation, resource checks, Vulkan recording and blocking inside
-those calls. Compare the same scene and queue depth. Check the ABI 4 path
-before changing scheduling or retirement rules. There is little evidence
-here that speeding up the wakeup alone will recover a refresh period.
+The drain-to-return difference, about 0.82 ms, justified profiling the
+command processor before changing scheduling or retirement.
 
 ### Verification and friction
 
@@ -299,12 +284,8 @@ the variation between launches. No new shader stages appeared in the four
 light-series windows. One detailed-series control reported six new stages
 on frame 3309, outside the selected intervals.
 
-The largest single named path was sample_fast at about 25% of CP time
-(1.186 and 1.150 ms in the two launches). Its matched difference is only
-part of the slowdown. Next, measure direct cache hits, revalidation,
-render-target overlap searches and texture creation or uploads separately
-on ABI 4. Count calls and measure time by outcome before changing cache
-policy. There is no evidence here for relaxing synchronization.
+The largest named path was sample_fast at about 25% of CP time
+(1.186 and 1.150 ms in the two launches).
 
 ### Probe verification and friction
 
@@ -390,12 +371,6 @@ Across 114 matched pairs, slower intervals had 55.7 versus 55.0 copied
 levels. Time in the copy branch grew by 0.066 ms out of a 0.529 ms gap.
 Pacing varied substantially across launches. Use the result to prioritize
 steady work, without assuming copies are redundant or predicting an FPS gain.
-
-Next, on a current ABI 4 workload, separate source and destination access
-tracking from copy or resolve recording in copy_color and copy_texels.
-Count layers and distinguish new source revisions from lost destination
-reuse before proposing batching or skipping copies. Preserve the existing
-by_level_mip_uploads coverage of guest writes and changing mip views.
 
 ### Texture probe verification and friction
 
@@ -495,13 +470,10 @@ The original toggle patch depended on trace context, so the clean run used
 the equivalent hunk generated against clean source. All temporary runtime
 patches were reversed and a recursive comparison to the cache was clean.
 
-The candidate has no environment switch or probes. The final ABI 4 raster
-test binary passed ten checks in cube4-final.sh with strict readback and
-zero Vulkan validation warnings or errors. Cases covered cube-mips, fast
-cube maps, cube arrays, render to mip, per-level uploads, target format
-aliasing, replaced and remapped target mips, and cube-mips with optional
-features disabled and at 2x scale. The full Vulkan suite and an ABI 4
-gameplay capture remain unverified.
+The ABI 4 raster binary passed ten strict readback and validation checks
+in cube4-final.sh. The Linux cube-mips fixture also counts vkCmdCopyImage
+calls. It failed on the original renderer and passed with two commands
+for the initial texture and one after redrawing face 5 of level zero.
 
 ### Follow-up experiment: ordered occlusion clears
 
@@ -522,7 +494,7 @@ gameplay capture remain unverified.
 
 The original Vulkan fixture failed its submission bound when given real
 clear packets (six submissions for 13 queries). The corrected implementation
-used one and passed the exact per-query results. Both tracker modes of
+initially used one and passed the exact per-query results. Both tracker modes of
 latte_test, latte_tcl_test and five Vulkan cases with validation passed.
 Friction: the first draft dropped an already available count on deferral
 and reported 2080 instead of 32. GDB in the Nix shell confirmed the missing
@@ -551,29 +523,63 @@ passed in both tracker modes. Friction: the first result check used the
 big-endian load helper for an unswapped sample. It now reads the same
 native 64-bit value as the full-clear test.
 
-### Skip progress checks that cannot retire a write
+### Superseded progress experiment
 
-The shape4a probe reached frame 3650. Its 1300 counter rows cover frames
-2200-3499 only. At 1200-1299 draws in frames 2500-3399 the CP averaged
-265 device progress reads (0.271 ms including probes), 231 predicated draws
-and 26 page scans (0.180 ms) per frame. No automatic triangle lists met
-the criteria for bypassing index generation.
-
-If the FIFO head has no submission yet, a GPU progress read cannot
-publish a single queued write. Keep checking for independent stream output
-and poll conservatively when the publisher has no pending callback. A
-waiting predicate still submits and waits for its query. The zero-poll
-test failed before the change. Both tracker modes passed it along with
-a case where stream output appears between draws and another where a
-submitted query completes between draws.
-
-The same paired 24-frame protocol on top of c41a79da gave 19 pairs per
-launch, 399 frames per arm. In progress1 the mean CP cost fell from 5.107
-to 4.869 ms (17 wins). In progressrev1 it fell from 5.078 to 4.805 ms
-(18 wins). GPU time increased by 0.002 and 0.012 ms. Mean intervals
-changed by less than 0.001 ms. This measures CPU headroom on ABI 3.
+The shape4a probe covered frames 2200-3499. At 1200-1299 draws in frames
+2500-3399 the CP averaged 265 device progress reads (0.271 ms including
+probes), 231 predicated draws and 26 page scans (0.180 ms) per frame.
+There were no eligible automatic triangle lists. Skipping polls behind
+an unsubmitted FIFO head saved 0.239 and 0.273 ms per frame in progress1
+and progressrev1 (19 pairs each). Later tests found those pending queries
+were leaving draws uncullable. The final version starts the GPU work
+instead and removes the extra stream callback.
 
 Two other scratch experiments were discarded. The writeback page filter
 saved only 0.032 and 0.039 ms per frame (filter1, filterrev1). Combining
 consecutive simple register writes cost 0.056 ms in both launch orders
 (fusion1, fusionrev1). Neither change is in the runtime.
+
+### Initial verification and a rejected compiler experiment
+
+The current ABI 4 host build, test-core, latte_test and latte_tcl_test in
+both tracker modes and the full Vulkan suite passed. The unexpected-warning
+fixture correctly exited 1. The external query-matrix.cpp checked 3,072
+combinations against synchronous samples, including all 16 clear masks,
+duplicates, reversed order, four byte orders, zero and nonzero results,
+three work-assignment modes and a waiting predicate. A second independent
+review found no blocking issues in the partial-clear or progress changes.
+
+For the ABI 3 host on c41a79da, profile six command and renderer modules
+with GCC 16.2 through frame 2430. In two opposite-order comparisons using
+frames 2500-3399, matching within 50 frames and five draws at equal
+flushes and submits gave 374 and 272 pairs. Profile feedback saved 0.186
+and 0.131 ms of CP CPU, while GPU time grew 0.055 and 0.173 ms. Frame
+intervals barely changed. Leave the build unchanged. Local reproducer
+files are hgo.sh, hgo-build.py, hgo-run.py and hgocmp.py.
+
+### Keep results available for predication
+
+The first combined test at 60 Hz (b5-60-a and b5-60-rev) exposed 130 and
+134 extra draws per frame across all blocks. Only 9 of 38 block pairs
+passed the draw-matching rule. Reject this candidate even though its
+higher-refresh timings were favorable. The kick1 probe found every
+predicated draw in the affected blocks still had a replacement query in
+the unsubmitted queue. NO_WAIT correctly let it draw.
+
+Starting the whole batch at SET_PREDICATION helped too late. In chunk-0-a
+the candidate culled 67 draws per frame versus 122 originally. The first
+non-query draw came at the same point (early1). Sending groups of four
+without waiting recovered only 78 versus 135 (chunk-4-rev).
+
+Use the normal clear hazard path after eight pending GPU query ends.
+When a NO_WAIT predicate is enabled, submit any remaining GPU query ends
+without waiting. The CPU test first failed because neither of two draws
+saw the result. It now sees the result on the second draw and checks that
+the ninth initialization makes progress. Purely immediate samples require
+no new submission. No new wait was added to the NO_WAIT path.
+
+In pred8rev the mean number of draws culled at 60 Hz rose from 126 to 130
+and submissions fell from 13.74 to 5.00. A limit of four (pred4a) also
+restored culling but needed six submissions. Both used counters across
+all 19 pairs. Use coverage.py for these diagnostic runs. The limit of
+eight is a scheduling choice, independent of guest register semantics.

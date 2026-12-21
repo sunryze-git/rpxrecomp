@@ -1297,7 +1297,7 @@ void publish_completed_stream_outputs(uint64_t done) {
 StreamCallbacks stream_callbacks() {
     return {request_stream_publish,publish_completed_stream_outputs,[](uint32_t address, uint32_t size) {
         if (surfaces->rendered) gx2::renderer().invalidate(gx2::kInvalidateCpu,address,size);
-    },invalidate_host_range,has_pending_stream_publishes};
+    },invalidate_host_range};
 }
 void wait_work() { submit_work(true); }
 bool speculative_retirement() { return gx2::vk::speculative_retirement(); }
