@@ -107,7 +107,7 @@ int main() {
     guest_clock::state().configure_refresh_hz(nullptr);
     std::ofstream(std::string(root) + "/patch/mod.toml")
         << "[mod]\ntitle_ids = 0005000012345678\nrefresh_hz = 120\n[data_patches]\n0x03000000 = u8:42\n";
-    const RecompSection data{"data", 0, 0x03000000, 4, 0, nullptr, 0};
+    const RecompSection data{"data", 0, 0x03000000, 4, 0, -1, 0};
     bundles[0].title_id = 0x0005000012345678ull;
     for (auto &bundle : bundles) {
         bundle.sections = &data;

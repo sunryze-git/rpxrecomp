@@ -153,9 +153,9 @@ static void test_hooks(const fs::path &plugin) {
 }
 
 static void test_session(const fs::path &plugin) {
-  const RecompSection sections[] = {{"a", 0, 16, 4, 0, nullptr, 0},
-                                    {"b", 0, 20, 4, 0, nullptr, 0}};
-  const RecompSection top{"top", 0, UINT32_MAX, 4, 0, nullptr, 0};
+  const RecompSection sections[] = {{"a", 0, 16, 4, 0, -1, 0},
+                                    {"b", 0, 20, 4, 0, -1, 0}};
+  const RecompSection top{"top", 0, UINT32_MAX, 4, 0, -1, 0};
   CHECK(mods::range_in_sections(&top, 1, UINT32_MAX, 1));
   CHECK(!mods::range_in_sections(&top, 1, UINT32_MAX, 4));
   const RecompLink link{"entry", 256};

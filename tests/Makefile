@@ -355,9 +355,9 @@ $(BUILD)/ios_test: ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp ../r
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ ios_test.cpp ../runtime/ios.cpp ../runtime/ios_nodev.cpp -lpthread
 
-$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
+$(BUILD)/iosu_test: iosu_test.cpp ../runtime/iosu.cpp ../runtime/iosu_ipc.cpp ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/iosu_kernel.h ../runtime/ios.h ../runtime/arm.h ../runtime/runtime.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/platform_posix.cpp -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -o $@ iosu_test.cpp ../runtime/platform_posix.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
 NET_SOURCES := ../runtime/ios.cpp ../runtime/ios_socket.cpp ../runtime/ios_nssl.cpp ../runtime/ios_ncl.cpp ../runtime/nand.cpp ../runtime/ucdb.cpp ../runtime/platform_posix.cpp
 $(BUILD)/net_test: net_test.cpp $(NET_SOURCES) ../runtime/net.h ../runtime/net_host.h ../runtime/ios.h ../runtime/runtime.h ../runtime/nand.h ../runtime/fs.h ../runtime/ucdb.h
@@ -410,9 +410,9 @@ $(BUILD)/coreinit_test: coreinit_test.cpp ../runtime/coreinit.cpp ../runtime/ker
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ coreinit_test.cpp -lpthread
 
-$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
+$(BUILD)/process_test: process_test.cpp $(MOD_SOURCES) $(MOD_HEADERS) ../runtime/nand.cpp ../runtime/nand.h ../runtime/rpx_source.cpp ../runtime/rpx_source.h ../runtime/core.cpp ../runtime/kernel.h ../runtime/runtime.h ../runtime/ppc.h
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp $(MOD_SOURCES) ../runtime/nand.cpp -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ process_test.cpp $(MOD_SOURCES) ../runtime/nand.cpp ../runtime/rpx_source.cpp -lcrypto -lz -lpthread -ldl
 
 $(BUILD)/moc_preferences.cpp: ../ui/preferences.h ../ui/cafe_ui.h
 	mkdir -p $(BUILD)
