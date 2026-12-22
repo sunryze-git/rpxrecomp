@@ -625,6 +625,9 @@ The menu's typeface is Inter 4.1 (regular, medium and semibold; SIL Open Font Li
 executable's resources and loaded with `QFontDatabase` at startup, so a machine without them draws the
 same text. The Logs page keeps the system monospace.
 
+`ui/typeface.h` also selects Qt's native text rendering. Qt Quick's default renderer draws text between two
+pixels at 1.25x and 1.5x, which blurs the bottom of the letters.
+
 #### Colors
 
 Appearance has a mode, Light or Dark, and an accent color, saved apart from each other. `Theme.qml`

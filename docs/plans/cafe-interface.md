@@ -37,6 +37,8 @@ The first PNG export exceeded the shell argument limit. Smaller chunks worked.
 - A headless Weston never activated the test window, so captures use a private virtual KWin.
 - ControlLabel rounds its baseline within its parent only. Offsets of 3 and 6 pixels inside controls put labels
   on half pixels at 1.25x and 1.5x, which label_test caught.
+- The software renderer always puts baselines on pixels, so label_test passed while the GPU drew half-lit
+  baselines on real pages at 1.25x and 1.5x. Qt's native text rendering fixes that, and label_test now asks for it.
 
 ## Later
 

@@ -7,11 +7,10 @@
 #include "remote.h"
 #include "session.h"
 #include "titles.h"
+#include "typeface.h"
 #include <QAnimationDriver>
 #include <QFile>
 #include <QFileInfo>
-#include <QFont>
-#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -252,10 +251,7 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     bool fullscreen = false; // whether the window was last asked to fill the screen
     QQuickStyle::setStyle("Basic");
     // The interface's typeface comes with the library, so a machine without it looks the same.
-    for (const char *weight : {"Regular", "Medium", "SemiBold"})
-        if (QFontDatabase::addApplicationFont(QString(":/fonts/Inter-%1.ttf").arg(weight)) < 0)
-            std::fprintf(stderr, "cafe: cannot load Inter %s\n", weight);
-    app.setFont(QFont("Inter"));
+    useTypeface(":/fonts");
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 
     QVulkanInstance instance;

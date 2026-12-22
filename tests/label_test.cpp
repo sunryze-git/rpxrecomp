@@ -1,6 +1,7 @@
 // Where the labels of controls stand: their capitals in the middle, on one baseline whatever the text says,
 // and nothing else about the control changed.
 #include "preferences.h"
+#include "typeface.h"
 #include <QFile>
 #include <QFontDatabase>
 #include <QFontInfo>
@@ -53,11 +54,8 @@ int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     CHECK(!QFontDatabase::hasFamily("Inter"));
     QQuickStyle::setStyle("Basic");
-    for (const char *weight : {"Regular", "Medium", "SemiBold"}) {
-        context = weight;
-        const int id = QFontDatabase::addApplicationFont(QString("../ui/fonts/Inter-%1.ttf").arg(weight));
-        CHECK(id >= 0 && QFontDatabase::applicationFontFamilies(id).contains("Inter"));
-    }
+    useTypeface("../ui/fonts");
+    CHECK(QFontDatabase::hasFamily("Inter"));
     // Three real weights, each wider than the last.
     double advance = 0;
     for (const int weight : {400, 500, 600}) {
@@ -85,10 +83,6 @@ int main(int argc, char **argv) {
     // Descenders, accents and letters that come from another font.
     const QString latin[] = {"H", "Settings", "gypsy", QString::fromUtf8("Éçğ Ñ"), "12 of 40", "100%", "2", QString::fromUtf8("H ゲーム"), QString::fromUtf8("ゲーム2 HD"), QString::fromUtf8("Игра 2")};
     for (const char *family : {"Inter"}) {
-        // Qt Quick does not hint the glyphs it draws on the GPU. The software renderer here would.
-        QFont base(family);
-        base.setHintingPreference(QFont::PreferNoHinting);
-        app.setFont(base);
         QQuickView window;
         if (const QString qt = qEnvironmentVariable("CAFE_QML_DIR"); !qt.isEmpty()) window.engine()->addImportPath(qt);
         window.engine()->addImportPath(argv[1]);
@@ -153,6 +147,34 @@ int main(int argc, char **argv) {
                     }
             context += QString(": rows %1 to %2 of %3").arg(first).arg(last).arg(rows);
             CHECK(first > 0 && std::abs(first - (rows - 1 - last)) <= 1);
+            delete item;
+        }
+
+        // The baseline is on a pixel wherever the label stands, scrolled there or not. The software renderer always
+        // does that, so this also asks for the text renderer that does it on the GPU.
+        for (const auto &[y, scrolled] : {std::pair(0.0, 0.0), {1.0, 0.0}, {2.0, 0.0}, {3.0, 0.0}, {86.0, 0.0}, {86.0, 1.3}, {300.0, 251.7}}) {
+            context = QString("y %1, scrolled %2 at %3").arg(y).arg(scrolled).arg(ratio);
+            QQmlComponent component(window.engine());
+            component.setData(QString("import QtQuick\nimport Cafe.Ui\nFlickable { width: 200; height: 160; contentHeight: 2000; contentY: %2; property alias label: l; property alias plain: p\n"
+                                      "Item { y: %1; width: 100; height: 36; ControlLabel { id: l; anchors.fill: parent; text: 'HHH'; color: 'white'; font.pixelSize: 13 } }\n"
+                                      "Text { id: p; x: 120; y: %1; text: 'HHH' } }").arg(y).arg(scrolled).toUtf8(), QUrl());
+            auto *item = qobject_cast<QQuickItem *>(component.create());
+            CHECK(item);
+            item->setParentItem(window.contentItem());
+            QTest::qWait(30);
+            for (const char *name : {"label", "plain"})
+                CHECK(item->property(name).value<QQuickItem *>()->property("renderType").toInt() == QQuickWindow::NativeTextRendering);
+            const QImage image = window.grabWindow();
+            const int top = int((y - scrolled) * ratio), rows = int(36 * ratio);
+            int last = 0, below = 0;
+            for (int row = top; row < top + rows; ++row) {
+                int light = 0;
+                for (int x = 0; x < int(40 * ratio); ++x) light = std::max(light, qGray(image.pixel(x, row)));
+                if (light > 0) last = light;
+                else if (last > 0) { below = last; break; }
+            }
+            context += QString(": last row %1").arg(below);
+            CHECK(below > 230);
             delete item;
         }
 
