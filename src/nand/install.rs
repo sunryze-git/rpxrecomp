@@ -32,7 +32,9 @@ pub(super) fn install(source: &Path, root: &Path) -> Result<(), String> {
     } else {
         title::Title::open(source)?.name
     };
-    let destination = root.join(format!("mlc/usr/title/{high:08x}/{low:08x}"));
+    let titles = root.join(format!("mlc/usr/title/{high:08x}"));
+    title::remove_abandoned(&titles).map_err(|e| format!("{}: {e}", titles.display()))?;
+    let destination = titles.join(format!("{low:08x}"));
     if destination.exists() {
         println!(
             "{}: already installed {:016x} ({})",

@@ -1393,6 +1393,19 @@ mod tests {
     }
 
     #[test]
+    fn install_clears_copies_that_were_stopped() {
+        let scratch = Scratch::new("stopped");
+        let nand = init_in(&scratch, true);
+        let titles = nand.join("mlc/usr/title/00050000");
+        scratch.write("nand/mlc/usr/title/00050000/.rpxrecomp-1-0.partial/code/a.rpx", "half");
+        scratch.write("nand/mlc/usr/title/00050000/10101d00/code/a.rpx", "game");
+        // It is cleared before anything else can fail.
+        install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
+        assert!(!titles.join(".rpxrecomp-1-0.partial").exists());
+        assert!(titles.join("10101d00/code/a.rpx").exists());
+    }
+
+    #[test]
     fn install_refuses_a_title_without_an_es_ticket() {
         let scratch = Scratch::new("install-no-ticket");
         let nand = init_in(&scratch, true);

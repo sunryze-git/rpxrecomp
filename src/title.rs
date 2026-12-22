@@ -54,6 +54,26 @@ impl Drop for Staging {
     }
 }
 
+/// Removes the directories that commands stopped in the middle left in `parent`. The caller makes sure
+/// that no other command is using it.
+pub(crate) fn remove_abandoned(parent: &Path) -> io::Result<()> {
+    if !parent.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".rpxrecomp-")
+            && name.ends_with(".partial")
+            && entry.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// System libraries recompiled with every title, from the OS title's `code` directory.
 const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
 /// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
