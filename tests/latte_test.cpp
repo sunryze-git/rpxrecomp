@@ -24,7 +24,7 @@ void performance_overlay() {
     gx2::vk::FrameStats stats;
     CafeUiPerformance sample;
     auto flip = [&](uint64_t interval) {
-        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 6, 7, 8, 1024, 512, 2, 500000);
+        stats.record(interval, 42, 1000000, 2000000, 3000000, 4000000, 5, 9, 6, 7, 8, 1024, 512, 2, 500000);
     };
     stats.poll(true, sample);
     flip(1000000000);
@@ -34,6 +34,7 @@ void performance_overlay() {
     assert(sample.frames == 2 && sample.elapsed == 40000000 && sample.longest == 30000000);
     assert(sample.draws == 84 && sample.draw_cpu == 2000000 && sample.draw_time == 4000000);
     assert(sample.waits == 6000000 && sample.readback == 8000000 && sample.submits == 10);
+    assert(sample.flushes == 18);
     assert(sample.stages == 12 && sample.pipelines == 14 && sample.deferred == 16);
     assert(sample.uploaded == 2048 && sample.downloaded == 1024 && sample.cached == 4);
     assert(sample.gpu_time == 1000000);

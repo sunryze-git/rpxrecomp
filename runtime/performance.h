@@ -6,7 +6,7 @@
 // Totals since the last poll. Times are nanoseconds, transfers are bytes.
 struct CafeUiFrameTotals {
     uint64_t frames{}, elapsed{}, longest{}, draws{}, draw_cpu{}, draw_time{};
-    uint64_t waits{}, readback{}, submits{}, stages{}, pipelines{}, deferred{};
+    uint64_t waits{}, readback{}, submits{}, flushes{}, stages{}, pipelines{}, deferred{};
     uint64_t uploaded{}, downloaded{}, cached{}, gpu_time{};
 };
 
