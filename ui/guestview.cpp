@@ -175,6 +175,7 @@ QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
         node = new QSGSimpleTextureNode;
         node->setOwnsTexture(true);
         node->setFiltering(QSGTexture::Linear);
+        texture_serial = 0;
     }
     if (picture.isNull()) {
         node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(

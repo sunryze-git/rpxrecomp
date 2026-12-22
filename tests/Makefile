@@ -297,7 +297,7 @@ check-vulkan-hle: $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test
 	RECOMP_VK_VALIDATION=1 $(BUILD)/display_test stop
 
-check: $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
+check: $(BUILD)/preferences_test $(BUILD)/crashreport_test $(BUILD)/session_test $(BUILD)/window_test $(BUILD)/guestview_test $(BUILD)/nandstore_test $(BUILD)/consolestore_test $(BUILD)/titles_test $(BUILD)/discord_test $(BUILD)/process_test $(BUILD)/ui_logs_test
 check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/mods_test $(BUILD)/ios_test $(BUILD)/iosu_test $(BUILD)/crypto_test $(BUILD)/net_test $(BUILD)/kernel_test $(BUILD)/threads_test $(BUILD)/ucdb_test $(BUILD)/audio_test $(BUILD)/contexts_test $(BUILD)/bsp_test $(BUILD)/logs_test $(BUILD)/clock_test $(BUILD)/buildprogress_test $(BUILD)/geometry_test $(BUILD)/gamepad_test $(BUILD)/coreinit_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
@@ -326,6 +326,7 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	$(BUILD)/crashreport_test
 	QT_QPA_PLATFORM=offscreen $(BUILD)/session_test
 	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/window_test $(BUILD)/qml
+	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/guestview_test
 	$(BUILD)/nandstore_test
 	$(BUILD)/consolestore_test
 	$(BUILD)/titles_test
@@ -502,6 +503,13 @@ $(BUILD)/qml/Cafe/Ui/qmldir: $(wildcard ../ui/*.qml)
 
 $(BUILD)/window_test: window_test.cpp $(BUILD)/window_test.moc ../ui/session.cpp ../ui/crashreport.cpp ../ui/discord.cpp ../ui/titles.cpp ../ui/preferences.cpp ../ui/logs.cpp ../ui/modstore.cpp ../ui/consolestore.cpp ../ui/shadercache.cpp ../runtime/ucdb.cpp $(foreach name,session titles preferences logs modstore consolestore shadercache,$(BUILD)/moc_$(name).cpp) $(NANDSTORE_SOURCES) $(MOD_HEADERS) $(BUILD)/qml/Cafe/Ui/qmldir
 	$(CXX) $(CXXFLAGS) -fPIC -I../ui -I$(BUILD) -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6QuickControls2 Qt6Network Qt6Test vulkan) -lpthread -ldl
+
+$(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp: $(BUILD)/moc_%.cpp: ../ui/%.h ../ui/cafe_ui.h
+	mkdir -p $(BUILD)
+	$(shell pkg-config --variable=libexecdir Qt6Core)/moc $(shell pkg-config --cflags-only-I Qt6Quick Qt6Network) $< -o $@
+
+$(BUILD)/guestview_test: guestview_test.cpp ../ui/guestview.cpp ../ui/remote.cpp $(BUILD)/moc_guestview.cpp $(BUILD)/moc_remote.cpp ../runtime/performance.h
+	$(CXX) $(CXXFLAGS) -fPIC -I../ui -o $@ $(filter %.cpp,$^) $(shell pkg-config --cflags --libs Qt6Gui Qt6Qml Qt6Quick Qt6Network Qt6Test vulkan)
 
 $(BUILD)/discord_test: discord_test.cpp ../ui/discord.cpp ../ui/discord.h
 	mkdir -p $(BUILD)

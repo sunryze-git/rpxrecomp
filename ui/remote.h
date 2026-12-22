@@ -72,7 +72,7 @@ public:
     // Asks for the picture of that view at that size, or a newer one.
     void want(uint32_t screens, uint32_t width, uint32_t height);
     const QImage &frame(uint32_t screens) const { return pictures[screens & 3].image; }
-    // Changes with each picture of that view.
+    // Another for each picture that arrives, whatever its view or title. Never 0.
     quint64 serial(uint32_t screens) const { return pictures[screens & 3].serial; }
     uint64_t title() const { return title_id; }
     void performance(bool show, CafeUiPerformance *out);
@@ -100,6 +100,7 @@ private:
     QLocalServer server;
     QPointer<QProcess> process;
     std::array<Picture, 4> pictures;
+    quint64 arrivals = 0;
     uint64_t title_id = 0;
     bool statistics = false, stop_requested = false;
     CafeUiPerformance latest{};

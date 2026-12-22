@@ -155,7 +155,7 @@ void Link::handle(Message type, QDataStream &in) {
             return;
         }
         slot.image = std::move(image);
-        ++slot.serial;
+        slot.serial = ++arrivals;
         slot.outstanding = false;
         emit pictureArrived();
         break;
