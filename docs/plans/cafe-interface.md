@@ -15,8 +15,8 @@ Make Cafe feel like one application from first setup through the in-game menu. K
 
 ## Chunks
 
-- [ ] Theme.qml, AppearanceSettings.qml, preferences and shared controls. Use frontend-design. Test migration, contrast and persistence with preferences_test and label_test.
-- [ ] Shell.qml, Main.qml, Library.qml and Mods.qml. Preserve focus, launch recovery and setup. Extend window_test and run modstore_test.
+- [x] Theme.qml, AppearanceSettings.qml, preferences and shared controls. Use frontend-design. Test migration, contrast and persistence with preferences_test and label_test.
+- [x] Shell.qml, Main.qml, Library.qml and Mods.qml. Preserve focus, launch recovery and setup. Extend window_test and run modstore_test.
 - [ ] Check all remaining surfaces and dialogs, update usage docs, run the checks above and compare real captures against the concepts. Request independent review on the final commit.
 
 ## Progress
@@ -29,6 +29,11 @@ Approved by the user. Based on feat/easy-setup at 403ec9ae. Reconcile subsequent
 - Inter 4.1's unchanged static fonts replace Fira Sans and IBM Plex Sans.
 - New profiles start in Light with blue. Existing ones become Dark with their old theme's accent, once.
 - Mods and storage say which game to stop while they wait, and a drop follows the same rule.
+- At fd73ce1b, make host and the full suite pass. Four checks lack a tool, format or input on this machine: homebrew
+  (devkitPPC), texel-pipe-parity (D24_UNORM_S8_UINT), the shader ABI corpus and real UCDB files.
+- The production host was captured by Vulkan with an isolated profile. Pages with a running game were captured
+  in a harness with the real QML and a stand-in game.
+- Left: the reviewed setup fixes, a real running game, a physical controller, and the user's final look.
 
 ## Friction
 
@@ -39,8 +44,8 @@ The first PNG export exceeded the shell argument limit. Smaller chunks worked.
   on half pixels at 1.25x and 1.5x, which label_test caught.
 - The software renderer always puts baselines on pixels, so label_test passed while the GPU drew half-lit
   baselines on real pages at 1.25x and 1.5x. Qt's native text rendering fixes that, and label_test now asks for it.
+- The first capture script left 30 virtual KWin processes running, because stopping dbus-run-session does not stop its child.
 
 ## Later
 
 No additional features planned.
-
