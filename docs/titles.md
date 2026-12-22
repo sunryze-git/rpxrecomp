@@ -15,7 +15,7 @@ surveys and fixes recorded in the project's task list and GitHub issues, last up
 
 | Title | Title ID | Status | Notes |
 |---|---|---|---|
-| Splatoon | `0005000010176900` | Partial | Boots and reaches the tutorial. Glossy skin/clothes fixed in #64; scene brightness changes with internal resolution (#19, not yet rechecked since #64) |
+| Splatoon | `0005000010176900` | Partial | Boots and reaches the tutorial. Glossy skin/clothes fixed in #64; in the tutorial, scene brightness no longer changes with internal resolution (#19, fixed in #60, checked 2026-12-22 at 0.5x, 1x, 2x and 4x in the reported lesson, and at 1.5x only in the lesson before it). Later scenes and the console's brightness are not checked |
 | Mario Kart 8 | `000500001010EC00` | Works | Title screen and menus render. A boot crash in `SaveDataManager` on one `main` build did not reproduce on later builds (SNRYZ-206) |
 | New Super Mario Bros. U | `0005000010101D00` | Works | Boots. No faults are recorded in the task list |
 | Pikmin 3 | `000500001012BD00` | Works | Tested with Update and DLC installed: creates save data and renders the intro cutscene cleanly at ~30 FPS. Gameplay past the intro not yet tested |

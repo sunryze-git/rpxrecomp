@@ -1713,6 +1713,62 @@ void cube_address_fold() {
     resources.end_batch();
 }
 
+// Blending switches on and off between draws in one batch. Every color is an exact code or clamps to one, so the
+// result does not depend on how the driver rounds.
+void blend_switch() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // MOV R0, C0 and export it.
+    gpu_word(ps,2); gpu_word(ps+4,(8u<<26) | (3<<18));
+    gpu_word(ps+8,0); gpu_word(ps+12,(0x28u<<23) | (1u<<21) | 0x688);
+    for (uint32_t i = 0; i < 4; ++i) {
+        gpu_word(ps+16+8*i,256 | (i<<10) | (i == 3 ? 1u<<31 : 0));
+        gpu_word(ps+20+8*i,(0x19<<7) | (1<<4) | (i<<29));
+    }
+    regs.ps_size = 48;
+    uint32_t pixel[1024]{};
+    regs.ps_constants = pixel;
+    state.blend[0] = {.color_src = 1,.color_dst = 1,.color_op = 0};
+    const std::array<float,4> base{64/255.f,32/255.f,16/255.f,8/255.f}, added{51/255.f,102/255.f,153/255.f,204/255.f};
+    const std::array<float,4> color{200/255.f,10/255.f,-0.5f,2};
+    const std::array<uint8_t,4> sum{115,134,169,212}, stored{200,10,0,255};
+    const struct { uint32_t format, channels; } formats[] = {{0x1a,4},{1,1},{7,2}};
+    constexpr uint32_t blended = 0x20000, unblended = 0x21000;
+    auto draw = [&](uint32_t address, uint32_t format, const std::array<float,4> &color, bool blend) {
+        std::ranges::transform(color,pixel,[](float v) { return std::bit_cast<uint32_t>(v); });
+        ++regs.ps_alu_gen;
+        state.color_buffers[0].surface = fixture_surface(address,format);
+        state.blend_enable_mask = blend;
+        raster.draw(state,4,3,0,0,0,1);
+        return resources.drawn_color(state.color_buffers[0].surface);
+    };
+    for (auto [format,channels] : formats) {
+        // Each target starts with a color that a wrong switch would leave in the result.
+        draw(blended,format,base,false);
+        draw(unblended,format,base,false);
+        const auto blended_image = draw(blended,format,added,true);
+        const auto unblended_image = draw(unblended,format,color,false);
+        raster.flush();
+        for (bool blend : {true,false}) {
+            const auto &expected = blend ? sum : stored;
+            const auto bytes = rec.readback_plane(blend ? blended_image : unblended_image,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT,0,0,channels);
+            assert(bytes.size() == 32*32*channels);
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (bytes[i] == expected[i%channels]) continue;
+                std::fprintf(stderr,"format %x, %s: %g stored %u, expected %u\n",format,blend ? "blended" : "unblended",
+                             double((blend ? added : color)[i%channels]),bytes[i],expected[i%channels]);
+                assert(false);
+            }
+        }
+    }
+}
+
 void translate_vertex_x(gx2::ShaderRegisters &regs, const uint32_t *vertex) {
     regs.vs_constants = vertex;
     regs.vs_size = 32;
@@ -11495,6 +11551,68 @@ void scaled_aa_filter() {
     assert(words[12] == std::bit_cast<uint32_t>(0.5f/32));
 }
 
+// Titles measure exposure by shrinking the scene to one pixel, with sample positions chosen for the native
+// sizes. A scaled small target would make them miss pixels, so the result must not depend on the scale.
+void reduction_chain() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder rec(device);
+    Resources resources(device,rec);
+    Raster raster(device,rec,resources);
+    gx2::ShaderRegisters regs{};
+    auto state = triangle_state(regs);
+    // SAMPLE at gl_FragCoord.xy * C0.x.
+    regs.ps[2] = 1u << 8;
+    auto cf = [](unsigned pc, uint32_t lo, uint32_t hi) {
+        gpu_word(ps+8*pc,lo); gpu_word(ps+8*pc+4,hi);
+    };
+    cf(0,4,(8u<<26) | (1<<18));
+    cf(1,6,1u<<23);
+    cf(2,0,(0x28u<<23) | (1u<<21) | 0x688); cf(3,0,0);
+    cf(4,256u<<13,(1<<7) | (1<<4));
+    cf(5,(1u<<31) | (1<<10) | (256u<<13),(1<<7) | (1<<4) | (1u<<29));
+    cf(6,0x10,(0x688u<<9) | (0xfu<<28)); cf(7,0x908u<<20,0);
+    regs.ps_size = 64;
+    uint32_t constants[1024]{};
+    regs.ps_constants = constants;
+    auto surface = [](uint32_t address, uint32_t size) {
+        auto s = fixture_surface(address);
+        s.width = s.height = size;
+        gx2::calc_surface(s);
+        return s;
+    };
+    // One texel in each 2x2 block is lit, so a quarter of it is the average.
+    auto source = surface(0x20000,32);
+    std::memset(ram+source.image,0,source.image_size);
+    for (uint32_t y = 0; y < 32; y += 2)
+        for (uint32_t x = 0; x < 32; x += 2) std::memset(ram+source.image+4*(y*source.pitch+x),252,4);
+    state.pixel_texture_set[0] = true;
+    auto &texture = state.pixel_textures[0];
+    texture.view_num_mips = texture.view_num_slices = 1;
+    texture.component_map = 0x00010203;
+    constexpr uint32_t clamp = 2 | (2<<3), linear = (1u<<9) | (1u<<12);
+    auto shrink = [&](const gx2::Surface &from, const gx2::Surface &to, uint32_t sampler) {
+        texture.surface = from;
+        state.pixel_samplers[0][0] = clamp | sampler;
+        state.color_buffers[0].surface = to;
+        state.viewport[2] = state.viewport[3] = float(to.width);
+        state.scissor[2] = state.scissor[3] = to.width;
+        constants[0] = std::bit_cast<uint32_t>(1.f/float(to.width));
+        ++regs.ps_alu_gen;
+        raster.draw(state,4,3,0,0,0,1);
+    };
+    // The bilinear pass averages each block. The nearest pass then reads one of the equal averages.
+    const auto blocks = surface(0x24000,16), last = surface(0x28000,1);
+    shrink(source,blocks,linear);
+    shrink(blocks,last,0);
+    raster.flush();
+    const auto pixel = rec.readback(resources.drawn_color(last));
+    if (pixel != std::vector<uint8_t>(4,63)) {
+        std::fprintf(stderr,"reduction_chain: %u at scale %g, expected 63\n",pixel.at(0),double(gx2::vk::render_scale()));
+        assert(false);
+    }
+}
+
 // At any render scale gl_FragCoord counts guest pixels: KILLGT R0.x, C0.x keeps the columns left of C0.x.
 void render_scale(latte::Processor &cp) {
     using gx2::vk::parse_render_scale;
@@ -11563,9 +11681,16 @@ void render_scale(latte::Processor &cp) {
         }
         gx2::vk::set_render_scale(1);
         scaled_aa_filter();
-    } else if (gx2::vk::render_scale() > 1) {
-        scaled_crop(cp);
-        scaled_aa_filter();
+        for (const double scale : {0.5,1.5,2.0,3.0,4.0,1.0}) {
+            gx2::vk::set_render_scale(scale);
+            reduction_chain();
+        }
+    } else {
+        if (gx2::vk::render_scale() > 1) {
+            scaled_crop(cp);
+            scaled_aa_filter();
+        }
+        reduction_chain();
     }
 }
 
@@ -17685,6 +17810,7 @@ int main(int argc, char **argv) {
             }
             else if (name == "long-draw-batch") long_draw_batch();
             else if (name == "fragment-texture-slots") fragment_texture_slots();
+            else if (name == "blend-switch") blend_switch();
             else if (name == "initial-color-clear") initial_color_clear();
             else if (name == "tbdr-render-passes") tbdr_render_passes();
             else if (name == "tbdr-extended") tbdr_extended();

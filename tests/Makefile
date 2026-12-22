@@ -64,6 +64,8 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_PUSH_REGISTERS=0 $< fragment-texture-slots
 	RECOMP_VK_VALIDATION=1 RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor $< fragment-texture-slots
+	RECOMP_VK_VALIDATION=1 $< blend-switch
+	RECOMP_VK_VALIDATION=1 RECOMP_VK_DISABLE_EDS3=1 $< blend-switch
 	RECOMP_VK_VALIDATION=1 $< initial-color-clear
 	RECOMP_VK_VALIDATION=1 $< tbdr-render-passes
 	RECOMP_VK_VALIDATION=1 RECOMP_LATTE_RENDER_SCALE=2 $< tbdr-render-passes
