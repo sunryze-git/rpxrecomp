@@ -294,6 +294,103 @@ int main(int argc, char **argv) {
         CHECK(started.size() == 4 && focused() == "Restart Cafe");
         press(Qt::Key_Escape);
     }
+    // Resetting the storage asks first, in the setup guide and in the NAND page's own row. Only pressing
+    // another button than the one that asked confirms, so a held or repeated press does not.
+    nand->cancel();
+    CHECK(!nand->busy());
+    link("cafe");
+    for (const char *file : {"storage_mlc01/sys/title/00050010/10040100/code/men.rpx", "system/title/00050010/1000400a/code/coreinit.rpl",
+                             "system/title/00050010/1000400a/code/root.rpx", "system/config/system.xml", "system/rights/ticket/apps/1.tik"})
+        write(base + "/repo/build/dumps/console/" + file, "x");
+    write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\necho \"$1 $2\" >> " + base + "/resets\necho 'error: no space left'\nexit 1\n").toUtf8(), true);
+    QByteArray firmware(0x900, '\0');
+    firmware.replace(0x604, 6, QByteArray("\x7f" "ELF\x01\x02", 6));
+    firmware[0x604 + 0x13] = 40;
+    write(base + "/repo/build/dumps/fw/fw-body.bin", firmware);
+    nand->recheck();
+    const auto resets = [&] {
+        QFile log(base + "/resets");
+        return log.open(QIODevice::ReadOnly) ? int(log.readAll().count('\n')) : 0;
+    };
+    const auto send = [&](Qt::Key key, bool down, bool repeat) {
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, key == Qt::Key_Space ? " " : "\r", repeat);
+        QCoreApplication::sendEvent(view, &event);
+        QTest::qWait(5);
+    };
+    // As X11 and Wayland repeat a held key, and as the controller does.
+    const auto hold = [&](Qt::Key key, bool releases) {
+        send(key, true, false);
+        for (int i = 0; i < 7; ++i) {
+            if (releases) send(key, false, true);
+            send(key, true, true);
+        }
+        send(key, false, false);
+        QTest::qWait(50);
+    };
+    const auto at = [&](QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); };
+    const QString confirm = "Back up and reset";
+    QTest::mouseClick(view, Qt::LeftButton, {}, at(find("NAND")));
+    int expected = 0;
+    for (const QString ask : {"Reset storage…", "Reset…"}) {
+        CHECK(find(ask));
+        const auto focus = [&] {
+            CHECK(find(ask) && !find(confirm) && !nand->busy());
+            find(ask)->forceActiveFocus(Qt::TabFocusReason);
+            CHECK(focused() == ask);
+        };
+        // Asks, with the focus on the way out, and starts nothing.
+        const auto asks = [&] {
+            CHECK(find(confirm) && !find(ask) && focused() == "Cancel" && !nand->busy() && resets() == expected);
+        };
+        for (const bool releases : {false, true})
+            for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Enter, Qt::Key_Space}) {
+                focus();
+                hold(key, releases);
+                asks();
+                press(Qt::Key_Escape);
+                CHECK(focused() == ask);
+            }
+        // The same button twice takes the question back.
+        for (const bool controller : {false, true}) {
+            focus();
+            press(Qt::Key_Return, controller);
+            asks();
+            press(Qt::Key_Return, controller);
+            CHECK(find(ask) && !find(confirm) && focused() == ask && !nand->busy() && resets() == expected);
+        }
+        // So does a double click, wherever on the button it is.
+        for (const double part : {0.03, 0.5, 0.97}) {
+            focus();
+            const QPoint point = find(ask)->mapToScene(QPointF(find(ask)->width() * part, find(ask)->height() / 2)).toPoint();
+            QTest::mouseClick(view, Qt::LeftButton, {}, point);
+            QTest::qWait(30);
+            CHECK(find(confirm));
+            QTest::mouseDClick(view, Qt::LeftButton, {}, point);
+            QTest::qWait(30);
+            CHECK(!nand->busy() && resets() == expected);
+            if (find(confirm)) press(Qt::Key_Escape);
+        }
+        // Going to the other button and pressing it resets, by key, controller and mouse.
+        for (const int way : {0, 1, 2}) {
+            focus();
+            if (way == 2) {
+                QTest::mouseClick(view, Qt::LeftButton, {}, at(find(ask)));
+                CHECK(find(confirm));
+                QTest::qWait(30);
+                QTest::mouseClick(view, Qt::LeftButton, {}, at(find(confirm)));
+            } else {
+                press(Qt::Key_Return, way == 1);
+                asks();
+                for (int i = 0; i < 4 && focused() != confirm; ++i) press(ask == "Reset…" ? Qt::Key_Up : Qt::Key_Down, way == 1);
+                CHECK(focused() == confirm);
+                press(Qt::Key_Return, way == 1);
+            }
+            ++expected;
+            CHECK(resets() == expected && !nand->busy() && !nand->succeeded() && nand->lastJob() == "reset");
+            CHECK(find(ask) && !find(confirm));
+        }
+    }
+
     std::printf("window: ok\n");
     return 0;
 }

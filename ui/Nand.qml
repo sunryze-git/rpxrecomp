@@ -8,13 +8,17 @@ ScrollPage {
     id: page
     property bool running: false
     property bool confirming: false
+    function endReset() {
+        confirming = false
+        resetButton.forceActiveFocus(Qt.TabFocusReason)
+    }
     readonly property bool locked: running || NandStore.busy
     readonly property bool setupIncomplete: !NandStore.exists || NandStore.nandProblem.length > 0
     maxWidth: 760
 
     Keys.onPressed: event => {
         if (page.confirming && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
-            page.confirming = false
+            page.endReset()
             event.accepted = true
         }
     }
@@ -84,17 +88,31 @@ ScrollPage {
             spacing: Theme.s2
             CafeButton {
                 visible: page.confirming
+                text: "Back up and reset"
+                danger: true
+                enabled: resetButton.enabled
+                onClicked: {
+                    page.endReset()
+                    NandStore.reset()
+                }
+            }
+            // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
+            CafeButton {
+                id: keepButton
+                visible: page.confirming
+                width: Math.max(implicitWidth, resetButton.implicitWidth)
                 text: "Cancel"
-                onClicked: page.confirming = false
+                onClicked: page.endReset()
             }
             CafeButton {
-                text: page.confirming ? "Back up and reset" : "Reset…"
+                id: resetButton
+                visible: !page.confirming
+                text: "Reset…"
                 danger: true
                 enabled: !page.locked && NandStore.exists && NandStore.missingTools.length === 0
                 onClicked: {
-                    if (!page.confirming) { page.confirming = true; return }
-                    page.confirming = false
-                    NandStore.reset()
+                    page.confirming = true
+                    keepButton.forceActiveFocus(Qt.TabFocusReason)
                 }
             }
         }

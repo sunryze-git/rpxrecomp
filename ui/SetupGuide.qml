@@ -16,8 +16,12 @@ Column {
     // Step 1 was opened again after it was done.
     property bool revisiting: false
     readonly property int openStep: revisiting ? 1 : activeStep
-    // Resetting was asked for, and waits for a second press.
+    // Resetting was asked for, and waits for another button.
     property bool confirmingReset: false
+    function endReset() {
+        confirmingReset = false
+        resetButton.forceActiveFocus(Qt.TabFocusReason)
+    }
     // A control here was used, so the focus follows the steps.
     property bool engaged: false
 
@@ -319,23 +323,32 @@ Column {
             }
             CafeButton {
                 id: resetButton
-                visible: NandStore.exists
-                text: NandStore.job === "reset" ? "Resetting…" : guide.confirmingReset ? "Back up and reset" : "Reset storage…"
-                primary: !guide.confirmingReset
-                danger: guide.confirmingReset
+                visible: NandStore.exists && !guide.confirmingReset
+                text: NandStore.job === "reset" ? "Resetting…" : "Reset storage…"
+                primary: true
                 enabled: !guide.locked && NandStore.missingTools.length === 0
                 onClicked: {
                     guide.engaged = true
-                    guide.confirmingReset = !guide.confirmingReset
-                    if (!guide.confirmingReset) NandStore.reset()
+                    guide.confirmingReset = true
+                    keepButton.forceActiveFocus(Qt.TabFocusReason)
                 }
+            }
+            // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
+            CafeButton {
+                id: keepButton
+                visible: guide.confirmingReset
+                width: Math.max(implicitWidth, resetButton.implicitWidth)
+                text: "Cancel"
+                onClicked: guide.endReset()
             }
             CafeButton {
                 visible: guide.confirmingReset
-                text: "Cancel"
+                text: "Back up and reset"
+                danger: true
+                enabled: resetButton.enabled
                 onClicked: {
-                    guide.confirmingReset = false
-                    resetButton.forceActiveFocus()
+                    guide.endReset()
+                    NandStore.reset()
                 }
             }
         }

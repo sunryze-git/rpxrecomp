@@ -15,8 +15,11 @@ Button {
     leftPadding: Theme.s4
     rightPadding: Theme.s4
     activeFocusOnTab: true
-    Keys.onReturnPressed: if (enabled) clicked()
-    Keys.onEnterPressed: if (enabled) clicked()
+    // A held key presses once, also when the focus moves to another button meanwhile.
+    Keys.onReturnPressed: event => { if (enabled && !event.isAutoRepeat) clicked() }
+    Keys.onEnterPressed: event => { if (enabled && !event.isAutoRepeat) clicked() }
+    Keys.onPressed: event => { if (event.key === Qt.Key_Space && event.isAutoRepeat) event.accepted = true }
+    Keys.onReleased: event => { if (event.key === Qt.Key_Space && event.isAutoRepeat) event.accepted = true }
     readonly property bool accented: primary && enabled
     readonly property bool activeVisual: hovered || down || activeFocus
 
