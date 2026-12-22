@@ -6,6 +6,7 @@
 #include "latte_pipe.h"
 #include "pad_input.h"
 #include "platform.h"
+#include "rpx_source.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -134,6 +135,7 @@ struct Process {
     const uint64_t instance = next_instance.fetch_add(1, std::memory_order_relaxed);
     uint8_t *mem = nullptr; // host address of guest address 0
     const RecompBundle *bundle = nullptr; // the recompiled program it runs
+    std::vector<VerifiedRpx> sources;     // its modules' original files, by module
     uint32_t upid = 15;
     // Guest address to recompiled function, one entry per instruction of the code range.
     ppc_func_t **code_table = nullptr;

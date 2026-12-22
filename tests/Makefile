@@ -388,6 +388,15 @@ $(BUILD)/bsp_test: bsp_test.cpp ../runtime/ios_bsp.cpp ../runtime/ios.h ../runti
 	mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ bsp_test.cpp -lpthread
 
+.PHONY: check-rpx-source
+check: check-rpx-source
+check-rpx-source: $(BUILD)/rpx_source_test
+	$<
+
+$(BUILD)/rpx_source_test: rpx_source_test.cpp ../runtime/rpx_source.cpp ../runtime/rpx_source.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ rpx_source_test.cpp ../runtime/rpx_source.cpp -lcrypto -lz
+
 .PHONY: check-import-trace
 check: check-import-trace
 check-import-trace: $(BUILD)/import_trace_test

@@ -353,6 +353,9 @@ See [Scripted runs](#scripted-runs) for the format and an example.
 
 | Variable | Value | Effect |
 |---|---|---|
+| `RECOMP_DUMP_DIR` | directory | Title directory, or its `code`, searched first for the [original files](usage.md#original-files) of a bundle |
+| `RECOMP_SYSTEM_LIBS` | directory | The OS title's `code` directory, searched next for them |
+| `RECOMP_FW_IMG` | file | The decrypted `fw.img` body `iosu.so` was built from |
 | `RECOMP_IOSU` | file | The `iosu.so` from `rpxrecomp iosu` whose processes to run, instead of `iosu/iosu.so` beside the host program's directory ([IOSU processes](#iosu-processes)) |
 | `RECOMP_IOSU_LOG` | file, or `-` | File for the IOSU processes' system log, each line tagged with the process. Default `iosu-<host pid>.log` in `RECOMP_CRASH_DIR` (or `build/run-output` / `$XDG_STATE_HOME/rpxrecomp/logs`), `-` for stderr |
 | `RECOMP_IOSU_TRACE` | set | Log every IOSU system call with its arguments and result |

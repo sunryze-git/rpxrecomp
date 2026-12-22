@@ -257,19 +257,16 @@ int module_by_name(const char *text) {
     return -1;
 }
 
-static std::unordered_map<const RecompBundle *, std::vector<VerifiedRpx>> g_bundle_sources;
-
 // The image includes the module's import sections, so its data imports are bound again.
 void module_load_image(uint32_t module) {
     const RecompBundle &bundle = current_bundle();
-    auto src_it = g_bundle_sources.find(&bundle);
-    const std::vector<VerifiedRpx> *sources = (src_it != g_bundle_sources.end()) ? &src_it->second : nullptr;
+    const std::vector<VerifiedRpx> &sources = current_process().sources;
     for (uint32_t i = 0; i < bundle.section_count; i++) {
         const RecompSection &section = bundle.sections[i];
         if (section.module != module) continue;
         memset(MEM(section.addr), 0, section.size);
-        if (section.file_section_index >= 0 && sources && module < sources->size()) {
-            const auto &secs = (*sources)[module].sections;
+        if (section.file_section_index >= 0 && module < sources.size()) {
+            const auto &secs = sources[module].sections;
             size_t idx = (size_t)section.file_section_index;
             if (idx < secs.size() && !secs[idx].empty()) {
                 size_t copy_len = std::min((size_t)section.data_size, secs[idx].size());
@@ -949,23 +946,6 @@ const RecompBundle *open_program(const std::string &path, std::string &error) {
         return error = text, nullptr;
     }
 #endif
-    std::vector<VerifiedRpx> verified(bundle->module_count);
-    for (uint32_t m = 0; m < bundle->module_count; m++) {
-        const RecompModule &mod = bundle->modules[m];
-        if (!mod.sha256 || !*mod.sha256) continue;
-        std::string rpx_path = find_module_file(path, mod.name);
-        if (rpx_path.empty()) {
-            snprintf(text, sizeof text,
-                     "%s requires original dump file for module '%s' (SHA-256 %s); set RECOMP_DUMP_DIR or place it in vol/code",
-                     path.c_str(), mod.name, mod.sha256);
-            return error = text, nullptr;
-        }
-        std::string verify_err;
-        if (!load_verified_rpx(rpx_path, mod.sha256, verified[m], verify_err)) {
-            return error = verify_err, nullptr;
-        }
-    }
-    g_bundle_sources[bundle] = std::move(verified);
     return bundle;
 }
 
@@ -974,6 +954,24 @@ const RecompBundle *load_program(const std::string &path) {
     const RecompBundle *bundle = open_program(path, error);
     if (!bundle) fatal("%s", error.c_str());
     return bundle;
+}
+
+// Loads the original file of each of the program's modules, for the data the bundle leaves out.
+std::vector<VerifiedRpx> load_sources(const RecompBundle &bundle) {
+    std::vector<VerifiedRpx> sources(bundle.module_count);
+    const char *nand = getenv("RECOMP_NAND");
+    const std::string root = nand ? nand : nand_default_root();
+    std::string path;
+    for (uint32_t i = 0; i < bundle.module_count; i++) {
+        const RecompModule &module = bundle.modules[i];
+        if (!module.sha256 || !*module.sha256) continue;
+        platform::Location info;
+        if (path.empty() && platform::locate(&bundle, info) && info.file) path = info.file;
+        std::string error;
+        if (!load_module_source(path, module.name, module.sha256, root, bundle.title_id, sources[i], error))
+            fatal("%s", error.c_str());
+    }
+    return sources;
 }
 
 // A process for a recompiled program, mapped and bound but not started. Needs the runtime lock
@@ -995,8 +993,10 @@ Process *create_program(const RecompBundle *bundle) {
         delete old;
         break;
     }
+    std::vector<VerifiedRpx> sources = load_sources(*bundle);
     Process *process = new Process;
     process->bundle = bundle;
+    process->sources = std::move(sources);
     process->mem = reserve_guest_memory(bundle->mem_base);
     ProcessScope scope(process);
     map_sections(*bundle);

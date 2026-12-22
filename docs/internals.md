@@ -52,7 +52,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
 | `src/ppc.rs` | Decodes instructions and translates them to C statements |
-| `src/emit.rs` | Writes the C sources, the import and function tables, and the section images |
+| `src/emit.rs` | Writes the C or LLVM IR sources and the import, function and section tables |
 | `src/title.rs` | Finds a title's program, libraries and ID, and copies its `vol` directory |
 | `src/nand.rs` | Creates, checks and fills the virtual NAND (`rpxrecomp nand`) |
 | `src/arm.rs` | Decodes ARMv5TE and Thumb instructions and translates them to C |
@@ -325,7 +325,7 @@ A bad guest access is a host fault that ends the program. The handlers only writ
 - **No overcommit.** Fixed mappings commit 64 KiB at a time from a vectored exception handler when first touched. A system call that reads or writes untouched pages fails instead of faulting. Code that hands guest memory to the C runtime calls `platform::prepare_access` first, as `ios_fsa.cpp` does around `fread` and `fwrite`.
 - **Files.** Files open in binary mode (`_set_fmode`). `platform::remove_path` removes empty directories, which the C runtime's `remove` does not.
 - **`setjmp`.** It takes a null frame (`runtime/ppc.h`), so `longjmp` does not unwind through SEH, like `_longjmp` on Linux.
-- **Bundles and IOSU images.** They are COFF: `src/emit.rs` writes the section images to `.rdata` without `.hidden`, and only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`) and `iosu_bundle` are exported.
+- **Bundles and IOSU images.** They are COFF. Only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`) and `iosu_bundle` are exported.
 - **`-march`.** It defaults to `x86-64`, since the level probe cannot run a Windows program on the build host.
 - **Texture invalidation.** It asks the write watch of guest memory (`MEM_WRITE_WATCH`) which pages were written. Without `userfaultfd` or the write watch, every texture range counts as written each time it is checked, which is correct but slower.
 - **Sockets.** `runtime/net_host.h` maps the socket calls to Winsock. `WSAPoll` takes no `POLLPRI`, so out-of-band data goes unreported. Windows has no count of unsent bytes, which reads as 0.

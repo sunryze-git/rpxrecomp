@@ -271,12 +271,30 @@ target/release/rpxrecomp checksum path/to/title.rpx
 | Path | Contents |
 |---|---|
 | `set.so` | The recompiled program, named after the RPX, with the title ID compiled in |
+| `set.sources` | The SHA-256 and path of each RPX and RPL the bundle was built from |
 | `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
 | `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
-| `build` | Generated C, section images, objects and the Makefile. Removed with `--clean` |
+| `build` | Generated C, objects and the Makefile. Removed with `--clean` |
 
 The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
 (or `HOST=...`). It takes a bundle directory or a `.so`.
+
+### Original files
+
+A bundle holds no data from the title, only the SHA-256 of each RPX and RPL. The host reads the data
+from the original files each time the program starts, and uses a file only if its hash matches.
+It looks in this order:
+
+1. `RECOMP_DUMP_DIR` (a title directory or its `code`), then `RECOMP_SYSTEM_LIBS` (the OS title's `code`)
+2. the paths in `<name>.sources`
+3. the NAND: the title's update, the title, then the OS title
+4. `vol/code` and `code` in the bundle or its parent directory, then the bundle itself
+
+So you can delete the dump once its titles are in the NAND. If no file matches, the program stops and
+names the module. The library still opens.
+
+`iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,
+`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body.
 
 ### CPU levels
 

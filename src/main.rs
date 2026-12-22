@@ -643,8 +643,10 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
         return std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
     }
     let output = output.ok_or(USAGE)?;
-    let files = output::Output::new(&output, &[input]).map_err(|e| e.to_string())?;
+    let inputs = [input];
+    let files = output::Output::new(&output, &inputs).map_err(|e| e.to_string())?;
     let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
+    write_sources(&output.join("iosu"), [image.fw_sha256.as_str()].into_iter().zip(&inputs))?;
     println!(
         "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
         stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
@@ -754,6 +756,25 @@ fn recompile_title(
     Ok(())
 }
 
+/// Records where a bundle's original files are, in the format of sha256sum, as `<bundle>.sources`.
+/// The bundle holds only their hashes, and the runtime reads their data when the program starts.
+fn write_sources<'a>(
+    bundle: &Path,
+    files: impl Iterator<Item = (&'a str, &'a PathBuf)>,
+) -> Result<(), String> {
+    let mut text = Vec::new();
+    for (hash, file) in files {
+        let path = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        text.extend_from_slice(format!("{hash}  ").as_bytes());
+        text.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        text.push(b'\n');
+    }
+    // The name may hold dots, so the extension is added to it.
+    let mut path = bundle.as_os_str().to_owned();
+    path.push(".sources");
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", Path::new(&path).display()))
+}
+
 /// Recompiles the modules. With `coreinit`, the module named coreinit gets its host overrides and
 /// imports bind only to the exports of it that `coreinit` names.
 #[allow(clippy::too_many_arguments)]
@@ -828,6 +849,8 @@ fn recompile(
     }
     let files = output::Output::new(output, inputs).map_err(|e| e.to_string())?;
     let stats = emit::write(&modules, files, options).map_err(|e| e.to_string())?;
+    let hashes = loaded.iter().map(|(_, rpx)| rpx.sha256.as_str());
+    write_sources(&output.join(&options.app), hashes.zip(inputs))?;
 
     println!("{} instructions", stats.instructions);
     if stats.bad_branches != 0 {

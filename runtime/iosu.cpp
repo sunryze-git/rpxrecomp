@@ -21,8 +21,6 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
-#include <fstream>
 #include <map>
 #include <optional>
 #include <thread>
@@ -1014,45 +1012,14 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
     if (!bundle || bundle->abi_version != IOSU_ABI_VERSION) fatal("%s is not an IOSU bundle of this runtime", path.c_str());
     if (!platform::map_fixed(IOS_MEM_BASE, 1ull << 32)) fatal("cannot reserve IOSU's address space at %#llx", IOS_MEM_BASE);
     if (bundle->fw_sha256 && *bundle->fw_sha256) {
-        std::string fw_path;
-        if (const char *env = getenv("RECOMP_FW_IMG"); env && *env) {
-            fw_path = env;
-        } else {
-            namespace fs = std::filesystem;
-            std::vector<fs::path> dirs;
-            if (const char *dump_dir = getenv("RECOMP_DUMP_DIR"); dump_dir && *dump_dir) dirs.push_back(dump_dir);
-            fs::path bdir = fs::path(path).parent_path();
-            if (!bdir.empty()) dirs.push_back(bdir);
-            for (const fs::path &d : dirs) {
-                for (const char *name : {"fw.img", "fw-body.bin", "fw.bin"}) {
-                    fs::path cand = d / name;
-                    std::error_code ec;
-                    if (fs::is_regular_file(cand, ec)) {
-                        fw_path = cand.string();
-                        break;
-                    }
-                }
-                if (!fw_path.empty()) break;
-            }
-        }
-        if (fw_path.empty()) {
-            fatal("%s requires original fw.img (SHA-256 %s); set RECOMP_FW_IMG", path.c_str(), bundle->fw_sha256);
-        }
-        std::string err;
-        std::string actual = sha256_file_hex(fw_path, err);
-        if (actual.empty()) fatal("cannot hash %s: %s", fw_path.c_str(), err.c_str());
-        if (strcasecmp(actual.c_str(), bundle->fw_sha256) != 0) {
-            fatal("fw.img SHA-256 mismatch for %s: expected %s, got %s", fw_path.c_str(), bundle->fw_sha256, actual.c_str());
-        }
-        std::ifstream fw(fw_path, std::ios::binary);
-        if (!fw) fatal("cannot open %s", fw_path.c_str());
+        std::string error;
+        std::vector<uint8_t> fw;
+        if (!load_firmware_source(path, bundle->fw_sha256, fw, error)) fatal("%s", error.c_str());
         for (uint32_t i = 0; i < bundle->segment_count; i++) {
             const IosuSegment &segment = bundle->segments[i];
-            if (segment.filesz == 0) continue;
-            fw.seekg(segment.file_offset, std::ios::beg);
-            if (!fw.read(reinterpret_cast<char *>(IMEM(segment.vaddr)), segment.filesz)) {
-                fatal("cannot read IOSU segment %u from %s", i, fw_path.c_str());
-            }
+            if (segment.file_offset > fw.size() || segment.filesz > fw.size() - segment.file_offset)
+                fatal("%s: segment %u lies outside the fw.img body", path.c_str(), i);
+            memcpy(IMEM(segment.vaddr), fw.data() + segment.file_offset, segment.filesz);
         }
     }
     for (uint32_t i = 0; i < bundle->func_count; i++) g_functions[bundle->funcs[i].addr] = bundle->funcs[i].fn;

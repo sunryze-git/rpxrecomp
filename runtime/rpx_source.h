@@ -1,3 +1,5 @@
+// The original files behind recompiled bundles, which hold no guest data of their own. A file is
+// used only if its SHA-256 is the one the recompiler read.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -8,11 +10,16 @@ struct VerifiedRpx {
     std::vector<std::vector<uint8_t>> sections;
 };
 
-// Computes the lowercase hex SHA-256 digest of a file, or returns empty string with `error` set.
-std::string sha256_file_hex(const std::string &path, std::string &error);
+// Loads the RPX or RPL a bundle's module came from. Looks in RECOMP_DUMP_DIR and RECOMP_SYSTEM_LIBS,
+// at the paths recorded beside the bundle, in the title and the OS title of the NAND tree (if nand
+// is not empty), then beside the bundle.
+bool load_module_source(const std::string &bundle_path, const char *module_name, const char *sha256,
+                        const std::string &nand, uint64_t title_id, VerifiedRpx &out, std::string &error);
 
-// Locates an original RPX/RPL file for `module_name` relative to `bundle_path` and env search dirs.
-std::string find_module_file(const std::string &bundle_path, const char *module_name);
+// Reads the decrypted fw.img body an IOSU bundle came from: RECOMP_FW_IMG, RECOMP_DUMP_DIR, the
+// recorded path, or beside the bundle.
+bool load_firmware_source(const std::string &bundle_path, const char *sha256, std::vector<uint8_t> &out,
+                          std::string &error);
 
-// Verifies `path`'s SHA-256 against `expected_sha256` and parses/inflates its ELF/RPL sections.
-bool load_verified_rpx(const std::string &path, const char *expected_sha256, VerifiedRpx &out, std::string &error);
+// Splits an RPX or RPL into its sections, inflated.
+bool parse_rpx(const std::string &path, const std::vector<uint8_t> &file, VerifiedRpx &out, std::string &error);

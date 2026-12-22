@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <openssl/evp.h>
+#include <set>
 #include <zlib.h>
 
 namespace fs = std::filesystem;
@@ -77,73 +78,121 @@ bool iequals(const std::string &a, const char *b) {
     return true;
 }
 
+// The module's file in dir, ignoring case. Only an RPX or RPL counts: the launcher script beside a
+// bundle has the module's bare name.
 std::string find_in_dir(const fs::path &dir, const std::string &stem) {
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return {};
-    const char *exts[] = {"", ".rpx", ".rpl"};
-    for (const char *ext : exts) {
+    for (const char *ext : {".rpx", ".rpl"}) {
         fs::path candidate = dir / (stem + ext);
         if (fs::is_regular_file(candidate, ec)) return candidate.string();
     }
-    for (const auto &entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        std::string fname = entry.path().filename().string();
-        std::string fstem = entry.path().stem().string();
-        if (iequals(fname, stem.c_str()) || iequals(fstem, stem.c_str())) return entry.path().string();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code type;
+        const std::string ext = it->path().extension().string();
+        if ((iequals(ext, ".rpx") || iequals(ext, ".rpl")) && iequals(it->path().stem().string(), stem.c_str()) &&
+            it->is_regular_file(type))
+            return it->path().string();
     }
     return {};
+}
+
+// The files with this SHA-256 that the recompiler recorded beside the bundle: <name>.sources, in
+// the format of sha256sum.
+std::vector<std::string> recorded_files(const std::string &bundle_path, const char *sha256) {
+    std::vector<std::string> files;
+    std::ifstream in(fs::path(bundle_path).replace_extension(".sources"), std::ios::binary);
+    for (std::string line; std::getline(in, line);)
+        if (line.size() > 66 && line.compare(64, 2, "  ") == 0 && iequals(line.substr(0, 64), sha256))
+            files.push_back(line.substr(66));
+    return files;
+}
+
+std::vector<fs::path> module_directories(const std::string &bundle_path, const std::string &nand, uint64_t title_id) {
+    std::vector<fs::path> dirs;
+    if (!nand.empty()) {
+        const fs::path root(nand);
+        char high[9], low[9];
+        snprintf(high, sizeof high, "%08x", (unsigned)(title_id >> 32));
+        snprintf(low, sizeof low, "%08x", (unsigned)title_id);
+        if (title_id) {
+            // An installed update replaces files of the game's.
+            if (!strcmp(high, "00050000")) dirs.push_back(root / "mlc/usr/title/0005000e" / low / "code");
+            for (const char *titles : {"mlc/usr/title", "mlc/sys/title"}) dirs.push_back(root / titles / high / low / "code");
+        }
+        for (const char *titles : {"slc/title", "mlc/sys/title"}) dirs.push_back(root / titles / "00050010/1000400a/code");
+    }
+    const fs::path dir = fs::path(bundle_path).parent_path();
+    for (const fs::path &base : {dir, dir / ".."})
+        for (const char *code : {"vol/code", "code"}) dirs.push_back(base / code);
+    dirs.push_back(dir);
+    return dirs;
+}
+
+// Reads the first of the files whose SHA-256 matches. Otherwise error says what was wrong with them.
+bool read_verified(const std::vector<std::string> &files, const char *sha256, std::string &path,
+                   std::vector<uint8_t> &bytes, std::string &error) {
+    std::string rejected;
+    std::set<std::string> seen;
+    for (const std::string &file : files) {
+        if (!seen.insert(file).second) continue;
+        std::string reason;
+        if (read_file_bytes(file, bytes, reason)) {
+            const std::string actual = sha256_bytes_hex(bytes.data(), bytes.size(), reason);
+            if (iequals(actual, sha256)) return path = file, true;
+            if (!actual.empty()) reason = file + " is a different version";
+        }
+        rejected += "; " + reason;
+    }
+    bytes.clear();
+    error = "no original file with SHA-256 " + std::string(sha256) + rejected;
+    return false;
 }
 
 } // namespace
 
-std::string sha256_file_hex(const std::string &path, std::string &error) {
-    std::vector<uint8_t> bytes;
-    if (!read_file_bytes(path, bytes, error)) return {};
-    return sha256_bytes_hex(bytes.data(), bytes.size(), error);
-}
+bool load_module_source(const std::string &bundle_path, const char *module_name, const char *sha256,
+                        const std::string &nand, uint64_t title_id, VerifiedRpx &out, std::string &error) {
+    std::vector<std::string> files;
+    const auto add = [&](const fs::path &dir) {
+        std::string file = find_in_dir(dir, module_name);
+        if (!file.empty()) files.push_back(std::move(file));
+    };
+    if (const char *dump = getenv("RECOMP_DUMP_DIR"); dump && *dump)
+        for (const char *code : {"", "code", "vol/code"}) add(fs::path(dump) / code);
+    if (const char *libraries = getenv("RECOMP_SYSTEM_LIBS"); libraries && *libraries) add(libraries);
+    for (std::string &file : recorded_files(bundle_path, sha256)) files.push_back(std::move(file));
+    for (const fs::path &dir : module_directories(bundle_path, nand, title_id)) add(dir);
 
-std::string find_module_file(const std::string &bundle_path, const char *module_name) {
-    if (!module_name || !*module_name) return {};
-    std::vector<fs::path> dirs;
-    if (const char *dump_dir = getenv("RECOMP_DUMP_DIR"); dump_dir && *dump_dir) {
-        fs::path d(dump_dir);
-        dirs.push_back(d);
-        dirs.push_back(d / "code");
-        dirs.push_back(d / "vol" / "code");
-    }
-    fs::path bdir = fs::path(bundle_path).parent_path();
-    if (!bdir.empty()) {
-        dirs.push_back(bdir / "vol" / "code");
-        dirs.push_back(bdir / "code");
-        dirs.push_back(bdir);
-        if (bdir.has_parent_path()) {
-            dirs.push_back(bdir.parent_path() / "vol" / "code");
-            dirs.push_back(bdir.parent_path() / "code");
-        }
-    }
-    if (const char *sys_libs = getenv("RECOMP_SYSTEM_LIBS"); sys_libs && *sys_libs) {
-        dirs.push_back(fs::path(sys_libs));
-    }
-    for (const fs::path &dir : dirs) {
-        std::string found = find_in_dir(dir, module_name);
-        if (!found.empty()) return found;
-    }
-    return {};
-}
-
-bool load_verified_rpx(const std::string &path, const char *expected_sha256, VerifiedRpx &out, std::string &error) {
+    std::string path;
     std::vector<uint8_t> file;
-    if (!read_file_bytes(path, file, error)) return false;
-
-    if (expected_sha256 && *expected_sha256) {
-        std::string actual = sha256_bytes_hex(file.data(), file.size(), error);
-        if (actual.empty()) return false;
-        if (!iequals(actual, expected_sha256)) {
-            error = "SHA-256 mismatch for " + path + ": expected " + expected_sha256 + ", got " + actual;
-            return false;
-        }
+    if (!read_verified(files, sha256, path, file, error)) {
+        error = bundle_path + " needs the original " + module_name + ": " + error +
+                ". Rebuild the title, or set RECOMP_DUMP_DIR to its directory";
+        return false;
     }
+    return parse_rpx(path, file, out, error);
+}
 
+bool load_firmware_source(const std::string &bundle_path, const char *sha256, std::vector<uint8_t> &out,
+                          std::string &error) {
+    std::vector<std::string> files;
+    if (const char *file = getenv("RECOMP_FW_IMG"); file && *file) files.push_back(file);
+    const auto add = [&](const fs::path &dir) {
+        for (const char *name : {"fw-body.bin", "fw.img", "fw.bin"}) {
+            std::error_code ec;
+            if (fs::is_regular_file(dir / name, ec)) files.push_back((dir / name).string());
+        }
+    };
+    if (const char *dump = getenv("RECOMP_DUMP_DIR"); dump && *dump) add(dump);
+    for (std::string &file : recorded_files(bundle_path, sha256)) files.push_back(std::move(file));
+    add(fs::path(bundle_path).parent_path());
+    std::string path;
+    if (read_verified(files, sha256, path, out, error)) return true;
+    error = bundle_path + " needs the decrypted fw.img body: " + error + ". Set RECOMP_FW_IMG to it";
+    return false;
+}
+
+bool parse_rpx(const std::string &path, const std::vector<uint8_t> &file, VerifiedRpx &out, std::string &error) {
     if (file.size() < 0x34 || memcmp(file.data(), "\x7f" "ELF\x01\x02", 6) != 0 || be16(file.data() + 0x12) != 20) {
         error = path + " is not a valid PowerPC RPX/RPL ELF";
         return false;
