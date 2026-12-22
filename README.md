@@ -63,18 +63,18 @@ You need:
 
 - a Linux x86_64 PC with a Vulkan 1.2 GPU or newer
 - [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
-- a system dump from your own Wii U (`storage_mlc01/` and `system/`)
+- a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
 - the decrypted `fw.img` body from the same console
+- a decrypted dump of a game you own
 
 ```sh
-# Put the dump in build/dumps/console and the firmware body in build/dumps/fw/fw-body.bin
-
-# Build everything from the dump. This also creates the virtual NAND if it is missing.
-make system
-
-# Open the library and choose a title
-make run
+make        # build Cafe
+make run    # open it
 ```
+
+Cafe asks for the files in three steps, and compiles the game. This takes a while the first time.
+`make system` builds the HOME Menu and the other system apps as well, from a dump in `build/dumps/console`
+and the firmware body in `build/dumps/fw/fw-body.bin`.
 
 Select a title and press Return or controller A. Escape or the controller's Guide button opens the
 menu during play.

@@ -66,15 +66,41 @@ The Qt Quick interface is built into `cafe`.
 
 | Action | Result |
 |---|---|
-| Select a title and press Return or controller A | Boots the system with that title |
+| Select a title and press Return or controller A | Boots the system with that title. A title that is not compiled, or was compiled for another version of Cafe, is compiled first |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop | Returns to the library |
-| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
+| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
 | **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
 | `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |
 | `CAFE_UI=sdl` | A bare SDL window |
 | `SDL_VIDEO_DRIVER=offscreen` | A headless run |
+
+### First-time setup
+
+An empty library shows three steps:
+
+1. **Console files:** the dump and the decrypted firmware body. Cafe checks both, and says what is
+   missing or wrong.
+2. **Console storage:** creates the virtual NAND from the dump.
+3. **Your first game:** copies a game into the NAND and compiles it, with the system files that every
+   title needs (IOSU and root).
+
+The HOME Menu and the other system apps are optional. Build them on the NAND page, where a build that was
+stopped continues with the ones that are missing.
+
+A complete dump holds:
+
+| Path | Without it |
+|---|---|
+| `storage_mlc01/sys/title` | It is not a console dump |
+| `system/title/00050010/1000400a` | No title can be compiled |
+| `system/config` | The console has no settings |
+| `system/rights` | No game can be added, because their tickets are here |
+| `system/proc/prefs` | Settings start at their defaults |
+
+The firmware body is the decrypted contents of `fw.img` without its 0x200-byte header. The `fw.img` in a
+dump is encrypted and does not work. Keep the file: titles read it when they start.
 
 ### NAND page
 
@@ -83,11 +109,11 @@ The NAND page does these:
 - Verifies, creates and resets the virtual NAND.
 - Backs up saves.
 - Pulls a fresh dump from the console.
-- Builds the titles in the library.
+- Builds the HOME Menu and the other system apps.
 
 | Item | Behavior |
 |---|---|
-| Reset | Keeps the old NAND next to the new one as a dated backup |
+| Reset | Needs a complete dump. Creates the new NAND first, then keeps the old one next to it as a dated backup |
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the NAND |
 | Backing up one title's saves | The library's Options menu |
 | Tool and dump | The release build of `rpxrecomp` and the dump in `build/dumps/console` |
@@ -96,7 +122,7 @@ The NAND page does these:
 
 ### Add a game
 
-**Add a game** on the NAND page installs a decrypted dump of a game, its update or its DLC from your
+**Add game…** in the library or on the NAND page installs a decrypted dump of a game, its update or its DLC from your
 own console.
 
 1. Choose the title's folder, or drop the folder on the Cafe window. The folder holds `code`,
@@ -106,28 +132,29 @@ own console.
    ticket is present in `slc/rights` ([runtime](runtime.md#virtual-nand)).
 3. Cafe recompiles the installed copy into `bundles/<title ID>`, inside the dev shell when Cafe runs
    from the source tree.
-4. The game appears in the library when the build ends.
+4. The game is in the library from step 2 on. If the build fails or is canceled, Play tries again.
 
 | Case | Result |
 |---|---|
 | Installing an update | Builds its game again |
 | An update whose game is not installed yet | Applies once the game is added |
 | DLC | Has no program, so it is installed without a build |
-| A title that is already installed | Left as it is and built again. This is how to retry after a failed or canceled build |
+| A title that is already installed | Left as it is and built again |
 | A rebuilt game | The next Play uses the new build. A running game keeps the old one until it stops |
 
 ### Build progress
 
-While Cafe builds titles (add, rebuild or **Build titles**), a popup shows the title, a progress bar
+While Cafe builds titles (add, rebuild, Play or the system apps), a popup shows the title, a progress bar
 and an estimate of the time left.
 
 | Item | Behavior |
 |---|---|
 | Estimate | Appears after a few of the generated C files have compiled |
-| **Hide** | Keeps the build running |
-| **Show progress** (NAND or Mods page) | Brings the popup back |
-| **Cancel** | Stops the build |
-| **Play** | Starts the added or rebuilt game when the build has ended. |
+| **Hide** | Keeps the build running. After Play, the title then waits for you to press Play again |
+| **Show progress**, or **Compiling** in the top bar | Brings the popup back |
+| **Cancel** | Stops the build. What is finished stays |
+| Quit | Asks first, because it stops the build |
+| **Play** | Starts the added or rebuilt game when the build has ended |
 | Cafe itself | Stays open and is not rebuilt. After you update the source tree, builds stop with a message until you run `make` and restart Cafe, if titles built from the new sources would not run in the open one |
 | `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |
 | `RPX_SKIP_HOST=1` | Cafe sets it for the commands it runs. `scripts/setup.sh` and the bundle builds then use the `cafe` that is there instead of building it |
@@ -149,6 +176,7 @@ setting.
 | Pull fresh dumps from a live console. It never runs unless you ask for it | `scripts/setup.sh --pull` |
 | Name the console, if it needs an address | `--console <address>` |
 | Build only some titles, or keep the C and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
+| Leave a part as it is (`iosu`, `root`, `menu` or another title) | `--skip <name>` |
 
 ## Settings
 
@@ -320,7 +348,8 @@ So you can delete the dump once its titles are in the NAND. If no file matches, 
 names the module. The library still opens.
 
 `iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,
-`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body.
+`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body. Cafe passes the file chosen on the NAND page as
+`RECOMP_FW_IMG`.
 
 ### CPU levels
 
