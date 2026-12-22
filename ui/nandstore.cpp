@@ -130,6 +130,17 @@ bool lock_exclusive(QFile &file) {
 #endif
 }
 
+// Whether this is the name of a copy that the process staged, as is_staging_name in src/title.rs: its ID
+// and a 64-bit counter, written without a sign, leading zeros or other digits.
+bool is_own_copy(const QString &name, qint64 process) {
+    const QString start = QString(".rpxrecomp-%1-").arg(process), end = ".partial";
+    if (!name.startsWith(start) || !name.endsWith(end) || name.size() <= start.size() + end.size()) return false;
+    const QString count = name.mid(start.size(), name.size() - start.size() - end.size());
+    bool fits = false;
+    const qulonglong number = count.toULongLong(&fits);
+    return fits && QString::number(number) == count;
+}
+
 // Ends a command. Windows has no process groups to reach the commands' own children.
 void stop(QProcess *process) {
 #ifdef Q_OS_WIN
@@ -623,10 +634,11 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
 void NandStore::removePartialCopy() {
     if (running != "import" || !building.isEmpty()) return;
     const QString titles = root + "/mlc/usr/title";
-    const QRegularExpression own(QString(R"(^\.rpxrecomp-%1-\d+\.partial\z)").arg(process_id));
-    for (const QString &group : QDir(titles).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-        for (const QString &copy : QDir(titles + "/" + group).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks).filter(own))
-            QDir(titles + "/" + group + "/" + copy).removeRecursively();
+    // Links below the NAND lead to places that are not Cafe's to clean.
+    if (process_id <= 0 || QFileInfo(titles).canonicalFilePath() != QFileInfo(root).canonicalFilePath() + "/mlc/usr/title") return;
+    for (const QString &group : QDir(titles).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
+        for (const QString &copy : QDir(titles + "/" + group).entryList(QDir::Dirs | QDir::Hidden | QDir::NoSymLinks))
+            if (is_own_copy(copy, process_id)) QDir(titles + "/" + group + "/" + copy).removeRecursively();
 }
 
 void NandStore::cancel() {

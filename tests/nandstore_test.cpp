@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
                 "echo \"$@\" >> " + log.toUtf8() + "\n"
                 "if [ \"$1 $2\" = \"nand install\" ]; then\n"
                 "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
-                "  [ -z \"$FAKE_STALL\" ] || { mkdir \"$FAKE_STALL/.rpxrecomp-$$-notes.partial\" \"$FAKE_STALL/.rpxrecomp-$$-0.partial\"; sleep 30; }\n"
+                "  [ -z \"$FAKE_STALL\" ] || { . \"$FAKE_STALL\"; sleep 30; }\n"
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
@@ -270,17 +270,47 @@ int main(int argc, char **argv) {
     assert(!importer.busy() && !importer.succeeded() && message.contains("Run make"));
     host.build_id = nullptr;
 
-    // Canceling the copy removes what it had copied, and nothing else.
-    const QString titles = nand + "/mlc/usr/title/00050000/";
-    write(titles + ".rpxrecomp-1-0.partial/x", "x");
-    qputenv("FAKE_STALL", titles.toUtf8());
-    importer.importTitle(dump);
-    while (QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden).size() < 3) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-    importer.cancel();
-    waiting.exec();
-    assert(!importer.succeeded() && message == "Canceled. Nothing was added.");
-    const QStringList others = QDir(titles).entryList({".rpxrecomp-*"}, QDir::Dirs | QDir::Hidden);
-    assert(others.size() == 2 && others.contains(".rpxrecomp-1-0.partial") && others.filter("-notes.partial").size() == 1);
+    // Canceling the copy removes what it had copied, under the names that src/title.rs gives it, and
+    // nothing else. PID stands for the copying process.
+    const QString titles = nand + "/mlc/usr/title/", outside = scratch.path() + "/outside/", stall = scratch.path() + "/stall";
+    const QStringList copies{".rpxrecomp-PID-0.partial", ".rpxrecomp-PID-7.partial", ".rpxrecomp-PID-10.partial", ".rpxrecomp-PID-18446744073709551615.partial"};
+    const QStringList spared{".rpxrecomp-1-0.partial", ".rpxrecomp-0-0.partial", ".rpxrecomp-0PID-0.partial", ".rpxrecomp-+PID-0.partial", ".rpxrecomp-PID1-0.partial",
+                           ".rpxrecomp--PID-0.partial", ".rpxrecomp--0.partial", ".rpxrecomp-4294967296-0.partial", ".rpxrecomp-PID-01.partial", ".rpxrecomp-PID-00.partial",
+                           ".rpxrecomp-PID-18446744073709551616.partial", ".rpxrecomp-PID-99999999999999999999999.partial", ".rpxrecomp-PID-.partial", ".rpxrecomp-PID.partial",
+                           ".rpxrecomp-PID-+1.partial", ".rpxrecomp-PID--1.partial", ".rpxrecomp-PID- 1.partial", ".rpxrecomp-PID-1 .partial", ".rpxrecomp-PID-0x1.partial",
+                           ".rpxrecomp-PID-1-2.partial", ".rpxrecomp-PID-\u0661.partial", ".rpxrecomp-PID-notes.partial", ".rpxrecomp-PID-1.partial.partial",
+                           ".rpxrecomp-PID-1.partial-old", ".RPXRECOMP-PID-1.partial", "x.rpxrecomp-PID-1.partial"};
+    write(outside + "mine", "x");
+    QString script = "cd '" + titles + "00050000'\n";
+    for (const QString &name : copies + spared) script += "mkdir \"" + QString(name).replace("PID", "$$") + "\"\n";
+    // Links in and beside a copy, a file with a copy's name, and a linked group of titles.
+    script += "echo half > .rpxrecomp-$$-0.partial/a.rpx; ln -s '" + outside + "' .rpxrecomp-$$-0.partial/link; ln -s '" + outside + "' .rpxrecomp-$$-5.partial\n"
+              "echo file > .rpxrecomp-$$-6.partial; mkdir -p '" + outside + "'.rpxrecomp-$$-0.partial/deep; ln -s '" + outside + "' ../0005000f\n"
+              "echo $$ > '" + stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n";
+    write(stall, script.toUtf8());
+    qputenv("FAKE_STALL", stall.toUtf8());
+    const auto cancelCopy = [&] {
+        QFile::remove(stall + ".pid");
+        importer.importTitle(dump);
+        while (!QFile::exists(stall + ".pid")) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        importer.cancel();
+        waiting.exec();
+        assert(!importer.succeeded() && message == "Canceled. Nothing was added.");
+        QFile file(stall + ".pid");
+        assert(file.open(QIODevice::ReadOnly));
+        return QString::fromUtf8(file.readAll()).trimmed();
+    };
+    const QString pid = cancelCopy();
+    const auto there = [&](const QString &folder, const QString &name) { return QFileInfo(folder + QString(name).replace("PID", pid)); };
+    for (const QString &name : copies) assert(!there(titles + "00050000/", name).exists());
+    for (const QString &name : spared) assert(there(titles + "00050000/", name).isDir());
+    assert(there(titles + "00050000/", ".rpxrecomp-PID-5.partial").isSymLink() && there(titles + "00050000/", ".rpxrecomp-PID-6.partial").isFile());
+    assert(QFile::exists(outside + "mine") && there(outside, ".rpxrecomp-PID-0.partial/deep").isDir());
+    // Neither does it follow a link in place of the titles folder.
+    assert(QFile::remove(titles + "0005000f") && QDir().rename(nand + "/mlc/usr/title", outside + "titles") && QFile::link(outside + "titles", nand + "/mlc/usr/title"));
+    write(stall, ("mkdir '" + titles + "00050000/'.rpxrecomp-$$-0.partial; echo $$ > '" + stall + ".pid.new'; mv '" + stall + ".pid.new' '" + stall + ".pid'\n").toUtf8());
+    assert(QDir(outside + "titles/00050000/.rpxrecomp-" + cancelCopy() + "-0.partial").exists());
+    assert(QFile::remove(nand + "/mlc/usr/title") && QDir().rename(outside + "titles", nand + "/mlc/usr/title"));
     qunsetenv("FAKE_STALL");
 
     // The game's name comes from the library when it knows one.
