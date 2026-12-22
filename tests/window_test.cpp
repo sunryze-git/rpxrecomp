@@ -21,7 +21,7 @@
 
 #define CHECK(...) \
     do { \
-        if (!(__VA_ARGS__)) { \
+        if (!QTest::qWaitFor([&] { return bool(__VA_ARGS__); }, 3000)) { \
             std::fprintf(stderr, "window_test:%d: %s, focus on \"%s\"\n", __LINE__, #__VA_ARGS__, qPrintable(focused())); \
             std::exit(1); \
         } \
@@ -176,7 +176,7 @@ int main(int argc, char **argv) {
         QTest::qWait(50);
         CHECK(nand->busy() && focused() == "Hide");
         if (hide) press(Qt::Key_Return);
-        while (nand->busy()) QTest::qWait(20);
+        CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 30000));
         QTest::qWait(50);
         CHECK(started.size() == before);
     };

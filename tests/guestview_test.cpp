@@ -83,17 +83,20 @@ int main(int argc, char **argv) {
     };
     const auto end = [&] {
         link.close();
-        QTest::qWait(50);
+        require(QTest::qWaitFor([&] { return !link.connected() && !(updates && view.live()); }), "the title does not end");
         title.reset();
     };
-    // The one picture a title sends for that view has arrived, and the window had time to draw it.
+    // The one picture a title sends for that view has arrived.
     const auto arrived = [&](int screens) {
         require(QTest::qWaitFor([&] { return !link.frame(uint32_t(screens)).isNull(); }), "no picture arrives");
-        QTest::qWait(50);
     };
     const auto expect = [&](QColor color, const char *what) {
-        const QColor pixel = window.grabWindow().pixelColor(kWidth / 2, kHeight / 2);
-        if (!view.missing && pixel == color) return;
+        QColor pixel;
+        const auto drawn = [&] {
+            pixel = window.grabWindow().pixelColor(kWidth / 2, kHeight / 2);
+            return !view.missing && pixel == color;
+        };
+        if (QTest::qWaitFor(drawn, 1000)) return;
         std::fprintf(stderr, "guestview_test: %s: %s, not %s\n", what,
                      view.missing ? "a node without a texture" : qPrintable(pixel.name()), qPrintable(color.name()));
         ++failures;
@@ -112,9 +115,8 @@ int main(int argc, char **argv) {
     arrived(kTv);
     updates = true;
     GuestView::frameReady();
-    QTest::qWait(50);
-    require(view.created == created, "the node is new");
     expect(Qt::blue, "a title in the last one's node");
+    require(view.created == created, "the node is new");
 
     // The window draws the library between them, so the next one gets a new node.
     end();
@@ -122,8 +124,8 @@ int main(int argc, char **argv) {
     created = view.created;
     start(Qt::green);
     arrived(kTv);
-    require(view.created > created, "the node outlives its title");
     expect(Qt::green, "a title after another");
+    require(view.created > created, "the node outlives its title");
 
     // Each view has a picture of its own. Going back finds the first one still there.
     end();
@@ -133,7 +135,6 @@ int main(int argc, char **argv) {
     arrived(kGamepad);
     expect(Qt::green, "the GamePad's view");
     view.setScreens(kTv);
-    QTest::qWait(50);
     expect(Qt::red, "back in the TV's view");
 
     // The scene drops the node while the picture stays the same.
@@ -141,9 +142,8 @@ int main(int argc, char **argv) {
     view.setParentItem(nullptr);
     view.setParentItem(window.contentItem());
     view.update();
-    QTest::qWait(50);
-    require(view.created > created, "the node outlives its place in the scene");
     expect(Qt::red, "a new node for the same picture");
+    require(view.created > created, "the node outlives its place in the scene");
 
     end();
     remote::Link::setCurrent(nullptr);
