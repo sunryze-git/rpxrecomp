@@ -18,7 +18,8 @@ class Session : public QObject {
     Q_PROPERTY(QString failedTitle READ failedTitle NOTIFY titleChanged)
     Q_PROPERTY(QString failedTitleId READ failedTitleId NOTIFY titleChanged)
     Q_PROPERTY(QString failureCause READ failureCause NOTIFY titleChanged)
-    // Whether that title can start again from the library. HOME Menu, which has no entry there, cannot.
+    // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library,
+    // nor one that the console software just refused.
     Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
 
 public:

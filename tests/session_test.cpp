@@ -50,6 +50,23 @@ int main(int argc, char **argv) {
     assert(session.failedTitleId() == "000500301001010a" && !session.canRestartFailed());
     session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");
 
+    // One the console software refused is explained without the code, which the report keeps.
+    session.returned("fatal [host]: MCP refuses to launch 0005000010000005: -5", {}, "0005000010000005");
+    assert(!session.canRestartFailed() && !session.failureCause().contains("-5"));
+    assert(session.failureReport({}).contains("0005000010000005: -5"));
+    assert(session.failureCause().contains("start this title"));
+    // A running title asked for another that was refused. The running one stopped, and can start again.
+    for (const auto &[target, name] : {std::pair{"0005003010010109", "0005003010010109"}, std::pair{"0005000010000007", "Seven"}}) {
+        const CafeUiTitle both[] = {listed, {0x0005000010000007, "", "Seven"}};
+        TitleLibrary::setTitles(both, 2);
+        session.returned(QStringLiteral("fatal [host]: MCP refuses to launch %1: -5").arg(target), {}, "0005000010000005");
+        assert(session.failedTitleId() == "0005000010000005" && session.failedTitle() == "Five");
+        assert(session.canRestartFailed() && session.failureCause().contains(QStringLiteral("start %1.").arg(name)));
+        assert(session.failureReport({}).contains(QStringLiteral("launch %1: -5").arg(target)));
+    }
+    session.returned("crash [GX2]: SIGSEGV", "/out/recomp-crash-1.txt", "0005000010000005");
+    assert(session.canRestartFailed());
+
     // A title that ends normally leaves the last failure in place, since the dialog may still show it.
     session.launch("0005000010000006", "Six");
     session.returned({});

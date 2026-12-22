@@ -124,6 +124,13 @@ Sonnet (medium) worker.
   offered while a title started; closing or hiding a build popup got around the restart after an update.
   Fixed. `window_test` drives the real scene with key presses, with a stand-in host and guest picture,
   and fails without each of the fixes. The menu hint now uses the input that asked for the title.
+- Restarting a title from the crash dialog could crash the window (seen in 2 of 3 runs). A title whose
+  picture had the number of the last one shown got no texture, since the numbers started over with each
+  title. They now count on over titles and views. `guestview_test` fails without the fix. With it, 15 of 15
+  restarts kept the window, and each loaded the library built just before.
+- A title the console software refuses is explained, with the code in the details, and the dialog does not
+  offer it again. When a running title asked for it, that one is what stopped, so the dialog names both and
+  offers the one that ran. What each code means is not known, so the dialog gives no cause.
 
 ## Friction
 

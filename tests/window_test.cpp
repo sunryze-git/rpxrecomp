@@ -206,6 +206,13 @@ int main(int argc, char **argv) {
     press(Qt::Key_Back, true);
     CHECK(!find("Restart title") && started.size() == 2 && find("Restart"));
 
+    // A title the console software refused is not offered again there. Play still starts it.
+    session->returned("fatal [host]: MCP refuses to launch 0005000010000001: -5", {}, kFirst);
+    QTest::qWait(50);
+    CHECK(focused() == "Close" && !find("Restart title") && find("Play"));
+    press(Qt::Key_Return);
+    CHECK(!find("Close") && started.size() == 2);
+
     // A build of a game alone needs no restart. The popup offers Play.
     rebuild(false);
     CHECK(nand->succeeded() && !nand->restartNeeded() && focused() == "Play");

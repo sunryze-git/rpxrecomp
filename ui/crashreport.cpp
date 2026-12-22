@@ -8,6 +8,11 @@ QString crash_cause(const QString &error) {
     return match.hasMatch() ? match.captured(1) : error;
 }
 
+QString refused_title(const QString &error) {
+    static const QRegularExpression line(R"(^MCP refuses to launch ([0-9A-Fa-f]{16}): )");
+    return line.match(crash_cause(error)).captured(1).toLower();
+}
+
 QString crash_report_file(const QString &line) {
     if (!line.startsWith("report: ")) return {};
     const QString path = line.mid(8).trimmed();

@@ -69,7 +69,7 @@ The Qt Quick interface is built into `cafe`.
 | Select a title and press Return or controller A | Boots the system with that title |
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop | Returns to the library |
-| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** is there when the library can start that title, which leaves out the HOME Menu |
+| A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
 | **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
 | `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |

@@ -8,6 +8,8 @@ int main() {
     assert(crash_cause("fatal [host]: cannot open root.so") == "cannot open root.so");
     assert(crash_cause("The runtime exited with code 3.") == "The runtime exited with code 3.");
     assert(crash_cause("") == "");
+    assert(refused_title("fatal [host]: MCP refuses to launch 000500001000ABCD: -5") == "000500001000abcd");
+    assert(refused_title("fatal [host]: cannot open root.so").isEmpty());
 
     const QDateTime when(QDate(2026, 12, 21), QTime(12, 30, 5), QTimeZone::UTC);
     const QString report = crash_report("Some Game", "0005000010101234", "crash [GX2]: SIGSEGV reading 0x10",

@@ -74,10 +74,16 @@ void Session::refresh() {
 }
 
 bool Session::canRestartFailed() const {
-    return hasLibrary() && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
+    return hasLibrary() && refused_title(failure) != failed_id && TitleLibrary::contains(failed_id.toULongLong(nullptr, 16));
 }
 
-QString Session::failureCause() const { return crash_cause(failure); }
+QString Session::failureCause() const {
+    const QString refused = refused_title(failure);
+    if (refused.isEmpty()) return crash_cause(failure);
+    const QString name = refused == failed_id ? QString() : TitleLibrary::name(refused.toULongLong(nullptr, 16));
+    return QStringLiteral("The console software refused to start %1. Its error code is in the details.")
+        .arg(refused == failed_id ? QStringLiteral("this title") : name.isEmpty() ? refused : name);
+}
 
 QString Session::failureReport(const QVariantMap &settings) const {
     return crash_report(failed_title, failed_id, failure, failure_file, settings, QDateTime::currentDateTime(),
