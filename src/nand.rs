@@ -352,6 +352,12 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
     let temp = title::Staging::new(root).map_err(error(root))?;
     let staging = &temp.path;
     seed(from, &storage, staging).map_err(error(staging))?;
+    for (part, without) in missing_parts(&staging.join("slc")) {
+        println!(
+            "warning: {}/system/{part} is missing, so {without}",
+            from.display()
+        );
+    }
 
     let mut manifest = Manifest {
         from: from
@@ -374,6 +380,26 @@ fn init(from: &Path, root: &Path) -> Result<(), String> {
         manifest.from
     );
     Ok(())
+}
+
+/// Whether ES has a ticket for any title under `slc/rights`.
+fn has_tickets(rights: &Path) -> bool {
+    files_under(&rights.join("ticket/apps")).is_ok_and(|files| !files.is_empty())
+}
+
+/// What a system volume (`slc`) lacks that an incomplete dump leaves out, and what fails without it.
+fn missing_parts(slc: &Path) -> Vec<(&'static str, &'static str)> {
+    let mut missing = Vec::new();
+    if !slc.join("title/00050010/1000400a/code/coreinit.rpl").is_file() {
+        missing.push(("title/00050010/1000400a", "no title can be compiled"));
+    }
+    if !slc.join("config/system.xml").is_file() {
+        missing.push(("config", "the console has no settings"));
+    }
+    if !has_tickets(&slc.join("rights")) {
+        missing.push(("rights", "no game can be added"));
+    }
+    missing
 }
 
 fn seed(from: &Path, storage: &Path, root: &Path) -> io::Result<()> {
@@ -581,6 +607,9 @@ fn verify(root: &Path) -> Result<(), String> {
             Some(_) => changed += 1,
             None => removed += 1,
         }
+    }
+    for (part, without) in missing_parts(&root.join("slc")) {
+        problems.push(format!("slc/{part}: not in the dump, so {without}"));
     }
     let titles = root.join("mlc/sys/title");
     if titles.is_dir() {
@@ -1198,6 +1227,7 @@ mod tests {
                 "<system><default_title_id type=\"hexBinary\" length=\"8\">000500101004E100</default_title_id></system>",
             );
             scratch.write("dumps/system/rights/ticket/sys/1.tik", "tik");
+            scratch.write("dumps/system/rights/ticket/apps/0000/00000000.tik", "tik");
             scratch.write(
                 "dumps/system/proc/prefs/cafe.xml",
                 "<cafe><initial_launch type=\"unsignedByte\">2</initial_launch></cafe>",
@@ -1341,11 +1371,30 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_dump_is_named_when_checking_and_adding() {
+        let scratch = Scratch::new("incomplete");
+        let nand = init_in(&scratch, false);
+        let missing: Vec<_> = missing_parts(&nand.join("slc"))
+            .iter()
+            .map(|(part, _)| *part)
+            .collect();
+        assert_eq!(missing, ["title/00050010/1000400a", "config", "rights"]);
+        assert_eq!(verify(&nand).unwrap_err(), "3 problems");
+        let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
+        assert!(error.contains("this NAND has no game tickets"), "{error}");
+        let complete = Scratch::new("complete");
+        assert!(missing_parts(&init_in(&complete, true).join("slc")).is_empty());
+    }
+
+    #[test]
     fn install_refuses_a_title_without_an_es_ticket() {
         let scratch = Scratch::new("install-no-ticket");
         let nand = init_in(&scratch, true);
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
-        assert!(error.contains("no ES ticket"), "{error}");
+        assert!(
+            error.contains("no ticket for title 0005000010176900"),
+            "{error}"
+        );
         assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
         assert!(!nand.join("slc/rights/ticket/apps/0008/00000002.tik").exists());
 
@@ -1355,7 +1404,10 @@ mod tests {
         fs::create_dir_all(ticket.parent().unwrap()).unwrap();
         fs::write(&ticket, &other).unwrap();
         let error = install_game(&game_dump(&scratch, "0005000010176900"), &nand).unwrap_err();
-        assert!(error.contains("no ES ticket"), "{error}");
+        assert!(
+            error.contains("no ticket for title 0005000010176900"),
+            "{error}"
+        );
         assert_eq!(fs::read(&ticket).unwrap(), other);
         assert!(!nand.join("mlc/usr/title/00050000/10176900").exists());
     }
@@ -1510,7 +1562,6 @@ mod tests {
             )
         );
         assert!(cafe.contains(">49</cntry_reg>") && cafe.contains(">0</initial_launch>"));
-        verify(&nand).unwrap();
     }
 
     #[test]

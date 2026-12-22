@@ -111,11 +111,7 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
     let file = match fs::read(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
-                "{}: no ES ticket for title {id:016x} in {}",
-                source.display(),
-                path.display()
-            ));
+            return Err(no_ticket(source, rights, id));
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
@@ -125,11 +121,21 @@ fn require_ticket(source: &Path, rights: &Path, id: u64) -> Result<(), String> {
     {
         return Ok(());
     }
-    Err(format!(
-        "{}: no ES ticket for title {id:016x} in {}",
-        source.display(),
-        path.display()
-    ))
+    Err(no_ticket(source, rights, id))
+}
+
+fn no_ticket(source: &Path, rights: &Path, id: u64) -> String {
+    let reason = if super::has_tickets(rights) {
+        format!(
+            "this NAND has no ticket for title {id:016x}. If your console has this title, make a new \
+             dump that includes system/rights, then reset the NAND from it"
+        )
+    } else {
+        "this NAND has no game tickets, because its dump had no system/rights. Choose a complete dump, \
+         then reset the NAND from it"
+            .into()
+    };
+    format!("{}: {reason}", source.display())
 }
 
 /// The title list names the titles ES holds tickets for, as consecutive big-endian IDs.

@@ -65,11 +65,27 @@ fn be16(data: &[u8], at: usize) -> Option<u32> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?) as u32)
 }
 
+fn is_arm_elf(elf: &[u8]) -> bool {
+    elf.get(..6) == Some(b"\x7fELF\x01\x02") && be16(elf, 0x12) == Some(40)
+}
+
+/// What a file without the program at `ELF_OFFSET` is. An `fw.img` has a 0x200-byte header before the
+/// body, and its body is encrypted in a console's title.
+fn not_a_body(file: &[u8]) -> &'static str {
+    if !file.starts_with(b"\xEF\xA2\x82\xD9") {
+        "not a decrypted fw.img body (no big-endian ARM ELF at 0x604)"
+    } else if file.get(ELF_OFFSET + 0x200..).is_some_and(is_arm_elf) {
+        "still has the 0x200-byte fw.img header; use the file without it"
+    } else {
+        "still encrypted; rpxrecomp needs the decrypted body of fw.img"
+    }
+}
+
 impl Image {
     pub fn parse(file: &[u8]) -> Result<Image, String> {
         let elf = file.get(ELF_OFFSET..).ok_or("too short for an fw.img body")?;
-        if elf.get(..6) != Some(b"\x7fELF\x01\x02") || be16(elf, 0x12) != Some(40) {
-            return Err("no big-endian ARM ELF at 0x604".into());
+        if !is_arm_elf(elf) {
+            return Err(not_a_body(file).into());
         }
         let bad = || "truncated ELF".to_string();
         let phoff = be32(elf, 0x1C).ok_or_else(bad)? as usize;
@@ -787,6 +803,28 @@ pub fn listing(image: &Image, pids: &BTreeSet<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_what_a_wrong_firmware_file_is() {
+        let elf = {
+            let mut elf = vec![0; 0x20];
+            elf[..6].copy_from_slice(b"\x7fELF\x01\x02");
+            elf[0x13] = 40;
+            elf
+        };
+        let file = |magic: &[u8], at: usize| {
+            let mut file = vec![0; 0x900];
+            file[..magic.len()].copy_from_slice(magic);
+            file[at..at + elf.len()].copy_from_slice(&elf);
+            file
+        };
+        let header = b"\xEF\xA2\x82\xD9";
+        let reason = |file: &[u8]| Image::parse(file).err().unwrap_or_default();
+        assert!(reason(&file(header, 0x700)).contains("encrypted"));
+        assert!(reason(&file(header, ELF_OFFSET + 0x200)).contains("header"));
+        assert!(reason(&file(b"", 0)).contains("not a decrypted fw.img body"));
+        assert_eq!(reason(&file(b"", ELF_OFFSET)), "");
+    }
 
     #[test]
     fn launch_records_follow_their_pid() {
