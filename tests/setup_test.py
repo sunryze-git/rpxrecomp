@@ -220,6 +220,11 @@ with tempfile.TemporaryDirectory() as scratch:
         package = moved
         status, output, calls = run_packaged(moved, FAKE_BREAK="nothing", APPIMAGE="/apps/Cafe.AppImage")
         assert status == 0 and output.endswith("Run: /apps/Cafe.AppImage\n"), output
+        # So does the package by a link that its launcher made.
+        link = scratch / "link"
+        link.symlink_to(moved)
+        status, output, calls = run_packaged(moved, FAKE_BREAK="nothing", CAFE_PACKAGE_ROOT=str(link))
+        assert status == 0 and output.endswith(f"Run: {link}/bin/cafe\n"), output
         # The launcher names the output, and a relative XDG path does not count.
         shutil.copytree(home / "data/rpxrecomp", home / ".local/share/rpxrecomp")
         status, output, calls = run_packaged(moved, XDG_DATA_HOME="data", CAFE_BUILD_ROOT=str(scratch / "a build"),

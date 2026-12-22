@@ -10,8 +10,7 @@ use crate::output::Output;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const ELF_OFFSET: usize = 0x604;
 const CHUNK_BYTES: usize = 1 << 20;
@@ -778,8 +777,7 @@ pub fn write(
     )
     .unwrap();
     output.write("iosu_tables.c", tables.as_bytes())?;
-    let runtime = fs::canonicalize(runtime).unwrap_or_else(|_| PathBuf::from(runtime));
-    let runtime = output.runtime(&runtime)?;
+    let runtime = output.runtime(runtime)?;
     output.makefile(&format!("RUNTIME := {runtime}\n"), "iosu")?;
     Ok(stats)
 }
@@ -804,6 +802,7 @@ pub fn listing(image: &Image, pids: &BTreeSet<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn names_what_a_wrong_firmware_file_is() {

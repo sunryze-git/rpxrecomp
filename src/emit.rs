@@ -7,7 +7,6 @@ use crate::ppc::{self, Flow, Insn, LOAD, SAVE};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 
@@ -1166,7 +1165,7 @@ pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> i
 
     let text = tables(modules, &hooks, options.title_id);
     output.write("recomp_tables.c", text.as_bytes())?;
-    let runtime = output.runtime(&fs::canonicalize(&options.runtime)?)?;
+    let runtime = output.runtime(&options.runtime)?;
     let makefile = format!(
         "RUNTIME := {}\nAPP := {}\nMEM_BASE := {:#x}\n{rules}",
         runtime,
@@ -1234,6 +1233,7 @@ pub fn emit_mixed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::rpx::Rpx;
 
     fn emit_all(rpx: &Rpx) -> String {

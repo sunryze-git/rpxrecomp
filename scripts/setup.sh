@@ -33,6 +33,8 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 packaged=0
 if [[ -f $repo/bin/rpxrecomp && ! -e $repo/Cargo.toml ]]; then
     packaged=1
+    # The launcher can name the package by a link.
+    repo=${CAFE_PACKAGE_ROOT:-$repo}
     export CAFE_PACKAGE_ROOT=$repo PATH=$repo/toolchain/bin:$PATH CC=cc CXX=c++ RPX_SKIP_HOST=1
 elif [[ -z ${RECOMP_IN_SHELL-} ]]; then
     exec "$repo/scripts/shell.sh" "$0" "$@"

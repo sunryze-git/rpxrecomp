@@ -141,10 +141,17 @@ impl<'a> Output<'a> {
 
     /// How the Makefile names the runtime's directory: by a link beside it when make cannot take the path,
     /// or when a package is mounted elsewhere each time, which must not change the Makefile of a kept build.
+    /// A package's launcher can name it by a link, which stays as it is.
     pub fn runtime(&self, runtime: &Path) -> io::Result<String> {
+        let packaged = crate::package::root().is_some();
+        let runtime = if packaged {
+            std::path::absolute(runtime)?
+        } else {
+            fs::canonicalize(runtime)?
+        };
         let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@,".contains(c);
         match runtime.to_str() {
-            Some(path) if path.chars().all(plain) && crate::package::root().is_none() => {
+            Some(path) if path.chars().all(plain) && !packaged => {
                 return Ok(path.to_owned());
             }
             _ => {}
@@ -156,7 +163,7 @@ impl<'a> Output<'a> {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => {}
         }
-        std::os::unix::fs::symlink(runtime, &link)?;
+        std::os::unix::fs::symlink(&runtime, &link)?;
         Ok(RUNTIME_LINK.to_owned())
     }
 
@@ -248,10 +255,10 @@ mod tests {
             assert!(fs::read_to_string(output.join("copy")).unwrap().contains(place));
         }
         let out = Output::new(&output, &[]).unwrap();
-        assert_eq!(out.runtime(Path::new("/plain/run-time")).unwrap(), "/plain/run-time");
+        assert_eq!(out.runtime(Path::new("/")).unwrap(), "/");
         fs::remove_file(output.join(RUNTIME_LINK)).unwrap();
         fs::write(output.join(RUNTIME_LINK), "handwritten").unwrap();
-        assert!(out.runtime(Path::new("/a b")).is_err());
+        assert!(out.runtime(&scratch.path.join("first place")).is_err());
     }
 
     #[test]

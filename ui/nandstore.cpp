@@ -1047,5 +1047,5 @@ void NandStore::buildTitleBundle(const QString &job, const QString &id, const QS
     // The generated build needs the compiler of the dev shell.
     if (!shell.isEmpty()) arguments.prepend(tool);
     run(job, shell.isEmpty() ? tool : shell, arguments, {}, failed, std::move(then),
-        {"HOST=" + QCoreApplication::applicationDirPath()}, "Compiling " + name);
+        {"HOST=" + (package_root().isEmpty() ? QCoreApplication::applicationDirPath() : package_root() + "/bin")}, "Compiling " + name);
 }
