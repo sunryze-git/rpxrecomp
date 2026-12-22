@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
         {"row", "Item { width: 200; height: 61; ControlLabel { anchors.verticalCenter: parent.verticalCenter; text: root.label; font.pixelSize: 16 } }"},
     };
     // Descenders, accents and letters that come from another font.
-    const QString latin[] = {"H", "Settings", "gypsy", QString::fromUtf8("Éçğ Ñ"), "12 of 40", QString::fromUtf8("H ゲーム")};
+    const QString latin[] = {"H", "Settings", "gypsy", QString::fromUtf8("Éçğ Ñ"), "12 of 40", "100%", "2", QString::fromUtf8("H ゲーム"), QString::fromUtf8("ゲーム2 HD"), QString::fromUtf8("Игра 2")};
     for (const char *family : {"Fira Sans", "IBM Plex Sans"}) {
         // Qt Quick does not hint the glyphs it draws on the GPU. The software renderer here would.
         QFont base(family);
@@ -99,13 +99,14 @@ int main(int argc, char **argv) {
                 CHECK(std::abs(stands * ratio - std::round(stands * ratio)) < 1e-6);
                 delete root;
             }
-            // Without capitals the line box is centered, as Text does it.
-            const QString other = QString::fromUtf8("ゲーム");
-            QQuickItem *root = make(other), *item = root->property("control").value<QQuickItem *>();
-            QQuickItem *label = find(item, other);
-            CHECK(label && !label->property("capitals").toBool());
-            CHECK(std::abs(label->mapToItem(item, QPointF(0, label->height() / 2)).y() - item->height() / 2) <= 0.5);
-            delete root;
+            // A script without capitals keeps its line box, with or without digits, as Text does it.
+            for (const QString &text : {QString::fromUtf8("ゲーム"), QString::fromUtf8("ゲーム2"), QString::fromUtf8("لعبة"), QString::fromUtf8("لعبة 2")}) {
+                QQuickItem *root = make(text), *item = root->property("control").value<QQuickItem *>();
+                QQuickItem *label = find(item, text);
+                CHECK(label && !label->property("capitals").toBool());
+                CHECK(std::abs(label->mapToItem(item, QPointF(0, label->height() / 2)).y() - item->height() / 2) <= 0.5);
+                delete root;
+            }
         }
 
         // The pixels: as much room above an H as below it, within the one pixel an odd height leaves over.

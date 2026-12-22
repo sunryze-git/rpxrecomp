@@ -7,8 +7,10 @@ import QtQuick.Window
 // baseline depends only on the font and the parent, so labels side by side share it whatever they say.
 Text {
     id: label
-    // Several lines, and scripts without capitals, keep the line box.
-    readonly property bool capitals: lineCount === 1 && /[0-9A-Za-z\u00c0-\u052f\u1e00-\u1fff]/.test(text)
+    // Several lines, and scripts without capitals, keep the line box. Digits are as tall as capitals, but
+    // beside letters of such a script they do not decide.
+    readonly property bool capitals: lineCount === 1 && (/[A-Za-z\u00c0-\u052f\u1e00-\u1fff]/.test(text)
+        || /[0-9]/.test(text) && !/[\u0530-\u1dff\u2c00-\uffff]/.test(text))
     // On a whole pixel, so the edges stay sharp.
     readonly property real standAt: parent
         ? Math.round((parent.height + Preferences.capHeight(font)) / 2 * Screen.devicePixelRatio) / Screen.devicePixelRatio : 0
