@@ -78,10 +78,11 @@ int main() {
     write(games + "20202020/meta/meta.xml", "<menu><longname_en>Dune Relay</longname_en></menu>");
     write(games + ".rpxrecomp-1-0.partial/code/game.rpx", "rpx");
     write(games + "40404040/content/data.bin", "no program");
-    static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}};
+    // One is compiled but not in this NAND.
+    static const CafeUiTitle running[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}, {0x0005000050505050ULL, "", ""}};
     static const CafeUiBundle found[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/bundles/0005000030303030/game.so", "built for ABI 1"}};
     CafeUiHost host{};
-    host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 1; };
+    host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = running, *count = 2; };
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) { *list = found, *count = 1; };
     TitleLibrary::setHost(&host);
     TitleLibrary::reload();
@@ -100,4 +101,16 @@ int main() {
     resets = 0;
     TitleLibrary::reload();
     assert(!resets);
+    // Adding it to the NAND offers the build there is.
+    write(games + "50505050/code/game.rpx", "rpx");
+    TitleLibrary::reload();
+    assert(TitleLibrary::ready(0x0005000050505050ULL));
+    // Without the NAND nothing is left to start, so the library shows the setup guide.
+    assert(QDir(nand).removeRecursively());
+    static const CafeUiTitle compiled[] = {{0x0005000010101d00ULL, "", ""}, {0x0005000050505050ULL, "", ""}};
+    host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = compiled, *count = 2; };
+    TitleLibrary::reload();
+    assert(!model.totalCount());
+    TitleLibrary::setTitles(compiled, 2);
+    assert(!model.totalCount());
 }

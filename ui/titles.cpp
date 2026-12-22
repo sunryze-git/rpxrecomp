@@ -96,6 +96,15 @@ std::vector<TitleLibrary *> &TitleLibrary::instances() {
     return list;
 }
 
+// The console software starts a title from the NAND, so one compiled for another NAND, or since removed from
+// this one, cannot start. Standalone programs need none.
+static bool startable(const CafeUiTitle &title) {
+    if ((title.name && *title.name) || (title.meta && *title.meta)) return true;
+    const QString id = QStringLiteral("%1").arg(title.id, 16, 16, QLatin1Char('0')), folder = "/title/" + id.left(8) + "/" + id.mid(8);
+    const QString mlc = NandStore::location() + "/mlc";
+    return QFileInfo(mlc + "/usr" + folder).isDir() || QFileInfo(mlc + "/sys" + folder).isDir();
+}
+
 TitleLibrary::Entry TitleLibrary::read(uint64_t id, const QString &meta) {
     Entry entry{id, {}, {}, {}, meta};
     QFile file(meta + "/meta.xml");
@@ -120,7 +129,8 @@ void TitleLibrary::reload() {
     uint32_t count = 0;
     host->rescan(host->user, &titles, &count);
     std::vector<Entry> list;
-    for (uint32_t i = 0; i < count; ++i) list.push_back(offered(titles[i]));
+    for (uint32_t i = 0; i < count; ++i)
+        if (startable(titles[i])) list.push_back(offered(titles[i]));
 
     // Bundles that cannot be used, by their directory: a game's title ID or setup.sh's name.
     QStringList outdated;
@@ -162,7 +172,8 @@ TitleLibrary::Entry TitleLibrary::offered(const CafeUiTitle &title) {
 
 void TitleLibrary::setTitles(const CafeUiTitle *titles, uint32_t count) {
     std::vector<Entry> list;
-    for (uint32_t i = 0; i < count; ++i) list.push_back(offered(titles[i]));
+    for (uint32_t i = 0; i < count; ++i)
+        if (startable(titles[i])) list.push_back(offered(titles[i]));
     replace(std::move(list));
 }
 
