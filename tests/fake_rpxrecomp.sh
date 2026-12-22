@@ -1,11 +1,19 @@
 #!/bin/sh
 # Stands in for rpxrecomp in setup_test.py and nandstore_test.cpp. It copies a dump's titles to the NAND and
 # writes what a build leaves: a library with the runtime's build ID, and the original's hash.
+#   FAKE_REAL     the real rpxrecomp, which says what a title's program is. Without it, titles have only one
 #   FAKE_LOG      gets the arguments of each call
 #   FAKE_RUNTIME  the runtime folder whose headers make the build ID
 #   FAKE_BREAK    how builds whose arguments contain FAKE_MATCH go wrong while they end well
 #   FAKE_FROM, FAKE_TO  write below FAKE_TO what is asked for below FAKE_FROM
 set -e
+program_of() {
+    if [ -n "$FAKE_REAL" ]; then "$FAKE_REAL" program "$1"; else find "$1/code" -iname '*.rpx'; fi
+}
+if [ "$1" = program ]; then
+    program_of "$2"
+    exit
+fi
 echo "$@" >>"$FAKE_LOG"
 if [ "$1" = nand ]; then
     [ "$FAKE_BREAK" != nand ] || exit 0
@@ -20,8 +28,9 @@ symbol=recomp_build_id headers="recomp_abi.h ppc.h"
 if [ "$1" = iosu ]; then
     program=$2 name=iosu symbol=iosu_build_id headers="iosu_abi.h arm.h"
 elif [ -d "$1" ]; then
-    program=$(find "$1/code" -name '*.rpx' | sort | head -n 1)
-    name=$(basename "$program" .rpx)
+    program=$(program_of "$1")
+    name=$(basename "$program")
+    name=${name%.*}
 else
     program=$1 name=app
 fi

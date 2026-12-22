@@ -18,6 +18,7 @@ options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backen
        rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
+       rpxrecomp program <title-dir>
 Defaults: titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
@@ -436,6 +437,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     if args.next_if(|arg| arg == "checksum").is_some() {
         return print_checksums(args.collect());
+    }
+    if args.next_if(|arg| arg == "program").is_some() {
+        let (Some(dir), None) = (args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        println!("{}", title::Title::open(Path::new(&dir))?.program.display());
+        return Ok(());
     }
     while let Some(arg) = args.next() {
         match arg.as_str() {

@@ -306,6 +306,9 @@ build/recomp/title/app
 
 # Print the checksum Cemu's graphic packs name in moduleMatches, for each module
 target/release/rpxrecomp checksum path/to/title.rpx
+
+# Print the program that a title's build is made from: its one .rpx, or the one its cos.xml names
+target/release/rpxrecomp program path/to/title
 ```
 
 ### What a bundle holds

@@ -1,5 +1,6 @@
 """scripts/setup.sh builds only what it is asked for, whatever else the dump lacks. The dump and the NAND are
 made up, and stand-ins for cargo and rpxrecomp log their arguments and leave small builds."""
+import json
 import os
 import pathlib
 import shutil
@@ -9,10 +10,16 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SETUP = REPO / "scripts" / "setup.sh"
 
+# Which program a title has is the real tool's answer.
+cargo = subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "rpxrecomp", "--message-format=json", "--manifest-path", REPO / "Cargo.toml"],
+                       check=True, text=True, stdout=subprocess.PIPE)
+RPXRECOMP = next(filter(None, (json.loads(line).get("executable") for line in cargo.stdout.splitlines())))
+
 with tempfile.TemporaryDirectory() as scratch:
     scratch = pathlib.Path(scratch)
     log = scratch / "log"
     tools = {"bin/cargo": "exit 0", "bin/mingw-cc": "echo x86_64-w64-mingw32",
+             "bin/make": 'mkdir -p "$HOST"; for name in $FAKE_HOST; do echo x >"$HOST/$name"; done',
              "target/release/rpxrecomp": f'exec "{REPO}/tests/fake_rpxrecomp.sh" "$@"'}
     for name, body in tools.items():
         path = scratch / name
@@ -29,9 +36,9 @@ with tempfile.TemporaryDirectory() as scratch:
         file.write_text("x")
     # The NAND starts a Menu that the dump does not have.
     config.write_text('<system><default_title_id type="hexBinary" length="8">0005001010040100</default_title_id></system>')
-    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "CC")}
+    environment = {key: value for key, value in os.environ.items() if key not in ("FW_BODY", "RECOMP_NAND", "JOBS", "RPX_PROGRESS", "CC", "CXX")}
     environment |= {"RECOMP_IN_SHELL": "1", "RPX_SKIP_HOST": "1", "CARGO_TARGET_DIR": str(scratch / "target"),
-                    "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"),
+                    "FAKE_LOG": str(log), "FAKE_RUNTIME": str(REPO / "runtime"), "FAKE_REAL": RPXRECOMP,
                     "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}
 
     def setup(*arguments, **extra):
@@ -109,6 +116,49 @@ with tempfile.TemporaryDirectory() as scratch:
     assert status and "the build of iosu ended" in output, output
     status, output, calls = setup(*everything, FAKE_SUFFIX="dll", **windows)
     assert status == 0 and (out / "bundles/set/settings.dll").exists(), output
+
+    # The build has to be of the title's program. Without a choice in cos.xml that is its only one.
+    code = settings.parent
+    only = ("--only", "set")
+    status, output, calls = setup(*only)
+    assert status == 0, output
+    (code / "next.rpx").write_text("next")
+    status, output, calls = setup(*only)
+    assert status and "expected one .rpx or a cos.xml" in output and "Built in" not in output and not calls, output
+    status, output, calls = setup("--title", "set", "--skip", "menu")
+    assert status and "expected one .rpx or a cos.xml" in output, output
+    # An earlier build of another program beside it does not count.
+    choice = "<app><argstr type=\"string\">{}</argstr></app>"
+    (code / "cos.xml").write_text(choice.format("next.rpx"))
+    assert (out / "bundles/set/settings.so").exists()
+    status, output, calls = setup(*only, FAKE_BREAK="nothing")
+    assert status and "the build of set ended" in output and "Built in" not in output, output
+    for way in (None, "nothing"):
+        status, output, calls = setup(*only, FAKE_BREAK=way or "")
+        assert status == 0 and (out / "bundles/set/next.so").exists(), output
+    # Its extension can be in any letter case, beside another program and alone.
+    (code / "app.RPX").write_text("app")
+    (code / "cos.xml").write_text(choice.format("APP.rpx"))
+    status, output, calls = setup(*only, FAKE_BREAK="nothing")
+    assert status and "the build of set ended" in output, output
+    status, output, calls = setup(*only)
+    assert status == 0 and (out / "bundles/set/app.so").exists(), output
+    for name in ("next.rpx", "settings.rpx", "cos.xml"):
+        (code / name).unlink()
+    shutil.rmtree(out, ignore_errors=True)
+    status, output, calls = setup("--title", "set", "--skip", "menu")
+    assert status == 0 and (out / "bundles/set/app.so").exists(), output
+
+    # The host is the one that the C++ compiler makes, and the one to run.
+    for compiler, right, wrong in ({}, "cafe", "cafe.exe"), ({"CXX": "mingw-cc"}, "cafe.exe", "cafe"):
+        for left in ("", wrong):
+            shutil.rmtree(out, ignore_errors=True)
+            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **compiler)
+            assert status and "the build of host ended" in output and "Built in" not in output and not calls.count("iosu"), output
+        for left in (right, "cafe cafe.exe"):
+            shutil.rmtree(out, ignore_errors=True)
+            status, output, calls = setup("--skip", "menu", RPX_SKIP_HOST="", FAKE_HOST=left, **compiler)
+            assert status == 0 and output.endswith(f"{out}/host/{right}\n"), output
 
     # Asking for an app and skipping it is a mistake. Skipping another one is not.
     for option in ("--title", "--only"):

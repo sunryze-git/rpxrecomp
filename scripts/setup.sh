@@ -158,7 +158,7 @@ titles=$dumps/storage_mlc01/sys/title
 # Some dumps have a title's metadata but no program. The dev shell's Bash has no compgen.
 available() {
     local program
-    for program in "$titles/$1"/code/*.rpx; do [[ ! -f $program ]] || return 0; done
+    for program in "$titles/$1"/code/*.[rR][pP][xX]; do [[ ! -f $program ]] || return 0; done
     return 1
 }
 
@@ -254,13 +254,16 @@ unusable() { die "the build of $1 ended, but left no usable program in $2"; }
 
 out=$(realpath -m "$out")
 export HOST=$out/host
+# As host.mk names it.
+cafe=$HOST/cafe
+[[ $(${CXX:-c++} -dumpmachine 2>/dev/null || true) != *mingw* ]] || cafe+=.exe
 
 if ((!only)); then
     if [[ -z ${RPX_SKIP_HOST-} ]]; then
         announce host
-        echo "== host ($HOST/cafe)"
+        echo "== host ($cafe)"
         make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
-        [[ -s $HOST/cafe || -s $HOST/cafe.exe ]] || unusable host "$HOST"
+        [[ -s $cafe ]] || unusable host "$HOST"
     fi
 
     if ! skips iosu; then
@@ -288,22 +291,19 @@ for bundle in "${bundles[@]}"; do
     fi
     announce "$name"
     echo "== $name"
+    program=$("$rpxrecomp" program "$titles/$title")
     # shellcheck disable=SC2086
     "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${keep_flag[@]}" $options
-    # The library is named after the title's program, one of these.
-    built=0
-    for program in "$titles/$title"/code/*.rpx; do
-        file=${program##*/}
-        ! usable "$out/bundles/$name/${file%.rpx}" "$program" "$(build_id recomp_abi.h ppc.h)" || built=1
-    done
-    ((built)) || unusable "$name" "$out/bundles/$name"
+    # The library is named after the title's program.
+    file=${program##*/}
+    usable "$out/bundles/$name/${file%.*}" "$program" "$(build_id recomp_abi.h ppc.h)" || unusable "$name" "$out/bundles/$name"
 done
 
 echo
 echo "Built in $out ($(du -sh "$out" | cut -f1)); NAND at $nand."
 default_nand=${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand
 if [[ $nand == "$default_nand" ]]; then
-    echo "Run: $out/host/cafe"
+    echo "Run: $cafe"
 else
-    echo "Run: RECOMP_NAND=$nand $out/host/cafe"
+    echo "Run: RECOMP_NAND=$nand $cafe"
 fi

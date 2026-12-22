@@ -134,7 +134,7 @@ std::vector<QStringList> system_title_fields() {
 
 // Whether a folder of titles holds this one with a program, as setup.sh checks it.
 bool has_program(const QString &titles, const QString &title) {
-    return !QDir(titles + "/" + title + "/code").entryList({"*.rpx"}, QDir::Files | QDir::CaseSensitive).isEmpty();
+    return !QDir(titles + "/" + title + "/code").entryList({"*.rpx"}, QDir::Files).isEmpty();
 }
 
 // The low half of the ID of the Wii U Menu that the NAND starts, or empty. setup.sh builds only that one.

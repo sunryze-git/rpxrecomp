@@ -177,6 +177,15 @@ void system_apps() {
         it->store.recheck();
         assert(it->store.systemBuilt() == 1 && it->store.systemTotal() == 1);
     }
+    { // The extension can be in any letter case.
+        const auto it = console(menu, {menu, settings}, {menu});
+        for (const QString &code : {nand + "/mlc/sys/title/" + menu, nand + "/mlc/sys/title/" + settings, dump + "/storage_mlc01/sys/title/" + menu})
+            assert(QFile::rename(code + "/code/app.rpx", code + "/code/APP.RPX"));
+        it->store.recheck();
+        assert(it->store.systemTotal() == 1 && it->unavailable() == "System Settings");
+        it->build();
+        assert(it->store.succeeded() && built().size() == 3 && built().contains(source("menu", menu)) && it->store.systemBuilt() == 1);
+    }
     { // The other way around.
         const auto it = console(menu, {settings}, {menu});
         assert(it->store.systemTotal() == 1 && it->unavailable() == "System Settings");
