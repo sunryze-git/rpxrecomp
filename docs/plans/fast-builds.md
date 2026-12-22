@@ -1,0 +1,228 @@
+# Fast builds, wave 1 (#76, #77, #78)
+
+Status: proposed. Nothing here is implemented or measured yet. Base: `bb11c9a2`.
+
+## Goal
+
+Shorten the wait between adding a title and playing it, without slowing the game down or making the
+code harder to follow. Judge each change with LLVM as the default backend on x86-64 Linux, and C as
+the backend for Windows, PGO and other architectures.
+
+## Recommendation
+
+| Issue | Applies to | Recommendation |
+|---|---|---|
+| #78 shared code retracing | Both backends, every build | **Do now.** Small change in one file that must leave the output identical |
+| #76 C file size | C backend; the LLVM backend has its own limit derived from the same constant | **Measure, then decide.** Little to gain on large titles |
+| #77 small-function inlining | Neither, at today's defaults | **No code change.** Propose closing it |
+
+None of the three is likely to change a large title's build time much. The best lead is outside
+them: the C that LLVM builds still compile with GCC (see [Larger lead](#larger-lead-the-c-left-in-llvm-builds)).
+
+## Evidence
+
+"Read" means taken from the source at the base commit. "Logged" means taken from build logs that
+already existed. "Issue" means measured in the issue on `7db588a`, before the LLVM backend existed.
+
+### Which code each backend uses
+
+- Read: `Program::analyze` (`src/analysis.rs`) runs once per module, before `emit::write` looks at
+  `options.llvm`. #78 is shared.
+- Read: with LLVM on, `emit::write` tries `emit_llvm::lower` for each function. Functions it
+  rejects, hooked functions and host overrides go to C files. An LLVM build compiles both kinds.
+- Read: `recomp.mk` compiles `.ll` with `clang $(OPT)` and `.c` with `$(CC) $(OPT)`. `OPT` defaults
+  to `-O2` for both.
+
+### #78
+
+- Read: each round of `analyze` traces every entry again into new `BTreeSet`s, then
+  `shared_labels` counts the owners of every address. A block of length L that N functions branch
+  to costs N x L visits in the first round.
+- Issue: 1,024 branches into 1,024 instructions took 127 ms, against 3 ms when the block was
+  already known to be a function.
+- Retracing only the functions affected by a new entry would **not** fix this case. The N x L
+  visits happen in the first round, before any entry is promoted.
+- Unknown: how many rounds real titles need, and what share of a build analysis takes. Compilation
+  takes minutes, so expect a small share. This fix removes a bad worst case; it does not promise
+  faster title builds.
+
+### #76
+
+- Read: the C limit is `CHUNK_BYTES`, 1 MiB. The LLVM limit is `4 * CHUNK_BYTES` of estimated IR.
+  **Halving the constant would also halve the LLVM files**, which the issue never tested.
+- Read: make starts all `.ll` objects before the C ones. Each module ends with a partial file.
+- Logged object counts:
+
+| Build | `.ll` files | `.c` files |
+|---|---:|---:|
+| Splatoon, LLVM (19 Dec) | 279 | 97 |
+| Wii U Menu, LLVM (19 Dec) | 212 | 79 |
+| Splatoon, C (21 Dec) | 0 | 311 |
+| Mario Kart 8, C (21 Dec) | 0 | 315 |
+| `root`, C (21 Dec) | 0 | 10 |
+
+- With hundreds of files, uneven sizes can idle jobs only near the end of the build. The issue's
+  gain came from a program with four files. Small programs such as homebrew and `root` are the
+  likely winners.
+- Issue: at 262,144 instructions and 16 jobs, 512 KiB and 1 MiB took about the same time.
+- Smaller files put more callers and callees in separate files, where neither compiler can inline
+  them. That could slow the game down.
+
+### #77
+
+- The issue compared against `-O1`. The default has been `-O2` since `ba8faea4`.
+- Checked: `gcc -Q --help=optimizers` on GCC 16.2.1 reports `-finline-small-functions` enabled at
+  `-O2` and disabled at `-O1`. Adding the flag to the default build does nothing.
+- Read: the LLVM backend does not use the flag. Direct calls go to `fastcc` functions
+  (`@direct_*`) that Clang may inline at `-O2` when both are in the same `.ll` file. How often it
+  does has not been checked.
+- It matters again only if someone builds with `OPT=-O1`, or if the unmerged `chore/default-o1`
+  branch is revived.
+
+### Larger lead: the C left in LLVM builds
+
+- Logged: in the 19 December Splatoon build, LLVM took 77,065 of 85,275 functions (90%) in the main
+  module. The remaining 10% still filled 56 C files, against 242 C files for the whole module in
+  the C build. The rejected functions are larger than average.
+- An earlier local experiment compiled three 1 MiB Splatoon C files: GCC `-O2` took 8.7 to 11.5 CPU
+  seconds each, Clang `-O2` 2.8 to 3.9. At those rates the 56 files cost roughly 550 CPU seconds.
+  This is an estimate; those files did not come from an LLVM build.
+- Two possible fixes: lower more functions to IR, or compile the leftover C with Clang. The second
+  is simpler, but in the same experiment Clang's code for two hot functions took 17% and 59% more
+  cycles than GCC's. It needs an in-game check.
+
+### Numbers not to use
+
+- The `.build.json` files beside the current LLVM bundles record 278 s to 1,598 s. Several builds
+  overlapped, so these times cannot be compared with each other or with C builds.
+- The same files record a largest child process of up to 1,029 MiB. `build_jobs` allows 1 GiB per
+  job, based on a 576 MiB peak for C. The files do not say whether the large process was a compiler
+  or the linker. If it was a compiler, low-memory machines could run out of memory.
+
+## Scope
+
+In scope: #78, a measurement for #76, a written conclusion for #77, and measurements that size the
+C left in LLVM builds.
+
+Out of scope: `recomp.mk`, `src/main.rs`, `shell.nix` and the usage docs, which the uncommitted LLVM
+default change edits. Changing backend coverage, the fallback compiler or `OPT` is also out.
+
+## Design for #78
+
+Replace the repeated full traces with one ownership walk per round, and build `Function` bodies only
+once the entries are final.
+
+1. Walk from each entry, stopping at other entries as `trace` does now. For each address keep its
+   first owner and whether a second function reached it.
+2. The first owner continues through new addresses. A second owner marks them shared and continues.
+   Any walk stops at an address that is already shared.
+3. Promote labels by the current rule: prefer shared labels branched to from code with one owner,
+   otherwise take all shared labels. Repeat until none are left.
+4. Run the existing `trace` once per final entry.
+
+Why stopping early is safe: code reachable from an address does not depend on which function got
+there, except that a function may pass through its own entry, which it has already visited. So
+everything reachable from a shared address is shared too, and the walk that marked it already
+covered that code. Each address is followed at most twice per round, instead of once per function.
+
+Use one helper for the successors of an instruction in both `trace` and the walk, so the two cannot
+drift apart. The rules for imported branches, switches and untranslatable words stay as they are.
+
+## Done criteria
+
+1. **Same analysis.** A test compares entries, bodies and labels with a test-only copy of the
+   current algorithm, on at least 1,000 generated programs from fixed seeds. They include shared
+   tails, nested shared labels, loops to the function's own entry, switches, imported branches and
+   untranslatable words. Proof: `cargo test --locked analysis`.
+2. **The test can fail.** Promoting every shared label at once, and dropping the second-owner walk,
+   each make it fail. Proof: output of both temporary mutations, which are then reverted.
+3. **Linear work.** For 1,024 functions branching into 1,024 shared instructions, the walk follows
+   each address at most twice per round. Proof: a test that counts visits, not time.
+4. **Named cases.** Tests cover a shared epilogue that restores r1 and LR (#67), a label reached
+   only inside shared code, and a function that falls through into shared code. Proof:
+   `cargo test --locked`.
+5. **Same output.** Baseline and changed binaries write identical files with `--no-build` for the
+   synthetic inputs below, with `--backend c` and `--backend llvm`. Proof: `diff -r`, using the same
+   output path for both runs.
+6. **Same output on real titles: manual (user).** The same comparison on one game and one system
+   title.
+7. **Faster worst case.** The 1,024 x 1,024 input takes at most twice as long as the control with
+   the extra symbol, and the control is at most 5% slower than baseline. Proof: measurement M1.
+8. **#76 decided.** M2 results are recorded with a decision for each backend under the rule below.
+9. **No regressions.** `make test-core` and `make -C tests check-ppc-diff-llvm` pass.
+
+## Measurements
+
+Start only when no build is running on the machine, and hold the shared benchmark lock. Use release
+binaries, synthetic inputs on tmpfs, pinned CPUs, one warm-up and interleaved runs. Report medians
+and ranges, with `perf stat` user instructions and cycles beside wall time. The repository has no
+generator that writes the issues' RPX inputs, so the worker writes one and keeps it and the raw logs
+outside the repository.
+
+| ID | Question | Inputs and method |
+|---|---|---|
+| M1 | Does #78 fix the worst case without hurting normal code? | 1,024 functions branching into 64, 256 and 1,024 instructions, with and without the extra symbol, plus 4,096 ordinary functions. `--no-build`, 5 runs, one CPU, peak memory |
+| M2a | Does a smaller C limit help? | #76's loop and straight-line programs at 65,536 and 262,144 instructions. `--backend c`, limits of 1 MiB and 512 KiB, 8 and 16 jobs, 5 forced rebuilds of `app.so` |
+| M2b | Does a smaller LLVM limit help? | The same programs with `--backend llvm`, limits of 4, 2 and 1 MiB |
+| M2c | Do smaller files slow the game's code? | #77's call-heavy and mixed programs, with callees next to their callers and far from them. 9 interleaved samples per layout, compare checksums |
+| M3 | What does the leftover C cost? | Per-file CPU time and peak memory for `.ll`, `.c` and the link in one LLVM build, using a synthetic program with about 10% rejected functions. **Manual (user):** repeat on one real title for the actual share |
+
+**Rule for #76, applied to each backend separately.** Change the limit only if all of these hold:
+
+- median build time falls by at least 15% on the 65,536-instruction programs
+- no 262,144-instruction case gets more than 3% slower
+- total CPU time rises by at most 5%, and the largest compiler process uses no more memory
+- the call-heavy and mixed programs run at most 1% slower, with matching checksums
+
+If one backend passes, give the two limits separate constants. Do not size files from the job count:
+the same input would then produce different files on different machines.
+
+## Chunks
+
+1. **#78 tests and fix.** `src/analysis.rs` only. Write the comparison and visit-count tests first.
+   Load `test-driven-development` and `rust-testing`. One Sonnet worker at medium effort, or inline.
+   Verify with `cargo test --locked`, then the full checks in criterion 9.
+2. **Measurements M1 to M3.** One Sonnet worker at medium effort, once the machine is quiet. Build
+   variants use a temporary patch kept outside the repository. No commits.
+3. **#76 change, only if the rule passes.** `src/emit.rs`: separate constants and a test that a
+   function is never split and each backend uses its own limit.
+4. **Review.** One `gpt-6-luna` reviewer at medium effort, in its own worktree, grading the criteria.
+
+Expected result: one commit for #78 and at most one for #76, in one PR.
+
+## Tradeoffs
+
+- **#78:** the walk adds a second concept beside `trace`. The shared helper and the comparison test
+  keep the two in step. The test-only copy of the old algorithm is extra code to keep.
+- **#76:** smaller files use cores better and may lower peak memory, but repeat the header work and
+  lose inlining. Leaving 1 MiB alone is a valid result.
+- **#77:** closing it leaves `OPT=-O1` builds without the flag. They are the documented choice for
+  faster rebuilds with slower guest code.
+
+## Decisions needed
+
+1. Approve chunk 1. It does not touch any file in the uncommitted LLVM default change.
+2. Say when the machine is free for chunk 2.
+3. Allow a comment on #77 proposing to close it. Nothing has been posted.
+4. After M3, choose whether the leftover C becomes the next scope.
+
+## Progress
+
+- 2026-12-22: research and plan written. No code, builds, measurements or commits.
+
+## Friction
+
+- The three issues link to code from before the LLVM backend and the `-O2` default, so #77's
+  baseline no longer matches.
+- The 21 December rebuild logs are C builds, while the bundles now in the same place are LLVM
+  builds. Object counts and times from the two must not be mixed.
+- `.build.json` does not record job count, machine load, or which process used the most memory.
+- Other sessions were compiling during the research, so timing was not possible.
+
+## Later
+
+- Reduce the C left in LLVM builds: count rejection reasons by instruction, not by function.
+- Check the 1 GiB per job allowance against M3's compiler and linker peaks.
+- `recomp.mk` passes `CCACHE` to C compiles only. LLVM objects get no compiler cache.
+- Skip a build whose inputs have not changed (already under Later in `aot-cache.md`).
+- `emit::write` computes `ir::suspension` in every LLVM build only to print a diagnostic line.
