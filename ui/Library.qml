@@ -38,13 +38,21 @@ Item {
     readonly property real row: tile + labelHeight + Theme.s4
 
     function select(titleId) {
-        for (let i = 0; titleId.length > 0 && i < titles.rowCount(); ++i) {
-            if (titles.data(titles.index(i, 0), TitleLibrary.IdRole) === titleId) {
-                current = i
-                revealCurrent()
-                return
-            }
+        if (titleId.length === 0) return
+        const find = () => {
+            for (let i = 0; i < titles.rowCount(); ++i)
+                if (titles.data(titles.index(i, 0), TitleLibrary.IdRole) === titleId) return i
+            return -1
         }
+        let row = find()
+        if (row < 0 && titles.filter.length > 0) {
+            // The filter hides it.
+            titles.filter = ""
+            row = find()
+        }
+        if (row < 0) return
+        current = row
+        revealCurrent()
     }
 
     Component.onCompleted: {
