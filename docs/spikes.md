@@ -62,7 +62,7 @@ ABI header. Changing the compiler, ABI, slot, OPT, MARCH or PGO forces the bundl
 submake to rebuild. Existing bundles without a `.build.json` manifest also rebuild
 once to record it. Default optimization is unchanged.
 
-Cafe skips incompatible manifested titles and offers a rebuild on the NAND page.
+Cafe skips incompatible manifested titles and offers a rebuild on the Storage page.
 For direct launches the CLI reports both ABI versions. Older bundles without a
 manifest still use the loader's exported ABI check. Rebuild after a runtime ABI
 change and restart Cafe to replace already loaded code.

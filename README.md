@@ -68,7 +68,7 @@ Experimental.
 - A shader translator from Latte to SPIR-V, through GLSL and shaderc or by direct emission, with a
   pipeline cache on disk.
 - A virtual NAND that holds the storage of every title, built from your dump with `rpxrecomp nand`.
-- Cafe, the Qt Quick front end: a title library, a NAND page, a log viewer and settings for the
+- Cafe, the Qt Quick front end: a title library, mods and saves for each game, a storage page, a log viewer and settings for the
   display, graphics, audio, controls, console and engine. Graphics settings include internal
   resolution up to 4x, anisotropic filtering, scaling filters, FXAA, sharpening, color correction and
   an optional HDR output.

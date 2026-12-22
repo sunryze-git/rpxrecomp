@@ -5,8 +5,8 @@ Inputs, build targets, the Cafe interface, settings, and the `rpxrecomp` command
 | Section | Covers |
 |---|---|
 | [Inputs](#inputs) | The dumps and the virtual NAND a build needs, and the host's build requirements |
-| [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the NAND page and adding a game |
-| [Settings](#settings) | The seven sections of the Settings tab |
+| [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the Storage page and adding a game |
+| [Settings](#settings) | The seven sections of the Settings page |
 | [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a title runs |
 | [Audio](#audio) | Latency, resampling, play mix and output device |
 | [Discord Rich Presence](#discord-rich-presence) | Sharing the running title |
@@ -50,7 +50,7 @@ make run                     # or build/recomp/host/cafe
 # Run one title
 build/recomp/host/cafe build/recomp/bundles/menu
 
-# Build the host and the recompiler used by the NAND page
+# Build the host and the recompiler used by the Storage page
 make
 
 # Rust, C++ and Vulkan tests
@@ -62,7 +62,14 @@ make shell
 
 ### Cafe interface
 
-The Qt Quick interface is built into `cafe`.
+The Qt Quick interface is built into `cafe`. Its sidebar has the Library, Storage, Settings and Logs.
+
+- **Library** shows the games as covers or a list. The strip at the bottom has the selected game's **Play**
+  and **Game settings**.
+- **Game settings** holds that game's mods, its save data and its folder. Add a mod there with **Add mod**, or drop
+  its folder on the window.
+- While a game runs, a strip under the page's name shows it with **Resume** and **Stop game**. Play on another
+  game asks before it stops the running one. Mods and storage can change only after it stops.
 
 | Action | Result |
 |---|---|
@@ -70,7 +77,7 @@ The Qt Quick interface is built into `cafe`.
 | Escape, Guide or L3 + R3 during play | Opens the menu |
 | Stop game | Returns to the library |
 | A title stops by itself | A dialog says why, with **Open Logs** and **Copy**. **Restart title** (**Try again** if it never started) is there when the library can start that title, which leaves out the HOME Menu, and the console software did not just refuse it |
-| **Restart** in the top bar | Opens Cafe again on the same tab and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
+| **Restart** in the sidebar | Opens Cafe again on the same page and title. It appears when a setting needs it, or when you built another Cafe while this one is open. It waits for running builds and for a starting title |
 | `make` built another Cafe while one is open | No title starts until you restart Cafe, since titles run with the new build. Play says so and offers **Restart Cafe**. A setting that waits for a restart, or a rebuilt game, does not stop Play |
 | Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop game exits |
 | `CAFE_UI=sdl` | A bare SDL window |
@@ -86,7 +93,7 @@ An empty library shows three steps:
 3. **Your first game:** copies a game into the NAND and compiles it, with the system files that every
    title needs (IOSU and root).
 
-The HOME Menu and the other system apps are optional. Build them on the NAND page, where a build that was
+The HOME Menu and the other system apps are optional. Build them on the Storage page, where a build that was
 stopped continues with the ones that are missing. They are built from the dump, so Cafe names the installed
 ones that the dump lacks. Of the Wii U Menus, only the one that the NAND starts is built.
 
@@ -103,9 +110,9 @@ A complete dump holds:
 The firmware body is the decrypted contents of `fw.img` without its 0x200-byte header. The `fw.img` in a
 dump is encrypted and does not work. Keep the file: titles read it when they start.
 
-### NAND page
+### Storage page
 
-The NAND page does these:
+The Storage page does these:
 
 - Verifies, creates and resets the virtual NAND.
 - Backs up saves.
@@ -116,14 +123,14 @@ The NAND page does these:
 |---|---|
 | Reset | Needs a complete dump, including `system/title/00050010/1000400a/code/root.rpx`. Asks first, and another button confirms. Creates and checks the new NAND, then keeps the old one next to it as a dated backup |
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the NAND |
-| Backing up one title's saves | The library's Options menu |
+| Backing up one title's saves | Game settings, under Save data |
 | Tool and dump | The release build of `rpxrecomp` and the dump in `build/dumps/console` |
 | `CAFE_DUMPS` | Use a different dump directory |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |
 
 ### Add a game
 
-**Add game…** in the library or on the NAND page installs a decrypted dump of a game, its update or its DLC from your
+**Add game…** in the library or on the Storage page installs a decrypted dump of a game, its update or its DLC from your
 own console.
 
 1. Choose the title's folder, or drop the folder on the Cafe window. The folder holds `code`,
@@ -183,10 +190,10 @@ After each part it checks that a usable build is there, new or kept from before,
 
 ## Settings
 
-The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced,
-the output device and the shader arithmetic apply the next time a game starts. V-Sync and a theme with
-another typeface need Cafe itself to restart, which it offers, as does every one of these when Cafe boots
-one title directly. The settings are stored in `~/.config/cafe`.
+The Settings page of Cafe has seven sections. Most apply at once. The engine settings in Advanced,
+the output device and the shader arithmetic apply the next time a game starts. V-Sync
+needs Cafe itself to restart, which it offers, as does every one of these when Cafe boots one title
+directly. The settings are stored in `~/.config/cafe`.
 
 | Section | Holds |
 |---|---|
@@ -194,7 +201,7 @@ one title directly. The settings are stored in `~/.config/cafe`.
 | Graphics | Renderer mode, internal resolution, anisotropic filtering, vsync, the [performance overlay](#performance-overlay), and shader hacks ([graphics](graphics.md#hacks)) |
 | Audio | Volumes, muting and the [output choices](#audio) |
 | Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
-| Appearance | The menu's theme, corners, transparency and blur, and whether the guest pauses while the menu is open |
+| Appearance | Light or Dark, the accent color (a preset, a custom color or its hex code), the corners, and whether the guest pauses while the menu is open |
 | Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
 | Advanced | Compatibility mode, shader waiting, GPU texture conversion, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
 
@@ -339,7 +346,7 @@ Generated code is compiled in a private directory inside the output and removed 
 fails or is interrupted. The bundle there changes only when a build succeeds.
 
 Cafe skips a bundle that was built for another version of the runtime, and one it cannot load. The log
-says why, and the **NAND** tab offers a rebuild.
+says why, and the Storage page offers a rebuild.
 
 ### Original files
 
@@ -356,7 +363,7 @@ So you can delete the dump once its titles are in the NAND. If no file matches, 
 names the module. The library still opens.
 
 `iosu.so` needs the decrypted `fw.img` body in the same way, from `RECOMP_FW_IMG`, `RECOMP_DUMP_DIR`,
-`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body. Cafe passes the file chosen on the NAND page as
+`iosu.sources` or `fw-body.bin` beside it. The NAND has only the encrypted `fw.img`, so keep the body. Cafe passes the file chosen on the Storage page as
 `RECOMP_FW_IMG`.
 
 ### CPU levels

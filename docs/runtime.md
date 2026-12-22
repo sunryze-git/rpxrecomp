@@ -591,7 +591,7 @@ Other actions:
 |---|---|
 | `restart` | Re-executes the host with its own arguments |
 | Shader cache → Clear | Deletes `~/.cache/rpxrecomp/latte/vulkan` (not a directory moved with `RECOMP_LATTE_CACHE_DIR`) |
-| NAND page | Runs `rpxrecomp nand verify\|init`, and checks the NAND lock before resetting |
+| Storage page | Runs `rpxrecomp nand verify\|init`, and checks the NAND lock before resetting |
 | Reset | Moves the existing tree to a sibling named `nand.backup <date> <time>`, then creates a fresh NAND |
 | Pull, Build | Run `scripts/setup.sh` in their own process group, which Cancel stops |
 | Logs page | Shows stderr |
@@ -620,21 +620,20 @@ with the layout of the view's own screens, so the stylus works in either window.
 
 #### Typeface
 
-The menu's typeface is Fira Sans, or IBM Plex Sans with the Frostline theme (regular, medium and
-semibold of each; SIL Open Font License 1.1, texts in `ui/fonts/OFL.txt` and
-`ui/fonts/IBMPlexSans-OFL.txt`). The files are compiled into the executable's resources and loaded
-with `QFontDatabase` at startup, so a machine without them draws the same text. Qt Quick keeps the
-font it started with, so a theme change that changes the typeface waits for a restart, and the
-Appearance page offers one. The Logs page keeps the system monospace.
+The menu's typeface is Inter 4.1 (regular, medium and semibold; SIL Open Font License 1.1, text in
+`ui/fonts/OFL.txt`). The files are the unchanged static fonts of the upstream release, compiled into the
+executable's resources and loaded with `QFontDatabase` at startup, so a machine without them draws the
+same text. The Logs page keeps the system monospace.
 
-#### Themes
+#### Colors
 
-Appearance > Theme picks one of five dark palettes: Midnight, Graphite, Moss, Dusk and Frostline,
-the default. Frostline follows the [Frostline design language](https://github.com/sunryze-git/frostline):
-ice-blue accent, translucent hover, pressed and selected fills, 80% frame glass with a flat top
-highlight and a 2px focus ring. With Frostline and no title running, the manager is glass over its
-320x180 pixel-art wallpaper (`ui/images/frostline.png`), scaled by the smallest whole factor that
-covers the window. The corner setting applies to every theme.
+Appearance has a mode, Light or Dark, and an accent color, saved apart from each other. `Theme.qml`
+derives every accented color from the accent: it moves the color toward black or white until text has a
+contrast of 4.5 to 1 and the edges of controls have 3 to 1 on the surfaces they stand on. White, black
+and yellow therefore stay readable in both modes.
+
+Older versions had five dark themes. The first start of this version turns the saved one into Dark with
+that theme's accent.
 
 ### Foreground switches
 

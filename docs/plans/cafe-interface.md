@@ -23,9 +23,20 @@ Make Cafe feel like one application from first setup through the in-game menu. K
 
 Approved by the user. Based on feat/easy-setup at 403ec9ae. Reconcile subsequent setup fixes before final review. Keep local concept images and game art out of Git.
 
+- The running game started in the sidebar as loose rows, which the user did not like. They compared
+  a strip under each page's name, a compact panel above Quit Cafe and a copy in the page toolbar, and chose the
+  strip. It has the one filled Resume and Stop game. The Library's dock shows only another selected game.
+- Inter 4.1's unchanged static fonts replace Fira Sans and IBM Plex Sans.
+- New profiles start in Light with blue. Existing ones become Dark with their old theme's accent, once.
+- Mods and storage say which game to stop while they wait, and a drop follows the same rule.
+
 ## Friction
 
 The first PNG export exceeded the shell argument limit. Smaller chunks worked.
+
+- A headless Weston never activated the test window, so captures use a private virtual KWin.
+- ControlLabel rounds its baseline within its parent only. Offsets of 3 and 6 pixels inside controls put labels
+  on half pixels at 1.25x and 1.5x, which label_test caught.
 
 ## Later
 

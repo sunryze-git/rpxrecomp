@@ -332,6 +332,6 @@ A bad guest access is a host fault that ends the program. The handlers only writ
 
 ### Not ported yet
 
-- Cafe's NAND page runs `rpxrecomp` and `scripts/setup.sh`, which are not built for Windows. Canceling a command there ends only the command, not the processes it started.
+- Cafe's Storage page runs `rpxrecomp` and `scripts/setup.sh`, which are not built for Windows. Canceling a command there ends only the command, not the processes it started.
 - Crash reports name host frames in a DLL by recompiled function and others only by module and offset.
 - `src/lib.rs` and `scripts/setup.sh` read `/proc/meminfo` to size build jobs. The recompiler and setup still run on Linux.
