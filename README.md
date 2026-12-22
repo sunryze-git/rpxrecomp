@@ -16,21 +16,22 @@ yet ([compatibility](docs/titles.md)).
 
 ## Quick start
 
+If you have `Cafe-x86_64.AppImage`, save it where you want to keep it. In your file manager,
+allow it to run as a program and open it. Accept the shortcut prompt to launch Cafe from the
+applications menu. The AppImage includes the tools to compile games offline.
+
 You need:
 
-- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer
-- [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
+- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer (the AppImage requires glibc 2.41 or newer and `fusermount3`)
 - a system dump from your own Wii U ([what it holds](docs/usage.md#first-time-setup))
 - the decrypted `fw.img` body from the same console
 - a decrypted dump of a game you own
 
-In this folder, run:
+To build the AppImage from this checkout, run `make package` with Podman or Docker, Python 3.12+, curl, zstd and binutils installed.
+The result is `build/appimage/Cafe-x86_64.AppImage`. For development, install
+[Nix](https://nixos.org/download/) and run `make run` to build and open Cafe from source.
 
-```sh
-make run
-```
-
-It builds Cafe and opens it. Cafe then asks for your files in three steps and compiles the game, which takes
+Cafe asks for your files in three steps and compiles the game, which takes
 a while the first time. The [usage guide](docs/usage.md) covers the rest, such as the HOME Menu and the other
 system apps.
 

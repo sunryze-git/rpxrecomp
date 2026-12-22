@@ -10,7 +10,7 @@ parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
 requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
-.PHONY: all host recompiler system run test test-ui test-core shell clean-intermediates help
+.PHONY: all host recompiler system run package test test-ui test-core shell clean-intermediates help
 
 all: host
 
@@ -22,6 +22,7 @@ help:
 	  '  system               Build host, IOSU, root, and system titles into $(OUT)' \
 	  '                       (uses local dumps; pass SETUP_ARGS="--keep-build" or "--title menu")' \
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
+	  '  package              Build build/appimage/Cafe-x86_64.AppImage with Podman or Docker' \
 	  '  test-core            Run CI checks with local tools (no Nix, GPU or dump needed)' \
 	  '  test-ui              Run focused Qt UI and storage tests in the dev shell' \
 	  '  test                 Run the Rust + C++ + Vulkan unit test suite' \
@@ -39,6 +40,10 @@ system:
 
 run: host
 	@$(SHELL_WRAP) $(HOST)/cafe $(ARGS)
+
+# The package builder owns its dependencies and defaults to four jobs.
+package:
+	@"$(REPO)/packaging/linux/build.sh" $(if $(requested_jobs),--jobs "$(requested_jobs)")
 
 test-core:
 	cargo test --locked

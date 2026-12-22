@@ -14,6 +14,22 @@ Inputs, build targets, the Cafe interface, settings, and the `rpxrecomp` command
 | [Options](#options) | The `rpxrecomp` flags |
 | [Windows](#windows) | Cross-compiling Cafe and bundles from Linux |
 
+## Linux AppImage
+
+Keep the AppImage in a permanent folder. Allow execution in its file properties and open it.
+Cafe offers to add itself to the applications menu. To update, close Cafe and replace the file.
+If you move it, open it once from its new location so the shortcut follows it.
+
+Your console storage and saves live in `$XDG_DATA_HOME/rpxrecomp/nand` by default
+(`~/.local/share/rpxrecomp/nand`). Compiled programs go in
+`$XDG_CACHE_HOME/rpxrecomp/recomp` (`~/.cache/rpxrecomp/recomp`). The app uses its own
+compiler, so the source build requirements below apply only to developers.
+
+The launcher sets `CAFE_PACKAGE_ROOT` to the bundled resources and `CAFE_BUILD_ROOT` to the
+writable build cache. The package takes precedence over `CAFE_REPO`. Leave these unset when
+running from source. For a scripted install or removal of the menu entry, use
+`--install-desktop` or `--remove-desktop` on the AppImage.
+
 ## Inputs
 
 | Input | Default path | Needed for |
