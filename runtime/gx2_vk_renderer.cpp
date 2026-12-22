@@ -531,7 +531,7 @@ public:
                                    invalidates.scans, invalidates.watch_bytes, invalidates.baseline_bytes});
         if (frame_stats.enabled.load(std::memory_order_relaxed) && !after_pause)
             frame_stats.record(now - last_flip, draws, frame_cpu_ns, draw_ns,
-                               activity.wait_ns, activity.readback_wait_ns, activity.submissions,
+                               activity.wait_ns, activity.readback_wait_ns, activity.submissions, counts.flushes,
                                counts.stages, counts.pipelines, counts.deferred,
                                activity.upload_bytes, activity.readback_bytes, counts.cached,
                                uint64_t(activity.gpu_ms * 1e6));
