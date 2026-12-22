@@ -5,13 +5,15 @@ CC ?= cc
 # Use OPT=-O1 for faster rebuilds at the cost of slower guest execution.
 OPT ?= -O2
 HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+# What the script runs. A package names its image, whose files are mounted somewhere else each time.
+CAFE ?= $(HOST)/cafe
 TARGET_MACHINE := $(shell $(CC) -dumpmachine)
 WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
 
 # The highest x86-64 level this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and
 # x86-64-v2 inlines nearbyint; libm gives the same results where they are not inlined. Set MARCH to
 # build for another machine; the host refuses a program built for a level its CPU lacks.
-LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
+LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o "$$p" - 2>/dev/null && "$$p" && echo y; rm -f "$$p"
 ifeq ($(origin MARCH),undefined)
 ifeq ($(findstring aarch64,$(TARGET_MACHINE))$(WINDOWS),aarch64)
 LSE_PROBE := $(shell p=$$(mktemp) && printf '#include <sys/auxv.h>\nint main(void){return !(getauxval(AT_HWCAP) & (1ul << 8));}\n' | \
@@ -129,7 +131,7 @@ $(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
 	@$(RPX_RECORD)
 
 $(APP): Makefile $(RUNTIME)/recomp.mk | $(APP).so
-	printf '#!/bin/sh\nexec %s "$$(dirname "$$0")/%s" "$$@"\n' '$(HOST)/cafe' '$(notdir $(APP)).so' >$@
+	printf '#!/bin/sh\nexec "%s" "$$(dirname "$$0")/%s" "$$@"\n' '$(subst ','\'',$(CAFE))' '$(notdir $(APP)).so' >$@
 	chmod +x $@
 	@$(RPX_RECORD)
 

@@ -1,8 +1,8 @@
 //! Static recompiler for Wii U RPX/RPL executables (C and LLVM IR) and IOSU ARM firmware.
 
 use rpxrecomp::{
-    analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx,
-    run_make, title,
+    analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, package,
+    rpx, run_make, title,
 };
 
 use overrides::Coreinit;
@@ -419,7 +419,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut coreinit_arg: Option<Option<Coreinit>> = None;
     let mut gx2_arg: Option<bool> = None;
     let mut options = emit::Options {
-        runtime: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime")),
+        runtime: package::runtime(),
         trace_pc: false,
         llvm: false,
         title_id: 0,
@@ -593,7 +593,7 @@ fn print_checksums(paths: Vec<String>) -> Result<(), String> {
 fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     let mut args = args.into_iter();
     let (mut input, mut output, mut listing) = (None, None, None);
-    let mut runtime = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"));
+    let mut runtime = package::runtime();
     let mut names = Vec::new();
     let mut build = true;
     let mut keep = false;
@@ -655,7 +655,10 @@ fn check(target: &Build, name: &str, title: bool, inputs: &[PathBuf]) -> Result<
 fn finish(target: Build, sources: &str, name: &str, inputs: &[PathBuf]) -> Result<(), String> {
     let sources_dir = target.dir.join(sources);
     // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
-    if name != "iosu" && std::env::var_os("RPX_SKIP_HOST").is_none() {
+    if name != "iosu"
+        && std::env::var_os("RPX_SKIP_HOST").is_none()
+        && package::root().is_none()
+    {
         run_make(&sources_dir, "host")?;
     }
     run_make(&sources_dir, "all")?;

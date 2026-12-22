@@ -779,7 +779,8 @@ pub fn write(
     .unwrap();
     output.write("iosu_tables.c", tables.as_bytes())?;
     let runtime = fs::canonicalize(runtime).unwrap_or_else(|_| PathBuf::from(runtime));
-    output.makefile(&format!("RUNTIME := {}\n", runtime.display()), "iosu")?;
+    let runtime = output.runtime(&runtime)?;
+    output.makefile(&format!("RUNTIME := {runtime}\n"), "iosu")?;
     Ok(stats)
 }
 

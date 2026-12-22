@@ -14,6 +14,7 @@ pub mod mods;
 pub mod nand;
 pub mod output;
 pub mod overrides;
+pub mod package;
 pub mod ppc;
 pub mod rpx;
 pub mod sha256;
@@ -84,7 +85,17 @@ fn build_jobs() -> usize {
 
 pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
     let jobs = build_jobs();
-    let mut make = Command::new("make")
+    let mut command = Command::new("make");
+    if let Some(root) = package::root() {
+        // A package brings its own compiler and has no sources for the host.
+        let path = package::tools_path(&root, std::env::var_os("PATH"));
+        command
+            .env("PATH", path)
+            .env("CC", "cc")
+            .env("RPX_SKIP_HOST", "1")
+            .env("CAFE", package::program(&root));
+    }
+    let mut make = command
         .arg("-C")
         .arg(dir)
         .args(["-f", "Makefile", target])

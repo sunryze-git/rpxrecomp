@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const MANIFEST: &str = ".rpxrecomp-files";
+const RUNTIME_LINK: &str = ".rpxrecomp-runtime";
 const HEADER: &str = "# rpxrecomp generated files v1";
 
 fn identity(meta: &fs::Metadata) -> String {
@@ -138,6 +139,27 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
+    /// How the Makefile names the runtime's directory: by a link beside it when make cannot take the path,
+    /// or when a package is mounted elsewhere each time, which must not change the Makefile of a kept build.
+    pub fn runtime(&self, runtime: &Path) -> io::Result<String> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@,".contains(c);
+        match runtime.to_str() {
+            Some(path) if path.chars().all(plain) && crate::package::root().is_none() => {
+                return Ok(path.to_owned());
+            }
+            _ => {}
+        }
+        let link = self.dir.join(RUNTIME_LINK);
+        match link.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => fs::remove_file(&link)?,
+            Ok(_) => return Err(conflict(&link)),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+        std::os::unix::fs::symlink(runtime, &link)?;
+        Ok(RUNTIME_LINK.to_owned())
+    }
+
     pub fn makefile(mut self, settings: &str, kind: &str) -> io::Result<()> {
         self.check(&format!("{kind}_tables.o"))?;
         self.check(&format!("{kind}_image.o"))?;
@@ -208,6 +230,29 @@ endef
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_builds_with_a_runtime_whose_path_has_spaces() {
+        let scratch = Staging::new(&std::env::temp_dir().join("runtime")).unwrap();
+        let output = scratch.path.join("an output");
+        for place in ["first place", "it's $(another) #place"] {
+            let runtime = scratch.path.join(place);
+            fs::create_dir(&runtime).unwrap();
+            let rules = format!("all: $(RUNTIME)/test.mk\n\t@cp $< copy\n# {place}\n");
+            fs::write(runtime.join("test.mk"), rules).unwrap();
+            // The next build follows a runtime that moved, without a change to its Makefile.
+            let out = Output::new(&output, &[]).unwrap();
+            let name = out.runtime(&runtime).unwrap();
+            out.makefile(&format!("RUNTIME := {name}\n"), "test").unwrap();
+            crate::run_make(&output, "all").unwrap();
+            assert!(fs::read_to_string(output.join("copy")).unwrap().contains(place));
+        }
+        let out = Output::new(&output, &[]).unwrap();
+        assert_eq!(out.runtime(Path::new("/plain/run-time")).unwrap(), "/plain/run-time");
+        fs::remove_file(output.join(RUNTIME_LINK)).unwrap();
+        fs::write(output.join(RUNTIME_LINK), "handwritten").unwrap();
+        assert!(out.runtime(Path::new("/a b")).is_err());
+    }
 
     #[test]
     fn handwritten_outputs_and_legacy_makefiles_are_never_claimed() {
