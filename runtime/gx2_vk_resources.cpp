@@ -423,6 +423,14 @@ abi::NumericClass numeric_class(VkFormat f) {
     }
 }
 
+float depth_clear_value(VkFormat format, float depth) {
+    if (format != VK_FORMAT_D16_UNORM) return depth;
+    const double exact = std::floor(double(depth) * 65535 + 0.5) / 65535;
+    // Stay at or above the code, so that a driver that truncates still stores it.
+    const float value = float(exact);
+    return value < exact ? std::nextafter(value, 1.f) : value;
+}
+
 uint32_t guest_channels(uint32_t format) {
     // As measured, FLOAT_X8_X24 returns its depth in every lane.
     if (format == 0x11C || ((format & 63) == 0x1c && (format & 0x800))) return 1;
@@ -2072,7 +2080,7 @@ void Resources::reload_target(Target &target, bool depth, uint64_t planes) {
                 recorder.image_access(image, all, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                       VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 const VkImageSubresourceRange clear_range{aspect & image->info.aspects, 0, 1, 0, image->info.layers};
-                VkClearDepthStencilValue val{z, stencil};
+                VkClearDepthStencilValue val{depth_clear_value(image->format, z), stencil};
                 vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
                                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
                 target.revision = ++revision;
@@ -2266,7 +2274,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
                     recorder.image_access(image, sub, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                           VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
                     const VkImageSubresourceRange clear_range{clear_aspect & image->info.aspects, mip, 1, layer, 1};
-                    const VkClearDepthStencilValue val{z, stencil};
+                    const VkClearDepthStencilValue val{depth_clear_value(image->format, z), stencil};
                     vkCmdClearDepthStencilImage(recorder.commands(), image->handle,
                                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &clear_range);
                     continue;

@@ -55,6 +55,9 @@ inline void apply_cube_rules(abi::ViewClass &v, uint32_t format, bool cube_array
     if (v.dim == abi::ViewDim::CubeArray && !cube_array_enabled) v.dim = abi::ViewDim::Cube;
 }
 abi::NumericClass numeric_class(VkFormat format);
+// The clear value for a depth from 0 to 1. Vulkan lets a driver round a depth between two D16 codes either
+// way, so this returns one that stores the nearest code, halves up.
+float depth_clear_value(VkFormat format, float depth);
 // Channels a guest format stores. The hardware fills the other lanes from channel k mod n.
 uint32_t guest_channels(uint32_t format);
 // The view swizzle for a guest component map, one byte per lane: 0-3 read that view channel, 4 reads 0

@@ -7925,7 +7925,7 @@ void layered_depth_discard() {
         const auto view = resources.depth(s,layer,{},true);
         recorder.image_access(view.image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkClearDepthStencilValue value{z,0};
+        const VkClearDepthStencilValue value{depth_clear_value(view.image->format,z),0};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,layer,1};
         vkCmdClearDepthStencilImage(recorder.commands(),view.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                     &value,1,&range);
@@ -7940,6 +7940,13 @@ void layered_depth_discard() {
             assert((format == VK_FORMAT_D24_UNORM_S8_UINT ? value & 0xffffffu : value) == expected);
         }
     };
+    // Every code must survive a driver that rounds as well as one that truncates.
+    for (uint32_t code = 0; code <= 65535; ++code) {
+        const float z = depth_clear_value(VK_FORMAT_D16_UNORM,code/65535.f);
+        assert(z <= 1 && uint32_t(double(z)*65535) == code && uint32_t(z*65535.f) == code && d16(z) == code);
+    }
+    assert(d16(depth_clear_value(VK_FORMAT_D16_UNORM,0.5f)) == 0x8000);
+    assert(depth_clear_value(VK_FORMAT_D32_SFLOAT_S8_UINT,0.3f) == 0.3f);
     std::fill_n(MEM(array.image),uint32_t(array.image_size),uint8_t(0));
     for (uint32_t layer : {0u,1u}) clear(array,layer,0.5f);
     recorder.finish(true);
@@ -7983,6 +7990,12 @@ void layered_depth_discard() {
     expect_layer(view.image,0,0.5f);
     expect_layer(view.image,1,0x1111/65535.f);
     recorder.finish(true);
+    // Guest clears store the same code.
+    Raster raster(device,recorder,resources);
+    raster.clear_depth(first,0,0.5f,0,1);
+    raster.flush();
+    expect_layer(resources.depth(first,0).image,0,0.5f);
+    recorder.finish(true);
 }
 
 struct DepthArrayFixture {
@@ -8012,7 +8025,7 @@ struct DepthArrayFixture {
         const auto view = resources.depth(s,layer,{},true);
         recorder.image_access(view.image,view.range,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkClearDepthStencilValue value{z,0};
+        const VkClearDepthStencilValue value{gx2::vk::depth_clear_value(view.image->format,z),0};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,layer,1};
         vkCmdClearDepthStencilImage(recorder.commands(),view.image->handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                     &value,1,&range);

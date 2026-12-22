@@ -4224,7 +4224,7 @@ struct Raster::Impl {
             view.image->info.aspects;
         if (!view.range.aspectMask) return;
         VkClearValue value{};
-        value.depthStencil = {std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f), stencil};
+        value.depthStencil = {depth_clear_value(view.image->format, std::isnan(depth) ? 0.f : std::clamp(depth, 0.f, 1.f)), stencil};
         clear(view.image, view.range, value, surface);
         resources.written(surface, 0, layer, true);
     }
