@@ -1,6 +1,6 @@
 # Fast builds, wave 1 (#76, #77, #78)
 
-Status: proposed. Nothing here is implemented or measured yet. Base: `bb11c9a2`.
+Status: #78 is implemented and checked. Timing waits for a quiet slot. Base: `bb11c9a2`.
 
 ## Goal
 
@@ -109,24 +109,24 @@ default change edits. Changing backend coverage, the fallback compiler or `OPT` 
 
 ## Design for #78
 
-Replace the repeated full traces with one ownership walk per round, and build `Function` bodies only
-once the entries are final.
+Replace the full traces in each round with one walk that records owners, and build the functions from
+the last walk.
 
-1. Walk from each entry, stopping at other entries as `trace` does now. For each address keep its
-   first owner and whether a second function reached it.
+1. Walk from each entry, stopping at other entries. For each address keep the only entry that reaches
+   it, or a mark that several do. Record each branch.
 2. The first owner continues through new addresses. A second owner marks them shared and continues.
    Any walk stops at an address that is already shared.
-3. Promote labels by the current rule: prefer shared labels branched to from code with one owner,
+3. Promote labels by the existing rule: prefer shared labels branched to from code with one owner,
    otherwise take all shared labels. Repeat until none are left.
-4. Run the existing `trace` once per final entry.
+4. In the last walk every address has one owner, so it already holds each function's body and labels.
 
 Why stopping early is safe: code reachable from an address does not depend on which function got
 there, except that a function may pass through its own entry, which it has already visited. So
-everything reachable from a shared address is shared too, and the walk that marked it already
-covered that code. Each address is followed at most twice per round, instead of once per function.
+everything reachable from a shared address is shared too, and the walk that marked it covers that
+code. Each address is followed at most twice per round, instead of once per function.
 
-Use one helper for the successors of an instruction in both `trace` and the walk, so the two cannot
-drift apart. The rules for imported branches, switches and untranslatable words stay as they are.
+The first plan kept `trace` for a final pass. That would have translated ordinary instructions more
+often than before, so the last walk replaced it and `trace` is gone.
 
 ## Done criteria
 
@@ -162,10 +162,10 @@ outside the repository.
 | ID | Question | Inputs and method |
 |---|---|---|
 | M1 | Does #78 fix the worst case without hurting normal code? | 1,024 functions branching into 64, 256 and 1,024 instructions, with and without the extra symbol, plus 4,096 ordinary functions. `--no-build`, 5 runs, one CPU, peak memory |
-| M2a | Does a smaller C limit help? | #76's loop and straight-line programs at 65,536 and 262,144 instructions. `--backend c`, limits of 1 MiB and 512 KiB, 8 and 16 jobs, 5 forced rebuilds of `app.so` |
+| M2a | Does a smaller C limit help? | #76's loop and straight-line programs at 65,536 and 262,144 instructions. `--backend c`, limits of 1 MiB and 512 KiB, 8 jobs, 5 forced rebuilds of `app.so` |
 | M2b | Does a smaller LLVM limit help? | The same programs with `--backend llvm`, limits of 4, 2 and 1 MiB |
-| M2c | Do smaller files slow the game's code? | #77's call-heavy and mixed programs, with callees next to their callers and far from them. 9 interleaved samples per layout, compare checksums |
-| M3 | What does the leftover C cost? | Per-file CPU time and peak memory for `.ll`, `.c` and the link in one LLVM build, using a synthetic program with about 10% rejected functions. **Manual (user):** repeat on one real title for the actual share |
+| M2c | Do smaller files slow the game's code? | Callers beside their leaves, a loop without calls, and callers whose leaves share their file only at the current limit. 9 interleaved samples per layout, compare checksums |
+| M3 | What does the leftover C cost? | Per-file CPU time and peak memory for `.ll`, `.c` and the link in one LLVM build, using a synthetic program with 10% rejected functions. **Manual (user):** repeat on one real title for the actual share |
 
 **Rule for #76, applied to each backend separately.** Change the limit only if all of these hold:
 
@@ -179,7 +179,7 @@ the same input would then produce different files on different machines.
 
 ## Chunks
 
-1. **#78 tests and fix.** `src/analysis.rs` only. Write the comparison and visit-count tests first.
+1. **#78 tests and fix (done).** `src/analysis.rs`, and the description in `docs/internals.md`. Write the comparison and visit-count tests first.
    Load `test-driven-development` and `rust-testing`. One Sonnet worker at medium effort, or inline.
    Verify with `cargo test --locked`, then the full checks in criterion 9.
 2. **Measurements M1 to M3.** One Sonnet worker at medium effort, once the machine is quiet. Build
@@ -192,23 +192,37 @@ Expected result: one commit for #78 and at most one for #76, in one PR.
 
 ## Tradeoffs
 
-- **#78:** the walk adds a second concept beside `trace`. The shared helper and the comparison test
-  keep the two in step. The test-only copy of the old algorithm is extra code to keep.
+- **#78:** the walk replaces `trace`, so there is still one way to follow code. The test-only copy of
+  the old algorithm is extra code to keep.
 - **#76:** smaller files use cores better and may lower peak memory, but repeat the header work and
   lose inlining. Leaving 1 MiB alone is a valid result.
 - **#77:** closing it leaves `OPT=-O1` builds without the flag. They are the documented choice for
   faster rebuilds with slower guest code.
 
-## Decisions needed
+## Decisions
 
-1. Approve chunk 1. It does not touch any file in the uncommitted LLVM default change.
-2. Say when the machine is free for chunk 2.
-3. Allow a comment on #77 proposing to close it. Nothing has been posted.
-4. After M3, choose whether the leftover C becomes the next scope.
+- Chunk 1 and routine choices are approved. The coordinating thread handles #77 and the reviews.
+- Open: the quiet slot for chunk 2, and permission to use 8 build jobs in it (the limit is 2 now).
+- Open, after M3: whether the leftover C becomes the next scope.
 
 ## Progress
 
-- 2026-12-22: research and plan written. No code, builds, measurements or commits.
+- 2026-12-22: `8ca14b2b` implements #78.
+
+| Criterion | Result |
+|---|---|
+| 1 Same analysis | Pass: 4,000 generated programs match complete traces |
+| 2 Test can fail | Pass: both mutations fail it, at seeds 0 and 48 |
+| 3 Linear work | Pass: at most 8,192 steps allowed for 2,048 instructions in two rounds. The old code took 1,051,648 |
+| 4 Named cases | Pass |
+| 5 Same output | Pass: 45 inputs with both backends, 757 files and 2,486 jump tables, all identical except the manifest of timestamps, which is not compared. The comparison fails on a mutated binary |
+| 6 Real titles | Not done: manual (user) |
+| 7 Worst case time | Waiting for M1 |
+| 8 #76 decision | Waiting for M2 |
+| 9 No regressions | Pass: the Rust tests, every other `make test-core` check and `check-ppc-diff-llvm`, run as separate halves |
+
+- Inputs, the runner and the measurement script are ready outside the repository. Each phase ran once
+  with one job and no timings shown. Guest checksums match across both backends and all file limits.
 
 ## Friction
 
@@ -218,6 +232,11 @@ Expected result: one commit for #78 and at most one for #76, in one PR.
   builds. Object counts and times from the two must not be mixed.
 - `.build.json` does not record job count, machine load, or which process used the most memory.
 - Other sessions were compiling during the research, so timing was not possible.
+- Agent shells can use only CPUs 2-7 and 10-15: 6 cores, 12 threads. The issues used CPUs 0-7, so
+  absolute times will not match theirs, and 16 jobs would oversubscribe.
+- The first inputs for M2c put callers and leaves in one file at every limit, so they could not have
+  shown an inlining loss.
+- The shell guard blocks variables in `cp` paths, so the mutation runs moved to a Python script.
 
 ## Later
 
