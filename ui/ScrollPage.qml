@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 
-// A scrolling column of rows, centred up to a readable width. The wheel scrolls smoothly, and a row
+// A scrolling column of rows, at the page's left margin up to a readable width. The wheel scrolls smoothly, and a row
 // that keyboard or controller focus reaches below the fold scrolls into view.
 Flickable {
     id: flick
@@ -64,8 +64,8 @@ Flickable {
 
     Column {
         id: column
-        width: Math.min(flick.width - 2 * Theme.s6, flick.maxWidth)
-        x: Math.max(Theme.s6, (flick.width - width) / 2)
+        x: Theme.gutter(flick.width)
+        width: Math.min(flick.width - 2 * x, flick.maxWidth)
     }
 
     Connections {

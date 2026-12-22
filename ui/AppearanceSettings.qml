@@ -2,20 +2,21 @@ import QtQuick
 import Cafe.Ui
 
 Column {
-    id: page
-    property bool running: false
     readonly property var values: Preferences.values
     width: parent ? parent.width : 0
 
-    SettingGroup { text: "Menu"; topPadding: Theme.s2 }
     SettingRow {
-        title: "Theme"
+        title: "Mode"
         Segmented {
-            label: "Theme"
-            model: Theme.names
-            currentIndex: values.theme
-            onActivated: index => Preferences.set("theme", index)
+            label: "Mode"
+            model: ["Light", "Dark"]
+            currentIndex: values.mode
+            onActivated: index => Preferences.set("mode", index)
         }
+    }
+    SettingRow {
+        title: "Accent color"
+        AccentPicker {}
     }
     SettingRow {
         title: "Corners"
@@ -27,8 +28,6 @@ Column {
         }
     }
 
-    RestartRow { running: page.running }
-
     SettingGroup { text: "In game" }
     SettingRow {
         title: "Pause while the menu is open"
@@ -36,24 +35,6 @@ Column {
             label: "Pause while the menu is open"
             checked: values.pauseWhileMenu
             onToggled: Preferences.set("pauseWhileMenu", checked)
-        }
-    }
-    SettingRow {
-        title: "Transparent menu"
-        CafeSwitch {
-            label: "Transparent menu"
-            checked: values.transparentMenu
-            onToggled: Preferences.set("transparentMenu", checked)
-        }
-    }
-    SettingRow {
-        title: "Menu blur"
-        enabled: values.transparentMenu
-        ValueSlider {
-            label: "Menu blur"
-            from: 0.3
-            value: values.blur
-            onMoved: value => Preferences.set("blur", value)
         }
     }
     SettingRow {

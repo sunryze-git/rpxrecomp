@@ -1,5 +1,6 @@
 #include "preferences.h"
 #include <QTemporaryDir>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -28,6 +29,46 @@ int main() {
         s.restoring = saved.value("restore/tab").toString() + "|" + saved.value("restore/title").toString();
     };
     Preferences::setHost(&host);
+    // A new user starts with Light and blue, and still has them after the first save.
+    for (int start = 0; start < 2; ++start) {
+        Preferences prefs;
+        assert(prefs.integer("mode") == 0 && prefs.values()["accent"].toString() == "#316ee8");
+        prefs.set("volume", 0.25);
+    }
+    // The themes were all dark. Each becomes Dark with its color, once, and the other settings stay. The default
+    // theme was never saved.
+    const char *accents[] = {"#5bb4e0", "#e2b04a", "#7ccf8e", "#b9a2f2", "#7fb4d8"};
+    for (int theme = 0; theme <= 5; ++theme) {
+        {
+            QSettings saved("cafe", "cafe");
+            saved.clear();
+            saved.setValue("audio/volume", 0.25);
+            saved.setValue("appearance/corners", 2);
+            saved.setValue("appearance/blur", true);
+            saved.setValue("appearance/transparentMenu", false);
+            if (theme < 5) saved.setValue("appearance/theme", theme);
+        }
+        {
+            Preferences prefs;
+            assert(prefs.integer("mode") == 1 && prefs.values()["accent"].toString() == accents[std::min(theme, 4)]);
+            assert(prefs.values()["volume"].toDouble() == 0.25 && prefs.integer("corners") == 2);
+            prefs.set("mode", 0);
+            prefs.set("accent", "#168663");
+        }
+        Preferences prefs;
+        assert(prefs.integer("mode") == 0 && prefs.values()["accent"].toString() == "#168663");
+        for (const char *gone : {"theme", "transparentMenu", "blur"})
+            assert(!QSettings("cafe", "cafe").contains(QString("appearance/") + gone));
+    }
+    {
+        QSettings saved("cafe", "cafe");
+        saved.setValue("appearance/accent", "nonsense");
+    }
+    {
+        Preferences prefs;
+        assert(prefs.values()["accent"].toString() == "#316ee8");
+    }
+    QSettings("cafe", "cafe").clear();
     {
         QSettings saved("cafe", "cafe");
         saved.setValue("keyboard/bind.a", int(Qt::Key_F3));
@@ -62,7 +103,7 @@ int main() {
         assert(!prefs.integer("discordEnabled"));
         prefs.set("discordEnabled", true);
         assert(state.volume == 1 && !prefs.integer("muteAll"));
-        assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+        assert(prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
         assert(state.paused == 0);
         prefs.set("muteAll", true);
         assert(state.volume == 0);
@@ -75,7 +116,6 @@ int main() {
         assert(state.paused == 0);
         prefs.setMenuOpen(false);
         assert(state.volume == 0 && state.paused == 0);
-        prefs.set("transparentMenu", false);
         prefs.set("showMenuHint", false);
         assert(!prefs.restartNeeded());
         // Hints follow the last input: a controller's key, then the keyboard or mouse again.
@@ -91,17 +131,15 @@ int main() {
         assert(prefs.controllerInput() && notified == 1);
         prefs.noteInput(false);
         assert(!prefs.controllerInput() && notified == 2 && !prefs.restartNeeded());
-        // Frostline is the default theme. Its typeface differs from the others', and Qt Quick keeps the
-        // font it started with, so only a change of typeface waits for a restart.
-        assert(prefs.integer("theme") == 4 && Preferences::fontFamily(4) == "IBM Plex Sans");
-        prefs.set("theme", 9);
-        assert(prefs.integer("theme") == 4 && !prefs.restartNeeded());
-        prefs.set("theme", 0);
-        assert(prefs.restartNeeded() && Preferences::fontFamily(0) == "Fira Sans");
-        prefs.set("theme", 3);
-        assert(prefs.restartNeeded());
-        prefs.set("theme", 4);
-        assert(!prefs.restartNeeded());
+        // Only what is a color becomes the accent, and neither choice waits for a restart.
+        prefs.set("accent", "#C83E76");
+        assert(prefs.values()["accent"].toString() == "#c83e76");
+        for (const char *wrong : {"", "#12345", "#12345g", "blue", "#123456789"}) prefs.set("accent", wrong);
+        assert(prefs.values()["accent"].toString() == "#c83e76");
+        prefs.set("mode", 0);
+        assert(prefs.integer("mode") == 0 && prefs.values()["accent"].toString() == "#c83e76");
+        prefs.set("mode", 9);
+        assert(prefs.integer("mode") == 1 && !prefs.restartNeeded());
     }
 
     // A restart keeps the place for the next start only.
@@ -141,10 +179,10 @@ int main() {
     assert(prefs.integer("motion") == 0);
     assert(prefs.integer("discordEnabled"));
     assert(state.volume == 0 && prefs.integer("muteAll"));
-    assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));
+    assert(!prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));
     assert(state.paused == 0);
     prefs.reset("appearance");
-    assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+    assert(prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
     assert(state.volume == 0 && state.paused == 0);
     prefs.setMenuOpen(true);
     assert(state.paused == 1);

@@ -8,9 +8,8 @@ ScrollBar {
     // The view scrolls with the keyboard or controller: the thumb marks the focus.
     property bool focused: false
     minimumSize: 0.08
-    // Keeps the thumb off the panel's rounded bottom corners.
     topPadding: Theme.s2
-    bottomPadding: Theme.rPanel
+    bottomPadding: Theme.s2
     rightPadding: Theme.s2
 
     contentItem: Rectangle {

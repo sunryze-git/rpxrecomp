@@ -4,7 +4,7 @@ import Cafe.Ui
 
 // The virtual NAND, its saves, and the console dump the titles are built from. Commands that touch the
 // NAND wait while a title runs, and one command runs at a time.
-ScrollPage {
+Item {
     id: page
     property bool running: false
     property bool confirming: false
@@ -14,7 +14,6 @@ ScrollPage {
     }
     readonly property bool locked: running || NandStore.busy
     readonly property bool setupIncomplete: !NandStore.complete
-    maxWidth: 760
 
     Keys.onPressed: event => {
         if (page.confirming && (event.key === Qt.Key_Escape || event.key === Qt.Key_Back)) {
@@ -32,230 +31,250 @@ ScrollPage {
         return idle
     }
 
-    SettingGroup {
-        visible: page.setupIncomplete
-        text: "First-time setup"
-        topPadding: Theme.s4
-    }
-    SetupGuide {
-        visible: page.setupIncomplete
-        running: page.running
-        showHeading: false
+    // The Shell.
+    required property var host
+    property alias pageHeader: header
+    // Past the running game's Stop.
+    function focusFirst() {
+        const next = rows.contentItem.nextItemInFocusChain(true)
+        next?.forceActiveFocus(Qt.TabFocusReason)
+        return !!next
     }
 
-    SettingGroup { text: "Console storage (virtual NAND)"; topPadding: page.setupIncomplete ? Theme.s5 : Theme.s4 }
-    SettingRow {
-        title: "Location"
-        detail: NandStore.path
-        CafeButton { text: "Show in files"; onClicked: NandStore.showInFiles() }
-    }
-    SettingRow {
-        // The status shows creating and verifying, and how that went until the storage is repaired.
-        readonly property bool working: ["verify", "init"].includes(NandStore.job)
-        readonly property string job: working ? NandStore.job
-                                    : NandStore.lastJob === "verify" && NandStore.exists
-                                      || NandStore.lastJob === "init" && NandStore.succeeded === NandStore.exists
-                                    ? NandStore.lastJob : ""
-        title: "Status"
-        detail: page.running ? "In use by the running title"
-              : NandStore.exists && !NandStore.complete && !working ? "Incomplete. Missing: " + NandStore.nandProblem + "."
-              : job ? page.detail(job, "")
-              : NandStore.exists ? "Ready" : "Not created yet"
-        // One button for both, so that the focus stays when creating ends.
-        CafeButton {
-            text: NandStore.exists ? "Verify" : "Create"
-            primary: !NandStore.exists
-            enabled: !page.locked && (NandStore.exists ? NandStore.canVerify : NandStore.missingTools.length === 0)
-            onClicked: NandStore.exists ? NandStore.verify() : NandStore.initialize()
-        }
-    }
-    SettingRow {
-        visible: NandStore.staleBundle.length > 0
-        title: "Outdated bundle"
-        detail: NandStore.staleBundle
-        CafeButton {
-            readonly property string game: (NandStore.staleBundle.match(/\/(00050000[0-9a-fA-F]{8})\//) || [])[1] || ""
-            text: game ? "Rebuild game" : "Rebuild system"
-            enabled: !page.locked && (game ? !NandStore.importBlocked : !NandStore.buildBlocked)
-            onClicked: game ? NandStore.rebuildTitle(game, "") : NandStore.build()
-        }
-    }
-    SettingRow {
-        title: "Titles"
-        detail: NandStore.titles + (NandStore.titles === 1 ? " system title" : " system titles") + " installed in the NAND"
-    }
-    SettingRow {
-        visible: NandStore.exists || NandStore.lastJob === "reset"
-        title: "Reset"
-        detail: page.confirming ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
-              : page.detail("reset", "Keep the current NAND as a backup and start again from your dump")
-        Row {
-            spacing: Theme.s2
-            CafeButton {
-                visible: page.confirming
-                text: "Back up and reset"
-                danger: true
-                enabled: resetButton.enabled
-                onClicked: {
-                    page.endReset()
-                    NandStore.reset()
-                }
-            }
-            // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
-            CafeButton {
-                id: keepButton
-                visible: page.confirming
-                width: Math.max(implicitWidth, resetButton.implicitWidth)
-                text: "Cancel"
-                onClicked: page.endReset()
-            }
-            CafeButton {
-                id: resetButton
-                visible: !page.confirming
-                text: "Reset…"
-                danger: true
-                enabled: !page.locked && NandStore.exists && NandStore.missingTools.length === 0
-                onClicked: {
-                    page.confirming = true
-                    keepButton.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-        }
-    }
-    Text {
-        visible: NandStore.missingTools.length > 0
+    PageHeader { id: header; text: "Storage"; shell: page.host }
+    ScrollPage {
+        id: rows
+        y: header.height
         width: parent.width
-        topPadding: Theme.s4
-        text: "Creating and resetting are unavailable: " + NandStore.missingTools + "."
-        color: Theme.muted
-        font.pixelSize: Theme.tBody
-        wrapMode: Text.WordWrap
-    }
+        height: parent.height - y
 
-    SettingGroup { text: "Games" }
-    SettingRow {
-        title: "Add a game"
-        detail: page.detail("import", NandStore.importBlocked
-                || "Choose a decrypted game, update or DLC dump (code, content and meta), or drop its folder on the window")
-        Row {
-            spacing: Theme.s2
+        Notice {
+            text: page.running ? "Stop the game to " + (page.setupIncomplete ? "finish setup and " : "") + "change storage." : ""
+        }
+        SettingGroup {
+            visible: page.setupIncomplete && !page.running
+            text: "First-time setup"
+            topPadding: 0
+        }
+        SetupGuide {
+            visible: page.setupIncomplete && !page.running
+            showHeading: false
+        }
+
+        SettingGroup { text: "Virtual NAND"; topPadding: page.setupIncomplete && !page.running ? Theme.s5 : 0 }
+        SettingRow {
+            title: "Location"
+            detail: NandStore.path
+            CafeButton { text: "Show in files"; onClicked: NandStore.showInFiles() }
+        }
+        SettingRow {
+            // The status shows creating and verifying, and how that went until the storage is repaired.
+            readonly property bool working: ["verify", "init"].includes(NandStore.job)
+            readonly property string job: working ? NandStore.job
+                                        : NandStore.lastJob === "verify" && NandStore.exists
+                                          || NandStore.lastJob === "init" && NandStore.succeeded === NandStore.exists
+                                        ? NandStore.lastJob : ""
+            title: "Status"
+            detail: NandStore.exists && !NandStore.complete && !working ? "Incomplete. Missing: " + NandStore.nandProblem + "."
+                  : page.running && NandStore.exists ? "In use by the running game"
+                  : job && !page.running ? page.detail(job, "")
+                  : NandStore.exists ? "Ready" : "Not created yet"
+            // One button for both, so that the focus stays when creating ends.
             CafeButton {
-                visible: NandStore.job === "import" && NandStore.progressHidden
-                text: "Show progress"
-                onClicked: NandStore.showProgress()
-            }
-            CafeButton {
-                text: NandStore.job === "import" ? "Cancel" : "Add game…"
-                enabled: NandStore.job === "import" || (!page.locked && NandStore.importBlocked.length === 0)
-                onClicked: NandStore.job === "import" ? NandStore.cancel() : chooser.open()
+                text: NandStore.exists ? "Verify" : "Create"
+                primary: !NandStore.exists
+                enabled: !page.locked && (NandStore.exists ? NandStore.canVerify : NandStore.missingTools.length === 0)
+                onClicked: NandStore.exists ? NandStore.verify() : NandStore.initialize()
             }
         }
-    }
-    FolderDialog {
-        id: chooser
-        title: "Choose a decrypted game dump"
-        onAccepted: NandStore.importTitle(selectedFolder.toString())
-    }
-
-    SettingGroup { text: "Saves" }
-    SettingRow {
-        title: "Back up saves"
-        detail: page.detail("backup", "Copy every title's saves into a dated archive")
-        CafeButton {
-            text: "Back up"
-            enabled: !page.locked
-            onClicked: NandStore.backupSaves()
+        SettingRow {
+            visible: NandStore.staleBundle.length > 0
+            title: "Outdated bundle"
+            detail: NandStore.staleBundle
+            CafeButton {
+                readonly property string game: (NandStore.staleBundle.match(/\/(00050000[0-9a-fA-F]{8})\//) || [])[1] || ""
+                text: game ? "Rebuild game" : "Rebuild system"
+                enabled: !page.locked && (game ? !NandStore.importBlocked : !NandStore.buildBlocked)
+                onClicked: game ? NandStore.rebuildTitle(game, "") : NandStore.build()
+            }
         }
-    }
-    SettingRow {
-        title: "Backups"
-        detail: NandStore.backups
-        CafeButton { text: "Show in files"; onClicked: NandStore.showBackups() }
-    }
+        SettingRow {
+            title: "Titles"
+            detail: NandStore.titles + (NandStore.titles === 1 ? " system title" : " system titles") + " installed in the NAND"
+        }
+        SettingRow {
+            visible: NandStore.exists || NandStore.lastJob === "reset"
+            title: "Reset"
+            detail: page.confirming ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
+                  : page.detail("reset", "Keep the current NAND as a backup and start again from your dump")
+            Row {
+                spacing: Theme.s2
+                CafeButton {
+                    visible: page.confirming
+                    text: "Back up and reset"
+                    danger: true
+                    enabled: resetButton.enabled
+                    onClicked: {
+                        page.endReset()
+                        NandStore.reset()
+                    }
+                }
+                // It takes the place and the focus of the button that asked, so that pressing twice changes nothing.
+                CafeButton {
+                    id: keepButton
+                    visible: page.confirming
+                    width: Math.max(implicitWidth, resetButton.implicitWidth)
+                    text: "Cancel"
+                    onClicked: page.endReset()
+                }
+                CafeButton {
+                    id: resetButton
+                    visible: !page.confirming
+                    text: "Reset…"
+                    danger: true
+                    enabled: !page.locked && NandStore.exists && NandStore.missingTools.length === 0
+                    onClicked: {
+                        page.confirming = true
+                        keepButton.forceActiveFocus(Qt.TabFocusReason)
+                    }
+                }
+            }
+        }
+        Text {
+            visible: NandStore.missingTools.length > 0
+            width: parent.width
+            topPadding: Theme.s4
+            text: "Creating and resetting are unavailable: " + NandStore.missingTools + "."
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+            wrapMode: Text.WordWrap
+        }
 
-    SettingGroup { text: "Console dump" }
-    SettingRow {
-        title: "Dump folder"
-        detail: [NandStore.dumpStatus, NandStore.hasDump || NandStore.dumpWrong ? NandStore.dumps : ""].filter(text => text).join("\n")
-        Row {
-            spacing: Theme.s2
+        SettingGroup { text: "Games" }
+        SettingRow {
+            title: "Add a game"
+            detail: page.detail("import", NandStore.importBlocked
+                    || "Choose a decrypted game, update or DLC dump (code, content and meta), or drop its folder on the window")
+            Row {
+                spacing: Theme.s2
+                CafeButton {
+                    visible: NandStore.job === "import" && NandStore.progressHidden
+                    text: "Show progress"
+                    onClicked: NandStore.showProgress()
+                }
+                CafeButton {
+                    text: NandStore.job === "import" ? "Cancel" : "Add game…"
+                    enabled: NandStore.job === "import" || (!page.locked && NandStore.importBlocked.length === 0)
+                    onClicked: NandStore.job === "import" ? NandStore.cancel() : chooser.open()
+                }
+            }
+        }
+        FolderDialog {
+            id: chooser
+            title: "Choose a decrypted game dump"
+            onAccepted: NandStore.importTitle(selectedFolder.toString())
+        }
+
+        SettingGroup { text: "Saves" }
+        SettingRow {
+            title: "Back up saves"
+            detail: page.detail("backup", "Copy every title's saves into a dated archive")
+            CafeButton {
+                text: "Back up"
+                enabled: !page.locked
+                onClicked: NandStore.backupSaves()
+            }
+        }
+        SettingRow {
+            title: "Backups"
+            detail: NandStore.backups
+            CafeButton { text: "Show in files"; onClicked: NandStore.showBackups() }
+        }
+
+        SettingGroup { text: "Console dump" }
+        SettingRow {
+            title: "Dump folder"
+            detail: [NandStore.dumpStatus, NandStore.hasDump || NandStore.dumpWrong ? NandStore.dumps : ""].filter(text => text).join("\n")
+            Row {
+                spacing: Theme.s2
+                CafeButton {
+                    text: "Choose…"
+                    enabled: !page.locked
+                    onClicked: dumpChooser.open()
+                }
+                CafeButton {
+                    text: "Show in files"
+                    quiet: true
+                    enabled: !page.locked
+                    onClicked: NandStore.showDumps()
+                }
+                CafeButton {
+                    text: "Recheck"
+                    quiet: true
+                    enabled: !page.locked
+                    onClicked: NandStore.recheck()
+                }
+            }
+        }
+        SettingRow {
+            title: "Firmware"
+            detail: [NandStore.firmwareStatus, NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
             CafeButton {
                 text: "Choose…"
                 enabled: !page.locked
-                onClicked: dumpChooser.open()
-            }
-            CafeButton {
-                text: "Show in files"
-                quiet: true
-                enabled: !page.locked
-                onClicked: NandStore.showDumps()
-            }
-            CafeButton {
-                text: "Recheck"
-                quiet: true
-                enabled: !page.locked
-                onClicked: NandStore.recheck()
+                onClicked: fwChooser.open()
             }
         }
-    }
-    SettingRow {
-        title: "Firmware"
-        detail: [NandStore.firmwareStatus, NandStore.hasFirmware || NandStore.firmwareWrong ? NandStore.firmware : ""].filter(text => text).join("\n")
-        CafeButton {
-            text: "Choose…"
-            enabled: !page.locked
-            onClicked: fwChooser.open()
+        FolderDialog {
+            id: dumpChooser
+            title: "Choose your Wii U console dump folder"
+            onAccepted: NandStore.setDumpPath(selectedFolder.toString())
         }
-    }
-    FolderDialog {
-        id: dumpChooser
-        title: "Choose your Wii U console dump folder"
-        onAccepted: NandStore.setDumpPath(selectedFolder.toString())
-    }
-    FileDialog {
-        id: fwChooser
-        title: "Choose the decrypted firmware body"
-        nameFilters: ["Firmware body (fw-body.bin *.bin)", "All files (*)"]
-        onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
-    }
-    SettingRow {
-        title: "Console address"
-        detail: "Leave empty to find the console on your network"
-        enabled: NandStore.pullBlocked.length === 0
-        CafeTextField {
-            width: 210
-            Accessible.name: "Console address"
-            placeholderText: "Automatic"
-            text: Preferences.values.consoleAddress
-            onTextEdited: Preferences.set("consoleAddress", text)
+        FileDialog {
+            id: fwChooser
+            title: "Choose the decrypted firmware body"
+            nameFilters: ["Firmware body (fw-body.bin *.bin)", "All files (*)"]
+            onAccepted: NandStore.setFirmwarePath(selectedFile.toString())
         }
-    }
-    SettingRow {
-        title: "Pull from console"
-        detail: page.detail("pull", NandStore.pullBlocked || "Copy the system files from a Wii U running the console agent")
-        CafeButton {
-            text: NandStore.job === "pull" ? "Cancel" : "Pull"
-            enabled: NandStore.job === "pull" || (!page.locked && NandStore.pullBlocked.length === 0)
-            onClicked: NandStore.job === "pull" ? NandStore.cancel() : NandStore.pull(Preferences.values.consoleAddress)
-        }
-    }
-    SettingRow {
-        title: "HOME Menu and system apps"
-        detail: page.detail("build", (NandStore.systemTotal > 0 ? NandStore.systemBuilt + " of " + NandStore.systemTotal + " built. " : "")
-                + (NandStore.systemUnavailable ? "Not in your dump: " + NandStore.systemUnavailable + ". " : "")
-                + (NandStore.buildBlocked ? NandStore.buildBlocked + "." : "Games run without them. This takes a while."))
-        Row {
-            spacing: Theme.s2
-            CafeButton {
-                visible: NandStore.job === "build" && NandStore.progressHidden
-                text: "Show progress"
-                onClicked: NandStore.showProgress()
+        SettingRow {
+            title: "Console address"
+            detail: "Leave empty to find the console on your network"
+            enabled: NandStore.pullBlocked.length === 0
+            CafeTextField {
+                width: 210
+                Accessible.name: "Console address"
+                placeholderText: "Automatic"
+                text: Preferences.values.consoleAddress
+                onTextEdited: Preferences.set("consoleAddress", text)
             }
+        }
+        SettingRow {
+            title: "Pull from console"
+            detail: page.detail("pull", NandStore.pullBlocked || "Copy the system files from a Wii U running the console agent")
             CafeButton {
-                text: NandStore.job === "build" ? "Cancel" : NandStore.systemBuilt === 0 ? "Build"
-                    : NandStore.systemBuilt < NandStore.systemTotal ? "Resume" : "Rebuild"
-                enabled: NandStore.job === "build" || (!page.locked && NandStore.buildBlocked.length === 0)
-                onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
+                text: NandStore.job === "pull" ? "Cancel" : "Pull"
+                enabled: NandStore.job === "pull" || (!page.locked && NandStore.pullBlocked.length === 0)
+                onClicked: NandStore.job === "pull" ? NandStore.cancel() : NandStore.pull(Preferences.values.consoleAddress)
+            }
+        }
+        SettingRow {
+            title: "HOME Menu and system apps"
+            detail: page.detail("build", (NandStore.systemTotal > 0 ? NandStore.systemBuilt + " of " + NandStore.systemTotal + " built. " : "")
+                    + (NandStore.systemUnavailable ? "Not in your dump: " + NandStore.systemUnavailable + ". " : "")
+                    + (NandStore.buildBlocked ? NandStore.buildBlocked + "." : "Games run without them. This takes a while."))
+            Row {
+                spacing: Theme.s2
+                CafeButton {
+                    visible: NandStore.job === "build" && NandStore.progressHidden
+                    text: "Show progress"
+                    onClicked: NandStore.showProgress()
+                }
+                CafeButton {
+                    text: NandStore.job === "build" ? "Cancel" : NandStore.systemBuilt === 0 ? "Build"
+                        : NandStore.systemBuilt < NandStore.systemTotal ? "Resume" : "Rebuild"
+                    enabled: NandStore.job === "build" || (!page.locked && NandStore.buildBlocked.length === 0)
+                    onClicked: NandStore.job === "build" ? NandStore.cancel() : NandStore.build()
+                }
             }
         }
     }

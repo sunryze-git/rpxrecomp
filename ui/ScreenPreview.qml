@@ -30,7 +30,7 @@ Item {
         anchors.topMargin: Theme.s3
         anchors.bottomMargin: Theme.s1
         radius: Theme.rControl
-        color: Theme.surfaceSubtle
+        color: Theme.raised2
         border.color: Theme.hairline
 
         Column {

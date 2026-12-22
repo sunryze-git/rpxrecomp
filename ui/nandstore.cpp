@@ -350,9 +350,9 @@ QString NandStore::partsBlocked(const QStringList &parts) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
     if (!dump_builds)
         return QFileInfo(dumps + "/storage_mlc01/sys/title").isDir()
-            ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it on the NAND page"
-            : QString("Choose your console dump on the NAND page");
-    if (parts.contains("iosu") && !firmware_ready) return "Choose your console's decrypted firmware on the NAND page";
+            ? QString("Copy system/") + root_program + " from your console into the dump, then recheck it on the Storage page"
+            : QString("Choose your console dump on the Storage page");
+    if (parts.contains("iosu") && !firmware_ready) return "Choose your console's decrypted firmware on the Storage page";
     return {};
 }
 

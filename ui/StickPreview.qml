@@ -14,7 +14,7 @@ Item {
         anchors.topMargin: Theme.s3
         anchors.bottomMargin: Theme.s1
         radius: Theme.rControl
-        color: Theme.surfaceSubtle
+        color: Theme.raised2
         border.color: Theme.hairline
 
         Column {
@@ -51,7 +51,7 @@ Item {
                 width: parent.width * preview.deadzone
                 height: width
                 radius: width / 2
-                color: Theme.selected
+                color: Theme.hairline
                 border.color: Theme.controlEdge
             }
             Rectangle {

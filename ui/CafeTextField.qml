@@ -15,8 +15,8 @@ TextField {
     font.pixelSize: Theme.tBody
     verticalAlignment: TextInput.AlignVCenter
     background: Rectangle {
-        color: Theme.raised2
-        radius: Theme.rSmall
+        color: Theme.bg
+        radius: Theme.rControl
         border.color: field.activeFocus ? Theme.accent : Theme.controlEdge
         FocusRing { visible: field.activeFocus }
     }

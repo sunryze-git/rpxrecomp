@@ -8,28 +8,31 @@ Item {
     // The user picks a segment. The owner moves currentIndex, so it can stay bound to a preference.
     signal activated(int index)
     implicitHeight: Theme.controlHeight
-    implicitWidth: row.implicitWidth + 2 * Theme.s1
+    implicitWidth: row.implicitWidth + 2 * 3
     activeFocusOnTab: true
     Accessible.role: Accessible.Grouping
     Accessible.name: label
     Accessible.description: model[currentIndex] ?? ""
-    Keys.onLeftPressed: activated(Math.max(0, currentIndex - 1))
+    Keys.onLeftPressed: event => {
+        event.accepted = currentIndex > 0
+        if (event.accepted) activated(currentIndex - 1)
+    }
     Keys.onRightPressed: activated(Math.min(model.length - 1, currentIndex + 1))
 
     Rectangle {
         id: track
         anchors.fill: parent
         radius: Theme.rControl
-        color: Theme.raised2
-        border.color: Theme.hairline
+        color: "transparent"
+        border.color: Theme.controlBorder
         FocusRing { visible: control.activeFocus }
     }
     Rectangle {
         readonly property Item target: repeater.count > control.currentIndex ? repeater.itemAt(control.currentIndex) : null
-        y: Theme.s1
-        height: parent.height - 2 * Theme.s1
-        radius: Math.max(0, Theme.rControl - Theme.s1)
-        color: Theme.selected
+        y: 3
+        height: parent.height - 2 * 3
+        radius: Math.max(0, Theme.rControl - 3)
+        color: Theme.accentSoft
         x: target ? row.x + target.x : 0
         width: target ? target.width : 0
         Behavior on x { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
@@ -37,9 +40,9 @@ Item {
     }
     Row {
         id: row
-        x: Theme.s1
-        y: Theme.s1
-        height: parent.height - 2 * Theme.s1
+        x: 3
+        // The full height, so that the labels stand on whole pixels at any scale.
+        height: parent.height
         Repeater {
             id: repeater
             model: control.model
@@ -58,7 +61,7 @@ Item {
                     text: parent.modelData
                     font.pixelSize: Theme.tBody
                     font.weight: control.currentIndex === parent.index ? Font.DemiBold : Font.Medium
-                    color: control.currentIndex === parent.index ? Theme.ink : Theme.muted
+                    color: control.currentIndex === parent.index ? Theme.accentText : Theme.muted
                 }
                 TapHandler { onTapped: { control.activated(parent.index); control.forceActiveFocus() } }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }

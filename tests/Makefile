@@ -327,7 +327,9 @@ check: $(BUILD)/latte_tcl_test $(BUILD)/latte_test $(BUILD)/nand_test $(BUILD)/m
 	QT_QPA_PLATFORM=offscreen $(BUILD)/session_test
 	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/window_test $(BUILD)/qml
 	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
+	QT_SCALE_FACTOR=1.25 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
 	QT_SCALE_FACTOR=1.5 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
+	QT_SCALE_FACTOR=2 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/label_test $(BUILD)/qml
 	QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(BUILD)/guestview_test
 	$(BUILD)/nandstore_test
 	$(BUILD)/consolestore_test

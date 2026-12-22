@@ -251,12 +251,11 @@ extern "C" int cafe_ui_run(const CafeUiHost *host) {
     app.installEventFilter(&watcher);
     bool fullscreen = false; // whether the window was last asked to fill the screen
     QQuickStyle::setStyle("Basic");
-    // The menu's faces come with the library, so a machine without them looks the same.
-    for (const char *face : {"FiraSans", "IBMPlexSans"})
-        for (const char *weight : {"Regular", "Medium", "SemiBold"})
-            if (QFontDatabase::addApplicationFont(QString(":/fonts/%1-%2.ttf").arg(face, weight)) < 0)
-                std::fprintf(stderr, "cafe: cannot load %s %s\n", face, weight);
-    app.setFont(QFont(Preferences::fontFamily(Preferences::saved("theme").toInt())));
+    // The interface's typeface comes with the library, so a machine without it looks the same.
+    for (const char *weight : {"Regular", "Medium", "SemiBold"})
+        if (QFontDatabase::addApplicationFont(QString(":/fonts/Inter-%1.ttf").arg(weight)) < 0)
+            std::fprintf(stderr, "cafe: cannot load Inter %s\n", weight);
+    app.setFont(QFont("Inter"));
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 
     QVulkanInstance instance;

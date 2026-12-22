@@ -23,17 +23,15 @@ qt_add_qml_module(cafe
     NO_PLUGIN
     OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Cafe/Ui
     QML_FILES
-        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Glass.qml FocusRing.qml CafeScrollBar.qml
-        Theme.qml CafeButton.qml ControlLabel.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
+        Main.qml GamePad.qml Shell.qml Library.qml Mods.qml Nand.qml Settings.qml ScrollPage.qml Logs.qml Sidebar.qml GameSettings.qml PageHeader.qml FocusRing.qml CafeScrollBar.qml
+        Theme.qml CafeButton.qml CafeDialog.qml ControlLabel.qml Icon.qml NavItem.qml Notice.qml SessionBar.qml Tabs.qml TitleCover.qml CafeSwitch.qml CafeSlider.qml CafeTextField.qml Segmented.qml SettingRow.qml SettingGroup.qml
         ValueSlider.qml NumberField.qml ResetRow.qml RestartRow.qml KeyBinder.qml DisplaySettings.qml GraphicsSettings.qml AudioSettings.qml
         ControlsSettings.qml PerformanceOverlay.qml CompilePopup.qml SetupGuide.qml
-        AppearanceSettings.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
+        AppearanceSettings.qml AccentPicker.qml ConsoleSettings.qml AdvancedSettings.qml Picker.qml
         ScreenPreview.qml StickPreview.qml
     SOURCES guestview.h session.h titles.h preferences.h remote.h logs.h nandstore.h modstore.h consolestore.h shadercache.h buildprogress.h)
 qt_add_resources(cafe fonts PREFIX /fonts BASE fonts FILES
-    fonts/FiraSans-Regular.ttf fonts/FiraSans-Medium.ttf fonts/FiraSans-SemiBold.ttf
-    fonts/IBMPlexSans-Regular.ttf fonts/IBMPlexSans-Medium.ttf fonts/IBMPlexSans-SemiBold.ttf)
-qt_add_resources(cafe images PREFIX /images BASE images FILES images/frostline.png)
+    fonts/Inter-Regular.ttf fonts/Inter-Medium.ttf fonts/Inter-SemiBold.ttf)
 target_link_libraries(cafe PRIVATE PkgConfig::Runtime m pthread Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2 Vulkan::Vulkan)
 
 # Guest bundles resolve runtime calls against the executable.

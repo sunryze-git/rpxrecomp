@@ -1,23 +1,43 @@
 import QtQuick
 import Cafe.Ui
 
-// The manager: a top bar with the sections, and the current section below it.
+// Cafe itself: the sidebar with the pages, and the current page beside it.
 Item {
     id: shell
     readonly property bool narrow: width < 900
-    readonly property int gutter: narrow ? Theme.s5 : Theme.s6
     // The panel becomes visible on the first frame of its fade-in.
-    onVisibleChanged: if (visible && running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
+    onVisibleChanged: if (visible && running) focusResume()
     // It stays visible when the menu opens again while it fades out.
     onActiveFocusChanged: if (activeFocus) Qt.callLater(focusIfEmpty)
+    // Controls come and go with the running game, a build or a restart. When the focused one goes, focus stays in Cafe.
+    Connections {
+        target: shell.Window.window
+        function onActiveFocusItemChanged() { Qt.callLater(shell.recoverFocus) }
+    }
+    // A hidden control keeps the focus, without a change to hear of.
+    onRunningChanged: Qt.callLater(recoverFocus)
+    onBackgroundBuildChanged: Qt.callLater(recoverFocus)
+    onRestartNeededChanged: Qt.callLater(recoverFocus)
+    function recoverFocus() {
+        const window = shell.Window.window
+        if (!visible || !window?.active) return
+        const item = window.activeFocusItem
+        // A page's loader takes the focus of what it held.
+        if (!item || item === window.contentItem || !item.visible || (inPage(item) && !item.activeFocusOnTab)) focusHome()
+    }
     function focusIfEmpty() {
         if (!activeFocus || !visible) return
-        if (running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
-        else focusTab()
+        if (running) focusResume()
+        else focusHome()
     }
 
+    // Library, a game's settings, Storage, Settings and Logs. Older versions had their Mods page second, and a
+    // restart into this one passes the number on.
+    readonly property int libraryPage: 0
+    readonly property int gamePage: 1
+    readonly property int storagePage: 2
+    readonly property int logsPage: 4
     property alias page: nav.current
-    property string modFilterTitleId: ""
     property bool running: false
     property bool starting: false
     property string runningTitle
@@ -32,9 +52,21 @@ Item {
     signal quit
     signal notice(string message)
 
+    TitleLibrary { id: titles }
+    // What the library has on a title. totalCount's signal follows every change of the list.
+    function lookUp(id) { return titles.totalCount > 0 && id.length > 0 ? titles.find(id) : ({}) }
+    readonly property var runningEntry: lookUp(runningId)
+    readonly property string runningName: runningTitle || runningEntry.name || "the running game"
+    readonly property bool selectedListed: !!lookUp(selectedId).titleId
+
     QtObject {
         id: nav
-        property int current: Preferences.restored.tab ?? 0
+        property int current: {
+            const page = Math.max(0, Math.min(shell.logsPage, Preferences.restored.tab ?? 0))
+            const title = Preferences.restored.title ?? ""
+            const entry = page === shell.gamePage ? shell.lookUp(title) : {}
+            return page === shell.gamePage && (!entry.titleId || entry.standalone) ? shell.libraryPage : page
+        }
         onCurrentChanged: shell.savePlace()
     }
     // The title the Library selects when it opens, and the one it last selected.
@@ -43,273 +75,103 @@ Item {
     // Opens the Library with this title selected.
     function showTitle(titleId) {
         selectedId = titleId
-        if (nav.current === 0) pages.item?.select(titleId)
-        else nav.current = 0
+        if (nav.current === libraryPage) pages.item?.select(titleId)
+        else nav.current = libraryPage
     }
     onSelectedIdChanged: savePlace()
+    // A game can go while its settings are open, as when the storage is reset.
+    onSelectedListedChanged: if (nav.current === gamePage && !selectedListed) {
+        const focused = Window.window?.activeFocusItem
+        nav.current = libraryPage
+        if (focused && !Window.window.activeFocusItem?.visible) focusHome()
+    }
 
-    // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
-    // tabs and then closes the menu, and L and R change tabs.
+    // Controller and keyboard navigation: up and down walk the sidebar and the page's controls, right enters
+    // the page, left and B step back to the sidebar and then close the menu, and L and R change pages.
     function inPage(item) {
         for (let parent = item; parent; parent = parent.parent)
             if (parent === pages) return true
         return false
     }
-    function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
-    // After a compile: on Play when the Library can start the title, else on the tab.
+    function focusTab() { sidebar.focusPage() }
+    // Where work goes on: the selected title, or the sidebar.
+    function focusHome() {
+        if (nav.current === libraryPage ? !pages.item?.focusFirst() : nav.current !== gamePage || !pages.item?.focusPlay()) focusTab()
+    }
+    // The running game's Resume, wherever this page has it. The Library selects that game.
+    function focusResume() {
+        if (nav.current === libraryPage) pages.item?.select(runningId)
+        if (showSession) pages.item?.pageHeader.session?.focusResume()
+        else pages.item?.focusPlay()
+    }
+    // After a compile or an error: on Play when the page can start the title, else on the sidebar.
     function focusResult() {
-        if (nav.current !== 0 || !pages.item?.focusPlay()) focusTab()
+        if (!pages.item?.focusPlay?.()) focusTab()
     }
-    readonly property int dockHeight: visible && nav.current === 0 ? pages.item?.shownDockHeight ?? 0 : 0
+    // The running game's own settings have Stop and Resume. The other pages show them under their name.
+    readonly property bool showSession: running && !(nav.current === gamePage && selectedId === runningId)
+    readonly property int dockHeight: visible && nav.current === libraryPage ? pages.item?.shownDockHeight ?? 0 : 0
+    readonly property int contentX: visible ? sidebar.width : 0
     // Whether the Library already says how the last command ended.
-    function showsResult() { return visible && nav.current === 0 && pages.item?.dockStatusMessage === NandStore.result }
-    function openLogs() {
-        nav.current = 4
+    function showsResult() { return visible && nav.current === libraryPage && pages.item?.dockStatusMessage === NandStore.result }
+    function open(page) {
+        nav.current = page
         focusTab()
     }
-    function openNand() {
-        nav.current = 2
-        focusTab()
+    function openLogs() { open(logsPage) }
+    function openStorage() { open(storagePage) }
+    function openGame(titleId) {
+        selectedId = titleId
+        nav.current = gamePage
+        pages.item?.focusFirst()
+    }
+    function closeGame() {
+        nav.current = libraryPage
+        if (!pages.item?.focusSettings()) focusHome()
+    }
+    function enterPage() {
+        if (pages.item?.focusFirst?.()) return
+        const next = pages.item?.nextItemInFocusChain(true)
+        if (next && inPage(next)) next.forceActiveFocus(Qt.TabFocusReason)
     }
     function step(forward) {
-        const current = Window.window.activeFocusItem
-        const entering = !(current && inPage(current))
-        // A page that is one control, like the log, takes the focus itself.
-        if (entering && forward && pages.item?.activeFocusOnTab) {
-            pages.item.forceActiveFocus(Qt.TabFocusReason)
-            return
-        }
-        const from = entering ? pages.item : current
-        const next = from?.nextItemInFocusChain(forward)
+        const next = Window.window.activeFocusItem?.nextItemInFocusChain(forward)
         if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
         else if (!forward) focusTab()
     }
-    function switchTab(by) {
-        nav.current = Math.max(0, Math.min(tabItems.count - 1, nav.current + by))
-        focusTab()
-    }
     Keys.onPressed: event => {
         event.accepted = true
-        if (event.key === Qt.Key_Down) step(true)
-        else if (event.key === Qt.Key_Up) step(false)
-        else if (event.key === Qt.Key_PageUp) switchTab(-1)
-        else if (event.key === Qt.Key_PageDown) switchTab(1)
-        else if (event.key === Qt.Key_Back) {
-            const current = Window.window.activeFocusItem
-            if (current && inPage(current)) focusTab()
+        const inside = inPage(Window.window.activeFocusItem)
+        if (event.key === Qt.Key_Down && inside) step(true)
+        else if (event.key === Qt.Key_Up && inside) step(false)
+        else if (event.key === Qt.Key_Left && inside) focusTab()
+        else if (event.key === Qt.Key_PageUp) sidebar.pick(sidebar.currentRow - 1)
+        else if (event.key === Qt.Key_PageDown) sidebar.pick(sidebar.currentRow + 1)
+        else if (event.key === Qt.Key_Back || event.key === Qt.Key_Escape) {
+            if (nav.current === gamePage && inside) closeGame()
+            else if (inside) focusTab()
             else if (running) resume()
         } else event.accepted = false
     }
 
-    Item {
-        id: bar
-        width: parent.width
-        height: shell.height < 600 ? 60 : 68
-
-        ControlLabel {
-            id: brand
-            x: shell.gutter
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Cafe"
-            color: Theme.ink
-            font.pixelSize: Theme.tTitle
-            font.weight: Font.DemiBold
-        }
-
-        Rectangle {
-            id: brandDivider
-            x: brand.x + brand.width + (shell.narrow ? Theme.s3 : Theme.s4)
-            anchors.verticalCenter: parent.verticalCenter
-            width: 1
-            height: 20
-            color: Theme.hairlineStrong
-        }
-
-        Row {
-            id: tabs
-            readonly property int tabPad: shell.narrow ? Theme.s3 : Theme.s4
-            x: brandDivider.x + brandDivider.width + (shell.narrow ? Theme.s2 : Theme.s3)
-            height: parent.height
-            Repeater {
-                id: tabItems
-                model: ["Library", "Mods", "NAND", "Settings", "Logs"]
-                delegate: Item {
-                    id: tab
-                    required property string modelData
-                    required property int index
-                    readonly property bool selected: nav.current === index
-                    width: label.implicitWidth + 2 * tabs.tabPad
-                    height: tabs.height
-                    // Selection changes before focus moves to the new tab.
-                    activeFocusOnTab: selected || activeFocus
-                    Keys.onReturnPressed: shell.step(true)
-                    Keys.onEnterPressed: shell.step(true)
-                    Keys.onSpacePressed: shell.step(true)
-                    Keys.onDownPressed: shell.step(true)
-                    Keys.onLeftPressed: shell.switchTab(-1)
-                    Keys.onRightPressed: {
-                        if (index + 1 < tabItems.count) shell.switchTab(1)
-                        else (shell.running ? resumeButton : progressButton.visible ? progressButton : restartButton.visible ? restartButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
-                    }
-                    Accessible.role: Accessible.PageTab
-                    Accessible.name: modelData
-                    Accessible.selected: selected
-                    Accessible.onPressAction: nav.current = index
-
-                    ControlLabel {
-                        id: label
-                        anchors.centerIn: parent
-                        text: tab.modelData
-                        color: tab.selected || hover.hovered ? Theme.ink : Theme.muted
-                        font.pixelSize: Theme.tLabel
-                        font.weight: tab.selected ? Font.DemiBold : Font.Medium
-                    }
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - Theme.s2
-                        height: 34
-                        radius: Theme.rControl
-                        color: hover.hovered ? Theme.hovered : "transparent"
-                        z: -1
-                        FocusRing { visible: tab.activeFocus }
-                    }
-                    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: { nav.current = tab.index; tab.forceActiveFocus() } }
-                }
-            }
-        }
-
-        Rectangle {
-            readonly property Item target: tabItems.count > nav.current ? tabItems.itemAt(nav.current) : null
-            y: bar.height - 2
-            height: 2
-            radius: 1
-            color: Theme.accent
-            // Keep the underline quiet while the concentric FocusRing marks the same tab.
-            opacity: target && target.activeFocus && !Preferences.pointerInput ? 0.35 : 1
-            x: target ? tabs.x + target.x + tabs.tabPad : 0
-            width: target ? target.width - 2 * tabs.tabPad : 0
-            Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
-            Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
-            Behavior on opacity { NumberAnimation { duration: 140 } }
-        }
-
-        Row {
-            anchors.right: actions.left
-            anchors.rightMargin: Theme.s4
-            height: parent.height
-            spacing: Theme.s2
-            visible: !shell.backgroundBuild && statusText.width >= Math.min(64, statusText.implicitWidth)
-            Rectangle {
-                visible: !shell.running
-                anchors.verticalCenter: parent.verticalCenter
-                width: 8
-                height: 8
-                radius: 4
-                Accessible.ignored: true
-                color: shell.restartNeeded ? Theme.accent
-                     : NandStore.complete ? Theme.good : Theme.danger
-            }
-            ControlLabel {
-                id: statusText
-                anchors.verticalCenter: parent.verticalCenter
-                width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
-                elide: Text.ElideRight
-                text: shell.running ? shell.runningTitle || "Running"
-                    : shell.restartNeeded ? NandStore.restartNeeded ? "Cafe was updated" : "Restart to apply settings"
-                    : NandStore.complete ? "Storage ready" : NandStore.exists ? "Storage incomplete" : "Not set up"
-                color: Theme.muted
-                font.pixelSize: Theme.tBody
-            }
-        }
-        Row {
-            id: actions
-            anchors.right: parent.right
-            anchors.rightMargin: shell.gutter
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Theme.s2
-
-            CafeButton {
-                id: resumeButton
-                Keys.onLeftPressed: shell.focusTab()
-                KeyNavigation.right: stopButton
-                visible: shell.running
-                text: "Resume"
-                primary: true
-                onClicked: shell.resume()
-            }
-            CafeButton {
-                id: stopButton
-                visible: shell.running
-                KeyNavigation.right: quitButton
-                text: shell.narrow ? "Stop" : "Stop game"
-                Accessible.name: "Stop game"
-                danger: true
-                quiet: true
-                onClicked: shell.stop()
-            }
-            CafeButton {
-                id: progressButton
-                visible: shell.backgroundBuild && !shell.running
-                Keys.onLeftPressed: shell.focusTab()
-                KeyNavigation.right: restartButton.visible ? restartButton : quitButton
-                text: NandStore.progressIndeterminate ? "Compiling…" : "Compiling " + NandStore.progressPercent + "%"
-                onClicked: NandStore.showProgress()
-            }
-            CafeButton {
-                id: restartButton
-                visible: shell.restartNeeded && !shell.running && !shell.starting
-                Keys.onLeftPressed: {
-                    if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
-                    else shell.focusTab()
-                }
-                KeyNavigation.right: quitButton
-                text: "Restart"
-                primary: true
-                onClicked: Preferences.restart()
-            }
-            Item {
-                visible: shell.running
-                width: 2 * Theme.s2 + 1
-                height: parent.height
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: 1
-                    height: 20
-                    color: Theme.hairlineStrong
-                }
-            }
-            CafeButton {
-                id: quitButton
-                Keys.onLeftPressed: {
-                    if (shell.running) stopButton.forceActiveFocus(Qt.BacktabFocusReason)
-                    else if (restartButton.visible) restartButton.forceActiveFocus(Qt.BacktabFocusReason)
-                    else if (progressButton.visible) progressButton.forceActiveFocus(Qt.BacktabFocusReason)
-                    else shell.focusTab()
-                }
-                text: shell.narrow ? "Quit" : "Quit Cafe"
-                Accessible.name: "Quit Cafe"
-                quiet: true
-                subtle: true
-                onClicked: shell.quit()
-            }
-        }
-
-        Rectangle {
-            anchors.bottom: parent.bottom
-            width: parent.width
-            height: 1
-            color: Theme.hairline
-        }
+    Sidebar {
+        id: sidebar
+        width: shell.narrow ? 166 : 204
+        height: parent.height
+        current: nav.current
+        showBuild: shell.backgroundBuild && !shell.running
+        showRestart: shell.restartNeeded && !shell.running && !shell.starting
+        onPicked: page => nav.current = page
+        onEntered: shell.enterPage()
+        onQuit: shell.quit()
     }
 
     Loader {
         id: pages
-        y: bar.height
-        width: parent.width
-        height: parent.height - bar.height
-        sourceComponent: [library, modsPage, nandPage, settingsPage, logsPage][nav.current]
+        x: sidebar.width
+        width: parent.width - sidebar.width
+        height: parent.height
+        sourceComponent: [library, gamePageView, storagePageView, settingsPageView, logsPageView][nav.current]
         onLoaded: { item.opacity = 0; fade.restart() }
         NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
     }
@@ -321,29 +183,41 @@ Item {
                 ModStore.clearRebuildNeeded(NandStore.rebuildingId)
         }
     }
+    // A mod goes to the selected game unless it names another, and the settings of the game it changes open.
+    function addMods(urls) {
+        const before = ModStore.modsForTitle("").map(mod => mod.id)
+        let skipped = 0
+        for (const url of urls) {
+            if (!ModStore.isModFolder(url)) skipped += 1
+            else ModStore.importMod(url, selectedId)
+        }
+        const ids = ModStore.modsForTitle("").filter(mod => !before.includes(mod.id)).flatMap(mod => mod.titleIds)
+        const id = ids.length === 0 || ids.includes(selectedId) ? selectedId : ids.find(id => lookUp(id).titleId) ?? ""
+        if (id.length > 0 && lookUp(id).titleId && !lookUp(id).standalone) openGame(id)
+        else notice(ModStore.succeeded ? ModStore.status + ", for a game that is not in the library" : ModStore.status)
+        if (skipped > 0) notice("Skipped folders that are not mods")
+    }
     DropArea {
         id: dropArea
         anchors.fill: parent
-        enabled: !shell.running && !shell.starting && !NandStore.busy
+        readonly property string blocked: shell.running || shell.starting ? "Stop " + shell.runningName + " to add games or mods"
+                                        : NandStore.busy ? "You can add games or mods when the current task finishes" : ""
         onDropped: drop => {
             if (!drop.hasUrls || drop.urls.length === 0) return
+            if (blocked) {
+                drop.accepted = false
+                shell.notice(blocked)
+                return
+            }
             const urls = []
             for (let i = 0; i < drop.urls.length; ++i) urls.push(drop.urls[i].toString())
-            const mod = ModStore.isModFolder(urls[0])
-            nav.current = mod ? 1 : 2
-            shell.focusTab()
-            if (mod) {
-                let imported = 0
-                for (const url of urls) {
-                    if (!ModStore.isModFolder(url)) continue
-                    ModStore.importMod(url, shell.modFilterTitleId)
-                    imported += 1
-                }
-                if (imported < urls.length) shell.notice("Skipped non-mod folders")
-            } else {
-                NandStore.importTitle(urls[0])
-                if (urls.length > 1) shell.notice("Importing first folder (1 game at a time)")
+            if (ModStore.isModFolder(urls[0])) {
+                shell.addMods(urls)
+                return
             }
+            shell.openStorage()
+            NandStore.importTitle(urls[0])
+            if (urls.length > 1) shell.notice("Importing first folder (1 game at a time)")
         }
     }
     Rectangle {
@@ -356,14 +230,20 @@ Item {
             width: Math.min(360, parent.width - 2 * Theme.s6)
             height: 96
             radius: Theme.rTile
-            color: Theme.surfaceSubtle
-            border.color: Theme.accent
+            color: Theme.raised
+            border.color: dropArea.blocked ? Theme.hairlineStrong : Theme.accent
             border.width: 2
             Text {
                 anchors.centerIn: parent
-                text: "Drop game or mod folder"
+                width: parent.width - 2 * Theme.s4
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                text: dropArea.blocked || "Drop game or mod folder"
                 color: Theme.ink
-                font.pixelSize: Theme.tLabel
+                font.pixelSize: Theme.tTitle
                 font.weight: Font.DemiBold
             }
         }
@@ -371,6 +251,7 @@ Item {
     Component {
         id: library
         Library {
+            host: shell
             initialId: shell.selectedId
             // The page selects its first title before it reads initialId. A filter that matches nothing
             // keeps the last selection.
@@ -383,23 +264,29 @@ Item {
             onLaunch: (id, name) => shell.launch(id, name)
             onSwitchTitle: (id, name) => shell.switchTitle(id, name)
             onResume: shell.resume()
-            onOpenNand: shell.openNand()
-            onOpenMods: id => {
-                shell.modFilterTitleId = id
-                nav.current = 1
-                shell.focusTab()
-            }
+            onOpenStorage: shell.openStorage()
+            onOpenGame: id => shell.openGame(id)
         }
     }
     Component {
-        id: modsPage
-        Mods {
-            running: shell.running || shell.starting
-            filterTitleId: shell.modFilterTitleId
-            onFilterTitleIdChanged: shell.modFilterTitleId = filterTitleId
+        id: gamePageView
+        GameSettings {
+            host: shell
+            titleId: shell.selectedId
+            entry: shell.lookUp(shell.selectedId)
+            running: shell.running
+            runningId: shell.runningId
+            runningTitle: shell.runningTitle
+            runningName: shell.runningName
+            starting: shell.starting
+            onLaunch: (id, name) => shell.launch(id, name)
+            onSwitchTitle: (id, name) => shell.switchTitle(id, name)
+            onResume: shell.resume()
+            onStop: shell.stop()
+            onBack: shell.closeGame()
         }
     }
-    Component { id: nandPage; Nand { running: shell.running || shell.starting } }
-    Component { id: settingsPage; Settings { running: shell.running || shell.starting } }
-    Component { id: logsPage; Logs { onNotice: message => shell.notice(message) } }
+    Component { id: storagePageView; Nand { host: shell; running: shell.running || shell.starting } }
+    Component { id: settingsPageView; Settings { host: shell; running: shell.running || shell.starting } }
+    Component { id: logsPageView; Logs { host: shell; onNotice: message => shell.notice(message) } }
 }

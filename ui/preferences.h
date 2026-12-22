@@ -51,8 +51,6 @@ public:
     static QVariant saved(const QString &name);
     // The height of a font's capitals. QML's FontMetrics has it from Qt 6.9 only.
     Q_INVOKABLE static double capHeight(const QFont &font);
-    // The typeface a theme uses. Qt Quick keeps the font it started with, so it is set at start.
-    static QString fontFamily(int theme);
 
     QVariantMap values() const { return current; }
     bool menuOpen() const { return menu_open; }

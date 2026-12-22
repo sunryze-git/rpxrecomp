@@ -5,18 +5,24 @@ import Cafe.Ui
 Item {
     id: root
     signal notice(string message)
-    readonly property int gutter: width < 900 ? Theme.s5 : Theme.s6
+    // The Shell.
+    required property var host
+    property alias pageHeader: toolbar
+    readonly property int gutter: Theme.gutter(width)
 
-    Item {
+    function focusFirst() {
+        filterField.forceActiveFocus(Qt.TabFocusReason)
+        return true
+    }
+
+    PageHeader {
         id: toolbar
-        x: root.gutter
-        y: Theme.s3
-        width: parent.width - 2 * root.gutter
-        height: Theme.controlHeight
+        text: "Logs"
+        shell: root.host
 
         CafeTextField {
             id: filterField
-            width: Math.max(120, Math.min(320, parent.width - tools.width - Theme.s3))
+            width: Math.max(120, Math.min(240, root.width - 2 * root.gutter - tools.width - 90))
             placeholderText: "Filter logs…"
             Accessible.name: "Filter logs"
             text: LogModel.filter
@@ -37,12 +43,12 @@ Item {
 
         Row {
             id: tools
-            anchors.right: parent.right
             spacing: Theme.s2
 
             CafeButton {
                 text: LogModel.errorCount > 0 ? "Errors (" + LogModel.errorCount + ")" : "Errors"
-                primary: LogModel.errorsOnly
+                chosen: LogModel.errorsOnly
+                Accessible.checked: LogModel.errorsOnly
                 onClicked: LogModel.errorsOnly = !LogModel.errorsOnly
             }
             CafeButton {
@@ -64,7 +70,7 @@ Item {
     }
 
     Rectangle {
-        y: toolbar.y + toolbar.height + Theme.s3
+        y: toolbar.height
         width: parent.width
         height: 1
         color: Theme.hairline
@@ -72,7 +78,7 @@ Item {
 
     ListView {
         id: log
-        y: toolbar.y + toolbar.height + Theme.s3 + 1
+        y: toolbar.height + 1
         width: parent.width
         height: parent.height - y
         leftMargin: root.gutter

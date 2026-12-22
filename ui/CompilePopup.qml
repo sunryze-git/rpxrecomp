@@ -3,13 +3,13 @@ import QtQuick.Controls.Basic
 import Cafe.Ui
 
 // Follows a command that compiles titles (build, rebuild, import or play). Hide leaves it running in the
-// background, and the NAND page reopens this. When the command ends it shows the outcome until closed.
-Popup {
+// background, and the Storage page reopens this. When the command ends it shows the outcome until closed.
+CafeDialog {
     id: popup
     signal openLogs
     signal copied
     signal play(string titleId, string name)
-    signal openNand
+    signal openStorage
     // Closed without starting anything, so the focus can go back.
     signal returned
     // True when no title is running and Cafe has a library, so a title may start now.
@@ -20,8 +20,8 @@ Popup {
     property bool canceling: false
     // The running command was hidden, so it does not come back by itself.
     property bool wasHidden: false
-    // Why nothing was compiled: something has to be chosen on the NAND page.
-    readonly property bool blocked: done && NandStore.lastJob !== "build" && outcome.includes("on the NAND page")
+    // Why nothing was compiled: something has to be chosen on the Storage page.
+    readonly property bool blocked: done && NandStore.lastJob !== "build" && outcome.includes("on the Storage page")
     // The command that failed left the game installed, so Play tries again.
     readonly property bool retryable: done && !outcomeOk && !blocked && builtId.length > 0 && NandStore.lastJob !== "rebuild"
     readonly property bool done: outcome.length > 0
@@ -33,13 +33,7 @@ Popup {
     readonly property bool playable: done && outcomeOk && canPlay && builtId.length > 0 && !needsRestart && !blocked
     readonly property real fraction: NandStore.progressPercent / 100
 
-    anchors.centerIn: parent
-    width: Math.min(480, parent.width - 64)
-    padding: Theme.s5
-    modal: true
-    focus: true
     // Escape hides it while the build runs, and closes the outcome after.
-    closePolicy: Popup.CloseOnEscape
     onOpened: (done ? closeButton : hideButton).forceActiveFocus()
     onClosed: {
         if (NandStore.compiling) {
@@ -82,7 +76,6 @@ Popup {
         }
     }
 
-    background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
     contentItem: Column {
         spacing: Theme.s4
         Keys.onBackPressed: popup.close()
@@ -244,12 +237,12 @@ Popup {
             CafeButton {
                 id: nandButton
                 visible: popup.blocked
-                text: "Open NAND"
+                text: "Open Storage"
                 primary: true
                 KeyNavigation.left: closeButton
                 onClicked: {
                     popup.close()
-                    popup.openNand()
+                    popup.openStorage()
                 }
             }
             CafeButton {

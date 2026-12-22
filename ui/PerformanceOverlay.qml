@@ -56,7 +56,7 @@ Rectangle {
                 visible: panel.show.overlayFps
                 font.pixelSize: 19
                 font.bold: true
-                color: Theme.accent
+                color: Theme.accentText
                 text: panel.ready ? panel.value("fps") + " FPS" : "Waiting for frames"
             }
             Label {
@@ -105,7 +105,7 @@ Rectangle {
         Column {
             visible: panel.show.overlayDetails
             spacing: body.spacing
-            Label { text: "Per frame"; color: Theme.accent; topPadding: 3 }
+            Label { text: "Per frame"; color: Theme.accentText; topPadding: 3 }
             Pair {
                 leftLabel: "Draw calls"; first: panel.value("draws", 0)
                 rightLabel: "Submits"; second: panel.value("submits")
@@ -128,7 +128,7 @@ Rectangle {
                 Label {
                     id: sampleLabel
                     y: 3
-                    color: Theme.accent
+                    color: Theme.accentText
                     text: "Last sample"
                 }
                 NumberText {

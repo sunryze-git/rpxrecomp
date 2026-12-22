@@ -3,7 +3,7 @@ import QtQuick.Dialogs
 import Cafe.Ui
 
 // First-time setup for Cafe: three steps to a first game, one open at a time. Used on the empty Library
-// and at the top of the NAND page while the NAND is missing or incomplete. A step is done only while its
+// and at the top of the Storage page while the NAND is missing or incomplete. A step is done only while its
 // files pass their checks.
 Column {
     id: guide
@@ -131,7 +131,7 @@ Column {
         width: parent.width
         implicitHeight: open ? Math.max(48, copy.implicitHeight + 2 * Theme.s3) : 48
         radius: Theme.rTile
-        color: open ? Theme.surfaceSubtle : "transparent"
+        color: open ? Theme.raised : "transparent"
         border.color: open ? Theme.accentBorder : Theme.hairline
 
         Rectangle {
@@ -148,7 +148,7 @@ Column {
                 visible: !card.done
                 anchors.centerIn: parent
                 text: card.number
-                color: card.open ? Theme.accent : Theme.muted
+                color: card.open ? Theme.accentText : Theme.muted
                 font.pixelSize: Theme.tBody
                 font.weight: Font.DemiBold
                 font.features: { "tnum": 1 }
@@ -388,12 +388,12 @@ Column {
         }
     }
 
-    // The system apps wait on the NAND page, out of the way of the first game.
+    // The system apps wait on the Storage page, out of the way of the first game.
     Text {
         visible: guide.activeStep === 3
         width: parent.width
         topPadding: Theme.s1
-        text: "The HOME Menu and other system apps are optional. You can build them later on the NAND page."
+        text: "The HOME Menu and other system apps are optional. You can build them later on the Storage page."
         color: Theme.muted
         font.pixelSize: Theme.tBody
         wrapMode: Text.WordWrap

@@ -1,6 +1,7 @@
 #include "preferences.h"
 #include <QFontMetricsF>
 #include <QKeySequence>
+#include <QRegularExpression>
 #include <algorithm>
 #include <vector>
 
@@ -67,10 +68,10 @@ const std::vector<Entry> &entries() {
             {"motion", "controls", 0, 0, 3, "pad.motion"},
             {"stylus", "controls", true, 0, 0, "stylus"},
 
-            {"theme", "appearance", 4, 0, 4},
+            {"mode", "appearance", 0, 0, 1},
+            {"accent", "appearance", QString("#316ee8")},
             {"corners", "appearance", 1, 0, 2},
-            {"transparentMenu", "appearance", true},
-            {"blur", "appearance", 1.0, 0.3, 1},
+            {"libraryList", "appearance", false},
             {"pauseWhileMenu", "appearance", true},
             {"showMenuHint", "appearance", true},
 
@@ -125,7 +126,18 @@ bool reservedKey(int key) {
     return key == Qt::Key_Escape || key == Qt::Key_F3 || key == Qt::Key_F11;
 }
 
+// A color as six hex digits after a #, or empty if the text is not one.
+QString color(const QString &text) {
+    static const QRegularExpression digits("^#?([0-9a-fA-F]{6})$");
+    const auto match = digits.match(text.trimmed());
+    return match.hasMatch() ? "#" + match.captured(1).toLower() : QString();
+}
+
 QVariant normalized(const Entry &entry, const QVariant &value) {
+    if (entry.name == QLatin1String("accent")) {
+        const QString valid = color(value.toString());
+        return valid.isEmpty() ? entry.fallback : valid;
+    }
     if (QString(entry.group) == "keyboard" && reservedKey(value.toInt())) return 0;
     switch (entry.fallback.typeId()) {
     case QMetaType::Bool: return value.toBool();
@@ -146,6 +158,17 @@ Preferences::Preferences(QObject *parent) : QObject(parent), settings("cafe", "c
     }
     // The Discord application ID became built in.
     settings.remove("discord/discordId");
+    // The five themes, all dark, became a mode and an accent color. Older versions saved only what was changed,
+    // so settings without a theme had the default one. The mode is saved here, so this happens once and a new
+    // user's first setting is not taken for an older version's.
+    if (!settings.contains("appearance/mode")) {
+        constexpr const char *accents[] = {"#5bb4e0", "#e2b04a", "#7ccf8e", "#b9a2f2", "#7fb4d8"};
+        const bool existing = !settings.allKeys().isEmpty();
+        const int theme = std::clamp(settings.value("appearance/theme", 4).toInt(), 0, 4);
+        if (existing && !settings.contains("appearance/accent")) settings.setValue("appearance/accent", accents[theme]);
+        settings.setValue("appearance/mode", existing ? 1 : 0);
+    }
+    for (const char *gone : {"theme", "transparentMenu", "blur"}) settings.remove(QString("appearance/") + gone);
     for (const Entry &entry : entries()) current[entry.name] = normalized(entry, settings.value(path(entry), entry.fallback));
     started = current;
     if (settings.childGroups().contains("restore")) {
@@ -166,8 +189,6 @@ QVariant Preferences::saved(const QString &name) {
     const Entry *entry = find(name);
     return entry ? normalized(*entry, QSettings("cafe", "cafe").value(path(*entry), entry->fallback)) : QVariant();
 }
-
-QString Preferences::fontFamily(int theme) { return theme == 4 ? "IBM Plex Sans" : "Fira Sans"; }
 
 double Preferences::capHeight(const QFont &font) { return QFontMetricsF(font).capHeight(); }
 
@@ -214,6 +235,7 @@ void Preferences::send(const QString &name) {
 void Preferences::set(const QString &key, const QVariant &value) {
     const Entry *entry = find(key);
     if (!entry) return;
+    if (key == "accent" && color(value.toString()).isEmpty()) return;
     const QVariant next = normalized(*entry, value);
     if (next == current[key]) return;
     current[key] = next;
@@ -257,7 +279,6 @@ QString Preferences::keyName(int key) const {
 }
 
 bool Preferences::restartNeeded() const {
-    if (fontFamily(current["theme"].toInt()) != fontFamily(started["theme"].toInt())) return true;
     return std::any_of(entries().begin(), entries().end(), [this](const Entry &entry) {
         return entry.at_start && !(entry.env && gamesApart()) && current[entry.name] != started[entry.name];
     });

@@ -22,43 +22,13 @@ CafeButton {
     Keys.onRightPressed: if (currentIndex + 1 < model.length) activated(currentIndex + 1)
     onClicked: list.open()
 
-    // Ensure long selected names elide cleanly before the right chevron.
-    contentItem: ControlLabel {
-        text: control.text
-        color: !control.enabled ? Theme.muted : Theme.ink
-        opacity: control.enabled ? 1 : 0.7
-        font.pixelSize: Theme.tLabel
-        font.weight: Font.Medium
-        horizontalAlignment: Text.AlignLeft
-        elide: Text.ElideRight
-    }
-
-    Canvas {
-        id: chevron
+    Icon {
         anchors.right: parent.right
-        anchors.rightMargin: Theme.s3 + 2
+        anchors.rightMargin: Theme.s3
         anchors.verticalCenter: parent.verticalCenter
-        width: 12
-        height: 8
-        Accessible.ignored: true
-        readonly property color strokeColor: !control.enabled ? Theme.muted
-                                           : control.hovered || control.activeFocus || list.opened ? Theme.ink
-                                           : Theme.muted
-        onStrokeColorChanged: requestPaint()
-        onVisibleChanged: if (visible) requestPaint()
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.reset()
-            ctx.strokeStyle = strokeColor
-            ctx.lineWidth = 1.75
-            ctx.lineCap = "round"
-            ctx.lineJoin = "round"
-            ctx.beginPath()
-            ctx.moveTo(2, 2)
-            ctx.lineTo(6, 6)
-            ctx.lineTo(10, 2)
-            ctx.stroke()
-        }
+        name: "down"
+        size: 16
+        color: Theme.muted
     }
 
     Popup {
@@ -103,7 +73,7 @@ CafeButton {
                 width: ListView.view.width - Theme.s3
                 height: 36
                 radius: Theme.rSmall
-                color: entry.ListView.isCurrentItem && view.activeFocus ? Theme.selected
+                color: entry.ListView.isCurrentItem && view.activeFocus ? Theme.pressed
                      : hover.hovered ? Theme.hovered : "transparent"
                 Rectangle {
                     visible: entry.chosen
@@ -119,7 +89,7 @@ CafeButton {
                     x: Theme.s3 + 2
                     width: parent.width - 2 * Theme.s3 - 2
                     text: entry.modelData
-                    color: entry.chosen ? Theme.ink : Theme.muted
+                    color: entry.chosen ? Theme.accentText : Theme.ink
                     font.pixelSize: Theme.tBody
                     font.weight: entry.chosen ? Font.DemiBold : Font.Normal
                     elide: Text.ElideRight

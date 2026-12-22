@@ -16,8 +16,7 @@ Slider {
         width: control.availableWidth
         height: 4
         radius: 2
-        color: Theme.raised2
-        border.color: Theme.controlEdge
+        color: Theme.controlEdge
 
         Rectangle {
             width: control.visualPosition * parent.width
@@ -29,10 +28,10 @@ Slider {
     handle: Rectangle {
         x: control.leftPadding + control.visualPosition * (control.availableWidth - width)
         y: control.topPadding + control.availableHeight / 2 - height / 2
-        width: 20
-        height: 20
-        radius: 10
-        color: Theme.ink
+        width: 16
+        height: 16
+        radius: 8
+        color: Theme.accent
         scale: control.pressed ? 1.12 : 1
         Behavior on scale { NumberAnimation { duration: 100 } }
         FocusRing { visible: control.activeFocus }

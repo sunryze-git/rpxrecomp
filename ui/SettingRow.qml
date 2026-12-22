@@ -16,14 +16,14 @@ Item {
     opacity: enabled ? 1 : 0.5
     implicitHeight: stacked
         ? copy.implicitHeight + slot.height + Theme.s3 * 2 + Theme.s2
-        : Math.max(compact ? 56 : 72, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
+        : Math.max(compact ? 48 : 58, copy.implicitHeight + Theme.s5, slot.height + Theme.s3)
 
     Column {
         id: copy
         x: 0
         y: row.stacked ? Theme.s3 : Math.round((row.height - implicitHeight) / 2)
         width: row.stacked ? row.width : Math.max(0, row.width - slot.width - Theme.s5)
-        spacing: Theme.s1
+        spacing: 3
         Text { text: row.title; color: Theme.ink; font.pixelSize: Theme.tLabel; width: parent.width; elide: Text.ElideRight }
         Text {
             width: parent.width

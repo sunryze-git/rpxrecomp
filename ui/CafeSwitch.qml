@@ -3,8 +3,8 @@ import QtQuick.Controls.Basic
 
 Switch {
     id: control
-    implicitWidth: 48
-    implicitHeight: 28
+    implicitWidth: 40
+    implicitHeight: 32
     padding: 0
     property string label
     activeFocusOnTab: true
@@ -13,21 +13,25 @@ Switch {
     Keys.onReturnPressed: click()
     Keys.onEnterPressed: click()
 
+    opacity: enabled ? 1 : 0.6
+
+    // Smaller than what takes the click.
     indicator: Rectangle {
-        width: control.implicitWidth
-        height: control.implicitHeight
+        x: 2
+        y: 6
+        width: 36
+        height: 20
         radius: height / 2
-        color: control.checked ? Theme.accent : Theme.raised2
-        border.color: control.checked ? "transparent" : Theme.controlEdge
+        color: control.checked ? Theme.accent : Theme.controlEdge
         Behavior on color { ColorAnimation { duration: 140 } }
 
         Rectangle {
-            x: control.checked ? parent.width - width - 4 : 4
-            y: 4
-            width: 20
-            height: 20
-            radius: 10
-            color: control.checked ? Theme.accentInk : Theme.ink
+            x: control.checked ? parent.width - width - 3 : 3
+            y: 3
+            width: 14
+            height: 14
+            radius: 7
+            color: control.checked ? Theme.accentInk : Theme.inkOn(Theme.controlEdge)
             Behavior on x { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         }
         FocusRing { visible: control.activeFocus }

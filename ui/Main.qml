@@ -2,8 +2,8 @@ import QtQuick
 import QtQuick.Controls.Basic
 import Cafe.Ui
 
-// One scene. With nothing running the manager fills the window. While a title runs it owns the
-// window, and Escape raises the manager as a frosted pane over the live frame.
+// One scene. Cafe fills the window until a title runs. Then the title has the window, and Escape puts Cafe
+// over it, laid out as before.
 Item {
     id: root
     width: 1280
@@ -55,7 +55,7 @@ Item {
     function noteInput() { controllerLaunch = Preferences.controllerInput }
 
     // A dialog keeps the focus when the guest's last frame goes after it opened.
-    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible
+    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible || switchQuestion.visible
     function focusShell() { if (!dialogOpen) shell.forceActiveFocus() }
 
     property bool menuOpen: false
@@ -65,9 +65,6 @@ Item {
     readonly property bool running: guest.live
     readonly property bool shellShown: !running || menuOpen
     Binding { target: Preferences; property: "menuOpen"; value: root.running && root.shellShown }
-
-    property real veil: running && menuOpen ? 1 : 0
-    Behavior on veil { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
 
     onRunningChanged: {
         menuOpen = !running
@@ -114,20 +111,13 @@ Item {
             quitQuestion.open()
         }
     }
-    Popup {
+    CafeDialog {
         id: quitQuestion
         property Item returnFocus
-        anchors.centerIn: parent
-        width: Math.min(480, root.width - 64)
-        padding: Theme.s5
         z: 10
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape
         onAboutToShow: returnFocus = root.Window.window.activeFocusItem
         onOpened: keepButton.forceActiveFocus()
         onClosed: if (returnFocus) returnFocus.forceActiveFocus()
-        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: quitQuestion.close()
@@ -141,6 +131,7 @@ Item {
                 text: "Stop compiling and quit?"
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
             }
             Text {
@@ -174,6 +165,72 @@ Item {
         }
     }
 
+    // Starting another title ends the running one, which the button's name does not say.
+    CafeDialog {
+        id: switchQuestion
+        property string titleId
+        property string name
+        property Item returnFocus
+        function ask(id, title) {
+            titleId = id
+            name = title
+            open()
+        }
+        onAboutToShow: returnFocus = root.Window.window.activeFocusItem
+        onOpened: switchCancel.forceActiveFocus()
+        onClosed: if (root.shellShown) returnFocus?.forceActiveFocus()
+        contentItem: Column {
+            spacing: Theme.s4
+            Keys.onBackPressed: switchQuestion.close()
+            // The running title can end while this asks.
+            Connections {
+                target: root
+                function onRunningChanged() { switchQuestion.close() }
+            }
+            Text {
+                width: parent.width
+                text: "Play " + switchQuestion.name + "?"
+                textFormat: Text.PlainText
+                color: Theme.ink
+                font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
+                wrapMode: Text.Wrap
+            }
+            Text {
+                width: parent.width
+                text: "This stops " + (session.title || "the running game") + ". Progress that is not saved is lost."
+                textFormat: Text.PlainText
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+                wrapMode: Text.Wrap
+            }
+            Row {
+                width: parent.width
+                spacing: Theme.s2
+                layoutDirection: Qt.RightToLeft
+                CafeButton {
+                    id: switchConfirm
+                    text: "Switch game"
+                    primary: true
+                    KeyNavigation.left: switchCancel
+                    onClicked: {
+                        root.noteInput()
+                        root.pendingLaunchId = switchQuestion.titleId
+                        root.pendingLaunchName = switchQuestion.name
+                        switchQuestion.close()
+                        session.stop()
+                    }
+                }
+                CafeButton {
+                    id: switchCancel
+                    text: "Cancel"
+                    KeyNavigation.right: switchConfirm
+                    onClicked: switchQuestion.close()
+                }
+            }
+        }
+    }
+
     Shortcut {
         sequence: "F11"
         context: Qt.ApplicationShortcut
@@ -184,32 +241,13 @@ Item {
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        enabled: root.running && !Preferences.capturing && !compile.visible
+        enabled: root.running && !Preferences.capturing && !root.dialogOpen
         onActivated: root.menuOpen = !root.menuOpen
     }
 
     Rectangle {
         anchors.fill: parent
         color: Theme.bg
-    }
-
-    // The theme's pixel art, scaled by the smallest whole factor that covers the window so every
-    // pixel stays square, and centered.
-    Item {
-        id: wallpaper
-        readonly property bool shown: !root.running && Theme.wallpaper.toString() !== ""
-        anchors.fill: parent
-        visible: shown
-        clip: true
-        Image {
-            readonly property int factor: Math.max(1, Math.ceil(Math.max(root.width / implicitWidth, root.height / implicitHeight)))
-            anchors.centerIn: parent
-            width: implicitWidth * factor
-            height: implicitHeight * factor
-            source: Theme.wallpaper
-            smooth: false
-            mipmap: false
-        }
     }
 
     GuestView {
@@ -242,28 +280,10 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: "black"
-        opacity: 0.3 * root.veil
-    }
-
-    Glass {
-        id: panel
-        readonly property bool floating: root.running
-        anchors.fill: parent
-        anchors.margins: floating ? Math.min(56, Math.max(0, (root.width - 760) / 2), Math.max(0, (root.height - 480) / 2)) : 0
-        radius: floating ? Theme.rPanel : 0
-        tintAlpha: (floating || wallpaper.shown) && Preferences.values.transparentMenu ? Theme.glassAlpha : 1
-        blur: Theme.glassBlur
-        backdropItem: wallpaper.shown ? wallpaper : guest
-        backdropRect: Qt.rect(x, y, width, height)
+        color: Theme.bg
         opacity: root.shellShown ? 1 : 0
-        scale: root.shellShown ? 1 : 0.97
         visible: opacity > 0
-        Behavior on anchors.margins { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-        Behavior on radius { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-        Behavior on tintAlpha { NumberAnimation { duration: 260 } }
-        Behavior on opacity { NumberAnimation { duration: 180 } }
-        Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: 160 } }
 
         MouseArea { anchors.fill: parent }
 
@@ -279,12 +299,7 @@ Item {
                 root.noteInput()
                 root.start(id, name)
             }
-            onSwitchTitle: (id, name) => {
-                root.noteInput()
-                root.pendingLaunchId = id
-                root.pendingLaunchName = name
-                session.stop()
-            }
+            onSwitchTitle: (id, name) => switchQuestion.ask(id, name)
             onResume: root.menuOpen = false
             onQuit: root.quit()
             onStop: {
@@ -297,21 +312,15 @@ Item {
     }
 
     // Shown when a title stops with an error.
-    Popup {
+    CafeDialog {
         id: runtimeError
         property string report
         property bool details: false
         readonly property bool canRetry: session.canRestartFailed
-        anchors.centerIn: parent
         width: Math.min(540, root.width - 64)
-        padding: Theme.s5
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape
         onAboutToShow: details = false
         onOpened: (canRetry ? retry : dismiss).forceActiveFocus()
         onClosed: if (!root.dialogOpen) shell.focusResult()
-        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: runtimeError.close()
@@ -319,7 +328,8 @@ Item {
                 width: parent.width
                 text: (session.failedTitle || "The title") + (session.failedToStart ? " could not start" : " stopped")
                 color: Theme.ink
-                font.pixelSize: 20
+                font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
                 maximumLineCount: 3
                 elide: Text.ElideRight
@@ -417,18 +427,11 @@ Item {
     }
 
     // Shown instead of a start when this window is older than the Cafe on disk.
-    Popup {
+    CafeDialog {
         id: updateNotice
         property string title
-        anchors.centerIn: parent
-        width: Math.min(480, root.width - 64)
-        padding: Theme.s5
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape
         onOpened: (updateRestart.enabled ? updateRestart : updateClose).forceActiveFocus()
         onClosed: root.focusShell()
-        background: Rectangle { color: Theme.raised; radius: Theme.rTile; border.color: Theme.hairlineStrong }
         contentItem: Column {
             spacing: Theme.s4
             Keys.onBackPressed: updateNotice.close()
@@ -437,6 +440,7 @@ Item {
                 text: "Restart Cafe to play"
                 color: Theme.ink
                 font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
             }
             Text {
                 width: parent.width
@@ -479,7 +483,7 @@ Item {
             root.noteInput()
             root.start(id, name)
         }
-        onOpenNand: shell.openNand()
+        onOpenStorage: shell.openStorage()
         onOpenLogs: shell.openLogs()
         onCopied: toast.show("Copied")
     }
@@ -500,14 +504,15 @@ Item {
             opacity = 1
             hide.restart()
         }
-        anchors.horizontalCenter: parent.horizontalCenter
+        // In the middle of the page.
+        x: shell.contentX + (root.width - shell.contentX - width) / 2
         anchors.bottom: parent.bottom
         // Above the Library's dock.
         anchors.bottomMargin: Theme.s5 + shell.dockHeight
-        width: Math.min(toastText.implicitWidth, root.width - 4 * Theme.s5) + 2 * Theme.s4
+        width: Math.min(toastText.implicitWidth, root.width - shell.contentX - 4 * Theme.s5) + 2 * Theme.s4
         height: 36
         radius: Math.min(height / 2, Theme.rControl)
-        color: Theme.scrim
+        color: Theme.raised
         border.color: Theme.hairlineStrong
         opacity: 0
         visible: opacity > 0

@@ -8,8 +8,9 @@
 #include "session.h"
 #include "shadercache.h"
 #include "titles.h"
-#include <QColor>
 #include <QDir>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QFile>
 #include <QGuiApplication>
 #include <QQmlEngine>
@@ -56,11 +57,16 @@ private:
 namespace {
 constexpr const char *kFirst = "0005000010000001", *kSecond = "0005000010000002";
 QQuickView *view;
-int restarts;
+int restarts, stops;
 
 QString focused() {
     const QQuickItem *item = view->activeFocusItem();
     return item ? item->property("text").toString() : QString();
+}
+
+bool inSidebar() {
+    const QQuickItem *item = view->activeFocusItem();
+    return item && item->property("symbol").isValid() && item->property("selected").isValid();
 }
 
 // The visible item with this text, in the scene or in a dialog over it.
@@ -68,6 +74,21 @@ QQuickItem *find(const QString &text, QQuickItem *from = view->contentItem()) {
     if (from->isVisible() && from->property("text").toString() == text) return from;
     for (QQuickItem *child : from->childItems())
         if (QQuickItem *found = find(text, child)) return found;
+    return nullptr;
+}
+
+QQuickItem *shellOf(QQuickItem *from) {
+    if (from->property("backgroundBuild").isValid()) return from;
+    for (QQuickItem *child : from->childItems())
+        if (QQuickItem *found = shellOf(child)) return found;
+    return nullptr;
+}
+
+// The Library's covers.
+QQuickItem *scrollerOf(QQuickItem *from) {
+    if (from->property("edge").isValid() && from->property("contentY").isValid()) return from;
+    for (QQuickItem *child : from->childItems())
+        if (QQuickItem *found = scrollerOf(child)) return found;
     return nullptr;
 }
 
@@ -107,6 +128,15 @@ int main(int argc, char **argv) {
     for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR"}) qunsetenv(name);
     write(base + "/nand/nand.json", "{}");
     write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
+    const auto mod = [&](const char *name, const char *title) {
+        write(base + "/nand/mods/" + name + "/mod.toml", QByteArray("[mod]\nname = \"") + name + "\"\ntitle_ids = [\"" + title + "\"]\n");
+    };
+    mod("Faster", kFirst);
+    mod("Slower", kSecond);
+    // Two installed titles, whose names come from their files.
+    const QByteArray meta[] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
+    write(meta[0] + "/meta.xml", "<menu><longname_en>First</longname_en></menu>");
+    write(meta[1] + "/meta.xml", "<menu><longname_en>Second</longname_en></menu>");
     // The build of a title. With a file called update, someone also builds another Cafe meanwhile.
     write(base + "/repo/target/release/rpxrecomp", ("#!/bin/sh\nsleep 0.2\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base + "/cafe; touch -d @1700000000 " + base + "/cafe; }\n").toUtf8(), true);
     NandStore::program = base + "/cafe";
@@ -118,7 +148,7 @@ int main(int argc, char **argv) {
     host.launch = [](void *, uint64_t) {};
     host.title_id = [](void *) -> uint64_t { return 0; };
     host.setting = [](void *, const char *, double) {};
-    host.stop = [](void *) {};
+    host.stop = [](void *) { ++stops; };
     host.restart = [](void *) { ++restarts; };
     // What every title needs is built.
     host.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
@@ -126,7 +156,7 @@ int main(int argc, char **argv) {
         *list = core;
         *count = 2;
     };
-    const CafeUiTitle titles[] = {{0x0005000010000001, "", "First"}, {0x0005000010000002, "", "Second"}};
+    const CafeUiTitle titles[] = {{0x0005000010000001, meta[0].constData(), ""}, {0x0005000010000002, meta[1].constData(), ""}};
     host.titles = titles;
     host.title_count = 2;
     Session::setHost(&host);
@@ -164,10 +194,11 @@ int main(int argc, char **argv) {
     auto *guest = window.rootObject()->findChild<FakeGuest *>();
     auto *preferences = window.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
     auto *nand = window.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
+    QQuickItem *shell = shellOf(window.contentItem());
     QStringList started;
     QObject::connect(session, &Session::launchRequested, [&](const QString &id) { started << id; });
     const auto play = [&](bool controller = false) {
-        press(Qt::Key_Down, controller);
+        if (inSidebar()) press(Qt::Key_Right, controller);
         for (int i = 0; i < 12 && focused() != "Play"; ++i) press(Qt::Key_Down, controller);
         CHECK(focused() == "Play");
         press(Qt::Key_Return, controller);
@@ -205,21 +236,101 @@ int main(int argc, char **argv) {
     // The menu opens on Resume. Stopping the title and quitting Cafe are apart and say what they end.
     press(Qt::Key_Escape);
     CHECK(focused() == "Resume");
-    press(Qt::Key_Right);
-    CHECK(focused() == "Stop game");
-    press(Qt::Key_Right);
-    CHECK(focused() == "Quit Cafe");
     press(Qt::Key_Left);
-    CHECK(focused() == "Stop game");
-    // In a small window the bar's buttons leave the tabs alone.
+    CHECK(focused() == "Stop game" && find("Quit Cafe"));
+    press(Qt::Key_Right);
+    CHECK(focused() == "Resume");
+    // The game stays under the name of every page, and nothing overlaps in a small window.
     window.resize(760, 480);
     CHECK(window.rootObject()->width() == 760);
-    QTest::qWait(50);
-    CHECK(find("Stop") && find("Quit"));
     const auto left = [](const QString &text) { return find(text)->mapToScene({}).x(); };
-    CHECK(left("Logs") + find("Logs")->width() <= left("Resume"));
-    window.resize(1280, 720);
+    const auto right = [&](const QString &text) { return left(text) + find(text)->width(); };
+    const auto open = [&](int page) {
+        shell->setProperty("page", page);
+        QTest::qWait(50);
+    };
+    for (const int page : {2, 3, 4, 0}) {
+        open(page);
+        CHECK(find("Resume") && find("Stop game"));
+        CHECK(right("Stop game") <= left("Resume") && right("Resume") <= 760);
+        QMetaObject::invokeMethod(shell, "focusTab");
+        press(Qt::Key_Right);
+        CHECK(!inSidebar() && focused() != "Stop game" && focused() != "Resume");
+    }
+
+    // Another title can be selected while one runs. Its Play asks first, and Cancel changes nothing.
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+    QTest::qWait(50);
+    CHECK(find("Play") && find("Resume") && shell->property("runningId") == kFirst);
+    for (int i = 0; i < 8 && focused() != "Play"; ++i) press(Qt::Key_Down);
+    CHECK(focused() == "Play");
+    press(Qt::Key_Return);
+    CHECK(find("Play Second?") && focused() == "Cancel" && stops == 0);
+    press(Qt::Key_Return);
+    CHECK(!find("Play Second?") && focused() == "Play" && stops == 0 && shell->property("selectedId") == kSecond);
+    // The dock is for another title than the running one, and its coming and going does not scroll the covers.
+    QQuickItem *covers = scrollerOf(window.contentItem());
+    const double at = covers->property("contentY").toDouble(), end_at = covers->property("contentHeight").toDouble() - covers->height();
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    QTest::qWait(50);
+    CHECK(!find("Play") && find("Game settings") && find("Resume"));
+    CHECK(covers->property("contentY").toDouble() == at && covers->property("contentHeight").toDouble() - covers->height() == end_at);
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+    QTest::qWait(50);
+    CHECK(find("Play") && covers->property("contentY").toDouble() == at);
+    // Stop ends the running title and leaves the selection alone.
+    QMetaObject::invokeMethod(shell, "focusResume");
+    CHECK(focused() == "Resume" && shell->property("selectedId") == kFirst);
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
+    press(Qt::Key_Left);
     CHECK(focused() == "Stop game");
+    press(Qt::Key_Return);
+    CHECK(stops == 1 && started.size() == 1 && shell->property("selectedId") == kSecond);
+
+    // While it runs, mods wait and say why, for a drop too.
+    const auto settings = [&](const char *id) {
+        QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
+        QTest::qWait(50);
+    };
+    const auto drop = [&] {
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(base + "/new")});
+        QDragEnterEvent enter(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&window, &enter);
+        QDropEvent event(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&window, &event);
+        QTest::qWait(50);
+    };
+    write(base + "/new/mod.toml", QByteArray("[mod]\nname = \"Dropped\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+    settings(kFirst);
+    CHECK(find("Faster") && !find("Slower") && find("Stop First to add or change mods.") && !find("Add mod")->isEnabled());
+    settings(kSecond);
+    CHECK(find("Slower") && !find("Faster") && !find("Add mod")->isEnabled() && find("Resume") && find("Play"));
+    drop();
+    CHECK(find("Stop First to add games or mods") && !find("Dropped"));
+
+    // The title ends while its Resume has the focus, which goes to the page's own title.
+    QMetaObject::invokeMethod(shell, "focusResume");
+    CHECK(focused() == "Resume");
+    end({});
+    CHECK(!find("Resume") && focused() == "Play" && find("Add mod")->isEnabled() && !find("Stop First to add or change mods."));
+    drop();
+    CHECK(find("Dropped") && find("Slower") && !find("Faster"));
+    // Back goes to the same title in the Library.
+    press(Qt::Key_Back, true);
+    CHECK(focused() == "Game settings" && shell->property("page") == 0 && shell->property("selectedId") == kSecond);
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    QTest::qWait(50);
+    play(true);
+    CHECK(started == QStringList({kFirst, kFirst}));
+    started.removeLast();
+    preferences->noteInput(false);
+    guest->show(true);
+    QTest::qWait(50);
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Resume");
+    window.resize(1280, 720);
+    CHECK(focused() == "Resume");
     press(Qt::Key_Escape);
     CHECK(!find("Resume") && !find("Press Guide or L3 + R3 for the menu"));
 
@@ -243,6 +354,13 @@ int main(int argc, char **argv) {
     CHECK(focused() == "Close" && !find("Restart title") && find("Play"));
     press(Qt::Key_Return);
     CHECK(!find("Close") && started.size() == 2 && focused() == "Play");
+    window.resize(760, 480);
+    session->returned("fatal [host]: MCP refuses to launch 0005000010000001: -5", {}, kFirst);
+    QTest::qWait(50);
+    CHECK(focused() == "Close");
+    press(Qt::Key_Return);
+    CHECK(!find("Close") && focused() == "Play" && !inSidebar() && shell->property("selectedId") == kFirst);
+    window.resize(1280, 720);
 
     // A build of a game alone needs no restart. The popup offers Play.
     rebuild(false);
@@ -296,7 +414,7 @@ int main(int argc, char **argv) {
         CHECK(started.size() == 4 && focused() == "Restart Cafe");
         press(Qt::Key_Escape);
     }
-    // Resetting the storage asks first, in the setup guide and in the NAND page's own row. Only pressing
+    // Resetting the storage asks first, in the setup guide and in the Storage page's own row. Only pressing
     // another button than the one that asked confirms, so a held or repeated press does not.
     nand->cancel();
     CHECK(!nand->busy());
@@ -329,37 +447,34 @@ int main(int argc, char **argv) {
         send(key, false, false);
         QTest::qWait(50);
     };
-    const auto at = [&](QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); };
+    const auto centerOf = [&](QQuickItem *item) { return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(); };
     const QString confirm = "Back up and reset";
-    QTest::mouseClick(view, Qt::LeftButton, {}, at(find("NAND")));
+    QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find("Storage")));
 
-    // The header, the status row and the guide agree on whether the storage is complete.
+    // The status row and the guide agree on whether the storage is complete.
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
     CHECK(!preferences->restartNeeded() && !nand->restartNeeded());
-    const auto dot = [&](const QString &status) {
-        return find(status)->parentItem()->childItems().first()->property("color").value<QColor>();
-    };
+    const auto status = [&] { return find("Status")->parentItem()->childItems()[1]->property("text").toString(); };
     // As when the user comes back to the window.
     const auto comeBack = [&] {
         preferences->setAppActive(false);
         preferences->setAppActive(true);
     };
     const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.", sys = base + "/nand/mlc/sys/title/00050010/";
-    CHECK(nand->exists() && !nand->complete() && find("Storage incomplete") && find(lacks) && find("Reset storage…"));
-    CHECK(!find("Storage ready") && !find("Ready") && find("0 system titles installed in the NAND"));
-    const QColor wrong = dot("Storage incomplete");
+    CHECK(nand->exists() && !nand->complete() && status() == lacks && find("First-time setup") && find("Reset storage…"));
+    CHECK(find("0 system titles installed in the NAND"));
     // Verifying looks at the files that are there, so its outcome does not hide what is missing.
     nand->verify();
-    CHECK(!nand->busy() && nand->lastJob() == "verify" && find(lacks));
+    CHECK(!nand->busy() && nand->lastJob() == "verify" && status() == lacks);
     // No storage, also after creating it failed.
     CHECK(QDir().rename(base + "/nand", base + "/aside"));
     comeBack();
-    CHECK(find("Not set up") && find("Not created yet") && find("Create storage") && dot("Not set up") == wrong);
+    CHECK(status() == "Not created yet" && find("First-time setup") && find("Create storage"));
     nand->initialize();
-    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && find("Not set up") && !find("Not created yet"));
+    CHECK(!nand->busy() && nand->lastJob() == "init" && !nand->succeeded() && status() == nand->result() && find("First-time setup"));
     CHECK(QDir().rename(base + "/aside", base + "/nand"));
     comeBack();
-    CHECK(find("Storage incomplete") && find(lacks));
+    CHECK(status() == lacks && find("First-time setup"));
     // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
     write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
     const char *const needed[] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml", "rights/ticket/apps/1.tik"};
@@ -369,9 +484,8 @@ int main(int argc, char **argv) {
         comeBack();
     }
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
-    CHECK(find("Storage ready") && find("Ready") && !find("Storage incomplete") && !find(lacks) && !find("Reset storage…") && dot("Storage ready") != wrong);
+    CHECK(status() == "Ready" && !find("First-time setup") && !find("Reset storage…"));
     // A failed verify stays while nothing changed, and goes once the files did, without another command.
-    const auto status = [&] { return find("Status")->parentItem()->childItems()[1]->property("text").toString(); };
     const QString failed = "Problems found: no space left", unsure = "Changed since the last check. Verify it again.";
     write(sys + "10040000/code/app.xml", "broken");
     nand->verify();
@@ -412,13 +526,13 @@ int main(int argc, char **argv) {
     CHECK(status() == unsure);
     CHECK(QDir().mkpath(sys + "10040100"));
     nand->recheck();
-    CHECK(find("1 system title installed in the NAND") && find("Storage ready"));
+    CHECK(find("1 system title installed in the NAND") && nand->complete());
     CHECK(QDir().mkpath(sys + "10047100"));
     nand->recheck();
     CHECK(find("2 system titles installed in the NAND"));
     for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
     nand->recheck();
-    CHECK(find("Storage incomplete") && find(lacks) && find("Reset storage…"));
+    CHECK(status() == lacks && find("First-time setup") && find("Reset storage…"));
 
     int expected = resets();
     for (const QString ask : {"Reset storage…", "Reset…"}) {
@@ -464,10 +578,10 @@ int main(int argc, char **argv) {
         for (const int way : {0, 1, 2}) {
             focus();
             if (way == 2) {
-                QTest::mouseClick(view, Qt::LeftButton, {}, at(find(ask)));
+                QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find(ask)));
                 CHECK(find(confirm));
                 QTest::qWait(30);
-                QTest::mouseClick(view, Qt::LeftButton, {}, at(find(confirm)));
+                QTest::mouseClick(view, Qt::LeftButton, {}, centerOf(find(confirm)));
             } else {
                 press(Qt::Key_Return, way == 1);
                 asks();

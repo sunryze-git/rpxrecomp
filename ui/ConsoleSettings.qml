@@ -49,7 +49,7 @@ Column {
         width: parent.width
         topPadding: Theme.s2
         bottomPadding: Theme.s2
-        text: !ConsoleStore.exists ? "Create the NAND on the NAND page to change these settings."
+        text: !ConsoleStore.exists ? "Create the NAND on the Storage page to change these settings."
             : page.running ? "Stop the running title to change these settings."
             : "Titles read these settings when they start. Each file is copied to the backups folder next to the NAND before it changes."
         color: Theme.muted

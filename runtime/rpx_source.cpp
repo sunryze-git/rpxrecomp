@@ -188,7 +188,7 @@ bool load_firmware_source(const std::string &bundle_path, const char *sha256, st
     add(fs::path(bundle_path).parent_path());
     std::string path;
     if (read_verified(files, sha256, path, out, error)) return true;
-    error = bundle_path + " needs the decrypted fw.img body: " + error + ". Choose it on the NAND page, or set RECOMP_FW_IMG to it";
+    error = bundle_path + " needs the decrypted fw.img body: " + error + ". Choose it on Cafe's Storage page, or set RECOMP_FW_IMG to it";
     return false;
 }
 

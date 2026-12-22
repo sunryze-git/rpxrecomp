@@ -1,6 +1,7 @@
 // Where the labels of controls stand: their capitals in the middle, on one baseline whatever the text says,
 // and nothing else about the control changed.
 #include "preferences.h"
+#include <QFile>
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QFontMetricsF>
@@ -42,11 +43,32 @@ double baseline(const QQuickItem *label, const QQuickItem *control) {
 int main(int argc, char **argv) {
     QTemporaryDir config;
     qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+    // Without the system's own Inter, so that only the bundled files can provide it.
+    QFile fonts(config.filePath("fonts.conf"));
+    CHECK(fonts.open(QIODevice::WriteOnly));
+    fonts.write("<fontconfig><include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include><selectfont><rejectfont>"
+                "<pattern><patelt name=\"family\"><string>Inter</string></patelt></pattern></rejectfont></selectfont></fontconfig>");
+    fonts.close();
+    qputenv("FONTCONFIG_FILE", fonts.fileName().toUtf8());
     QGuiApplication app(argc, argv);
+    CHECK(!QFontDatabase::hasFamily("Inter"));
     QQuickStyle::setStyle("Basic");
-    for (const char *face : {"FiraSans", "IBMPlexSans"})
-        for (const char *weight : {"Regular", "Medium", "SemiBold"})
-            CHECK(QFontDatabase::addApplicationFont(QString("../ui/fonts/%1-%2.ttf").arg(face, weight)) >= 0);
+    for (const char *weight : {"Regular", "Medium", "SemiBold"}) {
+        context = weight;
+        const int id = QFontDatabase::addApplicationFont(QString("../ui/fonts/Inter-%1.ttf").arg(weight));
+        CHECK(id >= 0 && QFontDatabase::applicationFontFamilies(id).contains("Inter"));
+    }
+    // Three real weights, each wider than the last.
+    double advance = 0;
+    for (const int weight : {400, 500, 600}) {
+        QFont font("Inter", -1, weight);
+        font.setPixelSize(100);
+        context = QString::number(weight);
+        CHECK(QFontInfo(font).family() == "Inter" && QFontInfo(font).weight() == weight);
+        const double width = QFontMetricsF(font).horizontalAdvance("Settings");
+        CHECK(width > advance);
+        advance = width;
+    }
     CafeUiHost host{};
     host.setting = [](void *, const char *, double) {};
     Preferences::setHost(&host);
@@ -62,7 +84,7 @@ int main(int argc, char **argv) {
     };
     // Descenders, accents and letters that come from another font.
     const QString latin[] = {"H", "Settings", "gypsy", QString::fromUtf8("Éçğ Ñ"), "12 of 40", "100%", "2", QString::fromUtf8("H ゲーム"), QString::fromUtf8("ゲーム2 HD"), QString::fromUtf8("Игра 2")};
-    for (const char *family : {"Fira Sans", "IBM Plex Sans"}) {
+    for (const char *family : {"Inter"}) {
         // Qt Quick does not hint the glyphs it draws on the GPU. The software renderer here would.
         QFont base(family);
         base.setHintingPreference(QFont::PreferNoHinting);
@@ -150,6 +172,36 @@ int main(int argc, char **argv) {
         CHECK(item->property("same").toBool() && item->property("wrapped").toBool());
         delete item;
     }
+    // Text reads at 4.5 to 1 and what marks a control at 3 to 1, whatever the accent.
+    QQmlEngine engine;
+    if (const QString qt = qEnvironmentVariable("CAFE_QML_DIR"); !qt.isEmpty()) engine.addImportPath(qt);
+    engine.addImportPath(argv[1]);
+    QQmlComponent component(&engine);
+    component.setData(R"(import QtQuick
+import Cafe.Ui
+QtObject {
+    function worst(pairs) { return Math.min(...pairs.map(pair => Theme.contrast(pair[0], pair[1]))) }
+    function check(mode, accent) {
+        Preferences.set("mode", mode)
+        Preferences.set("accent", accent)
+        const surfaces = [Theme.bg, Theme.rail, Theme.bar, Theme.raised, Theme.raised2]
+        const text = [Theme.ink, Theme.label, Theme.muted, Theme.danger, Theme.accentText].flatMap(ink => surfaces.map(on => [ink, on]))
+        text.push([Theme.accentText, Theme.accentSoft], [Theme.fillInk, Theme.fill], [Theme.danger, Theme.dangerSoft])
+        const marks = surfaces.flatMap(on => [[Theme.accent, on], [Theme.controlEdge, on]])
+        marks.push([Theme.fillEdge, Theme.bg], [Theme.fillEdge, Theme.bar])
+        return Theme.dark === (mode === 1) && worst(text) >= 4.5 && worst(marks) >= 3 ? "" : worst(text) + " text, " + worst(marks) + " marks"
+    }
+})", QUrl());
+    QScopedPointer<QObject> colors(component.create());
+    context = component.errorString();
+    CHECK(colors);
+    for (const int mode : {0, 1})
+        for (const char *accent : {"#316ee8", "#7755d4", "#cb427b", "#e67421", "#168663", "#088eaa", "#ffffff", "#000000", "#ffff00", "#808080", "#5bb4e0"}) {
+            QVariant result;
+            CHECK(QMetaObject::invokeMethod(colors.data(), "check", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, mode), Q_ARG(QVariant, QString(accent))));
+            context = QString("%1 in mode %2: %3").arg(accent).arg(mode).arg(result.toString());
+            CHECK(result.toString().isEmpty());
+        }
     std::printf("label: ok\n");
     return 0;
 }
