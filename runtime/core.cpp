@@ -1245,6 +1245,10 @@ display::Library make_library() {
         return titles;
     };
     library.outdated = outdated_bundle;
+#ifdef RECOMP_BUILD_ID
+    library.build_id = RECOMP_BUILD_ID;
+#endif
+    library.iosu_build_id = iosu::build_id();
     library.launch = [direct = std::move(direct)](uint64_t title) {
         const auto found = direct.find(title);
         const auto *program = found == direct.end() ? nullptr : found->second;

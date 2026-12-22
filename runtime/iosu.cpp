@@ -1001,6 +1001,14 @@ uint32_t bridge_alloc(uint32_t size) { return heap_alloc(g_bridge_heap, size, 0x
 
 void bridge_free(uint32_t address) { heap_free(g_bridge_heap, address, false); }
 
+const char *build_id() {
+#ifdef IOSU_BUILD_ID
+    return IOSU_BUILD_ID;
+#else
+    return "";
+#endif
+}
+
 void start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
     if (access(path.c_str(), F_OK) != 0) {
         log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing", path.c_str());

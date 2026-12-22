@@ -95,13 +95,15 @@ APP ?= app
 
 .PHONY: all host FORCE
 ifdef WINDOWS
-all: $(APP).dll host
+all: $(APP).dll $(if $(RPX_SKIP_HOST),,host)
 host: $(HOST)/libcafe.dll.a
 
 # host.mk writes it with cafe.exe. Make checks its time after the recipe, so a DLL relinks only when
-# it changed.
+# it changed. RPX_SKIP_HOST links against the one that is there.
+ifeq ($(RPX_SKIP_HOST),)
 $(HOST)/libcafe.dll.a: FORCE
 	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+endif
 else
 all: $(APP) $(APP).so $(if $(RPX_SKIP_HOST),,host)
 

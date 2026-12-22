@@ -263,6 +263,8 @@ int run_ui(Session &session, const Ui &ui, const Library &library) {
         reason = outdated();
         return reason.c_str();
     };
+    host.build_id = library.build_id;
+    host.iosu_build_id = library.iosu_build_id;
     if (library.launch) host.launch = [](void *, uint64_t id) {
         std::lock_guard guard(loop.mutex);
         if (loop.library.launch) loop.library.launch(id);

@@ -1,6 +1,7 @@
 #include "nandstore.h"
 #include "../runtime/mods.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -110,6 +111,9 @@ NandStore::NandStore(QObject *parent)
                                   : default_firmware;
     if (program.isEmpty()) program = QCoreApplication::applicationFilePath();
     program_time = QFileInfo(program).lastModified();
+    // Kept open, so that the running program can still be read after a build replaced it.
+    started_program.setFileName(program);
+    (void)started_program.open(QIODevice::ReadOnly);
     clock.start();
     ticker.setInterval(1000);
     connect(&ticker, &QTimer::timeout, this, &NandStore::progressChanged);
@@ -188,10 +192,40 @@ QString NandStore::importBlocked() const {
     return {};
 }
 
+// Whether the Cafe on disk is the running one, for example after a build that had nothing to do.
+bool NandStore::sameProgram() {
+    QFile now(program);
+    if (!started_program.seek(0) || !now.open(QIODevice::ReadOnly) || now.size() != started_program.size()) return false;
+    while (!now.atEnd()) {
+        const QByteArray part = now.read(1 << 20);
+        if (part.isEmpty() || part != started_program.read(part.size())) return false;
+    }
+    return true;
+}
+
+// Whether the source tree makes titles that this Cafe cannot load.
+bool NandStore::sourceChanged() const {
+    const auto hash = [](const QByteArray &data) { return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex(); };
+    const auto differs = [&](const char *id, const QStringList &headers) {
+        if (!id || !*id) return false;
+        QByteArray sums;
+        for (const QString &name : headers) {
+            QFile file(repo + "/runtime/" + name);
+            if (!file.open(QIODevice::ReadOnly)) return false;
+            sums += hash(file.readAll()) + '\n';
+        }
+        return hash(sums) != id;
+    };
+    return host && (differs(host->build_id, {"recomp_abi.h", "ppc.h"}) || differs(host->iosu_build_id, {"iosu_abi.h", "arm.h"}));
+}
+
 void NandStore::refresh() {
     // A build in progress can have removed the file.
     const QDateTime now = QFileInfo(program).lastModified();
-    needs_restart = now.isValid() && now != program_time;
+    if (now.isValid() && now != program_time) {
+        program_time = now;
+        needs_restart = !sameProgram();
+    }
     initialized = QFileInfo::exists(root + "/nand.json");
     dumped = QFileInfo(dumps + "/storage_mlc01/sys/title").isDir();
     firmware_ready = QFileInfo(firmware).isFile();
@@ -268,11 +302,16 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
                     const QString &failed, std::function<void()> then, const QStringList &environment,
                     const QString &step) {
     if (process) return;
+    running = name;
+    if (compiling() && sourceChanged())
+        return finish("The source tree is newer than this Cafe. Run make, then restart Cafe.", false);
     process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
     // Makes the builds print the lines that progress follows.
     QProcessEnvironment values = QProcessEnvironment::systemEnvironment();
     values.insert("RPX_PROGRESS", "1");
+    // Titles are built for the Cafe that is open. Replacing it would make the user restart it.
+    values.insert("RPX_SKIP_HOST", "1");
     for (const QString &entry : environment) values.insert(entry.section('=', 0, 0), entry.section('=', 1));
     process->setProcessEnvironment(values);
     // In a process group of their own, so that cancel reaches everything they start.
@@ -317,7 +356,6 @@ void NandStore::run(const QString &name, const QString &program, const QStringLi
                ok && !canceled);
     });
     report(QFileInfo(program).fileName() + " " + arguments.join(' '));
-    running = name;
     status = step;
     outcome.clear();
     canceled = false;

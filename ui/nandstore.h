@@ -4,6 +4,7 @@
 #include "buildprogress.h"
 #include "cafe_ui.h"
 #include <QDateTime>
+#include <QFile>
 #include <QObject>
 #include <QElapsedTimer>
 #include <QProcess>
@@ -26,7 +27,8 @@ class NandStore : public QObject {
     Q_PROPERTY(int titles READ titles NOTIFY changed)
     Q_PROPERTY(QString staleBundle READ staleBundle NOTIFY changed)
     Q_PROPERTY(int built READ built NOTIFY changed)
-    // A build replaced the Cafe program itself, so its window is older than the titles it starts.
+    // The Cafe program on disk is another build than the running one, so titles would start with a runtime
+    // this window does not match. Cafe's own builds leave it alone.
     Q_PROPERTY(bool restartNeeded READ restartNeeded NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     // The running command (verify, init, reset, backup, pull, build, rebuild or import), or empty.
@@ -144,6 +146,8 @@ signals:
 
 private:
     void refresh();
+    bool sameProgram();
+    bool sourceChanged() const;
     void finish(const QString &message, bool ok);
     // `then` runs after a command that succeeded, in place of ending the job. `environment` holds
     // NAME=value entries added to the command's environment, and `step` is what the job shows meanwhile.
@@ -158,6 +162,7 @@ private:
     QString root, repo, tool, setup, shell, agent, default_dumps, default_firmware, dumps, firmware, running, status, ended, outcome, lastLine, reasonPrefix, subject;
     bool initialized = false, dumped = false, firmware_ready = false, needs_restart = false, success = false, canceled = false, hidden = false;
     QDateTime program_time;
+    QFile started_program;
     int installed = 0;
     QProcess *process = nullptr;
     BuildProgress progress;

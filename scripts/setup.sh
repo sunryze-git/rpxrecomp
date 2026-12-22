@@ -18,7 +18,8 @@
 #   --no-build           Stop after pulling/initializing the NAND
 #   --jobs <n>           Parallel build jobs (default: $JOBS or capped by available RAM)
 #
-# Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY, JOBS.
+# Environment: CAFE_DEBUG (default: cafe-debug), RECOMP_NAND, FW_BODY, JOBS. RPX_SKIP_HOST=1 keeps the
+# host runtime that is there, as Cafe does while it is open.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -52,7 +53,7 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--only <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
@@ -188,8 +189,10 @@ want_title() {
     return 1
 }
 
-# With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime, IOSU, root and the bundles.
+# With RPX_PROGRESS set (by Cafe), each stage announces itself and how many there are: the runtime unless
+# RPX_SKIP_HOST is set, IOSU, root and the bundles.
 stages=3
+if [[ -n ${RPX_SKIP_HOST-} ]]; then stages=2; fi
 if ((only)); then stages=0; fi
 for bundle in "${bundles[@]}"; do
     IFS=: read -r name title _ <<<"$bundle"
@@ -210,9 +213,11 @@ out=$(realpath -m "$out")
 export HOST=$out/host
 
 if ((!only)); then
-    announce host
-    echo "== host ($HOST/cafe)"
-    make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
+    if [[ -z ${RPX_SKIP_HOST-} ]]; then
+        announce host
+        echo "== host ($HOST/cafe)"
+        make -f "$repo/runtime/host.mk" HOST="$HOST" JOBS="$jobs" -j"$jobs"
+    fi
 
     announce iosu
     echo "== iosu"

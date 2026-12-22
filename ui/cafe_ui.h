@@ -37,6 +37,9 @@ struct CafeUiHost {
     // Why a bundle must be rebuilt, starting with its path, or empty. Valid until the next call. Null
     // when booting directly. Main thread.
     const char *(*outdated)(void *user);
+    // What a title's and IOSU's build ID must be for this host to load them: the hash of the sha256sum lines
+    // of recomp_abi.h and ppc.h, and of iosu_abi.h and arm.h (recomp.mk, iosu.mk). Empty when it takes any.
+    const char *build_id, *iosu_build_id;
     // Starts the system on a title. Null when booting directly.
     void (*launch)(void *user, uint64_t id);
     // Applies a preference. Keys:

@@ -29,6 +29,8 @@ struct Library {
     std::function<std::vector<Title>()> rescan;
     // Why a bundle must be rebuilt, starting with its path, or empty.
     std::function<std::string()> outdated;
+    // What a title's and IOSU's build ID must be for this host to load them.
+    const char *build_id = "", *iosu_build_id = "";
 };
 // Whether the host will use its Qt window.
 bool has_window();

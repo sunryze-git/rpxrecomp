@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
                 "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
                 "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
                 "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
+                "  [ \"$RPX_SKIP_HOST\" = 1 ] || { echo 'this would replace the open Cafe'; exit 1; }\n"
                 "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
                 "fi\n");
     QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
@@ -191,10 +192,32 @@ int main(int argc, char **argv) {
     QFile::remove(NandStore::program);
     importer.recheck();
     assert(!importer.restartNeeded());
-    write(NandStore::program, "newer");
+    write(NandStore::program, "old");
+    importer.recheck();
+    assert(!importer.restartNeeded());
+    QFile::remove(NandStore::program);
+    write(NandStore::program, "new");
     importer.importTitle(dump);
     waiting.exec();
     assert(importer.restartNeeded());
+
+    // A source tree whose titles this Cafe cannot load builds none. The ID is the one recomp.mk gives them.
+    const QString runtime = scratch.path() + "/repo/runtime";
+    write(runtime + "/recomp_abi.h", "one");
+    write(runtime + "/ppc.h", "two");
+    QProcess make;
+    make.setWorkingDirectory(runtime);
+    make.start("sh", {"-c", "sha256sum recomp_abi.h ppc.h | cut -d ' ' -f1 | sha256sum | cut -d ' ' -f1"});
+    assert(make.waitForFinished());
+    const QByteArray id = make.readAll().trimmed();
+    host.build_id = id.constData();
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    waiting.exec();
+    assert(importer.succeeded());
+    write(runtime + "/ppc.h", "three");
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    assert(!importer.busy() && !importer.succeeded() && message.contains("Run make"));
+    host.build_id = nullptr;
 
     // Custom dump and firmware paths persist, accept file URLs, normalize storage_mlc01, and recheck live.
     qunsetenv("CAFE_DUMPS");
