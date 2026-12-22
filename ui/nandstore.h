@@ -226,6 +226,8 @@ private:
     // Ends building system apps: well only when all of `parts` can run.
     void finishApps(const QStringList &parts);
     void removePartialCopy();
+    // What the files that verifying reads look like, without reading them, and whether the NAND is in use.
+    QByteArray storageState() const;
     void forgetTarget();
     // Ends creating or resetting the NAND: well only when a complete one is there.
     void finishStorage(const QString &message);
@@ -245,7 +247,7 @@ private:
          firmware_ready = false, firmware_wrong = false, needs_restart = false,
          success = false, canceled = false, hidden = false,
          subject = false; // the title itself is compiling, not what it needs
-    QByteArray program_identity;
+    QByteArray program_identity, verified_state; // the storage when the last verify started
     QFile started_program;
     std::unique_ptr<QFile> checked_program;
     int installed = 0, system_total = 0, system_built = 0, system_outdated = 0, part = 0, parts = 0;

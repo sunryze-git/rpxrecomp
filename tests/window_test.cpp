@@ -19,6 +19,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <cstdio>
+#include <sys/file.h>
 
 #define CHECK(...) \
     do { \
@@ -369,6 +370,33 @@ int main(int argc, char **argv) {
     }
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
     CHECK(find("Storage ready") && find("Ready") && !find("Storage incomplete") && !find(lacks) && !find("Reset storage…") && dot("Storage ready") != wrong);
+    // A failed verify stays while nothing changed, and goes once the files did, without another command.
+    const auto status = [&] { return find("Status")->parentItem()->childItems()[1]->property("text").toString(); };
+    const QString failed = "Problems found: no space left", unsure = "Changed since the last check. Verify it again.";
+    write(sys + "10040000/code/app.xml", "broken");
+    nand->verify();
+    CHECK(!nand->busy() && !nand->succeeded() && status() == failed);
+    comeBack();
+    CHECK(!nand->busy() && status() == failed && find("Verify"));
+    write(sys + "10040000/code/app.xml", "<app/>");
+    comeBack();
+    CHECK(!nand->busy() && nand->complete() && status() == unsure && find("Verify"));
+    nand->verify();
+    CHECK(!nand->busy() && status() == failed);
+    CHECK(QDir(sys + "10040000").removeRecursively());
+    comeBack();
+    CHECK(status() == unsure);
+    // The same after another program had the storage in use.
+    {
+        QFile lock(base + "/nand/.lock");
+        CHECK(lock.open(QIODevice::ReadWrite) && flock(lock.handle(), LOCK_EX | LOCK_NB) == 0);
+        nand->verify();
+        CHECK(!nand->busy() && status() == failed);
+        comeBack();
+        CHECK(status() == failed);
+    }
+    comeBack();
+    CHECK(status() == unsure);
     CHECK(QDir().mkpath(sys + "10040100"));
     nand->recheck();
     CHECK(find("1 system title installed in the NAND") && find("Storage ready"));

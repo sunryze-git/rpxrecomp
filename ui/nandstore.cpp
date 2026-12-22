@@ -490,6 +490,9 @@ void NandStore::refresh() {
     readDump();
     readFirmware();
     readBundles();
+    // What a verify found may be repaired by now. Only another one can tell.
+    if (ended == "verify" && !success && !process && storageState() != verified_state)
+        outcome = "Changed since the last check. Verify it again.";
     emit changed();
 }
 
@@ -687,6 +690,8 @@ void NandStore::hideProgress() {
 
 void NandStore::verify() {
     if (tool.isEmpty()) return;
+    if (process) return;
+    verified_state = storageState();
     run("verify", tool, {"nand", "verify", root}, "Verified, no problems found", "Problems found");
 }
 
@@ -736,6 +741,21 @@ void NandStore::reset() {
         report("saved the previous NAND at " + backup);
         finishStorage("New storage created. The old one is kept as " + QFileInfo(backup).fileName() + ".");
     });
+}
+
+QByteArray NandStore::storageState() const {
+    QCryptographicHash state(QCryptographicHash::Sha256);
+    const auto all = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
+    QStringList paths{root + "/nand.json"};
+    for (const char *files : {"/mlc/sys", "/mlc/usr/title", "/slc"})
+        for (QDirIterator each(root + files, all, QDirIterator::Subdirectories); each.hasNext();) paths << each.next();
+    for (const char *folders : {"/mlc", "/mlc/usr", "/mlc/usr/save", "/mlc/usr/save/system"})
+        for (const QFileInfo &folder : QDir(root + folders).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) paths << folder.filePath();
+    paths.sort();
+    for (const QString &path : paths) state.addData(path.toUtf8() + '\n' + (QFileInfo(path).isDir() ? "folder" : file_identity(path)) + '\n');
+    QFile lock(root + "/.lock");
+    state.addData(lock.open(QIODevice::ReadOnly) && !lock_exclusive(lock) ? "in use" : "free");
+    return state.result();
 }
 
 bool NandStore::resettable() const {
