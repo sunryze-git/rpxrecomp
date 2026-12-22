@@ -391,6 +391,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    // When not even the old storage could be put back, the guide says where it is.
+    write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nmkdir -p \"$5/slc\" \"$5/mlc\" && cp -r \"$4\"/system/* \"$5/slc\" && echo '{}' > \"$5/nand.json\"\n", true);
+    int moves = 0;
+    NandStore::move = [&](const QString &from, const QString &to) { return ++moves == 1 && QDir().rename(from, to); };
+    nand->reset();
+    CHECK(!nand->busy() && !nand->exists() && moves == 3 && nand->result().contains("Rename "));
+    CHECK(find(nand->result()) && find("Create storage"));
     std::printf("window: ok\n");
     return 0;
 }

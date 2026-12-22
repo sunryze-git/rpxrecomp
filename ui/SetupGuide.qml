@@ -296,7 +296,7 @@ Column {
         purpose: "Cafe keeps your games, saves and settings in a folder on this PC, called the virtual NAND. Your dump is not changed."
 
         Status {
-            readonly property string failed: guide.failure(NandStore.exists ? "reset" : "init")
+            readonly property string failed: guide.failure("reset") || (NandStore.exists ? "" : guide.failure("init"))
             message: guide.working("init") || guide.working("reset")
                 || (guide.confirmingReset ? "Start with empty storage? Your games, saves and settings move to a dated backup folder."
                 : failed ? failed

@@ -3,6 +3,7 @@
 #pragma once
 #include "buildprogress.h"
 #include "cafe_ui.h"
+#include <QDir>
 #include <QFile>
 #include <QObject>
 #include <QElapsedTimer>
@@ -144,6 +145,8 @@ public:
     static inline std::function<QString(const QString &)> nameOf;
     // The running Cafe program. Tests replace it.
     static inline QString program;
+    // Moves a folder. Tests make it fail.
+    static inline std::function<bool(const QString &, const QString &)> move = [](const QString &from, const QString &to) { return QDir().rename(from, to); };
 
     Q_INVOKABLE void showInFiles();
     Q_INVOKABLE void showBackups();

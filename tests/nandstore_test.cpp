@@ -389,6 +389,7 @@ int main(int argc, char **argv) {
     // Reset creates the new storage before it moves the current one, which stays when that fails.
     write(nand + "/marker", "mine");
     write(nand + "/slc/title/00050010/1000400a/code/coreinit.rpl", "rpl");
+    write(nand + "/slc/title/00050010/1000400a/code/root.rpx", "rpx");
     write(nand + "/slc/config/system.xml", "xml");
     write(nand + "/slc/rights/ticket/apps/1.tik", "tik");
     const auto backups = [&] { return QDir(scratch.path()).entryList({"nand.*"}, QDir::Dirs); };
@@ -401,7 +402,8 @@ int main(int argc, char **argv) {
         write(console + "/system/" + file, "x");
     write(tool, "#!/bin/sh\n[ -z \"$FAKE_FAIL\" ] || { echo 'no space left'; exit 1; }\n"
                 "[ -n \"$FAKE_EMPTY\" ] && exit 0\n"
-                "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n");
+                "mkdir -p \"$5\" && cp -r '" + nand.toUtf8() + "/slc' '" + nand.toUtf8() + "/mlc' '" + nand.toUtf8() + "/nand.json' \"$5\"\n"
+                "[ -z \"$FAKE_DROP\" ] || rm -r \"$5/$FAKE_DROP\"\n");
     qputenv("FAKE_FAIL", "1");
     builder.reset();
     waiting.exec();
@@ -414,6 +416,44 @@ int main(int argc, char **argv) {
     waiting.exec();
     assert(!builder.succeeded() && QFile::exists(nand + "/marker") && backups().isEmpty());
     qunsetenv("FAKE_EMPTY");
+    // Neither is one that made an incomplete one, which rpxrecomp only warns about. It is not kept.
+    const std::pair<const char *, const char *> drops[] = {{"nand.json", "nand.json"}, {"mlc", "mlc"}, {"slc/config/system.xml", "console settings"},
+                                                           {"slc/rights", "game tickets"}, {"slc/title/00050010/1000400a/code/coreinit.rpl", "system libraries"},
+                                                           {"slc/title/00050010/1000400a/code/root.rpx", "root.rpx"}};
+    for (const auto &[file, named] : drops) {
+        qputenv("FAKE_DROP", file);
+        builder.reset();
+        waiting.exec();
+        assert(!builder.succeeded() && QFile::exists(nand + "/marker") && backups().isEmpty());
+        assert(message.startsWith("Nothing was changed.") && message.contains(named));
+    }
+    qunsetenv("FAKE_DROP");
+    // The swap can fail as well: at once, after the current one was moved, or also on the way back.
+    const auto rename = NandStore::move;
+    int moves = 0;
+    for (const int works : {0, 1}) {
+        moves = 0;
+        NandStore::move = [&](const QString &from, const QString &to) { return (++moves == 1 ? works : !to.endsWith("/nand") || from.contains(".backup ")) && rename(from, to); };
+        builder.reset();
+        waiting.exec();
+        assert(!builder.succeeded() && builder.exists() && QFile::exists(nand + "/marker") && moves == (works ? 3 : 1));
+        assert(message.contains("Yours is unchanged") && backups().size() == 1 && message.contains(backups()[0]) && backups()[0].startsWith("nand.new "));
+        assert(QDir(scratch.path() + "/" + backups()[0]).removeRecursively());
+    }
+    moves = 0;
+    NandStore::move = [&](const QString &from, const QString &to) { return ++moves == 1 && rename(from, to); };
+    builder.reset();
+    waiting.exec();
+    const QStringList kept = QDir(scratch.path()).entryList({"nand.backup *"}, QDir::Dirs);
+    assert(!builder.succeeded() && !builder.exists() && moves == 3 && kept.size() == 1);
+    assert(QFile::exists(scratch.path() + "/" + kept[0] + "/marker"));
+    // It says where the storage is and how to get it back.
+    assert(!message.contains("unchanged") && message.contains("Rename " + kept[0] + " to nand in " + scratch.path()));
+    NandStore::move = rename;
+    assert(QDir().rename(scratch.path() + "/" + kept[0], nand));
+    for (const QString &unused : backups()) assert(QDir(scratch.path() + "/" + unused).removeRecursively());
+    builder.recheck();
+    assert(builder.exists() && backups().isEmpty());
     builder.reset();
     waiting.exec();
     assert(builder.succeeded() && builder.exists() && !QFile::exists(nand + "/marker") && backups().size() == 1);

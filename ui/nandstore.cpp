@@ -99,6 +99,16 @@ QStringList missing_system_parts(const QString &system, const QString &prefix) {
 // The console's root program, which every title runs under and which is compiled from the dump.
 const char *const root_program = "title/00050010/1000400a/code/root.rpx";
 
+// What a storage folder that was just created from a dump lacks.
+QStringList missing_storage_parts(const QString &storage) {
+    QStringList missing;
+    if (!QFileInfo(storage + "/nand.json").isFile()) missing << "nand.json";
+    if (!QFileInfo(storage + "/mlc").isDir()) missing << "mlc";
+    missing << missing_system_parts(storage + "/slc", "slc/");
+    if (!QFileInfo(storage + "/slc/" + root_program).isFile()) missing << QString("slc/") + root_program;
+    return missing;
+}
+
 // The entries of scripts/system-titles.txt, whether the console has those titles or not.
 std::vector<QStringList> system_title_fields() {
     std::vector<QStringList> entries;
@@ -670,10 +680,21 @@ void NandStore::reset() {
     // The current one stays in place until the new one is complete.
     const QString now = stamp(), fresh = root + ".new " + now, backup = root + ".backup " + now;
     run("reset", tool, {"nand", "init", "--from", dumps, fresh}, {}, "Nothing was changed. Could not create new storage", [this, fresh, backup] {
-        const bool moved = resettable() && QDir().rename(root, backup);
-        if (!moved || !QDir().rename(fresh, root)) {
-            if (moved) QDir().rename(backup, root);
+        // rpxrecomp ends well with warnings when the dump lost files meanwhile.
+        if (const QStringList missing = missing_storage_parts(fresh); !missing.isEmpty()) {
+            QDir(fresh).removeRecursively();
+            return finish("Nothing was changed. The new storage is incomplete. Missing: " + missing.join(", ") + ".", false);
+        }
+        const bool moved = resettable() && move(root, backup);
+        if (!moved || !move(fresh, root)) {
             report("cannot replace " + root + " with " + fresh);
+            if (moved && !move(backup, root)) {
+                report("cannot move " + backup + " back to " + root);
+                const QString kept = QFileInfo(backup).fileName(), name = QFileInfo(root).fileName();
+                return finish("Could not put the new storage in place, or yours back. Your games and saves are in " + kept
+                              + ". Rename " + kept + " to " + name + " in " + QFileInfo(root).absolutePath()
+                              + " before you create or play anything.", false);
+            }
             return finish("Could not replace the storage. Yours is unchanged, and the new one is in " + QFileInfo(fresh).fileName() + ".", false);
         }
         report("saved the previous NAND at " + backup);
