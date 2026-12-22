@@ -723,6 +723,7 @@ public:
         std::optional<uint32_t> raw_depth_word;
     };
     std::vector<MultisampleBacking> store_surfaces(uint32_t address, uint32_t bytes);
+    unsigned store_targets(std::vector<latte::SavedTarget> &);
     std::vector<Surface> import_surfaces(std::vector<MultisampleBacking>);
     void materialize_stream(std::span<const TextureSpan>);
     void reload_stream(std::span<const TextureSpan>);

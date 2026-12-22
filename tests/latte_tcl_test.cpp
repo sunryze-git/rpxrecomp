@@ -1,11 +1,13 @@
 // Drive the recompiled TCL entry points through the same guest register ABI as a bundle.
 #include "avm.h"
+#include "latte_capture.h"
 #include "latte_cp.h"
 #include "latte_render.h"
 #include "runtime.h"
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <filesystem>
 #include <new>
 #include <thread>
 
@@ -43,7 +45,14 @@ bool latte::present_scans(Processor &cp) {
     }
     return request_swap && cp.retired;
 }
+static std::atomic<unsigned> frames_to_show{}, frames_shown{};
+bool latte::present_scans(Processor &, const avm::ScanBuffer (&)[2]) {
+    if (!frames_to_show) return false;
+    --frames_to_show;
+    return true;
+}
 void latte::swap_frame() {
+    ++frames_shown;
     in_swap = true;
     while (request_swap) std::this_thread::yield();
     in_swap = false;
@@ -98,6 +107,7 @@ void latte::wait_work() {
 }
 std::optional<uint64_t> latte::sample_occlusion(bool) { return 0; }
 std::optional<latte::OcclusionSample> latte::queue_occlusion(bool) { return latte::OcclusionSample{}; }
+std::vector<latte::SavedTarget> latte::store_targets() { return {}; }
 void latte::reset_occlusion() { ++occlusion_resets; }
 void latte::set_work_publisher(void (*)()) {}
 void mem_commit(uint32_t, uint32_t) { abort(); }
@@ -211,6 +221,7 @@ uint64_t os_ticks() { return ticks; }
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return addr && uint64_t(addr) + size <= sizeof ram ? ram + addr : nullptr;
 }
+std::vector<MappedRange> mapped_ranges() { return {{0, sizeof ram}}; }
 void start_system_thread(const char *name, Body body, int, uint32_t) {
     Body &thread = !strcmp(name, "vsync") ? vsync : service_body;
     assert(locked && !thread);
@@ -298,6 +309,133 @@ static void test_wait_registration() {
     assert(signals == 1);
     assert(!call(host_TCLReset, {}) && signals == 3 && !d.retired_atomic);
     timestamp_parks = signals = occlusion_resets = 0;
+}
+
+// Record the host worker's own processor. The worker stops for good when the process goes.
+struct CaptureRun {
+    Process process;
+    ProcessScope scope;
+    const std::string path = (std::filesystem::temp_directory_path() / "latte_tcl_test.").string() +
+                             std::to_string(platform::process_id());
+    CaptureRun() : scope((process.mem = ram, &process)) {
+        service_body = nullptr;
+        setenv("RECOMP_LATTE_CAPTURE", path.c_str(), 1);
+        setenv("RECOMP_LATTE_CAPTURE_START", "1", 1);
+        setenv("RECOMP_LATTE_CAPTURE_FRAMES", "2", 1);
+        st32(0x40, 0x20200000);
+    }
+    ~CaptureRun() {
+        process.exiting = true;
+        wake_worker(&process);
+        worker.join();
+        for (auto name : {"RECOMP_LATTE_CAPTURE", "RECOMP_LATTE_CAPTURE_START", "RECOMP_LATTE_CAPTURE_FRAMES"})
+            unsetenv(name);
+    }
+    template <class Done> void until(Done done) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done()) {
+            assert(std::chrono::steady_clock::now() < limit);
+            completed_work = submitted_work.load();
+            std::this_thread::yield();
+        }
+    }
+    uint64_t submit(std::initializer_list<uint32_t> words) {
+        uint32_t cursor = 0x100;
+        for (uint32_t word : words) {
+            st32(cursor, word);
+            cursor += 4;
+        }
+        assert(!call(host_TCLSubmitToRing, {0x100, uint32_t(words.size()), 0x40, 0x48}));
+        return ld64(0x48);
+    }
+    void retire(uint64_t stamp) {
+        until([&] { return !call(host_TCLReadTimestamp, {1, 0x58}) && ld64(0x58) >= stamp; });
+    }
+    void show_frame() {
+        const auto before = frames_shown.load();
+        ++frames_to_show;
+        driver->wake();
+        until([&] { return frames_shown != before; });
+    }
+    // The capture opens its file at the first idle point after the start frame.
+    void start() {
+        retire(submit({0xC0001000, 0}));
+        assert(!std::filesystem::exists(path + ".partial"));
+        show_frame();
+        until([&] { return std::filesystem::exists(path + ".partial"); });
+        std::lock_guard guard(driver->cp_lock);
+        assert(driver->capture->recording());
+    }
+};
+
+static void test_capture_reset() {
+    CaptureRun run;
+    run.start();
+    assert(!call(host_TCLReset, {}));
+    assert(!std::filesystem::exists(run.path + ".partial"));
+    run.show_frame();
+    run.show_frame();
+    assert(!std::filesystem::exists(run.path));
+}
+
+static void test_capture() {
+    using latte::CaptureKind;
+    CaptureRun run;
+    memset(ram, 0, sizeof ram);
+    st32(0x40, 0x20200000);
+    st32(0x800, 0x55667788);
+    run.start();
+    // A guest write, then a fence that waits for another one made after the submission.
+    st32(0x300, 0x11223344);
+    const auto waiting = run.submit({0xC0053C00, 0x13, 0x242, 0, 1, 0xFFFFFFFF, 4, 0xC0033D00, 0x222, 0x40000, 7, 0});
+    run.until([] { return driver->cp_queued_words != 0; });
+    run.show_frame();
+    st32(0x240, 1);
+    run.retire(waiting);
+    assert(ld32(0x220) == 7);
+    assert(!call(host_TCLWriteRegister, {0x8958 / 4, 4}));
+    ticks = 5 * kTicksPerSecond;
+    run.retire(run.submit({0xC0033D00, 0x232, 0x10000, 0, 0}));
+    assert(!std::filesystem::exists(run.path));
+    run.show_frame();
+    run.until([&] { return std::filesystem::exists(run.path); });
+    // Nothing is recorded past the last frame.
+    run.retire(run.submit({0xC0001000, 0}));
+    const auto file = latte::read_capture(run.path);
+    std::filesystem::remove(run.path);
+    assert(!std::filesystem::exists(run.path + ".partial"));
+    assert(file.state.fixed.retired == 1 && file.frames.size() == 2);
+    auto word = [](const auto &events, uint32_t address) -> std::optional<uint32_t> {
+        for (const auto &e : events) {
+            if (e.kind != CaptureKind::Memory || address < e.address || address - e.address >= e.bytes.size()) continue;
+            uint32_t value;
+            memcpy(&value, e.bytes.data() + (address - e.address), 4);
+            return __builtin_bswap32(value);
+        }
+        return {};
+    };
+    assert(file.initial[0].kind == CaptureKind::Map && !file.initial[0].address && file.initial[0].value == sizeof ram);
+    // Zero pieces are left out.
+    assert(word(file.initial, 0x800) == 0x55667788 && !word(file.initial, 0x300) && !word(file.initial, 0xC00));
+    std::vector<CaptureKind> order;
+    size_t wait_ended = 0;
+    bool blocked = false;
+    for (size_t i = 0; i < file.events.size(); ++i) {
+        const auto &e = file.events[i];
+        blocked |= e.kind == CaptureKind::Wait && e.value;
+        if (e.kind != CaptureKind::Memory) order.push_back(e.kind);
+        else if (word(std::span(&e, 1), 0x240) == 1 && !wait_ended) wait_ended = i;
+    }
+    assert((order == std::vector{CaptureKind::Submission, CaptureKind::Frame, CaptureKind::Wait, CaptureKind::Register,
+                                 CaptureKind::Submission, CaptureKind::Frame}) && blocked);
+    assert(word(file.events, 0x300) == 0x11223344);
+    // The write that ended the wait is recorded before the end of the wait.
+    const auto reg = std::ranges::find(file.events, CaptureKind::Register, &latte::CaptureEvent::kind);
+    const auto wait = std::ranges::find(file.events, CaptureKind::Wait, &latte::CaptureEvent::kind);
+    assert(wait_ended && wait_ended < size_t(wait - file.events.begin()));
+    assert(reg->address == 0x8958 && reg->value == 4);
+    assert(file.clocks == std::vector<uint64_t>{5ull * 27000000} && ld64(0x230) != 0);
+    assert(file.frames[1].retired == 3);
 }
 
 int main() {
@@ -776,5 +914,9 @@ int main() {
     other.exiting = true;
     wake_worker(&other);
     worker.join();
+    if (latte::render_enabled()) {
+        test_capture_reset();
+        test_capture();
+    }
     puts("latte_tcl_test: ok");
 }
