@@ -146,6 +146,7 @@ void system_apps() {
             assert(name == "iosu" || name == "root" || id);
         }
     };
+    const auto scan = NandStore::onTitlesBuilt;
     NandStore::isReady = [&](const QString &id) { return !built().filter(id + " ").isEmpty(); };
     const auto source = [&](const QString &name, const QString &title) { return name + " " + dump + "/storage_mlc01/sys/title/" + title; };
 
@@ -217,6 +218,45 @@ void system_apps() {
         assert(!it->store.succeeded() && message.contains("the build of set ended") && it->store.systemBuilt() == 1);
         it->build();
         assert(it->store.succeeded() && lines(log).filter("/bundles/menu").size() == 1 && it->store.systemBuilt() == 2);
+    }
+    for (const auto &[wanted, wrong] : {std::pair(menu, other), std::pair(other, menu)}) {
+        // A usable build of another region's Menu, in the folder of the Menu, is not this one.
+        const auto it = console(wanted, {menu, other, settings}, {menu, other, settings});
+        const auto id = [](const QString &title) { return QString(title).remove('/').toULongLong(nullptr, 16); };
+        const std::vector<Bundle> others{{CAFE_UI_BUNDLE_IOSU, "/b/iosu/iosu.so", ""}, {CAFE_UI_BUNDLE_ROOT, "/b/root/app.so", ""},
+                                         {CAFE_UI_BUNDLE_TITLE, "/b/menu/men.so", "", id(wrong)}, {CAFE_UI_BUNDLE_TITLE, "/b/set/set.so", "", id(settings)}};
+        NandStore::onTitlesBuilt = [&] { bundles = others; };
+        it->store.recheck();
+        assert(it->store.systemTotal() == 2 && it->store.systemBuilt() == 1 && it->store.systemMissing() == "Wii U Menu");
+        // So it is the one part to build, and a build after which the host still has the wrong one is not well.
+        it->build();
+        assert(lines(log).filter("/bundles/").size() == 1 && built() == QStringList{source("menu", wanted)});
+        assert(!it->store.succeeded() && message.contains("not built: Wii U Menu") && it->store.systemBuilt() == 1);
+        // The right one counts from any folder, as the runtime finds titles by their IDs.
+        bundles.push_back({CAFE_UI_BUNDLE_TITLE, "/cache/" + QString(wanted).remove('/').toUtf8() + "/men.so", "", id(wanted)});
+        NandStore::onTitlesBuilt = {};
+        it->store.recheck();
+        assert(it->store.systemBuilt() == 2);
+        // The same for every other app, whatever its folder is called.
+        bundles[3].id = id(wrong);
+        it->store.recheck();
+        assert(it->store.systemBuilt() == 1 && it->store.systemMissing() == "System Settings");
+        // Titles in folders named after the system files are not those.
+        bundles = {{CAFE_UI_BUNDLE_TITLE, "/b/iosu/x.so", "", id(menu)}, {CAFE_UI_BUNDLE_TITLE, "/b/root/x.so", "", id(other)}};
+        it->store.recheck();
+        QFile::remove(log);
+        NandStore::onTitlesBuilt = scan;
+        it->store.build();
+        it->waiting.exec();
+        assert(lines(log).filter("iosu ").size() == 1 && lines(log).filter("root.rpx").size() == 1 && it->store.succeeded());
+    }
+    { // Only hexadecimal digits make a region.
+        const auto it = console({}, {"00050010/10040z00"}, {"00050010/10040-00", other});
+        assert(it->store.systemTotal() == 1);
+        it->build();
+        assert(it->store.succeeded() && built().contains(source("menu", other)));
+        const auto none = console({}, {"00050010/10040z00"}, {"00050010/10040-00"});
+        assert(none->store.systemTotal() == 0 && none->unavailable().isEmpty());
     }
     for (const QStringList &dumped : {QStringList(), QStringList{settings}}) { // Games need none of them.
         const auto it = console(menu, {menu}, dumped);

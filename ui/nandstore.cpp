@@ -216,12 +216,12 @@ std::vector<NandStore::SystemTitle> NandStore::systemTitles(const QString &dump)
         const QString group = fields[1].section('/', 0, 0) + "/";
         QString low = fields[1].section('/', 1);
         if (low.contains('?')) {
-            const QString pattern = low;
+            const QRegularExpression pattern(QRegularExpression::anchoredPattern(QString(low).replace('?', "[0-9a-fA-F]")));
             low = configured_menu(location());
             // Without a configured one, setup.sh takes the first in the dump.
             for (const QString &place : {source, nand}) {
                 if (!low.isEmpty() || place.isEmpty()) continue;
-                for (const QString &found : QDir(place + "/" + group).entryList({pattern}, QDir::Dirs | QDir::CaseSensitive, QDir::Name))
+                for (const QString &found : QDir(place + "/" + group).entryList(QDir::Dirs, QDir::Name).filter(pattern))
                     if (low.isEmpty() && has_program(place, group + found)) low = found;
             }
             if (low.isEmpty()) continue;
@@ -455,25 +455,28 @@ void NandStore::readBundles() {
     uint32_t count = 0;
     if (host && host->bundles) host->bundles(host->user, &list, &count);
     ready_parts.clear();
+    ready_titles.clear();
     stale_bundle.clear();
     QStringList outdated;
     for (uint32_t i = 0; i < count; ++i) {
         const QString path = QString::fromUtf8(list[i].path), problem = QString::fromUtf8(list[i].problem);
-        const QString name = list[i].kind == CAFE_UI_BUNDLE_ROOT ? "root"
-                           : list[i].kind == CAFE_UI_BUNDLE_IOSU ? "iosu" : QFileInfo(path).dir().dirName();
-        (problem.isEmpty() ? ready_parts : outdated) << name;
+        const bool title = list[i].kind == CAFE_UI_BUNDLE_TITLE;
+        // A title that cannot be used has no ID, so its folder says which one to rebuild.
+        if (title && !problem.isEmpty()) outdated << QFileInfo(path).dir().dirName();
+        else if (title && list[i].id) ready_titles << list[i].id;
+        else if (!title && problem.isEmpty()) ready_parts << (list[i].kind == CAFE_UI_BUNDLE_ROOT ? "root" : "iosu");
         if (stale_bundle.isEmpty()) stale_bundle = problem;
     }
     system_total = system_built = system_outdated = 0;
     QStringList missing, unavailable;
     for (const SystemTitle &title : systemTitles(dumps)) {
-        const bool usable = title.installed && ready_parts.contains(title.name);
-        if (!usable && !title.buildable) {
+        const bool runs = usable(title);
+        if (!runs && !title.buildable) {
             unavailable << title.label;
             continue;
         }
         ++system_total;
-        if (usable) {
+        if (runs) {
             ++system_built;
             continue;
         }
@@ -482,6 +485,10 @@ void NandStore::readBundles() {
     }
     system_missing = first_names(missing);
     system_unavailable = first_names(unavailable);
+}
+
+bool NandStore::usable(const SystemTitle &title) const {
+    return title.installed && ready_titles.contains(title.id.toULongLong(nullptr, 16));
 }
 
 void NandStore::refresh() {
@@ -816,7 +823,7 @@ void NandStore::build() {
     for (const SystemTitle &title : systemTitles(dumps)) {
         if (!title.buildable) continue;
         apps << title.name;
-        if (!title.installed || !ready_parts.contains(title.name)) parts << title.name;
+        if (!usable(title)) parts << title.name;
     }
     if (parts.isEmpty()) {
         parts = QStringList{"iosu", "root"} + apps;
@@ -841,8 +848,7 @@ void NandStore::finishApps(const QStringList &parts) {
     const auto titles = systemTitles(dumps);
     for (const QStringList &fields : system_title_fields())
         if (parts.contains(fields[0])
-            && (!ready_parts.contains(fields[0])
-                || std::ranges::none_of(titles, [&](const SystemTitle &title) { return title.name == fields[0] && title.installed; })))
+            && std::ranges::none_of(titles, [&](const SystemTitle &title) { return title.name == fields[0] && usable(title); }))
             missing << fields[3];
     if (!missing.isEmpty()) return finish("Some system apps were not built: " + first_names(missing) + ". Open Logs for details.", false);
     if (system_total == 0) return finish("Cafe's system files are ready. Your console dump has no system apps to build.", true);
@@ -889,7 +895,7 @@ void NandStore::play(const QString &id, const QString &name) {
     if (const QString blocked = partsBlocked(needed); !blocked.isEmpty()) return finish(failed + ". " + blocked + ".", false);
     if (!ready) {
         const auto titles = systemTitles(dumps);
-        const auto title = std::ranges::find_if(titles, [&](const SystemTitle &each) { return each.id == id && each.buildable; });
+        const auto title = std::ranges::find_if(titles, [&](const SystemTitle &each) { return each.id.compare(id, Qt::CaseInsensitive) == 0 && each.buildable; });
         if (title == titles.end()) return finish(failed + ". Your console dump does not have it.", false);
         needed << title->name;
     }

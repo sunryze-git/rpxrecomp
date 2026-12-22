@@ -228,6 +228,8 @@ private:
     void removePartialCopy();
     // What the files that verifying reads look like, without reading them, and whether the NAND is in use.
     QByteArray storageState() const;
+    // Whether the NAND has this app and one of the bundles is that very title, wherever it is.
+    bool usable(const SystemTitle &title) const;
     void forgetTarget();
     // Ends creating or resetting the NAND: well only when a complete one is there.
     void finishStorage(const QString &message);
@@ -241,8 +243,9 @@ private:
     // The first error a command printed, and the last line that says anything.
     QString firstError, lastLine;
     QString dump_status, firmware_status, nand_problem, stale_bundle, system_missing, system_unavailable;
-    // What can run, by setup.sh's name for it or the title ID.
+    // Which of iosu and root can run, and the IDs of the titles that can.
     QStringList ready_parts;
+    QList<quint64> ready_titles;
     bool initialized = false, dumped = false, dump_builds = false, dump_complete = false, dump_wrong = false,
          firmware_ready = false, firmware_wrong = false, needs_restart = false,
          success = false, canceled = false, hidden = false,
