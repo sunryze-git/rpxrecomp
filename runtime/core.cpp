@@ -428,6 +428,13 @@ MappedRange mapped_largest_range() {
     return snap ? MappedRange{snap->largest.first, snap->largest.second} : MappedRange{0, 0};
 }
 
+std::vector<MappedRange> mapped_ranges() {
+    std::vector<MappedRange> ranges;
+    if (const RangeList *snap = g_mappings->snapshot.load(std::memory_order_acquire))
+        for (auto [begin, end] : snap->sorted) ranges.push_back({begin, end});
+    return ranges;
+}
+
 void mem_commit(uint32_t addr, uint32_t size) {
     uint64_t start = addr & ~0xFFFull;
     uint64_t end = ((uint64_t)addr + size + 0xFFF) & ~0xFFFull;

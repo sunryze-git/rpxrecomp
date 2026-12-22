@@ -1,8 +1,14 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace avm { struct ScanBuffer; }
 
 namespace latte {
 class Processor;
@@ -48,9 +54,25 @@ bool speculative_retirement();
 std::optional<uint64_t> sample_occlusion(bool begin);
 std::optional<OcclusionSample> queue_occlusion(bool begin);
 void reset_occlusion();
+// What a recorded stream needs to know about the targets drawn before it. Their pixels are in guest memory.
+struct SavedTarget {
+    enum Kind : uint32_t {
+        Color, Depth,     // an image of the renderer
+        Described,        // the layout that a scan-out or resolve of this address uses
+        MultisampleDepth, // an address without a layout
+        Count
+    } kind;
+    uint32_t address;
+    std::array<uint32_t, 29> surface; // a gx2::Surface
+    std::vector<std::pair<uint32_t, uint32_t>> planes; // the drawn mips and layers of an image
+    uint64_t reload = 0; // the planes of an image that the CPU has written over since
+};
+// Writes what the GPU has drawn to guest memory.
+std::vector<SavedTarget> store_targets();
 void set_work_publisher(void (*)());
 void set_cp_lock(void (*lock)(), void (*unlock)());
 bool present_scans(Processor &);
+bool present_scans(Processor &, const avm::ScanBuffer (&scans)[2]);
 void swap_frame();
 void present(Processor &);
 void present_osscreen(uint32_t page);

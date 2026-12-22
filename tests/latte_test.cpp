@@ -1524,6 +1524,7 @@ void racing_writes() {
         run(cp,n);
         assert((indices == std::vector<uint8_t>{0,1,0,2,0,3,0,4}));
     }
+}
 void saved_state() {
     static uint64_t done;
     latte::Processor cp(map,clock_value,nullptr,nullptr,nullptr,nullptr,
