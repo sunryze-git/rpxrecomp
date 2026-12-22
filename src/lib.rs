@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod arm;
+pub mod bundle;
 pub mod cache;
 pub mod cemu_patch;
 pub mod emit;
@@ -18,8 +19,25 @@ pub mod rpx;
 pub mod sha256;
 pub mod title;
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Makes the signals that stop a build end it with an error, so that its files are removed.
+fn handle_interrupts() {
+    extern "C" fn interrupt(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+    let handler = interrupt as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+}
 
 // Peak compile RSS measured at ~576 MiB for generated C and ~624 MiB for host C++; budget 1 GiB/job.
 const KIB_PER_JOB: u64 = 1024 * 1024;
@@ -66,14 +84,28 @@ fn build_jobs() -> usize {
 
 pub fn run_make(dir: &Path, target: &str) -> Result<(), String> {
     let jobs = build_jobs();
-    let status = Command::new("make")
+    let mut make = Command::new("make")
         .arg("-C")
         .arg(dir)
         .args(["-f", "Makefile", target])
         .arg(format!("JOBS={jobs}"))
         .arg(format!("-j{jobs}"))
-        .status()
+        // Its own group, so that stopping it stops the compilers too.
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("make: {e}"))?;
+    let status = loop {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            // SAFETY: make has not been waited for, so its ID is still its own.
+            unsafe { libc::kill(-(make.id() as libc::pid_t), libc::SIGTERM) };
+            let _ = make.wait();
+            return Err("build interrupted".into());
+        }
+        match make.try_wait().map_err(|e| format!("make: {e}"))? {
+            Some(status) => break status,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
     if !status.success() {
         return Err(format!("make: {status}"));
     }

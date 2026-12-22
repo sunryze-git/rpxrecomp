@@ -33,7 +33,7 @@ fw_body=${FW_BODY:-$repo/build/dumps/fw/fw-body.bin}
 out=$repo/build/recomp
 nand=${RECOMP_NAND:-${XDG_DATA_HOME:-$HOME/.local/share}/rpxrecomp/nand}
 build=1
-clean=1
+keep_flag=()
 jobs=${JOBS:-}
 only=0
 selected_titles=()
@@ -46,10 +46,10 @@ while (($#)); do
         --fw) fw_body=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --nand) nand=$2; shift 2 ;;
-        --only) only=1; clean=0; selected_titles+=("$2"); shift 2 ;;
+        --only) only=1; keep_flag=(--keep-build); selected_titles+=("$2"); shift 2 ;;
         --title) selected_titles+=("$2"); shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
-        --keep-build) clean=0; shift ;;
+        --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
             sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
@@ -208,8 +208,6 @@ announce() {
 
 out=$(realpath -m "$out")
 export HOST=$out/host
-clean_flag=()
-((clean)) && clean_flag=(--clean)
 
 if ((!only)); then
     announce host
@@ -218,11 +216,11 @@ if ((!only)); then
 
     announce iosu
     echo "== iosu"
-    "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${clean_flag[@]}"
+    "$rpxrecomp" iosu "$fw_body" -o "$out/iosu" "${keep_flag[@]}"
 
     announce root
     echo "== root"
-    "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${clean_flag[@]}"
+    "$rpxrecomp" "$dumps/system/title/00050010/1000400a/code/root.rpx" -o "$out/root" --coreinit all "${keep_flag[@]}"
 fi
 
 for bundle in "${bundles[@]}"; do
@@ -235,7 +233,7 @@ for bundle in "${bundles[@]}"; do
     announce "$name"
     echo "== $name"
     # shellcheck disable=SC2086
-    "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${clean_flag[@]}" $options
+    "$rpxrecomp" "$titles/$title" -o "$out/bundles/$name" --nand --coreinit all --gx2 real "${keep_flag[@]}" $options
 done
 
 echo

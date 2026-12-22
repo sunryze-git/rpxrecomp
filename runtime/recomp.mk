@@ -82,7 +82,7 @@ OBJECTS := $(LLVM_CODE:.ll=.o) $(CODE:.c=.o) recomp_tables.o
 RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
 ifeq ($(RPX_INNER),)
 ifneq ($(RPX_PROGRESS),)
-ifeq ($(filter clean clean-intermediates,$(MAKECMDGOALS)),)
+ifeq ($(filter host clean clean-intermediates,$(MAKECMDGOALS)),)
 $(info rpx-progress: build $(words $(OBJECTS)))
 endif
 endif

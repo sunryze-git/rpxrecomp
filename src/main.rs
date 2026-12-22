@@ -1,27 +1,26 @@
 //! Static recompiler for Wii U RPX/RPL executables (C and LLVM IR) and IOSU ARM firmware.
 
 use rpxrecomp::{
-    analysis, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx, run_make, sha256,
-    title,
+    analysis, bundle::Build, cache, cemu_patch, emit, iosu, mods, nand, output, overrides, rpx,
+    run_make, title,
 };
-
-const ALLOW_DEV_ARTIFACTS: bool = cfg!(any(debug_assertions, feature = "dev-artifacts"));
 
 use overrides::Coreinit;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rpxrecomp <title-dir> -o <output-dir> [--mods-dir <dir> ...] [--storage <dir>] [--no-build] [--nand] [--clean]
-       rpxrecomp <program.rpx> [library.rpl ...] -o <output-dir> [--no-build] [--clean]
+const USAGE: &str = "usage: rpxrecomp <title-dir> [-o <output-dir>] [--mods-dir <dir> ...] [--storage <dir>] [--no-build | --keep-build] [--nand]
+       rpxrecomp <program.rpx> [library.rpl ...] [-o <output-dir>] [--no-build | --keep-build]
 options for both: [--runtime <dir>] [--system-libs <dir>] [--trace-pc] [--backend c|llvm] [--coreinit <export,...> | all | none] [--gx2 real|hle] [--slot <process>]
                   [--hook <hex-addr> ...] [--hooks <file> ...] [--patch <file> ...]
        rpxrecomp nand init | install | migrate | verify | upgrade
-       rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build] [--clean]
+       rpxrecomp iosu <fw-body.bin> -o <output-dir> [--process <name> ...] [--runtime <dir>] [--no-build | --keep-build]
                       [--listing <file>]
        rpxrecomp checksum <module.rpx|.rpl> ...
 Defaults: titles with an OS title use --gx2 real --coreinit all; iosu defaults to MCP, ACP, FPD, AUXIL.
---nand leaves out vol (use with rpxrecomp nand); --clean removes intermediate C/object files after linking.";
+Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
+--nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated C and objects in the output.";
 
 const DEFAULT_IOSU_PROCESSES: [&str; 4] = ["MCP", "ACP", "FPD", "AUXIL"];
 
@@ -414,7 +413,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut storage = None;
     let mut system_libraries = None;
     let mut build = true;
-    let mut clean = false;
+    let mut keep = false;
     let mut use_nand = false;
     let mut coreinit_arg: Option<Option<Coreinit>> = None;
     let mut gx2_arg: Option<bool> = None;
@@ -461,16 +460,10 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--storage" => storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--system-libs" => system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => {
-                if !ALLOW_DEV_ARTIFACTS {
-                    return Err(
-                        "--no-build is disabled in release builds (rebuild with --features dev-artifacts)"
-                            .into(),
-                    );
-                }
-                build = false;
-            }
-            "--clean" => clean = true,
+            "--no-build" => build = false,
+            "--keep-build" => keep = true,
+            // What a build does unless told to keep them.
+            "--clean" => keep = false,
             "--nand" => use_nand = true,
             "--gx2" => {
                 gx2_arg = Some(match args.next().as_deref() {
@@ -491,21 +484,17 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    if !ALLOW_DEV_ARTIFACTS {
-        clean = true;
+    keep |= !build;
+    if keep && output.is_none() {
+        return Err("--no-build and --keep-build need -o <output-dir>".into());
     }
     match inputs.as_slice() {
         [] => Err(USAGE.into()),
         [dir] if dir.is_dir() => {
             let title = title::Title::open(dir)?;
-            let output = match output {
-                Some(dir) => dir,
-                None => {
-                    let hash = sha256::file(&title.program)
-                        .map_err(|e| format!("{}: {e}", title.program.display()))?;
-                    cache::program_dir(&hash)?
-                }
-            };
+            // The cache may be deleted at any time, so no vol with saves goes there.
+            use_nand |= output.is_none();
+            let output = output.map_or_else(|| cache::title_dir(title.id), Ok)?;
             let storage = storage.or_else(|| title::storage_of(dir));
             let system_libraries = system_libraries
                 .or_else(|| storage.as_deref().and_then(title::system_libraries_of));
@@ -532,7 +521,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 &output,
                 options,
                 build,
-                clean,
+                keep,
                 use_nand,
                 &mods_dirs,
                 hooks,
@@ -542,14 +531,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         _ if !mods_dirs.is_empty() => Err("--mods-dir requires a title directory".into()),
         _ => {
-            let output = match output {
-                Some(dir) => dir,
-                None => {
-                    let hash = sha256::file(&inputs[0])
-                        .map_err(|e| format!("{}: {e}", inputs[0].display()))?;
-                    cache::program_dir(&hash)?
-                }
-            };
+            let output = output.map_or_else(|| cache::program_dir(&inputs[0]), Ok)?;
             options.real_gx2 = gx2_arg.unwrap_or(false);
             let coreinit = coreinit_arg.flatten();
             options.interrupt_tests = matches!(coreinit, Some(Coreinit::All));
@@ -564,9 +546,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     inputs.push(title::coreinit(&dir)?);
                 }
             }
+            let target = new_build(&output, keep)?;
+            check(&target, &options.app, false, &inputs)?;
             recompile(
                 &inputs,
-                &output,
+                &target.dir,
                 &options,
                 coreinit.as_ref(),
                 &hooks,
@@ -578,10 +562,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 println!("build with: make -C {} -f Makefile -j", output.display());
                 return Ok(());
             }
-            run_make(&output, "all")?;
-            if clean {
-                run_make(&output, "clean-intermediates")?;
-            }
+            finish(target, "", &options.app, &inputs)?;
             println!("run with: {}", output.join(&options.app).display());
             Ok(())
         }
@@ -607,23 +588,17 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     let mut runtime = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"));
     let mut names = Vec::new();
     let mut build = true;
-    let mut clean = !ALLOW_DEV_ARTIFACTS;
+    let mut keep = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
             "--process" => names.push(args.next().ok_or(USAGE)?),
             "--runtime" => runtime = PathBuf::from(args.next().ok_or(USAGE)?),
             "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => {
-                if !ALLOW_DEV_ARTIFACTS {
-                    return Err(
-                        "--no-build is disabled in release builds (rebuild with --features dev-artifacts)"
-                            .into(),
-                    );
-                }
-                build = false;
-            }
-            "--clean" => clean = true,
+            "--no-build" => build = false,
+            "--keep-build" => keep = true,
+            // What a build does unless told to keep them.
+            "--clean" => keep = false,
             _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
         }
@@ -644,9 +619,11 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
     }
     let output = output.ok_or(USAGE)?;
     let inputs = [input];
-    let files = output::Output::new(&output, &inputs).map_err(|e| e.to_string())?;
+    let target = new_build(&output, keep || !build)?;
+    check(&target, "iosu", false, &inputs)?;
+    let files = output::Output::new(&target.dir, &inputs).map_err(|e| e.to_string())?;
     let stats = iosu::write(&image, &pids, files, &runtime).map_err(|e| e.to_string())?;
-    write_sources(&output.join("iosu"), [image.fw_sha256.as_str()].into_iter().zip(&inputs))?;
+    write_sources(&target.dir.join("iosu"), [image.fw_sha256.as_str()].into_iter().zip(&inputs))?;
     println!(
         "{} functions, {} instructions, {} jump tables, {} unsupported instructions, {} bad branches",
         stats.functions, stats.instructions, stats.switches, stats.unsupported, stats.bad_branches
@@ -655,11 +632,29 @@ fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
         println!("build with: make -C {} -f Makefile -j", output.display());
         return Ok(());
     }
-    run_make(&output, "all")?;
-    if clean {
-        run_make(&output, "clean-intermediates")?;
+    finish(target, "", "iosu", &inputs)
+}
+
+fn new_build(output: &Path, keep: bool) -> Result<Build, String> {
+    Build::new(output.to_owned(), keep).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+fn check(target: &Build, name: &str, title: bool, inputs: &[PathBuf]) -> Result<(), String> {
+    target.check(name, title, inputs).map_err(|e| e.to_string())
+}
+
+/// Compiles the sources generated in `sources` below the build and publishes the bundle.
+fn finish(target: Build, sources: &str, name: &str, inputs: &[PathBuf]) -> Result<(), String> {
+    let sources_dir = target.dir.join(sources);
+    // A host that does not build must not cost the finished bundle. IOSU's Makefile has no host.
+    if name != "iosu" && std::env::var_os("RPX_SKIP_HOST").is_none() {
+        run_make(&sources_dir, "host")?;
     }
-    Ok(())
+    run_make(&sources_dir, "all")?;
+    let output = target.output().to_owned();
+    target
+        .publish(name, !sources.is_empty(), inputs)
+        .map_err(|e| format!("{}: {e}", output.display()))
 }
 
 /// Recompiles a title into `output/build`, builds `output/<name>` and gives it a `vol` directory.
@@ -671,7 +666,7 @@ fn recompile_title(
     output: &Path,
     mut options: emit::Options,
     build: bool,
-    clean: bool,
+    keep: bool,
     use_nand: bool,
     mods_dirs: &[PathBuf],
     mut hooks: BTreeSet<u32>,
@@ -715,7 +710,9 @@ fn recompile_title(
     }
     options.title_id = title.id;
     options.app = format!("../{}", title.name);
-    let sources = output.join("build");
+    let target = new_build(output, keep)?;
+    check(&target, &title.name, true, &inputs)?;
+    let sources = target.dir.join("build");
     recompile(
         &inputs,
         &sources,
@@ -748,10 +745,7 @@ fn recompile_title(
         println!("build with: make -C {} -f Makefile -j", sources.display());
         return Ok(());
     }
-    run_make(&sources, "all")?;
-    if clean {
-        run_make(&sources, "clean-intermediates")?;
-    }
+    finish(target, "build", &title.name, &inputs)?;
     println!("run with: {}", output.join(&title.name).display());
     Ok(())
 }

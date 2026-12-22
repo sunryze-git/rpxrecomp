@@ -13,7 +13,7 @@ Use the actual filename in the bundle directory. After changing the runtime, reb
 the host with `make -f runtime/host.mk -j8`. After changing the recompiler, rerun
 `scripts/setup.sh --only set`. The existing `--title` option still includes the Menu
 and system prerequisites. For an arbitrary game, run the recompiler directly on its
-title directory without `--clean`, with `RPX_SKIP_HOST=1` if the host is current.
+title directory with `--keep-build`, with `RPX_SKIP_HOST=1` if the host is current.
 
 To time both a forced bundle build and the following incremental build, then launch once:
 

@@ -160,6 +160,34 @@ impl<'a> Output<'a> {
     }
 }
 
+/// Moves finished files into `to`, in order, and records them in `records` as make does. The files a
+/// kept build generated there are removed, unless they were modified. The caller has checked `files`.
+pub(crate) fn publish(from: &Path, to: &Path, records: &Path, files: &[String]) -> io::Result<()> {
+    let old = Output::new(records, &[])?;
+    let targets: Vec<PathBuf> = files.iter().map(|file| to.join(file)).collect();
+    for (file, stamp) in &old.owned {
+        let path = records.join(file);
+        let path = file.strip_prefix("../").map_or(path, |name| to.join(name));
+        if !targets.contains(&path)
+            && path.symlink_metadata().is_ok_and(|meta| identity(&meta) == *stamp)
+        {
+            fs::remove_file(&path)?;
+        }
+    }
+    let up = if records == to { "" } else { "../" };
+    let mut manifest = format!("{HEADER}\n");
+    for file in files {
+        let stamp = identity(&from.join(file).metadata()?);
+        writeln!(manifest, "{stamp}\t{up}{file}").unwrap();
+    }
+    fs::write(old.staging.path.join(MANIFEST), manifest)?;
+    fs::rename(old.staging.path.join(MANIFEST), records.join(MANIFEST))?;
+    for (file, target) in files.iter().zip(targets) {
+        fs::rename(from.join(file), target)?;
+    }
+    Ok(())
+}
+
 // Match identity() for files created by make, including manual builds after --no-build.
 // uutils 0.10 rounds %.9Y through a float. %y preserves all nine fractional digits.
 const OWNERSHIP_RULES: &str = r#"define RPX_STAMP

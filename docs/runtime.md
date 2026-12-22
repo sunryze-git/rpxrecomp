@@ -770,7 +770,7 @@ For the request and reply path, see [IOSU and IPC](iosu.md).
 ### Building `iosu.so`
 
 ```sh
-target/release/rpxrecomp iosu build/dumps/fw/fw-body.bin -o build/recomp/iosu --clean
+target/release/rpxrecomp iosu build/dumps/fw/fw-body.bin -o build/recomp/iosu
 ```
 
 This reads the decrypted `fw.img` body and builds `iosu.so`, recompiled from ARM and Thumb.
