@@ -73,6 +73,8 @@ struct Frame {
 // GX2SwapScanBuffers: the back buffers copied since the last flip become the front ones. Returns
 // the front buffers. Submit the commands that fill the back buffers first.
 Frame flip(Process *process);
+// Forgets the process's front buffers, as if it had shown nothing yet.
+void reset_front(Process *process);
 
 // For the kernel layer: the foreground process owns the display.
 void set_owner(Process *process);

@@ -1328,6 +1328,21 @@ std::vector<SavedTarget> store_targets() {
     for (auto address : surfaces->multisample_depth) saved.push_back({SavedTarget::MultisampleDepth,address,{},{}});
     return saved;
 }
+void load_targets(std::span<const SavedTarget> saved) {
+    surfaces->targets.clear();
+    surfaces->multisample_depth.clear();
+    std::vector<SavedTarget> images;
+    for (const auto &from : saved) {
+        if (from.kind == SavedTarget::Described)
+            surfaces->targets[from.address] = std::bit_cast<gx2::Surface>(from.surface);
+        else if (from.kind == SavedTarget::MultisampleDepth) surfaces->multisample_depth.insert(from.address);
+        else images.push_back(from);
+    }
+    surfaces->rendered |= !images.empty();
+    if (const unsigned failed = gx2::renderer().load_targets(images))
+        log_line("Latte replay: %u render targets could not be loaded and start cleared",failed);
+    for (unsigned i = 0; i < 2; ++i) surfaces->flips[i] = surfaces->examined_flips[i] = 0;
+}
 void set_work_publisher(void (*publish)()) { gx2::renderer().set_work_publisher(publish); }
 
 namespace {

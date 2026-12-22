@@ -359,6 +359,15 @@ public:
         if (c.publish_work) c.publish_work();
         return c.resources.store_targets(saved);
     }
+    unsigned load_targets(std::span<const latte::SavedTarget> saved) override {
+        RenderGuard guard(render_lock);
+        auto &c = context();
+        c.raster.flush();
+        c.recorder.finish(true);
+        const unsigned failed = c.resources.load_targets(saved);
+        c.recorder.finish(true);
+        return failed;
+    }
     uint64_t submit_work(bool wait) override {
         RenderGuard guard(render_lock);
         if (!existing_context()) return 0;

@@ -69,6 +69,8 @@ struct SavedTarget {
 };
 // Writes what the GPU has drawn to guest memory.
 std::vector<SavedTarget> store_targets();
+// Replaces every render target with these, loaded from guest memory, and forgets the shown buffers.
+void load_targets(std::span<const SavedTarget>);
 void set_work_publisher(void (*)());
 void set_cp_lock(void (*lock)(), void (*unlock)());
 bool present_scans(Processor &);
