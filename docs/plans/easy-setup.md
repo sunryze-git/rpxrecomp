@@ -570,6 +570,8 @@ Until 1 is answered, the texts say what the file must be and nothing about where
 - `build/dumps` is gone from the main checkout, so every setup test has to assemble a dump first.
 - The guard hook blocks shell variables in `cp`, `mv` and `rm` paths, so test scripts move files in Python.
 - `make test` prints nothing until it ends, about 5 minutes with `cargo test` beside it.
+- The dev shell's Bash lacks `compgen`, which made `setup.sh` skip every system app and still succeed.
+  `setup_test.py` passed in a plain shell and failed in `make test`: run script tests through `scripts/shell.sh`.
 - Tests that press a key a fixed number of times can pass by luck: eight repeats toggled the reset question
   back to where it should be. Seven showed the bug.
 - The private desktop once died unnoticed, which looked like Cafe not starting.
