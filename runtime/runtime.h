@@ -83,6 +83,8 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size);
 // so a caller may keep an address range it found inside.
 struct MappedRange { uint64_t begin, end; };
 MappedRange mapped_largest_range();
+// Every committed range, in address order.
+std::vector<MappedRange> mapped_ranges();
 // Restores a module's sections to their initial contents, as loading it would.
 void module_load_image(uint32_t module);
 // The recompiled module with this library name (path and .rpl extension ignored), or -1.

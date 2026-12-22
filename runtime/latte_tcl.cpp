@@ -1,6 +1,7 @@
 // Host side of the recompiled TCL hardware exports. AddrLib runs in the bundle.
 #include "avm.h"
 #include "kernel.h"
+#include "latte_capture.h"
 #include "latte_cp.h"
 #include "latte_render.h"
 #include "runtime.h"
@@ -28,10 +29,7 @@ constexpr uint64_t kMaxSpeculativeSubmissions = 2;
 #endif
 constexpr auto kMaxDeferral = std::chrono::microseconds(LATTE_TCL_MAX_DEFERRAL_US);
 bool const trace = getenv("RECOMP_LATTE_LOG") != nullptr;
-uint64_t gpu_clock() {
-    uint64_t t = os_ticks();
-    return (t / kTicksPerSecond) * kClockHz + (t % kTicksPerSecond) * kClockHz / kTicksPerSecond;
-}
+uint64_t gpu_clock();
 
 struct Handler {
     uint32_t function = 0, context = 0;
@@ -103,6 +101,7 @@ struct Driver {
     bool host_worker = false;
     bool registered_publisher = false;
     bool pumping = false;
+    std::unique_ptr<latte::Capture> capture;
     Driver() { handlers[177].enabled = true; } // GX2 registers its IB interrupt at startup.
 
     // GX2 resets the ring on timeout. Host command translation, shader compilation
@@ -148,6 +147,10 @@ struct Driver {
             const size_t moved = std::exchange(inbox_words, 0);
             cp_queued_words.fetch_add(uint32_t(moved), std::memory_order_acq_rel);
         }
+        if (capture) [[unlikely]] {
+            capture->memory();
+            for (const auto &item : batch) capture->submission(item.flags,item.bytes);
+        }
         for (auto &item : batch) {
             uint64_t stamp = 0;
             const bool ok = cp.submit_owned(std::move(item.bytes), item.flags, stamp);
@@ -157,6 +160,12 @@ struct Driver {
         batch.clear();
         cp_queued_words.store(cp.queued_word_count(), std::memory_order_release);
         return true;
+    }
+
+    // For the guest's direct register access. While recording, only the worker drains: it finishes the
+    // GPU work before the memory scan, and no submission is then queued but not run at a register write.
+    bool drain_for_guest() {
+        return !(capture && capture->recording()) && drain_inbox_locked();
     }
 
     // Called with retire_lock held. Interrupt storage is shared across all queued retirements.
@@ -234,6 +243,20 @@ struct Driver {
     }
 };
 ProcessLocal<Driver> driver;
+
+uint64_t gpu_clock() {
+    const uint64_t t = os_ticks();
+    const uint64_t clock = (t / kTicksPerSecond) * kClockHz + (t % kTicksPerSecond) * kClockHz / kTicksPerSecond;
+    if (driver->capture) driver->capture->clock(clock);
+    return clock;
+}
+
+// Replay finishes the GPU work before it changes memory, so capture reads memory in the same state.
+void settle(latte::Processor &cp) {
+    cp.submit_unsubmitted();
+    latte::wait_work();
+    cp.publish_completed_writes(latte::completed_work());
+}
 
 struct CpGuard {
     std::mutex &lock;
@@ -331,10 +354,29 @@ void dispatch_interrupts(PPCContext *c, Driver &d) {
 
 // Host worker thread: runs Latte CP command decoding, Vulkan recording, and scanout off the
 // emulated PPC cores and without holding the global scheduler lock.
-void cp_worker(Process *process) {
+template <bool Capturing> void cp_worker(Process *process) {
     Driver &d = *driver;
     auto gpu = render ? latte::make_work_wait() : nullptr;
     std::vector<uint32_t> interrupts;
+    if constexpr (Capturing) {
+        std::lock_guard guard(d.cp_lock);
+        d.cp.wait_gate = [](bool satisfied, bool &blocked) {
+            Driver &d = *driver;
+            if (satisfied && d.capture->recording()) {
+                settle(d.cp);
+                d.capture->wait(blocked);
+            }
+            return satisfied;
+        };
+    }
+    auto drain = [&] {
+        if constexpr (Capturing)
+            if (d.capture->recording()) settle(d.cp);
+        return d.drain_inbox_locked();
+    };
+    // While capturing, a burst ends only at a wait or an empty queue, so replay can end its frames
+    // at the same command.
+    constexpr unsigned budget = Capturing ? UINT32_MAX : 65536;
     for (;;) {
         if (process->exiting.load(std::memory_order_acquire)) break;
         bool need_swap = false;
@@ -350,13 +392,19 @@ void cp_worker(Process *process) {
             if (process->exiting.load(std::memory_order_acquire)) break;
             auto &cp = d.cp;
             const uint64_t before = cp.retired;
-            bool drained = d.drain_inbox_locked();
+            bool drained = drain();
             d.begin_recording();
             auto state = latte::Result::Idle;
             for (unsigned bursts = 0; bursts < 64; ++bursts) {
                 if (process->exiting.load(std::memory_order_acquire)) break;
                 d.pumping = true;
-                state = cp.run(65536,bursts == 0 || drained);
+                state = cp.run(budget,bursts == 0 || drained);
+                if constexpr (Capturing) {
+                    while (state == latte::Result::Waiting && cp.wait_reason == latte::Processor::Wait::Writeback) {
+                        settle(cp);
+                        state = cp.run(budget);
+                    }
+                }
                 d.pumping = false;
                 {
                     std::lock_guard lock(d.inbox_lock);
@@ -370,14 +418,14 @@ void cp_worker(Process *process) {
                 }
                 if (state == latte::Result::Idle) {
                     if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    drained = d.drain_inbox_locked();
+                    drained = drain();
                     if (!drained) break;
                 } else if (state == latte::Result::Waiting) {
                     waiting = true;
                     break;
                 } else {
                     if (d.flip_pending_atomic.load(std::memory_order_acquire)) break;
-                    drained = d.drain_inbox_locked();
+                    drained = drain();
                 }
             }
             busy = state == latte::Result::Busy;
@@ -389,7 +437,11 @@ void cp_worker(Process *process) {
                 d.registered_publisher = true;
             }
             d.flip_pending_atomic.store(false, std::memory_order_release);
-            if (render) need_swap = latte::present_scans(cp);
+            if constexpr (Capturing) {
+                avm::ScanBuffer scans[2];
+                need_swap = render && avm::scan_buffers(scans) && latte::present_scans(cp,scans);
+                if (need_swap) d.capture->frame(scans,cp);
+            } else if (render) need_swap = latte::present_scans(cp);
             while (uint32_t source = cp.take_interrupt()) interrupts.push_back(source);
             const bool overdue = d.deferred_since != std::chrono::steady_clock::time_point{} &&
                                  std::chrono::steady_clock::now() >= d.deferred_since + kMaxDeferral;
@@ -450,6 +502,17 @@ void cp_worker(Process *process) {
         uint64_t progress;
         {
             std::lock_guard guard(d.cp_lock);
+            if constexpr (Capturing) {
+                if (d.capture->due() && !d.cp.queued_word_count()) {
+                    d.begin_recording();
+                    settle(d.cp);
+                    // Images drawn before the window reach the recording through guest memory.
+                    std::vector<latte::SavedTarget> targets;
+                    if (render) targets = latte::store_targets();
+                    if (d.cp.idle()) d.capture->start(d.cp,targets);
+                    d.end_recording();
+                }
+            }
             progress = d.collect();
             if (waiting) {
                 poll_memory = d.cp.wait_reason == latte::Processor::Wait::Memory;
@@ -496,6 +559,10 @@ void cp_worker(Process *process) {
         } else if (deadline != Clock::time_point::max()) d.work_cv.wait_until(lk, deadline, ready);
         else d.work_cv.wait(lk, ready);
         d.flip_pending = false;
+    }
+    if constexpr (Capturing) {
+        std::lock_guard guard(d.cp_lock);
+        d.capture->fail("the title ended");
     }
 }
 
@@ -572,7 +639,9 @@ TCL(TCLSubmitToRing) {
     if (!driver->started) {
         driver->started = true;
         if (render) latte::bind_display_lists(driver->cp);
-        driver->host_worker = start_host_worker("Latte CP", cp_worker, [](Process *p) {
+        driver->capture = latte::Capture::from_environment();
+        driver->host_worker = start_host_worker("Latte CP", driver->capture ? cp_worker<true> : cp_worker<false>,
+                                                [](Process *p) {
             auto &d = driver.of(*p);
             d.wake();
         });
@@ -655,7 +724,7 @@ TCL(TCLReadRegister) {
     if (ARG(0) >= 0x10000 || !mapped_memory(ARG(1), 4)) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
     // Draining advances the ring write index, which can itself satisfy a register wait.
-    if (driver->drain_inbox_locked() && driver->cp.wait_reason == latte::Processor::Wait::Register)
+    if (driver->drain_for_guest() && driver->cp.wait_reason == latte::Processor::Wait::Register)
         driver->wake();
     st32(ARG(1), driver->cp.read(ARG(0) * 4));
     RETURN(0);
@@ -663,7 +732,8 @@ TCL(TCLReadRegister) {
 TCL(TCLWriteRegister) {
     if (ARG(0) >= 0x10000) RETURN(kInvalid);
     CpGuard guard(driver->cp_lock);
-    driver->drain_inbox_locked();
+    driver->drain_for_guest();
+    if (driver->capture) driver->capture->write_register(ARG(0) * 4,ARG(1));
     if (!driver->cp.write(ARG(0) * 4, ARG(1))) RETURN(kInvalid);
     if (driver->host_worker && (driver->cp.wait_reason == latte::Processor::Wait::Register ||
                                 (ARG(0) == 0xC128 / 4 && (ARG(1) & 0x40000000)))) driver->wake();
@@ -707,6 +777,7 @@ TCL(TCLIHEnableInterrupt) {
 TCL(TCLReset) {
     while (!driver->host_worker && driver->pumping) hle_wait_until(c, os_ticks() + kTicksPerSecond / 2000);
     CpGuard guard(driver->cp_lock);
+    if (driver->capture && driver->capture->recording()) driver->capture->fail("the title reset the GPU");
     {
         std::lock_guard ig(driver->inbox_lock);
         driver->inbox.clear();

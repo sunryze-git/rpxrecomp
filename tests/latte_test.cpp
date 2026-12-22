@@ -1475,6 +1475,50 @@ void idle_load() {
     cp.publish_completed_writes(submitted);
     assert(load(0x400) == 0x1111 && load(0x404) == 0x2222 && load(0x408) == 0x3333);
 }
+void saved_state() {
+    static uint64_t done;
+    latte::Processor cp(map,clock_value,nullptr,nullptr,nullptr,nullptr,
+                        [](bool) { return uint64_t(1); },[] { return done; });
+    assert(cp.idle());
+    // Shadowed registers, draw setup, a sampled clock and an active predicate.
+    submit(cp,{0xC0012800,0x80000002,0x80000002, 0xC0036100,0x300,0,4,1, 0xC0002A00,9, 0xC0002F00,3,
+               0xC0012000,0x400,0x10100, 0x3F40/4,1});
+    assert(!cp.idle());
+    assert(cp.pump(100) == Result::Idle && cp.idle());
+    submit(cp,{0xC0044700,0x528,0x402,0x20000000,1,0});
+    assert(cp.pump(100) == Result::Idle && !cp.idle());
+    done = 1;
+    cp.publish_completed_writes();
+    assert(cp.idle());
+    const auto state = cp.save_state();
+
+    auto continues = [&](latte::Processor &next) {
+        assert(next.idle() && next.retired == 2 && next.read(0x8700) == cp.read(0x8700));
+        assert(next.read(0x3F38) == uint32_t(clock_value()) && next.dirty.cb == 0xFF);
+        put(0x310,{0});
+        submit(next,{0xC0016900,4,0x77, 0xC0012D00,3,2});
+        assert(next.pump(100) == Result::Idle && next.retired == 3 && next.draws == state.fixed.draws+1);
+        assert(next.last_draw.index_type == 9 && next.last_draw.instances == 3 && load(0x310) == 0x77);
+    };
+    latte::Processor other(map,clock_value);
+    other.restore_state(state);
+    continues(other);
+    // A restore abandons a submission that is still waiting.
+    submit(other,{0xC0053C00,0x13,0x202,0,1,0xFFFFFFFF,4});
+    put(0x200,{0});
+    assert(other.pump(100) == Result::Waiting && !other.idle());
+    other.restore_state(state);
+    continues(other);
+    // The restored predicate decides the next draw from its query.
+    for (uint64_t samples : {0,1}) {
+        auto queried = state;
+        queried.query_samples = {{state.fixed.predicate_address,samples}};
+        other.restore_state(queried);
+        submit(other,{0xC0012D00,3,2});
+        assert(other.pump(100) == Result::Idle && other.draws == state.fixed.draws+samples);
+    }
+    done = 0;
+}
 void invalid(std::initializer_list<uint32_t> words) {
     latte::Processor cp(map, clock_value);
     uint64_t stamp;
@@ -1589,6 +1633,7 @@ int main() {
     registers_and_draws();
     context_shadow();
     idle_load();
+    saved_state();
     ordered_occlusion_clears();
     predication_progress();
     stream_offsets();
