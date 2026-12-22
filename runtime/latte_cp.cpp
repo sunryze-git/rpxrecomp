@@ -258,6 +258,61 @@ void Processor::reset() {
     cp_id = next_cp_id.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool Processor::idle() const { return queue.empty() && stack.empty() && !has_pending_writes() && !error; }
+
+ProcessorState Processor::save_state() const {
+    ProcessorState state{{submitted,retired,draws,syncs,events,stream_needed,stream_written,sampled_clock,
+                          read_index,write_index,index_type,instances,load_enable,shadow_enable,shadow_base,
+                          predicate.address,predicate.active,predicate.draw_visible,predicate.wait_hint,registers},
+                         {open_queries.begin(),open_queries.end()},{},{}};
+    std::lock_guard guard(wb_lock);
+    state.queries.assign(queries.begin(),queries.end());
+    state.query_samples.assign(query_samples.begin(),query_samples.end());
+    return state;
+}
+
+void Processor::restore_state(const ProcessorState &state) {
+    const auto &s = state.fixed;
+    {
+        std::lock_guard guard(wb_lock);
+        interrupts.clear();
+        wb_interrupts.clear();
+        pending_interrupts.store(false, std::memory_order_release);
+        pending_wb_interrupts.store(false, std::memory_order_release);
+        queries = {state.queries.begin(),state.queries.end()};
+        query_samples = {state.query_samples.begin(),state.query_samples.end()};
+    }
+    open_queries = {state.open_queries.begin(),state.open_queries.end()};
+    queue.clear();
+    stack.clear();
+    queued_words = 0;
+    waited = false;
+    submitted = s.submitted;
+    retired = s.retired;
+    draws = s.draws;
+    syncs = s.syncs;
+    events = s.events;
+    stream_needed = s.stream_needed;
+    stream_written = s.stream_written;
+    sampled_clock = s.sampled_clock;
+    read_index = s.read_index;
+    write_index = s.write_index;
+    index_type = s.index_type;
+    instances = s.instances;
+    load_enable = s.load_enable;
+    shadow_enable = s.shadow_enable;
+    shadow_base = s.shadow_base;
+    predicate = {s.predicate_address,s.predicate_active != 0,s.predicate_draw_visible != 0,s.predicate_wait_hint != 0};
+    registers = s.registers;
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint32_t bytes = banks[i].end - banks[i].start;
+        shadow_host[i] = uint64_t(shadow_base[i]) + bytes <= (1ull << 32) ? map(shadow_base[i], bytes) : nullptr;
+        shadow_len[i] = shadow_host[i] ? bytes : 0;
+    }
+    update_shadow_bounds();
+    mark_all_dirty();
+}
+
 bool Processor::submit(std::span<const uint8_t> bytes, uint32_t flags, uint64_t &timestamp) {
     if (bytes.size() >= kRingWords * 4u) return false;
     std::vector<uint8_t> buffer;
@@ -1542,7 +1597,9 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                 if (target >= registers.size()) return fail("WAIT_REG_MEM register");
                 value = read(target * 4);
             }
-            if (!compare(value & arg(4), arg(3), arg(0) & 7)) {
+            bool satisfied = compare(value & arg(4), arg(3), arg(0) & 7);
+            if (wait_gate) [[unlikely]] satisfied = wait_gate(satisfied,waited);
+            if (!satisfied) {
                 wait_reason = (arg(0) & 16) ? Wait::Memory : Wait::Register;
                 waited = true;
                 return Result::Waiting;
